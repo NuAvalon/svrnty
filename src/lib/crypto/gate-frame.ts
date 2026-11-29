@@ -15,6 +15,10 @@
 //   5. claim the replay key (pass id, message nonce) in the store, in one step (only a message that passed 3 and 4 can take a slot)
 // The replay record is kept until the window can no longer admit that epoch, so an old replay is refused by the window, not by a record that was forgotten.
 //
+// THE BOOK is the caller's view of the LIVE passes only: a spare (unassigned) pass and a blocked pass must NOT be in it. This function does no state filtering and reads
+// nothing of an entry but its id and its pass; to block someone, take the entry out of the list. Ids are unique in the book (the pass store's invariant); if one were
+// repeated, the first entry is the one tried.
+//
 // Programmer errors (no epoch length, a bad time, a missing book or store) THROW. Everything an attacker controls is a drop with a reason; parse never throws.
 // No function here changes an input; the body it returns is a copy.
 

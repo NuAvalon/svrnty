@@ -273,6 +273,23 @@ test('F14 the LABEL decides which pass is tried: a valid MAC under pass A with t
   assert.doesNotMatch(fn[0], /for\s*\([^)]*\bbook\b|\bbook\.(some|filter|map|forEach|reduce)\(/, 'the book is not walked to try each pass');
 });
 
+test('F15 the BOOK contract: every listed entry is live (the function reads only the id and the pass, never a state), a removal is how a block works, and with a duplicated id the FIRST entry wins', () => {
+  const stateful = [
+    { passId: ID1, pass: PASS.slice(), blocked: true, spare: true, state: 'blocked' },
+    { passId: ID2, pass: OTHER_PASS.slice(), blocked: true },
+  ] as unknown as GateBookEntry[];
+  assert.equal(dropReason(decide(make(), EPOCH, stateful)), 'ACCEPTED', 'a property called blocked or spare on an entry is NOT read: the caller passes only live passes');
+  assert.equal(dropReason(decide(buildGatedPlaintext(OTHER_PASS, OTHER_ID, MBX, EPOCH, hexToBytes('33'.repeat(16)), BODY), EPOCH, stateful)), 'ACCEPTED');
+  assert.equal(dropReason(decide(make(), EPOCH, book().slice(1))), 'unknown-pass', 'the way to block is to take the entry out of the list');
+  const dup: GateBookEntry[] = [{ passId: ID1, pass: PASS.slice() }, { passId: ID1, pass: OTHER_PASS.slice() }];
+  assert.equal(dropReason(decide(make(), EPOCH, dup)), 'ACCEPTED', 'two entries with one id: the FIRST is the one tried');
+  assert.equal(dropReason(decide(make(EPOCH, NONCE, BODY, OTHER_PASS), EPOCH, dup)), 'no-match', 'and the second is never tried (unique ids are the pass store\'s invariant, not this function\'s)');
+  const code = noComments(source());
+  const fn = /export function decideGated\([\s\S]*?\n\}\n/.exec(code);
+  assert.ok(fn);
+  assert.doesNotMatch(fn[0], /\b(blocked|spare|state|assigned|revoked)\b/, 'no state is read inside the decision');
+});
+
 // ---- repo-wide ----
 function walk(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
