@@ -200,9 +200,9 @@ test('G6 the three domain strings each appear in exactly ONE shipped file (this 
   }
 });
 
-test('G7 the module is DARK: no shipped file imports it yet', () => {
+test('G7 the module is DARK: its ONLY shipped importer is the frame module, which is itself pinned dark (gate-frame.test.ts F13)', () => {
   const importers = shippedFiles().filter((f) => f.slice(REPO.length + 1) !== SRC && /gate-token/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(importers, [], 'nothing imports the gate primitives until the slice that wires them');
+  assert.deepEqual(importers, ['src/lib/crypto/gate-frame.ts'], 'nothing else imports the gate primitives until the slice that wires them');
 });
 
 test('G8 the inner MAC is compared in CONSTANT time with the repo helper, never with ===, Buffer.compare or a hex string; and flipping ANY one of its 256 bits makes verify false', () => {
@@ -251,4 +251,24 @@ test('G10 the epoch LENGTH is not chosen: gateEpochMs() refuses until it is; epo
   assert.throws(() => epochAt(1000, '1000' as unknown as number));
   const code = noComments(source());
   assert.doesNotMatch(code, /86400000|86_400_000|24 \* 60 \* 60|7 \* 24/, 'no epoch length is written into the module');
+});
+
+test('G11 every hash has its OWN domain, by structure: each function uses its own domain constant FIRST and no other, so no value of one kind can be presented as another', () => {
+  const code = noComments(source());
+  const body = (name: string): string => {
+    const m = new RegExp(`export function ${name}\\([\\s\\S]*?\\n\\}\\n`).exec(code);
+    assert.ok(m, `${name} found`);
+    return m[0];
+  };
+  const stored = body('gateStored');
+  assert.match(stored, /sha256\(concatBytes\(utf8ToBytes\(GATE_STORED_DOMAIN\), bytesOf\('token', token, GATE_TAG_BYTES\)\)\)/, 'the stored hash is SHA-256 of (its domain, then the token): domain FIRST');
+  const token = body('gateToken');
+  const inner = body('gateInnerMac');
+  const domains = ['GATE_TOKEN_DOMAIN', 'GATE_STORED_DOMAIN', 'GATE_INNER_DOMAIN'];
+  const usedBy = (b: string): string[] => domains.filter((d) => b.includes(d));
+  assert.deepEqual(usedBy(stored), ['GATE_STORED_DOMAIN'], 'gateStored uses its own domain only');
+  assert.deepEqual(usedBy(token), ['GATE_TOKEN_DOMAIN'], 'gateToken uses its own domain only');
+  assert.deepEqual(usedBy(inner), ['GATE_INNER_DOMAIN'], 'gateInnerMac uses its own domain only');
+  assert.match(token, /concatBytes\(utf8ToBytes\(GATE_TOKEN_DOMAIN\), /, 'the token domain comes first');
+  assert.match(inner, /concatBytes\(utf8ToBytes\(GATE_INNER_DOMAIN\), /, 'the inner domain comes first');
 });
