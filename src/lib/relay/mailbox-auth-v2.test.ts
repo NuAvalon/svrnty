@@ -11,9 +11,10 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
-import { bytesToHex, concatBytes, randomBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes, randomBytes } from '@noble/hashes/utils.js';
 import { canonicalize } from '@/lib/format/canonical';
-import { lpStr } from '@/lib/crypto/lp-tlv';
+import { lpBin, lpStr, u64be } from '@/lib/crypto/lp-tlv';
+import { ownerReplayCacheSize, resetOwnerReplayCache } from './owner-replay-cache';
 import { generateKey } from 'openpgp';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { buildSignedMailboxPointer, verifyMailboxPointer } from '@/lib/crypto/mailbox-pointer';
@@ -39,12 +40,53 @@ before(() => {
 });
 beforeEach(() => {
   resetMailboxStore();
+  resetOwnerReplayCache(); // verify now CLAIMS each nonce: a claim from one test must not reach the next
   delete process.env.INVITE_REQUIRED;
+  delete process.env.RELAY_REPLAY_CACHE_MAX;
   process.env.RELAY_OWNER_V2_ENABLED = '1'; // these tests exercise the v2 owner routes; default off (mailbox-config.ts)
 });
 
-const decode = (h: string) => JSON.parse(Buffer.from(h, 'base64url').toString('utf8'));
-const encode = (o: unknown) => Buffer.from(JSON.stringify(o), 'utf8').toString('base64url');
+// ---- The v2 header, built from the LAYOUT and not by the module under test, so the test and the module must agree on the bytes
+// (a drift in either is RED here). the follow-up C2: ONE binary blob, ONE base64url, 7,340 B raw = 9,787 chars:
+//   version(1) | ed_pub(32) | dsa_pub(2592) | nonce(16) | ts(u64 big-endian, 8) | sig(64) | pq_sig(4627)
+// The version byte is ALSO the first field after the domain in the signed bytes: LP(domain) ‖ LP(version) ‖ LP(op) ‖ LP(claim).
+const VERSION = 2;
+const BUNDLE_LEN = 7340;
+const HEADER_CHARS = 9787;
+const SEG = { version: [0, 1], ed_pub: [1, 33], dsa_pub: [33, 2625], nonce: [2625, 2641], ts: [2641, 2649], sig: [2649, 2713], pq_sig: [2713, 7340] } as const;
+interface Parts { version: number; ed_pub: Uint8Array; dsa_pub: Uint8Array; nonce: string; ts: number; sig: Uint8Array; pq_sig: Uint8Array }
+const b64u = (x: Uint8Array) => Buffer.from(x).toString('base64url');
+function packBundle(p: Parts): Uint8Array {
+  return concatBytes(Uint8Array.of(p.version), p.ed_pub, p.dsa_pub, hexToBytes(p.nonce), u64be(p.ts), p.sig, p.pq_sig);
+}
+const headerOf = (p: Parts) => b64u(packBundle(p));
+function unpack(header: string): Parts {
+  const raw = new Uint8Array(Buffer.from(header, 'base64url'));
+  assert.equal(raw.length, BUNDLE_LEN, 'a v2 bundle is exactly 7,340 bytes');
+  const at = (k: keyof typeof SEG) => raw.slice(SEG[k][0], SEG[k][1]);
+  return {
+    version: raw[0], ed_pub: at('ed_pub'), dsa_pub: at('dsa_pub'), nonce: bytesToHex(at('nonce')),
+    ts: Number(new DataView(raw.buffer).getBigUint64(SEG.ts[0], false)), sig: at('sig'), pq_sig: at('pq_sig'),
+  };
+}
+const hdr = (h: Record<string, string>) => h[OWNER_AUTH_V2_HEADER];
+/** The bytes a signer signs, built here from the spec, not by ownerSignedMessageV2. */
+function specMessage(op: string, mailboxId: string, nonce: string, ts: number, envelopeIds?: string[], version = VERSION): Uint8Array {
+  const claim = op === 'ack' ? { mailbox_id: mailboxId, envelope_ids: envelopeIds ?? [], nonce, ts } : { mailbox_id: mailboxId, nonce, ts };
+  return concatBytes(lpStr(DOMAIN_MAILBOX_OWNER_V2), lpBin(Uint8Array.of(version)), lpStr(op), lpStr(canonicalize(claim)));
+}
+/** A VALID hybrid request by `signer` with a CHOSEN nonce / ts / version, for any op and any claimed mailbox id. */
+function signWith(signer: MailboxAuthKeypair, op: string, mailboxId: string, o: { nonce?: string; ts?: number; envelopeIds?: string[]; version?: number } = {}) {
+  const nonce = o.nonce ?? bytesToHex(randomBytes(16));
+  const ts = o.ts ?? Date.now();
+  const version = o.version ?? VERSION;
+  const msg = specMessage(op, mailboxId, nonce, ts, o.envelopeIds, version);
+  const parts: Parts = {
+    version, ed_pub: signer.edPublicKey, dsa_pub: signer.dsaPublicKey, nonce, ts,
+    sig: ed25519.sign(msg, signer.edSecretKey), pq_sig: ml_dsa87.sign(msg, signer.dsaSecretKey),
+  };
+  return { parts, headers: { [OWNER_AUTH_V2_HEADER]: headerOf(parts) } as Record<string, string> };
+}
 
 async function poll(mailboxId: string, headers: Record<string, string>) {
   const { GET } = await import('../../../app/api/relay/queue/route');
@@ -84,10 +126,11 @@ const KAT_ED_PUB = 'd04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c977
 const KAT_DSA_PUB_SHA256 = '80d5337fba46deb2112b8e3b3ea453e446bfcd311f4bf2bb79fdeb2aff45165d'; // ml_dsa87.keygen(32 x 0x22).publicKey
 const KAT_ID = 'mbx2_49ff5d1d47e8bdb98c1f6ddc460a55fe859e6c73f6b574b56f0a3969090f5273';
 const KAT_POLL_MSG =
-  '000000177376726e74793a6d61696c626f782d6f776e65723a763200000004706f6c6c000000947b226d61696c626f785f6964223a226d6278325f343966663564' +
-  '31643437653862646239386331663664646334363061353566653835396536633733663662353734623536663061333936393039306635323733222c226e6f6e6365' +
-  '223a223030303130323033303430353036303730383039306130623063306430653066222c227473223a313730303030303030303030307d';
-const KAT_ACK_MSG_SHA256 = '24367197ff0c96350c6a2e37eafe23231d714897652b23e67b6c354beed46009'; // envelope_ids ['e1','e2'], 213 bytes
+  '000000177376726e74793a6d61696c626f782d6f776e65723a7632000000010200000004706f6c6c000000947b226d61696c626f785f6964223a226d6278325f34' +
+  '396666356431643437653862646239386331663664646334363061353566653835396536633733663662353734623536663061333936393039306635323733222c' +
+  '226e6f6e6365223a223030303130323033303430353036303730383039306130623063306430653066222c227473223a313730303030303030303030307d';
+const KAT_ACK_MSG_SHA256 = '850307f4e6bf1cd6fcf75487ff40efb6887cafa009f230d792e633e89fcd0b75'; // envelope_ids ['e1','e2'], 218 bytes (was 213 before the version field: +LP(0x02) = +5)
+const KAT_READ_MSG_SHA256 = 'f9220d0d4a8fe593e00598a6492e8084c76b9c654ad8b0b3732545ae76a6cc66'; // op 'read', poll-shaped claim, 192 bytes
 
 function katKeys() {
   const edPublicKey = ed25519.getPublicKey(new Uint8Array(32).fill(0x11));
@@ -108,17 +151,31 @@ test('KAT: the exact bytes a poll signs, and the digest of the bytes an ack sign
   const nonce = '000102030405060708090a0b0c0d0e0f';
   assert.equal(bytesToHex(ownerSignedMessageV2('poll', KAT_ID, nonce, 1_700_000_000_000)), KAT_POLL_MSG);
   const ack = ownerSignedMessageV2('ack', KAT_ID, nonce, 1_700_000_000_000, ['e1', 'e2']);
-  assert.equal(ack.length, 213);
+  assert.equal(ack.length, 218);
   assert.equal(bytesToHex(sha256(ack)), KAT_ACK_MSG_SHA256);
+  const read = ownerSignedMessageV2('read', KAT_ID, nonce, 1_700_000_000_000);
+  assert.equal(read.length, 192);
+  assert.equal(bytesToHex(sha256(read)), KAT_READ_MSG_SHA256, 'the read op is poll-shaped and separated only by LP(op)');
+  // the version byte is the FIRST field after the domain: LP(domain) ‖ 00000001 02 ‖ LP(op) ...
+  assert.equal(bytesToHex(ownerSignedMessageV2('poll', KAT_ID, nonce, 1_700_000_000_000).slice(27, 32)), '0000000102');
+  assert.equal(bytesToHex(specMessage('poll', KAT_ID, nonce, 1_700_000_000_000)), KAT_POLL_MSG, 'the test-side spec builder agrees with the Python vector');
 });
 
 // ---- done_when 1: no fingerprint / identity key / identity signature in any v2 owner request
 
-test('done_when 1: the v2 bundle has EXACTLY {v, ed_pub, dsa_pub, nonce, ts, sig, pq_sig}, and no v1 header rides along', () => {
+test('done_when 1 + C2: the v2 header is ONE binary blob of exactly 7,340 bytes (version | ed_pub | dsa_pub | nonce | ts | sig | pq_sig) with the fixed version, and no v1 header rides along', () => {
   const { headers } = signOwnerRequestV2({ keypair: A, op: 'poll', now: 1_700_000_000_000 });
   assert.deepEqual(Object.keys(headers), [OWNER_AUTH_V2_HEADER]);
   assert.equal(OWNER_AUTH_HEADER in headers, false);
-  assert.deepEqual(Object.keys(decode(headers[OWNER_AUTH_V2_HEADER])).sort(), ['dsa_pub', 'ed_pub', 'nonce', 'pq_sig', 'sig', 'ts', 'v']);
+  assert.equal(hdr(headers).length, HEADER_CHARS, '9,787 chars: one base64url, not base64url of base64url');
+  assert.match(hdr(headers), /^[A-Za-z0-9_-]+$/, 'strict base64url alphabet, no padding');
+  const p = unpack(hdr(headers));
+  assert.equal(p.version, VERSION);
+  assert.deepEqual(p.ed_pub, A.edPublicKey);
+  assert.deepEqual(p.dsa_pub, A.dsaPublicKey);
+  assert.equal(p.ts, 1_700_000_000_000);
+  assert.match(p.nonce, /^[0-9a-f]{32}$/);
+  assert.equal(headerOf(p), hdr(headers), 'the test-side packer reproduces the signer\'s bytes exactly');
 });
 
 test('done_when 1: the owner polls and acks its v2 mailbox with the auth key alone', async () => {
@@ -166,22 +223,22 @@ test('NEG: a v2 bundle is refused on a v1 (mbx_) id, on another key\'s mailbox, 
   assert.equal((await poll(deriveMailboxIdV2(A), {})).status, 401);
 });
 
-test('NEG: tampered sig, tampered pq_sig, a swapped key, an extra field, a stale ts: all refused', async () => {
+test('NEG: tampered sig, tampered pq_sig, a swapped key, a trailing byte, a stale ts: all refused', async () => {
   const id = deriveMailboxIdV2(A);
-  const h = pollHeaders(A);
-  const b = decode(h[OWNER_AUTH_V2_HEADER]);
-  const flip = (s: string) => {
-    const x = Buffer.from(s, 'base64url');
-    x[3] ^= 1;
-    return x.toString('base64url');
+  const b = unpack(hdr(pollHeaders(A)));
+  const flip = (x: Uint8Array) => {
+    const y = x.slice();
+    y[3] ^= 1;
+    return y;
   };
-  const bad = (o: object) => ({ [OWNER_AUTH_V2_HEADER]: encode({ ...b, ...o }) });
+  const bad = (o: Partial<Parts>) => ({ [OWNER_AUTH_V2_HEADER]: headerOf({ ...b, ...o }) });
   assert.equal((await poll(id, bad({ sig: flip(b.sig) }))).status, 401, 'Ed25519 half');
   assert.equal((await poll(id, bad({ pq_sig: flip(b.pq_sig) }))).status, 401, 'ML-DSA half: BOTH must verify');
-  const Bb = decode(pollHeaders(B)[OWNER_AUTH_V2_HEADER]);
+  const Bb = unpack(hdr(pollHeaders(B)));
   assert.equal((await poll(id, bad({ ed_pub: Bb.ed_pub }))).status, 401, 'key no longer derives this id');
-  assert.equal((await poll(id, bad({ fingerprint: 'A'.repeat(64) }))).status, 401, 'no field outside the fixed set');
+  assert.equal((await poll(id, { [OWNER_AUTH_V2_HEADER]: b64u(concatBytes(packBundle(b), Uint8Array.of(0))) })).status, 401, 'no byte outside the fixed layout');
   assert.equal((await poll(id, pollHeaders(A, Date.now() - 10 * 60_000))).status, 401, 'outside the freshness window');
+  assert.equal((await poll(id, { [OWNER_AUTH_V2_HEADER]: hdr(pollHeaders(A)) })).status, 200, 'control: an untampered bundle is accepted');
 });
 
 test('NEG: op separation: a poll signature never authorises an ack; an ack is bound to its exact envelope_ids', async () => {
@@ -195,18 +252,7 @@ test('NEG: op separation: a poll signature never authorises an ack; an ack is bo
 });
 
 /** A VALID hybrid signature by `signer` over a claim naming ANY mailbox id: what an attacker with their own key can always make. */
-function forge(signer: MailboxAuthKeypair, op: string, mailboxId: string) {
-  const nonce = bytesToHex(randomBytes(16));
-  const ts = Date.now();
-  const msg = concatBytes(lpStr(DOMAIN_MAILBOX_OWNER_V2), lpStr(op), lpStr(canonicalize({ mailbox_id: mailboxId, nonce, ts })));
-  const b64 = (x: Uint8Array) => Buffer.from(x).toString('base64url');
-  return {
-    [OWNER_AUTH_V2_HEADER]: encode({
-      v: 2, ed_pub: b64(signer.edPublicKey), dsa_pub: b64(signer.dsaPublicKey), nonce, ts,
-      sig: b64(ed25519.sign(msg, signer.edSecretKey)), pq_sig: b64(ml_dsa87.sign(msg, signer.dsaSecretKey)),
-    }),
-  };
-}
+const forge = (signer: MailboxAuthKeypair, op: string, mailboxId: string) => signWith(signer, op, mailboxId).headers;
 
 test('NEG: someone validly signing a claim for ANOTHER key\'s mailbox id is refused: the key must derive the id', async () => {
   const victim = deriveMailboxIdV2(A);
@@ -234,8 +280,8 @@ test('done_when 3: an auth-key-signed pointer never verifies as the identity\'s 
 });
 
 test('done_when 3: a v2 owner signature is bound to its domain + op, so it is not a signature over anything else', () => {
-  const b = decode(pollHeaders(A)[OWNER_AUTH_V2_HEADER]);
-  const sig = Buffer.from(b.sig, 'base64url');
+  const b = unpack(hdr(pollHeaders(A)));
+  const sig = b.sig;
   // the same signature over the bare claim (no domain / op framing), as any other signer of that JSON would sign it, does not verify
   const claim = JSON.stringify({ mailbox_id: deriveMailboxIdV2(A), nonce: b.nonce, ts: b.ts });
   assert.equal(ed25519.verify(sig, new TextEncoder().encode(claim), A.edPublicKey), false);
@@ -268,12 +314,229 @@ test('NEG: freshness is two-sided: a bundle dated 10 min in the FUTURE is refuse
   assert.equal((await poll(id, pollHeaders(A, Date.now()))).status, 200, 'control: a current bundle is accepted');
 });
 
-test('header budget: the v2 owner-auth header stays <= 14 KB (Node\'s default header cap is 16 KB; Flint #2205 measured 13,182 B)', () => {
+test('N7 header budget: the once-encoded v2 owner-auth header is exactly 9,787 chars (was 13,160), <= 10,000 B with its name, the same for every op', () => {
   const sizes = [
     signOwnerRequestV2({ keypair: A, op: 'poll', now: Date.now() }),
     signOwnerRequestV2({ keypair: A, op: 'claim', now: Date.now() }),
+    signOwnerRequestV2({ keypair: A, op: 'read', now: Date.now() }),
     signOwnerRequestV2({ keypair: A, op: 'ack', now: Date.now(), envelopeIds: Array.from({ length: 50 }, (_, i) => `e${i}`) }),
-  ].map((r) => OWNER_AUTH_V2_HEADER.length + 2 + r.headers[OWNER_AUTH_V2_HEADER].length);
-  for (const s of sizes) assert.ok(s <= 14 * 1024, `${s} bytes`);
+  ].map((r) => r.headers[OWNER_AUTH_V2_HEADER].length);
+  for (const n of sizes) {
+    assert.equal(n, HEADER_CHARS, 'the value is exactly ceil(7,340 x 4/3) = 9,787 base64url chars, no padding');
+    assert.ok(OWNER_AUTH_V2_HEADER.length + 2 + n <= 10_000, `${n} + name`);
+  }
   assert.equal(new Set(sizes).size, 1, 'constant size: envelope ids ride the ack BODY, not the header');
+});
+
+// ---- the follow-up C1: a signed owner request is accepted ONCE (a one-time claim of its nonce, AFTER both signatures)
+
+const asReq = (headers: Record<string, string>) => new Request('http://r.test/x', { headers });
+
+test('N1 replay: the same signed poll twice is accepted once; the second gets the non-owner refusal and no content', async () => {
+  const id = deriveMailboxIdV2(A);
+  depositEnvelope(id, 'BLOB-N1', Date.now());
+  const h = pollHeaders(A);
+  const first = await poll(id, h);
+  assert.equal(first.status, 200);
+  assert.ok(JSON.stringify(first.body).includes('BLOB-N1'), 'control: the first poll returns the content');
+  const again = await poll(id, h);
+  assert.equal(again.status, 401);
+  assert.ok(!JSON.stringify(again.body).includes('BLOB-N1'));
+  assert.deepEqual(again, await poll(id, {}), 'a replay gets the SAME refusal as a stranger');
+});
+
+test('N1b replay with an explicit clock: refused anywhere inside the freshness window, not only in the same millisecond', async () => {
+  const id = deriveMailboxIdV2(A);
+  const T = Date.now();
+  const h = signOwnerRequestV2({ keypair: A, op: 'poll', now: T }).headers;
+  assert.equal(await verifyOwnerRequestV2(asReq(h), 'poll', id, T), true, 'first use');
+  assert.equal(await verifyOwnerRequestV2(asReq(h), 'poll', id, T + 1), false, 'replay 1 ms later');
+  assert.equal(await verifyOwnerRequestV2(asReq(h), 'poll', id, T + 30_000), false, 'replay 30 s later, still inside the 60 s window');
+});
+
+test('N2 the same nonce on a DIFFERENT mailbox is not a replay of the first; each one alone is still one-time', async () => {
+  const idA = deriveMailboxIdV2(A);
+  const idB = deriveMailboxIdV2(B);
+  const nonce = bytesToHex(randomBytes(16));
+  const a = signWith(A, 'poll', idA, { nonce }).headers;
+  const b = signWith(B, 'poll', idB, { nonce }).headers;
+  assert.equal((await poll(idA, a)).status, 200);
+  assert.equal((await poll(idB, b)).status, 200, 'same nonce, other mailbox: its own claim');
+  assert.equal((await poll(idA, a)).status, 401, 'each mailbox\'s own replay is still refused');
+  assert.equal((await poll(idB, b)).status, 401);
+});
+
+test('N3 a request whose signature fails takes NO cache slot, and the real one still works afterwards', async () => {
+  // Mailbox id and public keys are public. If a bad signature were recorded, a stranger could fill the cache for free.
+  const id = deriveMailboxIdV2(A);
+  const good = signWith(A, 'poll', id);
+  const flip = (x: Uint8Array) => { const y = x.slice(); y[5] ^= 1; return y; };
+  const before = ownerReplayCacheSize(Date.now());
+  assert.equal((await poll(id, { [OWNER_AUTH_V2_HEADER]: headerOf({ ...good.parts, sig: flip(good.parts.sig) }) })).status, 401, 'bad Ed25519 half');
+  assert.equal((await poll(id, { [OWNER_AUTH_V2_HEADER]: headerOf({ ...good.parts, pq_sig: flip(good.parts.pq_sig) }) })).status, 401, 'bad ML-DSA half');
+  assert.equal(ownerReplayCacheSize(Date.now()), before, 'a refused signature records no nonce');
+  assert.equal((await poll(id, good.headers)).status, 200, 'the real signature over that same nonce still works');
+  assert.equal(ownerReplayCacheSize(Date.now()), before + 1, 'and only now is the nonce recorded');
+});
+
+test('N4 a stale or future ts takes no slot (freshness is checked before the claim)', async () => {
+  const id = deriveMailboxIdV2(A);
+  const before = ownerReplayCacheSize(Date.now());
+  assert.equal((await poll(id, pollHeaders(A, Date.now() - 10 * 60_000))).status, 401, 'stale');
+  assert.equal((await poll(id, pollHeaders(A, Date.now() + 10 * 60_000))).status, 401, 'future');
+  assert.equal(ownerReplayCacheSize(Date.now()), before);
+  assert.equal((await poll(id, pollHeaders(A))).status, 200, 'control: a current request is accepted');
+  assert.equal(ownerReplayCacheSize(Date.now()), before + 1);
+});
+
+// ---- the follow-up C2: ONE encoding. The old double-encoded JSON form is gone, and exactly one canonical binary form is accepted.
+
+test('N5 no fallback: today\'s double-encoded JSON header (a perfectly valid old-format request) is refused and takes no slot', async () => {
+  const id = deriveMailboxIdV2(A);
+  const nonce = bytesToHex(randomBytes(16));
+  const ts = Date.now();
+  // the OLD signed bytes (no version field) and the OLD wire form (base64url of JSON of base64url fields)
+  const oldMsg = concatBytes(lpStr(DOMAIN_MAILBOX_OWNER_V2), lpStr('poll'), lpStr(canonicalize({ mailbox_id: id, nonce, ts })));
+  const oldBundle = {
+    v: 2, ed_pub: b64u(A.edPublicKey), dsa_pub: b64u(A.dsaPublicKey), nonce, ts,
+    sig: b64u(ed25519.sign(oldMsg, A.edSecretKey)), pq_sig: b64u(ml_dsa87.sign(oldMsg, A.dsaSecretKey)),
+  };
+  const oldHeader = { [OWNER_AUTH_V2_HEADER]: Buffer.from(JSON.stringify(oldBundle), 'utf8').toString('base64url') };
+  const before = ownerReplayCacheSize(Date.now());
+  assert.equal((await poll(id, oldHeader)).status, 401);
+  assert.equal(ownerReplayCacheSize(Date.now()), before);
+  assert.equal((await poll(id, pollHeaders(A))).status, 200, 'control: the new form is accepted');
+});
+
+test('N6 exactly one form: short, long, trailing byte, any other version byte, padding, the standard alphabet: each refused; the exact form is accepted', async () => {
+  const id = deriveMailboxIdV2(A);
+  const good = signWith(A, 'poll', id);
+  const raw = packBundle(good.parts);
+  assert.equal(raw.length, BUNDLE_LEN);
+  const sameWithTrailing = { [OWNER_AUTH_V2_HEADER]: b64u(concatBytes(raw, Uint8Array.of(0))) };
+  const refused: Record<string, Record<string, string>> = {
+    'one byte short': { [OWNER_AUTH_V2_HEADER]: b64u(raw.slice(0, -1)) },
+    'one byte long (a trailing byte after a valid bundle)': sameWithTrailing,
+    'the whole bundle twice': { [OWNER_AUTH_V2_HEADER]: b64u(concatBytes(raw, raw)) },
+    'empty': { [OWNER_AUTH_V2_HEADER]: '' },
+    'base64url padding appended': { [OWNER_AUTH_V2_HEADER]: hdr(good.headers) + '=' },
+  };
+  for (const v of [0, 1, 3, 255]) refused[`version byte ${v} (validly signed over that byte)`] = signWith(A, 'poll', id, { version: v }).headers;
+  // The verifier signs over its own constant version, so a header with another version byte over an otherwise VALID signature (over version 2)
+  // is only stopped by the version check itself: the case above fails the signature either way.
+  for (const v of [0, 1, 3, 255]) {
+    const other = raw.slice();
+    other[0] = v;
+    refused[`version byte ${v} written over an otherwise valid bundle (signed over version 2)`] = { [OWNER_AUTH_V2_HEADER]: b64u(other) };
+  }
+  // the standard alphabet: the same bytes with '-' -> '+' and '_' -> '/'. Needs a header that has either; a 7,340 B random-ish blob has hundreds.
+  const std = hdr(good.headers).replace(/-/g, '+').replace(/_/g, '/');
+  assert.notEqual(std, hdr(good.headers), 'precondition: this header uses - or _');
+  refused['standard base64 alphabet'] = { [OWNER_AUTH_V2_HEADER]: std };
+  for (const [why, h] of Object.entries(refused)) assert.equal((await poll(id, h)).status, 401, why);
+  assert.equal((await poll(id, good.headers)).status, 200, 'control: the exact form, unused until now, is accepted (so no refusal above consumed its nonce)');
+});
+
+test('N6b canonical encoding: the 3 other spellings of the last character (same bytes) are refused BEFORE the exact one is used', async () => {
+  // 7,340 mod 3 = 2: the last base64url char carries 4 unused bits, so 4 header strings decode to the SAME 7,340 bytes.
+  const A64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const id = deriveMailboxIdV2(A);
+  const good = signWith(A, 'poll', id);
+  const h = hdr(good.headers);
+  const last = h.at(-1)!;
+  const i = A64.indexOf(last);
+  const spellings = [0, 1, 2, 3].map((k) => A64[(i & ~3) | k]).filter((c) => c !== last);
+  assert.equal(spellings.length, 3);
+  for (const c of spellings) {
+    assert.deepEqual(new Uint8Array(Buffer.from(h.slice(0, -1) + c, 'base64url')), new Uint8Array(Buffer.from(h, 'base64url')), 'precondition: same decoded bytes');
+    assert.equal((await poll(id, { [OWNER_AUTH_V2_HEADER]: h.slice(0, -1) + c })).status, 401, `non-canonical last char ${c}`);
+  }
+  assert.equal((await poll(id, good.headers)).status, 200, 'control: the canonical spelling is accepted, and was still unused');
+});
+
+// ---- the follow-up C3: the owner 'read' op (VERIFIER only: no route in step 1) is op-separated like the others
+
+test('N8 op separation with read: a poll signature never authorises a read, a read signature never authorises poll, ack or claim', async () => {
+  const id = deriveMailboxIdV2(A);
+  const T = Date.now();
+  const readH = () => signOwnerRequestV2({ keypair: A, op: 'read', now: T }).headers;
+  const pollH = () => signOwnerRequestV2({ keypair: A, op: 'poll', now: T }).headers;
+  const r = readH();
+  assert.equal(await verifyOwnerRequestV2(asReq(r), 'poll', id, T), false, 'read sig as poll');
+  assert.equal(await verifyOwnerRequestV2(asReq(r), 'ack', id, T, []), false, 'read sig as ack');
+  assert.equal(await verifyOwnerRequestV2(asReq(r), 'claim', id, T), false, 'read sig as claim');
+  assert.equal(await verifyOwnerRequestV2(asReq(r), 'read', id, T), true, 'control: as read it verifies');
+  const p = pollH();
+  assert.equal(await verifyOwnerRequestV2(asReq(p), 'read', id, T), false, 'poll sig as read');
+  assert.equal(await verifyOwnerRequestV2(asReq(p), 'poll', id, T), true, 'control: as poll it verifies');
+  assert.equal(await verifyOwnerRequestV2(asReq(pollH()), 'frobnicate' as never, id, T), false, 'an unknown op is refused');
+});
+
+test('N9 one-time across ops: a validly signed ack that reuses a just-used poll nonce is refused', async () => {
+  const id = deriveMailboxIdV2(A);
+  const T = Date.now();
+  const nonce = bytesToHex(randomBytes(16));
+  const p = signWith(A, 'poll', id, { nonce, ts: T }).headers;
+  const a = signWith(A, 'ack', id, { nonce, ts: T, envelopeIds: ['e1'] }).headers;
+  assert.equal(await verifyOwnerRequestV2(asReq(p), 'poll', id, T), true);
+  assert.equal(await verifyOwnerRequestV2(asReq(a), 'ack', id, T, ['e1']), false, 'same (mailbox, nonce): used');
+  const fresh = signWith(A, 'ack', id, { ts: T, envelopeIds: ['e1'] }).headers;
+  assert.equal(await verifyOwnerRequestV2(asReq(fresh), 'ack', id, T, ['e1']), true, 'control: a fresh nonce is accepted');
+});
+
+// ---- the routes: each calls verify ONCE per request; a replay never reaches the store
+
+test('N10 route level: an identical second ack is refused with the non-owner refusal; a fresh poll, ack and read are each accepted once (verify claims once per call)', async () => {
+  const id = deriveMailboxIdV2(A);
+  depositEnvelope(id, 'blob-1', Date.now());
+  depositEnvelope(id, 'blob-2', Date.now());
+  const e = (await poll(id, pollHeaders(A))).body as { envelope_id: string }[];
+  assert.equal(e.length, 2);
+  const ackH = signOwnerRequestV2({ keypair: A, op: 'ack', now: Date.now(), envelopeIds: [e[0].envelope_id] }).headers;
+  assert.equal((await ack(id, [e[0].envelope_id], ackH)).status, 200);
+  assert.equal(pollMailbox(id, Date.now()).length, 1, 'the ack deleted exactly one');
+  const replay = await ack(id, [e[0].envelope_id], ackH);
+  assert.equal(replay.status, 401);
+  assert.deepEqual(replay, await ack(id, [e[0].envelope_id], {}), 'the replay gets the SAME refusal as a stranger');
+  assert.equal(pollMailbox(id, Date.now()).length, 1, 'and nothing else was touched');
+  assert.equal(await verifyOwnerRequestV2(asReq(signOwnerRequestV2({ keypair: A, op: 'read', now: Date.now() }).headers), 'read', id, Date.now()), true);
+});
+
+test('P1 fresh requests keep working: 5 separately signed polls, acks and reads are each accepted once', async () => {
+  const id = deriveMailboxIdV2(A);
+  const nonces = new Set<string>();
+  for (let i = 0; i < 5; i++) {
+    const h = pollHeaders(A);
+    nonces.add(unpack(hdr(h)).nonce);
+    assert.equal((await poll(id, h)).status, 200, `poll ${i}`);
+    const a = signOwnerRequestV2({ keypair: A, op: 'ack', now: Date.now(), envelopeIds: [`x${i}`] });
+    nonces.add(unpack(hdr(a.headers)).nonce);
+    assert.equal((await ack(id, [`x${i}`], a.headers)).status, 200, `ack ${i}`);
+    const r = signOwnerRequestV2({ keypair: A, op: 'read', now: Date.now() });
+    nonces.add(unpack(hdr(r.headers)).nonce);
+    assert.equal(await verifyOwnerRequestV2(asReq(r.headers), 'read', id, Date.now()), true, `read ${i}`);
+  }
+  assert.equal(nonces.size, 15, 'every signing draws a fresh 16-byte nonce');
+});
+
+// ---- the limits, pinned so nobody mistakes them for guarantees (plan section 6)
+
+test('N11 LIMITS: a full cache fails OPEN (logged once, nothing evicted); a relay restart forgets, so a captured request replays inside its window', async () => {
+  process.env.RELAY_REPLAY_CACHE_MAX = '2';
+  const id = deriveMailboxIdV2(A);
+  const signed = [pollHeaders(A), pollHeaders(A), pollHeaders(A)];
+  const lines: string[] = [];
+  const orig = console.warn;
+  console.warn = (...a: unknown[]) => { lines.push(a.map(String).join(' ')); };
+  try {
+    assert.equal((await poll(id, signed[0])).status, 200);
+    assert.equal((await poll(id, signed[1])).status, 200);
+    assert.equal((await poll(id, signed[2])).status, 200, 'full: the one-time check is skipped, not a refusal');
+    assert.equal((await poll(id, signed[0])).status, 401, 'a RECORDED nonce is still refused: nothing was evicted');
+    assert.equal((await poll(id, signed[2])).status, 200, 'the stated cost of failing open: the unrecorded one replays');
+  } finally { console.warn = orig; }
+  assert.equal(lines.filter((l) => l.includes('reason=replay_cache_full')).length, 1, 'logged, one line per window');
+  delete process.env.RELAY_REPLAY_CACHE_MAX;
+  resetOwnerReplayCache(); // what a relay restart does: the cache is per process and in memory
+  assert.equal((await poll(id, signed[0])).status, 200, 'after a restart the captured request replays for the rest of its window');
 });
