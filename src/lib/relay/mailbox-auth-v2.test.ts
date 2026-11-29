@@ -438,7 +438,7 @@ test('N6 exactly one form: short, long, trailing byte, any other version byte, p
 });
 
 test('N6b canonical encoding: the 3 other spellings of the last character (same bytes) are refused BEFORE the exact one is used', async () => {
-  // 7,340 mod 3 = 2: the last base64url char carries 4 unused bits, so 4 header strings decode to the SAME 7,340 bytes.
+  // 7,340 mod 3 = 2: the last base64url char carries 2 unused bits, so 4 header strings decode to the SAME 7,340 bytes.
   const A64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
   const id = deriveMailboxIdV2(A);
   const good = signWith(A, 'poll', id);

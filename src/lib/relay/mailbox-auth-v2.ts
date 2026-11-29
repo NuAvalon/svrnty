@@ -18,7 +18,7 @@
 //       The limits are the cache's own: per process and in memory (a restart forgets), and it fails open when full (logged).
 //   C2  the owner bundle is ONE binary blob, ONE base64url: version | ed_pub | dsa_pub | nonce | ts | sig | pq_sig = 7,340 B, 9,787
 //       chars (it was JSON of base64url fields, base64url'd again: 13,160). Exactly one form is accepted: the exact length, the one
-//       version byte, the strict alphabet without padding, and the CANONICAL spelling (the last char has 4 unused bits, so 4 strings
+//       version byte, the strict alphabet without padding, and the CANONICAL spelling (the last char has 2 unused bits, so 4 strings
 //       decode to the same bytes). There is no fallback to the old JSON form (this verifier is dark behind RELAY_OWNER_V2_ENABLED).
 //       The version byte is ALSO signed: the first field after the domain, so it cannot be changed without the signatures failing.
 //   C3  the 'read' op (the owner reads its own tag-set record, step 2): the VERIFIER only, no route yet.
@@ -128,7 +128,7 @@ function b64urlToBytes(s: string): Uint8Array {
 
 /**
  * Exactly one form is accepted: the strict base64url alphabet (so no padding and no standard-alphabet spelling), exactly
- * {@link OWNER_BUNDLE_LEN_V2} bytes (so no trailing byte), the one version byte, and the CANONICAL spelling. 7,340 mod 3 = 2 leaves 4
+ * {@link OWNER_BUNDLE_LEN_V2} bytes (so no trailing byte), the one version byte, and the CANONICAL spelling. 7,340 mod 3 = 2 leaves 2
  * unused bits in the last char, so 4 header strings would decode to the same bytes; anything that keys on, dedupes on or logs the header
  * string would see 4 different requests. The re-encode below refuses the other 3. No fallback to the old JSON form.
  */
