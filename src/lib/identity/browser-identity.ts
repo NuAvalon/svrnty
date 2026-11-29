@@ -36,6 +36,7 @@ import {
   loadVault,
   storeShards,
   initDeviceMailboxAtGenesis,
+  storeMailboxAuthRoot,
   setActiveFingerprint,
   getActiveFingerprint,
   hasIdentity,
@@ -49,6 +50,7 @@ import {
 // piece-2: run-once-at-mint hook registry. generateIdentity fires registered genesis hooks (e.g. the
 // spine's empty-suppression-record init) synchronously in the mint flow — see identity-genesis-hooks.ts.
 import { runGenesisHooks } from './identity-genesis-hooks';
+import { mintMailboxAuth } from './mailbox-auth-mint';
 import type { DeviceMailboxPublic } from './device-mailbox';
 import {
   encryptBackup,
@@ -216,6 +218,11 @@ export class BrowserIdentity {
     const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
     identity.next_authority_commitment = next_authority_commitment;
     identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
+
+    // S57 step 2(a): derive the mailbox AUTH root for generation 0 BEFORE masterSecret.fill(0) below (the same ORDER INVARIANT), and persist it create-if-absent.
+    // The helper never throws and never touches masterSecret; a failed write is typed 'no-root', counted and quiet, and the mint continues on the v1 mailbox.
+    // The result is NOT stored on the identity wrapper (it is exported in the backup and feeds the signed card).
+    await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
 
     // Store vault in IndexedDB
     await storeVault(fingerprint, vault);

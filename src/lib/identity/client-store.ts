@@ -55,13 +55,17 @@ import {
 import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from '../crypto/mailbox-envelope';
 import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
+import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
 // vault-encrypted serialized mailbox keypair — the long-lived onion receive keys. Additive: a v3→v4
 // upgrade only CREATES the new store (existing stores untouched), and a pre-feature identity lazily
 // gets a mailbox on next unlock (ensureDeviceMailboxesOnUnlock).
-const DB_VERSION = 4;
+// v5: mailbox_auth store (S57 step 2(a)). One record per identity (keyed by fingerprint): the mailbox AUTH ROOT of the current generation plus the generation
+// and the counter, sealed at rest like device_mailbox. Additive: a v4→v5 upgrade only CREATES the new store (existing stores untouched). The root is written ONCE at
+// mint (create-if-absent) and is read by nobody yet; it is excluded from every export, import, heal and restore (see mailbox-auth-store.test.ts).
+const DB_VERSION = 5;
 
 // ── Session key management (F1 fix: encrypt keys at rest in IndexedDB) ──
 // The session key is a non-extractable CryptoKey held in memory.
@@ -448,6 +452,11 @@ function openDB(): Promise<IDBDatabase> {
       // SIGNED identity card, never a relay index (/mailbox/register stays unwired — blind-binding gate).
       if (!db.objectStoreNames.contains('device_mailbox')) {
         db.createObjectStore('device_mailbox', { keyPath: 'fingerprint' });
+      }
+      // v5: mailbox_auth — MY mailbox AUTH root (generation, counter, root), one record per identity keyed by fingerprint, sealed at rest like the vault.
+      // NEVER carried by a backup or a vault export, never healed or regenerated on unlock: a root exists only if it was derived from the master secret.
+      if (!db.objectStoreNames.contains('mailbox_auth')) {
+        db.createObjectStore('mailbox_auth', { keyPath: 'fingerprint' });
       }
     };
 
@@ -1765,6 +1774,46 @@ export async function initDeviceMailboxAtGenesis(fingerprint: string): Promise<D
   const kp = generateMailboxKeypair();
   await storeDeviceMailbox(fingerprint, serializeMailboxKeypair(kp));
   return mailboxPublicOf(toPublicKeys(kp));
+}
+
+// ── mailbox_auth (S57 step 2(a)): the mailbox AUTH root at rest ──
+// The root of the CURRENT generation, with the generation and the counter. It is a SECRET: sealed at rest exactly like the vault (fail-closed when locked), written
+// CREATE-IF-ABSENT (a second write can never overwrite a root: a blind put at generation 0 over a record already moved to a later generation would hand back the
+// root a stolen phone holds), never repaired or regenerated on unlock, and read by nobody in this slice. The move to a later generation is a SEPARATE explicit,
+// monotonic function (2(d)), not built here. Same shape as MailboxAuthRecord in mailbox-auth-mint.ts, kept apart so this file does not import the mint helper.
+export interface MailboxAuthRootRecord {
+  generation: number;
+  counter: number;
+  root: Uint8Array;
+}
+
+/** Persist (sealed) the mailbox AUTH root for one of my identities, create-if-absent. Fail-closed when locked: refuses rather than write plaintext. */
+export async function storeMailboxAuthRoot(fingerprint: string, rec: MailboxAuthRootRecord): Promise<'added' | 'exists'> {
+  if (!_sessionKey) {
+    throw new Error('Session locked — refusing to store the mailbox auth root as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
+  }
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify({ generation: rec.generation, counter: rec.counter, root: bytesToHex(rec.root) }), passphrase: '' });
+  return txAdd('mailbox_auth', { fingerprint, ...encrypted });
+}
+
+/**
+ * Load the mailbox AUTH root. Locked => THROWS (no read). Returns null ONLY when the record is genuinely ABSENT. THROWS when a record exists but cannot be decrypted or is
+ * malformed: the caller must never treat that as absent. A plain load never writes and never changes the generation or the counter.
+ */
+export async function loadMailboxAuthRoot(fingerprint: string): Promise<MailboxAuthRootRecord | null> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to read the mailbox auth root. Call initSessionKey() first.');
+  const record = await txGet<{ enc_version?: unknown }>('mailbox_auth', fingerprint);
+  if (!record) return null; // genuinely absent
+  if (record.enc_version !== ENC_VERSION) {
+    throw new Error('mailbox_auth record malformed (missing enc_version) — refusing to treat as absent');
+  }
+  const decrypted = await decryptKeyData(record as unknown as EncryptedKeyRecord); // throws on decrypt-fail
+  const p = JSON.parse(decrypted.privateKey);
+  const isIndex = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 2147483647;
+  if (!p || !isIndex(p.generation) || !isIndex(p.counter) || typeof p.root !== 'string' || !/^[0-9a-f]{64}$/.test(p.root)) {
+    throw new Error('mailbox_auth record malformed — refusing to use it');
+  }
+  return { generation: p.generation, counter: p.counter, root: hexToBytes(p.root) };
 }
 
 /**

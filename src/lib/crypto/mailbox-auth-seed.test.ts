@@ -208,8 +208,8 @@ test('N10 (2A-1 half) a phrase entry always makes a NEW generation, NEVER the mi
 
 const REPO = join(__dirname, '..', '..', '..');
 const MENTIONS = /mailbox-auth-seed|mailboxRootFromMasterSecret|deriveMailboxAuthKeypairV2|generateMailboxAuthKeypair/;
-// 2A-1: NOBODY outside tests imports the module. 2A-2 will list exactly the mint path here, and 2(d) replaces this whole test with "restore => g+1".
-const ALLOWED_NON_TEST_IMPORTERS: string[] = [];
+// 2A-2a: exactly ONE non-test file imports the module, the mint helper (it derives root_0 at mint). 2(d) replaces this whole test with "restore => g+1".
+const ALLOWED_NON_TEST_IMPORTERS: string[] = ['src/lib/identity/mailbox-auth-mint.ts'];
 function walk(dir: string, out: string[] = []): string[] {
   for (const n of readdirSync(dir)) {
     if (n === 'node_modules' || n.startsWith('.')) continue;

@@ -20,9 +20,9 @@ function fnBody(src: string, signature: string): string {
   return src.slice(start, end);
 }
 
-test('client-store: DB_VERSION bumped to 4 and the device_mailbox store is created on upgrade', () => {
+test('client-store: DB_VERSION bumped to 5 (mailbox_auth added after device_mailbox in 4) and the device_mailbox store is created on upgrade', () => {
   const src = clientStore();
-  assert.match(src, /const DB_VERSION = 4;/, 'DB_VERSION must be 4 (device_mailbox store added)');
+  assert.match(src, /const DB_VERSION = 5;/, 'DB_VERSION must be 5 (mailbox_auth store added on top of device_mailbox in 4)');
   assert.match(src, /createObjectStore\('device_mailbox', \{ keyPath: 'fingerprint' \}\)/, 'device_mailbox store must be created keyed by fingerprint');
   // created inside onupgradeneeded (guarded by a contains() check like the other stores)
   assert.match(src, /objectStoreNames\.contains\('device_mailbox'\)/, 'device_mailbox creation must be idempotent-guarded');
