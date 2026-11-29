@@ -181,9 +181,34 @@ test('S8a the genesis code derives BEFORE the master secret is zeroed, as an unc
   assert.ok(fillAt >= 0, 'genesis zeroes the master secret');
   assert.ok(mintAt < fillAt, 'ORDER INVARIANT: derive BEFORE masterSecret.fill(0)');
   assert.equal((code.match(/masterSecret\.fill\(0\)/g) ?? []).length, 1, 'exactly one zeroing of the master secret in the genesis code');
-  assert.match(code, /^ {4}masterSecret\.fill\(0\);$/m, 'the zeroing is unconditional: not inside an if, a catch or a callback of the mint result');
+  assert.match(code, /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/, 'the zeroing is unconditional: it is the whole body of a finally, not inside an if, a catch or a callback of the mint result');
   assert.match(code, /mintMailboxAuth\(masterSecret,\s*\(rec\) => storeMailboxAuthRoot\(fingerprint, rec\)\)/, 'the persist step is the create-if-absent store function');
   assert.doesNotMatch(src, /identity\.\w+\s*=\s*await mintMailboxAuth/, 'the "no mailbox root" state is the loader\'s typed result, never a field on the identity wrapper (it is exported and feeds the card)');
+});
+
+test('S13 genesis zeroes the master secret in a FINALLY, in BOTH genesis functions: every other use of it sits inside the try that finally closes, so a throw from a derive or a store cannot skip the fill', () => {
+  const targets: Array<{ file: string; needles: string[] }> = [
+    { file: 'src/lib/identity/browser-identity.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await mintMailboxAuth(masterSecret', 'await storeVault(', 'await storeShards('] },
+    { file: 'src/lib/identity/core.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await this.storeVault('] },
+  ];
+  for (const { file, needles } of targets) {
+    const code = noComments(methodBody(read(file), 'generateIdentity'));
+    const open = /await createKeyVault\([^)]*\);\s*try \{/.exec(code);
+    assert.ok(open, `${file}: the try opens IMMEDIATELY after the statement that creates the master secret (no statement, and so no throw, between them)`);
+    const tryAt = open.index + open[0].length;
+    const fin = /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/.exec(code);
+    assert.ok(fin, `${file}: a finally whose whole body is the zeroing`);
+    assert.ok(fin.index > tryAt, `${file}: the finally closes the try that was opened above`);
+    const body = code.slice(tryAt, fin.index);
+    assert.doesNotMatch(body, /\bcatch\b|\bfinally\b|\breturn\b/, `${file}: no catch (it could swallow a failure), no inner finally and no return between the try and its finally`);
+    const uses = [...code.matchAll(/\bmasterSecret\b/g)].map((m) => m.index as number);
+    const outside = uses.filter((i) => !(i > tryAt && i < fin.index + fin[0].length) && i > open.index + open[0].length);
+    assert.deepEqual(outside, [], `${file}: no use of the master secret AFTER the finally`);
+    assert.equal(uses.filter((i) => i < tryAt).length, 1, `${file}: before the try the master secret only appears in the destructuring of createKeyVault`);
+    for (const needle of needles) {
+      assert.ok(body.indexOf(needle) >= 0, `${file}: ${needle} sits inside the protected window`);
+    }
+  }
 });
 
 const MASTER = new Uint8Array(32).fill(0x33);

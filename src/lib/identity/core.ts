@@ -189,16 +189,20 @@ export class SoverentityIdentity {
       const { vault, shards, seedPhrase, masterSecret } = await createKeyVault(
         keyBundle, threshold, totalShares, fingerprint
       );
-      // ORDER INVARIANT: derive the next-epoch authority pin BEFORE masterSecret.fill(0).
-      const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
-      identity.next_authority_commitment = next_authority_commitment;
-      identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
+      // The master secret is zeroed in the finally below on EVERY path: a throw from the derive or the vault store must not leave it in memory.
+      // Nothing may sit between createKeyVault and this try.
+      try {
+        // ORDER INVARIANT: derive the next-epoch authority pin BEFORE masterSecret.fill(0).
+        const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
+        identity.next_authority_commitment = next_authority_commitment;
+        identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
 
-      // Store vault locally
-      await this.storeVault(fingerprint, vault);
-
-      // Zero master secret — it must not persist in memory
-      masterSecret.fill(0);
+        // Store vault locally
+        await this.storeVault(fingerprint, vault);
+      } finally {
+        // Zero master secret — it must not persist in memory
+        masterSecret.fill(0);
+      }
 
       // Store identity claim
       await this.storeIdentity(fingerprint, identity);
