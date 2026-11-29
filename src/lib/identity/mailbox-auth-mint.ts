@@ -1,5 +1,5 @@
 // src/lib/identity/mailbox-auth-mint.ts
-// the follow-up slice 2A-2a (S57 step 2(a)): derive the mailbox AUTH root for generation 0 at MINT, while the master secret is still in hand, and hand it to a persist step.
+// Derive the mailbox AUTH root for generation 0 at MINT, while the master secret is still in hand, and hand it to a persist step.
 //
 // The helper NEVER throws and NEVER touches the master secret: the caller (browser-identity.ts, genesis) zeroes the master unconditionally, after this call. If the
 // root cannot be persisted (a locked store, a quota error), the mint CONTINUES, but visibly: the result is the typed 'no-root', the failure is COUNTED, and one warning

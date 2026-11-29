@@ -1,5 +1,5 @@
 // src/lib/crypto/mailbox-auth-seed.ts
-// the follow-up slice 2A-1 (S57 step 2(a)): the mailbox AUTH keypair derived from the owner's secret, with GENERATIONS.
+// The mailbox AUTH keypair derived from the owner's secret, with GENERATIONS.
 //
 // Three levels, so a device that keeps only one level cannot reach the next:
 //   master secret (32 B, the seed phrase; zeroed after mint, never persisted)
@@ -16,8 +16,8 @@
 // identity and the rotation authority ('svrnty:rotation-authority:v1'); the two legs (ed, dsa) differ so one seed never reveals the
 // other key. The salt is absent, as in the repo's other HKDF uses. No function here keeps, returns or changes its input.
 //
-// PURE: no storage, no wiring. Persisting root_g and wiring mint are slice 2A-2; NO restore path may call this until 2(d) (N11 pins it).
-// The restore rule below is a pure function so 2(d) has one definition of "restore => a new generation".
+// PURE: no storage, no wiring. Persisting root_g and wiring mint are separate changes; NO restore path may call this until the restore change (a test pins it).
+// The restore rule below is a pure function so the restore change has one definition of "restore => a new generation".
 
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -68,7 +68,7 @@ export function deriveMailboxAuthKeypairV2(mailboxRoot: Uint8Array, counter: num
  * land there even when the known list is EMPTY (a scan that found nothing, a missing book, a scan error would otherwise hand the survivor
  * the abuser's root through the failure path). So an empty list gives 1, and a lying or empty scan cannot push a restore back onto root_0.
  * NEVER one already known, so the mailbox id always changes. Where the known generations come from (the book, or the seed-only scan) is
- * slice 2(c)/2(d); this is only the rule.
+ * decided by later changes; this is only the rule.
  */
 export function generationAfterPhraseEntry(knownGenerations: readonly number[]): number {
   if (!Array.isArray(knownGenerations)) throw new Error('known generations must be an array');

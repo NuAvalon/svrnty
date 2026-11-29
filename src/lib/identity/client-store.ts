@@ -62,7 +62,7 @@ const DB_NAME = 'svrnty';
 // vault-encrypted serialized mailbox keypair — the long-lived onion receive keys. Additive: a v3→v4
 // upgrade only CREATES the new store (existing stores untouched), and a pre-feature identity lazily
 // gets a mailbox on next unlock (ensureDeviceMailboxesOnUnlock).
-// v5: mailbox_auth store (S57 step 2(a)). One record per identity (keyed by fingerprint): the mailbox AUTH ROOT of the current generation plus the generation
+// v5: mailbox_auth store. One record per identity (keyed by fingerprint): the mailbox AUTH ROOT of the current generation plus the generation
 // and the counter, sealed at rest like device_mailbox. Additive: a v4→v5 upgrade only CREATES the new store (existing stores untouched). The root is written ONCE at
 // mint (create-if-absent) and is read by nobody yet; it is excluded from every export, import, heal and restore (see mailbox-auth-store.test.ts).
 const DB_VERSION = 5;
@@ -1776,11 +1776,11 @@ export async function initDeviceMailboxAtGenesis(fingerprint: string): Promise<D
   return mailboxPublicOf(toPublicKeys(kp));
 }
 
-// ── mailbox_auth (S57 step 2(a)): the mailbox AUTH root at rest ──
+// ── mailbox_auth: the mailbox AUTH root at rest ──
 // The root of the CURRENT generation, with the generation and the counter. It is a SECRET: sealed at rest exactly like the vault (fail-closed when locked), written
 // CREATE-IF-ABSENT (a second write can never overwrite a root: a blind put at generation 0 over a record already moved to a later generation would hand back the
 // root a stolen phone holds), never repaired or regenerated on unlock, and read by nobody in this slice. The move to a later generation is a SEPARATE explicit,
-// monotonic function (2(d)), not built here. Same shape as MailboxAuthRecord in mailbox-auth-mint.ts, kept apart so this file does not import the mint helper.
+// monotonic function (a later change), not built here. Same shape as MailboxAuthRecord in mailbox-auth-mint.ts, kept apart so this file does not import the mint helper.
 export interface MailboxAuthRootRecord {
   generation: number;
   counter: number;

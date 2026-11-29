@@ -1,5 +1,5 @@
 // src/lib/identity/fake-indexeddb-pin.test.ts
-// Mailbox-auth slice 2A-2b: the test double for IndexedDB is a SUPPLY-CHAIN decision, so it is pinned and guarded.
+// The test double for IndexedDB is a SUPPLY-CHAIN decision, so it is pinned and guarded.
 // fake-indexeddb has ONE maintainer and a recent burst of releases. The pin is the year-old release that was read in full (hashes equal to the registry's, no install hooks,
 // no network or process imports). It is a devDependency ONLY, never imported by shipped code, and any future BUMP needs the same read first: release age of at least two
 // weeks, install hooks, dependencies, and a scan of the code. Do not "fix" a failure of this test by editing the pin or the integrity string without that read.

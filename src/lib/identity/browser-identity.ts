@@ -222,7 +222,7 @@ export class BrowserIdentity {
       identity.next_authority_commitment = next_authority_commitment;
       identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
 
-      // S57 step 2(a): derive the mailbox AUTH root for generation 0 BEFORE masterSecret.fill(0) below (the same ORDER INVARIANT), and persist it create-if-absent.
+      // Mailbox auth: derive the mailbox AUTH root for generation 0 BEFORE masterSecret.fill(0) below (the same ORDER INVARIANT), and persist it create-if-absent.
       // The helper never throws and never touches masterSecret; a failed write is typed 'no-root', counted and quiet, and the mint continues on the v1 mailbox.
       // The result is NOT stored on the identity wrapper (it is exported in the backup and feeds the signed card).
       await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));

@@ -1,5 +1,5 @@
 // src/lib/identity/mailbox-auth-store.test.ts
-// the follow-up slice 2A-2a (S57 step 2(a), second half): the mailbox root at rest, and the mint wiring. The identity store has NO runtime IndexedDB test in
+// The mailbox root at rest, and the mint wiring. The identity store has NO runtime IndexedDB test in
 // this loop, so most of these are STATIC guards that read the real source; they say what the code IS, not what a browser ran. The real-browser
 // upgrade is e2e/mailbox-auth-upgrade.spec.ts. The helper (mailbox-auth-mint.ts) is pure and IS tested at runtime here.
 //
@@ -87,7 +87,7 @@ test('S3 loadMailboxAuthRoot: locked => no read; null ONLY on absence; a present
   assert.match(body, /throw new Error\(/, 'a malformed record throws');
 });
 
-test('S9 a plain load never bumps the generation or the counter (the restart half of N10, static; the runtime half needs the fake IndexedDB, 2A-2b)', () => {
+test('S9 a plain load never bumps the generation or the counter (the restart half of the generation rule, static; the runtime half is in mailbox-auth-runtime.test.ts)', () => {
   const body = fnBody(clientStore(), 'export async function loadMailboxAuthRoot(');
   assert.doesNotMatch(body, /generationAfterPhraseEntry|generation\s*\+|counter\s*\+|\+\+|txPut\(|txAdd\(/, 'loading reads and returns; it never writes or increments');
 });
@@ -156,7 +156,7 @@ test('S5 who may touch the root: ONE non-test importer of each module, and NOBOD
   const importOf = (name: string) => new RegExp(`(?:from\\s*|import\\(\\s*|require\\(\\s*)['"][^'"]*${name}['"]`);
   assert.deepEqual(filesMatching(importOf('mailbox-auth-mint'), ['mailbox-auth-mint.ts']), ['src/lib/identity/browser-identity.ts'], 'the mint helper is imported by the genesis code only');
   assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/lib/identity/mailbox-auth-mint.ts'], 'the derivation is imported by the mint helper only');
-  assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/lib/identity/client-store.ts'], 'no non-test caller READS the root in 2A-2: only its definition exists');
+  assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/lib/identity/client-store.ts'], 'no non-test caller READS the root yet: only its definition exists');
   assert.deepEqual(filesMatching(/storeMailboxAuthRoot/), ['src/lib/identity/browser-identity.ts', 'src/lib/identity/client-store.ts'], 'the store function is defined in client-store and called by the genesis wiring only');
 });
 

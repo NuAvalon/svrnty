@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
- * the follow-up 2A-2a: the identity database goes from version 4 to 5 by adding ONE store, mailbox_auth, and touching nothing else.
+ * The identity database goes from version 4 to 5 by adding ONE store, mailbox_auth, and touching nothing else.
  *   (a) a v4 database with rows in every store opens as v5 with every existing store byte-identical and the new store present and EMPTY;
  *   (b) a downgrade attempt (opening at version 4 afterwards) is REFUSED by the browser (VersionError) and the data is still there, so a downgrade cannot silently drop it.
  * client-store has no fake-indexeddb harness here, so (like e2e/tx-add-atomic.spec.ts) this takes the REAL upgrade handler text out of client-store.ts and runs it in a real

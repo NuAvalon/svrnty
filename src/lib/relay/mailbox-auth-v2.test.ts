@@ -47,7 +47,7 @@ beforeEach(() => {
 });
 
 // ---- The v2 header, built from the LAYOUT and not by the module under test, so the test and the module must agree on the bytes
-// (a drift in either is RED here). the follow-up C2: ONE binary blob, ONE base64url, 7,340 B raw = 9,787 chars:
+// (a drift in either is RED here). C2: ONE binary blob, ONE base64url, 7,340 B raw = 9,787 chars:
 //   version(1) | ed_pub(32) | dsa_pub(2592) | nonce(16) | ts(u64 big-endian, 8) | sig(64) | pq_sig(4627)
 // The version byte is ALSO the first field after the domain in the signed bytes: LP(domain) ‖ LP(version) ‖ LP(op) ‖ LP(claim).
 const VERSION = 2;
@@ -328,7 +328,7 @@ test('N7 header budget: the once-encoded v2 owner-auth header is exactly 9,787 c
   assert.equal(new Set(sizes).size, 1, 'constant size: envelope ids ride the ack BODY, not the header');
 });
 
-// ---- the follow-up C1: a signed owner request is accepted ONCE (a one-time claim of its nonce, AFTER both signatures)
+// ---- C1: a signed owner request is accepted ONCE (a one-time claim of its nonce, AFTER both signatures)
 
 const asReq = (headers: Record<string, string>) => new Request('http://r.test/x', { headers });
 
@@ -389,7 +389,7 @@ test('N4 a stale or future ts takes no slot (freshness is checked before the cla
   assert.equal(ownerReplayCacheSize(Date.now()), before + 1);
 });
 
-// ---- the follow-up C2: ONE encoding. The old double-encoded JSON form is gone, and exactly one canonical binary form is accepted.
+// ---- C2: ONE encoding. The old double-encoded JSON form is gone, and exactly one canonical binary form is accepted.
 
 test('N5 no fallback: today\'s double-encoded JSON header (a perfectly valid old-format request) is refused and takes no slot', async () => {
   const id = deriveMailboxIdV2(A);
@@ -454,7 +454,7 @@ test('N6b canonical encoding: the 3 other spellings of the last character (same 
   assert.equal((await poll(id, good.headers)).status, 200, 'control: the canonical spelling is accepted, and was still unused');
 });
 
-// ---- the follow-up C3: the owner 'read' op (VERIFIER only: no route in step 1) is op-separated like the others
+// ---- C3: the owner 'read' op (VERIFIER only: no route in step 1) is op-separated like the others
 
 test('N8 op separation with read: a poll signature never authorises a read, a read signature never authorises poll, ack or claim', async () => {
   const id = deriveMailboxIdV2(A);

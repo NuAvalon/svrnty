@@ -1,6 +1,6 @@
 // src/lib/crypto/mailbox-auth-seed.test.ts
-// the follow-up slice 2A-1 (S57 step 2(a)): the seed-derived mailbox AUTH keypair, with GENERATIONS. Pure derivation only: no storage, no
-// wiring (2A-2), no restore (2(d)). Conditions (a) 1-5: the secret is the only input, a separate domain, counter and generation,
+// The seed-derived mailbox AUTH keypair, with GENERATIONS. Pure derivation only: no storage, no
+// wiring (a later change), no restore (a later change). Conditions (a) 1-5: the secret is the only input, a separate domain, counter and generation,
 // and a device holding root_g can derive nothing of g+1. Vectors were recomputed in Python (kat_seed.py: HKDF by hmac, Ed25519 and
 // ML-DSA-87 by cryptography/OpenSSL), not by this module.
 //
@@ -180,9 +180,9 @@ test('N9 no forward derivation: from root_g alone no key of generation g+1 can b
   for (let c = 0; c < 16; c++) assert.equal(under0.has(idOf(1, c)), false, `no counter ${c} id under root_1 appears under root_0`);
 });
 
-// ---- the generation rule (the pure half of N10; the persisted half is 2A-2) ----
+// ---- the generation rule (the pure half of N10; the persisted half is a later change) ----
 
-test('N10 (2A-1 half) a phrase entry always makes a NEW generation, NEVER the mint generation 0: max(known) + 1, and 1 when none is known; invalid input refused', () => {
+test('N10 (the generation-rule half) a phrase entry always makes a NEW generation, NEVER the mint generation 0: max(known) + 1, and 1 when none is known; invalid input refused', () => {
   assert.equal(generationAfterPhraseEntry([]), 1, 'an empty or failed scan must not send a restore back to the mint root');
   assert.equal(generationAfterPhraseEntry([0]), 1);
   assert.equal(generationAfterPhraseEntry([0, 1, 2]), 3);
@@ -208,7 +208,7 @@ test('N10 (2A-1 half) a phrase entry always makes a NEW generation, NEVER the mi
 
 const REPO = join(__dirname, '..', '..', '..');
 const MENTIONS = /mailbox-auth-seed|mailboxRootFromMasterSecret|deriveMailboxAuthKeypairV2|generateMailboxAuthKeypair/;
-// 2A-2a: exactly ONE non-test file imports the module, the mint helper (it derives root_0 at mint). 2(d) replaces this whole test with "restore => g+1".
+// Exactly ONE non-test file imports the module, the mint helper (it derives root_0 at mint). The restore change replaces this whole test with "restore => g+1".
 const ALLOWED_NON_TEST_IMPORTERS: string[] = ['src/lib/identity/mailbox-auth-mint.ts'];
 function walk(dir: string, out: string[] = []): string[] {
   for (const n of readdirSync(dir)) {

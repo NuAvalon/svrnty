@@ -1,5 +1,5 @@
 // src/lib/identity/mailbox-auth-runtime.test.ts
-// Mailbox-auth slice 2A-2b: the RUNTIME half of what mailbox-auth-store.test.ts can only read as source. The real client-store and the real genesis run in Node against
+// The RUNTIME half of what mailbox-auth-store.test.ts can only read as source. The real client-store and the real genesis run in Node against
 // fake-indexeddb (a test double: a bug in it could pass here what a real browser fails, so the real-browser upgrade spec e2e/mailbox-auth-upgrade.spec.ts STAYS).
 //
 // What runs for real: genesis (BrowserIdentity.generateIdentity), the sealed root store, exportAll, the sovereign backup and the encrypted backup (decrypted again here).

@@ -12,7 +12,7 @@
 // Both halves must verify (Ed25519 AND ML-DSA-87, the identity's PQ parameter set). Like v1, the client signer and the server
 // verifier live in THIS module so the wire encoding cannot drift. Verifiers return false, never throw.
 //
-// the follow-up (S57 step 1), three changes to the verifier:
+// Three changes to the verifier:
 //   C1  a request is accepted ONCE. After BOTH signatures verify, the (mailbox_id, nonce) is claimed in the owner replay cache for the
 //       freshness window (the same cache and expiry as v1). Verification is therefore STATEFUL: each route calls it once per request.
 //       The limits are the cache's own: per process and in memory (a restart forgets), and it fails open when full (logged).
@@ -87,7 +87,7 @@ function claimJson(op: OwnerOpV2, mailboxId: string, nonce: string, ts: number, 
 /**
  * The exact bytes both halves sign: LP('svrnty:mailbox-owner:v2') ‖ LP(version byte) ‖ LP(op) ‖ LP(canonical claim). Exported as the
  * reference for every other implementation (the Python cells, for one); a known-answer test pins it byte for byte. The version byte is
- * the first field after the domain: the bytes changed from the pre-the follow-up form, so an external signer must follow.
+ * the first field after the domain: the bytes changed from the earlier form, so an external signer must follow.
  *
  * VERSIONING: while exactly one version is accepted, signing over this module's constant and refusing any other byte in decodeBundle are
  * equivalent. When a second version exists, the message MUST bind the version byte actually DECODED from the bundle (pass it in), never
@@ -180,7 +180,7 @@ export function signOwnerRequestV2(args: {
 }
 
 // ── SERVER: verify a request is from the owner of THIS v2 mailbox. Before any store access (I-4), never throws. ──
-// STATEFUL since the follow-up: a request that verifies is CLAIMED, so it verifies once. Call it once per request, and only when the answer is used.
+// STATEFUL since the one-time claim was added: a request that verifies is CLAIMED, so it verifies once. Call it once per request, and only when the answer is used.
 
 export async function verifyOwnerRequestV2(
   request: Request,
