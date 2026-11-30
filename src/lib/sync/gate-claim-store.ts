@@ -1,0 +1,336 @@
+// src/lib/sync/gate-claim-store.ts
+// The PERSISTED replay store for the v2 gate, slice RS-1: the PURE state machine over injected ports. No storage, no clock, no randomness, no network, no importer yet.
+//
+// WHY IT EXISTS. The in-memory store (createGateReplayStore) forgets on every reload, so every reload reopens replay for every unexpired envelope. This store keeps one claim row per message.
+//   key  K = HMAC-SHA256(salt, label || pass id (16) || msg nonce (16)), fixed width, domain separated. The salt is ONE sealed record per owner. The 16-byte nonce is random per message and is kept
+//        nowhere else once the message is gone, so a stored K cannot be joined to the book even by someone who holds the salt and the book. No pass id, nonce, sender or body is ever stored.
+//   row  `gc:<owner>:<tag>:<K>`, owner = the canonical 64-hex fingerprint, tag = first 8 bytes of HMAC(salt, tag label): one owner's rows under one salt are one key range, and without the salt a
+//        tag names no one. The owner is in clear (as in gc_salt:<owner>) so that this owner's rows under ANOTHER tag are computable without any old salt: that is what lets an orphan sweep exist.
+//   value (sealed by the caller's seal, never read here in the clear): { st: 'pending' | 'done', until: keep-until epoch, leaseUntil: ms, env: the envelope that took the claim }.
+//
+// claim() answers 'won' | 'duplicate' | 'busy' and THROWS on every fault. It never answers a bare false: false would read as "duplicate", be acked, and lose a legitimate message.
+//   absent                                  -> add() one pending row: 'won'. Of two concurrent add()s exactly one wins; that is the whole cross-tab atomicity.
+//   past its keep-until epoch (any state)   -> free again: taken over, 'won' (an expired record never blocks).
+//   done                                    -> 'duplicate' (safe to ack).
+//   pending, lease live                     -> 'busy' (another tab is mid-apply: NOT acked, retried).
+//   pending, lease expired, SAME envelope   -> taken over, 'won' (a worker that died before the save; the retry is the same envelope).
+//   pending, lease expired, OTHER envelope  -> 'duplicate' (the same claim key from a different envelope IS a replay).
+// settle() flips pending -> done for the envelope that holds the row; the caller runs it after the store save and before the ack.
+//
+// Every write that must be atomic is ONE port call, and the port is where one IndexedDB transaction lives: the sealed value is built BEFORE the call (an awaited WebCrypto call inside a
+// transaction would let it auto-commit), so add() and the compare-and-swap never await anything but their own request.
+
+import { hmac } from '@noble/hashes/hmac.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+
+export const CLAIM_KEY_LABEL = 'svrnty:gate-claim:v1';
+export const CLAIM_TAG_LABEL = 'svrnty:gate-claim-tag:v1';
+export const CLAIM_ROW_PREFIX = 'gc:';
+/** The owner segment of every row key: the CANONICAL fingerprint (strict 64 lower-case hex), so a mistyped owner can never open a second range that a sweep would not see. */
+export const CLAIM_OWNER_PATTERN = /^[0-9a-f]{64}$/;
+export const CLAIM_SALT_BYTES = 32;
+export const CLAIM_PASS_ID_BYTES = 16;
+export const CLAIM_NONCE_BYTES = 16;
+/** The most claim rows one owner holds. A store full of them THROWS (a fault), exactly like the in-memory store. */
+export const CLAIM_CAP = 100_000;
+/** How long a pending row says "another tab is applying this". It must exceed the longest apply; it only bounds 'busy'. Too SHORT: two tabs both apply one message. Too LONG: a crashed apply is retried late. */
+export const CLAIM_LEASE_MS = 5 * 60 * 1000;
+export const CLAIM_MAX_ATTEMPTS = 5;
+/** The most rows one prune opens: each row is sealed, so a prune pays one decrypt per row it looks at. */
+export const CLAIM_PRUNE_BUDGET = 2_000;
+const ENV_MAX_CHARS = 512;
+
+export type ClaimAnswer = 'won' | 'duplicate' | 'busy';
+
+export interface ClaimRecord {
+  st: 'pending' | 'done';
+  until: number;
+  leaseUntil: number;
+  env: string;
+}
+
+/** The rows. `raw` is whatever the store returned for a row: it is the compare token of cas()/remove(), never interpreted here. */
+export interface ClaimRows {
+  /** ONE atomic add: 'added' or 'exists' (a unique-key violation). Any other failure THROWS. */
+  add(key: string, sealed: unknown): Promise<'added' | 'exists'>;
+  get(key: string): Promise<unknown | null>;
+  /** Replace the row only if it still holds `expected` (compared in the same transaction). false = it changed. */
+  cas(key: string, expected: unknown, next: unknown): Promise<boolean>;
+  /** Delete the row only if it still holds `expected`. */
+  remove(key: string, expected: unknown): Promise<boolean>;
+  count(prefix: string): Promise<number>;
+  keys(prefix: string, limit: number): Promise<string[]>;
+}
+
+/** The salt row is PRESENT but fails AUTHENTICATION (or does not parse): the store's key changed or the row was damaged. Never raised for a locked key or an engine fault: those are plain faults. */
+export class ClaimSaltCorrupt extends Error {
+  constructor(message = 'the replay salt row does not authenticate') {
+    super(message);
+    this.name = 'ClaimSaltCorrupt';
+  }
+}
+
+/** The sealed per-owner salt. */
+export interface ClaimSalt {
+  /** null = ABSENT only. THROWS ClaimSaltCorrupt for a row that is there and does not authenticate; any other failure is a plain throw. Returns a FRESH copy on every call (the store zeroes what it is handed). */
+  load(): Promise<Uint8Array | null>;
+  /** ONE compare-and-swap on the very row load() just rejected: store `fresh` (copied) in its place. false = the row changed first (another tab replaced it): the caller reloads. */
+  replaceCorrupt(fresh: Uint8Array): Promise<boolean>;
+  /** ONE atomic add of the salt record: true = stored, false = one is already there. */
+  create(salt: Uint8Array): Promise<boolean>;
+  /** ONE transaction: if the range under `prefix` holds NO row and the stored salt still equals `expected`, store `next`. false = not empty, or the salt changed. */
+  rotateIfEmpty(prefix: string, expected: Uint8Array, next: Uint8Array): Promise<boolean>;
+  /** Delete every row under `prefix` and the salt record (an identity's deletion: the one case where the salt goes with the rows). */
+  purge(prefix: string): Promise<void>;
+}
+
+export interface ClaimDeps {
+  /** The canonical fingerprint of the identity this store belongs to. */
+  owner: string;
+  rows: ClaimRows;
+  salt: ClaimSalt;
+  /** `rowKey` is the row this value is sealed FOR: a sealer must bind it (AAD), so a value moved to another key does not open. */
+  seal(value: ClaimRecord, rowKey: string): Promise<unknown>;
+  /**
+   * The record, or null when the row is CORRUPT: its authentication fails or its plaintext is not a record. It THROWS for anything else (the crypto engine failing, a locked session key):
+   * that is a transient FAULT, never "corrupt", so nothing is deleted on it.
+   */
+  open(raw: unknown, rowKey: string): Promise<unknown | null>;
+  /** Milliseconds, for the lease only. */
+  now(): number;
+  random(bytes: number): Uint8Array;
+  cap?: number;
+  leaseMs?: number;
+}
+
+export interface ClaimArgs {
+  passId: Uint8Array;
+  nonce: Uint8Array;
+  /** The identity of the envelope asking (the session's `epk.nonce`): only the envelope that took a row may take it over after its lease. */
+  env: string;
+  nowEpoch: number;
+  keepUntilEpoch: number;
+}
+
+export type SettleArgs = Omit<ClaimArgs, 'keepUntilEpoch'>;
+
+export interface GateClaimStore {
+  claim(a: ClaimArgs): Promise<ClaimAnswer>;
+  settle(a: SettleArgs): Promise<void>;
+  /**
+   * Delete this owner's expired rows AND its corrupt rows, opening at most CLAIM_PRUNE_BUDGET, and return how many were deleted. It walks ONLY the owner's own key range (rows of another identity
+   * are sealed under another key and would all look corrupt). A corrupt row is deleted, not thrown on: one bad row must not stall every claim at the cap; the cost is that one hash's replay
+   * protection is gone until its envelope expires. A THROW from open() (an engine fault, a locked key) deletes nothing and throws.
+   */
+  prune(nowEpoch: number): Promise<number>;
+  /** Counts since the last call, then cleared: { 'pruned-corrupt': n } when a prune deleted n corrupt rows; { 'store-reset': n } when a salt that failed authentication was replaced. */
+  takeCounts(): Record<string, number>;
+  /** A new salt, ONLY when the store holds no row at all. Throws when it does not. */
+  rotateSalt(nowEpoch: number): Promise<void>;
+  /** Delete this owner's rows and salt, then lock. */
+  purge(): Promise<void>;
+  /** Lock: drop the salt from memory. The rows stay sealed on disk; a new store over the same ports reads them again. */
+  unload(): void;
+}
+
+const isWhole = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+
+/** K, 64 hex. Fixed width inputs, so the concatenation has no length ambiguity. */
+export function claimKeyHex(salt: Uint8Array, passId: Uint8Array, nonce: Uint8Array): string {
+  if (!(salt instanceof Uint8Array) || salt.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
+  if (!(passId instanceof Uint8Array) || passId.length !== CLAIM_PASS_ID_BYTES) throw new Error(`the pass id must be exactly ${CLAIM_PASS_ID_BYTES} bytes`);
+  if (!(nonce instanceof Uint8Array) || nonce.length !== CLAIM_NONCE_BYTES) throw new Error(`the message nonce must be exactly ${CLAIM_NONCE_BYTES} bytes`);
+  return bytesToHex(hmac(sha256, salt, concatBytes(utf8ToBytes(CLAIM_KEY_LABEL), passId, nonce)));
+}
+
+/** The owner's range tag, 16 hex. */
+export function claimTagHex(salt: Uint8Array): string {
+  if (!(salt instanceof Uint8Array) || salt.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
+  return bytesToHex(hmac(sha256, salt, utf8ToBytes(CLAIM_TAG_LABEL)).slice(0, 8));
+}
+
+/**
+ * `gc:<owner>:<tag>:`. The owner is named in clear (like gc_salt:<owner> and every other per-owner setting key), so "this owner's rows under ANOTHER tag" is computable without any old
+ * salt: that is what lets an orphan sweep exist without ever reaching another identity's rows. A locked disk therefore shows per-OWNER row counts, not only per-tag ones.
+ */
+export function claimPrefix(owner: string, salt: Uint8Array): string {
+  if (typeof owner !== 'string' || !CLAIM_OWNER_PATTERN.test(owner)) throw new Error('the replay store owner must be a canonical 64-character lower-case hex fingerprint');
+  return `${CLAIM_ROW_PREFIX}${owner}:${claimTagHex(salt)}:`;
+}
+
+function parseRecord(x: unknown): ClaimRecord {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) throw new Error('a replay record is unreadable');
+  const r = x as Record<string, unknown>;
+  if (Object.keys(r).length !== 4) throw new Error('a replay record is unreadable');
+  if ((r.st !== 'pending' && r.st !== 'done') || !isWhole(r.until) || !isWhole(r.leaseUntil) || typeof r.env !== 'string' || r.env.length === 0 || r.env.length > ENV_MAX_CHARS) {
+    throw new Error('a replay record is unreadable');
+  }
+  return { st: r.st, until: r.until, leaseUntil: r.leaseUntil, env: r.env };
+}
+
+export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
+  if (!deps || !deps.rows || !deps.salt || typeof deps.seal !== 'function' || typeof deps.open !== 'function' || typeof deps.now !== 'function' || typeof deps.random !== 'function') {
+    throw new Error('the replay store needs its rows, salt, seal, open, clock and random');
+  }
+  if (typeof deps.owner !== 'string' || !CLAIM_OWNER_PATTERN.test(deps.owner)) throw new Error('the replay store owner must be a canonical 64-character lower-case hex fingerprint');
+  const owner = deps.owner;
+  const cap = deps.cap ?? CLAIM_CAP;
+  const leaseMs = deps.leaseMs ?? CLAIM_LEASE_MS;
+  if (!Number.isSafeInteger(cap) || cap < 1) throw new Error('the replay store needs a positive whole capacity');
+  if (!Number.isSafeInteger(leaseMs) || leaseMs < 1) throw new Error('the replay lease must be a positive whole number of milliseconds');
+  const { rows, salt: saltPort } = deps;
+
+  let cached: Uint8Array | null = null;
+  let locked = false;
+  let counts: Record<string, number> = {};
+
+  async function saltBytes(): Promise<Uint8Array> {
+    if (locked) throw new Error('the replay store is locked');
+    if (cached) return cached;
+    const freshSalt = (): Uint8Array => {
+      const f = deps.random(CLAIM_SALT_BYTES);
+      if (!(f instanceof Uint8Array) || f.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
+      return f;
+    };
+    let s: Uint8Array | null;
+    try {
+      s = await saltPort.load();
+    } catch (e) {
+      if (!(e instanceof ClaimSaltCorrupt)) throw e; // a locked key or an engine fault: a FAULT, nothing is reset
+      // The row is there and does not authenticate: this store is LOST (a damaged row, or a key that changed). Replace it by ONE compare-and-swap and say so: never silent.
+      const fresh = freshSalt();
+      if (await saltPort.replaceCorrupt(fresh)) {
+        counts['store-reset'] = (counts['store-reset'] ?? 0) + 1;
+        s = fresh;
+      } else {
+        s = await saltPort.load(); // another tab replaced it first: take theirs (a second failure is a fault)
+        if (s === null) throw new Error('the replay salt could not be replaced');
+      }
+    }
+    if (s === null) {
+      const fresh = freshSalt();
+      s = (await saltPort.create(fresh)) ? fresh : await saltPort.load();
+      if (s === null) throw new Error('the replay salt could not be created');
+    }
+    if (!(s instanceof Uint8Array) || s.length !== CLAIM_SALT_BYTES) throw new Error('the replay salt is unreadable');
+    if (locked) throw new Error('the replay store is locked');
+    cached = s;
+    return s;
+  }
+
+  const readRecord = async (raw: unknown, rowKey: string): Promise<ClaimRecord> => parseRecord(await deps.open(raw, rowKey));
+
+  function checkArgs(a: ClaimArgs | SettleArgs, withKeep: boolean): void {
+    if (!a || typeof a !== 'object') throw new Error('the claim needs its arguments');
+    if (typeof a.env !== 'string' || a.env.length === 0 || a.env.length > ENV_MAX_CHARS) throw new Error('the claim needs the identity of its envelope');
+    if (!isWhole(a.nowEpoch)) throw new Error('the current epoch must be a whole number, 0 or more');
+    if (withKeep) {
+      const k = (a as ClaimArgs).keepUntilEpoch;
+      if (!isWhole(k) || k <= a.nowEpoch) throw new Error('the keep-until epoch must be a whole number after the current epoch');
+    }
+  }
+
+  async function prune(nowEpoch: number): Promise<number> {
+    if (!isWhole(nowEpoch)) throw new Error('the current epoch must be a whole number, 0 or more');
+    const prefix = claimPrefix(owner, await saltBytes());
+    let removed = 0;
+    for (const key of await rows.keys(prefix, CLAIM_PRUNE_BUDGET)) {
+      const raw = await rows.get(key);
+      if (raw === null) continue;
+      const opened = await deps.open(raw, key); // a throw here is a FAULT: nothing is deleted, the prune throws
+      let rec: ClaimRecord | null = null;
+      if (opened !== null) {
+        try {
+          rec = parseRecord(opened);
+        } catch {
+          rec = null; // opens, but is not a record: corrupt
+        }
+      }
+      if (rec === null) {
+        if (await rows.remove(key, raw)) {
+          removed++;
+          counts['pruned-corrupt'] = (counts['pruned-corrupt'] ?? 0) + 1;
+        }
+      } else if (rec.until <= nowEpoch && (await rows.remove(key, raw))) removed++;
+    }
+    return removed;
+  }
+
+  return {
+    async claim(a) {
+      checkArgs(a, true);
+      const s = await saltBytes();
+      const key = `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`;
+      const born = async (): Promise<unknown> => deps.seal({ st: 'pending', until: a.keepUntilEpoch, leaseUntil: deps.now() + leaseMs, env: a.env }, key);
+
+      const prefix = claimPrefix(owner, s);
+      if ((await rows.count(prefix)) >= cap) {
+        await prune(a.nowEpoch);
+        if ((await rows.count(prefix)) >= cap) throw new Error('the replay store is full of live records');
+      }
+
+      for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
+        if ((await rows.add(key, await born())) === 'added') return 'won';
+        const raw = await rows.get(key);
+        if (raw === null) continue; // pruned between the add and the read: try the add again
+        const rec = await readRecord(raw, key);
+        if (rec.until <= a.nowEpoch) {
+          if (await rows.cas(key, raw, await born())) return 'won';
+          continue;
+        }
+        if (rec.st === 'done') return 'duplicate';
+        if (rec.leaseUntil > deps.now()) return 'busy';
+        if (rec.env !== a.env) return 'duplicate';
+        if (await rows.cas(key, raw, await born())) return 'won';
+      }
+      throw new Error('the replay claim kept changing under it');
+    },
+
+    async settle(a) {
+      checkArgs(a, false);
+      const s = await saltBytes();
+      const key = `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`;
+      for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
+        const raw = await rows.get(key);
+        if (raw === null) return; // pruned: nothing to settle, and settle never creates a row
+        const rec = await readRecord(raw, key);
+        if (rec.st === 'done' || rec.env !== a.env) return;
+        if (await rows.cas(key, raw, await deps.seal({ ...rec, st: 'done' }, key))) return;
+      }
+      throw new Error('the replay settle kept changing under it');
+    },
+
+    prune,
+
+    async rotateSalt(nowEpoch) {
+      const old = await saltBytes();
+      await prune(nowEpoch);
+      const next = deps.random(CLAIM_SALT_BYTES);
+      if (!(next instanceof Uint8Array) || next.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
+      if (!(await saltPort.rotateIfEmpty(claimPrefix(owner, old), old, next))) throw new Error('the replay salt was not rotated: the store still holds records');
+      old.fill(0);
+      cached = next;
+    },
+
+    async purge() {
+      const s = await saltBytes();
+      await saltPort.purge(claimPrefix(owner, s));
+      s.fill(0);
+      cached = null;
+      locked = true;
+    },
+
+    takeCounts() {
+      const out = counts;
+      counts = {};
+      return out;
+    },
+
+    unload() {
+      if (cached) cached.fill(0);
+      cached = null;
+      locked = true;
+    },
+  };
+}

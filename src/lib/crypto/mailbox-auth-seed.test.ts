@@ -208,8 +208,9 @@ test('N10 (the generation-rule half) a phrase entry always makes a NEW generatio
 
 const REPO = join(__dirname, '..', '..', '..');
 const MENTIONS = /mailbox-auth-seed|mailboxRootFromMasterSecret|deriveMailboxAuthKeypairV2|generateMailboxAuthKeypair/;
-// Exactly ONE non-test file imports the module, the mint helper (it derives root_0 at mint). The restore change replaces this whole test with "restore => g+1".
-const ALLOWED_NON_TEST_IMPORTERS: string[] = ['src/lib/identity/mailbox-auth-mint.ts'];
+// A CLOSED list of the non-test files that import the module. The mint helper derives root_0 at mint. Since 2B-4b-1 (7204e145) the v2 client transport is the second: it derives
+// the owner's v2 mailbox keypair at POLL time, from the stored root, and never from a restore. The restore change replaces this whole test with "restore => g+1".
+const ALLOWED_NON_TEST_IMPORTERS: string[] = ['src/lib/identity/mailbox-auth-mint.ts', 'src/lib/sync/mailbox-v2-transport.ts'];
 function walk(dir: string, out: string[] = []): string[] {
   for (const n of readdirSync(dir)) {
     if (n === 'node_modules' || n.startsWith('.')) continue;
@@ -240,5 +241,7 @@ test('N11 no restore entry point produces a v2 mailbox key or root: nothing outs
     const src = readFileSync(join(REPO, f), 'utf8'); // throws if a file was renamed: the guard must never pass by looking at nothing
     assert.ok(src.length > 200, `${f} was read`);
     assert.equal(MENTIONS.test(src), false, `${f} must not produce a v2 mailbox key or root in 2A`);
+    // The transport is allowed to derive at poll time; it must not become a back door into a restore path.
+    assert.equal(/mailbox-v2-transport/.test(src), false, `${f} must not import the v2 transport`);
   }
 });

@@ -1,0 +1,761 @@
+// src/lib/sync/gate-claim-store.test.ts
+// The PERSISTED replay store, slice RS-1: the pure state machine over injected ports. Rulings: the reviewer/334/336/343/347 (RS-S1..S6 as amended), the reviewer/335/344.
+// The ports are modelled where it matters: every port call yields once (a real interleave point) and then does its check-and-write in ONE synchronous step, which is what one IndexedDB
+// transaction gives; so two claimers genuinely race. The sealed value is real AES-GCM. The IndexedDB adapter and the browser two-tab proof are slice RS-2.
+//   npx tsx --test src/lib/sync/gate-claim-store.test.ts
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { webcrypto } from 'node:crypto';
+import {
+  CLAIM_CAP,
+  CLAIM_LEASE_MS,
+  CLAIM_MAX_ATTEMPTS,
+  CLAIM_PRUNE_BUDGET,
+  ClaimSaltCorrupt,
+  claimKeyHex,
+  claimPrefix,
+  claimTagHex,
+  createGateClaimStore,
+  type ClaimAnswer,
+  type ClaimRecord,
+  type ClaimRows,
+  type ClaimSalt,
+  type GateClaimStore,
+} from './gate-claim-store';
+
+const REPO = process.cwd();
+const hex = (b: Uint8Array): string => Buffer.from(b).toString('hex');
+const bytes = (from: number, n: number): Uint8Array => Uint8Array.from({ length: n }, (_, i) => (from + i) & 0xff);
+const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+const same = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+
+// Reference values computed OUTSIDE the module (python hmac), so the test cannot agree with a mistake in the module's own hash code.
+const OWNER_A = 'ab'.repeat(32); // a canonical fingerprint: 64 lower-case hex
+const OWNER_B = 'cd'.repeat(32);
+const SALT_A = bytes(1, 32);
+const SALT_B = bytes(33, 32);
+const PASS = bytes(0x40, 16);
+const NONCE = bytes(0x80, 16);
+const K_A = 'd49ca5f0b710d101837d8e50d97e9c393200e994642085b0ed9f1f54112168de';
+const K_B = '53ca27359ef6e66b3f8969f349f2198d42fca2036ba910cacc6fb34ea570d21e';
+const K_NO_LABEL = 'aad0db2fa440441a63503bcd95647f87d9188355a4a423233d97db1c70ec6953';
+const TAG_A = 'e35bb79902792d15';
+
+interface Sealer {
+  seal(v: ClaimRecord, rowKey: string): Promise<unknown>;
+  open(raw: unknown, rowKey: string): Promise<unknown | null>;
+}
+/** A real AES-GCM sealer with its OWN key: another owner's rows fail to open under it. open() answers null for a row that does not AUTHENTICATE or does not parse (corrupt), and THROWS for anything else. */
+function makeSealer(): Sealer {
+  let keyP: Promise<CryptoKey> | null = null;
+  const key = (): Promise<CryptoKey> => (keyP ??= webcrypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']) as Promise<CryptoKey>);
+  return {
+    async seal(v, rowKey) {
+      const iv = webcrypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: new TextEncoder().encode(rowKey) }, await key(), new TextEncoder().encode(JSON.stringify(v))));
+      return { iv: hex(iv), ct: hex(ct) };
+    },
+    async open(raw, rowKey) {
+      const r = raw as { iv?: unknown; ct?: unknown } | null;
+      if (!r || typeof r.iv !== 'string' || typeof r.ct !== 'string') return null;
+      try {
+        const plain = await webcrypto.subtle.decrypt({ name: 'AES-GCM', iv: Buffer.from(r.iv, 'hex'), additionalData: new TextEncoder().encode(rowKey) }, await key(), Buffer.from(r.ct, 'hex'));
+        return JSON.parse(new TextDecoder().decode(plain));
+      } catch (e) {
+        if ((e as { name?: string })?.name === 'OperationError' || e instanceof SyntaxError) return null;
+        throw e;
+      }
+    },
+  };
+}
+const SEALER = makeSealer();
+const seal = SEALER.seal;
+const open = SEALER.open;
+/** Every key the module handed to seal() and open(), so a test can check it passed the row key it was working on. */
+const keysSeen = { seal: [] as string[], open: [] as string[] };
+
+interface World {
+  owner: string;
+  saltCorrupt: { on: boolean };
+  sealer: Sealer;
+  rows: Map<string, unknown>;
+  saltRaw: { v: Uint8Array | null };
+  t: { ms: number };
+  fail: Record<string, boolean>;
+  hook: { afterPrune?: () => void };
+  ports: { rows: ClaimRows; salt: ClaimSalt };
+}
+
+function world(
+  preset: Uint8Array | null = SALT_A,
+  rows: Map<string, unknown> = new Map(),
+  saltRaw: { v: Uint8Array | null } = { v: preset ? preset.slice() : null },
+  sealer: Sealer = SEALER,
+  owner: string = OWNER_A,
+): World {
+  const w: World = { owner, saltCorrupt: { on: false }, sealer: null as never, rows, saltRaw, t: { ms: 1_000_000 }, fail: {}, hook: {}, ports: null as never };
+  w.sealer = {
+    seal: async (v, rowKey) => {
+      keysSeen.seal.push(rowKey);
+      return sealer.seal(v, rowKey);
+    },
+    open: async (raw, rowKey) => {
+      keysSeen.open.push(rowKey);
+      if (w.fail.open) throw new Error('crypto engine unavailable');
+      return sealer.open(raw, rowKey);
+    },
+  };
+  const cmp = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+  const boom = (op: string): void => {
+    if (w.fail[op]) throw new Error(`idb ${op} failed`);
+  };
+  w.ports = {
+    rows: {
+      async add(key, sealed) {
+        await tick();
+        boom('add');
+        if (rows.has(key)) return 'exists';
+        rows.set(key, sealed);
+        return 'added';
+      },
+      async get(key) {
+        await tick();
+        boom('get');
+        return rows.has(key) ? rows.get(key)! : null;
+      },
+      async cas(key, expected, next) {
+        await tick();
+        boom('cas');
+        if (!rows.has(key) || !cmp(rows.get(key), expected)) return false;
+        rows.set(key, next);
+        return true;
+      },
+      async remove(key, expected) {
+        await tick();
+        boom('remove');
+        if (!rows.has(key) || !cmp(rows.get(key), expected)) return false;
+        rows.delete(key);
+        return true;
+      },
+      async count(prefix) {
+        await tick();
+        boom('count');
+        return [...rows.keys()].filter((k) => k.startsWith(prefix)).length;
+      },
+      async keys(prefix, limit) {
+        await tick();
+        boom('keys');
+        return [...rows.keys()].filter((k) => k.startsWith(prefix)).sort().slice(0, limit);
+      },
+    },
+    salt: {
+      async load() {
+        await tick();
+        if (w.fail.saltLoad) throw new Error('crypto engine unavailable');
+        if (w.saltCorrupt.on) throw new ClaimSaltCorrupt();
+        return saltRaw.v ? saltRaw.v.slice() : null;
+      },
+      async replaceCorrupt(fresh) {
+        await tick();
+        if (!w.saltCorrupt.on) return false;
+        saltRaw.v = fresh.slice();
+        w.saltCorrupt.on = false;
+        return true;
+      },
+      async create(s) {
+        await tick();
+        if (saltRaw.v) return false;
+        saltRaw.v = s.slice();
+        return true;
+      },
+      async rotateIfEmpty(prefix, expected, next) {
+        await tick();
+        if (!saltRaw.v || !same(saltRaw.v, expected)) return false;
+        if ([...rows.keys()].some((k) => k.startsWith(prefix))) return false;
+        saltRaw.v = next.slice();
+        return true;
+      },
+      async purge(prefix) {
+        await tick();
+        for (const k of [...rows.keys()]) if (k.startsWith(prefix)) rows.delete(k);
+        saltRaw.v = null;
+      },
+    },
+  };
+  return w;
+}
+
+let seed = 7;
+const random = (n: number): Uint8Array => bytes((seed += 11), n);
+
+function storeOf(w: World, over: { cap?: number; leaseMs?: number } = {}): GateClaimStore {
+  return createGateClaimStore({ owner: w.owner, rows: w.ports.rows, salt: w.ports.salt, seal: w.sealer.seal, open: w.sealer.open, now: () => w.t.ms, random, ...over });
+}
+
+const NOW = 100;
+const claimArgs = (env: string, over: Partial<{ passId: Uint8Array; nonce: Uint8Array; nowEpoch: number; keepUntilEpoch: number }> = {}) => ({
+  passId: PASS,
+  nonce: NONCE,
+  env,
+  nowEpoch: NOW,
+  keepUntilEpoch: NOW + 10,
+  ...over,
+});
+
+const rowKeyA = `${claimPrefix(OWNER_A, SALT_A)}${K_A}`;
+const recordOf = async (w: World, key = rowKeyA): Promise<ClaimRecord> => (await open(w.rows.get(key), key)) as ClaimRecord;
+
+// ---- the key ------------------------------------------------------------------------------------------------------------------------------------
+
+test('K1 the key, the tag and the row prefix match values computed outside the module', () => {
+  assert.equal(claimKeyHex(SALT_A, PASS, NONCE), K_A);
+  assert.equal(claimTagHex(SALT_A), TAG_A);
+  assert.equal(claimPrefix(OWNER_A, SALT_A), `gc:${OWNER_A}:${TAG_A}:`);
+  assert.equal(claimKeyHex(SALT_A, PASS, NONCE).length, 64);
+});
+
+test('K2 the label and the salt are part of the key; every input has ONE width and anything else throws', () => {
+  assert.notEqual(claimKeyHex(SALT_A, PASS, NONCE), K_NO_LABEL, 'the same inputs without the domain label give another key: the label is in the hash');
+  assert.equal(claimKeyHex(SALT_B, PASS, NONCE), K_B);
+  assert.notEqual(K_A, K_B, 'two salts: two keys for one (pass id, nonce)');
+  assert.notEqual(claimKeyHex(SALT_A, PASS, bytes(0x81, 16)), K_A);
+  assert.throws(() => claimKeyHex(bytes(1, 31), PASS, NONCE), /salt must be exactly 32/);
+  assert.throws(() => claimKeyHex(SALT_A, bytes(0, 15), NONCE), /pass id must be exactly 16/);
+  assert.throws(() => claimKeyHex(SALT_A, PASS, bytes(0, 17)), /nonce must be exactly 16/);
+  assert.throws(() => claimKeyHex(SALT_A, [...PASS] as unknown as Uint8Array, NONCE), /pass id must be exactly 16/);
+});
+
+// ---- the claim ----------------------------------------------------------------------------------------------------------------------------------
+
+test('C1 won, then busy while the lease is live, then duplicate once settled', async () => {
+  const w = world();
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1')), 'won');
+  assert.deepEqual(await recordOf(w), { st: 'pending', until: NOW + 10, leaseUntil: w.t.ms + CLAIM_LEASE_MS, env: 'env-1' });
+  assert.equal(await s.claim(claimArgs('env-1')), 'busy', 'the same envelope, lease live: another tab mid-apply');
+  await s.settle({ passId: PASS, nonce: NONCE, env: 'env-1', nowEpoch: NOW });
+  assert.equal((await recordOf(w)).st, 'done');
+  assert.equal(await s.claim(claimArgs('env-1')), 'duplicate');
+  assert.equal(await s.claim(claimArgs('env-2')), 'duplicate', 'a done row refuses ANY envelope');
+});
+
+test('C2 a pending row: another envelope is busy while the lease is live and a REPLAY once it expired; the same envelope takes it over', async () => {
+  const w = world();
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1')), 'won');
+  assert.equal(await s.claim(claimArgs('env-2')), 'busy', 'lease live, other envelope: not a duplicate yet, not acked, retried');
+  w.t.ms += CLAIM_LEASE_MS; // exactly at the lease edge: leaseUntil > now is false
+  assert.equal(await s.claim(claimArgs('env-2')), 'duplicate', 'lease expired and a DIFFERENT envelope carries the same claim key: that is a replay');
+  assert.equal((await recordOf(w)).env, 'env-1', 'a refused replay leaves the row alone');
+  assert.equal(await s.claim(claimArgs('env-1')), 'won', 'lease expired and the SAME envelope retries: a worker that died before the save is taken over');
+  assert.equal((await recordOf(w)).leaseUntil, w.t.ms + CLAIM_LEASE_MS, 'the takeover renews the lease');
+  assert.equal(await s.claim(claimArgs('env-1')), 'busy', 'and the renewed lease is live');
+});
+
+test('C3 expiry has its edge on the keep-until epoch: expired is free again, one epoch earlier it is not', async () => {
+  const w = world();
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1', { keepUntilEpoch: NOW + 5 })), 'won');
+  await s.settle({ passId: PASS, nonce: NONCE, env: 'env-1', nowEpoch: NOW });
+  assert.equal(await s.claim(claimArgs('env-2', { nowEpoch: NOW + 4, keepUntilEpoch: NOW + 20 })), 'duplicate', 'one epoch before until: live');
+  assert.equal(await s.claim(claimArgs('env-2', { nowEpoch: NOW + 5, keepUntilEpoch: NOW + 20 })), 'won', 'AT until: expired, it never blocks (the in-memory rule held > now)');
+  assert.equal((await recordOf(w)).until, NOW + 20, 'the taken-over row carries the new keep-until');
+  assert.equal((await recordOf(w)).st, 'pending');
+  assert.equal(await s.claim(claimArgs('env-3', { nowEpoch: NOW + 6, keepUntilEpoch: NOW + 20 })), 'busy');
+});
+
+test('C4 every fault THROWS: a failed add, get, cas or count, an unreadable row, a full store; none is ever answered as a duplicate', async () => {
+  for (const op of ['add', 'count']) {
+    const w = world();
+    w.fail[op] = true;
+    await assert.rejects(storeOf(w).claim(claimArgs('e')), new RegExp(`idb ${op} failed`), op);
+  }
+  {
+    const w = world();
+    const s = storeOf(w);
+    await s.claim(claimArgs('e'));
+    w.fail.get = true;
+    await assert.rejects(s.claim(claimArgs('e')), /idb get failed/);
+  }
+  {
+    const w = world();
+    const s = storeOf(w);
+    await s.claim(claimArgs('e'));
+    w.rows.set(rowKeyA, { iv: '00', ct: '00' }); // does not open
+    await assert.rejects(s.claim(claimArgs('e')), /unreadable/);
+    w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', extra: 1 } as unknown as ClaimRecord, rowKeyA)); // opens, wrong shape
+    await assert.rejects(s.claim(claimArgs('e')), /unreadable/);
+    w.rows.set(rowKeyA, await seal({ st: 'maybe', until: NOW + 10, leaseUntil: 1, env: 'e' } as unknown as ClaimRecord, rowKeyA));
+    await assert.rejects(s.claim(claimArgs('e')), /unreadable/);
+  }
+  {
+    const w = world();
+    const s = storeOf(w, { cap: 2 });
+    assert.equal(await s.claim(claimArgs('e', { nonce: bytes(1, 16) })), 'won');
+    assert.equal(await s.claim(claimArgs('e', { nonce: bytes(2, 16) })), 'won');
+    await assert.rejects(s.claim(claimArgs('e', { nonce: bytes(3, 16) })), /full of live records/, 'a store full of LIVE records throws; evicting one would reopen its replay');
+    assert.equal(w.rows.size, 2);
+    assert.equal(await s.claim(claimArgs('e', { nonce: bytes(4, 16), nowEpoch: NOW + 10, keepUntilEpoch: NOW + 20 })), 'won', 'once the others EXPIRED the prune makes room');
+  }
+  {
+    const w = world();
+    const s = storeOf(w);
+    await s.claim(claimArgs('e'));
+    w.t.ms += CLAIM_LEASE_MS;
+    w.ports.rows.cas = async () => false; // the row always changes under it
+    await assert.rejects(s.claim(claimArgs('e')), /kept changing/);
+  }
+});
+
+test('C5 two claimers of one key at once: exactly ONE wins, the other is busy; of twenty, one and nineteen', async () => {
+  for (const n of [2, 20]) {
+    const w = world();
+    const s = storeOf(w);
+    const answers: ClaimAnswer[] = await Promise.all(Array.from({ length: n }, (_, i) => s.claim(claimArgs(`env-${i}`))));
+    assert.equal(answers.filter((a) => a === 'won').length, 1, `n=${n}`);
+    assert.equal(answers.filter((a) => a === 'busy').length, n - 1, `n=${n}`);
+    assert.equal([...w.rows.keys()].filter((k) => k.startsWith(claimPrefix(OWNER_A, SALT_A))).length, 1, 'one row');
+  }
+});
+
+test('C6 the slow path races too: two claimers of one EXPIRED row, exactly one takes it over', async () => {
+  const w = world();
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1', { keepUntilEpoch: NOW + 2 })), 'won');
+  const later = { nowEpoch: NOW + 2, keepUntilEpoch: NOW + 30 };
+  const answers = await Promise.all([s.claim(claimArgs('env-2', later)), s.claim(claimArgs('env-3', later))]);
+  assert.deepEqual(answers.slice().sort(), ['busy', 'won']);
+});
+
+test('C7 bad arguments throw before any port call', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await assert.rejects(s.claim(claimArgs('')), /identity of its envelope/);
+  await assert.rejects(s.claim(claimArgs('e', { nowEpoch: -1 })), /whole number/);
+  await assert.rejects(s.claim(claimArgs('e', { nowEpoch: 1.5 })), /whole number/);
+  await assert.rejects(s.claim(claimArgs('e', { keepUntilEpoch: NOW })), /after the current epoch/, 'a claim born expired is a caller bug');
+  await assert.rejects(s.claim(claimArgs('e', { passId: bytes(0, 15) })), /pass id must be exactly 16/);
+  assert.equal(w.rows.size, 0);
+  assert.throws(() => createGateClaimStore({ rows: w.ports.rows } as never), /needs its rows/);
+  assert.throws(() => storeOf(w, { cap: 0 }), /positive whole capacity/);
+  assert.throws(() => storeOf(w, { leaseMs: 0 }), /positive whole number of milliseconds/);
+});
+
+// ---- settle -------------------------------------------------------------------------------------------------------------------------------------
+
+test('S1 settle flips pending to done for the envelope that holds the row, and only that; it never creates a row', async () => {
+  const w = world();
+  const s = storeOf(w);
+  const a = { passId: PASS, nonce: NONCE, nowEpoch: NOW };
+  await s.settle({ ...a, env: 'env-1' });
+  assert.equal(w.rows.size, 0, 'settle with no row creates none');
+  await s.claim(claimArgs('env-1'));
+  await s.settle({ ...a, env: 'env-OTHER' });
+  assert.equal((await recordOf(w)).st, 'pending', 'another envelope cannot settle a row it does not hold');
+  await s.settle({ ...a, env: 'env-1' });
+  assert.equal((await recordOf(w)).st, 'done');
+  await s.settle({ ...a, env: 'env-1' });
+  assert.equal((await recordOf(w)).st, 'done', 'settling twice is a no-op');
+});
+
+test('S2 settle THROWS on a fault, so the caller does not ack', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await s.claim(claimArgs('e'));
+  w.fail.get = true;
+  await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /idb get failed/);
+  w.fail.get = false;
+  w.rows.set(rowKeyA, { iv: '00', ct: '00' });
+  await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /unreadable/);
+  w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e' }, rowKeyA));
+  w.ports.rows.cas = async () => false;
+  await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /kept changing/);
+});
+
+test('S3 the crash path: claimed, saved, died before settle; the same envelope retries after the lease and the OTHER envelope (a replay) is refused', async () => {
+  const w = world();
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1')), 'won'); // ... then the tab dies: no settle
+  w.t.ms += CLAIM_LEASE_MS + 1;
+  assert.equal(await s.claim(claimArgs('env-2')), 'duplicate', 'a replay is refused even though the lease expired');
+  assert.equal(await s.claim(claimArgs('env-1')), 'won', 'the retry of the SAME envelope applies');
+});
+
+// ---- lock, salt, rotation, purge ----------------------------------------------------------------------------------------------------------------
+
+test('L1 lock UNLOADS: a locked store claims nothing, and a NEW store over the same rows still refuses a replay accepted before the lock', async () => {
+  const w = world();
+  const first = storeOf(w);
+  assert.equal(await first.claim(claimArgs('env-done')), 'won');
+  await first.settle({ passId: PASS, nonce: NONCE, env: 'env-done', nowEpoch: NOW });
+  assert.equal(await first.claim(claimArgs('env-live', { nonce: bytes(9, 16) })), 'won'); // pending, never settled
+  first.unload();
+  await assert.rejects(first.claim(claimArgs('env-done')), /locked/);
+  await assert.rejects(first.settle({ passId: PASS, nonce: NONCE, env: 'env-done', nowEpoch: NOW }), /locked/);
+  assert.ok(w.rows.size === 2, 'unload deletes nothing: the rows stay on disk');
+  const again = storeOf(w); // the next unlock
+  assert.equal(await again.claim(claimArgs('env-replay')), 'duplicate', 'accepted before the lock, still refused after it');
+  assert.equal(await again.claim(claimArgs('env-replay', { nonce: bytes(9, 16) })), 'busy', 'and a pending one is still held');
+});
+
+test('L2 unload zeroes the salt it held', async () => {
+  const w = world(null);
+  let given: Uint8Array | null = null;
+  const s = createGateClaimStore({ owner: OWNER_A, rows: w.ports.rows, salt: w.ports.salt, seal, open, now: () => w.t.ms, random: (n) => (given = bytes(77, n)) });
+  await s.claim(claimArgs('e'));
+  assert.ok(given && !(given as Uint8Array).every((x) => x === 0), 'the store was created with a fresh salt');
+  s.unload();
+  assert.ok((given as unknown as Uint8Array).every((x) => x === 0), 'unload zeroed it');
+});
+
+test('L3 the first claim creates the salt once; two stores starting together end up with ONE salt and the same keys', async () => {
+  const w = world(null);
+  const a = storeOf(w);
+  const b = storeOf(w);
+  const answers = await Promise.all([a.claim(claimArgs('e1')), b.claim(claimArgs('e2'))]);
+  assert.deepEqual(answers.slice().sort(), ['busy', 'won'], 'one salt, so ONE row and one winner');
+  assert.equal(w.rows.size, 1);
+  assert.ok(w.saltRaw.v && w.saltRaw.v.length === 32);
+});
+
+test('R1 the salt rotates ONLY with an empty store; a live row refuses it; the keys change across an empty-store rotation', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await s.claim(claimArgs('e'));
+  await assert.rejects(s.rotateSalt(NOW), /still holds records/);
+  assert.ok(same(w.saltRaw.v!, SALT_A), 'refused: the salt is unchanged');
+  assert.equal(w.rows.size, 1);
+  assert.equal(await s.claim(claimArgs('e')), 'busy', 'and the store still holds its claim');
+  await s.rotateSalt(NOW + 10); // the row is EXPIRED at this epoch: the prune empties the store, the rotation goes through
+  assert.equal(w.rows.size, 0, 'rows under the old tag are gone');
+  assert.ok(!same(w.saltRaw.v!, SALT_A), 'a new salt');
+  assert.notEqual(`${claimPrefix(OWNER_A, w.saltRaw.v!)}${claimKeyHex(w.saltRaw.v!, PASS, NONCE)}`, rowKeyA, 'one (pass id, nonce), another key under the new salt');
+  assert.equal(await s.claim(claimArgs('e', { nowEpoch: NOW + 10, keepUntilEpoch: NOW + 20 })), 'won', 'the store works under the new salt');
+});
+
+test('R2 a row that slips in between the prune and the swap refuses the rotation: the emptiness is checked IN the swap', async () => {
+  const w = world();
+  const s = storeOf(w);
+  const inner = w.ports.salt.rotateIfEmpty;
+  w.ports.salt.rotateIfEmpty = async (prefix, expected, next) => {
+    w.rows.set(`${prefix}${'f'.repeat(64)}`, { iv: '00', ct: '00' }); // another tab claimed right now
+    return inner(prefix, expected, next);
+  };
+  await assert.rejects(s.rotateSalt(NOW), /still holds records/);
+  assert.ok(same(w.saltRaw.v!, SALT_A));
+});
+
+test('R3 purge deletes this owner\'s rows and the salt, nobody else\'s, and then locks', async () => {
+  const shared = new Map<string, unknown>();
+  const a = world(SALT_A, shared);
+  const b = world(SALT_B, shared, { v: SALT_B.slice() }, makeSealer(), OWNER_B);
+  const sa = storeOf(a);
+  const sb = storeOf(b);
+  await sa.claim(claimArgs('e'));
+  await sb.claim(claimArgs('e'));
+  assert.equal(shared.size, 2);
+  await sa.purge();
+  assert.equal(shared.size, 1, 'only the other owner\'s row is left');
+  assert.equal(a.saltRaw.v, null, 'the salt went with the rows');
+  await assert.rejects(sa.claim(claimArgs('e')), /locked/);
+  assert.equal(await sb.claim(claimArgs('e')), 'busy', 'the other owner is untouched');
+});
+
+// ---- prune --------------------------------------------------------------------------------------------------------------------------------------
+
+test('P1 prune deletes expired rows only, within its budget, and counts them', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await s.claim(claimArgs('e', { nonce: bytes(1, 16), keepUntilEpoch: NOW + 1 }));
+  await s.claim(claimArgs('e', { nonce: bytes(2, 16), keepUntilEpoch: NOW + 2 }));
+  await s.claim(claimArgs('e', { nonce: bytes(3, 16), keepUntilEpoch: NOW + 9 }));
+  assert.equal(await s.prune(NOW + 2), 2, 'until <= now: two expired');
+  assert.equal(w.rows.size, 1);
+  assert.equal(await s.prune(NOW + 2), 0);
+  const big = world();
+  const pre = claimPrefix(OWNER_A, SALT_A);
+  for (let i = 0; i < CLAIM_PRUNE_BUDGET + 5; i++) {
+    const k = `${pre}${String(i).padStart(64, '0')}`;
+    big.rows.set(k, await seal({ st: 'done', until: 1, leaseUntil: 1, env: 'e' }, k));
+  }
+  const removed = await storeOf(big).prune(NOW);
+  assert.ok(removed <= CLAIM_PRUNE_BUDGET && removed > 0, `one prune opens at most ${CLAIM_PRUNE_BUDGET} rows (removed ${removed})`);
+});
+
+test('P2 a prune that meets a CORRUPT row (it does not authenticate, or it is not a record) DELETES it and counts it; it never throws on one', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await s.claim(claimArgs('e'));
+  w.rows.set(`${claimPrefix(OWNER_A, SALT_A)}${'a'.repeat(64)}`, { iv: '00', ct: '00' }); // does not authenticate
+  const notARecord = `${claimPrefix(OWNER_A, SALT_A)}${'b'.repeat(64)}`;
+  w.rows.set(notARecord, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', extra: 1 } as unknown as ClaimRecord, notARecord)); // opens, not a record
+  assert.equal(await s.prune(NOW), 2, 'the two corrupt rows go; the live one stays');
+  assert.equal(w.rows.size, 1);
+  assert.ok(w.rows.has(rowKeyA));
+  assert.deepEqual(s.takeCounts(), { 'pruned-corrupt': 2 });
+  assert.deepEqual(s.takeCounts(), {}, 'the counts are cleared once taken');
+});
+
+test('P3 a THROW from open() during a prune is a transient FAULT: nothing is deleted, the prune throws, and so does the claim that needed it', async () => {
+  const w = world();
+  const s = storeOf(w, { cap: 1 });
+  await s.claim(claimArgs('e'));
+  w.rows.set(`${claimPrefix(OWNER_A, SALT_A)}${'c'.repeat(64)}`, { iv: '00', ct: '00' }); // a corrupt row, which a healthy prune WOULD delete
+  w.fail.open = true; // the crypto engine / a locked key
+  await assert.rejects(s.prune(NOW), /crypto engine unavailable/);
+  await assert.rejects(s.claim(claimArgs('e', { nonce: bytes(9, 16) })), /crypto engine unavailable/, 'the claim at the cap faults: no ack, retried');
+  assert.equal(w.rows.size, 2, 'nothing was deleted on a fault');
+  assert.deepEqual(s.takeCounts(), {});
+  w.fail.open = false;
+  assert.equal(await s.prune(NOW), 1, 'once the engine is back the corrupt row goes');
+});
+
+test('P4 prune walks ONLY the current owner\'s range: another identity\'s rows are sealed under another key and would all look corrupt, and are left alone', async () => {
+  const shared = new Map<string, unknown>();
+  const a = world(SALT_A, shared);
+  const b = world(SALT_B, shared, { v: SALT_B.slice() }, makeSealer(), OWNER_B);
+  const sa = storeOf(a);
+  for (let i = 0; i < 3; i++) await sa.claim(claimArgs('e', { nonce: bytes(i + 1, 16) }));
+  const sb = storeOf(b, { cap: 2 });
+  await sb.claim(claimArgs('e', { nonce: bytes(1, 16) }));
+  await sb.claim(claimArgs('e', { nonce: bytes(2, 16) }));
+  assert.equal(shared.size, 5);
+  await assert.rejects(sb.claim(claimArgs('e', { nonce: bytes(3, 16) })), /full of live records/, 'B is full of ITS OWN live rows');
+  assert.equal(await sb.prune(NOW), 0);
+  assert.equal(shared.size, 5, 'B\'s prune opened none of A\'s rows and deleted none');
+  assert.equal(await sa.claim(claimArgs('e', { nonce: bytes(1, 16) })), 'busy', 'A still holds its claims');
+  assert.deepEqual(sb.takeCounts(), {});
+});
+
+test('P5 a store AT ITS CAP with one corrupt row does not stall: the next claim prunes it, wins, and the count says 1', async () => {
+  const w = world();
+  const s = storeOf(w, { cap: 2 });
+  assert.equal(await s.claim(claimArgs('e', { nonce: bytes(1, 16) })), 'won');
+  w.rows.set(`${claimPrefix(OWNER_A, SALT_A)}${'d'.repeat(64)}`, { iv: '00', ct: '00' });
+  assert.equal(w.rows.size, 2, 'at the cap');
+  assert.equal(await s.claim(claimArgs('e', { nonce: bytes(2, 16) })), 'won');
+  assert.equal(w.rows.has(`${claimPrefix(OWNER_A, SALT_A)}${'d'.repeat(64)}`), false, 'the corrupt row is gone');
+  assert.deepEqual(s.takeCounts(), { 'pruned-corrupt': 1 });
+  await s.claim(claimArgs('e', { nonce: bytes(3, 16) })).then(
+    () => assert.fail('a store full of LIVE rows still throws'),
+    (e: Error) => assert.match(e.message, /full of live records/),
+  );
+});
+
+// ---- the owner-scoped key format ----------------------------------------------------------------------------
+
+const SALT_OLD = bytes(100, 32);
+
+test('K3 the row key is gc:<owner>:<tag>:<K>, fixed width; one owner\'s prefix never matches another owner\'s keys; a non-canonical owner is refused', async () => {
+  assert.equal(rowKeyA, `gc:${OWNER_A}:${TAG_A}:${K_A}`);
+  assert.equal(rowKeyA.length, 3 + 64 + 1 + 16 + 1 + 64);
+  assert.ok(!rowKeyA.startsWith(claimPrefix(OWNER_B, SALT_A)), 'another owner\'s prefix does not match, even under the SAME salt');
+  assert.ok(!`${claimPrefix(OWNER_A, SALT_OLD)}${K_A}`.startsWith(claimPrefix(OWNER_A, SALT_A)), 'the same owner under another tag is a different range');
+  assert.ok(`${claimPrefix(OWNER_A, SALT_OLD)}${K_A}`.startsWith(`gc:${OWNER_A}:`), 'but it is still computable as THIS owner\'s, with no old salt: that is what lets an orphan sweep exist');
+  for (const bad of ['', 'AB'.repeat(32), 'ab'.repeat(31), 'ab'.repeat(33), 'zz'.repeat(32), ` ${OWNER_A.slice(1)}`, 42 as unknown as string]) {
+    assert.throws(() => claimPrefix(bad, SALT_A), /canonical 64-character/, String(bad));
+    assert.throws(() => createGateClaimStore({ owner: bad, rows: world().ports.rows, salt: world().ports.salt, seal, open, now: () => 0, random }), /canonical 64-character/, `create ${String(bad)}`);
+  }
+});
+
+test('C8 the cap counts ONLY the current range: orphans of an old tag (a reset) never count and are left alone', async () => {
+  const w = world();
+  const orphans = Array.from({ length: 5 }, (_, i) => `${claimPrefix(OWNER_A, SALT_OLD)}${String(i).padStart(64, '0')}`);
+  for (const k of orphans) w.rows.set(k, { iv: '00', ct: '00' }); // unreadable, as after a lost salt
+  const s = storeOf(w, { cap: 2 });
+  assert.equal(await s.claim(claimArgs('e', { nonce: bytes(1, 16) })), 'won');
+  assert.equal(await s.claim(claimArgs('e', { nonce: bytes(2, 16) })), 'won', 'five orphans under the old tag do not make a cap-2 store full');
+  await assert.rejects(s.claim(claimArgs('e', { nonce: bytes(3, 16) })), /full of live records/, 'the third is full on the NEW range alone');
+  assert.ok(orphans.every((k) => w.rows.has(k)), 'the orphans are untouched: a prune walks only the current tag, the sweep is a later, named job');
+  assert.deepEqual(s.takeCounts(), {}, 'and they were never read as corrupt');
+});
+
+test('C9 another owner\'s rows never count toward this owner\'s cap and are never touched', async () => {
+  const shared = new Map<string, unknown>();
+  const a = world(SALT_A, shared);
+  const b = world(SALT_B, shared, { v: SALT_B.slice() }, makeSealer(), OWNER_B);
+  const sb = storeOf(b);
+  for (let i = 0; i < 3; i++) await sb.claim(claimArgs('e', { nonce: bytes(i + 1, 16) }));
+  assert.equal(shared.size, 3);
+  const sa = storeOf(a, { cap: 2 });
+  assert.equal(await sa.claim(claimArgs('e', { nonce: bytes(1, 16) })), 'won');
+  assert.equal(await sa.claim(claimArgs('e', { nonce: bytes(2, 16) })), 'won', 'B holds 3 rows on the table and A\'s cap of 2 still admits two');
+  await assert.rejects(sa.claim(claimArgs('e', { nonce: bytes(3, 16) })), /full of live records/);
+  assert.equal([...shared.keys()].filter((k) => k.startsWith(claimPrefix(OWNER_B, SALT_B))).length, 3, 'B\'s rows are all still there');
+  assert.equal(await sb.claim(claimArgs('e', { nonce: bytes(1, 16) })), 'busy', 'and still answer B');
+});
+
+// ---- RS-2a-1: the row key is bound into every seal, and an auth-failed salt is replaced and counted --------------------------------------------
+
+test('A1 a sealed row MOVED to another key does not open: the claim there throws unreadable and a prune counts it corrupt', async () => {
+  const w = world();
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1')), 'won');
+  await s.settle({ passId: PASS, nonce: NONCE, env: 'env-1', nowEpoch: NOW }); // a `done` row at rowKeyA
+  const other = `${claimPrefix(OWNER_A, SALT_A)}${'e'.repeat(64)}`;
+  w.rows.set(other, w.rows.get(rowKeyA)!); // a local writer copies the done row onto another claim's slot
+  assert.equal(await recordOf(w).then((r) => r.st), 'done', 'it opens at its own key');
+  assert.equal(await SEALER.open(w.rows.get(other), other), null, 'but not at the other key');
+  const otherNonce = bytes(0x91, 16);
+  const otherKey = `${claimPrefix(OWNER_A, SALT_A)}${claimKeyHex(SALT_A, PASS, otherNonce)}`;
+  w.rows.set(otherKey, w.rows.get(rowKeyA)!); // the copy sits exactly where a REAL message would look
+  await assert.rejects(s.claim(claimArgs('env-2', { nonce: otherNonce })), /unreadable/, 'the copied row cannot make a legitimate message answer duplicate');
+  w.rows.delete(otherKey);
+  assert.equal(await s.prune(NOW), 1, 'the stray copy at the made-up key is corrupt and goes');
+  assert.deepEqual(s.takeCounts(), { 'pruned-corrupt': 1 });
+  // the reviewer: a moved row must never block the legitimate claim at its ORIGINAL key.
+  assert.equal((await recordOf(w)).st, 'done', 'the original key\'s own row still opens after the prune');
+  assert.equal(await s.claim(claimArgs('env-3')), 'duplicate', 'and the legitimate claim there is answered from it');
+  assert.equal(w.rows.has(rowKeyA), true);
+});
+
+test('A2 the module hands seal() and open() the row key it is working on, in claim, settle and prune', async () => {
+  const w = world();
+  const s = storeOf(w);
+  keysSeen.seal.length = 0;
+  keysSeen.open.length = 0;
+  await s.claim(claimArgs('env-1'));
+  assert.deepEqual(keysSeen.seal, [rowKeyA], 'claim seals for its row');
+  await s.settle({ passId: PASS, nonce: NONCE, env: 'env-1', nowEpoch: NOW });
+  assert.deepEqual(keysSeen.open, [rowKeyA], 'settle opens at its row');
+  assert.deepEqual(keysSeen.seal, [rowKeyA, rowKeyA], 'and seals the done value for the same row');
+  keysSeen.open.length = 0;
+  await s.prune(NOW);
+  assert.deepEqual(keysSeen.open, [rowKeyA], 'prune opens each row at its own key');
+});
+
+test('B1 a salt row that FAILS AUTHENTICATION is replaced by one new salt, counted as store-reset, and claims resume under it', async () => {
+  const w = world();
+  w.saltCorrupt.on = true;
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimArgs('env-1')), 'won');
+  assert.deepEqual(s.takeCounts(), { 'store-reset': 1 }, 'never silent');
+  assert.ok(w.saltRaw.v && !same(w.saltRaw.v, SALT_A), 'a new salt is stored');
+  const fresh = w.saltRaw.v!;
+  assert.ok(w.rows.has(`${claimPrefix(OWNER_A, fresh)}${claimKeyHex(fresh, PASS, NONCE)}`), 'the claim sits under the new salt');
+  assert.equal(await s.claim(claimArgs('env-1')), 'busy', 'and the store works');
+  assert.deepEqual(s.takeCounts(), {}, 'counted once');
+});
+
+test('B2 an ENGINE fault or a locked key while loading the salt is a FAULT: the claim throws and nothing is reset', async () => {
+  const w = world();
+  w.fail.saltLoad = true;
+  let replaceCalls = 0;
+  w.ports.salt.replaceCorrupt = async (f) => {
+    replaceCalls++;
+    w.saltRaw.v = f.slice();
+    return true; // a PERMISSIVE port: if the module ever asked, the salt WOULD be replaced
+  };
+  const s = storeOf(w);
+  await assert.rejects(s.claim(claimArgs('env-1')), /crypto engine unavailable/);
+  assert.equal(replaceCalls, 0, 'the module never asks to replace a salt on a plain fault');
+  assert.ok(same(w.saltRaw.v!, SALT_A), 'the salt is untouched');
+  assert.deepEqual(s.takeCounts(), {}, 'no reset was counted');
+  w.fail.saltLoad = false;
+  assert.equal(await s.claim(claimArgs('env-1')), 'won', 'once the engine is back the ORIGINAL salt is read and used');
+  assert.ok(w.rows.has(rowKeyA));
+});
+
+test('B3 two tabs meet one corrupt salt: exactly one replaces it, the other takes the winner\'s, and both claim under the SAME salt', async () => {
+  const w = world();
+  w.saltCorrupt.on = true;
+  const a = storeOf(w);
+  const b = storeOf(w);
+  const answers = await Promise.all([a.claim(claimArgs('e1')), b.claim(claimArgs('e2'))]);
+  assert.deepEqual(answers.slice().sort(), ['busy', 'won'], 'one salt, one row, one winner');
+  assert.equal(w.rows.size, 1);
+  const total = (a.takeCounts()['store-reset'] ?? 0) + (b.takeCounts()['store-reset'] ?? 0);
+  assert.equal(total, 1, 'exactly one reset is counted: the loser of the race did not reset');
+});
+
+test('B4 a replace that loses and then meets a corrupt salt AGAIN is a fault, not a loop', async () => {
+  const w = world();
+  w.saltCorrupt.on = true;
+  w.ports.salt.replaceCorrupt = async () => false; // another tab "replaced" it, but what is there still does not authenticate
+  const s = storeOf(w);
+  await assert.rejects(s.claim(claimArgs('env-1')), /does not authenticate/);
+  assert.deepEqual(s.takeCounts(), {});
+});
+
+// ---- what is stored -----------------------------------------------------------------------------------------------------------------------------
+
+test('N1 nothing identifying is stored: no pass id, nonce or envelope appears in any key or value, every key is under the tag, every value is sealed', async () => {
+  const w = world();
+  const s = storeOf(w);
+  const envs = ['envelope-alpha.nonce-1', 'envelope-beta.nonce-2'];
+  for (let i = 0; i < 2; i++) await s.claim(claimArgs(envs[i], { passId: bytes(0x10 * (i + 1), 16), nonce: bytes(0x60 + i, 16) }));
+  const dump = JSON.stringify([...w.rows.entries()]);
+  for (const b of [bytes(0x10, 16), bytes(0x20, 16), bytes(0x60, 16), bytes(0x61, 16)]) assert.ok(!dump.includes(hex(b)), `the bytes ${hex(b)} are not stored`);
+  for (const e of envs) assert.ok(!dump.includes(e), `the envelope identity ${e} is not stored in the clear`);
+  assert.ok(!dump.includes('pending') && !dump.includes('leaseUntil'), 'the record fields are inside the seal');
+  for (const [k, v] of w.rows) {
+    assert.match(k, new RegExp(`^${claimPrefix(OWNER_A, SALT_A)}[0-9a-f]{64}$`));
+    assert.deepEqual(Object.keys(v as object).sort(), ['ct', 'iv']);
+  }
+});
+
+test('N2 two owners on one table: the same (pass id, nonce) gives another key and another range, and each owner counts only its own', async () => {
+  const shared = new Map<string, unknown>();
+  const a = world(SALT_A, shared);
+  const b = world(SALT_B, shared, { v: SALT_B.slice() }, makeSealer(), OWNER_B);
+  assert.equal(await storeOf(a).claim(claimArgs('e')), 'won');
+  assert.equal(await storeOf(b).claim(claimArgs('e')), 'won', 'B claims what A already holds: no A state is visible to B');
+  assert.equal(shared.size, 2);
+  assert.ok(shared.has(`${claimPrefix(OWNER_A, SALT_A)}${K_A}`) && shared.has(`${claimPrefix(OWNER_B, SALT_B)}${K_B}`));
+  assert.equal(await a.ports.rows.count(claimPrefix(OWNER_A, SALT_A)), 1);
+  assert.equal(await a.ports.rows.count(claimPrefix(OWNER_B, SALT_B)), 1);
+  assert.notEqual(claimTagHex(SALT_A), claimTagHex(SALT_B));
+  const capped = storeOf(a, { cap: 2 });
+  assert.equal(await capped.claim(claimArgs('e', { nonce: bytes(5, 16) })), 'won', 'A holds 1, B holds 1, the table holds 2: A\'s cap of 2 counts A\'s rows only, so this fits');
+  await assert.rejects(capped.claim(claimArgs('e', { nonce: bytes(6, 16) })), /full of live records/, 'A now holds 2 of its own: full');
+});
+
+// ---- the module is pure, dark, and out of every export -----------------------------------------------------------------------------------------
+
+const code = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
+const moduleSrc = (): string => code(readFileSync(join(REPO, 'src/lib/sync/gate-claim-store.ts'), 'utf8'));
+
+test('D1 pure: no clock, no randomness, no storage, no network, no environment, no console; it imports only three noble modules', () => {
+  const src = moduleSrc();
+  for (const bad of [/\bDate\b/, /Math\.random/, /\bcrypto\b/, /\bindexedDB\b/, /\blocalStorage\b/, /\bsessionStorage\b/, /\bfetch\b/, /\bprocess\b/, /\bwindow\b/, /\bdocument\b/, /\bconsole\b/, /\bsetTimeout\b/, /\bsetInterval\b/]) {
+    assert.doesNotMatch(src, bad, String(bad));
+  }
+  const imports = [...src.matchAll(/^import .* from '([^']+)'/gm)].map((m) => m[1]).sort();
+  assert.deepEqual(imports, ['@noble/hashes/hmac.js', '@noble/hashes/sha2.js', '@noble/hashes/utils.js']);
+});
+
+function walk(dir: string, out: string[]): void {
+  for (const n of readdirSync(dir)) {
+    if (n === 'node_modules' || n === '.next' || n.startsWith('.')) continue;
+    const full = join(dir, n);
+    if (statSync(full).isDirectory()) walk(full, out);
+    else if (/\.(ts|tsx|js|jsx|mjs)$/.test(n)) out.push(full);
+  }
+}
+const shipped = (): string[] => {
+  const files: string[] = [];
+  for (const r of ['src', 'app']) walk(join(REPO, r), files);
+  return files.filter((f) => !/\.test\.(ts|tsx|js|jsx|mjs)$/.test(f)).map((f) => f.slice(REPO.length + 1));
+};
+
+test('D2 dark in this slice: no shipped file imports the claim store (slice RS-3 wires it, and that edit names this pin)', () => {
+  const users = shipped().filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && /gate-claim-store/.test(readFileSync(join(REPO, f), 'utf8')));
+  assert.deepEqual(users, []);
+});
+
+test('D3 no export, backup or vault path names the claim rows or the claim module: a claim row cannot ride a backup', () => {
+  for (const f of ['src/lib/identity/client-store.ts', 'src/components/export/VaultExportDialog.tsx', 'src/lib/sync/vault.ts']) {
+    const t = code(readFileSync(join(REPO, f), 'utf8'));
+    assert.doesNotMatch(t, /gate-claim/, `${f} does not name the claim module`);
+    assert.doesNotMatch(t, /['"`]gc:/, `${f} does not name the gc: row prefix`);
+  }
+});
+
+test('D4 the constants are what the plan says', () => {
+  assert.equal(CLAIM_CAP, 100_000);
+  assert.equal(CLAIM_LEASE_MS, 300_000);
+  assert.equal(CLAIM_MAX_ATTEMPTS, 5);
+  assert.equal(CLAIM_PRUNE_BUDGET, 2_000);
+});
