@@ -1,0 +1,28 @@
+{
+  "_doc": "Every test the QA gate may skip, by (file, exact title, exact count). scripts/qa-test-gate.mjs fails the gate on any other skip or todo, on a count that differs either way (a skip that went away means: drain its entry), and on an entry past its expiry.",
+  "allowlisted_skips": [
+    {
+      "file": "src/lib/crypto/beacon-prover.test.ts",
+      "skips": [
+        { "title": "SECRETS: a failure INSIDE the prover (corrupt wasm or zkey) surfaces as ProverRefused(\"prove-failed\"): fixed message, no cause, no secret anywhere in the error", "count": 1 },
+        { "title": "SECRETS: a successful buildDeposit writes NOTHING to the console or stdout/stderr (a circuit log() would print signals there)", "count": 1 },
+        { "title": "SECRETS: the serialized body contains none of x (decimal/hex) or the one-time seed, for A and B", "count": 1 },
+        { "title": "buildDeposit: a counterpart key the prover must refuse never reaches the proof", "count": 1 },
+        { "title": "buildDeposit: the body is EXACTLY serializeDeposit(parseDeposit(body)) with only {proof, publicSignals}", "count": 1 },
+        { "title": "buildDeposit: the proof VERIFIES under the throwaway vkey (real snarkjs)", "count": 1 }
+      ],
+      "owner": "repo owner",
+      "reason": "These 6 need prover files (slotbind.wasm + zkey) that are not in the repo. The repo owner keeps them out for now; renew or remove this entry at expiry. Local full runs with the files execute all 6.",
+      "expires": "2027-03-31"
+    },
+    {
+      "file": "src/lib/sync/event-presence-freeze.test.ts",
+      "skips": [
+        { "title": "FREEZE-15 a frozen contact is absent both ways for event presence: nothing is sealed to them, and their presence is dropped on arrival before any screen", "count": 1 }
+      ],
+      "owner": "repo owner (FREEZE-15 placeholder)",
+      "reason": "Registered placeholder: event presence v1 has no code on dev to attach it to, and event presence cannot ship without it. The entry goes when that code lands.",
+      "expires": "2027-01-31"
+    }
+  ]
+}

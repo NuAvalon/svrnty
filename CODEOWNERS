@@ -84,3 +84,9 @@
 /.github/                     @palberts22
 /CODEOWNERS                   @palberts22
 /src/components/biometric/    @palberts22
+
+# QA gate escape hatches and the beacon verifier: the quarantine and the skip allowlist, and the
+# throwaway fixtures with their SHA256SUMS (plus the server-side verifier itself), need code-owner
+# review, so a PR can't widen an exception, or change a fixture and its sum together, unreviewed.
+/qa/                              @palberts22
+/infra/svrnty/beacon-verifier/    @palberts22
