@@ -12,8 +12,8 @@
         { "title": "buildDeposit: the proof VERIFIES under the throwaway vkey (real snarkjs)", "count": 1 }
       ],
       "owner": "repo owner",
-      "reason": "These 6 need prover files (slotbind.wasm + zkey) that are not in the repo. How CI obtains them is the repo owner's decision; the fixture step and the removal of this entry land in the same commit. Until then local full runs with the files execute all 6.",
-      "expires": "2026-12-31"
+      "reason": "These 6 need prover files (slotbind.wasm + zkey) that are not in the repo. The repo owner keeps them out for now; renew or remove this entry at expiry. Local full runs with the files execute all 6.",
+      "expires": "2027-03-31"
     },
     {
       "file": "src/lib/sync/event-presence-freeze.test.ts",
