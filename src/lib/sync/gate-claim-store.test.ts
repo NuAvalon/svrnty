@@ -740,13 +740,13 @@ const shipped = (): string[] => {
   return files.filter((f) => !/\.test\.(ts|tsx|js|jsx|mjs)$/.test(f)).map((f) => f.slice(REPO.length + 1));
 };
 
-test('D2 dark in this slice: no shipped file imports the claim store (slice RS-3 wires it, and that edit names this pin)', () => {
+test('D2 dark: the ONE shipped importer of the claim store is client-store.ts, the glue (slice RS-2a-2; slice RS-3 wires the session and edits this pin)', () => {
   const users = shipped().filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && /gate-claim-store/.test(readFileSync(join(REPO, f), 'utf8')));
-  assert.deepEqual(users, []);
+  assert.deepEqual(users, ['src/lib/identity/client-store.ts']);
 });
 
-test('D3 no export, backup or vault path names the claim rows or the claim module: a claim row cannot ride a backup', () => {
-  for (const f of ['src/lib/identity/client-store.ts', 'src/components/export/VaultExportDialog.tsx', 'src/lib/sync/vault.ts']) {
+test('D3 no export, backup or vault path names the claim rows or the claim module: a claim row cannot ride a backup (client-store.ts holds the glue since RS-2a-2, so the export FUNCTIONS in it are pinned by gate-claim-glue.test.ts G17, and the closed call lists by export-excludes-sealed-rows X1-X4)', () => {
+  for (const f of ['src/components/export/VaultExportDialog.tsx', 'src/lib/sync/vault.ts']) {
     const t = code(readFileSync(join(REPO, f), 'utf8'));
     assert.doesNotMatch(t, /gate-claim/, `${f} does not name the claim module`);
     assert.doesNotMatch(t, /['"`]gc:/, `${f} does not name the gc: row prefix`);

@@ -26,6 +26,7 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { admitContact } from '../trust/admit-contact';
+import { createGateClaimStore, ClaimSaltCorrupt, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed } from '../trust/beacon-confirmed';
@@ -3786,12 +3787,12 @@ export async function removeGateArrival(ownerFp: string, peerFp: string): Promis
 //    transaction; the row is compared by its JSON (no top-level enc_version), and `expected` is built in the same property order as the put.
 //  - the sealer is the same AAD-bound AES path as the records above, keyed by the session key. A locked session THROWS (the store then cannot read or
 //    write, and the latch reads 'removed'); a stored blob that does not open is an error, never "absent".
-// Rows are `beacon_pair:<owner>:<pairId>` and `beacon_latch:<owner>:<pairId>:<kind>`; nothing else in this file enumerates the settings store.
-async function txKeysWithPrefix(storeName: string, prefix: string): Promise<string[]> {
+// Rows are `beacon_pair:<owner>:<pairId>` and `beacon_latch:<owner>:<pairId>:<kind>`; nothing else in this file enumerates the settings store EXCEPT the gate-claim rows (gc:<owner>:<tag>:), which are read by the same bounded key range and never by a whole-store read.
+async function txKeysWithPrefix(storeName: string, prefix: string, limit?: number): Promise<string[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(storeName, 'readonly');
-    const request = tx.objectStore(storeName).getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    const request = tx.objectStore(storeName).getAllKeys(IDBKeyRange.bound(prefix, `${prefix}\uffff`), limit);
     request.onsuccess = () => resolve((request.result as IDBValidKey[]).filter((k): k is string => typeof k === 'string'));
     request.onerror = () => reject(request.error);
     tx.oncomplete = () => db.close();
@@ -3839,3 +3840,209 @@ export function createBeaconPorts(ownerFingerprint: string): { store: BeaconStor
   const sealer = beaconSessionSealer(ownerFingerprint);
   return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint) };
 }
+
+
+// ── The persisted replay store for the v2 gate (gate claims) ─────────────────────────────────────────────────────────────────────────────────────────────────
+// The pure state machine is ../sync/gate-claim-store.ts; this is the glue to the app's IndexedDB, beside the beacon glue and for the same reason: the primitives it needs (the session
+// key, openDB, the transaction helpers) are private to this file. DARK: nothing outside tests calls getGateClaimStore.
+//  - Rows are `settings` rows { key: 'gc:<owner>:<tag>:<K>', value: <JSON of { iv, ciphertext, enc_version }> }: NO new object store, so NO database version bump. The salt is ONE sealed
+//    row `gc_salt:<owner>`, outside every owner range. NEITHER is in OWNER_SEALED_SETTINGS or in any export, backup or vault: they are a cache of replay protection, not owner records.
+//  - A row is sealed under the session key with the ROW KEY as the record id (AAD) and the owner as the AAD owner: a value moved to another key, or another owner's row, does not open.
+//  - open() answers null (CORRUPT) ONLY for a row that does not parse, has the wrong shape, has invalid base64, or fails AES-GCM authentication (OperationError). A locked session or any
+//    other failure THROWS: a fault, never corrupt, so nothing is deleted or reset on it.
+//  - BUFFER OWNERSHIP: the module zeroes the salt buffers it holds. So load() returns a FRESH buffer on every call (fromBase64 allocates), create()/rotateIfEmpty()/replaceCorrupt() only
+//    READ the buffers they are handed (toBase64 copies), and a row read from IndexedDB is a fresh structured clone that is never mutated.
+//  - Lock = UNLOAD: onSessionLock drops every cached store (its salt is zeroed); the rows stay sealed on disk and the next getGateClaimStore reads them again.
+const GATE_CLAIM_SALT_PREFIX = 'gc_salt:';
+const gateClaimSaltKey = (owner: string): string => `${GATE_CLAIM_SALT_PREFIX}${owner}`;
+const GATE_CLAIM_SALT_RECORD_ID = 'gate-claim-salt:v1';
+const gateClaimRecordId = (rowKey: string): string => `gate-claim:${rowKey}`;
+
+async function txCountPrefix(storeName: string, prefix: string): Promise<number> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const request = tx.objectStore(storeName).count(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+    tx.oncomplete = () => db.close();
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+  });
+}
+
+/** ONE transaction: write `ops` only if NO row exists under `prefix` AND `expect` still holds. The decision is made in request callbacks (no awaited non-IndexedDB promise), like commitIfUnchanged. */
+export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[]): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    let refused = false;
+    let firstError: unknown = null;
+    let waiting = 2;
+    const decide = () => {
+      if (--waiting > 0) return;
+      if (refused) { tx.abort(); return; } // nothing has been written; onabort resolves false
+      for (const op of ops) {
+        const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
+        req.onerror = () => { firstError = firstError ?? req.error; };
+      }
+    };
+    const count = store.count(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    count.onsuccess = () => { if (count.result !== 0) refused = true; decide(); };
+    count.onerror = () => { firstError = firstError ?? count.error; };
+    const held = store.get(expect.key);
+    held.onsuccess = () => { if (!sameStoredRow((held.result ?? null) as StoredRow, expect.expected)) refused = true; decide(); };
+    held.onerror = () => { firstError = firstError ?? held.error; };
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onabort = () => {
+      db.close();
+      if (refused && firstError === null) resolve(false);
+      else reject(firstError ?? tx.error ?? new Error('transaction aborted'));
+    };
+    tx.onerror = () => { firstError = firstError ?? tx.error; };
+  });
+}
+
+/** ONE transaction: delete every row under `prefix` and the one row `key`. */
+async function txDeleteRangeAndKey(prefix: string, key: string): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+    store.delete(key);
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+  });
+}
+
+async function sealGateClaimRow(recordId: string, ownerFingerprint: string, rowKey: string, value: unknown): Promise<{ key: string; value: string }> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store a replay record unencrypted (fail-closed)');
+  return { key: rowKey, value: JSON.stringify(await encryptContactRecord(_sessionKey, recordId, ownerFingerprint, value)) };
+}
+
+/** The opened value, or null when the row is CORRUPT (see above). A locked session and every other failure THROW. */
+async function openGateClaimRow(recordId: string, ownerFingerprint: string, raw: unknown): Promise<unknown | null> {
+  const key = _sessionKey;
+  if (!key) throw new Error('Session locked — the replay store cannot be read');
+  const row = raw as { value?: unknown } | null;
+  if (!row || typeof row.value !== 'string') return null;
+  let payload: { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null;
+  try {
+    payload = JSON.parse(row.value);
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') return null;
+  try {
+    return await decryptContactRecord<unknown>(key, recordId, ownerFingerprint, { iv: payload.iv, ciphertext: payload.ciphertext, enc_version: payload.enc_version });
+  } catch (e) {
+    const name = (e as { name?: string } | null)?.name;
+    if (name === 'OperationError' || name === 'InvalidCharacterError' || e instanceof SyntaxError) return null;
+    throw e;
+  }
+}
+
+function gateClaimRows(): ClaimRows {
+  return {
+    async add(key, sealed) {
+      const row = sealed as { key?: unknown } | null;
+      if (!row || row.key !== key) throw new Error('replay row: the sealed value is not for this key');
+      return txAdd('settings', row);
+    },
+    async get(key) {
+      return (await txGet<Record<string, unknown>>('settings', key)) ?? null;
+    },
+    async cas(key, expected, next) {
+      return commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', value: next }]);
+    },
+    async remove(key, expected) {
+      return commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', delete: key }]);
+    },
+    count: (prefix) => txCountPrefix('settings', prefix),
+    keys: (prefix, limit) => txKeysWithPrefix('settings', prefix, limit),
+  };
+}
+
+/** Exported ONLY so the salt port's buffer-ownership contract can be tested on the port itself (the module never reuses a port, so it cannot be seen from outside): nothing else calls it. */
+export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
+  const saltKey = gateClaimSaltKey(ownerFingerprint);
+  let failing: StoredRow = null; // the raw row the LAST load() rejected: the compare token of replaceCorrupt
+  const decode = async (row: unknown): Promise<Uint8Array | null> => {
+    const v = (await openGateClaimRow(GATE_CLAIM_SALT_RECORD_ID, ownerFingerprint, row)) as { s?: unknown } | null;
+    if (!v || typeof v.s !== 'string') return null;
+    let bytes: Uint8Array;
+    try {
+      bytes = fromBase64(v.s); // a NEW buffer on every call
+    } catch {
+      return null;
+    }
+    return bytes.length === 32 ? bytes : null;
+  };
+  const sealSalt = (salt: Uint8Array) => sealGateClaimRow(GATE_CLAIM_SALT_RECORD_ID, ownerFingerprint, saltKey, { s: toBase64(salt) });
+  return {
+    async load() {
+      const row = await txGet<Record<string, unknown>>('settings', saltKey);
+      if (!row) return null;
+      const bytes = await decode(row);
+      if (bytes === null) {
+        failing = row;
+        throw new ClaimSaltCorrupt();
+      }
+      return bytes;
+    },
+    async replaceCorrupt(fresh) {
+      const token = failing;
+      failing = null;
+      if (!token) return false;
+      return commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token }], [{ store: 'settings', value: await sealSalt(fresh) }]);
+    },
+    async create(salt) {
+      return (await txAdd('settings', await sealSalt(salt))) === 'added';
+    },
+    async rotateIfEmpty(prefix, expected, next) {
+      const held = await txGet<Record<string, unknown>>('settings', saltKey);
+      if (!held) return false;
+      const current = await decode(held);
+      if (current === null || current.length !== expected.length || !current.every((b, i) => b === expected[i])) return false;
+      return commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: await sealSalt(next) }]);
+    },
+    async purge(prefix) {
+      await txDeleteRangeAndKey(prefix, saltKey);
+    },
+  };
+}
+
+const _gateClaimStores = new Map<string, GateClaimStore>();
+
+/** The replay store of one owner for this unlock. DARK: nothing calls it yet. A non-canonical owner THROWS (it is never registered). `cap` is the store's row cap (default 100,000); only the FIRST call for an owner in an unlock creates the store. */
+export function getGateClaimStore(ownerFingerprint: string, opts: { cap?: number } = {}): GateClaimStore {
+  let store = _gateClaimStores.get(ownerFingerprint);
+  if (!store) {
+    store = createGateClaimStore({
+      owner: ownerFingerprint,
+      rows: gateClaimRows(),
+      salt: gateClaimSalt(ownerFingerprint),
+      seal: (value, rowKey) => sealGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, rowKey, value),
+      open: (raw, rowKey) => openGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, raw),
+      now: () => Date.now(),
+      random: (n) => crypto.getRandomValues(new Uint8Array(n)),
+      ...(opts.cap === undefined ? {} : { cap: opts.cap }),
+    });
+    _gateClaimStores.set(ownerFingerprint, store);
+  }
+  return store;
+}
+
+/**
+ * Delete this owner's claim rows and salt. Run it BEFORE the session is re-keyed: the OLD key must still open the salt, so nothing is orphaned and nothing is guessed. Replay protection
+ * restarts afterwards; if the re-key then fails the key is unchanged and the next claim simply makes a fresh salt (harmless).
+ */
+export async function purgeGateClaims(ownerFingerprint: string): Promise<void> {
+  await getGateClaimStore(ownerFingerprint).purge();
+  _gateClaimStores.delete(ownerFingerprint);
+}
+
+onSessionLock(() => {
+  for (const store of _gateClaimStores.values()) store.unload();
+  _gateClaimStores.clear();
+});

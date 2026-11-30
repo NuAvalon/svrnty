@@ -12,7 +12,7 @@ import { openWithPassword, LEGACY_PASSWORD_METHOD_NOTICE } from '@/lib/crypto/pa
 import { restoreWritesOf } from '@/lib/identity/restore-writes';
 import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartway, RestoreStoppedNothingSaved, RestoreMayHaveSaved, RESTORE_MESSAGES, contactsReportLines } from '@/lib/identity/restore-errors';
 import type { SovereignBackup } from '@/lib/identity/client-store';
-import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, loadKey, storeKey, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
+import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, purgeGateClaims, loadKey, storeKey, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
 import { frontendFailureMessage } from './soverentity-frontend-copy';
@@ -488,6 +488,8 @@ export function SoverentityFrontend({
       const existing = await loadKey(fp);
       if (!existing) { setPassphraseError('No keys found for this identity'); return; }
       const pq = await loadPQKeys(fp);
+      // The replay store's rows and salt are sealed under the OLD session key: delete them while it still opens them, so a re-key orphans nothing (a failure after this only restarts replay protection).
+      await purgeGateClaims(fp);
       await initSessionKey(newPassphrase);
       await storeKey(fp, existing.privateKey, existing.passphrase);
       if (pq) {
