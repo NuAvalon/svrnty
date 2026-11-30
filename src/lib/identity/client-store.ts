@@ -1344,6 +1344,8 @@ function gatePassesSettingKey(ownerFingerprint: string): string {
   return `gate_passes:${ownerFingerprint}`;
 }
 
+const GATE_SEQ_MAX = 0xffffffff; // 2^32-1
+
 export interface IssuedGatePass {
   /** The owner's label for the pair: 16 random bytes as 32 lowercase hex characters. Unique in the book. */
   passId: string;
@@ -1351,9 +1353,17 @@ export interface IssuedGatePass {
   pass: string;
   /** Who it was issued to (their fingerprint). Never leaves this record. */
   peer: string;
+  /** The issue sequence this pass was sent with, 0..2^32-1: carried in the signed pass payload so the person never lowers a pass (see nextGatePassSeq). Not secret. */
+  seq: number;
 }
 
-/** The strict reader of the record. Exact fields, exact widths, lower-case hex, unique ids; anything else is null (the record is then UNREADABLE, never partly used). */
+/** The sealed record: the passes, and ONE high-water mark for the whole book (the last sequence issued). It names nobody, so it is not a tombstone, and a remove never touches it. */
+export interface GateBook {
+  hwm: number;
+  passes: IssuedGatePass[];
+}
+
+/** The strict reader of the record. Exact fields, exact widths, lower-case hex, an integer sequence in 0..2^32-1, unique ids; anything else is null (the record is then UNREADABLE, never partly used). */
 export function parseGatePasses(x: unknown): IssuedGatePass[] | null {
   if (!Array.isArray(x)) return null;
   const out: IssuedGatePass[] = [];
@@ -1361,27 +1371,55 @@ export function parseGatePasses(x: unknown): IssuedGatePass[] | null {
   for (const e of x as unknown[]) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
     const r = e as Record<string, unknown>;
-    if (Object.keys(r).length !== 3) return null;
-    const { passId, pass, peer } = r;
+    if (Object.keys(r).length !== 4) return null;
+    const { passId, pass, peer, seq } = r;
     if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
     if (typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
     if (typeof peer !== 'string' || peer.length === 0) return null;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0 || seq > GATE_SEQ_MAX) return null;
     if (seen.has(passId)) return null;
     seen.add(passId);
-    out.push({ passId, pass, peer });
+    out.push({ passId, pass, peer, seq });
   }
   return out;
 }
 
-async function sealGatePasses(ownerFingerprint: string, list: IssuedGatePass[]): Promise<unknown> {
-  if (!_sessionKey) throw new Error('Session locked — refusing to store the pass book unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, GATE_PASSES_RECORD_ID, ownerFingerprint, list);
+/** The strict reader of the whole record: exactly {hwm, passes}; hwm an integer 0..2^32-1 that is not below any entry's seq; the passes as parseGatePasses reads them. Anything else is null. */
+export function parseGateBook(x: unknown): GateBook | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const r = x as Record<string, unknown>;
+  if (Object.keys(r).length !== 2) return null;
+  const { hwm, passes } = r;
+  if (typeof hwm !== 'number' || !Number.isInteger(hwm) || hwm < 0 || hwm > GATE_SEQ_MAX) return null;
+  const list = parseGatePasses(passes);
+  if (!list) return null;
+  if (list.some((e) => e.seq > hwm)) return null;
+  return { hwm, passes: list };
 }
 
-export const readIssuedGatePasses = (ownerFingerprint: string): Promise<SealedRead<IssuedGatePass[]>> => readSealed(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGatePasses);
+async function sealGatePasses(ownerFingerprint: string, book: GateBook): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the pass book unencrypted (fail-closed)');
+  return encryptContactRecord(_sessionKey, GATE_PASSES_RECORD_ID, ownerFingerprint, book);
+}
 
-const updateGatePasses = (ownerFingerprint: string): Update<IssuedGatePass[]> =>
-  updateSealed<IssuedGatePass[]>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGatePasses, (v) => sealGatePasses(ownerFingerprint, v));
+const readGateBook = (ownerFingerprint: string): Promise<SealedRead<GateBook>> => readSealed(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook);
+
+/** The passes of the record (not the high-water mark). Absent / unreadable as the record is. */
+export async function readIssuedGatePasses(ownerFingerprint: string): Promise<SealedRead<IssuedGatePass[]>> {
+  const r = await readGateBook(ownerFingerprint);
+  return r.state === 'ok' ? { state: 'ok', value: r.value.passes } : r;
+}
+
+/** The high-water mark: the last sequence this owner issued, 0 for a book never written. Locked or an unreadable record THROWS (never taken for 0). */
+export async function readGateHighWater(ownerFingerprint: string): Promise<number> {
+  requireUnlockedBook();
+  const r = await readGateBook(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
+  return r.state === 'absent' ? 0 : r.value.hwm;
+}
+
+const updateGatePasses = (ownerFingerprint: string): Update<GateBook> =>
+  updateSealed<GateBook>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook, (v) => sealGatePasses(ownerFingerprint, v));
 
 function requireUnlockedBook(): void {
   if (!_sessionKey) throw new Error('Session locked — refusing to touch the pass book. Call initSessionKey() first.');
@@ -1409,27 +1447,44 @@ export async function listLiveGatePasses(ownerFingerprint: string): Promise<Arra
   return r.value.map((e) => ({ passId: e.passId, pass: hexToBytes(e.pass) }));
 }
 
-/** The shared body of issuing a pass. PRIVATE: the optional id source is a test seam and must never be reachable from the shipped entry point. */
-async function issueGatePassWith(ownerFingerprint: string, peerFingerprint: string, idSource?: () => Uint8Array): Promise<{ passId: string }> {
+/**
+ * The next issue sequence: max(the book's high-water mark + 1, unix seconds now), at most 2^32-1. ONE counter for the whole book, so a person removed and re-admitted (in the same
+ * second, or after the clock was set back, or after it was once set forward) still lands above everything issued before, and nothing per person is remembered. Throws when the mark is
+ * already the cap (no next value). The only residual is the cap itself.
+ */
+function nextGatePassSeq(hwm: number, nowSeconds: number): number {
+  if (hwm >= GATE_SEQ_MAX) throw new Error('the pass sequence is exhausted; nothing was written');
+  return Math.min(Math.max(hwm + 1, Math.floor(nowSeconds)), GATE_SEQ_MAX);
+}
+const realNowSeconds = (): number => Math.floor(Date.now() / 1000);
+
+/** The shared body of issuing a pass. PRIVATE: the optional id source and clock are test seams and must never be reachable from the shipped entry point. */
+async function issueGatePassWith(ownerFingerprint: string, peerFingerprint: string, idSource?: () => Uint8Array, nowSeconds?: number): Promise<{ passId: string; seq: number }> {
   requireUnlockedBook();
   if (typeof peerFingerprint !== 'string' || peerFingerprint.length === 0) throw new Error('a pass is issued to a person: the fingerprint is required');
   const pass = bytesToHex(newGatePass());
   return updateGatePasses(ownerFingerprint)((held) => {
     if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
-    const list = held.state === 'ok' ? held.value : [];
+    const list = held.state === 'ok' ? held.value.passes : [];
     const passId = freshPassId(new Set(list.map((e) => e.passId)), idSource);
-    return { write: [...list, { passId, pass, peer: peerFingerprint }], result: { passId } };
+    const seq = nextGatePassSeq(held.state === 'ok' ? held.value.hwm : 0, nowSeconds ?? realNowSeconds());
+    return { write: { hwm: seq, passes: [...list, { passId, pass, peer: peerFingerprint, seq }] }, result: { passId, seq } };
   });
 }
 
-/** Issue a fresh pass to one person. The new id is a fresh random value drawn INSIDE the compare-and-swap and checked against the book, so it can never repeat. */
-export async function issueGatePass(ownerFingerprint: string, peerFingerprint: string): Promise<{ passId: string }> {
+/** Issue a fresh pass to one person. The new id is a fresh random value drawn INSIDE the compare-and-swap and checked against the book, so it can never repeat; the sequence is the next of the book's one counter (nextGatePassSeq). */
+export async function issueGatePass(ownerFingerprint: string, peerFingerprint: string): Promise<{ passId: string; seq: number }> {
   return issueGatePassWith(ownerFingerprint, peerFingerprint);
 }
 
 /** TESTS ONLY: issue with a chosen source of ids, to exercise the repeat and the stuck-source cases. No shipped file may reference this (a test pins it). */
-export async function _issueGatePassWithIdSourceForTests(ownerFingerprint: string, peerFingerprint: string, idSource: () => Uint8Array): Promise<{ passId: string }> {
+export async function _issueGatePassWithIdSourceForTests(ownerFingerprint: string, peerFingerprint: string, idSource: () => Uint8Array): Promise<{ passId: string; seq: number }> {
   return issueGatePassWith(ownerFingerprint, peerFingerprint, idSource);
+}
+
+/** TESTS ONLY: issue at a chosen clock (unix seconds), to exercise the time floor, the backwards clock and the cap. No shipped file may reference this (a test pins it). */
+export async function _issueGatePassWithClockForTests(ownerFingerprint: string, peerFingerprint: string, nowSeconds: number): Promise<{ passId: string; seq: number }> {
+  return issueGatePassWith(ownerFingerprint, peerFingerprint, undefined, nowSeconds);
 }
 
 /** A block: take out every pass issued to one person. Returns how many were removed. One update. */
@@ -1438,31 +1493,45 @@ export async function removeGatePassesOfPeer(ownerFingerprint: string, peerFinge
   return updateGatePasses(ownerFingerprint)((held) => {
     if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
     if (held.state === 'absent') return { result: 0 };
-    const kept = held.value.filter((e) => e.peer !== peerFingerprint);
-    const removed = held.value.length - kept.length;
-    return removed === 0 ? { result: 0 } : { write: kept, result: removed };
+    const kept = held.value.passes.filter((e) => e.peer !== peerFingerprint);
+    const removed = held.value.passes.length - kept.length;
+    return removed === 0 ? { result: 0 } : { write: { hwm: held.value.hwm, passes: kept }, result: removed };
   });
 }
 
 /**
- * Re-issue EVERYTHING in one update: every person who held any pass gets exactly ONE fresh pass with a fresh id, and every old pass and id is gone in the same commit. The caller
- * (a phrase restore) then tells each person. Returns the new {person, id} list. An empty book writes nothing.
+ * Re-issue EVERYTHING in one update: every person who held any pass gets exactly ONE fresh pass with a fresh id, and EVERY one of them gets the SAME sequence S, the next of the book's
+ * one counter (nextGatePassSeq), with the mark set to S. One shared value, because a spread of values (one more for each person) would let each person read their rank off their
+ * sequence, and so the size of the contact book. A receiver compares sequences only within its own pair, S is above the old mark and so above anything any person held, and the next
+ * issue is at least S + 1. The cap is checked once, up front, so the call cannot run out part-way: it throws and writes nothing. Every old pass and id is gone in the same commit. The
+ * caller (a phrase restore) then tells each person. Returns the new {person, id, seq} list. An empty book writes nothing.
  */
-export async function replaceAllGatePasses(ownerFingerprint: string): Promise<Array<{ peer: string; passId: string }>> {
+async function replaceAllGatePassesWith(ownerFingerprint: string, nowSeconds?: number): Promise<Array<{ peer: string; passId: string; seq: number }>> {
   requireUnlockedBook();
+  const now = nowSeconds ?? realNowSeconds();
   return updateGatePasses(ownerFingerprint)((held) => {
     if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
-    if (held.state === 'absent' || held.value.length === 0) return { result: [] };
-    const taken = new Set(held.value.map((e) => e.passId)); // a new id is never an old one
-    const peers = [...new Set(held.value.map((e) => e.peer))];
+    if (held.state === 'absent' || held.value.passes.length === 0) return { result: [] };
+    const taken = new Set(held.value.passes.map((e) => e.passId)); // a new id is never an old one
+    const peers = [...new Set(held.value.passes.map((e) => e.peer))];
+    const seq = nextGatePassSeq(held.value.hwm, now);
     const fresh: IssuedGatePass[] = [];
     for (const peer of peers) {
       const passId = freshPassId(taken);
       taken.add(passId);
-      fresh.push({ passId, pass: bytesToHex(newGatePass()), peer });
+      fresh.push({ passId, pass: bytesToHex(newGatePass()), peer, seq });
     }
-    return { write: fresh, result: fresh.map((f) => ({ peer: f.peer, passId: f.passId })) };
+    return { write: { hwm: seq, passes: fresh }, result: fresh.map((f) => ({ peer: f.peer, passId: f.passId, seq: f.seq })) };
   });
+}
+
+export async function replaceAllGatePasses(ownerFingerprint: string): Promise<Array<{ peer: string; passId: string; seq: number }>> {
+  return replaceAllGatePassesWith(ownerFingerprint);
+}
+
+/** TESTS ONLY: re-issue everything at a chosen clock (unix seconds). No shipped file may reference this (a test pins it). */
+export async function _replaceAllGatePassesWithClockForTests(ownerFingerprint: string, nowSeconds: number): Promise<Array<{ peer: string; passId: string; seq: number }>> {
+  return replaceAllGatePassesWith(ownerFingerprint, nowSeconds);
 }
 
 /**

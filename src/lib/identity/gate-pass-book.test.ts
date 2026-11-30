@@ -24,9 +24,13 @@ import {
   listLiveGatePasses,
   issueGatePass,
   _issueGatePassWithIdSourceForTests,
+  _issueGatePassWithClockForTests,
+  _replaceAllGatePassesWithClockForTests,
   removeGatePassesOfPeer,
   replaceAllGatePasses,
   parseGatePasses,
+  parseGateBook,
+  readGateHighWater,
 } from '@/lib/identity/client-store';
 import { buildGatedPlaintext, decideGated } from '@/lib/crypto/gate-frame';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
@@ -171,7 +175,7 @@ test('H5 many writers at once: NO LOST UPDATE: every pass that was reported issu
   await unlocked();
   const o = owner();
   const settled = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => issueGatePass(o, peerOf(i))));
-  const won = settled.filter((r): r is PromiseFulfilledResult<{ passId: string }> => r.status === 'fulfilled').map((r) => r.value.passId);
+  const won = settled.filter((r): r is PromiseFulfilledResult<{ passId: string; seq: number }> => r.status === 'fulfilled').map((r) => r.value.passId);
   const lost = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
   const book = await listLiveGatePasses(o);
   assert.ok(won.length >= 1, 'at least one writer wins');
@@ -241,28 +245,41 @@ test('H8 strict reading: a record with a repeated id, a short pass, a bad id, an
   const id = 'a1'.repeat(16);
   const pass = 'b2'.repeat(32);
   const peer = peerOf(4);
-  const good = [{ passId: id, pass, peer }];
+  const good = [{ passId: id, pass, peer, seq: 7 }];
   assert.deepEqual(parseGatePasses(good), good, 'control: a well-formed record is accepted as it is');
   assert.deepEqual(parseGatePasses([]), [], 'an empty book is a book');
+  assert.deepEqual(parseGatePasses([{ ...good[0], seq: 0 }, { passId: 'c3'.repeat(16), pass, peer: peerOf(5), seq: 4294967295 }]), [{ ...good[0], seq: 0 }, { passId: 'c3'.repeat(16), pass, peer: peerOf(5), seq: 4294967295 }], 'both ends of the seq range are accepted');
   const bads: Array<[string, unknown]> = [
-    ['a repeated id', [good[0], { passId: id, pass: 'c3'.repeat(32), peer: peerOf(5) }]],
-    ['a short pass', [{ passId: id, pass: 'b2'.repeat(31), peer }]],
-    ['a long pass', [{ passId: id, pass: 'b2'.repeat(33), peer }]],
-    ['an id of the wrong size', [{ passId: 'a1'.repeat(15), pass, peer }]],
-    ['upper-case hex', [{ passId: id.toUpperCase(), pass, peer }]],
-    ['an extra field', [{ passId: id, pass, peer, blocked: true }]],
-    ['a missing field', [{ passId: id, pass }]],
-    ['not a list', { passId: id, pass, peer }],
+    ['a repeated id', [good[0], { passId: id, pass: 'c3'.repeat(32), peer: peerOf(5), seq: 7 }]],
+    ['a short pass', [{ passId: id, pass: 'b2'.repeat(31), peer, seq: 7 }]],
+    ['a long pass', [{ passId: id, pass: 'b2'.repeat(33), peer, seq: 7 }]],
+    ['an id of the wrong size', [{ passId: 'a1'.repeat(15), pass, peer, seq: 7 }]],
+    ['upper-case hex', [{ passId: id.toUpperCase(), pass, peer, seq: 7 }]],
+    ['an extra field', [{ passId: id, pass, peer, seq: 7, blocked: true }]],
+    ['a missing field', [{ passId: id, pass, seq: 7 }]],
+    ['not a list', { passId: id, pass, peer, seq: 7 }],
     ['a string', 'x'],
     ['null', null],
-    ['an empty person', [{ passId: id, pass, peer: '' }]],
-    ['a non-string person', [{ passId: id, pass, peer: 5 }]],
+    ['an empty person', [{ passId: id, pass, peer: '', seq: 7 }]],
+    ['a non-string person', [{ passId: id, pass, peer: 5, seq: 7 }]],
     ['a hole in the list', [good[0], null]],
+    ['no seq (the entry is the old 3-field shape)', [{ passId: id, pass, peer }]],
+    ['a negative seq', [{ passId: id, pass, peer, seq: -1 }]],
+    ['a fractional seq', [{ passId: id, pass, peer, seq: 1.5 }]],
+    ['a seq above 2^32-1', [{ passId: id, pass, peer, seq: 4294967296 }]],
+    ['a string seq', [{ passId: id, pass, peer, seq: '7' }]],
+    ['NaN as seq', [{ passId: id, pass, peer, seq: NaN }]],
+    ['Infinity as seq', [{ passId: id, pass, peer, seq: Infinity }]],
+    ['null as seq', [{ passId: id, pass, peer, seq: null }]],
   ];
   for (const [what, value] of bads) assert.equal(parseGatePasses(value), null, what);
   const code = noComments(clientStore());
-  const read = /export function readIssuedGatePasses[\s\S]*?\n/.exec(code)?.[0] ?? /export const readIssuedGatePasses[\s\S]*?\n/.exec(code)?.[0] ?? '';
-  assert.match(read, /parseGatePasses/, 'the read goes through the strict parser');
+  const readBook = /const readGateBook = [\s\S]*?\n/.exec(code)?.[0] ?? '';
+  assert.match(readBook, /parseGateBook/, 'the store reads the record through the strict record parser');
+  const bookParser = /export function parseGateBook\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.match(bookParser, /parseGatePasses\(/, 'which reads the passes through the strict list parser');
+  const readPasses = /export async function readIssuedGatePasses\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.match(readPasses, /readGateBook\(/, 'and the public read of the passes goes through that same reader');
 });
 
 test('H9 it is listed among the sealed owner records, no export carries it, and clearAll removes it', async () => {
@@ -321,7 +338,7 @@ test('H10 dark: nothing outside the store calls the writers or readers of the pa
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS));
-  const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
+  const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
   assert.deepEqual(callers, [], 'no shipped file outside client-store.ts uses the pass book');
   const code = noComments(clientStore());
   const insideStore = (code.match(/(?<!function )\b(issueGatePass|replaceAllGatePasses)\(/g) ?? []).length;
@@ -340,4 +357,190 @@ test('H12 the shipped entry takes NO source for the random id: issueGatePass(own
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const refs = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS)).filter((f) => /_issueGatePassWithIdSourceForTests/.test(readFileSync(f, 'utf8')));
   assert.deepEqual(refs, [], 'no shipped file other than the store references the test entry');
+});
+
+// ---- the ISSUE SEQUENCE (S2): ONE book-wide high-water mark (hwm) inside the sealed record; seq = min(max(hwm + 1, unix seconds now), 2^32-1); hwm = that seq after every issue; a remove leaves no fingerprint and does not touch hwm ----
+const CAP = 4294967295;
+const T0 = 1_800_000_000; // a fixed clock, in unix seconds
+const seqsOf = async (o: string, peer?: string): Promise<number[]> => {
+  const r = await readIssuedGatePasses(o);
+  return r.state === 'ok' ? r.value.filter((e) => peer === undefined || e.peer === peer).map((e) => e.seq).sort((a, b) => a - b) : [];
+};
+
+test('H13 the sequence is BOOK-WIDE: the first pass is the clock; the next is hwm+1 even when the clock is behind, and the clock when it is ahead; another person continues the SAME counter; hwm advances after every issue; the result carries the stored seq', async () => {
+  await unlocked();
+  const o = owner();
+  assert.equal(await readGateHighWater(o), 0, 'an empty book starts at 0');
+  const a1 = await _issueGatePassWithClockForTests(o, peerOf(1), T0);
+  assert.equal(a1.seq, T0, 'first issue = unix seconds now');
+  assert.equal(await readGateHighWater(o), T0, 'hwm = the seq just issued');
+  const a2 = await _issueGatePassWithClockForTests(o, peerOf(1), T0); // same second: hwm+1
+  assert.equal(a2.seq, T0 + 1);
+  assert.equal(await readGateHighWater(o), T0 + 1, 'hwm advanced');
+  const a3 = await _issueGatePassWithClockForTests(o, peerOf(1), T0 - 5000); // the clock went BACK: still hwm+1, never lower
+  assert.equal(a3.seq, T0 + 2);
+  const a4 = await _issueGatePassWithClockForTests(o, peerOf(1), T0 + 9000); // the clock is ahead of hwm+1: the clock
+  assert.equal(a4.seq, T0 + 9000);
+  const b1 = await _issueGatePassWithClockForTests(o, peerOf(2), T0 + 10); // another person: the SAME counter, not their own
+  assert.equal(b1.seq, T0 + 9001);
+  assert.deepEqual(await seqsOf(o, peerOf(1)), [T0, T0 + 1, T0 + 2, T0 + 9000], 'what was returned is what is stored');
+  assert.deepEqual(await seqsOf(o, peerOf(2)), [T0 + 9001]);
+  assert.equal(await readGateHighWater(o), T0 + 9001);
+  const fresh = owner();
+  const shipped = await issueGatePass(fresh, peerOf(3)); // the shipped entry reads the real clock
+  const real = Math.floor(Date.now() / 1000);
+  assert.ok(shipped.seq >= real - 5 && shipped.seq <= real + 5, 'the shipped entry uses the real clock (unix seconds)');
+  assert.equal(await readGateHighWater(fresh), shipped.seq);
+});
+
+test('H14 remove -> re-issue is STRICTLY increasing, in the SAME clock second and with the clock set BACK; a remove never touches hwm (r1, r2, r3 closed with no per-person memory)', async () => {
+  await unlocked();
+  const o = owner();
+  const first = await _issueGatePassWithClockForTests(o, peerOf(1), T0);
+  assert.equal(await removeGatePassesOfPeer(o, peerOf(1)), 1);
+  assert.equal(await readGateHighWater(o), first.seq, 'a remove does not lower hwm, even when the book is now empty');
+  const sameSecond = await _issueGatePassWithClockForTests(o, peerOf(1), T0);
+  assert.ok(sameSecond.seq > first.seq, 'remove + re-issue inside ONE clock second is strictly greater');
+  assert.equal(await removeGatePassesOfPeer(o, peerOf(1)), 1);
+  const back = await _issueGatePassWithClockForTests(o, peerOf(1), T0 - 100000); // the clock was set far BACK after the removal
+  assert.ok(back.seq > sameSecond.seq, 'a clock set back after a removal is still increasing');
+  assert.equal(await removeGatePassesOfPeer(o, peerOf(1)), 1);
+  const forward = await _issueGatePassWithClockForTests(o, peerOf(1), T0 + 50000);
+  assert.equal(forward.seq, T0 + 50000);
+  assert.equal(await removeGatePassesOfPeer(o, peerOf(1)), 1);
+  const corrected = await _issueGatePassWithClockForTests(o, peerOf(1), T0); // a clock once set forward and then corrected: hwm remembers the high value
+  assert.equal(corrected.seq, T0 + 50001);
+});
+
+test('H15 replace-all gives EVERYONE the SAME sequence S, the next of the book\'s counter (so nobody can read their rank), S above the old hwm, hwm = S, the next issue above S; an empty book writes nothing and keeps hwm', async () => {
+  await unlocked();
+  const o = owner();
+  await _issueGatePassWithClockForTests(o, peerOf(1), T0);
+  await _issueGatePassWithClockForTests(o, peerOf(2), T0);
+  await _issueGatePassWithClockForTests(o, peerOf(3), T0 + 500);
+  const oldHwm = await readGateHighWater(o);
+  assert.equal(oldHwm, T0 + 500);
+  const behind = await _replaceAllGatePassesWithClockForTests(o, T0 - 10); // the clock is behind: S = hwm+1 for everyone
+  assert.equal(behind.length, 3);
+  assert.deepEqual(behind.map((f) => f.seq), [oldHwm + 1, oldHwm + 1, oldHwm + 1], 'the SAME seq for every person');
+  assert.equal(await readGateHighWater(o), oldHwm + 1, 'hwm = S');
+  assert.deepEqual(await seqsOf(o), [oldHwm + 1, oldHwm + 1, oldHwm + 1], 'one entry per person, all at S');
+  const ahead = await _replaceAllGatePassesWithClockForTests(o, T0 + 100000); // the clock is ahead: S = the clock for everyone
+  assert.deepEqual(ahead.map((f) => f.seq), [T0 + 100000, T0 + 100000, T0 + 100000]);
+  assert.equal(await readGateHighWater(o), T0 + 100000);
+  const next = await _issueGatePassWithClockForTests(o, peerOf(4), T0);
+  assert.equal(next.seq, T0 + 100001, 'the next issue is above S');
+  const empty = owner();
+  const before = JSON.stringify(await rawSettingsRows());
+  assert.deepEqual(await _replaceAllGatePassesWithClockForTests(empty, T0), [], 'an empty book re-issues nothing');
+  assert.equal(JSON.stringify(await rawSettingsRows()), before, 'and writes nothing');
+  const real = await replaceAllGatePasses(o); // the shipped one: real clock, still above hwm
+  assert.ok(real.every((f) => f.seq > T0 + 100001 && f.seq === real[0].seq), 'the shipped replace-all is above the hwm and the same for everyone');
+});
+
+test('H16 the cap: a sequence never exceeds 2^32-1; a clock past the cap gives the cap once, then the WHOLE book cannot be issued to (issue and replace-all throw, nothing written); replace-all at the last free value succeeds for everyone at once, it cannot run out part-way', async () => {
+  await unlocked();
+  const o = owner();
+  const capped = await _issueGatePassWithClockForTests(o, peerOf(1), CAP + 1000);
+  assert.equal(capped.seq, CAP, 'a clock past 2106 is capped');
+  assert.equal(await readGateHighWater(o), CAP);
+  const before = JSON.stringify(await rawSettingsRows());
+  await assert.rejects(_issueGatePassWithClockForTests(o, peerOf(1), T0), /sequence|cap|exhaust/i, 'hwm is at the cap: no next value');
+  await assert.rejects(_issueGatePassWithClockForTests(o, peerOf(2), T0), /sequence|cap|exhaust/i, 'book-wide: another person cannot be issued to either');
+  await assert.rejects(_replaceAllGatePassesWithClockForTests(o, T0), /sequence|cap|exhaust/i, 'replace-all refuses too');
+  assert.equal(JSON.stringify(await rawSettingsRows()), before, 'nothing written by any of them');
+  // one value left: replace-all of three people takes it for ALL of them, in one swap
+  const q = owner();
+  await _issueGatePassWithClockForTests(q, peerOf(1), CAP - 3);
+  await _issueGatePassWithClockForTests(q, peerOf(2), 0); // hwm CAP-2
+  await _issueGatePassWithClockForTests(q, peerOf(3), 0); // hwm CAP-1
+  const fresh = await _replaceAllGatePassesWithClockForTests(q, 0);
+  assert.deepEqual(fresh.map((f) => f.seq), [CAP, CAP, CAP], 'all three get the last value');
+  assert.equal(await readGateHighWater(q), CAP);
+  const qAfter = JSON.stringify(await rawSettingsRows());
+  await assert.rejects(_replaceAllGatePassesWithClockForTests(q, 0), /sequence|cap|exhaust/i, 'and now there is none');
+  assert.equal(JSON.stringify(await rawSettingsRows()), qAfter, 'nothing written');
+});
+
+test('H17 a removed person leaves NO trace: after the remove the sealed record holds no form of their fingerprint (hwm, one integer for the whole book, is all that stays), and the control finds it before', async () => {
+  await unlocked();
+  const o = owner();
+  const gone = peerOf(0x3a);
+  await _issueGatePassWithClockForTests(o, gone, T0);
+  await _issueGatePassWithClockForTests(o, peerOf(0x3b), T0);
+  const hwmBefore = await readGateHighWater(o);
+  const plain = async (): Promise<unknown> => { const r = await readIssuedGatePasses(o); return r.state === 'ok' ? { hwm: await readGateHighWater(o), passes: r.value } : 'UNREADABLE'; };
+  const goneBytes = hexToBytes(gone);
+  assert.ok(JSON.stringify(await plain()).includes(gone), 'control: the fingerprint IS in the plaintext while the person is held');
+  assert.equal(await removeGatePassesOfPeer(o, gone), 1);
+  const after = await plain() as { hwm: number; passes: unknown[] };
+  assert.notEqual(after as unknown, 'UNREADABLE');
+  assert.equal(JSON.stringify(after).includes(gone), false, 'no fingerprint');
+  assert.equal(appearsIn(after, goneBytes), false, 'no form of it');
+  assert.equal(after.passes.length, 1, 'the other person is still there');
+  assert.equal(after.hwm, hwmBefore, 'hwm is unchanged');
+  assert.equal(appearsIn(await rawSettingsRows(), goneBytes), false, 'and none in the stored row');
+  assert.equal(await removeGatePassesOfPeer(o, peerOf(0x3b)), 1);
+  assert.equal(await readGateHighWater(o), hwmBefore, 'hwm survives an EMPTY book');
+});
+
+test('H18 the shipped entries take NO clock: issueGatePass has 2 parameters, replaceAllGatePasses 1; the clock lives only in separately named test entries that no shipped file references', () => {
+  assert.equal(issueGatePass.length, 2);
+  assert.equal(replaceAllGatePasses.length, 1);
+  const code = noComments(clientStore());
+  const issue = /export async function issueGatePass\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  const replaceAll = /export async function replaceAllGatePasses\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.ok(issue.length > 40 && replaceAll.length > 40, 'both found');
+  assert.doesNotMatch(issue, /nowSeconds|clock/i, 'the shipped issue never mentions a clock');
+  assert.doesNotMatch(replaceAll, /nowSeconds|clock/i, 'the shipped replace-all never mentions a clock');
+  assert.match(code, /export async function _issueGatePassWithClockForTests\(/);
+  assert.match(code, /export async function _replaceAllGatePassesWithClockForTests\(/);
+  const files: string[] = [];
+  for (const r of ['src', 'app']) walk(join(REPO, r), files);
+  const refs = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS)).filter((f) => /_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests/.test(readFileSync(f, 'utf8')));
+  assert.deepEqual(refs, [], 'no shipped file other than the store references a clock entry');
+});
+
+test('H19 the record reader: exactly {hwm, passes}; hwm an integer 0..2^32-1 that is NOT below any entry\'s seq; the passes strict as before; anything else is null (the record is then unreadable, never partly used)', () => {
+  const e = { passId: 'a1'.repeat(16), pass: 'b2'.repeat(32), peer: peerOf(4), seq: 7 };
+  assert.deepEqual(parseGateBook({ hwm: 7, passes: [e] }), { hwm: 7, passes: [e] }, 'control: a well-formed record');
+  assert.deepEqual(parseGateBook({ hwm: 0, passes: [] }), { hwm: 0, passes: [] }, 'an empty book at 0');
+  assert.deepEqual(parseGateBook({ hwm: CAP, passes: [] }), { hwm: CAP, passes: [] }, 'hwm may stay high with no entries (a remove keeps it)');
+  assert.deepEqual(parseGateBook({ hwm: CAP, passes: [{ ...e, seq: CAP }] }), { hwm: CAP, passes: [{ ...e, seq: CAP }] }, 'the top of the range');
+  const bads: Array<[string, unknown]> = [
+    ['null', null], ['a string', 'x'], ['a list (the old shape)', [e]], ['no hwm', { passes: [e] }], ['no passes', { hwm: 7 }],
+    ['an extra field', { hwm: 7, passes: [e], tombstones: [] }],
+    ['a negative hwm', { hwm: -1, passes: [] }], ['a fractional hwm', { hwm: 1.5, passes: [] }], ['hwm above 2^32-1', { hwm: CAP + 1, passes: [] }],
+    ['a string hwm', { hwm: '7', passes: [] }], ['NaN hwm', { hwm: NaN, passes: [] }], ['null hwm', { hwm: null, passes: [] }],
+    ['passes not a list', { hwm: 7, passes: {} }], ['a bad entry', { hwm: 7, passes: [{ ...e, pass: 'zz' }] }],
+    ['hwm below an entry seq', { hwm: 6, passes: [e] }],
+    ['hwm below one of several entries', { hwm: 9, passes: [{ ...e, seq: 8 }, { ...e, passId: 'c3'.repeat(16), peer: peerOf(5), seq: 10 }] }],
+  ];
+  for (const [what, value] of bads) assert.equal(parseGateBook(value), null, what);
+});
+
+test('H20 a burst does not show the size of the book, on BOTH sides of the max(): replace-all for 50 people gives every one the SAME seq (max - min = 0) with the clock BEHIND the mark (S = hwm+1) and with the clock AHEAD of it (S = now, the real restore case)', async () => {
+  await unlocked();
+  const book = async (): Promise<string> => {
+    const o = owner();
+    for (let i = 1; i <= 50; i++) await _issueGatePassWithClockForTests(o, peerOf(i), T0);
+    assert.equal(await readGateHighWater(o), T0 + 49, 'control: the single issues did count up, one each');
+    return o;
+  };
+  const spread = (fresh: Array<{ seq: number }>): number => Math.max(...fresh.map((f) => f.seq)) - Math.min(...fresh.map((f) => f.seq));
+  // BEHIND: the clock is below the mark, so S = hwm + 1 (a per-person offset on the mark branch shows here)
+  const behindBook = await book();
+  const behind = await _replaceAllGatePassesWithClockForTests(behindBook, T0);
+  assert.equal(behind.length, 50);
+  assert.equal(spread(behind), 0, 'no spread: a person cannot read their rank, nor the contact count, off their seq (clock behind)');
+  assert.equal(behind[0].seq, T0 + 50, 'S = old hwm + 1');
+  assert.equal(new Set(behind.map((f) => f.peer)).size, 50, 'every person got a pass');
+  assert.equal(await readGateHighWater(behindBook), T0 + 50);
+  // AHEAD: the clock is above the mark, so S = now (a per-person offset on the clock branch shows here)
+  const aheadBook = await book();
+  const ahead = await _replaceAllGatePassesWithClockForTests(aheadBook, T0 + 100000);
+  assert.equal(ahead.length, 50);
+  assert.equal(spread(ahead), 0, 'no spread with the clock ahead either');
+  assert.equal(ahead[0].seq, T0 + 100000, 'S = the clock');
+  assert.equal(await readGateHighWater(aheadBook), T0 + 100000);
 });
