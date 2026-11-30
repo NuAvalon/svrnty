@@ -126,7 +126,7 @@ export function epochOf(nowMs: number, epochMs: number): number {
   return Math.floor(nowMs / epochMs);
 }
 
-function checkConfig(c: unknown): V2GateConfig {
+export function checkConfig(c: unknown): V2GateConfig {
   if (!c || typeof c !== 'object') throw new Error('the gate config is required: there are no defaults');
   const { epochMs, envelopeTtlMs } = c as Record<string, unknown>;
   if (typeof epochMs !== 'number' || !Number.isSafeInteger(epochMs) || epochMs < MIN_EPOCH_MS || epochMs > MAX_EPOCH_MS) throw new Error('epochMs must be a whole number of ms within the stated bounds');
@@ -163,11 +163,14 @@ export type GateReason = GateDropReason | 'not-hybrid' | 'not-opened';
 /** POLICY: the envelope is refused for what it is (ack it, count it, keep no record). FAULT: this device could not decide (do NOT ack; the next cycle retries). */
 export type GateVerdict = { kind: 'policy'; reason: GateReason } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
 
+/** What the session says about a blob it has decided: the verdict, or {kind:'accepted'} when the gate CLEARED it. null (from verdictOf) means the session never decided it. */
+export type GateAnswer = GateVerdict | { kind: 'accepted' };
+
 export interface GateSession {
   /** An opener that opens with `open`, applies the gate, and returns the BODY (frame stripped) or null. One decision per envelope, however many seams open it. */
   wrap(open: EnvelopeOpener): EnvelopeOpener;
-  /** What this session decided about one blob: null = accepted or never seen; a non-package blob is a policy drop ('not-hybrid'). Policy drops are counted when asked. */
-  verdictOf(blob: string): GateVerdict | null;
+  /** What this session decided about one blob: {kind:'accepted'} = the gate cleared it (a body is held); a verdict = refused (policy) or undecidable here (fault); null = the session NEVER decided this blob (unseen). A non-package blob is a policy drop ('not-hybrid'). Policy drops are counted when asked. */
+  verdictOf(blob: string): GateAnswer | null;
   /** Policy drops by reason since the last call (numbers only), then cleared. */
   takeCounts(): Record<string, number>;
 }
@@ -194,7 +197,12 @@ function makeSession(a: SessionArgs, now: () => number): GateSession {
 
   async function decide(pkg: Parameters<EnvelopeOpener>[0], open: EnvelopeOpener): Promise<Decision> {
     // The device clock is read ONCE, before anything is opened. A clock that gives no whole epoch is a LOCAL fault: it is never held against an envelope.
-    const nowEpoch = epochOf(now(), config.epochMs);
+    let nowEpoch: number;
+    try {
+      nowEpoch = epochOf(now(), config.epochMs);
+    } catch {
+      return { verdict: { kind: 'fault', cause: 'clock' } }; // a clock that THROWS is as local a fault as one that gives no whole epoch
+    }
     if (!Number.isSafeInteger(nowEpoch) || nowEpoch < 0) return { verdict: { kind: 'fault', cause: 'clock' } };
     let bytes: Uint8Array | null;
     try {
@@ -248,7 +256,8 @@ function makeSession(a: SessionArgs, now: () => number): GateSession {
         return { kind: 'policy', reason: 'not-hybrid' };
       }
       const d = memo.get(keyOf(pkg));
-      if (!d || 'body' in d) return null;
+      if (!d) return null;
+      if ('body' in d) return { kind: 'accepted' };
       if (d.verdict.kind === 'policy') counts[d.verdict.reason] = (counts[d.verdict.reason] ?? 0) + 1;
       return d.verdict;
     },

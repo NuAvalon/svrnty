@@ -14,10 +14,25 @@ import type { UnlockCycle } from '@/lib/crypto/unlock-cycle';
 import { sealLivingBookHybrid } from '@/lib/crypto/living-book-sleeve';
 import { RECEIPT_V1_WIRE_TYPE, type ReceiptWireV1 } from './receipt-wire-v1';
 
+/** The bytes sealNoteTo seals: the signed wire as JSON. Single-sourced so a v2 send site frames EXACTLY the bytes a v1 send seals. */
+export function noteWireBytes(note: NoteWireV0): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(note));
+}
+
+/** The bytes sealReceiptV1To seals: the receipt wire as JSON (single-sourced like noteWireBytes). */
+export function receiptWireBytes(receipt: ReceiptWireV1): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(receipt));
+}
+
+/**
+ * `frame` (optional, DARK): applied once to the bytes about to be sealed. A v2 send hands the gate frame builder's output here (the 73-byte frame, then these bytes); the default is
+ * the identity, so every v1 send seals exactly the bytes it always did (pinned by v2-send-sites.test.ts S1). A frame that throws seals nothing.
+ */
 export async function sealNoteTo(
   note: NoteWireV0,
   recipientPublicKeyArmored: string,
   recipientPqKemB64?: string,
+  frame?: (body: Uint8Array) => Uint8Array,
 ): Promise<string> {
   if (note.type !== NOTE_WIRE_TYPE) {
     throw new Error('sealNoteTo: refusing non-note wire type');
@@ -31,7 +46,8 @@ export async function sealNoteTo(
   if (!recipientPqKemB64) {
     throw new Error('sealNoteTo: refusing to seal without a recipient ML-KEM key (no classical downgrade)');
   }
-  return sealLivingBookHybrid(new TextEncoder().encode(JSON.stringify(note)), recipientPublicKeyArmored, recipientPqKemB64);
+  const body = noteWireBytes(note);
+  return sealLivingBookHybrid(frame ? frame(body) : body, recipientPublicKeyArmored, recipientPqKemB64);
 }
 
 /**
@@ -86,10 +102,11 @@ export function noteOpenpgpDecryptor(
  * Seal the MAC receipt (ReceiptWireV1) to the note SENDER, post-quantum hybrid exactly like a note, so on the relay it is an ordinary
  * sealed envelope. THROWS without the recipient's ML-KEM key: no classical fallback, never a downgrade (the emitter skips instead).
  */
-export async function sealReceiptV1To(receipt: ReceiptWireV1, recipientPublicKeyArmored: string, recipientPqKemB64?: string): Promise<string> {
+export async function sealReceiptV1To(receipt: ReceiptWireV1, recipientPublicKeyArmored: string, recipientPqKemB64?: string, frame?: (body: Uint8Array) => Uint8Array): Promise<string> {
   if (receipt.type !== RECEIPT_V1_WIRE_TYPE) throw new Error('sealReceiptV1To: refusing non-receipt wire type');
   if (!recipientPqKemB64) throw new Error('sealReceiptV1To: refusing to seal without a recipient ML-KEM key (no classical downgrade)');
-  return sealLivingBookHybrid(new TextEncoder().encode(JSON.stringify(receipt)), recipientPublicKeyArmored, recipientPqKemB64);
+  const body = receiptWireBytes(receipt);
+  return sealLivingBookHybrid(frame ? frame(body) : body, recipientPublicKeyArmored, recipientPqKemB64);
 }
 
 async function streamToText(data: unknown): Promise<string> {

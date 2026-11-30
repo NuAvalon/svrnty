@@ -5,12 +5,12 @@
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
 import { blockLatchPortsFor, recordRemovedContact, removeContact } from '@/lib/identity/client-store';
 import { applyBlockSuppression } from '@/lib/trust/block-suppression';
-import { blockWithLatch, removeWithLatch, unblockKeepingLatch } from '@/lib/trust/block-latch';
+import { blockWithLatch, removeWithLatch, unblockKeepingLatch, type RemoveLatchResult } from '@/lib/trust/block-latch';
 
 export { BlockUnfinishedError } from '@/lib/trust/block-latch';
 
-/** Remove a contact: record the removal, set the latch, then delete (a keyless contact is simply deleted). The caller wraps this in withSafetyWrite. */
-export function removeContactWithLatch(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<void> {
+/** Remove a contact: record the removal, set the latch, then delete, then drop their outbound pass (a keyless contact is simply deleted). The caller wraps this in withSafetyWrite; the result says whether the drop finished (no screen reads it yet: the unlock sweep is the guarantee). */
+export function removeContactWithLatch(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<RemoveLatchResult> {
   return removeWithLatch({
     durableId: durableId ?? '',
     ...blockLatchPortsFor(ownerFingerprint),

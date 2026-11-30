@@ -856,9 +856,26 @@ export function dropRemovedForOwner(ownerFingerprint: string, durableId: string)
 // DARK: nothing here sends a request. `blockLatchPortsFor` is the ONE place a screen gets the latch from. It writes the same LOCAL latch createBeaconWire writes while the wire is OFF
 // (beacon-wire.ts, removeAtTap). When the beacon client gets its first importer, THIS is what moves to wire.client.removeAtTap (a go-live gate), so Block and Remove also withdraw.
 
-/** What a Block / Remove screen needs: the pair id of a contact (the unlocked session) and this owner's latch. */
-export function blockLatchPortsFor(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; latch: LatchPort } {
-  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch };
+/** What a Block / Remove screen needs: the pair id of a contact (the unlocked session), this owner's latch, and the drop of that person's outbound pass (the LAST step of a Block or Remove). */
+export function blockLatchPortsFor(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; latch: LatchPort; dropOutbound: (durableId: string) => Promise<void> } {
+  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch, dropOutbound: (durableId) => deleteOutboundGatePass(ownerFingerprint, durableId) };
+}
+
+/**
+ * Is this person LATCHED right now? The LIVE beacon latch, ANY kind (removed or frozen): block is a vanish however the latch got there, so a send to a latched person is refused. The send
+ * planner asks this at SEND time. An unreadable latch or pair id THROWS (the planner turns a throw into "unknown", which holds the message); a peer that is not a canonical durable id
+ * is refused and never looked up loosely.
+ */
+export async function isPeerLatched(
+  ownerFingerprint: string,
+  peer: string,
+  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string, source: 'local') => Promise<unknown> } = {
+    pairIdFor: beaconPairIdFor,
+    kindOf: (pairId, source) => createBeaconPorts(ownerFingerprint).latch.kindOf(pairId, source),
+  },
+): Promise<boolean> {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; the latch is not looked up loosely');
+  return (await ports.kindOf(await ports.pairIdFor(peer), 'local')) !== null;
 }
 
 /** Each contact's durable id and whether it is BLOCKED, by the same rule admitContact applies everywhere else (the blocked flag, top level or in metadata). */
@@ -905,6 +922,8 @@ async function repairBlocksOnUnlock(): Promise<void> {
       const record = await repairSuppressionRecord(owner).catch(() => 'error' as const);
       const latches = await relatchBlocksForOwner(owner);
       console.info(`[beacon-latch] unlock repair: record ${record}; latches ${latches.outcome} (${latches.latched} set, ${latches.failed} failed)`);
+      const outbound = await dropLatchedOutboundForOwner(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
+      console.info(`[beacon-latch] unlock repair: outbound passes ${outbound.outcome} (${outbound.dropped} dropped)`);
     } catch {
       console.warn('[beacon-latch] unlock repair did not finish; the device stays as private as it was');
     }
@@ -1364,6 +1383,9 @@ export interface GateBook {
   passes: IssuedGatePass[];
 }
 
+/** A person in the pass lists is the canonical durable id: 64 lower-case hex, exactly what the latch and the book key on (so no entry is ever missed by a later exact compare). */
+const CANONICAL_PEER_ID = /^[0-9a-f]{64}$/;
+
 /** The strict reader of the record. Exact fields, exact widths, lower-case hex, an integer sequence in 0..2^32-1, unique ids; anything else is null (the record is then UNREADABLE, never partly used). */
 export function parseGatePasses(x: unknown): IssuedGatePass[] | null {
   if (!Array.isArray(x)) return null;
@@ -1376,7 +1398,7 @@ export function parseGatePasses(x: unknown): IssuedGatePass[] | null {
     const { passId, pass, peer, seq } = r;
     if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
     if (typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
-    if (typeof peer !== 'string' || peer.length === 0) return null;
+    if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return null; // W1: the canonical durable id, the one domain the latch and the book share
     if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0 || seq > GATE_SEQ_MAX) return null;
     if (seen.has(passId)) return null;
     seen.add(passId);
@@ -1567,7 +1589,7 @@ export function parseOutboundGatePasses(x: unknown): OutboundGatePass[] | null {
     const r = e as Record<string, unknown>;
     if (Object.keys(r).length !== 5) return null;
     const { peer, passId, pass, peerMailboxId, seq } = r;
-    if (typeof peer !== 'string' || peer.length === 0) return null;
+    if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return null; // W1: the canonical durable id, the one domain the latch and the book share
     if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
     if (typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
     if (typeof peerMailboxId !== 'string' || !/^mbx2_[0-9a-f]{64}$/.test(peerMailboxId)) return null;
@@ -1601,11 +1623,21 @@ export async function getOutboundGatePass(ownerFingerprint: string, peerFingerpr
 
 /**
  * Keep this person's pass: ONE update that REPLACES any entry the person already had (the old pass and id are gone) and leaves everyone else. NEVER LOWER: a lower issue sequence than the
- * one held, or the same sequence with a different pass, THROWS and writes nothing (the same pass again is a no-op). A bad entry is refused before anything is read.
+ * one held, or the same sequence with a different pass, THROWS and writes nothing (the same pass again is a no-op). A bad entry is refused before anything is read. THE LATCH GATES THIS WAY IN:
+ * `isLatched` is REQUIRED (no default, so forgetting it cannot fail open) and is asked ONCE for exactly this person, after the entry is checked; true, an unknown answer (null) and a throw all
+ * REFUSE and write nothing. The latch is read just before the update, not inside it: a block that lands in between is cleaned by the drop that a block ends with and by the unlock sweep.
  */
-export async function setOutboundGatePass(ownerFingerprint: string, entry: OutboundGatePass): Promise<void> {
+export async function setOutboundGatePass(ownerFingerprint: string, entry: OutboundGatePass, isLatched: (peer: string) => Promise<boolean | null>): Promise<void> {
   requireUnlockedBook();
   if (!parseOutboundGatePasses([entry])) throw new Error('not a valid outbound pass; nothing was written');
+  if (typeof isLatched !== 'function') throw new Error('the latch check is required; nothing was written');
+  let latched: boolean | null;
+  try {
+    latched = await isLatched(entry.peer);
+  } catch {
+    latched = null;
+  }
+  if (latched !== false) throw new Error(latched === true ? 'this person is latched (blocked or removed); nothing was written' : 'whether this person is latched cannot be known; nothing was written');
   await updateOutboundGatePasses(ownerFingerprint)((held) => {
     if (held.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to write over them');
     const list = held.state === 'ok' ? held.value : [];
@@ -1616,6 +1648,46 @@ export async function setOutboundGatePass(ownerFingerprint: string, entry: Outbo
       throw new Error('a different pass with the same sequence as the one held; nothing was written');
     }
     return { write: [...list.filter((e) => e.peer !== entry.peer), { ...entry }], result: undefined };
+  });
+}
+
+/**
+ * Delete ONE person's pass (a live block or remove ends with this; so does the unlock sweep): one update that removes only that row. A person with no row, or no list at all, is a no-op
+ * that writes NOTHING. An unreadable list THROWS (it is never "nothing to delete" and never written over); a locked session throws; a peer that is not a canonical durable id is refused,
+ * never matched loosely.
+ */
+export async function deleteOutboundGatePass(ownerFingerprint: string, peer: string): Promise<void> {
+  requireUnlockedBook();
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; nothing was deleted');
+  await updateOutboundGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to delete from them');
+    if (held.state !== 'ok' || !held.value.some((e) => e.peer === peer)) return { result: undefined };
+    return { write: held.value.filter((e) => e.peer !== peer), result: undefined };
+  });
+}
+
+/** THE one rule for dropping latched people's rows from a list, pure: the rows to keep and how many were dropped. The restore (held rows) and the unlock sweep both call it. */
+function withoutLatched(list: readonly OutboundGatePass[], latched: ReadonlySet<string>): { kept: OutboundGatePass[]; dropped: number } {
+  const kept = list.filter((e) => !latched.has(e.peer));
+  return { kept, dropped: list.length - kept.length };
+}
+
+/**
+ * The UNLOCK SWEEP: delete the row of every person the stored records latch (the restore's own rule, latchedPeersForRestore over the device's records alone), in one update. It completes a
+ * Block or Remove whose drop failed. An UNKNOWN latch set deletes NOTHING (reported as such): it is never read as "everyone" and never as "nobody". An unreadable list is reported and never
+ * written over. Counts only, never an id.
+ */
+export type OutboundSweepReport = { outcome: 'dropped' | 'nothing-to-drop' | 'unknown' | 'unreadable'; dropped: number };
+export async function dropLatchedOutboundForOwner(ownerFingerprint: string): Promise<OutboundSweepReport> {
+  requireUnlockedBook();
+  const latched = await latchedPeersForRestore(ownerFingerprint, undefined);
+  if (latched === null) return { outcome: 'unknown', dropped: 0 };
+  const report = (outcome: OutboundSweepReport['outcome'], dropped = 0): OutboundSweepReport => ({ outcome, dropped });
+  return updateOutboundGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') return { result: report('unreadable') };
+    if (held.state !== 'ok') return { result: report('nothing-to-drop') };
+    const { kept, dropped } = withoutLatched(held.value, latched);
+    return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
   });
 }
 
@@ -1637,10 +1709,10 @@ export interface OutboundRestoreReport {
   conflicts: number;
   /** People the restore will LATCH (blocked or removed): no pass is stored for them, so a restored device holds no way to write to someone the owner blocked. A count only, never a fingerprint. */
   skippedLatched: number;
+  /** Rows this device ALREADY HELD for a person the restore will latch: dropped in the same update (a held row must not survive a restore that says the person is blocked). A count only. */
+  droppedHeldLatched: number;
 }
-const NO_OUTBOUND_CHANGE: Omit<OutboundRestoreReport, 'state'> = { added: 0, replaced: 0, kept: 0, refusedLower: 0, conflicts: 0, skippedLatched: 0 };
-
-const normId = (x: string): string => x.trim().toLowerCase();
+const NO_OUTBOUND_CHANGE: Omit<OutboundRestoreReport, 'state'> = { added: 0, replaced: 0, kept: 0, refusedLower: 0, conflicts: 0, skippedLatched: 0, droppedHeldLatched: 0 };
 
 /**
  * Who the re-latch will latch, for the outbound restore, which runs BEFORE the re-latch and so cannot read the live latches. Built from the backup's own CARRIED record (strictly parsed)
@@ -1683,13 +1755,13 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
   if (carried === undefined) return { state: contactCount > 0 ? 'missing' : 'none', ...NO_OUTBOUND_CHANGE };
   const parsed = parseOutboundGatePasses(carried);
   if (!parsed || latched === null) return { state: 'refused', ...NO_OUTBOUND_CHANGE };
-  const list = parsed.filter((e) => !latched.has(normId(e.peer)));
+  const list = parsed.filter((e) => !latched.has(e.peer)); // the reader is strict (W1), so the key domain is the latch domain by construction
   const skippedLatched = parsed.length - list.length;
   return updateOutboundGatePasses(ownerFingerprint)((held) => {
     if (held.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to write over them');
-    const have = held.state === 'ok' ? held.value : [];
+    const { kept: have, dropped } = withoutLatched(held.state === 'ok' ? held.value : [], latched);
     const heldBy = new Map(have.map((e) => [e.peer, e] as const));
-    const report: OutboundRestoreReport = { state: 'restored', ...NO_OUTBOUND_CHANGE, skippedLatched };
+    const report: OutboundRestoreReport = { state: 'restored', ...NO_OUTBOUND_CHANGE, skippedLatched, droppedHeldLatched: dropped };
     const next = new Map(heldBy);
     for (const e of list) {
       const mine = heldBy.get(e.peer);
@@ -1701,7 +1773,7 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
         else if (e.pass !== mine.pass || e.passId !== mine.passId || e.peerMailboxId !== mine.peerMailboxId) report.conflicts += 1;
       }
     }
-    return report.added + report.replaced === 0 ? { result: report } : { write: [...next.values()], result: report };
+    return report.added + report.replaced + dropped === 0 ? { result: report } : { write: [...next.values()], result: report };
   });
 }
 

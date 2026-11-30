@@ -63,7 +63,7 @@ window.__bl = {
   initRecord: async (owner) => { await updateSuppressionRecord(owner)((held) => (held.state === 'absent' ? { write: emptySuppression(), result: undefined } : { result: undefined })); },
   block: (owner, id, fingerprint, blocked) => setContactBlocked(owner, fingerprint, blocked, async () => { await updateContact(id, (fresh) => blockPatch(fresh, blocked)); }),
   flagOnly: async (id, blocked) => { await updateContact(id, (fresh) => blockPatch(fresh, blocked)); },
-  remove: (owner, id, fingerprint) => removeContactWithLatch(owner, id, fingerprint),
+  remove: async (owner, id, fingerprint) => { await removeContactWithLatch(owner, id, fingerprint); }, // the harness contract stays void: the result (4d-1: whether the outbound drop finished) is not what the spec checks
   latchKind: async (owner, fingerprint) => createBeaconPorts(owner).latch.kindOf(await beaconPairIdFor(fingerprint), 'local'),
   latchRows: async () => (await rawKeys()).filter((k) => k.startsWith('beacon_latch:')).length,
   record: async (owner) => { const r = await getSuppressionRecord(owner); return r ? { persons: [...r.persons], global: r.global } : null; },

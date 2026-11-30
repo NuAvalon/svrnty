@@ -1,0 +1,614 @@
+// src/lib/sync/live-book-poll-v2.test.ts
+// 2B-4b-2b: the BUILDER side of the v2 mailbox, DARK. One wrap point for the gate, a classical leg that refuses on v2, a builder that builds only when ALL FOUR
+// conditions hold, the own mailbox zeroed when the cycle drops or the build fails, and a DUAL POLL whose two cycles are independent: a v2 failure never stops v1
+// and never lets the account read "Caught up"; a v1 failure never skips v2. Nothing here turns v2 on: the live flag is a constant false.
+// Run: npx tsx --test src/lib/sync/live-book-poll-v2.test.ts
+
+import 'fake-indexeddb/auto';
+import { test, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { generateKey, readKey } from 'openpgp';
+import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
+import type { NoteWireV0 } from '@/lib/messaging/types';
+import { sealNoteClassicalFixture } from '@/lib/messaging/seal-classical-fixture';
+import { initSessionKey, lockSession, storeMailboxAuthRoot } from '@/lib/identity/client-store';
+import { mailboxRootFromMasterSecret } from '@/lib/crypto/mailbox-auth-seed';
+import { randomBytes } from '@noble/hashes/utils.js';
+import { __resetPollStatusForTest, getPollRefusedReport, REFUSED_POLLS_BEFORE_NOTICE } from '@/lib/notes/poll-status-events';
+import type { ConsumeDeps, ConsumeV2, ConsumeV2Verdict, NoteResponseSeam } from './consume-mailbox';
+import { createAttributionBook } from './attribution-book';
+import { createGateReplayStore, deriveOwnMailboxV2, _secretBuffersForTests, type GateSession, type V2GateConfig } from './mailbox-v2-transport';
+import { makeUnlockCycle, type UnlockCycle } from '@/lib/crypto/unlock-cycle';
+import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
+import type { EnvelopeOpener } from './hybrid-dual-read';
+import {
+  openHybridForCycle,
+  buildNoteSeam,
+  buildReceiptSeam,
+  buildContactUpdateDecrypt,
+  cycleDroppingHybrid,
+  guardOwnForBuild,
+  worseStatus,
+  toConsumeV2,
+  createV2PollerState,
+  releaseV2PollerState,
+  buildConsumeDepsV2,
+  _buildConsumeDepsV2WithForTests,
+  pollLiveBookOnce,
+  startLiveBookPolling,
+  v2OffsetMs,
+  V2_CYCLE_DEADLINE_MS,
+  V2_OFFSET_MIN_MS,
+  V2_OFFSET_MAX_MS,
+  type PollOnceStatus,
+  type PollTimers,
+} from './live-book-poll';
+
+const REPO = join(__dirname, '..', '..', '..');
+const noComments = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
+const CFG: V2GateConfig = { epochMs: 1000, envelopeTtlMs: 3000 };
+const V2ID = 'mbx2_builder_test';
+const NOW = '2026-10-30T12:00:00.000Z';
+const HYBRID = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/AES-256-GCM', mailbox_fp: 'ab'.repeat(32), epk: 'e', kem_ct: 'k', nonce: 'n', ct: 'c' });
+const fakeNoteWire = (from = 'BOBFP'): NoteWireV0 => ({ type: NOTE_WIRE_TYPE, note_id: 'n1', thread_id: 't1', from_fingerprint: from, sent_at: '2026-10-09T00:00:00.000Z', body: 'hello over the wire', participant_kind: 'human' });
+
+let alice: HybridRecipient;
+let OWNER: ConsumeDeps['owner'];
+before(async () => {
+  alice = await mintHybridRecipient();
+  const passphrase = 'pw-v2-builder';
+  const { privateKey, publicKey } = await generateKey({
+    type: 'ecc',
+    // @ts-expect-error openpgp v6 curve-type wart: 'ed25519' is valid at runtime.
+    curve: 'ed25519',
+    userIDs: [{ name: 'b', email: 'b@x.test' }],
+    passphrase,
+    format: 'armored',
+  });
+  OWNER = { fingerprint: (await readKey({ armoredKey: publicKey })).getFingerprint().toUpperCase(), publicKeyArmored: publicKey, privateKeyArmored: privateKey, passphrase };
+});
+const aliceOwner = (): ConsumeDeps['owner'] => ({ fingerprint: alice.fingerprint, publicKeyArmored: alice.publicKeyArmored, privateKeyArmored: alice.privateKeyArmored, passphrase: alice.passphrase });
+
+/** A stand-in for the gate session: records how it was used; its wrapped opener is whatever the test says. */
+function fakeGate(opener: EnvelopeOpener = async () => null) {
+  const calls = { wrap: 0 };
+  const gate: GateSession = {
+    wrap: () => {
+      calls.wrap++;
+      return opener;
+    },
+    verdictOf: () => null,
+    takeCounts: () => ({}),
+  };
+  return { gate, calls };
+}
+
+// ---- the wrap point and the refusing classical leg ----
+
+test('B1 openHybridForCycle: with a gate the opener IS the gate\'s wrapped opener (the one wrap point); without a gate no wrap happens (control)', async () => {
+  const wrapped: EnvelopeOpener = async () => new Uint8Array([7]);
+  const g = fakeGate(wrapped);
+  const open = openHybridForCycle({}, alice.hybrid, g.gate);
+  assert.equal(open, wrapped, 'exactly what the gate returned, nothing in between');
+  assert.equal(g.calls.wrap, 1);
+  const g0 = fakeGate(wrapped);
+  const plain = openHybridForCycle({}, alice.hybrid);
+  assert.notEqual(plain, wrapped);
+  assert.equal(g0.calls.wrap, 0, 'no gate: nothing was wrapped');
+});
+
+test('B2 note seam: a REAL classical note blob that opens without a gate is REFUSED with one (no classical fallback on v2); the hybrid leg goes through the gate\'s opener', async () => {
+  const blob = await sealNoteClassicalFixture(fakeNoteWire(), alice.publicKeyArmored);
+  const control = buildNoteSeam(aliceOwner(), undefined, alice.hybrid);
+  assert.equal((await control.verify(blob))?.note_id, 'n1', 'control: the classical leg opens it');
+  const g = fakeGate(async () => null);
+  const gated = buildNoteSeam(aliceOwner(), undefined, alice.hybrid, undefined, undefined, undefined, g.gate);
+  assert.equal(await gated.verify(blob), null, 'with a gate the classical leg refuses');
+  // the hybrid leg: a package-shaped blob goes to the gate's wrapped opener, whose body is parsed as the note
+  const body = new TextEncoder().encode(JSON.stringify(fakeNoteWire()));
+  const g2 = fakeGate(async () => body);
+  const viaGate = buildNoteSeam(aliceOwner(), undefined, alice.hybrid, undefined, undefined, undefined, g2.gate);
+  assert.equal((await viaGate.verify(HYBRID))?.note_id, 'n1', 'the hybrid leg reads what the GATE returned');
+});
+
+test('B3 receipt seam (hybrid only): with a gate its opener is the gate\'s wrapped opener; without one nothing is wrapped (control)', () => {
+  const g = fakeGate();
+  buildReceiptSeam(aliceOwner(), alice.hybrid, undefined, undefined, g.gate);
+  assert.equal(g.calls.wrap, 1);
+  const g0 = fakeGate();
+  buildReceiptSeam(aliceOwner(), alice.hybrid);
+  assert.equal(g0.calls.wrap, 0);
+});
+
+test('B4 contact-update decrypt: with a gate the classical leg is a REFUSING leg (the classical decryptor is never called); without one it is the fallback it always was (control)', async () => {
+  let classicalCalls = 0;
+  const classical = (async () => {
+    classicalCalls++;
+    return 'OPENED';
+  }) as never;
+  const g = fakeGate();
+  const gated = buildContactUpdateDecrypt(aliceOwner(), alice.hybrid, classical, undefined, g.gate);
+  assert.equal(await gated('-----BEGIN PGP MESSAGE-----\nclassical'), null);
+  assert.equal(classicalCalls, 0, 'the classical decryptor never ran on v2');
+  assert.equal(g.calls.wrap, 1, 'and its hybrid leg is the gate\'s wrapped opener');
+  const plain = buildContactUpdateDecrypt(aliceOwner(), alice.hybrid, classical);
+  assert.equal(await plain('-----BEGIN PGP MESSAGE-----\nclassical'), 'OPENED');
+  assert.equal(classicalCalls, 1, 'control: without a gate the classical leg is the fallback');
+});
+
+// ---- the adapter, the guard, the drop hook ----
+
+test('B5 toConsumeV2: id and signers pass through, the verdict is the session\'s own answer (accepted, refused, fault, unseen) read ONCE per call, counts pass through, the book is the poller\'s', async () => {
+  const asked: string[] = [];
+  const answers: Record<string, ConsumeV2Verdict | null> = { a: { kind: 'accepted' }, p: { kind: 'policy', reason: 'no-match' }, f: { kind: 'fault', cause: 'book' }, u: null };
+  const session = { verdictOf: (b: string) => (asked.push(b), answers[b] ?? null), takeCounts: () => ({ 'no-match': 1 }) };
+  const own = { mailboxId: V2ID, signPoll: async () => ({ h: 'poll' }), signAck: async (ids: string[]) => ({ h: `ack:${ids.length}` }) };
+  const book = createAttributionBook();
+  const c: ConsumeV2 = toConsumeV2(own, session as never, book);
+  assert.equal(c.mailboxId, V2ID);
+  assert.deepEqual(await c.signPoll(1), { h: 'poll' });
+  assert.deepEqual(await c.signAck(['x', 'y'], 1), { h: 'ack:2' });
+  for (const k of ['a', 'p', 'f', 'u']) assert.deepEqual(c.verdictOf(k), answers[k], k);
+  assert.deepEqual(asked, ['a', 'p', 'f', 'u'], 'one read per call, none added');
+  assert.deepEqual(c.takeCounts(), { 'no-match': 1 });
+  assert.equal(c.attribution, book);
+});
+
+test('B7 the own mailbox is ZEROED: guardOwnForBuild drops it when the build throws or builds nothing, and leaves it for the cycle when the build succeeds; the cycle\'s drop calls it exactly once', async () => {
+  const mk = () => {
+    const c = { drops: 0 };
+    return { c, own: { drop: () => void c.drops++ } };
+  };
+  const a = mk();
+  await assert.rejects(guardOwnForBuild(a.own, async () => { throw new Error('build died'); }), /build died/);
+  assert.equal(a.c.drops, 1, 'a throwing build drops it');
+  const b = mk();
+  assert.equal(await guardOwnForBuild(b.own, async () => null), null);
+  assert.equal(b.c.drops, 1, 'a build that yields nothing drops it');
+  const c2 = mk();
+  assert.equal(await guardOwnForBuild(c2.own, async () => 'deps'), 'deps');
+  assert.equal(c2.c.drops, 0, 'a successful build keeps it for the cycle');
+  const d = mk();
+  let baseDrops = 0;
+  const base = { ended: false, key: async () => ({ privateKey: 'k', passphrase: 'p' }), drop: () => void baseDrops++ } as unknown as UnlockCycle;
+  const cycle = cycleDroppingHybrid(base, () => undefined, () => d.own.drop());
+  cycle.drop();
+  assert.deepEqual([baseDrops, d.c.drops], [1, 1], 'the cycle\'s drop ends the cycle AND drops the own mailbox');
+  const plain = cycleDroppingHybrid(base, () => undefined);
+  plain.drop();
+  assert.equal(d.c.drops, 1, 'control: without the hook nothing else is dropped');
+});
+
+test('B6 buildConsumeDepsV2 builds only when ALL FOUR hold, each missing alone gives null before any vault work: flag off (the real flag), no explicit gate config, no kem pub, no stored root', async () => {
+  const state = createV2PollerState();
+  const ident = (kem?: string) => ({ identity: { fingerprint: 'F'.repeat(40), public_key: OWNER.publicKeyArmored }, ...(kem ? { post_quantum: { kem_public_key: kem, sig_public_key: 's' } } : {}) });
+  assert.equal(await buildConsumeDepsV2(ident('k'), { gate: CFG, state }), null, 'the REAL flag is a constant false');
+  assert.equal(await _buildConsumeDepsV2WithForTests(ident('k'), { state } as never, true), null, 'no explicit gate config (there is no default)');
+  assert.equal(await _buildConsumeDepsV2WithForTests(ident(), { gate: CFG, state }, true), null, 'no kem pub: v2 is hybrid only');
+  await initSessionKey('pw-builder-test');
+  assert.equal(await _buildConsumeDepsV2WithForTests(ident('k'), { gate: CFG, state }, true), null, 'no stored root');
+  releaseV2PollerState(state);
+});
+
+// ---- the dual poll ----
+
+const okStore = { lookup: async () => null, persist: async () => {} };
+const noteSeam = (blob: string): NoteResponseSeam => ({
+  verify: async (b) => (b === blob ? ({ type: NOTE_WIRE_TYPE, note_id: `n-${blob}`, thread_id: 't1', from_fingerprint: 'CLAIMED', sent_at: NOW, body: 'x', participant_kind: 'human' } as never) : null),
+  accept: async (w) => ({ note_id: w.note_id, thread_id: 't1', from_fingerprint: 'AB'.repeat(20) }) as never,
+});
+/** One relay for one mailbox: lists one envelope, records polls and acks into the shared order log. */
+function relay(tag: string, order: string[], opts: { blob?: string; status?: number; throws?: boolean } = {}) {
+  const log = { polls: 0, acks: [] as string[], pollHeaders: [] as unknown[] };
+  const blob = opts.blob ?? `${tag}-note`;
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    if (opts.throws) throw new Error(`${tag} network down`);
+    if (String(url).includes('/queue')) {
+      log.polls++;
+      log.pollHeaders.push(init?.headers);
+      order.push(`${tag}:poll`);
+      if (opts.status && opts.status !== 200) return new Response('{}', { status: opts.status });
+      return new Response(JSON.stringify([{ envelope_id: `${tag}-e1`, blob }]), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    const ids = JSON.parse(String(init?.body ?? '{}')).envelope_ids as string[];
+    log.acks.push(...ids);
+    order.push(`${tag}:ack`);
+    return new Response(JSON.stringify({ deleted: ids.length }), { status: 200 });
+  }) as unknown as typeof fetch;
+  return { log, fetchImpl, blob };
+}
+const v1Deps = (r: ReturnType<typeof relay>): ConsumeDeps => ({ owner: OWNER, decrypt: async () => null, store: okStore, relayBase: 'http://relay.test/api/relay', now: () => NOW, fetchImpl: r.fetchImpl, note: noteSeam(r.blob) });
+const v2Deps = (r: ReturnType<typeof relay>, extra: Partial<ConsumeDeps> = {}): ConsumeDeps => {
+  const v2: ConsumeV2 = {
+    mailboxId: V2ID,
+    signPoll: async () => ({ 'x-owner-auth-v2': 'poll' }),
+    signAck: async () => ({ 'x-owner-auth-v2': 'ack' }),
+    verdictOf: () => ({ kind: 'accepted' }),
+    takeCounts: () => ({}),
+    attribution: createAttributionBook(),
+  };
+  return { ...v1Deps(r), v2, ...extra };
+};
+const IDENT = { identity: { fingerprint: 'F'.repeat(40), public_key: 'pub' } };
+const noSleep = async (): Promise<void> => {};
+
+test('B8 ISOLATION (v2 never hurts v1): a v2 builder that THROWS, a v2 consume that THROWS and a v2 relay that REFUSES each leave v1 polled, accepted and acked, and the account is NEVER "ok" ("Caught up")', async () => {
+  const cases: Array<[string, (order: string[]) => Parameters<typeof pollLiveBookOnce>[1]]> = [
+    ['the v2 builder throws', (order) => ({ buildDeps: async () => v1Deps(relay('v1', order)), buildDepsV2: async () => { throw new Error('v2 builder died'); }, v2: { gate: CFG }, sleep: noSleep })],
+    ['the v2 consume throws', (order) => ({ buildDeps: async () => v1Deps(relay('v1', order)), buildDepsV2: async () => v2Deps(relay('v2', order, { throws: true })), v2: { gate: CFG }, sleep: noSleep })],
+    ['the v2 relay refuses (401)', (order) => ({ buildDeps: async () => v1Deps(relay('v1', order)), buildDepsV2: async () => v2Deps(relay('v2', order, { status: 401 })), v2: { gate: CFG }, sleep: noSleep })],
+  ];
+  for (const [name, mk] of cases) {
+    __resetPollStatusForTest();
+    const order: string[] = [];
+    const v1 = relay('v1', order);
+    const opts = { ...mk(order), buildDeps: async () => v1Deps(v1) };
+    const status = await pollLiveBookOnce(IDENT, opts);
+    assert.deepEqual(v1.log.acks, ['v1-e1'], `${name}: v1 was polled and its mail acked`);
+    assert.notEqual(status, 'ok', `${name}: never "Caught up"`);
+  }
+});
+
+test('B8b the SCHEDULED tick is isolated the same way: a v2 builder that throws leaves v1 acked and the loop ALIVE (the next poll is scheduled)', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  const delays: number[] = [];
+  const timers: PollTimers = { set: (_fn, ms) => (delays.push(ms), { ms }), clear: () => {} };
+  let v2Asked = 0;
+  const h = startLiveBookPolling(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => { v2Asked++; throw new Error('v2 builder died'); }, v2: { gate: CFG }, sleep: noSleep, timers, random: () => 0.5 });
+  for (let i = 0; i < 400 && (v1.log.acks.length === 0 || delays.length === 0 || v2Asked === 0); i++) await new Promise((r) => setTimeout(r, 5));
+  h.stop();
+  assert.ok(v2Asked >= 1, 'the v2 builder WAS asked (and died)');
+  assert.deepEqual(v1.log.acks, ['v1-e1'], 'v1 acked');
+  assert.ok(delays.length > 0, 'the next poll was scheduled: one bad v2 cycle did not end the loop');
+});
+
+test('B9 ISOLATION (v1 never hides v2): a v1 poll that THROWS does not skip the v2 cycle (v2 is polled and its mail acked), and the v1 error still propagates to the caller', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order, { throws: true });
+  const v2 = relay('v2', order);
+  await assert.rejects(pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep: noSleep }), /v1 network down/);
+  assert.deepEqual(v2.log.acks, ['v2-e1'], 'v2 still ran, accepted and acked');
+});
+
+test('B10 worseStatus: "ok" only when BOTH are ok; the worse of two otherwise, in the order ok < checked-waiting < busy < unreadable < rejected < locked; symmetric and idempotent', () => {
+  const order: PollOnceStatus[] = ['ok', 'checked-waiting', 'busy', 'unreadable', 'rejected', 'locked'];
+  for (let i = 0; i < order.length; i++) {
+    assert.equal(worseStatus(order[i], order[i]), order[i], 'idempotent');
+    for (let j = 0; j < order.length; j++) {
+      assert.equal(worseStatus(order[i], order[j]), order[Math.max(i, j)], `${order[i]} vs ${order[j]}`);
+      assert.equal(worseStatus(order[i], order[j]), worseStatus(order[j], order[i]), 'symmetric');
+    }
+  }
+});
+
+test('B11 CONTROL: with v2 absent (every production run today) there is ONE poll, no v2 builder call, and the status is v1\'s own', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  let v2Builds = 0;
+  const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => (v2Builds++, null) });
+  assert.equal(v2Builds, 0, 'no v2 opts: the v2 builder is never even asked');
+  assert.deepEqual(order, ['v1:poll', 'v1:ack']);
+  assert.equal(status, 'ok');
+});
+
+test('B12 v1 runs FIRST and UNGATED: its envelope is consumed with no verdict at all, and every v1 call precedes the first v2 call', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  const v2 = relay('v2', order);
+  const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep: noSleep });
+  assert.deepEqual(order, ['v1:poll', 'v1:ack', 'v2:poll', 'v2:ack']);
+  assert.equal(status, 'ok', 'both cycles ok: the account may read "Caught up"');
+});
+
+test('B14 DARK BY DEFAULT: even with an explicit gate config, the real builder returns null while the live flag is false, so only v1 is ever polled', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), v2: { gate: CFG }, sleep: noSleep });
+  assert.deepEqual(order, ['v1:poll', 'v1:ack']);
+  assert.equal(status, 'ok');
+});
+
+test('B16 LK-1 the v2 cycle is DECORRELATED from v1: its own fetch with NO request header in common with v1 (an ack POST\'s default content-type excepted, stated), and it starts after an offset DRAWN PER TICK inside [MIN, MAX], never right after v1', async () => {
+  const delays: number[] = [];
+  const results: Array<{ v1: unknown; v2: unknown; order: string[] }> = [];
+  for (const r of [0.1, 0.9]) {
+    __resetPollStatusForTest();
+    const order: string[] = [];
+    const v1 = relay('v1', order);
+    const v2 = relay('v2', order);
+    const sleep = async (ms: number) => {
+      delays.push(ms);
+      order.push('sleep');
+    };
+    await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep, random: () => r });
+    results.push({ v1: v1.log.pollHeaders[0], v2: v2.log.pollHeaders[0], order });
+  }
+  for (const x of results) assert.deepEqual(x.order, ['v1:poll', 'v1:ack', 'sleep', 'v2:poll', 'v2:ack'], 'v1, then a pause, then v2: never right after');
+  assert.equal(delays.length, 2);
+  for (const d of delays) assert.ok(d >= V2_OFFSET_MIN_MS && d <= V2_OFFSET_MAX_MS && d > 0, `offset ${d} inside [${V2_OFFSET_MIN_MS}, ${V2_OFFSET_MAX_MS}]`);
+  assert.notEqual(delays[0], delays[1], 'drawn PER TICK: two ticks, two offsets');
+  assert.equal(v2OffsetMs(() => 0), V2_OFFSET_MIN_MS);
+  assert.equal(v2OffsetMs(() => 0.9999999), V2_OFFSET_MAX_MS);
+  const h1 = results[0].v1 as Record<string, string>;
+  const h2 = results[0].v2 as Record<string, string>;
+  assert.notEqual(h1, h2, 'not the same headers object');
+  assert.ok(h1 && h2 && Object.keys(h2).length > 0);
+  const shared = Object.keys(h2).filter((k) => k in h1);
+  assert.deepEqual(shared, [], 'the two requests share NO header name at all (a GET carries only its own signed auth header)');
+  assert.equal('x-owner-auth-v2' in h1, false, 'the v2 auth header is absent from the v1 request');
+  assert.equal(h2['x-owner-auth-v2'], 'poll', 'the v2 request carries its own auth header');
+  assert.equal(Object.keys(h1).some((k) => k in h2), false, 'and none of the v1 headers appears on the v2 request');
+});
+
+test('B10b the poll\'s status is the WORSE of the two cycles in BOTH directions: v1 refused + v2 ok => rejected (never ok), v1 ok + v2 refused => rejected', async () => {
+  for (const [name, v1Status, v2Status] of [['v1 refused, v2 ok', 401, 200], ['v1 ok, v2 refused', 200, 401]] as const) {
+    __resetPollStatusForTest();
+    const order: string[] = [];
+    const v1 = relay('v1', order, { status: v1Status });
+    const v2 = relay('v2', order, { status: v2Status });
+    const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep: noSleep });
+    assert.equal(status, 'rejected', name);
+  }
+});
+
+test('B17 W-sess and the poller\'s state, pinned in the source (the positive build needs the vault, so a test cannot run it): ONE gate session is created INSIDE buildConsumeDeps (per cycle, never at module level) with the poller\'s replay store, the adapter gets the poller\'s attribution book, v2 passes NO joiner seam, and stop() releases the poller\'s state', () => {
+  const code = noComments(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'));
+  const start = code.indexOf('export async function buildConsumeDeps(');
+  const end = code.indexOf('export async function guardOwnForBuild');
+  assert.ok(start > 0 && end > start, 'the builder region was found');
+  assert.equal((code.match(/createGateSession\(/g) ?? []).length, 1, 'exactly one session constructor call');
+  const at = code.indexOf('createGateSession(');
+  assert.ok(at > start && at < end, 'and it sits INSIDE buildConsumeDeps: a session per cycle, never a module-level one');
+  const region = code.slice(start, end);
+  assert.match(region, /dedupe: opts\.v2\.state\.dedupe/, 'the replay store is the POLLER\'s, not one made per cycle');
+  assert.match(region, /toConsumeV2\(opts\.v2\.own, gate, opts\.v2\.state\.attribution\)/, 'the attribution book is the POLLER\'s');
+  assert.match(region, /joiner: gate \? undefined : buildJoinerSeam/, 'v2 passes no joiner seam');
+  assert.match(code, /if \(v2State\) releaseV2PollerState\(v2State\)/, 'stop() releases the poller\'s state');
+  assert.doesNotMatch(code.slice(0, start), /createGateSession\(|createGateReplayStore\(\)\s*;?\s*\n\s*export async function buildConsumeDeps/, 'nothing at module level builds a session');
+});
+
+test('B18 the SCHEDULED tick reports the WORSE of the two cycles: three ticks with v1 healthy and v2 REFUSED raise the refusal notice (a v2 failure is not silence); the same ticks with v2 healthy do not; the tick still reports v1 alone when v2 is absent', async () => {
+  const ticks = async (v2Status: number | null) => {
+    __resetPollStatusForTest();
+    for (let i = 0; i < REFUSED_POLLS_BEFORE_NOTICE; i++) {
+      const order: string[] = [];
+      const v1 = relay('v1', order);
+      const v2 = relay('v2', order, { status: v2Status ?? 200 });
+      const delays: number[] = [];
+      const timers: PollTimers = { set: (_fn, ms) => (delays.push(ms), { ms }), clear: () => {} };
+      const h = startLiveBookPolling(IDENT, { buildDeps: async () => v1Deps(v1), ...(v2Status === null ? {} : { buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep: noSleep }), timers, random: () => 0.5 });
+      for (let k = 0; k < 400 && delays.length === 0; k++) await new Promise((r) => setTimeout(r, 5));
+      h.stop();
+    }
+    return getPollRefusedReport().refused;
+  };
+  assert.equal(await ticks(401), true, 'v1 ok + v2 refused, three ticks in a row: the notice is raised');
+  assert.equal(await ticks(200), false, 'control: v2 healthy: no notice');
+  assert.equal(await ticks(null), false, 'control: v2 absent: v1 alone, no notice');
+});
+
+// ---- the v2 cycle has a HARD DEADLINE: a v2 fetch that never answers must END the cycle, not stall the poller ----
+
+/** A relay whose v2 poll HANGS until the test releases it; after the release it answers like the normal relay (one envelope), so a LATE answer is observable. */
+function hangingRelay(tag: string, order: string[]) {
+  const base = relay(tag, order);
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const signals: Array<AbortSignal | null | undefined> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    if (String(url).includes('/queue')) {
+      order.push(`${tag}:hang`);
+      signals.push(init?.signal);
+      await held;
+    }
+    return (base.fetchImpl as unknown as (u: string, i?: RequestInit) => Promise<Response>)(url, init);
+  }) as unknown as typeof fetch;
+  return { ...base, fetchImpl, release, signals };
+}
+/** A deadline the test fires by hand (the injected clock for the cycle's hard deadline); it records the ms it was asked for. */
+function manualDeadline() {
+  const asked: number[] = [];
+  let fire!: () => void;
+  const p = new Promise<void>((r) => (fire = r));
+  return { asked, fire, deadline: (ms: number): Promise<void> => (asked.push(ms), p) };
+}
+const within = async <T>(p: Promise<T>, what: string, ms = 3000): Promise<T> => {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`HUNG: ${what}`)), ms)))]); // a REAL timer: it keeps the loop alive, so a hang reads as this failure, not as a cancelled test
+  } finally {
+    clearTimeout(t);
+  }
+};
+const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
+  for (let i = 0; i < 400 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(cond(), what);
+};
+const PASS_B19 = 'pw-builder-test';
+/** v2 deps whose owner cycle really zeroes a REAL own mailbox when it is dropped, and counts every apply (a stored row, a note accepted) so a late answer is visible. */
+async function realOwnV2Deps(r: ReturnType<typeof relay>) {
+  await initSessionKey(PASS_B19);
+  const fp = 'c0'.repeat(32);
+  await storeMailboxAuthRoot(fp, { generation: 0, counter: 1, root: mailboxRootFromMasterSecret(randomBytes(32), 0) });
+  const own = (await deriveOwnMailboxV2(fp))!;
+  const applied = { persists: 0, accepts: 0 };
+  const cycle = cycleDroppingHybrid(makeUnlockCycle(OWNER.privateKeyArmored, OWNER.passphrase), () => undefined, () => own.drop());
+  const note = noteSeam(r.blob);
+  const deps: ConsumeDeps = {
+    ...v2Deps(r),
+    owner: { ...OWNER, cycle },
+    store: { lookup: async () => null, persist: async () => void applied.persists++ },
+    note: { ...note, accept: async (w, ...rest) => (applied.accepts++, (note.accept as (...a: unknown[]) => Promise<never>)(w, ...rest)) },
+  };
+  return { deps, own, applied, secrets: _secretBuffersForTests(own) };
+}
+
+test('B19 a v2 fetch that NEVER answers is ENDED by the named deadline: v1 is still reported, the status is not "ok", the own mailbox secrets read ALL ZERO at the deadline, and a LATE answer applies and acks NOTHING; control: a fast v2 is unchanged', async () => {
+  __resetPollStatusForTest();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown): void => void unhandled.push(e);
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const order: string[] = [];
+    const v1 = relay('v1', order);
+    const v2 = hangingRelay('v2', order);
+    const own2 = await realOwnV2Deps(v2);
+    const dl = manualDeadline();
+    // the builder takes the fetch the cycle hands it (as the real builder does), so the cycle's abort signal really reaches the request
+    const run = pollLiveBookOnce(IDENT, { fetchImpl: v2.fetchImpl, buildDeps: async () => v1Deps(v1), buildDepsV2: async (_id, o) => ({ ...own2.deps, fetchImpl: o?.fetchImpl ?? own2.deps.fetchImpl }), v2: { gate: CFG }, sleep: noSleep, v2Deadline: dl.deadline });
+    await waitFor(() => order.includes('v2:hang'), 'the v2 poll reached the hanging relay');
+    assert.equal(await Promise.race([run, new Promise((r) => setTimeout(() => r('still pending'), 40))]), 'still pending', 'control: BEFORE the deadline the call is still waiting on the hung v2 fetch');
+    assert.equal(own2.secrets.some((b) => b.some((x) => x !== 0)), true, 'control: the own mailbox secrets are LIVE while the cycle runs');
+    assert.equal(v2.signals.length, 1, 'the v2 request carries a signal');
+    assert.equal(v2.signals[0]?.aborted, false, 'control: the request is not aborted before the deadline');
+    dl.fire();
+    const status = await within(run, 'the poll never returned: the deadline did not end the v2 cycle');
+    assert.equal(v2.signals[0]?.aborted, true, 'the deadline ABORTS the hung request (the drop below is what makes a late answer a no-op even if a fetch ignores the signal)');
+    assert.deepEqual(dl.asked, [V2_CYCLE_DEADLINE_MS], 'the cycle asked for exactly the NAMED deadline, once');
+    assert.deepEqual(v1.log.acks, ['v1-e1'], 'v1 was polled and acked');
+    assert.equal(status, 'checked-waiting', 'v1 reported, and the account is NOT "ok" (Caught up): the v2 mailbox state is unknown');
+    assert.equal(own2.secrets.every((b) => b.every((x) => x === 0)), true, '(ii) at the deadline BOTH own mailbox secret buffers are zero (read through the test hook, not inferred)');
+    v2.release(); // the hung fetch now answers, LATE
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(v2.log.polls, 1, 'the late answer was produced');
+    assert.deepEqual(v2.log.acks, [], '(iii) a late answer acks NOTHING');
+    assert.deepEqual(own2.applied, { persists: 0, accepts: 0 }, '(iii) and applies NOTHING (no row stored, no note accepted)');
+    assert.deepEqual(unhandled, [], 'the abandoned cycle leaves no unhandled rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  // control: a FAST v2 is unchanged: acked, applied, "ok", and the deadline never fires
+  __resetPollStatusForTest();
+  const order2: string[] = [];
+  const v1b = relay('v1', order2);
+  const v2b = relay('v2', order2);
+  const never = manualDeadline();
+  const fast = await realOwnV2Deps(v2b);
+  const ok = await within(pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1b), buildDepsV2: async () => fast.deps, v2: { gate: CFG }, sleep: noSleep, v2Deadline: never.deadline }), 'the fast control hung');
+  assert.equal(ok, 'ok');
+  assert.deepEqual(v2b.log.acks, ['v2-e1'], 'control: the fast v2 acked');
+  assert.equal(fast.applied.accepts, 1, 'control: and applied its note');
+});
+
+test('B19d a v2 BUILDER that answers only AFTER the deadline is dropped, not run: the late deps are never polled and their own mailbox secrets are zeroed', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  const v2 = relay('v2', order);
+  const late = await realOwnV2Deps(v2);
+  let letBuild!: () => void;
+  const buildGate = new Promise<void>((r) => (letBuild = r));
+  const dl = manualDeadline();
+  let asked = 0;
+  const run = pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => (asked++, await buildGate, late.deps), v2: { gate: CFG }, sleep: noSleep, v2Deadline: dl.deadline });
+  await waitFor(() => asked === 1, 'the v2 builder was asked');
+  dl.fire();
+  assert.equal(await within(run, 'the poll never returned: a hung builder was not ended by the deadline'), 'checked-waiting');
+  assert.equal(late.secrets.some((b) => b.some((x) => x !== 0)), true, 'control: nothing was built yet, the secrets are untouched until the late result arrives');
+  letBuild(); // the builder answers LATE
+  await waitFor(() => late.secrets.every((b) => b.every((x) => x === 0)), 'the late deps were dropped: their own mailbox secrets are zeroed');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(v2.log.polls, 0, 'the late deps were never polled');
+  assert.deepEqual(late.applied, { persists: 0, accepts: 0 });
+});
+
+test('B19e a FAST v2 cycle with the DEFAULT deadline leaves no timer behind (the 30 s deadline timer is cancelled when the cycle finishes first)', async () => {
+  __resetPollStatusForTest();
+  const timeouts = (): number => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  const v2 = relay('v2', order);
+  const fast = await realOwnV2Deps(v2);
+  const before = timeouts();
+  const status = await within(pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => fast.deps, v2: { gate: CFG }, sleep: noSleep }), 'the fast cycle with the default deadline hung');
+  assert.equal(status, 'ok');
+  assert.equal(timeouts() <= before, true, `no deadline timer is left running (before ${before}, after ${timeouts()})`);
+});
+
+test('B19f a deadline that cannot be ARMED ends the cycle BEFORE anything is built: the v2 builder is never asked (no live cycle is left without a deadline or a handler), v1 is still reported, and the status is not "ok"', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  let asked = 0;
+  const status = await within(
+    pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => (asked++, null), v2: { gate: CFG }, sleep: noSleep, v2Deadline: () => { throw new Error('no deadline clock'); } }),
+    'the poll hung',
+  );
+  assert.equal(asked, 0, 'the builder was never asked: the deadline is armed FIRST');
+  assert.deepEqual(v1.log.acks, ['v1-e1'], 'v1 was polled and acked');
+  assert.equal(status, 'checked-waiting', 'a cycle that could not be bounded is not "Caught up"');
+});
+
+test('B19b the SCHEDULED tick survives a hung v2 fetch: after the deadline the tick finishes, the NEXT tick is scheduled and RUNS (v1 polled again), nothing stays in flight', async () => {
+  __resetPollStatusForTest();
+  const order: string[] = [];
+  const v1 = relay('v1', order);
+  const v2 = hangingRelay('v2', order);
+  const dl = manualDeadline();
+  const scheduled: Array<() => void> = [];
+  const timers: PollTimers = { set: (fn) => (scheduled.push(fn), { n: scheduled.length }), clear: () => {} };
+  const h = startLiveBookPolling(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => (await realOwnV2Deps(v2)).deps, v2: { gate: CFG }, sleep: noSleep, v2Deadline: dl.deadline, timers, random: () => 0.5 });
+  try {
+    // the first tick starts at once (startLiveBookPolling polls immediately); each tick schedules the next
+    await waitFor(() => order.includes('v2:hang'), 'the tick reached the hanging v2 poll');
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(scheduled.length, 0, 'control: BEFORE the deadline no next tick is scheduled (the tick is stuck on the hung v2 fetch)');
+    dl.fire();
+    await within(waitFor(() => scheduled.length === 1, 'the next tick was scheduled after the deadline'), 'no next tick after the deadline');
+    scheduled.shift()!(); // the NEXT tick runs
+    await waitFor(() => v1.log.polls === 2, 'the next tick ran: v1 was polled a second time');
+  } finally {
+    h.stop();
+    v2.release();
+  }
+});
+
+test('B19c the deadline is NAMED and PINNED: V2_CYCLE_DEADLINE_MS is 30 s, longer than the largest v2 offset, and the cycle uses it by name (no bare number in the race)', () => {
+  assert.equal(V2_CYCLE_DEADLINE_MS, 30_000);
+  assert.ok(V2_CYCLE_DEADLINE_MS > V2_OFFSET_MAX_MS, 'the deadline is not shorter than the offset it follows');
+  const code = noComments(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'));
+  assert.match(code, /V2_CYCLE_DEADLINE_MS/);
+  const start = code.indexOf('async function runV2Cycle');
+  const region = code.slice(start, code.indexOf('let pollOnceV2State'));
+  assert.match(region, /\.drop\(\)/, 'the cycle is dropped on the deadline path');
+  assert.doesNotMatch(region, /\b30_?000\b/, 'no bare deadline number inside the cycle');
+});
+
+// ---- identity switch, headless ----
+
+test('B15 an identity switch clears the v2 state: after a session lock a replay claim and an attribution count made under identity A are GONE for identity B', () => {
+  const state = createV2PollerState();
+  assert.equal(state.dedupe.claim('k', 1, 10), true);
+  assert.equal(state.dedupe.claim('k', 1, 10), false, 'A\'s claim is live');
+  const note = (): string[] => {
+    state.attribution.note('x', 'opener');
+    return state.attribution.settle({ healthy: true, present: new Set(['x']), resolved: new Set() });
+  };
+  assert.deepEqual(note(), []);
+  assert.deepEqual(note(), []);
+  lockSession();
+  assert.equal(state.dedupe.claim('k', 1, 10), true, 'B can claim what A had claimed: no A state is visible');
+  assert.deepEqual(note(), [], 'and A\'s two counts are gone: the third throw is B\'s FIRST');
+  releaseV2PollerState(state);
+  const released = createV2PollerState();
+  assert.equal(released.dedupe.claim('r', 1, 10), true);
+  releaseV2PollerState(released);
+  lockSession();
+  assert.equal(released.dedupe.claim('r', 1, 10), false, 'a RELEASED state is no longer registered: a lock does not reach it (no leak of stopped pollers)');
+  const separate = createGateReplayStore();
+  assert.equal(separate.claim('k', 1, 10), true, 'control: an independent store is untouched by the registry');
+});
+
+test('B13 headless NEVER gets a v2 cycle: headless-client.ts sets no deps.v2 and imports neither the transport, the builder nor the attribution book', () => {
+  const code = noComments(readFileSync(join(REPO, 'src/lib/headless/headless-client.ts'), 'utf8'));
+  assert.doesNotMatch(code, /\bv2\s*:/);
+  assert.doesNotMatch(code, /mailbox-v2-transport|buildConsumeDepsV2|attribution-book|live-book-poll/);
+});

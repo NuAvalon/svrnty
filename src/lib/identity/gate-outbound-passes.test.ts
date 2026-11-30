@@ -23,6 +23,10 @@ import {
   exportAll,
   OWNER_SEALED_SETTINGS,
   parseOutboundGatePasses,
+  parseGatePasses,
+  deleteOutboundGatePass,
+  dropLatchedOutboundForOwner,
+  blockLatchPortsFor,
   readOutboundGatePasses,
   getOutboundGatePass,
   setOutboundGatePass,
@@ -54,8 +58,9 @@ const entry = (i: number, tag = 0): OutboundGatePass => ({
   peerMailboxId: 'mbx2_' + i.toString(16).padStart(2, '0').repeat(32),
   seq: tag, // the issuer's sequence: a higher tag is a newer pass
 });
-const R = (o: Partial<OutboundRestoreReport> & { state: OutboundRestoreReport['state'] }): OutboundRestoreReport => ({ added: 0, replaced: 0, kept: 0, refusedLower: 0, conflicts: 0, skippedLatched: 0, ...o });
+const R = (o: Partial<OutboundRestoreReport> & { state: OutboundRestoreReport['state'] }): OutboundRestoreReport => ({ added: 0, replaced: 0, kept: 0, refusedLower: 0, conflicts: 0, skippedLatched: 0, droppedHeldLatched: 0, ...o });
 const NONE: ReadonlySet<string> = new Set<string>(); // nobody latched
+const NOT_LATCHED = async (): Promise<boolean | null> => false; // the live latch says: nobody (4d-1 W2: setOutboundGatePass REQUIRES the port)
 const unlocked = async (): Promise<void> => { await initSessionKey(PASS); };
 
 const b64 = (b: Uint8Array): string => Buffer.from(b).toString('base64');
@@ -121,11 +126,11 @@ test('O2 setting, reading and REPLACING one person: the others are untouched and
   const o = owner();
   assert.deepEqual(await readOutboundGatePasses(o), { state: 'absent' });
   assert.equal(await getOutboundGatePass(o, peerOf(1)), null, 'no entry: null');
-  await setOutboundGatePass(o, entry(1));
-  await setOutboundGatePass(o, entry(2));
+  await setOutboundGatePass(o, entry(1), NOT_LATCHED);
+  await setOutboundGatePass(o, entry(2), NOT_LATCHED);
   assert.deepEqual(await getOutboundGatePass(o, peerOf(1)), entry(1));
   assert.deepEqual(await getOutboundGatePass(o, peerOf(2)), entry(2));
-  await setOutboundGatePass(o, entry(1, 9)); // person 1 re-issues: a new pass, a new id
+  await setOutboundGatePass(o, entry(1, 9), NOT_LATCHED); // person 1 re-issues: a new pass, a new id
   assert.deepEqual(await getOutboundGatePass(o, peerOf(1)), entry(1, 9));
   assert.deepEqual(await getOutboundGatePass(o, peerOf(2)), entry(2), 'the other person is untouched');
   const r = await readOutboundGatePasses(o);
@@ -136,27 +141,27 @@ test('O2 setting, reading and REPLACING one person: the others are untouched and
   }
   // NEVER LOWER: an older sequence than the one held is refused, the same sequence with another pass is refused, the same pass again is a no-op
   const heldRows = JSON.stringify(await rawSettingsRows());
-  await assert.rejects(setOutboundGatePass(o, entry(1, 4)), /older/i, 'lower sequence refused');
-  await assert.rejects(setOutboundGatePass(o, { ...entry(1, 9), pass: 'ab'.repeat(32) }), /same sequence/i, 'equal sequence, different pass refused');
+  await assert.rejects(setOutboundGatePass(o, entry(1, 4), NOT_LATCHED), /older/i, 'lower sequence refused');
+  await assert.rejects(setOutboundGatePass(o, { ...entry(1, 9), pass: 'ab'.repeat(32) }, NOT_LATCHED), /same sequence/i, 'equal sequence, different pass refused');
   assert.equal(JSON.stringify(await rawSettingsRows()), heldRows, 'neither refusal wrote anything');
-  await setOutboundGatePass(o, entry(1, 9));
+  await setOutboundGatePass(o, entry(1, 9), NOT_LATCHED);
   assert.deepEqual(await getOutboundGatePass(o, peerOf(1)), entry(1, 9), 'the same pass again: no change');
-  await assert.rejects(setOutboundGatePass(o, { ...entry(3), pass: 'zz' }), /./, 'a bad entry is refused');
+  await assert.rejects(setOutboundGatePass(o, { ...entry(3), pass: 'zz' }, NOT_LATCHED), /./, 'a bad entry is refused');
   assert.equal(await getOutboundGatePass(o, peerOf(3)), null, 'and nothing was written for it');
 });
 
 test('O3 fail closed: locked refuses to read or write; an unreadable row is reported, never read as empty and never overwritten', async () => {
   await unlocked();
   const o = owner();
-  await setOutboundGatePass(o, entry(1));
+  await setOutboundGatePass(o, entry(1), NOT_LATCHED);
   const before = JSON.stringify(await rawSettingsRows());
   lockSession();
-  await assert.rejects(setOutboundGatePass(o, entry(2)), /locked/i);
+  await assert.rejects(setOutboundGatePass(o, entry(2), NOT_LATCHED), /locked/i);
   await assert.rejects(getOutboundGatePass(o, peerOf(1)), /./, 'locked: no answer, not null');
   assert.equal(JSON.stringify(await rawSettingsRows()), before, 'a refused write changed nothing');
   await unlocked();
   const other = owner(); // a row sealed for another owner, planted under this owner's key: unreadable
-  await setOutboundGatePass(other, entry(5));
+  await setOutboundGatePass(other, entry(5), NOT_LATCHED);
   const rows = (await rawSettingsRows()) as Array<{ key: string; value: unknown }>;
   const mine = rows.find((r) => r.key.endsWith(o))!;
   const theirs = rows.find((r) => r.key.endsWith(other))!;
@@ -166,7 +171,7 @@ test('O3 fail closed: locked refuses to read or write; an unreadable row is repo
   db.close();
   assert.deepEqual(await readOutboundGatePasses(o), { state: 'unreadable' });
   const planted = JSON.stringify(await rawSettingsRows());
-  await assert.rejects(setOutboundGatePass(o, entry(2)), /unreadable/i);
+  await assert.rejects(setOutboundGatePass(o, entry(2), NOT_LATCHED), /unreadable/i);
   assert.equal(JSON.stringify(await rawSettingsRows()), planted, 'an unreadable record is never written over');
 });
 
@@ -174,7 +179,7 @@ test('O4 sealed at rest and listed: the stored row holds no form of a pass, an i
   await unlocked();
   const o = owner();
   const e = entry(7, 3);
-  await setOutboundGatePass(o, e);
+  await setOutboundGatePass(o, e, NOT_LATCHED);
   const rows = await rawSettingsRows();
   assert.ok(rows.length > 0);
   for (const secret of [e.pass, e.passId, e.peer, e.peerMailboxId.slice(5)]) assert.equal(appearsIn(rows, hexToBytes(secret)), false, 'no form of ' + secret.slice(0, 6));
@@ -212,8 +217,8 @@ test('O6 NO other export carries it, in any form: exportAll (with and without ke
   const fp = gen.fingerprint;
   const e1 = entry(1, 5);
   const e2 = entry(2, 6);
-  await setOutboundGatePass(fp, e1);
-  await setOutboundGatePass(fp, e2);
+  await setOutboundGatePass(fp, e1, NOT_LATCHED);
+  await setOutboundGatePass(fp, e2, NOT_LATCHED);
   assert.equal((await readOutboundGatePasses(fp)).state, 'ok', 'passes exist to look for');
   for (const e of [e1, e2]) assert.ok(appearsIn({ planted: e.pass }, hexToBytes(e.pass)) && appearsIn({ planted: e.passId }, hexToBytes(e.passId)), 'control: the search finds THIS pass and THIS id if present');
   const file = await bi.exportEncryptedBackup(fp, PASS);
@@ -255,9 +260,9 @@ test('O7 the restore, STRICT: a good member is applied; a bad member is REFUSED 
 test('O8 NEVER LOWER, per person, by the issuer sequence: an older vault entry never replaces a newer held one; a newer one does; equal+different is KEPT and REPORTED; a locked or unreadable device changes nothing', async () => {
   await unlocked();
   const o = owner();
-  await setOutboundGatePass(o, entry(1, 8)); // person 1 re-issued after the backup: held is
-  await setOutboundGatePass(o, entry(2, 2));
-  await setOutboundGatePass(o, entry(3, 5));
+  await setOutboundGatePass(o, entry(1, 8), NOT_LATCHED); // person 1 re-issued after the backup: held is
+  await setOutboundGatePass(o, entry(2, 2), NOT_LATCHED);
+  await setOutboundGatePass(o, entry(3, 5), NOT_LATCHED);
   const carried = [entry(1, 0), entry(2, 6), { ...entry(3, 5), pass: 'cd'.repeat(32) }, entry(4, 1)];
   const r = await restoreCarriedOutboundPasses(o, carried, 4, NONE);
   assert.deepEqual(r, R({ state: 'restored', added: 1, replaced: 1, kept: 2, refusedLower: 1, conflicts: 1 }));
@@ -274,7 +279,7 @@ test('O8 NEVER LOWER, per person, by the issuer sequence: an older vault entry n
   assert.equal(JSON.stringify(await rawSettingsRows()), before);
   await unlocked();
   const o2 = owner(); // an unreadable record here is never written over by a restore
-  await setOutboundGatePass(o2, entry(1));
+  await setOutboundGatePass(o2, entry(1), NOT_LATCHED);
   const rows = (await rawSettingsRows()) as Array<{ key: string; value: unknown }>;
   const mine = rows.find((x) => x.key.endsWith(o2))!;
   const alien = rows.find((x) => x.key.endsWith(o))!;
@@ -323,7 +328,9 @@ test('O12 L1, a blocked person gets NO stored pass: the restore skips every peer
   // a peer written in another case, or with spaces, is still the same person
   const o3 = owner();
   const odd = { ...entry(7, 3), peer: '  ' + hexOf(7).toUpperCase() + ' ' };
-  assert.deepEqual(await restoreCarriedOutboundPasses(o3, [odd], 1, new Set([hexOf(7)])), R({ state: 'restored', skippedLatched: 1 }), 'compared trimmed and lower-cased, as the latch does');
+  // FLIPPED by 4d-1 W1: `peer` is the canonical durable id in the READER, so a padded or upper-case peer is no longer "compared trimmed and lower-cased": the whole member is REFUSED and nothing is stored
+  assert.deepEqual(await restoreCarriedOutboundPasses(o3, [odd], 1, new Set([hexOf(7)])), R({ state: 'refused' }), 'a non-canonical peer refuses the member (4d-1 W1); it used to be skipped as the same person');
+  assert.deepEqual(await readOutboundGatePasses(o3), { state: 'absent' }, 'and nothing was written');
   // a person who is NOT in the set is stored whether or not anyone is blocked (control for the filter)
   assert.deepEqual(await restoreCarriedOutboundPasses(owner(), [entry(9, 1)], 1, new Set([hexOf(1)])), R({ state: 'restored', added: 1 }));
 });
@@ -418,6 +425,194 @@ test('O10 wiring: the vault member is read for export (an unreadable one is NOT 
   assert.doesNotMatch(exportBody, /Outbound|gate_outbound/, 'exportAll never names the outbound passes');
   const vaultSrc = noComments(readFileSync(join(REPO, 'src/lib/sync/vault.ts'), 'utf8'));
   assert.match(vaultSrc, /gate_outbound\?:/, 'the vault key type has the optional member');
+});
+
+// ---- 4d-1: the store hardening (W1, W2, L3) and the unlock sweep ----
+
+async function plantUnreadable(o: string): Promise<void> {
+  // a row sealed for ANOTHER owner, planted under this owner's key (as O3 does): the list reads 'unreadable'
+  const other = owner();
+  await setOutboundGatePass(other, entry(5), NOT_LATCHED);
+  const rows = (await rawSettingsRows()) as Array<{ key: string; value: unknown }>;
+  const mine = rows.find((r) => r.key.endsWith(o))!;
+  const theirs = rows.find((r) => r.key.endsWith(other))!;
+  assert.ok(mine && theirs, 'both rows exist');
+  const db = await new Promise<IDBDatabase>((res, rej) => { const q = indexedDB.open('svrnty'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  await new Promise<void>((res, rej) => { const t = db.transaction('settings', 'readwrite'); t.objectStore('settings').put({ key: mine.key, value: theirs.value }); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  db.close();
+  assert.deepEqual(await readOutboundGatePasses(o), { state: 'unreadable' });
+}
+
+test('W1 `peer` is the canonical durable id (64 lower-case hex) in BOTH readers: a padded, upper-case, short, long, prefixed or non-hex peer is refused, and ONE such entry refuses the whole list', () => {
+  const base = peerOf(0xab); // letters, so an upper-cased copy really differs
+  assert.notEqual(base.toUpperCase(), base);
+  const bad = [' ' + base, base + ' ', base.toUpperCase(), base.slice(1), base + 'a', 'g'.repeat(64), '0x' + base.slice(2), base.slice(0, 32) + '\n' + base.slice(33)];
+  for (const [i, b] of bad.entries()) {
+    assert.equal(parseOutboundGatePasses([{ ...entry(0xab), peer: b }]), null, `outbound reader, bad peer #${i}`);
+    assert.equal(parseOutboundGatePasses([entry(2), { ...entry(0xab), peer: b }]), null, `outbound reader, the whole list is refused, #${i}`);
+    assert.equal(parseGatePasses([{ passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peer: b, seq: 1 }]), null, `inbound book reader, bad peer #${i}`);
+  }
+  assert.deepEqual(parseOutboundGatePasses([entry(0xab)]), [entry(0xab)], 'control: the canonical peer is accepted (outbound)');
+  assert.equal(parseGatePasses([{ passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peer: base, seq: 1 }])?.length, 1, 'control: and in the inbound book');
+});
+
+test('W2a the latch gates the way IN: setOutboundGatePass REFUSES a latched person, an UNKNOWN answer and a throwing port, writes nothing, asks once for exactly this peer, never asks for an invalid entry, and the port is REQUIRED (omitted = refused, never "not latched")', async () => {
+  await unlocked();
+  const o = owner();
+  const e = entry(5, 1);
+  const ports: Array<[string, () => Promise<boolean | null>]> = [['latched', async () => true], ['unknown (null)', async () => null], ['throws', async () => { throw new Error('the latch cannot be read'); }]];
+  for (const [name, port] of ports) {
+    await assert.rejects(setOutboundGatePass(o, e, port), /latch/i, name);
+    assert.deepEqual(await readOutboundGatePasses(o), { state: 'absent' }, `${name}: nothing was written`);
+  }
+  const seen: string[] = [];
+  await setOutboundGatePass(o, e, async (peer) => { seen.push(peer); return false; });
+  assert.deepEqual(seen, [e.peer], 'asked once, for exactly this peer');
+  assert.deepEqual(await getOutboundGatePass(o, e.peer), e, 'control: a person who is not latched is stored');
+  await assert.rejects((setOutboundGatePass as unknown as (o: string, e: OutboundGatePass) => Promise<void>)(o, entry(6, 1)), /latch/i, 'the port is required');
+  assert.equal(await getOutboundGatePass(o, peerOf(6)), null);
+  let asked = 0;
+  await assert.rejects(setOutboundGatePass(o, { ...entry(7, 1), pass: 'zz' }, async () => { asked++; return false; }), /./);
+  assert.equal(asked, 0, 'an invalid entry is refused before the latch is asked');
+});
+
+test('W2b the restore also DROPS a HELD row whose person is in the latch set, in the same update, and counts it (a count only); nothing latched changes nothing; a REFUSED restore touches nothing (the unlock sweep is what tidies that)', async () => {
+  await unlocked();
+  const o = owner();
+  await setOutboundGatePass(o, entry(1, 1), NOT_LATCHED);
+  await setOutboundGatePass(o, entry(2, 1), NOT_LATCHED);
+  const r = await restoreCarriedOutboundPasses(o, [entry(3, 1)], 3, new Set([peerOf(1)]));
+  assert.deepEqual(r, R({ state: 'restored', added: 1, droppedHeldLatched: 1 }));
+  assert.equal(await getOutboundGatePass(o, peerOf(1)), null, 'the held row of the latched person is gone');
+  assert.deepEqual(await getOutboundGatePass(o, peerOf(2)), entry(2, 1), 'the other held row stays');
+  assert.deepEqual(await getOutboundGatePass(o, peerOf(3)), entry(3, 1), 'the carried row is added');
+  for (const secret of [entry(1, 1).pass, entry(1, 1).passId, entry(1, 1).peerMailboxId.slice(5)]) assert.equal(await rawHas(secret), false, 'no form of the dropped row is left in any stored row');
+  // an EMPTY carried member still drops a held latched row (the update runs)
+  const o2 = owner();
+  await setOutboundGatePass(o2, entry(1, 1), NOT_LATCHED);
+  assert.deepEqual(await restoreCarriedOutboundPasses(o2, [], 1, new Set([peerOf(1)])), R({ state: 'restored', droppedHeldLatched: 1 }));
+  assert.deepEqual(await readOutboundGatePasses(o2), { state: 'ok', value: [] });
+  // control: nobody latched: nothing dropped, and a restore that changes nothing writes nothing
+  const o3 = owner();
+  await setOutboundGatePass(o3, entry(1, 1), NOT_LATCHED);
+  const before = JSON.stringify(await rawSettingsRows());
+  assert.deepEqual(await restoreCarriedOutboundPasses(o3, [entry(1, 1)], 1, NONE), R({ state: 'restored', kept: 1 }));
+  assert.equal(JSON.stringify(await rawSettingsRows()), before, 'nothing changed, nothing written');
+  // a REFUSED restore (latch set unknown) leaves a held row alone
+  assert.deepEqual(await restoreCarriedOutboundPasses(o3, [entry(2, 1)], 1, null), R({ state: 'refused' }));
+  assert.deepEqual(await getOutboundGatePass(o3, peerOf(1)), entry(1, 1));
+});
+
+test('L3s deleteOutboundGatePass removes ONLY that person in one update; an absent person or an absent list is a no-op that WRITES NOTHING; an unreadable list and a locked session THROW (never "nothing to delete"); a non-canonical peer is refused', async () => {
+  await unlocked();
+  const o = owner();
+  await setOutboundGatePass(o, entry(1, 1), NOT_LATCHED);
+  await setOutboundGatePass(o, entry(2, 1), NOT_LATCHED);
+  await deleteOutboundGatePass(o, peerOf(1));
+  assert.equal(await getOutboundGatePass(o, peerOf(1)), null, 'the person\'s row is gone');
+  assert.deepEqual(await getOutboundGatePass(o, peerOf(2)), entry(2, 1), 'the other row is untouched');
+  for (const secret of [entry(1, 1).pass, entry(1, 1).passId, entry(1, 1).peerMailboxId.slice(5)]) assert.equal(await rawHas(secret), false, 'no form of the deleted row remains');
+  const before = JSON.stringify(await rawSettingsRows());
+  await deleteOutboundGatePass(o, peerOf(9)); // no row for this person
+  await deleteOutboundGatePass(owner(), peerOf(1)); // no list at all
+  assert.equal(JSON.stringify(await rawSettingsRows()), before, 'a delete that deletes nothing writes nothing');
+  await assert.rejects(deleteOutboundGatePass(o, ' ' + peerOf(2)), /./, 'a non-canonical peer is refused, never matched loosely');
+  assert.deepEqual(await getOutboundGatePass(o, peerOf(2)), entry(2, 1));
+  const u = owner();
+  await setOutboundGatePass(u, entry(1, 1), NOT_LATCHED);
+  await plantUnreadable(u);
+  const planted = JSON.stringify(await rawSettingsRows());
+  await assert.rejects(deleteOutboundGatePass(u, peerOf(1)), /unreadable/i, 'an unreadable list is not "nothing to delete"');
+  assert.equal(JSON.stringify(await rawSettingsRows()), planted, 'and it is never written over');
+  lockSession();
+  await assert.rejects(deleteOutboundGatePass(o, peerOf(2)), /locked/i);
+  await unlocked();
+});
+
+test('S1 the UNLOCK SWEEP: dropLatchedOutboundForOwner deletes the row of every person the stored records latch (the restore\'s own rule), in one update, and leaves everyone else; counts only', async () => {
+  await unlocked();
+  const o = owner();
+  for (const i of [1, 2, 3]) await setOutboundGatePass(o, entry(i, 1), NOT_LATCHED);
+  await restoreCarriedSuppression(o, carriedSuppression([hexOf(1)]), new Date().toISOString()); // person 1 is blocked
+  await recordRemovedContact(o, hexOf(2)); // person 2 was removed and is not back in the book
+  const r = await dropLatchedOutboundForOwner(o);
+  assert.deepEqual(r, { outcome: 'dropped', dropped: 2 });
+  assert.equal(await getOutboundGatePass(o, hexOf(1)), null);
+  assert.equal(await getOutboundGatePass(o, hexOf(2)), null);
+  assert.deepEqual(await getOutboundGatePass(o, hexOf(3)), entry(3, 1), 'a person nobody latched keeps their row');
+  for (const secret of [entry(1, 1).pass, entry(2, 1).pass]) assert.equal(await rawHas(secret), false, 'no form of a dropped pass remains');
+  assert.deepEqual(await dropLatchedOutboundForOwner(o), { outcome: 'nothing-to-drop', dropped: 0 }, 'run again: nothing left to do');
+  // nobody latched: nothing dropped, nothing written
+  const o2 = owner();
+  await setOutboundGatePass(o2, entry(1, 1), NOT_LATCHED);
+  const before = JSON.stringify(await rawSettingsRows());
+  assert.deepEqual(await dropLatchedOutboundForOwner(o2), { outcome: 'nothing-to-drop', dropped: 0 });
+  assert.equal(JSON.stringify(await rawSettingsRows()), before);
+  // no list at all
+  assert.deepEqual(await dropLatchedOutboundForOwner(owner()), { outcome: 'nothing-to-drop', dropped: 0 });
+});
+
+test('S2 (4d-1) the sweep FAILS CLOSED in the right direction: when the latch set is UNKNOWN it deletes NOTHING (not everyone, not nobody-by-default: it says so), and an unreadable outbound list is reported, never written over', async () => {
+  await unlocked();
+  const o = owner();
+  await setOutboundGatePass(o, entry(1, 1), NOT_LATCHED);
+  await setOutboundGatePass(o, entry(2, 1), NOT_LATCHED);
+  // make the owner's stored suppression record unreadable (another owner's sealed row planted under this key, as O14 does)
+  const other = owner();
+  await restoreCarriedSuppression(other, carriedSuppression([hexOf(5)]), new Date().toISOString());
+  await restoreCarriedSuppression(o, carriedSuppression([hexOf(1)]), new Date().toISOString());
+  const rows = (await rawSettingsRows()) as Array<{ key: string; value: unknown }>;
+  const theirs = rows.find((x) => x.key.startsWith('suppression') && x.key.endsWith(other)) ?? rows.find((x) => x.key.endsWith(other) && /suppress/i.test(x.key));
+  assert.ok(theirs, 'the other owner\'s suppression row exists');
+  const mine = rows.find((x) => x.key === theirs!.key.replace(other, o));
+  assert.ok(mine, 'this owner\'s suppression row exists');
+  const db = await new Promise<IDBDatabase>((res, rej) => { const q = indexedDB.open('svrnty'); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  await new Promise<void>((res, rej) => { const t = db.transaction('settings', 'readwrite'); t.objectStore('settings').put({ key: mine!.key, value: theirs!.value }); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  db.close();
+  assert.equal(await latchedPeersForRestore(o, undefined), null, 'control: the latch set is unknown');
+  const before = JSON.stringify(await rawSettingsRows());
+  assert.deepEqual(await dropLatchedOutboundForOwner(o), { outcome: 'unknown', dropped: 0 }, 'unknown: reported as such');
+  assert.equal(JSON.stringify(await rawSettingsRows()), before, 'nothing was deleted and nothing written');
+  assert.deepEqual(await getOutboundGatePass(o, hexOf(2)), entry(2, 1), 'not everyone was dropped');
+  // an unreadable outbound list: reported, never written over
+  const u = owner();
+  await setOutboundGatePass(u, entry(1, 1), NOT_LATCHED);
+  await recordRemovedContact(u, hexOf(1));
+  await plantUnreadable(u);
+  const planted = JSON.stringify(await rawSettingsRows());
+  assert.deepEqual(await dropLatchedOutboundForOwner(u), { outcome: 'unreadable', dropped: 0 });
+  assert.equal(JSON.stringify(await rawSettingsRows()), planted);
+});
+
+test('S3 (4d-1) ONE rule for "drop the latched rows": the restore\'s held-row drop and the unlock sweep both call the pure withoutLatched, the sweep takes its set from latchedPeersForRestore, and neither keeps its own copy of the rule; the unlock repair runs the sweep AFTER the re-latch; the new writers/deleters have no shipped caller but the block path', () => {
+  const code = noComments(clientStore());
+  const helper = /function withoutLatched\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.ok(helper.length > 80, 'withoutLatched found');
+  assert.doesNotMatch(helper, /await |readSealed|indexedDB/, 'it is pure');
+  const restore = /export async function restoreCarriedOutboundPasses\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.match(restore, /withoutLatched\(/, 'the restore drops held rows through the shared helper');
+  const sweep = /export async function dropLatchedOutboundForOwner\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.ok(sweep.length > 200, 'the sweep found');
+  assert.match(sweep, /latchedPeersForRestore\(\w+, undefined\)/, 'the sweep takes its set from the restore\'s own rule');
+  assert.match(sweep, /withoutLatched\(/, 'and drops through the same helper');
+  assert.doesNotMatch(sweep, /latchTargets|new Set\(|DURABLE_ID|\.toLowerCase\(\)/, 'no private copy of the rule');
+  const unlock = /async function repairBlocksOnUnlock\(\)[\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.ok(unlock.indexOf('dropLatchedOutboundForOwner(') > unlock.indexOf('relatchBlocksForOwner('), 'the sweep runs after the re-latch, at unlock');
+  assert.ok(unlock.indexOf('dropLatchedOutboundForOwner(') > 0);
+});
+
+test('L3w (4d-1) the REAL port the Block and Remove helpers receive deletes THIS owner\'s row for that person and nobody else\'s, and does nothing for a person with no row', async () => {
+  await unlocked();
+  const o = owner();
+  const other = owner();
+  await setOutboundGatePass(o, entry(1, 1), NOT_LATCHED);
+  await setOutboundGatePass(o, entry(2, 1), NOT_LATCHED);
+  await setOutboundGatePass(other, entry(1, 1), NOT_LATCHED);
+  await blockLatchPortsFor(o).dropOutbound(peerOf(1));
+  assert.equal(await getOutboundGatePass(o, peerOf(1)), null);
+  assert.deepEqual(await getOutboundGatePass(o, peerOf(2)), entry(2, 1));
+  assert.deepEqual(await getOutboundGatePass(other, peerOf(1)), entry(1, 1), 'another owner on this device is untouched');
+  await blockLatchPortsFor(o).dropOutbound(peerOf(9)); // no row: no error
 });
 
 function walk(dir: string, out: string[]): void {

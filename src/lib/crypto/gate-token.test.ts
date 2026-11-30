@@ -200,9 +200,10 @@ test('G6 the three domain strings each appear in exactly ONE shipped file (this 
   }
 });
 
-test('G7 the module is DARK: its only shipped importers are the frame module (pinned dark by gate-frame.test.ts F13) and the pass book in client-store.ts (its callers pinned absent by gate-pass-book.test.ts H10)', () => {
+test('G7 the module is DARK: its only shipped importers are the frame module (pinned dark by gate-frame.test.ts F13), the pass book in client-store.ts and (4d-1) the v2 send planner (its callers pinned absent by gate-pass-book.test.ts H10)', () => {
   const importers = shippedFiles().filter((f) => f.slice(REPO.length + 1) !== SRC && /gate-token/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(importers, ['src/lib/crypto/gate-frame.ts', 'src/lib/identity/client-store.ts'], 'the frame module and the pass book (which draws a pass) are the only importers; nothing else until the slice that wires them');
+  // FLIPPED by 4d-1 (was the frame module and the pass book): the pure v2 send planner draws the per-message nonce with newMsgNonce
+  assert.deepEqual(importers, ['src/lib/crypto/gate-frame.ts', 'src/lib/identity/client-store.ts', 'src/lib/sync/v2-send-plan.ts'], 'the frame module, the pass book (which draws a pass) and, since 4d-1, the v2 send planner (which draws a nonce) are the only importers; nothing else until the slice that wires them');
 });
 
 test('G8 the inner MAC is compared in CONSTANT time with the repo helper, never with ===, Buffer.compare or a hex string; and flipping ANY one of its 256 bits makes verify false', () => {

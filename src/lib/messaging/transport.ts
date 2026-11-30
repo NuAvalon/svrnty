@@ -3,7 +3,7 @@
 // Discriminator is inside the sealed payload (svrnty-note-v0), not an HTTP path.
 
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
-import { sealNoteTo, noteOpenpgpDecryptor } from './seal';
+import { sealNoteTo, noteWireBytes, noteOpenpgpDecryptor } from './seal';
 import { signNoteWire, verifyNoteSender } from './note-auth';
 import { NOTE_WIRE_TYPE } from './domains';
 import type { NoteWireV0, ParticipantKind } from './types';
@@ -16,6 +16,7 @@ import { nextLastActivity } from './thread-activity';
 import { isTripleRatchetBody, chooseWireBody, ownerBoundRatchetIO, type OpenFailure, type RatchetIO, type StagedOpen } from './direct-session';
 import type { RatchetIdentity, RatchetPeer } from '@/lib/crypto/message-ratchet';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
+import { routeV2Send, sameRouteClass, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
 
 export interface NoteSenderIdentity {
   fingerprint: string;
@@ -92,8 +93,13 @@ export type SendNoteToPeerArgs = {
   peerRatchet?: RatchetPeer;
   /** Test seam: shortens the deposit POST wait (default POST_TIMEOUT_MS). */
   postTimeoutMs?: number;
+  /**
+   * DARK (4d-2): the explicit switch for a v2 (gated) send. Absent = today's v1 send, byte for byte, and the route helper is never called. Nothing in the app passes it; it also needs the live
+   * flag, which is a constant false. `ports` is a test seam for the store and latch readers.
+   */
+  v2?: { gate: RouteGate; ports?: RoutePorts };
   /** Test seam: the stores this flow writes through. Defaults are the real encrypted IndexedDB stores. */
-  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads };
+  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send };
 };
 
 type SendNoteToPeerResult = { note_id: string; thread_id: string; deposited: boolean };
@@ -136,6 +142,16 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   // ONE predicate decides "can this note be deposited" for BOTH the ratchet policy and the deposit gate below. Two copies of it would
   // let R1 regress silently if one changed (Flint #769).
   const canDeposit = !!args.peerPqKemPublicKey;
+  // 4d-2 (DARK): the v2 PRE-FLIGHT. It sits right after `admit` and BEFORE the ratchet: a latched person or a held send must leave no trace (no ratchet write, no signature, no local row, no
+  // POST). Its answer fixes the route CLASS for this message; the real call below only frames the signed bytes, and a different class there HOLDS (never a path switch).
+  const route = args.io?.route ?? routeV2Send;
+  const v2Args = (body: Uint8Array) => ({ owner: args.sender.fingerprint, peer: args.peerFingerprint, body, now: Date.now(), gate: args.v2?.gate, ports: args.v2?.ports });
+  let preflight: SiteRoute | undefined;
+  if (args.v2 && canDeposit) {
+    preflight = await route(v2Args(new Uint8Array(0)));
+    if (preflight.kind === 'blocked') throw new NoteSendError('blocked', new Error('recipient is latched (blocked or removed)'), { note_id: '', thread_id: args.threadId ?? '' });
+    if (preflight.kind === 'hold') throw new Error(`v2 send held: ${preflight.reason}`);
+  }
   // R1 + D1: the wire-body policy is one function, in the only safe order (gate -> ratchet -> sign -> seal -> POST). A note that
   // cannot be deposited (no verified ML-KEM key) touches NO ratchet state, and a peer not yet observed to send ratchet frames
   // gets the plain body. See chooseWireBody (direct-session.ts).
@@ -174,10 +190,20 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   );
   // fail-closed: no pq_kem → skip, never downgrade (HNDL). A recipient without a verified ML-KEM-1024
   // pubkey is NOT deposited to in a classical/downgraded form; the local copy is kept as "not sent".
+  // 4d-2 (DARK): the REAL route call, with the signed bytes. It must be the SAME class the pre-flight returned (a pre-flight exists only when the note can be deposited): any difference HOLDS,
+  // never a switch of path mid-message. It sits above the deposit block so that block stays "if (canDeposit) { seal; POST }" (pinned by ratchet-send-policy.test.ts).
+  let plan: Extract<SiteRoute, { kind: 'v2' }> | undefined;
+  let plannedBody: Uint8Array | undefined;
+  if (preflight) {
+    plannedBody = noteWireBytes(wire);
+    const real = await route(v2Args(plannedBody));
+    if (!sameRouteClass(preflight, real)) throw new Error('v2 send held: the route changed between the pre-flight and the send');
+    if (real.kind === 'v2') plan = real;
+  }
   let deposited = false;
   if (canDeposit) {
-    const blob = await sealNoteTo(wire, args.peerPublicKeyArmored, args.peerPqKemPublicKey!);
-    const mailbox_id = deriveMailboxId(args.peerFingerprint);
+    const blob = await sealNoteTo(wire, args.peerPublicKeyArmored, args.peerPqKemPublicKey!, plan ? frameFromPlan(plan, plannedBody!) : undefined);
+    const mailbox_id = plan ? plan.mailboxId : deriveMailboxId(args.peerFingerprint);
     // From here a throw means the relay MAY hold the note (unconfirmed). A bounded wait turns a hang into that same outcome.
     prog.stage = 'posting';
     // A hard race, not just an abort signal: a fetch implementation that ignores the signal must not be able to hang the send.

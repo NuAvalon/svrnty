@@ -37,22 +37,40 @@ export async function removeWithLatch(a: {
   /** THROWS when the removal cannot be recorded (an unreadable list, a full list, a malformed id): then nothing else is written. */
   recordRemoved: (durableId: string) => Promise<void>;
   removeContactRecord: () => Promise<void>;
-}): Promise<void> {
+  /** Drops this person's outbound pass. Called LAST; a throw here undoes nothing (see OutboundDropFailure). REQUIRED, no default. */
+  dropOutbound: (durableId: string) => Promise<void>;
+}): Promise<RemoveLatchResult> {
   const id = norm(a.durableId);
   // A keyless or legacy contact (no canonical 64-hex fingerprint) has no beacon pair and no durable id to record: Remove must still delete it (refusing would leave a contact nobody can remove).
   if (!DURABLE_ID.test(id)) {
     await a.removeContactRecord();
-    return;
+    return { finished: true };
   }
   await a.recordRemoved(id); // 1: the removed list (a restore rebuilds the latch from it; a removed contact leaves no row to rebuild from)
   await a.latch.setLatched(await a.pairIdFor(id), 'local'); // 2: stops every wire action for the pair
   await a.removeContactRecord(); // 3: only now is the contact deleted
+  // 4: the pass goes LAST: the latch already makes it unusable at send time, and nothing durable may be skipped for its sake. A failed drop is reported, never undone; the unlock sweep finishes it.
+  try {
+    await a.dropOutbound(id);
+  } catch {
+    return { finished: false, reason: 'outbound-drop-failed' };
+  }
+  return { finished: true };
 }
 
+/** Why a Block or Remove is not finished beyond its own steps: the person's OUTBOUND pass could not be dropped (every earlier step is done and stays; the unlock sweep completes the drop). */
+export type OutboundDropFailure = 'outbound-drop-failed';
+
 export interface BlockLatchResult {
-  /** False when a suppression write on a READABLE record failed ('skipped-error'; the latch and the flag are already in place): the person is told "the block didn't finish" and the repair completes it. */
+  /** False when a suppression write on a READABLE record failed ('skipped-error'; the latch and the flag are already in place): the person is told "the block didn't finish" and the repair completes it. Also false when the outbound drop failed (`reason`). */
   finished: boolean;
   suppression: BlockSuppressionOutcome;
+  reason?: OutboundDropFailure;
+}
+
+export interface RemoveLatchResult {
+  finished: boolean;
+  reason?: OutboundDropFailure;
 }
 
 export async function blockWithLatch(a: {
@@ -61,6 +79,8 @@ export async function blockWithLatch(a: {
   latch: LatchSetter;
   writeBlockFlag: () => Promise<void>;
   applySuppression: () => Promise<BlockSuppressionResult>;
+  /** Drops this person's outbound pass. Called LAST, after the awaited suppression write; a throw here undoes nothing. REQUIRED, no default. */
+  dropOutbound: (durableId: string) => Promise<void>;
 }): Promise<BlockLatchResult> {
   const id = norm(a.peerDurableId);
   // A keyless contact has no canonical fingerprint, so there is no beacon pair to latch: the flag below is still written (same as applyBlockSuppression's 'no-durable-id').
@@ -70,7 +90,17 @@ export async function blockWithLatch(a: {
   // Only a failed WRITE on a record that reads fine leaves the person out of it ('skipped-error'): that is "unfinished". 'skipped-fail-closed' (the record is absent or unreadable) is not: the emit
   // callsite reads a null record as suppress-EVERYONE, so the person is covered (over-dark) and a backup shows the left-out notice. On a tree where the genesis init is not wired every identity
   // has no record yet, and calling that "unfinished" would raise a false alarm on every Block (proved in a real browser: e2e/block-latch-idb.spec.ts).
-  return { finished: s.outcome !== 'skipped-error', suppression: s.outcome };
+  // 4: the outbound pass goes LAST: the flag and the suppression record are what make a Block durable (the repair keys on the flag, a backup carries the record), so nothing
+  // here may stop them for a stray pass row, which the latch already makes unusable at send time. A failed drop is reported (`reason`), never undone; the unlock sweep finishes it.
+  let reason: OutboundDropFailure | undefined;
+  if (DURABLE_ID.test(id)) {
+    try {
+      await a.dropOutbound(id);
+    } catch {
+      reason = 'outbound-drop-failed';
+    }
+  }
+  return { finished: s.outcome !== 'skipped-error' && reason === undefined, suppression: s.outcome, ...(reason ? { reason } : {}) };
 }
 
 export async function unblockKeepingLatch(a: {

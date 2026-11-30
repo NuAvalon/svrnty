@@ -10,6 +10,8 @@
 // Run: npx tsx --test src/lib/trust/block-latch.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   blockWithLatch,
   removeWithLatch,
@@ -41,10 +43,14 @@ interface World {
   failRemoveContact: boolean;
   suppressionOutcome: 'added' | 'already' | 'removed' | 'no-durable-id' | 'skipped-fail-closed' | 'skipped-error';
   locked: boolean;
+  /** 4d-1 L3: the outbound-pass drop port. `drops` records the ids it was called with; `dropInLog` also writes it into `log` (so a test can pin the ORDER); `failDrop` makes it throw. */
+  drops: string[];
+  dropInLog: boolean;
+  failDrop: boolean;
 }
 
 function world(over: Partial<World> = {}): World {
-  return { log: [], latched: new Set(), frozen: new Set(), failLatch: false, failFlag: false, failRemovedRecord: false, failRemoveContact: false, suppressionOutcome: 'added', locked: false, ...over };
+  return { log: [], latched: new Set(), frozen: new Set(), failLatch: false, failFlag: false, failRemovedRecord: false, failRemoveContact: false, suppressionOutcome: 'added', locked: false, drops: [], dropInLog: false, failDrop: false, ...over };
 }
 
 function ports(w: World) {
@@ -52,6 +58,11 @@ function ports(w: World) {
     pairIdFor: async (id: string) => {
       if (w.locked) throw new Error('locked');
       return pairOf(id);
+    },
+    dropOutbound: async (id: string) => {
+      w.drops.push(id);
+      if (w.dropInLog) w.log.push(`drop:${id.slice(0, 3)}`);
+      if (w.failDrop) throw new Error('outbound drop failed');
     },
     latch: {
       async setLatched(pair: string, source: 'local') {
@@ -501,4 +512,92 @@ test('restore: an id that is not a durable id is refused (counted failed), never
   const r = await rebuildLatchesFromCarry({ bookIds: [], persons: ['zz', P1], removed: [], ...ports(w) });
   assert.equal(r.ok, false);
   assert.deepEqual([...w.latched], [pairOf(P1)]);
+});
+
+// ---------------------------------------------------------------- 4d-1 L3: a live block / remove DELETES the person's outbound pass, LAST
+
+test('D1 Block: the drop goes LAST (latch -> flag -> suppression -> dropOutbound), for the canonical id, once; the result is unchanged when it works', async () => {
+  const w = world({ dropInLog: true });
+  const r = await blockWithLatch(blockArgs(w));
+  assert.deepEqual(w.log, [`latch:${pairOf(P1)}:local`, 'flag', 'suppression', 'drop:aaa']);
+  assert.deepEqual(w.drops, [P1]);
+  assert.deepEqual(r, { finished: true, suppression: 'added' });
+  const w2 = world();
+  await blockWithLatch(blockArgs(w2, `  ${P1.toUpperCase()} `));
+  assert.deepEqual(w2.drops, [P1], 'an upper-case or padded id is normalised first: the drop gets the canonical id');
+});
+
+test('D2 Block: the drop THROWS -> NOTHING is undone: the latch, the flag AND the suppression write all happened BEFORE it, and the result is finished:false with its own reason (durability before tidiness: a stray pass row is unusable anyway, L2)', async () => {
+  const w = world({ dropInLog: true, failDrop: true });
+  const r = await blockWithLatch(blockArgs(w));
+  assert.deepEqual(w.log, [`latch:${pairOf(P1)}:local`, 'flag', 'suppression', 'drop:aaa'], 'every earlier step ran, in order, and the drop was tried last');
+  assert.equal(w.latched.has(pairOf(P1)), true, 'the latch stays');
+  assert.deepEqual(r, { finished: false, suppression: 'added', reason: 'outbound-drop-failed' });
+});
+
+test('D3 Block: an earlier step that throws means the drop is NEVER tried; a suppression "skipped-error" does not stop it, and when BOTH fail the reason is still the drop\'s', async () => {
+  for (const over of [{ failLatch: true }, { failFlag: true }] as const) {
+    const w = world(over);
+    await assert.rejects(blockWithLatch(blockArgs(w)));
+    assert.deepEqual(w.drops, [], `${JSON.stringify(over)}: no drop`);
+  }
+  const w = world({ suppressionOutcome: 'skipped-error' });
+  const r = await blockWithLatch(blockArgs(w));
+  assert.deepEqual(w.drops, [P1], 'the person IS blocked (the flag is set), so the pass is still dropped');
+  assert.deepEqual(r, { finished: false, suppression: 'skipped-error' }, 'finished:false for the suppression, and no drop reason');
+  const both = await blockWithLatch(blockArgs(world({ suppressionOutcome: 'skipped-error', failDrop: true })));
+  assert.deepEqual(both, { finished: false, suppression: 'skipped-error', reason: 'outbound-drop-failed' });
+});
+
+test('D4 Block: a keyless contact (no durable id) has no outbound row to drop: the port is not called', async () => {
+  const w = world({ suppressionOutcome: 'no-durable-id' });
+  const r = await blockWithLatch(blockArgs(w, null));
+  assert.deepEqual(w.drops, []);
+  assert.equal(r.finished, true);
+});
+
+test('D5 Remove: the order is record -> latch -> removeContact -> dropOutbound, and the result is finished', async () => {
+  const w = world({ dropInLog: true });
+  const r = await removeWithLatch({
+    durableId: P1, ...ports(w),
+    recordRemoved: async (id) => { w.log.push(`record:${id.slice(0, 3)}`); },
+    removeContactRecord: async () => { w.log.push('removeContact'); },
+  });
+  assert.deepEqual(w.log, ['record:aaa', `latch:${pairOf(P1)}:local`, 'removeContact', 'drop:aaa']);
+  assert.deepEqual(r, { finished: true });
+});
+
+test('D6 Remove: the drop THROWS -> the record, the latch and the delete all happened, nothing is undone, the result is finished:false + reason; an earlier throw means NO drop; a keyless contact means NO drop', async () => {
+  const w = world({ dropInLog: true, failDrop: true });
+  const r = await removeWithLatch({
+    durableId: P1, ...ports(w),
+    recordRemoved: async (id) => { w.log.push(`record:${id.slice(0, 3)}`); },
+    removeContactRecord: async () => { w.log.push('removeContact'); },
+  });
+  assert.deepEqual(w.log, ['record:aaa', `latch:${pairOf(P1)}:local`, 'removeContact', 'drop:aaa']);
+  assert.deepEqual(r, { finished: false, reason: 'outbound-drop-failed' });
+  for (const over of [{ failRemovedRecord: true }, { failLatch: true }, { failRemoveContact: true }] as const) {
+    const x = world(over);
+    await assert.rejects(removeWithLatch({
+      durableId: P1, ...ports(x),
+      recordRemoved: async () => { if (x.failRemovedRecord) throw new Error('list full'); },
+      removeContactRecord: async () => { if (x.failRemoveContact) throw new Error('delete failed'); },
+    }));
+    assert.deepEqual(x.drops, [], `${JSON.stringify(over)}: no drop`);
+  }
+  const k = world();
+  const rk = await removeWithLatch({ durableId: 'not-hex', ...ports(k), recordRemoved: async () => { throw new Error('must not be called'); }, removeContactRecord: async () => {} });
+  assert.deepEqual(k.drops, []);
+  assert.deepEqual(rk, { finished: true });
+});
+
+test('D7 Unblock never touches an outbound pass: its signature has no drop port and its body does not name one (a person who is unblocked issues a NEW pass; nothing is restored)', () => {
+  const src = readFileSync(join(__dirname, 'block-latch.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
+  const unblock = /export async function unblockKeepingLatch\([\s\S]*?\n\}\n/.exec(src)?.[0] ?? '';
+  assert.ok(unblock.length > 100, 'unblockKeepingLatch found');
+  assert.doesNotMatch(unblock, /dropOutbound|Outbound/);
+  const block = /export async function blockWithLatch\([\s\S]*?\n\}\n/.exec(src)?.[0] ?? '';
+  assert.ok(block.indexOf('a.dropOutbound(') > block.indexOf('a.applySuppression()') && block.indexOf('a.applySuppression()') > 0, 'in blockWithLatch the drop CALL comes after the awaited suppression write');
+  const remove = /export async function removeWithLatch\([\s\S]*?\n\}\n/.exec(src)?.[0] ?? '';
+  assert.ok(remove.indexOf('a.dropOutbound(') > remove.lastIndexOf('a.removeContactRecord()') && remove.lastIndexOf('a.removeContactRecord()') > 0, 'in removeWithLatch the drop CALL comes after the delete');
 });

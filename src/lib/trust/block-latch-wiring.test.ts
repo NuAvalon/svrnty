@@ -52,8 +52,8 @@ test('DARK PROOF: Block, Remove, the restore rebuild and the start-up pass make 
   try {
     const { kv, data } = memKV();
     const latch = createBeaconLatch(kv, sealer, OWNER);
-    await blockWithLatch({ peerDurableId: P1, pairIdFor, latch, writeBlockFlag: async () => undefined, applySuppression: async () => ({ wrote: true, outcome: 'added' as const }) });
-    await removeWithLatch({ durableId: P2, pairIdFor, latch, recordRemoved: async () => undefined, removeContactRecord: async () => undefined });
+    await blockWithLatch({ peerDurableId: P1, pairIdFor, latch, dropOutbound: async () => undefined, writeBlockFlag: async () => undefined, applySuppression: async () => ({ wrote: true, outcome: 'added' as const }) });
+    await removeWithLatch({ durableId: P2, pairIdFor, latch, dropOutbound: async () => undefined, recordRemoved: async () => undefined, removeContactRecord: async () => undefined });
     const rebuilt = await rebuildLatchesFromCarry({ bookIds: [], persons: [P3], removed: [], pairIdFor, latch });
     const startup = await relatchFromRecord({ readBookIds: async () => [], readPersons: async () => [P4], readRemoved: async () => [], pairIdFor, latch });
     assert.equal(calls.length, 0, 'no beacon request of any kind');
@@ -173,4 +173,19 @@ test('S8 the frozen refusal sentence is exactly the reviewed text (169 character
   const store = read('src/lib/identity/client-store.ts');
   assert.match(codeOnly(store), /const latches = await relatchBlocksForOwner\(fp\)\.then\(relatchReport, \(\) => RELATCH_ERROR\);/, 'the outcome is reported, not dropped');
   assert.match(codeOnly(store), /return r\.state === 'ok' \? \[\.\.\.r\.value\.persons\] : r\.state === 'absent' \? \[\] : null;/, 'absent is no persons; unreadable is null (the same three-way read as the export look)');
+});
+
+test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and Remove both get it from the same port and no screen or helper builds its own: the port deletes through deleteOutboundGatePass for THIS owner; both helpers spread the ports; the Remove helper hands the result back; the Block helper still reports finished from the result', () => {
+  const store = codeOnly(read('src/lib/identity/client-store.ts'));
+  const a = store.indexOf('export function blockLatchPortsFor(');
+  const ports = store.slice(a, store.indexOf('\n}\n', a));
+  assert.match(ports, /dropOutbound: \(durableId: string\) => Promise<void>/, 'the return type names the port');
+  assert.match(ports, /dropOutbound: \(\w+\) => deleteOutboundGatePass\(ownerFingerprint, \w+\)/, 'and it deletes through the store function for THIS owner');
+  const wiring = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
+  const rem = wiring.slice(wiring.indexOf('export function removeContactWithLatch('), wiring.indexOf('export async function setContactBlocked('));
+  assert.match(rem, /\.\.\.blockLatchPortsFor\(ownerFingerprint\)/, 'Remove takes the ports');
+  assert.match(rem, /return removeWithLatch\(/, 'and hands the result of removeWithLatch back');
+  assert.doesNotMatch(wiring, /deleteOutboundGatePass|dropOutbound:/, 'the helper builds no drop of its own');
+  assert.match(wiring.slice(wiring.indexOf('export async function setContactBlocked(')), /blockWithLatch\(\{ peerDurableId: durableId, \.\.\.blockLatchPortsFor\(ownerFingerprint\), writeBlockFlag, applySuppression \}\)/, 'Block takes the same ports');
+  assert.match(wiring, /return \{ finished: r\.finished \};/, 'a failed drop (finished:false) reaches the screen\'s existing "the block did not finish" path');
 });

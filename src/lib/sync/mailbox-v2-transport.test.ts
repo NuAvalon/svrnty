@@ -204,7 +204,7 @@ test('G1 a frame that passes the gate returns its BODY (not the frame); every re
   const s = session();
   const p1 = pkg();
   assert.equal(decode(await s.wrap(opens(frame('hello')))(p1)), 'hello', 'the body, frame stripped');
-  assert.equal(s.verdictOf(blobOf(p1)), null, 'an accepted envelope is not a refusal');
+  assert.deepEqual(s.verdictOf(blobOf(p1)), { kind: 'accepted' }, 'an accepted envelope is ACCEPTED: null would mean the gate never saw it');
   const cases: Array<[string, Uint8Array | null, string]> = [
     ['no frame', new Uint8Array(0), 'no-frame'],
     ['short frame', new Uint8Array(10).fill(1), 'short-frame'],
@@ -318,7 +318,7 @@ test('G7 a LOCAL FAULT is never a policy drop: an unreadable book, a replay stor
   const dedupe = createGateReplayStore();
   const s4 = session(book(), dedupe);
   assert.equal(decode(await s4.wrap(opens(f))(p)), 'keep me');
-  assert.equal(s4.verdictOf(blobOf(p)), null);
+  assert.deepEqual(s4.verdictOf(blobOf(p)), { kind: 'accepted' });
   // a null from the opener is "not for us": a policy drop
   const p5 = pkg();
   assert.equal(await session().wrap(opens(null))(p5), null);
@@ -365,7 +365,7 @@ test('G10 (C-2, the clock) a device clock that gives no whole epoch (negative, N
   assert.deepEqual(s.takeCounts(), {}, 'a clock fault is not a counted refusal');
   t = NOW_MS;
   assert.equal(decode(await s.wrap(open)(p)), 'after the clock is fixed', 'the clock is right: the SAME envelope on the SAME session is accepted (a clock fault decided nothing)');
-  assert.equal(s.verdictOf(blobOf(p)), null);
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'accepted' });
   assert.equal(opened, 1);
 });
 
@@ -389,6 +389,41 @@ test('G9 (C-3 through a session) a FULL replay store loses NOTHING: the envelope
   assert.equal(decode(await next.wrap(opens(b))(pb)), 'b', 'the next cycle accepts the SAME envelope: nothing was lost');
 });
 
+test('G11 the verdict says WHICH: an accepted blob is {kind:\'accepted\'}, a refused one its policy reason, a local fault its cause, and null ONLY for a blob the session never decided; accepted and unseen are never counted as refusals', async () => {
+  const s = session();
+  const acc = pkg();
+  assert.equal(decode(await s.wrap(opens(frame('fine')))(acc)), 'fine');
+  const ref = pkg();
+  assert.equal(await s.wrap(opens(frame('x', 50)))(ref), null);
+  const unseen = pkg();
+  const bad = _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: async () => { throw new Error('book down'); }, dedupe: createGateReplayStore() }, () => NOW_MS);
+  const flt = pkg();
+  assert.equal(await bad.wrap(opens(frame('x')))(flt), null);
+  assert.deepEqual(s.verdictOf(blobOf(acc)), { kind: 'accepted' });
+  assert.deepEqual(s.verdictOf(blobOf(ref)), { kind: 'policy', reason: 'epoch-window' });
+  assert.deepEqual(bad.verdictOf(blobOf(flt)), { kind: 'fault', cause: 'book' });
+  assert.equal(s.verdictOf(blobOf(unseen)), null, 'never decided: unseen');
+  assert.deepEqual(s.takeCounts(), { 'epoch-window': 1 }, 'only the refusal was counted');
+});
+
+test('G10b a THROWING clock is a local fault \'clock\' like a negative one (never attributable, never memoized): the same session accepts the same envelope once the clock works', async () => {
+  let broken = true;
+  const s = _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), dedupe: createGateReplayStore() }, () => {
+    if (broken) throw new Error('the clock exploded');
+    return NOW_MS;
+  });
+  const f = frame('after the clock works');
+  const p = pkg();
+  let opened = 0;
+  const open: EnvelopeOpener = async () => (opened++, f);
+  assert.equal(await s.wrap(open)(p), null);
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'fault', cause: 'clock' });
+  assert.equal(opened, 0, 'read before opening: the opener never ran');
+  broken = false;
+  assert.equal(decode(await s.wrap(open)(p)), 'after the clock works');
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'accepted' });
+});
+
 function walk(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
     if (name === 'node_modules' || name === '.next') continue;
@@ -397,24 +432,29 @@ function walk(dir: string, out: string[]): void {
     else out.push(full);
   }
 }
-test('V4 dark: no shipped file imports the v2 transport yet (the consume loop and the builders come in the next commit, behind the flag)', () => {
+test('V4 the v2 transport has THREE shipped importers, the poll builder (live-book-poll.ts), since 4d-1 the v2 send planner (v2-send-plan.ts: it takes the receive side\'s own epochOf and checkConfig so a sender and a receiver cannot disagree) and, since 4d-2, the route helper (v2-send-route.ts), and the live flag is still a constant false: nothing else reaches it, and it is dark twice over (flag + an explicit gate config)', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const importers = files
     .filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(SRC))
-    .filter((f) => /mailbox-v2-transport/.test(readFileSync(f, 'utf8')));
-  assert.deepEqual(importers, [], 'nothing imports it');
+    .filter((f) => /mailbox-v2-transport/.test(readFileSync(f, 'utf8')))
+    .map((f) => f.slice(REPO.length + 1));
+  // FLIPPED by 4d-1 (was ONE importer, the builder): the planner is the second, and it is pure and called by nothing yet. FLIPPED AGAIN by 4d-2: the site-facing route helper is the third (it asks isMailboxV2Live and names V2GateConfig)
+  assert.deepEqual(importers, ['src/lib/sync/live-book-poll.ts', 'src/lib/sync/v2-send-plan.ts', 'src/lib/sync/v2-send-route.ts'], 'THREE importers: the builder, behind the flag, the pure send planner (4d-1) and the route helper the send sites use (4d-2)');
 });
 
-test('V5 the three test hooks of this module (_secretBuffersForTests, _createGateSessionWithClockForTests, _deriveOwnMailboxV2WithForTests) are referenced by TEST files only; the scan can see a hit (planted control)', () => {
+test('V5 the test hooks of this module (_secretBuffersForTests, _createGateSessionWithClockForTests, _deriveOwnMailboxV2WithForTests) are referenced by TEST files only, and the builder\'s own hook (_buildConsumeDepsV2WithForTests) only inside live-book-poll.ts; the scan can see a hit (planted control)', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const re = /_secretBuffersForTests|_createGateSessionWithClockForTests|_deriveOwnMailboxV2WithForTests/;
+  const reBuilder = /_buildConsumeDepsV2WithForTests/;
   const isTest = (f: string) => /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f);
-  const hits = (list: Array<[string, string]>) => list.filter(([f, t]) => !isTest(f) && !f.endsWith(SRC) && re.test(noComments(t))).map(([f]) => f);
+  const hits = (list: Array<[string, string]>, rx: RegExp, allow: (f: string) => boolean) => list.filter(([f, t]) => !isTest(f) && !allow(f) && rx.test(noComments(t))).map(([f]) => f);
   const read = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f): [string, string] => [f, readFileSync(f, 'utf8')]);
   assert.ok(read.length > 500, 'the scan saw the tree');
-  assert.deepEqual(hits(read), [], 'no shipped file references a test hook');
-  assert.deepEqual(hits([['planted/shipped.ts', 'import { _deriveOwnMailboxV2WithForTests } from "x";']]), ['planted/shipped.ts'], 'control: a shipped file that names a hook IS found');
-  assert.deepEqual(hits([['planted/commented.ts', '// _secretBuffersForTests is for tests']]), [], 'control: a comment is not a reference');
+  assert.deepEqual(hits(read, re, (f) => f.endsWith(SRC)), [], 'no shipped file references a transport test hook');
+  assert.deepEqual(hits(read, reBuilder, (f) => f.endsWith('src/lib/sync/live-book-poll.ts')), [], 'no shipped file but the builder itself references the builder hook');
+  assert.deepEqual(hits([['planted/shipped.ts', 'import { _deriveOwnMailboxV2WithForTests } from "x";']], re, () => false), ['planted/shipped.ts'], 'control: a shipped file that names a hook IS found');
+  assert.deepEqual(hits([['planted/b.ts', 'x(_buildConsumeDepsV2WithForTests)']], reBuilder, () => false), ['planted/b.ts'], 'control: the builder hook is found too');
+  assert.deepEqual(hits([['planted/commented.ts', '// _secretBuffersForTests is for tests']], re, () => false), [], 'control: a comment is not a reference');
 });

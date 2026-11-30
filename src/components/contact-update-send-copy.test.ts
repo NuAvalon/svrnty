@@ -67,3 +67,62 @@ test('when nothing is blocked the retry line stays as it was', () => {
   const r = contactUpdateSendMessage({ deposited: [], skipped: [], failed: [{ mailbox_id: 'm', status: 500 }] });
   assert.equal(r.message, "Couldn't deliver: 1 failed. Saved locally — try Send again later.");
 });
+
+// ---- 4d-3a: a recipient the v2 route HELD (a local fault, e.g. an unreadable store for one cycle) is "not sent (retry)": never "no key", never "blocked" ----
+// Wording: the copy owner ("not sent" is what the sender needs: it did not go and they can send again; no "yet", no cause, not "held back").
+const heldSkip = () => ({ fingerprint: 'fp', reason: 'held' }) as never;
+const blockedSkip = () => ({ fingerprint: 'fp', reason: 'blocked' }) as never;
+
+test('H1 a held recipient is counted on its own and rendered "not sent (retry)": success branch', () => {
+  const one = contactUpdateSendMessage({ deposited: ['m'], skipped: [heldSkip()], failed: [] });
+  assert.equal(one.ok, true);
+  assert.equal(one.message, 'Sent to 1 contact, 1 not sent (retry).');
+  const two = contactUpdateSendMessage({ deposited: ['m'], skipped: [heldSkip(), heldSkip()], failed: [{ mailbox_id: 'x', status: 503 }] });
+  assert.equal(two.message, 'Sent to 1 contact, 2 not sent (retry), 1 failed (retry).', 'held and failed are separate counts; held comes first');
+});
+
+test('H2 nothing delivered, only held: "Couldn\'t deliver: N not sent. Saved locally — try Send again later."; with a failure; with a blocked contact the retry suffix names what a retry CAN help', () => {
+  assert.equal(contactUpdateSendMessage({ deposited: [], skipped: [heldSkip(), heldSkip()], failed: [] }).message, "Couldn't deliver: 2 not sent. Saved locally — try Send again later.");
+  assert.equal(contactUpdateSendMessage({ deposited: [], skipped: [heldSkip(), heldSkip()], failed: [{ mailbox_id: 'x', status: 'network-error' }] }).message, "Couldn't deliver: 2 not sent, 1 failed. Saved locally — try Send again later.");
+  const withBlocked = contactUpdateSendMessage({ deposited: [], skipped: [blockedSkip(), heldSkip(), heldSkip()], failed: [] });
+  assert.equal(withBlocked.ok, false);
+  assert.equal(withBlocked.message, "Couldn't deliver: 1 blocked or removed, 2 not sent. Saved locally — try Send again later for the 2 that did not go.");
+  assert.equal(contactUpdateSendMessage({ deposited: [], skipped: [blockedSkip()], failed: [] }).message, 'Not sent: 1 contact is blocked or removed.', 'the blocked-only line is unchanged');
+  assert.equal(contactUpdateSendMessage({ deposited: [], skipped: [blockedSkip(), heldSkip()], failed: [] }).ok, false, 'a held recipient next to a blocked one is NOT the blocked-only line');
+});
+
+test('H3 a held recipient is NEVER described as a missing key or as blocked, and never promised: no "no key", no "blocked" for them, no "yet", no cause', () => {
+  for (const r of [
+    contactUpdateSendMessage({ deposited: ['m'], skipped: [heldSkip()], failed: [] }),
+    contactUpdateSendMessage({ deposited: [], skipped: [heldSkip()], failed: [] }),
+    contactUpdateSendMessage({ deposited: ['m'], skipped: [heldSkip(), skip('no-public-key')], failed: [] }),
+  ]) {
+    assert.doesNotMatch(r.message.replace(/\d+ skipped \(no key yet\)/, ''), /no key|blocked|yet|held|store|latch|route/i, r.message);
+  }
+  const mixed = contactUpdateSendMessage({ deposited: ['m'], skipped: [heldSkip(), skip('no-public-key'), skip('no-pq-kem'), blockedSkip()], failed: [] });
+  assert.match(mixed.message, /1 skipped \(no key yet\)/, 'the real missing key is still counted as such, and ONLY that one');
+  assert.match(mixed.message, /1 not sent \(retry\)/);
+  assert.match(mixed.message, /1 blocked or removed \(not sent\)/);
+  assert.match(mixed.message, /1 contact needs to share an updated contact card/);
+});
+
+// the copy owner: the lines with ALL FOUR kinds present, pasted in full, and "for the N that did not go" pinned to N = held + failed (everything a retry can help), never held alone, never counting blocked.
+const failedOne = [{ mailbox_id: 'x', status: 503 as number | string }];
+
+test('H4 nothing delivered, blocked 1 + held 2 + failed 1: the FULL line, and the retry suffix counts held + failed (3), never held alone (2) and never blocked (4)', () => {
+  const r = contactUpdateSendMessage({ deposited: [], skipped: [blockedSkip(), heldSkip(), heldSkip()], failed: failedOne });
+  assert.equal(r.ok, false);
+  assert.equal(r.message, "Couldn't deliver: 1 blocked or removed, 2 not sent, 1 failed. Saved locally — try Send again later for the 3 that did not go.");
+  // N = held + failed, for several combinations (a retry can help the held and the failed, never the blocked)
+  for (const [h, f] of [[1, 0], [1, 1], [2, 1], [3, 2], [0, 2]] as const) {
+    const m = contactUpdateSendMessage({ deposited: [], skipped: [blockedSkip(), ...Array.from({ length: h }, heldSkip)], failed: Array.from({ length: f }, () => failedOne[0]) }).message;
+    if (h === 0) assert.match(m, new RegExp(`for the ${f} that failed\\.$`), `held 0, failed ${f}: the existing wording is unchanged`);
+    else assert.match(m, new RegExp(`for the ${h + f} that did not go\\.$`), `held ${h}, failed ${f}: N is held + failed`);
+  }
+});
+
+test('H5 something delivered, with a blocked contact, held 2 and failed 1: the FULL success line', () => {
+  const r = contactUpdateSendMessage({ deposited: ['m'], skipped: [blockedSkip(), heldSkip(), heldSkip()], failed: failedOne });
+  assert.equal(r.ok, true);
+  assert.equal(r.message, 'Sent to 1 contact, 1 blocked or removed (not sent), 2 not sent (retry), 1 failed (retry).');
+});

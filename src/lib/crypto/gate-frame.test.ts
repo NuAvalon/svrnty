@@ -305,9 +305,10 @@ const shipped = (): string[] => {
   return files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
 };
 
-test('F13 dark and pure: no shipped file imports the module but the v2 transport; it reads no clock, no environment, no storage, does no I/O, defines no domain string, and imports only the gate primitives, the noble hashes and the constant-time helper', () => {
+test('F13 dark and pure: no shipped file imports the module but the v2 transport and (4d-1) the v2 send planner; it reads no clock, no environment, no storage, does no I/O, defines no domain string, and imports only the gate primitives, the noble hashes and the constant-time helper', () => {
   const importers = shipped().filter((f) => f.slice(REPO.length + 1) !== SRC && /gate-frame/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(importers, ['src/lib/sync/mailbox-v2-transport.ts'], 'ONE importer of the frame code: the v2 transport (dark: its flag is a constant false and nothing imports it)');
+  // FLIPPED by 4d-1 (was ONE importer, the v2 transport): the pure v2 send planner builds the sender's frame with buildGatedPlaintext; nothing calls it yet
+  assert.deepEqual(importers, ['src/lib/sync/mailbox-v2-transport.ts', 'src/lib/sync/v2-send-plan.ts'], 'TWO importers of the frame code: the v2 transport (receive) and, since 4d-1, the v2 send planner (dark: the flag is a constant false and nothing calls the planner)');
   const code = noComments(source());
   for (const banned of [/\bfetch\(/, /XMLHttpRequest/, /indexedDB/, /localStorage|sessionStorage/, /\bconsole\./, /process\.env/, /Date\.now\(|new Date\(/, /Math\.random|getRandomValues/, /(^|[^\w'-])window\b(?![\w'-])|\bdocument\b/]) assert.doesNotMatch(code, banned, String(banned));
   assert.doesNotMatch(code, /['"`]svrnty:/, 'it defines no domain string: the three domains live in gate-token.ts');

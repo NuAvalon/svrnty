@@ -382,7 +382,7 @@ test('W11 STATIC: live-book-poll builds the adopt policy from THIS owner\'s fp, 
   ]) assert.ok(seam.includes(needle), `buildNoteSeam lost: ${needle}`);
   // the counter must reach BOTH the note seam and the consume deps, or the count is silently never reported
   const whole = lbp;
-  assert.ok(whole.includes('}, legs, adoptCounts),'), 'the note seam is built with the adopt counter');
+  assert.ok(/\}, legs, adoptCounts(, gate)?\),/.test(whole), 'the note seam is built with the adopt counter (and, on v2 only, the gate)');
   assert.ok(/openLegs: legs,\s*adoptCounts,/.test(whole), 'the consume deps carry the adopt counter');
   const store = read('./store.ts');
   const reader = store.slice(store.indexOf('export async function listInboundSentAtFrom'), store.indexOf('export async function deleteThread'));

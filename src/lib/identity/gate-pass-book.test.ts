@@ -334,12 +334,13 @@ function walk(dir: string, out: string[]): void {
     else out.push(full);
   }
 }
-test('H10 dark: nothing outside the store calls the writers or readers of the pass book yet, and the unlock, import and restore paths never create a pass', () => {
+test('H10 dark: nothing outside the store calls the WRITERS of the pass book, the ONE outside reader is the v2 poll builder (it reads the live passes for the gate; the flag is a constant false), and the unlock, import and restore paths never create a pass', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS));
   const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(callers, [], 'no shipped file outside client-store.ts uses the pass book');
+  assert.deepEqual(callers, ['src/lib/sync/live-book-poll.ts'], 'the only shipped file outside client-store.ts that uses the pass book is the v2 poll builder');
+  assert.doesNotMatch(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'), /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|readIssuedGatePasses)\b/, 'and it only READS the live passes (listLiveGatePasses): it never writes the book'); 
   const code = noComments(clientStore());
   const insideStore = (code.match(/(?<!function )\b(issueGatePass|replaceAllGatePasses)\(/g) ?? []).length;
   assert.equal(insideStore, 0, 'inside the store the writers are only DEFINED, never called (no unlock, import or restore path creates a pass)');
