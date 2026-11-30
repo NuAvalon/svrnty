@@ -185,6 +185,8 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   let locked = false;
   let counts: Record<string, number> = {};
 
+  // INVARIANT: this returns the store's OWN buffer, by reference, and unload and rotateSalt zero it IN PLACE. A caller must turn it into strings
+  // (the key, the prefix) in the same synchronous step, BEFORE any await: a buffer kept across an await reads zeros, and a claim under the wrong key misses its own record.
   async function saltBytes(): Promise<Uint8Array> {
     if (locked) throw new Error('the replay store is locked');
     if (cached) return cached;
@@ -328,9 +330,12 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     },
 
     unload() {
-      if (cached) cached.fill(0);
-      cached = null;
-      locked = true;
+      locked = true; // FIRST: whatever the fill does, the store refuses from here on
+      try {
+        if (cached) cached.fill(0);
+      } finally {
+        cached = null; // the failure is NOT swallowed: it reaches the caller after the salt is dropped
+      }
     },
   };
 }

@@ -9,8 +9,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { initSessionKey, lockSession, exportAll, getGateClaimStore, purgeGateClaims, commitIfRangeEmpty, gateClaimSalt, OWNER_SEALED_SETTINGS } from '@/lib/identity/client-store';
-import { claimKeyHex, claimPrefix, claimTagHex } from '@/lib/sync/gate-claim-store';
+import { initSessionKey, lockSession, exportAll, getGateClaimStore, purgeGateClaims, commitIfRangeEmpty, gateClaimSalt, GATE_CLAIM_SALT_RECORD_ID, OWNER_SEALED_SETTINGS } from '@/lib/identity/client-store';
+import { buildContactAAD, CONTACT_ENC_VERSION } from '@/lib/identity/contact-crypto';
+import { CLAIM_CAP, claimKeyHex, claimPrefix, claimTagHex } from '@/lib/sync/gate-claim-store';
 import { BrowserIdentity } from '@/lib/identity/browser-identity';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
 
@@ -448,6 +449,42 @@ const fnBody = (src: string, head: string): string => {
   return src.slice(a, b);
 };
 
+test('G29 the cap is ONE config per unlock (the reviewer note 1): a later call that passes a DIFFERENT cap throws and leaves the store alone; the same cap, the default value or no cap returns the same store; a lock or a purge starts it fresh', async () => {
+  await unlocked();
+  const o = owner();
+  const s = getGateClaimStore(o, { cap: 5 });
+  assert.equal(getGateClaimStore(o, { cap: 5 }), s, 'the same cap: the same store');
+  assert.equal(getGateClaimStore(o), s, 'no cap: the store as it is');
+  assert.throws(() => getGateClaimStore(o, { cap: 6 }), /different cap/, 'a different cap is REFUSED, not silently ignored');
+  assert.equal(getGateClaimStore(o, { cap: 5 }), s, 'and the refusal left the store, and its cap, alone');
+  const p = owner();
+  const d = getGateClaimStore(p);
+  assert.throws(() => getGateClaimStore(p, { cap: 7 }), /different cap/, 'a store made with the DEFAULT cap does not accept a later explicit one either');
+  assert.equal(getGateClaimStore(p, { cap: CLAIM_CAP }), d, 'but the default value spelled out is the same config');
+  lockSession();
+  await unlocked();
+  const s2 = getGateClaimStore(o, { cap: 6 });
+  assert.notEqual(s2, s, 'a lock drops the store AND its config: the new one takes the new cap');
+  assert.equal(getGateClaimStore(o, { cap: 6 }), s2);
+  await purgeGateClaims(o);
+  assert.doesNotThrow(() => getGateClaimStore(o, { cap: 9 }), 'a purge also starts the config fresh');
+});
+
+test('G30 one store whose unload THROWS leaves neither the others loaded nor the registry full: the lock hook unloads each store in its own try and always clears', async () => {
+  await unlocked();
+  const oA = owner();
+  const oB = owner();
+  const a = getGateClaimStore(oA); // registered FIRST: the old loop stopped here and never reached b
+  const b = getGateClaimStore(oB);
+  assert.equal(await b.claim(args('env-b')), 'won');
+  a.unload = () => { throw new Error('unload failed'); };
+  lockSession();
+  await assert.rejects(b.claim(args('env-b2', { nonce: bytes(0x55, 16) })), /the replay store is locked/, 'b was UNLOADED although a threw before it');
+  await unlocked();
+  assert.notEqual(getGateClaimStore(oA), a, 'the registry was cleared: a fresh store, not the broken one');
+  assert.equal(await getGateClaimStore(oB).claim(args('env-b3')), 'busy', 'and b\'s claim survived the lock on disk');
+});
+
 test('G16 dark: the store module has ONE shipped importer (client-store.ts) and getGateClaimStore / purgeGateClaims have no shipped caller but the re-key handler (slice RS-3 wires the session)', () => {
   const files = shipped();
   assert.deepEqual(files.filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && /gate-claim-store/.test(read(f))), ['src/lib/identity/client-store.ts']);
@@ -495,4 +532,29 @@ test('G19 the exports this file relies on exist and the row prefix helpers agree
   const salt = bytes(1, 32);
   assert.equal(claimPrefix(o, salt), `gc:${o}:${claimTagHex(salt)}:`);
   assert.equal(claimKeyHex(salt, PASS_ID, NONCE).length, 64);
+});
+
+test('G31 the salt\'s decrypt carries AAD = buildContactAAD(version, GATE_CLAIM_SALT_RECORD_ID, owner) and a claim row\'s does NOT: this is what the e2e barrier engages on', async () => {
+  await unlocked();
+  const o = owner();
+  await getGateClaimStore(o).claim(args('env-1')); // creates the salt and one claim row
+  lockSession();
+  await unlocked(); // a fresh store must load the salt (a decrypt) and prune opens every claim row (a decrypt each)
+  const seen: string[] = [];
+  const subtle = crypto.subtle as unknown as { decrypt?: unknown };
+  const real = crypto.subtle.decrypt.bind(crypto.subtle);
+  subtle.decrypt = (async (...a: Parameters<SubtleCrypto['decrypt']>) => {
+    const ad = (a[0] as AesGcmParams).additionalData;
+    if (ad) seen.push(Buffer.from(ad as ArrayBuffer).toString('hex'));
+    return real(...a);
+  }) as SubtleCrypto['decrypt'];
+  try {
+    assert.equal(await getGateClaimStore(o).prune(NOW), 0);
+  } finally {
+    delete subtle.decrypt;
+  }
+  const saltAad = hex(buildContactAAD(CONTACT_ENC_VERSION, GATE_CLAIM_SALT_RECORD_ID, o));
+  assert.equal(seen.filter((x) => x === saltAad).length, 1, 'the salt is decrypted ONCE, under the salt AAD built from the exported record id');
+  assert.ok(seen.some((x) => x !== saltAad), 'control: a claim row IS decrypted too (prune opened it)');
+  assert.equal(seen.filter((x) => x !== saltAad).length, (await claimRowsOf(o)).length, 'and every other AAD-bearing decrypt is a claim row, under a DIFFERENT AAD');
 });

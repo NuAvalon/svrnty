@@ -26,7 +26,7 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { admitContact } from '../trust/admit-contact';
-import { createGateClaimStore, ClaimSaltCorrupt, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
+import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed } from '../trust/beacon-confirmed';
@@ -3855,7 +3855,8 @@ export function createBeaconPorts(ownerFingerprint: string): { store: BeaconStor
 //  - Lock = UNLOAD: onSessionLock drops every cached store (its salt is zeroed); the rows stay sealed on disk and the next getGateClaimStore reads them again.
 const GATE_CLAIM_SALT_PREFIX = 'gc_salt:';
 const gateClaimSaltKey = (owner: string): string => `${GATE_CLAIM_SALT_PREFIX}${owner}`;
-const GATE_CLAIM_SALT_RECORD_ID = 'gate-claim-salt:v1';
+/** The record id the claim salt is sealed under (it goes into the AES-GCM AAD). Exported ONLY so the e2e harness builds the salt's AAD from it: its barrier engages on exactly this decrypt (e2e/helpers/gate-claim-harness.ts, pinned by unit G31). Nothing in the app imports it. */
+export const GATE_CLAIM_SALT_RECORD_ID = 'gate-claim-salt:v1';
 const gateClaimRecordId = (rowKey: string): string => `gate-claim:${rowKey}`;
 
 async function txCountPrefix(storeName: string, prefix: string): Promise<number> {
@@ -4012,24 +4013,29 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
   };
 }
 
-const _gateClaimStores = new Map<string, GateClaimStore>();
+// The store AND the cap it was made with, together: the cap is one config per unlock, so a lock or a purge that drops the entry drops the cap with it (no second map to keep in step).
+const _gateClaimStores = new Map<string, { store: GateClaimStore; cap: number }>();
 
-/** The replay store of one owner for this unlock. DARK: nothing calls it yet. A non-canonical owner THROWS (it is never registered). `cap` is the store's row cap (default 100,000); only the FIRST call for an owner in an unlock creates the store. */
+/** The replay store of one owner for this unlock. DARK: nothing calls it yet. A non-canonical owner THROWS (it is never registered). `cap` is the store's row cap (default 100,000), ONE config per unlock: the FIRST call for an owner creates the store with it, a later call may repeat it (or leave it out) but a DIFFERENT cap THROWS rather than being silently ignored. */
 export function getGateClaimStore(ownerFingerprint: string, opts: { cap?: number } = {}): GateClaimStore {
-  let store = _gateClaimStores.get(ownerFingerprint);
-  if (!store) {
-    store = createGateClaimStore({
-      owner: ownerFingerprint,
-      rows: gateClaimRows(),
-      salt: gateClaimSalt(ownerFingerprint),
-      seal: (value, rowKey) => sealGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, rowKey, value),
-      open: (raw, rowKey) => openGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, raw),
-      now: () => Date.now(),
-      random: (n) => crypto.getRandomValues(new Uint8Array(n)),
-      ...(opts.cap === undefined ? {} : { cap: opts.cap }),
-    });
-    _gateClaimStores.set(ownerFingerprint, store);
+  const held = _gateClaimStores.get(ownerFingerprint);
+  if (held) {
+    if (opts.cap !== undefined && opts.cap !== held.cap) {
+      throw new Error(`getGateClaimStore: this owner's store was made with cap ${held.cap}; a later call passed a different cap (${opts.cap}); the cap is one config per unlock`);
+    }
+    return held.store;
   }
+  const store = createGateClaimStore({
+    owner: ownerFingerprint,
+    rows: gateClaimRows(),
+    salt: gateClaimSalt(ownerFingerprint),
+    seal: (value, rowKey) => sealGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, rowKey, value),
+    open: (raw, rowKey) => openGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, raw),
+    now: () => Date.now(),
+    random: (n) => crypto.getRandomValues(new Uint8Array(n)),
+    ...(opts.cap === undefined ? {} : { cap: opts.cap }),
+  });
+  _gateClaimStores.set(ownerFingerprint, { store, cap: opts.cap ?? CLAIM_CAP });
   return store;
 }
 
@@ -4043,6 +4049,15 @@ export async function purgeGateClaims(ownerFingerprint: string): Promise<void> {
 }
 
 onSessionLock(() => {
-  for (const store of _gateClaimStores.values()) store.unload();
-  _gateClaimStores.clear();
+  try {
+    for (const held of _gateClaimStores.values()) {
+      try {
+        held.store.unload();
+      } catch {
+        // one store failing to unload must not leave the others loaded; it is already locked (unload sets that first)
+      }
+    }
+  } finally {
+    _gateClaimStores.clear();
+  }
 });

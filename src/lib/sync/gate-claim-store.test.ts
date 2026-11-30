@@ -410,6 +410,18 @@ test('L2 unload zeroes the salt it held', async () => {
   assert.ok((given as unknown as Uint8Array).every((x) => x === 0), 'unload zeroed it');
 });
 
+test('L4 unload sets locked FIRST: a fill that throws still leaves a store that refuses everything, and the failure is not swallowed', async () => {
+  const w = world(null);
+  const s = createGateClaimStore({
+    owner: OWNER_A, rows: w.ports.rows, salt: w.ports.salt, seal, open, now: () => w.t.ms,
+    random: (n) => { const b = bytes(77, n); b.fill = () => { throw new Error('fill failed'); }; return b; },
+  });
+  await s.claim(claimArgs('e'));
+  assert.throws(() => s.unload(), /fill failed/, 'the failure reaches the caller');
+  await assert.rejects(s.claim(claimArgs('e2', { nonce: bytes(9, 16) })), /locked/, 'but the store is LOCKED: it refuses, whatever the fill did');
+  await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /locked/);
+});
+
 test('L3 the first claim creates the salt once; two stores starting together end up with ONE salt and the same keys', async () => {
   const w = world(null);
   const a = storeOf(w);
