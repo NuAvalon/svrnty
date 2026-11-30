@@ -172,6 +172,28 @@ export async function relatchFromRecord(a: {
 }
 
 /**
+ * THE rule for who a restore latches, in ONE place: every person in the suppression record, and every removed id whose contact is NOT back in the book (the book, not the append-only
+ * list, governs a contact who is present; a person always latches). Pure. `malformed` counts the ids that are not a canonical fingerprint (they are skipped, never latched). The re-latch
+ * below and the outbound-passes restore (client-store.ts) both call this, so they cannot drift apart.
+ */
+export function latchTargets(a: { persons: readonly string[]; removed: readonly string[]; bookIds: readonly string[] }): { ids: Set<string>; malformed: number } {
+  const inBook = new Set(a.bookIds.map(norm));
+  const ids = new Set<string>();
+  let malformed = 0;
+  for (const raw of a.persons) {
+    const id = norm(raw);
+    if (DURABLE_ID.test(id)) ids.add(id);
+    else malformed += 1;
+  }
+  for (const raw of a.removed) {
+    const id = norm(raw);
+    if (!DURABLE_ID.test(id)) malformed += 1;
+    else if (!inBook.has(id)) ids.add(id); // a removed contact who is back in the book follows Block / Trust, not the list
+  }
+  return { ids, malformed };
+}
+
+/**
  * Restore: latch every person in the (merged) suppression record AND every removed id, each once, EXCEPT a removed id whose contact is in the book (the book, not the
  * append-only list, governs a contact who is present; a person always latches). One failure never stops the others (as tight as possible), and the report is not ok when any failed;
  * it carries COUNTS only, never an id.
@@ -184,19 +206,8 @@ export async function rebuildLatchesFromCarry(a: {
   pairIdFor: PairIdFor;
   latch: LatchSetter;
 }): Promise<{ ok: boolean; latched: number; failed: number }> {
-  const inBook = new Set(a.bookIds.map(norm));
-  const ids = new Set<string>();
-  let failed = 0;
-  for (const raw of a.persons) {
-    const id = norm(raw);
-    if (DURABLE_ID.test(id)) ids.add(id);
-    else failed += 1;
-  }
-  for (const raw of a.removed) {
-    const id = norm(raw);
-    if (!DURABLE_ID.test(id)) failed += 1;
-    else if (!inBook.has(id)) ids.add(id); // a removed contact who is back in the book follows Block / Trust, not the list
-  }
+  const { ids, malformed } = latchTargets(a);
+  let failed = malformed;
   let latched = 0;
   for (const id of ids) {
     try {

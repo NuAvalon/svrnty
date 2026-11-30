@@ -179,6 +179,8 @@ export interface VaultKeys {
   pq: unknown | null; // serialized PQ keypair bundle
   /** #588: the identity's beacon key record (x + generation + jitter secret). OPTIONAL and additive: an old backup has none, an old client ignores it. */
   beacon?: BeaconKeyRecord;
+  /** The passes other people issued TO this identity (one per person). OPTIONAL and additive: an old backup has none, an old client ignores it. Strictly validated on restore. */
+  gate_outbound?: Array<{ peer: string; passId: string; pass: string; peerMailboxId: string; seq: number }>;
 }
 
 export interface VaultSettings {

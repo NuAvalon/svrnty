@@ -23,10 +23,11 @@ import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirma
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
+import { parseCarriedSuppression } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { admitContact } from '../trust/admit-contact';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
-import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
+import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed } from '../trust/beacon-confirmed';
 import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort, PairConfirmedPort } from '../crypto/beacon-client';
@@ -1534,6 +1535,176 @@ export async function _replaceAllGatePassesWithClockForTests(ownerFingerprint: s
   return replaceAllGatePassesWith(ownerFingerprint, nowSeconds);
 }
 
+// ── The owner's OUTBOUND passes (the ones other people issued TO the owner) ──────────────────────────────────────────────────────────────────────────────
+// What the owner presents to write to a person who gates their mailbox: that person's pass, its id, and their v2 mailbox id. ONE owner-sealed record, ONE entry per person (a
+// re-issue REPLACES it in one compare-and-swap, so the old pass is gone). Unlike the inbound book these are NOT recoverable from the recovery phrase (the other person chose them), so
+// the passphrase-authenticated vault carries the list (VaultKeys.gate_outbound, optional and additive); exportAll and every other export never do. Nothing calls them yet.
+const GATE_OUTBOUND_RECORD_ID = 'gate:outbound-passes'; // reserved AAD id
+function gateOutboundSettingKey(ownerFingerprint: string): string {
+  return `gate_outbound:${ownerFingerprint}`;
+}
+
+export interface OutboundGatePass {
+  /** The person who issued it (their fingerprint). One entry per person. */
+  peer: string;
+  /** Their label for the pair: 16 bytes as 32 lowercase hex characters. */
+  passId: string;
+  /** The pass: 32 bytes as 64 lowercase hex characters. */
+  pass: string;
+  /** Their v2 mailbox id: 'mbx2_' and 64 lowercase hex characters. */
+  peerMailboxId: string;
+  /** The issuer's per-pair issue sequence (0..2^32-1), minted by THEM, +1 on every new pass they give this owner. A restore or a set never goes lower. Not secret. */
+  seq: number;
+}
+
+/** The strict reader of the list. Exact fields, exact widths, lower-case hex, a v2 mailbox id, one entry per person; anything else is null (never partly used). */
+export function parseOutboundGatePasses(x: unknown): OutboundGatePass[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: OutboundGatePass[] = [];
+  const seen = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+    const r = e as Record<string, unknown>;
+    if (Object.keys(r).length !== 5) return null;
+    const { peer, passId, pass, peerMailboxId, seq } = r;
+    if (typeof peer !== 'string' || peer.length === 0) return null;
+    if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
+    if (typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
+    if (typeof peerMailboxId !== 'string' || !/^mbx2_[0-9a-f]{64}$/.test(peerMailboxId)) return null;
+    if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0 || seq > 0xffffffff) return null;
+    if (seen.has(peer)) return null;
+    seen.add(peer);
+    out.push({ peer, passId, pass, peerMailboxId, seq });
+  }
+  return out;
+}
+
+async function sealOutboundGatePasses(ownerFingerprint: string, list: OutboundGatePass[]): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the outbound passes unencrypted (fail-closed)');
+  return encryptContactRecord(_sessionKey, GATE_OUTBOUND_RECORD_ID, ownerFingerprint, list);
+}
+
+export const readOutboundGatePasses = (ownerFingerprint: string): Promise<SealedRead<OutboundGatePass[]>> =>
+  readSealed(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
+
+const updateOutboundGatePasses = (ownerFingerprint: string): Update<OutboundGatePass[]> =>
+  updateSealed<OutboundGatePass[]>(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses, (v) => sealOutboundGatePasses(ownerFingerprint, v));
+
+/** One person's pass, or null when none is held. Locked or an unreadable record THROWS: an unreadable list is never taken for an empty one. */
+export async function getOutboundGatePass(ownerFingerprint: string, peerFingerprint: string): Promise<OutboundGatePass | null> {
+  requireUnlockedBook();
+  const r = await readOutboundGatePasses(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to treat them as empty');
+  if (r.state === 'absent') return null;
+  return r.value.find((e) => e.peer === peerFingerprint) ?? null;
+}
+
+/**
+ * Keep this person's pass: ONE update that REPLACES any entry the person already had (the old pass and id are gone) and leaves everyone else. NEVER LOWER: a lower issue sequence than the
+ * one held, or the same sequence with a different pass, THROWS and writes nothing (the same pass again is a no-op). A bad entry is refused before anything is read.
+ */
+export async function setOutboundGatePass(ownerFingerprint: string, entry: OutboundGatePass): Promise<void> {
+  requireUnlockedBook();
+  if (!parseOutboundGatePasses([entry])) throw new Error('not a valid outbound pass; nothing was written');
+  await updateOutboundGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to write over them');
+    const list = held.state === 'ok' ? held.value : [];
+    const mine = list.find((e) => e.peer === entry.peer);
+    if (mine && mine.seq > entry.seq) throw new Error('an older pass than the one held; nothing was written');
+    if (mine && mine.seq === entry.seq) {
+      if (mine.pass === entry.pass && mine.passId === entry.passId && mine.peerMailboxId === entry.peerMailboxId) return { result: undefined };
+      throw new Error('a different pass with the same sequence as the one held; nothing was written');
+    }
+    return { write: [...list.filter((e) => e.peer !== entry.peer), { ...entry }], result: undefined };
+  });
+}
+
+/**
+ * What a restore did with the carried outbound passes. 'missing' = contacts came back but the vault had no member (an older vault: those people must send a new pass).
+ * Every person in the member is counted once: added + replaced + kept. `refusedLower` and `conflicts` are the two reasons a person is KEPT as held.
+ */
+export interface OutboundRestoreReport {
+  state: 'none' | 'missing' | 'restored' | 'refused';
+  /** People this device held nothing for: added. */
+  added: number;
+  /** People whose HELD pass had a lower sequence than the carried one: replaced by the newer. */
+  replaced: number;
+  /** People left exactly as held (a higher or equal sequence held). */
+  kept: number;
+  /** Of `kept`: the carried pass had a LOWER sequence than the held one (the older pass was refused). */
+  refusedLower: number;
+  /** Of `kept`: the SAME sequence but a different pass. Never resolved silently: the held one stays and this is reported. */
+  conflicts: number;
+  /** People the restore will LATCH (blocked or removed): no pass is stored for them, so a restored device holds no way to write to someone the owner blocked. A count only, never a fingerprint. */
+  skippedLatched: number;
+}
+const NO_OUTBOUND_CHANGE: Omit<OutboundRestoreReport, 'state'> = { added: 0, replaced: 0, kept: 0, refusedLower: 0, conflicts: 0, skippedLatched: 0 };
+
+const normId = (x: string): string => x.trim().toLowerCase();
+
+/**
+ * Who the re-latch will latch, for the outbound restore, which runs BEFORE the re-latch and so cannot read the live latches. Built from the backup's own CARRIED record (strictly parsed)
+ * AND the stored record and removed list (the carried record has been applied by then, and the device may hold more): a UNION, so a failed apply cannot let a blocked person through.
+ * The RULE is block-latch.ts's latchTargets, the one the re-latch itself uses. Returns null when the answer cannot be known (a carried record that is present but does not parse, a stored
+ * record, removed list or book that cannot be read): the caller refuses the whole member rather than store anything unfiltered.
+ */
+export async function latchedPeersForRestore(ownerFingerprint: string, carriedSuppression: unknown): Promise<Set<string> | null> {
+  const persons: string[] = [];
+  const removed: string[] = [];
+  if (carriedSuppression !== undefined && carriedSuppression !== null) {
+    const carried = parseCarriedSuppression(carriedSuppression);
+    if (carried === null) return null;
+    persons.push(...carried.persons);
+    removed.push(...carried.removed);
+  }
+  const record = await readSealed<SuppressionRecord>(ownerFingerprint, suppressionSettingKey(ownerFingerprint), SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
+  if (record.state === 'unreadable') return null;
+  if (record.state === 'ok') persons.push(...record.value.persons);
+  const stored = await readRemovedList(ownerFingerprint);
+  if (stored.state === 'unreadable') return null;
+  if (stored.state === 'ok') removed.push(...stored.value);
+  const bookIds = await getAllContacts(ownerFingerprint)
+    .then((all) => all.map((x) => String((x as { fingerprint?: unknown }).fingerprint ?? '')).filter(Boolean))
+    .catch(() => null);
+  if (bookIds === null) return null; // the re-latch skips removed ids when the book is unreadable; here that is "unknown", and unknown refuses
+  return latchTargets({ persons, removed, bookIds }).ids;
+}
+
+/**
+ * Apply the vault's outbound member. STRICT: the whole list is parsed first and ANY bad entry refuses the whole member (reported, nothing written). BLOCKED PEOPLE GET NO PASS: `latched` is
+ * who the re-latch will latch (latchedPeersForRestore), a block means vanish, and a stored pass is the means to write to that person; each such entry is skipped and counted, and a
+ * `latched` of null (unknown) refuses the whole member, never stores it unfiltered. It is a REQUIRED argument with no default, so forgetting it cannot fail open. NEVER LOWER, per person, by the
+ * issuer's sequence: a person not held is added; a HIGHER carried sequence replaces the held pass; a LOWER one is refused; the same sequence with the same pass is a no-op and with a
+ * different pass is kept as held and reported as a conflict. One update, so a second restore changes nothing. An unreadable record on this device THROWS (it is never written over);
+ * the caller treats a throw as best-effort.
+ */
+export async function restoreCarriedOutboundPasses(ownerFingerprint: string, carried: unknown, contactCount: number, latched: ReadonlySet<string> | null): Promise<OutboundRestoreReport> {
+  requireUnlockedBook();
+  if (carried === undefined) return { state: contactCount > 0 ? 'missing' : 'none', ...NO_OUTBOUND_CHANGE };
+  const parsed = parseOutboundGatePasses(carried);
+  if (!parsed || latched === null) return { state: 'refused', ...NO_OUTBOUND_CHANGE };
+  const list = parsed.filter((e) => !latched.has(normId(e.peer)));
+  const skippedLatched = parsed.length - list.length;
+  return updateOutboundGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to write over them');
+    const have = held.state === 'ok' ? held.value : [];
+    const heldBy = new Map(have.map((e) => [e.peer, e] as const));
+    const report: OutboundRestoreReport = { state: 'restored', ...NO_OUTBOUND_CHANGE, skippedLatched };
+    const next = new Map(heldBy);
+    for (const e of list) {
+      const mine = heldBy.get(e.peer);
+      if (!mine) { next.set(e.peer, e); report.added += 1; }
+      else if (e.seq > mine.seq) { next.set(e.peer, e); report.replaced += 1; }
+      else {
+        report.kept += 1;
+        if (e.seq < mine.seq) report.refusedLower += 1;
+        else if (e.pass !== mine.pass || e.passId !== mine.passId || e.peerMailboxId !== mine.peerMailboxId) report.conflicts += 1;
+      }
+    }
+    return report.added + report.replaced === 0 ? { result: report } : { write: [...next.values()], result: report };
+  });
+}
+
 /**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
@@ -1567,6 +1738,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'suppression-pending', recordId: SUPPRESSION_PENDING_RECORD_ID, settingKey: suppressionPendingSettingKey },
   { name: 'restored-from-old-backup', recordId: RESTORED_FROM_OLD_BACKUP_RECORD_ID, settingKey: restoredFromOldBackupSettingKey },
   { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
+  { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -3121,7 +3293,7 @@ export async function importVaultContents(
 export async function importVaultContentsReport(
   contents: VaultContents,
   fingerprint: string,
-): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport }> {
+): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport; outbound?: OutboundRestoreReport }> {
   const fp = (fingerprint || contents.identity?.identity?.fingerprint || '').trim();
   if (!fp) throw new Error('Invalid vault: no fingerprint');
 
@@ -3175,12 +3347,18 @@ export async function importVaultContentsReport(
   const contacts = (contents.trustGraph as unknown as { contacts?: any[] } | null)?.contacts;
   const contactsReport = await restoreVaultContacts(contacts, (contact) => addContact(fp, contact));
 
+  // The outbound passes ride the passphrase-authenticated vault only (keys.gate_outbound, optional and additive). Strict, never lowering a pass held here, NONE stored for a person the re-latch
+  // below will latch (a block means vanish), REPORTED either way; a throw (locked, or an unreadable record that is never written over) leaves the field out and must not fail the restore.
+  const carriedOutbound = contents.keys?.gate_outbound;
+  const latched = carriedOutbound === undefined ? new Set<string>() : await latchedPeersForRestore(fp, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression).catch(() => null);
+  const outbound = await restoreCarriedOutboundPasses(fp, carriedOutbound, contactsReport.restored, latched).catch(() => undefined);
+
   // The record, the removed list AND the book are now on this device; latch every person the record names and every removed id whose contact is NOT back in the book, BEFORE any
   // depositing path can run (a removed contact who is in the restored book follows Block / Trust, not the append-only list). Best-effort, but the outcome is REPORTED (counts only; not ok when
   // partial, unreadable or failed) and a failure is repaired at the next unlock.
   const latches = await relatchBlocksForOwner(fp).then(relatchReport, () => RELATCH_ERROR);
   await setActiveFingerprint(fp);
-  return { fingerprint: fp, contacts: contactsReport, latches };
+  return { fingerprint: fp, contacts: contactsReport, latches, ...(outbound ? { outbound } : {}) };
 }
 
 // ── Check if identity exists (for UI flow) ──────────────────────

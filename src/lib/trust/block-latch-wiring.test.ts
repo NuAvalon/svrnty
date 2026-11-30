@@ -149,8 +149,8 @@ test('S5 the unlock repair runs after the mailbox step, only for verified owners
   // record applied, THEN the contacts restored, THEN the re-latch, THEN the function returns.
   const [iRestore, iContacts, iRelatch, iActive, iReturn] = [
     store.indexOf('await restoreCarriedSuppression(fp,'), store.indexOf('await restoreVaultContacts('),
-    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches };'),
-    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches };'),
+    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches, ...(outbound ? { outbound } : {}) };'),
+    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches, ...(outbound ? { outbound } : {}) };'),
   ];
   assert.ok(iRestore > 0 && iContacts > iRestore && iRelatch > iContacts && iActive > iRelatch && iReturn > iActive, 'order: carried record, restored contacts, re-latch, set active, return');
   assert.ok(iActive - iRelatch < 700, 'the re-latch is the last real step before the restore returns (restore-report.test.ts pins setActiveFingerprint directly before the return)');
