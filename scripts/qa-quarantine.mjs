@@ -9,7 +9,7 @@
 // An entry is INVALID if: file missing, fields missing, expires < today, or file doesn't exist
 // on disk. Any invalid entry fails the gate — quarantine is enumerated-with-expiry, not a dump.
 import { readFileSync, existsSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { trackedTestFiles, isIsoDate } from './qa-test-files.mjs';
 
 const LIST = 'qa/quarantine.json';
 const [, , cmd, which = 'gate'] = process.argv;
@@ -31,6 +31,7 @@ for (const [i, e] of entries.entries()) {
   if (!e.owner) errors.push(`${tag}: missing 'owner'`);
   if (!e.reason) errors.push(`${tag}: missing 'reason'`);
   if (!e.expires) errors.push(`${tag}: missing 'expires'`);
+  else if (!isIsoDate(e.expires)) errors.push(`${tag}: 'expires' must be a real date written YYYY-MM-DD, got ${JSON.stringify(e.expires)}`);
   else if (e.expires < today) errors.push(`${tag}: EXPIRED ${e.expires} — drain or renew with justification`);
   if (e.file && !existsSync(e.file)) errors.push(`${tag}: file does not exist`);
 }
@@ -51,11 +52,14 @@ if (errors.length) {
   process.exit(1);
 }
 
-// Discover test files exactly like the workflow does (find src -name '*.test.ts').
-const all = execSync("find src -name '*.test.ts' | sort", { encoding: 'utf8' }).trim().split('\n');
+// Every tracked test file, all roots and extensions (scripts/qa-test-files.mjs). Was
+// `find src -name '*.test.ts'`, which left 9 tracked test files in no gate at all.
+const { tests: all, specs } = trackedTestFiles();
 const q = new Set(entries.map((e) => e.file));
 const unknown = [...q].filter((f) => !all.includes(f));
-if (unknown.length) die(`quarantined file(s) not matched by 'find src -name *.test.ts': ${unknown.join(', ')}`);
+if (unknown.length) die(`quarantined file(s) are not tracked *.test.* files: ${unknown.join(', ')}`);
+// A tracked *.spec.* outside e2e/ is in neither the gate nor the quarantine: refuse it.
+if (specs.length) die(`tracked test file(s) in neither the gate nor the quarantine (name them *.test.*): ${specs.join(', ')}`);
 
 if (cmd !== 'list') die(`unknown command '${cmd}' (use 'list gate|quarantined' or 'check')`);
 const out = which === 'quarantined' ? [...q] : all.filter((f) => !q.has(f));

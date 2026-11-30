@@ -17,7 +17,8 @@ permissions:
 
 # One job, one unified runner.
 #
-# - Gate (BLOCKING): every src/**/*.test.ts EXCEPT files in qa/quarantine.json must pass.
+# - Gate (BLOCKING): every git-tracked *.test.* file outside e2e/ (all roots) EXCEPT files in qa/quarantine.json
+#   must pass, each must run at least one test, and no test may skip unless qa/skip-allowlist.json names it.
 # - Quarantine tier (informational): quarantined files still run so their other tests stay
 #   visible; a file that goes fully green FAILS the gate — drain the entry, don't let it
 #   collect dust.
@@ -41,14 +42,38 @@ jobs:
       - name: Quarantine lint (blocking)
         run: node scripts/qa-quarantine.mjs check
 
+      - name: Skip allowlist lint (blocking)
+        run: node scripts/qa-test-gate.mjs check
+
+      # The verifier's tests import its own node_modules, and verify.test.mjs needs the committed throwaway
+      # pair-slot fixtures. Their sums are checked BEFORE any test runs: a missing or changed file fails here,
+      # it never turns into a skip.
+      - name: Beacon verifier deps + pair-slot fixture sums (blocking)
+        run: |
+          set -euo pipefail
+          (cd infra/svrnty/beacon-verifier && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
+          (cd infra/svrnty/beacon-verifier/fixtures/pair-slot && sha256sum --strict -c SHA256SUMS)
+
+      # Gate = every git-tracked *.test.* file, every root (scripts/qa-test-files.mjs), minus qa/quarantine.json.
+      # tsx --test exits non-zero on a failing test; qa-test-gate.mjs then recomputes the gate from git and fails
+      # unless every gate file reported its own summary with 0 failed, at least 1 test, and no skip outside
+      # qa/skip-allowlist.json. Both run; either one fails the step.
       - name: Unified suite — gate tier (blocking)
         env:
           FORCE_COLOR: '0'
+          BEACON_FIXTURES: ${{ github.workspace }}/infra/svrnty/beacon-verifier/fixtures/pair-slot
         run: |
-          set -o pipefail
+          set -uo pipefail
           mapfile -t FILES < <(node scripts/qa-quarantine.mjs list gate)
+          [ "${#FILES[@]}" -gt 0 ] && [ -n "${FILES[0]}" ] || { echo "::error::the gate list is empty"; exit 1; }
           echo "gate files: ${#FILES[@]}"
-          npx --no-install tsx --test "${FILES[@]}" 2>&1 | tee /tmp/gate.log
+          rc=0
+          npx --no-install tsx --test \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=./scripts/qa-test-events.mjs --test-reporter-destination=/tmp/gate-events.jsonl \
+            "${FILES[@]}" 2>&1 | tee /tmp/gate.log || rc=$?
+          node scripts/qa-test-gate.mjs verify /tmp/gate-events.jsonl || rc=1
+          exit "$rc"
 
       - name: Quarantine tier (informational — fails gate if a file goes green)
         env:
