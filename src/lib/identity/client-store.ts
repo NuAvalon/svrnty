@@ -35,6 +35,7 @@ import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasI
 import { trustGrantRefused } from '../trust/trust-recipe';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
+import { newGatePass } from '../crypto/gate-token';
 // ★★ TRUSTED-DEFINITION CONSISTENCY (#158853): the §G sweep derives "trusted" from the ONE shared
 // reveal predicate so sweep ≡ clamp ≡ disable ≡ reveal by construction (edgeTrusted is a pure fn —
 // no browser coupling, safe to import here).
@@ -1333,6 +1334,137 @@ export async function importBeaconKeyRecord(ownerFingerprint: string, candidate:
   return txAdd('settings', { key: beaconKeySettingKey(ownerFingerprint), value: payload });
 }
 
+// ── The owner's BOOK of issued passes (the blinded mailbox gate) ──────────────────────────────────────────────────────────────────────────────────────────
+// A pass is a secret that lets one person write to the owner, so the whole list is ONE sealed owner record in the settings store, the same pattern as the removed list: a reserved AAD
+// id, the owner as authenticated data, fail-closed when locked, listed in OWNER_SEALED_SETTINGS, never read by exportAll and in NO backup (a restore that can receive gated mail has
+// entered the recovery phrase, which re-issues every pass; the vault cannot carry the mailbox root, so it carries no pass either). Every change is ONE compare-and-swap (updateSealed),
+// so a pass id is unique by construction and a re-issue of everything is atomic. These are the INBOUND passes: the ones the owner ISSUED. Nothing calls them yet.
+const GATE_PASSES_RECORD_ID = 'gate:issued-passes'; // reserved AAD id
+function gatePassesSettingKey(ownerFingerprint: string): string {
+  return `gate_passes:${ownerFingerprint}`;
+}
+
+export interface IssuedGatePass {
+  /** The owner's label for the pair: 16 random bytes as 32 lowercase hex characters. Unique in the book. */
+  passId: string;
+  /** 32 random bytes as 64 lowercase hex characters. */
+  pass: string;
+  /** Who it was issued to (their fingerprint). Never leaves this record. */
+  peer: string;
+}
+
+/** The strict reader of the record. Exact fields, exact widths, lower-case hex, unique ids; anything else is null (the record is then UNREADABLE, never partly used). */
+export function parseGatePasses(x: unknown): IssuedGatePass[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: IssuedGatePass[] = [];
+  const seen = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+    const r = e as Record<string, unknown>;
+    if (Object.keys(r).length !== 3) return null;
+    const { passId, pass, peer } = r;
+    if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
+    if (typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
+    if (typeof peer !== 'string' || peer.length === 0) return null;
+    if (seen.has(passId)) return null;
+    seen.add(passId);
+    out.push({ passId, pass, peer });
+  }
+  return out;
+}
+
+async function sealGatePasses(ownerFingerprint: string, list: IssuedGatePass[]): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the pass book unencrypted (fail-closed)');
+  return encryptContactRecord(_sessionKey, GATE_PASSES_RECORD_ID, ownerFingerprint, list);
+}
+
+export const readIssuedGatePasses = (ownerFingerprint: string): Promise<SealedRead<IssuedGatePass[]>> => readSealed(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGatePasses);
+
+const updateGatePasses = (ownerFingerprint: string): Update<IssuedGatePass[]> =>
+  updateSealed<IssuedGatePass[]>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGatePasses, (v) => sealGatePasses(ownerFingerprint, v));
+
+function requireUnlockedBook(): void {
+  if (!_sessionKey) throw new Error('Session locked — refusing to touch the pass book. Call initSessionKey() first.');
+}
+
+/** A fresh random id (16 bytes as hex) that is not in `taken`, from `idSource` (a test seam) or the platform CSPRNG. Bounded; throws instead of looping. */
+function freshPassId(taken: ReadonlySet<string>, idSource?: () => Uint8Array): string {
+  for (let tries = 0; tries < 8; tries += 1) {
+    const raw = idSource ? idSource() : crypto.getRandomValues(new Uint8Array(16));
+    const id = bytesToHex(raw);
+    if (/^[0-9a-f]{32}$/.test(id) && !taken.has(id)) return id;
+  }
+  throw new Error('could not draw a unique pass id; nothing was written');
+}
+
+/**
+ * The LIVE passes, as the gate decision wants them: the id and the pass bytes and NOTHING else (no person, no state). Absent = no passes. Locked or an unreadable record THROWS: an
+ * unreadable book is never taken for an empty one.
+ */
+export async function listLiveGatePasses(ownerFingerprint: string): Promise<Array<{ passId: string; pass: Uint8Array }>> {
+  requireUnlockedBook();
+  const r = await readIssuedGatePasses(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
+  if (r.state === 'absent') return [];
+  return r.value.map((e) => ({ passId: e.passId, pass: hexToBytes(e.pass) }));
+}
+
+/** The shared body of issuing a pass. PRIVATE: the optional id source is a test seam and must never be reachable from the shipped entry point. */
+async function issueGatePassWith(ownerFingerprint: string, peerFingerprint: string, idSource?: () => Uint8Array): Promise<{ passId: string }> {
+  requireUnlockedBook();
+  if (typeof peerFingerprint !== 'string' || peerFingerprint.length === 0) throw new Error('a pass is issued to a person: the fingerprint is required');
+  const pass = bytesToHex(newGatePass());
+  return updateGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
+    const list = held.state === 'ok' ? held.value : [];
+    const passId = freshPassId(new Set(list.map((e) => e.passId)), idSource);
+    return { write: [...list, { passId, pass, peer: peerFingerprint }], result: { passId } };
+  });
+}
+
+/** Issue a fresh pass to one person. The new id is a fresh random value drawn INSIDE the compare-and-swap and checked against the book, so it can never repeat. */
+export async function issueGatePass(ownerFingerprint: string, peerFingerprint: string): Promise<{ passId: string }> {
+  return issueGatePassWith(ownerFingerprint, peerFingerprint);
+}
+
+/** TESTS ONLY: issue with a chosen source of ids, to exercise the repeat and the stuck-source cases. No shipped file may reference this (a test pins it). */
+export async function _issueGatePassWithIdSourceForTests(ownerFingerprint: string, peerFingerprint: string, idSource: () => Uint8Array): Promise<{ passId: string }> {
+  return issueGatePassWith(ownerFingerprint, peerFingerprint, idSource);
+}
+
+/** A block: take out every pass issued to one person. Returns how many were removed. One update. */
+export async function removeGatePassesOfPeer(ownerFingerprint: string, peerFingerprint: string): Promise<number> {
+  requireUnlockedBook();
+  return updateGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
+    if (held.state === 'absent') return { result: 0 };
+    const kept = held.value.filter((e) => e.peer !== peerFingerprint);
+    const removed = held.value.length - kept.length;
+    return removed === 0 ? { result: 0 } : { write: kept, result: removed };
+  });
+}
+
+/**
+ * Re-issue EVERYTHING in one update: every person who held any pass gets exactly ONE fresh pass with a fresh id, and every old pass and id is gone in the same commit. The caller
+ * (a phrase restore) then tells each person. Returns the new {person, id} list. An empty book writes nothing.
+ */
+export async function replaceAllGatePasses(ownerFingerprint: string): Promise<Array<{ peer: string; passId: string }>> {
+  requireUnlockedBook();
+  return updateGatePasses(ownerFingerprint)((held) => {
+    if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
+    if (held.state === 'absent' || held.value.length === 0) return { result: [] };
+    const taken = new Set(held.value.map((e) => e.passId)); // a new id is never an old one
+    const peers = [...new Set(held.value.map((e) => e.peer))];
+    const fresh: IssuedGatePass[] = [];
+    for (const peer of peers) {
+      const passId = freshPassId(taken);
+      taken.add(passId);
+      fresh.push({ passId, pass: bytesToHex(newGatePass()), peer });
+    }
+    return { write: fresh, result: fresh.map((f) => ({ peer: f.peer, passId: f.passId })) };
+  });
+}
+
 /**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
@@ -1365,6 +1497,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'removed-contacts', recordId: REMOVED_RECORD_ID, settingKey: removedSettingKey },
   { name: 'suppression-pending', recordId: SUPPRESSION_PENDING_RECORD_ID, settingKey: suppressionPendingSettingKey },
   { name: 'restored-from-old-backup', recordId: RESTORED_FROM_OLD_BACKUP_RECORD_ID, settingKey: restoredFromOldBackupSettingKey },
+  { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {

@@ -200,9 +200,9 @@ test('G6 the three domain strings each appear in exactly ONE shipped file (this 
   }
 });
 
-test('G7 the module is DARK: its ONLY shipped importer is the frame module, which is itself pinned dark (gate-frame.test.ts F13)', () => {
+test('G7 the module is DARK: its only shipped importers are the frame module (pinned dark by gate-frame.test.ts F13) and the pass book in client-store.ts (its callers pinned absent by gate-pass-book.test.ts H10)', () => {
   const importers = shippedFiles().filter((f) => f.slice(REPO.length + 1) !== SRC && /gate-token/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(importers, ['src/lib/crypto/gate-frame.ts'], 'nothing else imports the gate primitives until the slice that wires them');
+  assert.deepEqual(importers, ['src/lib/crypto/gate-frame.ts', 'src/lib/identity/client-store.ts'], 'the frame module and the pass book (which draws a pass) are the only importers; nothing else until the slice that wires them');
 });
 
 test('G8 the inner MAC is compared in CONSTANT time with the repo helper, never with ===, Buffer.compare or a hex string; and flipping ANY one of its 256 bits makes verify false', () => {
