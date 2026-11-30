@@ -1,0 +1,420 @@
+// src/lib/sync/mailbox-v2-transport.test.ts
+// The v2 CLIENT TRANSPORT, DARK: the owner's v2 mailbox id and auth keypair from the stored root, a poll and an ack signed for it, and the GATE the client
+// applies to what it opens (the client is the authority, the relay only a filter). Nothing here is wired to the consume loop or any builder yet, and the flag is off.
+//
+// What is pinned: the flag is off; the id and keypair come from the stored root (deterministic, absent = null, locked or unreadable THROWS, never "none"); a poll and an ack signed
+// here are ACCEPTED by the REAL relay routes and verifier, and a wrong op, wrong id, flipped byte, replay or a dark relay is refused; a dropped mailbox cannot sign and its secrets are
+// zeroed; the gate accepts a frame and returns its BODY, refuses every drop reason, decides ONCE per envelope however many seams open it, reads the book fresh for each new envelope (a
+// block takes effect at once), counts refusals by reason (numbers only), and treats anything that is not a hybrid package as refused; the replay store never lets a live record repeat
+// and fails closed when full; the config has no defaults; no shipped file imports this module yet.
+// Run: npx tsx --test src/lib/sync/mailbox-v2-transport.test.ts
+
+process.env.RELAY_DB_PATH = ':memory:';
+import 'fake-indexeddb/auto';
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
+import { initSessionKey, lockSession, storeMailboxAuthRoot } from '@/lib/identity/client-store';
+import { mailboxRootFromMasterSecret, deriveMailboxAuthKeypairV2 } from '@/lib/crypto/mailbox-auth-seed';
+import { deriveMailboxIdV2, isMailboxIdV2, generateMailboxAuthKeypair, OWNER_AUTH_V2_HEADER } from '@/lib/relay/mailbox-auth-v2';
+import { resetOwnerReplayCache } from '@/lib/relay/owner-replay-cache';
+import { resetMailboxStore } from '@/lib/relay/mailbox-store';
+import { buildGatedPlaintext } from '@/lib/crypto/gate-frame';
+import type { EnvelopeOpener } from './hybrid-dual-read';
+import {
+  isMailboxV2Live,
+  deriveOwnMailboxV2,
+  withOwnMailboxV2,
+  epochOf,
+  createGateReplayStore,
+  createGateSession,
+  _createGateSessionWithClockForTests,
+  _deriveOwnMailboxV2WithForTests,
+  _secretBuffersForTests,
+  MAX_ENVELOPE_TTL_MS,
+  MIN_EPOCH_MS,
+  MAX_EPOCH_MS,
+  type V2GateConfig,
+} from './mailbox-v2-transport';
+
+const REPO = join(__dirname, '..', '..', '..');
+const SRC = 'src/lib/sync/mailbox-v2-transport.ts';
+const noComments = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
+const PASS = 'v2-transport-test-passphrase';
+let n = 0;
+const owner = (): string => `${(++n).toString(16).padStart(2, '0')}`.repeat(32).slice(0, 64);
+beforeEach(() => {
+  resetMailboxStore();
+  resetOwnerReplayCache();
+  process.env.RELAY_OWNER_V2_ENABLED = '1';
+});
+
+async function rawDb(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+async function seedRoot(fp: string, generation: number, counter: number): Promise<Uint8Array> {
+  await initSessionKey(PASS);
+  const root = mailboxRootFromMasterSecret(randomBytes(32), generation);
+  assert.equal(await storeMailboxAuthRoot(fp, { generation, counter, root }), 'added');
+  return root;
+}
+async function poll(mailboxId: string, headers: Record<string, string>) {
+  const { GET } = await import('../../../app/api/relay/queue/route');
+  const res = await GET(new Request(`http://r.test/api/relay/queue?mailbox_id=${encodeURIComponent(mailboxId)}`, { headers }));
+  return { status: res.status, body: await res.json() };
+}
+async function ack(mailboxId: string, envelopeIds: string[], headers: Record<string, string>) {
+  const { POST } = await import('../../../app/api/relay/ack/route');
+  const res = await POST(new Request('http://r.test/api/relay/ack', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ mailbox_id: mailboxId, envelope_ids: envelopeIds }) }));
+  return { status: res.status, body: await res.json() };
+}
+
+test('V0 the flag is OFF: isMailboxV2Live() is false, and nothing but a test can turn it on', () => {
+  assert.equal(isMailboxV2Live(), false);
+  const code = noComments(readFileSync(join(REPO, SRC), 'utf8'));
+  assert.match(/export function isMailboxV2Live\(\)[^{]*\{\s*return false;\s*\}/.exec(code)?.[0] ?? '', /return false/, 'a constant false, no environment read, no storage read');
+});
+
+test('V1 the id and keypair come from the STORED root: deterministic; absent is null; locked or an unreadable record THROWS (never "none")', async () => {
+  const fp = owner();
+  await initSessionKey(PASS);
+  assert.equal(await deriveOwnMailboxV2(fp), null, 'no root stored: null');
+  const root = await seedRoot(fp, 2, 5);
+  const a = await deriveOwnMailboxV2(fp);
+  const b = await deriveOwnMailboxV2(fp);
+  assert.ok(a && b);
+  const expected = deriveMailboxIdV2(deriveMailboxAuthKeypairV2(root, 5));
+  assert.equal(a.mailboxId, expected, 'the id of (root, the STORED counter 5), not counter 0');
+  assert.notEqual(a.mailboxId, deriveMailboxIdV2(deriveMailboxAuthKeypairV2(root, 0)), 'control: another counter is another id');
+  assert.ok(isMailboxIdV2(a.mailboxId));
+  assert.equal(b.mailboxId, a.mailboxId, 'deterministic');
+  assert.deepEqual([a.generation, a.counter], [2, 5]);
+  a.drop(); b.drop();
+  // an unreadable record: a row that exists without enc_version
+  const bad = owner();
+  const db = await rawDb();
+  await new Promise<void>((res, rej) => { const t = db.transaction('mailbox_auth', 'readwrite'); t.objectStore('mailbox_auth').put({ fingerprint: bad, junk: 1 }); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  db.close();
+  await assert.rejects(deriveOwnMailboxV2(bad), /malformed|refusing/i, 'an unreadable record is an error, never "no mailbox"');
+  lockSession();
+  await assert.rejects(deriveOwnMailboxV2(fp), /locked|refusing/i, 'locked: no read');
+});
+
+test('V2 INTEROP: a poll and an ack signed here are ACCEPTED by the REAL relay routes and verifier; a wrong op, a wrong id, a flipped byte, a replay and a dark relay are refused', async () => {
+  const fp = owner();
+  await seedRoot(fp, 0, 0);
+  const own = (await deriveOwnMailboxV2(fp))!;
+  const NOW = Date.now();
+  const p = await own.signPoll(NOW);
+  assert.deepEqual(Object.keys(p), [OWNER_AUTH_V2_HEADER], 'one header, nothing else');
+  assert.deepEqual(await poll(own.mailboxId, p), { status: 200, body: [] }, 'an empty mailbox polls as []');
+  assert.equal((await ack(own.mailboxId, ['e1'], await own.signAck(['e1'], NOW))).status, 200, 'the ack is accepted');
+  // refusals (each on a fresh signature, so the replay claim does not hide the reason)
+  assert.equal((await ack(own.mailboxId, ['e1'], await own.signPoll(NOW))).status, 401, 'a POLL signature does not authorise an ACK');
+  assert.equal((await poll(own.mailboxId, await own.signAck(['e1'], NOW))).status, 401, 'an ACK signature does not authorise a POLL');
+  assert.equal((await ack(own.mailboxId, ['e2'], await own.signAck(['e1'], NOW))).status, 401, 'an ack signed for ids [e1] does not authorise [e2]');
+  const stranger = generateMailboxAuthKeypair();
+  assert.equal((await poll(deriveMailboxIdV2(stranger), await own.signPoll(NOW))).status, 401, 'a signature for ANOTHER id is refused');
+  const good = await own.signPoll(NOW);
+  const raw = Buffer.from(good[OWNER_AUTH_V2_HEADER], 'base64url');
+  raw[raw.length - 5] ^= 0x01;
+  assert.equal((await poll(own.mailboxId, { [OWNER_AUTH_V2_HEADER]: raw.toString('base64url') })).status, 401, 'one flipped byte of the post-quantum signature');
+  const once = await own.signPoll(NOW);
+  assert.equal((await poll(own.mailboxId, once)).status, 200);
+  assert.equal((await poll(own.mailboxId, once)).status, 401, 'the same header twice: the relay claimed the nonce');
+  assert.equal((await poll(own.mailboxId, await own.signPoll(NOW - 10 * 60 * 1000))).status, 401, 'a stale timestamp');
+  process.env.RELAY_OWNER_V2_ENABLED = '0';
+  assert.equal((await poll(own.mailboxId, await own.signPoll(Date.now()))).status, 401, 'a relay with the v2 flag off refuses even a valid signature (it stays dark)');
+  own.drop();
+});
+
+test('V3 a dropped mailbox cannot sign, and its secret key bytes are ZEROED (read through the test hook, not a source pin)', async () => {
+  const fp = owner();
+  await seedRoot(fp, 0, 1);
+  const own = (await deriveOwnMailboxV2(fp))!;
+  await own.signPoll(Date.now());
+  const [ed, dsa] = _secretBuffersForTests(own);
+  assert.equal(ed.some((x) => x !== 0) && dsa.some((x) => x !== 0), true, 'control: the buffers hold a secret before the drop');
+  own.drop();
+  assert.equal(ed.every((x) => x === 0), true, 'ed25519 secret zeroed');
+  assert.equal(dsa.every((x) => x === 0), true, 'ML-DSA secret zeroed');
+  await assert.rejects(own.signPoll(Date.now()), /dropped/i);
+  await assert.rejects(own.signAck(['e1'], Date.now()), /dropped/i);
+  own.drop(); // idempotent
+});
+
+test('V3b withOwnMailboxV2 ZEROES in a finally: after a normal cycle AND after one that throws; it returns the cycle\'s value; no root means the cycle never runs (null)', async () => {
+  const fp = owner();
+  await seedRoot(fp, 0, 2);
+  let held: Uint8Array[] = [];
+  const out = await withOwnMailboxV2(fp, async (own) => { held = _secretBuffersForTests(own); await own.signPoll(Date.now()); return 'value'; });
+  assert.equal(out, 'value');
+  assert.equal(held.every((b) => b.every((x) => x === 0)), true, 'zeroed after a normal cycle');
+  held = [];
+  await assert.rejects(withOwnMailboxV2(fp, async (own) => { held = _secretBuffersForTests(own); throw new Error('cycle failed'); }), /cycle failed/);
+  assert.equal(held.length, 2);
+  assert.equal(held.every((b) => b.every((x) => x === 0)), true, 'zeroed after a cycle that THROWS');
+  let ran = false;
+  assert.equal(await withOwnMailboxV2(owner(), async () => { ran = true; return 1; }), null, 'no stored root: null');
+  assert.equal(ran, false, 'and the cycle did not run');
+});
+
+test('V3c (C-4) the secrets are zeroed when the derivation THROWS: a throwing keypair derive leaves the loaded root zeroed; a throwing id derive leaves the root AND both keypair buffers zeroed; control: success hands back live keys', async () => {
+  const fp = owner();
+  await seedRoot(fp, 0, 3);
+  let rootSeen: Uint8Array | null = null;
+  await assert.rejects(_deriveOwnMailboxV2WithForTests(fp, { deriveKeypair: (root) => { rootSeen = root; throw new Error('keypair boom'); }, deriveId: deriveMailboxIdV2 }), /keypair boom/);
+  assert.ok(rootSeen !== null && (rootSeen as Uint8Array).length === 32, 'the derive saw the loaded root');
+  assert.equal((rootSeen as unknown as Uint8Array).every((x) => x === 0), true, 'the loaded root is zeroed although the derive threw');
+  let kp: ReturnType<typeof deriveMailboxAuthKeypairV2> | null = null;
+  let root2: Uint8Array | null = null;
+  await assert.rejects(_deriveOwnMailboxV2WithForTests(fp, {
+    deriveKeypair: (root, counter) => { root2 = root; kp = deriveMailboxAuthKeypairV2(root, counter); return kp; },
+    deriveId: () => { throw new Error('id boom'); },
+  }), /id boom/);
+  assert.ok(kp !== null && root2 !== null);
+  const k = kp as unknown as ReturnType<typeof deriveMailboxAuthKeypairV2>;
+  assert.equal(k.edSecretKey.length > 0 && k.dsaSecretKey.length > 0, true);
+  assert.equal(k.edSecretKey.every((x) => x === 0), true, 'ed25519 secret zeroed although the id derive threw');
+  assert.equal(k.dsaSecretKey.every((x) => x === 0), true, 'ML-DSA secret zeroed although the id derive threw');
+  assert.equal((root2 as unknown as Uint8Array).every((x) => x === 0), true, 'and the root');
+  const own = (await _deriveOwnMailboxV2WithForTests(fp, { deriveKeypair: deriveMailboxAuthKeypairV2, deriveId: deriveMailboxIdV2 }))!;
+  assert.equal(_secretBuffersForTests(own).every((b) => b.some((x) => x !== 0)), true, 'control: a successful derive returns a mailbox whose keys are LIVE (the zeroing is only on failure)');
+  own.drop();
+});
+
+// ---- the gate ----
+const MB = deriveMailboxIdV2(generateMailboxAuthKeypair());
+const CFG: V2GateConfig = { epochMs: 1000, envelopeTtlMs: 3000 };
+const NOW_MS = 100_500; // epochOf(NOW_MS, 1000) === 100
+const PASS_BYTES = randomBytes(32);
+const PASS_ID = randomBytes(16);
+const book = (entries: Array<{ passId: string; pass: Uint8Array }> = [{ passId: bytesToHex(PASS_ID), pass: PASS_BYTES }]) => async () => entries;
+const frame = (body: string, epoch = 100, nonce = randomBytes(16), pass = PASS_BYTES, passId = PASS_ID): Uint8Array => buildGatedPlaintext(pass, passId, MB, epoch, nonce, new TextEncoder().encode(body));
+let seq = 0;
+const pkg = () => ({ v: 1 as const, alg: 'x', mailbox_fp: 'a'.repeat(64), epk: `epk${++seq}`, kem_ct: 'AA', nonce: `n${seq}`, ct: 'AA' });
+const blobOf = (p: ReturnType<typeof pkg>): string => JSON.stringify(p);
+const opens = (bytes: Uint8Array | null): EnvelopeOpener => async () => bytes;
+const session = (b = book(), dedupe = createGateReplayStore()) => _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: b, dedupe }, () => NOW_MS);
+const decode = (u: Uint8Array | null): string | null => (u === null ? null : new TextDecoder().decode(u));
+
+test('G1 a frame that passes the gate returns its BODY (not the frame); every refusal is a null with its own reason, counted by reason (numbers only)', async () => {
+  const s = session();
+  const p1 = pkg();
+  assert.equal(decode(await s.wrap(opens(frame('hello')))(p1)), 'hello', 'the body, frame stripped');
+  assert.equal(s.verdictOf(blobOf(p1)), null, 'an accepted envelope is not a refusal');
+  const cases: Array<[string, Uint8Array | null, string]> = [
+    ['no frame', new Uint8Array(0), 'no-frame'],
+    ['short frame', new Uint8Array(10).fill(1), 'short-frame'],
+    ['unknown pass', frame('x', 100, randomBytes(16), PASS_BYTES, randomBytes(16)), 'unknown-pass'],
+    ['wrong mac', (() => { const f = frame('x'); f[f.length - 1] ^= 1; return f; })(), 'no-match'],
+    ['epoch too old', frame('x', 50), 'epoch-window'],
+    ['epoch too far ahead', frame('x', 102), 'epoch-window'],
+    ['not opened (the opener says null: not for us)', null, 'not-opened'],
+  ];
+  const seen: Record<string, number> = {};
+  for (const [name, bytes, reason] of cases) {
+    const p = pkg();
+    assert.equal(await s.wrap(opens(bytes))(p), null, name);
+    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason }, name);
+    seen[reason] = (seen[reason] ?? 0) + 1;
+  }
+  assert.deepEqual(s.takeCounts(), seen, 'counts by reason, numbers only');
+  assert.deepEqual(s.takeCounts(), {}, 'taking the counts clears them');
+});
+
+test('G2 DECIDED ONCE per envelope: several seams opening the same package get the same answer, and the replay claim is made once (the 2nd seam is not "duplicate")', async () => {
+  const s = session();
+  const p = pkg();
+  const f = frame('same');
+  const seamA = s.wrap(opens(f));
+  const seamB = s.wrap(opens(f));
+  assert.equal(decode(await seamA(p)), 'same');
+  assert.equal(decode(await seamB(p)), 'same', 'a second seam over the SAME envelope still gets the body');
+  assert.equal(decode(await seamA(p)), 'same');
+  // a DIFFERENT envelope carrying the same frame is the replay
+  const p2 = pkg();
+  assert.equal(await s.wrap(opens(f))(p2), null);
+  assert.deepEqual(s.verdictOf(blobOf(p2)), { kind: 'policy', reason: 'duplicate' });
+  assert.deepEqual(s.takeCounts(), { duplicate: 1 }, 'one refusal counted, not three');
+});
+
+test('G3 a BLOCKED sender is dropped even when the relay delivers it, at once: the book is read fresh for each new envelope; the relay\'s own filter is not trusted', async () => {
+  let entries = [{ passId: bytesToHex(PASS_ID), pass: PASS_BYTES }];
+  const s = session(async () => entries);
+  assert.equal(decode(await s.wrap(opens(frame('before')))(pkg())), 'before');
+  entries = []; // the owner blocks them: their pass leaves the book
+  const p = pkg();
+  assert.equal(await s.wrap(opens(frame('after')))(p), null, 'the next envelope under that pass is refused');
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason: 'unknown-pass' });
+});
+
+test('G4 verdictOf: anything that is not a hybrid package is refused as not-hybrid (a classical or garbage blob on a v2 mailbox), and counted once per ask', () => {
+  const s = session();
+  const policy = (reason: string) => ({ kind: 'policy', reason });
+  assert.deepEqual(s.verdictOf('-----BEGIN PGP MESSAGE-----\nabc'), policy('not-hybrid'), 'a classical blob on a v2 mailbox: refused, there is NO classical fallback');
+  assert.deepEqual(s.verdictOf('not json'), policy('not-hybrid'));
+  assert.deepEqual(s.verdictOf(JSON.stringify({ v: 2 })), policy('not-hybrid'));
+  assert.deepEqual(s.takeCounts(), { 'not-hybrid': 3 });
+  assert.equal(s.verdictOf(blobOf(pkg())), null, 'a package nobody opened yet: nothing decided, nothing refused');
+});
+
+test('G5 the replay store: a key is new once; a live record refuses a repeat; an expired record is free again; expired records are pruned; a FULL store refuses (fails closed) instead of forgetting', () => {
+  const st = createGateReplayStore();
+  assert.equal(st.claim('k1', 100, 104), true);
+  assert.equal(st.claim('k1', 100, 104), false, 'live: refused');
+  assert.equal(st.claim('k1', 103, 107), false, 'still live at 103 (kept until 104)');
+  assert.equal(st.claim('k1', 104, 108), true, 'expired at 104: new again');
+  const small = createGateReplayStore(3);
+  assert.equal(small.claim('a', 10, 20), true);
+  assert.equal(small.claim('b', 10, 20), true);
+  assert.equal(small.claim('c', 10, 20), true);
+  assert.throws(() => small.claim('d', 10, 20), /full/i, 'full of LIVE records: THROW (a fault: the envelope is not acked and is retried), never false (false reads as "duplicate" = acked = a legitimate message lost)');
+  assert.equal(small.claim('a', 10, 20), false, 'nothing was evicted: a live key still refuses its repeat (false is only ever a REAL duplicate)');
+  assert.equal(small.claim('b', 10, 20), false);
+  assert.equal(small.claim('c', 10, 20), false);
+  assert.equal(small.claim('d', 20, 30), true, 'once they expire the room is back');
+});
+
+test('G6 the config has NO defaults and is STRICT: whole positive numbers inside stated bounds; the epoch comes from ONE function of the real clock (epochOf); nothing else computes it', () => {
+  const ok = { mailboxId: MB, config: CFG, book: book(), dedupe: createGateReplayStore() };
+  assert.doesNotThrow(() => createGateSession(ok));
+  assert.equal(epochOf(100_500, 1000), 100);
+  assert.equal(epochOf(99_999, 1000), 99);
+  assert.equal(MAX_ENVELOPE_TTL_MS, 30 * 24 * 60 * 60 * 1000, 'the stated bound: 30 days (the relay default is 7)');
+  assert.ok(MIN_EPOCH_MS >= 1000 && MAX_EPOCH_MS <= 31 * 24 * 60 * 60 * 1000);
+  const withCfg = (c: unknown) => ({ ...ok, config: c });
+  for (const bad of [
+    undefined, null, {}, { epochMs: 1000 }, { envelopeTtlMs: 3000 },
+    { ...CFG, epochMs: 0 }, { ...CFG, epochMs: -1 }, { ...CFG, epochMs: NaN }, { ...CFG, epochMs: 1000.5 }, { ...CFG, epochMs: MIN_EPOCH_MS - 1 }, { ...CFG, epochMs: MAX_EPOCH_MS + 1 },
+    { ...CFG, envelopeTtlMs: 0 }, { ...CFG, envelopeTtlMs: 3000.5 }, { ...CFG, envelopeTtlMs: MAX_ENVELOPE_TTL_MS + 1 }, { ...CFG, envelopeTtlMs: '3000' },
+  ]) assert.throws(() => createGateSession(withCfg(bad) as never), /./, JSON.stringify(bad));
+  for (const bad of [{ ...ok, mailboxId: 'mbx_' + 'a'.repeat(64) }, { ...ok, book: undefined }, { ...ok, dedupe: undefined }]) assert.throws(() => createGateSession(bad as never), /./);
+  const code = noComments(readFileSync(join(REPO, SRC), 'utf8'));
+  assert.equal((code.match(/Date\.now\(\)/g) ?? []).length, 1, 'the real clock is read in exactly ONE place');
+  assert.doesNotMatch(code, /nowEpoch\s*:\s*\(\)/, 'no clock function in the config');
+});
+
+test('G7 a LOCAL FAULT is never a policy drop: an unreadable book, a replay store that throws, an opener that throws => verdict FAULT (not acked, retried next cycle), nothing claimed, not counted as a refusal; the next cycle with a good book ACCEPTS the same envelope; a null from the opener is "not for us"', async () => {
+  const f = frame('keep me');
+  const p = pkg();
+  const boom = () => { throw new Error('book unreadable'); };
+  const s1 = session(async () => boom());
+  assert.equal(await s1.wrap(opens(f))(p), null, 'the seam sees "not opened" (makeHybridOpener swallows a throw)');
+  assert.deepEqual(s1.verdictOf(blobOf(p)), { kind: 'fault', cause: 'book' }, 'but the verdict says FAULT');
+  const claims: string[] = [];
+  const s2 = session(book(), { claim: (k: string) => { claims.push(k); throw new Error('store down'); } });
+  const p2 = pkg();
+  assert.equal(await s2.wrap(opens(f))(p2), null);
+  assert.deepEqual(s2.verdictOf(blobOf(p2)), { kind: 'fault', cause: 'dedupe' });
+  const s3 = session();
+  const p3 = pkg();
+  assert.equal(await s3.wrap(async () => { throw new Error('secrets not derivable'); })(p3), null);
+  assert.deepEqual(s3.verdictOf(blobOf(p3)), { kind: 'fault', cause: 'opener' });
+  for (const s of [s1, s2, s3]) assert.deepEqual(s.takeCounts(), {}, 'a fault is not counted as a policy drop');
+  // the next cycle (a fresh session, a good book): the SAME envelope is accepted, because a fault claimed nothing and decided nothing
+  const dedupe = createGateReplayStore();
+  const s4 = session(book(), dedupe);
+  assert.equal(decode(await s4.wrap(opens(f))(p)), 'keep me');
+  assert.equal(s4.verdictOf(blobOf(p)), null);
+  // a null from the opener is "not for us": a policy drop
+  const p5 = pkg();
+  assert.equal(await session().wrap(opens(null))(p5), null);
+});
+
+test('G8 (C-2) a throw from the gate that is neither the book nor the claim is cause \'gate\', not \'book\' (reached with a book entry whose passId getter throws: decideGated fails after the book was read fine); a book that RESOLVES a non-array stays \'book\'; a throwing book stays \'book\'; a claim throw stays \'dedupe\'; none is counted as a policy drop', async () => {
+  const f = frame('x');
+  const pg = pkg();
+  const hostile = session(async () => [{ get passId(): string { throw new Error('entry unreadable'); }, pass: PASS_BYTES }] as never);
+  assert.equal(await hostile.wrap(opens(f))(pg), null);
+  assert.deepEqual(hostile.verdictOf(blobOf(pg)), { kind: 'fault', cause: 'gate' }, 'decideGated threw, the book read fine and the claim was never reached: the gate failed');
+  const pn = pkg();
+  const notArray = session((async () => ({})) as never);
+  assert.equal(await notArray.wrap(opens(f))(pn), null);
+  assert.deepEqual(notArray.verdictOf(blobOf(pn)), { kind: 'fault', cause: 'book' }, 'a book that is not an array is a BOOK fault (uncapped), not a capped gate fault');
+  const pb = pkg();
+  const throwing = session(async () => { throw new Error('book unreadable'); });
+  assert.equal(await throwing.wrap(opens(f))(pb), null);
+  assert.deepEqual(throwing.verdictOf(blobOf(pb)), { kind: 'fault', cause: 'book' });
+  const pd = pkg();
+  const claimThrows = session(book(), { claim: () => { throw new Error('store down'); } });
+  assert.equal(await claimThrows.wrap(opens(f))(pd), null);
+  assert.deepEqual(claimThrows.verdictOf(blobOf(pd)), { kind: 'fault', cause: 'dedupe' });
+  for (const s of [hostile, notArray, throwing, claimThrows]) assert.deepEqual(s.takeCounts(), {}, 'a fault is not a counted refusal');
+});
+
+test('G10 (C-2, the clock) a device clock that gives no whole epoch (negative, NaN, Infinity) is a LOCAL fault, cause \'clock\': read ONCE per decision BEFORE anything is opened, nothing opened or claimed, not counted, not memoized; the SAME session accepts the same envelope once the clock is right', async () => {
+  let t = -1;
+  let reads = 0;
+  const store = createGateReplayStore();
+  const s = _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), dedupe: store }, () => { reads++; return t; });
+  const f = frame('after the clock is fixed');
+  const p = pkg();
+  let opened = 0;
+  const open: EnvelopeOpener = async () => { opened++; return f; };
+  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, -5_000]) {
+    t = bad;
+    reads = 0;
+    assert.equal(await s.wrap(open)(p), null, `now()=${bad}: nothing accepted`);
+    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'fault', cause: 'clock' }, `now()=${bad}: a clock fault, never an attributable one`);
+    assert.equal(reads, 1, 'the clock is read once for this decision');
+    assert.equal(opened, 0, 'read BEFORE opening: the opener never ran');
+  }
+  assert.deepEqual(s.takeCounts(), {}, 'a clock fault is not a counted refusal');
+  t = NOW_MS;
+  assert.equal(decode(await s.wrap(open)(p)), 'after the clock is fixed', 'the clock is right: the SAME envelope on the SAME session is accepted (a clock fault decided nothing)');
+  assert.equal(s.verdictOf(blobOf(p)), null);
+  assert.equal(opened, 1);
+});
+
+test('G9 (C-3 through a session) a FULL replay store loses NOTHING: the envelope that finds no room is a FAULT (dedupe: not acked, not counted as a duplicate), a real repeat is still a duplicate, and once a record expires the SAME envelope is accepted', async () => {
+  let t = 100_500; // epoch 100
+  const store = createGateReplayStore(1);
+  const s = _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), dedupe: store }, () => t);
+  const a = frame('a', 98); // kept until epoch 98 + 3 + 1 = 102
+  const b = frame('b', 100); // admissible until epoch 103
+  const pa = pkg();
+  assert.equal(decode(await s.wrap(opens(a))(pa)), 'a', 'A takes the only slot');
+  const pb = pkg();
+  assert.equal(await s.wrap(opens(b))(pb), null);
+  assert.deepEqual(s.verdictOf(blobOf(pb)), { kind: 'fault', cause: 'dedupe' }, 'no room is a FAULT: the envelope stays in the mailbox');
+  const pa2 = pkg();
+  assert.equal(await s.wrap(opens(a))(pa2), null);
+  assert.deepEqual(s.verdictOf(blobOf(pa2)), { kind: 'policy', reason: 'duplicate' }, 'control: a REAL repeat of A is still a duplicate');
+  assert.deepEqual(s.takeCounts(), { duplicate: 1 }, 'only the real repeat is counted');
+  t = 102_500; // epoch 102: A has expired, B is still inside its window
+  const next = _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), dedupe: store }, () => t);
+  assert.equal(decode(await next.wrap(opens(b))(pb)), 'b', 'the next cycle accepts the SAME envelope: nothing was lost');
+});
+
+function walk(dir: string, out: string[]): void {
+  for (const name of readdirSync(dir)) {
+    if (name === 'node_modules' || name === '.next') continue;
+    const full = join(dir, name);
+    if (statSync(full).isDirectory()) walk(full, out);
+    else out.push(full);
+  }
+}
+test('V4 dark: no shipped file imports the v2 transport yet (the consume loop and the builders come in the next commit, behind the flag)', () => {
+  const files: string[] = [];
+  for (const r of ['src', 'app']) walk(join(REPO, r), files);
+  const importers = files
+    .filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(SRC))
+    .filter((f) => /mailbox-v2-transport/.test(readFileSync(f, 'utf8')));
+  assert.deepEqual(importers, [], 'nothing imports it');
+});
+
+test('V5 the three test hooks of this module (_secretBuffersForTests, _createGateSessionWithClockForTests, _deriveOwnMailboxV2WithForTests) are referenced by TEST files only; the scan can see a hit (planted control)', () => {
+  const files: string[] = [];
+  for (const r of ['src', 'app']) walk(join(REPO, r), files);
+  const re = /_secretBuffersForTests|_createGateSessionWithClockForTests|_deriveOwnMailboxV2WithForTests/;
+  const isTest = (f: string) => /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f);
+  const hits = (list: Array<[string, string]>) => list.filter(([f, t]) => !isTest(f) && !f.endsWith(SRC) && re.test(noComments(t))).map(([f]) => f);
+  const read = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f): [string, string] => [f, readFileSync(f, 'utf8')]);
+  assert.ok(read.length > 500, 'the scan saw the tree');
+  assert.deepEqual(hits(read), [], 'no shipped file references a test hook');
+  assert.deepEqual(hits([['planted/shipped.ts', 'import { _deriveOwnMailboxV2WithForTests } from "x";']]), ['planted/shipped.ts'], 'control: a shipped file that names a hook IS found');
+  assert.deepEqual(hits([['planted/commented.ts', '// _secretBuffersForTests is for tests']]), [], 'control: a comment is not a reference');
+});

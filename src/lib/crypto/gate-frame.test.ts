@@ -305,9 +305,9 @@ const shipped = (): string[] => {
   return files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
 };
 
-test('F13 dark and pure: no shipped file imports the module; it reads no clock, no environment, no storage, does no I/O, defines no domain string, and imports only the gate primitives, the noble hashes and the constant-time helper', () => {
+test('F13 dark and pure: no shipped file imports the module but the v2 transport; it reads no clock, no environment, no storage, does no I/O, defines no domain string, and imports only the gate primitives, the noble hashes and the constant-time helper', () => {
   const importers = shipped().filter((f) => f.slice(REPO.length + 1) !== SRC && /gate-frame/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(importers, [], 'nothing imports the frame code until the slice that wires it');
+  assert.deepEqual(importers, ['src/lib/sync/mailbox-v2-transport.ts'], 'ONE importer of the frame code: the v2 transport (dark: its flag is a constant false and nothing imports it)');
   const code = noComments(source());
   for (const banned of [/\bfetch\(/, /XMLHttpRequest/, /indexedDB/, /localStorage|sessionStorage/, /\bconsole\./, /process\.env/, /Date\.now\(|new Date\(/, /Math\.random|getRandomValues/, /(^|[^\w'-])window\b(?![\w'-])|\bdocument\b/]) assert.doesNotMatch(code, banned, String(banned));
   assert.doesNotMatch(code, /['"`]svrnty:/, 'it defines no domain string: the three domains live in gate-token.ts');

@@ -150,13 +150,13 @@ const rel = (p: string) => p.slice(REPO.length + 1);
 const filesMatching = (re: RegExp, skip: string[] = []): string[] =>
   SRC_FILES().filter((p) => re.test(readFileSync(p, 'utf8')) && !skip.some((s) => p.endsWith(s))).map(rel).sort();
 
-test('S5 who may touch the root: ONE non-test importer of each module, and NOBODY reads the root yet', () => {
+test('S5 who may touch the root: the mint helper has ONE non-test importer, the seed derivation has TWO (the mint helper and the v2 transport), and ONLY the v2 transport reads the root', () => {
   assert.ok(SRC_FILES().length > 500, 'the scan saw the tree');
   // by real import statements (a static import, a dynamic import or a require), NOT by any mention of the name in a comment
   const importOf = (name: string) => new RegExp(`(?:from\\s*|import\\(\\s*|require\\(\\s*)['"][^'"]*${name}['"]`);
   assert.deepEqual(filesMatching(importOf('mailbox-auth-mint'), ['mailbox-auth-mint.ts']), ['src/lib/identity/browser-identity.ts'], 'the mint helper is imported by the genesis code only');
-  assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/lib/identity/mailbox-auth-mint.ts'], 'the derivation is imported by the mint helper only');
-  assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/lib/identity/client-store.ts'], 'no non-test caller READS the root yet: only its definition exists');
+  assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/lib/identity/mailbox-auth-mint.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'the derivation is imported by the mint helper and by the v2 transport (the one sanctioned reader of the root)');
+  assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/lib/identity/client-store.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'the root is READ by the v2 transport only (dark: nothing imports the transport yet); no other non-test caller');
   assert.deepEqual(filesMatching(/storeMailboxAuthRoot/), ['src/lib/identity/browser-identity.ts', 'src/lib/identity/client-store.ts'], 'the store function is defined in client-store and called by the genesis wiring only');
 });
 
