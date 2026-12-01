@@ -16,6 +16,7 @@ import {
   ClaimSaltCorrupt,
   ClaimSaltStale,
   claimKeyHex,
+  claimOwnerPrefix,
   claimPrefix,
   claimTagHex,
   createGateClaimStore,
@@ -1139,7 +1140,7 @@ test('SD9 source pin: saltBytes is gone, every claimKeyHex( / claimPrefix( call 
     }
     spans.push([m.index!, i]);
   }
-  assert.ok(spans.length >= 5, 'withSalt is the way in: prune, claim, settle, rotateSalt, purge');
+  assert.equal(spans.length, 4, 'withSalt is the way in: prune, claim, settle, rotateSalt (purge reads no salt: it deletes the owner range)');
   for (const m of src.matchAll(/\b(claimKeyHex|claimPrefix)\(/g)) {
     if (/function\s*$/.test(src.slice(Math.max(0, m.index! - 16), m.index!))) continue; // the exported definitions
     assert.ok(spans.some(([a, b]) => m.index! > a && m.index! < b), `${m[1]}( at ${m.index} is outside every withSalt callback`);
@@ -1178,3 +1179,200 @@ test('SD10 a stale fault drops the cache only while it still holds the row THAT 
   assert.equal(await s.claim(claimE('e4', 5, NOW)), 'won');
   assert.equal(loads, loadsBefore, 'the second fault spared the newer cache: the next claim did NOT have to reload the salt');
 });
+
+// ---- purge deletes the OWNER's whole claim range, every salt generation, and nothing of anyone else's ----------------------------------------------------------------------
+
+const ownerRows = (w: ReturnType<typeof world>, owner: string): string[] => [...w.rows.keys()].filter((k) => k.startsWith(`gc:${owner}:`));
+const PLANTED_ROW = { key: 'planted', value: 'x' };
+
+test('P1 purge removes the rows of EVERY salt generation of the owner: rows planted under a second tag go with the current ones, and so does the salt row', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  w.rows.set(`${claimPrefix(OWNER_A, SALT_B)}${'ab'.repeat(32)}`, PLANTED_ROW); // a dead tag of the same owner (what a store-reset leaves behind)
+  assert.equal(ownerRows(w, OWNER_A).length, 2);
+  await s.purge();
+  assert.deepEqual(ownerRows(w, OWNER_A), [], 'no row of this owner is left under any tag');
+  assert.equal(w.saltRaw.v, null, 'and the salt row is gone');
+});
+
+test('P2 purge keeps everyone else: another owner\'s rows (any tag) and the rows of an owner whose id shares its first 63 characters survive', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const NEAR = OWNER_A.slice(0, 63) + 'c'; // 64 hex, differs from OWNER_A in the last character only
+  const keep = [`${claimPrefix(OWNER_B, SALT_A)}${'cd'.repeat(32)}`, `${claimPrefix(OWNER_B, SALT_B)}${'ef'.repeat(32)}`, `${claimPrefix(NEAR, SALT_A)}${'12'.repeat(32)}`];
+  for (const k of keep) w.rows.set(k, PLANTED_ROW);
+  await s.purge();
+  assert.deepEqual(ownerRows(w, OWNER_A), []);
+  for (const k of keep) assert.ok(w.rows.has(k), `${k.slice(0, 24)}... survived`);
+});
+
+test('P3 purge needs no salt: with a DAMAGED salt row it still deletes the range, and it loads nothing (no store-reset, no new salt)', async () => {
+  const w = world(null);
+  const s0 = storeOf(w);
+  assert.equal(await s0.claim(claimE('e0', 1, NOW)), 'won');
+  w.rows.set(`${claimPrefix(OWNER_A, SALT_B)}${'ab'.repeat(32)}`, PLANTED_ROW);
+  w.saltCorrupt.on = true;
+  let loads = 0;
+  const realLoad = w.ports.salt.load;
+  w.ports.salt.load = async () => { loads++; return realLoad(); };
+  const s = storeOf(w); // a fresh store: nothing cached
+  await s.purge();
+  assert.equal(loads, 0, 'purge did not load the salt');
+  assert.deepEqual(ownerRows(w, OWNER_A), []);
+  assert.deepEqual(s.takeCounts(), {}, 'and nothing was reset');
+  await assert.rejects(s.claim(claimE('e1', 2, NOW)), /locked/, 'the purged store is locked');
+});
+
+test('P4 source pin: purge passes claimOwnerPrefix(owner) to the port and reads no salt', () => {
+  const src = moduleSrc();
+  const a = src.indexOf('async purge()');
+  assert.ok(a > 0);
+  const body = src.slice(a, src.indexOf('\n    },', a));
+  assert.match(body, /saltPort\.purge\(claimOwnerPrefix\(owner\)\)/);
+  assert.doesNotMatch(body, /withSalt|ensureSalt|takeSaltCopy|claimPrefix/);
+});
+
+test('P5 claimOwnerPrefix acts only on a canonical owner: empty, 63 or 65 characters, upper case, a non-string all THROW (one definition of an owner, refused early); the real one gives gc:<owner>:', () => {
+  assert.equal(claimOwnerPrefix(OWNER_A), `gc:${OWNER_A}:`);
+  for (const bad of ['', 'ab'.repeat(31) + 'a', OWNER_A + '0', OWNER_A.toUpperCase(), 'gc:', 'ab'] as unknown[]) assert.throws(() => claimOwnerPrefix(bad as string), /canonical 64-character/, String(bad));
+  assert.throws(() => claimOwnerPrefix(12345 as unknown as string), /canonical 64-character/);
+});
+
+test('P6 a purge never reaches the port with anything but a full owner prefix: the port sees exactly gc:<owner>: (64 hex), whatever rows exist', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const seen: string[] = [];
+  const realPurge = w.ports.salt.purge;
+  w.ports.salt.purge = async (prefix) => { seen.push(prefix); return realPurge(prefix); };
+  await s.purge();
+  assert.deepEqual(seen, [`gc:${OWNER_A}:`]);
+});
+
+test('P7 a non-canonical owner never reaches a delete: the store refuses to be built, no purge is ever requested, and every planted row of two owners is still there (COUNTED, not just the throw)', async () => {
+  const rows = new Map<string, unknown>();
+  const planted = [`${claimPrefix(OWNER_A, SALT_A)}${'ab'.repeat(32)}`, `${claimPrefix(OWNER_A, SALT_B)}${'cd'.repeat(32)}`, `${claimPrefix(OWNER_B, SALT_A)}${'ef'.repeat(32)}`];
+  for (const k of planted) rows.set(k, PLANTED_ROW);
+  let purges = 0;
+  for (const bad of ['', 'ab', OWNER_A.slice(0, 63), OWNER_A.toUpperCase(), `${OWNER_A}0`, `${OWNER_A}:${claimTagHex(SALT_A)}`]) {
+    const wb = world(null, rows, undefined, undefined, bad);
+    const realPurge = wb.ports.salt.purge;
+    wb.ports.salt.purge = async (prefix) => { purges++; return realPurge(prefix); };
+    await assert.rejects(async () => { await storeOf(wb).purge(); }, /canonical 64-character/, `owner ${JSON.stringify(bad)}`);
+  }
+  assert.equal(purges, 0, 'the port was never asked to purge');
+  assert.equal(rows.size, planted.length, 'every planted row is still there (counted)');
+  for (const k of planted) assert.ok(rows.has(k));
+});
+
+test('P8 the boundary is the trailing colon of a fixed-width owner: the prefixes a short or empty owner would build match NO real row, so even a validation that failed would not delete another owner\'s rows', async () => {
+  const w = world(null);
+  const rows = w.rows;
+  const keys = [`${claimPrefix(OWNER_A, SALT_A)}${'ab'.repeat(32)}`, `${claimPrefix(OWNER_B, SALT_A)}${'cd'.repeat(32)}`];
+  for (const k of keys) rows.set(k, PLANTED_ROW);
+  for (const short of ['gc::', 'gc:ab:', `gc:${OWNER_A.slice(0, 63)}:`, `gc:${OWNER_A}0:`]) await w.ports.salt.purge(short);
+  assert.equal(rows.size, keys.length, 'nothing was deleted by any short prefix');
+});
+
+test('P9 purge refuses a LOCKED store: the port is never asked to purge and the owner\'s rows are still there', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  s.unload();
+  let purges = 0;
+  const realPurge = w.ports.salt.purge;
+  w.ports.salt.purge = async (prefix) => { purges++; return realPurge(prefix); };
+  await assert.rejects(s.purge(), /locked/);
+  assert.equal(purges, 0, 'the port was never asked to purge');
+  assert.equal(ownerRows(w, OWNER_A).length, 1, 'the row is still there');
+});
+
+test('P10 purge zeroes, in place, every salt buffer the store was handed, and leaves the store locked (a purged store is dropped from the registry, so nothing would ever unload it)', async () => {
+  const w = world(null);
+  const handed: Uint8Array[] = [];
+  const realLoad = w.ports.salt.load;
+  w.ports.salt.load = async () => { const r = await realLoad(); if (r) handed.push(r.salt); return r; };
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  assert.ok(handed.length >= 1 && handed[0].some((b) => b !== 0), 'the store holds a live salt before the purge');
+  await s.purge();
+  assert.ok(handed.every((b) => b.every((x) => x === 0)), 'every buffer the store was handed reads all zeros after the purge');
+  await assert.rejects(s.claim(claimE('e1', 2, NOW)), /locked/, 'and the store is locked');
+});
+
+test('P11 a claim that starts while the purge\'s port call is finishing, on a COLD cache, is refused: the store is locked BEFORE the port is awaited, so no claim row and no fresh salt row survives the purge', async () => {
+  const w = world(null);
+  const first = storeOf(w);
+  assert.equal(await first.claim(claimE('e0', 1, NOW)), 'won'); // the owner has a salt row and a claim row
+  const s = storeOf(w); // a fresh store over the same rows: its cache is COLD, and purge no longer loads the salt
+  const realPurge = w.ports.salt.purge;
+  let racing: Promise<unknown> | undefined;
+  w.ports.salt.purge = async (prefix) => {
+    await realPurge(prefix); // the range and the salt row are gone ...
+    racing = s.claim(claimE('e1', 2, NOW)).then((v) => v, (e: unknown) => e); // ... and a claim starts before purge() has resumed
+  };
+  await s.purge();
+  const out = await racing;
+  assert.ok(out instanceof Error && /the replay store is locked/.test(out.message), `the claim must be refused by the store's own lock, got ${String(out)}`);
+  assert.deepEqual(ownerRows(w, OWNER_A), [], 'no claim row of this owner survives');
+  assert.equal(w.saltRaw.v, null, 'and no fresh salt row was created under the old key');
+});
+
+test('P12 a claim that ENTERED the salt load before purge locked and is mid-create when the port deletes: the salt row it then creates must not survive the purge, and the buffer it was handed reads all zeros', async () => {
+  const w = world(null);
+  const handed: Uint8Array[] = [];
+  const realLoad = w.ports.salt.load;
+  w.ports.salt.load = async () => { const r = await realLoad(); if (r) handed.push(r.salt); return r; };
+  const s = storeOf(w);
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let parked!: () => void;
+  const reached = new Promise<void>((r) => { parked = r; });
+  const realCreate = w.ports.salt.create;
+  w.ports.salt.create = async (fresh) => { parked(); await gate; return realCreate(fresh); };
+  const racing = s.claim(claimE('e1', 2, NOW)).then((v) => v, (e: unknown) => e);
+  await reached; // the claim is inside the create: its load returned empty and nothing is written yet
+  setTimeout(release, 25); // the create lands AFTER the port's delete when purge does not wait for it
+  await s.purge();
+  const out = await racing;
+  assert.ok(out instanceof Error && /the replay store is locked/.test(out.message), `the claim is refused, got ${String(out)}`);
+  assert.equal(w.saltRaw.v, null, 'no salt row survived the purge (a row sealed under the old key would)');
+  assert.deepEqual(ownerRows(w, OWNER_A), [], 'and no claim row');
+  assert.ok(handed.length >= 1 && handed.every((b) => b.every((x) => x === 0)), 'every buffer the store was handed reads all zeros');
+});
+
+// A claim that STARTED before purge was called, whose salt read lands after the purge began: it must not WRITE a salt row (create) or replace a damaged one (replaceCorrupt) under the old key while the purge runs.
+for (const how of ['create', 'replaceCorrupt'] as const) {
+  test(`P${how === 'create' ? 13 : 14} a claim that started BEFORE the purge, whose load lands after it began, never calls ${how}: no write under the old key during a purge, and no salt row survives`, async () => {
+    const w = world(null);
+    if (how === 'replaceCorrupt') {
+      const seed = storeOf(w);
+      assert.equal(await seed.claim(claimE('e0', 1, NOW)), 'won');
+      w.saltCorrupt.on = true; // the stored salt row no longer authenticates: the load throws ClaimSaltCorrupt and the claim would REPLACE it
+    }
+    const s = storeOf(w);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let parked!: () => void;
+    const reached = new Promise<void>((r) => { parked = r; });
+    const realLoad = w.ports.salt.load;
+    let slow = true;
+    w.ports.salt.load = async () => { if (slow) { slow = false; parked(); await gate; } return realLoad(); }; // the FIRST load is slow: it reads after the purge began
+    const writes: string[] = [];
+    const realCreate = w.ports.salt.create;
+    const realReplace = w.ports.salt.replaceCorrupt;
+    w.ports.salt.create = async (fresh) => { writes.push('create'); return realCreate(fresh); };
+    w.ports.salt.replaceCorrupt = async (fresh) => { writes.push('replaceCorrupt'); return realReplace(fresh); };
+    const racing = s.claim(claimE('e1', 2, NOW)).then((v) => v, (e: unknown) => e); // started BEFORE the purge, parked inside its load
+    await reached;
+    setTimeout(release, 25); // its read lands after the purge has started
+    await s.purge();
+    const out = await racing;
+    assert.ok(out instanceof Error && /the replay store is locked/.test(out.message), `the claim is refused, got ${String(out)}`);
+    assert.deepEqual(writes, [], 'the claim wrote no salt row and replaced none while the purge ran');
+    assert.equal(w.saltRaw.v, null, 'and no salt row survived the purge');
+    assert.deepEqual(ownerRows(w, OWNER_A), [], 'and no claim row');
+  });
+}

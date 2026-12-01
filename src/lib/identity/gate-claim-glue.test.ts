@@ -681,3 +681,56 @@ test('G37 lock with a claim in flight, on the REAL client-store and the REAL sea
   assert.equal((await claimRowsOf(o)).length, before, 'the refused claim wrote no row');
   await unlocked();
 });
+
+test('G38 purge after a store-reset, on the REAL client-store: the old tag\'s rows go too (a re-key orphans nothing), the salt row goes, another owner\'s rows stay', async () => {
+  await unlocked();
+  const a = owner();
+  const b = owner();
+  await getGateClaimStore(a).claim(args('env-1'));
+  await getGateClaimStore(b).claim(args('env-1'));
+  const oldRows = (await claimRowsOf(a)).map((r) => r.key);
+  assert.equal(oldRows.length, 1);
+  await putRow({ key: `gc_salt:${a}`, value: 'not json at all' } as Row);
+  lockSession();
+  await unlocked();
+  const s = getGateClaimStore(a);
+  assert.equal(await s.claim(args('env-9', { nonce: bytes(0x21, 16) })), 'won');
+  assert.equal((await claimRowsOf(a)).length, 2, 'the old tag\'s row and the new tag\'s row');
+  await purgeGateClaims(a);
+  assert.deepEqual((await claimRowsOf(a)).map((r) => r.key), [], 'no claim row of this owner is left under any tag');
+  assert.equal(await saltRowOf(a), undefined, 'the salt row is gone');
+  assert.equal((await claimRowsOf(b)).length, 1, 'the other owner\'s row is untouched');
+});
+
+test('G39 a non-canonical owner handed to purgeGateClaims deletes NOTHING on the REAL client-store (COUNTED), and the prefixes a short owner would build match no real row in the real IndexedDB range', async () => {
+  await unlocked();
+  const a = owner();
+  const b = owner();
+  await getGateClaimStore(a).claim(args('env-1'));
+  await getGateClaimStore(b).claim(args('env-1'));
+  const count = async (): Promise<number> => (await settingsRows()).filter((r) => r.key.startsWith('gc:') || r.key.startsWith('gc_salt:')).length;
+  const before = await count();
+  assert.ok(before >= 4, 'two claim rows and two salt rows at least');
+  for (const bad of ['', 'ab', a.slice(0, 63), 'AB'.repeat(32), `${a}0`]) await assert.rejects(purgeGateClaims(bad), /canonical 64-character/, `owner ${JSON.stringify(bad)}`);
+  assert.equal(await count(), before, 'every claim row and salt row of both owners is still there');
+  const port = gateClaimSalt(owner()); // a third owner's port: its own salt key does not exist
+  for (const short of ['gc::', 'gc:01:', `gc:${a.slice(0, 63)}:`, `gc:${a}0:`]) await port.purge(short);
+  assert.equal(await count(), before, 'the real range delete with a short prefix took nothing');
+});
+
+test('G40 a purge whose port FAILS drops the registry entry: the retry builds a fresh store and claims, it does not meet a store that is locked forever', async () => {
+  await unlocked();
+  const o = owner();
+  assert.equal(await getGateClaimStore(o).claim(args('e0', { nonce: bytes(1, 16) })), 'won');
+  const factory = indexedDB as unknown as { open: typeof indexedDB.open };
+  const realOpen = indexedDB.open.bind(indexedDB);
+  let failures = 1;
+  factory.open = ((...a: Parameters<typeof indexedDB.open>) => { if (failures-- > 0) throw new Error('idb is down'); return realOpen(...a); }) as typeof indexedDB.open;
+  try {
+    await assert.rejects(purgeGateClaims(o), /idb is down/);
+  } finally {
+    delete (factory as { open?: unknown }).open; // back to the prototype's open
+  }
+  assert.equal(await getGateClaimStore(o).claim(args('e1', { nonce: bytes(2, 16) })), 'won', 'the retry got a FRESH store, not the locked one');
+  await purgeGateClaims(o);
+});

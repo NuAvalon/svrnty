@@ -4061,8 +4061,11 @@ export function getGateClaimStore(ownerFingerprint: string, opts: { cap?: number
  * restarts afterwards; if the re-key then fails the key is unchanged and the next claim simply makes a fresh salt (harmless).
  */
 export async function purgeGateClaims(ownerFingerprint: string): Promise<void> {
-  await getGateClaimStore(ownerFingerprint).purge();
-  _gateClaimStores.delete(ownerFingerprint);
+  try {
+    await getGateClaimStore(ownerFingerprint).purge();
+  } finally {
+    _gateClaimStores.delete(ownerFingerprint); // also when the port failed: purge locks the store first, so a retry must get a FRESH one, not a store locked forever
+  }
 }
 
 onSessionLock(() => {

@@ -186,6 +186,16 @@ export function claimPrefix(owner: string, salt: Uint8Array): string {
   return `${CLAIM_ROW_PREFIX}${owner}:${claimTagHex(salt)}:`;
 }
 
+/**
+ * `gc:<owner>:`, the range of EVERY salt generation of this owner (what purge deletes: a store-reset leaves rows under a dead tag that the current tag's prefix never reaches). The range is the owner's own
+ * because the owner is fixed-width hex AND is followed by ':' (a real key is gc:<64 hex>:<tag>:<key>, so a shorter owner plus ':' lands on a hex digit and matches no real key: measured on the real range
+ * by G39). The canonical-owner check keeps ONE definition of an owner (claimPrefix uses the same pattern) and refuses garbage early; it is defence in depth, not the only barrier.
+ */
+export function claimOwnerPrefix(owner: string): string {
+  if (typeof owner !== 'string' || !CLAIM_OWNER_PATTERN.test(owner)) throw new Error('the replay store owner must be a canonical 64-character lower-case hex fingerprint');
+  return `${CLAIM_ROW_PREFIX}${owner}:`;
+}
+
 function parseRecord(x: unknown): ClaimRecord {
   if (!x || typeof x !== 'object' || Array.isArray(x)) throw new Error('a replay record is unreadable');
   const r = x as Record<string, unknown>;
@@ -257,7 +267,7 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
 
   // The store's OWN salt buffer never leaves this closure. ensureSalt() makes sure it is loaded and returns nothing; withSalt() is the way to READ it (a detached copy, strings out); takeSaltCopy()
   // is the one raw exit (rotateSalt's port takes bytes). unload, purge and rotateSalt zero the cached buffer in place, which is safe because nobody else holds it.
-  async function ensureSalt(): Promise<void> {
+  async function loadSaltRow(): Promise<void> {
     if (locked) throw new Error('the replay store is locked');
     if (cached) return;
     const freshSalt = (): Uint8Array => {
@@ -272,6 +282,10 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       if (!(e instanceof ClaimSaltCorrupt)) throw e; // a locked key or an engine fault: a FAULT, nothing is reset
       // The row is there and does not authenticate: this store is LOST (a damaged row, or a key that changed). Replace it by ONE compare-and-swap and say so: never silent.
       const fresh = freshSalt();
+      if (locked) {
+        fresh.fill(0); // a lock that landed during the load: check after every await, before every write
+        throw new Error('the replay store is locked');
+      }
       const replaced = await saltPort.replaceCorrupt(fresh);
       if (replaced) counts['store-reset'] = (counts['store-reset'] ?? 0) + 1;
       fresh.fill(0); // we hold the TOKEN of the stored row, so we read it back: the port hands out a fresh copy
@@ -280,6 +294,10 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     }
     if (loaded === null) {
       const fresh = freshSalt();
+      if (locked) {
+        fresh.fill(0);
+        throw new Error('the replay store is locked');
+      }
       const made = await saltPort.create(fresh);
       fresh.fill(0);
       loaded = await saltPort.load();
@@ -287,9 +305,22 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     }
     const s = loaded.salt;
     if (!(s instanceof Uint8Array) || s.length !== CLAIM_SALT_BYTES) throw new Error('the replay salt is unreadable');
-    if (locked) throw new Error('the replay store is locked');
+    if (locked) {
+      s.fill(0); // refused after the load: nothing will hold this buffer
+      throw new Error('the replay store is locked');
+    }
     cached = s;
     cachedToken = loaded.token;
+  }
+
+  // The salt loads in flight: purge drains them after it locks (a claim that entered the load before the lock can still CREATE a salt row, and that row must land before the port's delete, not after).
+  const loads = new Set<Promise<void>>();
+  function ensureSalt(): Promise<void> {
+    const p = loadSaltRow();
+    loads.add(p);
+    const done = (): void => { loads.delete(p); };
+    p.then(done, done);
+    return p;
   }
 
   /**
@@ -431,13 +462,15 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     },
 
     async purge() {
-      await ensureSalt();
-      const { value: prefix } = withSalt((s) => claimPrefix(owner, s));
-      await saltPort.purge(prefix);
+      if (locked) throw new Error('the replay store is locked');
+      // Lock and zero FIRST, as unload does: purge reads no salt, so nothing else stops a claim that starts while the port works from loading or CREATING a salt row under the old key, and that row
+      // would survive this purge. A claim already past its salt read holds only strings and a token: its write is refused ('stale') once the salt row is gone.
+      locked = true;
       if (cached) cached.fill(0);
       cached = null;
       cachedToken = null;
-      locked = true;
+      await Promise.allSettled([...loads]); // lock, DRAIN, delete: a salt row created by a load that began before the lock lands before the delete below
+      await saltPort.purge(claimOwnerPrefix(owner)); // the owner's whole range (every salt generation) and the salt row: no salt is read, so a damaged salt row cannot stall it
     },
 
     takeCounts() {
