@@ -23,6 +23,7 @@ import { resetOwnerReplayCache } from '@/lib/relay/owner-replay-cache';
 import { resetMailboxStore } from '@/lib/relay/mailbox-store';
 import { buildGatedPlaintext } from '@/lib/crypto/gate-frame';
 import type { EnvelopeOpener } from './hybrid-dual-read';
+import { ClaimSaltStale } from './gate-claim-store';
 import {
   isMailboxV2Live,
   deriveOwnMailboxV2,
@@ -367,6 +368,17 @@ test('G10 (C-2, the clock) a device clock that gives no whole epoch (negative, N
   assert.equal(decode(await s.wrap(open)(p)), 'after the clock is fixed', 'the clock is right: the SAME envelope on the SAME session is accepted (a clock fault decided nothing)');
   assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'accepted' });
   assert.equal(opened, 1);
+});
+
+test('G12 a ClaimSaltStale (the persisted replay store\'s salt changed under a claim) is a FAULT: verdict {fault, dedupe}, never a policy drop or a duplicate, not counted as a refusal', async () => {
+  const f = frame('keep me');
+  const p = pkg();
+  const stale = session(book(), { claim: () => { throw new ClaimSaltStale(); } });
+  assert.equal(await stale.wrap(opens(f))(p), null, 'the seam sees "not opened": the envelope is not delivered');
+  const verdict = stale.verdictOf(blobOf(p));
+  assert.deepEqual(verdict, { kind: 'fault', cause: 'dedupe' }, 'a FAULT: held and retried, never acked');
+  assert.notEqual(verdict?.kind, 'policy', 'never mapped to a policy reason such as duplicate');
+  assert.deepEqual(stale.takeCounts(), {}, 'and not a counted refusal');
 });
 
 test('G9 (C-3 through a session) a FULL replay store loses NOTHING: the envelope that finds no room is a FAULT (dedupe: not acked, not counted as a duplicate), a real repeat is still a duplicate, and once a record expires the SAME envelope is accepted', async () => {

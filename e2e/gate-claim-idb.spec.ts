@@ -193,6 +193,25 @@ test('G-21c a barrier that NEVER engages is REPORTED unmet (armed for another ow
   expect(report, 'and that is NOT what G-21 accepts').not.toEqual(BARRIER_MET);
 });
 
+test('P-5 TWO REAL PAGES, one salt rotation: page A rotates; page B, still holding the OLD salt, must THROW a fault and never win under it; its next claim wins ONCE and A sees it busy', async ({ page }) => {
+  test.setTimeout(150_000);
+  const owner = await setup(page);
+  const other = await secondPage(page);
+  // B loads the salt by making one claim at epoch 100 (its row expires at 110). A has not touched the store.
+  expect(await other.evaluate(([o]) => window.__gc.claimAtEpoch(o, 1, 'e0', 100), [owner]), 'B holds the salt').toEqual({ answer: 'won' });
+  const saltBefore = await page.evaluate(([o]) => window.__gc.saltRows(o), [owner]);
+  await page.evaluate(([o]) => window.__gc.rotateSalt(o, 120), [owner]); // A loads, prunes the expired row, rotates
+  const saltAfter = await page.evaluate(([o]) => window.__gc.saltRows(o), [owner]);
+  expect(saltAfter, 'CONTROL: the salt row really CHANGED between the two pages (else this run proves nothing)').not.toEqual(saltBefore);
+  const stale = await other.evaluate(([o]) => window.__gc.claimAtEpoch(o, 2, 'e1', 120), [owner]);
+  expect(stale, 'B holds the OLD salt: winning under it would be a silent replay, so it must THROW').toHaveProperty('threw');
+  expect((stale as { threw: string }).threw).toMatch(/salt changed/);
+  expect(await page.evaluate(([o]) => window.__gc.claimRows(o), [owner]), 'and it wrote nothing').toBe(0);
+  expect(await other.evaluate(([o]) => window.__gc.claimAtEpoch(o, 2, 'e1', 120), [owner]), 'the retry reloads the new salt and wins ONCE').toEqual({ answer: 'won' });
+  expect(await page.evaluate(([o]) => window.__gc.claimAtEpoch(o, 2, 'e2', 120), [owner]), 'A, on the new salt, sees it').toEqual({ answer: 'busy' });
+  expect(await page.evaluate(([o]) => window.__gc.claimRows(o), [owner]), 'one row for one message').toBe(1);
+});
+
 test('P-4 lock = unload: a claim while locked is a FAULT and writes nothing; after unlock an earlier claim is still refused', async ({ page }) => {
   test.setTimeout(150_000);
   const owner = await setup(page);

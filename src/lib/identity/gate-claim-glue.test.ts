@@ -1,7 +1,6 @@
 // src/lib/identity/gate-claim-glue.test.ts
 // The persisted replay store's GLUE (slice RS-2a-2): ../sync/gate-claim-store.ts over the REAL client-store: real settings rows, real AES-GCM under the real session key, the real
 // transaction helpers. Runs against fake-indexeddb (a test double: the real-browser behaviour is RS-2b's spec, not this file).
-// Rulings: the reviewer-336, 343, 347, 360, 365, 368, 372, 378; the reviewer-335, 344, 359, 364, 366, 369, 373, 379. Plan: PLAN_RS2.md sections 2, 8, 9, 10.
 //   npx tsx --test src/lib/identity/gate-claim-glue.test.ts
 
 import 'fake-indexeddb/auto';
@@ -9,9 +8,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { initSessionKey, lockSession, exportAll, getGateClaimStore, purgeGateClaims, commitIfRangeEmpty, gateClaimSalt, GATE_CLAIM_SALT_RECORD_ID, OWNER_SEALED_SETTINGS } from '@/lib/identity/client-store';
+import { initSessionKey, lockSession, exportAll, getGateClaimStore, purgeGateClaims, commitIfRangeEmpty, gateClaimSalt, gateClaimDeps, GATE_CLAIM_SALT_RECORD_ID, OWNER_SEALED_SETTINGS } from '@/lib/identity/client-store';
 import { buildContactAAD, CONTACT_ENC_VERSION } from '@/lib/identity/contact-crypto';
-import { CLAIM_CAP, claimKeyHex, claimPrefix, claimTagHex } from '@/lib/sync/gate-claim-store';
+import { CLAIM_CAP, ClaimSaltStale, claimKeyHex, claimPrefix, claimTagHex, createGateClaimStore } from '@/lib/sync/gate-claim-store';
 import { BrowserIdentity } from '@/lib/identity/browser-identity';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
 
@@ -403,25 +402,25 @@ test('G27 defence in depth: if the unload hook did NOT run, a store still loaded
   await unlocked();
 });
 
-test('G28 the salt port OWNS its buffers: zeroing the buffer load returned, the one handed to create and the one handed to rotateIfEmpty never changes what is stored', async () => {
+test('G28 the salt port OWNS its buffers: zeroing the buffer load() returned, the one handed to create() and the one handed to rotateIfEmpty() never changes what is stored', async () => {
   await unlocked();
   const o = owner();
   const port = gateClaimSalt(o);
   const input = bytes(0x31, 32);
   assert.equal(await port.create(input), true);
   input.fill(0);
-  const a = await port.load();
-  assert.deepEqual(Array.from(a!), Array.from(bytes(0x31, 32)), 'zeroing create()\'s input did not change the stored salt');
-  a!.fill(0);
-  const b = await port.load();
+  const a = (await port.load())!.salt;
+  assert.deepEqual(Array.from(a), Array.from(bytes(0x31, 32)), 'zeroing create()\'s input did not change the stored salt');
+  a.fill(0);
+  const b = (await port.load())!.salt;
   assert.notEqual(b, a, 'load() returns a FRESH buffer every call');
-  assert.deepEqual(Array.from(b!), Array.from(bytes(0x31, 32)), 'zeroing the buffer load() returned did not change the next load()');
+  assert.deepEqual(Array.from(b), Array.from(bytes(0x31, 32)), 'zeroing the buffer load() returned did not change the next load()');
   const next = bytes(0x55, 32);
-  const expected = await port.load();
-  assert.equal(await port.rotateIfEmpty(`gc:${o}:${'0'.repeat(16)}:`, expected!, next), true);
+  const expected = (await port.load())!.salt;
+  assert.equal(await port.rotateIfEmpty(`gc:${o}:${'0'.repeat(16)}:`, expected, next), true);
   next.fill(0);
-  expected!.fill(0);
-  assert.deepEqual(Array.from((await port.load())!), Array.from(bytes(0x55, 32)), 'zeroing the buffers handed to rotateIfEmpty did not change the stored salt');
+  expected.fill(0);
+  assert.deepEqual(Array.from((await port.load())!.salt), Array.from(bytes(0x55, 32)), 'zeroing the buffers handed to rotateIfEmpty did not change the stored salt');
 });
 
 // ---- source pins: the glue is dark, out of every export, and bound into the re-key ------------------------------------------------------------
@@ -449,7 +448,7 @@ const fnBody = (src: string, head: string): string => {
   return src.slice(a, b);
 };
 
-test('G29 the cap is ONE config per unlock (the reviewer note 1): a later call that passes a DIFFERENT cap throws and leaves the store alone; the same cap, the default value or no cap returns the same store; a lock or a purge starts it fresh', async () => {
+test('G29 the cap is ONE config per unlock: a later call that passes a DIFFERENT cap throws and leaves the store alone; the same cap, the default value or no cap returns the same store; a lock or a purge starts it fresh', async () => {
   await unlocked();
   const o = owner();
   const s = getGateClaimStore(o, { cap: 5 });
@@ -557,4 +556,98 @@ test('G31 the salt\'s decrypt carries AAD = buildContactAAD(version, GATE_CLAIM_
   assert.equal(seen.filter((x) => x === saltAad).length, 1, 'the salt is decrypted ONCE, under the salt AAD built from the exported record id');
   assert.ok(seen.some((x) => x !== saltAad), 'control: a claim row IS decrypted too (prune opened it)');
   assert.equal(seen.filter((x) => x !== saltAad).length, (await claimRowsOf(o)).length, 'and every other AAD-bearing decrypt is a claim row, under a DIFFERENT AAD');
+});
+
+// ---- the REAL database: the claim's write is atomic with "the salt row is still the one I loaded" --------------------------------------------
+// gateClaimDeps builds a SECOND store over the same database = a second tab (the registry keeps one store per owner per unlock).
+
+const tickG = (): Promise<void> => new Promise((r) => setImmediate(r));
+
+test('G32 TWO TABS on the REAL database: tab A rotates the salt; tab B, holding the old one, THROWS ClaimSaltStale and writes nothing; its next claim wins ONCE and A sees it busy', async () => {
+  await unlocked();
+  const o = owner();
+  const a = createGateClaimStore(gateClaimDeps(o));
+  const b = createGateClaimStore(gateClaimDeps(o));
+  assert.equal(await b.claim(args('e0', { nonce: bytes(1, 16) })), 'won'); // B caches the salt
+  await a.rotateSalt(NOW + 20); // the only row expires at NOW + 10: the prune empties the store, the salt rotates
+  const E = args('e-new', { nonce: bytes(2, 16), nowEpoch: NOW + 20, keepUntilEpoch: NOW + 30 });
+  await assert.rejects(b.claim(E), (e: unknown) => e instanceof ClaimSaltStale, 'B holds the OLD salt: winning here would be a silent replay');
+  assert.equal((await claimRowsOf(o)).length, 0, 'nothing was written, under the old prefix or the new');
+  assert.equal(await b.claim(E), 'won', 'after the reload B wins ONCE');
+  assert.equal(await a.claim({ ...E, env: 'e-other' }), 'busy', 'and A, on the new salt, sees it');
+  assert.equal((await claimRowsOf(o)).length, 1);
+});
+
+test('G33 the REAL port: add and cas under a salt row that CHANGED return stale and write NOTHING; under a token from ANOTHER read (a distinct clone of the same row) they succeed: the compare is by FULL VALUE', async () => {
+  await unlocked();
+  const o = owner();
+  const deps = gateClaimDeps(o);
+  assert.equal(await deps.salt.create(bytes(1, 32)), true);
+  const l0 = (await deps.salt.load())!;
+  const quiet = `gc:${o}:${'0'.repeat(16)}:`;
+  assert.equal(await deps.salt.rotateIfEmpty(quiet, l0.salt, bytes(2, 32)), true); // the salt row is a NEW sealed row now
+  const k1 = `${quiet}${'a'.repeat(64)}`;
+  const rec = { st: 'pending' as const, until: NOW + 10, leaseUntil: 0, env: 'x' };
+  const sealed1 = await deps.seal(rec, k1);
+  assert.equal(await deps.rows.add(k1, sealed1, l0.token), 'stale', 'the salt row is no longer the token');
+  assert.equal((await claimRowsOf(o)).length, 0, 'and nothing was written');
+  const l1 = (await deps.salt.load())!;
+  const l2 = (await deps.salt.load())!;
+  assert.notEqual(l1.token, l2.token, 'two reads hand out two DISTINCT clones...');
+  assert.deepEqual(l1.token, l2.token, '...of the same row');
+  assert.equal(await deps.rows.add(k1, sealed1, l2.token), 'added', 'a token from ANOTHER read still matches: compared by full value, not by identity');
+  const raw = await deps.rows.get(k1);
+  const sealed2 = await deps.seal({ ...rec, st: 'done' as const }, k1);
+  assert.equal(await deps.rows.cas(k1, raw, sealed2, l0.token), 'stale', 'a cas under the OLD token');
+  assert.equal(await deps.rows.cas(k1, raw, sealed2, l1.token), 'ok', 'and under the current one');
+  assert.equal(await deps.rows.cas(k1, raw, sealed2), 'lost', 'no token (the settle path): a plain compare on the claim row, which has changed');
+});
+
+test('G34 unload, and separately purge, landing between a claim\'s key derivation and its commit, on the REAL store and the REAL seal: the claim THROWS and nothing is resurrected', async () => {
+  for (const how of ['unload', 'purge'] as const) {
+    await unlocked();
+    const o = owner();
+    const deps = gateClaimDeps(o);
+    let armed = false;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const rows = { ...deps.rows, count: async (p: string) => { if (armed) { armed = false; await gate; } return deps.rows.count(p); } };
+    const s = createGateClaimStore({ ...deps, rows });
+    assert.equal(await s.claim(args('e0', { nonce: bytes(1, 16) })), 'won');
+    const before = (await claimRowsOf(o)).length;
+    armed = true;
+    const racing = s.claim(args('e1', { nonce: bytes(2, 16) })).then((v) => v, (e: unknown) => e);
+    let outcome: unknown;
+    try {
+      await tickG();
+      await tickG();
+      if (how === 'unload') { lockSession(); s.unload(); } else await s.purge();
+    } finally {
+      release();
+      outcome = await racing;
+    }
+    if (how === 'unload') {
+      assert.ok(outcome instanceof Error && /locked/i.test(outcome.message), `unload: the claim THROWS (the real seal needs the session key), got ${String(outcome)}`);
+      assert.equal((await claimRowsOf(o)).length, before, 'unload: nothing was added');
+    } else {
+      assert.ok(outcome instanceof ClaimSaltStale, `purge: the salt row the claim loaded is GONE, so it throws ClaimSaltStale, got ${String(outcome)}`);
+      assert.equal((await claimRowsOf(o)).length, 0, 'purge: nothing was resurrected');
+    }
+  }
+  await unlocked();
+});
+
+test('G35 SINGLE WRITER: the token-checked add/cas is the ONLY write path for claim rows: nothing outside the store module and the port names the claim-row prefix; the store has ONE add and ONE token-less cas (settle, a wrong prefix finds no row); the port\'s add and cas carry the salt-row expectation', () => {
+  const store = code(read('src/lib/sync/gate-claim-store.ts'));
+  const offenders = shipped().filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && f !== 'src/lib/identity/client-store.ts' && /CLAIM_ROW_PREFIX|['"`]gc:/.test(code(read(f))));
+  assert.deepEqual(offenders, [], 'no other file writes or names a gc: row');
+  assert.equal((store.match(/rows\.add\(/g) ?? []).length, 1, 'ONE rows.add call in the store');
+  assert.match(store, /rows\.add\(key, await born\(\), token\)/, 'and it carries the token');
+  assert.equal((store.match(/rows\.cas\(/g) ?? []).length, 3, 'THREE rows.cas calls in the store');
+  assert.equal((store.match(/rows\.cas\(key, raw, await born\(\), token\)/g) ?? []).length, 2, 'two of them (the expired-row takeover and the lease takeover) carry the token');
+  assert.equal((store.match(/rows\.cas\(key, raw, await deps\.seal\(\{ \.\.\.rec, st: 'done' \}, key\)\)/g) ?? []).length, 1, 'and the ONE without a token is settle\'s');
+  const port = fnBody(code(read('src/lib/identity/client-store.ts')), 'function gateClaimRows(');
+  assert.match(port, /key: saltKey/, 'the port\'s write names the salt row as an expectation');
+  assert.match(port, /token !== undefined/, 'and the one path without it is the token-less cas, in the open (settle\'s)');
+  assert.match(port, /'stale'/, 'and it reports stale');
 });

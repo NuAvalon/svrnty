@@ -53,10 +53,14 @@ export interface ClaimRecord {
 /** The rows. `raw` is whatever the store returned for a row: it is the compare token of cas()/remove(), never interpreted here. */
 export interface ClaimRows {
   /** ONE atomic add: 'added' or 'exists' (a unique-key violation). Any other failure THROWS. */
-  add(key: string, sealed: unknown): Promise<'added' | 'exists'>;
+  /**
+   * Add the row only if it is ABSENT AND the salt row is still exactly `token` (the sealed row as load() returned it), in ONE transaction. 'stale' = the salt row is no longer `token` (another tab rotated
+   * or replaced it): nothing was written. The sealed value is computed BEFORE this call: a transaction that awaited a seal would auto-commit and split the check from the write.
+   */
+  add(key: string, sealed: unknown, token: ClaimSaltToken): Promise<'added' | 'exists' | 'stale'>;
   get(key: string): Promise<unknown | null>;
-  /** Replace the row only if it still holds `expected` (compared in the same transaction). false = it changed. */
-  cas(key: string, expected: unknown, next: unknown): Promise<boolean>;
+  /** Replace the row only if it still holds `expected` (compared in the same transaction). 'lost' = the row changed. When `token` is given the salt row must ALSO still be `token`: 'stale' = it is not. No token = the settle path (a wrong prefix finds no row). */
+  cas(key: string, expected: unknown, next: unknown, token?: ClaimSaltToken): Promise<'ok' | 'lost' | 'stale'>;
   /** Delete the row only if it still holds `expected`. */
   remove(key: string, expected: unknown): Promise<boolean>;
   count(prefix: string): Promise<number>;
@@ -71,10 +75,33 @@ export class ClaimSaltCorrupt extends Error {
   }
 }
 
+/**
+ * The salt row changed between this claim's key derivation and its commit (another tab rotated or replaced it, or this tab did): NOTHING was decided. A FAULT, never an answer: the envelope is held and
+ * retried, and the retry reloads the new salt and wins ONCE. It must never be mapped to 'duplicate' or 'busy'.
+ */
+export class ClaimSaltStale extends Error {
+  constructor(message = 'the replay salt changed under the claim: nothing was decided') {
+    super(message);
+    this.name = 'ClaimSaltStale';
+  }
+}
+
+/**
+ * The salt row's GENERATION: the sealed row exactly as the port read it, opaque to the store. Every seal draws a fresh IV, so a rotation or a re-seal can never reproduce the old bytes (no ABA; only
+ * raw database write access could put the old row back, and that is far worse already). Compared by its FULL VALUE, never by object identity (a database hands back a fresh clone on every read).
+ */
+export type ClaimSaltToken = unknown;
+
+/** What load() returns: the salt AND the token of the very row it was read from. */
+export interface LoadedSalt {
+  salt: Uint8Array;
+  token: ClaimSaltToken;
+}
+
 /** The sealed per-owner salt. */
 export interface ClaimSalt {
-  /** null = ABSENT only. THROWS ClaimSaltCorrupt for a row that is there and does not authenticate; any other failure is a plain throw. Returns a FRESH copy on every call (the store zeroes what it is handed). */
-  load(): Promise<Uint8Array | null>;
+  /** null = ABSENT only. THROWS ClaimSaltCorrupt for a row that is there and does not authenticate; any other failure is a plain throw. Returns a FRESH salt copy on every call (the store zeroes what it is handed). */
+  load(): Promise<LoadedSalt | null>;
   /** ONE compare-and-swap on the very row load() just rejected: store `fresh` (copied) in its place. false = the row changed first (another tab replaced it): the caller reloads. */
   replaceCorrupt(fresh: Uint8Array): Promise<boolean>;
   /** ONE atomic add of the salt record: true = stored, false = one is already there. */
@@ -169,6 +196,16 @@ function parseRecord(x: unknown): ClaimRecord {
   return { st: r.st, until: r.until, leaseUntil: r.leaseUntil, env: r.env };
 }
 
+/**
+ * THE CLAIM IS ATOMIC WITH THE SALT ROW IT LOADED. One store object per owner lives in EACH TAB, so a rotation in one tab cannot be seen through memory. The generation is
+ * the sealed salt ROW itself (the token load() returned): the port's add and cas write ONLY while the salt row is still exactly that token, in ONE transaction, and answer 'stale' otherwise. A stale claim
+ * DECIDES NOTHING: the cached salt is zeroed and dropped, `salt-stale` is counted, and ClaimSaltStale is thrown (a FAULT: held and retried; the retry reloads the new salt and wins once). It is never mapped
+ * to duplicate or busy.
+ *  - NO ABA: every seal draws a fresh IV, so a rotation or a re-seal can never reproduce the old row's bytes. Only someone with raw database write access could put the old row back, and they can do far worse.
+ *  - SEAL BEFORE THE TRANSACTION: add and cas take the SEALED value and this module awaits the seal first. A transaction that awaited a WebCrypto call would auto-commit and split the check from the write.
+ *  - ONE exception: settle calls cas with NO token. It only touches a row that already exists, and under a stale salt it derives a key with no row, so it returns without writing (a wrong prefix = no row).
+ *  - unload and purge are not generations: a claim in flight across either fails on its own (the seal needs the session key; a purged salt row is no longer the token): pinned by T4, T5 and G34.
+ */
 export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   if (!deps || !deps.rows || !deps.salt || typeof deps.seal !== 'function' || typeof deps.open !== 'function' || typeof deps.now !== 'function' || typeof deps.random !== 'function') {
     throw new Error('the replay store needs its rows, salt, seal, open, clock and random');
@@ -182,46 +219,61 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   const { rows, salt: saltPort } = deps;
 
   let cached: Uint8Array | null = null;
+  let cachedToken: ClaimSaltToken = null; // the salt row as it was loaded: the claim's write is atomic with it
   let locked = false;
   let counts: Record<string, number> = {};
 
   // INVARIANT: this returns the store's OWN buffer, by reference, and unload and rotateSalt zero it IN PLACE. A caller must turn it into strings
   // (the key, the prefix) in the same synchronous step, BEFORE any await: a buffer kept across an await reads zeros, and a claim under the wrong key misses its own record.
-  async function saltBytes(): Promise<Uint8Array> {
+  async function loadSalt(): Promise<{ s: Uint8Array; token: ClaimSaltToken }> {
     if (locked) throw new Error('the replay store is locked');
-    if (cached) return cached;
+    if (cached) return { s: cached, token: cachedToken };
     const freshSalt = (): Uint8Array => {
       const f = deps.random(CLAIM_SALT_BYTES);
       if (!(f instanceof Uint8Array) || f.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
       return f;
     };
-    let s: Uint8Array | null;
+    let loaded: LoadedSalt | null;
     try {
-      s = await saltPort.load();
+      loaded = await saltPort.load();
     } catch (e) {
       if (!(e instanceof ClaimSaltCorrupt)) throw e; // a locked key or an engine fault: a FAULT, nothing is reset
       // The row is there and does not authenticate: this store is LOST (a damaged row, or a key that changed). Replace it by ONE compare-and-swap and say so: never silent.
       const fresh = freshSalt();
-      if (await saltPort.replaceCorrupt(fresh)) {
-        counts['store-reset'] = (counts['store-reset'] ?? 0) + 1;
-        s = fresh;
-      } else {
-        s = await saltPort.load(); // another tab replaced it first: take theirs (a second failure is a fault)
-        if (s === null) throw new Error('the replay salt could not be replaced');
-      }
+      const replaced = await saltPort.replaceCorrupt(fresh);
+      if (replaced) counts['store-reset'] = (counts['store-reset'] ?? 0) + 1;
+      fresh.fill(0); // we hold the TOKEN of the stored row, so we read it back: the port hands out a fresh copy
+      loaded = await saltPort.load(); // when another tab replaced it first this is theirs (a second failure is a fault)
+      if (loaded === null) throw new Error('the replay salt could not be replaced');
     }
-    if (s === null) {
+    if (loaded === null) {
       const fresh = freshSalt();
-      s = (await saltPort.create(fresh)) ? fresh : await saltPort.load();
-      if (s === null) throw new Error('the replay salt could not be created');
+      const made = await saltPort.create(fresh);
+      fresh.fill(0);
+      loaded = await saltPort.load();
+      if (loaded === null) throw new Error(made ? 'the replay salt could not be read back' : 'the replay salt could not be created');
     }
+    const s = loaded.salt;
     if (!(s instanceof Uint8Array) || s.length !== CLAIM_SALT_BYTES) throw new Error('the replay salt is unreadable');
     if (locked) throw new Error('the replay store is locked');
     cached = s;
-    return s;
+    cachedToken = loaded.token;
+    return { s, token: loaded.token };
   }
+  const saltBytes = async (): Promise<Uint8Array> => (await loadSalt()).s;
 
   const readRecord = async (raw: unknown, rowKey: string): Promise<ClaimRecord> => parseRecord(await deps.open(raw, rowKey));
+
+  /** The salt row is not the one this claim loaded: drop what we cached (only if it is still THAT salt), count it, and THROW. Nothing was decided. */
+  function staleFault(loaded: Uint8Array): never {
+    if (cached === loaded) {
+      loaded.fill(0);
+      cached = null;
+      cachedToken = null;
+    }
+    counts['salt-stale'] = (counts['salt-stale'] ?? 0) + 1;
+    throw new ClaimSaltStale();
+  }
 
   function checkArgs(a: ClaimArgs | SettleArgs, withKeep: boolean): void {
     if (!a || typeof a !== 'object') throw new Error('the claim needs its arguments');
@@ -262,8 +314,8 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   return {
     async claim(a) {
       checkArgs(a, true);
-      const s = await saltBytes();
-      const key = `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`;
+      const { s, token } = await loadSalt();
+      const key = `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`; // the key and the token come from ONE load: the write below is atomic with that very salt row
       const born = async (): Promise<unknown> => deps.seal({ st: 'pending', until: a.keepUntilEpoch, leaseUntil: deps.now() + leaseMs, env: a.env }, key);
 
       const prefix = claimPrefix(owner, s);
@@ -273,18 +325,24 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       }
 
       for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
-        if ((await rows.add(key, await born())) === 'added') return 'won';
+        const added = await rows.add(key, await born(), token);
+        if (added === 'added') return 'won';
+        if (added === 'stale') staleFault(s);
         const raw = await rows.get(key);
         if (raw === null) continue; // pruned between the add and the read: try the add again
         const rec = await readRecord(raw, key);
         if (rec.until <= a.nowEpoch) {
-          if (await rows.cas(key, raw, await born())) return 'won';
+          const took = await rows.cas(key, raw, await born(), token);
+          if (took === 'ok') return 'won';
+          if (took === 'stale') staleFault(s);
           continue;
         }
         if (rec.st === 'done') return 'duplicate';
         if (rec.leaseUntil > deps.now()) return 'busy';
         if (rec.env !== a.env) return 'duplicate';
-        if (await rows.cas(key, raw, await born())) return 'won';
+        const took = await rows.cas(key, raw, await born(), token);
+        if (took === 'ok') return 'won';
+        if (took === 'stale') staleFault(s);
       }
       throw new Error('the replay claim kept changing under it');
     },
@@ -298,7 +356,7 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
         if (raw === null) return; // pruned: nothing to settle, and settle never creates a row
         const rec = await readRecord(raw, key);
         if (rec.st === 'done' || rec.env !== a.env) return;
-        if (await rows.cas(key, raw, await deps.seal({ ...rec, st: 'done' }, key))) return;
+        if ((await rows.cas(key, raw, await deps.seal({ ...rec, st: 'done' }, key))) === 'ok') return; // NO token: the one write path without the salt expectation (a settle under a stale salt finds no row)
       }
       throw new Error('the replay settle kept changing under it');
     },
@@ -312,7 +370,9 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       if (!(next instanceof Uint8Array) || next.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
       if (!(await saltPort.rotateIfEmpty(claimPrefix(owner, old), old, next))) throw new Error('the replay salt was not rotated: the store still holds records');
       old.fill(0);
-      cached = next;
+      next.fill(0); // the port stored its own sealed copy; the next use reloads the new row and its token
+      cached = null;
+      cachedToken = null;
     },
 
     async purge() {
@@ -320,6 +380,7 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       await saltPort.purge(claimPrefix(owner, s));
       s.fill(0);
       cached = null;
+      cachedToken = null;
       locked = true;
     },
 
@@ -335,6 +396,7 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
         if (cached) cached.fill(0);
       } finally {
         cached = null; // the failure is NOT swallowed: it reaches the caller after the salt is dropped
+        cachedToken = null;
       }
     },
   };

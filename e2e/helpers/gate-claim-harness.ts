@@ -35,6 +35,10 @@ declare global {
       claimOutcomeAt(owner: string, nonceSeed: number, env: string, startAt: number): Promise<{ answer: Answer } | { threw: string }>;
       /** Throws the claim's error, reported as { threw: message } instead of rejecting, so a spec can assert the fault. */
       claimOutcome(owner: string, nonceSeed: number, env: string): Promise<{ answer: Answer } | { threw: string }>;
+      /** A claim at an explicit epoch (the row it makes expires at nowEpoch + 10), so a LATER epoch can expire it and a rotation can find the store empty. A throw is reported as { threw }. */
+      claimAtEpoch(owner: string, nonceSeed: number, env: string, nowEpoch: number): Promise<{ answer: Answer } | { threw: string }>;
+      /** A new salt, ONLY when the store holds no live row at `nowEpoch` (its prune runs first). Throws when it does not. */
+      rotateSalt(owner: string, nowEpoch: number): Promise<void>;
       counts(owner: string): Record<string, number>;
       claimRows(owner: string): Promise<number>;
       saltRows(owner: string): Promise<string[]>;
@@ -126,6 +130,14 @@ window.__gc = {
   claimOutcome: async (owner, nonceSeed, env) => {
     try { return { answer: await getGateClaimStore(owner).claim(args(env, nonceSeed)) }; } catch (e) { return { threw: (e as Error).message }; }
   },
+  claimAtEpoch: async (owner, nonceSeed, env, nowEpoch) => {
+    try {
+      return { answer: await getGateClaimStore(owner).claim({ ...args(env, nonceSeed), nowEpoch, keepUntilEpoch: nowEpoch + 10 }) };
+    } catch (e) {
+      return { threw: e instanceof Error ? e.message : String(e) };
+    }
+  },
+  rotateSalt: (owner, nowEpoch) => getGateClaimStore(owner).rotateSalt(nowEpoch),
   counts: (owner) => getGateClaimStore(owner).takeCounts(),
   claimRows: async (owner) => (await allKeys()).filter((k) => k.startsWith(`gc:${owner}:`)).length,
   saltRows: async (owner) => withSettingsDb((db) => new Promise<string[]>((res, rej) => { const q = db.transaction('settings', 'readonly').objectStore('settings').getAll(); q.onsuccess = () => res((q.result as Array<{ key: string; value: string }>).filter((r) => r.key === `gc_salt:${owner}`).map((r) => r.value)); q.onerror = () => rej(q.error); })),

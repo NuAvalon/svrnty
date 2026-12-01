@@ -1,5 +1,5 @@
 // src/lib/sync/gate-claim-store.test.ts
-// The PERSISTED replay store, slice RS-1: the pure state machine over injected ports. Rulings: the reviewer/334/336/343/347 (RS-S1..S6 as amended), the reviewer/335/344.
+// The PERSISTED replay store, slice RS-1: the pure state machine over injected ports.
 // The ports are modelled where it matters: every port call yields once (a real interleave point) and then does its check-and-write in ONE synchronous step, which is what one IndexedDB
 // transaction gives; so two claimers genuinely race. The sealed value is real AES-GCM. The IndexedDB adapter and the browser two-tab proof are slice RS-2.
 //   npx tsx --test src/lib/sync/gate-claim-store.test.ts
@@ -14,6 +14,7 @@ import {
   CLAIM_MAX_ATTEMPTS,
   CLAIM_PRUNE_BUDGET,
   ClaimSaltCorrupt,
+  ClaimSaltStale,
   claimKeyHex,
   claimPrefix,
   claimTagHex,
@@ -81,7 +82,7 @@ interface World {
   saltCorrupt: { on: boolean };
   sealer: Sealer;
   rows: Map<string, unknown>;
-  saltRaw: { v: Uint8Array | null };
+  saltRaw: { v: Uint8Array | null; ver?: number };
   t: { ms: number };
   fail: Record<string, boolean>;
   hook: { afterPrune?: () => void };
@@ -91,7 +92,7 @@ interface World {
 function world(
   preset: Uint8Array | null = SALT_A,
   rows: Map<string, unknown> = new Map(),
-  saltRaw: { v: Uint8Array | null } = { v: preset ? preset.slice() : null },
+  saltRaw: { v: Uint8Array | null; ver?: number } = { v: preset ? preset.slice() : null },
   sealer: Sealer = SEALER,
   owner: string = OWNER_A,
 ): World {
@@ -113,9 +114,10 @@ function world(
   };
   w.ports = {
     rows: {
-      async add(key, sealed) {
+      async add(key, sealed, token) {
         await tick();
         boom('add');
+        if (token !== undefined && token !== (saltRaw.ver ?? 0)) return 'stale'; // the salt row is not the one this claim loaded (one transaction in the real port)
         if (rows.has(key)) return 'exists';
         rows.set(key, sealed);
         return 'added';
@@ -125,12 +127,13 @@ function world(
         boom('get');
         return rows.has(key) ? rows.get(key)! : null;
       },
-      async cas(key, expected, next) {
+      async cas(key, expected, next, token) {
         await tick();
         boom('cas');
-        if (!rows.has(key) || !cmp(rows.get(key), expected)) return false;
+        if (token !== undefined && token !== (saltRaw.ver ?? 0)) return 'stale';
+        if (!rows.has(key) || !cmp(rows.get(key), expected)) return 'lost';
         rows.set(key, next);
-        return true;
+        return 'ok';
       },
       async remove(key, expected) {
         await tick();
@@ -155,12 +158,13 @@ function world(
         await tick();
         if (w.fail.saltLoad) throw new Error('crypto engine unavailable');
         if (w.saltCorrupt.on) throw new ClaimSaltCorrupt();
-        return saltRaw.v ? saltRaw.v.slice() : null;
+        return saltRaw.v ? { salt: saltRaw.v.slice(), token: saltRaw.ver ?? 0 } : null;
       },
       async replaceCorrupt(fresh) {
         await tick();
         if (!w.saltCorrupt.on) return false;
         saltRaw.v = fresh.slice();
+        saltRaw.ver = (saltRaw.ver ?? 0) + 1;
         w.saltCorrupt.on = false;
         return true;
       },
@@ -168,6 +172,7 @@ function world(
         await tick();
         if (saltRaw.v) return false;
         saltRaw.v = s.slice();
+        saltRaw.ver = (saltRaw.ver ?? 0) + 1;
         return true;
       },
       async rotateIfEmpty(prefix, expected, next) {
@@ -175,12 +180,14 @@ function world(
         if (!saltRaw.v || !same(saltRaw.v, expected)) return false;
         if ([...rows.keys()].some((k) => k.startsWith(prefix))) return false;
         saltRaw.v = next.slice();
+        saltRaw.ver = (saltRaw.ver ?? 0) + 1;
         return true;
       },
       async purge(prefix) {
         await tick();
         for (const k of [...rows.keys()]) if (k.startsWith(prefix)) rows.delete(k);
         saltRaw.v = null;
+        saltRaw.ver = (saltRaw.ver ?? 0) + 1;
       },
     },
   };
@@ -304,7 +311,7 @@ test('C4 every fault THROWS: a failed add, get, cas or count, an unreadable row,
     const s = storeOf(w);
     await s.claim(claimArgs('e'));
     w.t.ms += CLAIM_LEASE_MS;
-    w.ports.rows.cas = async () => false; // the row always changes under it
+    w.ports.rows.cas = async () => 'lost'; // the row always changes under it
     await assert.rejects(s.claim(claimArgs('e')), /kept changing/);
   }
 });
@@ -370,7 +377,7 @@ test('S2 settle THROWS on a fault, so the caller does not ack', async () => {
   w.rows.set(rowKeyA, { iv: '00', ct: '00' });
   await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /unreadable/);
   w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e' }, rowKeyA));
-  w.ports.rows.cas = async () => false;
+  w.ports.rows.cas = async () => 'lost';
   await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /kept changing/);
 });
 
@@ -400,22 +407,23 @@ test('L1 lock UNLOADS: a locked store claims nothing, and a NEW store over the s
   assert.equal(await again.claim(claimArgs('env-replay', { nonce: bytes(9, 16) })), 'busy', 'and a pending one is still held');
 });
 
-test('L2 unload zeroes the salt it held', async () => {
+test('L2 unload zeroes the salt it held (the copy the port handed out: the store reads its salt back through load() to hold the token of the row)', async () => {
   const w = world(null);
+  let held: Uint8Array | null = null;
+  const salt: ClaimSalt = { ...w.ports.salt, load: async () => { const r = await w.ports.salt.load(); if (r) held = r.salt; return r; } };
   let given: Uint8Array | null = null;
-  const s = createGateClaimStore({ owner: OWNER_A, rows: w.ports.rows, salt: w.ports.salt, seal, open, now: () => w.t.ms, random: (n) => (given = bytes(77, n)) });
+  const s = createGateClaimStore({ owner: OWNER_A, rows: w.ports.rows, salt, seal, open, now: () => w.t.ms, random: (n) => (given = bytes(77, n)) });
   await s.claim(claimArgs('e'));
-  assert.ok(given && !(given as Uint8Array).every((x) => x === 0), 'the store was created with a fresh salt');
+  assert.ok(held && !(held as Uint8Array).every((x) => x === 0), 'the store holds a live salt');
+  assert.ok((given as unknown as Uint8Array).every((x) => x === 0), 'and the generated buffer was zeroed as soon as the port had stored it');
   s.unload();
-  assert.ok((given as unknown as Uint8Array).every((x) => x === 0), 'unload zeroed it');
+  assert.ok((held as unknown as Uint8Array).every((x) => x === 0), 'unload zeroed the copy it held');
 });
 
 test('L4 unload sets locked FIRST: a fill that throws still leaves a store that refuses everything, and the failure is not swallowed', async () => {
   const w = world(null);
-  const s = createGateClaimStore({
-    owner: OWNER_A, rows: w.ports.rows, salt: w.ports.salt, seal, open, now: () => w.t.ms,
-    random: (n) => { const b = bytes(77, n); b.fill = () => { throw new Error('fill failed'); }; return b; },
-  });
+  const salt: ClaimSalt = { ...w.ports.salt, load: async () => { const r = await w.ports.salt.load(); if (r) r.salt.fill = () => { throw new Error('fill failed'); }; return r; } };
+  const s = createGateClaimStore({ owner: OWNER_A, rows: w.ports.rows, salt, seal, open, now: () => w.t.ms, random });
   await s.claim(claimArgs('e'));
   assert.throws(() => s.unload(), /fill failed/, 'the failure reaches the caller');
   await assert.rejects(s.claim(claimArgs('e2', { nonce: bytes(9, 16) })), /locked/, 'but the store is LOCKED: it refuses, whatever the fill did');
@@ -617,7 +625,7 @@ test('A1 a sealed row MOVED to another key does not open: the claim there throws
   w.rows.delete(otherKey);
   assert.equal(await s.prune(NOW), 1, 'the stray copy at the made-up key is corrupt and goes');
   assert.deepEqual(s.takeCounts(), { 'pruned-corrupt': 1 });
-  // the reviewer: a moved row must never block the legitimate claim at its ORIGINAL key.
+  // A moved row must never block the legitimate claim at its ORIGINAL key.
   assert.equal((await recordOf(w)).st, 'done', 'the original key\'s own row still opens after the prune');
   assert.equal(await s.claim(claimArgs('env-3')), 'duplicate', 'and the legitimate claim there is answered from it');
   assert.equal(w.rows.has(rowKeyA), true);
@@ -770,4 +778,221 @@ test('D4 the constants are what the plan says', () => {
   assert.equal(CLAIM_LEASE_MS, 300_000);
   assert.equal(CLAIM_MAX_ATTEMPTS, 5);
   assert.equal(CLAIM_PRUNE_BUDGET, 2_000);
+});
+
+
+// ---- the claim's write is atomic with "the salt row is still the one I loaded" -------------------------------------------------------
+// One store object per owner lives in EACH tab, so an in-memory epoch cannot see another tab's rotation. The generation is the sealed salt ROW (the token): the port's add and cas write only while
+// the salt row is still that token, in one transaction. Two stores over one fake database are two tabs. T1 T2 T5 T8 are the discriminating reds on the plumbing-only head; T3 T4 T7 T9 T10 T11 pin
+// what must STAY true (they pass before and after).
+
+const stale = (e: unknown): boolean => e instanceof ClaimSaltStale;
+const claimE = (env: string, nonceSeed: number, nowEpoch = NOW + 20): ReturnType<typeof claimArgs> => claimArgs(env, { nonce: bytes(nonceSeed, 16), nowEpoch, keepUntilEpoch: nowEpoch + 10 });
+const prefixOf = (w: World, salt: Uint8Array): string => claimPrefix(w.owner, salt);
+
+test('T1 TWO TABS: tab A rotates the salt; tab B, still holding the old one, THROWS ClaimSaltStale, writes nothing and counts it; its next claim reloads and wins ONCE; A then sees it busy', async () => {
+  const w = world(null);
+  const a = storeOf(w);
+  const b = storeOf(w);
+  assert.equal(await b.claim(claimE('e0', 1, NOW)), 'won'); // B caches the salt
+  const old = w.saltRaw.v!.slice();
+  await a.rotateSalt(NOW + 20); // the only row is expired at this epoch: the prune empties the store, the salt rotates
+  assert.ok(!same(w.saltRaw.v!, old), 'the salt rotated');
+  const E = claimE('e-new', 2);
+  await assert.rejects(b.claim(E), stale, 'B holds the OLD salt: its claim is a FAULT, never an answer');
+  assert.equal(w.rows.size, 0, 'nothing was written, under the old prefix or the new');
+  assert.deepEqual(b.takeCounts(), { 'salt-stale': 1 }, 'and it was counted');
+  assert.equal(await b.claim(E), 'won', 'after the reload B wins ONCE');
+  assert.equal([...w.rows.keys()].filter((k) => k.startsWith(prefixOf(w, old))).length, 0, 'and not under the old prefix');
+  assert.equal(await a.claim({ ...E, env: 'e-other' }), 'busy', 'A, on the new salt, sees B\'s row: one message, one winner');
+});
+
+test('T2 SAME-TAB RACE: a claim derives its key, a rotation completes, the claim commits: it THROWS ClaimSaltStale; a repeat wins once', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const realCount = w.ports.rows.count;
+  let armed = true;
+  w.ports.rows.count = async (p) => { if (armed) { armed = false; await gate; } return realCount(p); };
+  const E = claimE('e-race', 2);
+  const racing = s.claim(E).then((v) => v, (e: unknown) => e); // derives under the old salt and blocks in count; never an unhandled rejection
+  let outcome: unknown;
+  try {
+    await tick();
+    await tick();
+    await s.rotateSalt(NOW + 20);
+  } finally {
+    release(); // a gate ALWAYS opens, so a failing assertion cannot leave a promise pending
+    outcome = await racing;
+  }
+  assert.ok(stale(outcome), `the racing claim must THROW ClaimSaltStale, got ${String(outcome)}`);
+  assert.equal(await s.claim(E), 'won', 'the repeat reloads and wins once');
+  assert.equal(await s.claim({ ...E, env: 'e2' }), 'busy');
+});
+
+test('T3 settle needs no token: under a rotated salt it finds no row, writes nothing and does not throw (wrong prefix = no row)', async () => {
+  const w = world(null);
+  const a = storeOf(w);
+  const b = storeOf(w);
+  assert.equal(await b.claim(claimE('e0', 1, NOW)), 'won');
+  await a.rotateSalt(NOW + 20);
+  const before = w.rows.size;
+  await b.settle({ passId: PASS, nonce: bytes(1, 16), env: 'e0', nowEpoch: NOW + 20 });
+  assert.equal(w.rows.size, before, 'a settle never creates a row');
+});
+
+test('T4 unload landing BETWEEN a claim\'s key derivation and its commit: the claim THROWS (the seal fails on a locked session), never returns won, writes nothing', async () => {
+  const w = world(null);
+  let sessionLocked = false;
+  const baseSeal = w.sealer.seal;
+  w.sealer.seal = async (v, k) => { if (sessionLocked) throw new Error('Session locked'); return baseSeal(v, k); }; // the model of the real seal: no session key, no seal
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const realCount = w.ports.rows.count;
+  let armed = true;
+  w.ports.rows.count = async (p) => { if (armed) { armed = false; await gate; } return realCount(p); };
+  const racing = s.claim(claimE('e1', 2, NOW)).then((v) => v, (e: unknown) => e);
+  let outcome: unknown;
+  try {
+    await tick();
+    await tick();
+    sessionLocked = true;
+    s.unload();
+  } finally {
+    release();
+    outcome = await racing;
+  }
+  assert.ok(outcome instanceof Error && /locked/i.test(outcome.message), `the racing claim must THROW (locked), got ${String(outcome)}`);
+  assert.equal(w.rows.size, 1, 'only the first claim\'s row exists');
+});
+
+test('T5 purge landing between a claim\'s key derivation and its commit: the claim THROWS ClaimSaltStale (the salt row it loaded is gone), nothing is resurrected', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const realCount = w.ports.rows.count;
+  let armed = true;
+  w.ports.rows.count = async (p) => { if (armed) { armed = false; await gate; } return realCount(p); };
+  const racing = s.claim(claimE('e1', 2, NOW)).then((v) => v, (e: unknown) => e);
+  let outcome: unknown;
+  try {
+    await tick();
+    await tick();
+    await s.purge();
+  } finally {
+    release();
+    outcome = await racing;
+  }
+  assert.ok(stale(outcome), `the racing claim must THROW ClaimSaltStale, got ${String(outcome)}`);
+  assert.equal(w.rows.size, 0, 'the purged identity has no row, not even the racing claim\'s');
+});
+
+test('T7 a lost cas under an UNCHANGED salt is still retried: the token fails only on a salt change', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const real = w.ports.rows.cas;
+  let n = 0;
+  w.ports.rows.cas = async (k, e, nx, t) => (n++ === 0 ? 'lost' : real(k, e, nx, t));
+  assert.equal(await s.claim(claimE('e1', 1, NOW + 20)), 'won', 'the expired row is taken over after one lost cas');
+  assert.ok(n >= 2, 'the cas was retried');
+});
+
+test('T8 the expired-row TAKEOVER (cas) is guarded too: a rotation between its read and its cas makes it THROW ClaimSaltStale', async () => {
+  const w = world(null);
+  const a = storeOf(w);
+  const b = storeOf(w);
+  assert.equal(await b.claim(claimE('e0', 1, NOW)), 'won'); // B holds the salt; the row expires at epoch NOW+10
+  const realGet = w.ports.rows.get;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let armed = true;
+  let parked!: () => void;
+  const reached = new Promise<void>((r) => { parked = r; });
+  w.ports.rows.get = async (k) => { const r = await realGet(k); if (armed) { armed = false; parked(); await gate; } return r; }; // B has READ the row, then waits
+  const racing = b.claim(claimE('e1', 1, NOW + 20)).then((v) => v, (e: unknown) => e);
+  let outcome: unknown;
+  try {
+    // B's path to this get runs a real WebCrypto seal, so two ticks are not enough: if A's rotation reached the gate first it would park on it and nothing would ever release it (the file hung, T8-T11 cancelled).
+    // Wait for B itself to be parked (or to have settled, which the assertion below then reports).
+    await Promise.race([reached, racing]);
+    await a.rotateSalt(NOW + 20); // A's prune deletes the expired row and the salt rotates
+  } finally {
+    release();
+    outcome = await racing;
+  }
+  assert.ok(stale(outcome), `the takeover must THROW ClaimSaltStale, got ${String(outcome)}`);
+});
+
+test('T9 a claim right after the store\'s OWN rotation wins without a spurious stale', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  await s.rotateSalt(NOW + 20);
+  assert.equal(await s.claim(claimE('e1', 2)), 'won');
+  assert.deepEqual(s.takeCounts(), {}, 'no salt-stale was counted');
+});
+
+test('T10 the store hands the port the very token load() gave it: opaque, never inspected, copied or replaced', async () => {
+  const w = world(null);
+  const token = { row: 'the sealed salt row' };
+  const seen: unknown[] = [];
+  const salt: ClaimSalt = { ...w.ports.salt, load: async () => ({ salt: SALT_A.slice(), token }) };
+  const rows: ClaimRows = { ...w.ports.rows, add: async (k, sealed, t) => { seen.push(t); return w.ports.rows.add(k, sealed, undefined as never); } };
+  const s = createGateClaimStore({ owner: OWNER_A, rows, salt, seal, open, now: () => w.t.ms, random });
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  assert.equal(seen[0], token, 'the SAME object');
+});
+
+test('T11 the sealed value is computed BEFORE the write: seal completes, then add is called (an awaited seal inside a transaction would auto-commit it and split the check from the write)', async () => {
+  const w = world(null);
+  const events: string[] = [];
+  const baseSeal = w.sealer.seal;
+  w.sealer.seal = async (v, k) => { events.push('seal:start'); const r = await baseSeal(v, k); events.push('seal:end'); return r; };
+  const realAdd = w.ports.rows.add;
+  w.ports.rows.add = async (k, sealed, t) => { events.push('add'); return realAdd(k, sealed, t); };
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  assert.deepEqual(events, ['seal:start', 'seal:end', 'add']);
+});
+
+// T12 and T13 pin, by BEHAVIOUR, the two cas calls that T8 and T3 cannot see: a salt row that is RE-SEALED (same bytes, a new row: the token changes) while the claim rows stay where they are.
+// A takeover under the old token must be refused; a settle must not need the token.
+test('T12 the expired-row takeover under a RE-SEALED salt row (the claim row untouched): its cas is refused by the token and the claim THROWS ClaimSaltStale, never a win under the old row', async () => {
+  const w = world(null);
+  const b = storeOf(w);
+  assert.equal(await b.claim(claimE('e0', 1, NOW)), 'won'); // B holds the token; the row expires at epoch NOW+10
+  const realGet = w.ports.rows.get;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let parked!: () => void;
+  const reached = new Promise<void>((r) => { parked = r; });
+  let armed = true;
+  w.ports.rows.get = async (k) => { const r = await realGet(k); if (armed) { armed = false; parked(); await gate; } return r; };
+  const racing = b.claim(claimE('e1', 1, NOW + 20)).then((v) => v, (e: unknown) => e);
+  let outcome: unknown;
+  try {
+    await Promise.race([reached, racing]);
+    w.saltRaw.ver = (w.saltRaw.ver ?? 0) + 1; // another tab re-sealed the salt row: same salt, a new row; the expired claim row is still there
+  } finally {
+    release();
+    outcome = await racing;
+  }
+  assert.ok(stale(outcome), `the takeover must THROW ClaimSaltStale, got ${String(outcome)}`);
+});
+
+test('T13 settle under a RE-SEALED salt row still finishes the claim: it needs no token (the row is found under the same salt)', async () => {
+  const w = world(null);
+  const b = storeOf(w);
+  assert.equal(await b.claim(claimE('e0', 1, NOW)), 'won');
+  w.saltRaw.ver = (w.saltRaw.ver ?? 0) + 1; // another tab re-sealed the salt row
+  await b.settle({ passId: PASS, nonce: bytes(1, 16), env: 'e0', nowEpoch: NOW });
+  const c = storeOf(w); // a fresh store loads the new row and its token
+  assert.equal(await c.claim(claimE('e0', 1, NOW)), 'duplicate', 'the settled row reads done, not pending');
 });

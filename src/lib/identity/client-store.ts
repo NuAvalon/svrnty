@@ -26,7 +26,7 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { admitContact } from '../trust/admit-contact';
-import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
+import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed } from '../trust/beacon-confirmed';
@@ -3943,18 +3943,30 @@ async function openGateClaimRow(recordId: string, ownerFingerprint: string, raw:
   }
 }
 
-function gateClaimRows(): ClaimRows {
+/**
+ * The claim rows. The claim's write is ONE transaction that also requires the SALT ROW to still be exactly the token the claim loaded (commitIfUnchanged compares the raw rows by full value, with the
+ * decision made in request callbacks: no awaited WebCrypto inside, which would auto-commit it and split the check from the write). The SEALED value is computed by the store BEFORE it calls add or cas;
+ * nothing here seals. Every seal draws a fresh IV, so a rotated or re-sealed salt row can never equal the old token (no ABA). When the write fails the salt row is re-read to say WHY: 'stale' (it
+ * is no longer the token) or 'exists' / 'lost' (the claim row changed). The ONE write path without the salt expectation is cas called with NO token: settle's (a wrong prefix finds no row).
+ */
+function gateClaimRows(ownerFingerprint: string): ClaimRows {
+  const saltKey = gateClaimSaltKey(ownerFingerprint);
+  const saltIs = async (token: unknown): Promise<boolean> => sameStoredRow(((await txGet<Record<string, unknown>>('settings', saltKey)) ?? null) as StoredRow, token as StoredRow);
   return {
-    async add(key, sealed) {
+    async add(key, sealed, token) {
       const row = sealed as { key?: unknown } | null;
       if (!row || row.key !== key) throw new Error('replay row: the sealed value is not for this key');
-      return txAdd('settings', row);
+      if (await commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }, { store: 'settings', key, expected: null }], [{ store: 'settings', value: row }])) return 'added';
+      return (await saltIs(token)) ? 'exists' : 'stale';
     },
     async get(key) {
       return (await txGet<Record<string, unknown>>('settings', key)) ?? null;
     },
-    async cas(key, expected, next) {
-      return commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', value: next }]);
+    async cas(key, expected, next, token) {
+      const expects: Expect[] = [{ store: 'settings', key, expected: expected as StoredRow }];
+      if (token !== undefined) expects.unshift({ store: 'settings', key: saltKey, expected: token as StoredRow }); // no token = settle's cas, the one write without the salt expectation
+      if (await commitIfUnchanged(await openDB(), expects, [{ store: 'settings', value: next }])) return 'ok';
+      return token !== undefined && !(await saltIs(token)) ? 'stale' : 'lost';
     },
     async remove(key, expected) {
       return commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', delete: key }]);
@@ -3989,7 +4001,7 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
         failing = row;
         throw new ClaimSaltCorrupt();
       }
-      return bytes;
+      return { salt: bytes, token: row }; // the token is the sealed row exactly as read: the generation of this salt
     },
     async replaceCorrupt(fresh) {
       const token = failing;
@@ -4013,6 +4025,20 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
   };
 }
 
+/** The real ports, sealer and clock of one owner's store. Exported ONLY so a test can build a SECOND store over the same database (= a second tab); nothing else calls it, and getGateClaimStore is the one registered path. */
+export function gateClaimDeps(ownerFingerprint: string, opts: { cap?: number } = {}): ClaimDeps {
+  return {
+    owner: ownerFingerprint,
+    rows: gateClaimRows(ownerFingerprint),
+    salt: gateClaimSalt(ownerFingerprint),
+    seal: (value, rowKey) => sealGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, rowKey, value),
+    open: (raw, rowKey) => openGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, raw),
+    now: () => Date.now(),
+    random: (n) => crypto.getRandomValues(new Uint8Array(n)),
+    ...(opts.cap === undefined ? {} : { cap: opts.cap }),
+  };
+}
+
 // The store AND the cap it was made with, together: the cap is one config per unlock, so a lock or a purge that drops the entry drops the cap with it (no second map to keep in step).
 const _gateClaimStores = new Map<string, { store: GateClaimStore; cap: number }>();
 
@@ -4025,16 +4051,7 @@ export function getGateClaimStore(ownerFingerprint: string, opts: { cap?: number
     }
     return held.store;
   }
-  const store = createGateClaimStore({
-    owner: ownerFingerprint,
-    rows: gateClaimRows(),
-    salt: gateClaimSalt(ownerFingerprint),
-    seal: (value, rowKey) => sealGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, rowKey, value),
-    open: (raw, rowKey) => openGateClaimRow(gateClaimRecordId(rowKey), ownerFingerprint, raw),
-    now: () => Date.now(),
-    random: (n) => crypto.getRandomValues(new Uint8Array(n)),
-    ...(opts.cap === undefined ? {} : { cap: opts.cap }),
-  });
+  const store = createGateClaimStore(gateClaimDeps(ownerFingerprint, opts));
   _gateClaimStores.set(ownerFingerprint, { store, cap: opts.cap ?? CLAIM_CAP });
   return store;
 }
