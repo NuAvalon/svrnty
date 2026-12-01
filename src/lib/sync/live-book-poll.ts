@@ -49,6 +49,7 @@ import {
   alreadyAccepted,
   type ContactRecord,
   type IssuedCodeMap,
+  getGateClaimStore,
 } from '@/lib/identity/client-store';
 import { resolveHybrid, type HybridSecretsSource, type LivingBookHybridSecrets } from '@/lib/crypto/living-book-sleeve';
 import { deriveOwnerHybridSecretsFromKey } from '@/lib/crypto/living-book-receive';
@@ -617,7 +618,7 @@ export async function buildConsumeDeps(
   // v2: ONE gate session for THIS cycle (it holds the per-envelope decisions and the accepted bodies, so it never outlives the cycle); the pass book is
   // read fresh for every new envelope and THROWS when locked or unreadable (a fault, never an empty book); the replay store belongs to the poller.
   const gate: GateSession | undefined = opts.v2
-    ? createGateSession({ mailboxId: opts.v2.own.mailboxId, config: opts.v2.gate, book: () => listLiveGatePasses(fingerprint), dedupe: opts.v2.state.dedupe })
+    ? createGateSession({ mailboxId: opts.v2.own.mailboxId, config: opts.v2.gate, book: () => listLiveGatePasses(fingerprint), ...(opts.v2.state.persisted ? { persisted: getGateClaimStore(fingerprint) } : { dedupe: opts.v2.state.dedupe }) })
     : undefined;
   return {
     owner,
@@ -677,12 +678,14 @@ export function worseStatus(a: PollOnceStatus, b: PollOnceStatus): PollOnceStatu
 }
 
 /** The consume side's view of one v2 cycle: the own mailbox's id and signers, the gate session's verdicts and counts, the poller's attribution book. */
-export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts'>, attribution: AttributionBook): ConsumeV2 {
+export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts' | 'bind' | 'settle'>, attribution: AttributionBook): ConsumeV2 {
   return {
     mailboxId: own.mailboxId,
     signPoll: (now) => own.signPoll(now),
     signAck: (ids, now) => own.signAck(ids, now),
     verdictOf: (blob) => session.verdictOf(blob),
+    bind: (blob, env) => session.bind(blob, env),
+    settle: (blob) => session.settle(blob),
     takeCounts: () => session.takeCounts(),
     attribution,
   };
@@ -692,10 +695,14 @@ export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | '
 export interface V2PollerState {
   attribution: AttributionBook;
   dedupe: ReturnType<typeof createGateReplayStore>;
+  /** The gate claims through the persisted, sealed replay store (getGateClaimStore) instead of `dedupe`. OFF unless asked; nothing in the app asks while the live flag is false. */
+  persisted: boolean;
+  /** The once-per-unlock orphan sweep has run (re-armed by a session lock). */
+  swept: boolean;
 }
 const v2PollerStates = new Set<V2PollerState>();
-export function createV2PollerState(): V2PollerState {
-  const state: V2PollerState = { attribution: createAttributionBook(), dedupe: createGateReplayStore() };
+export function createV2PollerState(opts: { persisted?: boolean } = {}): V2PollerState {
+  const state: V2PollerState = { attribution: createAttributionBook(), dedupe: createGateReplayStore(), persisted: opts.persisted === true, swept: false };
   v2PollerStates.add(state);
   return state;
 }
@@ -706,8 +713,21 @@ onSessionLock(() => {
   for (const st of v2PollerStates) {
     st.attribution = createAttributionBook(); // identity A's replay claims and throw counts must never reach identity B's cycles
     st.dedupe = createGateReplayStore();
+    st.swept = false; // the once-per-unlock sweep runs again after the next unlock
   }
 });
+
+/**
+ * The orphan sweep's trigger, FIRE-AND-FORGET and CAUGHT: once per unlock (the first cycle after it) and again after a cycle in which the store reset a damaged salt ('store-reset'). The sweep is never awaited, so
+ * its failure (a stale salt, a locked store, an IndexedDB fault) must not become an unhandled rejection, and it never changes the cycle's status. A null store (not persisted) does nothing.
+ */
+export function sweepAfterCycle(state: Pick<V2PollerState, 'swept'>, store: { takeCounts(): Record<string, number>; sweepOrphans(): Promise<unknown> } | null): void {
+  if (!store) return;
+  const reset = (store.takeCounts()['store-reset'] ?? 0) > 0;
+  if (state.swept && !reset) return;
+  state.swept = true;
+  void store.sweepOrphans().catch(() => undefined);
+}
 
 /** TESTS ONLY: the v2 builder with a chosen live flag. No shipped file other than this one references it. */
 export async function _buildConsumeDepsV2WithForTests(
@@ -850,6 +870,7 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
         if (!built) return null;
         try {
           const summary = await consumeInboundContactUpdates(built);
+          if (state.persisted) sweepAfterCycle(state, getGateClaimStore(built.owner.fingerprint));
           return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, rejected: summary.rejected };
         } finally {
           built.owner.cycle?.drop(); // zeroes the own mailbox's secrets with the cycle

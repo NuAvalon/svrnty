@@ -484,10 +484,10 @@ test('G30 one store whose unload THROWS leaves neither the others loaded nor the
   assert.equal(await getGateClaimStore(oB).claim(args('env-b3')), 'busy', 'and b\'s claim survived the lock on disk');
 });
 
-test('G16 dark: the store module has ONE shipped importer (client-store.ts) and getGateClaimStore / purgeGateClaims have no shipped caller but the re-key handler (slice RS-3 wires the session)', () => {
+test('G16 dark: the store module has ONE shipped importer (client-store.ts); getGateClaimStore has ONE shipped caller, the v2 poll (behind state.persisted, with the live flag a constant false), and purgeGateClaims none but the re-key handler', () => {
   const files = shipped();
   assert.deepEqual(files.filter((f) => f !== 'src/lib/sync/gate-claim-store.ts' && /gate-claim-store/.test(read(f))), ['src/lib/identity/client-store.ts']);
-  assert.deepEqual(files.filter((f) => f !== 'src/lib/identity/client-store.ts' && /\bgetGateClaimStore\b/.test(read(f))), [], 'no shipped caller of getGateClaimStore');
+  assert.deepEqual(files.filter((f) => f !== 'src/lib/identity/client-store.ts' && /\bgetGateClaimStore\b/.test(read(f))), ['src/lib/sync/live-book-poll.ts'], 'the v2 poll is the ONE shipped caller of getGateClaimStore (the wiring slice); nothing else');
   assert.deepEqual(files.filter((f) => f !== 'src/lib/identity/client-store.ts' && /\bgateClaimSalt\b|\bcommitIfRangeEmpty\b/.test(read(f))), [], 'the exported test seams have no shipped caller');
   assert.deepEqual(files.filter((f) => f !== 'src/lib/identity/client-store.ts' && /\bpurgeGateClaims\b/.test(read(f))), ['src/components/SoverentityFrontend.tsx']);
 });

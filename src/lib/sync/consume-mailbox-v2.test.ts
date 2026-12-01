@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKey, readKey } from 'openpgp';
 import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
-import { consumeInboundContactUpdates, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type DeadLetterSink, type NoteResponseSeam } from './consume-mailbox';
+import { consumeInboundContactUpdates, envelopeDedupeKey, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type DeadLetterSink, type NoteResponseSeam } from './consume-mailbox';
 import { createAttributionBook, type AttributionBook } from './attribution-book';
 import type { DeadLetterRow } from './dead-letter';
 
@@ -34,7 +34,7 @@ const HYBRID = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/AES-2
 const POLICY_REASONS = ['not-hybrid', 'not-opened', 'no-frame', 'short-frame', 'bad-version', 'bad-epoch', 'unknown-pass', 'no-match', 'duplicate'];
 const FAULT_CAUSES = ['book', 'dedupe', 'opener', 'gate', 'clock'] as const;
 
-type Ev = { t: 'record'; id: string; row: DeadLetterRow } | { t: 'clear'; id: string } | { t: 'ack'; ids: string[]; mailbox: string; header: string | null };
+type Ev = { t: 'record'; id: string; row: DeadLetterRow } | { t: 'clear'; id: string } | { t: 'ack'; ids: string[]; mailbox: string; header: string | null } | { t: 'settle'; blob: string };
 interface PollCall { url: string; header: string | null }
 
 /** A relay + a sink sharing ONE ordered event log. Records which mailbox and which header each request used. */
@@ -506,4 +506,90 @@ test('V2-11 dark: consume-mailbox.ts and attribution-book.ts do NOT import the v
     const code = readFileSync(join(REPO, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
     assert.doesNotMatch(code, /mailbox-v2-transport/, f);
   }
+});
+
+// ---- the persisted replay claim, consume side: bind(blob, env) BEFORE the verdict, settle AFTER the durable apply and BEFORE the ack ----------------------------------------------------------------
+// The browser has no C1 chunk, so the env is NOT keyOf(): consume derives the applied-envelope id itself (envelopeDedupeKey is pure). A settle that FAILS leaves the id unacked.
+
+function fakeV2P(verdict: (blob: string) => ConsumeV2Verdict | null, log: Ev[], opts: { settleFails?: (blob: string) => boolean } = {}) {
+  const order: string[] = [];
+  const bound = new Map<string, string>();
+  const base = fakeV2((b) => {
+    order.push(`verdict:${b}`);
+    return verdict(b);
+  });
+  const v2 = {
+    ...base.v2,
+    bind: (blob: string, env: string): void => {
+      order.push(`bind:${blob}`);
+      bound.set(blob, env);
+    },
+    settle: async (blob: string): Promise<void> => {
+      if (opts.settleFails?.(blob)) throw new Error('idb is down');
+      log.push({ t: 'settle', blob });
+    },
+  } as ConsumeV2;
+  return { v2, order, bound };
+}
+const RELAY = 'http://relay.test/api/relay';
+
+test('V2-W1 bind: every listed envelope is bound to its applied-envelope id BEFORE the verdict is asked; an envelope whose id or blob is not a string is never bound (the session then fails closed)', async () => {
+  const envs = [E('id-a', 'blob-a'), E('id-b', 'blob-b'), { envelope_id: 123 as unknown as string, blob: 'blob-c' }];
+  const w = world(envs);
+  const f = fakeV2P(() => accepted, w.events);
+  await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(['blob-a', 'blob-b', 'blob-c']) }));
+  for (const e of [envs[0], envs[1]]) {
+    assert.equal(f.bound.get(e.blob), envelopeDedupeKey(RELAY, V2ID, e.envelope_id, e.blob), `${e.blob} carries the applied-envelope id of (relay, v2 mailbox, relay id, blob)`);
+    assert.ok(f.order.indexOf(`bind:${e.blob}`) !== -1 && f.order.indexOf(`bind:${e.blob}`) < f.order.indexOf(`verdict:${e.blob}`), `${e.blob}: bound before its verdict`);
+  }
+  assert.equal(f.bound.has('blob-c'), false, 'a non-string relay id is never bound');
+});
+
+test('V2-W2 settle: a gate-accepted envelope is settled AFTER its apply and BEFORE its ack (the final partial chunk), and a blob is settled at most once', async () => {
+  const envs = [E('id-a', 'blob-a')];
+  const w = world(envs);
+  const f = fakeV2P(() => accepted, w.events);
+  const s = await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(['blob-a']) }));
+  const iSettle = w.events.findIndex((e) => e.t === 'settle');
+  const iAck = w.events.findIndex((e) => e.t === 'ack');
+  assert.ok(iSettle !== -1 && iAck !== -1 && iSettle < iAck, `the settle comes before the ack: ${JSON.stringify(w.events.map((e) => e.t))}`);
+  assert.equal(w.events.filter((e) => e.t === 'settle').length, 1);
+  assert.equal(s.acked, 1);
+});
+
+test('V2-W3 settle on the CHUNKED path too: 25 accepted envelopes, every chunk is acked only after the settles of ITS ids', async () => {
+  const envs = Array.from({ length: 25 }, (_, i) => E(`id-${i}`, `blob-${i}`));
+  const w = world(envs);
+  const f = fakeV2P(() => accepted, w.events);
+  const s = await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(envs.map((e) => e.blob)) }));
+  assert.equal(s.acked, 25);
+  const settledBefore = new Set<string>();
+  for (const e of w.events) {
+    if (e.t === 'settle') settledBefore.add(e.blob);
+    if (e.t === 'ack') for (const id of e.ids) assert.ok(settledBefore.has(`blob-${id.slice('id-'.length)}`), `${id} was settled before the ack that names it`);
+  }
+});
+
+test('V2-W4 a settle that FAILS leaves THAT id unacked (held, retried), the others are acked; it is never swallowed into an ack', async () => {
+  const envs = [E('id-a', 'blob-a'), E('id-b', 'blob-b'), E('id-c', 'blob-c')];
+  const w = world(envs);
+  const f = fakeV2P(() => accepted, w.events, { settleFails: (b) => b === 'blob-b' });
+  const s = await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(envs.map((e) => e.blob)) }));
+  assert.deepEqual([...acked(w.events)].sort(), ['id-a', 'id-c'], 'only the settled ids are acked');
+  assert.equal(s.acked, 2);
+  assert.ok(s.unrecorded >= 1, 'the one that could not be settled is counted as left on the relay');
+  assert.equal(recorded(w.events).length, 0, 'and it is not turned into a loss row');
+});
+
+test('V2-W5 when EVERY settle fails nothing is acked; a fault envelope (never decided) is never settled; with no settle member on the seam the cycle is exactly what it was', async () => {
+  const envs = [E('id-a', 'blob-a'), E('id-f', 'blob-f')];
+  const w = world(envs);
+  const f = fakeV2P((b) => (b === 'blob-f' ? fault('dedupe') : accepted), w.events, { settleFails: () => true });
+  const s = await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(['blob-a']) }));
+  assert.deepEqual(acked(w.events), [], 'nothing acked: the accepted one failed its settle, the fault one is held');
+  assert.equal(s.acked, 0);
+  const w2 = world([E('id-a', 'blob-a')]);
+  const plain = fakeV2(() => accepted);
+  const s2 = await consumeInboundContactUpdates(deps({ v2: plain.v2, fetchImpl: w2.fetchImpl, deadLetter: w2.sink, note: acceptsNotes(['blob-a']) }));
+  assert.equal(s2.acked, 1, 'a seam without bind/settle behaves as before');
 });

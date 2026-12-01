@@ -15,11 +15,14 @@ import type { NoteWireV0 } from '@/lib/messaging/types';
 import { sealNoteClassicalFixture } from '@/lib/messaging/seal-classical-fixture';
 import { initSessionKey, lockSession, storeMailboxAuthRoot } from '@/lib/identity/client-store';
 import { mailboxRootFromMasterSecret } from '@/lib/crypto/mailbox-auth-seed';
-import { randomBytes } from '@noble/hashes/utils.js';
+import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { __resetPollStatusForTest, getPollRefusedReport, REFUSED_POLLS_BEFORE_NOTICE } from '@/lib/notes/poll-status-events';
-import type { ConsumeDeps, ConsumeV2, ConsumeV2Verdict, NoteResponseSeam } from './consume-mailbox';
+import { consumeInboundContactUpdates, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type NoteResponseSeam } from './consume-mailbox';
+import { ClaimSaltStale, type ClaimAnswer } from './gate-claim-store';
+import { buildGatedPlaintext } from '@/lib/crypto/gate-frame';
+import { deriveMailboxIdV2, generateMailboxAuthKeypair } from '@/lib/relay/mailbox-auth-v2';
 import { createAttributionBook } from './attribution-book';
-import { createGateReplayStore, deriveOwnMailboxV2, _secretBuffersForTests, type GateSession, type V2GateConfig } from './mailbox-v2-transport';
+import { isMailboxV2Live, createGateReplayStore, deriveOwnMailboxV2, _secretBuffersForTests, _createGateSessionWithClockForTests, type GateSession, type V2GateConfig } from './mailbox-v2-transport';
 import { makeUnlockCycle, type UnlockCycle } from '@/lib/crypto/unlock-cycle';
 import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
 import type { EnvelopeOpener } from './hybrid-dual-read';
@@ -34,6 +37,7 @@ import {
   toConsumeV2,
   createV2PollerState,
   releaseV2PollerState,
+  sweepAfterCycle,
   buildConsumeDepsV2,
   _buildConsumeDepsV2WithForTests,
   pollLiveBookOnce,
@@ -80,6 +84,8 @@ function fakeGate(opener: EnvelopeOpener = async () => null) {
       return opener;
     },
     verdictOf: () => null,
+    bind: () => undefined,
+    settle: async () => undefined,
     takeCounts: () => ({}),
   };
   return { gate, calls };
@@ -611,4 +617,130 @@ test('B13 headless NEVER gets a v2 cycle: headless-client.ts sets no deps.v2 and
   const code = noComments(readFileSync(join(REPO, 'src/lib/headless/headless-client.ts'), 'utf8'));
   assert.doesNotMatch(code, /\bv2\s*:/);
   assert.doesNotMatch(code, /mailbox-v2-transport|buildConsumeDepsV2|attribution-book|live-book-poll/);
+});
+
+// ---- the persisted replay store behind the v2 poller, still dark: the flag is a constant false and nothing in the app asks for it ----------------------------------------------------------------------
+
+test('W1 the persisted store is OFF unless asked: a poller state is in-memory by default, and the builder gives the gate EXACTLY ONE store (persisted only behind state.persisted); the live flag is untouched', () => {
+  const plain = createV2PollerState();
+  assert.equal((plain as { persisted?: boolean }).persisted === true, false, 'in-memory by default');
+  const asked = createV2PollerState({ persisted: true } as never);
+  assert.equal((asked as { persisted?: boolean }).persisted, true);
+  releaseV2PollerState(plain);
+  releaseV2PollerState(asked);
+  const src = noComments(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'));
+  assert.match(src, /opts\.v2\.state\.persisted \? \{ persisted: getGateClaimStore\(fingerprint\) \} : \{ dedupe: opts\.v2\.state\.dedupe \}/, 'one store or the other, never both');
+  assert.equal((src.match(/getGateClaimStore\(/g) ?? []).length, 2, 'the registry is reached in two places only: the gate session and the sweep after a cycle');
+  assert.equal(isMailboxV2Live(), false, 'the live flag is still a constant false');
+});
+
+test('W2 the sweep trigger: once per unlock (the first cycle after it), again after a store-reset, never otherwise; fire-and-forget and CAUGHT (a rejecting sweep is no unhandled rejection); a session lock re-arms it', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown): void => { unhandled.push(e); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const state = createV2PollerState({ persisted: true } as never);
+    let sweeps = 0;
+    let counts: Record<string, number> = {};
+    let mode: 'ok' | 'stale' | 'locked' = 'ok';
+    const store = {
+      takeCounts: () => { const c = counts; counts = {}; return c; },
+      sweepOrphans: async () => { sweeps++; if (mode === 'stale') throw new ClaimSaltStale(); if (mode === 'locked') throw new Error('the replay store is locked'); return { removed: 0, more: false }; },
+    };
+    sweepAfterCycle(state, store);
+    assert.equal(sweeps, 1, 'the first cycle after an unlock sweeps');
+    sweepAfterCycle(state, store);
+    assert.equal(sweeps, 1, 'a quiet second cycle does not');
+    counts = { 'store-reset': 1 };
+    sweepAfterCycle(state, store);
+    assert.equal(sweeps, 2, 'a store-reset in the cycle sweeps again');
+    counts = { 'salt-stale': 3 };
+    sweepAfterCycle(state, store);
+    assert.equal(sweeps, 2, 'other counts do not');
+    mode = 'stale';
+    counts = { 'store-reset': 1 };
+    sweepAfterCycle(state, store);
+    mode = 'locked';
+    counts = { 'store-reset': 1 };
+    sweepAfterCycle(state, store);
+    assert.equal(sweeps, 4);
+    sweepAfterCycle(state, null); // no store (not persisted): nothing to do, nothing thrown
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.deepEqual(unhandled, [], 'a stale or locked sweep that nobody awaited is CAUGHT');
+    lockSession();
+    mode = 'ok';
+    sweepAfterCycle(state, store);
+    assert.equal(sweeps, 5, 'a session lock re-arms the once-per-unlock sweep');
+    releaseV2PollerState(state);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('W3 source pin: the v2 cycle sweeps only for a persisted state, only AFTER its consume, and never awaits the sweep', () => {
+  const src = noComments(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'));
+  const a = src.indexOf('async function runV2Cycle');
+  assert.ok(a > 0);
+  const body = src.slice(a, src.indexOf('\n}\n', a));
+  const iConsume = body.indexOf('consumeInboundContactUpdates(built)');
+  const iSweep = body.indexOf('sweepAfterCycle(');
+  assert.ok(iConsume > 0 && iSweep > iConsume, 'the sweep comes after the consume');
+  assert.match(body, /if \(state\.persisted\) sweepAfterCycle\(state, /, 'and only for a persisted state');
+  assert.doesNotMatch(body, /await sweepAfterCycle/, 'and it is not awaited');
+});
+
+test('W4 ClaimSaltStale through the REAL gate session, toConsumeV2 and the consume loop: the envelope is HELD (a fault), NOT acked, RETRIED next cycle; the retry wins once and is settled BEFORE it is acked', async () => {
+  const MBX = deriveMailboxIdV2(generateMailboxAuthKeypair());
+  const passId = randomBytes(16);
+  const pass = randomBytes(32);
+  const pkg = { v: 1, alg: 'x', mailbox_fp: 'a'.repeat(64), epk: 'epk-w4', kem_ct: 'AA', nonce: 'n-w4', ct: 'AA' };
+  const blob = JSON.stringify(pkg);
+  const frame = buildGatedPlaintext(pass, passId, MBX, 100, randomBytes(16), new TextEncoder().encode('hello'));
+  const log: string[] = [];
+  const answers: Array<ClaimAnswer | Error> = [new ClaimSaltStale(), 'won'];
+  const persisted = {
+    claim: async (): Promise<ClaimAnswer> => { const a = answers.shift()!; if (a instanceof Error) throw a; log.push('claim'); return a; },
+    settle: async (): Promise<void> => { log.push('settle'); },
+  };
+  const acks: string[][] = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    if (String(url).includes('/queue')) return new Response(JSON.stringify([{ envelope_id: 'id-w4', blob }]), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (String(url).includes('/ack')) { const ids = (JSON.parse(String(init?.body ?? '{}')) as { envelope_ids: string[] }).envelope_ids; acks.push(ids); log.push('ack'); return new Response(JSON.stringify({ deleted: ids.length }), { status: 200 }); }
+    return new Response('nf', { status: 404 });
+  }) as unknown as typeof fetch;
+  const cycle = async () => {
+    const session = _createGateSessionWithClockForTests({ mailboxId: MBX, config: { epochMs: 1000, envelopeTtlMs: 3000 }, book: async () => [{ passId: bytesToHex(passId), pass }], persisted } as never, () => 100_500);
+    const v2 = toConsumeV2({ mailboxId: MBX, signPoll: async () => ({ 'x-owner-auth-v2': 'p' }), signAck: async () => ({ 'x-owner-auth-v2': 'a' }) }, session, createAttributionBook());
+    const note: NoteResponseSeam = {
+      verify: async (b) => ((await session.wrap(async () => frame)(JSON.parse(b))) ? ({ type: NOTE_WIRE_TYPE, note_id: 'n-w4', thread_id: 't1', from_fingerprint: 'CLAIMED', sent_at: '2026-10-30T12:00:00.000Z', body: 'x', participant_kind: 'human' } as never) : null),
+      accept: async (w) => ({ note_id: w.note_id, thread_id: 't1', from_fingerprint: 'AB'.repeat(20) }) as never,
+    };
+    const deps = { owner: { fingerprint: 'F'.repeat(40), publicKeyArmored: '', privateKeyArmored: 'not a key', passphrase: 'x' }, decrypt: async () => null, store: { lookup: async () => null, persist: async () => {} }, relayBase: 'http://relay.test/api/relay', now: () => '2026-10-30T12:00:00.000Z', v2, note, fetchImpl } as unknown as ConsumeDeps;
+    return consumeInboundContactUpdates(deps);
+  };
+  const s1 = await cycle();
+  assert.deepEqual(acks, [], 'a stale claim: nothing acked');
+  assert.equal(s1.acked, 0);
+  assert.deepEqual(s1.gateFaults, { dedupe: 1 }, 'counted as a held fault, not a refusal');
+  const s2 = await cycle();
+  assert.deepEqual(acks, [['id-w4']], 'the retry is acked');
+  assert.deepEqual(log, ['claim', 'settle', 'ack'], 'claim, then settle, THEN the ack');
+  assert.equal(s2.acked, 1);
+});
+
+test('W5 a sweep that NEVER settles holds nothing: the trigger returns at once with nothing to wait on, the sweep WAS started, awaiting the call itself finishes, and the trigger stays spent (a stalled sweep cannot stall a cycle\'s acks or its return)', async () => {
+  const state = createV2PollerState({ persisted: true } as never);
+  let started = 0;
+  const hung = { takeCounts: () => ({}), sweepOrphans: (): Promise<unknown> => { started++; return new Promise<never>(() => {}); } };
+  const returned = sweepAfterCycle(state, hung) as unknown;
+  assert.equal(started, 1, 'the sweep was started');
+  assert.equal(returned, undefined, 'and the trigger hands back nothing to wait on (not a promise)');
+  // The behavioural form of "the cycle never waits for the sweep": even a caller that AWAITED the trigger (the mutant that makes it async and awaits the sweep) must get its answer while the sweep is still hung.
+  const again = createV2PollerState({ persisted: true } as never);
+  await within(Promise.resolve(sweepAfterCycle(again, hung) as unknown), 'awaiting the trigger waited for a sweep that never settles', 500);
+  assert.equal(started, 2, 'the second state started its own sweep');
+  sweepAfterCycle(state, hung);
+  assert.equal(started, 2, 'and a spent trigger does not start another while the first still hangs');
+  assert.equal(state.swept, true);
 });

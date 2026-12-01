@@ -21,9 +21,10 @@ import { mailboxRootFromMasterSecret, deriveMailboxAuthKeypairV2 } from '@/lib/c
 import { deriveMailboxIdV2, isMailboxIdV2, generateMailboxAuthKeypair, OWNER_AUTH_V2_HEADER } from '@/lib/relay/mailbox-auth-v2';
 import { resetOwnerReplayCache } from '@/lib/relay/owner-replay-cache';
 import { resetMailboxStore } from '@/lib/relay/mailbox-store';
-import { buildGatedPlaintext } from '@/lib/crypto/gate-frame';
+import { buildGatedPlaintext, type GateDedupeStore } from '@/lib/crypto/gate-frame';
 import type { EnvelopeOpener } from './hybrid-dual-read';
-import { ClaimSaltStale } from './gate-claim-store';
+import { ClaimSaltStale, type ClaimAnswer, type ClaimArgs, type SettleArgs } from './gate-claim-store';
+import { getGateClaimStore } from '@/lib/identity/client-store';
 import {
   isMailboxV2Live,
   deriveOwnMailboxV2,
@@ -469,4 +470,184 @@ test('V5 the test hooks of this module (_secretBuffersForTests, _createGateSessi
   assert.deepEqual(hits([['planted/shipped.ts', 'import { _deriveOwnMailboxV2WithForTests } from "x";']], re, () => false), ['planted/shipped.ts'], 'control: a shipped file that names a hook IS found');
   assert.deepEqual(hits([['planted/b.ts', 'x(_buildConsumeDepsV2WithForTests)']], reBuilder, () => false), ['planted/b.ts'], 'control: the builder hook is found too');
   assert.deepEqual(hits([['planted/commented.ts', '// _secretBuffersForTests is for tests']], re, () => false), [], 'control: a comment is not a reference');
+});
+
+// ---- the PERSISTED replay store behind the gate: decideGated is untouched; its last check is the replay claim, so the session hands it a RECORDING dedupe (one per envelope, a tentative yes) and,
+// only when the gate then ACCEPTS, awaits the persisted claim and maps it. The env of a claim is the applied-envelope id, bound by the consume side per blob: with none bound the session fails CLOSED.
+
+type PClaim = Parameters<NonNullable<Parameters<typeof _createGateSessionWithClockForTests>[0]['persisted']>['claim']>[0];
+function fakePersisted(answer: ClaimAnswer | Error = 'won') {
+  const claims: ClaimArgs[] = [];
+  const settles: SettleArgs[] = [];
+  let settleFails = false;
+  return {
+    claims,
+    settles,
+    failSettle: (on: boolean) => { settleFails = on; },
+    claim: async (a: PClaim): Promise<ClaimAnswer> => { claims.push(a as ClaimArgs); if (answer instanceof Error) throw answer; return answer; },
+    settle: async (a: SettleArgs): Promise<void> => { if (settleFails) throw new Error('idb is down'); settles.push(a); },
+  };
+}
+const psession = (p: ReturnType<typeof fakePersisted>, b = book()) => _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: b, persisted: p } as never, () => NOW_MS);
+const envFor = (i: number): string => `${'e'.repeat(63)}${i.toString(16)}.${'0'.repeat(63)}${i.toString(16)}`;
+const bound = (s: ReturnType<typeof psession>, p: ReturnType<typeof pkg>, i = 1): void => (s as unknown as { bind(blob: string, env: string): void }).bind(blobOf(p), envFor(i));
+
+test('E1 persisted: a claim WON is accepted and returns the BODY; the persisted claim gets the pass id, the message nonce, the bound env and the SAME epochs the in-memory store is asked for', async () => {
+  const seen: Array<[string, number, number]> = [];
+  const spy = { claim: (k: string, n: number, u: number): boolean => { seen.push([k, n, u]); return true; } };
+  const nonce = randomBytes(16);
+  const f = frame('hello', 100, nonce);
+  assert.equal(decode(await session(book(), spy).wrap(opens(f))(pkg())), 'hello'); // what the gate asks of the in-memory store
+  const pf = fakePersisted('won');
+  const s = psession(pf);
+  const p = pkg();
+  bound(s, p);
+  assert.equal(decode(await s.wrap(opens(f))(p)), 'hello');
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'accepted' });
+  assert.equal(pf.claims.length, 1);
+  const c = pf.claims[0];
+  assert.deepEqual([bytesToHex(c.passId), bytesToHex(c.nonce)], [bytesToHex(PASS_ID), bytesToHex(nonce)]);
+  assert.equal(c.env, envFor(1));
+  assert.deepEqual([`${bytesToHex(c.passId)}.${bytesToHex(c.nonce)}`, c.nowEpoch, c.keepUntilEpoch], seen[0], 'the key and the epochs are exactly what the gate asks of the in-memory store');
+});
+
+test('E2 persisted: a DUPLICATE is a policy drop (acked, counted), exactly as the in-memory store; BUSY and a THROWN claim (a stale salt, a locked store) are FAULTS: held, not acked, never a refusal', async () => {
+  for (const [answer, expected] of [['duplicate', { kind: 'policy', reason: 'duplicate' }], ['busy', { kind: 'fault', cause: 'dedupe' }], [new ClaimSaltStale(), { kind: 'fault', cause: 'dedupe' }], [new Error('the replay store is locked'), { kind: 'fault', cause: 'dedupe' }]] as const) {
+    const s = psession(fakePersisted(answer as ClaimAnswer | Error));
+    const p = pkg();
+    bound(s, p);
+    assert.equal(await s.wrap(opens(frame('x')))(p), null, String(answer));
+    assert.deepEqual(s.verdictOf(blobOf(p)), expected, String(answer));
+  }
+});
+
+test('E3 persisted: with NO env bound the session fails CLOSED (a fault, the persisted claim is never asked): it never invents an env', async () => {
+  const pf = fakePersisted('won');
+  const s = psession(pf);
+  const p = pkg();
+  assert.equal(await s.wrap(opens(frame('x')))(p), null);
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'fault', cause: 'gate' });
+  assert.equal(pf.claims.length, 0);
+});
+
+test('E4 persisted: ONE recording dedupe PER ENVELOPE: two different envelopes in one cycle reach the persisted claim with two different keys, and an envelope the gate refuses never reaches it', async () => {
+  const pf = fakePersisted('won');
+  const s = psession(pf);
+  const [p1, p2, p3] = [pkg(), pkg(), pkg()];
+  bound(s, p1, 1); bound(s, p2, 2); bound(s, p3, 3);
+  const n1 = randomBytes(16);
+  const n2 = randomBytes(16);
+  assert.equal(decode(await s.wrap(opens(frame('a', 100, n1)))(p1)), 'a');
+  assert.equal(decode(await s.wrap(opens(frame('b', 100, n2)))(p2)), 'b');
+  assert.equal(await s.wrap(opens(frame('old', 50)))(p3), null, 'an envelope outside the epoch window is refused by the gate');
+  assert.equal(pf.claims.length, 2, 'the refused envelope never reached the persisted claim');
+  assert.notEqual(bytesToHex(pf.claims[0].nonce), bytesToHex(pf.claims[1].nonce));
+  assert.deepEqual([pf.claims[0].env, pf.claims[1].env], [envFor(1), envFor(2)], 'each envelope carried its OWN env');
+});
+
+test('E5 persisted: settle(blob) settles ONLY what this session claimed, once, with the claim\'s own pass id, nonce, env and epoch; a settle that FAILS rejects (the caller must not ack)', async () => {
+  const pf = fakePersisted('won');
+  const s = psession(pf);
+  const g = s as unknown as { settle(blob: string): Promise<void> };
+  const p = pkg();
+  const other = pkg();
+  bound(s, p);
+  await s.wrap(opens(frame('x')))(p);
+  await g.settle(blobOf(other)); // never claimed here
+  assert.equal(pf.settles.length, 0, 'a blob this session did not claim is not settled');
+  await g.settle(blobOf(p));
+  assert.equal(pf.settles.length, 1);
+  assert.deepEqual([bytesToHex(pf.settles[0].passId), bytesToHex(pf.settles[0].nonce), pf.settles[0].env, pf.settles[0].nowEpoch], [bytesToHex(pf.claims[0].passId), bytesToHex(pf.claims[0].nonce), pf.claims[0].env, pf.claims[0].nowEpoch]);
+  await g.settle(blobOf(p));
+  assert.equal(pf.settles.length, 1, 'a second settle of the same blob is a no-op');
+  const q = pkg();
+  bound(s, q, 2);
+  await s.wrap(opens(frame('y')))(q);
+  pf.failSettle(true);
+  await assert.rejects(g.settle(blobOf(q)), /idb is down/, 'a failing settle is not swallowed');
+});
+
+test('E6 persisted: the in-memory path is what it was: no persisted store means the sync dedupe decides, bind and settle are no-ops, and a session needs exactly ONE of the two', async () => {
+  const s = session();
+  const p = pkg();
+  (s as unknown as { bind(b: string, e: string): void }).bind(blobOf(p), envFor(1));
+  assert.equal(decode(await s.wrap(opens(frame('x')))(p)), 'x');
+  await (s as unknown as { settle(b: string): Promise<void> }).settle(blobOf(p));
+  const base = { mailboxId: MB, config: CFG, book: book() };
+  assert.throws(() => _createGateSessionWithClockForTests(base as never, () => NOW_MS), /replay store/, 'neither');
+  assert.throws(() => _createGateSessionWithClockForTests({ ...base, dedupe: createGateReplayStore(), persisted: fakePersisted() } as never, () => NOW_MS), /one|both|ambig/i, 'both');
+  assert.throws(() => _createGateSessionWithClockForTests({ ...base, persisted: { claim: 1 } } as never, () => NOW_MS), /replay store/, 'a persisted store without claim and settle');
+});
+
+test('E7 persisted, the REAL store: the same sealed frame under TWO relay ids claims ONE key: the second env is BUSY while the first row is pending and DUPLICATE once it is settled, never won', async () => {
+  await initSessionKey(PASS);
+  const fp = owner();
+  const real = getGateClaimStore(fp);
+  const nonce = randomBytes(16);
+  const f = frame('once', 100, nonce);
+  const mk = () => _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), persisted: real } as never, () => NOW_MS);
+  const [p1, p2, p3] = [pkg(), pkg(), pkg()]; // the same frame, three deposits with three relay ids
+  const s1 = mk();
+  (s1 as unknown as { bind(b: string, e: string): void }).bind(blobOf(p1), envFor(1));
+  assert.equal(decode(await s1.wrap(opens(f))(p1)), 'once', 'the first deposit wins');
+  const s2 = mk();
+  (s2 as unknown as { bind(b: string, e: string): void }).bind(blobOf(p2), envFor(2));
+  assert.equal(await s2.wrap(opens(f))(p2), null);
+  assert.deepEqual(s2.verdictOf(blobOf(p2)), { kind: 'fault', cause: 'dedupe' }, 'a re-deposit while the first row is pending is BUSY: held, not acked');
+  await (s1 as unknown as { settle(b: string): Promise<void> }).settle(blobOf(p1));
+  const s3 = mk();
+  (s3 as unknown as { bind(b: string, e: string): void }).bind(blobOf(p3), envFor(3));
+  assert.equal(await s3.wrap(opens(f))(p3), null);
+  assert.deepEqual(s3.verdictOf(blobOf(p3)), { kind: 'policy', reason: 'duplicate' }, 'once the first is settled a re-deposit is DUPLICATE: acked, never applied');
+  lockSession();
+});
+
+test('E8 persisted: two copies of the SAME blob in one session are ONE decision (the session memoises per package): ONE persisted claim, both copies get the body, ONE settle; the second copy is not BUSY against the first', async () => {
+  const pf = fakePersisted('won');
+  const s = psession(pf);
+  const p = pkg();
+  bound(s, p);
+  const open = opens(frame('twice'));
+  assert.equal(decode(await s.wrap(open)(p)), 'twice');
+  assert.equal(decode(await s.wrap(open)(p)), 'twice', 'the second copy gets the same answer');
+  assert.equal(pf.claims.length, 1, 'one persisted claim for the one package');
+  const g = s as unknown as { settle(blob: string): Promise<void> };
+  await g.settle(blobOf(p));
+  await g.settle(blobOf(p));
+  assert.equal(pf.settles.length, 1, 'and one settle');
+});
+
+test('E9 persisted: the recorded key is PARSED strictly, exactly two lower-case hex parts of 16 bytes each, else the session fails CLOSED (a gate fault: held, the persisted claim never asked); a key that does not parse is never claimed under garbage bytes', async () => {
+  const hex32 = (h: string): string => h.repeat(16);
+  // A stand-in gate that accepts and records the key it is told, so the FORMAT of the recorded key is under the test's control (the real gate's format is pinned by E1).
+  const gateWith = (key: string) => ((g: { dedupe: GateDedupeStore }) => {
+    g.dedupe.claim(key, 5, 9);
+    return { accept: true as const, passId: '', body: new Uint8Array([7]) };
+  }) as unknown as Parameters<typeof _createGateSessionWithClockForTests>[2];
+  const run = async (key: string) => {
+    const pf = fakePersisted('won');
+    const s = _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), persisted: pf } as never, () => NOW_MS, gateWith(key));
+    const p = pkg();
+    bound(s, p);
+    const out = await s.wrap(opens(frame('x')))(p);
+    return { out, pf, verdict: s.verdictOf(blobOf(p)) };
+  };
+  const ok = await run(`${hex32('ab')}.${hex32('cd')}`);
+  assert.deepEqual(ok.out && Array.from(ok.out), [7], 'control: a well-formed key is claimed');
+  assert.deepEqual([bytesToHex(ok.pf.claims[0].passId), bytesToHex(ok.pf.claims[0].nonce)], [hex32('ab'), hex32('cd')]);
+  const bad: Array<[string, string]> = [
+    ['a third part', `${hex32('ab')}.${hex32('cd')}.${hex32('ef')}`],
+    ['one part only', hex32('ab')],
+    ['an odd length', `${hex32('ab')}a.${hex32('cd')}`],
+    ['non-hex bytes', `${hex32('zz').slice(0, 32)}.${hex32('cd')}`],
+    ['upper-case hex', `${hex32('AB')}.${hex32('cd')}`],
+    ['15 bytes, not 16', `${hex32('ab').slice(0, 30)}.${hex32('cd')}`],
+    ['an empty part', `.${hex32('cd')}`],
+  ];
+  for (const [why, key] of bad) {
+    const r = await run(key);
+    assert.equal(r.out, null, why);
+    assert.deepEqual(r.verdict, { kind: 'fault', cause: 'gate' }, why);
+    assert.equal(r.pf.claims.length, 0, `${why}: the persisted claim is never asked`);
+  }
 });

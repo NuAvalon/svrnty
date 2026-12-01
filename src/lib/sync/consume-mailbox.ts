@@ -366,6 +366,13 @@ export interface ConsumeV2 {
   takeCounts(): Record<string, number>;
   /** Created ONCE per poller, outlives a cycle (the session does not). */
   readonly attribution: AttributionBook;
+  /**
+   * The persisted replay claim (optional: absent = the in-memory store, nothing to bind or settle). bind tells the session which APPLIED-ENVELOPE id (relay, mailbox, relay envelope id, blob hash) a blob
+   * has, BEFORE the verdict is asked: the claim's env. settle turns the claim pending -> done for a blob, called AFTER the envelope's apply is durable and BEFORE its ack; it REJECTS on failure, and
+   * then the id is not acked (it stays on the relay and is retried). A blob the session did not claim is a no-op.
+   */
+  bind?(blob: string, env: string): void;
+  settle?(blob: string): Promise<void>;
 }
 
 export interface ConsumeSummary {
@@ -497,9 +504,18 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // 4 KB) and this pass runs BEFORE the time budget applies, so a second derivation per envelope doubled an unbudgeted cost on a full mailbox.
   const keyByEnv = new Map<unknown, string | null>();
   const keysById = new Map<string, string[]>();
+  const blobsById = new Map<string, string[]>(); // v2 persisted claim: the blobs behind each id, so an acked id's claims can be settled
   for (const e of envelopes) {
     const k = keyOf(e);
     keyByEnv.set(e, k);
+    if (deps.v2 && (deps.v2.bind || deps.v2.settle) && typeof e?.envelope_id === 'string' && typeof e.blob === 'string') {
+      // The browser passes no chunk, so keyOf is null there: the applied-envelope id is derived here (it is pure) and reused when a chunk exists. It names the claim's env; never a relay id alone.
+      const envId = k ?? envelopeDedupeKey(relayBase, mailboxId, e.envelope_id, e.blob);
+      if (envId && deps.v2.bind) deps.v2.bind(e.blob, envId);
+      const bs = blobsById.get(e.envelope_id);
+      if (bs) bs.push(e.blob);
+      else blobsById.set(e.envelope_id, [e.blob]);
+    }
     if (k === null || typeof e.envelope_id !== 'string') continue;
     const ks = keysById.get(e.envelope_id);
     if (ks) ks.push(k);
@@ -657,8 +673,27 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     committed = snapshot();
     return true;
   };
+  // v2 persisted claim: after the apply is DURABLE (commitChunk) and BEFORE the ack, each acked id's claims go pending -> done. A settle that fails removes THAT id from the chunk: it is not acked, it stays on the
+  // relay and is retried (an ack after a failed settle would leave a pending row that a later same-env redelivery could win again).
+  const settleChunk = async (ids: string[]): Promise<void> => {
+    const settle = deps.v2?.settle;
+    if (!settle) return;
+    for (let i = 0; i < ids.length; ) {
+      try {
+        for (const blob of blobsById.get(ids[i]) ?? []) await settle(blob);
+        i++;
+      } catch (err) {
+        ids.splice(i, 1);
+        summary.unrecorded++;
+        console.error('[return-channel] could not settle a replay claim (envelope left on the relay):', err instanceof Error ? err.message : 'error');
+      }
+    }
+  };
   const commitThenAck = async (chunk: string[]) => {
-    if (await commitChunk(chunk)) await flushAckChunk(chunk);
+    if (await commitChunk(chunk)) {
+      await settleChunk(chunk);
+      if (chunk.length > 0) await flushAckChunk(chunk);
+    }
   };
 
   // THE ACK DOOR. Run inline, one envelope at a time, so #307's incremental chunked drain keeps working. Without a sink (headless) behaviour
@@ -940,6 +975,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       /* retention is housekeeping; it must not affect consume or ack (a staged row it could not write is flushed before its ack below) */
     }
   }
+  await settleChunk(toAck); // v2 persisted claim: settled before any of these is acked (empty when the commit above failed)
   while (toAck.length > 0 && !deps.owner.cycle?.ended) {
     const batch = toAck.splice(0, ACK_CHUNK);
     await flushAckChunk(batch);

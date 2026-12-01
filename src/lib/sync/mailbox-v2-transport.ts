@@ -173,25 +173,55 @@ export interface GateSession {
   verdictOf(blob: string): GateAnswer | null;
   /** Policy drops by reason since the last call (numbers only), then cleared. */
   takeCounts(): Record<string, number>;
+  /** The consume side tells the session which APPLIED-ENVELOPE id (relay, mailbox, relay envelope id, blob hash) a blob has: the persisted claim's env. With the in-memory store this is a no-op. */
+  bind(blob: string, env: string): void;
+  /** After the envelope's apply is DURABLE and before its ack: settle the persisted claim this session made for the blob (pending -> done). A blob this session did not claim is a no-op; a failure REJECTS (the caller must not ack). */
+  settle(blob: string): Promise<void>;
+}
+
+/**
+ * The persisted replay store, by SHAPE (the owner's real persisted store satisfies it; this module imports nothing of it). claim answers 'won' (this envelope owns the row now), 'duplicate' (a record holds it: ack,
+ * never apply) or 'busy' (another envelope's lease is live: not acked, retried) and THROWS on a fault (a stale salt, a locked store, a full one); settle turns a pending row into done.
+ */
+export interface PersistedReplay {
+  claim(a: { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number; keepUntilEpoch: number }): Promise<'won' | 'duplicate' | 'busy'>;
+  settle(a: { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number }): Promise<void>;
 }
 
 interface SessionArgs {
   mailboxId: string;
   config: V2GateConfig;
   book: () => Promise<readonly GateBookEntry[]>;
-  dedupe: GateDedupeStore;
+  /** EXACTLY ONE of the two replay stores: the in-memory one (every existing caller) or the persisted one. */
+  dedupe?: GateDedupeStore;
+  persisted?: PersistedReplay;
+}
+
+const hexBytes = (h: string): Uint8Array => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
+/** The key the gate hands its replay store is `<pass id hex>.<nonce hex>`, 16 bytes each. The persisted claim is made under the BYTES of those two parts, so a key of any other shape is never claimed (null): hexBytes alone turns non-hex into 0 without a word. */
+const KEY_PART = /^(?:[0-9a-f]{2}){16}$/;
+function parseRecordedKey(key: string): { passId: Uint8Array; nonce: Uint8Array } | null {
+  const parts = key.split('.');
+  if (parts.length !== 2 || !KEY_PART.test(parts[0]) || !KEY_PART.test(parts[1])) return null;
+  return { passId: hexBytes(parts[0]), nonce: hexBytes(parts[1]) };
 }
 
 type Decision = { body: Uint8Array } | { verdict: GateVerdict };
 /** A clock fault decided nothing about the envelope, so the session decides it again on the next ask. */
 const isClockFault = (d: Decision): boolean => 'verdict' in d && d.verdict.kind === 'fault' && d.verdict.cause === 'clock';
 
-function makeSession(a: SessionArgs, now: () => number): GateSession {
+function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated = decideGated): GateSession {
   if (!a || !isMailboxIdV2(a.mailboxId)) throw new Error('the gate needs a v2 mailbox id');
   const config = checkConfig(a.config);
   if (typeof a.book !== 'function') throw new Error('the gate needs the book of passes');
-  if (!a.dedupe || typeof a.dedupe.claim !== 'function') throw new Error('the gate needs a replay store');
+  const persisted = a.persisted;
+  if (persisted !== undefined) {
+    if (a.dedupe !== undefined) throw new Error('the gate takes ONE replay store: the in-memory one or the persisted one, not both');
+    if (!persisted || typeof persisted.claim !== 'function' || typeof persisted.settle !== 'function') throw new Error('the gate needs a replay store with claim and settle');
+  } else if (!a.dedupe || typeof a.dedupe.claim !== 'function') throw new Error('the gate needs a replay store');
   const memo = new Map<string, Decision>();
+  const envs = new Map<string, string>(); // the applied-envelope id the consume side bound per blob (persisted mode)
+  const claimed = new Map<string, { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number; settled: boolean }>();
   let counts: Record<string, number> = {};
   const keyOf = (pkg: { epk: string; nonce: string }): string => `${pkg.epk}.${pkg.nonce}`;
 
@@ -219,19 +249,41 @@ function makeSession(a: SessionArgs, now: () => number): GateSession {
       return { verdict: { kind: 'fault', cause: 'book' } };
     }
     let claimFailed = false;
-    const dedupe: GateDedupeStore = {
-      claim: (k, n, u) => {
-        try {
-          return a.dedupe.claim(k, n, u);
-        } catch (e) {
-          claimFailed = true;
-          throw e;
-        }
-      },
-    };
+    // ONE per envelope, created here and never shared: in persisted mode it is a tentative YES that remembers the key (the replay claim is the gate's LAST check, so a yes means every other check passed).
+    let recorded: { key: string; n: number; u: number } | null = null;
+    const dedupe: GateDedupeStore = persisted
+      ? { claim: (k, n, u) => { recorded = { key: k, n, u }; return true; } }
+      : {
+          claim: (k, n, u) => {
+            try {
+              return a.dedupe!.claim(k, n, u);
+            } catch (e) {
+              claimFailed = true;
+              throw e;
+            }
+          },
+        };
     try {
-      const r = decideGated({ plaintext: bytes, mailboxId: a.mailboxId, nowEpoch, epochMs: config.epochMs, envelopeTtlMs: config.envelopeTtlMs, book, dedupe });
-      return r.accept ? { body: r.body } : { verdict: { kind: 'policy', reason: r.reason } };
+      const r = gate({ plaintext: bytes, mailboxId: a.mailboxId, nowEpoch, epochMs: config.epochMs, envelopeTtlMs: config.envelopeTtlMs, book, dedupe });
+      if (!r.accept) return { verdict: { kind: 'policy', reason: r.reason } };
+      if (!persisted) return { body: r.body };
+      // Persisted: ONLY NOW (the gate accepted) is the persisted claim asked. No env bound = fail CLOSED, the claim is never asked.
+      const env = envs.get(keyOf(pkg));
+      const rec = recorded as { key: string; n: number; u: number } | null;
+      if (!env || !rec) return { verdict: { kind: 'fault', cause: 'gate' } };
+      const parsed = parseRecordedKey(rec.key);
+      if (!parsed) return { verdict: { kind: 'fault', cause: 'gate' } }; // the gate's key format moved: held, never claimed under garbage bytes
+      const { passId, nonce } = parsed;
+      let answer: 'won' | 'duplicate' | 'busy';
+      try {
+        answer = await persisted.claim({ passId, nonce, env, nowEpoch: rec.n, keepUntilEpoch: rec.u });
+      } catch {
+        return { verdict: { kind: 'fault', cause: 'dedupe' } }; // a stale salt, a locked store, a full one: held, retried, NOT acked
+      }
+      if (answer === 'duplicate') return { verdict: { kind: 'policy', reason: 'duplicate' } };
+      if (answer !== 'won') return { verdict: { kind: 'fault', cause: 'dedupe' } }; // busy, or anything we do not know: not acked, retried
+      claimed.set(keyOf(pkg), { passId, nonce, env, nowEpoch: rec.n, settled: false });
+      return { body: r.body };
     } catch {
       return { verdict: { kind: 'fault', cause: claimFailed ? 'dedupe' : 'gate' } };
     }
@@ -248,6 +300,18 @@ function makeSession(a: SessionArgs, now: () => number): GateSession {
         }
         return 'body' in d ? d.body : null;
       };
+    },
+    bind(blob, env) {
+      const p = asMailboxEnvelopePackage(blob);
+      if (p && typeof env === 'string' && env.length > 0) envs.set(keyOf(p), env);
+    },
+    async settle(blob) {
+      if (!persisted) return;
+      const p = asMailboxEnvelopePackage(blob);
+      const c = p ? claimed.get(keyOf(p)) : undefined;
+      if (!c || c.settled) return;
+      await persisted.settle({ passId: c.passId, nonce: c.nonce, env: c.env, nowEpoch: c.nowEpoch });
+      c.settled = true;
     },
     verdictOf(blob) {
       const pkg = asMailboxEnvelopePackage(blob);
@@ -275,6 +339,6 @@ export function createGateSession(a: SessionArgs): GateSession {
 }
 
 /** TESTS ONLY: a gate session at a chosen clock (ms). No shipped file references this. */
-export function _createGateSessionWithClockForTests(a: SessionArgs, now: () => number): GateSession {
-  return makeSession(a, now);
+export function _createGateSessionWithClockForTests(a: SessionArgs, now: () => number, gate?: typeof decideGated): GateSession {
+  return makeSession(a, now, gate);
 }
