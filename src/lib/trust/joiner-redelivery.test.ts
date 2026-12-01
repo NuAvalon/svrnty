@@ -158,12 +158,10 @@ test('S3 (d) a FORGED claim on that accepted pair (a wrong key, then a bad signa
   }
 });
 
-test('S4 the paths that must NOT change: a NEW joiner on an outstanding code is a PendingJoiner; a code spent by SOMEONE ELSE, an expired code with nobody accepted, and a code never issued are all null', async () => {
+test('S4 the paths that must NOT change: a NEW joiner on an outstanding code is a PendingJoiner, and a code this owner never issued (no row at all) is still null: the generic path', async () => {
   const fresh = await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 1 })).verify(await replyClaimingBob());
   assert.equal(isPendingJoiner(fresh), true, 'a new joiner on an outstanding code with room');
-  assert.equal(await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyClaimingBob()), null, 'spent by carol, bob not accepted');
-  assert.equal(await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob()), null, 'expired, nobody accepted');
-  assert.equal(await seamFor({}).verify(await replyClaimingBob()), null, 'a code this owner never issued');
+  assert.equal(await seamFor({}).verify(await replyClaimingBob()), null, 'a code this owner never issued: UNKNOWN, the generic path, unchanged');
 });
 
 test('S5 the shipped oracle reads, never writes: after every case above the codes map is byte-unchanged', async () => {
@@ -174,4 +172,22 @@ test('S5 the shipped oracle reads, never writes: after every case above the code
   await seam.verify(await replyWithWrongKey());
   await seam.verify(await replyClaimingBob(carol));
   assert.equal(JSON.stringify(codes), before, 'a duplicate, a forgery and a failed check write nothing to the issued codes');
+});
+
+test('R7 an oracle that says SPENT (the code exists but is used up or past its window) is classed RIGHT AFTER the oracle, naming only the code, for a genuine reply AND a forged one: no fingerprint check and no signature work for a replay of a spent link', async () => {
+  for (const [why, blob] of [['a genuine reply', await replyClaimingBob()], ['a forged one (wrong key)', await replyWithWrongKey()], ['a bad signature', await replyClaimingBob(carol)]] as const) {
+    assert.deepEqual(await verify(blob, () => 'spent' as never), { replay: 'spent', inviteNonce: CODE }, why);
+  }
+  assert.equal(await verify(await replyClaimingBob(), () => false), null, 'control: an oracle that says UNKNOWN (false) is still null');
+});
+
+test('S6 the SHIPPED oracle has FOUR answers over a real codes map: already-accepted | ok | spent | unknown. Spent = the row exists but is at its cap (accepted + consumed) or past its window, and this claimed joiner is not on it', async () => {
+  const bobSpentByCarol = await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyClaimingBob());
+  assert.deepEqual(bobSpentByCarol, { replay: 'spent', inviteNonce: CODE }, 'a link carol used up: bob\'s reply is SPENT, not null');
+  const expired = await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob());
+  assert.deepEqual(expired, { replay: 'spent', inviteNonce: CODE }, 'a row past its window (still on the device) is SPENT');
+  const released = await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 1, consumed: 1 } as never)).verify(await replyClaimingBob());
+  assert.deepEqual(released, { replay: 'spent', inviteNonce: CODE }, 'a place released when the user removed someone counts: the cap-1 link is SPENT');
+  assert.equal(isPendingJoiner(await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 2, consumed: 1 } as never)).verify(await replyClaimingBob())), true, 'control: one place left (cap 2, one released) is still OK');
+  assert.equal(await seamFor({}).verify(await replyClaimingBob()), null, 'no row at all is UNKNOWN: null, the generic path');
 });

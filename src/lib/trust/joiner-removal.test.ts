@@ -119,7 +119,7 @@ test('D1 (i)(ii) DECLINE at the Gate: the person leaves the code row in the same
   assert.equal(await consumedOf('DECaxx'), 1, '(iii) the place stays USED as a number');
   assert.equal((await withClock(8 * DAY, async () => rawIssued())).includes(bob.fingerprint), false, '(i) and after the window');
   const again = await pollReply(blob);
-  assert.deepEqual(again, { result: 'refused', arrival: false }, '(ii) his reply is not a new joiner (the cap-1 link is spent) and no arrival appears');
+  assert.deepEqual(again, { result: 'class', arrival: false }, '(ii) his reply is not a new joiner: the cap-1 link is SPENT, so it is classed (and counted) and no arrival appears');
   assert.equal(await getGateArrival(alice.fingerprint, bob.fingerprint), null, 'and the Gate holds nothing for him');
 });
 
@@ -148,7 +148,7 @@ test('D2 (i)(ii) REMOVE a contact: the delete and the strip are ONE commit (a si
   assert.equal(landed.length, 1, 'the issued-code row was written exactly once');
   assert.ok(landed[0].includes('contacts'), 'and in the SAME transaction as the contact delete (all or nothing), not a separate write after it');
   assert.equal(await consumedOf('REM-1'), 1);
-  assert.deepEqual(await pollReply(blob), { result: 'refused', arrival: false }, '(ii) cap 1: his reply is not a new joiner, and no arrival appears');
+  assert.deepEqual(await pollReply(blob), { result: 'class', arrival: false }, '(ii) cap 1: his reply is not a new joiner (SPENT: classed and counted), and no arrival appears');
 });
 
 test('D3 (i)(ii) BLOCK: the person leaves the code row, and the BLOCK PIN on real stores: a blocked contact\'s reply through an OUTSTANDING multi-use link (cap 5, places free) gives NO Gate arrival (the contact still exists, so the Gate\'s existing-contact check stops it)', async () => {

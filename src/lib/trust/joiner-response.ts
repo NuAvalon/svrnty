@@ -364,8 +364,8 @@ async function decryptJoinerBlob(
   }
 }
 
-/** The giver's solicited-gate oracle. true = an outstanding code with room and this claimed joiner not yet accepted on it; 'already-accepted' = this claimed joiner was accepted on this code before (asked FIRST by the shipped oracle, independent of expiry and cap); false = refuse. */
-export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'already-accepted';
+/** The giver's solicited-gate oracle, FOUR answers. true = an outstanding code with room and this claimed joiner not yet accepted on it; 'already-accepted' = this claimed joiner was accepted on this code before (asked FIRST by the shipped oracle, independent of expiry and cap); 'spent' = the code EXISTS on this device but is used up (accepted + released places at its cap) or past its window, and this claimed joiner is not on it; false = UNKNOWN (no such code here: the generic path, unchanged). */
+export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'already-accepted' | 'spent';
 
 /**
  * A reply that was not a new, accepted joiner but is not nothing either. `duplicate`: AUTHENTICATED (fingerprint-to-key binding and signature passed) redelivery of a reply already accepted: names the joiner. `forged`: it claimed an
@@ -374,7 +374,8 @@ export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'alrea
 export type JoinerReplay =
   | { replay: 'duplicate'; fingerprint: string; inviteNonce: string }
   | { replay: 'forged'; inviteNonce: string }
-  | { replay: 'failed-check'; inviteNonce: string };
+  | { replay: 'failed-check'; inviteNonce: string }
+  | { replay: 'spent'; inviteNonce: string };
 
 /** True for a NEW verified joiner (a PendingJoiner), false for a replay class or null. */
 export const isPendingJoiner = (r: PendingJoiner | JoinerReplay | null | undefined): r is PendingJoiner => !!r && !('replay' in r);
@@ -421,12 +422,15 @@ export async function verifyJoinerResponse(
   //    must not already be accepted on it (multi-use per code, once per joiner). Cheap pre-filter.
   //    The oracle is THREE-way: true (outstanding, under cap, not accepted yet), 'already-accepted' (this claimed joiner was accepted on this code before: a redelivery, or a forgery of one) or false
   //    (spent, expired, never issued, or anything else). Only 'already-accepted' and true go on; the verdict on 'already-accepted' is made AFTER steps 5 and 6, never from this unauthenticated claim.
-  let gate: boolean | 'already-accepted' = false;
+  let gate: boolean | 'already-accepted' | 'spent' = false;
   try {
     gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
   } catch {
     return null; // a throwing oracle is treated as reject (fail-closed)
   }
+  // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent: classed at once, naming only the code. No fingerprint check and no signature work: it is counted and acked whoever sent it (a removed
+  // person's own redelivery, or anyone replaying a spent link), and it must not bring back the generic "couldn't be opened" line.
+  if (gate === 'spent') return { replay: 'spent', inviteNonce: envelope.invite_nonce };
   if (gate !== true && gate !== 'already-accepted') return null;
   const replayed = gate === 'already-accepted';
   // From here the reply OPENED, is addressed to us, is joiner-shaped and names a code the oracle did not refuse: a failure below is CLASSED (it names only the code, never a person: nothing about the claimed joiner is authenticated yet).

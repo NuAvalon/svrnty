@@ -3531,6 +3531,8 @@ const R1_ACCEPTANCE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Ceiling for a per-link distinct-joiner cap. */
 const ISSUED_CODE_CAP_MAX = 1000;
+/** The most replies one code will count: a fixed ceiling so the number can never grow without bound (an attacker holding a link can send as many as they like). */
+export const ISSUED_REPLAYS_CEILING = 999_999;
 /** Clamp a per-link cap to an integer in [1, ISSUED_CODE_CAP_MAX]; junk → 1 (single-use, the safe default). */
 function clampCodeCap(n: unknown): number {
   const v = Math.floor(Number(n));
@@ -3550,6 +3552,8 @@ export interface IssuedCodeEntry {
   channel: GrowMintChannel;
   /** Places on this code released when the user REMOVED someone who had joined through it: a COUNT only, nobody is named. A released place stays USED, so a spent link stays spent. Absent = 0. */
   consumed?: number;
+  /** Replies counted against this code that were not a new joiner (a spent link replayed, a forged claim on an accepted pair): a number, SATURATING, written once per cycle per code. Nobody is named. Absent = 0. */
+  replays?: number;
 }
 /** ownerFp -> { shortcode -> entry } */
 export type IssuedCodeMap = Record<string, Record<string, IssuedCodeEntry>>;
@@ -3562,6 +3566,8 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
   // multi-use. A present cap is clamped to [1, MAX].
   const cap = r.cap === undefined ? 1 : clampCodeCap(r.cap);
   const channel: GrowMintChannel = r.channel === 'in_person' ? 'in_person' : 'remote';
+  const replaysRaw = r.replays;
+  const replays = typeof replaysRaw === 'number' && Number.isFinite(replaysRaw) ? Math.max(0, Math.min(ISSUED_REPLAYS_CEILING, Math.floor(replaysRaw))) : 0;
   const consumedRaw = r.consumed;
   const consumed = typeof consumedRaw === 'number' && Number.isFinite(consumedRaw) ? Math.max(0, Math.min(ISSUED_CODE_CAP_MAX, Math.floor(consumedRaw))) : 0;
   return {
@@ -3570,6 +3576,7 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
     cap,
     channel,
     ...(consumed > 0 ? { consumed } : {}), // a legacy row stays byte-identical
+    ...(replays > 0 ? { replays } : {}),
   };
 }
 
@@ -3642,6 +3649,25 @@ export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: str
   if (!Array.isArray(e.accepted)) e.accepted = [];
   if (!e.accepted.includes(joinerFp)) e.accepted.push(joinerFp);
   return map;
+}
+
+/**
+ * Add this poll's replay counts (per code) to the owner's code rows: SATURATING, one write for the whole cycle, nothing for a code that has no row on this device. Numbers only: nobody is named.
+ */
+export async function recordJoinerReplays(ownerFp: string, counts: Record<string, number>): Promise<void> {
+  const entries = Object.entries(counts || {}).filter(([, n]) => Number.isFinite(n) && n > 0);
+  if (!ownerFp || entries.length === 0) return;
+  await updateIssuedCodeMap((map) => {
+    let changed = false;
+    for (const [code, n] of entries) {
+      const e = map[ownerFp]?.[code];
+      if (!e) continue;
+      const now = typeof e.replays === 'number' && Number.isFinite(e.replays) && e.replays > 0 ? Math.floor(e.replays) : 0;
+      e.replays = Math.min(ISSUED_REPLAYS_CEILING, now + Math.floor(n));
+      changed = true;
+    }
+    return changed;
+  });
 }
 
 /**
@@ -3756,6 +3782,7 @@ export async function recordIssuedGrowCode(
       cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
       channel: nextChannel,
       ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
+    ...(prior?.replays ? { replays: prior.replays } : {}),
     };
     return true;
     return true;

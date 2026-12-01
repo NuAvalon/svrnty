@@ -123,6 +123,8 @@ export interface JoinerResponseSeam {
   /** A PendingJoiner (a new, verified joiner), a JoinerReplay (the reply opened and was joiner-shaped but is not a new joiner: an AUTHENTICATED duplicate, or a classed failure) or null (anything else). */
   verify: (blob: string) => Promise<PendingJoiner | JoinerReplay | null>;
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
+  /** The replies this seam counted since the last call, per code (nonce): the poll persists them ONCE per cycle. Cleared by the call. */
+  takeReplayCounts?: () => Record<string, number>;
 }
 
 /**
@@ -405,6 +407,7 @@ export interface ConsumeSummary {
   acked: number;
   deduped?: number; // #712 C1: redelivered envelopes a previous commit already holds, acked WITHOUT opening (present when chunk is wired)
   deferred?: number; // #712: envelopes left on the relay because the pass ran out of time (present when outOfTime is wired)
+  joinerReplays?: Record<string, number>; // v1: joiner replies counted per CODE this poll (a spent link, a forged claim on an accepted pair): acked with no row; persisted once per cycle by the poll (numbers only)
   gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'undecodable' = dropped after K attributed throws)
   gateFaults?: Record<string, number>; // v2 only: envelopes this device could not decide this poll, by cause (numbers only; never acked)
   rejected?: number; // HTTP status when the poll request itself was refused (e.g. 401 owner-auth), or a 2xx whose body was not a list; absent on a clean poll — a rejected poll is NOT an empty mailbox
@@ -994,6 +997,8 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (undecodable > 0) summary.gateRefused['undecodable'] = undecodable;
     summary.gateFaults = { ...v2c.faults };
   }
+  const joinerReplays = deps.joiner?.takeReplayCounts?.();
+  if (joinerReplays && Object.keys(joinerReplays).length > 0) summary.joinerReplays = joinerReplays;
   return summary;
 }
 
@@ -1137,6 +1142,12 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
     if (pj && 'replay' in pj && pj.replay === 'duplicate') {
       if (dead()) return { kind: 'retryable' };
       return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
+    }
+    // A reply that OPENED, is joiner-shaped and names a code that exists but is SPENT, or claims an already-accepted pair and fails the checks: COUNTED per code by the seam and acked here with no row, no loss and no
+    // notice. Only a code with no row at all (UNKNOWN) and the failed-check class keep the old path.
+    if (pj && 'replay' in pj && (pj.replay === 'spent' || pj.replay === 'forged')) {
+      if (dead()) return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' } };
     }
     if (pj && !('replay' in pj)) {
       if (dead()) return { kind: 'retryable' };

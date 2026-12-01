@@ -193,3 +193,36 @@ test('1039 (a) an AUTHENTICATED duplicate is consumed terminally: acked, no acce
   assert.deepEqual(ackLog, [['e1']], 'acked: it will not come back');
   assert.equal(emitted.length, 0, 'no repaint');
 });
+
+// ---- a reply that opened, is joiner-shaped and names a code that exists but is SPENT (or claims an accepted pair and FAILS the checks) is counted and acked: no row, no loss, no notice ----
+for (const replay of ['spent', 'forged'] as const) {
+  test(`1039 slice 3 a '${replay}' joiner reply is a counted terminal: acked, NO dead-letter row, no loss, accept never asked, the contact-update decryptor never reached`, async () => {
+    const ackLog: string[][] = [];
+    const rows: unknown[] = [];
+    let accepts = 0;
+    let decrypts = 0;
+    const joiner: JoinerResponseSeam = {
+      verify: async () => ({ replay, inviteNonce: 'CODE1' }),
+      accept: async () => { accepts++; return { ignited: true }; },
+    };
+    const summary = await consumeInboundContactUpdates(baseDeps({
+      joiner,
+      decrypt: async () => { decrypts++; return null; },
+      deadLetter: { record: async (row) => { rows.push(row); return row; }, clear: async () => {} },
+      fetchImpl: recordingFetch([{ envelope_id: 'e1', blob: 'JOINER_BLOB' }], ackLog),
+    }));
+    assert.equal(accepts, 0);
+    assert.equal(decrypts, 0, 'it never falls through to the decryptor (that was the false "couldn\'t be opened")');
+    assert.deepEqual(rows, [], 'no dead-letter row');
+    assert.deepEqual(summary.lost, {}, 'not a loss');
+    assert.equal(summary.deadLettered, 0);
+    assert.deepEqual(ackLog, [['e1']], 'acked: it will not come back');
+  });
+}
+
+test('1039 slice 3 control: a failed-check reply still FALLS THROUGH exactly as before (slice 4 turns it into the once-per-code flag and notice)', async () => {
+  let decrypts = 0;
+  const joiner: JoinerResponseSeam = { verify: async () => ({ replay: 'failed-check', inviteNonce: 'CODE1' }), accept: async () => null };
+  await consumeInboundContactUpdates(baseDeps({ joiner, decrypt: async () => { decrypts++; return null; }, fetchImpl: recordingFetch([{ envelope_id: 'e1', blob: 'B' }], []) }));
+  assert.equal(decrypts, 1, 'still reaches the contact-update decryptor (unchanged until slice 4)');
+});

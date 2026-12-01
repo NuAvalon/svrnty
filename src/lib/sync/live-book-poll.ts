@@ -43,6 +43,7 @@ import {
   getContactByFingerprint,
   updateContactIf,
   loadIssuedCodeMap,
+  recordJoinerReplays,
   listLiveGatePasses,
   isCodeOutstanding,
   codeUnderCap,
@@ -151,22 +152,34 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
   // THREE-way. 'already-accepted' is asked FIRST, independent of expiry and cap: after the real joiner is accepted the code is AT its cap (default 1) and may have expired, so asking
   // outstanding and under-cap first would send a genuine redelivery to the same null as a forged or spent one. The verdict on 'already-accepted' is made by verifyJoinerResponse AFTER the
   // fingerprint-to-key check and the signature; a claimed pair alone is never a duplicate.
-  const acceptNonce: JoinerOracle = (nonce: string, joinerFp: string) =>
-    alreadyAccepted(codes, ownFp, nonce, joinerFp)
-      ? 'already-accepted'
-      : isCodeOutstanding(codes, ownFp, nonce, Date.now())
-        && codeUnderCap(codes, ownFp, nonce); // per-code cap (issuer-chosen at generation; default 1)
+  // FOUR answers: already-accepted | ok | spent | unknown. 'spent' = the row EXISTS but is used up (accepted + released places at the cap) or past its window; no row at all is UNKNOWN (false).
+  const acceptNonce: JoinerOracle = (nonce: string, joinerFp: string) => {
+    if (alreadyAccepted(codes, ownFp, nonce, joinerFp)) return 'already-accepted';
+    if (!codes?.[ownFp]?.[nonce]) return false;
+    // per-code cap (issuer-chosen at generation; default 1)
+    return isCodeOutstanding(codes, ownFp, nonce, Date.now()) && codeUnderCap(codes, ownFp, nonce) ? true : 'spent';
+  };
 
+  // Replies counted this poll, per code (a spent link replayed, a forged claim on an accepted pair): the poll persists them ONCE per cycle (flushJoinerReplays), never per blob.
+  const tally: Record<string, number> = {};
   return {
-    verify: (blob: string): Promise<PendingJoiner | JoinerReplay | null> =>
-      verifyJoinerResponse(
+    takeReplayCounts: () => {
+      const out = { ...tally };
+      for (const k of Object.keys(tally)) delete tally[k];
+      return out;
+    },
+    verify: async (blob: string): Promise<PendingJoiner | JoinerReplay | null> => {
+      const r = await verifyJoinerResponse(
         blob,
         // DUAL-READ: hybrid secrets (when present) let verify open a PQ-hybrid joiner-response FIRST, else
         // it falls through to the classical OpenPGP decrypt — same giver identity either way.
         { fingerprint: ownFp, privateKeyArmored: owner.privateKeyArmored, passphrase: owner.passphrase, hybrid, cycle: owner.cycle, onOpenLeg: legs ? (leg) => legs.bump(leg) : undefined },
         acceptNonce,
         { requirePq: false }, // classical-era joiners still accepted — the signature suite is separate from the envelope
-      ),
+      );
+      if (r && 'replay' in r && (r.replay === 'spent' || r.replay === 'forged')) tally[r.inviteNonce] = (tally[r.inviteNonce] ?? 0) + 1;
+      return r;
+    },
     accept: async (pj: PendingJoiner): Promise<{ ignited: boolean } | null> => {
       // Gate, not Known: consume the return-channel and the issued-code slot, but do not addContact
       // until the owner admits them. Methods / Galaxy / PSI stay closed until Admit.
@@ -833,6 +846,18 @@ export function pollStatusOf(
  * poll can honestly report, so the caller never says "Caught up." for a poll that
  * was refused or never ran. A thrown error (network) still propagates.
  */
+/**
+ * Persist this cycle's joiner-replay counts (per code) ONCE, after the consume. FAIL-SOFT: the envelopes are already acked, so a failed write loses a COUNT, never a message, and counting must never fail a cycle.
+ */
+async function flushJoinerReplays(ownerFp: string, summary: { joinerReplays?: Record<string, number> }): Promise<void> {
+  if (!summary.joinerReplays) return;
+  try {
+    await recordJoinerReplays(ownerFp, summary.joinerReplays);
+  } catch {
+    /* a count that could not be written: the next cycle counts its own */
+  }
+}
+
 async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps }): Promise<PollOnceStatus> {
   const deps = await (opts.buildDeps ?? buildConsumeDeps)(identity, { fetchImpl: opts.fetchImpl });
   if (!deps) {
@@ -841,6 +866,7 @@ async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; b
   }
   try {
     const summary = await consumeInboundContactUpdates(deps);
+    await flushJoinerReplays(deps.owner.fingerprint, summary);
     const status = pollStatusOf(summary, deps.owner.cycle?.ended);
     reportPollStatus(status, Date.now(), summary.rejected);
     return status;
@@ -1052,6 +1078,7 @@ export function startLiveBookPolling(
       }
       try {
         const summary = await consumeInboundContactUpdates(deps);
+        await flushJoinerReplays(deps.owner.fingerprint, summary);
         const status = pollStatusOf(summary, deps.owner.cycle?.ended);
         if (v2State) v1Report = { status, rejected: summary.rejected };
         else reportPollStatus(status, Date.now(), summary.rejected); // copy v1 §B: 3 refused in a row → Chat notice
