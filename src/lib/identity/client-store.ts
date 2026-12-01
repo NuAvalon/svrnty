@@ -502,6 +502,33 @@ async function txPut<T>(storeName: string, value: T): Promise<void> {
   });
 }
 
+/** Read-modify-write one `settings` row in ONE readwrite transaction (no await between the get and the put). `mutate` gets the stored string (or undefined) and returns the string to store, or null to store nothing. Returns whether it wrote. */
+async function txUpdateSetting(key: string, mutate: (current: string | undefined) => string | null): Promise<boolean> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    let wrote = false;
+    const g = store.get(key);
+    g.onsuccess = () => {
+      try {
+        const cur = g.result as { key: string; value?: unknown } | undefined;
+        const next = mutate(typeof cur?.value === 'string' ? cur.value : undefined);
+        if (next !== null) {
+          store.put({ key, value: next });
+          wrote = true;
+        }
+      } catch (e) {
+        tx.abort();
+        reject(e);
+      }
+    };
+    tx.oncomplete = () => { db.close(); resolve(wrote); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('issued-code transaction aborted')); };
+  });
+}
+
 /** Put `value` under `key` ONLY IF no row exists, in one readwrite transaction (no await between the get and the put). Returns whether it wrote. */
 async function txPutIfAbsent(storeName: string, key: string, value: unknown): Promise<boolean> {
   const db = await openDB();
@@ -2700,7 +2727,7 @@ export async function getKeyEnvelopeFingerprint(fingerprint: string): Promise<st
   return toBase64(digest);
 }
 
-export async function removeContact(id: string): Promise<void> {
+export async function removeContact(id: string, opts: { releaseJoinerFp?: string } = {}): Promise<void> {
   // enc-b B4: delete the record AND rewrite the book manifest over the post-remove set in ONE tx, so a
   // removal can't leave a stale manifest that would false-alarm as corruption on the next unlock.
   const rec = await txGet<{ owner_fingerprint?: string }>('contacts', id);
@@ -2719,11 +2746,18 @@ export async function removeContact(id: string): Promise<void> {
     const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
     const postRemoveEntries = (await getAllContacts(owner)).filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
-    return commitIfUnchanged(
-      await openDB(),
-      [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }],
-      [{ store: 'contacts', delete: id }, removeManifestOp],
-    );
+    const expected: Array<{ store: string; key: string; expected: unknown }> = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }];
+    const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
+    // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
+    if (opts.releaseJoinerFp) {
+      const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
+      const released = releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, opts.releaseJoinerFp);
+      if (released !== null) {
+        expected.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: issuedBefore });
+        ops.push({ store: 'settings', value: { key: ISSUED_GROW_CODES_KEY, value: released } });
+      }
+    }
+    return commitIfUnchanged(await openDB(), expected as never, ops);
   });
 }
 
@@ -3611,22 +3645,21 @@ export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: str
 }
 
 /**
- * Pure: take this person off EVERY code of EVERY owner in the map and keep each place USED as a count (`consumed`). Returns how many places were released. Idempotent: a person already off the map releases nothing,
- * so consumed is never bumped twice. Nothing in the row names the person afterwards.
+ * Pure: take this person off EVERY code of ONE owner (the identity that removed them) and keep each place USED as a count (`consumed`). Returns how many places were released. Another identity on the same device is
+ * never touched: removing someone is one identity's act, and stripping them from another identity's rows would be a side effect the user never chose and would stop that identity recognising a redelivery. Idempotent:
+ * a person already off the owner's codes releases nothing, so consumed is never bumped twice. Nothing in the owner's rows names the person afterwards.
  */
-export function releaseAcceptedInMap(map: IssuedCodeMap, joinerFp: string): number {
-  if (!joinerFp) return 0;
+export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joinerFp: string): number {
+  if (!ownerFp || !joinerFp) return 0;
   let released = 0;
-  for (const codes of Object.values(map || {})) {
-    for (const e of Object.values(codes || {})) {
-      if (!e || !Array.isArray(e.accepted)) continue;
-      const kept = e.accepted.filter((f) => f !== joinerFp);
-      const n = e.accepted.length - kept.length;
-      if (n === 0) continue;
-      e.accepted = kept;
-      e.consumed = Math.min(ISSUED_CODE_CAP_MAX, (typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0) + n);
-      released += n;
-    }
+  for (const e of Object.values(map?.[ownerFp] || {})) {
+    if (!e || !Array.isArray(e.accepted)) continue;
+    const kept = e.accepted.filter((f) => f !== joinerFp);
+    const n = e.accepted.length - kept.length;
+    if (n === 0) continue;
+    e.accepted = kept;
+    e.consumed = Math.min(ISSUED_CODE_CAP_MAX, (typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0) + n);
+    released += n;
   }
   return released;
 }
@@ -3635,12 +3668,46 @@ export function releaseAcceptedInMap(map: IssuedCodeMap, joinerFp: string): numb
  * Persist the release for one person: they leave every code row on this device and their places stay used. One write, and none at all when they are on no code. The user's removal, decline or block calls this in
  * the SAME step, so nothing the user removed outlives the removal.
  */
-export async function releaseAcceptedJoiner(joinerFp: string): Promise<number> {
-  if (!joinerFp) return 0;
-  const map = pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
-  const released = releaseAcceptedInMap(map, joinerFp);
-  if (released > 0) await saveIssuedCodeMap(map);
+export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): Promise<number> {
+  if (!ownerFp || !joinerFp) return 0;
+  let released = 0;
+  await updateIssuedCodeMap((map) => {
+    released = releaseAcceptedInMap(map, ownerFp, joinerFp);
+    return released > 0;
+  });
   return released;
+}
+
+/**
+ * Pure: the issued-code row's new stored string after `joinerFp` is released, or null when they are on no code (nothing to write). removeContact puts this into the SAME commit as the contact's delete, so the
+ * release and the delete land together or not at all.
+ */
+function releasedIssuedValue(current: string | undefined, ownerFp: string, joinerFp: string): string | null {
+  const map = issuedMapFromStored(current);
+  return releaseAcceptedInMap(map, ownerFp, joinerFp) > 0 ? JSON.stringify(map) : null;
+}
+
+function issuedMapFromStored(raw: string | undefined): IssuedCodeMap {
+  let parsed: unknown = {};
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = {};
+    }
+  }
+  return pruneIssuedCodes(parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {}, Date.now());
+}
+
+/**
+ * Read-modify-write the issued-code row in ONE readwrite transaction (no await between the get and the put). Every writer of this row (issue, accept, release) goes through here: two of them can never read the same
+ * old bytes and let the later write undo the earlier (a release undone by an accept for someone else would silently put a removed person back). `mutate` edits the pruned map in place and says whether to write.
+ */
+async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean): Promise<boolean> {
+  return txUpdateSetting(ISSUED_GROW_CODES_KEY, (raw) => {
+    const map = issuedMapFromStored(raw);
+    return mutate(map) ? JSON.stringify(map) : null;
+  });
 }
 
 async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
@@ -3652,10 +3719,6 @@ async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
   } catch {
     return {};
   }
-}
-
-async function saveIssuedCodeMap(map: IssuedCodeMap): Promise<void> {
-  await txPut('settings', { key: ISSUED_GROW_CODES_KEY, value: JSON.stringify(map) });
 }
 
 /**
@@ -3676,25 +3739,27 @@ export async function recordIssuedGrowCode(
   channel?: GrowMintChannel,
 ): Promise<void> {
   if (!ownerFp || !code) return;
-  const map = pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
-  if (!map[ownerFp]) map[ownerFp] = {};
-  const prior = map[ownerFp][code];
-  const nextChannel: GrowMintChannel =
-    channel === 'in_person' || channel === 'remote'
-      ? channel
-      : prior?.channel === 'in_person'
-        ? 'in_person'
-        : 'remote';
-  // Fresh window on (re)issue; preserve any joiners already accepted on this code. In-person is
-  // always single-use; remote cap is the issuer's choice, clamped to [1, 1000].
-  map[ownerFp][code] = {
-    acceptUntil: Date.now() + R1_ACCEPTANCE_WINDOW_MS,
-    accepted: prior?.accepted ?? [],
-    cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
-    channel: nextChannel,
-    ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
-  };
-  await saveIssuedCodeMap(map);
+  await updateIssuedCodeMap((map) => {
+    if (!map[ownerFp]) map[ownerFp] = {};
+    const prior = map[ownerFp][code];
+    const nextChannel: GrowMintChannel =
+      channel === 'in_person' || channel === 'remote'
+        ? channel
+        : prior?.channel === 'in_person'
+          ? 'in_person'
+          : 'remote';
+    // Fresh window on (re)issue; preserve any joiners already accepted on this code. In-person is
+    // always single-use; remote cap is the issuer's choice, clamped to [1, 1000].
+    map[ownerFp][code] = {
+      acceptUntil: Date.now() + R1_ACCEPTANCE_WINDOW_MS,
+      accepted: prior?.accepted ?? [],
+      cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
+      channel: nextChannel,
+      ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
+    };
+    return true;
+    return true;
+  });
 }
 
 /**
@@ -3703,9 +3768,10 @@ export async function recordIssuedGrowCode(
  */
 export async function recordAcceptedJoiner(ownerFp: string, code: string, verifiedJoinerFp: string): Promise<void> {
   if (!ownerFp || !code || !verifiedJoinerFp) return;
-  const map = pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
-  markAcceptedInMap(map, ownerFp, code, verifiedJoinerFp);
-  await saveIssuedCodeMap(map);
+  await updateIssuedCodeMap((map) => {
+    markAcceptedInMap(map, ownerFp, code, verifiedJoinerFp);
+    return true;
+  });
 }
 
 /**

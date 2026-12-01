@@ -118,7 +118,7 @@ test('K4 the stored shape is read defensively: a legacy row has no consumed (0),
   assert.ok(got(1e9) <= 1000, 'huge is clamped to the same ceiling as a code\'s cap');
 });
 
-test('K5 release: the fingerprint leaves EVERY code row of EVERY owner on the device, each slot stays USED as a number, and the persisted string names nobody who was released', async () => {
+test('K5 release is OWNER-SCOPED: the fingerprint leaves EVERY code row of the identity that removed them, each place stays USED as a number, and the persisted rows of that identity name nobody who was released; ANOTHER identity on the device is untouched', async () => {
   await unlock();
   const [ownerA, ownerB, a, b] = [fp(), fp(), fp(), fp()];
   await recordIssuedGrowCode(ownerA, 'R-A1', 5, 'remote');
@@ -126,16 +126,20 @@ test('K5 release: the fingerprint leaves EVERY code row of EVERY owner on the de
   await recordIssuedGrowCode(ownerB, 'R-B1', 5, 'remote');
   for (const [o, c, j] of [[ownerA, 'R-A1', a], [ownerA, 'R-A1', b], [ownerA, 'R-A2', a], [ownerB, 'R-B1', a]] as const) await recordAcceptedJoiner(o, c, j);
   assert.ok((await rawIssued()).includes(a), 'control: the person is in the stored row before the release');
-  await releaseAcceptedJoiner(a);
-  const raw = await rawIssued();
-  assert.equal(raw.includes(a), false, 'the persisted string no longer names the released person, anywhere');
-  assert.equal(raw.includes(b), true, 'and still names the one who was not released (a control: the strip is targeted)');
+  await releaseAcceptedJoiner(ownerA, a);
   const map = await loadIssuedCodeMap();
-  assert.deepEqual(map[ownerA]['R-A1'].accepted, [b]);
+  assert.deepEqual(map[ownerA]['R-A1'].accepted, [b], 'identity A: the person is off the code, the other joiner stays');
+  assert.deepEqual(map[ownerA]['R-A2'].accepted, [], 'and off A\'s second code');
   assert.equal((map[ownerA]['R-A1'] as { consumed?: number }).consumed, 1);
   assert.equal((map[ownerA]['R-A2'] as { consumed?: number }).consumed, 1);
-  assert.equal((map[ownerB]['R-B1'] as { consumed?: number }).consumed, 1);
   assert.equal(alreadyAccepted(map, ownerA, 'R-A1', a), false);
+  const rowsOfA = JSON.stringify(map[ownerA]);
+  assert.equal(rowsOfA.includes(a), false, 'nothing in identity A\'s rows names the released person');
+  assert.equal(rowsOfA.includes(b), true, 'and still names the one who was not released (the strip is targeted)');
+  // ANOTHER identity on the same device: its rows are exactly as they were (accepted AND consumed), so it still recognises the same person's redelivery
+  assert.deepEqual(map[ownerB]['R-B1'].accepted, [a], 'identity B still has the person');
+  assert.equal((map[ownerB]['R-B1'] as { consumed?: number }).consumed, undefined, 'and its consumed is untouched');
+  assert.equal(alreadyAccepted(map, ownerB, 'R-B1', a), true);
 });
 
 test('K6 a released slot stays USED: a cap-1 link stays spent (the Grow sheet and the oracle agree), and a multi-use link has one fewer place, never one more', async () => {
@@ -148,7 +152,7 @@ test('K6 a released slot stays USED: a cap-1 link stays spent (the Grow sheet an
   await recordAcceptedJoiner(owner, 'U-3', b);
   const before = await loadIssuedCodeMap();
   assert.deepEqual([issuedCodeSpent(before, owner, 'U-1'), codeUnderCap(before, owner, 'U-1'), codeUnderCap(before, owner, 'U-3')], [true, false, true]);
-  await releaseAcceptedJoiner(a);
+  await releaseAcceptedJoiner(owner, a);
   const after = await loadIssuedCodeMap();
   assert.equal(issuedCodeSpent(after, owner, 'U-1'), true, 'cap 1 stays SPENT after the release (issuedCodeSpent, used by the Grow sheet)');
   assert.equal(codeUnderCap(after, owner, 'U-1'), false, 'and the oracle agrees: no room');
@@ -173,18 +177,18 @@ test('K7 release is idempotent and writes nothing for someone who is on no code;
     return realPut.call(this, v, k);
   };
   try {
-    await releaseAcceptedJoiner(stranger);
+    await releaseAcceptedJoiner(owner, stranger);
     assert.equal(writes, 0, 'a fingerprint on no code is NOT written at all (not even a rewrite of the same bytes)');
     assert.equal(await rawIssued(), before, 'and the persisted row is unchanged');
-    await releaseAcceptedJoiner(a);
+    await releaseAcceptedJoiner(owner, a);
     assert.equal(writes, 1, 'releasing someone who is on a code is ONE write');
-    await releaseAcceptedJoiner(a);
+    await releaseAcceptedJoiner(owner, a);
     assert.equal(writes, 1, 'and releasing the same person again writes nothing');
   } finally {
     proto.put = realPut;
   }
   const once = await rawIssued();
-  await releaseAcceptedJoiner(a);
+  await releaseAcceptedJoiner(owner, a);
   assert.equal(await rawIssued(), once, 'a second release of the same person changes nothing (consumed is not bumped twice)');
   await recordIssuedGrowCode(owner, 'I-1', 2, 'remote'); // re-issue: a fresh window
   const again = (await loadIssuedCodeMap())[owner]['I-1'] as { consumed?: number };

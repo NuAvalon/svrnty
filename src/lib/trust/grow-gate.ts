@@ -22,6 +22,7 @@ import {
   markAcceptedInMap,
   recordAcceptedJoiner,
   removeGateArrival,
+  releaseAcceptedJoiner,
   type ContactRecord,
   type GateArrival,
   type GrowMintChannel,
@@ -193,6 +194,9 @@ export async function admitGateArrival(
 }
 
 export async function dismissGateArrival(ownerFp: string, peerFp: string): Promise<void> {
+  // The user's DECLINE: the person also leaves every issued-code row on the device, their place staying used as a count. FIRST, so a release that fails throws before the decline and the user retries; the
+  // other order could leave a declined person's fingerprint on the device with nothing left to retry. (admitGateArrival does NOT release: an admitted person is in the book and the row is how a redelivery is recognised.)
+  await releaseAcceptedJoiner(ownerFp, peerFp);
   await removeGateArrival(ownerFp, peerFp);
   emitContactChange({ ids: [], reason: 'ui-edit' });
 }
