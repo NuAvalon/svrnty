@@ -145,7 +145,8 @@ test('S1 (a) at the DEFAULT CAP 1, with the code SPENT by this very joiner, a re
   assert.deepEqual(r, { replay: 'duplicate', fingerprint: bob.fingerprint, inviteNonce: CODE });
 });
 
-test('S2 (a\') the same AFTER the code EXPIRED (the 7-day window is long past) is still an authenticated duplicate', async () => {
+// ORACLE-LEVEL ONLY: this hands the oracle a hand-made map that still holds the expired row. With the real loader the row was pruned; the end-to-end proof after the window is K1 in issued-code-retention.test.ts, on the real loader.
+test('S2 (a\') ORACLE LEVEL: with the expired row still in the map the oracle answers already-accepted and the verify makes the duplicate verdict (the real loader keeping that row is K1)', async () => {
   const r = await seamFor(codesWith({ acceptUntil: past(), accepted: [bob.fingerprint], cap: 1 })).verify(await replyClaimingBob());
   assert.deepEqual(r, { replay: 'duplicate', fingerprint: bob.fingerprint, inviteNonce: CODE });
 });

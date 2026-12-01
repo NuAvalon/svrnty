@@ -9,6 +9,8 @@
 // Read per-call (cheap env lookups) so tooling — e.g. an on-demand TTL hook — can shorten a
 // value for one run without a rebuild.
 
+import { RELAY_ENVELOPE_HOLD_MS } from './relay-hold';
+
 function intEnv(name: string, def: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return def;
@@ -72,7 +74,7 @@ export interface MailboxConfig {
 export function mailboxConfig(): MailboxConfig {
   return {
     cap: intEnv('RELAY_MAILBOX_CAP', 1000),
-    envelopeTtlMs: intEnv('RELAY_ENVELOPE_TTL_MS', 7 * 24 * 60 * 60 * 1000),
+    envelopeTtlMs: intEnv('RELAY_ENVELOPE_TTL_MS', RELAY_ENVELOPE_HOLD_MS),
     maxPayloadBytes: intEnv('RELAY_MAX_PAYLOAD_BYTES', 64 * 1024),
     rateLimitMax: intEnv('RELAY_RATE_LIMIT_MAX', 10),
     rateLimitWindowMs: intEnv('RELAY_RATE_LIMIT_WINDOW_MS', 60_000),

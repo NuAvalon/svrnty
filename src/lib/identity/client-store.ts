@@ -59,6 +59,7 @@ import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from 
 import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
@@ -3513,6 +3514,8 @@ export interface IssuedCodeEntry {
   accepted: string[];
   cap: number;
   channel: GrowMintChannel;
+  /** Places on this code released when the user REMOVED someone who had joined through it: a COUNT only, nobody is named. A released place stays USED, so a spent link stays spent. Absent = 0. */
+  consumed?: number;
 }
 /** ownerFp -> { shortcode -> entry } */
 export type IssuedCodeMap = Record<string, Record<string, IssuedCodeEntry>>;
@@ -3525,22 +3528,39 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
   // multi-use. A present cap is clamped to [1, MAX].
   const cap = r.cap === undefined ? 1 : clampCodeCap(r.cap);
   const channel: GrowMintChannel = r.channel === 'in_person' ? 'in_person' : 'remote';
+  const consumedRaw = r.consumed;
+  const consumed = typeof consumedRaw === 'number' && Number.isFinite(consumedRaw) ? Math.max(0, Math.min(ISSUED_CODE_CAP_MAX, Math.floor(consumedRaw))) : 0;
   return {
     acceptUntil: r.acceptUntil as number,
     accepted: Array.isArray(r.accepted) ? (r.accepted as string[]) : [],
     cap,
     channel,
+    ...(consumed > 0 ? { consumed } : {}), // a legacy row stays byte-identical
   };
 }
 
-/** Pure: drop entries past their acceptance window. Owners left empty are removed. */
+/**
+ * Pure: how many of this code's places are USED: the joiners accepted on it plus the places released when the user removed one (a count; nobody is named). The ONE answer to "is this code used up?": codeUnderCap and
+ * issuedCodeSpent both read it, and a source pin forbids comparing accepted.length with a cap anywhere else.
+ */
+export function issuedCodeUsedSlots(e: IssuedCodeEntry | undefined | null): number {
+  if (!e) return 0;
+  const accepted = Array.isArray(e.accepted) ? e.accepted.length : 0;
+  const consumed = typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0;
+  return accepted + consumed;
+}
+
+/**
+ * Pure: drop entries past their acceptance window. Owners left empty are removed. A row that holds an accepted joiner or a released place is KEPT, non-outstanding (isCodeOutstanding still tests acceptUntil),
+ * until acceptUntil + the relay's hold: a redelivery can arrive for as long as the relay still holds the envelope, and without the row it would look like a stranger's reply (the false "couldn't be opened").
+ */
 export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeMap {
   const out: IssuedCodeMap = {};
   for (const [fp, codes] of Object.entries(map || {})) {
     const kept: Record<string, IssuedCodeEntry> = {};
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
-      if (entry && entry.acceptUntil > nowMs) kept[code] = entry;
+      if (entry && (entry.acceptUntil > nowMs || (issuedCodeUsedSlots(entry) > 0 && entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs))) kept[code] = entry;
     }
     if (Object.keys(kept).length > 0) out[fp] = kept;
   }
@@ -3559,7 +3579,7 @@ export function codeUnderCap(map: IssuedCodeMap, ownerFp: string, code: string):
   const e = map?.[ownerFp]?.[code];
   if (!e) return false;
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
-  return (Array.isArray(e.accepted) ? e.accepted.length : 0) < cap;
+  return issuedCodeUsedSlots(e) < cap;
 }
 
 /** Pure: has this exact joiner already been accepted on this code? */
@@ -3578,7 +3598,7 @@ export function issuedCodeSpent(map: IssuedCodeMap, ownerFp: string, code: strin
   const e = map?.[ownerFp]?.[code];
   if (!e) return false;
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
-  return (Array.isArray(e.accepted) ? e.accepted.length : 0) >= cap;
+  return issuedCodeUsedSlots(e) >= cap;
 }
 
 /** Pure: record a VERIFIED joiner fp as accepted on a code (idempotent). Mutates + returns map. */
@@ -3588,6 +3608,39 @@ export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: str
   if (!Array.isArray(e.accepted)) e.accepted = [];
   if (!e.accepted.includes(joinerFp)) e.accepted.push(joinerFp);
   return map;
+}
+
+/**
+ * Pure: take this person off EVERY code of EVERY owner in the map and keep each place USED as a count (`consumed`). Returns how many places were released. Idempotent: a person already off the map releases nothing,
+ * so consumed is never bumped twice. Nothing in the row names the person afterwards.
+ */
+export function releaseAcceptedInMap(map: IssuedCodeMap, joinerFp: string): number {
+  if (!joinerFp) return 0;
+  let released = 0;
+  for (const codes of Object.values(map || {})) {
+    for (const e of Object.values(codes || {})) {
+      if (!e || !Array.isArray(e.accepted)) continue;
+      const kept = e.accepted.filter((f) => f !== joinerFp);
+      const n = e.accepted.length - kept.length;
+      if (n === 0) continue;
+      e.accepted = kept;
+      e.consumed = Math.min(ISSUED_CODE_CAP_MAX, (typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0) + n);
+      released += n;
+    }
+  }
+  return released;
+}
+
+/**
+ * Persist the release for one person: they leave every code row on this device and their places stay used. One write, and none at all when they are on no code. The user's removal, decline or block calls this in
+ * the SAME step, so nothing the user removed outlives the removal.
+ */
+export async function releaseAcceptedJoiner(joinerFp: string): Promise<number> {
+  if (!joinerFp) return 0;
+  const map = pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
+  const released = releaseAcceptedInMap(map, joinerFp);
+  if (released > 0) await saveIssuedCodeMap(map);
+  return released;
 }
 
 async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
@@ -3639,6 +3692,7 @@ export async function recordIssuedGrowCode(
     accepted: prior?.accepted ?? [],
     cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
     channel: nextChannel,
+    ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
   };
   await saveIssuedCodeMap(map);
 }
