@@ -751,14 +751,14 @@ test('W5 a sweep that NEVER settles holds nothing: the trigger returns at once w
 // ---- the cycle REPORTS the claim store's counts and the sweep trigger can never change a cycle: a REAL persisted cycle through the test-only seam, the per-owner store's methods stalled, counted or broken from outside.
 type OwnerStore = ReturnType<typeof getGateClaimStore>;
 const CANON_OWNER = 'd1'.repeat(32); // the shape a real identity id has (hex of a SHA-256); the fixture owner above is a legacy 40-hex one, which the replay store refuses by design
-async function realCycle(o: { patch?: (s: OwnerStore) => void; fingerprint?: string; swept?: boolean; persisted?: boolean } = {}) {
+async function realCycle(o: { patch?: (s: OwnerStore) => void; fingerprint?: string; swept?: boolean; persisted?: boolean; state?: ReturnType<typeof createV2PollerState> } = {}) {
   __resetPollStatusForTest();
   const v2 = relay('v2', []);
   const fast = await realOwnV2Deps(v2);
   const store = getGateClaimStore(CANON_OWNER);
   const saved = { takeCounts: store.takeCounts, sweepOrphans: store.sweepOrphans };
-  const state = createV2PollerState({ persisted: o.persisted ?? true } as never);
-  state.swept = o.swept ?? false;
+  const state = o.state ?? createV2PollerState({ persisted: o.persisted ?? true } as never);
+  if (!o.state) state.swept = o.swept ?? false;
   o.patch?.(store);
   const deps = { ...fast.deps, owner: { ...fast.deps.owner, fingerprint: o.fingerprint ?? CANON_OWNER } };
   try {
@@ -846,6 +846,9 @@ test('W9 the test-only cycle seam is referenced by TEST files only: no shipped f
     }
   };
   for (const r of ['src', 'app']) walkAll(join(REPO, r));
+  // the repo root's own code files (middleware.ts ships; next.config.ts and the configs build the app): a walk of src and app alone never reaches them
+  for (const n of readdirSync(REPO)) if (statSync(join(REPO, n)).isFile() && /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(n)) files.push(join(REPO, n));
+  assert.ok(files.some((f) => f.endsWith('/middleware.ts')) && files.some((f) => f.endsWith('/next.config.ts')), 'the scan reaches the repo root\'s own code files');
   const isTest = (f: string): boolean => /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f);
   const re = /_runV2CycleForTests/;
   const hits = (list: Array<[string, string]>, allow: (f: string) => boolean): string[] => list.filter(([f, t]) => !isTest(f) && !allow(f) && re.test(noComments(t))).map(([f]) => f);
@@ -853,6 +856,7 @@ test('W9 the test-only cycle seam is referenced by TEST files only: no shipped f
   assert.ok(read.length > 500, 'the scan saw the tree');
   assert.deepEqual(hits(read, (f) => f.endsWith('src/lib/sync/live-book-poll.ts')), [], 'no shipped file but the poll itself references the seam');
   assert.deepEqual(hits([['planted/shipped.ts', 'import { _runV2CycleForTests } from "x";']], () => false), ['planted/shipped.ts'], 'control: a shipped file that names the seam IS found');
+  assert.deepEqual(hits([['middleware.ts', 'import { _runV2CycleForTests } from "@/lib/sync/live-book-poll";']], () => false), ['middleware.ts'], 'control: a middleware.ts at the root that names the seam IS found');
   assert.deepEqual(hits([['planted/c.ts', '// _runV2CycleForTests is for tests']], () => false), [], 'control: a comment is not a reference');
 });
 
@@ -869,4 +873,24 @@ test('W10 a cycle whose state is NOT persisted never touches the claim store: no
   assert.equal(r.summary?.storeCounts, undefined);
   assert.equal(r.summary?.status, 'ok');
   assert.equal(r.state.swept, false, 'and the sweep trigger stays unspent');
+});
+
+test('W11 a sweep that throws SYNCHRONOUSLY loses nothing: the counts already taken (a store-reset included) are still in that cycle\'s summary and its log line, and the sweep is NOT marked done, so the next cycle tries it again', async () => {
+  let attempts = 0;
+  const { out: r, logged } = await quietly(() => realCycle({
+    patch: (s) => {
+      s.takeCounts = () => ({ 'store-reset': 1 });
+      s.sweepOrphans = (() => { attempts++; throw new Error('no sweep today'); }) as never;
+    },
+  }));
+  assert.equal(r.summary?.status, 'ok');
+  assert.equal(r.acks, 1);
+  assert.equal(attempts, 1, 'the sweep was tried');
+  assert.deepEqual(r.summary?.storeCounts, { 'store-reset': 1 }, 'the counts survive a sweep that cannot start');
+  assert.equal(logged.filter((l) => /claim store: store-reset=1/.test(l)).length, 1, 'and the log line is written');
+  assert.equal(r.state.swept, false, 'a sweep that never started is not a sweep that ran');
+  let second = 0;
+  const { out: r2 } = await quietly(() => realCycle({ state: r.state, patch: (s) => { s.takeCounts = () => ({}); s.sweepOrphans = async () => { second++; return { removed: 0, more: false }; }; } }));
+  assert.equal(second, 1, 'the NEXT cycle tries the sweep again');
+  assert.equal(r2.state.swept, true, 'and once it has started the trigger is spent');
 });

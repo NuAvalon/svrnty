@@ -722,15 +722,20 @@ type SweepStore = { takeCounts(): Record<string, number>; sweepOrphans(): Promis
 /**
  * The orphan sweep's trigger, FIRE-AND-FORGET and CAUGHT: once per unlock (the first cycle after it) and again after a cycle in which the store reset a damaged salt ('store-reset'). The sweep is never awaited, so
  * its failure (a stale salt, a locked store, an IndexedDB fault) must not become an unhandled rejection, and it never changes the cycle's status. A null store (not persisted) does nothing.
- * It takes the store's counts ONCE (they are cleared by the take) and RETURNS them, so the cycle can report what the store counted: the same counts decide the sweep and reach the summary.
+ * It takes the store's counts ONCE (they are cleared by the take) and RETURNS them, so the cycle can report what the store counted: the same counts decide the sweep and reach the summary. Once taken they are ALWAYS returned, whatever the sweep then does.
  */
 export function sweepAfterCycle(state: Pick<V2PollerState, 'swept'>, store: SweepStore | null): Record<string, number> {
   if (!store) return {};
   const counts = store.takeCounts();
   const reset = (counts['store-reset'] ?? 0) > 0;
   if (!state.swept || reset) {
-    state.swept = true;
-    void store.sweepOrphans().catch(() => undefined);
+    try {
+      const sweeping = store.sweepOrphans();
+      state.swept = true; // spent only once the sweep has STARTED: one that throws at once is tried again next cycle
+      void sweeping.catch(() => undefined);
+    } catch {
+      /* a sweep that cannot start must not cost this cycle the counts it already took: they are returned below */
+    }
   }
   return counts;
 }

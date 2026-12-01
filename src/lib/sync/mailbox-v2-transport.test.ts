@@ -437,6 +437,10 @@ test('G10b a THROWING clock is a local fault \'clock\' like a negative one (neve
   assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'accepted' });
 });
 
+/** The repo root's OWN code files (not its folders): middleware.ts ships, next.config.ts and the other configs build the app. */
+function rootCodeFiles(): string[] {
+  return readdirSync(REPO).map((n) => join(REPO, n)).filter((f) => statSync(f).isFile() && /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
+}
 function walk(dir: string, out: string[]): void {
   for (const name of readdirSync(dir)) {
     if (name === 'node_modules' || name === '.next') continue;
@@ -459,6 +463,8 @@ test('V4 the v2 transport has THREE shipped importers, the poll builder (live-bo
 test('V5 the test hooks of this module (_secretBuffersForTests, _createGateSessionWithClockForTests, _deriveOwnMailboxV2WithForTests) are referenced by TEST files only, and the builder\'s own hook (_buildConsumeDepsV2WithForTests) only inside live-book-poll.ts; the scan can see a hit (planted control)', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
+  files.push(...rootCodeFiles()); // the repo root's own code (middleware.ts ships; next.config.ts and the configs build the app): a walk of src and app alone never reaches them
+  assert.ok(files.some((f) => f.endsWith('/middleware.ts')) && files.some((f) => f.endsWith('/next.config.ts')), 'the scan reaches the repo root\'s own code files');
   const re = /_secretBuffersForTests|_createGateSessionWithClockForTests|_deriveOwnMailboxV2WithForTests/;
   const reBuilder = /_buildConsumeDepsV2WithForTests/;
   const isTest = (f: string) => /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f);
@@ -469,6 +475,7 @@ test('V5 the test hooks of this module (_secretBuffersForTests, _createGateSessi
   assert.deepEqual(hits(read, reBuilder, (f) => f.endsWith('src/lib/sync/live-book-poll.ts')), [], 'no shipped file but the builder itself references the builder hook');
   assert.deepEqual(hits([['planted/shipped.ts', 'import { _deriveOwnMailboxV2WithForTests } from "x";']], re, () => false), ['planted/shipped.ts'], 'control: a shipped file that names a hook IS found');
   assert.deepEqual(hits([['planted/b.ts', 'x(_buildConsumeDepsV2WithForTests)']], reBuilder, () => false), ['planted/b.ts'], 'control: the builder hook is found too');
+  assert.deepEqual(hits([['middleware.ts', 'import { _createGateSessionWithClockForTests } from "@/lib/sync/mailbox-v2-transport";']], re, (f) => f.endsWith(SRC)), ['middleware.ts'], 'control: a middleware.ts at the root that names the gate hook IS found (that hook can replace the whole gate decision)');
   assert.deepEqual(hits([['planted/commented.ts', '// _secretBuffersForTests is for tests']], re, () => false), [], 'control: a comment is not a reference');
 });
 
