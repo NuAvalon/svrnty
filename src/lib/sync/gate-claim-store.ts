@@ -197,6 +197,35 @@ function parseRecord(x: unknown): ClaimRecord {
 }
 
 /**
+ * What a callback that reads the salt may hand back: strings only. No buffer type is assignable to it, and withDetachedSalt checks the value again when it runs (an `any` or a cast gets past the
+ * compiler, not past this).
+ */
+export type SaltDerived = string | readonly string[] | { readonly [k: string]: string };
+
+const isSaltDerived = (x: unknown): x is SaltDerived => {
+  if (typeof x === 'string') return true;
+  if (Array.isArray(x)) return x.every((e) => typeof e === 'string');
+  return x !== null && typeof x === 'object' && Object.getPrototypeOf(x) === Object.prototype && Object.values(x as Record<string, unknown>).every((v) => typeof v === 'string');
+};
+
+/**
+ * The salt is only ever READ through a callback that gets a COPY of it. The copy is zeroed and then DETACHED (its buffer is transferred away) when the callback returns or throws, so a copy that a callback kept
+ * has length 0, and every derivation from it (claimKeyHex, claimPrefix) throws. It fails CLOSED: with no structuredClone it throws; it never settles for zeroing alone. Pure, and exported so the tests reach it.
+ */
+export function withDetachedSalt<T extends SaltDerived>(salt: Uint8Array, fn: (copy: Uint8Array) => T): T {
+  if (typeof structuredClone !== 'function') throw new Error('the replay store needs structuredClone to detach a salt copy');
+  const copy = salt.slice();
+  try {
+    const out = fn(copy);
+    if (!isSaltDerived(out)) throw new Error('the salt callback must return only strings');
+    return out;
+  } finally {
+    copy.fill(0);
+    structuredClone(copy.buffer, { transfer: [copy.buffer] });
+  }
+}
+
+/**
  * THE CLAIM IS ATOMIC WITH THE SALT ROW IT LOADED. One store object per owner lives in EACH TAB, so a rotation in one tab cannot be seen through memory. The generation is
  * the sealed salt ROW itself (the token load() returned): the port's add and cas write ONLY while the salt row is still exactly that token, in ONE transaction, and answer 'stale' otherwise. A stale claim
  * DECIDES NOTHING: the cached salt is zeroed and dropped, `salt-stale` is counted, and ClaimSaltStale is thrown (a FAULT: held and retried; the retry reloads the new salt and wins once). It is never mapped
@@ -205,6 +234,9 @@ function parseRecord(x: unknown): ClaimRecord {
  *  - SEAL BEFORE THE TRANSACTION: add and cas take the SEALED value and this module awaits the seal first. A transaction that awaited a WebCrypto call would auto-commit and split the check from the write.
  *  - ONE exception: settle calls cas with NO token. It only touches a row that already exists, and under a stale salt it derives a key with no row, so it returns without writing (a wrong prefix = no row).
  *  - unload and purge are not generations: a claim in flight across either fails on its own (the seal needs the session key; a purged salt row is no longer the token): pinned by T4, T5 and G34.
+ *  - TWO COMPARES, ONE DIRECTION: this module compares the token by IDENTITY (staleFault: the cache and the claim hold the very same object that load() returned); the PORT compares the token by FULL VALUE
+ *    (the whole raw row, including the sealed value and its fresh IV). The full-row compare is order-sensitive, which can only fail CLOSED: a re-put of the same logical row with another key order reads
+ *    as 'different', so the claim gets a spurious 'stale' (one held retry that reloads and wins); it can never make an old salt look current.
  */
 export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   if (!deps || !deps.rows || !deps.salt || typeof deps.seal !== 'function' || typeof deps.open !== 'function' || typeof deps.now !== 'function' || typeof deps.random !== 'function') {
@@ -223,11 +255,11 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   let locked = false;
   let counts: Record<string, number> = {};
 
-  // INVARIANT: this returns the store's OWN buffer, by reference, and unload and rotateSalt zero it IN PLACE. A caller must turn it into strings
-  // (the key, the prefix) in the same synchronous step, BEFORE any await: a buffer kept across an await reads zeros, and a claim under the wrong key misses its own record.
-  async function loadSalt(): Promise<{ s: Uint8Array; token: ClaimSaltToken }> {
+  // The store's OWN salt buffer never leaves this closure. ensureSalt() makes sure it is loaded and returns nothing; withSalt() is the way to READ it (a detached copy, strings out); takeSaltCopy()
+  // is the one raw exit (rotateSalt's port takes bytes). unload, purge and rotateSalt zero the cached buffer in place, which is safe because nobody else holds it.
+  async function ensureSalt(): Promise<void> {
     if (locked) throw new Error('the replay store is locked');
-    if (cached) return { s: cached, token: cachedToken };
+    if (cached) return;
     const freshSalt = (): Uint8Array => {
       const f = deps.random(CLAIM_SALT_BYTES);
       if (!(f instanceof Uint8Array) || f.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
@@ -258,16 +290,31 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     if (locked) throw new Error('the replay store is locked');
     cached = s;
     cachedToken = loaded.token;
-    return { s, token: loaded.token };
   }
-  const saltBytes = async (): Promise<Uint8Array> => (await loadSalt()).s;
+
+  /**
+   * SYNCHRONOUS on purpose: the lock and the cache are checked at the instant of use, so an unload that landed after ensureSalt() resolved is a loud throw, never a key derived from zeros. It returns what the
+   * callback derived TOGETHER WITH the token of the very row that salt came from, read in the same step: a key and its token can never come from two different loads.
+   */
+  function withSalt<T extends SaltDerived>(fn: (copy: Uint8Array) => T): { value: T; token: ClaimSaltToken } {
+    if (locked) throw new Error('the replay store is locked');
+    if (!cached) throw new Error('the replay salt is not loaded');
+    return { value: withDetachedSalt(cached, fn), token: cachedToken };
+  }
+
+  /** The ONE raw-buffer exit: rotateSalt's port compares the old salt as bytes in an async call, so it gets a COPY that rotateSalt zeroes in a finally. Nothing else may call this (pinned). */
+  function takeSaltCopy(): Uint8Array {
+    if (locked) throw new Error('the replay store is locked');
+    if (!cached) throw new Error('the replay salt is not loaded');
+    return cached.slice();
+  }
 
   const readRecord = async (raw: unknown, rowKey: string): Promise<ClaimRecord> => parseRecord(await deps.open(raw, rowKey));
 
-  /** The salt row is not the one this claim loaded: drop what we cached (only if it is still THAT salt), count it, and THROW. Nothing was decided. */
-  function staleFault(loaded: Uint8Array): never {
-    if (cached === loaded) {
-      loaded.fill(0);
+  /** The salt row is not the one this claim loaded: drop what we cached (only if the cache still holds THAT row: the same token object), count it, and THROW. Nothing was decided. */
+  function staleFault(token: ClaimSaltToken): never {
+    if (cached && cachedToken === token) {
+      cached.fill(0);
       cached = null;
       cachedToken = null;
     }
@@ -287,7 +334,8 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
 
   async function prune(nowEpoch: number): Promise<number> {
     if (!isWhole(nowEpoch)) throw new Error('the current epoch must be a whole number, 0 or more');
-    const prefix = claimPrefix(owner, await saltBytes());
+    await ensureSalt();
+    const { value: prefix } = withSalt((s) => claimPrefix(owner, s));
     let removed = 0;
     for (const key of await rows.keys(prefix, CLAIM_PRUNE_BUDGET)) {
       const raw = await rows.get(key);
@@ -314,11 +362,11 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   return {
     async claim(a) {
       checkArgs(a, true);
-      const { s, token } = await loadSalt();
-      const key = `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`; // the key and the token come from ONE load: the write below is atomic with that very salt row
+      await ensureSalt();
+      // the key, the prefix and the token come out of ONE withSalt call: the write below is atomic with that very salt row
+      const { value: { key, prefix }, token } = withSalt((s) => ({ key: `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`, prefix: claimPrefix(owner, s) }));
       const born = async (): Promise<unknown> => deps.seal({ st: 'pending', until: a.keepUntilEpoch, leaseUntil: deps.now() + leaseMs, env: a.env }, key);
 
-      const prefix = claimPrefix(owner, s);
       if ((await rows.count(prefix)) >= cap) {
         await prune(a.nowEpoch);
         if ((await rows.count(prefix)) >= cap) throw new Error('the replay store is full of live records');
@@ -327,14 +375,14 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
         const added = await rows.add(key, await born(), token);
         if (added === 'added') return 'won';
-        if (added === 'stale') staleFault(s);
+        if (added === 'stale') staleFault(token);
         const raw = await rows.get(key);
         if (raw === null) continue; // pruned between the add and the read: try the add again
         const rec = await readRecord(raw, key);
         if (rec.until <= a.nowEpoch) {
           const took = await rows.cas(key, raw, await born(), token);
           if (took === 'ok') return 'won';
-          if (took === 'stale') staleFault(s);
+          if (took === 'stale') staleFault(token);
           continue;
         }
         if (rec.st === 'done') return 'duplicate';
@@ -342,15 +390,15 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
         if (rec.env !== a.env) return 'duplicate';
         const took = await rows.cas(key, raw, await born(), token);
         if (took === 'ok') return 'won';
-        if (took === 'stale') staleFault(s);
+        if (took === 'stale') staleFault(token);
       }
       throw new Error('the replay claim kept changing under it');
     },
 
     async settle(a) {
       checkArgs(a, false);
-      const s = await saltBytes();
-      const key = `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`;
+      await ensureSalt();
+      const { value: key } = withSalt((s) => `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`);
       for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
         const raw = await rows.get(key);
         if (raw === null) return; // pruned: nothing to settle, and settle never creates a row
@@ -364,21 +412,29 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     prune,
 
     async rotateSalt(nowEpoch) {
-      const old = await saltBytes();
       await prune(nowEpoch);
       const next = deps.random(CLAIM_SALT_BYTES);
       if (!(next instanceof Uint8Array) || next.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
-      if (!(await saltPort.rotateIfEmpty(claimPrefix(owner, old), old, next))) throw new Error('the replay salt was not rotated: the store still holds records');
-      old.fill(0);
-      next.fill(0); // the port stored its own sealed copy; the next use reloads the new row and its token
+      await ensureSalt();
+      // the old prefix and the old bytes are read in ONE synchronous step (the same salt), and the port is handed its OWN copy: an unload that lands while the port works cannot zero what it was given
+      const { value: oldPrefix } = withSalt((s) => claimPrefix(owner, s));
+      const old = takeSaltCopy();
+      try {
+        if (!(await saltPort.rotateIfEmpty(oldPrefix, old, next))) throw new Error('the replay salt was not rotated: the store still holds records');
+      } finally {
+        old.fill(0);
+        next.fill(0); // the port stored its own sealed copy; the next use reloads the new row and its token
+      }
+      if (cached) cached.fill(0);
       cached = null;
       cachedToken = null;
     },
 
     async purge() {
-      const s = await saltBytes();
-      await saltPort.purge(claimPrefix(owner, s));
-      s.fill(0);
+      await ensureSalt();
+      const { value: prefix } = withSalt((s) => claimPrefix(owner, s));
+      await saltPort.purge(prefix);
+      if (cached) cached.fill(0);
       cached = null;
       cachedToken = null;
       locked = true;

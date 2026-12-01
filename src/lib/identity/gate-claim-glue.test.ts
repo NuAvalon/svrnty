@@ -651,3 +651,33 @@ test('G35 SINGLE WRITER: the token-checked add/cas is the ONLY write path for cl
   assert.match(port, /token !== undefined/, 'and the one path without it is the token-less cas, in the open (settle\'s)');
   assert.match(port, /'stale'/, 'and it reports stale');
 });
+
+// gateClaimDeps builds a store that the registry does NOT know: unload (the lock hook) reaches only registered stores, so a production caller would hold a salt that survives a lock. It is a test seam only.
+const gateClaimDepsOffenders = (files: Record<string, string>): string[] => Object.keys(files).filter((f) => f !== 'src/lib/identity/client-store.ts' && /\bgateClaimDeps\b/.test(code(files[f]))).sort();
+
+test('G36 gateClaimDeps is a TEST seam: no shipped file except client-store.ts names it, so every production store is a REGISTERED one that a lock unloads; the matcher is proven on a planted caller', () => {
+  const planted: Record<string, string> = {
+    'src/lib/identity/client-store.ts': 'export function gateClaimDeps() {}',
+    'src/lib/sync/x.ts': "import { gateClaimDeps } from '../identity/client-store';",
+    'app/y.tsx': 'const d = gateClaimDeps(o);',
+    'src/lib/z.ts': '// gateClaimDeps is only named in a comment here',
+  };
+  assert.deepEqual(gateClaimDepsOffenders(planted), ['app/y.tsx', 'src/lib/sync/x.ts'], 'NEG: a non-test caller is caught; the owner file and a comment are not');
+  const real: Record<string, string> = {};
+  for (const f of shipped()) real[f] = read(f);
+  assert.deepEqual(gateClaimDepsOffenders(real), [], 'no shipped file calls it');
+});
+
+test('G37 lock with a claim in flight, on the REAL client-store and the REAL seal: a claim started on a warm cache and a lockSession() in the same tick THROWS locked and writes nothing (production safety does not rest on the order inside lockSession)', async () => {
+  await unlocked();
+  const o = owner();
+  const s = getGateClaimStore(o); // the REGISTERED store: the lock hook unloads it
+  assert.equal(await s.claim(args('e0', { nonce: bytes(1, 16) })), 'won'); // the cache is warm
+  const before = (await claimRowsOf(o)).length;
+  const racing = s.claim(args('e1', { nonce: bytes(2, 16) })).then((v) => v, (e: unknown) => e);
+  lockSession(); // synchronously, before the claim's continuation runs: the hook unloads the store and the session key goes
+  const outcome = await racing;
+  assert.ok(outcome instanceof Error && /locked/i.test(outcome.message), `the claim must THROW locked, got ${String(outcome)}`);
+  assert.equal((await claimRowsOf(o)).length, before, 'the refused claim wrote no row');
+  await unlocked();
+});

@@ -19,11 +19,13 @@ import {
   claimPrefix,
   claimTagHex,
   createGateClaimStore,
+  withDetachedSalt,
   type ClaimAnswer,
   type ClaimRecord,
   type ClaimRows,
   type ClaimSalt,
   type GateClaimStore,
+  type SaltDerived,
 } from './gate-claim-store';
 
 const REPO = process.cwd();
@@ -995,4 +997,184 @@ test('T13 settle under a RE-SEALED salt row still finishes the claim: it needs n
   await b.settle({ passId: PASS, nonce: bytes(1, 16), env: 'e0', nowEpoch: NOW });
   const c = storeOf(w); // a fresh store loads the new row and its token
   assert.equal(await c.claim(claimE('e0', 1, NOW)), 'duplicate', 'the settled row reads done, not pending');
+});
+
+// ---- the salt buffer cannot be held across an await: the store hands a callback a DETACHED COPY and only strings come out ----------------------------------------------
+// withDetachedSalt is the pure helper (exported so these tests reach it); the store reaches it only through its private withSalt, after ensureSalt() has loaded the row.
+
+test('SD1 withDetachedSalt hands the callback a COPY (same bytes, not the same object), leaves the source untouched, and the copy is ZEROED before it is detached', () => {
+  const salt = SALT_A.slice();
+  const real = globalThis.structuredClone;
+  const handedZero: boolean[] = [];
+  globalThis.structuredClone = ((v: unknown, o?: StructuredSerializeOptions) => { handedZero.push(new Uint8Array(v as ArrayBuffer).every((b) => b === 0)); return real(v, o); }) as typeof structuredClone;
+  const seen: Uint8Array[] = [];
+  const atCall: Uint8Array[] = [];
+  try {
+    assert.equal(withDetachedSalt(salt, (c) => { seen.push(c); atCall.push(c.slice()); return 'x'; }), 'x');
+  } finally {
+    globalThis.structuredClone = real;
+  }
+  assert.notEqual(seen[0], salt, 'a copy, not the store\'s own buffer');
+  assert.ok(same(atCall[0], SALT_A), 'the copy held the salt at call time');
+  assert.ok(same(salt, SALT_A), 'the source is untouched');
+  assert.deepEqual(handedZero, [true], 'the copy was zero-filled BEFORE it was handed to structuredClone');
+});
+
+test('SD2 two calls get two different buffers, and changing the copy inside one call changes nothing for the next', () => {
+  const salt = SALT_A.slice();
+  const bufs: Uint8Array[] = [];
+  const first: Uint8Array[] = [];
+  withDetachedSalt(salt, (c) => { bufs.push(c); c.fill(9); return 'a'; });
+  withDetachedSalt(salt, (c) => { bufs.push(c); first.push(c.slice()); return 'b'; });
+  assert.notEqual(bufs[0], bufs[1]);
+  assert.ok(same(first[0], SALT_A), 'the second call saw the real salt, not the first call\'s writes');
+  assert.ok(same(salt, SALT_A));
+});
+
+test('SD3 a copy KEPT by the callback is detached afterwards (length 0), and every derivation from it THROWS', () => {
+  const salt = SALT_A.slice();
+  const kept: Uint8Array[] = [];
+  withDetachedSalt(salt, (c) => { kept.push(c); return 'k'; });
+  assert.equal(kept[0].length, 0);
+  assert.equal(kept[0].buffer.byteLength, 0);
+  assert.throws(() => claimKeyHex(kept[0], PASS, NONCE), /exactly 32 bytes/);
+  assert.throws(() => claimPrefix(OWNER_A, kept[0]), /exactly 32 bytes/);
+});
+
+test('SD4 the runtime guard: a buffer, a promise, an array or record holding a non-string, null and a number returned through a cast THROW, and the copy is still detached', () => {
+  const salt = SALT_A.slice();
+  const bad: Array<[string, () => unknown]> = [['a buffer', () => new Uint8Array(4)], ['a promise', () => Promise.resolve('x')], ['an array holding a number', () => ['a', 1]], ['a record holding a number', () => ({ k: 1 })], ['null', () => null], ['a number', () => 7]];
+  for (const [label, make] of bad) {
+    const kept: Uint8Array[] = [];
+    assert.throws(() => withDetachedSalt(salt, (c) => { kept.push(c); return make() as string; }), /only strings/, label);
+    assert.equal(kept[0].length, 0, `${label}: still detached`);
+  }
+});
+
+test('SD5 a callback that THROWS: the same error object propagates and the copy is detached', () => {
+  const salt = SALT_A.slice();
+  const boom = new Error('boom');
+  const kept: Uint8Array[] = [];
+  let caught: unknown;
+  try {
+    withDetachedSalt(salt, (c) => { kept.push(c); throw boom; });
+  } catch (e) {
+    caught = e;
+  }
+  assert.equal(caught, boom);
+  assert.equal(kept[0].length, 0);
+});
+
+// SD6: the compile NEGATIVES. Never called; tsc enforces them (every @ts-expect-error must be USED, so widening SaltDerived turns a line here into an error). tsc only: tsx does not typecheck.
+function compileNegatives(salt: Uint8Array): void {
+  // @ts-expect-error a buffer is not a SaltDerived
+  withDetachedSalt(salt, (c) => c);
+  // @ts-expect-error an array holding the buffer
+  withDetachedSalt(salt, (c) => [c]);
+  // @ts-expect-error a record holding the buffer
+  withDetachedSalt(salt, (c) => ({ k: c }));
+  // @ts-expect-error an async callback returns a Promise
+  withDetachedSalt(salt, async (c) => String(c.length));
+  // @ts-expect-error a number
+  withDetachedSalt(salt, (c) => c.length);
+  const one: string = withDetachedSalt(salt, (c) => String(c.length));
+  const many: readonly string[] = withDetachedSalt(salt, (c) => [String(c.length)]);
+  const rec: { readonly [k: string]: string } = withDetachedSalt(salt, (c) => ({ k: String(c.length) }));
+  const typed: SaltDerived = one;
+  void [many, rec, typed];
+}
+test('SD6 the compile negatives exist (tsc is what enforces them, not this run)', () => {
+  assert.equal(typeof compileNegatives, 'function');
+});
+
+test('SD7 an unload that lands between the salt load and its use makes the claim THROW locked and write nothing: the buffer is read at the instant of use, never carried over an await', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won'); // the cache is warm
+  const racing = s.claim(claimE('e1', 2, NOW)).then((v) => v, (e: unknown) => e);
+  s.unload(); // synchronously, before the claim's continuation runs
+  const out = await racing;
+  assert.ok(out instanceof Error && /locked/.test(out.message), `the claim must THROW locked, got ${String(out)}`);
+  assert.equal(w.rows.size, 1, 'the refused claim wrote no row (a row under an all-zero salt would be a second one)');
+});
+
+test('SD8 rotateSalt hands the port its OWN copy of the old salt: an unload that lands while the port is working does not change what the port was given; the copies are zeroed afterwards', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won'); // creates the salt; the row expires at NOW+10
+  const realRotate = w.ports.salt.rotateIfEmpty;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let parked!: () => void;
+  const reached = new Promise<void>((r) => { parked = r; });
+  const seen: { expected?: Uint8Array; next?: Uint8Array; atEntry?: Uint8Array; unchanged?: boolean } = {};
+  w.ports.salt.rotateIfEmpty = async (prefix, expected, next) => {
+    seen.expected = expected;
+    seen.next = next;
+    seen.atEntry = expected.slice();
+    parked();
+    await gate;
+    seen.unchanged = same(expected, seen.atEntry);
+    return realRotate(prefix, expected, next);
+  };
+  const rotating = s.rotateSalt(NOW + 20).then(() => 'done', (e: unknown) => e);
+  await Promise.race([reached, rotating]);
+  s.unload(); // zeroes the store's own buffer in place while the port still holds what it was given
+  release();
+  await rotating;
+  assert.equal(seen.unchanged, true, 'the port\'s old-salt argument is not the buffer unload zeroes');
+  assert.ok(seen.expected!.every((b) => b === 0) && seen.next!.every((b) => b === 0), 'both copies are zeroed once the port has returned');
+});
+
+test('SD9 source pin: saltBytes is gone, every claimKeyHex( / claimPrefix( call sits inside a withSalt( callback, takeSaltCopy is called once, and the claim writes with the token withSalt returned', () => {
+  const src = moduleSrc();
+  assert.doesNotMatch(src, /\bsaltBytes\b/, 'the buffer-returning accessor is deleted');
+  const spans: Array<[number, number]> = [];
+  for (const m of src.matchAll(/\bwithSalt\(/g)) {
+    let depth = 0;
+    let i = m.index! + m[0].length - 1;
+    for (; i < src.length; i++) {
+      if (src[i] === '(') depth++;
+      else if (src[i] === ')' && --depth === 0) break;
+    }
+    spans.push([m.index!, i]);
+  }
+  assert.ok(spans.length >= 5, 'withSalt is the way in: prune, claim, settle, rotateSalt, purge');
+  for (const m of src.matchAll(/\b(claimKeyHex|claimPrefix)\(/g)) {
+    if (/function\s*$/.test(src.slice(Math.max(0, m.index! - 16), m.index!))) continue; // the exported definitions
+    assert.ok(spans.some(([a, b]) => m.index! > a && m.index! < b), `${m[1]}( at ${m.index} is outside every withSalt callback`);
+  }
+  assert.equal((src.match(/\btakeSaltCopy\(/g) ?? []).length, 2, 'declared once, called once (rotateSalt)');
+  assert.match(src, /const \{ value: \{ key, prefix \}, token \} = withSalt\(/, 'the key, the prefix and the token come out of ONE withSalt call');
+  assert.match(src, /rows\.add\(key, await born\(\), token\)/);
+  assert.equal((src.match(/rows\.cas\(key, raw, await born\(\), token\)/g) ?? []).length, 2);
+});
+
+test('SD10 a stale fault drops the cache only while it still holds the row THAT claim loaded: two claims derive under one salt row, the row is re-sealed, the first fault drops the cache, a third claim reloads a NEWER row, and the second fault spares it (the next claim does not reload)', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won'); // the cache is warm, under the first row
+  let loads = 0;
+  const realLoad = w.ports.salt.load;
+  w.ports.salt.load = async () => { loads++; return realLoad(); };
+  const releases: Array<() => void> = [];
+  const gates = [0, 1].map(() => new Promise<void>((r) => { releases.push(r); }));
+  let parked = 0;
+  let bothParked!: () => void;
+  const both = new Promise<void>((r) => { bothParked = r; });
+  const realCount = w.ports.rows.count;
+  w.ports.rows.count = async (p) => { if (parked < 2) { const mine = parked++; if (parked === 2) bothParked(); await gates[mine]; } return realCount(p); };
+  const settleOf = (p: Promise<ClaimAnswer>) => p.then((v) => v, (e: unknown) => e);
+  const c1 = settleOf(s.claim(claimE('e1', 2, NOW)));
+  const c2 = settleOf(s.claim(claimE('e2', 3, NOW)));
+  await both; // both claims derived their keys and tokens under the first row and are parked
+  w.saltRaw.ver = (w.saltRaw.ver ?? 0) + 1; // another tab re-sealed the salt row: the first row is stale now
+  releases[0]();
+  assert.ok(stale(await c1), 'the first claim is stale');
+  assert.equal(await s.claim(claimE('e3', 4, NOW)), 'won', 'a third claim reloads the NEWER row and wins');
+  const loadsBefore = loads;
+  releases[1]();
+  assert.ok(stale(await c2), 'the second claim, still holding the first row, is stale too');
+  assert.equal(await s.claim(claimE('e4', 5, NOW)), 'won');
+  assert.equal(loads, loadsBefore, 'the second fault spared the newer cache: the next claim did NOT have to reload the salt');
 });
