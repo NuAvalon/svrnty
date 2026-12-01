@@ -2,7 +2,7 @@
 // 4d-2: the SITE-FACING route helper. It is the ONLY caller of planV2Send and owns every rule a send site must not get wrong: dark (no gate, or the live flag false) is v1 with ZERO reads; a
 // classical owner or a keyless peer is v1 (an explicit, tested decision: they have no v2 and cannot be latched); a TYPO of a canonical id THROWS (never v1); the planner's routes map 1:1;
 // ANY planner throw is a HOLD, never v1; and the two calls a note send makes (a pre-flight, then the real one) must be the SAME class or the message is held.
-// Rulings: the reviewer/283/290/298, the reviewer/285/292/299. Run: npx tsx --test src/lib/sync/v2-send-route.test.ts
+// Run: npx tsx --test src/lib/sync/v2-send-route.test.ts
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

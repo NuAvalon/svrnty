@@ -115,7 +115,7 @@ export const MAX_EPOCH_MS = 31 * 24 * 60 * 60 * 1000;
 /** The relay's own default is 7 days (RELAY_ENVELOPE_TTL_MS); this is the stated ceiling the client will accept for it. */
 export const MAX_ENVELOPE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** The gate's two lengths. REQUIRED, no defaults (the epoch length is the maintainer's pending choice): validated strictly when a session is made. */
+/** The gate's two lengths. REQUIRED, no defaults: validated strictly when a session is made. */
 export interface V2GateConfig {
   epochMs: number;
   envelopeTtlMs: number;

@@ -52,7 +52,7 @@ test('S3 the sealed writes that are NOT a listed record are exactly three: the c
   const a = store.indexOf('function beaconSessionSealer(');
   assert.ok(a >= 0, 'the sealer exists');
   assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*_sessionKey\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
-  // The third site, classified (slice RS-2a-2, the reviewer): the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
+  // The third site, classified: the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
   // held set that the restore's passphrase check opens (a restore must not read as "stopped partway" because of them). Their safety across a re-key lives elsewhere and is pinned there:
   // a restore that changes the key is refused by the domain guard whenever held records exist, the passphrase change purges them BEFORE it re-keys (gate-claim-glue.test.ts G18), and a
   // salt that fails authentication is replaced and counted (gate-claim-store.test.ts B1).

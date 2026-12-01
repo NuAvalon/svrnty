@@ -2,7 +2,7 @@
 // 4d-1: the v2 SEND PLANNER. Pure and dark: given a peer, a body, the clock and the gate config it decides a ROUTE, and for v2 builds the sealed plaintext (the frame, then the body) and
 // the address. It reads the owner's outbound pass and the LIVE latch through injected ports, builds nothing for a latched person, never returns or logs the pass, and caches nothing.
 // The ROUTE is the type, so a v1 send cannot be taken by accident: ONLY 'v1-no-pass' (the list was read and holds no row for this person) may lead to v1.
-// Interop is proven against the REAL receive side (decideGated). Rulings: the reviewer/283, the reviewer/279/280/282.
+// Interop is proven against the REAL receive side (decideGated).
 // Run: npx tsx --test src/lib/sync/v2-send-plan.test.ts
 
 import { test } from 'node:test';

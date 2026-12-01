@@ -69,7 +69,7 @@ test('when nothing is blocked the retry line stays as it was', () => {
 });
 
 // ---- 4d-3a: a recipient the v2 route HELD (a local fault, e.g. an unreadable store for one cycle) is "not sent (retry)": never "no key", never "blocked" ----
-// Wording: the copy owner ("not sent" is what the sender needs: it did not go and they can send again; no "yet", no cause, not "held back").
+// Wording: ("not sent" is what the sender needs: it did not go and they can send again; no "yet", no cause, not "held back").
 const heldSkip = () => ({ fingerprint: 'fp', reason: 'held' }) as never;
 const blockedSkip = () => ({ fingerprint: 'fp', reason: 'blocked' }) as never;
 
@@ -106,7 +106,7 @@ test('H3 a held recipient is NEVER described as a missing key or as blocked, and
   assert.match(mixed.message, /1 contact needs to share an updated contact card/);
 });
 
-// the copy owner: the lines with ALL FOUR kinds present, pasted in full, and "for the N that did not go" pinned to N = held + failed (everything a retry can help), never held alone, never counting blocked.
+// The lines with ALL FOUR kinds present, pasted in full, and "for the N that did not go" pinned to N = held + failed (everything a retry can help), never held alone, never counting blocked.
 const failedOne = [{ mailbox_id: 'x', status: 503 as number | string }];
 
 test('H4 nothing delivered, blocked 1 + held 2 + failed 1: the FULL line, and the retry suffix counts held + failed (3), never held alone (2) and never blocked (4)', () => {

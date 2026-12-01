@@ -95,7 +95,7 @@ test('U1 a MIXED batch: A (a row) -> a v2 deposit to A\'s v2 id, opened with A\'
   assert.deepEqual(log, ['route:' + A.fingerprint.slice(0, 4), 'route:' + C.fingerprint.slice(0, 4), 'route:' + D.fingerprint.slice(0, 4), 'route:' + B.fingerprint.slice(0, 4)], 'ONE route call per recipient, none for a recipient the existing checks already skipped');
 });
 
-test('U7 END TO END (the reviewer, the shipping-order rule: no sender before its receive path is tested): the v2 deposit built here is opened by the REAL receive-side contact-update opener (buildContactUpdateDecrypt over a REAL gate session, A\'s real hybrid secrets) and verifies to the exact delta; the session\'s verdict is "accepted"; the SAME blob a second time is refused (a replay); and the receive-side opener WITHOUT a gate (the v1 opener) cannot read a v2 deposit', async () => {
+test('U7 END TO END: the v2 deposit built here is opened by the REAL receive-side contact-update opener (buildContactUpdateDecrypt over a REAL gate session, A\'s real hybrid secrets) and verifies to the exact delta; the session\'s verdict is "accepted"; the SAME blob a second time is refused (a replay); and the receive-side opener WITHOUT a gate (the v1 opener) cannot read a v2 deposit', async () => {
   const rowA = rowFor(A.fingerprint, 'aa');
   const { deposits } = await buildContactUpdateDeposits(CHANGE, owner, [asRecipient(A)], ALLOW, v2opts(ports([rowA]).p, []));
   assert.equal(deposits.length, 1);
