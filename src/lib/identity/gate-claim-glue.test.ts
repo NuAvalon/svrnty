@@ -677,7 +677,7 @@ test('G37 lock with a claim in flight, on the REAL client-store and the REAL sea
   const racing = s.claim(args('e1', { nonce: bytes(2, 16) })).then((v) => v, (e: unknown) => e);
   lockSession(); // synchronously, before the claim's continuation runs: the hook unloads the store and the session key goes
   const outcome = await racing;
-  assert.ok(outcome instanceof Error && /locked/i.test(outcome.message), `the claim must THROW locked, got ${String(outcome)}`);
+  assert.ok(outcome instanceof Error && /the replay store is locked/.test(outcome.message), `the claim must die in the STORE's own guard (withSalt), not later in the seal, got ${String(outcome)}`);
   assert.equal((await claimRowsOf(o)).length, before, 'the refused claim wrote no row');
   await unlocked();
 });
