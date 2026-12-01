@@ -172,9 +172,9 @@ test('tamper: mutating the display name after signing fails (→ null)', async (
 
 test('nonce is BOUND: swapping invite_nonce to another (also-accepted) code fails the signature (→ null)', async () => {
   const signed = await buildJoinerResponse(bobArgs(), bobPriv, pass);
-  signed.envelope.invite_nonce = 'B8L0RY'; // a different code the oracle would also accept…
+  signed.envelope.invite_nonce = 'B8LoRY'; // a different code the oracle would also accept…
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), () => true), failedCheck('B8L0RY')); // …still rejected: nonce was signed
+  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), () => true), failedCheck('B8LoRY')); // …still rejected: nonce was signed
 });
 
 test('tamper: swapping the joiner public key (keep fp) fails (fp-binding or signature) (→ null)', async () => {

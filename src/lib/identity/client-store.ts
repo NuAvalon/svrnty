@@ -3552,8 +3552,19 @@ export interface IssuedCodeEntry {
   channel: GrowMintChannel;
   /** Places on this code released when the user REMOVED someone who had joined through it: a COUNT only, nobody is named. A released place stays USED, so a spent link stays spent. Absent = 0. */
   consumed?: number;
-  /** Replies counted against this code that were not a new joiner (a spent link replayed, a forged claim on an accepted pair): a number, SATURATING, written once per cycle per code. Nobody is named. Absent = 0. */
-  replays?: number;
+  /** Replies counted against this code that were not a new joiner, in THREE separate numbers: SATURATING, written once per cycle per code, nobody named, absent = 0.
+   *  replaySpent: the link was full or past its window (the only class that can be a missed real person). replayForged: it claimed an already-accepted pair and failed the checks.
+   *  replayFailed: the link was outstanding with room but the reply failed a check. */
+  replaySpent?: number;
+  replayForged?: number;
+  replayFailed?: number;
+}
+/** One cycle's replay counts for one code (see IssuedCodeEntry): each class is its own number. */
+export interface JoinerReplayCounts { spent?: number; forged?: number; failed?: number }
+const REPLAY_FIELDS = [['spent', 'replaySpent'], ['forged', 'replayForged'], ['failed', 'replayFailed']] as const;
+/** A stored count read back as a whole number in [0, ceiling]; anything else is 0. */
+function replayCount(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(ISSUED_REPLAYS_CEILING, Math.floor(v))) : 0;
 }
 /** ownerFp -> { shortcode -> entry } */
 export type IssuedCodeMap = Record<string, Record<string, IssuedCodeEntry>>;
@@ -3566,8 +3577,9 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
   // multi-use. A present cap is clamped to [1, MAX].
   const cap = r.cap === undefined ? 1 : clampCodeCap(r.cap);
   const channel: GrowMintChannel = r.channel === 'in_person' ? 'in_person' : 'remote';
-  const replaysRaw = r.replays;
-  const replays = typeof replaysRaw === 'number' && Number.isFinite(replaysRaw) ? Math.max(0, Math.min(ISSUED_REPLAYS_CEILING, Math.floor(replaysRaw))) : 0;
+  const replaySpent = replayCount(r.replaySpent);
+  const replayForged = replayCount(r.replayForged);
+  const replayFailed = replayCount(r.replayFailed);
   const consumedRaw = r.consumed;
   const consumed = typeof consumedRaw === 'number' && Number.isFinite(consumedRaw) ? Math.max(0, Math.min(ISSUED_CODE_CAP_MAX, Math.floor(consumedRaw))) : 0;
   return {
@@ -3576,7 +3588,9 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
     cap,
     channel,
     ...(consumed > 0 ? { consumed } : {}), // a legacy row stays byte-identical
-    ...(replays > 0 ? { replays } : {}),
+    ...(replaySpent > 0 ? { replaySpent } : {}),
+    ...(replayForged > 0 ? { replayForged } : {}),
+    ...(replayFailed > 0 ? { replayFailed } : {}),
   };
 }
 
@@ -3608,16 +3622,25 @@ export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeM
   return out;
 }
 
+/**
+ * Pure: the row for a code, read ONLY through OWN keys. A code that arrives from outside (a joiner reply's invite_nonce) is attacker-chosen text: "__proto__" or "constructor" must not find Object.prototype or a built-in and call it a row (a plain `map[fp][code]` does, and a count written onto it lands on every object in the page).
+ */
+export function issuedCodeEntry(map: IssuedCodeMap | null | undefined, ownerFp: string, code: string): IssuedCodeEntry | undefined {
+  if (!map || typeof ownerFp !== 'string' || typeof code !== 'string' || !Object.hasOwn(map, ownerFp)) return undefined;
+  const bag = map[ownerFp];
+  return bag && Object.hasOwn(bag, code) ? bag[code] : undefined;
+}
+
 /** Pure: did this owner issue this code, still within its acceptance window? */
 export function isCodeOutstanding(map: IssuedCodeMap, ownerFp: string, code: string, nowMs: number): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   return !!e && Number.isFinite(e.acceptUntil) && e.acceptUntil > nowMs;
 }
 
 /** Pure: is this code still under its PER-CODE distinct-joiner cap (stored in the entry, issuer-chosen
  *  at generation; default 1 = single-use)? */
 export function codeUnderCap(map: IssuedCodeMap, ownerFp: string, code: string): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return false;
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
   return issuedCodeUsedSlots(e) < cap;
@@ -3625,18 +3648,18 @@ export function codeUnderCap(map: IssuedCodeMap, ownerFp: string, code: string):
 
 /** Pure: has this exact joiner already been accepted on this code? */
 export function alreadyAccepted(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   return !!e && Array.isArray(e.accepted) && e.accepted.includes(joinerFp);
 }
 
 /** Pure: mint channel for a code. Missing / junk → remote (never upgrade to in-person). */
 export function issuedCodeChannel(map: IssuedCodeMap, ownerFp: string, code: string): GrowMintChannel {
-  return map?.[ownerFp]?.[code]?.channel === 'in_person' ? 'in_person' : 'remote';
+  return issuedCodeEntry(map, ownerFp, code)?.channel === 'in_person' ? 'in_person' : 'remote';
 }
 
 /** Pure: distinct-joiner cap reached (in-person codes should regen after this). */
 export function issuedCodeSpent(map: IssuedCodeMap, ownerFp: string, code: string): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return false;
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
   return issuedCodeUsedSlots(e) >= cap;
@@ -3644,7 +3667,7 @@ export function issuedCodeSpent(map: IssuedCodeMap, ownerFp: string, code: strin
 
 /** Pure: record a VERIFIED joiner fp as accepted on a code (idempotent). Mutates + returns map. */
 export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string): IssuedCodeMap {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return map;
   if (!Array.isArray(e.accepted)) e.accepted = [];
   if (!e.accepted.includes(joinerFp)) e.accepted.push(joinerFp);
@@ -3654,17 +3677,20 @@ export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: str
 /**
  * Add this poll's replay counts (per code) to the owner's code rows: SATURATING, one write for the whole cycle, nothing for a code that has no row on this device. Numbers only: nobody is named.
  */
-export async function recordJoinerReplays(ownerFp: string, counts: Record<string, number>): Promise<void> {
-  const entries = Object.entries(counts || {}).filter(([, n]) => Number.isFinite(n) && n > 0);
+export async function recordJoinerReplays(ownerFp: string, counts: Record<string, JoinerReplayCounts>): Promise<void> {
+  const entries = Object.entries(counts || {}).filter(([, c]) => c && REPLAY_FIELDS.some(([k]) => Number.isFinite(c[k]) && (c[k] as number) > 0));
   if (!ownerFp || entries.length === 0) return;
   await updateIssuedCodeMap((map) => {
     let changed = false;
-    for (const [code, n] of entries) {
-      const e = map[ownerFp]?.[code];
+    for (const [code, c] of entries) {
+      const e = issuedCodeEntry(map, ownerFp, code);
       if (!e) continue;
-      const now = typeof e.replays === 'number' && Number.isFinite(e.replays) && e.replays > 0 ? Math.floor(e.replays) : 0;
-      e.replays = Math.min(ISSUED_REPLAYS_CEILING, now + Math.floor(n));
-      changed = true;
+      for (const [k, field] of REPLAY_FIELDS) {
+        const n = c[k];
+        if (!Number.isFinite(n) || (n as number) <= 0) continue;
+        e[field] = Math.min(ISSUED_REPLAYS_CEILING, replayCount(e[field]) + Math.floor(n as number));
+        changed = true;
+      }
     }
     return changed;
   });
@@ -3782,9 +3808,10 @@ export async function recordIssuedGrowCode(
       cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
       channel: nextChannel,
       ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
-    ...(prior?.replays ? { replays: prior.replays } : {}),
+      ...(prior?.replaySpent ? { replaySpent: prior.replaySpent } : {}),
+      ...(prior?.replayForged ? { replayForged: prior.replayForged } : {}),
+      ...(prior?.replayFailed ? { replayFailed: prior.replayFailed } : {}),
     };
-    return true;
     return true;
   });
 }
@@ -3881,10 +3908,11 @@ async function saveGateMap(map: GateArrivalMap): Promise<void> {
   await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) });
 }
 
+// The map is keyed by fingerprints, and a fingerprint is text from outside (a scanned card, a reply). Both levels are null-prototype objects, so "__proto__" is an ordinary key that stringifies and parses back as itself, and every read goes through the OWN-key helpers below.
 function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
-  const out: GateArrivalMap = {};
+  const out: GateArrivalMap = Object.create(null);
   for (const [fp, bag] of Object.entries(map || {})) {
-    const kept: Record<string, GateArrival> = {};
+    const kept: Record<string, GateArrival> = Object.create(null);
     for (const [peer, raw] of Object.entries(bag || {})) {
       const arrival = normalizeArrival(raw);
       if (arrival) kept[arrival.fingerprint || peer] = arrival;
@@ -3894,18 +3922,26 @@ function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
   return out;
 }
 
+function ownGateBag(map: GateArrivalMap, ownerFp: string): Record<string, GateArrival> | undefined {
+  return Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+}
+function ownGateArrival(map: GateArrivalMap, ownerFp: string, peerFp: string): GateArrival | null {
+  const bag = ownGateBag(map, ownerFp);
+  return bag && Object.hasOwn(bag, peerFp) ? bag[peerFp] : null;
+}
+
 /** Load Gate arrivals for one owner (not contacts — not on Galaxy). */
 export async function loadGateArrivals(ownerFp: string): Promise<GateArrival[]> {
   if (!ownerFp) return [];
   const map = normalizeGateMap(await loadRawGateMap());
-  const bag = map[ownerFp] || {};
+  const bag = ownGateBag(map, ownerFp) || {};
   return Object.values(bag).sort((a, b) => (a.arrivedAt < b.arrivedAt ? 1 : -1));
 }
 
 export async function getGateArrival(ownerFp: string, peerFp: string): Promise<GateArrival | null> {
   if (!ownerFp || !peerFp) return null;
   const map = normalizeGateMap(await loadRawGateMap());
-  return map[ownerFp]?.[peerFp] ?? null;
+  return ownGateArrival(map, ownerFp, peerFp);
 }
 
 /** Idempotent by fingerprint: a retry overwrites the same arrival. */
@@ -3914,7 +3950,7 @@ export async function enqueueGateArrival(ownerFp: string, arrival: GateArrival):
   const normalized = normalizeArrival(arrival);
   if (!normalized) return;
   const map = normalizeGateMap(await loadRawGateMap());
-  if (!map[ownerFp]) map[ownerFp] = {};
+  if (!ownGateBag(map, ownerFp)) map[ownerFp] = Object.create(null);
   map[ownerFp][normalized.fingerprint] = normalized;
   await saveGateMap(map);
 }
@@ -3922,7 +3958,7 @@ export async function enqueueGateArrival(ownerFp: string, arrival: GateArrival):
 export async function removeGateArrival(ownerFp: string, peerFp: string): Promise<void> {
   if (!ownerFp || !peerFp) return;
   const map = normalizeGateMap(await loadRawGateMap());
-  if (!map[ownerFp]?.[peerFp]) return;
+  if (!ownGateArrival(map, ownerFp, peerFp)) return;
   delete map[ownerFp][peerFp];
   if (Object.keys(map[ownerFp]).length === 0) delete map[ownerFp];
   await saveGateMap(map);

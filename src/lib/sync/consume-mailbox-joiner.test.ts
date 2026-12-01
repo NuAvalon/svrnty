@@ -194,9 +194,9 @@ test('1039 (a) an AUTHENTICATED duplicate is consumed terminally: acked, no acce
   assert.equal(emitted.length, 0, 'no repaint');
 });
 
-// ---- a reply that opened, is joiner-shaped and names a code that exists but is SPENT (or claims an accepted pair and FAILS the checks) is counted and acked: no row, no loss, no notice ----
-for (const replay of ['spent', 'forged'] as const) {
-  test(`1039 slice 3 a '${replay}' joiner reply is a counted terminal: acked, NO dead-letter row, no loss, accept never asked, the contact-update decryptor never reached`, async () => {
+// ---- a reply that opened, is joiner-shaped and names a code that exists but is SPENT (or claims an accepted pair and FAILS the checks, or names an outstanding code and fails a check: slice 4a) is counted and acked: no row, no loss, no notice ----
+for (const replay of ['spent', 'forged', 'failed-check'] as const) {
+  test(`1039 slice 3/4a a '${replay}' joiner reply is a counted terminal: acked, NO dead-letter row, no loss, accept never asked, the contact-update decryptor never reached`, async () => {
     const ackLog: string[][] = [];
     const rows: unknown[] = [];
     let accepts = 0;
@@ -219,10 +219,3 @@ for (const replay of ['spent', 'forged'] as const) {
     assert.deepEqual(ackLog, [['e1']], 'acked: it will not come back');
   });
 }
-
-test('1039 slice 3 control: a failed-check reply still FALLS THROUGH exactly as before (slice 4 turns it into the once-per-code flag and notice)', async () => {
-  let decrypts = 0;
-  const joiner: JoinerResponseSeam = { verify: async () => ({ replay: 'failed-check', inviteNonce: 'CODE1' }), accept: async () => null };
-  await consumeInboundContactUpdates(baseDeps({ joiner, decrypt: async () => { decrypts++; return null; }, fetchImpl: recordingFetch([{ envelope_id: 'e1', blob: 'B' }], []) }));
-  assert.equal(decrypts, 1, 'still reaches the contact-update decryptor (unchanged until slice 4)');
-});

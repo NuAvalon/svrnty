@@ -30,7 +30,7 @@ async function startStubRelay(): Promise<Stub> {
     const url = req.url ?? '';
     if (req.method === 'POST' && url === '/api/relay') {
       const { encrypted } = JSON.parse(await body(req));
-      const code = `STUB${String(++n).padStart(2, '0')}`;
+      const code = `stubQ${++n + 1}`; // the relay's own shape: 6 characters of its alphabet (no 0, 1, O, I, l)
       held.set(code, encrypted);
       return send(res, 200, { code, expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() });
     }
@@ -168,5 +168,5 @@ test('#711 NEG tampered after signing: the display name is changed after B signe
   await runCase('tampered', (g, B) => craft(g, B, B, g.code, (s) => { (s.envelope as unknown as { joiner_display_name: string }).joiner_display_name = 'admin'; }), false);
 });
 test('#711 NEG unsolicited: correctly signed by B, but the invite nonce is not an outstanding code → refused', async () => {
-  await runCase('bad-nonce', (g, B) => craft(g, B, B, 'NOTACODE'), false);
+  await runCase('bad-nonce', (g, B) => craft(g, B, B, 'ntAcdE'), false);
 });

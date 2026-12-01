@@ -16,6 +16,7 @@ import {
   lockSession,
   addContact,
   getContactByFingerprint,
+  getAllContacts,
   recordIssuedGrowCode,
   recordAcceptedJoiner,
   releaseAcceptedJoiner,
@@ -125,10 +126,10 @@ test('D1 (i)(ii) DECLINE at the Gate: the person leaves the code row in the same
 
 test('D2 (i)(ii) REMOVE a contact: the delete and the strip are ONE commit (a single transaction spans the contact and the issued-code row), nothing names the person afterwards, and a cap-1 link stays spent', async () => {
   await fresh();
-  const blob = await replyFrom(bob, 'REM-1');
-  await recordIssuedGrowCode(alice.fingerprint, 'REM-1', 1, 'remote');
+  const blob = await replyFrom(bob, 'REMaxx');
+  await recordIssuedGrowCode(alice.fingerprint, 'REMaxx', 1, 'remote');
   const contact = await addContactFor(bob);
-  await recordAcceptedJoiner(alice.fingerprint, 'REM-1', bob.fingerprint);
+  await recordAcceptedJoiner(alice.fingerprint, 'REMaxx', bob.fingerprint);
   assert.equal((await rawIssued()).includes(bob.fingerprint), true, 'control');
   // spy on the REAL puts to the issued-code row: in which transaction (which stores) did it land?
   const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (this: IDBObjectStore, v: unknown, k?: IDBValidKey) => IDBRequest } } }).IDBObjectStore.prototype;
@@ -147,22 +148,22 @@ test('D2 (i)(ii) REMOVE a contact: the delete and the strip are ONE commit (a si
   assert.equal((await rawIssued()).includes(bob.fingerprint), false, '(i) the issued-code row no longer names him');
   assert.equal(landed.length, 1, 'the issued-code row was written exactly once');
   assert.ok(landed[0].includes('contacts'), 'and in the SAME transaction as the contact delete (all or nothing), not a separate write after it');
-  assert.equal(await consumedOf('REM-1'), 1);
+  assert.equal(await consumedOf('REMaxx'), 1);
   assert.deepEqual(await pollReply(blob), { result: 'class', arrival: false }, '(ii) cap 1: his reply is not a new joiner (SPENT: classed and counted), and no arrival appears');
 });
 
 test('D3 (i)(ii) BLOCK: the person leaves the code row, and the BLOCK PIN on real stores: a blocked contact\'s reply through an OUTSTANDING multi-use link (cap 5, places free) gives NO Gate arrival (the contact still exists, so the Gate\'s existing-contact check stops it)', async () => {
   await fresh();
-  const blob = await replyFrom(bob, 'BLK-5');
-  await recordIssuedGrowCode(alice.fingerprint, 'BLK-5', 5, 'remote');
+  const blob = await replyFrom(bob, 'BLK5xx');
+  await recordIssuedGrowCode(alice.fingerprint, 'BLK5xx', 5, 'remote');
   await addContactFor(bob);
-  await recordAcceptedJoiner(alice.fingerprint, 'BLK-5', bob.fingerprint);
+  await recordAcceptedJoiner(alice.fingerprint, 'BLK5xx', bob.fingerprint);
   let flagWrites = 0;
   const r = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => { flagWrites++; });
   assert.equal(flagWrites, 1);
   assert.equal(r.finished !== undefined, true);
   assert.equal((await rawIssued()).includes(bob.fingerprint), false, '(i) the issued-code row no longer names the blocked person');
-  assert.equal(await consumedOf('BLK-5'), 1, '(iii) one place used as a number; the link still has 4 free places');
+  assert.equal(await consumedOf('BLK5xx'), 1, '(iii) one place used as a number; the link still has 4 free places');
   assert.ok(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), 'the blocked contact still exists: that is the latch');
   const again = await pollReply(blob);
   assert.equal(again.arrival, false, 'THE BLOCK PIN: his reply through the still-open link makes NO Gate arrival');
@@ -171,10 +172,10 @@ test('D3 (i)(ii) BLOCK: the person leaves the code row, and the BLOCK PIN on rea
 
 test('D4 NAMED BOUND (pinned, not hidden): after REMOVE on a MULTI-USE link with free places, the removed person\'s re-sent reply CAN arrive again as a Gate arrival: visible, never silent; BLOCK is what keeps someone out', async () => {
   await fresh();
-  const blob = await replyFrom(bob, 'BND-5');
-  await recordIssuedGrowCode(alice.fingerprint, 'BND-5', 5, 'remote');
+  const blob = await replyFrom(bob, 'BND5xx');
+  await recordIssuedGrowCode(alice.fingerprint, 'BND5xx', 5, 'remote');
   const contact = await addContactFor(bob);
-  await recordAcceptedJoiner(alice.fingerprint, 'BND-5', bob.fingerprint);
+  await recordAcceptedJoiner(alice.fingerprint, 'BND5xx', bob.fingerprint);
   await removeContactWithLatch(alice.fingerprint, contact.id, bob.fingerprint);
   assert.equal((await rawIssued()).includes(bob.fingerprint), false, 'nothing names him');
   const again = await pollReply(blob);
@@ -184,25 +185,25 @@ test('D4 NAMED BOUND (pinned, not hidden): after REMOVE on a MULTI-USE link with
 
 test('D5 ADMIT does not release: admitting an arrival moves the person INTO the contact book, so the code row still names them (the strip is for the user\'s decline, remove and block only)', async () => {
   await fresh();
-  await acceptedViaGate(bob, 'ADM-1', 1);
+  await acceptedViaGate(bob, 'ADMaxx', 1);
   const arrival = await getGateArrival(alice.fingerprint, bob.fingerprint);
   assert.ok(arrival);
   await admitGateArrival(alice.fingerprint, arrival!);
   assert.ok(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), 'admitted: a contact');
   assert.equal((await rawIssued()).includes(bob.fingerprint), true, 'the accepted joiner is still recorded (it is how a redelivery is recognised)');
-  assert.equal(await consumedOf('ADM-1'), 0);
+  assert.equal(await consumedOf('ADMaxx'), 0);
 });
 
 test('D6 a release for someone ELSE does not touch the others: carol stays on the row while bob is removed (the strip is targeted across codes)', async () => {
   await fresh();
-  await recordIssuedGrowCode(alice.fingerprint, 'TGT-5', 5, 'remote');
-  await recordAcceptedJoiner(alice.fingerprint, 'TGT-5', bob.fingerprint);
-  await recordAcceptedJoiner(alice.fingerprint, 'TGT-5', carol.fingerprint);
+  await recordIssuedGrowCode(alice.fingerprint, 'TGT5xx', 5, 'remote');
+  await recordAcceptedJoiner(alice.fingerprint, 'TGT5xx', bob.fingerprint);
+  await recordAcceptedJoiner(alice.fingerprint, 'TGT5xx', carol.fingerprint);
   await releaseAcceptedJoiner(alice.fingerprint, bob.fingerprint);
   const raw = await rawIssued();
   assert.equal(raw.includes(bob.fingerprint), false);
   assert.equal(raw.includes(carol.fingerprint), true);
-  assert.equal(await consumedOf('TGT-5'), 1);
+  assert.equal(await consumedOf('TGT5xx'), 1);
 });
 
 test('D7 the issued-code row has ONE atomic read-modify-write: an accept for someone else and a release running at the same time BOTH persist (the released fingerprint is gone AND the accepted one is present), across many interleavings and across issue + release', async () => {
@@ -220,11 +221,11 @@ test('D7 the issued-code row has ONE atomic read-modify-write: an accept for som
     // carol is on this code again next round: release her so each round starts with only bob... (a fresh code per round keeps the rounds independent)
   }
   // issue + release together: a new code issued while a release runs must not be lost
-  await recordIssuedGrowCode(alice.fingerprint, 'RACE-ISSUE-A', 1, 'remote');
-  await recordAcceptedJoiner(alice.fingerprint, 'RACE-ISSUE-A', carol.fingerprint);
-  await Promise.all([recordIssuedGrowCode(alice.fingerprint, 'RACE-ISSUE-B', 1, 'remote'), releaseAcceptedJoiner(alice.fingerprint, carol.fingerprint)]);
+  await recordIssuedGrowCode(alice.fingerprint, 'RACUEA', 1, 'remote');
+  await recordAcceptedJoiner(alice.fingerprint, 'RACUEA', carol.fingerprint);
+  await Promise.all([recordIssuedGrowCode(alice.fingerprint, 'RACUEB', 1, 'remote'), releaseAcceptedJoiner(alice.fingerprint, carol.fingerprint)]);
   const map = await loadIssuedCodeMap();
-  assert.ok(map[alice.fingerprint]['RACE-ISSUE-B'], 'the new code survived the release');
+  assert.ok(map[alice.fingerprint]['RACUEB'], 'the new code survived the release');
   assert.equal((await rawIssued()).includes(carol.fingerprint), false);
 });
 
@@ -241,20 +242,20 @@ function failIssuedWrites(): () => void {
 
 test('D8 UNBLOCK never strips anyone: unblocking a person who joined through a link leaves the code row exactly as it was', async () => {
   await fresh();
-  await recordIssuedGrowCode(alice.fingerprint, 'UNB-5', 5, 'remote');
+  await recordIssuedGrowCode(alice.fingerprint, 'UNB5xx', 5, 'remote');
   await addContactFor(bob);
-  await recordAcceptedJoiner(alice.fingerprint, 'UNB-5', bob.fingerprint);
+  await recordAcceptedJoiner(alice.fingerprint, 'UNB5xx', bob.fingerprint);
   const before = await rawIssued();
   await setContactBlocked(alice.fingerprint, bob.fingerprint, false, async () => {});
   assert.equal(await rawIssued(), before, 'unblock changes nothing on the code row');
-  assert.equal(await consumedOf('UNB-5'), 0);
+  assert.equal(await consumedOf('UNB5xx'), 0);
 });
 
 test('D9 BLOCK whose release FAILS is UNFINISHED, never a thrown error and never silently skipped: it reports finished:false, and a retry (the release is safe to repeat) finishes it', async () => {
   await fresh();
-  await recordIssuedGrowCode(alice.fingerprint, 'FAIL-5', 5, 'remote');
+  await recordIssuedGrowCode(alice.fingerprint, 'FAiL5x', 5, 'remote');
   await addContactFor(bob);
-  await recordAcceptedJoiner(alice.fingerprint, 'FAIL-5', bob.fingerprint);
+  await recordAcceptedJoiner(alice.fingerprint, 'FAiL5x', bob.fingerprint);
   const restore = failIssuedWrites();
   let r: { finished: boolean };
   try {
@@ -267,12 +268,12 @@ test('D9 BLOCK whose release FAILS is UNFINISHED, never a thrown error and never
   const retry = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
   assert.equal(retry.finished, true, 'the retry finishes');
   assert.equal((await rawIssued()).includes(bob.fingerprint), false, 'and now nothing names him');
-  assert.equal(await consumedOf('FAIL-5'), 1, 'the place was counted once, not twice');
+  assert.equal(await consumedOf('FAiL5x'), 1, 'the place was counted once, not twice');
 });
 
 test('D10 DECLINE whose release FAILS leaves the arrival in the Gate (so the user can retry); the strip comes FIRST, so a decline can never succeed while the fingerprint lingers', async () => {
   await fresh();
-  await acceptedViaGate(bob, 'FAIL-1', 1);
+  await acceptedViaGate(bob, 'FAiLax', 1);
   const restore = failIssuedWrites();
   try {
     await assert.rejects(dismissGateArrival(alice.fingerprint, bob.fingerprint), /simulated IndexedDB fault/);
@@ -287,23 +288,43 @@ test('D10 DECLINE whose release FAILS leaves the arrival in the Gate (so the use
 
 test('D11 TWO IDENTITIES on one device both accepted the same person: identity A removes them, A\'s rows lose them, and B\'s rows are exactly as they were (accepted AND consumed), through the real Remove path and the real Gate decline', async () => {
   await fresh();
-  const bobsCode = 'TWO-A';
+  const bobsCode = 'TWoAxx';
   await recordIssuedGrowCode(alice.fingerprint, bobsCode, 5, 'remote');
-  await recordIssuedGrowCode(carol.fingerprint, 'TWO-B', 5, 'remote');
+  await recordIssuedGrowCode(carol.fingerprint, 'TWoBxx', 5, 'remote');
   await recordAcceptedJoiner(alice.fingerprint, bobsCode, bob.fingerprint);
-  await recordAcceptedJoiner(carol.fingerprint, 'TWO-B', bob.fingerprint);
+  await recordAcceptedJoiner(carol.fingerprint, 'TWoBxx', bob.fingerprint);
   const contact = await addContactFor(bob); // in ALICE's book
   await removeContactWithLatch(alice.fingerprint, contact.id, bob.fingerprint);
   const map = await loadIssuedCodeMap();
   assert.equal(JSON.stringify(map[alice.fingerprint]).includes(bob.fingerprint), false, 'A\'s rows no longer name him');
   assert.equal((map[alice.fingerprint][bobsCode] as { consumed?: number }).consumed, 1);
-  assert.deepEqual(map[carol.fingerprint]['TWO-B'].accepted, [bob.fingerprint], 'B\'s rows are unchanged: accepted');
-  assert.equal((map[carol.fingerprint]['TWO-B'] as { consumed?: number }).consumed, undefined, 'and consumed');
+  assert.deepEqual(map[carol.fingerprint]['TWoBxx'].accepted, [bob.fingerprint], 'B\'s rows are unchanged: accepted');
+  assert.equal((map[carol.fingerprint]['TWoBxx'] as { consumed?: number }).consumed, undefined, 'and consumed');
   // the Gate decline is owner-scoped the same way
-  await recordIssuedGrowCode(alice.fingerprint, 'TWO-A2', 1, 'remote');
+  await recordIssuedGrowCode(alice.fingerprint, 'TWoA2x', 1, 'remote');
   const codes = await loadIssuedCodeMap();
-  await acceptJoinerAtGate(alice.fingerprint, pendingFor(bob, 'TWO-A2'), codes);
+  await acceptJoinerAtGate(alice.fingerprint, pendingFor(bob, 'TWoA2x'), codes);
   await dismissGateArrival(alice.fingerprint, bob.fingerprint);
   const after = await loadIssuedCodeMap();
-  assert.deepEqual(after[carol.fingerprint]['TWO-B'].accepted, [bob.fingerprint], 'B is still untouched after A declines');
+  assert.deepEqual(after[carol.fingerprint]['TWoBxx'].accepted, [bob.fingerprint], 'B is still untouched after A declines');
+});
+
+test('D12 FINGERPRINT FORM end to end: a person admitted through the REAL Gate path, then removed with the fingerprint READ BACK from the stored contact (as ContactManagement does), leaves the issued-code row; their place stays used', async () => {
+  await fresh();
+  await recordIssuedGrowCode(alice.fingerprint, 'FoRMax', 1, 'remote');
+  const codes = await loadIssuedCodeMap();
+  assert.deepEqual(await acceptJoinerAtGate(alice.fingerprint, pendingFor(bob, 'FoRMax'), codes), { ignited: true }, 'control: the real Gate queued an arrival');
+  const arrival = await getGateArrival(alice.fingerprint, bob.fingerprint);
+  assert.ok(arrival, 'control: the arrival exists');
+  const contact = await admitGateArrival(alice.fingerprint, arrival!); // the real admit: the contact record is built from the arrival and stored by addContact
+  assert.equal((await rawIssued()).includes(bob.fingerprint), true, 'control: D5, admit does not release, the row still names him');
+  // ContactManagement.tsx reads the fingerprint from the contact it LISTED (the stored, decrypted record), never from the arrival or the pending joiner
+  const stored = (await getAllContacts(alice.fingerprint)).find((c) => c.id === contact.id);
+  assert.ok(stored, 'control: the stored contact is in the book the Contacts screen lists');
+  const readBack = stored!.fingerprint;
+  assert.equal(readBack, bob.fingerprint, 'the stored form of the fingerprint equals the form the issued-code row carries (a form change in addContact breaks the strip silently)');
+  await removeContactWithLatch(alice.fingerprint, contact.id, readBack);
+  assert.equal((await getAllContacts(alice.fingerprint)).some((c) => c.id === contact.id), false, 'the contact is gone');
+  assert.equal((await rawIssued()).toLowerCase().includes(bob.fingerprint.toLowerCase()), false, 'the persisted row does not name them, in any letter case');
+  assert.equal(await consumedOf('FoRMax'), 1, 'and their place stays used as a number');
 });

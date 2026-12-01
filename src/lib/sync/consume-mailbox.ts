@@ -34,6 +34,7 @@ import {
   type StoredContact,
 } from '@/lib/contacts/apply-contact-update';
 import type { PendingJoiner, JoinerReplay } from '@/lib/trust/joiner-response';
+import type { JoinerReplayCounts } from '@/lib/identity/client-store';
 import type { NoteWireV0 } from '@/lib/messaging/types';
 import { asMailboxEnvelopePackage } from './hybrid-dual-read';
 import type { ReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
@@ -124,7 +125,7 @@ export interface JoinerResponseSeam {
   verify: (blob: string) => Promise<PendingJoiner | JoinerReplay | null>;
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
   /** The replies this seam counted since the last call, per code (nonce): the poll persists them ONCE per cycle. Cleared by the call. */
-  takeReplayCounts?: () => Record<string, number>;
+  takeReplayCounts?: () => Record<string, JoinerReplayCounts>;
 }
 
 /**
@@ -407,7 +408,7 @@ export interface ConsumeSummary {
   acked: number;
   deduped?: number; // #712 C1: redelivered envelopes a previous commit already holds, acked WITHOUT opening (present when chunk is wired)
   deferred?: number; // #712: envelopes left on the relay because the pass ran out of time (present when outOfTime is wired)
-  joinerReplays?: Record<string, number>; // v1: joiner replies counted per CODE this poll (a spent link, a forged claim on an accepted pair): acked with no row; persisted once per cycle by the poll (numbers only)
+  joinerReplays?: Record<string, JoinerReplayCounts>; // v1: joiner replies counted per CODE and per class this poll (a spent link, a forged claim on an accepted pair, a failed check on an outstanding link): acked with no row; persisted once per cycle by the poll (numbers only)
   gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'undecodable' = dropped after K attributed throws)
   gateFaults?: Record<string, number>; // v2 only: envelopes this device could not decide this poll, by cause (numbers only; never acked)
   rejected?: number; // HTTP status when the poll request itself was refused (e.g. 401 owner-auth), or a 2xx whose body was not a list; absent on a clean poll — a rejected poll is NOT an empty mailbox
@@ -1138,14 +1139,14 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
       pj = null; // a throwing joiner-verify is treated as not-a-joiner → fall through (fail-safe)
     }
     // A REDELIVERY of a reply already accepted: AUTHENTICATED by the verify itself (fingerprint-to-key binding and signature), so it is a benign terminal: acked, no row, no notice, and accept is NEVER asked
-    // (it could re-queue a Gate arrival for a joiner who was already admitted or removed). The other replay classes ('forged', 'failed-check') are not authenticated and fall through as before.
+    // (it could re-queue a Gate arrival for a joiner who was already admitted or removed). The other replay classes ('spent', 'forged', 'failed-check') are not authenticated and are counted below.
     if (pj && 'replay' in pj && pj.replay === 'duplicate') {
       if (dead()) return { kind: 'retryable' };
       return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
     }
-    // A reply that OPENED, is joiner-shaped and names a code that exists but is SPENT, or claims an already-accepted pair and fails the checks: COUNTED per code by the seam and acked here with no row, no loss and no
-    // notice. Only a code with no row at all (UNKNOWN) and the failed-check class keep the old path.
-    if (pj && 'replay' in pj && (pj.replay === 'spent' || pj.replay === 'forged')) {
+    // A reply that OPENED, is joiner-shaped and names a code that exists but is SPENT, claims an already-accepted pair and fails the checks, or names an OUTSTANDING code and fails step 5 or 6: COUNTED per code and per
+    // class by the seam and acked here with no row and no loss. Only a code with no row at all (UNKNOWN) keeps the old path.
+    if (pj && 'replay' in pj && (pj.replay === 'spent' || pj.replay === 'forged' || pj.replay === 'failed-check')) {
       if (dead()) return { kind: 'retryable' };
       return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' } };
     }

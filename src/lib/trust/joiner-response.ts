@@ -54,6 +54,7 @@
 // obtain a PendingJoiner except through the full check, and `acceptNonce` is a REQUIRED argument, so
 // the solicited-gate cannot be skipped by an eager caller.
 
+import { isMintedInviteCode } from '@/lib/invite/minted-code';
 import {
   DOMAIN_JOINER_RESPONSE,
   joinerResponseSigningInput,
@@ -269,7 +270,7 @@ function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
   if (!isNonEmptyString(e.joiner_public_key)) return false;
   if (typeof e.joiner_display_name !== 'string') return false;
   if (!isNonEmptyString(e.giver_fingerprint)) return false;
-  if (!isNonEmptyString(e.invite_nonce)) return false;
+  if (!isNonEmptyString(e.invite_nonce) || !isMintedInviteCode(e.invite_nonce)) return false; // not the shape of a code the relay mints: not a code (never reaches an issued-code lookup)
   if (typeof e.ts !== 'string') return false;
   // Optional PQ key: if present it must be a non-empty string (never null — canonical would reject it).
   if (e.joiner_pq_sig_public_key !== undefined && !isNonEmptyString(e.joiner_pq_sig_public_key)) return false;

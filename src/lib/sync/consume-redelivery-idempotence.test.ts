@@ -227,8 +227,8 @@ test('R7-3 receipt', async () => {
 
 test('R7-4 joiner response (cap 1)', async () => {
   const r = await scenario('4 JOINER RESPONSE (bob answers alice\'s issued Grow code; bob not in book)', async () => {
-    await recordIssuedGrowCode(alice.fingerprint, 'CODE-J1', 1, 'remote');
-    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CODE-J1', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
+    await recordIssuedGrowCode(alice.fingerprint, 'CoDEJa', 1, 'remote');
+    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CoDEJa', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
     return { envs: [{ envelope_id: 'env-join-1', blob: await encryptJoinerResponseTo(signed, alice.publicKeyArmored, alice.pqKemPublicKey) }] };
   });
   sameState(r);
@@ -239,8 +239,8 @@ test('R7-4 joiner response (cap 1)', async () => {
 
 test('R7-4b joiner response (cap 5)', async () => {
   const r = await scenario('4b JOINER RESPONSE with a cap-5 code', async () => {
-    await recordIssuedGrowCode(alice.fingerprint, 'CODE-J5', 5, 'remote');
-    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CODE-J5', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
+    await recordIssuedGrowCode(alice.fingerprint, 'CoDEJ5', 5, 'remote');
+    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CoDEJ5', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
     return { envs: [{ envelope_id: 'env-join-5', blob: await encryptJoinerResponseTo(signed, alice.publicKeyArmored, alice.pqKemPublicKey) }] };
   });
   sameState(r);

@@ -14,7 +14,7 @@ import { deriveOwnerHybridSecrets } from '../crypto/living-book-receive';
 import type { LivingBookHybridSecrets } from '../crypto/living-book-sleeve';
 
 const pass = 'test-passphrase-sjr';
-const CODE = 'GROW42';
+const CODE = 'GRoW42';
 
 let alicePriv: string, alicePub: string, aliceFp: string; // GIVER (mailbox owner / recipient)
 let aliceKemPub: string; // the giver's verified ML-KEM-1024 pubkey: S14 seals the response PQ-hybrid to it

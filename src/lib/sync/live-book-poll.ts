@@ -44,10 +44,12 @@ import {
   updateContactIf,
   loadIssuedCodeMap,
   recordJoinerReplays,
+  type JoinerReplayCounts,
   listLiveGatePasses,
   isCodeOutstanding,
   codeUnderCap,
   alreadyAccepted,
+  issuedCodeEntry,
   type ContactRecord,
   type IssuedCodeMap,
   getGateClaimStore,
@@ -155,13 +157,14 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
   // FOUR answers: already-accepted | ok | spent | unknown. 'spent' = the row EXISTS but is used up (accepted + released places at the cap) or past its window; no row at all is UNKNOWN (false).
   const acceptNonce: JoinerOracle = (nonce: string, joinerFp: string) => {
     if (alreadyAccepted(codes, ownFp, nonce, joinerFp)) return 'already-accepted';
-    if (!codes?.[ownFp]?.[nonce]) return false;
+    if (!issuedCodeEntry(codes, ownFp, nonce)) return false;
     // per-code cap (issuer-chosen at generation; default 1)
     return isCodeOutstanding(codes, ownFp, nonce, Date.now()) && codeUnderCap(codes, ownFp, nonce) ? true : 'spent';
   };
 
-  // Replies counted this poll, per code (a spent link replayed, a forged claim on an accepted pair): the poll persists them ONCE per cycle (flushJoinerReplays), never per blob.
-  const tally: Record<string, number> = {};
+  // Replies counted this poll, per code and per CLASS (a spent link replayed, a forged claim on an accepted pair, an outstanding link whose reply failed a check): the poll persists them ONCE per cycle (flushJoinerReplays), never per blob.
+  // No prototype, never a {} literal: the key is the reply's invite_nonce, which a stranger chooses ("__proto__" on a {} is Object.prototype).
+  const tally: Record<string, JoinerReplayCounts> = Object.create(null);
   return {
     takeReplayCounts: () => {
       const out = { ...tally };
@@ -177,7 +180,11 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
         acceptNonce,
         { requirePq: false }, // classical-era joiners still accepted — the signature suite is separate from the envelope
       );
-      if (r && 'replay' in r && (r.replay === 'spent' || r.replay === 'forged')) tally[r.inviteNonce] = (tally[r.inviteNonce] ?? 0) + 1;
+      if (r && 'replay' in r && (r.replay === 'spent' || r.replay === 'forged' || r.replay === 'failed-check')) {
+        const key = r.replay === 'failed-check' ? 'failed' : r.replay;
+        const c = (tally[r.inviteNonce] ??= {});
+        c[key] = (c[key] ?? 0) + 1;
+      }
       return r;
     },
     accept: async (pj: PendingJoiner): Promise<{ ignited: boolean } | null> => {
@@ -849,7 +856,7 @@ export function pollStatusOf(
 /**
  * Persist this cycle's joiner-replay counts (per code) ONCE, after the consume. FAIL-SOFT: the envelopes are already acked, so a failed write loses a COUNT, never a message, and counting must never fail a cycle.
  */
-async function flushJoinerReplays(ownerFp: string, summary: { joinerReplays?: Record<string, number> }): Promise<void> {
+async function flushJoinerReplays(ownerFp: string, summary: { joinerReplays?: Record<string, JoinerReplayCounts> }): Promise<void> {
   if (!summary.joinerReplays) return;
   try {
     await recordJoinerReplays(ownerFp, summary.joinerReplays);
