@@ -21,7 +21,7 @@ import { mailboxRootFromMasterSecret, deriveMailboxAuthKeypairV2 } from '@/lib/c
 import { deriveMailboxIdV2, isMailboxIdV2, generateMailboxAuthKeypair, OWNER_AUTH_V2_HEADER } from '@/lib/relay/mailbox-auth-v2';
 import { resetOwnerReplayCache } from '@/lib/relay/owner-replay-cache';
 import { resetMailboxStore } from '@/lib/relay/mailbox-store';
-import { buildGatedPlaintext, type GateDedupeStore } from '@/lib/crypto/gate-frame';
+import { buildGatedPlaintext, decideGated, type GateDedupeStore } from '@/lib/crypto/gate-frame';
 import type { EnvelopeOpener } from './hybrid-dual-read';
 import { ClaimSaltStale, type ClaimAnswer, type ClaimArgs, type SettleArgs } from './gate-claim-store';
 import { getGateClaimStore } from '@/lib/identity/client-store';
@@ -470,6 +470,54 @@ test('V5 the test hooks of this module (_secretBuffersForTests, _createGateSessi
   assert.deepEqual(hits([['planted/shipped.ts', 'import { _deriveOwnMailboxV2WithForTests } from "x";']], re, () => false), ['planted/shipped.ts'], 'control: a shipped file that names a hook IS found');
   assert.deepEqual(hits([['planted/b.ts', 'x(_buildConsumeDepsV2WithForTests)']], reBuilder, () => false), ['planted/b.ts'], 'control: the builder hook is found too');
   assert.deepEqual(hits([['planted/commented.ts', '// _secretBuffersForTests is for tests']], re, () => false), [], 'control: a comment is not a reference');
+});
+
+test('V6 the SHIPPED session path never passes a gate function: createGateSession calls makeSession with the clock ONLY, and the one other call (the test hook) is the only one with a third argument; a planted shipped call that passes a gate, or a third caller, is found', () => {
+  // The hook can REPLACE decideGated, the whole blocked-sender decision, so the shipped path must be provably unable to pass one.
+  const shippedOk = (t: string): boolean => {
+    const code = noComments(t);
+    const exact = /export function createGateSession\(a: SessionArgs\): GateSession \{\s*return makeSession\(a, \(\) => Date\.now\(\)\);\s*\}/.test(code);
+    const calls = (code.match(/\bmakeSession\(/g) ?? []).length - 1; // minus the definition
+    const hookOnly = /export function _createGateSessionWithClockForTests\(a: SessionArgs, now: \(\) => number, gate\?: typeof decideGated\): GateSession \{\s*return makeSession\(a, now, gate\);\s*\}/.test(code);
+    return exact && hookOnly && calls === 2;
+  };
+  const real = readFileSync(join(REPO, SRC), 'utf8');
+  assert.equal(shippedOk(real), true, 'the shipped path passes the clock only; the hook is the only call with a gate');
+  assert.equal(shippedOk(real.replace('return makeSession(a, () => Date.now());', 'return makeSession(a, () => Date.now(), decideGated);')), false, 'control: the shipped path passing a gate is found');
+  assert.equal(shippedOk(real.replace('return makeSession(a, () => Date.now());', 'return makeSession(a, () => Date.now(), undefined);')), false, 'control: even an explicit undefined is found (the text must be exactly the clock only)');
+  assert.equal(shippedOk(real + '\nexport function other(a: SessionArgs) { return makeSession(a, () => 0, decideGated); }\n'), false, 'control: a third caller is found');
+});
+
+test('V7 a session from the SHIPPED createGateSession refuses exactly what decideGated refuses (unknown pass, wrong mailbox, outside the epoch window, a replay) and accepts what it accepts: the shipped path decides with the real gate, not a stand-in', async () => {
+  const nowEpoch = epochOf(Date.now(), CFG.epochMs);
+  const other = deriveMailboxIdV2(generateMailboxAuthKeypair());
+  const direct = (plaintext: Uint8Array, entries = [{ passId: bytesToHex(PASS_ID), pass: PASS_BYTES }], dedupe = createGateReplayStore()) =>
+    decideGated({ plaintext, mailboxId: MB, nowEpoch, epochMs: CFG.epochMs, envelopeTtlMs: CFG.envelopeTtlMs, book: entries, dedupe });
+  const cases: Array<[string, Uint8Array, Array<{ passId: string; pass: Uint8Array }>]> = [
+    ['an unknown pass', frame('x', nowEpoch), []],
+    ['a frame made for ANOTHER mailbox', buildGatedPlaintext(PASS_BYTES, PASS_ID, other, nowEpoch, randomBytes(16), new TextEncoder().encode('x')), [{ passId: bytesToHex(PASS_ID), pass: PASS_BYTES }]],
+    ['an epoch far outside the window', frame('x', nowEpoch - 100), [{ passId: bytesToHex(PASS_ID), pass: PASS_BYTES }]],
+  ];
+  for (const [why, plaintext, entries] of cases) {
+    const d = direct(plaintext, entries);
+    assert.equal(d.accept, false, `${why}: control, the real gate refuses it`);
+    const s = createGateSession({ mailboxId: MB, config: CFG, book: book(entries), dedupe: createGateReplayStore() });
+    const p = pkg();
+    assert.equal(await s.wrap(opens(plaintext))(p), null, why);
+    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason: (d as { reason: string }).reason }, `${why}: the same reason the gate gives`);
+  }
+  // a replay: the same frame twice through ONE session's store is a duplicate, exactly as the gate says on a shared store
+  const f = frame('once', nowEpoch);
+  const shared = createGateReplayStore();
+  assert.equal(direct(f, undefined, shared).accept, true, 'control: the gate accepts a fresh frame');
+  const dup = direct(f, undefined, shared) as { accept: false; reason: string };
+  assert.deepEqual([dup.accept, dup.reason], [false, 'duplicate']);
+  const s = createGateSession({ mailboxId: MB, config: CFG, book: book(), dedupe: createGateReplayStore() });
+  const p1 = pkg();
+  const p2 = pkg();
+  assert.equal(decode(await s.wrap(opens(f))(p1)), 'once', 'the shipped session accepts what the gate accepts');
+  assert.equal(await s.wrap(opens(f))(p2), null);
+  assert.deepEqual(s.verdictOf(blobOf(p2)), { kind: 'policy', reason: 'duplicate' }, 'and the replay is the gate\'s duplicate');
 });
 
 // ---- the PERSISTED replay store behind the gate: decideGated is untouched; its last check is the replay claim, so the session hands it a RECORDING dedupe (one per envelope, a tentative yes) and,

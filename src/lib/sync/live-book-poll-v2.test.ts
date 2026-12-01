@@ -7,13 +7,13 @@
 import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKey, readKey } from 'openpgp';
 import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
 import type { NoteWireV0 } from '@/lib/messaging/types';
 import { sealNoteClassicalFixture } from '@/lib/messaging/seal-classical-fixture';
-import { initSessionKey, lockSession, storeMailboxAuthRoot } from '@/lib/identity/client-store';
+import { initSessionKey, lockSession, storeMailboxAuthRoot, getGateClaimStore } from '@/lib/identity/client-store';
 import { mailboxRootFromMasterSecret } from '@/lib/crypto/mailbox-auth-seed';
 import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { __resetPollStatusForTest, getPollRefusedReport, REFUSED_POLLS_BEFORE_NOTICE } from '@/lib/notes/poll-status-events';
@@ -40,6 +40,7 @@ import {
   sweepAfterCycle,
   buildConsumeDepsV2,
   _buildConsumeDepsV2WithForTests,
+  _runV2CycleForTests,
   pollLiveBookOnce,
   startLiveBookPolling,
   v2OffsetMs,
@@ -684,10 +685,11 @@ test('W3 source pin: the v2 cycle sweeps only for a persisted state, only AFTER 
   assert.ok(a > 0);
   const body = src.slice(a, src.indexOf('\n}\n', a));
   const iConsume = body.indexOf('consumeInboundContactUpdates(built)');
-  const iSweep = body.indexOf('sweepAfterCycle(');
+  const iSweep = body.indexOf('runSweepTrigger(');
   assert.ok(iConsume > 0 && iSweep > iConsume, 'the sweep comes after the consume');
-  assert.match(body, /if \(state\.persisted\) sweepAfterCycle\(state, /, 'and only for a persisted state');
-  assert.doesNotMatch(body, /await sweepAfterCycle/, 'and it is not awaited');
+  assert.match(body, /state\.persisted \? runSweepTrigger\(state, \(\) => getGateClaimStore\(built\.owner\.fingerprint\)\)/, 'and only for a persisted state, the store fetched INSIDE the trigger (a throwing fetch is the trigger\'s to catch)');
+  assert.doesNotMatch(body, /await (runSweepTrigger|sweepAfterCycle)/, 'and it is not awaited');
+  assert.doesNotMatch(body, /\bsweepAfterCycle\(/, 'the cycle goes through the catching trigger, never the bare one');
 });
 
 test('W4 ClaimSaltStale through the REAL gate session, toConsumeV2 and the consume loop: the envelope is HELD (a fault), NOT acked, RETRIED next cycle; the retry wins once and is settled BEFORE it is acked', async () => {
@@ -735,7 +737,8 @@ test('W5 a sweep that NEVER settles holds nothing: the trigger returns at once w
   const hung = { takeCounts: () => ({}), sweepOrphans: (): Promise<unknown> => { started++; return new Promise<never>(() => {}); } };
   const returned = sweepAfterCycle(state, hung) as unknown;
   assert.equal(started, 1, 'the sweep was started');
-  assert.equal(returned, undefined, 'and the trigger hands back nothing to wait on (not a promise)');
+  assert.deepEqual(returned, {}, 'and the trigger hands back the counts it took (a plain record), nothing to wait on (not a promise)');
+  assert.equal(typeof (returned as { then?: unknown }).then, 'undefined', 'not a thenable');
   // The behavioural form of "the cycle never waits for the sweep": even a caller that AWAITED the trigger (the mutant that makes it async and awaits the sweep) must get its answer while the sweep is still hung.
   const again = createV2PollerState({ persisted: true } as never);
   await within(Promise.resolve(sweepAfterCycle(again, hung) as unknown), 'awaiting the trigger waited for a sweep that never settles', 500);
@@ -743,4 +746,127 @@ test('W5 a sweep that NEVER settles holds nothing: the trigger returns at once w
   sweepAfterCycle(state, hung);
   assert.equal(started, 2, 'and a spent trigger does not start another while the first still hangs');
   assert.equal(state.swept, true);
+});
+
+// ---- the cycle REPORTS the claim store's counts and the sweep trigger can never change a cycle: a REAL persisted cycle through the test-only seam, the per-owner store's methods stalled, counted or broken from outside.
+type OwnerStore = ReturnType<typeof getGateClaimStore>;
+const CANON_OWNER = 'd1'.repeat(32); // the shape a real identity id has (hex of a SHA-256); the fixture owner above is a legacy 40-hex one, which the replay store refuses by design
+async function realCycle(o: { patch?: (s: OwnerStore) => void; fingerprint?: string; swept?: boolean; persisted?: boolean } = {}) {
+  __resetPollStatusForTest();
+  const v2 = relay('v2', []);
+  const fast = await realOwnV2Deps(v2);
+  const store = getGateClaimStore(CANON_OWNER);
+  const saved = { takeCounts: store.takeCounts, sweepOrphans: store.sweepOrphans };
+  const state = createV2PollerState({ persisted: o.persisted ?? true } as never);
+  state.swept = o.swept ?? false;
+  o.patch?.(store);
+  const deps = { ...fast.deps, owner: { ...fast.deps.owner, fingerprint: o.fingerprint ?? CANON_OWNER } };
+  try {
+    const summary = await within(_runV2CycleForTests(IDENT, { buildDepsV2: async () => deps, v2: { gate: CFG }, sleep: noSleep }, state), 'the persisted cycle hung', 3000);
+    return { summary, acks: v2.log.acks.length, state };
+  } finally {
+    Object.assign(store, saved);
+  }
+}
+const quietly = async <T>(f: () => Promise<T>): Promise<{ out: T; logged: string[] }> => {
+  const logged: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { logged.push(a.map(String).join(' ')); };
+  try {
+    return { out: await f(), logged };
+  } finally {
+    console.error = orig;
+  }
+};
+
+test('W6 a REAL persisted cycle whose sweep NEVER settles still returns, acked and ok, in time: the cycle does not wait for the sweep', async () => {
+  let started = 0;
+  const { out: r } = await quietly(() => realCycle({ patch: (s) => { s.sweepOrphans = (): Promise<never> => { started++; return new Promise<never>(() => {}); }; } }));
+  assert.equal(started, 1, 'the first cycle after an unlock started the sweep');
+  assert.equal(r.summary?.status, 'ok');
+  assert.equal(r.acks, 1, 'the envelope was acked');
+  assert.equal(r.state.swept, true);
+});
+
+test('W7 the cycle takes the store\'s counts ONCE and REPORTS them: store-reset and salt-stale are in that cycle\'s summary, in one numbers-only log line, and a store-reset starts the sweep again; a quiet cycle reports nothing', async () => {
+  let taken = 0;
+  let sweeps = 0;
+  const { out: r, logged } = await quietly(() => realCycle({
+    swept: true, // already swept this unlock: only a store-reset may start another
+    patch: (s) => {
+      s.takeCounts = () => { taken++; return { 'store-reset': 1, 'salt-stale': 2, 'orphans-swept': 3 }; };
+      s.sweepOrphans = async () => { sweeps++; return { removed: 0, more: false }; };
+    },
+  }));
+  assert.equal(taken, 1, 'taken ONCE per cycle (a second take would read an already-cleared record)');
+  assert.deepEqual(r.summary?.storeCounts, { 'store-reset': 1, 'salt-stale': 2, 'orphans-swept': 3 }, 'every count is in the cycle\'s summary');
+  assert.equal(sweeps, 1, 'and the SAME counts fed the sweep decision: a store-reset sweeps again');
+  const line = logged.filter((l) => /claim store/.test(l));
+  assert.equal(line.length, 1, 'one log line');
+  assert.match(line[0], /store-reset=1/);
+  assert.match(line[0], /salt-stale=2/);
+  assert.doesNotMatch(line[0], /[0-9a-f]{16}/i, 'numbers only: no id, key or fingerprint');
+  const q = await quietly(() => realCycle({ swept: true, patch: (s) => { s.takeCounts = () => ({}); s.sweepOrphans = async () => { sweeps++; return { removed: 0, more: false }; }; } }));
+  assert.equal(q.out.summary?.storeCounts, undefined, 'control: a quiet cycle carries no counts');
+  assert.equal(q.logged.filter((l) => /claim store/.test(l)).length, 0, 'and logs nothing');
+  assert.equal(sweeps, 1, 'and does not sweep again');
+});
+
+test('W8 the sweep trigger can NEVER change a cycle whose envelopes were already applied and acked: a store that cannot be fetched, a takeCounts that throws and a sweep that throws SYNCHRONOUSLY each leave the cycle ok and acked', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (e: unknown): void => { unhandled.push(e); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const cases: Array<[string, Parameters<typeof realCycle>[0]]> = [
+      ['the store cannot be fetched (a non-canonical owner THROWS)', { fingerprint: 'not-canonical' }],
+      ['takeCounts throws', { patch: (s) => { s.takeCounts = () => { throw new Error('counts are gone'); }; } }],
+      ['sweepOrphans throws synchronously', { patch: (s) => { s.sweepOrphans = (() => { throw new Error('no sweep today'); }) as never; } }],
+    ];
+    for (const [why, o] of cases) {
+      const { out: r } = await quietly(() => realCycle(o));
+      assert.equal(r.summary?.status, 'ok', why);
+      assert.equal(r.summary?.polled, 1, `${why}: the cycle still reports what it polled`);
+      assert.equal(r.acks, 1, `${why}: acked`);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(unhandled, [], 'and none leaves an unhandled rejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('W9 the test-only cycle seam is referenced by TEST files only: no shipped file can run a cycle with a state of its own choosing', () => {
+  const files: string[] = [];
+  const walkAll = (dir: string): void => {
+    for (const name of readdirSync(dir)) {
+      if (name === 'node_modules' || name === '.next') continue;
+      const full = join(dir, name);
+      if (statSync(full).isDirectory()) walkAll(full);
+      else files.push(full);
+    }
+  };
+  for (const r of ['src', 'app']) walkAll(join(REPO, r));
+  const isTest = (f: string): boolean => /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f);
+  const re = /_runV2CycleForTests/;
+  const hits = (list: Array<[string, string]>, allow: (f: string) => boolean): string[] => list.filter(([f, t]) => !isTest(f) && !allow(f) && re.test(noComments(t))).map(([f]) => f);
+  const read = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f): [string, string] => [f, readFileSync(f, 'utf8')]);
+  assert.ok(read.length > 500, 'the scan saw the tree');
+  assert.deepEqual(hits(read, (f) => f.endsWith('src/lib/sync/live-book-poll.ts')), [], 'no shipped file but the poll itself references the seam');
+  assert.deepEqual(hits([['planted/shipped.ts', 'import { _runV2CycleForTests } from "x";']], () => false), ['planted/shipped.ts'], 'control: a shipped file that names the seam IS found');
+  assert.deepEqual(hits([['planted/c.ts', '// _runV2CycleForTests is for tests']], () => false), [], 'control: a comment is not a reference');
+});
+
+test('W10 a cycle whose state is NOT persisted never touches the claim store: no take, no sweep, no counts in its summary, however loud the store is', async () => {
+  let touched = 0;
+  const { out: r } = await quietly(() => realCycle({
+    persisted: false,
+    patch: (s) => {
+      s.takeCounts = () => { touched++; return { 'store-reset': 9 }; };
+      s.sweepOrphans = async () => { touched++; return { removed: 0, more: false }; };
+    },
+  }));
+  assert.equal(touched, 0, 'the claim store is not read or swept by an in-memory cycle');
+  assert.equal(r.summary?.storeCounts, undefined);
+  assert.equal(r.summary?.status, 'ok');
+  assert.equal(r.state.swept, false, 'and the sweep trigger stays unspent');
 });

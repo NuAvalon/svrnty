@@ -717,16 +717,41 @@ onSessionLock(() => {
   }
 });
 
+type SweepStore = { takeCounts(): Record<string, number>; sweepOrphans(): Promise<unknown> };
+
 /**
  * The orphan sweep's trigger, FIRE-AND-FORGET and CAUGHT: once per unlock (the first cycle after it) and again after a cycle in which the store reset a damaged salt ('store-reset'). The sweep is never awaited, so
  * its failure (a stale salt, a locked store, an IndexedDB fault) must not become an unhandled rejection, and it never changes the cycle's status. A null store (not persisted) does nothing.
+ * It takes the store's counts ONCE (they are cleared by the take) and RETURNS them, so the cycle can report what the store counted: the same counts decide the sweep and reach the summary.
  */
-export function sweepAfterCycle(state: Pick<V2PollerState, 'swept'>, store: { takeCounts(): Record<string, number>; sweepOrphans(): Promise<unknown> } | null): void {
-  if (!store) return;
-  const reset = (store.takeCounts()['store-reset'] ?? 0) > 0;
-  if (state.swept && !reset) return;
-  state.swept = true;
-  void store.sweepOrphans().catch(() => undefined);
+export function sweepAfterCycle(state: Pick<V2PollerState, 'swept'>, store: SweepStore | null): Record<string, number> {
+  if (!store) return {};
+  const counts = store.takeCounts();
+  const reset = (counts['store-reset'] ?? 0) > 0;
+  if (!state.swept || reset) {
+    state.swept = true;
+    void store.sweepOrphans().catch(() => undefined);
+  }
+  return counts;
+}
+
+/**
+ * What the cycle calls: the trigger with EVERYTHING it does inside one catch, the fetch of the store included. By the time it runs the cycle's envelopes are applied and acked, so nothing it does (a store that
+ * cannot be fetched, a take that throws, a sweep that throws at once) may change the cycle's status. A fault gives no counts; it is never an error of the cycle.
+ */
+export function runSweepTrigger(state: Pick<V2PollerState, 'swept'>, getStore: () => SweepStore | null): Record<string, number> {
+  try {
+    return sweepAfterCycle(state, getStore());
+  } catch {
+    return {};
+  }
+}
+
+/** A store-reset means EVERY replay record was lost and a salt-stale means a claim was held for a retry: neither is ever silent. Numbers only, fixed names, no id or key. */
+function reportStoreCounts(counts: Record<string, number>): void {
+  const reset = counts['store-reset'] ?? 0;
+  const stale = counts['salt-stale'] ?? 0;
+  if (reset > 0 || stale > 0) console.error(`[live-book-poll] claim store: store-reset=${reset} salt-stale=${stale}`);
 }
 
 /** TESTS ONLY: the v2 builder with a chosen live flag. No shipped file other than this one references it. */
@@ -850,7 +875,7 @@ function cycleDeadline(ms: number, injected?: (ms: number) => Promise<void>): { 
  * One v2 cycle: wait its own offset, build, consume once, drop. It NEVER throws: whatever goes wrong here (the builder, the consume, the relay) is logged and
  * reported as "checked-waiting" (the mailbox state is not known), and v1 is untouched either way. null = nothing was built (the flag is off, no root, ...).
  */
-async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<{ status: PollOnceStatus; polled: number; rejected?: number } | null> {
+async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
   try {
     await (opts.sleep ?? realSleep)(v2OffsetMs(opts.random));
     const cutoff = cycleDeadline(V2_CYCLE_DEADLINE_MS, opts.v2Deadline); // armed BEFORE anything is built: a deadline that cannot be armed ends the cycle here, with nothing live
@@ -870,8 +895,9 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
         if (!built) return null;
         try {
           const summary = await consumeInboundContactUpdates(built);
-          if (state.persisted) sweepAfterCycle(state, getGateClaimStore(built.owner.fingerprint));
-          return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, rejected: summary.rejected };
+          const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
+          reportStoreCounts(storeCounts);
+          return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };
         } finally {
           built.owner.cycle?.drop(); // zeroes the own mailbox's secrets with the cycle
         }
@@ -894,7 +920,20 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
   }
 }
 
+/** What one v2 cycle reports. `storeCounts` (numbers only, keyed by a fixed name) is present only when the persisted replay store counted something this cycle: store-reset, salt-stale, pruned-corrupt, orphans-swept. */
+export interface V2CycleSummary {
+  status: PollOnceStatus;
+  polled: number;
+  rejected?: number;
+  storeCounts?: Record<string, number>;
+}
+
 let pollOnceV2State: V2PollerState | undefined;
+
+/** TESTS ONLY: one v2 cycle with a chosen poller state (the shipped poll's own state is module-private and never persisted). No shipped file references it. */
+export function _runV2CycleForTests(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
+  return runV2Cycle(identity, opts, state);
+}
 
 export async function pollLiveBookOnce(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps } & V2PollOpts = {}): Promise<PollOnceStatus> {
   if (!opts.v2) return pollV1Once(identity, opts); // v2 absent (every production run today): exactly the v1 poll
