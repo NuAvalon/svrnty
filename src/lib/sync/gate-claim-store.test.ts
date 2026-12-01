@@ -155,6 +155,18 @@ function world(
         boom('keys');
         return [...rows.keys()].filter((k) => k.startsWith(prefix)).sort().slice(0, limit);
       },
+      async keysOutside(range, keep, limit) {
+        await tick();
+        boom('keysOutside');
+        return [...rows.keys()].filter((k) => k.startsWith(range) && !k.startsWith(keep)).sort().slice(0, limit); // the budget is spent on candidates only
+      },
+      async removeAllIfSalt(keys, token) {
+        await tick();
+        boom('removeAllIfSalt');
+        if (token !== (saltRaw.ver ?? 0)) return 'stale'; // the salt row is not the one the sweep read (one transaction in the real port)
+        for (const k of keys) rows.delete(k);
+        return 'ok';
+      },
     },
     salt: {
       async load() {
@@ -1140,7 +1152,7 @@ test('SD9 source pin: saltBytes is gone, every claimKeyHex( / claimPrefix( call 
     }
     spans.push([m.index!, i]);
   }
-  assert.equal(spans.length, 4, 'withSalt is the way in: prune, claim, settle, rotateSalt (purge reads no salt: it deletes the owner range)');
+  assert.equal(spans.length, 5, 'withSalt is the way in: prune, claim, settle, rotateSalt, sweepOrphans (purge reads no salt: it deletes the owner range)');
   for (const m of src.matchAll(/\b(claimKeyHex|claimPrefix)\(/g)) {
     if (/function\s*$/.test(src.slice(Math.max(0, m.index! - 16), m.index!))) continue; // the exported definitions
     assert.ok(spans.some(([a, b]) => m.index! > a && m.index! < b), `${m[1]}( at ${m.index} is outside every withSalt callback`);
@@ -1376,3 +1388,182 @@ for (const how of ['create', 'replaceCorrupt'] as const) {
     assert.deepEqual(ownerRows(w, OWNER_A), [], 'and no claim row');
   });
 }
+
+// ---- the orphan sweep: rows of the owner under a tag that is NOT the current one ----------------------------------------------------------------------------------------
+
+const TAG_Z = 'ffffffffffffffff'; // sorts after any real tag
+const orphanKey = (owner: string, tag: string, n: number): string => `gc:${owner}:${tag}:${n.toString(16).padStart(64, '0')}`;
+
+test('O1 sweepOrphans deletes the owner\'s rows under OTHER tags and nothing else: the current tag\'s rows and another owner\'s rows (any tag) stay, COUNTED', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const current = ownerRows(w, OWNER_A);
+  assert.equal(current.length, 1);
+  const orphans = [orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', 1), orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', 2), orphanKey(OWNER_A, 'bbbbbbbbbbbbbbbb', 3)];
+  const others = [orphanKey(OWNER_B, 'aaaaaaaaaaaaaaaa', 4), orphanKey(OWNER_B, claimTagHex(SALT_A), 5)];
+  for (const k of [...orphans, ...others]) w.rows.set(k, PLANTED_ROW);
+  const before = w.rows.size;
+  assert.deepEqual(await s.sweepOrphans(), { removed: 3, more: false });
+  assert.equal(w.rows.size, before - 3, 'exactly the three orphans went (counted)');
+  for (const k of orphans) assert.ok(!w.rows.has(k));
+  for (const k of [...current, ...others]) assert.ok(w.rows.has(k), `${k.slice(0, 24)}... stayed`);
+  assert.deepEqual(s.takeCounts(), { 'orphans-swept': 3 });
+});
+
+test('O2 a sweep whose salt row changed between its read and its write deletes NOTHING and throws ClaimSaltStale (a stale tab must not decide on a tag it does not hold)', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const orphan = orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', 1);
+  w.rows.set(orphan, PLANTED_ROW);
+  const realKeys = w.ports.rows.keysOutside;
+  w.ports.rows.keysOutside = async (r, k, l) => { const out = await realKeys(r, k, l); w.saltRaw.ver = (w.saltRaw.ver ?? 0) + 1; return out; }; // another tab re-seals the salt row after the listing
+  await assert.rejects(s.sweepOrphans(), (e: unknown) => stale(e));
+  assert.ok(w.rows.has(orphan), 'nothing was deleted');
+  assert.deepEqual(s.takeCounts(), { 'salt-stale': 1 });
+});
+
+test('O3 the budget: more orphans than CLAIM_PRUNE_BUDGET -> exactly the budget goes and more is true; a second call finishes', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  for (let i = 0; i < CLAIM_PRUNE_BUDGET + 5; i++) w.rows.set(orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', i), PLANTED_ROW);
+  assert.deepEqual(await s.sweepOrphans(), { removed: CLAIM_PRUNE_BUDGET, more: true });
+  assert.equal(ownerRows(w, OWNER_A).length, 1 + 5);
+  assert.deepEqual(await s.sweepOrphans(), { removed: 5, more: false });
+  assert.equal(ownerRows(w, OWNER_A).length, 1, 'only the current tag\'s row is left');
+});
+
+test('O4 a sweep on a LOCKED store throws and the port is never asked to list or delete', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  s.unload();
+  let calls = 0;
+  const realKeys = w.ports.rows.keysOutside;
+  const realRm = w.ports.rows.removeAllIfSalt;
+  w.ports.rows.keysOutside = async (r, k, l) => { calls++; return realKeys(r, k, l); };
+  w.ports.rows.removeAllIfSalt = async (k, t) => { calls++; return realRm(k, t); };
+  await assert.rejects(s.sweepOrphans(), /locked/);
+  assert.equal(calls, 0);
+});
+
+test('O5 keys under the owner prefix that are NOT of the exact shape gc:<owner>:<16 hex>:<64 hex> are LEFT and counted: a delete acts only on what it recognises', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const odd = [`gc:${OWNER_A}:zzzz:abc`, `gc:${OWNER_A}:${'a'.repeat(16)}:short`, `gc:${OWNER_A}:${'A'.repeat(16)}:${'0'.repeat(64)}`, `gc:${OWNER_A}:${'a'.repeat(15)}:${'0'.repeat(64)}`];
+  const good = orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', 1);
+  for (const k of [...odd, good]) w.rows.set(k, PLANTED_ROW);
+  assert.deepEqual(await s.sweepOrphans(), { removed: 1, more: false });
+  for (const k of odd) assert.ok(w.rows.has(k), `${k.slice(0, 30)}... was left`);
+  assert.ok(!w.rows.has(good));
+  assert.deepEqual(s.takeCounts(), { 'orphans-swept': 1, 'orphans-unrecognised': odd.length });
+});
+
+test('O7 source pin: the sweep deletes ONLY through removeAllIfSalt, lists ONLY through keysOutside, and takes its prefix and its token from ONE withSalt call', () => {
+  const src = moduleSrc();
+  const a = src.indexOf('async sweepOrphans()');
+  assert.ok(a > 0, 'sweepOrphans exists');
+  const body = src.slice(a, src.indexOf('\n    },', a));
+  assert.equal((body.match(/removeAllIfSalt\(/g) ?? []).length, 1);
+  assert.equal((body.match(/rows\.keysOutside\(/g) ?? []).length, 1);
+  assert.doesNotMatch(body, /rows\.remove\(|rows\.keys\(|rows\.count\(/);
+  assert.match(body, /const \{ value: [A-Za-z]+, token \} = withSalt\(/, 'the prefix and the token come out of ONE call');
+});
+
+test('O8 no starvation: the current tag sorts FIRST and holds more rows than the budget, an orphan tag sorts after it: ONE sweep still reaches the orphans (the budget is spent on candidates only)', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const cur = claimTagHex(w.saltRaw.v!);
+  assert.ok(cur < TAG_Z, 'the planted orphan tag sorts after the current one');
+  for (let i = 0; i < CLAIM_PRUNE_BUDGET + 10; i++) w.rows.set(orphanKey(OWNER_A, cur, 100 + i), PLANTED_ROW); // current-tag rows, more than the budget, all sorting BEFORE the orphans
+  const orphans = [orphanKey(OWNER_A, TAG_Z, 1), orphanKey(OWNER_A, TAG_Z, 2)];
+  for (const k of orphans) w.rows.set(k, PLANTED_ROW);
+  assert.deepEqual(await s.sweepOrphans(), { removed: 2, more: false });
+  for (const k of orphans) assert.ok(!w.rows.has(k));
+  assert.equal(ownerRows(w, OWNER_A).length, 1 + CLAIM_PRUNE_BUDGET + 10, 'every current-tag row is still there (counted)');
+});
+
+test('O9 a sweep that started BEFORE a purge, whose listing lands after the purge began, never asks the port to delete (check after every await, before every write)', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  w.rows.set(orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', 1), PLANTED_ROW);
+  let deletes = 0;
+  const realRm = w.ports.rows.removeAllIfSalt;
+  w.ports.rows.removeAllIfSalt = async (k, t) => { deletes++; return realRm(k, t); };
+  const realKeys = w.ports.rows.keysOutside;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let parked!: () => void;
+  const reached = new Promise<void>((r) => { parked = r; });
+  w.ports.rows.keysOutside = async (r, k, l) => { parked(); await gate; return realKeys(r, k, l); };
+  const sweeping = s.sweepOrphans().then((v) => v, (e: unknown) => e);
+  await reached;
+  const purging = s.purge(); // locks while the sweep's listing is in flight
+  release();
+  await purging;
+  const out = await sweeping;
+  assert.ok(out instanceof Error && /locked/.test(out.message), `the sweep is refused, got ${JSON.stringify(out)}`);
+  assert.equal(deletes, 0, 'the sweep never asked the port to delete');
+});
+
+test('O10 the prefix and the token are PAIRED: another tab rotates the salt and this store reloads it while the sweep\'s listing is in flight; the sweep (old token) is refused and the NEWER tag\'s live row stays', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  const orphan = orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', 1);
+  w.rows.set(orphan, PLANTED_ROW);
+  const realKeys = w.ports.rows.keysOutside;
+  let live: string[] = [];
+  w.ports.rows.keysOutside = async (r, k, l) => {
+    w.saltRaw.v = SALT_B.slice(); // another tab rotated the salt ...
+    w.saltRaw.ver = (w.saltRaw.ver ?? 0) + 1;
+    await s.claim(claimE('e1', 2, NOW)).then(() => undefined, () => undefined); // ... this store's next claim is stale and drops its cache ...
+    assert.equal(await s.claim(claimE('e2', 3, NOW)), 'won'); // ... and the one after reloads the NEWER salt and writes a live row under the NEW tag
+    live = ownerRows(w, OWNER_A).filter((x) => x.startsWith(claimPrefix(OWNER_A, SALT_B)));
+    return realKeys(r, k, l); // listed AFTER that, relative to the OLD prefix: the new tag's live row is a "candidate"
+  };
+  await assert.rejects(s.sweepOrphans(), (e: unknown) => stale(e));
+  assert.equal(live.length, 1, 'a live row exists under the newer tag');
+  for (const k of live) assert.ok(w.rows.has(k), 'and the sweep did not delete it');
+  assert.ok(w.rows.has(orphan), 'nothing was deleted at all');
+});
+
+test('O13 exactly the budget in orphans: all of them go and more is FALSE (the budget is a bound, not a sign that something is left)', async () => {
+  const w = world(null);
+  const s = storeOf(w);
+  assert.equal(await s.claim(claimE('e0', 1, NOW)), 'won');
+  for (let i = 0; i < CLAIM_PRUNE_BUDGET; i++) w.rows.set(orphanKey(OWNER_A, 'aaaaaaaaaaaaaaaa', i), PLANTED_ROW);
+  assert.deepEqual(await s.sweepOrphans(), { removed: CLAIM_PRUNE_BUDGET, more: false });
+  assert.equal(ownerRows(w, OWNER_A).length, 1);
+});
+
+test('O14 a stale tab\'s settle UPDATES an old-tag row in the gap between the sweep\'s listing and its delete: the sweep still deletes it, and the current tag\'s rows are untouched (the sentence in the module header)', async () => {
+  const w = world(null);
+  const a = storeOf(w); // the stale tab: it keeps the first salt in its cache
+  assert.equal(await a.claim(claimE('e0', 1, NOW)), 'won'); // a pending row under the FIRST tag
+  const oldRow = ownerRows(w, OWNER_A)[0];
+  w.saltCorrupt.on = true; // the salt row is damaged: the next store RESETS it and writes under a NEW tag
+  const b = storeOf(w);
+  assert.equal(await b.claim(claimE('e1', 2, NOW)), 'won');
+  assert.deepEqual(b.takeCounts(), { 'store-reset': 1 });
+  const current = ownerRows(w, OWNER_A).filter((k) => k !== oldRow);
+  assert.equal(current.length, 1);
+  const before = JSON.stringify(w.rows.get(oldRow));
+  let updated = false;
+  const realKeys = w.ports.rows.keysOutside;
+  w.ports.rows.keysOutside = async (r, k, l) => {
+    const out = await realKeys(r, k, l);
+    await a.settle({ passId: PASS, nonce: bytes(1, 16), env: 'e0', nowEpoch: NOW }); // the stale tab flips its row to done AFTER the listing
+    updated = JSON.stringify(w.rows.get(oldRow)) !== before;
+    return out;
+  };
+  assert.deepEqual(await b.sweepOrphans(), { removed: 1, more: false });
+  assert.ok(updated, 'the old-tag row was updated in the gap');
+  assert.ok(!w.rows.has(oldRow), 'and the sweep deleted it anyway');
+  for (const k of current) assert.ok(w.rows.has(k), 'the current tag\'s row is untouched');
+});

@@ -65,6 +65,10 @@ export interface ClaimRows {
   remove(key: string, expected: unknown): Promise<boolean>;
   count(prefix: string): Promise<number>;
   keys(prefix: string, limit: number): Promise<string[]>;
+  /** The keys under `range` that are NOT under `keep`, at most `limit`: the two ranges around `keep`, so the budget is spent on candidates only (a current tag that sorts first and holds more rows than the budget cannot starve the sweep). */
+  keysOutside(range: string, keep: string, limit: number): Promise<string[]>;
+  /** Delete exactly these keys only if the salt row is still exactly `token`, in ONE transaction. 'stale' = it is not: nothing was deleted. */
+  removeAllIfSalt(keys: string[], token: ClaimSaltToken): Promise<'ok' | 'stale'>;
 }
 
 /** The salt row is PRESENT but fails AUTHENTICATION (or does not parse): the store's key changed or the row was damaged. Never raised for a locked key or an engine fault: those are plain faults. */
@@ -155,6 +159,12 @@ export interface GateClaimStore {
   takeCounts(): Record<string, number>;
   /** A new salt, ONLY when the store holds no row at all. Throws when it does not. */
   rotateSalt(nowEpoch: number): Promise<void>;
+  /**
+   * Delete this owner's rows that sit under a tag that is NOT the current one (what a store-reset leaves behind), at most CLAIM_PRUNE_BUDGET per call; `more` = the listing hit the budget. They need no decrypt:
+   * the decision is made on the KEY alone, and only keys of the exact shape gc:<owner>:<16 hex>:<64 hex> are deleted (anything else under the owner prefix is left and counted). The delete is conditioned on the salt
+   * row still being the token the prefix was read with, so a tab holding a STALE salt cannot delete a NEWER tag's live rows: it throws ClaimSaltStale and deletes nothing.
+   */
+  sweepOrphans(): Promise<{ removed: number; more: boolean }>;
   /** Delete this owner's rows and salt, then lock. */
   purge(): Promise<void>;
   /** Lock: drop the salt from memory. The rows stay sealed on disk; a new store over the same ports reads them again. */
@@ -244,6 +254,8 @@ export function withDetachedSalt<T extends SaltDerived>(salt: Uint8Array, fn: (c
  *  - SEAL BEFORE THE TRANSACTION: add and cas take the SEALED value and this module awaits the seal first. A transaction that awaited a WebCrypto call would auto-commit and split the check from the write.
  *  - ONE exception: settle calls cas with NO token. It only touches a row that already exists, and under a stale salt it derives a key with no row, so it returns without writing (a wrong prefix = no row).
  *  - unload and purge are not generations: a claim in flight across either fails on its own (the seal needs the session key; a purged salt row is no longer the token): pinned by T4, T5 and G34.
+ *  - THE SWEEP IS SAFE because of what cannot change between its listing and its delete: no row can APPEAR under an old tag (add and cas carry a token the salt row no longer matches); settle's token-less cas can only
+ *    UPDATE an existing one, and old-tag rows are never read for a decision, so deleting the listed set under the token condition cannot remove anything the protection depends on.
  *  - TWO COMPARES, ONE DIRECTION: this module compares the token by IDENTITY (staleFault: the cache and the claim hold the very same object that load() returned); the PORT compares the token by FULL VALUE
  *    (the whole raw row, including the sealed value and its fresh IV). The full-row compare is order-sensitive, which can only fail CLOSED: a re-put of the same logical row with another key order reads
  *    as 'different', so the claim gets a spurious 'stale' (one held retry that reloads and wins); it can never make an old salt look current.
@@ -471,6 +483,22 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       cachedToken = null;
       await Promise.allSettled([...loads]); // lock, DRAIN, delete: a salt row created by a load that began before the lock lands before the delete below
       await saltPort.purge(claimOwnerPrefix(owner)); // the owner's whole range (every salt generation) and the salt row: no salt is read, so a damaged salt row cannot stall it
+    },
+
+    async sweepOrphans() {
+      await ensureSalt();
+      const shape = new RegExp(`^gc:${owner}:[0-9a-f]{16}:[0-9a-f]{64}$`); // owner is validated hex
+      const { value: keep, token } = withSalt((s) => claimPrefix(owner, s)); // the prefix and the token come out of ONE call: never a prefix from one salt checked against another's token
+      const listed = await rows.keysOutside(claimOwnerPrefix(owner), keep, CLAIM_PRUNE_BUDGET + 1);
+      if (locked) throw new Error('the replay store is locked'); // after the await, whether or not anything was found; no await sits between this and the write below
+      const more = listed.length > CLAIM_PRUNE_BUDGET;
+      const batch = listed.slice(0, CLAIM_PRUNE_BUDGET);
+      const mine = batch.filter((k) => shape.test(k));
+      if (batch.length > mine.length) counts['orphans-unrecognised'] = (counts['orphans-unrecognised'] ?? 0) + (batch.length - mine.length);
+      if (mine.length === 0) return { removed: 0, more };
+      if ((await rows.removeAllIfSalt(mine, token)) === 'stale') staleFault(token);
+      counts['orphans-swept'] = (counts['orphans-swept'] ?? 0) + mine.length;
+      return { removed: mine.length, more };
     },
 
     takeCounts() {

@@ -734,3 +734,55 @@ test('G40 a purge whose port FAILS drops the registry entry: the retry builds a 
   assert.equal(await getGateClaimStore(o).claim(args('e1', { nonce: bytes(2, 16) })), 'won', 'the retry got a FRESH store, not the locked one');
   await purgeGateClaims(o);
 });
+
+test('O6 the sweep on the REAL client-store: after a store-reset the old tag\'s row goes, the current tag\'s row and another owner\'s row stay (counted)', async () => {
+  await unlocked();
+  const a = owner();
+  const b = owner();
+  await getGateClaimStore(a).claim(args('env-1'));
+  await getGateClaimStore(b).claim(args('env-1'));
+  const oldRows = (await claimRowsOf(a)).map((r) => r.key);
+  await putRow({ key: `gc_salt:${a}`, value: 'not json at all' } as Row);
+  lockSession();
+  await unlocked();
+  const s = getGateClaimStore(a);
+  assert.equal(await s.claim(args('env-9', { nonce: bytes(0x21, 16) })), 'won');
+  assert.equal((await claimRowsOf(a)).length, 2, 'one row under each tag');
+  assert.deepEqual(await s.sweepOrphans(), { removed: 1, more: false });
+  const left = (await claimRowsOf(a)).map((r) => r.key);
+  assert.equal(left.length, 1, 'only the current tag\'s row is left');
+  assert.ok(!left.some((k) => oldRows.includes(k)), 'and it is not the old one');
+  assert.equal((await claimRowsOf(b)).length, 1, 'the other owner\'s row is untouched');
+  assert.ok(await saltRowOf(a), 'the salt row is still there');
+});
+
+test('O11 the REAL port: removeAllIfSalt deletes only while the salt row is still the token (a stale token deletes NOTHING); with the right token it deletes exactly the keys given', async () => {
+  await unlocked();
+  const o = owner();
+  const deps = gateClaimDeps(o);
+  assert.equal(await createGateClaimStore(deps).claim(args('env-1')), 'won'); // creates the salt row
+  const loaded = await deps.salt.load();
+  assert.ok(loaded);
+  const planted = [`gc:${o}:${'a'.repeat(16)}:${'0'.repeat(64)}`, `gc:${o}:${'b'.repeat(16)}:${'1'.repeat(64)}`];
+  for (const k of planted) await putRow({ key: k, value: 'x' } as Row);
+  assert.equal(await deps.rows.removeAllIfSalt(planted, { not: 'the token' }), 'stale');
+  assert.equal((await claimRowsOf(o)).length, 3, 'a stale token deleted nothing (the claim row and the two planted ones are still there)');
+  assert.equal(await deps.rows.removeAllIfSalt(planted, loaded!.token), 'ok');
+  assert.equal((await claimRowsOf(o)).length, 1, 'with the right token exactly the two planted keys went');
+});
+
+test('O12 the REAL port: keysOutside spends the limit on candidates only: current-tag keys that sort FIRST and outnumber the limit do not hide the keys after them, and the keys before the current tag are found too, in order', async () => {
+  await unlocked();
+  const o = owner();
+  const other = owner();
+  const deps = gateClaimDeps(o);
+  const keep = `gc:${o}:${'5'.repeat(16)}:`;
+  for (let i = 0; i < 6; i++) await putRow({ key: `${keep}${i.toString(16).padStart(64, '0')}`, value: 'x' } as Row);
+  const before = `gc:${o}:${'1'.repeat(16)}:${'0'.repeat(64)}`;
+  const after1 = `gc:${o}:${'9'.repeat(16)}:${'0'.repeat(64)}`;
+  const after2 = `gc:${o}:${'a'.repeat(16)}:${'0'.repeat(64)}`;
+  for (const k of [before, after1, after2, `gc:${other}:${'1'.repeat(16)}:${'0'.repeat(64)}`]) await putRow({ key: k, value: 'x' } as Row);
+  assert.deepEqual(await deps.rows.keysOutside(`gc:${o}:`, keep, 3), [before, after1, after2]);
+  assert.deepEqual(await deps.rows.keysOutside(`gc:${o}:`, keep, 2), [before, after1]);
+  assert.deepEqual(await deps.rows.keysOutside(`gc:${o}:`, keep, 1), [before]);
+});

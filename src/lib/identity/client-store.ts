@@ -3800,6 +3800,27 @@ async function txKeysWithPrefix(storeName: string, prefix: string, limit?: numbe
   });
 }
 
+/** The string keys under `range` that are NOT under `keep`, at most `limit`: the two ranges around `keep`, [range, keep) and (keep+\uffff, range+\uffff], so the budget is spent on candidates only. */
+async function txKeysOutside(storeName: string, range: string, keep: string, limit: number): Promise<string[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const strings = (r: unknown): string[] => (r as IDBValidKey[]).filter((k): k is string => typeof k === 'string');
+    const lower = store.getAllKeys(IDBKeyRange.bound(range, keep, false, true), limit);
+    lower.onsuccess = () => {
+      const first = strings(lower.result);
+      if (first.length >= limit) { resolve(first); return; }
+      const upper = store.getAllKeys(IDBKeyRange.bound(`${keep}\uffff`, `${range}\uffff`, true, false), limit - first.length);
+      upper.onsuccess = () => resolve([...first, ...strings(upper.result)]);
+      upper.onerror = () => reject(upper.error);
+    };
+    lower.onerror = () => reject(lower.error);
+    tx.oncomplete = () => db.close();
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+  });
+}
+
 function beaconSettingsKV(): BeaconKV {
   return {
     async get(key) {
@@ -3973,6 +3994,11 @@ function gateClaimRows(ownerFingerprint: string): ClaimRows {
     },
     count: (prefix) => txCountPrefix('settings', prefix),
     keys: (prefix, limit) => txKeysWithPrefix('settings', prefix, limit),
+    keysOutside: (range, keep, limit) => txKeysOutside('settings', range, keep, limit),
+    async removeAllIfSalt(keys, token) {
+      const ops = keys.map((key) => ({ store: 'settings' as const, delete: key }));
+      return (await commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }], ops)) ? 'ok' : 'stale';
+    },
   };
 }
 
