@@ -70,7 +70,7 @@ import type { KnownContactIdentity } from '@/lib/trust/contact-update';
 import { admitContact, isFrozenContact } from '@/lib/trust/admit-contact';
 import { isHeldNote } from '@/lib/messaging/held-note';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
-import { verifyJoinerResponse, type PendingJoiner } from '@/lib/trust/joiner-response';
+import { verifyJoinerResponse, type PendingJoiner, type JoinerReplay, type JoinerOracle } from '@/lib/trust/joiner-response';
 import { acceptJoinerAtGate } from '@/lib/trust/grow-gate';
 import type { ConsumeSummary, JoinerResponseSeam, NoteResponseSeam, ReceiptResponseSeam } from './consume-mailbox';
 import { acceptInboundNote } from '@/lib/messaging/transport';
@@ -148,13 +148,17 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
   // unexpired, under-cap Grow codes AND this (claimed) joiner has not already been accepted on it.
   // Receives the CLAIMED joiner fp (pre-signature) — a false claim only hurts the claimant, since the
   // crypto (Invariant-1 + signature) then requires a self-consistent, validly-signed identity.
-  const acceptNonce = (nonce: string, joinerFp: string): boolean =>
-    isCodeOutstanding(codes, ownFp, nonce, Date.now())
-    && codeUnderCap(codes, ownFp, nonce) // per-code cap (issuer-chosen at generation; default 1)
-    && !alreadyAccepted(codes, ownFp, nonce, joinerFp);
+  // THREE-way. 'already-accepted' is asked FIRST, independent of expiry and cap: after the real joiner is accepted the code is AT its cap (default 1) and may have expired, so asking
+  // outstanding and under-cap first would send a genuine redelivery to the same null as a forged or spent one. The verdict on 'already-accepted' is made by verifyJoinerResponse AFTER the
+  // fingerprint-to-key check and the signature; a claimed pair alone is never a duplicate.
+  const acceptNonce: JoinerOracle = (nonce: string, joinerFp: string) =>
+    alreadyAccepted(codes, ownFp, nonce, joinerFp)
+      ? 'already-accepted'
+      : isCodeOutstanding(codes, ownFp, nonce, Date.now())
+        && codeUnderCap(codes, ownFp, nonce); // per-code cap (issuer-chosen at generation; default 1)
 
   return {
-    verify: (blob: string): Promise<PendingJoiner | null> =>
+    verify: (blob: string): Promise<PendingJoiner | JoinerReplay | null> =>
       verifyJoinerResponse(
         blob,
         // DUAL-READ: hybrid secrets (when present) let verify open a PQ-hybrid joiner-response FIRST, else

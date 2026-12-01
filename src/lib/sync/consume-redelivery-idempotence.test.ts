@@ -233,7 +233,8 @@ test('R7-4 joiner response (cap 1)', async () => {
   });
   sameState(r);
   assert.equal(r.p2.summary.applied, 0);
-  assert.equal(r.p2.summary.lost['decrypt-failed'], 1, 'RESIDUE: a FALSE failure, shown to the user as "1 message couldn\'t be opened"');
+  assert.deepEqual(r.p2.summary.lost, {}, 'FIXED: the redelivery is an authenticated duplicate, NOT a loss (it was a false "1 message couldn\'t be opened")');
+  assert.equal(r.p2.summary.deadLettered, 0, 'and it writes no dead-letter row');
 });
 
 test('R7-4b joiner response (cap 5)', async () => {
@@ -244,7 +245,8 @@ test('R7-4b joiner response (cap 5)', async () => {
   });
   sameState(r);
   assert.equal(r.p2.summary.applied, 0);
-  assert.equal(r.p2.summary.lost['decrypt-failed'], 1, 'RESIDUE: the same false failure');
+  assert.deepEqual(r.p2.summary.lost, {}, 'FIXED: the same, for a multi-use code');
+  assert.equal(r.p2.summary.deadLettered, 0, 'and no dead-letter row');
 });
 
 test('R7-5 control: a blob nothing can open', async () => {

@@ -1,0 +1,176 @@
+// src/lib/trust/joiner-redelivery.test.ts
+// A REDELIVERED joiner reply that was already accepted must be recognised as what it is, without ever trusting an unauthenticated claim.
+//
+// What verifyJoinerResponse knew on a redelivery (measured 2026-12-01): the solicited-gate oracle (step 4: outstanding AND under cap AND not already accepted) said no BEFORE the fingerprint-to-key check
+// (step 5) and the signature (step 6), so a genuine redelivery, a spent or expired code and a forged claim all came back as the same null, then fell to the contact-update decryptor as 'decrypt-failed'
+// (a dead-letter row and a "couldn't be opened" notice). Counting a duplicate from that null would let anyone who can encrypt to us (the key is public) claim a known (nonce, joiner) pair.
+//
+// The oracle is now THREE-way (true | 'already-accepted' | false). On 'already-accepted' the verify CONTINUES through steps 5 and 6 and only an AUTHENTICATED reply is a duplicate; a reply that fails them is
+// a different, counted class. Anything the oracle refuses outright (spent, expired, never issued) is null, as before.
+// Run: npx tsx --test src/lib/trust/joiner-redelivery.test.ts
+
+import { test, before } from 'node:test';
+import assert from 'node:assert/strict';
+import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
+import { buildJoinerResponse, verifyJoinerResponse, isPendingJoiner, type PendingJoiner } from './joiner-response';
+import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
+import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
+import { mintCanonicalFingerprint } from '../identity/fingerprint';
+
+const pass = 'test-passphrase-joiner';
+const CODE = 'A7K9QX';
+
+interface CanonicalIdentity {
+  fingerprint: string;
+  publicKey: string;
+  privateKey: string;
+  kemPublicKeyB64: string;
+  sigPublicKeyB64: string;
+}
+async function makeCanonicalIdentity(name: string, email: string): Promise<CanonicalIdentity> {
+  const { privateKey, publicKey } = await generateKey({
+    type: 'ecc',
+    // @ts-expect-error openpgp v6 curve-type wart: 'ed25519' is valid at runtime (same as src/lib/identity/core.ts).
+    curve: 'ed25519',
+    userIDs: [{ name, email }],
+    passphrase: pass,
+    format: 'armored',
+  });
+  const pq = generatePQKeypairBundle();
+  const locked = await readPrivateKey({ armoredKey: privateKey });
+  const unlocked = locked.isDecrypted() ? locked : await decryptKey({ privateKey: locked, passphrase: pass });
+  const { fingerprint } = await mintCanonicalFingerprint({ decryptedIdentityKey: unlocked, kemPublicKey: pq.kem.publicKey, sigPublicKey: pq.signing.publicKey });
+  return { fingerprint, publicKey, privateKey, kemPublicKeyB64: uint8ToBase64(pq.kem.publicKey), sigPublicKeyB64: uint8ToBase64(pq.signing.publicKey) };
+}
+
+let alice: CanonicalIdentity; // the giver (mailbox owner)
+let bob: CanonicalIdentity; // the joiner
+let carol: CanonicalIdentity; // a stranger who holds our PUBLIC key and a link
+
+before(async () => {
+  alice = await makeCanonicalIdentity('Alice', 'alice@example.test');
+  bob = await makeCanonicalIdentity('Bob', 'bob@example.test');
+  carol = await makeCanonicalIdentity('Carol', 'carol@example.test');
+});
+
+const giver = () => ({ fingerprint: alice.fingerprint, privateKeyArmored: alice.privateKey, passphrase: pass });
+const ts = '2026-12-01T00:00:00Z';
+
+/** A joiner reply CLAIMING bob (his fingerprint, his keys), signed by `signer` (bob = genuine; anyone else = a forgery that fails the signature). */
+async function replyClaimingBob(signer: CanonicalIdentity = bob): Promise<string> {
+  const signed = await buildJoinerResponse(
+    { joinerFp: bob.fingerprint, joinerEpoch: 1, joinerPubKeyArmored: bob.publicKey, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: CODE, ts, joinerPqKemPublicKey: bob.kemPublicKeyB64, joinerPqSigPublicKey: bob.sigPublicKeyB64 },
+    signer.privateKey,
+    pass,
+  );
+  return encryptJoinerResponseClassicalFixture(signed, alice.publicKey);
+}
+/** A reply claiming bob's fingerprint with CAROL's public key: step 5 (the fingerprint must hash to the presented key) fails. */
+async function replyWithWrongKey(): Promise<string> {
+  const signed = await buildJoinerResponse(
+    { joinerFp: bob.fingerprint, joinerEpoch: 1, joinerPubKeyArmored: carol.publicKey, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: CODE, ts, joinerPqKemPublicKey: carol.kemPublicKeyB64, joinerPqSigPublicKey: carol.sigPublicKeyB64 },
+    carol.privateKey,
+    pass,
+  );
+  return encryptJoinerResponseClassicalFixture(signed, alice.publicKey);
+}
+
+type Oracle = (nonce: string, joinerFp: string) => boolean | 'already-accepted';
+const verify = (blob: string, oracle: Oracle) => verifyJoinerResponse(blob, giver(), oracle as never, { requirePq: false }) as Promise<unknown>;
+
+test('R1 (a) an ALREADY-ACCEPTED claim that passes the fingerprint check and the signature is an AUTHENTICATED duplicate, naming the joiner and the code, and is not a PendingJoiner (nothing to accept again)', async () => {
+  const r = (await verify(await replyClaimingBob(), () => 'already-accepted')) as { replay?: string; fingerprint?: string; inviteNonce?: string; publicKeyArmored?: string } | null;
+  assert.ok(r, 'a redelivery of a genuine reply is not null');
+  assert.deepEqual([r!.replay, r!.fingerprint, r!.inviteNonce], ['duplicate', bob.fingerprint, CODE]);
+  assert.equal('publicKeyArmored' in r!, false, 'and it carries no PendingJoiner fields: there is nothing for accept to add');
+});
+
+test('R2 (d) a FORGED claim on an already-accepted pair is NEVER a duplicate: a wrong key (step 5) and a bad signature (step 6) each give the forged class, naming only the code', async () => {
+  for (const [why, blob] of [['a key that does not hash to the claimed fingerprint', await replyWithWrongKey()], ['a signature by someone else', await replyClaimingBob(carol)]] as const) {
+    const r = (await verify(blob, () => 'already-accepted')) as { replay?: string; fingerprint?: string; inviteNonce?: string } | null;
+    assert.ok(r, `${why}: it opened and was joiner-shaped, so it is classed, not silently null`);
+    assert.equal(r!.replay, 'forged', why);
+    assert.equal(r!.inviteNonce, CODE, why);
+    assert.equal('fingerprint' in r!, false, `${why}: an unauthenticated claim names no person`);
+  }
+});
+
+test('R3 (b) a reply that passes the solicited gate (the code is outstanding) but FAILS step 5 or 6 is the failed-check class, naming only the code', async () => {
+  for (const [why, blob] of [['a wrong key', await replyWithWrongKey()], ['a bad signature', await replyClaimingBob(carol)]] as const) {
+    const r = (await verify(blob, () => true)) as { replay?: string; inviteNonce?: string; fingerprint?: string } | null;
+    assert.ok(r, why);
+    assert.equal(r!.replay, 'failed-check', why);
+    assert.equal(r!.inviteNonce, CODE, why);
+    assert.equal('fingerprint' in r!, false, why);
+  }
+});
+
+test('R4 an oracle that refuses outright (a spent, expired or never-issued code) is still null: nothing about it is classed, so it keeps the generic path', async () => {
+  assert.equal(await verify(await replyClaimingBob(), () => false), null, 'a genuine reply to a code the oracle refuses');
+  assert.equal(await verify(await replyWithWrongKey(), () => false), null, 'and a forged one');
+});
+
+test('R5 the plain case is untouched: an outstanding code and a genuine reply is still a PendingJoiner, for a boolean oracle as every existing caller passes', async () => {
+  const r = (await verify(await replyClaimingBob(), () => true)) as PendingJoiner | null;
+  assert.ok(r);
+  assert.equal(r!.fingerprint, bob.fingerprint);
+  assert.equal(r!.inviteNonce, CODE);
+});
+
+test('R6 an oracle that THROWS is still a reject (fail closed), and a reply addressed to someone else is null whatever the oracle says', async () => {
+  assert.equal(await verify(await replyClaimingBob(), () => { throw new Error('oracle down'); }), null);
+  const signed = await buildJoinerResponse(
+    { joinerFp: bob.fingerprint, joinerEpoch: 1, joinerPubKeyArmored: bob.publicKey, joinerName: 'Bob', giverFp: carol.fingerprint, inviteNonce: CODE, ts, joinerPqKemPublicKey: bob.kemPublicKeyB64, joinerPqSigPublicKey: bob.sigPublicKeyB64 },
+    bob.privateKey,
+    pass,
+  );
+  const toSomeoneElse = await encryptJoinerResponseClassicalFixture(signed, alice.publicKey);
+  assert.equal(await verify(toSomeoneElse, () => 'already-accepted'), null, 'the giver-binding (step 3) is checked first and is not classed');
+});
+
+// ---- the SHIPPED oracle (buildJoinerSeam over a real in-memory codes map): the order of its questions is the design ----
+// the reviewer's trap: the oracle used to ask outstanding AND under-cap BEFORE already-accepted. After the real joiner is accepted the code is AT its cap (default 1) and may have expired, so a genuine
+// redelivery never reached "already accepted". It is asked FIRST now, independent of expiry and cap.
+import { buildJoinerSeam } from '../sync/live-book-poll';
+import type { IssuedCodeMap } from '../identity/client-store';
+
+const owner = () => ({ fingerprint: alice.fingerprint, publicKeyArmored: alice.publicKey, privateKeyArmored: alice.privateKey, passphrase: pass });
+const codesWith = (e: { acceptUntil: number; accepted: string[]; cap: number }): IssuedCodeMap => ({ [alice.fingerprint]: { [CODE]: { ...e, channel: 'remote' as const } } });
+const seamFor = (codes: IssuedCodeMap) => buildJoinerSeam(owner() as never, codes);
+const future = () => Date.now() + 3_600_000;
+const past = () => Date.now() - 3_600_000;
+
+test('S1 (a) at the DEFAULT CAP 1, with the code SPENT by this very joiner, a redelivery of his genuine reply is an authenticated duplicate (the old order sent it to null)', async () => {
+  const r = await seamFor(codesWith({ acceptUntil: future(), accepted: [bob.fingerprint], cap: 1 })).verify(await replyClaimingBob());
+  assert.deepEqual(r, { replay: 'duplicate', fingerprint: bob.fingerprint, inviteNonce: CODE });
+});
+
+test('S2 (a\') the same AFTER the code EXPIRED (the 7-day window is long past) is still an authenticated duplicate', async () => {
+  const r = await seamFor(codesWith({ acceptUntil: past(), accepted: [bob.fingerprint], cap: 1 })).verify(await replyClaimingBob());
+  assert.deepEqual(r, { replay: 'duplicate', fingerprint: bob.fingerprint, inviteNonce: CODE });
+});
+
+test('S3 (d) a FORGED claim on that accepted pair (a wrong key, then a bad signature) is NEVER a duplicate: the forged class, naming only the code', async () => {
+  for (const [why, blob] of [['a wrong key', await replyWithWrongKey()], ['a bad signature', await replyClaimingBob(carol)]] as const) {
+    const r = await seamFor(codesWith({ acceptUntil: future(), accepted: [bob.fingerprint], cap: 1 })).verify(blob);
+    assert.deepEqual(r, { replay: 'forged', inviteNonce: CODE }, why);
+  }
+});
+
+test('S4 the paths that must NOT change: a NEW joiner on an outstanding code is a PendingJoiner; a code spent by SOMEONE ELSE, an expired code with nobody accepted, and a code never issued are all null', async () => {
+  const fresh = await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 1 })).verify(await replyClaimingBob());
+  assert.equal(isPendingJoiner(fresh), true, 'a new joiner on an outstanding code with room');
+  assert.equal(await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyClaimingBob()), null, 'spent by carol, bob not accepted');
+  assert.equal(await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob()), null, 'expired, nobody accepted');
+  assert.equal(await seamFor({}).verify(await replyClaimingBob()), null, 'a code this owner never issued');
+});
+
+test('S5 the shipped oracle reads, never writes: after every case above the codes map is byte-unchanged', async () => {
+  const codes = codesWith({ acceptUntil: future(), accepted: [bob.fingerprint], cap: 1 });
+  const before = JSON.stringify(codes);
+  const seam = seamFor(codes);
+  await seam.verify(await replyClaimingBob());
+  await seam.verify(await replyWithWrongKey());
+  await seam.verify(await replyClaimingBob(carol));
+  assert.equal(JSON.stringify(codes), before, 'a duplicate, a forgery and a failed check write nothing to the issued codes');
+});

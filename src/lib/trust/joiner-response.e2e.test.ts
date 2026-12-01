@@ -10,7 +10,7 @@ process.env.RELAY_DB_PATH = ':memory:'; // OPT-2: in-memory SQLite for tests (ru
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { buildJoinerResponse, verifyJoinerResponse } from './joiner-response';
+import { buildJoinerResponse, verifyJoinerResponse, isPendingJoiner } from './joiner-response';
 import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
 import { depositEnvelope, pollMailbox, ackDelete } from '../relay/mailbox-store';
 import { deriveMailboxId } from '../relay/mailbox-auth';
@@ -95,7 +95,7 @@ test('E2E: a joiner-response survives the real mailbox and Alice verifies it to 
     { fingerprint: aliceFp, privateKeyArmored: alicePriv, passphrase: pass },
     (n) => n === CODE,
   );
-  assert.ok(joiner, 'the polled blob must verify to a PendingJoiner');
+  assert.ok(isPendingJoiner(joiner), 'the polled blob must verify to a PendingJoiner');
   assert.equal(joiner!.fingerprint, bobFp);
   assert.equal(joiner!.inviteNonce, CODE);
 
@@ -131,7 +131,7 @@ test('SEAM: the contact-update decryptor DECRYPTS a joiner-response (non-null) �
   // succeeds), while verifyIncomingContactUpdate would reject it. Route the return channel by WHICH
   // VERIFY SUCCEEDS on the (already-decrypted) blob, not by which decrypt returns non-null.
   const joiner = await verifyJoinerResponse(mine.blob, { fingerprint: aliceFp, privateKeyArmored: alicePriv, passphrase: pass }, () => true);
-  assert.ok(joiner, 'verifyJoinerResponse is the correct discriminator — it accepts the joiner-response');
+  assert.ok(isPendingJoiner(joiner), 'verifyJoinerResponse is the correct discriminator — it accepts the joiner-response');
 
   ackDelete(mailboxId, polled.map((e) => e.envelope_id), NOW);
 });

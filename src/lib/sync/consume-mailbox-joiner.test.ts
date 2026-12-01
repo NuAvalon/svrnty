@@ -165,3 +165,31 @@ test('a throwing joiner-verify is treated as null and falls through (fail-safe)'
   assert.equal(decryptCalls, 1, 'a throwing verify does not wedge — it falls through to contact-update');
   assert.equal(summary.dropped, 1);
 });
+
+// ---- a REDELIVERED, already-accepted joiner reply (the seam says so only AFTER the fingerprint check and the signature) ----
+test('1039 (a) an AUTHENTICATED duplicate is consumed terminally: acked, no accept (nothing is added or re-queued), no fall-through to the contact-update decryptor, NO dead-letter row, no repaint', async () => {
+  const emitted: LiveApplyEvent[] = [];
+  const ackLog: string[][] = [];
+  const rows: unknown[] = [];
+  let accepts = 0;
+  let decrypts = 0;
+  const joiner: JoinerResponseSeam = {
+    verify: async () => ({ replay: 'duplicate', fingerprint: 'BOBFP', inviteNonce: 'CODE1' }),
+    accept: async () => { accepts++; return { ignited: true }; },
+  };
+  const summary = await consumeInboundContactUpdates(baseDeps({
+    joiner,
+    decrypt: async () => { decrypts++; return null; },
+    deadLetter: { record: async (row) => { rows.push(row); return row; }, clear: async () => {} },
+    emit: (e) => emitted.push(e),
+    fetchImpl: recordingFetch([{ envelope_id: 'e1', blob: 'JOINER_BLOB' }], ackLog),
+  }));
+  assert.equal(accepts, 0, 'accept is never asked: a duplicate must not add or re-queue anyone');
+  assert.equal(decrypts, 0, 'and it never falls through to the contact-update decryptor (that was the false "couldn\'t be opened")');
+  assert.deepEqual(rows, [], 'no dead-letter row');
+  assert.equal(summary.deadLettered, 0);
+  assert.deepEqual(summary.lost, {}, 'and not counted as a loss');
+  assert.equal(summary.applied, 0);
+  assert.deepEqual(ackLog, [['e1']], 'acked: it will not come back');
+  assert.equal(emitted.length, 0, 'no repaint');
+});

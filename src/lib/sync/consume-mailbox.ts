@@ -33,7 +33,7 @@ import {
   ContactUpdateApplyRejected,
   type StoredContact,
 } from '@/lib/contacts/apply-contact-update';
-import type { PendingJoiner } from '@/lib/trust/joiner-response';
+import type { PendingJoiner, JoinerReplay } from '@/lib/trust/joiner-response';
 import type { NoteWireV0 } from '@/lib/messaging/types';
 import { asMailboxEnvelopePackage } from './hybrid-dual-read';
 import type { ReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
@@ -120,7 +120,8 @@ export interface LiveApplyEvent {
  * Optional: a caller with no return channel (unit tests, legacy) omits it and behaves exactly as before.
  */
 export interface JoinerResponseSeam {
-  verify: (blob: string) => Promise<PendingJoiner | null>;
+  /** A PendingJoiner (a new, verified joiner), a JoinerReplay (the reply opened and was joiner-shaped but is not a new joiner: an AUTHENTICATED duplicate, or a classed failure) or null (anything else). */
+  verify: (blob: string) => Promise<PendingJoiner | JoinerReplay | null>;
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
 }
 
@@ -1125,13 +1126,19 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
   // trying joiner-verify first can never eat a contact-update.
   if (deps.joiner && !deps.v2) {
     // (v2: the joiner seam is skipped, whatever deps carries; it verifies through its own open, outside the gate, until first contact 2(e))
-    let pj: PendingJoiner | null;
+    let pj: PendingJoiner | JoinerReplay | null;
     try {
       pj = await deps.joiner.verify(blob);
     } catch {
       pj = null; // a throwing joiner-verify is treated as not-a-joiner → fall through (fail-safe)
     }
-    if (pj) {
+    // A REDELIVERY of a reply already accepted: AUTHENTICATED by the verify itself (fingerprint-to-key binding and signature), so it is a benign terminal: acked, no row, no notice, and accept is NEVER asked
+    // (it could re-queue a Gate arrival for a joiner who was already admitted or removed). The other replay classes ('forged', 'failed-check') are not authenticated and fall through as before.
+    if (pj && 'replay' in pj && pj.replay === 'duplicate') {
+      if (dead()) return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
+    }
+    if (pj && !('replay' in pj)) {
       if (dead()) return { kind: 'retryable' };
       try {
         const res = await deps.joiner.accept(pj);
