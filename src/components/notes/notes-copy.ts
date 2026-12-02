@@ -48,6 +48,8 @@ export const NOTES_COPY = {
   sendUnconfirmed: "Couldn't confirm it was sent. The relay may already have it.",
   unsavedTextLabel: 'Your message',
   dismiss: 'Dismiss',
+  // The accessible name of the Dismiss on the failed-check notice about the owner's links: the cant-open block has its own Dismiss, and two buttons must not sound the same.
+  dismissJoinerNotice: 'Dismiss this notice about your links',
   // #731: opens the contact's conversation from a 'couldn't be opened' line (shown only when this device can message them). Copy of record 70c7888d (Hypatia).
   cantOpenAsk: 'Open conversation',
   // S14: the recipient has no verified PQ KEM key; sends are skipped, never downgraded. Claim-safe wording (no 'quantum-safe').

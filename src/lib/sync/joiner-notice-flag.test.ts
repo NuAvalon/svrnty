@@ -9,7 +9,7 @@ import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
-import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, listPendingJoinerNotices, dismissJoinerNotices, countExpiredJoinerNotices, recordJoinerReplays, isNoticePending, pruneIssuedCodes, ISSUED_NOTICE_KEEP_MS, type IssuedCodeMap } from '@/lib/identity/client-store';
+import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, listPendingJoinerNotices, dismissJoinerNotices, readJoinerNotices, countExpiredJoinerNotices, recordJoinerReplays, isNoticePending, pruneIssuedCodes, ISSUED_NOTICE_KEEP_MS, type IssuedCodeMap } from '@/lib/identity/client-store';
 import { pollLiveBookOnce } from './live-book-poll';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
@@ -76,6 +76,8 @@ const ONE = joinerNoticeForOneLink('Dec 1');
 const AGAIN = joinerNoticeForOneLinkAgain('Dec 1');
 const lines = async () => composeJoinerReplyNotices(await listPendingJoinerNotices(alice.fingerprint), await countExpiredJoinerNotices(alice.fingerprint), DAY);
 const pendingCount = async (fp: string) => (await listPendingJoinerNotices(fp)).length;
+/** The user's click on a screen that was read just before it: nothing lands in between (the tests for what does are in joiner-notice-seen.test.ts). */
+const dismissAll = async (fp: string) => dismissJoinerNotices(fp, (await readJoinerNotices(fp)).seen);
 
 const ADVICE_TEXT = 'If you were expecting someone, check with them another way you trust.';
 test('N0 the words are the agreed copy, exactly: every form is pinned by value; the re-armed form never says someone or new about the reply; every form carries the advice; zero or unusable input shows nothing; no fingerprint, name or code text can appear', () => {
@@ -127,7 +129,7 @@ test('N2 the NEG sequence: five failed replies -> one line; the user dismisses; 
   await recordIssuedGrowCode(alice.fingerprint, 'FLGbxx', 3, 'remote');
   for (let i = 1; i <= 5; i++) await poll(relay(`m-${i}`, await failedReply('FLGbxx')).fetchImpl);
   assert.deepEqual(await lines(), [ONE]);
-  assert.equal(await dismissJoinerNotices(alice.fingerprint), 1, 'one code dismissed');
+  assert.equal(await dismissAll(alice.fingerprint), 1, 'one code dismissed');
   assert.deepEqual(await lines(), [], 'dismissed: no line');
   assert.equal((await rowOf('FLGbxx'))?.dismissedAtFailed, 5, 'the dismissal stores the failed count it covered');
   await restart();
@@ -138,7 +140,7 @@ test('N2 the NEG sequence: five failed replies -> one line; the user dismisses; 
   assert.deepEqual(await lines(), [AGAIN], 'NEW failures after the dismissal bring the notice back: ONE line (the again form), not five');
   assert.equal((await listPendingJoinerNotices(alice.fingerprint))[0].again, true, 'marked as a re-arm, so the copy can say again');
   assert.equal((await rowOf('FLGbxx'))?.noticedFailed, true, 'the flag was never cleared');
-  assert.equal(await dismissJoinerNotices(alice.fingerprint), 1);
+  assert.equal(await dismissAll(alice.fingerprint), 1);
   assert.equal((await rowOf('FLGbxx'))?.dismissedAtFailed, 10);
   assert.deepEqual(await lines(), [], 'dismissed again: none');
   await restart();
@@ -150,7 +152,7 @@ test('N3 a SECOND code is its own notice, and a dismissal covers every code pend
   await recordIssuedGrowCode(alice.fingerprint, 'FLGcxx', 3, 'remote');
   await recordIssuedGrowCode(alice.fingerprint, 'FLGdxx', 3, 'remote');
   await poll(relay('p-1', await failedReply('FLGcxx')).fetchImpl);
-  await dismissJoinerNotices(alice.fingerprint);
+  await dismissAll(alice.fingerprint);
   assert.deepEqual(await lines(), []);
   await poll(relay('p-2', await failedReply('FLGdxx')).fetchImpl);
   assert.deepEqual(await lines(), [ONE], 'a different code: its own first notice');
@@ -158,9 +160,9 @@ test('N3 a SECOND code is its own notice, and a dismissal covers every code pend
   await poll(relay('p-3', await failedReply('FLGcxx')).fetchImpl);
   assert.equal(await pendingCount(alice.fingerprint), 2, 'a NEW failure on the dismissed code re-arms it');
   assert.deepEqual(await lines(), [joinerNoticeForManyLinks(2)], 'two pending links: one line, the count form');
-  assert.equal(await dismissJoinerNotices(alice.fingerprint), 2);
+  assert.equal(await dismissAll(alice.fingerprint), 2);
   assert.deepEqual(await lines(), []);
-  assert.equal(await dismissJoinerNotices(alice.fingerprint), 0, 'dismissing with nothing pending changes nothing');
+  assert.equal(await dismissAll(alice.fingerprint), 0, 'dismissing with nothing pending changes nothing');
 });
 
 test('N3b (two links pending at the moment of dismissal) one dismissal covers BOTH: none left pending, both rows record their count; then a new failure re-arms ONLY the link it failed on, and a failure on the other makes it two', async () => {
@@ -171,7 +173,7 @@ test('N3b (two links pending at the moment of dismissal) one dismissal covers BO
   await poll(relay('t-2', await failedReply('FLGmxx')).fetchImpl);
   await poll(relay('t-3', await failedReply('FLGmxx')).fetchImpl);
   assert.equal(await pendingCount(alice.fingerprint), 2, 'control: both pending');
-  assert.equal(await dismissJoinerNotices(alice.fingerprint), 2, 'one dismissal, two links');
+  assert.equal(await dismissAll(alice.fingerprint), 2, 'one dismissal, two links');
   assert.equal(await pendingCount(alice.fingerprint), 0);
   assert.deepEqual(await lines(), [], 'the line is gone');
   assert.deepEqual([(await rowOf('FLGkxx'))?.dismissedAtFailed, (await rowOf('FLGmxx'))?.dismissedAtFailed], [1, 2], 'each row recorded ITS OWN count');
@@ -218,7 +220,7 @@ test('N6 re-issuing a code keeps the flag and the dismissal (a person cannot un-
   await poll(relay('i-1', await failedReply('FLGhxx')).fetchImpl);
   await recordIssuedGrowCode(alice.fingerprint, 'FLGhxx', 3, 'remote');
   assert.equal((await rowOf('FLGhxx'))?.noticedFailed, true);
-  await dismissJoinerNotices(alice.fingerprint);
+  await dismissAll(alice.fingerprint);
   await recordIssuedGrowCode(alice.fingerprint, 'FLGhxx', 3, 'remote');
   assert.equal((await rowOf('FLGhxx'))?.dismissedAtFailed, 1, 'the dismissal and the count it covered survive a re-issue');
   assert.deepEqual(await lines(), [], 'a re-issue alone does not re-arm');
@@ -232,11 +234,11 @@ test('N7 another owner\'s rows are never read or dismissed: pending counts and d
   await poll(relay('o-1', await failedReply('FLGixx')).fetchImpl);
   const other = 'ef'.repeat(32);
   assert.equal(await pendingCount(other), 0);
-  assert.equal(await dismissJoinerNotices(other), 0);
+  assert.equal(await dismissAll(other), 0);
   assert.equal(await pendingCount(alice.fingerprint), 1, 'alice still has hers');
   for (const key of ['', '__proto__', 'constructor']) {
     assert.equal(await pendingCount(key), 0, `${JSON.stringify(key)}: nothing`);
-    assert.equal(await dismissJoinerNotices(key), 0);
+    assert.equal(await dismissAll(key), 0);
   }
   assert.equal(({} as Record<string, unknown>).dismissedAtFailed, undefined, 'no prototype touched');
 });
@@ -315,7 +317,7 @@ test('R2 dismissing releases it: once dismissed, an expired row is no longer kep
   await atOffset(15, async () => {
     await touch('RETdxx');
     assert.ok(await rowOf('RETcxx'), 'control: undismissed, 15 days on, it is kept');
-    assert.equal(await dismissJoinerNotices(alice.fingerprint), 1);
+    assert.equal(await dismissAll(alice.fingerprint), 1);
     assert.equal(await rowOf('RETcxx'), undefined, 'dismissed: no longer kept');
     assert.deepEqual(await lines(), []);
     await touch('RETexx');
@@ -350,12 +352,12 @@ test('RA1 only a NEW FAILED reply re-arms: spent and forged counts after a dismi
   await resetWorld();
   await recordIssuedGrowCode(alice.fingerprint, 'RAAaxx', 3, 'remote');
   await poll(relay('a-1', await failedReply('RAAaxx')).fetchImpl);
-  await dismissJoinerNotices(alice.fingerprint);
+  await dismissAll(alice.fingerprint);
   await recordJoinerReplays(alice.fingerprint, { RAAaxx: { spent: 5, forged: 5 } });
   assert.deepEqual(await lines(), [], 'spent and forged counts do not re-arm');
   await poll(relay('a-2', await failedReply('RAAaxx')).fetchImpl);
   assert.deepEqual(await lines(), [AGAIN], 'one more failed reply: the notice is back');
-  await dismissJoinerNotices(alice.fingerprint);
+  await dismissAll(alice.fingerprint);
   assert.deepEqual(await lines(), [], 'dismiss again: silent');
   assert.equal((await rowOf('RAAaxx'))?.dismissedAtFailed, 2);
 });
@@ -364,7 +366,7 @@ test('RA2 a failed count that only EQUALS the dismissed count is not new: re-rec
   await resetWorld();
   await recordIssuedGrowCode(alice.fingerprint, 'RABaxx', 3, 'remote');
   await poll(relay('b-1', await failedReply('RABaxx')).fetchImpl);
-  await dismissJoinerNotices(alice.fingerprint);
+  await dismissAll(alice.fingerprint);
   await recordJoinerReplays(alice.fingerprint, { RABaxx: { failed: 0 } });
   await recordJoinerReplays(alice.fingerprint, {});
   assert.deepEqual(await lines(), []);
@@ -395,7 +397,7 @@ test('E2 only an UNSEEN notice leaves a count: a dismissed one, a link that neve
   await recordIssuedGrowCode(alice.fingerprint, 'EXPexx', 3, 'remote'); // never failed
   await recordIssuedGrowCode(alice.fingerprint, 'EXPfxx', 3, 'remote'); // pending, dropped later
   await poll(relay('x-1', await failedReply('EXPdxx')).fetchImpl);
-  await dismissJoinerNotices(alice.fingerprint);
+  await dismissAll(alice.fingerprint);
   await poll(relay('x-2', await failedReply('EXPfxx')).fetchImpl);
   await atOffset(7 + 20, async () => { await touch('EXPgxx'); assert.equal(await countExpiredJoinerNotices(alice.fingerprint), 0, 'inside the ceiling: still a pending link, not an expired count'); });
   await atOffset(7 + 31, async () => { await touch('EXPhxx'); assert.equal(await countExpiredJoinerNotices(alice.fingerprint), 1, 'exactly one: the pending one'); });
@@ -409,7 +411,7 @@ test('E3 the user\'s dismissal clears the count (and it counts from zero afterwa
     await touch('EXPjxx');
     assert.equal(await countExpiredJoinerNotices(alice.fingerprint), 1);
     assert.equal(await countExpiredJoinerNotices('ef'.repeat(32)), 0, 'another owner has none');
-    assert.equal(await dismissJoinerNotices(alice.fingerprint), 0, 'nothing pending to dismiss, but the expired count is still cleared');
+    assert.equal(await dismissAll(alice.fingerprint), 0, 'nothing pending to dismiss, but the expired count is still cleared');
     assert.equal(await countExpiredJoinerNotices(alice.fingerprint), 0, 'dismissed: cleared');
     assert.deepEqual(await lines(), [], 'and the line is gone');
     await touch('EXPkxx');

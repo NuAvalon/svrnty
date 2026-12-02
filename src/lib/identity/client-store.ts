@@ -3688,35 +3688,61 @@ export async function recordJoinerReplays(ownerFp: string, counts: Record<string
 /** One pending failed-check notice: when its link was issued (the row's window end minus the window; a re-issue starts a fresh window, so this is the latest issue), and whether it is back after a dismissal (`again`). Nothing about who: no fingerprint, no code text. */
 export interface PendingJoinerNotice { issuedAt: number; again?: true }
 
+/** The (code, row) pairs of this owner's pending failed-check notices: the rows themselves, so a caller inside an update can edit them. */
+function pendingNoticeEntries(map: IssuedCodeMap, ownerFp: string): Array<[string, IssuedCodeEntry]> {
+  const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+  return Object.entries(bag ?? {}).filter(([, e]) => isNoticePending(e));
+}
+function asPendingNotice(e: IssuedCodeEntry): PendingJoinerNotice {
+  return { issuedAt: e.acceptUntil - R1_ACCEPTANCE_WINDOW_MS, ...(e.dismissedAtFailed !== undefined ? { again: true as const } : {}) };
+}
+
 /** This owner's failed-check notices nobody has seen, oldest first. A row past its window is kept while it carries one, up to ISSUED_NOTICE_KEEP_MS past expiry (pruneIssuedCodes); after that it is dropped and counted (countExpiredJoinerNotices). */
 export async function listPendingJoinerNotices(ownerFp: string): Promise<PendingJoinerNotice[]> {
   if (!ownerFp) return [];
-  const map = await loadIssuedCodeMap();
-  const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
-  return Object.values(bag ?? {})
-    .filter((e) => isNoticePending(e))
-    .map((e) => ({ issuedAt: e.acceptUntil - R1_ACCEPTANCE_WINDOW_MS, ...(e.dismissedAtFailed !== undefined ? { again: true as const } : {}) }))
-    .sort((a, b) => a.issuedAt - b.issuedAt);
+  return pendingNoticeEntries(await loadIssuedCodeMap(), ownerFp).map(([, e]) => asPendingNotice(e)).sort((a, b) => a.issuedAt - b.issuedAt);
 }
 
-/** The user's dismissal: every link of this owner with a pending notice records the failed count it covered, in ONE atomic write that also clears this owner's expired-notice count. Returns how many links were dismissed. A link failing AGAIN afterwards is pending again (once per new failure, one line). */
-export async function dismissJoinerNotices(ownerFp: string): Promise<number> {
-  if (!ownerFp) return 0;
+/**
+ * What one read of the owner's notices SHOWED: the failed count of each link it listed and the expired count it reported. The screen keeps it and hands it back to dismissJoinerNotices, so a dismissal covers what was shown and not
+ * what landed since. OPAQUE: it holds link keys, so a screen never opens it, prints it or sends it anywhere; only these two functions look inside.
+ */
+export interface JoinerNoticeSeen { readonly owner: string; readonly failed: ReadonlyMap<string, number>; readonly expired: number }
+export interface JoinerNoticeRead { pending: PendingJoinerNotice[]; expired: number; seen: JoinerNoticeSeen }
+
+/** One read for the screen: the pending links (oldest first), the expired count, and the token to dismiss exactly that. Same answers as listPendingJoinerNotices and countExpiredJoinerNotices. */
+export async function readJoinerNotices(ownerFp: string): Promise<JoinerNoticeRead> {
+  if (!ownerFp) return { pending: [], expired: 0, seen: { owner: '', failed: new Map(), expired: 0 } };
+  const rows = pendingNoticeEntries(await loadIssuedCodeMap(), ownerFp);
+  const expired = await countExpiredJoinerNotices(ownerFp);
+  return {
+    pending: rows.map(([, e]) => asPendingNotice(e)).sort((a, b) => a.issuedAt - b.issuedAt),
+    expired,
+    seen: { owner: ownerFp, failed: new Map(rows.map(([code, e]) => [code, replayCount(e.replayFailed)] as [string, number])), expired },
+  };
+}
+
+/**
+ * The user's dismissal of what a read showed, in ONE atomic write: each link THAT READ LISTED records the failed count the read saw (never the count now), and the expired count the read reported is taken off this owner's count
+ * (never zeroed). A failure, a link or an expiry that landed after the read is not covered: it shows on the next read. A token from another owner, or none, dismisses nothing. Returns how many links were dismissed.
+ */
+export async function dismissJoinerNotices(ownerFp: string, seen: JoinerNoticeSeen): Promise<number> {
+  if (!ownerFp || !seen || seen.owner !== ownerFp || !(seen.failed instanceof Map)) return 0;
+  const seenExpired = Number.isSafeInteger(seen.expired) && seen.expired > 0 ? seen.expired : 0;
   let dismissed = 0;
   await updateIssuedCodeMap((map) => {
-    const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
-    for (const e of Object.values(bag ?? {})) {
-      if (isNoticePending(e)) {
-        e.dismissedAtFailed = replayCount(e.replayFailed);
-        dismissed++;
-      }
+    for (const [code, e] of pendingNoticeEntries(map, ownerFp)) {
+      const covered = seen.failed.get(code);
+      if (covered === undefined) continue; // not on the screen the user read
+      e.dismissedAtFailed = Math.min(replayCount(covered), replayCount(e.replayFailed));
+      dismissed++;
     }
-    return true; // always written: the expired count is cleared even when no link is pending
-  }, { clearExpiredFor: ownerFp });
+    return true; // always written: the expired count the screen showed comes off even when no link is pending
+  }, { subtractExpired: { owner: ownerFp, n: seenExpired } });
   return dismissed;
 }
 
-/** How many of this owner's notices expired unseen: rows dropped at the ceiling while still pending. Numbers only (no dates, no links). Counts the rows already dropped (stored) and the ones already past the ceiling that no write has dropped yet, so the answer does not wait for a write. Cleared by dismissJoinerNotices. */
+/** How many of this owner's notices expired unseen: rows dropped at the ceiling while still pending. Numbers only (no dates, no links). Counts the rows already dropped (stored) and the ones already past the ceiling that no write has dropped yet, so the answer does not wait for a write. The count a dismissal covers is the one its read showed (dismissJoinerNotices). */
 export async function countExpiredJoinerNotices(ownerFp: string): Promise<number> {
   if (!ownerFp) return 0;
   const stored = parseExpiredCounts((await txGet<{ key: string; value: string }>('settings', ISSUED_NOTICES_EXPIRED_KEY))?.value);
@@ -3841,7 +3867,7 @@ async function txUpdateSettingPair(keyA: string, keyB: string, mutate: (a: strin
  * Read-modify-write the issued-code row in ONE readwrite transaction (no await between the get and the put). Every writer of this row (issue, accept, release) goes through here: two of them can never read the same
  * old bytes and let the later write undo the earlier (a release undone by an accept for someone else would silently put a removed person back). `mutate` edits the pruned map in place and says whether to write.
  */
-async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts: { clearExpiredFor?: string } = {}): Promise<boolean> {
+async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts: { subtractExpired?: { owner: string; n: number } } = {}): Promise<boolean> {
   return txUpdateSettingPair(ISSUED_GROW_CODES_KEY, ISSUED_NOTICES_EXPIRED_KEY, (rawMap, rawCounts) => {
     let parsed: unknown = {};
     if (rawMap) { try { parsed = JSON.parse(rawMap); } catch { parsed = {}; } }
@@ -3851,7 +3877,10 @@ async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts
     if (!mutate(map)) return [null, null];
     const counts = parseExpiredCounts(rawCounts);
     for (const [fp, n] of Object.entries(dropped)) counts[fp] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, fp) ? counts[fp] : 0) + n);
-    if (opts.clearExpiredFor !== undefined) delete counts[opts.clearExpiredFor];
+    if (opts.subtractExpired && Object.hasOwn(counts, opts.subtractExpired.owner)) {
+      const left = counts[opts.subtractExpired.owner] - opts.subtractExpired.n; // what the screen SHOWED goes; a notice that expired since the read stays counted
+      if (left > 0) counts[opts.subtractExpired.owner] = left; else delete counts[opts.subtractExpired.owner];
+    }
     return [JSON.stringify(map), JSON.stringify(counts)];
   });
 }

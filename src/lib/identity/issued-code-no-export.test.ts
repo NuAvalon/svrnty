@@ -60,6 +60,7 @@ test('X3 outside client-store.ts the row is named only by the poll, the share sh
     'src/components/GrowSheet.tsx', // reads the map every 4 s to show "spent" on the open share sheet (local, read only)
     'src/lib/trust/grow-gate.ts', // acceptJoinerAtGate takes the map as a parameter to mark an accepted joiner (local)
     'src/components/notes/joiner-reply-notice.ts', // the notice composer: its doc comment names the two accessors whose results it renders (a count and a list in, lines out; no storage, no export)
+    'src/components/notes/NotesInbox.tsx', // the one SCREEN that shows the failed-check notice: it calls the three notice functions with the owner fingerprint and renders the composed text (notes-inbox-joiner-notice-wiring.test.ts J1-J5 pin that it names nothing else)
   ];
   const surprise = importers.filter((rel) => !ALLOWED.includes(rel));
   assert.deepEqual(surprise, [], `a file other than the poll names the issued-code row: ${surprise.join(', ')}`);
