@@ -14,7 +14,8 @@ import { join } from 'node:path';
 
 const ROOT = join(__dirname, '..', '..', '..');
 const read = (rel: string): string => readFileSync(join(ROOT, rel), 'utf8');
-const ISSUED_WORDS = /ISSUED_GROW_CODES_KEY|issued_grow_codes|loadIssuedCodeMap|IssuedCodeMap|IssuedCodeEntry|recordJoinerReplays|readIssuedGrowCodes/;
+// The row, its accessors, and (slice 4b) the per-owner expired-notice count that sits beside it in the settings store and the functions that read the notice state.
+const ISSUED_WORDS = /ISSUED_GROW_CODES_KEY|issued_grow_codes|loadIssuedCodeMap|IssuedCodeMap|IssuedCodeEntry|recordJoinerReplays|readIssuedGrowCodes|issued_grow_notices_expired|ISSUED_NOTICES_EXPIRED_KEY|countExpiredJoinerNotices|listPendingJoinerNotices|dismissJoinerNotices|isNoticePending/;
 
 /** The text of one top-level function: from its `export async function NAME` line to the next top-level `export`. */
 function functionText(src: string, name: string): string {
@@ -58,8 +59,15 @@ test('X3 outside client-store.ts the row is named only by the poll, the share sh
     'src/lib/sync/live-book-poll.ts', // the per-cycle flush of the replay counts and the Gate consume path
     'src/components/GrowSheet.tsx', // reads the map every 4 s to show "spent" on the open share sheet (local, read only)
     'src/lib/trust/grow-gate.ts', // acceptJoinerAtGate takes the map as a parameter to mark an accepted joiner (local)
+    'src/components/notes/joiner-reply-notice.ts', // the notice composer: its doc comment names the two accessors whose results it renders (a count and a list in, lines out; no storage, no export)
   ];
   const surprise = importers.filter((rel) => !ALLOWED.includes(rel));
   assert.deepEqual(surprise, [], `a file other than the poll names the issued-code row: ${surprise.join(', ')}`);
   assert.ok(importers.includes('src/lib/sync/live-book-poll.ts'), 'control: the scan DOES find the one known user (it can find a hit)');
+});
+
+test('X4 the per-owner expired-notice key string appears in no non-test file but client-store.ts (it is keyed by the owner fingerprint: no export, restore, sync or vault file may name it)', () => {
+  const named = sourceFiles('src').concat(sourceFiles('app')).concat(sourceFiles('scripts'))
+    .filter((rel) => /issued_grow_notices_expired/.test(read(rel)));
+  assert.deepEqual(named, ['src/lib/identity/client-store.ts'], 'only client-store.ts names the key');
 });

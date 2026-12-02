@@ -502,33 +502,6 @@ async function txPut<T>(storeName: string, value: T): Promise<void> {
   });
 }
 
-/** Read-modify-write one `settings` row in ONE readwrite transaction (no await between the get and the put). `mutate` gets the stored string (or undefined) and returns the string to store, or null to store nothing. Returns whether it wrote. */
-async function txUpdateSetting(key: string, mutate: (current: string | undefined) => string | null): Promise<boolean> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction('settings', 'readwrite');
-    const store = tx.objectStore('settings');
-    let wrote = false;
-    const g = store.get(key);
-    g.onsuccess = () => {
-      try {
-        const cur = g.result as { key: string; value?: unknown } | undefined;
-        const next = mutate(typeof cur?.value === 'string' ? cur.value : undefined);
-        if (next !== null) {
-          store.put({ key, value: next });
-          wrote = true;
-        }
-      } catch (e) {
-        tx.abort();
-        reject(e);
-      }
-    };
-    tx.oncomplete = () => { db.close(); resolve(wrote); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
-    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('issued-code transaction aborted')); };
-  });
-}
-
 /** Put `value` under `key` ONLY IF no row exists, in one readwrite transaction (no await between the get and the put). Returns whether it wrote. */
 async function txPutIfAbsent(storeName: string, key: string, value: unknown): Promise<boolean> {
   const db = await openDB();
@@ -3558,6 +3531,10 @@ export interface IssuedCodeEntry {
   replaySpent?: number;
   replayForged?: number;
   replayFailed?: number;
+  /** Set ONCE, by the first counted failed-check reply on this code, and never cleared by traffic (the notice is once per code). */
+  noticedFailed?: true;
+  /** The failed count (replayFailed) the owner's dismissal covered, set by dismissJoinerNotices; survives a restart and a re-issue. The notice is pending again only when replayFailed has grown past it. */
+  dismissedAtFailed?: number;
 }
 /** One cycle's replay counts for one code (see IssuedCodeEntry): each class is its own number. */
 export interface JoinerReplayCounts { spent?: number; forged?: number; failed?: number }
@@ -3591,6 +3568,8 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
     ...(replaySpent > 0 ? { replaySpent } : {}),
     ...(replayForged > 0 ? { replayForged } : {}),
     ...(replayFailed > 0 ? { replayFailed } : {}),
+    ...(r.noticedFailed === true ? { noticedFailed: true as const } : {}),
+    ...(typeof r.dismissedAtFailed === 'number' && Number.isFinite(r.dismissedAtFailed) && r.dismissedAtFailed >= 0 ? { dismissedAtFailed: replayCount(r.dismissedAtFailed) } : {}),
   };
 }
 
@@ -3609,13 +3588,22 @@ export function issuedCodeUsedSlots(e: IssuedCodeEntry | undefined | null): numb
  * Pure: drop entries past their acceptance window. Owners left empty are removed. A row that holds an accepted joiner or a released place is KEPT, non-outstanding (isCodeOutstanding still tests acceptUntil),
  * until acceptUntil + the relay's hold: a redelivery can arrive for as long as the relay still holds the envelope, and without the row it would look like a stranger's reply (the false "couldn't be opened").
  */
+/** A row that carries a failed-check notice nobody has dismissed is KEPT this long past its window (then pruned undismissed): the row is the only place the notice lives. */
+export const ISSUED_NOTICE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Pure: does this row carry a failed-check notice the owner has not seen? Flagged, and either never dismissed or failed again since the dismissal (a NEW failed reply; a spent or forged count never re-arms). */
+export function isNoticePending(e: IssuedCodeEntry | undefined | null): boolean {
+  return !!e && e.noticedFailed === true && (e.dismissedAtFailed === undefined || replayCount(e.replayFailed) > e.dismissedAtFailed);
+}
+
 export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeMap {
   const out: IssuedCodeMap = {};
   for (const [fp, codes] of Object.entries(map || {})) {
     const kept: Record<string, IssuedCodeEntry> = {};
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
-      if (entry && (entry.acceptUntil > nowMs || (issuedCodeUsedSlots(entry) > 0 && entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs))) kept[code] = entry;
+      const heldForNotice = !!entry && isNoticePending(entry) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
+      if (entry && (entry.acceptUntil > nowMs || (issuedCodeUsedSlots(entry) > 0 && entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs) || heldForNotice)) kept[code] = entry;
     }
     if (Object.keys(kept).length > 0) out[fp] = kept;
   }
@@ -3690,10 +3678,52 @@ export async function recordJoinerReplays(ownerFp: string, counts: Record<string
         if (!Number.isFinite(n) || (n as number) <= 0) continue;
         e[field] = Math.min(ISSUED_REPLAYS_CEILING, replayCount(e[field]) + Math.floor(n as number));
         changed = true;
+        if (k === 'failed' && !e.noticedFailed) e.noticedFailed = true; // the FIRST counted failure flags the code, in the same write; nothing here ever clears it
       }
     }
     return changed;
   });
+}
+
+/** One pending failed-check notice: when its link was issued (the row's window end minus the window; a re-issue starts a fresh window, so this is the latest issue), and whether it is back after a dismissal (`again`). Nothing about who: no fingerprint, no code text. */
+export interface PendingJoinerNotice { issuedAt: number; again?: true }
+
+/** This owner's failed-check notices nobody has seen, oldest first. A row past its window is kept while it carries one, up to ISSUED_NOTICE_KEEP_MS past expiry (pruneIssuedCodes); after that it is dropped and counted (countExpiredJoinerNotices). */
+export async function listPendingJoinerNotices(ownerFp: string): Promise<PendingJoinerNotice[]> {
+  if (!ownerFp) return [];
+  const map = await loadIssuedCodeMap();
+  const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+  return Object.values(bag ?? {})
+    .filter((e) => isNoticePending(e))
+    .map((e) => ({ issuedAt: e.acceptUntil - R1_ACCEPTANCE_WINDOW_MS, ...(e.dismissedAtFailed !== undefined ? { again: true as const } : {}) }))
+    .sort((a, b) => a.issuedAt - b.issuedAt);
+}
+
+/** The user's dismissal: every link of this owner with a pending notice records the failed count it covered, in ONE atomic write that also clears this owner's expired-notice count. Returns how many links were dismissed. A link failing AGAIN afterwards is pending again (once per new failure, one line). */
+export async function dismissJoinerNotices(ownerFp: string): Promise<number> {
+  if (!ownerFp) return 0;
+  let dismissed = 0;
+  await updateIssuedCodeMap((map) => {
+    const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+    for (const e of Object.values(bag ?? {})) {
+      if (isNoticePending(e)) {
+        e.dismissedAtFailed = replayCount(e.replayFailed);
+        dismissed++;
+      }
+    }
+    return true; // always written: the expired count is cleared even when no link is pending
+  }, { clearExpiredFor: ownerFp });
+  return dismissed;
+}
+
+/** How many of this owner's notices expired unseen: rows dropped at the ceiling while still pending. Numbers only (no dates, no links). Counts the rows already dropped (stored) and the ones already past the ceiling that no write has dropped yet, so the answer does not wait for a write. Cleared by dismissJoinerNotices. */
+export async function countExpiredJoinerNotices(ownerFp: string): Promise<number> {
+  if (!ownerFp) return 0;
+  const stored = parseExpiredCounts((await txGet<{ key: string; value: string }>('settings', ISSUED_NOTICES_EXPIRED_KEY))?.value);
+  const raw = await loadRawIssuedCodeMap();
+  const unpersisted = droppedNoticeCounts(raw, pruneIssuedCodes(raw, Date.now()));
+  const n = (Object.hasOwn(stored, ownerFp) ? stored[ownerFp] : 0) + (Object.hasOwn(unpersisted, ownerFp) ? unpersisted[ownerFp] : 0);
+  return Math.min(ISSUED_REPLAYS_CEILING, n);
 }
 
 /**
@@ -3751,14 +3781,78 @@ function issuedMapFromStored(raw: string | undefined): IssuedCodeMap {
   return pruneIssuedCodes(parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {}, Date.now());
 }
 
+const ISSUED_NOTICES_EXPIRED_KEY = 'issued_grow_notices_expired';
+
+/** The per-owner expired-notice counts as stored: ownerFp -> a whole number. Built without a prototype (the key is an owner fingerprint), numbers only, anything else dropped. */
+function parseExpiredCounts(raw: string | undefined): Record<string, number> {
+  const out: Record<string, number> = Object.create(null);
+  if (!raw) return out;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) if (replayCount(v) > 0) out[k] = replayCount(v);
+  } catch {
+    /* an unreadable counter is no counter */
+  }
+  return out;
+}
+
+/** Per owner, how many rows of `raw` are missing from `pruned` while carrying a pending notice. A pending row is kept until the ceiling, so a missing one was dropped AT it. */
+function droppedNoticeCounts(raw: IssuedCodeMap, pruned: IssuedCodeMap): Record<string, number> {
+  const out: Record<string, number> = Object.create(null);
+  for (const [fp, codes] of Object.entries(raw || {})) {
+    for (const [code, rawEntry] of Object.entries(codes || {})) {
+      const entry = normalizeEntry(rawEntry);
+      if (!entry || !isNoticePending(entry)) continue;
+      if (Object.hasOwn(pruned, fp) && Object.hasOwn(pruned[fp], code)) continue;
+      out[fp] = (out[fp] ?? 0) + 1;
+    }
+  }
+  return out;
+}
+
+/** Read-modify-write TWO `settings` rows in ONE readwrite transaction (no await between the gets and the puts): `mutate` gets both stored strings and returns the two strings to store (null = leave that row alone). */
+async function txUpdateSettingPair(keyA: string, keyB: string, mutate: (a: string | undefined, b: string | undefined) => [string | null, string | null]): Promise<boolean> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('settings', 'readwrite');
+    const store = tx.objectStore('settings');
+    let wrote = false;
+    const fail = (e: unknown) => { tx.abort(); reject(e); };
+    const ga = store.get(keyA);
+    ga.onsuccess = () => {
+      const gb = store.get(keyB);
+      gb.onsuccess = () => {
+        try {
+          const ca = ga.result as { value?: unknown } | undefined;
+          const cb = gb.result as { value?: unknown } | undefined;
+          const [na, nb] = mutate(typeof ca?.value === 'string' ? ca.value : undefined, typeof cb?.value === 'string' ? cb.value : undefined);
+          if (na !== null) { store.put({ key: keyA, value: na }); wrote = true; }
+          if (nb !== null) { store.put({ key: keyB, value: nb }); wrote = true; }
+        } catch (e) { fail(e); }
+      };
+    };
+    tx.oncomplete = () => { db.close(); resolve(wrote); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('issued-code transaction aborted')); };
+  });
+}
+
 /**
  * Read-modify-write the issued-code row in ONE readwrite transaction (no await between the get and the put). Every writer of this row (issue, accept, release) goes through here: two of them can never read the same
  * old bytes and let the later write undo the earlier (a release undone by an accept for someone else would silently put a removed person back). `mutate` edits the pruned map in place and says whether to write.
  */
-async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean): Promise<boolean> {
-  return txUpdateSetting(ISSUED_GROW_CODES_KEY, (raw) => {
-    const map = issuedMapFromStored(raw);
-    return mutate(map) ? JSON.stringify(map) : null;
+async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts: { clearExpiredFor?: string } = {}): Promise<boolean> {
+  return txUpdateSettingPair(ISSUED_GROW_CODES_KEY, ISSUED_NOTICES_EXPIRED_KEY, (rawMap, rawCounts) => {
+    let parsed: unknown = {};
+    if (rawMap) { try { parsed = JSON.parse(rawMap); } catch { parsed = {}; } }
+    const raw = (parsed && typeof parsed === 'object' ? parsed : {}) as IssuedCodeMap;
+    const map = pruneIssuedCodes(raw, Date.now());
+    const dropped = droppedNoticeCounts(raw, map); // the rows this write drops while they still carry a pending notice
+    if (!mutate(map)) return [null, null];
+    const counts = parseExpiredCounts(rawCounts);
+    for (const [fp, n] of Object.entries(dropped)) counts[fp] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, fp) ? counts[fp] : 0) + n);
+    if (opts.clearExpiredFor !== undefined) delete counts[opts.clearExpiredFor];
+    return [JSON.stringify(map), JSON.stringify(counts)];
   });
 }
 
@@ -3811,6 +3905,8 @@ export async function recordIssuedGrowCode(
       ...(prior?.replaySpent ? { replaySpent: prior.replaySpent } : {}),
       ...(prior?.replayForged ? { replayForged: prior.replayForged } : {}),
       ...(prior?.replayFailed ? { replayFailed: prior.replayFailed } : {}),
+      ...(prior?.noticedFailed ? { noticedFailed: true as const } : {}), // a notice cannot be un-noticed, and a dismissal cannot be undone, by issuing the link again
+      ...(typeof prior?.dismissedAtFailed === 'number' ? { dismissedAtFailed: prior.dismissedAtFailed } : {}),
     };
     return true;
   });

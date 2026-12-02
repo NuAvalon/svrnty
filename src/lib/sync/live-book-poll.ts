@@ -137,6 +137,23 @@ export function buildContactStore(ownerFingerprint: string): ContactStore {
   };
 }
 
+// The solicited-gate oracle (acceptNonce): accept iff `nonce` is one of OUR outstanding,
+// unexpired, under-cap Grow codes AND this (claimed) joiner has not already been accepted on it.
+// Receives the CLAIMED joiner fp (pre-signature) — a false claim only hurts the claimant, since the
+// crypto (Invariant-1 + signature) then requires a self-consistent, validly-signed identity.
+// THREE-way. 'already-accepted' is asked FIRST, independent of expiry and cap: after the real joiner is accepted the code is AT its cap (default 1) and may have expired, so asking
+// outstanding and under-cap first would send a genuine redelivery to the same null as a forged or spent one. The verdict on 'already-accepted' is made by verifyJoinerResponse AFTER the
+// fingerprint-to-key check and the signature; a claimed pair alone is never a duplicate.
+// FOUR answers: already-accepted | ok | spent | unknown. 'spent' = the row EXISTS but is used up (accepted + released places at the cap) or past its window; no row at all is UNKNOWN (false).
+export function buildJoinerOracle(codes: IssuedCodeMap, ownFp: string): JoinerOracle {
+  return (nonce: string, joinerFp: string) => {
+    if (alreadyAccepted(codes, ownFp, nonce, joinerFp)) return 'already-accepted';
+    if (!issuedCodeEntry(codes, ownFp, nonce)) return false;
+    // per-code cap (issuer-chosen at generation; default 1)
+    return isCodeOutstanding(codes, ownFp, nonce, Date.now()) && codeUnderCap(codes, ownFp, nonce) ? true : 'spent';
+  };
+}
+
 /**
  * Build the R1 return-channel seam bound to this owner + a per-poll issued-code snapshot (see
  * consume-mailbox JoinerResponseSeam). Exported for unit tests. The snapshot is loaded ONCE per poll
@@ -147,20 +164,7 @@ export function buildContactStore(ownerFingerprint: string): ContactStore {
 export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybrid?: HybridSecretsSource, legs?: OpenLegCounter): JoinerResponseSeam {
   const ownFp = owner.fingerprint;
 
-  // The solicited-gate oracle (acceptNonce): accept iff `nonce` is one of OUR outstanding,
-  // unexpired, under-cap Grow codes AND this (claimed) joiner has not already been accepted on it.
-  // Receives the CLAIMED joiner fp (pre-signature) — a false claim only hurts the claimant, since the
-  // crypto (Invariant-1 + signature) then requires a self-consistent, validly-signed identity.
-  // THREE-way. 'already-accepted' is asked FIRST, independent of expiry and cap: after the real joiner is accepted the code is AT its cap (default 1) and may have expired, so asking
-  // outstanding and under-cap first would send a genuine redelivery to the same null as a forged or spent one. The verdict on 'already-accepted' is made by verifyJoinerResponse AFTER the
-  // fingerprint-to-key check and the signature; a claimed pair alone is never a duplicate.
-  // FOUR answers: already-accepted | ok | spent | unknown. 'spent' = the row EXISTS but is used up (accepted + released places at the cap) or past its window; no row at all is UNKNOWN (false).
-  const acceptNonce: JoinerOracle = (nonce: string, joinerFp: string) => {
-    if (alreadyAccepted(codes, ownFp, nonce, joinerFp)) return 'already-accepted';
-    if (!issuedCodeEntry(codes, ownFp, nonce)) return false;
-    // per-code cap (issuer-chosen at generation; default 1)
-    return isCodeOutstanding(codes, ownFp, nonce, Date.now()) && codeUnderCap(codes, ownFp, nonce) ? true : 'spent';
-  };
+  const acceptNonce = buildJoinerOracle(codes, ownFp); // exported below so the own-key read is testable on its own
 
   // Replies counted this poll, per code and per CLASS (a spent link replayed, a forged claim on an accepted pair, an outstanding link whose reply failed a check): the poll persists them ONCE per cycle (flushJoinerReplays), never per blob.
   // No prototype, never a {} literal: the key is the reply's invite_nonce, which a stranger chooses ("__proto__" on a {} is Object.prototype).
