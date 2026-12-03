@@ -170,3 +170,30 @@ test('[static] the switch is in one place: only peer-trust-chords picks the trus
   assert.match(chords, /const live = isTrustLinesLive\(\);\n  return \{ live, lit:/, 'the source reads the flag (equivalent while it is dark, so pinned here)');
   assert.match(chords, /export function trustLayerSource\(read\?: SealedRead<LitLine\[\]>\): TrustLayerSource/, 'built only from a read result, never a LitLine array');
 });
+
+test('[static] the four places that draw trust chords pass no read today, so with the flag live they all draw none (fail closed)', () => {
+  // When the map wiring passes lines, ALL FOUR take ONE trustLayerSource(read) made once per render, so the springs,
+  // the drawn chords, the layout and the focus ring can never disagree; that change updates this list.
+  const src = join(process.cwd(), 'src');
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const n of readdirSync(d)) {
+      const p = join(d, n);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(ts|tsx)$/.test(n) && !/\.test\.tsx?$/.test(n)) files.push(p);
+    }
+  };
+  walk(src);
+  const calls: string[] = [];
+  for (const p of files) {
+    const rel = p.slice(src.length + 1);
+    if (rel === 'lib/trust/peer-trust-chords.ts') continue;
+    for (const m of readFileSync(p, 'utf8').matchAll(/\b(witnessedPeerChords|peerTrustNeighbors)\(([^)]*)\)/g)) calls.push(`${rel}: ${m[0]}`);
+  }
+  assert.deepEqual(calls.sort(), [
+    'components/TrustMap.tsx: witnessedPeerChords(visibleContacts)',
+    'components/TrustMap.tsx: witnessedPeerChords(visibleContacts)',
+    'lib/trust/constellation.ts: peerTrustNeighbors(focusId, contacts)',
+    'lib/trust/trust-map-layout.ts: witnessedPeerChords(contacts)',
+  ]);
+});
