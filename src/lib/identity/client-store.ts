@@ -1929,7 +1929,8 @@ export async function resetTrustLineTables(ownerFingerprint: string, currentRoll
   if (held.state !== 'unreadable' || !_sessionKey) return held.state === 'unreadable' ? 'locked' : 'not-unreadable';
   // The delete and the marker are ONE transaction: a reset is never counted without happening, or the reverse.
   const marker = await readResetMarker(ownerFingerprint);
-  const resets = [...(marker.rolls ?? []), currentRoll].slice(-2);
+  // A malformed marker is loud, and a reset must not quiet it: it becomes two resets at this roll, loud for the next 2 rolls.
+  const resets = marker.rolls === null ? [currentRoll, currentRoll] : [...marker.rolls, currentRoll].slice(-2);
   const won = await commitIfUnchanged(
     await openDB(),
     [{ store: 'settings', key, expected: row as StoredRow }, { store: 'settings', key: trustLineResetsSettingKey(ownerFingerprint), expected: marker.row as StoredRow }],

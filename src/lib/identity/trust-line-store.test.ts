@@ -243,6 +243,13 @@ test('repeat notice: a second reset within 2 rolls is loud until resets stop; re
   assert.equal(await readTrustLineResetNotice(c, R), true, 'a malformed marker is loud, never quiet');
   await rawPut({ key: `trust_line_resets:${c}`, value: { resets: [R - 9, R - 8, R - 7] } });
   assert.equal(await readTrustLineResetNotice(c, R), true, 'more than two rolls is malformed: loud');
+  // A reset over a malformed marker keeps it loud (it never erases the evidence), for 2 rolls.
+  await acceptTrustLineTable(c, bob, table(c, bob, R, []), R);
+  await corrupt(c);
+  assert.equal(await resetTrustLineTables(c, R), 'reset');
+  assert.equal(await readTrustLineResetNotice(c, R), true, 'still loud after the reset');
+  assert.equal(await readTrustLineResetNotice(c, R + 2), true);
+  assert.equal(await readTrustLineResetNotice(c, R + 3), false, 'quiet once 2 rolls pass with no new reset');
   // The marker holds only roll numbers.
   const m = (await rawRows()).find((r) => r.key === `trust_line_resets:${a}`);
   assert.deepEqual(m?.value, { resets: [R + 2, R + 10] });
