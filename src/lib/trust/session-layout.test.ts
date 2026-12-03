@@ -133,6 +133,16 @@ test('live: the session layout is forgotten on lock and logout (lockSession) and
   assert.doesNotMatch(readFileSync(join(root, 'src/lib/trust/layout-memory.ts'), 'utf8'), /client-store|onSessionLock\(/, 'layout-memory stays pure');
 });
 
+test('[tripwire] the trust map\'s bare import of the lock module survives bundling: package.json never declares it side-effect free', () => {
+  // Tests import layout-memory-lock directly, so they would still pass if a bundler dropped the trust map's bare import;
+  // the shipped app would then stop forgetting the layout on lock. Bundlers keep a bare import unless the package says
+  // its modules have no side effects. Allowed: no "sideEffects" field, true, or a list naming the lock module.
+  const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as { sideEffects?: unknown };
+  const se = pkg.sideEffects;
+  const ok = se === undefined || se === true || (Array.isArray(se) && se.some((x) => typeof x === 'string' && x.includes('layout-memory-lock')));
+  assert.ok(ok, `package.json sideEffects=${JSON.stringify(se)} would let the bundler drop the layout lock clear`);
+});
+
 test('bondPartners and forgetChangedNodes: order- and case-independent; a self bond is ignored', () => {
   const p = bondPartners([{ a: A.toUpperCase(), b: B }, { a: C, b: A }, { a: D, b: D }]);
   assert.deepEqual(Object.fromEntries(p), { [A]: [B, C].sort().join(','), [B]: A, [C]: A });
