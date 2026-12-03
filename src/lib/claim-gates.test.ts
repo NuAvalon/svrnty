@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { isPQEncapLive, isPQSignLive, isPQWireLive, isBiometricSeamLive, isPSIDiscoveryLive, isPiece2MutualBlockLive, isMutualTrustWireLive, isRelayMigrateLive, isLensDeliveryLive, isBeaconWireLive } from './claim-gates';
+import { isPQEncapLive, isPQSignLive, isPQWireLive, isBiometricSeamLive, isPSIDiscoveryLive, isPiece2MutualBlockLive, isMutualTrustWireLive, isRelayMigrateLive, isLensDeliveryLive, isBeaconWireLive, isTrustLinesLive } from './claim-gates';
 
 /** Runs fn with the build domain (NEXT_PUBLIC_SVRNTY_DOMAIN) set to `value`, or unset when undefined. */
 function withPsiEnv(value: string | undefined, fn: () => void): void {
@@ -101,6 +101,10 @@ describe('claim-gates — honest until wired (flip WITH the wire, never ahead)',
 
   it('isRelayMigrateLive is FALSE until migrateRelay + config override + card re-sign are wired', () => {
     assert.equal(isRelayMigrateLive(), false);
+  });
+
+  it('isTrustLinesLive is FALSE until the roll clock, receive seam, allowed-sender read and trust map wiring land with a two-identity browser run', () => {
+    assert.equal(isTrustLinesLive(), false);
   });
 });
 
