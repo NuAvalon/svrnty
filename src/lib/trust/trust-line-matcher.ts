@@ -9,6 +9,9 @@
  *   W2 A line P-V is lit only if P's and V's held tables are from the SAME roll, that roll is current or current-1,
  *      and a slot of P's and a slot of V's are the two halves of the line (trust-line-slot.ts lineHolds). Never across
  *      rolls. So a withdrawal wins at the withdrawing side's next table, scheduled or pulled forward.
+ *      Expected, not a bug: across a roll boundary a line stays lit while both ends' newest tables are from the
+ *      previous roll, and goes dark while exactly one end has sent in the new roll, until the other end sends too.
+ *      Never "fix" that by matching across rolls: a kept older table would keep a withdrawn line lit.
  *   W3 At roll advance, every table older than current-1 is deleted.
  * A table outside {current, current-1} is refused at accept and ignored by litLines even if a caller skipped W3.
  *
