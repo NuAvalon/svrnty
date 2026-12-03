@@ -20,6 +20,8 @@ import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
+import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
+import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
@@ -1816,6 +1818,130 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
   return txGetAll('identities');
+}
+
+// ── The viewer's trust-line tables: a sealed CACHE, not an owner record ──────────────────────────────────────────────────────────────────────────────────
+// Each contact's newest trust-line slot table for this owner, held only while it can still match (trust-line-matcher.ts W1-W3). It is a CACHE of what other people sent, not a
+// decision of the owner's, so it is listed in OWNER_SEALED_CACHES and NOT in OWNER_SEALED_SETTINGS:
+//  - the restore's held set never enumerates it, so a leftover row under another passphrase's salt can never refuse a restore (it reads as unreadable and is reset, below);
+//  - exportAll and the vault never carry it: tables never leave this sealed store;
+//  - an UNREADABLE row is reset, never kept forever: resetTrustLineTables deletes it in ONE compare-and-swap on the exact unreadable row, only while the session is unlocked. Lines are dark
+//    until each contact's next table. Two resets within 2 rolls set the owner notice (readTrustLineResetNotice). The reset marker is a PLAINTEXT row holding only the last two reset
+//    roll numbers: it must stay readable in exactly the failure it detects (sealed rows that no longer open).
+// Every other change is ONE compare-and-swap through updateSealed. The read filters the held tables to the senders the caller says are currently admitted and not blocked or removed,
+// THEN computes the lit lines: a blocked sender's table that is still held lights nothing. Nothing calls these yet.
+const TRUST_LINE_TABLES_RECORD_ID = 'trust:line-tables'; // reserved AAD id
+function trustLineTablesSettingKey(ownerFingerprint: string): string {
+  return `trust_line_tables:${ownerFingerprint}`;
+}
+function trustLineResetsSettingKey(ownerFingerprint: string): string {
+  return `trust_line_resets:${ownerFingerprint}`;
+}
+
+/** Sealed caches: rows sealed like the owner records but deliberately outside the held set, exports and backups. ONLY the trust-line tables; never add an owner decision here. */
+export const OWNER_SEALED_CACHES: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
+  { name: 'trust-line-tables', recordId: TRUST_LINE_TABLES_RECORD_ID, settingKey: trustLineTablesSettingKey },
+];
+
+async function sealTrustLineTables(ownerFingerprint: string, state: MatcherState): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store trust-line tables unencrypted (fail-closed)');
+  return encryptContactRecord(_sessionKey, TRUST_LINE_TABLES_RECORD_ID, ownerFingerprint, serializeTables(state));
+}
+
+const updateTrustLineTables = (ownerFingerprint: string): Update<MatcherState> =>
+  updateSealed<MatcherState>(ownerFingerprint, trustLineTablesSettingKey(ownerFingerprint), TRUST_LINE_TABLES_RECORD_ID, parseTables, (v) => sealTrustLineTables(ownerFingerprint, v));
+
+function requireUnlockedTables(): void {
+  if (!_sessionKey) throw new Error('Session locked — refusing to touch the trust-line tables. Call initSessionKey() first.');
+}
+
+/** Accept one sender's table (W1). 'unreadable' = the stored row can't be read: nothing is written; the caller may resetTrustLineTables. Locked throws. */
+export async function acceptTrustLineTable(ownerFingerprint: string, sender: string, table: HeldTable, currentRoll: number): Promise<AcceptOutcome | 'unreadable'> {
+  requireUnlockedTables();
+  return updateTrustLineTables(ownerFingerprint)<AcceptOutcome | 'unreadable'>((held) => {
+    if (held.state === 'unreadable') return { result: 'unreadable' };
+    const r = acceptTable(held.state === 'ok' ? held.value : new Map(), sender, table, currentRoll);
+    return r.outcome === 'accepted' ? { write: r.state, result: r.outcome } : { result: r.outcome };
+  });
+}
+
+/** Roll advance (W3): delete every table older than current-1. Returns the senders whose tables went, or 'unreadable'. Locked throws. */
+export async function advanceTrustLineRoll(ownerFingerprint: string, currentRoll: number): Promise<string[] | 'unreadable'> {
+  requireUnlockedTables();
+  return updateTrustLineTables(ownerFingerprint)<string[] | 'unreadable'>((held) => {
+    if (held.state === 'unreadable') return { result: 'unreadable' };
+    if (held.state === 'absent') return { result: [] };
+    const r = advanceRoll(held.value, currentRoll);
+    return r.deleted.length ? { write: r.state, result: r.deleted } : { result: [] };
+  });
+}
+
+/** Cleanup when the owner removes or blocks a sender: drop that sender's held table. The read already ignores it (see readTrustLines). Locked throws. */
+export async function dropTrustLineSender(ownerFingerprint: string, sender: string): Promise<boolean | 'unreadable'> {
+  requireUnlockedTables();
+  return updateTrustLineTables(ownerFingerprint)<boolean | 'unreadable'>((held) => {
+    if (held.state === 'unreadable') return { result: 'unreadable' };
+    if (held.state === 'absent') return { result: false };
+    const r = dropSender(held.value, sender);
+    return r.dropped ? { write: r.state, result: true } : { result: false };
+  });
+}
+
+/** The lines lit for the owner now, recomputed on every read from the held tables of `allowedSenders` only (currently admitted, not blocked, not removed). No lit line is ever stored. */
+export async function readTrustLines(ownerFingerprint: string, currentRoll: number, allowedSenders: ReadonlySet<string>): Promise<SealedRead<LitLine[]>> {
+  if (!(allowedSenders instanceof Set)) throw new Error('readTrustLines: allowedSenders must be a Set');
+  const r = await readSealed(ownerFingerprint, trustLineTablesSettingKey(ownerFingerprint), TRUST_LINE_TABLES_RECORD_ID, parseTables);
+  if (r.state !== 'ok') return r.state === 'absent' ? { state: 'ok', value: [] } : r;
+  const visible = new Map([...r.value].filter(([sender]) => allowedSenders.has(sender)));
+  return { state: 'ok', value: litLines(visible, currentRoll) };
+}
+
+/** TEST SEAM: the held tables as stored (opened), so a test can search the OPENED record for a slot that must be gone. Not for app code. */
+export async function _readTrustLineTablesForTests(ownerFingerprint: string): Promise<SealedRead<MatcherState>> {
+  return readSealed(ownerFingerprint, trustLineTablesSettingKey(ownerFingerprint), TRUST_LINE_TABLES_RECORD_ID, parseTables);
+}
+
+type ResetMarker = { resets: number[] };
+const U32 = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= 0xffffffff;
+async function readResetMarker(ownerFingerprint: string): Promise<{ row: unknown; rolls: number[] | null }> {
+  const row = await txGet<{ key: string; value?: unknown }>('settings', trustLineResetsSettingKey(ownerFingerprint));
+  const v = row?.value as ResetMarker | undefined;
+  if (!row) return { row: null, rolls: [] };
+  const ok = !!v && typeof v === 'object' && Object.keys(v).length === 1 && Array.isArray(v.resets) && v.resets.length <= 2 && v.resets.every(U32);
+  return { row, rolls: ok ? v!.resets : null };
+}
+const loudResets = (rolls: number[] | null, currentRoll: number): boolean =>
+  rolls === null || (rolls.length === 2 && rolls[1]! - rolls[0]! <= 2 && currentRoll - rolls[1]! <= 2);
+
+export type TrustLineResetOutcome = 'reset' | 'not-unreadable' | 'locked' | 'raced';
+
+/**
+ * Delete an UNREADABLE tables row: only while unlocked (a locked session reads every row as unreadable), and only if the row is still exactly the unreadable one that was read, so a
+ * good row written in between is never erased. Then record the reset roll (the last two) for the repeat notice. Any other state is left alone.
+ */
+export async function resetTrustLineTables(ownerFingerprint: string, currentRoll: number): Promise<TrustLineResetOutcome> {
+  if (!U32(currentRoll)) throw new Error('resetTrustLineTables: currentRoll must be a u32');
+  if (!_sessionKey) return 'locked';
+  const key = trustLineTablesSettingKey(ownerFingerprint);
+  const row = await txGet<SealedRow>('settings', key);
+  if (!row) return 'not-unreadable';
+  const held = await decodeSealed(row, ownerFingerprint, TRUST_LINE_TABLES_RECORD_ID, parseTables);
+  if (held.state !== 'unreadable' || !_sessionKey) return held.state === 'unreadable' ? 'locked' : 'not-unreadable';
+  // The delete and the marker are ONE transaction: a reset is never counted without happening, or the reverse.
+  const marker = await readResetMarker(ownerFingerprint);
+  const resets = [...(marker.rolls ?? []), currentRoll].slice(-2);
+  const won = await commitIfUnchanged(
+    await openDB(),
+    [{ store: 'settings', key, expected: row as StoredRow }, { store: 'settings', key: trustLineResetsSettingKey(ownerFingerprint), expected: marker.row as StoredRow }],
+    [{ store: 'settings', delete: key }, { store: 'settings', value: { key: trustLineResetsSettingKey(ownerFingerprint), value: { resets } } }],
+  );
+  return won ? 'reset' : 'raced';
+}
+
+/** The repeat notice: true while the tables were reset twice within 2 rolls and the latest is within 2 rolls of now (or the marker itself is malformed). The owner sees one notice while true. */
+export async function readTrustLineResetNotice(ownerFingerprint: string, currentRoll: number): Promise<boolean> {
+  if (!U32(currentRoll)) throw new Error('readTrustLineResetNotice: currentRoll must be a u32');
+  return loudResets((await readResetMarker(ownerFingerprint)).rolls, currentRoll);
 }
 
 // ── Key operations ──────────────────────────────────────────────

@@ -20,6 +20,14 @@ const listBody = (() => {
 })();
 const listed = [...listBody.matchAll(/\{ name: '([a-z-]+)', recordId: ([A-Z_]+), settingKey: ([A-Za-z]+) \}/g)].map((m) => ({ name: m[1], recordId: m[2], settingKey: m[3] }));
 
+// The sealed CACHES (OWNER_SEALED_CACHES): sealed like the records above, deliberately outside the held set, exports and backups.
+const cacheBody = (() => {
+  const a = store.indexOf('export const OWNER_SEALED_CACHES');
+  assert.ok(a >= 0, 'the cache list exists');
+  return store.slice(a, store.indexOf('\n];', a));
+})();
+const caches = [...cacheBody.matchAll(/\{ name: '([a-z-]+)', recordId: ([A-Z_]+), settingKey: ([A-Za-z]+) \}/g)].map((m) => ({ name: m[1], recordId: m[2], settingKey: m[3] }));
+
 const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
   const p = join(dir, f);
   if (statSync(p).isDirectory()) return f === 'node_modules' ? [] : sources(p);
@@ -27,15 +35,29 @@ const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
 });
 
 test('S1 every encryptContactRecord(_sessionKey, <RESERVED_ID>, ...) call site in src/ uses an id that is in the list', () => {
-  const ids = new Set(listed.map((l) => l.recordId));
+  const ids = new Set([...listed, ...caches].map((l) => l.recordId));
   const used = new Set<string>();
   for (const file of sources(root)) {
     const text = readFileSync(file, 'utf8');
     for (const m of text.matchAll(/encryptContactRecord\(\s*_sessionKey\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)) used.add(m[1]);
   }
   assert.ok(used.size >= 6, `the reserved ids are found at their call sites (found ${used.size})`);
-  for (const id of used) assert.ok(ids.has(id), `${id} seals a record but is not in OWNER_SEALED_SETTINGS`);
+  for (const id of used) assert.ok(ids.has(id), `${id} seals a record but is not in OWNER_SEALED_SETTINGS or OWNER_SEALED_CACHES`);
   for (const id of ids) assert.ok(used.has(id), `${id} is listed but no call site seals it (a stale entry)`);
+});
+
+test('S1b the cache list holds ONLY the trust-line tables, shares nothing with the record list, and neither the held set nor an export reads it', () => {
+  assert.deepEqual(caches.map((c) => c.name), ['trust-line-tables'], 'a new cache needs a review: never put an owner decision here');
+  assert.deepEqual(caches.map((c) => c.recordId), ['TRUST_LINE_TABLES_RECORD_ID']);
+  assert.match(store, /const TRUST_LINE_TABLES_RECORD_ID = 'trust:line-tables';/);
+  for (const c of caches) {
+    assert.equal(listed.some((l) => l.name === c.name || l.recordId === c.recordId || l.settingKey === c.settingKey), false, `${c.name} is not also an owner record`);
+  }
+  const held = store.slice(store.indexOf('async function readHeldSet('), store.indexOf('\n}\n', store.indexOf('async function readHeldSet(')));
+  assert.doesNotMatch(held, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE/, 'the held set never enumerates a cache: a leftover row can never refuse a restore');
+  const ex = store.slice(store.indexOf('export async function exportAll('), store.indexOf('\n}\n', store.indexOf('export async function exportAll(')));
+  assert.ok(ex.length > 0, 'exportAll exists');
+  assert.doesNotMatch(ex, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|TrustLine/, 'exportAll never names the tables');
 });
 
 test('S2 the list has no duplicate name, id or key, and its ids are the reserved ones (never a contact id)', () => {
