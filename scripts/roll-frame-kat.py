@@ -20,9 +20,9 @@ import json
 import struct
 
 DOMAIN = b"svrnty:roll-frame:v1"
-CARD_SECTION_BYTES = 7005
+CARD_SECTION_BYTES = 6877
 TABLE_BYTES = 150 * 32
-PSI_SECTION_BYTES = 4121
+PSI_SECTION_BYTES = 4249  # Know part 4,121 + trust sub-record 128
 
 
 def lp(b: bytes) -> bytes:

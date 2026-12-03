@@ -16,7 +16,7 @@
 //                          || pass(32) || u32be pass seq || sender's v2 mailbox id(32)
 //   card    CARD_SECTION_BYTES   u32be len || card delta || zeros     (len <= CARD_DELTA_MAX, on encode AND parse)
 //   table   TABLE_BYTES = 150 x 32   trust-line slots, or random cover
-//   psi     PSI_SECTION_BYTES = a built respond   PSI initiate/respond, or random cover
+//   psi     PSI_SECTION_BYTES = Know part + trust sub-record, each real or cover, supplied by the PSI producer
 //   zeros   whatever the signature leaves of SIG_BUDGET; must be zeros on parse (the one unsigned region)
 //
 // Every section has a fixed length, so the plaintext length is constant and the sealed length is constant by
@@ -48,10 +48,20 @@ export const TABLE_SLOT_BYTES = 32;
 export const TABLE_SLOTS = 150;
 export const TABLE_BYTES = TABLE_SLOTS * TABLE_SLOT_BYTES;
 /**
- * The PSI section: the size of a BUILT respond at N = 64 (1 + 16 + 8 + 64 x 32 + 64 x 32). Owned by the PSI wire:
- * initiate and cover are padded UP to it, and any change moves this one constant (and so the card cap) in one place.
+ * The Know part of the PSI section: the size of a BUILT respond at N = 64 (1 + 16 + 8 + 64 x 32 + 64 x 32). Owned by
+ * the PSI wire: initiate and cover are padded UP to it.
  */
-export const PSI_SECTION_BYTES = 4_121;
+export const KNOW_PSI_BYTES = 4_121;
+/**
+ * The trust sub-record: a fixed reserve for the two-person trust exchange, present in EVERY frame, real or cover.
+ * Its final form may shrink it before the first real send (free); growing it after that needs a new VERSION.
+ */
+export const TRUST_SUBRECORD_BYTES = 128;
+/**
+ * The PSI section: exactly one Know message and exactly one trust sub-record, each real or cover, at fixed positions.
+ * Any change moves this one constant, and so the card cap, in one place.
+ */
+export const PSI_SECTION_BYTES = KNOW_PSI_BYTES + TRUST_SUBRECORD_BYTES;
 /** The armored classical leg: 488 B measured on 200 signatures (dev e03c0e39), plus 64 B of room. */
 export const CLASSICAL_SIG_MAX = 552;
 /** base64 of an ML-DSA-87 signature (4,627 B). */
@@ -282,8 +292,12 @@ export interface BuildRollFrameArgs {
   cardDelta: Uint8Array;
   /** TABLE_BYTES of slots, or null for random cover. */
   table: Uint8Array | null;
-  /** PSI_SECTION_BYTES, or null for random cover. */
-  psi: Uint8Array | null;
+  /**
+   * PSI_SECTION_BYTES, always supplied by the PSI producer, real or cover. It is never filled here: it carries curve
+   * points, and random bytes are not a valid cover for them (a recipient could tell), so the producer builds cover
+   * with the same functions as a real message.
+   */
+  psi: Uint8Array;
   signer: RollFrameSigner;
   recipient: RollFrameRecipient;
 }
@@ -294,7 +308,8 @@ export async function buildRollFrame(a: BuildRollFrameArgs): Promise<string> {
   const headerBytes = encodeHeader(a.header);
   const cardSection = encodeCardSection(a.cardDelta);
   const table = a.table ? a.table.slice() : randomBytes(TABLE_BYTES);
-  const psi = a.psi ? a.psi.slice() : randomBytes(PSI_SECTION_BYTES);
+  if (!(a.psi instanceof Uint8Array)) throw new Error('roll frame: the psi section is required (its producer builds real or cover)');
+  const psi = a.psi.slice();
   const signature = await signWithEnvelope(
     DOMAIN_ROLL_FRAME,
     bytesToHex(rollFrameDigest(headerBytes, cardSection, table, psi)),

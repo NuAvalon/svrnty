@@ -10,7 +10,7 @@ import { signWithEnvelope, verifyWithEnvelope } from '../../crypto/sign-envelope
 import { DOMAIN_CONTACT_UPDATE, DOMAIN_ROLL_FRAME } from '../../format/envelope';
 import { openLivingBookHybrid } from '../../crypto/living-book-sleeve';
 import {
-  ROLL_FRAME_BYTES, PLAINTEXT_BYTES, HEADER_BYTES, CARD_SECTION_BYTES, CARD_DELTA_MAX, TABLE_BYTES, PSI_SECTION_BYTES,
+  ROLL_FRAME_BYTES, PLAINTEXT_BYTES, HEADER_BYTES, CARD_SECTION_BYTES, CARD_DELTA_MAX, TABLE_BYTES, PSI_SECTION_BYTES, KNOW_PSI_BYTES, TRUST_SUBRECORD_BYTES,
   CLASSICAL_SIG_MAX, PQ_SIG_CHARS, SIG_BUDGET,
   encodeHeader, parseHeader, encodeCardSection, parseCardSection, rollFrameDigest,
   buildRollFrame, openRollFrame, verifyRollFrame, assemblePlaintext, parsePlaintext, sealPlaintext,
@@ -20,13 +20,13 @@ import { mintFrameParty, headerFor, signerOf, recipientOf, openerOf, senderKeysO
 
 // --- KATs: scripts/roll-frame-kat.py ---
 const KAT = {
-  header_hex: '0100004e5d000000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001b5d000012c0000010193333333333333333333333333333333333333333333333333333333333333333000000074444444444444444444444444444444444444444444444444444444444444444',
-  card_section_sha256: '66adc35ad6ee02edc70cb67bf858c6cc0dce1080504b10b1f5d6a0d3a27a9e4a',
+  header_hex: '0100004e5d000000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001add000012c0000010993333333333333333333333333333333333333333333333333333333333333333000000074444444444444444444444444444444444444444444444444444444444444444',
+  card_section_sha256: '2137fcbbb3a85417432fc554848f375a756a12ecde2973b9a73a3ab7dbfb47a0',
   card_section_prefix_hex: '000000187b22646973706c61795f6e616d65223a2253616c6c79227d00000000',
-  digest_hex: '2714142762fd8aa68991e0fb8cdad65f43cee8ad720d5ef13d7f244206835830',
-  digest_next_roll_hex: 'c89ec59dd0802db42fbe7545f9ecb73e2ef7f19ca4cc3935ea8da430665dc85d',
-  digest_pulled_forward_hex: '3e1ed23163618a63bf7020beea98cbc8eaa6cbe984c949332137a776f41b80dd',
-  digest_empty_card_hex: 'd16888ec40f2c98620f1173ecfff865866f8b8bb5dcae15807b032df51d6defa',
+  digest_hex: 'a1355cf6e05e4439773bc08e4d988c2e387a4b857574cab42e33b53a8c3e8c0e',
+  digest_next_roll_hex: '6562797656a82a5000faec71a6151d319b1e9852fa6a117e4eb433d24451f939',
+  digest_pulled_forward_hex: 'fc88a55bf844e944d6ee215eb012f54be2932888cb41e6dbe8f33c3b4e65e4c2',
+  digest_empty_card_hex: '12bbcc3c48c476bac21ad58854d49101ee25654721c6d2b34a03aa88f2425e70',
 };
 const katHeader = (roll: number, rollSeq = 0): RollFrameHeader => ({
   version: 1, roll, rollSeq, senderFp: '11'.repeat(32), recipientFp: '22'.repeat(32),
@@ -41,7 +41,10 @@ test('pin 18: the constants: 32,766 = 2 (mod 4), and the plaintext budget sums e
   assert.equal(ROLL_FRAME_BYTES % 4, 2);
   assert.equal(HEADER_BYTES, 153);
   assert.equal(TABLE_BYTES, 150 * 32);
-  assert.equal(PSI_SECTION_BYTES, 4_121);
+  assert.equal(KNOW_PSI_BYTES, 4_121);
+  assert.equal(TRUST_SUBRECORD_BYTES, 128);
+  assert.equal(PSI_SECTION_BYTES, 4_249);
+  assert.equal(CARD_DELTA_MAX, 6_873);
   assert.equal(SIG_BUDGET, 4 + CLASSICAL_SIG_MAX + 4 + PQ_SIG_CHARS);
   assert.equal(SIG_BUDGET + HEADER_BYTES + CARD_SECTION_BYTES + TABLE_BYTES + PSI_SECTION_BYTES, PLAINTEXT_BYTES);
   assert.equal(CARD_DELTA_MAX, CARD_SECTION_BYTES - 4);
@@ -145,7 +148,7 @@ test('pins 1+2: every built frame is EXACTLY ROLL_FRAME_BYTES: any card size, co
       header: headerFor(alice, bob, Math.floor(Math.random() * 2 ** 32)),
       cardDelta: randomBytes(cardLen),
       table: realTable ? randomBytes(TABLE_BYTES) : null,
-      psi: realPsi ? randomBytes(PSI_SECTION_BYTES) : null,
+      psi: realPsi ? katPsi : randomBytes(PSI_SECTION_BYTES),
       signer: signerOf(alice), recipient: recipientOf(bob),
     });
     sizes.add(blob.length);
@@ -154,33 +157,39 @@ test('pins 1+2: every built frame is EXACTLY ROLL_FRAME_BYTES: any card size, co
   assert.deepEqual([...sizes], [ROLL_FRAME_BYTES]);
 });
 
-test('pin 2: cover sections are random, never zeros or a fixed pattern', async () => {
+test('pin 2: table cover is random, never zeros or a fixed pattern; the psi section is never filled by the codec', async () => {
   const f1 = await openRollFrame(await buildRollFrame({
-    header: headerFor(alice, bob, 5), cardDelta: new Uint8Array(0), table: null, psi: null, signer: signerOf(alice), recipient: recipientOf(bob),
+    header: headerFor(alice, bob, 5), cardDelta: new Uint8Array(0), table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: signerOf(alice), recipient: recipientOf(bob),
   }), openerOf(bob));
   const f2 = await openRollFrame(await buildRollFrame({
-    header: headerFor(alice, bob, 5), cardDelta: new Uint8Array(0), table: null, psi: null, signer: signerOf(alice), recipient: recipientOf(bob),
+    header: headerFor(alice, bob, 5), cardDelta: new Uint8Array(0), table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: signerOf(alice), recipient: recipientOf(bob),
   }), openerOf(bob));
   assert.ok(f1 && f2);
   assert.notDeepEqual(f1.table, f2.table);
-  assert.notDeepEqual(f1.psi, f2.psi);
-  assert.ok(f1.table.some((b) => b !== 0) && f1.psi.some((b) => b !== 0));
+  assert.ok(f1.table.some((b) => b !== 0));
+  // The psi section carries points, so random bytes are not a valid cover: build refuses to make one up.
+  for (const psi of [null, undefined]) {
+    await assert.rejects(buildRollFrame({
+      header: headerFor(alice, bob, 5), cardDelta: new Uint8Array(0), table: null, psi: psi as unknown as Uint8Array,
+      signer: signerOf(alice), recipient: recipientOf(bob),
+    }), /psi section is required/);
+  }
 });
 
 test('build refuses wrong-size sections and a classical-only signer (sender side fails loud)', async () => {
   const base = { header: headerFor(alice, bob, 1), cardDelta: katCard, signer: signerOf(alice), recipient: recipientOf(bob) };
-  await assert.rejects(buildRollFrame({ ...base, table: new Uint8Array(TABLE_BYTES - 1), psi: null }), /table/);
+  await assert.rejects(buildRollFrame({ ...base, table: new Uint8Array(TABLE_BYTES - 1), psi: randomBytes(PSI_SECTION_BYTES) }), /table/);
   await assert.rejects(buildRollFrame({ ...base, table: null, psi: new Uint8Array(PSI_SECTION_BYTES + 1) }), /psi/);
-  await assert.rejects(buildRollFrame({ ...base, table: null, psi: null, cardDelta: new Uint8Array(CARD_DELTA_MAX + 1) }), /card/);
+  await assert.rejects(buildRollFrame({ ...base, table: null, psi: randomBytes(PSI_SECTION_BYTES), cardDelta: new Uint8Array(CARD_DELTA_MAX + 1) }), /card/);
   await assert.rejects(
-    buildRollFrame({ ...base, table: null, psi: null, signer: { ...signerOf(alice), pqSigningSecretKey: undefined as unknown as Uint8Array } }),
+    buildRollFrame({ ...base, table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: { ...signerOf(alice), pqSigningSecretKey: undefined as unknown as Uint8Array } }),
     /PQ/,
   );
 });
 
 test('open: a blob of any other size is refused before the seal is touched', async () => {
   const blob = await buildRollFrame({
-    header: headerFor(alice, bob, 1), cardDelta: katCard, table: null, psi: null, signer: signerOf(alice), recipient: recipientOf(bob),
+    header: headerFor(alice, bob, 1), cardDelta: katCard, table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: signerOf(alice), recipient: recipientOf(bob),
   });
   assert.equal(await openRollFrame(blob + ' ', openerOf(bob)), null);
   assert.equal(await openRollFrame(blob.slice(0, -1), openerOf(bob)), null);
@@ -192,7 +201,7 @@ test('open: a blob of any other size is refused before the seal is touched', asy
 
 test('pin 10: a frame for Bob, re-sealed to Carol (valid signature), is refused by Carol at parse', async () => {
   const blob = await buildRollFrame({
-    header: headerFor(alice, bob, 9), cardDelta: katCard, table: null, psi: null, signer: signerOf(alice), recipient: recipientOf(bob),
+    header: headerFor(alice, bob, 9), cardDelta: katCard, table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: signerOf(alice), recipient: recipientOf(bob),
   });
   const pt = await openLivingBookHybrid(blob, bob.hybrid.secrets, bob.hybrid.myFp);
   assert.ok(pt);
