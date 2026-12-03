@@ -147,7 +147,7 @@ test('live: a trust line supersedes a Know chord for the same pair, and Know cho
   assert.deepEqual(pairs(witnessedPeerChords(contacts, undefined, DARK)), knowOnly, 'Know is the same with the flag off');
 });
 
-test('[static] the switch is in one place: only peer-trust-chords reads the flag (claim-gates re-exports it) or calls the old trust-chord reader', () => {
+test('[static] the switch is in one place: only peer-trust-chords picks the trust layer (claim-gates re-exports the flag; the trust map reads it for its layout memory only) or calls the old trust-chord reader', () => {
   const src = join(process.cwd(), 'src');
   const files: string[] = [];
   const walk = (d: string) => {
@@ -160,7 +160,8 @@ test('[static] the switch is in one place: only peer-trust-chords reads the flag
   walk(src);
   const rel = (p: string) => p.slice(src.length + 1);
   const readers = files.filter((p) => /trust-lines-live|isTrustLinesLive/.test(readFileSync(p, 'utf8'))).map(rel).sort();
-  assert.deepEqual(readers, ['lib/claim-gates.ts', 'lib/trust/peer-trust-chords.ts', 'lib/trust/trust-lines-live.ts']);
+  // The trust map reads it too, but only to keep its layout off the disk (session-layout.test.ts pins that use).
+  assert.deepEqual(readers, ['components/TrustMap.tsx', 'lib/claim-gates.ts', 'lib/trust/peer-trust-chords.ts', 'lib/trust/trust-lines-live.ts']);
   const oldReader = files.filter((p) => /witnessedPeerTrustChords\s*\(/.test(readFileSync(p, 'utf8'))).map(rel);
   assert.deepEqual(oldReader, ['lib/trust/peer-trust-chords.ts']);
   const chords = readFileSync(join(src, 'lib/trust/peer-trust-chords.ts'), 'utf8');
