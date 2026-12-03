@@ -6,6 +6,8 @@
  * changes, blend softens so density / gravity can rearrange the lattice.
  */
 
+import { onSessionLock } from '@/lib/identity/client-store';
+
 const PREFIX = 'svrnty.trust-map.layout.v1:';
 
 export type StoredNodePos = { id: string; x: number; y: number };
@@ -152,6 +154,11 @@ type SessionLayout = { nodes: Map<string, StoredNodePos>; partners: Map<string, 
 
 const sessionLayouts = new Map<string, SessionLayout>();
 
+// Forgotten on LOCK, LOGOUT and IDENTITY SWITCH (lockSession and setActiveFingerprint fire the session-lock hooks):
+// the positions encode bonds as closeness, so a locked page or the next owner holds none of them. Registered once, at
+// module load: the hook list is append-only.
+onSessionLock(clearSessionLayouts);
+
 /** Each node's bond partners, as one order-independent string. A node with no bond has no entry. */
 export function bondPartners(bonds: readonly Bond[]): Map<string, string> {
   const sets = new Map<string, Set<string>>();
@@ -233,7 +240,7 @@ export function rememberLayout(
   sessionLayouts.set(key(ownerFingerprint), { nodes: slim, partners: bondPartners(bonds), glass });
 }
 
-/** Tests only: forget every session layout. */
-export function _clearSessionLayoutsForTests(): void {
+/** Forget every session layout (the session-lock hook). */
+export function clearSessionLayouts(): void {
   sessionLayouts.clear();
 }

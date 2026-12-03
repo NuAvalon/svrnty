@@ -6,9 +6,10 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { lockSession, setActiveFingerprint } from '@/lib/identity/client-store';
 import {
-  _clearSessionLayoutsForTests,
   applyLayoutMemory,
+  clearSessionLayouts,
   bondPartners,
   forgetChangedNodes,
   loadLayoutMemory,
@@ -42,7 +43,7 @@ let store: MemStorage;
 beforeEach(() => {
   store = new MemStorage();
   (globalThis as { localStorage?: Storage }).localStorage = store;
-  _clearSessionLayoutsForTests();
+  clearSessionLayouts();
 });
 
 const pos = (id: string, x: number, y: number): StoredNodePos => ({ id, x, y });
@@ -111,6 +112,21 @@ test('live: a gained bond re-places its ends too; an unchanged map remembers eve
   // A first open in this session remembers nothing.
   const none = recallLayout(OTHER_OWNER, [{ a: A, b: B }], 'g', true);
   assert.deepEqual([none.memory.size, none.topologyChanged], [0, true]);
+});
+
+test('live: the session layout is forgotten on lock and logout (lockSession) and on an identity switch, before the switch writes', async () => {
+  const bonds = [{ a: A, b: B }];
+  rememberLayout(OWNER, drawn, bonds, 'g', true);
+  rememberLayout(OTHER_OWNER, drawn, bonds, 'g', true);
+  assert.equal(recallLayout(OWNER, bonds, 'g', true).memory.size, 4, 'control: remembered before the lock');
+  lockSession();
+  assert.equal(recallLayout(OWNER, bonds, 'g', true).memory.size, 0, 'locked: nothing remembered');
+  assert.equal(recallLayout(OTHER_OWNER, bonds, 'g', true).memory.size, 0, 'for every owner');
+  rememberLayout(OWNER, drawn, bonds, 'g', true);
+  try { await setActiveFingerprint(OTHER_OWNER); } catch { /* the write needs IndexedDB; the hook fires first */ }
+  assert.equal(recallLayout(OWNER, bonds, 'g', true).memory.size, 0, 'switched: the old owner\'s layout is gone');
+  const src = readFileSync(join(process.cwd(), 'src/lib/trust/layout-memory.ts'), 'utf8');
+  assert.match(src, /^onSessionLock\(clearSessionLayouts\);$/m, 'registered once, at module load');
 });
 
 test('bondPartners and forgetChangedNodes: order- and case-independent; a self bond is ignored', () => {
