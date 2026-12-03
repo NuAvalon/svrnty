@@ -5,6 +5,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { signWithEnvelope, verifyWithEnvelope } from '../../crypto/sign-envelope';
 import { DOMAIN_CONTACT_UPDATE, DOMAIN_ROLL_FRAME } from '../../format/envelope';
 import { openLivingBookHybrid } from '../../crypto/living-book-sleeve';
@@ -20,6 +21,7 @@ import { mintFrameParty, headerFor, signerOf, recipientOf, openerOf, senderKeysO
 // --- KATs: scripts/roll-frame-kat.py ---
 const KAT = {
   header_hex: '0100004e5d1111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001b61000012c0000010193333333333333333333333333333333333333333333333333333333333333333000000074444444444444444444444444444444444444444444444444444444444444444',
+  card_section_sha256: '50200bbf714dbd6e9446679a5195dda7e5a0b468e7411d8cec39405dafdbd839',
   card_section_prefix_hex: '000000187b22646973706c61795f6e616d65223a2253616c6c79227d00000000',
   digest_hex: '42cae96f511a0649f5fecf20c1eead5298acf5c180560f5c94e6399c52fdc812',
   digest_next_roll_hex: '52b704176b7f5c8d509ad4346fb1a77c7ee87ca15cdc6d4c57f7dd7381d58bd0',
@@ -53,6 +55,7 @@ test('KAT: card section layout (u32 len || delta || zeros) matches the Python re
   const s = encodeCardSection(katCard);
   assert.equal(s.length, CARD_SECTION_BYTES);
   assert.equal(bytesToHex(s.subarray(0, 32)), KAT.card_section_prefix_hex);
+  assert.equal(bytesToHex(sha256(s)), KAT.card_section_sha256);
   assert.ok(s.subarray(4 + katCard.length).every((b) => b === 0));
 });
 
@@ -249,6 +252,34 @@ test('pin 9: a signature byte flipped, the zero pad touched, or the sealed blob 
   const j = blob.indexOf('"ct":"') + 50;
   const touched = blob.slice(0, j) + (blob[j] === 'A' ? 'B' : 'A') + blob.slice(j + 1);
   assert.equal(await openRollFrame(touched, openerOf(bob)), null, 'AEAD');
+});
+
+test('verify digests the header bytes AS CARRIED, not a re-encoding of the parsed fields', async () => {
+  const { parts } = await builtParts();
+  const keys = senderKeysOf(alice);
+  assert.equal(await verifyRollFrame(parts, keys), true, 'control');
+  // The parsed object is changed but the carried bytes are not: still verifies (the object is not what is signed).
+  assert.equal(await verifyRollFrame({ ...parts, header: { ...parts.header, roll: parts.header.roll + 1 } }, keys), true);
+  // The carried bytes are changed but the object is not: refused.
+  const hb = parts.headerBytes.slice();
+  hb[2] ^= 1;
+  assert.equal(await verifyRollFrame({ ...parts, headerBytes: hb }, keys), false);
+  assert.equal(await verifyRollFrame({ ...parts, headerBytes: parts.headerBytes.subarray(1) }, keys), false, 'wrong length');
+});
+
+test('signature budget guard: the armored classical leg stays well under CLASSICAL_SIG_MAX, with no armor header lines', async () => {
+  // A dependency change that grows the classical leg (an armor Version/Comment header, a new packet) must fail HERE,
+  // in CI, and not at every send in production (assemblePlaintext would throw).
+  let max = 0;
+  for (const p of [alice, bob, carol]) {
+    for (let i = 0; i < 12; i++) {
+      const s = await signWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(randomBytes(32)), p.privateKeyArmored, p.passphrase, p.pqSigSecretKey);
+      assert.doesNotMatch(s.classical, /^(Version|Comment):/m);
+      assert.equal(new TextEncoder().encode(s.pq_signature!).length, PQ_SIG_CHARS);
+      max = Math.max(max, new TextEncoder().encode(s.classical).length);
+    }
+  }
+  assert.ok(max <= CLASSICAL_SIG_MAX - 32, `classical leg ${max} B leaves less than 32 B of the ${CLASSICAL_SIG_MAX} B budget`);
 });
 
 test('pin 15 at open: a card section over the cap, or with a non-zero fill, is refused by openRollFrame', async () => {

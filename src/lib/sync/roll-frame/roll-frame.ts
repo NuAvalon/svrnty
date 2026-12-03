@@ -109,7 +109,7 @@ export interface RollFrameSenderKeys {
   dsaPublic: Uint8Array;
 }
 
-/** A parsed plaintext: every section exactly as carried. */
+/** What a plaintext is assembled from. */
 export interface RollFrameParts {
   signature: EnvelopeSignature;
   header: RollFrameHeader;
@@ -118,7 +118,12 @@ export interface RollFrameParts {
   psi: Uint8Array;
 }
 
-export interface OpenedRollFrame extends RollFrameParts {
+/** A parsed plaintext: every section exactly as carried, including the header's raw bytes (what the digest covers). */
+export interface ParsedRollFrame extends RollFrameParts {
+  headerBytes: Uint8Array;
+}
+
+export interface OpenedRollFrame extends ParsedRollFrame {
   /** The card delta out of the card section (length-checked against CARD_DELTA_MAX). */
   cardDelta: Uint8Array;
 }
@@ -220,7 +225,7 @@ export function assemblePlaintext(p: RollFrameParts): Uint8Array {
  * 1..CLASSICAL_SIG_MAX or not UTF-8; a PQ leg not exactly PQ_SIG_CHARS; a bad header; a header recipient that is not
  * me (R1, first half: the sender-in-my-book half is the receive seam's); a non-zero byte after the sections.
  */
-export function parsePlaintext(pt: Uint8Array, myFp: string): RollFrameParts | null {
+export function parsePlaintext(pt: Uint8Array, myFp: string): ParsedRollFrame | null {
   if (pt.length !== PLAINTEXT_BYTES) return null;
   const dv = new DataView(pt.buffer, pt.byteOffset, pt.length);
   const clLen = dv.getUint32(0);
@@ -237,7 +242,8 @@ export function parsePlaintext(pt: Uint8Array, myFp: string): RollFrameParts | n
     return null;
   }
   at += pqLen;
-  const header = parseHeader(pt.subarray(at, at + HEADER_BYTES));
+  const headerBytes = pt.slice(at, at + HEADER_BYTES);
+  const header = parseHeader(headerBytes);
   if (!header || header.recipientFp !== myFp) return null;
   at += HEADER_BYTES;
   const cardSection = pt.slice(at, at + CARD_SECTION_BYTES);
@@ -247,7 +253,7 @@ export function parsePlaintext(pt: Uint8Array, myFp: string): RollFrameParts | n
   const psi = pt.slice(at, at + PSI_SECTION_BYTES);
   at += PSI_SECTION_BYTES;
   for (let i = at; i < pt.length; i++) if (pt[i] !== 0) return null;
-  return { signature: { classical, pq_signature: pq }, header, cardSection, table, psi };
+  return { signature: { classical, pq_signature: pq }, header, headerBytes, cardSection, table, psi };
 }
 
 /** Seal a plaintext to a recipient with the living-book sleeve; the blob must come out exactly ROLL_FRAME_BYTES. */
@@ -311,13 +317,16 @@ export async function openRollFrame(blob: string, me: RollFrameOpener): Promise<
   return { ...parts, cardDelta };
 }
 
-/** Hybrid verify on the RECOMPUTED digest, with the PQ half required. False on any failure; never throws. */
-export async function verifyRollFrame(f: RollFrameParts, sender: RollFrameSenderKeys): Promise<boolean> {
+/**
+ * Hybrid verify on the RECOMPUTED digest over the bytes exactly as carried (the header's raw bytes, never a
+ * re-encoding of the parsed fields), with the PQ half required. False on any failure; never throws.
+ */
+export async function verifyRollFrame(f: ParsedRollFrame, sender: RollFrameSenderKeys): Promise<boolean> {
   const pq = f.signature.pq_signature;
   if (typeof pq !== 'string' || pq.length === 0) return false;
   if (!(sender.dsaPublic instanceof Uint8Array) || sender.dsaPublic.length === 0) return false;
   try {
-    const digest = rollFrameDigest(encodeHeader(f.header), f.cardSection, f.table, f.psi);
+    const digest = rollFrameDigest(f.headerBytes, f.cardSection, f.table, f.psi);
     return await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), f.signature, sender.classicalArmoredPub, sender.dsaPublic);
   } catch {
     return false;
