@@ -342,20 +342,28 @@ export interface VerifiedRollFrame {
  * never throws.
  */
 export async function verifyRollFrame(f: ParsedRollFrame, sender: RollFrameSenderKeys): Promise<VerifiedRollFrame | null> {
-  const pq = f.signature.pq_signature;
-  if (typeof pq !== 'string' || pq.length === 0) return null;
-  if (!(sender.dsaPublic instanceof Uint8Array) || sender.dsaPublic.length === 0) return null;
   try {
+    // Copy everything the caller passed BEFORE the first await, and use only the copies from here on: a caller that
+    // changes its own buffers, header object, signature or key while verify is pending must not get back values
+    // other than the ones that were digested and checked.
+    const headerBytes = f.headerBytes.slice();
+    const cardSection = f.cardSection.slice();
+    const table = f.table.slice();
+    const psi = f.psi.slice();
+    const signature = { ...f.signature };
+    if (typeof signature.pq_signature !== 'string' || signature.pq_signature.length === 0) return null;
+    if (!(sender.dsaPublic instanceof Uint8Array) || sender.dsaPublic.length === 0) return null;
+    const dsaPublic = sender.dsaPublic.slice();
     const again = encodeHeader(f.header); // throws on a malformed object: caught, null
-    if (again.length !== f.headerBytes.length || again.some((b, i) => b !== f.headerBytes[i])) return null;
-    const digest = rollFrameDigest(f.headerBytes, f.cardSection, f.table, f.psi);
-    if (!(await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), f.signature, sender.classicalArmoredPub, sender.dsaPublic))) {
+    if (again.length !== headerBytes.length || again.some((b, i) => b !== headerBytes[i])) return null;
+    const digest = rollFrameDigest(headerBytes, cardSection, table, psi);
+    if (!(await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), signature, sender.classicalArmoredPub, dsaPublic))) {
       return null;
     }
-    const header = parseHeader(f.headerBytes);
-    const cardDelta = parseCardSection(f.cardSection);
+    const header = parseHeader(headerBytes);
+    const cardDelta = parseCardSection(cardSection); // the receive-side card cap and zero fill: parse doesn't check them
     if (!header || !cardDelta) return null;
-    return { header, cardDelta, table: f.table.slice(), psi: f.psi.slice() };
+    return { header, cardDelta, table, psi };
   } catch {
     return null;
   }

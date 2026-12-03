@@ -279,6 +279,48 @@ test('verify digests the header bytes AS CARRIED, and refuses a header object th
   assert.equal(await verifyRollFrame({ ...parts, headerBytes: parts.headerBytes.subarray(1) }, keys), null, 'wrong length');
 });
 
+test('verify works on copies taken before its first await: changes made while it is pending change nothing', async () => {
+  const { parts } = await builtParts();
+  const keys = senderKeysOf(alice);
+  const want = { header: parts.header, cardDelta: katCard, table: parts.table.slice(), psi: parts.psi.slice() };
+  const g = { ...parts, headerBytes: parts.headerBytes.slice(), cardSection: parts.cardSection.slice(), table: parts.table.slice(), psi: parts.psi.slice() };
+  g.signature = { ...g.signature }; // a private copy, so the in-place changes below touch only g
+  const pending = verifyRollFrame(g, keys);
+  g.headerBytes[4] ^= 1; // the roll's low byte
+  g.cardSection[4] = 0x5b; // the delta's first byte, '{' -> '['
+  g.table[0] ^= 1;
+  g.psi[0] ^= 1;
+  g.header = { ...g.header, roll: g.header.roll - 1 };
+  g.signature.pq_signature = 'x';
+  g.signature.classical = 'x';
+  const v = await pending;
+  assert.ok(v, 'the frame as it was at the call verifies');
+  assert.deepEqual(v.header, want.header);
+  assert.deepEqual(v.cardDelta, want.cardDelta);
+  assert.deepEqual(v.table, want.table);
+  assert.deepEqual(v.psi, want.psi);
+});
+
+test('verify refuses a signed card section over the cap, or with non-zero fill, that came through parsePlaintext', async () => {
+  // parsePlaintext doesn't check the card cap or the fill (openRollFrame does); verify's re-parse is the guard for a
+  // caller that parses and verifies without open.
+  const keys = senderKeysOf(alice);
+  const header = headerFor(alice, bob, 20061);
+  const table = randomBytes(TABLE_BYTES);
+  const psi = randomBytes(PSI_SECTION_BYTES);
+  const overCap = encodeCardSection(new Uint8Array(0));
+  new DataView(overCap.buffer).setUint32(0, CARD_DELTA_MAX + 1);
+  const dirtyFill = encodeCardSection(katCard);
+  dirtyFill[CARD_SECTION_BYTES - 1] = 1;
+  for (const [name, cardSection] of [['over cap', overCap], ['non-zero fill', dirtyFill]] as const) {
+    const digest = rollFrameDigest(encodeHeader(header), cardSection, table, psi);
+    const signature = await signWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), alice.privateKeyArmored, alice.passphrase, alice.pqSigSecretKey);
+    const parts = parsePlaintext(assemblePlaintext({ signature, header, cardSection, table, psi }), bob.fingerprint);
+    assert.ok(parts, `${name}: parse accepts it`);
+    assert.equal(await verifyRollFrame(parts, keys), null, name);
+  }
+});
+
 test('signature budget guard: the armored classical leg stays well under CLASSICAL_SIG_MAX, with no armor header lines', async () => {
   // A dependency change that grows the classical leg (an armor Version/Comment header, a new packet) must fail HERE,
   // in CI, and not at every send in production (assemblePlaintext would throw).
