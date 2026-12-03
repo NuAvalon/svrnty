@@ -24,6 +24,7 @@ import { noteRewriteRefused } from '@/lib/messaging/rewrite-refused';
 import {
   consumeInboundContactUpdates,
   type ConsumeDeps,
+  type ConsumeV2,
   type ContactStore,
   type DeadLetterSink,
   type KnownContact,
@@ -42,11 +43,13 @@ import {
   getContactByFingerprint,
   updateContactIf,
   loadIssuedCodeMap,
+  listLiveGatePasses,
   isCodeOutstanding,
   codeUnderCap,
   alreadyAccepted,
   type ContactRecord,
   type IssuedCodeMap,
+  getGateClaimStore,
 } from '@/lib/identity/client-store';
 import { resolveHybrid, type HybridSecretsSource, type LivingBookHybridSecrets } from '@/lib/crypto/living-book-sleeve';
 import { deriveOwnerHybridSecretsFromKey } from '@/lib/crypto/living-book-receive';
@@ -58,6 +61,8 @@ import { receiptOutbox, type ReceiptOutbox } from '@/lib/sync/receipt-outbox';
 import { receiptAllowedNow } from '@/lib/sync/receipt-allowed';
 import { holdBackoff } from '@/lib/sync/hold-backoff';
 import { counted, createOpenLegCounter, type OpenLegCounter } from '@/lib/sync/open-leg-counter';
+import { isMailboxV2Live, deriveOwnMailboxV2, createGateSession, createGateReplayStore, type GateSession, type OwnMailboxV2, type V2GateConfig } from '@/lib/sync/mailbox-v2-transport';
+import { createAttributionBook, type AttributionBook } from '@/lib/sync/attribution-book';
 import { pollWriteUnlessSafety } from '@/lib/contacts/safety-write';
 import { createAdoptCounter, type AdoptCounter } from '@/lib/messaging/session-adopt-policy';
 import { openMailboxEnvelope } from '@/lib/crypto/mailbox-envelope';
@@ -205,16 +210,15 @@ export function buildNoteSeam(
   sendReceipt?: (wire: NoteWireV0) => Promise<void>,
   legs?: OpenLegCounter, // #720: which leg opened (counts only)
   adoptCounts?: AdoptCounter, // #720 R5: stored notes the adopt replay guard ignored for being future-dated (counts only)
+  gate?: GateSession, // v2: the hybrid opener is the gate's, and the classical leg refuses
 ): NoteResponseSeam {
   // Single dual-read chokepoint: hybrid-FIRST (makeHybridOpener → openMailboxEnvelope + parseNoteWire),
   // classical FALLBACK (noteOpenpgpDecryptor, off the N10 unlock cycle). parseNoteWire is the type-gate on BOTH legs → no-cross-swallow.
   const classicalNote = noteOpenpgpDecryptor(owner.privateKeyArmored, owner.passphrase, owner.cycle);
+  const classicalLeg = gate ? REFUSING_LEG : counted(classicalNote, 'classical', legs);
   const verifyNote = hybrid
-    ? dualReadOpener(
-        counted(makeHybridOpener(openHybridForCycle(owner, hybrid), parseNoteWire), 'hybrid', legs),
-        counted(classicalNote, 'classical', legs),
-      )
-    : counted(classicalNote, 'classical', legs); // no ML-KEM secret: every open here is a classical open
+    ? dualReadOpener(counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseNoteWire), 'hybrid', legs), classicalLeg)
+    : classicalLeg; // no ML-KEM secret: every open here is a classical open (on v2: none at all)
   return {
     // null for a non-note (contact.update / joiner) → consumeOne falls through to the contact path;
     // parseNoteWire is the discriminator (both legs), so this never eats a non-note.
@@ -359,11 +363,12 @@ export function buildReceiptSeam(
   hybrid?: HybridSecretsSource,
   deps: ReceiptSeamDeps = { getNote, putNote },
   legs?: OpenLegCounter, // #720: which leg opened (counts only)
+  gate?: GateSession, // v2: the hybrid opener is the gate's
 ): ReceiptResponseSeam {
   // A v1 receipt is ALWAYS sealed hybrid (receipt-emit.ts never downgrades), so there is no classical leg to read: without the owner's ML-KEM
   // secret nothing can be opened here, and the blob falls through exactly like any other unopenable one. Opens are counted like every other
   // hybrid open (opened_hybrid); there is no classical receipt to count.
-  const verifyReceipt = hybrid ? counted(makeHybridOpener(openHybridForCycle(owner, hybrid), parseReceiptWireV1), 'hybrid', legs) : async () => null;
+  const verifyReceipt = hybrid ? counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseReceiptWireV1), 'hybrid', legs) : async () => null;
   return {
     // null for a non-receipt (contact.update / joiner / note) → consumeOne falls through; parseReceiptWireV1 is the discriminator.
     verify: (blob) => verifyReceipt(blob),
@@ -397,13 +402,29 @@ export function buildReceiptSeam(
  * (never acked). `hybrid` may be a lazy provider (see lazyCycleHybrid); it is resolved only when a hybrid-shaped
  * package actually reaches this opener, and the cycle is re-checked after it resolves.
  */
-export function openHybridForCycle(owner: { cycle?: UnlockCycle }, hybrid: HybridSecretsSource): EnvelopeOpener {
-  return async (pkg) => {
+export function openHybridForCycle(owner: { cycle?: UnlockCycle }, hybrid: HybridSecretsSource, gate?: GateSession): EnvelopeOpener {
+  const open: EnvelopeOpener = async (pkg) => {
     if (owner.cycle?.ended) return null;
     const h = await resolveHybrid(hybrid);
     if (!h || owner.cycle?.ended) return null; // no derivable secret, or a lock landed while deriving
     return openMailboxEnvelope(pkg, h.secrets, h.myFp);
   };
+  return gate ? gate.wrap(open) : open; // v2: the ONE wrap point; the gate decides once per envelope and returns the body with the frame stripped
+}
+
+/** v2 has no classical leg: a blob only a classical opener could read is refused, never read (that would bypass the gate). */
+const REFUSING_LEG = async (): Promise<null> => null;
+
+/** The contact-update catch-all opener: hybrid first, classical fallback. With a v2 gate the hybrid opener is the gate's and the classical leg REFUSES. */
+export function buildContactUpdateDecrypt(
+  owner: { cycle?: UnlockCycle },
+  hybrid: HybridSecretsSource | undefined,
+  classicalCU: ReturnType<typeof openpgpEnvelopeDecryptor>,
+  legs?: OpenLegCounter,
+  gate?: GateSession,
+): ReturnType<typeof openpgpEnvelopeDecryptor> {
+  const classicalLeg = gate ? (REFUSING_LEG as ReturnType<typeof openpgpEnvelopeDecryptor>) : counted(classicalCU, 'classical', legs);
+  return hybrid ? dualReadOpener(counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseContactUpdateWire), 'hybrid', legs), classicalLeg) : classicalLeg;
 }
 
 export interface LazyCycleHybrid {
@@ -473,7 +494,7 @@ export async function dropCycleOnThrow<T>(cycle: UnlockCycle, build: () => Promi
  * the derived secret bytes have tick lifetime. Not claimed: the passphrase and the ML-KEM secret's base64 STRING are
  * JS strings and cannot be zeroed. `getHybrid` is read at drop time because the secrets are derived lazily.
  */
-export function cycleDroppingHybrid(base: UnlockCycle, getHybrid: () => LivingBookHybridSecrets | undefined): UnlockCycle {
+export function cycleDroppingHybrid(base: UnlockCycle, getHybrid: () => LivingBookHybridSecrets | undefined, onDrop?: () => void): UnlockCycle {
   return {
     get ended() {
       return base.ended;
@@ -486,6 +507,7 @@ export function cycleDroppingHybrid(base: UnlockCycle, getHybrid: () => LivingBo
         h.secrets.x25519Sec.fill(0);
         h.secrets.mlkem1024Sec.fill(0);
       }
+      onDrop?.(); // v2: the own mailbox's secrets are zeroed with the cycle
     },
   };
 }
@@ -527,9 +549,9 @@ export function buildDeadLetterSink(owner: OwnerIdentity, openOwner: () => strin
 /** Assemble the consume deps from an unlocked identity, or null if it's locked / has no armored key. */
 export async function buildConsumeDeps(
   identity: unknown,
-  opts: { fetchImpl?: typeof fetch } = {},
+  opts: { fetchImpl?: typeof fetch; v2?: { gate: V2GateConfig; state: V2PollerState; own: OwnMailboxV2 } } = {},
 ): Promise<ConsumeDeps | null> {
-  receiptOutbox.pump(); // S62 R3-3: every poll tick lets queued receipts start as the rate window allows (cheap; never awaits a send)
+  if (!opts.v2) receiptOutbox.pump(); // (the v2 cycle of a tick does not pump a second time) // S62 R3-3: every poll tick lets queued receipts start as the rate window allows (cheap; never awaits a send)
   const id = identity as {
     identity?: { fingerprint?: string; public_key?: string };
     post_quantum?: { kem_public_key?: string; sig_public_key?: string };
@@ -540,7 +562,7 @@ export async function buildConsumeDeps(
   const key = await loadKey(fingerprint); // null while the session is locked (keys encrypted at rest)
   if (!key) return null;
   // `lazy` is declared below because it needs the cycle; the getter only runs at drop time, after it exists.
-  const cycle = cycleDroppingHybrid(makeUnlockCycle(key.privateKey, key.passphrase), () => lazy.current());
+  const cycle = cycleDroppingHybrid(makeUnlockCycle(key.privateKey, key.passphrase), () => lazy.current(), opts.v2 ? () => opts.v2!.own.drop() : undefined);
   const owner: OwnerIdentity = {
     fingerprint,
     publicKeyArmored,
@@ -593,24 +615,26 @@ export async function buildConsumeDeps(
   const classicalCU = openpgpEnvelopeDecryptor(key.privateKey, key.passphrase, owner.cycle);
   const legs = createOpenLegCounter(); // #720: opened_hybrid / opened_classical per poll (counts only)
   const adoptCounts = createAdoptCounter(); // #720 R5: future-dated stored notes the adopt replay guard ignored (counts only)
+  // v2: ONE gate session for THIS cycle (it holds the per-envelope decisions and the accepted bodies, so it never outlives the cycle); the pass book is
+  // read fresh for every new envelope and THROWS when locked or unreadable (a fault, never an empty book); the replay store belongs to the poller.
+  const gate: GateSession | undefined = opts.v2
+    ? createGateSession({ mailboxId: opts.v2.own.mailboxId, config: opts.v2.gate, book: () => listLiveGatePasses(fingerprint), ...(opts.v2.state.persisted ? { persisted: getGateClaimStore(fingerprint) } : { dedupe: opts.v2.state.dedupe }) })
+    : undefined;
   return {
     owner,
     openLegs: legs,
     adoptCounts,
-    decrypt: hybrid
-      ? dualReadOpener(
-          counted(makeHybridOpener(openHybridForCycle(owner, hybrid), parseContactUpdateWire), 'hybrid', legs),
-          counted(classicalCU, 'classical', legs),
-        )
-      : counted(classicalCU, 'classical', legs),
+    decrypt: buildContactUpdateDecrypt(owner, hybrid, classicalCU, legs, gate),
     store: buildContactStore(fingerprint),
-    joiner: buildJoinerSeam(owner, codes, hybrid, legs),
+    // v2: NO joiner seam (it verifies through its own open, outside the gate, until first contact exists); consume skips it on v2 as well
+    joiner: gate ? undefined : buildJoinerSeam(owner, codes, hybrid, legs),
     // S62: after a note is durably stored (acceptInboundNote returned), answer its sender with the hybrid MAC receipt. Best-effort:
     // the send is QUEUED (receipt-outbox.ts), never awaited, so a failed or slow receipt cannot fail or delay the note.
     note: buildNoteSeam(owner, undefined, hybrid, async (wire) => {
       await emitDeliveredReceipt(wire, { fetchImpl: opts.fetchImpl });
-    }, legs, adoptCounts),
-    receipt: buildReceiptSeam(owner, hybrid, undefined, legs),
+    }, legs, adoptCounts, gate),
+    receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
+    ...(gate && opts.v2 ? { v2: toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution) } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but
     // the ML-KEM secret did NOT derive (loadPQKeys failed / transiently locked) ⇒ a hybrid blob is LEFT FOR
     // RETRY by consumeOne, never silently acked+dropped. Keyed on ACTUAL derivability (re-evaluated every
@@ -631,6 +655,130 @@ export async function buildConsumeDeps(
     holdBackoff, // T2b: held ratchet-desync frames are retried every poll for an hour, then hourly
     fetchImpl: opts.fetchImpl,
   };
+}
+
+// ---- v2 (dark): the guard, the adapter, the per-poller state, the builder ----
+
+/** Drop the own mailbox if the build throws or yields nothing; a successful build keeps it for the cycle, whose drop zeroes it. */
+export async function guardOwnForBuild<T>(own: { drop(): void }, build: () => Promise<T | null>): Promise<T | null> {
+  try {
+    const r = await build();
+    if (r === null) own.drop();
+    return r;
+  } catch (e) {
+    own.drop();
+    throw e;
+  }
+}
+
+/** The account's status over two cycles: the WORSE of the two ('ok', i.e. "Caught up", only when both are ok). */
+const STATUS_ORDER: readonly PollOnceStatus[] = ['ok', 'checked-waiting', 'busy', 'unreadable', 'rejected', 'locked'];
+export function worseStatus(a: PollOnceStatus, b: PollOnceStatus): PollOnceStatus {
+  return STATUS_ORDER[Math.max(STATUS_ORDER.indexOf(a), STATUS_ORDER.indexOf(b))];
+}
+
+/** The consume side's view of one v2 cycle: the own mailbox's id and signers, the gate session's verdicts and counts, the poller's attribution book. */
+export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts' | 'bind' | 'settle'>, attribution: AttributionBook): ConsumeV2 {
+  return {
+    mailboxId: own.mailboxId,
+    signPoll: (now) => own.signPoll(now),
+    signAck: (ids, now) => own.signAck(ids, now),
+    verdictOf: (blob) => session.verdictOf(blob),
+    bind: (blob, env) => session.bind(blob, env),
+    settle: (blob) => session.settle(blob),
+    takeCounts: () => session.takeCounts(),
+    attribution,
+  };
+}
+
+/** What a v2 poller remembers across cycles (in memory: a reload forgets): the replay claims and the attribution counts. Cleared on a session lock, like every per-session structure here. */
+export interface V2PollerState {
+  attribution: AttributionBook;
+  dedupe: ReturnType<typeof createGateReplayStore>;
+  /** The gate claims through the persisted, sealed replay store (getGateClaimStore) instead of `dedupe`. OFF unless asked; nothing in the app asks while the live flag is false. */
+  persisted: boolean;
+  /** The once-per-unlock orphan sweep has run (re-armed by a session lock). */
+  swept: boolean;
+}
+const v2PollerStates = new Set<V2PollerState>();
+export function createV2PollerState(opts: { persisted?: boolean } = {}): V2PollerState {
+  const state: V2PollerState = { attribution: createAttributionBook(), dedupe: createGateReplayStore(), persisted: opts.persisted === true, swept: false };
+  v2PollerStates.add(state);
+  return state;
+}
+export function releaseV2PollerState(state: V2PollerState): void {
+  v2PollerStates.delete(state);
+}
+onSessionLock(() => {
+  for (const st of v2PollerStates) {
+    st.attribution = createAttributionBook(); // identity A's replay claims and throw counts must never reach identity B's cycles
+    st.dedupe = createGateReplayStore();
+    st.swept = false; // the once-per-unlock sweep runs again after the next unlock
+  }
+});
+
+type SweepStore = { takeCounts(): Record<string, number>; sweepOrphans(): Promise<unknown> };
+
+/**
+ * The orphan sweep's trigger, FIRE-AND-FORGET and CAUGHT: once per unlock (the first cycle after it) and again after a cycle in which the store reset a damaged salt ('store-reset'). The sweep is never awaited, so
+ * its failure (a stale salt, a locked store, an IndexedDB fault) must not become an unhandled rejection, and it never changes the cycle's status. A null store (not persisted) does nothing.
+ * It takes the store's counts ONCE (they are cleared by the take) and RETURNS them, so the cycle can report what the store counted: the same counts decide the sweep and reach the summary. Once taken they are ALWAYS returned, whatever the sweep then does.
+ */
+export function sweepAfterCycle(state: Pick<V2PollerState, 'swept'>, store: SweepStore | null): Record<string, number> {
+  if (!store) return {};
+  const counts = store.takeCounts();
+  const reset = (counts['store-reset'] ?? 0) > 0;
+  if (!state.swept || reset) {
+    try {
+      const sweeping = store.sweepOrphans();
+      state.swept = true; // spent only once the sweep has STARTED: one that throws at once is tried again next cycle
+      void sweeping.catch(() => undefined);
+    } catch {
+      /* a sweep that cannot start must not cost this cycle the counts it already took: they are returned below */
+    }
+  }
+  return counts;
+}
+
+/**
+ * What the cycle calls: the trigger with EVERYTHING it does inside one catch, the fetch of the store included. By the time it runs the cycle's envelopes are applied and acked, so nothing it does (a store that
+ * cannot be fetched, a take that throws, a sweep that throws at once) may change the cycle's status. A fault gives no counts; it is never an error of the cycle.
+ */
+export function runSweepTrigger(state: Pick<V2PollerState, 'swept'>, getStore: () => SweepStore | null): Record<string, number> {
+  try {
+    return sweepAfterCycle(state, getStore());
+  } catch {
+    return {};
+  }
+}
+
+/** A store-reset means EVERY replay record was lost and a salt-stale means a claim was held for a retry: neither is ever silent. Numbers only, fixed names, no id or key. */
+function reportStoreCounts(counts: Record<string, number>): void {
+  const reset = counts['store-reset'] ?? 0;
+  const stale = counts['salt-stale'] ?? 0;
+  if (reset > 0 || stale > 0) console.error(`[live-book-poll] claim store: store-reset=${reset} salt-stale=${stale}`);
+}
+
+/** TESTS ONLY: the v2 builder with a chosen live flag. No shipped file other than this one references it. */
+export async function _buildConsumeDepsV2WithForTests(
+  identity: unknown,
+  opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState },
+  live: boolean,
+): Promise<ConsumeDeps | null> {
+  // ALL FOUR must hold, and the cheap ones are checked before any vault work: the live flag, an EXPLICIT gate config (no default), the hybrid identity, a stored root.
+  if (!live || !opts?.gate) return null;
+  const id = identity as { identity?: { fingerprint?: string }; post_quantum?: { kem_public_key?: string } } | null;
+  const fingerprint = id?.identity?.fingerprint;
+  if (!fingerprint || !id?.post_quantum?.kem_public_key) return null;
+  const own = await deriveOwnMailboxV2(fingerprint);
+  if (own === null) return null;
+  const gate = opts.gate;
+  return guardOwnForBuild(own, () => buildConsumeDeps(identity, { fetchImpl: opts.fetchImpl, v2: { gate, state: opts.state, own } }));
+}
+
+/** The v2 cycle's deps, or null (the flag is a constant false today, so this is null in every real run). */
+export function buildConsumeDepsV2(identity: unknown, opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState }): Promise<ConsumeDeps | null> {
+  return _buildConsumeDepsV2WithForTests(identity, opts, isMailboxV2Live());
 }
 
 export interface LiveBookPollHandle {
@@ -681,10 +829,7 @@ export function pollStatusOf(
  * poll can honestly report, so the caller never says "Caught up." for a poll that
  * was refused or never ran. A thrown error (network) still propagates.
  */
-export async function pollLiveBookOnce(
-  identity: unknown,
-  opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps } = {},
-): Promise<PollOnceStatus> {
+async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps }): Promise<PollOnceStatus> {
   const deps = await (opts.buildDeps ?? buildConsumeDeps)(identity, { fetchImpl: opts.fetchImpl });
   if (!deps) {
     reportPollStatus('locked');
@@ -698,6 +843,118 @@ export async function pollLiveBookOnce(
   } finally {
     deps.owner.cycle?.drop();
   }
+}
+
+// ---- the dual poll (dark): v1 first and UNGATED exactly as ever; the v2 cycle after its own offset, in its own cycle, and independent of v1 both ways ----
+
+/** The v2 cycle starts this long after v1, DRAWN PER TICK (never "right after": two requests back to back would let the relay link the blinded mailbox to the identity). */
+export const V2_OFFSET_MIN_MS = 2_000;
+export const V2_OFFSET_MAX_MS = 8_000;
+export function v2OffsetMs(random: () => number = Math.random): number {
+  return V2_OFFSET_MIN_MS + Math.floor(random() * (V2_OFFSET_MAX_MS - V2_OFFSET_MIN_MS + 1));
+}
+const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+interface V2PollOpts {
+  fetchImpl?: typeof fetch;
+  buildDepsV2?: typeof buildConsumeDepsV2; // injection for tests; the default builds nothing while the live flag is false
+  v2?: { gate: V2GateConfig }; // an EXPLICIT gate config switches the v2 cycle on (nothing in the app passes it); no default
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+  v2Deadline?: (ms: number) => Promise<void>; // injection for tests: resolves when the cycle's deadline is up; the default is a timer
+}
+
+/** A v2 cycle is ENDED this long after its offset wait, whatever the relay does: a v2 fetch that never answers must not keep the poller in flight (v1's own fetch has no deadline today: a pre-existing limit, not changed here). */
+export const V2_CYCLE_DEADLINE_MS = 30_000;
+
+function cycleDeadline(ms: number, injected?: (ms: number) => Promise<void>): { promise: Promise<void>; cancel: () => void } {
+  if (injected) return { promise: injected(ms), cancel: () => {} };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
+  });
+  return { promise, cancel: () => clearTimeout(timer) };
+}
+
+/**
+ * One v2 cycle: wait its own offset, build, consume once, drop. It NEVER throws: whatever goes wrong here (the builder, the consume, the relay) is logged and
+ * reported as "checked-waiting" (the mailbox state is not known), and v1 is untouched either way. null = nothing was built (the flag is off, no root, ...).
+ */
+async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
+  try {
+    await (opts.sleep ?? realSleep)(v2OffsetMs(opts.random));
+    const cutoff = cycleDeadline(V2_CYCLE_DEADLINE_MS, opts.v2Deadline); // armed BEFORE anything is built: a deadline that cannot be armed ends the cycle here, with nothing live
+    try {
+      const abort = new AbortController();
+      const baseFetch = opts.fetchImpl ?? fetch;
+      const fetchImpl = ((input: RequestInfo | URL, init?: RequestInit) => baseFetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, abort.signal]) : abort.signal })) as typeof fetch;
+      let deps: Awaited<ReturnType<typeof buildConsumeDepsV2>> = null;
+      let ended = false; // the deadline ended this cycle: whatever the builder yields late is dropped, never run
+      const body = (async () => {
+        const built = await (opts.buildDepsV2 ?? buildConsumeDepsV2)(identity, { fetchImpl, gate: opts.v2!.gate, state });
+        if (ended) {
+          built?.owner.cycle?.drop();
+          return null;
+        }
+        deps = built;
+        if (!built) return null;
+        try {
+          const summary = await consumeInboundContactUpdates(built);
+          const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
+          reportStoreCounts(storeCounts);
+          return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };
+        } finally {
+          built.owner.cycle?.drop(); // zeroes the own mailbox's secrets with the cycle
+        }
+      })();
+      // no code runs between creating the body and racing it, so the race's own handler is attached before the body can settle: an abandoned body that fails later is handled
+      const won = await Promise.race([body, cutoff.promise.then(() => 'deadline' as const)]);
+      if (won !== 'deadline') return won;
+      // the deadline: END the cycle (not just stop waiting): cancel the request and drop the cycle, so a late answer is a no-op and the own mailbox's secrets are zeroed now
+      ended = true;
+      abort.abort();
+      (deps as Awaited<ReturnType<typeof buildConsumeDepsV2>>)?.owner.cycle?.drop();
+      console.error('[live-book-poll] v2 cycle hit its deadline and was ended (v1 is unaffected)');
+      return { status: 'checked-waiting', polled: 0 };
+    } finally {
+      cutoff.cancel();
+    }
+  } catch (err) {
+    console.error('[live-book-poll] v2 cycle failed (v1 is unaffected):', err);
+    return { status: 'checked-waiting', polled: 0 };
+  }
+}
+
+/** What one v2 cycle reports. `storeCounts` (numbers only, keyed by a fixed name) is present only when the persisted replay store counted something this cycle: store-reset, salt-stale, pruned-corrupt, orphans-swept. */
+export interface V2CycleSummary {
+  status: PollOnceStatus;
+  polled: number;
+  rejected?: number;
+  storeCounts?: Record<string, number>;
+}
+
+let pollOnceV2State: V2PollerState | undefined;
+
+/** TESTS ONLY: one v2 cycle with a chosen poller state (the shipped poll's own state is module-private and never persisted). No shipped file references it. */
+export function _runV2CycleForTests(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
+  return runV2Cycle(identity, opts, state);
+}
+
+export async function pollLiveBookOnce(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps } & V2PollOpts = {}): Promise<PollOnceStatus> {
+  if (!opts.v2) return pollV1Once(identity, opts); // v2 absent (every production run today): exactly the v1 poll
+  let v1: PollOnceStatus | undefined;
+  let v1Threw = false;
+  let v1Error: unknown;
+  try {
+    v1 = await pollV1Once(identity, opts);
+  } catch (err) {
+    v1Threw = true; // a v1 failure never skips v2; it still propagates, as it always did, once v2 has run
+    v1Error = err;
+  }
+  if (v1 === 'locked') return v1; // no identity: neither mailbox is polled
+  const v2 = await runV2Cycle(identity, opts, (pollOnceV2State ??= createV2PollerState()));
+  if (v1Threw) throw v1Error;
+  return v2 ? worseStatus(v1 as PollOnceStatus, v2.status) : (v1 as PollOnceStatus); // "ok" (Caught up) only if BOTH cycles are ok
 }
 
 /**
@@ -740,6 +997,10 @@ export function startLiveBookPolling(
     buildDeps?: typeof buildConsumeDeps;
     random?: () => number;
     timers?: PollTimers;
+    buildDepsV2?: typeof buildConsumeDepsV2;
+    v2?: { gate: V2GateConfig };
+    sleep?: (ms: number) => Promise<void>;
+    v2Deadline?: (ms: number) => Promise<void>;
   } = {},
 ): LiveBookPollHandle {
   const intervalMs = opts.intervalMs ?? DEFAULT_POLL_INTERVAL_MS;
@@ -754,6 +1015,7 @@ export function startLiveBookPolling(
   let steady = false;
   let idleTicks = 0; // consecutive polls that found nothing; reset by any non-empty poll, a burst, or a keepSteady change
   let busyStreak = 0; // consecutive polls the relay shed (429/503); any other answer resets it
+  const v2State = opts.v2 ? createV2PollerState() : undefined; // the v2 cycle's replay claims and attribution counts: this poller's, cleared on a lock
 
   // The burst cadence stays exact; every other delay is jittered.
   const nextDelay = () => {
@@ -774,9 +1036,12 @@ export function startLiveBookPolling(
     inFlight = true;
     let counts = true; // a poll that never reached the relay (locked / cycle ended) says nothing about idleness
     let active = false;
+    let locked = false; // a locked identity polls neither mailbox
+    let v1Report: { status: PollOnceStatus; rejected?: number } | undefined; // v2 enabled: v1's report waits for the v2 cycle so the account reports the WORSE of the two
     try {
       const deps = await (opts.buildDeps ?? buildConsumeDeps)(identity, { fetchImpl: opts.fetchImpl });
       if (!deps) {
+        locked = true;
         reportPollStatus('locked');
         counts = false;
         return; // locked / no identity — stay static, retry at the current cadence
@@ -784,9 +1049,11 @@ export function startLiveBookPolling(
       try {
         const summary = await consumeInboundContactUpdates(deps);
         const status = pollStatusOf(summary, deps.owner.cycle?.ended);
-        reportPollStatus(status, Date.now(), summary.rejected); // copy v1 §B: 3 refused in a row → Chat notice
+        if (v2State) v1Report = { status, rejected: summary.rejected };
+        else reportPollStatus(status, Date.now(), summary.rejected); // copy v1 §B: 3 refused in a row → Chat notice
         busyStreak = status === 'busy' ? busyStreak + 1 : 0;
         if (status === 'locked' || status === 'busy') counts = false; // a shed poll says nothing about whether the mailbox is idle
+        if (status === 'locked') locked = true;
         active = summary.polled > 0;
       } finally {
         deps.owner.cycle?.drop();
@@ -795,6 +1062,17 @@ export function startLiveBookPolling(
       // local-only diagnostic; never surfaced to the peer/relay (I-1). One bad tick must not wedge the loop.
       console.error('[live-book-poll] poll tick failed (will retry):', err);
     } finally {
+      // v2 (dark): after v1, whatever v1 did (success, refusal or a throw it logged), its own cycle at its own offset; it never throws and never touches v1's results
+      let v2r: Awaited<ReturnType<typeof runV2Cycle>> = null;
+      if (v2State && opts.v2 && !locked && !stopped) {
+        v2r = await runV2Cycle(identity, { fetchImpl: opts.fetchImpl, buildDepsV2: opts.buildDepsV2, v2: opts.v2, sleep: opts.sleep, v2Deadline: opts.v2Deadline, random }, v2State);
+        if (v2r && v2r.polled > 0) active = true;
+      }
+      if (v1Report) {
+        // the account reports the WORSE of the two cycles, so a v2 refusal reaches the same notice as a v1 one (a v2 failure is never silence)
+        const worse = v2r ? worseStatus(v1Report.status, v2r.status) : v1Report.status;
+        reportPollStatus(worse, Date.now(), v2r && worse === v2r.status && v2r.status !== v1Report.status ? v2r.rejected : v1Report.rejected);
+      }
       inFlight = false;
       if (counts) idleTicks = active ? 0 : idleTicks + 1;
       schedule();
@@ -831,6 +1109,7 @@ export function startLiveBookPolling(
   return {
     stop: () => {
       stopped = true;
+      if (v2State) releaseV2PollerState(v2State);
       if (timer) T.clear(timer);
       timer = null;
       if (burstTimer) T.clear(burstTimer);

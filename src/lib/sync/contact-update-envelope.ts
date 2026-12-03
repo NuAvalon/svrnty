@@ -45,11 +45,18 @@ export async function encryptContactUpdateTo(
   signed: SignedContactUpdate,
   recipientPublicKeyArmored: string,
   recipientPqKemB64?: string,
+  frame?: (body: Uint8Array) => Uint8Array,
 ): Promise<string> {
   if (!recipientPqKemB64) {
     throw new Error('encryptContactUpdateTo: refusing to seal without a recipient ML-KEM key (no classical downgrade)');
   }
-  return sealLivingBookHybrid(new TextEncoder().encode(JSON.stringify(signed)), recipientPublicKeyArmored, recipientPqKemB64);
+  const body = contactUpdateWireBytes(signed);
+  return sealLivingBookHybrid(frame ? frame(body) : body, recipientPublicKeyArmored, recipientPqKemB64);
+}
+
+/** The bytes encryptContactUpdateTo seals: the signed update as JSON. Single-sourced so a v2 send frames EXACTLY the bytes a v1 send seals. `frame` (optional, DARK) is applied once to these bytes; the default is the identity. */
+export function contactUpdateWireBytes(signed: SignedContactUpdate): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify(signed));
 }
 
 /**

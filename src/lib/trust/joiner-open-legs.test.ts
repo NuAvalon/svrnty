@@ -59,7 +59,7 @@ test('J2 a callback that throws never changes what opens', async () => {
 test('J3 static: the live joiner seam wires the shared counter (buildConsumeDeps passes legs to buildJoinerSeam)', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../sync/live-book-poll.ts', import.meta.url), 'utf8');
-  assert.match(src, /joiner: buildJoinerSeam\(owner, codes, hybrid, legs\)/);
+  assert.match(src, /joiner: (gate \? undefined : )?buildJoinerSeam\(owner, codes, hybrid, legs\)/); // (v2 builds no joiner seam at all; v1 passes the shared counter exactly as before)
   assert.match(src, /onOpenLeg: legs \? \(leg\) => legs\.bump\(leg\) : undefined/);
 });
 

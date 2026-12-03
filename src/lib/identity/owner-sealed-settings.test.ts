@@ -42,16 +42,25 @@ test('S2 the list has no duplicate name, id or key, and its ids are the reserved
   assert.equal(new Set(listed.map((l) => l.name)).size, listed.length, 'names are unique');
   assert.equal(new Set(listed.map((l) => l.recordId)).size, listed.length, 'record ids are unique');
   assert.equal(new Set(listed.map((l) => l.settingKey)).size, listed.length, 'setting keys are unique');
-  assert.deepEqual(listed.map((l) => l.name), ['suppression', 'held-affirms', 'delivery-default', 'lens-book', 'beacon-seeds', 'beacon-key', 'beacon-confirmed', 'removed-contacts', 'suppression-pending', 'restored-from-old-backup']);
+  assert.deepEqual(listed.map((l) => l.name), ['suppression', 'held-affirms', 'delivery-default', 'lens-book', 'beacon-seeds', 'beacon-key', 'beacon-confirmed', 'removed-contacts', 'suppression-pending', 'restored-from-old-backup', 'gate-passes', 'gate-outbound-passes']);
   for (const l of listed) assert.match(store, new RegExp(`const ${l.recordId} = '[a-z0-9]+:[a-z-]+';`), `${l.recordId} is a reserved id constant`);
 });
 
-test('S3 the sealed writes that are NOT a listed record are exactly two: the contact row (its own id) and the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows)', () => {
+test('S3 the sealed writes that are NOT a listed record are exactly three: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
   const m = [...store.matchAll(/encryptContactRecord\(\s*_sessionKey\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].map((x) => x[1]);
-  assert.deepEqual(m, ['id', 'aad'], 'the contact row, then the beacon sealer: a third lowercase-id site must be classified and covered by the restore check before it is added here');
+  assert.deepEqual(m, ['id', 'aad', 'recordId'], 'the contact row, the beacon sealer, then the replay store\'s sealer: a fourth lowercase-id site must be classified and covered by the restore check before it is added here');
   const a = store.indexOf('function beaconSessionSealer(');
   assert.ok(a >= 0, 'the sealer exists');
   assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*_sessionKey\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
+  // The third site, classified: the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
+  // held set that the restore's passphrase check opens (a restore must not read as "stopped partway" because of them). Their safety across a re-key lives elsewhere and is pinned there:
+  // a restore that changes the key is refused by the domain guard whenever held records exist, the passphrase change purges them BEFORE it re-keys (gate-claim-glue.test.ts G18), and a
+  // salt that fails authentication is replaced and counted (gate-claim-store.test.ts B1).
+  const g = store.indexOf('async function sealGateClaimRow(');
+  assert.ok(g >= 0, 'the replay store\'s sealer exists');
+  assert.match(store.slice(g, store.indexOf('\n}\n', g)), /encryptContactRecord\(\s*_sessionKey\s*,\s*recordId\s*,/, 'the recordId site is the replay store\'s sealer');
+  const held = store.indexOf('async function readHeldSet(');
+  assert.doesNotMatch(store.slice(held, store.indexOf('\n}\n', held)), /gc:|gc_salt|GateClaim/, 'and the held set does not enumerate it: that exemption is the classification above, stated, not an oversight');
 });
 
 test('S4 every encryptContactRecord( call in src/ is one S1 or S3 recognises (a call with another key variable, or a lowercase id, cannot slip past them)', () => {

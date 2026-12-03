@@ -13,19 +13,39 @@
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import { NOTE_WIRE_TYPE } from './domains';
 import { buildReceiptWireV1 } from './receipt-wire-v1';
-import { sealReceiptV1To } from './seal';
+import { sealReceiptV1To, receiptWireBytes } from './seal';
+import { routeV2Send, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
 import type { NoteWireV0 } from './types';
 
 export type EmitOutcome = 'sent' | 'skipped' | 'failed';
 const POST_TIMEOUT_MS = 8000;
 
-export async function emitDeliveredReceipt(wire: NoteWireV0, opts: { fetchImpl?: typeof fetch; relayBase?: string; postTimeoutMs?: number } = {}): Promise<EmitOutcome> {
+export async function emitDeliveredReceipt(
+  wire: NoteWireV0,
+  opts: {
+    fetchImpl?: typeof fetch;
+    relayBase?: string;
+    postTimeoutMs?: number;
+    /** DARK (4d-2): the explicit switch for a v2 (gated) receipt. Absent = today's v1 receipt and the route helper is never called. Nothing passes it yet. */
+    v2?: { owner: string; gate: RouteGate; ports?: RoutePorts };
+    /** Test seam: the route helper. */
+    route?: typeof routeV2Send;
+  } = {},
+): Promise<EmitOutcome> {
   try {
     if (wire.type !== NOTE_WIRE_TYPE) return 'skipped';
     if (!wire.public_key || !wire.pq_kem_public_key || !wire.from_fingerprint) return 'skipped'; // no downgrade, no addressing without a bound key
     const receipt = buildReceiptWireV1(wire.receipt_key, wire.note_id, 'delivered');
     if (!receipt) return 'skipped';
-    const blob = await sealReceiptV1To(receipt, wire.public_key, wire.pq_kem_public_key);
+    // 4d-2 (DARK): a latched or held sender gets NO receipt (a receipt that cannot be sent is simply not sent); a v2 route frames it; v1 is today's code.
+    let plan: Extract<SiteRoute, { kind: 'v2' }> | undefined;
+    const plannedBody = opts.v2 ? receiptWireBytes(receipt) : undefined;
+    if (opts.v2) {
+      const r = await (opts.route ?? routeV2Send)({ owner: opts.v2.owner, peer: wire.from_fingerprint, body: plannedBody!, now: Date.now(), gate: opts.v2.gate, ports: opts.v2.ports });
+      if (r.kind === 'blocked' || r.kind === 'hold') return 'skipped';
+      if (r.kind === 'v2') plan = r;
+    }
+    const blob = await sealReceiptV1To(receipt, wire.public_key, wire.pq_kem_public_key, plan ? frameFromPlan(plan, plannedBody!) : undefined);
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<never>((_, reject) => {
@@ -37,7 +57,7 @@ export async function emitDeliveredReceipt(wire: NoteWireV0, opts: { fetchImpl?:
     const posted = (opts.fetchImpl ?? fetch)(`${opts.relayBase ?? '/api/relay'}/envelope`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mailbox_id: deriveMailboxId(wire.from_fingerprint), blob }),
+      body: JSON.stringify({ mailbox_id: plan ? plan.mailboxId : deriveMailboxId(wire.from_fingerprint), blob }),
       signal: abort.signal,
     });
     posted.catch(() => {});

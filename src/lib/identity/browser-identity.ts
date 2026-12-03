@@ -36,6 +36,7 @@ import {
   loadVault,
   storeShards,
   initDeviceMailboxAtGenesis,
+  storeMailboxAuthRoot,
   setActiveFingerprint,
   getActiveFingerprint,
   hasIdentity,
@@ -49,6 +50,7 @@ import {
 // piece-2: run-once-at-mint hook registry. generateIdentity fires registered genesis hooks (e.g. the
 // spine's empty-suppression-record init) synchronously in the mint flow — see identity-genesis-hooks.ts.
 import { runGenesisHooks } from './identity-genesis-hooks';
+import { mintMailboxAuth } from './mailbox-auth-mint';
 import type { DeviceMailboxPublic } from './device-mailbox';
 import {
   encryptBackup,
@@ -212,21 +214,30 @@ export class BrowserIdentity {
     const { vault, shards, seedPhrase, masterSecret } = await createKeyVault(
       keyBundle, threshold, totalShares, fingerprint
     );
-    // ORDER INVARIANT: derive the next-epoch authority pin BEFORE masterSecret.fill(0).
-    const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
-    identity.next_authority_commitment = next_authority_commitment;
-    identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
+    // The master secret is zeroed in the finally below on EVERY path: a throw from a derive or a store must not leave it in memory.
+    // Nothing may sit between createKeyVault and this try.
+    try {
+      // ORDER INVARIANT: derive the next-epoch authority pin BEFORE masterSecret.fill(0).
+      const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
+      identity.next_authority_commitment = next_authority_commitment;
+      identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
 
-    // Store vault in IndexedDB
-    await storeVault(fingerprint, vault);
+      // Mailbox auth: derive the mailbox AUTH root for generation 0 BEFORE masterSecret.fill(0) below (the same ORDER INVARIANT), and persist it create-if-absent.
+      // The helper never throws and never touches masterSecret; a failed write is typed 'no-root', counted and quiet, and the mint continues on the v1 mailbox.
+      // The result is NOT stored on the identity wrapper (it is exported in the backup and feeds the signed card).
+      await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
 
-    // Persist the shards so they can be torn off and given to contacts later.
-    // Previously these were returned and then discarded at the create call-site
-    // (SoverentityFrontend.tsx), so social recovery was minted-but-unusable.
-    await storeShards(fingerprint, { threshold, total: totalShares, shards });
+      // Store vault in IndexedDB
+      await storeVault(fingerprint, vault);
 
-    // Zero master secret
-    masterSecret.fill(0);
+      // Persist the shards so they can be torn off and given to contacts later.
+      // Previously these were returned and then discarded at the create call-site
+      // (SoverentityFrontend.tsx), so social recovery was minted-but-unusable.
+      await storeShards(fingerprint, { threshold, total: totalShares, shards });
+    } finally {
+      // Zero master secret
+      masterSecret.fill(0);
+    }
 
     // piece-2: generate + vault-persist the long-lived device mailbox (onion receive keys) and cache its
     // PUBLIC block on the identity wrapper so the signed card can carry the seal-target. ONCE, at genesis,

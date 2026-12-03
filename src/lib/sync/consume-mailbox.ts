@@ -43,6 +43,7 @@ import type { HoldBackoff } from './hold-backoff';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { classifyBlob, makeDeadLetterRow, planBound, recordKeyFor, type BenignTerminal, type DeadLetterReason, type DeadLetterRow } from './dead-letter';
+import type { AttributionBook } from './attribution-book';
 import { admitContact } from '@/lib/trust/admit-contact';
 
 /** The mailbox owner's identity — needed to sign poll/ack requests (owner-auth). */
@@ -342,6 +343,36 @@ export interface ConsumeDeps {
   holdBackoff?: HoldBackoff;
   chunk?: ChunkTxn; // #712: one store write per ack chunk, written before the chunk is acked; omit = a write per mutation (as before)
   outOfTime?: () => boolean; // #712: checked before each envelope of the main pass and once per heal round (L-318b); true = stop, commit + ack what was consumed, leave the rest (`deferred`)
+  v2?: ConsumeV2; // the v2 mailbox of this cycle (2B-4b-2); absent = the v1 mailbox, byte-for-byte as before
+}
+
+/**
+ * What the v2 gate decided about one blob (the transport's verdict, by shape: consume never imports the transport). POLICY: refused for what it is
+ * (acked, counted, no record) except reason 'epoch-window', which is counted and NOT acked. FAULT: this device could not decide (never acked, retried).
+ */
+export type ConsumeV2Verdict = { kind: 'accepted' } | { kind: 'policy'; reason: string } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
+
+/** The v2 mailbox seam of one poll cycle: its id, its two signers, and the gate's verdict per blob. Absent = the v1 mailbox exactly as before. */
+export interface ConsumeV2 {
+  readonly mailboxId: string;
+  signPoll(now: number): Promise<Record<string, string>>;
+  signAck(envelopeIds: string[], now: number): Promise<Record<string, string>>;
+  /**
+   * The gate's verdict for this blob. { kind: 'accepted' } = the gate CLEARED it (a live, unblocked pass holder). null = UNSEEN: the gate never decided this blob (e.g. the open
+   * died before the gate, or a path that never reaches the session); an unseen blob is never treated as cleared. Called EXACTLY ONCE per consumeOne call (the session counts on every call).
+   */
+  verdictOf(blob: string): ConsumeV2Verdict | null;
+  /** Policy drops by reason since the last call (numbers only), then cleared. */
+  takeCounts(): Record<string, number>;
+  /** Created ONCE per poller, outlives a cycle (the session does not). */
+  readonly attribution: AttributionBook;
+  /**
+   * The persisted replay claim (optional: absent = the in-memory store, nothing to bind or settle). bind tells the session which APPLIED-ENVELOPE id (relay, mailbox, relay envelope id, blob hash) a blob
+   * has, BEFORE the verdict is asked: the claim's env. settle turns the claim pending -> done for a blob, called AFTER the envelope's apply is durable and BEFORE its ack; it REJECTS on failure, and
+   * then the id is not acked (it stays on the relay and is retried). A blob the session did not claim is a no-op.
+   */
+  bind?(blob: string, env: string): void;
+  settle?(blob: string): Promise<void>;
 }
 
 export interface ConsumeSummary {
@@ -373,6 +404,8 @@ export interface ConsumeSummary {
   acked: number;
   deduped?: number; // #712 C1: redelivered envelopes a previous commit already holds, acked WITHOUT opening (present when chunk is wired)
   deferred?: number; // #712: envelopes left on the relay because the pass ran out of time (present when outOfTime is wired)
+  gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'undecodable' = dropped after K attributed throws)
+  gateFaults?: Record<string, number>; // v2 only: envelopes this device could not decide this poll, by cause (numbers only; never acked)
   rejected?: number; // HTTP status when the poll request itself was refused (e.g. 401 owner-auth), or a 2xx whose body was not a list; absent on a clean poll — a rejected poll is NOT an empty mailbox
 }
 
@@ -398,7 +431,7 @@ type Outcome =
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
   | { kind: 'terminal'; cls: TerminalClass } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
-  | { kind: 'retryable' } // e.g. epoch-ahead-needs-lineage → leave for a later poll after lineage catch-up
+  | { kind: 'retryable'; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
 /** Layer 3: tell the optional hop-trail hook. Fail-open: it can never affect consume. */
@@ -429,13 +462,15 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   const relayBase = deps.relayBase ?? '/api/relay';
   const doFetch = deps.fetchImpl ?? fetch;
   const now = deps.now ?? (() => new Date().toISOString());
-  const mailboxId = deriveMailboxId(deps.owner.fingerprint);
+  const mailboxId = deps.v2 ? deps.v2.mailboxId : deriveMailboxId(deps.owner.fingerprint); // v2: the blinded mailbox of this cycle (2B-4b-2); its signers replace the v1 signers below
   const summary: ConsumeSummary = { polled: 0, applied: 0, ignited: 0, notes: 0, delivered: 0, dropped: 0, held: 0, deadLettered: 0, unrecorded: 0, released: 0, lost: {}, opened_hybrid: 0, opened_classical: 0, acked: 0 };
   deps.openLegs?.take(); // discard anything counted outside a poll: a poll reports only its own opens
   deps.adoptCounts?.take();
+  const v2c: V2Cycle | undefined = deps.v2 ? { healthy: false, faults: {}, refused: {} } : undefined;
+  const resolvedIds = new Set<string>(); // v2: ids decided this cycle (stored or consumed): the attribution book forgets them
 
   // 1) Poll as owner (signed request — the bare GET occupancy oracle is closed server-side).
-  const pollHeaders = await signMailboxPollRequest({
+  const pollHeaders = deps.v2 ? await deps.v2.signPoll(Date.now()) : await signMailboxPollRequest({
     mailboxId,
     fingerprint: deps.owner.fingerprint,
     publicKeyArmored: deps.owner.publicKeyArmored,
@@ -469,9 +504,18 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // 4 KB) and this pass runs BEFORE the time budget applies, so a second derivation per envelope doubled an unbudgeted cost on a full mailbox.
   const keyByEnv = new Map<unknown, string | null>();
   const keysById = new Map<string, string[]>();
+  const blobsById = new Map<string, string[]>(); // v2 persisted claim: the blobs behind each id, so an acked id's claims can be settled
   for (const e of envelopes) {
     const k = keyOf(e);
     keyByEnv.set(e, k);
+    if (deps.v2 && (deps.v2.bind || deps.v2.settle) && typeof e?.envelope_id === 'string' && typeof e.blob === 'string') {
+      // The browser passes no chunk, so keyOf is null there: the applied-envelope id is derived here (it is pure) and reused when a chunk exists. It names the claim's env; never a relay id alone.
+      const envId = k ?? envelopeDedupeKey(relayBase, mailboxId, e.envelope_id, e.blob);
+      if (envId && deps.v2.bind) deps.v2.bind(e.blob, envId);
+      const bs = blobsById.get(e.envelope_id);
+      if (bs) bs.push(e.blob);
+      else blobsById.set(e.envelope_id, [e.blob]);
+    }
     if (k === null || typeof e.envelope_id !== 'string') continue;
     const ks = keysById.get(e.envelope_id);
     if (ks) ks.push(k);
@@ -511,7 +555,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       }
       for (const id of chunk) stagedRecords.delete(id);
     }
-    const ackHeaders = await signMailboxAckRequest({
+    const ackHeaders = deps.v2 ? await deps.v2.signAck(chunk, Date.now()) : await signMailboxAckRequest({
       mailboxId,
       envelopeIds: chunk,
       fingerprint: deps.owner.fingerprint,
@@ -629,8 +673,27 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     committed = snapshot();
     return true;
   };
+  // v2 persisted claim: after the apply is DURABLE (commitChunk) and BEFORE the ack, each acked id's claims go pending -> done. A settle that fails removes THAT id from the chunk: it is not acked, it stays on the
+  // relay and is retried (an ack after a failed settle would leave a pending row that a later same-env redelivery could win again).
+  const settleChunk = async (ids: string[]): Promise<void> => {
+    const settle = deps.v2?.settle;
+    if (!settle) return;
+    for (let i = 0; i < ids.length; ) {
+      try {
+        for (const blob of blobsById.get(ids[i]) ?? []) await settle(blob);
+        i++;
+      } catch (err) {
+        ids.splice(i, 1);
+        summary.unrecorded++;
+        console.error('[return-channel] could not settle a replay claim (envelope left on the relay):', err instanceof Error ? err.message : 'error');
+      }
+    }
+  };
   const commitThenAck = async (chunk: string[]) => {
-    if (await commitChunk(chunk)) await flushAckChunk(chunk);
+    if (await commitChunk(chunk)) {
+      await settleChunk(chunk);
+      if (chunk.length > 0) await flushAckChunk(chunk);
+    }
   };
 
   // THE ACK DOOR. Run inline, one envelope at a time, so #307's incremental chunked drain keeps working. Without a sink (headless) behaviour
@@ -720,7 +783,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     txn?.enter(key); // only an envelope that is actually opened this pass belongs to the chunk (a not-yet-due hold returned above)
     let outcome: Outcome;
     try {
-      outcome = await consumeOne(env.blob, deps, now);
+      outcome = await consumeOne(env.blob, deps, now, v2c);
     } catch (err) {
       // WEDGE-IMMUNITY (the line-above invariant): consumeOne is not expected to throw, but if an
       // unexpected error escapes it (a store I/O failure, an unforeseen bug), ONE envelope must never
@@ -736,6 +799,10 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (backoff && Number.isFinite(nowMs)) {
       if (outcome.kind === 'held' && outcome.reason === 'ratchet-desync') backoff.attempted(env.envelope_id, outcome.fp, nowMs);
       else backoff.forget(env.envelope_id); // opened, consumed, or no longer a desync hold: no schedule to keep
+    }
+    if (v2c) {
+      if (outcome.kind !== 'retryable' && outcome.kind !== 'held') resolvedIds.add(env.envelope_id);
+      else if (outcome.kind === 'retryable' && outcome.v2fault) deps.v2!.attribution.note(env.envelope_id, outcome.v2fault);
     }
     if (txn && key && (outcome.kind === 'applied' || outcome.kind === 'note' || outcome.kind === 'receipt')) txn.stored(key);
     if (txn && key && outcome.kind === 'note') notesByKey.set(key, { id: env.envelope_id, blob: env.blob, fp: outcome.event.from_fingerprint });
@@ -814,6 +881,19 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
 
   // T2b: forget the schedule of every envelope the relay no longer holds (acked, expired, released), so the map stays as small as the mailbox.
   if (deps.holdBackoff && !deps.owner.cycle?.ended) deps.holdBackoff.keepOnly(new Set(envelopes.map((e) => e.envelope_id)));
+
+  // v2: the end of the cycle settles WHO IS BLAMED for a throw. An envelope whose open or gate threw is dropped as undecodable only after K attributed throws,
+  // counted only in a cycle that showed the opener healthy; it is acked through THE ACK DOOR as a benign drop (no row), in THIS cycle's final flush.
+  let undecodable = 0;
+  if (deps.v2 && v2c && !deps.owner.cycle?.ended) {
+    const dropIds = deps.v2.attribution.settle({ healthy: v2c.healthy, present: new Set(envelopes.map((e) => e.envelope_id)), resolved: resolvedIds });
+    for (const id of dropIds) {
+      const env = envelopes.find((e) => e.envelope_id === id);
+      if (!env) continue;
+      await door({ id, blob: env.blob, need: 'none' });
+      undecodable++;
+    }
+  }
 
   // Held envelopes (kept on the relay for retry): each gets a record so its FIRST-SEEN time survives across polls, then the keep bound
   // applies (<= 50 and <= 7 days; the OLDEST are released). A released envelope's record is already committed, so it is acked now.
@@ -895,6 +975,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       /* retention is housekeeping; it must not affect consume or ack (a staged row it could not write is flushed before its ack below) */
     }
   }
+  await settleChunk(toAck); // v2 persisted claim: settled before any of these is acked (empty when the commit above failed)
   while (toAck.length > 0 && !deps.owner.cycle?.ended) {
     const batch = toAck.splice(0, ACK_CHUNK);
     await flushAckChunk(batch);
@@ -906,6 +987,12 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     summary.opened_classical = legs.classical;
   }
   if (deps.adoptCounts) summary.adopt_future_ignored = deps.adoptCounts.take().future_ignored;
+  if (deps.v2 && v2c) {
+    summary.gateRefused = { ...deps.v2.takeCounts() }; // the session counted every policy verdict it gave, once per blob
+    for (const [reason, n] of Object.entries(v2c.refused)) summary.gateRefused[reason] = (summary.gateRefused[reason] ?? 0) + n; // plus the blobs only consume saw
+    if (undecodable > 0) summary.gateRefused['undecodable'] = undecodable;
+    summary.gateFaults = { ...v2c.faults };
+  }
   return summary;
 }
 
@@ -946,7 +1033,61 @@ async function isBlockedInBook(store: ContactStore, fp: string | undefined): Pro
   }
 }
 
-async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): Promise<Outcome> {
+/** What one v2 cycle learns while it consumes: whether the opener was shown to work, and the faults counted by cause. */
+interface V2Cycle {
+  healthy: boolean;
+  faults: Record<string, number>;
+  refused: Record<string, number>; // refusals consume itself counted (the session never saw those blobs)
+}
+
+/**
+ * The gate's verdict for a blob no seam took, as an outcome. Asked at most ONCE per consumeOne call (the session counts on every ask), and only after
+ * the blob went through the wrapped opener, so the verdict should exist. null here = the caller goes on to the v1 loss path, and that happens ONLY for an
+ * ACCEPTED blob (a live, unblocked pass holder whose body is malformed: its row is the v1 behavior). A blob the gate never SAW (verdict null) is never cleared:
+ * it writes no row (it may be a blocked sender's), is not attributed to the envelope, and does not prove the opener healthy.
+ * POLICY => benign 'gate-refused' (acked, counted by the session, NO row), except 'epoch-window': counted, NOT acked (a receiver clock that is wrong in
+ * either direction must not destroy mail; the relay deletes it at its own TTL). FAULT => retryable, never acked.
+ */
+function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle): Outcome | null {
+  if (v === null) {
+    // UNSEEN: not a package => refused as not-hybrid (acked, no row; counted here, the session never saw it); a package the gate never decided => a LOCAL fault
+    if (asMailboxEnvelopePackage(blob) === null) {
+      cycle.refused['not-hybrid'] = (cycle.refused['not-hybrid'] ?? 0) + 1;
+      return { kind: 'terminal', cls: { benign: 'gate-refused' } };
+    }
+    cycle.faults['unseen'] = (cycle.faults['unseen'] ?? 0) + 1;
+    return { kind: 'retryable' };
+  }
+  if (v.kind === 'accepted') {
+    cycle.healthy = true;
+    return null;
+  }
+  if (v.kind === 'policy') {
+    if (v.reason !== 'not-hybrid') cycle.healthy = true; // anything but "not even a package" means the opener ran
+    return v.reason === 'epoch-window' ? { kind: 'retryable' } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
+  }
+  cycle.faults[v.cause] = (cycle.faults[v.cause] ?? 0) + 1;
+  if (v.cause === 'book' || v.cause === 'dedupe') cycle.healthy = true; // these happen AFTER a successful open
+  return { kind: 'retryable', v2fault: v.cause };
+}
+
+/**
+ * v2 SUCCESS paths (a seam verified the blob, or the decrypt opened it): it is APPLIED only if the gate ACCEPTED it. Anything else here means an opener that is not
+ * the gate-wrapped one (a builder bug): acked as a benign drop, NO row, counted loudly as gateFaults['ungated'] (never as a refusal). null = go on and apply.
+ */
+function v2Ungated(v: ConsumeV2Verdict | null, cycle: V2Cycle): Outcome | null {
+  if (v !== null && v.kind === 'accepted') {
+    cycle.healthy = true;
+    return null;
+  }
+  cycle.faults['ungated'] = (cycle.faults['ungated'] ?? 0) + 1;
+  return { kind: 'terminal', cls: { benign: 'gate-refused' } };
+}
+
+async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2c?: V2Cycle): Promise<Outcome> {
+  // v2: the gate's verdict is read AT MOST ONCE per call (the session counts on every read), at whichever point the blob is decided.
+  let v2v: ConsumeV2Verdict | null | undefined;
+  const v2verdict = (): ConsumeV2Verdict | null => (v2v === undefined ? (v2v = deps.v2!.verdictOf(blob)) : v2v);
   // N10 (Flint #178422 blocking 1): a lock can land AFTER key() handed the key out and BEFORE we persist. Re-check the
   // cycle immediately before EVERY write below, not just at blob boundaries: a dead cycle means the identity is
   // locked/switched, so the decided-looking result must not be applied — leave the envelope in the mailbox (retryable).
@@ -966,6 +1107,12 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): P
       `with no derivable ML-KEM secret — leaving for RETRY, not acking (acking would be silent-loss). ` +
       `Needs the owner's kem secret (OwnerIdentity.kemSecretKey / vault PQ bundle) or a session unlock.`,
     );
+    if (deps.v2 && v2c) {
+      // v2: OUR fault, not the envelope's, and nothing can be decided without the secret. No record of any kind (a held record would keep a blocked
+      // sender's envelope id on this device before the gate could refuse it); the envelope waits on the relay. Never attributed. The v1 record stays v1-only.
+      v2c.faults['secret-missing'] = (v2c.faults['secret-missing'] ?? 0) + 1;
+      return { kind: 'retryable' };
+    }
     return { kind: 'held' };
   }
 
@@ -976,7 +1123,8 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): P
   // joiner-response: it decrypts NON-null via the contact-update decryptor below, then drops on the
   // missing `envelope.fingerprint`. The two verifies are mutually exclusive (proven E2E), so
   // trying joiner-verify first can never eat a contact-update.
-  if (deps.joiner) {
+  if (deps.joiner && !deps.v2) {
+    // (v2: the joiner seam is skipped, whatever deps carries; it verifies through its own open, outside the gate, until first contact 2(e))
     let pj: PendingJoiner | null;
     try {
       pj = await deps.joiner.verify(blob);
@@ -1017,6 +1165,8 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): P
     if (wire) {
       try {
         if (dead()) return { kind: 'retryable' };
+        const ungatedNote = deps.v2 && v2c ? v2Ungated(v2verdict(), v2c) : null;
+        if (ungatedNote) return ungatedNote;
         const accepted = await deps.note.accept(wire);
         // persisted (signed + admitted) → note (ack + inbox repaint); dropped (unsigned / forged /
         // stranger) → terminal (silent ack — I-1/I-2, the same custody as a stranger contact-update).
@@ -1063,6 +1213,8 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): P
     if (wire) {
       try {
         if (dead()) return { kind: 'retryable' };
+        const ungatedReceipt = deps.v2 && v2c ? v2Ungated(v2verdict(), v2c) : null;
+        if (ungatedReceipt) return ungatedReceipt;
         const confirmed = await deps.receipt.accept(wire);
         // verified (matches a stored outbound note + recipient sig checks) → receipt (ack + delivered-repaint);
         // dropped (no matching note / forged / unverifiable recipient) → terminal (silent ack — I-1, the
@@ -1095,6 +1247,8 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): P
     if (wire) {
       try {
         if (dead()) return { kind: 'retryable' };
+        const ungatedLens = deps.v2 && v2c ? v2Ungated(v2verdict(), v2c) : null;
+        if (ungatedLens) return ungatedLens;
         const res = await deps.lens.accept(wire);
         if (res && 'applied' in res) {
           return { kind: 'applied', event: { id: res.id, fingerprint: res.fingerprint, ignited: res.ignited } };
@@ -1126,7 +1280,18 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string): P
   try {
     signed = await deps.decrypt(blob);
   } catch {
+    const gated = deps.v2 && v2c ? v2Outcome(v2verdict(), blob, v2c) : null; // v2: a refusal or a local fault is not a loss: it must not write a row
+    if (gated) return gated;
     return { kind: 'terminal', cls: { reason: classifyBlob(blob) === 'other' ? 'unknown-format' : 'decrypt-failed' } };
+  }
+  if (!signed && deps.v2 && v2c) {
+    const gated = v2Outcome(v2verdict(), blob, v2c); // v2: asked BEFORE the loss below, once, after the wrapped opener has decided
+    if (gated) return gated;
+  }
+  if (signed && deps.v2 && v2c) {
+    // v2 success path: the decrypt OPENED something. It goes on (even to a loss row for a malformed body) only if the gate ACCEPTED it.
+    const ungated = v2Ungated(v2verdict(), v2c);
+    if (ungated) return ungated;
   }
   if (!signed || typeof signed.envelope?.fingerprint !== 'string') {
     return { kind: 'terminal', cls: { reason: classifyBlob(blob) === 'other' ? 'unknown-format' : 'decrypt-failed' } };

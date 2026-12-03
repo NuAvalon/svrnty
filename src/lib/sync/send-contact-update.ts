@@ -20,7 +20,8 @@
 //    sent to in a downgraded/cleartext form; and one recipient's key error never aborts the batch.
 
 import { deriveMailboxId } from '../relay/mailbox-auth';
-import { encryptContactUpdateTo } from './contact-update-envelope';
+import { encryptContactUpdateTo, contactUpdateWireBytes } from './contact-update-envelope';
+import { routeV2Send, frameFromPlan, type RoutePorts, type RouteGate } from './v2-send-route';
 import { buildAndSignContactUpdate, type BuildContactUpdateArgs } from '../trust/contact-update-sign';
 import type { RecipientGate } from './contact-update-gate';
 
@@ -51,7 +52,14 @@ export interface ContactUpdateDeposit {
 /** The batch result — honest per-recipient accounting so the UI can say "sent to N of M" truthfully. */
 export interface ContactUpdateSendPlan {
   deposits: ContactUpdateDeposit[];
-  skipped: Array<{ fingerprint: string; reason: 'bad-fingerprint' | 'blocked' | 'no-public-key' | 'no-pq-kem' | 'encrypt-failed' }>;
+  /** 'held' (4d-3a, v2 only): the route helper held this recipient (a local fault, e.g. an unreadable store); NOT final, unlike 'blocked': the next send re-plans it from scratch. */
+  skipped: Array<{ fingerprint: string; reason: 'bad-fingerprint' | 'blocked' | 'no-public-key' | 'no-pq-kem' | 'encrypt-failed' | 'held' }>;
+}
+
+/** DARK (4d-3a): the explicit switch for a v2 (gated) send. Absent = today's v1 deposits, byte for byte, and the route helper is never called. Nothing in the app passes it. `route` is a test seam. */
+export interface ContactUpdateRouteOpts {
+  v2?: { gate: RouteGate; ports?: RoutePorts };
+  route?: typeof routeV2Send;
 }
 
 /** The change the owner is publishing: the delta + the NEW monotonic card version. */
@@ -75,8 +83,10 @@ export async function buildContactUpdateDeposits(
   owner: ContactUpdateOwner,
   recipients: ContactUpdateRecipient[],
   admit: RecipientGate,
+  routeOpts: ContactUpdateRouteOpts = {},
 ): Promise<ContactUpdateSendPlan> {
   if (typeof admit !== 'function') throw new Error('refusing to send a contact update without a recipient check');
+  const route = routeOpts.route ?? routeV2Send;
   const args: BuildContactUpdateArgs = {
     fingerprint: owner.fingerprint,
     epoch: owner.epoch,
@@ -117,9 +127,26 @@ export async function buildContactUpdateDeposits(
       skipped.push({ fingerprint: r.fingerprint, reason: 'no-pq-kem' });
       continue;
     }
+    // 4d-3a (DARK): ONE route call per recipient, with the real bytes. Nothing stateful precedes the seal here (no ratchet), so there is no pre-flight: the path is chosen once.
+    // A hold is a per-recipient skip, never a throw and never v1; blocked is final; a typo of a canonical id THROWS out of the helper (a caller bug, before any POST).
+    let plan: Extract<Awaited<ReturnType<typeof routeV2Send>>, { kind: 'v2' }> | undefined;
+    let planned: Uint8Array | undefined;
+    if (routeOpts.v2) {
+      planned = contactUpdateWireBytes(signed);
+      const routed = await route({ owner: owner.fingerprint, peer: r.fingerprint, body: planned, now: Date.now(), gate: routeOpts.v2.gate, ports: routeOpts.v2.ports });
+      if (routed.kind === 'blocked') {
+        skipped.push({ fingerprint: r.fingerprint, reason: 'blocked' });
+        continue;
+      }
+      if (routed.kind === 'hold') {
+        skipped.push({ fingerprint: r.fingerprint, reason: 'held' });
+        continue;
+      }
+      if (routed.kind === 'v2') plan = routed;
+    }
     try {
-      const blob = await encryptContactUpdateTo(signed, r.publicKeyArmored, r.pqKemPublicKey);
-      deposits.push({ mailbox_id: deriveMailboxId(r.fingerprint), blob });
+      const blob = await encryptContactUpdateTo(signed, r.publicKeyArmored, r.pqKemPublicKey, plan ? frameFromPlan(plan, planned!) : undefined);
+      deposits.push({ mailbox_id: plan ? plan.mailboxId : deriveMailboxId(r.fingerprint), blob });
     } catch {
       // A malformed/unreadable recipient key must not abort the batch.
       skipped.push({ fingerprint: r.fingerprint, reason: 'encrypt-failed' });
@@ -151,12 +178,12 @@ export async function sendContactUpdate(
   owner: ContactUpdateOwner,
   recipients: ContactUpdateRecipient[],
   admit: RecipientGate,
-  opts: { fetchImpl?: typeof fetch; relayBase?: string } = {},
+  opts: { fetchImpl?: typeof fetch; relayBase?: string } & ContactUpdateRouteOpts = {},
 ): Promise<SendContactUpdateResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const relayBase = opts.relayBase ?? '/api/relay';
 
-  const { deposits, skipped } = await buildContactUpdateDeposits(change, owner, recipients, admit);
+  const { deposits, skipped } = await buildContactUpdateDeposits(change, owner, recipients, admit, { v2: opts.v2, route: opts.route });
 
   const deposited: string[] = [];
   const failed: SendContactUpdateResult['failed'] = [];

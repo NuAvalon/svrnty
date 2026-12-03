@@ -32,6 +32,11 @@ export const BEACON_KEY_UNREADABLE_NOTICE =
   "This backup doesn't include your trust key, because it couldn't be read on this device. Your contacts are included. "
   + "If you restore from this backup, the trusts you've made would need to be made again.";
 
+// PLACEHOLDER WORDING, pending review: nothing can create the passes this is about yet, so no shipped path reaches it. Shown BEFORE the file is saved, only when the passes other people
+// issued to this owner may be held but cannot be read, because then the backup silently lacks them. It does not appear when none are held and it does not block the export.
+export const OUTBOUND_PASSES_UNREADABLE_NOTICE =
+  "This backup doesn't include the access passes other people gave you, because they couldn't be read on this device. Your contacts are included.";
+
 // Shown BEFORE the file is saved, only when the owner's blocks and removed contacts cannot be put in it (an unreadable record or list, or one too large to carry), because then the backup
 // silently lacks them. It does not appear when there is nothing to carry and it does not block the export. The words are the reviewed copy: they name neither cause (it can be either), name
 // both lists, and say that a restored device starts private, so nothing here implies exposure.
@@ -66,6 +71,7 @@ export function VaultExportDialog({
   const [slow, setSlow] = useState(false); // the "still encrypting" line: only when the work is still running a few seconds in
   const [error, setError] = useState<string | null>(null);
   const [beaconUnreadable, setBeaconUnreadable] = useState(false);
+  const [outboundUnreadable, setOutboundUnreadable] = useState(false);
   const [suppressionLeftOut, setSuppressionLeftOut] = useState(false);
 
   const match = password === confirm;
@@ -80,6 +86,7 @@ export function VaultExportDialog({
     setSlow(false);
     setError(null);
     setBeaconUnreadable(false);
+    setOutboundUnreadable(false);
     setSuppressionLeftOut(false);
   };
 
@@ -96,6 +103,17 @@ export function VaultExportDialog({
       .then((m) => m.readBeaconKeyRecord(fingerprint))
       .then((r) => { if (!cancelled) setBeaconUnreadable(r.state === 'unreadable'); })
       .catch(() => { if (!cancelled) setBeaconUnreadable(true); });
+    return () => { cancelled = true; };
+  }, [step, fingerprint]);
+
+  // The same look for the passes other people issued to this owner: a failed look is doubt, so it shows the notice; "none held" does not.
+  useEffect(() => {
+    if (step !== 'passphrase' || !fingerprint) return;
+    let cancelled = false;
+    import('@/lib/identity/client-store')
+      .then((m) => m.readOutboundGatePasses(fingerprint))
+      .then((r) => { if (!cancelled) setOutboundUnreadable(r.state === 'unreadable'); })
+      .catch(() => { if (!cancelled) setOutboundUnreadable(true); });
     return () => { cancelled = true; };
   }, [step, fingerprint]);
 
@@ -117,7 +135,7 @@ export function VaultExportDialog({
     setError(null);
     const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
     try {
-      const { exportAll, loadPQKeys, loadVault, getBeaconKeyRecord, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
+      const { exportAll, loadPQKeys, loadVault, getBeaconKeyRecord, readOutboundGatePasses, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
         '@/lib/identity/client-store'
       );
       // A blocked contact missing from the suppression record is added BEFORE the sealed export reads it. If that repair itself fails the export REFUSES: a backup that silently
@@ -131,10 +149,13 @@ export function VaultExportDialog({
 
       // #588: carry the beacon key record when the identity has one (none exists until trust is first needed, so today this adds nothing).
       const beaconKey = await getBeaconKeyRecord(fingerprint);
+      // The passes other people issued to this owner ride this passphrase-sealed vault only (never exportAll). An unreadable list is left out and the notice above says so; none held adds nothing.
+      const outboundPasses = await readOutboundGatePasses(fingerprint);
       const vaultKeys = {
         classical: backup.keys || { privateKey: '', passphrase: '' },
         pq: pqKeys || null,
         ...(beaconKey ? { beacon: beaconKey } : {}),
+        ...(outboundPasses.state === 'ok' && outboundPasses.value.length > 0 ? { gate_outbound: outboundPasses.value } : {}),
       };
 
       // Same loose graph shape ContactManagement already packs — fleet packVault
@@ -246,6 +267,13 @@ export function VaultExportDialog({
               <Alert data-testid="beacon-key-unreadable-notice" style={{ borderColor: E.borderLit }}>
                 <AlertDescription className="text-sm" style={{ color: E.text }}>
                   {BEACON_KEY_UNREADABLE_NOTICE}
+                </AlertDescription>
+              </Alert>
+            )}
+            {outboundUnreadable && (
+              <Alert data-testid="outbound-passes-unreadable-notice" style={{ borderColor: E.borderLit }}>
+                <AlertDescription className="text-sm" style={{ color: E.text }}>
+                  {OUTBOUND_PASSES_UNREADABLE_NOTICE}
                 </AlertDescription>
               </Alert>
             )}

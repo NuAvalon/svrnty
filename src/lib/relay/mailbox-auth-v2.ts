@@ -11,14 +11,26 @@
 //       The bundle has no fingerprint, identity key or identity signature field at all; unknown keys are refused.
 // Both halves must verify (Ed25519 AND ML-DSA-87, the identity's PQ parameter set). Like v1, the client signer and the server
 // verifier live in THIS module so the wire encoding cannot drift. Verifiers return false, never throw.
+//
+// Three changes to the verifier:
+//   C1  a request is accepted ONCE. After BOTH signatures verify, the (mailbox_id, nonce) is claimed in the owner replay cache for the
+//       freshness window (the same cache and expiry as v1). Verification is therefore STATEFUL: each route calls it once per request.
+//       The limits are the cache's own: per process and in memory (a restart forgets), and it fails open when full (logged).
+//   C2  the owner bundle is ONE binary blob, ONE base64url: version | ed_pub | dsa_pub | nonce | ts | sig | pq_sig = 7,340 B, 9,787
+//       chars (it was JSON of base64url fields, base64url'd again: 13,160). Exactly one form is accepted: the exact length, the one
+//       version byte, the strict alphabet without padding, and the CANONICAL spelling (the last char has 2 unused bits, so 4 strings
+//       decode to the same bytes). There is no fallback to the old JSON form (this verifier is dark behind RELAY_OWNER_V2_ENABLED).
+//       The version byte is ALSO signed: the first field after the domain, so it cannot be changed without the signatures failing.
+//   C3  the 'read' op (the owner reads its own tag-set record, step 2): the VERIFIER only, no route yet.
 
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, concatBytes, randomBytes } from '@noble/hashes/utils.js';
 import { canonicalize } from '@/lib/format/canonical';
-import { lpBin, lpStr } from '@/lib/crypto/lp-tlv';
+import { lpBin, lpStr, u64be } from '@/lib/crypto/lp-tlv';
 import { mailboxConfig } from './mailbox-config';
+import { claimOwnerNonce } from './owner-replay-cache';
 
 export const DOMAIN_MAILBOX_ID_V2 = 'svrnty:mailbox-id:v2';
 export const DOMAIN_MAILBOX_OWNER_V2 = 'svrnty:mailbox-owner:v2';
@@ -26,13 +38,19 @@ export const DOMAIN_MAILBOX_OWNER_V2 = 'svrnty:mailbox-owner:v2';
 export const OWNER_AUTH_V2_HEADER = 'x-svrnty-owner-auth-v2';
 export const MAILBOX_ID_V2_PREFIX = 'mbx2_';
 
-export type OwnerOpV2 = 'poll' | 'ack' | 'claim';
-const OPS: ReadonlySet<string> = new Set<OwnerOpV2>(['poll', 'ack', 'claim']);
+export type OwnerOpV2 = 'poll' | 'ack' | 'claim' | 'read';
+const OPS: ReadonlySet<string> = new Set<OwnerOpV2>(['poll', 'ack', 'claim', 'read']);
 
 export const ED_PUB_LEN = 32;
 export const ED_SIG_LEN = 64;
 export const DSA_PUB_LEN = 2592; // ML-DSA-87
 export const DSA_SIG_LEN = 4627;
+const NONCE_LEN = 16;
+const TS_LEN = 8; // u64 big-endian, like the other fixed-width epochs
+/** The one wire version. It is signed (first field after the domain), so it cannot be rewritten without breaking both signatures. */
+export const OWNER_BUNDLE_VERSION_V2 = 2;
+/** version(1) | ed_pub(32) | dsa_pub(2592) | nonce(16) | ts(8) | sig(64) | pq_sig(4627) = 7,340 B (9,787 base64url chars). */
+export const OWNER_BUNDLE_LEN_V2 = 1 + ED_PUB_LEN + DSA_PUB_LEN + NONCE_LEN + TS_LEN + ED_SIG_LEN + DSA_SIG_LEN;
 
 /** The mailbox AUTH keypair. Vault-held next to device_mailbox (#721 I2); never on the card, never sent except the public half in a bundle. */
 export interface MailboxAuthKeypair {
@@ -60,32 +78,39 @@ export function isMailboxIdV2(id: unknown): id is string {
   return typeof id === 'string' && ID_V2.test(id);
 }
 
-// The claim the owner signs: the same shapes as v1 (poll/claim bind {mailbox_id, nonce, ts}; ack also binds the exact envelope_ids).
+// The claim the owner signs: the same shapes as v1 (poll/claim/read bind {mailbox_id, nonce, ts}; ack also binds the exact envelope_ids).
 function claimJson(op: OwnerOpV2, mailboxId: string, nonce: string, ts: number, envelopeIds?: string[]): string {
   return op === 'ack'
     ? canonicalize({ mailbox_id: mailboxId, envelope_ids: envelopeIds ?? [], nonce, ts })
     : canonicalize({ mailbox_id: mailboxId, nonce, ts });
 }
 /**
- * The exact bytes both halves sign: LP('svrnty:mailbox-owner:v2') ‖ LP(op) ‖ LP(canonical claim). Exported as the reference for every
- * other implementation (Python cells, the Weft); a known-answer test pins it byte for byte.
+ * The exact bytes both halves sign: LP('svrnty:mailbox-owner:v2') ‖ LP(version byte) ‖ LP(op) ‖ LP(canonical claim). Exported as the
+ * reference for every other implementation (the Python cells, for one); a known-answer test pins it byte for byte. The version byte is
+ * the first field after the domain: the bytes changed from the earlier form, so an external signer must follow.
+ *
+ * VERSIONING: while exactly one version is accepted, signing over this module's constant and refusing any other byte in decodeBundle are
+ * equivalent. When a second version exists, the message MUST bind the version byte actually DECODED from the bundle (pass it in), never
+ * this constant, or a bundle could be downgraded.
  */
 export function ownerSignedMessageV2(op: OwnerOpV2, mailboxId: string, nonce: string, ts: number, envelopeIds?: string[]): Uint8Array {
-  return concatBytes(lpStr(DOMAIN_MAILBOX_OWNER_V2), lpStr(op), lpStr(claimJson(op, mailboxId, nonce, ts, envelopeIds)));
+  return concatBytes(
+    lpStr(DOMAIN_MAILBOX_OWNER_V2),
+    lpBin(Uint8Array.of(OWNER_BUNDLE_VERSION_V2)),
+    lpStr(op),
+    lpStr(claimJson(op, mailboxId, nonce, ts, envelopeIds)),
+  );
 }
 
-/** The wire bundle (base64url JSON in {@link OWNER_AUTH_V2_HEADER}). These keys and NO others. */
+/** The decoded wire bundle: ONE base64url blob in {@link OWNER_AUTH_V2_HEADER} (layout at {@link OWNER_BUNDLE_LEN_V2}). Nothing else can ride along. */
 interface OwnerAuthV2Bundle {
-  v: 2;
-  ed_pub: string;
-  dsa_pub: string;
-  nonce: string;
+  ed_pub: Uint8Array;
+  dsa_pub: Uint8Array;
+  nonce: string; // 32 lowercase hex chars (the 16 wire bytes): the claim JSON carries it as a string
   ts: number;
-  sig: string;
-  pq_sig: string;
+  sig: Uint8Array;
+  pq_sig: Uint8Array;
 }
-const BUNDLE_KEYS = ['dsa_pub', 'ed_pub', 'nonce', 'pq_sig', 'sig', 'ts', 'v'];
-const NONCE = /^[0-9a-f]{32}$/;
 
 // --- cross-env base64url (browser client + Node server both run this module) ---
 function bytesToB64url(b: Uint8Array): string {
@@ -101,15 +126,30 @@ function b64urlToBytes(s: string): Uint8Array {
   return out;
 }
 
+/**
+ * Exactly one form is accepted: the strict base64url alphabet (so no padding and no standard-alphabet spelling), exactly
+ * {@link OWNER_BUNDLE_LEN_V2} bytes (so no trailing byte), the one version byte, and the CANONICAL spelling. 7,340 mod 3 = 2 leaves 2
+ * unused bits in the last char, so 4 header strings would decode to the same bytes; anything that keys on, dedupes on or logs the header
+ * string would see 4 different requests. The re-encode below refuses the other 3. No fallback to the old JSON form.
+ */
 function decodeBundle(header: string | null): OwnerAuthV2Bundle | null {
   if (!header) return null;
   try {
-    const b = JSON.parse(new TextDecoder().decode(b64urlToBytes(header)));
-    if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
-    if (Object.keys(b).sort().join(',') !== BUNDLE_KEYS.join(',')) return null; // no fingerprint / identity field can ride along
-    if (b.v !== 2 || !Number.isFinite(b.ts) || typeof b.nonce !== 'string' || !NONCE.test(b.nonce)) return null;
-    for (const k of ['ed_pub', 'dsa_pub', 'sig', 'pq_sig']) if (typeof b[k] !== 'string') return null;
-    return b as OwnerAuthV2Bundle;
+    const raw = b64urlToBytes(header);
+    if (raw.length !== OWNER_BUNDLE_LEN_V2) return null;
+    if (raw[0] !== OWNER_BUNDLE_VERSION_V2) return null;
+    if (bytesToB64url(raw) !== header) return null;
+    let at = 1;
+    const take = (n: number) => raw.slice(at, (at += n));
+    const ed_pub = take(ED_PUB_LEN);
+    const dsa_pub = take(DSA_PUB_LEN);
+    const nonce = bytesToHex(take(NONCE_LEN));
+    const tsBytes = take(TS_LEN);
+    const sig = take(ED_SIG_LEN);
+    const pq_sig = take(DSA_SIG_LEN);
+    const ts = new DataView(tsBytes.buffer, tsBytes.byteOffset, TS_LEN).getBigUint64(0, false);
+    if (ts > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return { ed_pub, dsa_pub, nonce, ts: Number(ts), sig, pq_sig };
   } catch {
     return null;
   }
@@ -124,21 +164,23 @@ export function signOwnerRequestV2(args: {
   envelopeIds?: string[];
 }): { mailboxId: string; headers: Record<string, string> } {
   const mailboxId = deriveMailboxIdV2(args.keypair);
-  const nonce = bytesToHex(randomBytes(16));
+  const nonceBytes = randomBytes(NONCE_LEN);
+  const nonce = bytesToHex(nonceBytes);
   const msg = ownerSignedMessageV2(args.op, mailboxId, nonce, args.now, args.envelopeIds);
-  const bundle: OwnerAuthV2Bundle = {
-    v: 2,
-    ed_pub: bytesToB64url(args.keypair.edPublicKey),
-    dsa_pub: bytesToB64url(args.keypair.dsaPublicKey),
-    nonce,
-    ts: args.now,
-    sig: bytesToB64url(ed25519.sign(msg, args.keypair.edSecretKey)),
-    pq_sig: bytesToB64url(ml_dsa87.sign(msg, args.keypair.dsaSecretKey)),
-  };
-  return { mailboxId, headers: { [OWNER_AUTH_V2_HEADER]: bytesToB64url(new TextEncoder().encode(JSON.stringify(bundle))) } };
+  const bundle = concatBytes(
+    Uint8Array.of(OWNER_BUNDLE_VERSION_V2),
+    args.keypair.edPublicKey,
+    args.keypair.dsaPublicKey,
+    nonceBytes,
+    u64be(args.now),
+    ed25519.sign(msg, args.keypair.edSecretKey),
+    ml_dsa87.sign(msg, args.keypair.dsaSecretKey),
+  );
+  return { mailboxId, headers: { [OWNER_AUTH_V2_HEADER]: bytesToB64url(bundle) } };
 }
 
 // ── SERVER: verify a request is from the owner of THIS v2 mailbox. Before any store access (I-4), never throws. ──
+// STATEFUL since the one-time claim was added: a request that verifies is CLAIMED, so it verifies once. Call it once per request, and only when the answer is used.
 
 export async function verifyOwnerRequestV2(
   request: Request,
@@ -154,16 +196,15 @@ export async function verifyOwnerRequestV2(
     // (1) freshness, the same window as v1.
     if (Math.abs(now - b.ts) > mailboxConfig().ownerAuthWindowMs) return false;
     // (2) the presented key must derive THIS mailbox id.
-    const pub = { edPublicKey: b64urlToBytes(b.ed_pub), dsaPublicKey: b64urlToBytes(b.dsa_pub) };
-    if (pub.edPublicKey.length !== ED_PUB_LEN || pub.dsaPublicKey.length !== DSA_PUB_LEN) return false;
+    const pub = { edPublicKey: b.ed_pub, dsaPublicKey: b.dsa_pub };
     if (deriveMailboxIdV2(pub) !== mailboxId) return false;
     // (3) possession of BOTH halves over exactly this request, under the op.
-    const sig = b64urlToBytes(b.sig);
-    const pq = b64urlToBytes(b.pq_sig);
-    if (sig.length !== ED_SIG_LEN || pq.length !== DSA_SIG_LEN) return false;
     const msg = ownerSignedMessageV2(op, mailboxId, b.nonce, b.ts, envelopeIds);
-    if (!ed25519.verify(sig, msg, pub.edPublicKey)) return false;
-    return ml_dsa87.verify(pq, msg, pub.dsaPublicKey);
+    if (!ed25519.verify(b.sig, msg, pub.edPublicKey)) return false;
+    if (!ml_dsa87.verify(b.pq_sig, msg, pub.dsaPublicKey)) return false;
+    // (4) ONE use: claim the nonce AFTER both signatures, so a stranger (the id and the keys are public) cannot fill the cache. Same
+    // expiry as v1: the end of the freshness window. A replay, in any op, on this mailbox, is refused here.
+    return claimOwnerNonce(mailboxId, b.nonce, b.ts + mailboxConfig().ownerAuthWindowMs, now);
   } catch {
     return false;
   }
