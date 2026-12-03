@@ -16,10 +16,11 @@ export const mintFrameParty = (): Promise<FrameParty> => mintHybridRecipient();
 const fpOf = (p: FrameParty): string => normalizeFingerprintHex(p.fingerprint);
 
 /** A deterministic header from `from` to `to` (the pass is a stand-in: the gate pass exchange is not part of the codec). */
-export function headerFor(from: FrameParty, to: FrameParty, roll: number, passSeq = 1): RollFrameHeader {
+export function headerFor(from: FrameParty, to: FrameParty, roll: number, passSeq = 1, rollSeq = 0): RollFrameHeader {
   return {
     version: 1,
     roll,
+    rollSeq,
     senderFp: fpOf(from),
     recipientFp: fpOf(to),
     pass: sha256(utf8ToBytes(`test-pass:${fpOf(from)}:${fpOf(to)}`)),

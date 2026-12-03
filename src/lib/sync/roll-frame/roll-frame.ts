@@ -11,7 +11,7 @@
 //
 //   plaintext (PLAINTEXT_BYTES) = LP(sig.classical) || LP(sig.pq_signature) || header || card || table || psi || zeros
 //
-//   header  HEADER_BYTES   u8 version(1) || u32be roll || sender fp(32) || recipient fp(32)
+//   header  HEADER_BYTES   u8 version(1) || u32be roll || u32be roll seq || sender fp(32) || recipient fp(32)
 //                          || u32be CARD_SECTION_BYTES || u32be TABLE_BYTES || u32be PSI_SECTION_BYTES
 //                          || pass(32) || u32be pass seq || sender's v2 mailbox id(32)
 //   card    CARD_SECTION_BYTES   u32be len || card delta || zeros     (len <= CARD_DELTA_MAX, on encode AND parse)
@@ -43,7 +43,7 @@ import { DOMAIN_ROLL_FRAME } from '../../format/envelope';
 export const ROLL_FRAME_BYTES = 32_766;
 /** The plaintext that seals to exactly ROLL_FRAME_BYTES: (n + 16) is a multiple of 3, so the base64 has no '='. */
 export const PLAINTEXT_BYTES = 22_811;
-export const HEADER_BYTES = 149;
+export const HEADER_BYTES = 153;
 export const TABLE_SLOT_BYTES = 32;
 export const TABLE_SLOTS = 150;
 export const TABLE_BYTES = TABLE_SLOTS * TABLE_SLOT_BYTES;
@@ -65,13 +65,20 @@ export const CARD_DELTA_MAX = CARD_SECTION_BYTES - 4;
 const VERSION = 1;
 const HEX64 = /^[0-9a-f]{64}$/;
 const U32_MAX = 0xffff_ffff;
-const OFF = { version: 0, roll: 1, sender: 5, recipient: 37, card: 69, table: 73, psi: 77, pass: 81, passSeq: 113, mailbox: 117 } as const;
+const OFF = { version: 0, roll: 1, rollSeq: 5, sender: 9, recipient: 41, card: 73, table: 77, psi: 81, pass: 85, passSeq: 117, mailbox: 121 } as const;
 
 // --- Types ---
 export interface RollFrameHeader {
   version: 1;
   /** roll number, floor((t - epoch) / T); a u32. */
   roll: number;
+  /**
+   * The sender's build counter WITHIN this roll, strictly increasing from build to build (the scheduled frame, then
+   * each frame pulled forward by a break). Per build, not per recipient: every recipient of one build sees the same
+   * value. Receivers order a sender's frames on (roll, rollSeq). The builder sets max(last + 1, seconds since the roll
+   * began), so a restored device never repeats a lower value inside the same roll. The codec only carries it.
+   */
+  rollSeq: number;
   /** 64 lowercase hex. */
   senderFp: string;
   recipientFp: string;
@@ -147,6 +154,7 @@ export function encodeHeader(h: RollFrameHeader): Uint8Array {
   const dv = new DataView(out.buffer);
   out[OFF.version] = VERSION;
   dv.setUint32(OFF.roll, u32Field('roll', h.roll));
+  dv.setUint32(OFF.rollSeq, u32Field('rollSeq', h.rollSeq));
   out.set(hexField('senderFp', h.senderFp), OFF.sender);
   out.set(hexField('recipientFp', h.recipientFp), OFF.recipient);
   dv.setUint32(OFF.card, CARD_SECTION_BYTES);
@@ -168,6 +176,7 @@ export function parseHeader(b: Uint8Array): RollFrameHeader | null {
   return {
     version: VERSION,
     roll: dv.getUint32(OFF.roll),
+    rollSeq: dv.getUint32(OFF.rollSeq),
     senderFp: bytesToHex(b.subarray(OFF.sender, OFF.sender + 32)),
     recipientFp: bytesToHex(b.subarray(OFF.recipient, OFF.recipient + 32)),
     pass: b.slice(OFF.pass, OFF.pass + 32),
@@ -317,18 +326,37 @@ export async function openRollFrame(blob: string, me: RollFrameOpener): Promise<
   return { ...parts, cardDelta };
 }
 
+/** What verify hands back: every field re-derived from the SIGNED bytes, the only thing a caller should act on. */
+export interface VerifiedRollFrame {
+  header: RollFrameHeader;
+  cardDelta: Uint8Array;
+  table: Uint8Array;
+  psi: Uint8Array;
+}
+
 /**
  * Hybrid verify on the RECOMPUTED digest over the bytes exactly as carried (the header's raw bytes, never a
- * re-encoding of the parsed fields), with the PQ half required. False on any failure; never throws.
+ * re-encoding of the parsed fields), with the PQ half required. On success it returns the header and the card delta
+ * RE-PARSED from those signed bytes, so a caller has one source of truth and can't act on a field verify didn't
+ * cover. It also refuses (null) a header object that no longer encodes to the carried bytes. Null on any failure;
+ * never throws.
  */
-export async function verifyRollFrame(f: ParsedRollFrame, sender: RollFrameSenderKeys): Promise<boolean> {
+export async function verifyRollFrame(f: ParsedRollFrame, sender: RollFrameSenderKeys): Promise<VerifiedRollFrame | null> {
   const pq = f.signature.pq_signature;
-  if (typeof pq !== 'string' || pq.length === 0) return false;
-  if (!(sender.dsaPublic instanceof Uint8Array) || sender.dsaPublic.length === 0) return false;
+  if (typeof pq !== 'string' || pq.length === 0) return null;
+  if (!(sender.dsaPublic instanceof Uint8Array) || sender.dsaPublic.length === 0) return null;
   try {
+    const again = encodeHeader(f.header); // throws on a malformed object: caught, null
+    if (again.length !== f.headerBytes.length || again.some((b, i) => b !== f.headerBytes[i])) return null;
     const digest = rollFrameDigest(f.headerBytes, f.cardSection, f.table, f.psi);
-    return await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), f.signature, sender.classicalArmoredPub, sender.dsaPublic);
+    if (!(await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), f.signature, sender.classicalArmoredPub, sender.dsaPublic))) {
+      return null;
+    }
+    const header = parseHeader(f.headerBytes);
+    const cardDelta = parseCardSection(f.cardSection);
+    if (!header || !cardDelta) return null;
+    return { header, cardDelta, table: f.table.slice(), psi: f.psi.slice() };
   } catch {
-    return false;
+    return null;
   }
 }

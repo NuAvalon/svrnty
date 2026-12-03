@@ -20,15 +20,16 @@ import { mintFrameParty, headerFor, signerOf, recipientOf, openerOf, senderKeysO
 
 // --- KATs: scripts/roll-frame-kat.py ---
 const KAT = {
-  header_hex: '0100004e5d1111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001b61000012c0000010193333333333333333333333333333333333333333333333333333333333333333000000074444444444444444444444444444444444444444444444444444444444444444',
-  card_section_sha256: '50200bbf714dbd6e9446679a5195dda7e5a0b468e7411d8cec39405dafdbd839',
+  header_hex: '0100004e5d000000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001b5d000012c0000010193333333333333333333333333333333333333333333333333333333333333333000000074444444444444444444444444444444444444444444444444444444444444444',
+  card_section_sha256: '66adc35ad6ee02edc70cb67bf858c6cc0dce1080504b10b1f5d6a0d3a27a9e4a',
   card_section_prefix_hex: '000000187b22646973706c61795f6e616d65223a2253616c6c79227d00000000',
-  digest_hex: '42cae96f511a0649f5fecf20c1eead5298acf5c180560f5c94e6399c52fdc812',
-  digest_next_roll_hex: '52b704176b7f5c8d509ad4346fb1a77c7ee87ca15cdc6d4c57f7dd7381d58bd0',
-  digest_empty_card_hex: '0281fe49acab4e611a6311138c585d58cb7a2358f77f64a15955e0c83f76b9bf',
+  digest_hex: '2714142762fd8aa68991e0fb8cdad65f43cee8ad720d5ef13d7f244206835830',
+  digest_next_roll_hex: 'c89ec59dd0802db42fbe7545f9ecb73e2ef7f19ca4cc3935ea8da430665dc85d',
+  digest_pulled_forward_hex: '3e1ed23163618a63bf7020beea98cbc8eaa6cbe984c949332137a776f41b80dd',
+  digest_empty_card_hex: 'd16888ec40f2c98620f1173ecfff865866f8b8bb5dcae15807b032df51d6defa',
 };
-const katHeader = (roll: number): RollFrameHeader => ({
-  version: 1, roll, senderFp: '11'.repeat(32), recipientFp: '22'.repeat(32),
+const katHeader = (roll: number, rollSeq = 0): RollFrameHeader => ({
+  version: 1, roll, rollSeq, senderFp: '11'.repeat(32), recipientFp: '22'.repeat(32),
   pass: new Uint8Array(32).fill(0x33), passSeq: 7, mailboxId: '44'.repeat(32),
 });
 const katTable = Uint8Array.from({ length: TABLE_BYTES }, (_, i) => (i * 7) & 0xff);
@@ -38,7 +39,7 @@ const katCard = new TextEncoder().encode('{"display_name":"Sally"}');
 test('pin 18: the constants: 32,766 = 2 (mod 4), and the plaintext budget sums exactly', () => {
   assert.equal(ROLL_FRAME_BYTES, 32_766);
   assert.equal(ROLL_FRAME_BYTES % 4, 2);
-  assert.equal(HEADER_BYTES, 149);
+  assert.equal(HEADER_BYTES, 153);
   assert.equal(TABLE_BYTES, 150 * 32);
   assert.equal(PSI_SECTION_BYTES, 4_121);
   assert.equal(SIG_BUDGET, 4 + CLASSICAL_SIG_MAX + 4 + PQ_SIG_CHARS);
@@ -63,6 +64,7 @@ test('KAT: the digest over LP(domain) || LP(header) || LP(card) || LP(table) || 
   const card = encodeCardSection(katCard);
   assert.equal(bytesToHex(rollFrameDigest(encodeHeader(katHeader(20061)), card, katTable, katPsi)), KAT.digest_hex);
   assert.equal(bytesToHex(rollFrameDigest(encodeHeader(katHeader(20062)), card, katTable, katPsi)), KAT.digest_next_roll_hex);
+  assert.equal(bytesToHex(rollFrameDigest(encodeHeader(katHeader(20061, 1)), card, katTable, katPsi)), KAT.digest_pulled_forward_hex);
   assert.equal(
     bytesToHex(rollFrameDigest(encodeHeader(katHeader(20061)), encodeCardSection(new Uint8Array(0)), katTable, katPsi)),
     KAT.digest_empty_card_hex,
@@ -78,7 +80,7 @@ test('header: encode/parse round-trip, and strict parse refuses every malformed 
   const bad = (i: number, v: number) => { const c = b.slice(); c[i] = v; return c; };
   assert.equal(parseHeader(bad(0, 2)), null, 'version 2');
   assert.equal(parseHeader(bad(0, 0)), null, 'version 0');
-  for (const off of [69, 73, 77]) assert.equal(parseHeader(bad(off + 3, b[off + 3] ^ 1)), null, `section size at ${off}`);
+  for (const off of [73, 77, 81]) assert.equal(parseHeader(bad(off + 3, b[off + 3] ^ 1)), null, `section size at ${off}`);
 });
 
 test('header: encode refuses bad input (sender side fails loud)', () => {
@@ -89,6 +91,7 @@ test('header: encode refuses bad input (sender side fails loud)', () => {
   assert.throws(() => encodeHeader({ ...h, pass: new Uint8Array(31) }), /pass/);
   for (const roll of [-1, 1.5, 2 ** 32]) assert.throws(() => encodeHeader({ ...h, roll }), /roll/);
   for (const passSeq of [-1, 0.5, 2 ** 32]) assert.throws(() => encodeHeader({ ...h, passSeq }), /passSeq/);
+  for (const rollSeq of [-1, 0.5, 2 ** 32]) assert.throws(() => encodeHeader({ ...h, rollSeq }), /rollSeq/);
 });
 
 test('card section: the cap is strict at encode and at parse; the fill must be zeros', () => {
@@ -121,8 +124,13 @@ test('round trip: build -> open -> verify, and the sections come back as given',
   assert.deepEqual(f.cardDelta, katCard);
   assert.deepEqual(f.table, table);
   assert.deepEqual(f.psi, psi);
-  assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), true);
-  assert.equal(await verifyRollFrame(f, senderKeysOf(carol)), false, 'a different sender key does not verify');
+  const v = await verifyRollFrame(f, senderKeysOf(alice));
+  assert.ok(v);
+  assert.deepEqual(v.header, headerFor(alice, bob, 20061));
+  assert.deepEqual(v.cardDelta, katCard);
+  assert.deepEqual(v.table, table);
+  assert.deepEqual(v.psi, psi);
+  assert.equal(await verifyRollFrame(f, senderKeysOf(carol)), null, 'a different sender key does not verify');
 });
 
 test('pins 1+2: every built frame is EXACTLY ROLL_FRAME_BYTES: any card size, cover or real table/PSI, any roll', async () => {
@@ -218,20 +226,20 @@ test('pin 9: flip one byte in each signed section, re-sealed by a seal-holder: r
     target[which === 'card' ? 6 : target.length - 1] ^= 0x01;
     const f = await reopen(assemblePlaintext(p));
     assert.ok(f, `${which}: still parses`);
-    assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), false, `${which}: refused`);
+    assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), null, `${which}: refused`);
   }
 });
 
 test('pin 9: a header edit that stays well-formed (roll +1, pass seq, pass, mailbox) fails verify', async () => {
   const { parts } = await builtParts();
   const edits: Array<Partial<RollFrameHeader>> = [
-    { roll: parts.header.roll + 1 }, { passSeq: parts.header.passSeq + 1 },
+    { roll: parts.header.roll + 1 }, { rollSeq: parts.header.rollSeq + 1 }, { passSeq: parts.header.passSeq + 1 },
     { pass: parts.header.pass.map((b, i) => (i === 0 ? b ^ 1 : b)) }, { mailboxId: carol.hybrid.myFp },
   ];
   for (const e of edits) {
     const f = await reopen(assemblePlaintext({ ...parts, header: { ...parts.header, ...e } }));
     assert.ok(f);
-    assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), false, JSON.stringify(Object.keys(e)));
+    assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), null, JSON.stringify(Object.keys(e)));
   }
 });
 
@@ -245,7 +253,7 @@ test('pin 9: a signature byte flipped, the zero pad touched, or the sealed blob 
   const flippedPq = pq.slice(0, 100) + (pq[100] === 'A' ? 'B' : 'A') + pq.slice(101);
   const f2 = await reopen(assemblePlaintext({ ...parts, signature: { ...parts.signature, pq_signature: flippedPq } }));
   assert.ok(f2);
-  assert.equal(await verifyRollFrame(f2, senderKeysOf(alice)), false, 'PQ leg');
+  assert.equal(await verifyRollFrame(f2, senderKeysOf(alice)), null, 'PQ leg');
   const padTouched = pt.slice();
   padTouched[PLAINTEXT_BYTES - 1] = 1;
   assert.equal(await reopen(padTouched), null, 'pad must be zeros');
@@ -254,17 +262,21 @@ test('pin 9: a signature byte flipped, the zero pad touched, or the sealed blob 
   assert.equal(await openRollFrame(touched, openerOf(bob)), null, 'AEAD');
 });
 
-test('verify digests the header bytes AS CARRIED, not a re-encoding of the parsed fields', async () => {
+test('verify digests the header bytes AS CARRIED, and refuses a header object that does not match them', async () => {
   const { parts } = await builtParts();
   const keys = senderKeysOf(alice);
-  assert.equal(await verifyRollFrame(parts, keys), true, 'control');
-  // The parsed object is changed but the carried bytes are not: still verifies (the object is not what is signed).
-  assert.equal(await verifyRollFrame({ ...parts, header: { ...parts.header, roll: parts.header.roll + 1 } }, keys), true);
+  assert.ok(await verifyRollFrame(parts, keys), 'control');
+  // The parsed object no longer matches the carried (signed) bytes: refused, so a caller can never act on unsigned
+  // header values while verify says true.
+  for (const e of [{ roll: parts.header.roll + 1 }, { rollSeq: parts.header.rollSeq + 1 }, { senderFp: carol.fingerprint }, { passSeq: 0 }]) {
+    assert.equal(await verifyRollFrame({ ...parts, header: { ...parts.header, ...e } }, keys), null, JSON.stringify(Object.keys(e)));
+  }
+  assert.equal(await verifyRollFrame({ ...parts, header: { ...parts.header, senderFp: 'NOT-HEX' } }, keys), null, 'malformed object');
   // The carried bytes are changed but the object is not: refused.
   const hb = parts.headerBytes.slice();
   hb[2] ^= 1;
-  assert.equal(await verifyRollFrame({ ...parts, headerBytes: hb }, keys), false);
-  assert.equal(await verifyRollFrame({ ...parts, headerBytes: parts.headerBytes.subarray(1) }, keys), false, 'wrong length');
+  assert.equal(await verifyRollFrame({ ...parts, headerBytes: hb }, keys), null);
+  assert.equal(await verifyRollFrame({ ...parts, headerBytes: parts.headerBytes.subarray(1) }, keys), null, 'wrong length');
 });
 
 test('signature budget guard: the armored classical leg stays well under CLASSICAL_SIG_MAX, with no armor header lines', async () => {
@@ -306,8 +318,8 @@ test('pin 11: PQ half required: a classical-only signature is refused at parse, 
     bytesToHex(rollFrameDigest(encodeHeader(parts.header), parts.cardSection, parts.table, parts.psi)),
     classicalOnly, alice.publicKeyArmored), true);
   assert.throws(() => assemblePlaintext({ ...parts, signature: classicalOnly }), /PQ/);
-  assert.equal(await verifyRollFrame({ ...parts, signature: classicalOnly }, senderKeysOf(alice)), false);
-  assert.equal(await verifyRollFrame(parts, { ...senderKeysOf(alice), dsaPublic: undefined as unknown as Uint8Array }), false, 'no held PQ key');
+  assert.equal(await verifyRollFrame({ ...parts, signature: classicalOnly }, senderKeysOf(alice)), null);
+  assert.equal(await verifyRollFrame(parts, { ...senderKeysOf(alice), dsaPublic: undefined as unknown as Uint8Array }), null, 'no held PQ key');
 });
 
 test('pin 12: a valid signature over the PREVIOUS roll\'s digest, with this roll\'s sections, is refused', async () => {
@@ -316,7 +328,7 @@ test('pin 12: a valid signature over the PREVIOUS roll\'s digest, with this roll
   const sigPrev = await signWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(prevDigest), alice.privateKeyArmored, alice.passphrase, alice.pqSigSecretKey);
   const f = await reopen(assemblePlaintext({ ...parts, signature: sigPrev }));
   assert.ok(f);
-  assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), false);
+  assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), null);
 });
 
 test('pin 13: domain separation: a roll-frame signature never verifies as a contact update, nor the reverse', async () => {
@@ -327,7 +339,7 @@ test('pin 13: domain separation: a roll-frame signature never verifies as a cont
   const cu = await signWithEnvelope(DOMAIN_CONTACT_UPDATE, hex, alice.privateKeyArmored, alice.passphrase, alice.pqSigSecretKey);
   const f = await reopen(assemblePlaintext({ ...parts, signature: cu }));
   assert.ok(f);
-  assert.equal(await verifyRollFrame(f, keys), false);
+  assert.equal(await verifyRollFrame(f, keys), null);
   assert.notEqual(DOMAIN_ROLL_FRAME, DOMAIN_CONTACT_UPDATE);
 });
 
