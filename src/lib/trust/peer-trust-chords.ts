@@ -266,6 +266,10 @@ export interface TrustLayerSource {
   readonly lit: readonly LitLine[];
 }
 
+/** The shape readTrustLines returns (the identity store's sealed-read result), spelled out here so this pure module
+ *  imports nothing from the store's restore layer. */
+export type TrustLinesRead = { state: 'ok'; value: readonly LitLine[] } | { state: 'absent' } | { state: 'unreadable' };
+
 /**
  * The only way callers build a source: from a readTrustLines result, made now,
  * with the CURRENT admitted-and-unblocked sender set. Never a kept LitLine array.
@@ -273,10 +277,6 @@ export interface TrustLayerSource {
  * read as 'unreadable') or no read at all gives an EMPTY trust layer, so a broken
  * store can never re-admit a withdrawn line through the old source.
  */
-/** The shape readTrustLines returns (the identity store's sealed-read result), spelled out here so this pure module
- *  imports nothing from the store's restore layer. */
-export type TrustLinesRead = { state: 'ok'; value: readonly LitLine[] } | { state: 'absent' } | { state: 'unreadable' };
-
 export function trustLayerSource(read?: TrustLinesRead): TrustLayerSource {
   const live = isTrustLinesLive();
   return { live, lit: live && read?.state === 'ok' ? read.value : [] };
