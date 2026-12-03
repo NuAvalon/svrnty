@@ -42,6 +42,7 @@ import {
   rememberLayout,
 } from '@/lib/trust/layout-memory';
 import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
+import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';

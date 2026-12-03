@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { lockSession, setActiveFingerprint } from '@/lib/identity/client-store';
+import './layout-memory-lock';
 import {
   applyLayoutMemory,
   clearSessionLayouts,
@@ -125,8 +126,11 @@ test('live: the session layout is forgotten on lock and logout (lockSession) and
   rememberLayout(OWNER, drawn, bonds, 'g', true);
   try { await setActiveFingerprint(OTHER_OWNER); } catch { /* the write needs IndexedDB; the hook fires first */ }
   assert.equal(recallLayout(OWNER, bonds, 'g', true).memory.size, 0, 'switched: the old owner\'s layout is gone');
-  const src = readFileSync(join(process.cwd(), 'src/lib/trust/layout-memory.ts'), 'utf8');
-  assert.match(src, /^onSessionLock\(clearSessionLayouts\);$/m, 'registered once, at module load');
+  const root = process.cwd();
+  const lock = readFileSync(join(root, 'src/lib/trust/layout-memory-lock.ts'), 'utf8');
+  assert.equal((lock.match(/^onSessionLock\(clearSessionLayouts\);$/gm) ?? []).length, 1, 'registered once, at module load');
+  assert.match(readFileSync(join(root, 'src/components/TrustMap.tsx'), 'utf8'), /^import '@\/lib\/trust\/layout-memory-lock';/m, 'the trust map loads it');
+  assert.doesNotMatch(readFileSync(join(root, 'src/lib/trust/layout-memory.ts'), 'utf8'), /client-store|onSessionLock\(/, 'layout-memory stays pure');
 });
 
 test('bondPartners and forgetChangedNodes: order- and case-independent; a self bond is ignored', () => {
