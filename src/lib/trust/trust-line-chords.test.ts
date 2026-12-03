@@ -167,5 +167,5 @@ test('[static] the switch is in one place: only peer-trust-chords reads the flag
   assert.equal((chords.match(/witnessedPeerTrustChords\(contacts, globals\)/g) ?? []).length, 1, 'called once, inside the switch');
   assert.match(chords, /source\.live \? trustLineChords\(source\.lit, contacts\) : witnessedPeerTrustChords\(contacts, globals\)/);
   assert.match(chords, /const live = isTrustLinesLive\(\);\n  return \{ live, lit:/, 'the source reads the flag (equivalent while it is dark, so pinned here)');
-  assert.match(chords, /export function trustLayerSource\(read\?: SealedRead<LitLine\[\]>\): TrustLayerSource/, 'built only from a read result, never a LitLine array');
+  assert.match(chords, /export function trustLayerSource\(read\?: TrustLinesRead\): TrustLayerSource/, 'built only from a read result, never a LitLine array');
 });

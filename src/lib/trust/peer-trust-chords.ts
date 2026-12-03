@@ -50,7 +50,6 @@
 import type { TrustEdge } from '@/lib/trust/types';
 import { admitContact } from '@/lib/trust/admit-contact';
 import type { LitLine } from '@/lib/trust/trust-line-matcher';
-import type { SealedRead } from '@/lib/trust/suppression-restore';
 import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
 
 export type WitnessedPeerChord = {
@@ -274,7 +273,11 @@ export interface TrustLayerSource {
  * read as 'unreadable') or no read at all gives an EMPTY trust layer, so a broken
  * store can never re-admit a withdrawn line through the old source.
  */
-export function trustLayerSource(read?: SealedRead<LitLine[]>): TrustLayerSource {
+/** The shape readTrustLines returns (the identity store's sealed-read result), spelled out here so this pure module
+ *  imports nothing from the store's restore layer. */
+export type TrustLinesRead = { state: 'ok'; value: readonly LitLine[] } | { state: 'absent' } | { state: 'unreadable' };
+
+export function trustLayerSource(read?: TrustLinesRead): TrustLayerSource {
   const live = isTrustLinesLive();
   return { live, lit: live && read?.state === 'ok' ? read.value : [] };
 }
