@@ -201,6 +201,20 @@ test('an unreadable row: accept writes nothing and says so; reset (unlocked) del
   assert.deepEqual(await lines(o), ['1-5@0']);
 });
 
+test('a lock that lands while a reset awaits the database never deletes a GOOD row (the decode reads it as unreadable only because the session locked)', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  assert.equal(await acceptTrustLineTable(o, bob, table(o, bob, R, [sally]), R), 'accepted');
+  const good = JSON.stringify(await tablesRow(o));
+  const pending = resetTrustLineTables(o, R); // passes the first lock check synchronously
+  lockSession(); // the session locks while the reset awaits the database
+  const out = await pending;
+  await initSessionKey(PASS);
+  assert.equal(out, 'locked');
+  assert.equal(JSON.stringify(await tablesRow(o)), good, 'the row is untouched');
+  assert.equal((await _readTrustLineTablesForTests(o)).state, 'ok', 'and still readable');
+});
+
 test('reset never touches a readable or absent row, nor any owner record', async () => {
   await initSessionKey(PASS);
   const o = owner();
