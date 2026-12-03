@@ -101,6 +101,10 @@ jobs:
       # undetectability claim ships.
       - name: Keystone crypto guards — K2/K3 §8 silence invariant (distress + cover cadence, uniform frame, blinded consent-delta) — BLOCKING
         run: npx --no-install tsx --test src/lib/crypto/distress-mark.test.ts src/lib/crypto/distress-cadence.test.ts src/lib/crypto/uniform-frame.test.ts src/lib/crypto/consent-delta.test.ts
+      # Every roll frame seals to exactly ROLL_FRAME_BYTES, and a frame is accepted only with a hybrid (PQ
+      # required) signature over the recomputed digest, addressed to me. KATs from scripts/roll-frame-kat.py.
+      - name: Roll frame codec — fixed size, strict parse, digest signature (PQ required) — BLOCKING
+        run: npx --no-install tsx --test src/lib/sync/roll-frame/roll-frame.test.ts
 
   # Playwright e2e against `next dev` — the standing verification path for the demo-critical
   # React flows (contact import, the trust ceremony) that can't be checked in-container otherwise
