@@ -29,6 +29,13 @@ type SessionLayout = { nodes: Map<string, StoredNodePos>; topology: string; glas
 /** This session's layouts and ignited stars, per owner. Never written anywhere; cleared by clearSessionLayouts. */
 const sessionLayouts = new Map<string, SessionLayout>();
 const sessionIgnited = new Map<string, Set<string>>();
+/** Moved by every clear (lock, logout, identity switch). A save scheduled before a clear and run after it is dropped. */
+let sessionEpoch = 0;
+
+/** The current session epoch. Capture it when scheduling a delayed save and pass it to that save. */
+export function sessionLayoutEpoch(): number {
+  return sessionEpoch;
+}
 
 function ownerKey(ownerFingerprint: string): string {
   return ownerFingerprint.toLowerCase();
@@ -75,14 +82,16 @@ export function loadLayoutMemory(ownerFingerprint: string): LayoutMemoryPayload 
   return { nodes: new Map(s.nodes), topology: s.topology, glass: s.glass };
 }
 
-/** Keep the layout just drawn, in this session's memory only. */
+/** Keep the layout just drawn, in this session's memory only. `epoch`: the sessionLayoutEpoch() captured when the save was
+ *  scheduled; a lock since then drops the save. */
 export function saveLayoutMemory(
   ownerFingerprint: string,
   nodes: StoredNodePos[],
   topology = '',
   glass = '',
+  epoch?: number,
 ): void {
-  if (!ownerFingerprint) return;
+  if (!ownerFingerprint || (epoch !== undefined && epoch !== sessionEpoch)) return;
   const slim = new Map<string, StoredNodePos>();
   for (const n of nodes) {
     if (n.id && Number.isFinite(n.x) && Number.isFinite(n.y)) slim.set(n.id, { id: n.id, x: n.x, y: n.y });
@@ -96,13 +105,14 @@ export function loadIgnited(ownerFingerprint: string): Set<string> {
   return new Set(sessionIgnited.get(ownerKey(ownerFingerprint)) ?? []);
 }
 
-export function saveIgnited(ownerFingerprint: string, ids: Iterable<string>): void {
-  if (!ownerFingerprint) return;
+export function saveIgnited(ownerFingerprint: string, ids: Iterable<string>, epoch?: number): void {
+  if (!ownerFingerprint || (epoch !== undefined && epoch !== sessionEpoch)) return;
   sessionIgnited.set(ownerKey(ownerFingerprint), new Set([...ids].filter((x) => typeof x === 'string')));
 }
 
 /** Forget every session layout and ignited set, for every owner (the session-lock hook, layout-memory-lock.ts). */
 export function clearSessionLayouts(): void {
+  sessionEpoch++;
   sessionLayouts.clear();
   sessionIgnited.clear();
 }

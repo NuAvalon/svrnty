@@ -43,6 +43,7 @@ import {
   mutualTopologySignature,
   saveIgnited,
   saveLayoutMemory,
+  sessionLayoutEpoch,
 } from '@/lib/trust/layout-memory';
 import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
@@ -358,6 +359,7 @@ export function TrustMap({
       .filter(Boolean);
     const fresh = current.filter((id) => !known.has(id));
     if (fresh.length === 0) return;
+    const epoch = sessionLayoutEpoch();
     setIgniteIds((prev) => {
       const next = new Set(prev);
       for (const id of fresh) next.add(id);
@@ -366,7 +368,7 @@ export function TrustMap({
     const t = window.setTimeout(() => {
       const settled = loadIgnited(ownerFingerprint);
       for (const id of current) settled.add(id);
-      saveIgnited(ownerFingerprint, settled);
+      saveIgnited(ownerFingerprint, settled, epoch);
       setIgniteIds(new Set());
     }, IGNITE_MS);
     return () => window.clearTimeout(t);
@@ -437,12 +439,14 @@ export function TrustMap({
 
   useEffect(() => {
     if (!ownerFingerprint || layout.nodes.length === 0) return;
+    const epoch = sessionLayoutEpoch(); // a lock before the timer fires drops this save
     const t = window.setTimeout(() => {
       saveLayoutMemory(
         ownerFingerprint,
         layout.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })),
         layout.topology,
         layout.glass,
+        epoch,
       );
     }, 400);
     return () => window.clearTimeout(t);

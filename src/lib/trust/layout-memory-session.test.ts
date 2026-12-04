@@ -16,6 +16,7 @@ import {
   mutualTopologySignature,
   saveIgnited,
   saveLayoutMemory,
+  sessionLayoutEpoch,
   type StoredNodePos,
 } from './layout-memory';
 import { TRUST_MAP_LAYOUT_PREFIX } from './layout-purge';
@@ -101,6 +102,35 @@ test('lock and logout (lockSession) and an identity switch forget every layout a
   saveIgnited(OWNER, [A]);
   try { await setActiveFingerprint(OTHER_OWNER); } catch { /* the write needs IndexedDB; the hook fires first */ }
   assert.deepEqual([loadLayoutMemory(OWNER).nodes.size, loadIgnited(OWNER).size], [0, 0], 'switched: the old owner\'s memory is gone');
+});
+
+test('NEG: a save scheduled before a lock and run after it is dropped (layout and ignited); a save in the same session lands', () => {
+  // The map saves on timers (+400 ms layout, +IGNITE_MS stars). If the map stays mounted across a lock, a timer that fires
+  // after the clear must not write the layout back. Each timer carries the epoch it was scheduled in.
+  const before = sessionLayoutEpoch();
+  lockSession();
+  saveLayoutMemory(OWNER, drawn, topo, 'g', before);
+  saveIgnited(OWNER, [A], before);
+  assert.deepEqual([loadLayoutMemory(OWNER).nodes.size, loadIgnited(OWNER).size], [0, 0], 'stale epoch: dropped');
+  const now = sessionLayoutEpoch();
+  assert.notEqual(now, before, 'the lock moved the epoch');
+  saveLayoutMemory(OWNER, drawn, topo, 'g', now);
+  saveIgnited(OWNER, [A], now);
+  assert.deepEqual([loadLayoutMemory(OWNER).nodes.size, loadIgnited(OWNER).size], [2, 1], 'control: current epoch lands');
+  clearSessionLayouts();
+  assert.deepEqual([loadLayoutMemory(OWNER).nodes.size, loadIgnited(OWNER).size], [0, 0]);
+  saveLayoutMemory(OWNER, drawn, topo, 'g', now);
+  assert.equal(loadLayoutMemory(OWNER).nodes.size, 0, 'clearSessionLayouts itself moves the epoch');
+});
+
+test('[static] both timer saves in the trust map capture the epoch when scheduled and pass it', () => {
+  const src = readFileSync(join(process.cwd(), 'src/components/TrustMap.tsx'), 'utf8');
+  const calls = src.match(/save(?:LayoutMemory|Ignited)\([^;]*?\);/g) ?? [];
+  const timed = calls.filter((c) => !/^saveIgnited\(owner, s\)/.test(c));
+  assert.equal(timed.length, 2, timed.join('\n'));
+  for (const c of timed) assert.match(c, /,\s*epoch,?\s*\);$/, c);
+  assert.equal((src.match(/const epoch = sessionLayoutEpoch\(\);/g) ?? []).length, 2, 'captured once per effect, outside the timer');
+  assert.doesNotMatch(src, /setTimeout\(\(\) => \{\s*const epoch/, 'never captured inside the timer');
 });
 
 test('[static] the lock module registers once; the trust map loads it; layout-memory stays pure and touches no storage but the purge', () => {
