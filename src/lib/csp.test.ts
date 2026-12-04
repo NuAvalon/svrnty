@@ -150,9 +150,11 @@ test('the matcher still keeps relay bodies out of middleware and still covers pa
 
 test('every inline script in the root layout carries the nonce', () => {
   const src = fs.readFileSync(path.join(ROOT, 'app/layout.tsx'), 'utf8');
-  assert.equal((src.match(/<script\b/g) ?? []).length, 3);
+  // 4 = appearance, legacy chat keys removal, trust map layout removal (head) + service worker (body). A new inline script
+  // raises this pin on purpose, so its nonce gets read in review.
+  assert.equal((src.match(/<script\b/g) ?? []).length, 4);
   const tags = src.match(/<script\b[^>]*?dangerouslySetInnerHTML/g) ?? [];
-  assert.equal(tags.length, 3);
+  assert.equal(tags.length, 4);
   for (const t of tags) assert.match(t, /nonce=\{nonce\}/, t);
 });
 

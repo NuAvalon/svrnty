@@ -1,12 +1,18 @@
 /**
- * Persist Trust Map node positions so neighborhoods feel like *your* map.
+ * Remember Trust Map node positions so neighborhoods feel like *your* map.
  * Pure UI — no trust semantics. Soft-merge with fresh layout on load.
  *
  * When witnessed mutual topology OR glass state (known → verified → trusted)
  * changes, blend softens so density / gravity can rearrange the lattice.
+ *
+ * SESSION MEMORY ONLY (#1080). A layout names every contact, which of them are linked (closeness alone encodes that) and my
+ * known / verified / trusted state per contact, while the contact book itself is sealed. So nothing here is written to the
+ * device: the layout lives in this module's memory, is forgotten on lock, logout and identity switch (layout-memory-lock.ts),
+ * and any copy an older version saved is deleted on every page load (layout-purge.ts, run by the root layout). The cost is a
+ * fresh layout on each app open.
  */
 
-const PREFIX = 'svrnty.trust-map.layout.v1:';
+import { purgeStoredLayouts } from './layout-purge';
 
 export type StoredNodePos = { id: string; x: number; y: number };
 
@@ -18,8 +24,14 @@ export type LayoutMemoryPayload = {
   glass: string;
 };
 
-function key(ownerFingerprint: string): string {
-  return `${PREFIX}${ownerFingerprint.toLowerCase()}`;
+type SessionLayout = { nodes: Map<string, StoredNodePos>; topology: string; glass: string };
+
+/** This session's layouts and ignited stars, per owner. Never written anywhere; cleared by clearSessionLayouts. */
+const sessionLayouts = new Map<string, SessionLayout>();
+const sessionIgnited = new Map<string, Set<string>>();
+
+function ownerKey(ownerFingerprint: string): string {
+  return ownerFingerprint.toLowerCase();
 }
 
 /** Stable fingerprint of witnessed mutual chords (order-independent). */
@@ -56,50 +68,43 @@ export function glassStateSignature(
 }
 
 export function loadLayoutMemory(ownerFingerprint: string): LayoutMemoryPayload {
-  const empty = { nodes: new Map<string, StoredNodePos>(), topology: '', glass: '' };
-  if (typeof localStorage === 'undefined' || !ownerFingerprint) {
-    return empty;
-  }
-  try {
-    const raw = localStorage.getItem(key(ownerFingerprint));
-    if (!raw) return empty;
-    const parsed = JSON.parse(raw) as
-      | StoredNodePos[]
-      | { nodes?: StoredNodePos[]; topology?: string; glass?: string };
-    const list = Array.isArray(parsed) ? parsed : parsed?.nodes;
-    const topology =
-      !Array.isArray(parsed) && typeof parsed?.topology === 'string'
-        ? parsed.topology
-        : '';
-    const glass =
-      !Array.isArray(parsed) && typeof parsed?.glass === 'string' ? parsed.glass : '';
-    if (!Array.isArray(list)) return { nodes: empty.nodes, topology, glass };
-    const nodes = new Map<string, StoredNodePos>();
-    for (const p of list) {
-      if (p && typeof p.id === 'string' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-        nodes.set(p.id, p);
-      }
-    }
-    return { nodes, topology, glass };
-  } catch {
-    return empty;
-  }
+  // Belt and braces: the root layout's boot script already deleted any saved copy on this page load.
+  purgeStoredLayouts();
+  const s = ownerFingerprint ? sessionLayouts.get(ownerKey(ownerFingerprint)) : undefined;
+  if (!s) return { nodes: new Map<string, StoredNodePos>(), topology: '', glass: '' };
+  return { nodes: new Map(s.nodes), topology: s.topology, glass: s.glass };
 }
 
+/** Keep the layout just drawn, in this session's memory only. */
 export function saveLayoutMemory(
   ownerFingerprint: string,
   nodes: StoredNodePos[],
   topology = '',
   glass = '',
 ): void {
-  if (typeof localStorage === 'undefined' || !ownerFingerprint) return;
-  const slim = nodes
-    .filter((n) => n.id && Number.isFinite(n.x) && Number.isFinite(n.y))
-    .map((n) => ({ id: n.id, x: n.x, y: n.y }));
-  localStorage.setItem(
-    key(ownerFingerprint),
-    JSON.stringify({ nodes: slim, topology, glass }),
-  );
+  if (!ownerFingerprint) return;
+  const slim = new Map<string, StoredNodePos>();
+  for (const n of nodes) {
+    if (n.id && Number.isFinite(n.x) && Number.isFinite(n.y)) slim.set(n.id, { id: n.id, x: n.x, y: n.y });
+  }
+  sessionLayouts.set(ownerKey(ownerFingerprint), { nodes: slim, topology, glass });
+}
+
+/** Stars already ignited for this owner in this session (the first-appearance animation runs once per session). */
+export function loadIgnited(ownerFingerprint: string): Set<string> {
+  if (!ownerFingerprint) return new Set();
+  return new Set(sessionIgnited.get(ownerKey(ownerFingerprint)) ?? []);
+}
+
+export function saveIgnited(ownerFingerprint: string, ids: Iterable<string>): void {
+  if (!ownerFingerprint) return;
+  sessionIgnited.set(ownerKey(ownerFingerprint), new Set([...ids].filter((x) => typeof x === 'string')));
+}
+
+/** Forget every session layout and ignited set, for every owner (the session-lock hook, layout-memory-lock.ts). */
+export function clearSessionLayouts(): void {
+  sessionLayouts.clear();
+  sessionIgnited.clear();
 }
 
 /**

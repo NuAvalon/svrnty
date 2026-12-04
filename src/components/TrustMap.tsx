@@ -38,10 +38,13 @@ import { offsetSpokePair } from '@/components/trust/trust-spoke-paint';
 import {
   applyLayoutMemory,
   glassStateSignature,
+  loadIgnited,
   loadLayoutMemory,
   mutualTopologySignature,
+  saveIgnited,
   saveLayoutMemory,
 } from '@/lib/trust/layout-memory';
+import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';
@@ -164,28 +167,7 @@ function visualOf(edge: EdgeExtras | null | undefined, verified: boolean): Trust
 function glassLane(edge: EdgeExtras | null | undefined, verified: boolean, decayed: boolean): GlassLane {
   return trustVisualLane(visualOf(edge, verified), decayed);
 }
-const IGNITE_STORE = 'svrnty.galaxy.ignited.v1';
-
-function loadIgnited(owner: string): Set<string> {
-  if (typeof sessionStorage === 'undefined' || !owner) return new Set();
-  try {
-    const raw = sessionStorage.getItem(`${IGNITE_STORE}:${owner}`);
-    const arr = JSON.parse(raw || '[]');
-    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function saveIgnited(owner: string, ids: Set<string>) {
-  if (typeof sessionStorage === 'undefined' || !owner) return;
-  try {
-    sessionStorage.setItem(`${IGNITE_STORE}:${owner}`, JSON.stringify([...ids]));
-  } catch {
-    /* quota */
-  }
-}
-
+// Ignited stars live in session memory only (layout-memory.ts, #1080): they are contact fingerprints.
 function forgetIgnited(owner: string, fp: string) {
   const s = loadIgnited(owner);
   if (!s.delete(fp)) return;
