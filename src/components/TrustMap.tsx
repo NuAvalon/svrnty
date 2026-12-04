@@ -12,6 +12,7 @@
 "use client";
 
 import React, { useMemo, useState, useCallback, useEffect, useRef } from 'react';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { Maximize2, Minimize2, Search, ZoomIn, ZoomOut, RotateCw } from 'lucide-react';
 import { useGraphViewport } from '@/lib/trust/use-graph-viewport';
 import { boundsOf, hitTestNodes } from '@/lib/trust/graph-camera';
@@ -235,6 +236,7 @@ export function TrustMap({
   onOpenNote,
   focusFingerprint,
 }: TrustMapProps) {
+  useOwnerDataVersion(); // #1081: the sealed method history lands after unlock; the history panel reads it in render
   const [fullscreen, setFullscreen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const {

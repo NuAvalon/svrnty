@@ -7,10 +7,14 @@ import React, { useMemo, useState } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   type MethodRevision,
+  forgetRecipients,
   latestRevision,
+  METHOD_HISTORY_ROW,
   requestRestorePrevious,
   summarizeRevision,
 } from './method-history';
+import { OWNER_DATA_COPY, refusedSaveLine } from './owner-data-copy';
+import { readOwnerRow } from '@/lib/identity/owner-data';
 
 export function MethodHistoryPanel({
   ownerFingerprint,
@@ -28,6 +32,19 @@ export function MethodHistoryPanel({
 }) {
   const [status, setStatus] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmForgetId, setConfirmForgetId] = useState<string | null>(null);
+
+  // #1081 "Forget who I told": one sealed write empties that revision's recipient list. Nothing is sent.
+  const forget = (revisionId: string) => {
+    setConfirmForgetId(null);
+    if (forgetRecipients(ownerFingerprint, revisionId)) {
+      setStatus(OWNER_DATA_COPY.forgotten);
+      onHistoryChange?.();
+    } else {
+      // Refused (the history is not open here): nothing was written; say why.
+      setStatus(refusedSaveLine(readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state));
+    }
+  };
 
   const ordered = useMemo(
     () => [...revisions].sort((a, b) => b.localVersion - a.localVersion),
@@ -143,10 +160,44 @@ export function MethodHistoryPanel({
               )}
               <div style={{ marginTop: 6, fontSize: 10, color: E.dim }}>
                 {new Date(r.created_at).toLocaleString()}
-                {r.recipientFingerprints.length > 0
-                  ? ` · notify ${r.recipientFingerprints.length}`
-                  : ' · no audience'}
+                {r.recipientsForgotten
+                  ? ` · ${OWNER_DATA_COPY.forgotten}`
+                  : r.recipientFingerprints.length > 0
+                    ? ` · ${OWNER_DATA_COPY.told(r.recipientFingerprints.length)}`
+                    : null /* nobody told: nothing is said (never "told 0 people") */}
               </div>
+              {!r.recipientsForgotten && r.recipientFingerprints.length > 0 && confirmForgetId !== r.id && (
+                <button
+                  type="button"
+                  data-testid="forget-who-i-told"
+                  onClick={() => setConfirmForgetId(r.id)}
+                  style={{ marginTop: 6, fontSize: 11, padding: 0, border: 'none', background: 'none', color: E.muted, textDecoration: 'underline', cursor: 'pointer' }}
+                >
+                  {OWNER_DATA_COPY.forgetAction}
+                </button>
+              )}
+              {confirmForgetId === r.id && (
+                <div role="alertdialog" aria-label={OWNER_DATA_COPY.forgetAction} style={{ marginTop: 6, fontSize: 11, color: E.text, lineHeight: 1.4 }}>
+                  <p style={{ margin: '0 0 6px' }}>{OWNER_DATA_COPY.forgetConfirm}</p>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      data-testid="forget-who-i-told-confirm"
+                      onClick={() => forget(r.id)}
+                      style={{ fontSize: 11, padding: '4px 10px', borderRadius: 6, border: `1px solid ${E.borderLit}`, background: 'transparent', color: E.accent, cursor: 'pointer' }}
+                    >
+                      {OWNER_DATA_COPY.forgetAction}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmForgetId(null)}
+                      style={{ fontSize: 11, padding: '4px 10px', borderRadius: 6, border: `1px solid ${E.border}`, background: 'transparent', color: E.muted, cursor: 'pointer' }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
               {(r.previousValue !== undefined || i < ordered.length - 1) && (
                 <button
                   type="button"
