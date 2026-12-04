@@ -4,7 +4,7 @@
 
 // C2 / Invariant-1: the ONE crypto import this storage layer takes —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact.
-import { fingerprintMatchesKey } from './fingerprint';
+import { fingerprintMatchesKey, normalizeFingerprintHex } from './fingerprint';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -1834,15 +1834,28 @@ const OWNER_DATA_ROWS: Record<OwnerDataRow, { recordId: string; settingKey: (own
 };
 
 /** Read one of the owner's own records: ok / absent / unreadable (locked, a decrypt or tag failure, or a value `parse` refuses). Unreadable is never absent. */
+/**
+ * The ONE form of the owner used for these three rows (setting key, authenticated data, proof check): lower-case hex, as identity fingerprints are minted. Callers have
+ * passed the fingerprint in different spellings (the old history keys used it raw), so every spelling of one owner must reach one row: never two half-rows that cannot
+ * open as each other.
+ */
+export function ownerDataOwner(ownerFingerprint: string): string {
+  return normalizeFingerprintHex(ownerFingerprint);
+}
+
 export function readOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null): Promise<SealedRead<T>> {
   const r = OWNER_DATA_ROWS[row];
-  return readSealed(ownerFingerprint, r.settingKey(ownerFingerprint), r.recordId, parse);
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) return Promise.resolve({ state: 'unreadable' } as SealedRead<T>);
+  return readSealed(owner, r.settingKey(owner), r.recordId, parse);
 }
 
 /** The atomic read-modify-write over one of the owner's own records (updateSealed: a lost comparison decides again on the newer row; an unreadable row is never overwritten). */
 export function updateOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null, stillCurrent: () => boolean): Update<T> {
   const r = OWNER_DATA_ROWS[row];
-  return updateSealed<T>(ownerFingerprint, r.settingKey(ownerFingerprint), r.recordId, parse, (value) => r.seal(ownerFingerprint, value, stillCurrent));
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) throw new Error('owner data: no owner');
+  return updateSealed<T>(owner, r.settingKey(owner), r.recordId, parse, (value) => r.seal(owner, value, stillCurrent));
 }
 
 /**
@@ -1851,10 +1864,17 @@ export function updateOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRo
  * open it later, and the plaintext it replaced would be gone. Reads only; false on any error.
  */
 export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<boolean> {
-  if (!_sessionKey || !ownerFingerprint) return false;
-  if (_unlockVerifiedOwners.has(ownerFingerprint)) return true;
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!_sessionKey || !owner) return false;
+  // The same answer for every spelling of one owner: checked under the canonical form, and under the form given when it differs (a key record stored under an older
+  // spelling). Either way it is a record of THIS owner that must open under the session key.
+  const forms = owner === ownerFingerprint ? [owner] : [owner, ownerFingerprint];
+  if (forms.some((f) => _unlockVerifiedOwners.has(f))) return true;
   try {
-    return await sessionVerifiesOwner(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
+    for (const f of forms) {
+      if (await sessionVerifiesOwner(f, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', f))) return true;
+    }
+    return false;
   } catch {
     return false;
   }

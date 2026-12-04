@@ -14,6 +14,8 @@
 //  - M8 remove by enumeration: the plaintext is found by walking localStorage for every key named exactly <prefix> + this owner's id, the id compared case-insensitively
 //    (never a prefix match on the id: a longer id is another owner). No sealed row yet: every spelling found is moved in (unioned where the row can union, e.g. history by
 //    revision id; a row that cannot union two different values is not migrated at all and reads 'unreadable', so nothing is lost). Sealed row present: M2, every spelling removed.
+//  - ONE OWNER FORM: every entry point turns the owner into its canonical form (ownerDataOwner: lower-case hex) first, so every spelling a caller passes reaches one
+//    slot and one sealed row (two spellings would otherwise be two half-rows that cannot open as each other).
 //  - M9 the session must prove it opens this owner (sessionMayWriteOwner) before anything is written or removed: a key that cannot open the owner's records never seals their data.
 //  - Migration, per owner and per row, on the first load after unlock: sealed write, reread ok, THEN removeItem of every key collected for that row. A crash between leaves the
 //    plaintext for one more unlock, never a loss. Other owners' keys are never touched.
@@ -22,6 +24,7 @@
 import {
   isSessionUnlocked,
   onSessionLock,
+  ownerDataOwner,
   readOwnerDataRow,
   sessionGeneration,
   sessionMayWriteOwner,
@@ -154,7 +157,8 @@ function settle(owner: string, row: OwnerDataRow, s: Slot, state: OwnerRowState,
  * Load one row for one owner (once per session; a second call while it runs or after it landed does nothing). Resolves when the row has settled or the load went stale.
  * Never throws.
  */
-export async function loadOwnerRow<T>(spec: OwnerRowSpec<T>, owner: string): Promise<void> {
+export async function loadOwnerRow<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string): Promise<void> {
+  const owner = ownerDataOwner(ownerFingerprint);
   if (!owner || !isSessionUnlocked()) return;
   const existing = currentSlot(owner, spec.row);
   if (existing && (existing.loading || existing.state !== 'not-loaded')) {
@@ -216,7 +220,8 @@ async function runLoad<T>(spec: OwnerRowSpec<T>, owner: string, slot: Slot): Pro
 }
 
 /** The row as held now: its state, and its value (a copy; the empty value unless ok). Starts the load when the session is unlocked and the row is not loaded. */
-export function readOwnerRow<T>(spec: OwnerRowSpec<T>, owner: string): { state: OwnerRowState; value: T } {
+export function readOwnerRow<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string): { state: OwnerRowState; value: T } {
+  const owner = ownerDataOwner(ownerFingerprint);
   if (!owner) return { state: 'not-loaded', value: spec.empty() };
   const s = currentSlot(owner, spec.row);
   if (!s) {
@@ -235,7 +240,8 @@ export type OwnerSave<T> = { accepted: true; value: T; written: Promise<boolean>
  * It runs twice: on the copy held here (applied at once), then on the row as stored (one atomic update: M7). `written` resolves true when the sealed row holds the change.
  * A refused or failed background write reloads the row from the sealed copy, so this copy never keeps a change the stored row does not have.
  */
-export function saveOwnerRow<T>(spec: OwnerRowSpec<T>, owner: string, apply: (held: T) => T | null): OwnerSave<T> {
+export function saveOwnerRow<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string, apply: (held: T) => T | null): OwnerSave<T> {
+  const owner = ownerDataOwner(ownerFingerprint);
   const s = owner ? currentSlot(owner, spec.row) : null;
   if (!s || s.state !== 'ok' || s.loading) {
     if (owner && !s && isSessionUnlocked()) void loadOwnerRow(spec, owner);
@@ -257,7 +263,8 @@ export function saveOwnerRow<T>(spec: OwnerRowSpec<T>, owner: string, apply: (he
  * Resolves once every save queued so far for this owner's row has been tried: true only when the last one COMMITTED (the sealed row holds it). False when it was refused or
  * failed, when nothing was saved, or when the row is not open. For copy that may say "saved and locked" only after the sealed write commits. Never throws.
  */
-export async function whenOwnerRowWritten<T>(spec: OwnerRowSpec<T>, owner: string): Promise<boolean> {
+export async function whenOwnerRowWritten<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string): Promise<boolean> {
+  const owner = ownerDataOwner(ownerFingerprint);
   const s = owner ? currentSlot(owner, spec.row) : null;
   if (!s || s.state !== 'ok') return false;
   const last = await s.queue.catch(() => false);

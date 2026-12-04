@@ -6,7 +6,7 @@
 // What is pinned, by the plan's condition names (shared plan v2): migration and the plaintext search (N1), locked = empty and refused (N2), M1 no save before load,
 // M2 the sealed row wins, M3 a load never lands after a lock or switch, M4 unreadable is not absent, M5 three ids bound to the owner, M6 listed and in the owner snapshot,
 // M7 a save rebases onto the stored row or is refused, M8 the plaintext is found by enumeration (every case spelling, never a longer id) and joined or kept, never lost,
-// M9 nothing is written for an owner the session cannot open, X1 exportAll carries none of the three rows, forget who I told, the demo seed, copies not references.
+// C1 one owner form (every caller spelling reaches one slot and one sealed row), M9 nothing is written for an owner the session cannot open, X1 exportAll carries none of the three rows, forget who I told, the demo seed, copies not references.
 // Run: npx tsx --test src/lib/identity/owner-data.test.ts
 
 import 'fake-indexeddb/auto';
@@ -18,6 +18,7 @@ import {
   lockSession,
   OWNER_SEALED_SETTINGS,
   readOwnerDataRow,
+  sessionMayWriteOwner,
   setActiveFingerprint,
   snapshotOwnerRows,
   storeKey,
@@ -438,6 +439,37 @@ test('M8 a row that cannot join two different copies (the card) is not migrated:
   assert.deepEqual(readOwnerRow(OWNER_CARD_ROW, a).value, CARD);
   assert.equal(ls().getItem(upper), null);
   assert.equal(ls().getItem(`svrnty.owner-card.${a}`), null);
+});
+
+test('C1 one owner form: a save through "ABCD.." reads back through "abcd..", there is exactly one sealed row, and the proof check answers the same for both', async () => {
+  const a = await unlockedOwner(fpLetters()); // the key record is stored under the minted (lower-case) form
+  const upper = a.toUpperCase();
+  assert.notEqual(upper, a);
+  assert.equal(await sessionMayWriteOwner(upper), true, 'the upper-case spelling is the same owner');
+  assert.equal(await sessionMayWriteOwner(a), true);
+  await loadOwnerRow(LOCAL_METHODS_ROW, upper);
+  assert.equal(readOwnerRow(LOCAL_METHODS_ROW, a).state, 'ok', 'loaded through one spelling = loaded for the other');
+  saveLocalMethods(upper, { signal: 'one-row-sig' });
+  assert.equal(await whenOwnerRowWritten(LOCAL_METHODS_ROW, a), true);
+  assert.deepEqual(loadLocalMethods(a), { signal: 'one-row-sig' }, 'read back through the other spelling');
+  await relock();
+  await loadOwnerRow(LOCAL_METHODS_ROW, a);
+  assert.deepEqual(loadLocalMethods(upper), { signal: 'one-row-sig' }, 'and after a new session, through either');
+  const rows = (await rawSettings()).filter((r) => r.key.toLowerCase() === `local_methods:${a}`);
+  assert.deepEqual(rows.map((r) => r.key), [`local_methods:${a}`], 'exactly one sealed row, under the canonical form');
+});
+
+test('C1+M8 legacy keys in both spellings, loaded through the upper-case spelling: both move into the single canonical row', async () => {
+  const a = await unlockedOwner(fpLetters());
+  const upper = a.toUpperCase();
+  ls().setItem(`svrnty.method-history.v1:${upper}`, JSON.stringify([REV('rev_up', 1)]));
+  ls().setItem(`svrnty.method-history.v1:${a}`, JSON.stringify([REV('rev_low', 2)]));
+  await loadOwnerRow(METHOD_HISTORY_ROW, upper);
+  assert.deepEqual(loadMethodHistory(a).map((r) => r.id), ['rev_up', 'rev_low']);
+  assert.equal(ls().getItem(`svrnty.method-history.v1:${upper}`), null);
+  assert.equal(ls().getItem(`svrnty.method-history.v1:${a}`), null);
+  const rows = (await rawSettings()).filter((r) => r.key.toLowerCase() === `method_history:${a}`);
+  assert.deepEqual(rows.map((r) => r.key), [`method_history:${a}`], 'one row, canonical');
 });
 
 test('X1 exportAll (with and without private keys) carries none of the three rows: no field named for them and no held value; the control finds the values in the store', async () => {
