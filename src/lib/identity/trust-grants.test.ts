@@ -9,7 +9,7 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import {
@@ -30,12 +30,13 @@ import {
   listOutboundGatePassPeers,
   listIssuedGatePassPeers,
   onTrustEvidenceChange,
+  blockLatchPortsFor,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
 import { BrowserIdentity } from '@/lib/identity/browser-identity';
 import { clearTrustMirror, effectiveTrusted } from '@/lib/trust/effective-trust';
-import { refreshTrustMirror } from '@/lib/trust/effective-trust-store';
+import { refreshTrustMirror, latchedAmong } from '@/lib/trust/effective-trust-store';
 
 const REPO = join(__dirname, '..', '..', '..');
 const clientStore = (): string => readFileSync(join(REPO, 'src/lib/identity/client-store.ts'), 'utf8');
@@ -391,4 +392,136 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   assert.match(revoke, /fireTrustEvidenceChange\(/);
   const notifying = src.slice(src.indexOf('function notifyingUpdate<'), src.indexOf('\n}\n', src.indexOf('function notifyingUpdate<')));
   assert.match(notifying, /if \(wrote\) fireTrustEvidenceChange\(/);
+});
+
+// ── A LATCHED person (Block or Remove set the live beacon latch) is not trusted ──────────────────────────────────────────────────────────────────
+
+const latchKeyOf = (o: string, pairId: string): string => `beacon_latch:${o}:local:${pairId}`;
+const untilTrusted = async (o: string, peer: string, want: boolean): Promise<boolean> => {
+  for (let i = 0; i < 100; i++) {
+    if (effectiveTrusted(o, peer) === want) return true;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return false;
+};
+
+test('S-L1 a real latch makes a mutual, granted person read untrusted at once and after a refresh; another person is untouched; clearing it brings the person back', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = owner();
+  await mutual(o, 1);
+  await mutual(o, 2);
+  await grantTrust(o, peerOf(1));
+  await grantTrust(o, peerOf(2));
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), true, 'control: 1 is trusted');
+  assert.equal(effectiveTrusted(o, peerOf(2)), true, 'control: 2 is trusted');
+  const { pairIdFor, latch } = blockLatchPortsFor(o);
+  const pid = await pairIdFor(peerOf(1));
+  await latch.setLatched(pid, 'local');
+  assert.equal(effectiveTrusted(o, peerOf(1)), false, 'at once: the latch write dropped the mirror, no stale true');
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), false, 'after a reload: still false, the lists alone would say true');
+  assert.equal(effectiveTrusted(o, peerOf(2)), true, 'the other person is untouched');
+  await latch.clearLatched(pid, 'local');
+  assert.equal(effectiveTrusted(o, peerOf(1)), false, 'cleared: false at once, never trusted on facts that changed');
+  assert.equal(await untilTrusted(o, peerOf(1), true), true, 'and the change notice reloads the mirror on its own: trusted again, no explicit refresh');
+  lockSession();
+  await unlocked();
+});
+
+test('S-L2 the latch writers tell the mirror: once per write that landed, never for the idempotent second set or a clear of nothing', async () => {
+  await unlocked();
+  const o = owner();
+  const { pairIdFor, latch } = blockLatchPortsFor(o);
+  const pid = await pairIdFor(peerOf(1));
+  fired.length = 0;
+  await latch.setLatched(pid, 'local');
+  assert.deepEqual(fired, [o], 'set');
+  await latch.setLatched(pid, 'local');
+  assert.deepEqual(fired, [o], 'set again: already removed, nothing written');
+  await latch.clearLatched(pid, 'local');
+  assert.deepEqual(fired, [o, o], 'clear');
+  await latch.clearLatched(pid, 'local');
+  assert.deepEqual(fired, [o, o], 'clear again: nothing to clear');
+  fired.length = 0;
+});
+
+test('S-L3 an unreadable latch row is a latch: a garbage row, or a row that is not a string, makes the person untrusted (not "no latch")', async () => {
+  await unlocked();
+  clearTrustMirror();
+  for (const [label, planted] of [['garbage text', '%%not-a-blob%%'], ['not a string', 5]] as const) {
+    const o = owner();
+    await mutual(o, 1);
+    await grantTrust(o, peerOf(1));
+    assert.equal(await refreshTrustMirror(o), true);
+    assert.equal(effectiveTrusted(o, peerOf(1)), true, `${label}: control, no latch row`);
+    await putRawSetting(latchKeyOf(o, await blockLatchPortsFor(o).pairIdFor(peerOf(1))), planted);
+    assert.equal(await refreshTrustMirror(o), true, `${label}: the load itself succeeds`);
+    assert.equal(effectiveTrusted(o, peerOf(1)), false, `${label}: an unreadable latch fails closed`);
+  }
+  lockSession();
+  await unlocked();
+});
+
+test('S-L4 latchedAmong: asked about each person, answers the ones latched; a person whose latch THROWS counts as latched; nobody asked about is never added', async () => {
+  const o = owner();
+  const asked: Array<[string, string]> = [];
+  const isLatched = async (owner_: string, peer: string): Promise<boolean> => {
+    asked.push([owner_, peer]);
+    if (peer === peerOf(2)) throw new Error('the pair id could not be derived');
+    return peer === peerOf(3);
+  };
+  assert.deepEqual(await latchedAmong(o, [peerOf(1), peerOf(2), peerOf(3)], isLatched), [peerOf(2), peerOf(3)], 'the thrower and the latched one, in the order asked');
+  assert.deepEqual(asked, [[o, peerOf(1)], [o, peerOf(2)], [o, peerOf(3)]], 'each person asked once, with the owner');
+  assert.deepEqual(await latchedAmong(o, [], isLatched), [], 'nobody asked: nobody answered');
+  assert.deepEqual(await latchedAmong(o, [peerOf(1)], async () => false), [], 'control: a clean answer is not latched');
+});
+
+test('G18 static: EVERY writer of the latch tells the mirror (createBeaconLatch takes the notice as a required 4th argument, and nothing builds one without it)', () => {
+  const callsOf = (code: string): string[] => {
+    const out: string[] = [];
+    for (let at = code.indexOf('createBeaconLatch('); at >= 0; at = code.indexOf('createBeaconLatch(', at + 1)) {
+      const before = code.slice(Math.max(0, at - 24), at);
+      if (/function\s+$/.test(before)) continue; // the definition
+      let depth = 0;
+      let i = at + 'createBeaconLatch'.length;
+      const args: string[] = [];
+      let cur = '';
+      for (; i < code.length; i++) {
+        const ch = code[i];
+        if (ch === '(' || ch === '[' || ch === '{') { if (depth++ === 0) continue; }
+        else if (ch === ')' || ch === ']' || ch === '}') { if (--depth === 0) { args.push(cur); break; } }
+        else if (ch === ',' && depth === 1) { args.push(cur); cur = ''; continue; }
+        cur += ch;
+      }
+      out.push(args.map((a) => a.trim()).filter((a) => a !== '').join(' | '));
+    }
+    return out;
+  };
+  const walk = (dir: string): string[] => readdirSync(join(REPO, dir), { withFileTypes: true }).flatMap((e) => {
+    const rel = `${dir}/${e.name}`;
+    if (e.isDirectory()) return walk(rel);
+    return /\.(ts|tsx)$/.test(e.name) && !/\.test\.tsx?$/.test(e.name) ? [rel] : [];
+  });
+  const found: Array<[string, string]> = [];
+  for (const f of walk('src')) {
+    const code = readFileSync(join(REPO, f), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    for (const c of callsOf(code)) found.push([f, c]);
+  }
+  assert.deepEqual(found.map(([f]) => f).sort(), ['src/lib/identity/client-store.ts', 'src/lib/trust/beacon-wire.ts'], 'exactly two non-test callers build a latch');
+  for (const [f, c] of found) assert.equal(c.split(' | ').length, 4, `${f}: createBeaconLatch(${c}) passes the owner and the notice`);
+  const byFile = new Map(found);
+  assert.match(byFile.get('src/lib/identity/client-store.ts')!, /\| fireTrustEvidenceChange$/, 'the real latch tells the trust-evidence hooks');
+  assert.match(byFile.get('src/lib/trust/beacon-wire.ts')!, /\| deps\.onLatchChange$/, 'the wire passes the notice it was given');
+  const wireSrc = readFileSync(join(REPO, 'src/lib/trust/beacon-wire.ts'), 'utf8');
+  assert.match(wireSrc, /\n\s+onLatchChange: \(owner: string\) => void;/, 'and the wire cannot be built without one (a required dependency, not an optional one)');
+  assert.match(clientStore(), /export function fireTrustEvidenceChange\(/, 'the notifier is exported for the ports');
+  // beacon-ports.ts: the two writers call it only after the swap landed.
+  const ports = readFileSync(join(REPO, 'src/lib/trust/beacon-ports.ts'), 'utf8');
+  const setL = ports.slice(ports.indexOf('async setLatched('), ports.indexOf('async clearLatched('));
+  const clearL = ports.slice(ports.indexOf('async clearLatched('), ports.indexOf('\n  };', ports.indexOf('async clearLatched(')));
+  assert.match(setL, /if \(await kv\.swap\(key, cur, await sealer\.seal\(aadOf\(source, pairId\), row\('removed'\)\)\)\) \{\s*notify\(\);\s*return;\s*\}/, 'setLatched tells after a landed swap');
+  assert.match(clearL, /if \(await kv\.swap\(key, cur, undefined\)\) \{\s*notify\(\);\s*return;\s*\}/, 'clearLatched tells after a landed swap');
+  assert.equal((ports.match(/\bnotify\(\)/g) ?? []).length, 2, 'and nowhere else');
 });

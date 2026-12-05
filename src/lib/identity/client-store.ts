@@ -110,7 +110,7 @@ const _trustEvidenceHooks: Array<(ownerFingerprint: string) => void> = [];
 export function onTrustEvidenceChange(fn: (ownerFingerprint: string) => void): void {
   _trustEvidenceHooks.push(fn);
 }
-function fireTrustEvidenceChange(ownerFingerprint: string): void {
+export function fireTrustEvidenceChange(ownerFingerprint: string): void {
   for (const h of _trustEvidenceHooks) {
     try { h(ownerFingerprint); } catch { /* a hook must never fail a write that already committed */ }
   }
@@ -4261,7 +4261,7 @@ function beaconSessionSealer(ownerFingerprint: string): Sealer {
 export function createBeaconPorts(ownerFingerprint: string): { store: BeaconStorePort; latch: LatchPort } {
   const kv = beaconSettingsKV();
   const sealer = beaconSessionSealer(ownerFingerprint);
-  return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint) };
+  return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint, fireTrustEvidenceChange) }; // a latch write is a trust-evidence write: the mirror hears of it
 }
 
 

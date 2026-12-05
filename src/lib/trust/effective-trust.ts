@@ -1,16 +1,17 @@
 // src/lib/trust/effective-trust.ts
 //
-// Trust only for mutual contacts: the ONE check. A person counts as trusted only when three SEALED facts all hold for them:
+// Trust only for mutual contacts: the ONE check. A person counts as trusted only when three SEALED facts all hold for them, and they are not LATCHED:
 //   - the owner's own grant (the owner chose to trust them),
 //   - a pass FROM them (they admitted the owner),
-//   - a pass the owner ISSUED to them (the owner admitted them).
+//   - a pass the owner ISSUED to them (the owner admitted them),
+//   - and no latch: a person the owner blocked or removed (the live beacon latch, whatever its kind) is untrusted whatever the lists still say.
 // Nothing on the contact record decides anything: a flag a file, an import or an update can carry means nothing here. This module
 // reads no contact field, makes no network call and imports nothing, so it cannot be fed a planted "mutual".
 //
-// effectiveTrusted() is SYNC so a render path can use it. It reads an in-memory mirror of the three sealed lists, filled by
-// loadTrustMirror() after unlock. The mirror is dropped on lock, logout and identity switch (clearTrustMirror, a session epoch), and
-// on any write to one of the three lists (invalidateTrustMirror). Whatever is not loaded reads FALSE: a locked, unread, unreadable
-// or stale mirror can only make a person look untrusted, never trusted.
+// effectiveTrusted() is SYNC so a render path can use it. It reads an in-memory mirror of the three sealed lists and of the latch,
+// filled by loadTrustMirror() after unlock. The mirror is dropped on lock, logout and identity switch (clearTrustMirror, a session
+// epoch), and on any write to one of the three lists or to a latch (invalidateTrustMirror). Whatever is not loaded reads FALSE: a
+// locked, unread, unreadable or stale mirror can only make a person look untrusted, never trusted.
 
 export interface TrustEvidence {
   /** People the owner has chosen to trust. */
@@ -19,22 +20,26 @@ export interface TrustEvidence {
   outbound: ReadonlySet<string>;
   /** People the owner admitted (a live pass was issued to them). */
   issued: ReadonlySet<string>;
+  /** Of the people the three lists above all name, the ones that are LATCHED (or whose latch could not be read). Evidence without this set trusts nobody. */
+  latched: ReadonlySet<string>;
 }
 
-/** Where the three lists come from. Each returns canonical person ids; a locked or unreadable source throws. */
+/** Where the three lists and the latch come from. Each returns canonical person ids; a locked or unreadable source throws. */
 export interface TrustEvidenceReaders {
   grants: (owner: string) => Promise<readonly string[]>;
   outbound: (owner: string) => Promise<readonly string[]>;
   issued: (owner: string) => Promise<readonly string[]>;
+  /** Of `candidates` (canonical ids), the ones that are latched or whose latch could not be read. Answers about nobody else. */
+  latched: (owner: string, candidates: readonly string[]) => Promise<readonly string[]>;
 }
 
 /** The durable id every sealed list keys on, for a person and for the owner alike: 64 lower-case hex. Anything else is not an id. */
 const CANONICAL_PEER_ID = /^[0-9a-f]{64}$/;
 
-/** The decision. False unless the person is a canonical id AND all three facts name them. */
+/** The decision. False unless the person is a canonical id, all three facts name them, and the evidence says outright that they are not latched. */
 export function effectiveTrustedIn(ev: TrustEvidence | null | undefined, peer: unknown): boolean {
   if (!ev || typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
-  return ev.grants?.has(peer) === true && ev.outbound?.has(peer) === true && ev.issued?.has(peer) === true;
+  return ev.grants?.has(peer) === true && ev.outbound?.has(peer) === true && ev.issued?.has(peer) === true && ev.latched instanceof Set && ev.latched.has(peer) === false;
 }
 
 const mirror = new Map<string, TrustEvidence>();
@@ -83,8 +88,8 @@ function strictSet(x: unknown): Set<string> | null {
 }
 
 /**
- * Read the three lists and publish them for this owner. True only when all three were read, were well formed, and nothing
- * (a lock, a write, a newer load) happened while they were being read. False otherwise, and the owner then reads untrusted: a read
+ * Read the three lists and the latch of the people they all name, and publish them for this owner. True only when everything was read,
+ * was well formed, and nothing (a lock, a write, a newer load) happened while it was being read. False otherwise, and the owner then reads untrusted: a read
  * that fails also drops what the mirror held for this owner. Never throws, and never carries what a source said into the result.
  */
 export async function loadTrustMirror(owner: string, readers: TrustEvidenceReaders): Promise<boolean> {
@@ -99,7 +104,12 @@ export async function loadTrustMirror(owner: string, readers: TrustEvidenceReade
     const grants = strictSet(g);
     const outbound = strictSet(o);
     const issued = strictSet(i);
-    if (grants && outbound && issued) ev = { grants, outbound, issued };
+    if (grants && outbound && issued) {
+      // Only the people all three lists name can be trusted, so only they are asked about: never the book, never a person missing a fact.
+      const candidates = [...grants].filter((p) => outbound.has(p) && issued.has(p));
+      const latched = strictSet(await readers.latched(k, candidates));
+      if (latched && [...latched].every((p) => candidates.includes(p))) ev = { grants, outbound, issued, latched };
+    }
   } catch {
     ev = null;
   }

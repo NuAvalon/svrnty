@@ -51,7 +51,7 @@ test('DARK PROOF: Block, Remove, the restore rebuild and the start-up pass make 
   globalThis.fetch = (async (...args: unknown[]) => { calls.push(args); throw new Error('no network in a dark test'); }) as typeof fetch;
   try {
     const { kv, data } = memKV();
-    const latch = createBeaconLatch(kv, sealer, OWNER);
+    const latch = createBeaconLatch(kv, sealer, OWNER, () => undefined);
     await blockWithLatch({ peerDurableId: P1, pairIdFor, latch, dropOutbound: async () => undefined, writeBlockFlag: async () => undefined, applySuppression: async () => ({ wrote: true, outcome: 'added' as const }) });
     await removeWithLatch({ durableId: P2, pairIdFor, latch, dropOutbound: async () => undefined, recordRemoved: async () => undefined, removeContactRecord: async () => undefined });
     const rebuilt = await rebuildLatchesFromCarry({ bookIds: [], persons: [P3], removed: [], pairIdFor, latch });
@@ -69,7 +69,7 @@ test('DARK PROOF: Block, Remove, the restore rebuild and the start-up pass make 
 
 test('the REAL latch: the start-up pass does not rewrite an id that is already latched (idempotent, no second row, no write)', async () => {
   const { kv } = memKV();
-  const latch = createBeaconLatch(kv, sealer, OWNER);
+  const latch = createBeaconLatch(kv, sealer, OWNER, () => undefined);
   await latch.setLatched(await pairIdFor(P1), 'local');
   const before = [...(await kv.keys('beacon_latch:'))].sort();
   const r = await relatchFromRecord({ readBookIds: async () => [], readPersons: async () => [P1], readRemoved: async () => [], pairIdFor, latch });

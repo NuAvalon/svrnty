@@ -24,16 +24,22 @@ const D = 'd'.repeat(64);
 const OWNER = '1'.repeat(64);
 const OTHER_OWNER = '2'.repeat(64);
 
-const sets = (grants: string[], outbound: string[], issued: string[]) => ({
+const sets = (grants: string[], outbound: string[], issued: string[], latched: string[] = []) => ({
   grants: new Set(grants),
   outbound: new Set(outbound),
   issued: new Set(issued),
+  latched: new Set(latched),
 });
 
-const readers = (grants: string[], outbound: string[], issued: string[]): TrustEvidenceReaders => ({
+/** The latched reader of a person-by-person world: of the people asked about, the ones in `latched`. */
+const latchedAmong = (latched: string[]) => async (_owner: string, candidates: readonly string[]): Promise<readonly string[]> => candidates.filter((c) => latched.includes(c));
+const NONE_LATCHED = latchedAmong([]);
+
+const readers = (grants: string[], outbound: string[], issued: string[], latched: string[] = []): TrustEvidenceReaders => ({
   grants: async () => grants,
   outbound: async () => outbound,
   issued: async () => issued,
+  latched: latchedAmong(latched),
 });
 
 /** A promise settled by hand, so a test decides when a reader "comes back". */
@@ -75,7 +81,7 @@ test('N11 only a canonical person id can be trusted: anything else is false even
   const bad: unknown[] = ['A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), '', ' ' + 'a'.repeat(64), 'a'.repeat(64) + '\n', 'a'.repeat(63) + 'g', undefined, null, 0, 123, {}, [], ['a'.repeat(64)]];
   for (const peer of bad) {
     const all = new Set<unknown>([peer as string, 'A'.repeat(64), 'a'.repeat(63), '']);
-    const ev = { grants: all as Set<string>, outbound: all as Set<string>, issued: all as Set<string> };
+    const ev = { grants: all as Set<string>, outbound: all as Set<string>, issued: all as Set<string>, latched: new Set<string>() };
     assert.equal(effectiveTrustedIn(ev, peer), false, `peer ${JSON.stringify(peer)}`);
   }
   assert.equal(effectiveTrustedIn(sets([A], [A], [A]), A), true, 'control');
@@ -101,7 +107,7 @@ test('mirror: false before any load, true only for the mutual and granted person
 test('N8 a load that comes back AFTER a lock (clear) leaves the mirror empty', async () => {
   clearTrustMirror();
   const slow = deferred<string[]>();
-  const pending = loadTrustMirror(OWNER, { grants: () => slow.promise, outbound: async () => [A], issued: async () => [A] });
+  const pending = loadTrustMirror(OWNER, { grants: () => slow.promise, outbound: async () => [A], issued: async () => [A], latched: NONE_LATCHED });
   clearTrustMirror(); // the session locks while the grants are still being read
   slow.resolve([A]);
   assert.equal(await pending, false, 'a load that lost the race reports it did not load');
@@ -111,7 +117,7 @@ test('N8 a load that comes back AFTER a lock (clear) leaves the mirror empty', a
 test('N8b a load that comes back AFTER an invalidate does not publish what it read before the write', async () => {
   clearTrustMirror();
   const slow = deferred<string[]>();
-  const pending = loadTrustMirror(OWNER, { grants: async () => [A], outbound: async () => [A], issued: () => slow.promise });
+  const pending = loadTrustMirror(OWNER, { grants: async () => [A], outbound: async () => [A], issued: () => slow.promise, latched: NONE_LATCHED });
   invalidateTrustMirror(OWNER); // a pass was written while the issued list was being read
   slow.resolve([A]);
   assert.equal(await pending, false);
@@ -124,7 +130,7 @@ test('N8b a load that comes back AFTER an invalidate does not publish what it re
 test('N8c only the NEWEST load publishes: an older slow read that lands after a newer load does not replace it', async () => {
   clearTrustMirror();
   const slow = deferred<string[]>();
-  const older = loadTrustMirror(OWNER, { grants: () => slow.promise, outbound: async () => [A], issued: async () => [A] });
+  const older = loadTrustMirror(OWNER, { grants: () => slow.promise, outbound: async () => [A], issued: async () => [A], latched: NONE_LATCHED });
   assert.equal(await loadTrustMirror(OWNER, readers([B], [B], [B])), true, 'the newer load lands first');
   assert.equal(effectiveTrusted(OWNER, B), true);
   slow.resolve([A]); // the older read finally answers, with A granted
@@ -137,7 +143,7 @@ test('N8c only the NEWEST load publishes: an older slow read that lands after a 
 test('N8d an older load that FAILS after a newer load published does not wipe what the newer one loaded', async () => {
   clearTrustMirror();
   const slow = deferred<string[]>();
-  const older = loadTrustMirror(OWNER, { grants: () => slow.promise, outbound: async () => [A], issued: async () => [A] });
+  const older = loadTrustMirror(OWNER, { grants: () => slow.promise, outbound: async () => [A], issued: async () => [A], latched: NONE_LATCHED });
   assert.equal(await loadTrustMirror(OWNER, readers([B], [B], [B])), true);
   slow.reject(new Error('unreadable')); // the older read fails late
   assert.equal(await older, false);
@@ -189,7 +195,7 @@ test('N9d the readers are asked about the CANONICAL owner id, whatever spelling 
   const asked: string[] = [];
   const spy = (list: string[]) => async (o: string) => { asked.push(o); return list; };
   const upper = 'AB'.repeat(32);
-  assert.equal(await loadTrustMirror(upper, { grants: spy([A]), outbound: spy([A]), issued: spy([A]) }), true);
+  assert.equal(await loadTrustMirror(upper, { grants: spy([A]), outbound: spy([A]), issued: spy([A]), latched: NONE_LATCHED }), true);
   assert.deepEqual(asked, ['ab'.repeat(32), 'ab'.repeat(32), 'ab'.repeat(32)], 'all three readers got the lower-case id');
   assert.equal(effectiveTrusted('ab'.repeat(32), A), true);
   clearTrustMirror();
@@ -197,13 +203,13 @@ test('N9d the readers are asked about the CANONICAL owner id, whatever spelling 
 
 test('T8 fail closed: a reader that throws, or hands back anything but a list of canonical ids, loads nothing and throws nothing', async () => {
   const cases: Array<[string, TrustEvidenceReaders]> = [
-    ['grants throws', { grants: async () => { throw new Error('locked'); }, outbound: async () => [A], issued: async () => [A] }],
-    ['outbound throws', { grants: async () => [A], outbound: async () => { throw new Error('unreadable'); }, issued: async () => [A] }],
-    ['issued throws', { grants: async () => [A], outbound: async () => [A], issued: async () => { throw new Error('unreadable'); } }],
-    ['not a list', { grants: async () => 'nope' as never, outbound: async () => [A], issued: async () => [A] }],
-    ['a non-canonical id in the list', { grants: async () => [A], outbound: async () => ['A'.repeat(64)], issued: async () => [A] }],
-    ['a non-string in the list', { grants: async () => [A], outbound: async () => [A], issued: async () => [5 as never] }],
-    ['a duplicate in the list', { grants: async () => [A, A], outbound: async () => [A], issued: async () => [A] }],
+    ['grants throws', { grants: async () => { throw new Error('locked'); }, outbound: async () => [A], issued: async () => [A], latched: NONE_LATCHED }],
+    ['outbound throws', { grants: async () => [A], outbound: async () => { throw new Error('unreadable'); }, issued: async () => [A], latched: NONE_LATCHED }],
+    ['issued throws', { grants: async () => [A], outbound: async () => [A], issued: async () => { throw new Error('unreadable'); }, latched: NONE_LATCHED }],
+    ['not a list', { grants: async () => 'nope' as never, outbound: async () => [A], issued: async () => [A], latched: NONE_LATCHED }],
+    ['a non-canonical id in the list', { grants: async () => [A], outbound: async () => ['A'.repeat(64)], issued: async () => [A], latched: NONE_LATCHED }],
+    ['a non-string in the list', { grants: async () => [A], outbound: async () => [A], issued: async () => [5 as never], latched: NONE_LATCHED }],
+    ['a duplicate in the list', { grants: async () => [A, A], outbound: async () => [A], issued: async () => [A], latched: NONE_LATCHED }],
   ];
   for (const [name, r] of cases) {
     clearTrustMirror();
@@ -216,7 +222,7 @@ test('T8c a reload that FAILS, with no invalidate before it, drops the earlier T
   clearTrustMirror();
   await loadTrustMirror(OWNER, readers([A], [A], [A]));
   assert.equal(effectiveTrusted(OWNER, A), true);
-  assert.equal(await loadTrustMirror(OWNER, { grants: async () => [A], outbound: async () => [A], issued: async () => { throw new Error('locked'); } }), false);
+  assert.equal(await loadTrustMirror(OWNER, { grants: async () => [A], outbound: async () => [A], issued: async () => { throw new Error('locked'); }, latched: NONE_LATCHED }), false);
   assert.equal(effectiveTrusted(OWNER, A), false, 'not knowing is not trusted');
   clearTrustMirror();
 });
@@ -226,7 +232,7 @@ test('T8b a failed reload does not leave the earlier TRUE standing', async () =>
   await loadTrustMirror(OWNER, readers([A], [A], [A]));
   assert.equal(effectiveTrusted(OWNER, A), true);
   invalidateTrustMirror(OWNER);
-  assert.equal(await loadTrustMirror(OWNER, { grants: async () => [A], outbound: async () => { throw new Error('unreadable'); }, issued: async () => [A] }), false);
+  assert.equal(await loadTrustMirror(OWNER, { grants: async () => [A], outbound: async () => { throw new Error('unreadable'); }, issued: async () => [A], latched: NONE_LATCHED }), false);
   assert.equal(effectiveTrusted(OWNER, A), false);
   clearTrustMirror();
 });
@@ -261,4 +267,107 @@ test('N10 the module decides from sealed evidence only: it reads no contact fiel
   assert.deepEqual(imports, [], 'a pure module with no imports at all');
   assert.doesNotMatch(code, /\bfetch\s*\(|XMLHttpRequest|WebSocket|navigator\.sendBeacon/, 'no network call');
   assert.doesNotMatch(code, /\.(trusted|trust_level|trusted_since|verified_at)\b/, 'never reads the contact record');
+});
+
+// ── A LATCHED person (blocked or removed, the live beacon latch) is not trusted, whatever the three lists say ──────────────────────────────────
+
+test('L1 a latched person with a grant and both passes is NOT trusted; the same person unlatched is (control); another latched person changes nothing', () => {
+  assert.equal(effectiveTrustedIn(sets([A], [A], [A], [A]), A), false, 'latched');
+  assert.equal(effectiveTrustedIn(sets([A], [A], [A], []), A), true, 'control: not latched');
+  assert.equal(effectiveTrustedIn(sets([A, B], [A, B], [A, B], [B]), A), true, 'B is latched, A is not');
+  assert.equal(effectiveTrustedIn(sets([A, B], [A, B], [A, B], [B]), B), false, 'B is latched');
+});
+
+test('L2 evidence with NO latched set is untrusted: a missing or odd set can only make a person look untrusted', () => {
+  const full = sets([A], [A], [A]);
+  const noSet = { grants: full.grants, outbound: full.outbound, issued: full.issued };
+  assert.equal(effectiveTrustedIn(noSet as never, A), false, 'no latched set at all');
+  assert.equal(effectiveTrustedIn({ ...full, latched: null } as never, A), false, 'latched is null');
+  assert.equal(effectiveTrustedIn({ ...full, latched: [] } as never, A), false, 'latched is an array, not a set the module built');
+  assert.equal(effectiveTrustedIn(full, A), true, 'control');
+});
+
+test('L3 through the mirror: a latched person reads false, an unlatched one true, and a latch change reloads to the new answer', async () => {
+  clearTrustMirror();
+  assert.equal(await loadTrustMirror(OWNER, readers([A, B], [A, B], [A, B], [A])), true);
+  assert.equal(effectiveTrusted(OWNER, A), false, 'A is latched');
+  assert.equal(effectiveTrusted(OWNER, B), true, 'B is not');
+  invalidateTrustMirror(OWNER); // a latch write
+  assert.equal(effectiveTrusted(OWNER, B), false, 'invalidated at once');
+  assert.equal(await loadTrustMirror(OWNER, readers([A, B], [A, B], [A, B], [])), true);
+  assert.equal(effectiveTrusted(OWNER, A), true, 'the latch was cleared');
+  clearTrustMirror();
+});
+
+test('L4 the latched reader is asked about the CANONICAL owner and EXACTLY the people the three lists all name (never the whole book, never a person missing a fact)', async () => {
+  clearTrustMirror();
+  const calls: Array<{ owner: string; candidates: string[] }> = [];
+  const spy: TrustEvidenceReaders = {
+    ...readers([A, B, D], [A, B, C], [A, C, D]),
+    latched: async (o, c) => { calls.push({ owner: o, candidates: [...c].sort() }); return []; },
+  };
+  assert.equal(await loadTrustMirror('AB'.repeat(32), spy), true);
+  assert.deepEqual(calls, [{ owner: 'ab'.repeat(32), candidates: [A] }], 'one call, the canonical owner, only A has all three facts');
+  calls.length = 0;
+  assert.equal(await loadTrustMirror(OWNER, { ...spy, ...readers([A, B], [B, A], [A, B]), latched: spy.latched }), true);
+  assert.deepEqual(calls, [{ owner: OWNER, candidates: [A, B] }], 'both, whatever the order of the lists');
+  calls.length = 0;
+  assert.equal(await loadTrustMirror(OWNER, { ...spy, ...readers([A], [B], [C]), latched: spy.latched }), true);
+  assert.deepEqual(calls, [{ owner: OWNER, candidates: [] }], 'nobody has all three: asked about nobody');
+  clearTrustMirror();
+});
+
+test('L5 fail closed: a latched reader that throws, or answers anything but a list of canonical ids from the people asked about, loads nothing and throws nothing', async () => {
+  const base = readers([A, B], [A, B], [A, B]);
+  const cases: Array<[string, TrustEvidenceReaders]> = [
+    ['throws', { ...base, latched: async () => { throw new Error('locked'); } }],
+    ['not a list', { ...base, latched: async () => 'nope' as never }],
+    ['null', { ...base, latched: async () => null as never }],
+    ['a non-canonical id', { ...base, latched: async () => ['A'.repeat(64)] }],
+    ['a non-string', { ...base, latched: async () => [5 as never] }],
+    ['a duplicate', { ...base, latched: async () => [A, A] }],
+    ['a person nobody asked about (not a subset of the candidates)', { ...base, latched: async () => [D] }],
+    ['a person asked about plus one that was not', { ...base, latched: async () => [A, D] }],
+  ];
+  for (const [name, r] of cases) {
+    clearTrustMirror();
+    assert.equal(await loadTrustMirror(OWNER, r), false, name);
+    assert.equal(effectiveTrusted(OWNER, A), false, `${name}: A not trusted`);
+    assert.equal(effectiveTrusted(OWNER, B), false, `${name}: B not trusted`);
+  }
+});
+
+test('L5b a reload whose latched read FAILS drops the earlier TRUE (not knowing the latch is not "not latched")', async () => {
+  clearTrustMirror();
+  await loadTrustMirror(OWNER, readers([A], [A], [A]));
+  assert.equal(effectiveTrusted(OWNER, A), true);
+  assert.equal(await loadTrustMirror(OWNER, { ...readers([A], [A], [A]), latched: async () => { throw new Error('unreadable'); } }), false);
+  assert.equal(effectiveTrusted(OWNER, A), false);
+  clearTrustMirror();
+});
+
+test('L6 the latched read is inside the same race window: a lock or a write while it is out drops what the load read, and a newer load stands', async () => {
+  clearTrustMirror();
+  const slow = deferred<readonly string[]>();
+  const pending = loadTrustMirror(OWNER, { ...readers([A], [A], [A]), latched: () => slow.promise });
+  await new Promise((r) => setTimeout(r, 0)); // let the three lists land: the load is now waiting on the latch read alone
+  clearTrustMirror(); // the session locks while the latch is being read
+  slow.resolve([]);
+  assert.equal(await pending, false, 'lock');
+  assert.equal(effectiveTrusted(OWNER, A), false);
+  const slow2 = deferred<readonly string[]>();
+  const pending2 = loadTrustMirror(OWNER, { ...readers([A], [A], [A]), latched: () => slow2.promise });
+  await new Promise((r) => setTimeout(r, 0));
+  invalidateTrustMirror(OWNER); // a latch was set while it was being read
+  slow2.resolve([]); // the stale answer says "not latched"
+  assert.equal(await pending2, false, 'write');
+  assert.equal(effectiveTrusted(OWNER, A), false, 'a pre-write "not latched" is never published');
+  const slow3 = deferred<readonly string[]>();
+  const older = loadTrustMirror(OWNER, { ...readers([A], [A], [A]), latched: () => slow3.promise });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(await loadTrustMirror(OWNER, readers([A], [A], [A], [A])), true, 'a newer load sees the latch');
+  slow3.resolve([]);
+  assert.equal(await older, false, 'the older load is superseded');
+  assert.equal(effectiveTrusted(OWNER, A), false, 'the newer evidence (latched) stands');
+  clearTrustMirror();
 });
