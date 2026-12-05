@@ -38,10 +38,14 @@ import { offsetSpokePair } from '@/components/trust/trust-spoke-paint';
 import {
   applyLayoutMemory,
   glassStateSignature,
+  loadIgnited,
   loadLayoutMemory,
   mutualTopologySignature,
+  saveIgnited,
   saveLayoutMemory,
+  sessionLayoutEpoch,
 } from '@/lib/trust/layout-memory';
+import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';
@@ -164,28 +168,7 @@ function visualOf(edge: EdgeExtras | null | undefined, verified: boolean): Trust
 function glassLane(edge: EdgeExtras | null | undefined, verified: boolean, decayed: boolean): GlassLane {
   return trustVisualLane(visualOf(edge, verified), decayed);
 }
-const IGNITE_STORE = 'svrnty.galaxy.ignited.v1';
-
-function loadIgnited(owner: string): Set<string> {
-  if (typeof sessionStorage === 'undefined' || !owner) return new Set();
-  try {
-    const raw = sessionStorage.getItem(`${IGNITE_STORE}:${owner}`);
-    const arr = JSON.parse(raw || '[]');
-    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function saveIgnited(owner: string, ids: Set<string>) {
-  if (typeof sessionStorage === 'undefined' || !owner) return;
-  try {
-    sessionStorage.setItem(`${IGNITE_STORE}:${owner}`, JSON.stringify([...ids]));
-  } catch {
-    /* quota */
-  }
-}
-
+// Ignited stars live in session memory only (layout-memory.ts, #1080): they are contact fingerprints.
 function forgetIgnited(owner: string, fp: string) {
   const s = loadIgnited(owner);
   if (!s.delete(fp)) return;
@@ -376,6 +359,7 @@ export function TrustMap({
       .filter(Boolean);
     const fresh = current.filter((id) => !known.has(id));
     if (fresh.length === 0) return;
+    const epoch = sessionLayoutEpoch();
     setIgniteIds((prev) => {
       const next = new Set(prev);
       for (const id of fresh) next.add(id);
@@ -384,7 +368,7 @@ export function TrustMap({
     const t = window.setTimeout(() => {
       const settled = loadIgnited(ownerFingerprint);
       for (const id of current) settled.add(id);
-      saveIgnited(ownerFingerprint, settled);
+      saveIgnited(ownerFingerprint, settled, epoch);
       setIgniteIds(new Set());
     }, IGNITE_MS);
     return () => window.clearTimeout(t);
@@ -455,12 +439,14 @@ export function TrustMap({
 
   useEffect(() => {
     if (!ownerFingerprint || layout.nodes.length === 0) return;
+    const epoch = sessionLayoutEpoch(); // a lock before the timer fires drops this save
     const t = window.setTimeout(() => {
       saveLayoutMemory(
         ownerFingerprint,
         layout.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })),
         layout.topology,
         layout.glass,
+        epoch,
       );
     }, 400);
     return () => window.clearTimeout(t);
