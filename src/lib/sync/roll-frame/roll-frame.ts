@@ -48,10 +48,10 @@ export const TABLE_SLOT_BYTES = 32;
 export const TABLE_SLOTS = 150;
 export const TABLE_BYTES = TABLE_SLOTS * TABLE_SLOT_BYTES;
 /**
- * The Know part of the PSI section: the size of a BUILT respond at N = 64 (1 + 16 + 8 + 64 x 32 + 64 x 32). Owned by
- * the PSI wire: initiate and cover are padded UP to it.
+ * The Know part of the PSI section: the size of a BUILT Know region at N = 64 (1 + 16 + 8 + 32 + 64 x 32 + 64 x 32: the
+ * 25-byte header, the 32-byte share field, two point sets). Owned by the PSI wire: initiate and cover are padded UP to it.
  */
-export const KNOW_PSI_BYTES = 4_121;
+export const KNOW_PSI_BYTES = 4_153;
 /**
  * The trust sub-record: a fixed reserve for the two-person trust exchange, present in EVERY frame, real or cover.
  * Its final form may shrink it before the first real send (free); growing it after that needs a new VERSION.
