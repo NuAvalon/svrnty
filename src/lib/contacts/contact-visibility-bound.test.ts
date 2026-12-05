@@ -8,8 +8,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { mergeContactUpdate, type ContactRecord } from '../identity/client-store';
-import { contactVisibility, SHOWS_ME_KEY } from './contact-visibility';
+import { contactFromPlaintextBackup, mergeContactUpdate, type ContactRecord } from '../identity/client-store';
+import { contactVisibility, readShowsMe, readVisibility, SHOWS_ME_KEY } from './contact-visibility';
 import { contactBookDeps, contactVisibilityFor } from './contact-visibility-bound';
 
 const OWNER = 'a'.repeat(64);
@@ -26,9 +26,9 @@ test('W1 the binding reads through getContactByFingerprint and writes through up
   assert.match(src, /update: \(id, decide\) => updateContactIf\(id, /);
 });
 
-test('W2 the binding is bound to ONE owner and exposes the five calls; the deps are the two store calls only', () => {
+test('W2 the binding is bound to ONE owner and exposes the six calls; the deps are the two store calls only', () => {
   const cv = contactVisibilityFor(OWNER);
-  assert.deepEqual(Object.keys(cv).sort(), ['canSignIntroduction', 'getVisible', 'setVisible', 'shownByMe', 'xShowsMe']);
+  assert.deepEqual(Object.keys(cv).sort(), ['canSignIntroduction', 'getVisible', 'setVisible', 'shownByMe', 'xShowsMe', 'xShowsMeKnown']);
   assert.deepEqual(Object.keys(contactBookDeps).sort(), ['read', 'update']);
 });
 
@@ -64,4 +64,28 @@ test('M2 a patch is a plain synchronous object: mergeContactUpdate accepts it (a
   await contactVisibility(OWNER, deps).setVisible(FP, false);
   assert.equal(typeof (patch as unknown as { then?: unknown }).then, 'undefined');
   assert.doesNotThrow(() => mergeContactUpdate(held, patch as Partial<ContactRecord>));
+});
+
+test('R1 a plaintext restore keeps the switch: a contact that was hidden is still hidden afterwards, and a shown one is still shown', () => {
+  const base = { id: 'row', fingerprint: FP, name: 'N', email: 'e', public_key: 'pk', trust_level: 'trusted', added_at: 't' };
+  for (const [flag, want] of [[true, 'hidden'], [false, 'visible']] as const) {
+    const restored = contactFromPlaintextBackup({ ...base, metadata: { share_settings: { per_contact_private: flag, open_visibility: true } } } as unknown as ContactRecord);
+    assert.equal(readVisibility((restored as { metadata?: unknown }).metadata), want);
+  }
+});
+
+test('R2 a plaintext file can never plant "they show me": the stored bit is dropped on restore, so it reads as never heard', () => {
+  for (const planted of [{ shown: true, roll: 1, seq: 0 }, { shown: false, roll: 1, seq: 0 }, 'x']) {
+    const restored = contactFromPlaintextBackup({ id: 'row', fingerprint: FP, public_key: 'pk', trust_level: 'known', added_at: 't', metadata: { [SHOWS_ME_KEY]: planted, notes: 'keep me' } } as unknown as ContactRecord);
+    const md = (restored as { metadata?: Record<string, unknown> }).metadata as Record<string, unknown>;
+    assert.equal(readShowsMe(md), 'unknown');
+    assert.equal(md.notes, 'keep me', 'only the shows-me key is dropped');
+  }
+});
+
+test('R3 the drop is wired in the real function (it names the module\'s own constant, not a copy of the string)', () => {
+  const store = readFileSync(new URL('../identity/client-store.ts', import.meta.url), 'utf8');
+  const fn = store.slice(store.indexOf('export function contactFromPlaintextBackup('), store.indexOf('export type PlaintextImportReport'));
+  assert.match(fn, /delete meta\[SHOWS_ME_KEY\]/);
+  assert.match(store, /import \{ SHOWS_ME_KEY \} from '\.\.\/contacts\/contact-visibility'/);
 });

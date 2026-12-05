@@ -87,6 +87,9 @@ export interface ContactVisibility {
   setVisible(contactId: string, visible: boolean): Promise<void>;
   /** Did that contact's last applied frame say they show me? unknown, hidden, unreadable and every error => false. */
   xShowsMe(contactId: string): Promise<boolean>;
+  /** Has a "do they show me" bit EVER been applied for that contact? false only when nothing has arrived (a stored row is absent). A stored value, a value that
+   *  cannot be read, a missing contact, a malformed id and every read error => TRUE (they count as "known hidden", so the error path stays shut). */
+  xShowsMeKnown(contactId: string): Promise<boolean>;
   /** == getVisible. The name the introduce / send / export code uses for "my switch". */
   shownByMe(contactId: string): Promise<boolean>;
   /** The introduced person's side: == shownByMe(introducer). Never derived from any byte or from the introducer's own setting. */
@@ -118,6 +121,12 @@ export function contactVisibility(ownerFingerprint: string, deps: ContactVisibil
       const rec = await readOne(contactId);
       if (rec === null) return false;
       return readShowsMe(rec.metadata) === 'shown';
+    },
+
+    async xShowsMeKnown(contactId: string): Promise<boolean> {
+      const rec = await readOne(contactId);
+      if (rec === null) return true;
+      return readShowsMe(rec.metadata) !== 'unknown';
     },
 
     async setVisible(contactId: string, visible: boolean): Promise<void> {

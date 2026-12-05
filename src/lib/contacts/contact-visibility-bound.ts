@@ -9,5 +9,5 @@ export const contactBookDeps: ContactVisibilityDeps = {
   update: (id, decide) => updateContactIf(id, (existing) => decide(existing) as Partial<ContactRecord> | null),
 };
 
-/** The five calls bound to one owner's book: getVisible, setVisible, xShowsMe, shownByMe, canSignIntroduction. Bind once per owner. */
+/** The six calls bound to one owner's book: getVisible, setVisible, xShowsMe, xShowsMeKnown, shownByMe, canSignIntroduction. Bind once per owner. */
 export const contactVisibilityFor = (ownerFingerprint: string): ContactVisibility => contactVisibility(ownerFingerprint, contactBookDeps);

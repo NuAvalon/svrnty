@@ -100,9 +100,11 @@ test('N5 a contactId that is not a 64-hex fingerprint never reaches the store: r
   assert.equal(log.writes, 0);
 });
 
-test('N6 xShowsMe: unknown (never received) is false', async () => {
-  const { deps } = fakeStore([rec(FP_A)]);
-  assert.equal(await contactVisibility(OWNER, deps).xShowsMe(FP_A), false);
+test('N6 xShowsMe: unknown (never received) is false, whether the metadata is absent, empty, or holds other keys', async () => {
+  for (const md of [undefined, null, {}, { share_settings: {} }, { notes: 'n' }]) {
+    const { deps } = fakeStore([rec(FP_A, md)]);
+    assert.equal(await contactVisibility(OWNER, deps).xShowsMe(FP_A), false, JSON.stringify(md));
+  }
 });
 
 test('N7 xShowsMe: a malformed stored value is false, one case at a time (extra key, wrong types, out of range)', async () => {
@@ -242,4 +244,68 @@ test('P6 applyVisibility is pure, sets only per_contact_private and keeps everyt
   assert.equal(hidden.share_settings.share_card, true);
   assert.deepEqual(applyVisibility(undefined, true), { share_settings: { per_contact_private: false } });
   assert.deepEqual(readVisibility(applyVisibility(undefined, false)), 'hidden');
+});
+
+test('N16 getVisible: metadata that is not an object at all is false, one case at a time', async () => {
+  for (const bad of ['x', 5, true, [], ['share_settings']]) {
+    const { deps } = fakeStore([rec(FP_A, bad)]);
+    assert.equal(await contactVisibility(OWNER, deps).getVisible(FP_A), false, JSON.stringify(bad));
+  }
+});
+
+test('N17 setVisible with anything but a boolean rejects and writes nothing', async () => {
+  const { deps, log } = fakeStore([rec(FP_A)]);
+  const cv = contactVisibility(OWNER, deps);
+  for (const bad of ['no', 'false', 0, 1, null, undefined, {}, []]) await assert.rejects(() => cv.setVisible(FP_A, bad as unknown as boolean), JSON.stringify(bad));
+  assert.equal(log.writes, 0);
+  assert.equal(log.decideCalls, 0);
+});
+
+test('NK1 xShowsMeKnown: false ONLY when nothing was ever applied; every stored value, unreadable value, missing contact, bad id and read error is true', async () => {
+  const cases: Array<[string, unknown, boolean]> = [
+    ['absent metadata', undefined, false], ['empty metadata', {}, false], ['other keys only', { share_settings: {}, notes: 'n' }, false],
+    ['stored shown', { [SHOWS_ME_KEY]: { shown: true, roll: 3, seq: 0 } }, true], ['stored hidden', { [SHOWS_ME_KEY]: { shown: false, roll: 3, seq: 0 } }, true],
+    ['malformed stored', { [SHOWS_ME_KEY]: { shown: 'yes', roll: 3, seq: 0 } }, true], ['stored garbage', { [SHOWS_ME_KEY]: 'x' }, true],
+  ];
+  for (const [name, md, want] of cases) {
+    const { deps } = fakeStore([rec(FP_A, md)]);
+    assert.equal(await contactVisibility(OWNER, deps).xShowsMeKnown(FP_A), want, name);
+  }
+  const missing = fakeStore([rec(FP_A)]);
+  assert.equal(await contactVisibility(OWNER, missing.deps).xShowsMeKnown(FP_B), true, 'missing contact');
+  const locked = fakeStore([rec(FP_A)], { lockedRead: true });
+  assert.equal(await contactVisibility(OWNER, locked.deps).xShowsMeKnown(FP_A), true, 'read error');
+  const bad = fakeStore([rec(FP_A)]);
+  for (const id of ['', 'abc', 'AB'.repeat(32), undefined as unknown as string]) assert.equal(await contactVisibility(OWNER, bad.deps).xShowsMeKnown(id), true, `bad id ${String(id)}`);
+  assert.equal(bad.log.reads.length, 0, 'a malformed id never reaches the store');
+});
+
+test('NK2 the introduce offer for N is open on "never heard" and shut on every other state, built from the three reads', async () => {
+  const offer = async (md: unknown, mine: boolean) => {
+    const { deps } = fakeStore([rec(FP_A, md === undefined ? { share_settings: { per_contact_private: !mine } } : { share_settings: { per_contact_private: !mine }, ...(md as object) })]);
+    const cv = contactVisibility(OWNER, deps);
+    return (await cv.getVisible(FP_A)) && ((await cv.xShowsMe(FP_A)) || !(await cv.xShowsMeKnown(FP_A)));
+  };
+  assert.equal(await offer(undefined, true), true, 'never heard, mine shown');
+  assert.equal(await offer({ [SHOWS_ME_KEY]: { shown: true, roll: 1, seq: 0 } }, true), true, 'shows me');
+  assert.equal(await offer({ [SHOWS_ME_KEY]: { shown: false, roll: 1, seq: 0 } }, true), false, 'hides me');
+  assert.equal(await offer({ [SHOWS_ME_KEY]: 'x' }, true), false, 'unreadable counts as hidden');
+  assert.equal(await offer(undefined, false), false, 'I hid them');
+  assert.equal(await offer({ [SHOWS_ME_KEY]: { shown: true, roll: 1, seq: 0 } }, false), false, 'I hid them even though they show me');
+});
+
+test('NK3 xShowsMeKnown reads ONLY that contact', async () => {
+  const { deps, log } = fakeStore([rec(FP_A), rec(FP_B, { [SHOWS_ME_KEY]: { shown: true, roll: 3, seq: 0 } })]);
+  await contactVisibility(OWNER, deps).xShowsMeKnown(FP_A);
+  assert.deepEqual(log.reads, [`${OWNER}:${FP_A}`]);
+});
+
+test('NP1 a pass is a channel credential, never a permission to reveal: the answer ignores every channel state on the record', async () => {
+  const channels = { gate_pass: { live: true }, passes: ['p1'], outbound: { live: true }, share_card: true, open_visibility: true, [SHOWS_ME_KEY]: { shown: true, roll: 9, seq: 9 } };
+  const { deps } = fakeStore([rec(FP_A, { ...channels, share_settings: { share_card: true, open_visibility: true, per_contact_private: true } })]);
+  const cv = contactVisibility(OWNER, deps);
+  assert.equal(await cv.getVisible(FP_A), false);
+  assert.equal(await cv.shownByMe(FP_A), false);
+  assert.equal(await cv.canSignIntroduction(FP_A), false);
+  assert.equal(await cv.xShowsMe(FP_A), true, 'what they show me is a separate read and does not open my switch');
 });
