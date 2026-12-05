@@ -111,6 +111,17 @@ export const HANDLES_MAX_COUNT = 16;
 export const HANDLE_VALUE_MAX_LEN = 128;
 export const URLS_MAX_COUNT = 8;
 export const URL_VALUE_MAX_LEN = 512; // URLs run longer than handle values
+export const DISPLAY_NAME_MAX_LEN = 128;
+export const NOTE_MAX_LEN = 4096;
+export const EMAILS_MAX_COUNT = 8;
+export const EMAIL_VALUE_MAX_LEN = 254; // RFC 5321 path limit
+export const PHONES_MAX_COUNT = 8;
+export const PHONE_VALUE_MAX_LEN = 32;
+// Characters no received contact value may carry: C0/C1 controls (incl. CR, LF, NEL), DEL, the Unicode line and
+// paragraph separators, and bidirectional marks/overrides (they can reorder or hide text where the value is shown or
+// exported). A note may keep LF and TAB, so it uses NOTE_FORBIDDEN instead.
+const VALUE_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const NOTE_FORBIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
 
 /** A contact.update as it arrives off the wire: the envelope plus its detached envelope signature. */
 export interface SignedContactUpdate {
@@ -289,7 +300,7 @@ export async function verifyIncomingContactUpdate(
         // Each handle value is a bounded string. Empty string '' = explicit removal (apply deletes the
         // key, per merge-semantics). null is NOT allowed — canonicalize forbids null in the signed form,
         // so a null could never have been legitimately signed; reject it here too.
-        if (typeof hv !== 'string' || hv.length > HANDLE_VALUE_MAX_LEN)
+        if (typeof hv !== 'string' || hv.length > HANDLE_VALUE_MAX_LEN || VALUE_FORBIDDEN.test(hv))
           throw new ContactUpdateRejected('field-value-invalid', `handle value: ${k}`);
       }
     } else if (f === 'urls') {
@@ -297,8 +308,21 @@ export async function verifyIncomingContactUpdate(
       if (v.length > URLS_MAX_COUNT)
         throw new ContactUpdateRejected('field-value-invalid', `urls count ${v.length} > ${URLS_MAX_COUNT}`);
       for (const u of v)
-        if (typeof u !== 'string' || u.length > URL_VALUE_MAX_LEN)
+        if (typeof u !== 'string' || u.length > URL_VALUE_MAX_LEN || VALUE_FORBIDDEN.test(u))
           throw new ContactUpdateRejected('field-value-invalid', 'url value');
+    } else if (f === 'display_name') {
+      if (typeof v !== 'string' || v.length > DISPLAY_NAME_MAX_LEN || VALUE_FORBIDDEN.test(v))
+        throw new ContactUpdateRejected('field-value-invalid', 'display_name value');
+    } else if (f === 'note') {
+      if (typeof v !== 'string' || v.length > NOTE_MAX_LEN || NOTE_FORBIDDEN.test(v))
+        throw new ContactUpdateRejected('field-value-invalid', 'note value');
+    } else if (f === 'emails' || f === 'phones') {
+      const [maxCount, maxLen] = f === 'emails' ? [EMAILS_MAX_COUNT, EMAIL_VALUE_MAX_LEN] : [PHONES_MAX_COUNT, PHONE_VALUE_MAX_LEN];
+      if (!Array.isArray(v)) throw new ContactUpdateRejected('field-value-invalid', `${f} must be an array`);
+      if (v.length > maxCount) throw new ContactUpdateRejected('field-value-invalid', `${f} count ${v.length} > ${maxCount}`);
+      for (const x of v)
+        if (typeof x !== 'string' || x.length > maxLen || VALUE_FORBIDDEN.test(x))
+          throw new ContactUpdateRejected('field-value-invalid', `${f} value`);
     }
   }
 

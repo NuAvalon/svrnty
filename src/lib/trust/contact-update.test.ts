@@ -32,6 +32,12 @@ import {
   CONTACT_UPDATE_ALLOWED_FIELDS,
   HANDLES_MAX_COUNT,
   HANDLE_VALUE_MAX_LEN,
+  DISPLAY_NAME_MAX_LEN,
+  NOTE_MAX_LEN,
+  EMAILS_MAX_COUNT,
+  EMAIL_VALUE_MAX_LEN,
+  PHONES_MAX_COUNT,
+  PHONE_VALUE_MAX_LEN,
   type ContactUpdateRejectReason,
   type KnownContactIdentity,
   type SignedContactUpdate,
@@ -331,4 +337,56 @@ test('5b: urls that is not an array is field-value-invalid', async () => {
     verifyIncomingContactUpdate({ envelope: env, signature: { classical: 'x' } }, known()),
     rejectsWith('field-value-invalid'),
   );
+});
+
+// 5b value bounds for the plain method fields: a signed value is still another person's text, and it is later shown
+// in the UI and written into exports. Line breaks, other controls and bidirectional overrides are refused, and every
+// field has a size limit. Pre-crypto, so a dummy signature suffices.
+const C = (n: number) => String.fromCharCode(n);
+const BAD_CHARS = [0x00, 0x07, 0x0a, 0x0d, 0x1b, 0x7f, 0x85, 0x9b, 0x2028, 0x2029, 0x202e, 0x2066, 0x200f, 0x061c];
+const rejectOnly = (delta: Record<string, unknown>) =>
+  assert.rejects(
+    verifyIncomingContactUpdate({ envelope: baseEnv({ changed_fields: Object.keys(delta), delta }), signature: { classical: 'x' } }, known()),
+    rejectsWith('field-value-invalid'),
+  );
+
+for (const code of BAD_CHARS) {
+  const bad = `a${C(code)}b`;
+  test(`5b: U+${code.toString(16).padStart(4, '0')} in a single-line value is field-value-invalid`, async () => {
+    await rejectOnly({ display_name: bad });
+    await rejectOnly({ emails: ['ok@example.test', bad] });
+    await rejectOnly({ phones: [bad] });
+    await rejectOnly({ urls: [bad] });
+    await rejectOnly({ handles: { signal: bad } });
+  });
+}
+
+test('5b: a note keeps LF and TAB but refuses CR, other controls and bidi overrides', async () => {
+  const ok = baseEnv({ changed_fields: ['note'], delta: { note: 'line one\nline\ttwo' } });
+  const v = await verifyIncomingContactUpdate(await signAs(ok), known());
+  assert.equal((v.delta as { note: string }).note, 'line one\nline\ttwo');
+  for (const code of [0x00, 0x0d, 0x1b, 0x85, 0x2028, 0x202e]) await rejectOnly({ note: `a${C(code)}b` });
+});
+
+test('5b: size limits on display_name, note, emails and phones', async () => {
+  await rejectOnly({ display_name: 'x'.repeat(DISPLAY_NAME_MAX_LEN + 1) });
+  await rejectOnly({ note: 'x'.repeat(NOTE_MAX_LEN + 1) });
+  await rejectOnly({ emails: Array.from({ length: EMAILS_MAX_COUNT + 1 }, (_, i) => `a${i}@example.test`) });
+  await rejectOnly({ emails: ['x'.repeat(EMAIL_VALUE_MAX_LEN + 1)] });
+  await rejectOnly({ phones: Array.from({ length: PHONES_MAX_COUNT + 1 }, (_, i) => `+1555010${i}`) });
+  await rejectOnly({ phones: ['1'.repeat(PHONE_VALUE_MAX_LEN + 1)] });
+  await rejectOnly({ display_name: 7 });
+  await rejectOnly({ emails: 'a@example.test' });
+  await rejectOnly({ phones: [5] });
+});
+
+test('5b: values at the limits still verify', async () => {
+  const delta = {
+    display_name: 'x'.repeat(DISPLAY_NAME_MAX_LEN),
+    note: 'x'.repeat(NOTE_MAX_LEN),
+    emails: Array.from({ length: EMAILS_MAX_COUNT }, (_, i) => `a${i}@example.test`),
+    phones: Array.from({ length: PHONES_MAX_COUNT }, (_, i) => `+1555010${i}`),
+  };
+  const v = await verifyIncomingContactUpdate(await signAs(baseEnv({ changed_fields: Object.keys(delta), delta })), known());
+  assert.deepEqual(v.delta, delta);
 });
