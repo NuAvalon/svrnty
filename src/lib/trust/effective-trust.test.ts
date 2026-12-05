@@ -184,6 +184,17 @@ test('N9c a non-canonical owner id is ignored by every call: not loaded, not tru
   clearTrustMirror();
 });
 
+test('N9d the readers are asked about the CANONICAL owner id, whatever spelling the caller used (the mirror and the readers always name the same owner)', async () => {
+  clearTrustMirror();
+  const asked: string[] = [];
+  const spy = (list: string[]) => async (o: string) => { asked.push(o); return list; };
+  const upper = 'AB'.repeat(32);
+  assert.equal(await loadTrustMirror(upper, { grants: spy([A]), outbound: spy([A]), issued: spy([A]) }), true);
+  assert.deepEqual(asked, ['ab'.repeat(32), 'ab'.repeat(32), 'ab'.repeat(32)], 'all three readers got the lower-case id');
+  assert.equal(effectiveTrusted('ab'.repeat(32), A), true);
+  clearTrustMirror();
+});
+
 test('T8 fail closed: a reader that throws, or hands back anything but a list of canonical ids, loads nothing and throws nothing', async () => {
   const cases: Array<[string, TrustEvidenceReaders]> = [
     ['grants throws', { grants: async () => { throw new Error('locked'); }, outbound: async () => [A], issued: async () => [A] }],

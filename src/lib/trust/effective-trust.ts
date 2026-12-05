@@ -95,7 +95,7 @@ export async function loadTrustMirror(owner: string, readers: TrustEvidenceReade
   generation.set(k, gen);
   let ev: TrustEvidence | null = null;
   try {
-    const [g, o, i] = await Promise.all([readers.grants(owner), readers.outbound(owner), readers.issued(owner)]);
+    const [g, o, i] = await Promise.all([readers.grants(k), readers.outbound(k), readers.issued(k)]); // the canonical id, so the readers and the mirror always name the same owner
     const grants = strictSet(g);
     const outbound = strictSet(o);
     const issued = strictSet(i);
