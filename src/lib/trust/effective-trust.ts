@@ -1,0 +1,113 @@
+// src/lib/trust/effective-trust.ts
+//
+// Trust only for mutual contacts: the ONE check. A person counts as trusted only when three SEALED facts all hold for them:
+//   - the owner's own grant (the owner chose to trust them),
+//   - a pass FROM them (they admitted the owner),
+//   - a pass the owner ISSUED to them (the owner admitted them).
+// Nothing on the contact record decides anything: a flag a file, an import or an update can carry means nothing here. This module
+// reads no contact field, makes no network call and imports nothing, so it cannot be fed a planted "mutual".
+//
+// effectiveTrusted() is SYNC so a render path can use it. It reads an in-memory mirror of the three sealed lists, filled by
+// loadTrustMirror() after unlock. The mirror is dropped on lock, logout and identity switch (clearTrustMirror, a session epoch), and
+// on any write to one of the three lists (invalidateTrustMirror). Whatever is not loaded reads FALSE: a locked, unread, unreadable
+// or stale mirror can only make a person look untrusted, never trusted.
+
+export interface TrustEvidence {
+  /** People the owner has chosen to trust. */
+  grants: ReadonlySet<string>;
+  /** People who admitted the owner (a pass from them is held). */
+  outbound: ReadonlySet<string>;
+  /** People the owner admitted (a live pass was issued to them). */
+  issued: ReadonlySet<string>;
+}
+
+/** Where the three lists come from. Each returns canonical person ids; a locked or unreadable source throws. */
+export interface TrustEvidenceReaders {
+  grants: (owner: string) => Promise<readonly string[]>;
+  outbound: (owner: string) => Promise<readonly string[]>;
+  issued: (owner: string) => Promise<readonly string[]>;
+}
+
+/** The durable id every sealed list keys on, for a person and for the owner alike: 64 lower-case hex. Anything else is not an id. */
+const CANONICAL_PEER_ID = /^[0-9a-f]{64}$/;
+
+/** The decision. False unless the person is a canonical id AND all three facts name them. */
+export function effectiveTrustedIn(ev: TrustEvidence | null | undefined, peer: unknown): boolean {
+  if (!ev || typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
+  return ev.grants?.has(peer) === true && ev.outbound?.has(peer) === true && ev.issued?.has(peer) === true;
+}
+
+const mirror = new Map<string, TrustEvidence>();
+/** Moved by every load start and every invalidate, per owner: a read that finishes under an older number is dropped. */
+const generation = new Map<string, number>();
+/** Moved by every clear (lock, logout, identity switch). A read that finishes under an older epoch is dropped. */
+let sessionEpoch = 0;
+
+/** The owner gets the same door as a person: lower-cased, then a canonical id or nothing. Anything else is ignored by every call, so no odd spelling can reach a different mirror than the one it names. */
+function ownerKey(owner: unknown): string | null {
+  if (typeof owner !== 'string') return null;
+  const k = owner.toLowerCase();
+  return CANONICAL_PEER_ID.test(k) ? k : null;
+}
+
+/** Is this person trusted right now? Never throws; false for anything not loaded. */
+export function effectiveTrusted(owner: string, peer: unknown): boolean {
+  const k = ownerKey(owner);
+  if (!k) return false;
+  return effectiveTrustedIn(mirror.get(k), peer);
+}
+
+/** A write to the grants, the issued passes or the passes held changed the facts: read false until the next load. */
+export function invalidateTrustMirror(owner: string): void {
+  const k = ownerKey(owner);
+  if (!k) return;
+  generation.set(k, (generation.get(k) ?? 0) + 1);
+  mirror.delete(k);
+}
+
+/** Forget every owner (the session-lock hook: lock, logout and identity switch). Anything still being read is dropped when it lands. */
+export function clearTrustMirror(): void {
+  sessionEpoch++;
+  mirror.clear();
+}
+
+/** One list, strictly: an array of canonical ids with no repeat, else null (the source is then unreadable, never partly used). */
+function strictSet(x: unknown): Set<string> | null {
+  if (!Array.isArray(x)) return null;
+  const out = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (typeof e !== 'string' || !CANONICAL_PEER_ID.test(e) || out.has(e)) return null;
+    out.add(e);
+  }
+  return out;
+}
+
+/**
+ * Read the three lists and publish them for this owner. True only when all three were read, were well formed, and nothing
+ * (a lock, a write, a newer load) happened while they were being read. False otherwise, and the owner then reads untrusted: a read
+ * that fails also drops what the mirror held for this owner. Never throws, and never carries what a source said into the result.
+ */
+export async function loadTrustMirror(owner: string, readers: TrustEvidenceReaders): Promise<boolean> {
+  const k = ownerKey(owner);
+  if (!k) return false;
+  const epoch = sessionEpoch;
+  const gen = (generation.get(k) ?? 0) + 1;
+  generation.set(k, gen);
+  let ev: TrustEvidence | null = null;
+  try {
+    const [g, o, i] = await Promise.all([readers.grants(owner), readers.outbound(owner), readers.issued(owner)]);
+    const grants = strictSet(g);
+    const outbound = strictSet(o);
+    const issued = strictSet(i);
+    if (grants && outbound && issued) ev = { grants, outbound, issued };
+  } catch {
+    ev = null;
+  }
+  if (epoch !== sessionEpoch || generation.get(k) !== gen) return false; // lost the race: not ours to publish or to clear
+  if (!ev) {
+    mirror.delete(k);
+    return false;
+  }
+  mirror.set(k, ev);
+  return true;
+}
