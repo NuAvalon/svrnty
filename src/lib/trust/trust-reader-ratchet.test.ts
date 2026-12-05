@@ -7,7 +7,10 @@
 //   - a listed file that no longer reads one, or reads fewer times than listed, fails too: lower the number or remove the file, so the list only ever gets shorter.
 //     (It counts reads per file: removing one read and adding another in the same file keeps the count. That swap is what review catches.)
 //   - effectiveTrustedIn(ev, peer) takes evidence the CALLER built, so only effective-trust.ts may use it (tests excepted): no reader builds its own evidence from contact fields.
-// The list was computed from the base this slice sits on (the same pattern, git grep, non-test source under src and app).
+// What it can see: the pattern below (the field names, the helper names, a bracket read like c['trusted'], and a destructured read like const { trusted } = c), in every non-test
+// .ts, .tsx, .mjs and .js file under src and app, and in the source files at the repo root (middleware.ts, the configs). R5 pins that coverage and R6 pins the pattern on samples,
+// so neither can shrink unnoticed. It does not see a read through a computed key or a variable name, and it counts per file.
+// The list was computed from the base this slice sits on, with the same pattern and the same walk.
 // Run: npx tsx --test src/lib/trust/trust-reader-ratchet.test.ts
 
 import { test } from 'node:test';
@@ -16,7 +19,10 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
 const REPO = join(__dirname, '..', '..', '..');
-const READS = /\btrust_level\b|\btrusted_since\b|\bisTrusted\b|\.trusted\b|\btrusted\??\s*:|\bisBookTrusted\b|\bedgeTrusted\b|\baddTrusted\b|\bwasTrusted\b|\bnowTrusted\b/;
+// The last two alternatives: a bracket read of the name, and the bare key `trusted` inside a destructuring pattern (assigned with =, or a parameter followed by : or )).
+const READS = /\btrust_level\b|\btrusted_since\b|\bisTrusted\b|\.trusted\b|\btrusted\??\s*:|\bisBookTrusted\b|\bedgeTrusted\b|\baddTrusted\b|\bwasTrusted\b|\bnowTrusted\b|\[\s*['"]trusted['"]\s*\]|\{(?:[^{}]*,)?\s*trusted\s*(?:=[^,{}]*)?(?:,[^{}]*)?\}\s*(?:=(?![=>])|:|\))/;
+const SOURCE_EXT = /\.(ts|tsx|mjs|js)$/;
+const TEST_NAME = /\.(test|selftest)\.(ts|tsx|mjs|js)$/;
 
 /** Files that read a trust field straight off a contact row today, with how many reads each holds. Lower these numbers and shorten this list; never raise or grow it. */
 const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
@@ -82,11 +88,12 @@ function sourceFiles(dir: string, out: string[] = []): string[] {
     if (name === 'node_modules' || name.startsWith('.')) continue;
     const p = join(dir, name);
     if (statSync(p).isDirectory()) sourceFiles(p, out);
-    else if (/\.(ts|tsx)$/.test(name) && !/\.(test|selftest)\.(ts|tsx)$|\.test\.mjs$/.test(name)) out.push(relative(REPO, p));
+    else if (SOURCE_EXT.test(name) && !TEST_NAME.test(name)) out.push(relative(REPO, p));
   }
   return out;
 }
-const files = [...sourceFiles(join(REPO, 'src')), ...sourceFiles(join(REPO, 'app'))].filter((f) => f !== 'src/lib/trust/effective-trust.ts');
+const rootFiles = readdirSync(REPO).filter((n) => !n.startsWith('.') && !statSync(join(REPO, n)).isDirectory() && SOURCE_EXT.test(n) && !TEST_NAME.test(n));
+const files = [...sourceFiles(join(REPO, 'src')), ...sourceFiles(join(REPO, 'app')), ...rootFiles].filter((f) => f !== 'src/lib/trust/effective-trust.ts');
 const text = (f: string): string => readFileSync(join(REPO, f), 'utf8');
 /** How many reads a file holds: matches of the pattern (two on one line count two), comments included. */
 const reads = (f: string): number => (text(f).match(new RegExp(READS.source, 'g')) ?? []).length;
@@ -112,4 +119,27 @@ test('R4 the list is sorted by file, has no repeat, and every count is a positiv
   assert.deepEqual(names, [...names].sort());
   assert.equal(new Set(names).size, names.length);
   for (const [f, n] of STILL_READ_DIRECTLY) assert.ok(Number.isInteger(n) && n > 0, `${f}: count ${n}`);
+});
+
+test('R5 the walk covers every kind of file the pattern guards: .ts, .tsx, .mjs and .js under src and app, and the source files at the repo root', () => {
+  for (const f of ['app/page.tsx', 'src/lib/trust/effective-trust-store.ts', 'src/lib/crypto/beacon-wire.mjs', 'middleware.ts', 'next.config.ts']) assert.ok(files.includes(f), `${f} is scanned`);
+  // Written out again here on purpose: checking the walk with the walk's own constants would pass whatever they said.
+  assert.deepEqual(files.filter((f) => !/\.(ts|tsx|mjs|js)$/.test(f) || /\.(test|selftest)\.[cm]?[jt]sx?$/.test(f) || f.includes('node_modules')), [], 'no test file, no other type and no installed package is scanned');
+  assert.equal(files.includes('src/lib/trust/effective-trust.ts'), false, 'the module that owns the decision is the one file left out');
+});
+
+test('R6 the pattern: each way of reading a trust field off a contact is seen, and the look-alikes are not', () => {
+  const seen = [
+    'c.trusted', 'c.trust_level', 'c.trusted_since', 'isTrusted(c)', 'isBookTrusted(c)', 'edgeTrusted(c)', 'type T = { trusted?: boolean }',
+    "c['trusted']", 'c["trusted"]', "c [ 'trusted' ]",
+    'const { trusted } = c;', 'const { id, trusted, name } = c;', 'const {\n  id,\n  trusted = false,\n} = c;', 'function f({ trusted }: P) {}', '({ id, trusted }) => id', 'const { trusted: t } = c;',
+  ];
+  const notSeen = [
+    'const trusted = 1;', 'if (trusted === x) {}', 'const f = (trusted) => trusted;', 'primary={trusted}', "reason: 'trusted-net-new'", '// all, trusted, known',
+    'isTrustedBy(c)', 'untrusted', "c['untrusted']", 'const { id, name } = c;', "const x = { reason: 'x' };",
+  ];
+  const missed = seen.filter((t) => !READS.test(t));
+  const wrong = notSeen.filter((t) => READS.test(t));
+  assert.deepEqual(missed, [], 'a way of reading a trust field that the pattern does not see');
+  assert.deepEqual(wrong, [], 'a look-alike the pattern counts as a read');
 });
