@@ -183,9 +183,9 @@ test('P5 the constants: the whole PSI section is the Know region plus the trust 
   assert.equal(EXPIRY_MAX_AHEAD_ROLLS, 2);
 });
 
-// The frame's constant still says 4,121 (no share field). This pin is the real intent and it turns green when the frame constant moves to
-// 4,153 in the frame follow-up; until then it is reported as a TODO and does not fail the suite. This codec must not merge before that.
-test('P5b the Know region is exactly the roll frame\'s KNOW_PSI_BYTES', { todo: 'the frame constant gains the 32-byte share field in the frame follow-up' }, () => {
+// The region this codec writes must be exactly the Know section the roll frame reserves (4,153 bytes: the 25-byte header, the 32-byte share
+// field and two point sets). A hard pin: if either side changes, this fails.
+test('P5b the Know region is exactly the roll frame\'s KNOW_PSI_BYTES', () => {
   assert.equal(KNOW_REGION_BYTES, KNOW_PSI_BYTES);
 });
 
