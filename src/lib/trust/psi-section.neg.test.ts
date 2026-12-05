@@ -50,6 +50,15 @@ function withPoint(region: Uint8Array, index: number, p: Uint8Array): Uint8Array
 
 test('N1 a region of the wrong length is cover, never a throw (4,120 / 4,122 / 0 / 5,000)', () => {
   const good = respondRegion();
+  // A VALID region with one byte too many, and a valid initiate with its filler cut off, must not read as that kind: they are cover.
+  const plusOne = new Uint8Array(KNOW_REGION_BYTES + 1);
+  plusOne.set(good);
+  assert.equal(decode(plusOne).kind, 'cover', 'a respond with one trailing byte');
+  const noFiller = initiateRegion().subarray(0, KNOW_REGION_BYTES - PSI_N * POINT_BYTES);
+  assert.equal(decode(noFiller).kind, 'cover', 'an initiate with its filler cut off');
+  const plusOneInit = new Uint8Array(KNOW_REGION_BYTES + 1);
+  plusOneInit.set(initiateRegion());
+  assert.equal(decode(plusOneInit).kind, 'cover', 'an initiate with one trailing byte');
   for (const bad of [good.subarray(0, KNOW_REGION_BYTES - 1), new Uint8Array(KNOW_REGION_BYTES + 1), new Uint8Array(0), new Uint8Array(5000)]) {
     assert.doesNotThrow(() => decode(bad));
     assert.equal(decode(bad).kind, 'cover');
@@ -261,5 +270,22 @@ test('N17 the share field is independent of everything else: changing only its b
 test('N18 encode refuses a share field that is not exactly 32 bytes', () => {
   for (const bad of [new Uint8Array(31), new Uint8Array(33), new Uint8Array(0), null as unknown as Uint8Array]) {
     assert.throws(() => encodeCover({ sessionId: SESSION, expiryRoll: ROLL, shareField: bad, filler: points('f', 2 * PSI_N) }));
+  }
+});
+
+test('N12c a region with a VALID header and random point bytes is cover with the point reason and never throws (a bad point is a result, not an error)', () => {
+  const rng = seeded('n12c');
+  for (const kind of [1, 2]) {
+    for (let i = 0; i < 200; i++) {
+      const r = rng(KNOW_REGION_BYTES);
+      r[0] = kind;
+      r.set(SESSION, 1);
+      new DataView(r.buffer).setUint32(17, ROLL);
+      new DataView(r.buffer).setUint32(21, 0);
+      assert.doesNotThrow(() => decode(r));
+      const d = decode(r);
+      assert.equal(d.kind, 'cover');
+      if (d.kind === 'cover') assert.equal(d.reason, 'point');
+    }
   }
 });

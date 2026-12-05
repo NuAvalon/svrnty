@@ -53,6 +53,32 @@ function onCurve(u: Uint8Array): boolean {
   const rhs = (x * x * x + BigInt(486662) * x * x + x) % P;
   return rhs === Z || pow(rhs, (P - ONE) / TWO) === ONE;
 }
+// Montgomery ladder on the u-coordinate with an ARBITRARY scalar (RFC 7748 formulas; x25519 itself always clamps). 0 means the identity.
+function ladder(k: bigint, u: bigint): bigint {
+  const a24 = BigInt(121665);
+  let x2 = ONE, z2 = Z, x3 = u, z3 = ONE, swap = Z;
+  for (let t = 255; t >= 0; t--) {
+    const kt = (k >> BigInt(t)) & ONE;
+    swap ^= kt;
+    if (swap === ONE) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+    swap = kt;
+    const A = (x2 + z2) % P, AA = (A * A) % P, B = (x2 - z2 + P) % P, BB = (B * B) % P, E = (AA - BB + P) % P;
+    const C = (x3 + z3) % P, D = (x3 - z3 + P) % P, DA = (D * A) % P, CB = (C * B) % P;
+    x3 = ((DA + CB) * (DA + CB)) % P;
+    z3 = (u * (((DA - CB + P) * (DA - CB + P)) % P)) % P;
+    x2 = (AA * BB) % P;
+    z2 = (E * ((AA + a24 * E) % P)) % P;
+  }
+  if (swap === ONE) { [x2, x3] = [x3, x2]; [z2, z3] = [z3, z2]; }
+  return z2 === Z ? Z : (x2 * pow(z2, P - TWO)) % P;
+}
+// The prime orders of the two subgroups a clamped x25519 output can lie in: the curve's (l) and the twist's (p').
+const L_CURVE = (ONE << BigInt(252)) + BigInt('27742317777372353535851937790883648493');
+const L_TWIST = (ONE << BigInt(253)) - BigInt('55484635554744707071703875581767296995');
+/** True when u has the prime order of its own group: l on the curve, p' on the twist. A real x25519 output always does; a random u almost never. */
+function inPrimeOrderSubgroup(u: Uint8Array): boolean {
+  return ladder(onCurve(u) ? L_CURVE : L_TWIST, bigOf(u)) === Z;
+}
 
 test('P1 every built kind is exactly KNOW_REGION_BYTES (4,153 at N = 64: 25 header + 32 share field + 128 points)', () => {
   assert.equal(KNOW_REGION_BYTES, 4153);
@@ -104,6 +130,26 @@ test('P3 cover cannot be told from a real section by its points: same acceptabil
     assert.ok(set.every((p) => (p[31] & 0x80) === 0), 'top bit is 0');
     assert.ok(set.every(isAcceptablePoint), 'canonical and not small order');
   }
+  // CONTROLS for the subgroup test, so it cannot pass by being broken: the base point has order l; a twist point times 4 has order p'.
+  assert.equal(ladder(L_CURVE, BigInt(9)), Z, 'the base point has order l');
+  assert.notEqual(ladder(L_CURVE - ONE, BigInt(9)), Z, 'and not l - 1');
+  let twistU = bigOf(seeded('twist')(32)) % P;
+  while (onCurve(Uint8Array.from({ length: 32 }, (_, i) => Number((twistU >> BigInt(8 * i)) & BigInt(255))))) twistU = (twistU + ONE) % P;
+  assert.equal(ladder(L_TWIST, ladder(BigInt(4), twistU)), Z, 'a twist point times 4 has order p\'');
+  // CONTROL, BOTH ORDERS (a point on the wrong side must not pass the other side's check): the curve's base point is NOT of order p', and a twist
+  // point of order p' is NOT of order l. Without these the two checks could be the same check.
+  assert.notEqual(ladder(L_TWIST, BigInt(9)), Z, 'a curve point is not of the twist order');
+  assert.notEqual(ladder(L_CURVE, ladder(BigInt(4), twistU)), Z, 'a twist point is not of the curve order');
+  // THE GENERATOR REVERTED: raw random u (what the survivor M08 does) fails the subgroup check for most elements (about 7 in 8 on the curve).
+  const raw = Array.from({ length: 60 }, (_, i) => seeded(`raw${i}`)(32).map((b, j) => (j === 31 ? b & 0x7f : b))).filter(isAcceptablePoint);
+  assert.ok(raw.filter(inPrimeOrderSubgroup).length <= raw.length * 0.35, 'a generator that draws raw random u is caught');
+  // THE distinguisher: every real and every dummy point lies in the prime-order subgroup of the curve or of the twist
+  // (a clamped scalar clears the cofactor); a random u does so only about 1 time in 8. A sample of each class is checked.
+  const sample = (set: Uint8Array[]) => set.filter((_, i) => i % 10 === 0);
+  assert.ok(sample(real).every(inPrimeOrderSubgroup), 'real points are in the prime-order subgroup');
+  assert.ok(sample(dummy).every(inPrimeOrderSubgroup), 'dummy points are in the prime-order subgroup');
+  const randomU = Array.from({ length: 40 }, (_, i) => seeded(`rnd${i}`)(32).map((b, j) => (j === 31 ? b & 0x7f : b))).filter(isAcceptablePoint);
+  assert.ok(randomU.filter(inPrimeOrderSubgroup).length < randomU.length / 2, 'random u are mostly NOT in the subgroup (the control that makes the check mean something)');
   const rate = (set: Uint8Array[]) => set.filter(onCurve).length / set.length;
   assert.ok(rate(real) > 0.45 && rate(real) < 0.55, `real on-curve rate ${rate(real)}`);
   assert.ok(rate(dummy) > 0.45 && rate(dummy) < 0.55, `dummy on-curve rate ${rate(dummy)}`);
