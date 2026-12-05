@@ -11,6 +11,8 @@ import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 
 export const METHOD_SAVE_FAILED = "Saving your change didn't finish. Try again.";
 export const METHOD_SEND_FAILED = "Your update wasn't sent. Try again.";
+/** Shown instead of saving or sending when the value is over the limit your contacts' apps accept (nothing was saved or sent). */
+export const METHOD_VALUE_TOO_LONG = "This is too long to send. Shorten it and try again.";
 
 /** The sentence for a failed save: the blocked-upgrade sentence for that coded stop, else the fixed one (the real error is logged by tag only). */
 export function methodSaveFailureMessage(err: unknown): string {

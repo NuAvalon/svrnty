@@ -38,6 +38,10 @@ import {
   EMAIL_VALUE_MAX_LEN,
   PHONES_MAX_COUNT,
   PHONE_VALUE_MAX_LEN,
+  URL_VALUE_MAX_LEN,
+  contactValueProblem,
+  normalizeOutgoingValue,
+  type ContactValueKind,
   type ContactUpdateRejectReason,
   type KnownContactIdentity,
   type SignedContactUpdate,
@@ -389,4 +393,69 @@ test('5b: values at the limits still verify', async () => {
   };
   const v = await verifyIncomingContactUpdate(await signAs(baseEnv({ changed_fields: Object.keys(delta), delta })), known());
   assert.deepEqual(v.delta, delta);
+});
+
+// ── One value rule for both ends (send-side companion) ─────────────────
+// Every value the sender's check passes, verify accepts; every value it flags, verify refuses. So an owner's client can
+// never sign an update that all recipients refuse.
+const WIRE: Array<[ContactValueKind, (x: unknown) => Record<string, unknown>, number]> = [
+  ['display_name', (x) => ({ display_name: x }), DISPLAY_NAME_MAX_LEN],
+  ['note', (x) => ({ note: x }), NOTE_MAX_LEN],
+  ['email', (x) => ({ emails: [x] }), EMAIL_VALUE_MAX_LEN],
+  ['phone', (x) => ({ phones: [x] }), PHONE_VALUE_MAX_LEN],
+  ['url', (x) => ({ urls: [x] }), URL_VALUE_MAX_LEN],
+  ['handle', (x) => ({ handles: { signal: x } }), HANDLE_VALUE_MAX_LEN],
+];
+test('one rule: contactValueProblem flags exactly the values verify 5b refuses, for every kind, at the bounds', async () => {
+  for (const [kind, wrap, max] of WIRE) {
+    for (const sample of ['x'.repeat(max), 'x'.repeat(max + 1), `a${C(0x202e)}b`, `a${C(0x0d)}b`, 'a\nb', 'a\tb', 7, `a${C(0x200b)}b`, `a${C(0xfeff)}b`, `a${C(0x200d)}b`]) {
+      const delta = wrap(sample);
+      const accepted = await verifyIncomingContactUpdate(await signAs(baseEnv({ changed_fields: Object.keys(delta), delta })), known()).then(
+        () => true,
+        (e: unknown) => {
+          assert.ok(rejectsWith('field-value-invalid')(e), `${kind}: unexpected rejection ${String(e)}`);
+          return false;
+        },
+      );
+      assert.equal(contactValueProblem(kind, sample) === null, accepted, `${kind} ${JSON.stringify(sample).slice(0, 24)}`);
+    }
+  }
+});
+
+test('send side: a phone pasted with bidi marks and a TAB is refused as pasted, cleaned by the sender, and then verifies', async () => {
+  const pasted = `${C(0x202a)}+1 555 010 0199${C(0x202c)}${C(0x200e)}\t`;
+  await rejectOnly({ phones: [pasted] }); // as pasted, every recipient would refuse it
+  const clean = normalizeOutgoingValue('phone', pasted);
+  assert.equal(clean, '+1 555 010 0199');
+  const v = await verifyIncomingContactUpdate(await signAs(baseEnv({ changed_fields: ['phones'], delta: { phones: [clean] } })), known());
+  assert.deepEqual((v.delta as { phones: string[] }).phones, [clean]);
+});
+
+test('send side: a note keeps its line breaks and tabs through the sender cleanup, and loses CR and bidi overrides', () => {
+  assert.equal(normalizeOutgoingValue('note', `one\r\ntwo\tthree${C(0x202e)}`), 'one\ntwo\tthree');
+});
+
+test('phones: a real number with an extension (33 chars) verifies; the cap is 64', async () => {
+  const ext = '+44 (0) 20 7946 0958 ext 12345678';
+  assert.equal(ext.length, 33);
+  assert.equal(PHONE_VALUE_MAX_LEN, 64);
+  const v = await verifyIncomingContactUpdate(await signAs(baseEnv({ changed_fields: ['phones'], delta: { phones: [ext] } })), known());
+  assert.deepEqual((v.delta as { phones: string[] }).phones, [ext]);
+});
+
+test('display_name lookalikes: ZWSP, WORD JOINER, BOM and SOFT HYPHEN are refused at verify and stripped by the sender; ZWJ stays', async () => {
+  for (const cp of [0x200b, 0x2060, 0xfeff, 0x00ad]) {
+    const spoof = `Mo${C(cp)}m`;
+    assert.equal(contactValueProblem('display_name', spoof), 'forbidden-char', cp.toString(16));
+    await rejectOnly({ display_name: spoof });
+    assert.equal(normalizeOutgoingValue('display_name', spoof), 'Mom', cp.toString(16));
+    // only the display name: the same character elsewhere is not this rule's business
+    assert.equal(contactValueProblem('handle', spoof), null, `handle ${cp.toString(16)}`);
+    assert.equal(normalizeOutgoingValue('note', spoof), spoof, `note ${cp.toString(16)}`);
+  }
+  const family = `Kim ${String.fromCodePoint(0x1f469)}${C(0x200d)}${String.fromCodePoint(0x1f467)}`; // an emoji family is joined by ZWJ
+  assert.equal(contactValueProblem('display_name', family), null);
+  assert.equal(normalizeOutgoingValue('display_name', family), family);
+  const v = await verifyIncomingContactUpdate(await signAs(baseEnv({ changed_fields: ['display_name'], delta: { display_name: family } })), known());
+  assert.equal((v.delta as { display_name: string }).display_name, family);
 });

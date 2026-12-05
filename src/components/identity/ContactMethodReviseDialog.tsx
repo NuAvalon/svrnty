@@ -23,6 +23,8 @@ import {
 } from './contact-method-send';
 import { appendMethodRevision } from './method-history';
 import { methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
+import { METHOD_VALUE_TOO_LONG } from './method-revise-copy';
+import { cleanMethodValue, methodValueProblem } from '@/lib/contacts/method-send-delta';
 import { solarEmber as E } from '../recovery/solar-ember';
 
 export type AudienceContact = {
@@ -151,9 +153,8 @@ export function ContactMethodReviseDialog({
     setSelected(next);
   };
 
-  const recordHistory = (recipients: string[]) => {
+  const recordHistory = (recipients: string[], next: string) => {
     if (!ownerFingerprint) return;
-    const next = value.trim();
     const prev = (initialValue || '').trim();
     if (!next || next === prev) return;
     appendMethodRevision(ownerFingerprint, {
@@ -169,9 +170,16 @@ export function ContactMethodReviseDialog({
   const handleSaveLocal = async () => {
     setBusy(true);
     setLocalNote(null);
+    const cleaned = cleanMethodValue(kind, value); // what is saved is exactly what a later send would sign
+    if (!cleaned) { setBusy(false); return; } // only invisible marks: nothing to save, and never a clear
+    if (methodValueProblem(kind, cleaned)) {
+      setLocalNote(METHOD_VALUE_TOO_LONG);
+      setBusy(false);
+      return;
+    }
     try {
-      await onLocalSave(kind, value.trim());
-      recordHistory([]);
+      await onLocalSave(kind, cleaned);
+      recordHistory([], cleaned);
       setLocalNote('Saved on this device.');
       setBusy(false);
     } catch (e) {
@@ -183,14 +191,21 @@ export function ContactMethodReviseDialog({
   const handleSend = async () => {
     setBusy(true);
     setStatus(null);
+    const cleaned = cleanMethodValue(kind, value); // the card, the history and the wire all carry this one value
+    if (!cleaned) { setBusy(false); return; } // only invisible marks: nothing to send, and never a clear to everyone
+    if (methodValueProblem(kind, cleaned)) {
+      setStatus({ ok: false, reason: 'error', message: METHOD_VALUE_TOO_LONG }); // refused here, never at every recipient
+      setBusy(false);
+      return;
+    }
     try {
       // Always persist draft first so the card reflects the revise.
-      await onLocalSave(kind, value.trim());
+      await onLocalSave(kind, cleaned);
       const recipients = [...selected];
-      recordHistory(recipients);
+      recordHistory(recipients, cleaned);
       const result = await sendFn({
         kind,
-        value: value.trim(),
+        value: cleaned,
         recipientFingerprints: recipients,
       });
       if (result.ok) {
@@ -206,6 +221,7 @@ export function ContactMethodReviseDialog({
     }
   };
 
+  const nothingToSave = !cleanMethodValue(kind, value); // a field of only invisible marks looks empty, so it is treated as empty
   const label = methodKindLabel(kind);
   const wireNote =
     'The contacts you pick get an encrypted, signed update — they see the change without you resharing your card.';
@@ -430,7 +446,7 @@ export function ContactMethodReviseDialog({
             className="ember-act"
             data-flash={busy ? 'busy' : status?.ok ? 'ok' : undefined}
             onClick={() => void handleSend()}
-            disabled={busy || selected.size === 0 || !value.trim()}
+            disabled={busy || selected.size === 0 || nothingToSave}
             title={
               selected.size === 0
                 ? 'Pick someone to notify, or Save locally'
@@ -438,7 +454,7 @@ export function ContactMethodReviseDialog({
             }
             style={{
               ...ghostBtnWide,
-              opacity: busy || selected.size === 0 || !value.trim() ? 0.45 : 1,
+              opacity: busy || selected.size === 0 || nothingToSave ? 0.45 : 1,
             }}
           >
             {busy ? 'Sending…' : status?.ok ? 'Sent' : 'Send update'}
@@ -448,10 +464,10 @@ export function ContactMethodReviseDialog({
             className="ember-act"
             data-flash={busy ? 'busy' : localNote ? 'ok' : undefined}
             onClick={() => void handleSaveLocal()}
-            disabled={busy || !value.trim()}
+            disabled={busy || nothingToSave}
             style={{
               ...primaryBtn,
-              opacity: busy || !value.trim() ? 0.6 : 1,
+              opacity: busy || nothingToSave ? 0.6 : 1,
             }}
           >
             {busy ? 'Saving…' : localNote ? 'Saved' : 'Save locally'}
