@@ -23,7 +23,7 @@ import {
   readDeliveryDefault,
   _readTrustLineTablesForTests,
 } from './client-store';
-import { mySlotFor } from '../trust/trust-line-slot';
+import { TRUST_LINE_SLOT_BYTES, mySlotFor } from '../trust/trust-line-slot';
 import { TRUST_LINE_TABLE_VERSION, type HeldTable } from '../trust/trust-line-matcher';
 
 const PASS = 'trust-line-store-test-passphrase';
@@ -36,8 +36,10 @@ const carol = '7'.repeat(64);
 const pairSecret = (a: string, b: string) => sha256(utf8ToBytes(a < b ? a + b : b + a));
 
 function table(viewer: string, sender: string, roll: number, peers: string[], rollSeq = 0): HeldTable {
-  const slots = peers.map((peer) => mySlotFor({ kBS: pairSecret(sender, peer), myFp: sender, peerFp: peer, viewerFp: viewer, roll }));
-  while (slots.length < 4) slots.push(randomBytes(32));
+  const slots = peers.map((peer) =>
+    mySlotFor({ kBS: pairSecret(sender, peer), myFp: sender, peerFp: peer, viewerFp: viewer, roll, role: 'alpha' }),
+  );
+  while (slots.length < 4) slots.push(randomBytes(TRUST_LINE_SLOT_BYTES));
   return { roll, rollSeq, version: TRUST_LINE_TABLE_VERSION, slots };
 }
 

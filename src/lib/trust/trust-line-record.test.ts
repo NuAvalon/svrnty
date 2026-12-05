@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { mySlotFor } from './trust-line-slot';
+import { TRUST_LINE_SLOT_BYTES, mySlotFor } from './trust-line-slot';
 import { TRUST_LINE_TABLE_VERSION, acceptTable, litLines, type HeldTable, type MatcherState } from './trust-line-matcher';
 import { TRUST_LINE_RECORD_VERSION, dropSender, parseTables, serializeTables, type TrustLineTablesRecord } from './trust-line-record';
 
@@ -16,9 +16,13 @@ const alice = '9'.repeat(64);
 const R = 20061;
 const pairSecret = (a: string, b: string) => sha256(utf8ToBytes(a < b ? a + b : b + a));
 
+const L = TRUST_LINE_SLOT_BYTES;
+
 function table(sender: string, roll: number, peers: string[], rollSeq = 0): HeldTable {
-  const slots = peers.map((peer) => mySlotFor({ kBS: pairSecret(sender, peer), myFp: sender, peerFp: peer, viewerFp: alice, roll }));
-  while (slots.length < 4) slots.push(randomBytes(32));
+  const slots = peers.map((peer) =>
+    mySlotFor({ kBS: pairSecret(sender, peer), myFp: sender, peerFp: peer, viewerFp: alice, roll, role: 'alpha' }),
+  );
+  while (slots.length < 4) slots.push(randomBytes(L));
   return { roll, rollSeq, version: TRUST_LINE_TABLE_VERSION, slots };
 }
 
@@ -73,17 +77,18 @@ test('strict: every other form is unreadable (null), never partly used', () => {
     ['string roll', (r) => ({ ...r, tables: [{ ...r.tables[0]!, roll: String(R) }] })],
     ['table version 2', (r) => ({ ...r, tables: [{ ...r.tables[0]!, version: 2 }] })],
     ['slots not an array', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: 'ab' }] })],
-    ['short slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['ab'.repeat(31)] }] })],
-    ['long slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['ab'.repeat(33)] }] })],
-    ['uppercase slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['AB'.repeat(32)] }] })],
+    ['short slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['ab'.repeat(L - 1)] }] })],
+    ['long slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['ab'.repeat(L + 1)] }] })],
+    ['32-byte slot (pre-roles size)', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['ab'.repeat(32)] }] })],
+    ['uppercase slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: ['AB'.repeat(L)] }] })],
     ['numeric slot', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: [7] }] })],
-    ['too many slots', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: new Array(65_536).fill('ab'.repeat(32)) }] })],
+    ['too many slots', (r) => ({ ...r, tables: [{ ...r.tables[0]!, slots: new Array(65_536).fill('ab'.repeat(L)) }] })],
   ];
   // assert.ok(=== null), not assert.equal: a wrongly accepted 65,536-slot record must fail fast, not print itself.
   for (const [name, f] of bad) assert.ok(parseTables(f(good())) === null, name);
   // The boundaries are accepted.
   const edge = good();
-  edge.tables = [{ ...edge.tables[0]!, roll: 2 ** 32 - 1, rollSeq: 0, slots: new Array(65_535).fill('ab'.repeat(32)) }];
+  edge.tables = [{ ...edge.tables[0]!, roll: 2 ** 32 - 1, rollSeq: 0, slots: new Array(65_535).fill('ab'.repeat(L)) }];
   assert.ok(parseTables(edge));
   assert.ok(parseTables({ v: 1, tables: [] }));
 });
