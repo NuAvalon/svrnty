@@ -322,5 +322,17 @@ test('TS4 a stored value is read from OWN keys only: an inherited or copied-in p
   // the flag itself inherited while its container is the file's own: still not a stored value
   assert.equal(readVisibility({ share_settings: Object.create({ per_contact_private: true }) }), 'visible');
   assert.equal(readVisibility({ share_settings: Object.create({ per_contact_private: 'x' }) }), 'visible');
+  // the stored bit itself: three OWN keys of other names with the three real names only on a planted prototype (an Object.assign copy of a file with an own
+  // __proto__ key makes one), and each real name in turn only inherited with the other two own: none of these is a stored bit
+  const planted = Object.assign({}, JSON.parse('{"__proto__":{"shown":true,"roll":1,"seq":1},"a":1,"b":2,"c":3}'));
+  assert.equal(readShowsMe({ [SHOWS_ME_KEY]: planted }), 'unreadable');
+  for (const name of ['shown', 'roll', 'seq'] as const) {
+    const real = { shown: true, roll: 1, seq: 1 };
+    const ownKeys: Record<string, unknown> = { a: 0 };
+    for (const k of ['shown', 'roll', 'seq'] as const) if (k !== name) ownKeys[k] = real[k];
+    const v = Object.assign(Object.create({ [name]: real[name] }), ownKeys);
+    assert.equal(readShowsMe({ [SHOWS_ME_KEY]: v }), 'unreadable', `${name} only inherited`);
+  }
+  assert.equal(readShowsMe({ [SHOWS_ME_KEY]: { shown: true, roll: 1, seq: 1 } }), 'shown', 'the real shape still reads');
   assert.deepEqual(applyVisibility(Object.create({ share_settings: { open_visibility: true } }), false), { share_settings: { per_contact_private: true } });
 });

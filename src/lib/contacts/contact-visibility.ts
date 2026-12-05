@@ -70,7 +70,8 @@ export function readShowsMe(metadata: unknown): ShowsMe {
   if (v === undefined) return 'unknown';
   if (!isObject(v)) return 'unreadable';
   const keys = Object.keys(v);
-  if (keys.length !== 3 || !('shown' in v) || !('roll' in v) || !('seq' in v)) return 'unreadable';
+  // The three names must be among the OWN keys (`in` would also see a prototype); with exactly three own keys, the reads below are own too.
+  if (keys.length !== 3 || !keys.includes('shown') || !keys.includes('roll') || !keys.includes('seq')) return 'unreadable';
   if (typeof v.shown !== 'boolean' || !isU32(v.roll) || !isU32(v.seq)) return 'unreadable';
   return v.shown ? 'shown' : 'hidden';
 }
