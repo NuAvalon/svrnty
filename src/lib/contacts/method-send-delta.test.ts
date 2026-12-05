@@ -92,3 +92,47 @@ test('after cleanup, the ONLY problem a method value can still have is too-long 
     }
   }
 });
+
+// A value made only of invisible marks cleans to '', which would go out as a CLEAR of the method for every recipient. The send dialog already refuses it;
+// the library holds the rule too, so a caller that skips the dialog cannot clear a method by accident. Truly empty or whitespace-only input stays a clear.
+const marksOnly: Array<[string, string]> = [
+  ['email', C(0x200e)], // LRM
+  ['email', C(0x202e)], // RLO
+  ['phone', C(0x07)], // BEL
+  ['phone', ` ${C(0x200f)} `], // spaces around an RLM
+  ['site', C(0x200e)],
+  ['website', `${C(0x2066)}${C(0x2069)}`],
+  ['signal', `${C(0x2066)}${C(0x2069)}`], // isolates only
+  ['telegram', C(0xfeff)], // BOM (String.prototype.trim also strips it)
+  ['phone', C(0x2028)], // LINE SEPARATOR (trim strips it too)
+  ['email', `\t${C(0x2029)}\n`], // PARAGRAPH SEPARATOR between whitespace
+];
+
+test('non-blank input that cleans to nothing is REFUSED (forbidden-char), never sent as a clear, for every kind', () => {
+  for (const [kind, raw] of marksOnly) {
+    assert.equal(cleanMethodValue(kind, raw), '', `control: ${kind} ${JSON.stringify(raw)} cleans to ''`);
+    assert.throws(
+      () => buildMethodDelta(kind, raw),
+      (e: unknown) => e instanceof MethodValueRejected && e.problem === 'forbidden-char',
+      `${kind} ${JSON.stringify(raw)}`,
+    );
+  }
+});
+
+test('truly empty or whitespace-only input is still a clear, for every kind', () => {
+  for (const raw of ['', '   ', '\t \n', `${C(0x00a0)}`]) {
+    assert.deepEqual(buildMethodDelta('email', raw), { emails: [] }, JSON.stringify(raw));
+    assert.deepEqual(buildMethodDelta('phone', raw), { phones: [] }, JSON.stringify(raw));
+    assert.deepEqual(buildMethodDelta('site', raw), { urls: [] }, JSON.stringify(raw));
+    assert.deepEqual(buildMethodDelta('signal', raw), { handles: { signal: '' } }, JSON.stringify(raw));
+  }
+});
+
+test('a real value with marks around it still goes out cleaned (the refusal is only for a value that cleans to nothing)', () => {
+  assert.deepEqual(buildMethodDelta('phone', `${C(0x200e)}+15551234567${C(0x200f)}`), { phones: ['+15551234567'] });
+  assert.deepEqual(buildMethodDelta('signal', `${C(0xfeff)}@alice.99`), { handles: { signal: '@alice.99' } });
+});
+
+test('an unknown kind still fails loud as an unknown kind, even for a marks-only value', () => {
+  assert.throws(() => buildMethodDelta('myspace', C(0xfeff)), (e: unknown) => !(e instanceof MethodValueRejected) && /unknown method kind/.test(String(e)));
+});
