@@ -131,6 +131,15 @@ export interface JoinerResponseEnvelope {
   giver_fingerprint: string;          // the giver this response is FOR — binds it so a copied blob can't be replayed to another giver's mailbox
   invite_nonce: string;               // the giver's relay code the joiner used — proves the joiner used THIS giver's invite (anti-unsolicited); single-use, giver-side
   ts: string;                         // ISO-8601 UTC — audit/display only
+  // #1105 M1 (pass exchange): the joiner's pass FOR the giver and the pair key, carried only after the joiner's own Admit. ALL FIVE or NONE
+  // (a partial set drops the response); exact widths, lower-case hex; OMITTED when absent (canonical rejects null). Signed with the rest, so an
+  // old receiver that ignores them still verifies, and a relay that strips them breaks the signature. pair_key is the envelope's first SECRET:
+  // the whole blob is hybrid-sealed to the giver, and a receiver accepts these fields only from the hybrid leg.
+  joiner_gate_pass?: string;          // 32 B pass the joiner issued to the giver, 64 lower-case hex (IssuedGatePass.pass)
+  joiner_pass_id?: string;            // its id, 16 B as 32 lower-case hex (the gated frame carries it; the joiner's book is keyed on it)
+  joiner_pass_seq?: number;           // its issue sequence, integer 0..2^32-1 (the giver never lowers a held pass)
+  joiner_mailbox_id?: string;         // the joiner's v2 mailbox id, 'mbx2_' + 64 lower-case hex (where the giver writes, gated by this pass)
+  pair_key?: string;                  // K, 32 random bytes as 64 lower-case hex (Step 2 derives the trust-line MAC key from it)
 }
 
 /**

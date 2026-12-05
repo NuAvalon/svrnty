@@ -20,7 +20,7 @@ import {
   joinerResponseSigningInput,
 } from '../format/envelope';
 import { verifyWithEnvelope } from '../crypto/sign-envelope';
-import { generateSigningKeypair, generatePQKeypairBundle, uint8ToBase64, type PQSigningKeypair } from '../crypto/pq';
+import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
 
 const pass = 'test-passphrase-r1';
@@ -31,7 +31,6 @@ const CODE = 'A7K9QX'; // stand-in relay code = invite_nonce
 let alicePriv: string, alicePub: string, aliceFp: string;
 let bobPriv: string, bobPub: string, bobFp: string;
 let carolPriv: string, carolPub: string, carolFp: string;
-let bobPq: PQSigningKeypair;
 
 before(async () => {
   ({ privateKey: alicePriv, publicKey: alicePub } = await generateKey({
@@ -46,7 +45,6 @@ before(async () => {
     type: 'curve25519', userIDs: [{ name: 'Carol', email: 'carol@example.test' }], passphrase: pass, format: 'armored',
   }));
   carolFp = (await readKey({ armoredKey: carolPub })).getFingerprint();
-  bobPq = generateSigningKeypair();
 });
 
 // Bob's honest args: joiner = Bob, giver = Alice, nonce = the code Alice issued.
@@ -145,34 +143,46 @@ test('round-trip (hybrid): a CANONICAL joiner PQ-signs → verifies under requir
   );
 });
 
+// #1105 M1a: tests 3-6 below once signed as Bob, a CLASSICAL 40-hex joiner who fails fingerprintMatchesKey since res1, so they returned null
+// whether or not the signature (or the suite floor) was checked: with the signature check removed, 30 of 31 tests here still passed
+// (measured on dev 0636e7cf). They now sign as ONE canonical joiner, and each first proves its untampered control verifies.
+let canonCache: Promise<CanonicalIdentity> | null = null;
+const canon = (): Promise<CanonicalIdentity> => (canonCache ??= makeCanonicalIdentity('canon-tamper'));
+async function canonSigned(cid: CanonicalIdentity, hybrid: boolean) {
+  return buildJoinerResponse(canonJoinerArgs(cid), cid.privateKey, cid.passphrase, hybrid ? cid.sigSecretKey : undefined);
+}
+const sealToAlice = (s: Awaited<ReturnType<typeof canonSigned>>) => encryptJoinerResponseClassicalFixture(s, alicePub);
+
 test('anti-downgrade: stripping the pq half of a hybrid response fails verification (→ null)', async () => {
-  const signed = await buildJoinerResponse(
-    bobArgs({ joinerPqSigPublicKey: uint8ToBase64(bobPq.publicKey) }), bobPriv, pass, bobPq.secretKey,
-  );
+  const cid = await canon();
+  assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, true)), aliceGiver(), yes), 'control: the hybrid response verifies');
+  const signed = await canonSigned(cid, true);
   delete signed.signature.pq_signature; // suite flips to classical → signedBytes differ → classical half fails
-  const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), yes), null);
+  assert.equal(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), yes), null);
 });
 
 test('suite floor: requirePq rejects a classical-only response (→ null)', async () => {
-  const signed = await buildJoinerResponse(bobArgs(), bobPriv, pass); // classical only
-  const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
+  const cid = await canon();
+  const blob = await sealToAlice(await canonSigned(cid, false)); // classical only
+  assert.ok(await verifyJoinerResponse(blob, aliceGiver(), yes), 'control: accepted without the floor');
   assert.equal(await verifyJoinerResponse(blob, aliceGiver(), yes, { requirePq: true }), null);
 });
 
 // ── Tamper-evidence: the signature binds every envelope field ────────────────────
 test('tamper: mutating the display name after signing fails (→ null)', async () => {
-  const signed = await buildJoinerResponse(bobArgs(), bobPriv, pass);
+  const cid = await canon();
+  assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, false)), aliceGiver(), yes), 'control');
+  const signed = await canonSigned(cid, false);
   signed.envelope.joiner_display_name = 'Mallory';
-  const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), yes), null);
+  assert.equal(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), yes), null);
 });
 
 test('nonce is BOUND: swapping invite_nonce to another (also-accepted) code fails the signature (→ null)', async () => {
-  const signed = await buildJoinerResponse(bobArgs(), bobPriv, pass);
+  const cid = await canon();
+  assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, false)), aliceGiver(), () => true), 'control');
+  const signed = await canonSigned(cid, false);
   signed.envelope.invite_nonce = 'B8L0RY'; // a different code the oracle would also accept…
-  const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), () => true), null); // …still rejected: nonce was signed
+  assert.equal(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), () => true), null); // …still rejected: nonce was signed
 });
 
 test('tamper: swapping the joiner public key (keep fp) fails (fp-binding or signature) (→ null)', async () => {

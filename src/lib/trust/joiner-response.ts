@@ -38,6 +38,9 @@
 // and the 0.4 contact.update wire carries methods both ways. Keeping methods out of here means the
 // joiner-response inherits NO field-firewall surface — the entire method-poisoning surface stays on
 // the one already-hardened path (contact-update.ts), not duplicated here.
+// #1105 M1 adds ONE exception, still no contact method: after the joiner's own Admit the response may carry the joiner's gate pass for
+// the giver and the pair key K (JoinerCarriedPass). All five fields or none, exact widths, signed with the rest, accepted only from the
+// hybrid leg. K is the envelope's first secret: never logged, never in an error message, never copied into the plaintext Gate map.
 //
 // CORRECT-BY-CONSTRUCTION. Like contact-update-sign.ts and identity-card-sign.ts, this reuses the SAME
 // three primitives every verifier reads and re-implements none of them: the domain tag
@@ -105,6 +108,51 @@ export interface PendingJoiner {
   displayName: string;
   inviteNonce: string;
   ts: string;
+  /**
+   * #1105 M1: the joiner's pass for the giver and the pair key K, present only when the response carried all five fields AND opened on the
+   * hybrid leg. Holds a SECRET: never copy it into the Gate map (plaintext) or any log; the giver keeps it in memory until its own Admit.
+   */
+  carriedPass?: JoinerCarriedPass;
+}
+
+/** #1105 M1: what the joiner hands the giver at the joiner's Admit. Exactly the store spellings, so the giver stores them without re-encoding. */
+export interface JoinerCarriedPass {
+  /** 32 B, 64 lower-case hex. */
+  pass: string;
+  /** 16 B, 32 lower-case hex. */
+  passId: string;
+  /** Integer 0..2^32-1. */
+  seq: number;
+  /** 'mbx2_' + 64 lower-case hex. */
+  mailboxId: string;
+  /** K: 32 B, 64 lower-case hex. */
+  pairKey: string;
+}
+
+const CARRIED_KEYS = ['pass', 'passId', 'seq', 'mailboxId', 'pairKey'] as const;
+const CARRIED_ENVELOPE_FIELDS = ['joiner_gate_pass', 'joiner_pass_id', 'joiner_pass_seq', 'joiner_mailbox_id', 'pair_key'] as const;
+const U32_MAX = 0xffff_ffff;
+
+/** The one strict check of a carried pass, used by the builder and the receiver alike. Returns the NAME of the first bad field (never its value), or null. */
+function carriedPassProblem(c: unknown): string | null {
+  if (!isPlainObject(c)) return 'shape';
+  const keys = Object.keys(c);
+  if (keys.length !== CARRIED_KEYS.length || !CARRIED_KEYS.every((k) => keys.includes(k))) return 'shape';
+  const r = c as Record<string, unknown>;
+  if (typeof r.pass !== 'string' || !/^[0-9a-f]{64}$/.test(r.pass)) return 'pass';
+  if (typeof r.passId !== 'string' || !/^[0-9a-f]{32}$/.test(r.passId)) return 'passId';
+  if (typeof r.seq !== 'number' || !Number.isInteger(r.seq) || r.seq < 0 || r.seq > U32_MAX) return 'seq';
+  if (typeof r.mailboxId !== 'string' || !/^mbx2_[0-9a-f]{64}$/.test(r.mailboxId)) return 'mailboxId';
+  if (typeof r.pairKey !== 'string' || !/^[0-9a-f]{64}$/.test(r.pairKey)) return 'pairKey';
+  return null;
+}
+
+/** The five envelope fields as a carried pass: 'none' (all absent), the pass (all five present and valid), or 'bad' (a partial set or any bad value). */
+function carriedFromEnvelope(e: Record<string, unknown>): 'none' | 'bad' | JoinerCarriedPass {
+  if (CARRIED_ENVELOPE_FIELDS.every((k) => e[k] === undefined)) return 'none';
+  // Any one present: all five must be, each exact. A missing one reads as undefined and fails its own check below.
+  const c = { pass: e.joiner_gate_pass, passId: e.joiner_pass_id, seq: e.joiner_pass_seq, mailboxId: e.joiner_mailbox_id, pairKey: e.pair_key };
+  return carriedPassProblem(c) === null ? (c as JoinerCarriedPass) : 'bad';
 }
 
 /** Thrown at BUILD time (send side) when a caller tries to build a structurally invalid response —
@@ -119,7 +167,8 @@ export class JoinerResponseSignError extends Error {
       | 'bad-giver-fingerprint'
       | 'bad-invite-nonce'
       | 'bad-pq-key'
-      | 'bad-authority-pin',
+      | 'bad-authority-pin'
+      | 'bad-carried-pass',
     detail?: string,
   ) {
     super(detail ? `joiner-response build refused (${reason}): ${detail}` : `joiner-response build refused (${reason})`);
@@ -149,6 +198,8 @@ export interface BuildJoinerResponseArgs {
   inviteNonce: string;
   /** ISO-8601 UTC; audit/display ONLY. Inject for deterministic tests. */
   ts?: string;
+  /** #1105 M1: the joiner's pass for the giver + K, all five or nothing. Pass ONLY after the joiner's own Admit committed them. */
+  carriedPass?: JoinerCarriedPass;
 }
 
 function isNonEmptyString(v: unknown): v is string {
@@ -178,6 +229,10 @@ export function buildJoinerResponseEnvelope(args: BuildJoinerResponseArgs): Join
     throw new JoinerResponseSignError('bad-pq-key', 'kem present but empty');
   if (args.joinerNextAuthorityCommitment !== undefined && !canonicalAuthorityPin(args.joinerNextAuthorityCommitment))
     throw new JoinerResponseSignError('bad-authority-pin', 'not 64 lowercase hex');
+  if (args.carriedPass !== undefined) {
+    const bad = carriedPassProblem(args.carriedPass);
+    if (bad !== null) throw new JoinerResponseSignError('bad-carried-pass', `field ${bad}`); // the field's NAME only: the value may be K
+  }
 
   const env: JoinerResponseEnvelope = {
     joiner_fingerprint: args.joinerFp,
@@ -191,6 +246,14 @@ export function buildJoinerResponseEnvelope(args: BuildJoinerResponseArgs): Join
   if (args.joinerPqSigPublicKey !== undefined) env.joiner_pq_sig_public_key = args.joinerPqSigPublicKey;
   if (args.joinerPqKemPublicKey !== undefined) env.joiner_pq_kem_public_key = args.joinerPqKemPublicKey;
   if (args.joinerNextAuthorityCommitment !== undefined) env.joiner_next_authority_commitment = args.joinerNextAuthorityCommitment;
+  if (args.carriedPass !== undefined) {
+    const c = args.carriedPass; // copied field by field: the envelope never aliases the caller's object
+    env.joiner_gate_pass = c.pass;
+    env.joiner_pass_id = c.passId;
+    env.joiner_pass_seq = c.seq;
+    env.joiner_mailbox_id = c.mailboxId;
+    env.pair_key = c.pairKey;
+  }
   return env;
 }
 
@@ -286,6 +349,8 @@ function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
   }
   // The joiner's own pin: optional, but if present it must be canonical (64 lowercase hex), else the whole response is dropped here, like the KEM key.
   if (e.joiner_next_authority_commitment !== undefined && !canonicalAuthorityPin(e.joiner_next_authority_commitment)) return false;
+  // #1105 M1: the carried pass is all five fields or none, each exact; a partial set or any bad value drops the WHOLE response.
+  if (carriedFromEnvelope(e) === 'bad') return false;
   if (!isPlainObject(signature)) return false;
   if (typeof (signature as Record<string, unknown>).classical !== 'string') return false;
   return true;
@@ -324,7 +389,7 @@ async function decryptJoinerBlob(
   hybrid?: HybridSecretsSource,
   cycle?: UnlockCycle,
   onOpenLeg?: (leg: 'hybrid' | 'classical') => void,
-): Promise<SignedJoinerResponse | null> {
+): Promise<{ signed: SignedJoinerResponse; leg: 'hybrid' | 'classical' } | null> {
   // #720: which leg OPENED the blob, so the removal of the classical fallback can wait for evidence. Counts only; it can never change what opens.
   const saw = (leg: 'hybrid' | 'classical') => {
     try {
@@ -345,7 +410,7 @@ async function decryptJoinerBlob(
         const parsed = JSON.parse(new TextDecoder().decode(pt)) as unknown;
         if (!isWellFormed(parsed)) return null;
         saw('hybrid');
-        return parsed;
+        return { signed: parsed, leg: 'hybrid' };
       }
     } catch {
       return null;
@@ -358,7 +423,7 @@ async function decryptJoinerBlob(
     const text = typeof data === 'string' ? data : await streamToText(data);
     const out = parseJoinerResponseWire(text);
     if (out) saw('classical');
-    return out;
+    return out ? { signed: out, leg: 'classical' } : null;
   } catch {
     return null;
   }
@@ -395,9 +460,15 @@ export async function verifyJoinerResponse(
   acceptNonce: (nonce: string, joinerFp: string) => boolean,
   opts: { requirePq?: boolean } = {},
 ): Promise<PendingJoiner | null> {
-  const signed = await decryptJoinerBlob(blob, giver.privateKeyArmored, giver.passphrase, giver.hybrid, giver.cycle, giver.onOpenLeg);
-  if (!signed) return null;
-  const { envelope, signature } = signed;
+  const opened = await decryptJoinerBlob(blob, giver.privateKeyArmored, giver.passphrase, giver.hybrid, giver.cycle, giver.onOpenLeg);
+  if (!opened) return null;
+  const { envelope, signature } = opened.signed;
+
+  // #1105 M1: the carried pass holds K, a secret no app path ever seals classically (encryptJoinerResponseTo is hybrid-only). So it is
+  // accepted ONLY from the hybrid leg: a classical blob that carries it is dropped whole (cheap, before any signature work).
+  const carried = carriedFromEnvelope(envelope as unknown as Record<string, unknown>);
+  if (carried === 'bad') return null; // unreachable after isWellFormed; kept so this function never relies on the order of its helpers
+  if (carried !== 'none' && opened.leg !== 'hybrid') return null;
 
   // 3) Giver-binding — the response must be addressed to US. Case-insensitive like fingerprintMatchesKey.
   if (envelope.giver_fingerprint.toUpperCase() !== giver.fingerprint.toUpperCase()) return null;
@@ -474,6 +545,7 @@ export async function verifyJoinerResponse(
     displayName: envelope.joiner_display_name,
     inviteNonce: envelope.invite_nonce,
     ts: envelope.ts,
+    ...(carried !== 'none' ? { carriedPass: { ...carried } } : {}),
   };
 }
 
