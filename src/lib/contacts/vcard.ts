@@ -93,14 +93,24 @@ export function toVCardFile(edges: TrustEdge[]): string {
  */
 export function fromVCard(vcf: string): Partial<TrustEdge>[] {
   const cards: Partial<TrustEdge>[] = [];
-  const blocks = vcf.split('BEGIN:VCARD');
+  // RFC 6350 line-unfolding first: a line beginning with a space or tab continues the previous one (real exports
+  // fold long TEL/EMAIL/NOTE lines). Then a card is exactly the lines between a line that IS "BEGIN:VCARD" and a
+  // line that IS "END:VCARD". Those words anywhere inside a value are text, never a card boundary.
+  const blocks: string[][] = [];
+  let open: string[] | null = null;
+  for (const line of vcf.replace(/\r?\n[ \t]/g, '').split(/\r?\n/)) {
+    const marker = line.trimEnd().toUpperCase();
+    if (marker === 'BEGIN:VCARD') {
+      open = [];
+    } else if (marker === 'END:VCARD') {
+      if (open) blocks.push(open);
+      open = null;
+    } else if (open) {
+      open.push(line);
+    }
+  }
 
-  for (const block of blocks) {
-    if (!block.includes('END:VCARD')) continue;
-    // RFC 6350 line-unfolding: a line beginning with a space or tab is a continuation
-    // of the previous one (real exports fold long TEL/EMAIL/NOTE lines).
-    const lines = block.replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
-
+  for (const lines of blocks) {
     const edge: Partial<TrustEdge> = {
       contact_info: { phones: [], emails: [], handles: {}, urls: [], extras: [] },
       tags: [],
@@ -121,7 +131,7 @@ export function fromVCard(vcf: string): Partial<TrustEdge>[] {
       const PROP = name.toUpperCase();
 
       if (PROP === 'FN') {
-        edge.peer_name = unescapeVCard(value);
+        edge.peer_name = unescapeVCard(value, ' ');
       } else if (PROP === 'EMAIL') {
         if (!edge.peer_email) {
           edge.peer_email = value;
@@ -133,21 +143,21 @@ export function fromVCard(vcf: string): Partial<TrustEdge>[] {
       } else if (PROP === 'URL') {
         edge.contact_info!.urls!.push(value);
       } else if (PROP === 'ORG') {
-        edge.contact_info!.org = unescapeVCard(value);
+        edge.contact_info!.org = unescapeVCard(value, ' ');
       } else if (PROP === 'TITLE') {
-        edge.contact_info!.title = unescapeVCard(value);
+        edge.contact_info!.title = unescapeVCard(value, ' ');
       } else if (PROP === 'NICKNAME') {
-        edge.contact_info!.nickname = unescapeVCard(value);
+        edge.contact_info!.nickname = unescapeVCard(value, ' ');
       } else if (PROP === 'BDAY') {
-        edge.contact_info!.bday = unescapeVCard(value);
+        edge.contact_info!.bday = unescapeVCard(value, ' ');
       } else if (PROP === 'ADR') {
         const parts = value.split(';');
-        edge.contact_info!.adr = unescapeVCard(parts.slice(2).join(' ').replace(/\s+/g, ' ').trim() || value);
+        edge.contact_info!.adr = unescapeVCard(parts.slice(2).join(' ').replace(/\s+/g, ' ').trim() || value, ' ');
       } else if (PROP === 'X-SVRNTY-FINGERPRINT') {
         // Inbound only — we no longer WRITE this on export. Old .vcf files may still carry it.
-        edge.peer_fingerprint = unescapeVCard(value);
+        edge.peer_fingerprint = unescapeVCard(value, ' ');
       } else if (PROP === 'NOTE') {
-        edge.notes = unescapeVCard(value);
+        edge.notes = unescapeVCard(value, '\n');
       } else if (PROP.startsWith('X-') && !PROP.startsWith('X-AB')) {
         // X-<platform> handles (twitter, signal, …). Skip Apple's internal X-AB* label
         // metadata (X-ABLabel/X-ABADR), which aren't reachable contact channels.
@@ -158,10 +168,10 @@ export function fromVCard(vcf: string): Partial<TrustEdge>[] {
           edge.connection_channels!.push(platform);
         } else {
           edge.contact_info!.extras = edge.contact_info!.extras || [];
-          edge.contact_info!.extras.push({ label: platform, value: unescapeVCard(value) });
+          edge.contact_info!.extras.push({ label: platform, value: unescapeVCard(value, ' ') });
         }
       } else if (PROP === 'CATEGORIES') {
-        edge.tags = value.split(',').map(unescapeVCard);
+        edge.tags = value.split(',').map((t) => unescapeVCard(t, ' '));
       }
     }
 
@@ -192,6 +202,8 @@ function oneLine(s: string): string {
   return s.replace(LINE_BREAK, ' ').replace(UNSAFE, '').trim();
 }
 
-function unescapeVCard(s: string): string {
-  return s.replace(/\\([\\;,nN])/g, (_m, c: string) => (c === 'n' || c === 'N' ? '\n' : c));
+/** `lineBreak` is what an escaped line break becomes: a real one only where the field can hold several lines (NOTE);
+ *  a space everywhere else, so an imported name can never span two rows. */
+function unescapeVCard(s: string, lineBreak: '\n' | ' '): string {
+  return s.replace(/\\([\\;,nN])/g, (_m, c: string) => (c === 'n' || c === 'N' ? lineBreak : c));
 }

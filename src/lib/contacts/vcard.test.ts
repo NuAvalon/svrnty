@@ -166,3 +166,26 @@ test('escape: a handle whose name has no letters or digits is left out, never wr
   const vcf = toVCard(edge({ contact_info: { phones: [], emails: [], handles: { ':;': 'v', signal: '' } } }));
   assert.ok(!vcf.split('\r\n').some((l) => l.startsWith('X-:') || l === 'X-SIGNAL:'));
 });
+
+// Import side: a card boundary is a whole line, never words inside a value.
+test('import: "END:VCARD" / "BEGIN:VCARD" inside a one-line value adds no card; name and phone stay together', () => {
+  const vcf = toVCard(edge({ peer_name: 'Eve END:VCARDBEGIN:VCARDFN:Mom', contact_info: { phones: ['+15550100'], emails: [] } }));
+  const back = fromVCard(vcf);
+  assert.equal(back.length, 1);
+  assert.equal(back[0].peer_name, 'Eve END:VCARDBEGIN:VCARDFN:Mom');
+  assert.deepEqual(back[0].contact_info?.phones, ['+15550100']);
+});
+
+test('import: a hand-made file with the markers mid-line yields only the real cards', () => {
+  const vcf = ['BEGIN:VCARD', 'VERSION:3.0', 'FN:Eve BEGIN:VCARD FN:Mom END:VCARD', 'TEL:+15550100', 'END:VCARD',
+    'NOTE:stray line outside any card', 'begin:vcard', 'FN:Bo', 'end:vcard'].join('\r\n');
+  assert.deepEqual(fromVCard(vcf).map((c) => c.peer_name), ['Eve BEGIN:VCARD FN:Mom END:VCARD', 'Bo']);
+});
+
+test('import: an escaped line break is a real one only in NOTE; in a name it becomes a space', () => {
+  const vcf = ['BEGIN:VCARD', 'FN:Mom\\nBank', 'ORG:A\\nB', 'NOTE:one\\ntwo', 'END:VCARD'].join('\r\n');
+  const [c] = fromVCard(vcf);
+  assert.equal(c.peer_name, 'Mom Bank');
+  assert.equal(c.contact_info?.org, 'A B');
+  assert.equal(c.notes, 'one\ntwo');
+});
