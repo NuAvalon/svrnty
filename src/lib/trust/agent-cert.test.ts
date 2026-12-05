@@ -8,7 +8,7 @@ import { generatePQKeypairBundle, uint8ToBase64, base64ToUint8 } from '../crypto
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
 import { signIdentityCard, type SignedIdentityCard } from '../identity/identity-card-sign';
 import { signWithEnvelope, verifyWithEnvelope } from '../crypto/sign-envelope';
-import { DOMAIN_AGENT_CERT_SET, DOMAIN_MUTUAL_VOUCH, DOMAIN_IDENTITY_CARD } from '../format/envelope';
+import { DOMAIN_AGENT_CERT_SET, RETIRED_DOMAINS, DOMAIN_IDENTITY_CARD } from '../format/envelope';
 import {
   agentCardSha256, agentCertSetSigningInput, agentOf, applyAgentCertSet, checkAgentCertSetShape,
   entryCoversCard, signAgentCertSet, verifyAgentCertSet,
@@ -162,7 +162,7 @@ test('signature binding: PQ leg stripped / swapped, tampered field, wrong human,
 test('V4 domain separation: a cert signature never verifies as a vouch or a card, and theirs never verifies as a cert', async () => {
   const signed = await sign(setOf(1, [[agA, cardA, 'collaborate']]));
   const input = agentCertSetSigningInput(signed);
-  for (const d of [DOMAIN_MUTUAL_VOUCH, DOMAIN_IDENTITY_CARD]) {
+  for (const d of [...RETIRED_DOMAINS, DOMAIN_IDENTITY_CARD]) {
     assert.equal(await verifyWithEnvelope(d, input, { classical: signed.signature, pq_signature: signed.pq_signature },
       human.publicKey, base64ToUint8(human.sigPublicKeyB64)), false, `cert signature must not verify under ${d}`);
     const foreign = await signWithEnvelope(d, input, human.privateKey, human.passphrase, human.sigSecretKey);

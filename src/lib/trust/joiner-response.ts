@@ -29,7 +29,7 @@
 //       dedup AND is idempotent at apply (contacts dedup by fingerprint). KNOWN-tier property
 //       (documented, not a flaw): whoever holds a live, uncapped invite code can connect as KNOWN —
 //       codes are high-entropy + expiring; VERIFIED still requires an out-of-band human check, TRUSTED
-//       requires mutual vouch (see mutual-vouch.ts).
+//       requires a mutual pass exchange and the owner's own grant (see trust/effective-trust.ts).
 //   (c) NOT REPLAYABLE ACROSS GIVERS — giver_fingerprint is signed and checked === our own fp, so a
 //       copied blob re-deposited to a different giver's mailbox is rejected there.
 //
