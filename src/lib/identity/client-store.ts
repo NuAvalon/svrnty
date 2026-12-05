@@ -909,6 +909,23 @@ export async function isPeerLatched(
   return (await ports.kindOf(await ports.pairIdFor(peer), 'local')) !== null;
 }
 
+/**
+ * Is this person latched on EITHER side right now: my own Block or Remove (local), or a row saying they removed me (remote), any kind? This is what "trusted" asks: a bond one side has
+ * ended is not mutual. It reads only rows already on THIS device (never a request to the other side), and a Block on the other side writes no row here, so it cannot become a tell for one.
+ * isPeerLatched above stays local-only: it is the send gate. Same refusals: a peer that is not a canonical durable id is refused; an unreadable latch or pair id THROWS.
+ */
+export async function isPeerLatchedAnySource(
+  ownerFingerprint: string,
+  peer: string,
+  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string) => Promise<unknown> } = {
+    pairIdFor: beaconPairIdFor,
+    kindOf: (pairId) => createBeaconPorts(ownerFingerprint).latch.kindOf(pairId),
+  },
+): Promise<boolean> {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; the latch is not looked up loosely');
+  return (await ports.kindOf(await ports.pairIdFor(peer))) !== null;
+}
+
 /** Each contact's durable id and whether it is BLOCKED, by the same rule admitContact applies everywhere else (the blocked flag, top level or in metadata). */
 async function blockedContactsOf(ownerFingerprint: string): Promise<Array<{ durableId: string; blocked: boolean }>> {
   return (await getAllContacts(ownerFingerprint)).map((c) => ({ durableId: String((c as { fingerprint?: unknown }).fingerprint ?? ''), blocked: !admitContact(c) }));
