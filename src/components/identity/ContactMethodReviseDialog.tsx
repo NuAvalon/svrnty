@@ -21,8 +21,12 @@ import {
   type ContactMethodSendFn,
   type ContactMethodSendResult,
 } from './contact-method-send';
-import { appendMethodRevision } from './method-history';
+import { appendMethodRevision, METHOD_HISTORY_ROW } from './method-history';
+import { LOCAL_METHODS_ROW } from './local-methods';
+import { OWNER_DATA_COPY, refusedSaveLine } from './owner-data-copy';
+import { readOwnerRow, whenOwnerRowWritten, type OwnerRowState } from '@/lib/identity/owner-data';
 import { methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
+import { METHOD_SAVE_FAILED } from './method-revise-copy'; // a sealed draft write that did not commit: the same save sentence, with no error to classify
 import { solarEmber as E } from '../recovery/solar-ember';
 
 export type AudienceContact = {
@@ -166,13 +170,39 @@ export function ContactMethodReviseDialog({
     onHistoryChange?.();
   };
 
+  // #1081: the history (and the signal / site drafts) are sealed and open only once loaded after unlock. Until then nothing is saved AND nothing is sent:
+  // a send whose record of who was told could not be kept would be a half-done action.
+  // Returns the state of the first row that is not open, or null when every row this save writes is open. The typed text is never cleared by a refusal.
+  const ownerDataBlock = (): OwnerRowState | null => {
+    if (!ownerFingerprint) return null; // no owner: no history is recorded (recordHistory returns early)
+    const history = readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state;
+    if (history !== 'ok') return history;
+    if (kind === 'signal' || kind === 'site') {
+      const drafts = readOwnerRow(LOCAL_METHODS_ROW, ownerFingerprint).state;
+      if (drafts !== 'ok') return drafts;
+    }
+    return null;
+  };
+
   const handleSaveLocal = async () => {
+    const blocked = ownerDataBlock();
+    if (blocked !== null) {
+      setLocalNote(refusedSaveLine(blocked));
+      return;
+    }
     setBusy(true);
     setLocalNote(null);
     try {
       await onLocalSave(kind, value.trim());
       recordHistory([]);
-      setLocalNote('Saved on this device.');
+      if (kind === 'signal' || kind === 'site') {
+        // Signal / site drafts are sealed: "locked" is said only once that sealed write has COMMITTED, never before.
+        const sealed = ownerFingerprint ? await whenOwnerRowWritten(LOCAL_METHODS_ROW, ownerFingerprint) : false;
+        setLocalNote(sealed ? OWNER_DATA_COPY.savedLocked : METHOD_SAVE_FAILED);
+      } else {
+        // The email lives on the identity record, which is not sealed: it keeps the plain line.
+        setLocalNote('Saved on this device.');
+      }
       setBusy(false);
     } catch (e) {
       setLocalNote(methodSaveFailureMessage(e));
@@ -181,6 +211,11 @@ export function ContactMethodReviseDialog({
   };
 
   const handleSend = async () => {
+    const blocked = ownerDataBlock();
+    if (blocked !== null) {
+      setLocalNote(refusedSaveLine(blocked));
+      return;
+    }
     setBusy(true);
     setStatus(null);
     try {

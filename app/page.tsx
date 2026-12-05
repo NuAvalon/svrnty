@@ -54,6 +54,7 @@ import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
 import type { MethodKind } from '@/components/identity/SovereignIdentityCard';
 import { loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
 import { BiometricUnlockButton } from '@/components/biometric/BiometricUnlockButton';
 import {
@@ -406,11 +407,13 @@ export default function Home() {
   }, [contacts, gateCount, mainTab]);
 
   const [methodHistoryTick, setMethodHistoryTick] = useState(0);
+  const ownerDataV = useOwnerDataVersion(); // #1081: the sealed history lands after unlock
   const methodHistory = useMemo(() => {
     if (!identity?.identity?.fingerprint) return [];
     void methodHistoryTick;
+    void ownerDataV;
     return loadMethodHistory(identity.identity.fingerprint);
-  }, [identity, methodHistoryTick]);
+  }, [identity, methodHistoryTick, ownerDataV]);
 
   // Playwright-only in production. In next dev the hook exists so we can
   // grow a demo mesh without shipping a Load-sample button.

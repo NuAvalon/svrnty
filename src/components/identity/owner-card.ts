@@ -10,6 +10,7 @@
  */
 
 import { loadLocalMethods } from '@/components/identity/local-methods';
+import { readOwnerRow, saveOwnerRow, type OwnerRowSpec } from '@/lib/identity/owner-data';
 
 export type OwnerMethodKind =
   | 'email'
@@ -73,8 +74,8 @@ export const OWNER_METHOD_KINDS: Array<{ kind: OwnerMethodKind; label: string }>
   { kind: 'custom', label: 'Custom' },
 ];
 
-const bagKey = (fingerprint: string) =>
-  `svrnty.owner-card.${fingerprint.replace(/[^0-9a-fA-F]/g, '').toLowerCase()}`;
+// The old plaintext key was `svrnty.owner-card.` + the fingerprint's hex digits, lower-cased (read only by the migration in owner-data.ts).
+const legacyIdFor = (fingerprint: string) => fingerprint.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
 
 function nid(prefix: string) {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
@@ -92,7 +93,7 @@ export function hydrateOwnerCard(
 ): OwnerCardBag {
   const stored = loadOwnerCardRaw(fingerprint);
   const legacy = loadLocalMethods(fingerprint);
-  let bag = stored || emptyOwnerCard();
+  const bag = stored || emptyOwnerCard();
 
   const ensure = (kind: OwnerMethodKind, value: string | undefined, id: string) => {
     const v = (value || '').trim();
@@ -126,23 +127,79 @@ export function hydrateOwnerCard(
   return bag;
 }
 
-function loadOwnerCardRaw(fingerprint: string): OwnerCardBag | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem(bagKey(fingerprint));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as OwnerCardBag;
-    if (!Array.isArray(parsed.methods) || !Array.isArray(parsed.lenses)) return null;
-    return parsed;
-  } catch {
-    return null;
+const str = (x: unknown): x is string => typeof x === 'string';
+
+/**
+ * Reader for a stored card (#1081: the sealed row, and the old plaintext key when it is moved in). As lenient as the plaintext reader was (two arrays make a card), but members
+ * that are not the right shape are dropped rather than handed to render. Not an object with both arrays: refused (null).
+ */
+export function parseOwnerCard(x: unknown): OwnerCardBag | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const o = x as Record<string, unknown>;
+  if (!Array.isArray(o.methods) || !Array.isArray(o.lenses)) return null;
+  const methods: OwnerMethod[] = [];
+  for (const m of o.methods as unknown[]) {
+    if (!m || typeof m !== 'object') continue;
+    const r = m as Record<string, unknown>;
+    if (!str(r.id) || !str(r.kind)) continue;
+    methods.push({ id: r.id, kind: r.kind as OwnerMethodKind, value: str(r.value) ? r.value : '', ...(str(r.label) ? { label: r.label } : {}) });
   }
+  const lenses: OwnerLens[] = [];
+  for (const l of o.lenses as unknown[]) {
+    if (!l || typeof l !== 'object') continue;
+    const r = l as Record<string, unknown>;
+    if (!str(r.id)) continue;
+    const lens: OwnerLens = { id: r.id, name: str(r.name) ? r.name : '', methodIds: Array.isArray(r.methodIds) ? (r.methodIds as unknown[]).filter(str) : [] };
+    if (str(r.preferredMethodId)) lens.preferredMethodId = r.preferredMethodId;
+    if (r.profile && typeof r.profile === 'object' && !Array.isArray(r.profile)) {
+      const p = r.profile as Record<string, unknown>;
+      const profile: OwnerLensProfile = {};
+      if (str(p.displayName)) profile.displayName = p.displayName;
+      if (str(p.handle)) profile.handle = p.handle;
+      if (str(p.note)) profile.note = p.note;
+      lens.profile = profile;
+    }
+    lenses.push(lens);
+  }
+  return { methods, lenses, ...(str(o.defaultLensId) ? { defaultLensId: o.defaultLensId } : {}) };
 }
 
-export function saveOwnerCard(fingerprint: string, bag: OwnerCardBag): OwnerCardBag {
-  if (typeof window === 'undefined') return bag;
-  localStorage.setItem(bagKey(fingerprint), JSON.stringify(bag));
-  return bag;
+/** #1081: the card is held sealed at rest (client-store 'owner-card' row) and in memory only while unlocked (owner-data.ts). The old plaintext key is moved in, then removed. */
+export const OWNER_CARD_ROW: OwnerRowSpec<OwnerCardBag> = {
+  row: 'owner-card',
+  empty: emptyOwnerCard,
+  parse: parseOwnerCard,
+  legacyPrefix: 'svrnty.owner-card.',
+  legacyId: legacyIdFor,
+};
+
+/** The stored card, or null when none is held (locked, not loaded yet, or nothing saved). A copy: hydrate may change it freely. */
+function loadOwnerCardRaw(fingerprint: string): OwnerCardBag | null {
+  const r = readOwnerRow(OWNER_CARD_ROW, fingerprint);
+  return r.state === 'ok' ? r.value : null;
+}
+
+/** Key-order-free form of a card, to tell whether two cards are the same. */
+function cardKey(bag: OwnerCardBag): string {
+  const sort = (v: unknown): unknown =>
+    Array.isArray(v) ? v.map(sort) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, sort((v as Record<string, unknown>)[k])])) : v;
+  return JSON.stringify(sort(bag));
+}
+
+/**
+ * Replace the stored card with `bag`. The card is edited whole, so the replace is decided against the card this copy holds now: if the stored card has changed since
+ * (another tab saved), the save is refused and this copy reloads, never written over the other change (M7). Refused while locked or not loaded (M1).
+ * Resolves true only when the sealed row holds this card; false when the save was refused or the write failed (the caller says so).
+ */
+export function saveOwnerCard(fingerprint: string, bag: OwnerCardBag): Promise<boolean> {
+  const base = readOwnerRow(OWNER_CARD_ROW, fingerprint);
+  if (base.state !== 'ok') {
+    saveOwnerRow(OWNER_CARD_ROW, fingerprint, () => null); // refused; starts the load when unlocked
+    return Promise.resolve(false);
+  }
+  const baseKey = cardKey(base.value);
+  const save = saveOwnerRow(OWNER_CARD_ROW, fingerprint, (held) => (cardKey(held) === baseKey ? bag : null));
+  return save.accepted ? save.written : Promise.resolve(false);
 }
 
 export function addOwnerMethod(

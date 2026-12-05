@@ -1,19 +1,25 @@
-// CUR-2 — method-history unit tests (no crypto).
+// CUR-2 — method-history unit tests. #1081: the log is sealed at rest, so these run the real client-store against fake-indexeddb (a test double), with an unlocked
+// session and an owner whose key record that session opens. The sealing, migration and lock rules themselves are pinned in src/lib/identity/owner-data.test.ts.
+// Run: npx tsx --test src/components/identity/method-history.test.ts
 
+import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
+import { initSessionKey, lockSession, storeKey } from '@/lib/identity/client-store';
+import { __resetOwnerDataForTests, loadOwnerRow } from '@/lib/identity/owner-data';
 import {
+  METHOD_HISTORY_ROW,
   appendMethodRevision,
   latestRevision,
   loadMethodHistory,
   requestRestorePrevious,
   revisionsForPeer,
-  saveMethodHistory,
   summarizeRevision,
 } from './method-history';
 
-const OWNER = 'aa'.repeat(20);
+const PASS = 'method-history-test-passphrase';
 const PEER = 'bb'.repeat(20);
+let n = 0;
 
 function memStorage() {
   const map = new Map<string, string>();
@@ -29,9 +35,23 @@ function memStorage() {
   };
 }
 
-test('append + load method history', () => {
-  (globalThis as any).localStorage = memStorage();
-  saveMethodHistory(OWNER, []);
+/** A fresh owner with a key record the session opens, its (empty) log loaded. */
+async function owner(): Promise<string> {
+  await initSessionKey(PASS);
+  const o = `${(++n).toString(16).padStart(2, '0')}`.repeat(32).slice(0, 64);
+  await storeKey(o, `pk-${o}`, PASS);
+  await loadOwnerRow(METHOD_HISTORY_ROW, o);
+  return o;
+}
+
+beforeEach(() => {
+  lockSession();
+  __resetOwnerDataForTests();
+  (globalThis as unknown as { localStorage: ReturnType<typeof memStorage> }).localStorage = memStorage();
+});
+
+test('append + load method history', async () => {
+  const OWNER = await owner();
   const a = appendMethodRevision(OWNER, {
     kind: 'email',
     value: 'old@x.co',
@@ -43,6 +63,7 @@ test('append + load method history', () => {
     previousValue: 'old@x.co',
     recipientFingerprints: [PEER],
   });
+  assert.ok(a && b, 'both appends accepted');
   const list = loadMethodHistory(OWNER);
   assert.equal(list.length, 2);
   assert.equal(a.localVersion, 1);
@@ -51,15 +72,15 @@ test('append + load method history', () => {
   assert.match(summarizeRevision(b), /email/);
 });
 
-test('revisionsForPeer falls back to full log when none tagged', () => {
-  (globalThis as any).localStorage = memStorage();
+test('revisionsForPeer falls back to full log when none tagged', async () => {
+  const OWNER = await owner();
   appendMethodRevision(OWNER, { kind: 'site', value: 'https://a.example' });
   const all = loadMethodHistory(OWNER);
   assert.equal(revisionsForPeer(all, PEER).length, 1);
 });
 
 test('restore-previous appends draft and honestly reports signing-not-live', async () => {
-  (globalThis as any).localStorage = memStorage();
+  const OWNER = await owner();
   appendMethodRevision(OWNER, {
     kind: 'email',
     value: 'one@x.co',
@@ -71,6 +92,7 @@ test('restore-previous appends draft and honestly reports signing-not-live', asy
     previousValue: 'one@x.co',
     recipientFingerprints: [PEER],
   });
+  assert.ok(second);
   const result = await requestRestorePrevious({
     ownerFingerprint: OWNER,
     revisionId: second.id,
@@ -84,8 +106,9 @@ test('restore-previous appends draft and honestly reports signing-not-live', asy
 });
 
 test('restore with no previous fails honestly', async () => {
-  (globalThis as any).localStorage = memStorage();
+  const OWNER = await owner();
   const only = appendMethodRevision(OWNER, { kind: 'phone', value: '+1' });
+  assert.ok(only);
   const result = await requestRestorePrevious({
     ownerFingerprint: OWNER,
     revisionId: only.id,

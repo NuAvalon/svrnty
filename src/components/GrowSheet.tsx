@@ -31,6 +31,7 @@ import {
 } from '@/components/identity/owner-card';
 import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 
 type Props = {
   open: boolean;
@@ -115,6 +116,17 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     }
     void mintRef.current();
   }, [open, channel, mintNonce]);
+
+  // #1081: the owner card is sealed and lands after unlock; refresh the faces while the sheet is open (no new mint).
+  const ownerDataV = useOwnerDataVersion();
+  useEffect(() => {
+    const fp = identity?.identity?.fingerprint as string | undefined;
+    if (!open || !fp) return;
+    void ownerDataV;
+    const bag = hydrateOwnerCard(fp, identity?.identity?.email);
+    setLensBag(bag);
+    setLensId((prev) => (prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId));
+  }, [open, identity, ownerDataV]);
 
   useEffect(() => {
     const fp = identity?.identity?.fingerprint;

@@ -37,6 +37,7 @@ import { ContactShareDialog } from '@/components/ContactShareDialog';
 import { buildSignedIdentityCard } from '@/lib/identity/identity-card-sign';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
 import { loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import {
   cardMethodsForFace,
   emptyOwnerCard,
@@ -437,22 +438,32 @@ export function SoverentityFrontend({
     }).catch(() => setAudience([]));
   }, [identity]);
 
-  // CUR-1 — local Signal/Site drafts + audience list for revise dialog
+  // CUR-1 — audience list for revise dialog
+  useEffect(() => {
+    const fp = identity?.identity?.fingerprint as string | undefined;
+    if (!fp) {
+      setAudience([]);
+      return;
+    }
+    void refreshAudience();
+  }, [identity, refreshAudience]);
+
+  // CUR-1 — local Signal/Site drafts + the owner card. #1081: both are sealed and land after unlock, so this follows the owner-data version.
+  const ownerDataV = useOwnerDataVersion();
   useEffect(() => {
     const fp = identity?.identity?.fingerprint as string | undefined;
     if (!fp) {
       setLocalMethods({});
-      setAudience([]);
       return;
     }
+    void ownerDataV;
     setLocalMethods(loadLocalMethods(fp));
     const bag = hydrateOwnerCard(fp, identity?.identity?.email);
     setOwnerBag(bag);
     setActiveLensId((prev) =>
       prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId,
     );
-    void refreshAudience();
-  }, [identity, refreshAudience]);
+  }, [identity, ownerDataV]);
 
   const ownerFace = useMemo(
     () =>

@@ -4,7 +4,7 @@
 
 // C2 / Invariant-1: the ONE crypto import this storage layer takes —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact.
-import { fingerprintMatchesKey } from './fingerprint';
+import { fingerprintMatchesKey, normalizeFingerprintHex } from './fingerprint';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -78,6 +78,9 @@ const DB_VERSION = 5;
 // Lost on tab close/refresh — user must re-enter passphrase to unlock.
 
 let _sessionKey: CryptoKey | null = null;
+// Moves every time _sessionKey is set or cleared, so a holder of data read under one key can tell that the key changed even when no lock hook fired (an unlock over an
+// unlocked session replaces the key without one). Read with sessionGeneration().
+let _sessionGeneration = 0;
 let _sessionSalt: Uint8Array | null = null;
 // enc-b HMAC subkeys: index = blinded-fp keyed-PRF; manifest = book-integrity MAC. Derived at
 // initSessionKey (from the passphrase + salt-b), cleared on lock. Contact AES reuses _sessionKey.
@@ -174,6 +177,7 @@ export async function initSessionKey(passphrase: string): Promise<void> {
     await txPut('settings', { key: 'key_encryption_salt', value: toBase64(salt) });
   }
   _sessionKey = await deriveSessionKey(passphrase, salt);
+  _sessionGeneration += 1;
   _sessionSalt = salt;
   // enc-b: derive the two HMAC subkeys {index, manifest} from the passphrase via the salt-(b)
   // HMAC-master. Contact-record AES reuses _sessionKey (◆5701) — no separate AES key derived here.
@@ -251,9 +255,15 @@ export function isSessionUnlocked(): boolean {
   return _sessionKey !== null;
 }
 
+/** A counter that moves whenever the session key is set or cleared (see _sessionGeneration). Equal values = the same key. */
+export function sessionGeneration(): number {
+  return _sessionGeneration;
+}
+
 /** Lock the session — clear the key from memory. */
 export function lockSession(): void {
   _sessionKey = null;
+  _sessionGeneration += 1;
   _sessionSalt = null;
   _contactKeys = null;
   _unlockVerifiedOwners = new Set();
@@ -1780,6 +1790,98 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
   });
 }
 
+// ── #1081: the owner's OWN contact data, sealed at rest ─────────────────────────────────────────────────────────────────────
+// Three records that sat in plaintext localStorage before (svrnty.method-history.v1:<fp>, svrnty.owner-card.<hex>, svrnty.local-methods.<hex>): the method history (every value the
+// owner changed, the value before it, and who they told), the owner card (every method plus the lenses: the faces kept apart per audience) and the signal / site drafts.
+// The same pattern as the records above: the `settings` store, a reserved AAD id per record and the owner as authenticated data, so a ciphertext moved onto another of these rows,
+// or onto another owner, does not open (it reads as unreadable, never as the other record). Owner-local, never on the wire, never read by exportAll, and in NO backup: the
+// plaintext they replace was in none either. The in-memory copy, the migration and the save rules live in ./owner-data.ts; every write is one updateSealed over the held row.
+const METHOD_HISTORY_RECORD_ID = 'owner:method-history'; // reserved AAD id
+const OWNER_CARD_RECORD_ID = 'owner:owner-card'; // reserved AAD id
+const LOCAL_METHODS_RECORD_ID = 'owner:local-methods'; // reserved AAD id
+function methodHistorySettingKey(ownerFingerprint: string): string {
+  return `method_history:${ownerFingerprint}`;
+}
+function ownerCardSettingKey(ownerFingerprint: string): string {
+  return `owner_card:${ownerFingerprint}`;
+}
+function localMethodsSettingKey(ownerFingerprint: string): string {
+  return `local_methods:${ownerFingerprint}`;
+}
+
+export type OwnerDataRow = 'method-history' | 'owner-card' | 'local-methods';
+
+// One seal function per record, each with its own direct call (the sealed-record list test reads them). `stillCurrent` is checked synchronously right before the key is
+// taken, so a write decided under one session never seals under a key that replaced it.
+async function sealMethodHistory(ownerFingerprint: string, value: unknown, stillCurrent: () => boolean): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the method history unencrypted (fail-closed)');
+  if (!stillCurrent()) throw new Error('owner data: the session changed before this write; nothing was written');
+  return encryptContactRecord(_sessionKey, METHOD_HISTORY_RECORD_ID, ownerFingerprint, value);
+}
+async function sealOwnerCard(ownerFingerprint: string, value: unknown, stillCurrent: () => boolean): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the owner card unencrypted (fail-closed)');
+  if (!stillCurrent()) throw new Error('owner data: the session changed before this write; nothing was written');
+  return encryptContactRecord(_sessionKey, OWNER_CARD_RECORD_ID, ownerFingerprint, value);
+}
+async function sealLocalMethods(ownerFingerprint: string, value: unknown, stillCurrent: () => boolean): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the method drafts unencrypted (fail-closed)');
+  if (!stillCurrent()) throw new Error('owner data: the session changed before this write; nothing was written');
+  return encryptContactRecord(_sessionKey, LOCAL_METHODS_RECORD_ID, ownerFingerprint, value);
+}
+
+const OWNER_DATA_ROWS: Record<OwnerDataRow, { recordId: string; settingKey: (ownerFingerprint: string) => string; seal: (ownerFingerprint: string, value: unknown, stillCurrent: () => boolean) => Promise<unknown> }> = {
+  'method-history': { recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey, seal: sealMethodHistory },
+  'owner-card': { recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey, seal: sealOwnerCard },
+  'local-methods': { recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey, seal: sealLocalMethods },
+};
+
+/** Read one of the owner's own records: ok / absent / unreadable (locked, a decrypt or tag failure, or a value `parse` refuses). Unreadable is never absent. */
+/**
+ * The ONE form of the owner used for these three rows (setting key, authenticated data, proof check): lower-case hex, as identity fingerprints are minted. Callers have
+ * passed the fingerprint in different spellings (the old history keys used it raw), so every spelling of one owner must reach one row: never two half-rows that cannot
+ * open as each other.
+ */
+export function ownerDataOwner(ownerFingerprint: string): string {
+  return normalizeFingerprintHex(ownerFingerprint);
+}
+
+export function readOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null): Promise<SealedRead<T>> {
+  const r = OWNER_DATA_ROWS[row];
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) return Promise.resolve({ state: 'unreadable' } as SealedRead<T>);
+  return readSealed(owner, r.settingKey(owner), r.recordId, parse);
+}
+
+/** The atomic read-modify-write over one of the owner's own records (updateSealed: a lost comparison decides again on the newer row; an unreadable row is never overwritten). */
+export function updateOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null, stillCurrent: () => boolean): Update<T> {
+  const r = OWNER_DATA_ROWS[row];
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) throw new Error('owner data: no owner');
+  return updateSealed<T>(owner, r.settingKey(owner), r.recordId, parse, (value) => r.seal(owner, value, stillCurrent));
+}
+
+/**
+ * May the open session write sealed records for this owner? Yes when this unlock verified the owner, or when one of the owner's key records (or a sampled contact row) opens
+ * under the session key now (an identity created in this session). A key that cannot open the owner's records must never seal their data: the owner's own passphrase could not
+ * open it later, and the plaintext it replaced would be gone. Reads only; false on any error.
+ */
+export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<boolean> {
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!_sessionKey || !owner) return false;
+  // The same answer for every spelling of one owner: checked under the canonical form, and under the form given when it differs (a key record stored under an older
+  // spelling). Either way it is a record of THIS owner that must open under the session key.
+  const forms = owner === ownerFingerprint ? [owner] : [owner, ownerFingerprint];
+  if (forms.some((f) => _unlockVerifiedOwners.has(f))) return true;
+  try {
+    for (const f of forms) {
+      if (await sessionVerifiesOwner(f, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', f))) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
@@ -1800,6 +1902,8 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
  *  - 'suppression-pending': not a stop. Left by a restore when the backup said global off and this device had no record; losing it means the person is never asked and stays private.
  *  - 'restored-from-old-backup': not a stop. A reminder left by the restore of an older-format file; losing it means the owner is not reminded to make a new backup (the restore screen already warned).
  *    It is never in a backup file: a restore of the new backup must not come back with the reminder set.
+ *  - 'method-history', 'owner-card', 'local-methods' (#1081): the owner's own contact data, not a stop. Never in a backup (the plaintext they replaced was in none), so a fresh
+ *    device starts without them, as before.
  */
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
@@ -1814,6 +1918,9 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'restored-from-old-backup', recordId: RESTORED_FROM_OLD_BACKUP_RECORD_ID, settingKey: restoredFromOldBackupSettingKey },
   { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
   { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
+  { name: 'method-history', recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey },
+  { name: 'owner-card', recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey },
+  { name: 'local-methods', recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {

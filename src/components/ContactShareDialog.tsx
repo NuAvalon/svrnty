@@ -27,6 +27,7 @@ import {
 } from '@/components/identity/owner-card';
 import { isLensDeliveryLive } from '@/lib/claim-gates';
 import { EXTRA_METHODS_LENS_LINE, EXTRA_METHODS_LOCAL_LINE } from '@/lib/lenses/lens-copy';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 
 interface ContactShareDialogProps {
   open: boolean;
@@ -83,6 +84,16 @@ export function ContactShareDialog({
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, [open, fingerprint]);
+
+  // #1081: the owner card is sealed and lands after unlock; refresh the faces while the dialog is open.
+  const ownerDataV = useOwnerDataVersion();
+  useEffect(() => {
+    if (!open) return;
+    void ownerDataV;
+    const bag = hydrateOwnerCard(fingerprint);
+    setLensBag(bag);
+    setLensId((prev) => (prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId));
+  }, [open, fingerprint, ownerDataV]);
 
   // Countdown timer for short code expiry
   useEffect(() => {

@@ -27,6 +27,10 @@ import {
 } from '@/components/identity/owner-card';
 import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { saveLocalMethods } from '@/components/identity/local-methods';
+import { OWNER_CARD_ROW } from '@/components/identity/owner-card';
+import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
+import { readOwnerRow } from '@/lib/identity/owner-data';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { isLensDeliveryLive } from '@/lib/claim-gates';
 import { EXTRA_METHODS_LENS_LINE, EXTRA_METHODS_LOCAL_LINE } from '@/lib/lenses/lens-copy';
 
@@ -48,6 +52,7 @@ export function OwnerCardStudio({
   const [bag, setBag] = useState<OwnerCardBag>(() => hydrateOwnerCard(fingerprint, email));
   const [addKind, setAddKind] = useState<OwnerMethodKind>('phone');
   const [newLensName, setNewLensName] = useState('');
+  const [cardNote, setCardNote] = useState<string | null>(null);
   const [localLensId, setLocalLensId] = useState(bag.defaultLensId || bag.lenses[0]?.id);
   const activeLensId = selectedLensId || localLensId;
   const setActiveLensId = (id: string | undefined) => {
@@ -56,7 +61,11 @@ export function OwnerCardStudio({
     onSelectedLensIdChange?.(id);
   };
 
+  // #1081: the card is sealed and lands after unlock (and changes when another tab saves): re-hydrate when it does.
+  const ownerDataV = useOwnerDataVersion();
+  const cardState = readOwnerRow(OWNER_CARD_ROW, fingerprint).state;
   useEffect(() => {
+    void ownerDataV;
     const next = hydrateOwnerCard(fingerprint, email);
     setBag(next);
     const keep =
@@ -64,11 +73,15 @@ export function OwnerCardStudio({
       next.defaultLensId ||
       next.lenses[0]?.id;
     setLocalLensId(keep);
-  }, [fingerprint, email, selectedLensId]);
+  }, [fingerprint, email, selectedLensId, ownerDataV]);
 
   const persist = (next: OwnerCardBag) => {
     setBag(next);
-    saveOwnerCard(fingerprint, next);
+    setCardNote(null);
+    // M7: a change decided on an older card than the stored one is refused and the card reloads; say so, never silently.
+    void saveOwnerCard(fingerprint, next).then((written) => {
+      if (!written) setCardNote(OWNER_DATA_COPY.cardChangedElsewhere);
+    });
     const emailM = next.methods.find((m) => m.id === 'm-email' || m.kind === 'email');
     const signalM = next.methods.find((m) => m.id === 'm-signal' || m.kind === 'signal');
     const siteM = next.methods.find((m) => m.id === 'm-site' || m.kind === 'site');
@@ -82,6 +95,21 @@ export function OwnerCardStudio({
 
   const lens = bag.lenses.find((l) => l.id === activeLensId) || bag.lenses[0];
 
+
+  // #1081: no editing until the sealed card is open here. An editor shown on an empty card before the load lands could save that empty card over the real one.
+  if (cardState !== 'ok') {
+    return (
+      <div
+        data-testid="owner-card-studio"
+        data-card-state={cardState}
+        role="status"
+        style={{ width: '100%', maxWidth: 440, margin: '0 auto', fontSize: 13, color: E.muted, lineHeight: 1.5 }}
+      >
+        {cardState === 'not-loaded' ? OWNER_DATA_COPY.opening : OWNER_DATA_COPY.cantOpen}
+      </div>
+    );
+  }
+
   return (
     <div
       data-testid="owner-card-studio"
@@ -94,6 +122,11 @@ export function OwnerCardStudio({
         gap: 14,
       }}
     >
+      {cardNote && (
+        <p data-testid="owner-card-note" role="alert" style={{ margin: 0, fontSize: 12, color: E.muted, fontFamily: E.fontSans, lineHeight: 1.45 }}>
+          {cardNote}
+        </p>
+      )}
       <div>
         <p
           style={{
