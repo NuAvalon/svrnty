@@ -8,7 +8,8 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DB_UPGRADE_BLOCKED_MESSAGE, DbUpgradeBlocked } from '@/lib/db-upgrade-blocked';
-import { METHOD_SAVE_FAILED, METHOD_SEND_FAILED, methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
+import { METHOD_SAVE_FAILED, METHOD_SEND_FAILED, METHOD_VALUE_TOO_LONG, methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
+import { cleanMethodValue } from '@/lib/contacts/method-send-delta';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const stripComments = (s: string): string => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
@@ -72,7 +73,7 @@ test('MR5 THE SEND IS ONE TRY (row 255a): the draft save, the history write and 
   const body = c.slice(c.indexOf('const handleSend = async'), c.indexOf('const label = '));
   const iTry = body.indexOf('try {');
   const iSave = body.indexOf('await onLocalSave(');
-  const iHist = body.indexOf('recordHistory(recipients);');
+  const iHist = body.indexOf('recordHistory(recipients, cleaned);');
   const iSend = body.indexOf('await sendFn(');
   const iCatch = body.indexOf('} catch (e) {');
   const iMsg = body.indexOf('methodSendFailureMessage(e)');
@@ -100,4 +101,35 @@ test('MR6 THE PREMISE of "wasn\'t sent": the production sender does its throwing
   assert.ok(/return \{ ok: false, reason: 'error'/.test(caught), 'its catch returns a failure');
   assert.ok(!/\bthrow\b/.test(caught), 'its catch never throws');
   assert.ok(!/\bthrow\b/.test(body), 'the sender has no throw of its own');
+});
+
+test('the too-long sentence is exact, plain ASCII, and names no limit and no field (the dialog already shows which field)', () => {
+  assert.equal(METHOD_VALUE_TOO_LONG, 'This is too long to send. Shorten it and try again.');
+  assert.ok(/^[\x20-\x7e]+$/.test(METHOD_VALUE_TOO_LONG));
+  assert.ok(!/\d/.test(METHOD_VALUE_TOO_LONG), 'no limit number');
+  assert.ok(!/phone|email|site|handle|url|display_name|note|signal/i.test(METHOD_VALUE_TOO_LONG), 'no field id');
+});
+
+test('MR7 THE VALUE CHECK COMES FIRST: in both handlers the value is cleaned and checked, and a problem returns, before anything is saved or sent', () => {
+  const c = dialog();
+  for (const [start, end] of [['const handleSaveLocal = async', 'const handleSend = async'], ['const handleSend = async', 'const label = ']] as const) {
+    const body = c.slice(c.indexOf(start), c.indexOf(end));
+    assert.ok(body.length > 0, `${start} found`);
+    const iClean = body.indexOf('cleanMethodValue(kind, value)');
+    const iEmpty = body.indexOf('if (!cleaned) { setBusy(false); return; }');
+    const iCheck = body.indexOf('methodValueProblem(kind, cleaned)');
+    const iReturn = body.indexOf('return;', iCheck);
+    const iSave = body.indexOf('await onLocalSave(kind, cleaned)');
+    for (const [n, i] of [['clean', iClean], ['empty', iEmpty], ['check', iCheck], ['return', iReturn], ['save', iSave]] as const) assert.ok(i >= 0, `${start}: ${n} found`);
+    assert.ok(iClean < iEmpty && iEmpty < iCheck && iCheck < iReturn && iReturn < iSave, `${start}: clean, refuse a value that cleaned to nothing (it would be a clear), check, return, then save`);
+    assert.ok(!body.includes('value.trim()'), `${start}: the raw value is never saved or sent`);
+  }
+});
+
+test('MR8 A FIELD OF ONLY INVISIBLE MARKS IS EMPTY: the buttons judge the cleaned value, never the raw trim', () => {
+  const c = dialog();
+  assert.ok(!c.includes('value.trim()'), 'no raw trim decides anything in the dialog');
+  assert.equal((c.match(/\bnothingToSave\b/g) ?? []).length, 5, 'declared once, used by both buttons (disabled + opacity)');
+  assert.ok(c.includes('const nothingToSave = !cleanMethodValue(kind, value);'));
+  for (const k of ['phone', 'email', 'site', 'signal']) assert.equal(cleanMethodValue(k, '\u200e\u202a \u2066\u200f'), '', `${k}: marks only -> empty`);
 });
