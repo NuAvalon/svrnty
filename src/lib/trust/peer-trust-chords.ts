@@ -37,10 +37,20 @@
  * unreachable from allowed-sync.ts (discovery / allowed_senders) — this module
  * does not import it — so flipping a global "see each other" toggle NEVER makes
  * a contact discoverable to strangers.
+ *
+ * TRUST LINES (isTrustLinesLive): when live, the TRUST layer comes only from the
+ * viewer's lit trust lines and REPLACES the they_trust path for that layer; Know
+ * chords are unchanged. The switch is in ONE place (trustLayerChords), read by both
+ * witnessedPeerChords and peerTrustNeighbors, so no state mixes the two sources.
+ * A lit line is NOT a theyTrustSet source and is not routed through
+ * held-affirmatives gateEdgeTransitiveSets: its consent is the line itself (both
+ * ends derived it for this viewer) plus the read's allowed-sender filter.
  */
 
 import type { TrustEdge } from '@/lib/trust/types';
 import { admitContact } from '@/lib/trust/admit-contact';
+import type { LitLine } from '@/lib/trust/trust-line-matcher';
+import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
 
 export type WitnessedPeerChord = {
   a: string;
@@ -247,14 +257,84 @@ export function witnessedPeerKnowChords(
 }
 
 /**
+ * Where the trust layer comes from. `live` is isTrustLinesLive(); `lit` is the
+ * lines of ONE fresh readTrustLines result. Live with no lines means NO trust
+ * chords, never a fall back to they_trust.
+ */
+export interface TrustLayerSource {
+  readonly live: boolean;
+  readonly lit: readonly LitLine[];
+}
+
+/** The shape readTrustLines returns (the identity store's sealed-read result), spelled out here so this pure module
+ *  imports nothing from the store's restore layer. */
+export type TrustLinesRead = { state: 'ok'; value: readonly LitLine[] } | { state: 'absent' } | { state: 'unreadable' };
+
+/**
+ * The only way callers build a source: from a readTrustLines result, made now,
+ * with the CURRENT admitted-and-unblocked sender set. Never a kept LitLine array.
+ * Only an 'ok' read gives lines: a locked session or an unreadable store (both
+ * read as 'unreadable') or no read at all gives an EMPTY trust layer, so a broken
+ * store can never re-admit a withdrawn line through the old source.
+ */
+export function trustLayerSource(read?: TrustLinesRead): TrustLayerSource {
+  const live = isTrustLinesLive();
+  return { live, lit: live && read?.state === 'ok' ? read.value : [] };
+}
+
+/**
+ * Trust chords from lit trust lines: one per line whose two ends are both in MY
+ * book, chord-eligible (not blocked) and not pending. A fingerprint with ANY
+ * ineligible record is out (fail closed). A line with an end I don't hold draws
+ * nothing; nothing is inferred from names or tags.
+ */
+export function trustLineChords(lit: readonly LitLine[], contacts: TrustEdge[]): WitnessedPeerChord[] {
+  const out = new Set<string>();
+  const byFp = new Map<string, TrustEdge>();
+  for (const c of contacts) {
+    const f = fpOf(c);
+    if (!f) continue;
+    if (!chordEligible(c) || isPendingStar(c)) out.add(f);
+    else if (!byFp.has(f)) byFp.set(f, c);
+  }
+  const chords: WitnessedPeerChord[] = [];
+  const seen = new Set<string>();
+  for (const line of lit) {
+    const af = (line.presenter || '').toLowerCase();
+    const bf = (line.voucher || '').toLowerCase();
+    if (!af || !bf || af === bf || out.has(af) || out.has(bf)) continue;
+    const A = byFp.get(af);
+    const B = byFp.get(bf);
+    if (!A || !B) continue;
+    const key = chordKey(af, bf);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const [left, right] = af < bf ? [A, B] : [B, A];
+    chords.push({ a: left.peer_fingerprint, b: right.peer_fingerprint });
+  }
+  return chords;
+}
+
+/** THE switch: lit lines when live, the they_trust path when dark. Nothing else picks the trust layer's source. */
+function trustLayerChords(
+  contacts: TrustEdge[],
+  globals: GlobalOpenVisibility | undefined,
+  source: TrustLayerSource,
+): WitnessedPeerChord[] {
+  return source.live ? trustLineChords(source.lit, contacts) : witnessedPeerTrustChords(contacts, globals);
+}
+
+/**
  * Consent mesh: Know filaments plus Trust filaments.
  * A Trust chord supersedes Know for the same pair (don't double-draw).
+ * The trust layer's source is `source` (default: the live flag, no lines).
  */
 export function witnessedPeerChords(
   contacts: TrustEdge[],
   globals?: GlobalOpenVisibility,
+  source: TrustLayerSource = trustLayerSource(),
 ): LayeredPeerChord[] {
-  const trust = witnessedPeerTrustChords(contacts, globals);
+  const trust = trustLayerChords(contacts, globals, source);
   const trustKeys = new Set(trust.map((c) => chordKey(c.a, c.b)));
   const out: LayeredPeerChord[] = trust.map((c) => ({ ...c, layer: 'trust' as const }));
   for (const c of witnessedPeerKnowChords(contacts, globals)) {
@@ -268,11 +348,12 @@ export function peerTrustNeighbors(
   focusId: string,
   contacts: TrustEdge[],
   globals?: GlobalOpenVisibility,
+  source: TrustLayerSource = trustLayerSource(),
 ): Set<string> {
   const id = (focusId || '').toLowerCase();
   const out = new Set<string>();
   if (!id) return out;
-  for (const { a, b } of witnessedPeerTrustChords(contacts, globals)) {
+  for (const { a, b } of trustLayerChords(contacts, globals, source)) {
     if (a.toLowerCase() === id) out.add(b);
     if (b.toLowerCase() === id) out.add(a);
   }

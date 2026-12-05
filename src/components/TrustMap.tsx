@@ -39,12 +39,12 @@ import {
   applyLayoutMemory,
   glassStateSignature,
   loadIgnited,
-  loadLayoutMemory,
-  mutualTopologySignature,
+  recallLayout,
+  rememberLayout,
   saveIgnited,
-  saveLayoutMemory,
   sessionLayoutEpoch,
 } from '@/lib/trust/layout-memory';
+import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
 import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
@@ -394,7 +394,6 @@ export function TrustMap({
       a: c.a,
       b: c.b,
     }));
-    const topo = mutualTopologySignature(mutualBonds);
     const glass = glassStateSignature(
       visibleContacts.map((c) => ({
         id: c.peer_fingerprint,
@@ -402,13 +401,8 @@ export function TrustMap({
         verified: ownerHasVerified(c),
       })),
     );
-    const {
-      nodes: memory,
-      topology: rememberedTopo,
-      glass: rememberedGlass,
-    } = loadLayoutMemory(ownerFingerprint);
-    const topologyChanged = topo !== rememberedTopo;
-    const stateChanged = glass !== rememberedGlass;
+    // Trust lines live: nothing of the layout is written to this device (layout-memory.ts recallLayout).
+    const { memory, topologyChanged, stateChanged } = recallLayout(ownerFingerprint, mutualBonds, glass, isTrustLinesLive());
     const blended = applyLayoutMemory(raw.nodes, memory, 0.55, topologyChanged, stateChanged);
     const n = blended.length;
     const density = Math.sqrt(Math.max(n, 1));
@@ -434,23 +428,24 @@ export function TrustMap({
       repulsion: Math.min(1.25, (rearrange ? 0.88 : 0.75) + density * 0.035),
       margin: 22,
     });
-    return { ...raw, nodes, topology: topo, glass };
+    return { ...raw, nodes, bonds: mutualBonds, glass };
   }, [ownerFingerprint, ownerName, visibleContacts, world]);
 
   useEffect(() => {
     if (!ownerFingerprint || layout.nodes.length === 0) return;
     const epoch = sessionLayoutEpoch(); // a lock before the timer fires drops this save
     const t = window.setTimeout(() => {
-      saveLayoutMemory(
+      rememberLayout(
         ownerFingerprint,
         layout.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })),
-        layout.topology,
+        layout.bonds,
         layout.glass,
+        isTrustLinesLive(),
         epoch,
       );
     }, 400);
     return () => window.clearTimeout(t);
-  }, [ownerFingerprint, layout.nodes, layout.topology, layout.glass]);
+  }, [ownerFingerprint, layout.nodes, layout.bonds, layout.glass]);
 
   useEffect(() => {
     fittedOnce.current = false;

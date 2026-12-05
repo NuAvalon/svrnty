@@ -125,7 +125,8 @@ test('NEG: a save scheduled before a lock and run after it is dropped (layout an
 
 test('[static] both timer saves in the trust map capture the epoch when scheduled and pass it', () => {
   const src = readFileSync(join(process.cwd(), 'src/components/TrustMap.tsx'), 'utf8');
-  const calls = src.match(/save(?:LayoutMemory|Ignited)\([^;]*?\);/g) ?? [];
+  // the layout save goes through rememberLayout (it takes the trust-lines flag, then the epoch)
+  const calls = src.match(/(?:save(?:LayoutMemory|Ignited)|rememberLayout)\([^;]*?\);/g) ?? [];
   const timed = calls.filter((c) => !/^saveIgnited\(owner, s\)/.test(c));
   assert.equal(timed.length, 2, timed.join('\n'));
   for (const c of timed) assert.match(c, /,\s*epoch,?\s*\);$/, c);
