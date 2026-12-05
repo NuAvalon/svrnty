@@ -18,9 +18,10 @@ import {
   purgeStoredLayouts,
   recallLayout,
   rememberLayout,
-  saveLayoutMemory,
+  sessionLayoutEpoch,
   type StoredNodePos,
 } from './layout-memory';
+import { TRUST_MAP_LAYOUT_PREFIX } from './layout-purge';
 
 class MemStorage implements Storage {
   private m = new Map<string, string>();
@@ -52,7 +53,11 @@ const drawn = [pos(A, 10, 10), pos(B, 12, 11), pos(C, 90, 40), pos(D, 50, 90)];
 const fresh = [pos(A, 300, 5), pos(B, 7, 300), pos(C, 150, 150), pos(D, 60, 60)];
 const pairHits = (text: string, x: string, y: string) => (text.includes(`${x}|${y}`) ? 1 : 0) + (text.includes(`${y}|${x}`) ? 1 : 0);
 
-test('dark: the saved layout works as before (written to this device, bond signature included)', () => {
+// An older version's saved copy, in its on-device format (positions + the bond signature + glass).
+const legacySave = (owner: string, bonds: { a: string; b: string }[]) =>
+  store.setItem(`${TRUST_MAP_LAYOUT_PREFIX}${owner}`, JSON.stringify({ nodes: drawn, topology: mutualTopologySignature(bonds), glass: 'g' }));
+
+test('dark: the layout is remembered for this session (bond signature included) and nothing is written to this device', () => {
   const bonds = [{ a: A, b: B }];
   rememberLayout(OWNER, drawn, bonds, 'g1', false);
   const saved = loadLayoutMemory(OWNER);
@@ -63,7 +68,9 @@ test('dark: the saved layout works as before (written to this device, bond signa
   assert.deepEqual([same.topologyChanged, same.stateChanged], [false, false]);
   const changed = recallLayout(OWNER, [], 'g2', false);
   assert.deepEqual([changed.topologyChanged, changed.stateChanged], [true, true]);
-  assert.equal(pairHits(store.dump(), A, B), 1, 'control: the dark path does store the pair, so the live search below can find one');
+  assert.equal(store.length, 0, 'session memory only, on the dark path too');
+  legacySave(OWNER, bonds);
+  assert.equal(pairHits(store.dump(), A, B), 1, 'control: a saved copy does hold the pair, so the searches here can find one');
 });
 
 test('live: nothing is written to this device, and no lit pair can be found in it, in either order', () => {
@@ -76,8 +83,8 @@ test('live: nothing is written to this device, and no lit pair can be found in i
 });
 
 test('live: every saved layout on this device is deleted (they hold bond pairs from before); other keys stay', () => {
-  saveLayoutMemory(OWNER, drawn, mutualTopologySignature([{ a: A, b: B }]), 'g');
-  saveLayoutMemory(OTHER_OWNER, drawn, mutualTopologySignature([{ a: C, b: D }]), 'g');
+  legacySave(OWNER, [{ a: A, b: B }]);
+  legacySave(OTHER_OWNER, [{ a: C, b: D }]);
   store.setItem('svrnty.other-setting', 'keep');
   assert.equal(store.length, 3);
   recallLayout(OWNER, [], '', true);
@@ -156,5 +163,18 @@ test('[static] the trust map reaches layout memory only through recallLayout / r
   const src = readFileSync(join(process.cwd(), 'src/components/TrustMap.tsx'), 'utf8');
   assert.doesNotMatch(src, /loadLayoutMemory|saveLayoutMemory|mutualTopologySignature|localStorage/);
   assert.match(src, /recallLayout\(ownerFingerprint, mutualBonds, glass, isTrustLinesLive\(\)\)/);
-  assert.match(src, /rememberLayout\(\s*ownerFingerprint,[\s\S]{0,120}layout\.bonds,\s*layout\.glass,\s*isTrustLinesLive\(\),\s*\)/);
+  assert.match(src, /rememberLayout\(\s*ownerFingerprint,[\s\S]{0,120}layout\.bonds,\s*layout\.glass,\s*isTrustLinesLive\(\),\s*epoch,\s*\)/);
+});
+
+test('a save scheduled before a lock is dropped, on both paths (the session epoch)', () => {
+  for (const live of [false, true]) {
+    clearSessionLayouts();
+    const epoch = sessionLayoutEpoch();
+    lockSession();                                            // the lock lands while the 400 ms save timer is pending
+    rememberLayout(OWNER, drawn, [{ a: A, b: B }], 'g', live, epoch);
+    assert.equal(recallLayout(OWNER, [{ a: A, b: B }], 'g', live).memory.size, 0, `live=${live}: the stale save is dropped`);
+    rememberLayout(OWNER, drawn, [{ a: A, b: B }], 'g', live, sessionLayoutEpoch());
+    assert.equal(recallLayout(OWNER, [{ a: A, b: B }], 'g', live).memory.size, 4, `live=${live}: control, a current save is kept`);
+  }
+  assert.equal(store.length, 0);
 });

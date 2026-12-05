@@ -1,12 +1,20 @@
 /**
- * Persist Trust Map node positions so neighborhoods feel like *your* map.
+ * Remember Trust Map node positions so neighborhoods feel like *your* map.
  * Pure UI — no trust semantics. Soft-merge with fresh layout on load.
  *
  * When witnessed mutual topology OR glass state (known → verified → trusted)
  * changes, blend softens so density / gravity can rearrange the lattice.
+ *
+ * SESSION MEMORY ONLY (#1080). A layout names every contact, which of them are linked (closeness alone encodes that) and my
+ * known / verified / trusted state per contact, while the contact book itself is sealed. So nothing here is written to the
+ * device: the layout lives in this module's memory, is forgotten on lock, logout and identity switch (layout-memory-lock.ts),
+ * and any copy an older version saved is deleted on every page load (layout-purge.ts, run by the root layout). The cost is a
+ * fresh layout on each app open.
  */
 
-const PREFIX = 'svrnty.trust-map.layout.v1:';
+import { purgeStoredLayouts } from './layout-purge';
+
+export { purgeStoredLayouts };
 
 export type StoredNodePos = { id: string; x: number; y: number };
 
@@ -18,8 +26,22 @@ export type LayoutMemoryPayload = {
   glass: string;
 };
 
-function key(ownerFingerprint: string): string {
-  return `${PREFIX}${ownerFingerprint.toLowerCase()}`;
+/** One record per owner for both paths: `topology` for the dark path's compare, `partners` for the live path's per-node forget. */
+type SessionLayout = { nodes: Map<string, StoredNodePos>; topology: string; partners: Map<string, string>; glass: string };
+
+/** This session's layouts and ignited stars, per owner. Never written anywhere; cleared by clearSessionLayouts. */
+const sessionLayouts = new Map<string, SessionLayout>();
+const sessionIgnited = new Map<string, Set<string>>();
+/** Moved by every clear (lock, logout, identity switch). A save scheduled before a clear and run after it is dropped. */
+let sessionEpoch = 0;
+
+/** The current session epoch. Capture it when scheduling a delayed save and pass it to that save. */
+export function sessionLayoutEpoch(): number {
+  return sessionEpoch;
+}
+
+function ownerKey(ownerFingerprint: string): string {
+  return ownerFingerprint.toLowerCase();
 }
 
 /** Stable fingerprint of witnessed mutual chords (order-independent). */
@@ -56,50 +78,47 @@ export function glassStateSignature(
 }
 
 export function loadLayoutMemory(ownerFingerprint: string): LayoutMemoryPayload {
-  const empty = { nodes: new Map<string, StoredNodePos>(), topology: '', glass: '' };
-  if (typeof localStorage === 'undefined' || !ownerFingerprint) {
-    return empty;
-  }
-  try {
-    const raw = localStorage.getItem(key(ownerFingerprint));
-    if (!raw) return empty;
-    const parsed = JSON.parse(raw) as
-      | StoredNodePos[]
-      | { nodes?: StoredNodePos[]; topology?: string; glass?: string };
-    const list = Array.isArray(parsed) ? parsed : parsed?.nodes;
-    const topology =
-      !Array.isArray(parsed) && typeof parsed?.topology === 'string'
-        ? parsed.topology
-        : '';
-    const glass =
-      !Array.isArray(parsed) && typeof parsed?.glass === 'string' ? parsed.glass : '';
-    if (!Array.isArray(list)) return { nodes: empty.nodes, topology, glass };
-    const nodes = new Map<string, StoredNodePos>();
-    for (const p of list) {
-      if (p && typeof p.id === 'string' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
-        nodes.set(p.id, p);
-      }
-    }
-    return { nodes, topology, glass };
-  } catch {
-    return empty;
-  }
+  // Belt and braces: the root layout's boot script already deleted any saved copy on this page load.
+  purgeStoredLayouts();
+  const s = ownerFingerprint ? sessionLayouts.get(ownerKey(ownerFingerprint)) : undefined;
+  if (!s) return { nodes: new Map<string, StoredNodePos>(), topology: '', glass: '' };
+  return { nodes: new Map(s.nodes), topology: s.topology, glass: s.glass };
 }
 
+/** Keep the layout just drawn, in this session's memory only. `epoch`: the sessionLayoutEpoch() captured when the save was
+ *  scheduled; a lock since then drops the save. */
 export function saveLayoutMemory(
   ownerFingerprint: string,
   nodes: StoredNodePos[],
   topology = '',
   glass = '',
+  epoch?: number,
 ): void {
-  if (typeof localStorage === 'undefined' || !ownerFingerprint) return;
-  const slim = nodes
-    .filter((n) => n.id && Number.isFinite(n.x) && Number.isFinite(n.y))
-    .map((n) => ({ id: n.id, x: n.x, y: n.y }));
-  localStorage.setItem(
-    key(ownerFingerprint),
-    JSON.stringify({ nodes: slim, topology, glass }),
-  );
+  if (!ownerFingerprint || (epoch !== undefined && epoch !== sessionEpoch)) return;
+  const slim = new Map<string, StoredNodePos>();
+  for (const n of nodes) {
+    if (n.id && Number.isFinite(n.x) && Number.isFinite(n.y)) slim.set(n.id, { id: n.id, x: n.x, y: n.y });
+  }
+  // No bonds given here, so no partner sets: a live recall after this save treats every bonded node as changed (re-placed).
+  sessionLayouts.set(ownerKey(ownerFingerprint), { nodes: slim, topology, partners: new Map(), glass });
+}
+
+/** Stars already ignited for this owner in this session (the first-appearance animation runs once per session). */
+export function loadIgnited(ownerFingerprint: string): Set<string> {
+  if (!ownerFingerprint) return new Set();
+  return new Set(sessionIgnited.get(ownerKey(ownerFingerprint)) ?? []);
+}
+
+export function saveIgnited(ownerFingerprint: string, ids: Iterable<string>, epoch?: number): void {
+  if (!ownerFingerprint || (epoch !== undefined && epoch !== sessionEpoch)) return;
+  sessionIgnited.set(ownerKey(ownerFingerprint), new Set([...ids].filter((x) => typeof x === 'string')));
+}
+
+/** Forget every session layout and ignited set, for every owner (the session-lock hook, layout-memory-lock.ts). */
+export function clearSessionLayouts(): void {
+  sessionEpoch++;
+  sessionLayouts.clear();
+  sessionIgnited.clear();
 }
 
 /**
@@ -131,15 +150,13 @@ export function applyLayoutMemory<T extends { id: string; x: number; y: number }
   });
 }
 
-// ── Trust lines live: the layout is remembered for this session only ───────────────────────────────────────────────
+// ── Trust lines live: changed bonds forget their ends ──────────────────────────────────────────────────────────────────
 //
-// With trust lines live (the caller passes the trust-lines flag), the bonds on the map are lit trust lines. A line's two ends chose to show
-// it to this viewer, for this roll; nothing about it may outlast the read or sit on disk without the passphrase. So:
-//   - NOTHING is written to localStorage: no positions, no bond signature (positions alone encode bonds as closeness);
-//   - every saved layout key on this device is deleted (they hold bond pairs from before);
-//   - the session memory forgets the position of every node whose set of bond partners changed, so both ends of a
-//     bond that went are placed afresh even if they keep other bonds, and nothing pulls them back together.
-// The cost is a fresh layout on each app open.
+// Both paths keep the layout in this session's memory only (see the top of this file): nothing is written to the device, and
+// any copy an older version saved is deleted. With trust lines live (the caller passes the trust-lines flag), the bonds on the
+// map are lit trust lines: a line's two ends chose to show it to this viewer, for this roll. So on top of that, the session
+// memory forgets the position of every node whose set of bond partners changed, so both ends of a bond that went are placed
+// afresh even if they keep other bonds, and nothing pulls them back together.
 
 export interface LayoutRecall {
   memory: Map<string, StoredNodePos>;
@@ -148,11 +165,6 @@ export interface LayoutRecall {
 }
 
 type Bond = { a: string; b: string };
-type SessionLayout = { nodes: Map<string, StoredNodePos>; partners: Map<string, string>; glass: string };
-
-const sessionLayouts = new Map<string, SessionLayout>();
-// Forgotten on lock, logout and identity switch: layout-memory-lock.ts registers clearSessionLayouts on the session-lock
-// hooks (this module stays pure and doesn't import the client store).
 
 /** Each node's bond partners, as one order-independent string. A node with no bond has no entry. */
 export function bondPartners(bonds: readonly Bond[]): Map<string, string> {
@@ -184,21 +196,9 @@ export function forgetChangedNodes(
   return out;
 }
 
-/** Delete every saved trust map layout on this device. Returns how many keys were removed. */
-export function purgeStoredLayouts(storage: Storage | undefined = typeof localStorage === 'undefined' ? undefined : localStorage): number {
-  if (!storage) return 0;
-  const keys: string[] = [];
-  for (let i = 0; i < storage.length; i++) {
-    const k = storage.key(i);
-    if (k !== null && k.startsWith(PREFIX)) keys.push(k);
-  }
-  for (const k of keys) storage.removeItem(k);
-  return keys.length;
-}
-
 /**
- * What the next layout may remember. Dark: the saved layout, as before. Live: deletes the saved layouts, then uses
- * this session's memory with the changed nodes forgotten.
+ * What the next layout may remember, from this session's memory (any saved copy on the device is deleted first). Dark: the
+ * remembered layout, softened when the bond signature or glass changed. Live: the same memory with every changed node forgotten.
  */
 export function recallLayout(ownerFingerprint: string, bonds: readonly Bond[], glass: string, live: boolean): LayoutRecall {
   if (!live) {
@@ -210,32 +210,31 @@ export function recallLayout(ownerFingerprint: string, bonds: readonly Bond[], g
     };
   }
   purgeStoredLayouts();
-  const s = sessionLayouts.get(key(ownerFingerprint));
+  const s = ownerFingerprint ? sessionLayouts.get(ownerKey(ownerFingerprint)) : undefined;
   if (!s) return { memory: new Map(), topologyChanged: bonds.length > 0, stateChanged: glass !== '' };
   const now = bondPartners(bonds);
   const memory = forgetChangedNodes(s.nodes, s.partners, now);
   return { memory, topologyChanged: memory.size !== s.nodes.size, stateChanged: glass !== s.glass };
 }
 
-/** Keep the layout just drawn. Dark: saved to this device, as before. Live: held in this session's memory only. */
+/** Keep the layout just drawn, in this session's memory only, on both paths. `epoch`: the sessionLayoutEpoch() captured
+ *  when the save was scheduled; a lock since then drops the save. */
 export function rememberLayout(
   ownerFingerprint: string,
   nodes: StoredNodePos[],
   bonds: readonly Bond[],
   glass: string,
   live: boolean,
+  epoch?: number,
 ): void {
-  if (!ownerFingerprint) return;
-  if (!live) {
-    saveLayoutMemory(ownerFingerprint, nodes, mutualTopologySignature([...bonds]), glass);
-    return;
-  }
+  void live; // both paths keep the same record; the flag only changes what recallLayout forgets
+  if (!ownerFingerprint || (epoch !== undefined && epoch !== sessionEpoch)) return;
   const slim = new Map<string, StoredNodePos>();
   for (const n of nodes) if (n.id && Number.isFinite(n.x) && Number.isFinite(n.y)) slim.set(n.id, { id: n.id, x: n.x, y: n.y });
-  sessionLayouts.set(key(ownerFingerprint), { nodes: slim, partners: bondPartners(bonds), glass });
-}
-
-/** Forget every session layout (the session-lock hook). */
-export function clearSessionLayouts(): void {
-  sessionLayouts.clear();
+  sessionLayouts.set(ownerKey(ownerFingerprint), {
+    nodes: slim,
+    topology: mutualTopologySignature([...bonds]),
+    partners: bondPartners(bonds),
+    glass,
+  });
 }
