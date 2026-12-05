@@ -43,6 +43,8 @@ export type Visibility = 'visible' | 'hidden' | 'unreadable';
 export type ShowsMe = 'shown' | 'hidden' | 'unknown' | 'unreadable';
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
+/** A stored value is read ONLY from the object's own keys: a prototype (an Object.assign copy of a polluted file, an inherited name) never supplies one. */
+const own = (o: Record<string, unknown>, key: string): unknown => (Object.prototype.hasOwnProperty.call(o, key) ? o[key] : undefined);
 const isU32 = (x: unknown): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= U32_MAX;
 
 /** STRICT reader of the switch from a record's metadata. absent => the default; a boolean => as stored; ANYTHING else (a string, 0, null, an object,
@@ -50,10 +52,10 @@ const isU32 = (x: unknown): x is number => typeof x === 'number' && Number.isInt
 export function readVisibility(metadata: unknown): Visibility {
   if (metadata === undefined || metadata === null) return DEFAULT_VISIBLE ? 'visible' : 'hidden';
   if (!isObject(metadata)) return 'unreadable';
-  const ss = metadata.share_settings;
+  const ss = own(metadata, 'share_settings');
   if (ss === undefined) return DEFAULT_VISIBLE ? 'visible' : 'hidden';
   if (!isObject(ss)) return 'unreadable';
-  const v = ss.per_contact_private;
+  const v = own(ss, 'per_contact_private');
   if (v === undefined) return DEFAULT_VISIBLE ? 'visible' : 'hidden';
   if (typeof v !== 'boolean') return 'unreadable';
   return v ? 'hidden' : 'visible';
@@ -64,8 +66,8 @@ export function readVisibility(metadata: unknown): Visibility {
 export function readShowsMe(metadata: unknown): ShowsMe {
   if (metadata === undefined || metadata === null) return 'unknown';
   if (!isObject(metadata)) return 'unreadable';
-  if (!(SHOWS_ME_KEY in metadata) || metadata[SHOWS_ME_KEY] === undefined) return 'unknown';
-  const v = metadata[SHOWS_ME_KEY];
+  const v = own(metadata, SHOWS_ME_KEY);
+  if (v === undefined) return 'unknown';
   if (!isObject(v)) return 'unreadable';
   const keys = Object.keys(v);
   if (keys.length !== 3 || !('shown' in v) || !('roll' in v) || !('seq' in v)) return 'unreadable';
@@ -76,7 +78,8 @@ export function readShowsMe(metadata: unknown): ShowsMe {
 /** PURE: the metadata with the switch set, every other key kept. This is what the admit builds into a NEW contact record, and what setVisible writes. */
 export function applyVisibility(metadata: unknown, visible: boolean): Record<string, unknown> {
   const md = isObject(metadata) ? metadata : {};
-  const ss = isObject(md.share_settings) ? md.share_settings : {};
+  const ss0 = own(md, 'share_settings');
+  const ss = isObject(ss0) ? ss0 : {};
   return { ...md, share_settings: { ...ss, per_contact_private: !visible } };
 }
 

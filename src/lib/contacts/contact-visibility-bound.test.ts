@@ -89,3 +89,13 @@ test('R3 the drop is wired in the real function (it names the module\'s own cons
   assert.match(fn, /delete meta\[SHOWS_ME_KEY\]/);
   assert.match(store, /import \{ SHOWS_ME_KEY \} from '\.\.\/contacts\/contact-visibility'/);
 });
+
+test('R11 a file with an OWN __proto__ key (JSON.parse makes one) carries nothing through: an Object.assign copy reads "never heard"', () => {
+  const file = JSON.parse('{"id":"row","fingerprint":"' + FP + '","public_key":"pk","trust_level":"known","added_at":"t","__proto__":{"know_shows_me":{"shown":true,"roll":1,"seq":0}},"metadata":{"__proto__":{"know_shows_me":{"shown":true,"roll":1,"seq":0}},"constructor":{"x":1},"notes":"keep"}}');
+  assert.equal(Object.prototype.hasOwnProperty.call(file.metadata, '__proto__'), true, 'the fixture really has an own __proto__ key');
+  const restored = contactFromPlaintextBackup(file as ContactRecord) as unknown as { metadata: Record<string, unknown> } & Record<string, unknown>;
+  const copy = Object.assign({}, restored.metadata);
+  assert.equal(readShowsMe(copy), 'unknown');
+  assert.equal(readVisibility(copy), 'visible');
+  assert.equal(restored.metadata.notes, 'keep');
+});

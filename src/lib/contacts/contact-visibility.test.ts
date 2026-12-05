@@ -309,3 +309,18 @@ test('NP1 a pass is a channel credential, never a permission to reveal: the answ
   assert.equal(await cv.canSignIntroduction(FP_A), false);
   assert.equal(await cv.xShowsMe(FP_A), true, 'what they show me is a separate read and does not open my switch');
 });
+
+test('TS4 a stored value is read from OWN keys only: an inherited or copied-in prototype supplies nothing', () => {
+  const bit = { shown: true, roll: 1, seq: 0 };
+  const inherited = Object.create({ [SHOWS_ME_KEY]: bit, share_settings: { per_contact_private: true } });
+  assert.equal(readShowsMe(inherited), 'unknown');
+  assert.equal(readVisibility(inherited), 'visible');
+  const polluted = JSON.parse('{"__proto__":{"know_shows_me":{"shown":true,"roll":1,"seq":0},"share_settings":{"per_contact_private":true}}}');
+  const copy = Object.assign({}, polluted);
+  assert.equal(readShowsMe(copy), 'unknown');
+  assert.equal(readVisibility(copy), 'visible');
+  // the flag itself inherited while its container is the file's own: still not a stored value
+  assert.equal(readVisibility({ share_settings: Object.create({ per_contact_private: true }) }), 'visible');
+  assert.equal(readVisibility({ share_settings: Object.create({ per_contact_private: 'x' }) }), 'visible');
+  assert.deepEqual(applyVisibility(Object.create({ share_settings: { open_visibility: true } }), false), { share_settings: { per_contact_private: true } });
+});
