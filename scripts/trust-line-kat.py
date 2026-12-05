@@ -7,12 +7,13 @@ TypeScript, so the known-answer vectors pinned in trust-line-slot.test.ts come f
 For a mutually trusting pair, the LOWER fingerprint presents (P) and the HIGHER vouches (V). Both phones hold the
 pair secret k_BS (X25519 of the two identity keys, then HKDF; crypto/mutual-trust.ts deriveSharedSecret).
 
-    K_line = HKDF-SHA256(k_BS, salt = none, info = 'svrnty-trust-line-v1' || LP(fp_P) || LP(fp_V), 32)
-    t      = HMAC-SHA256(K_line, 't' || fp_viewer(32 raw) || u64be(roll))[:16]
-    k      = HMAC-SHA256(K_line, 'k' || fp_viewer(32 raw) || u64be(roll))[:16]
+    K_line = HKDF-SHA256(k_BS, salt = none, info = 'svrnty-trust-line-v1' || LP(role) || LP(fp_P) || LP(fp_V), 32)
+             role = 'alpha' | 'beta' (UTF-8): each bond has one line key per role; slots match only within a role
+    t      = HMAC-SHA256(K_line, 't' || fp_viewer(32 raw) || u64be(roll))[:8]
+    k      = HMAC-SHA256(K_line, 'k' || fp_viewer(32 raw) || u64be(roll))[:8]
     c(k,V) = SHA-256(LP('svrnty-trust-line-c-v1') || LP(k) || LP(fp_V(32 raw)))[:16]
     z(t,P) = SHA-256(LP('svrnty-trust-line-vouch-v1') || LP(t) || LP(fp_P(32 raw)))[:16]
-    P's slot = t || c(k, V)        V's slot = z(t, P) || k
+    P's slot = t(8) || c(k, V)(16)        V's slot = z(t, P)(16) || k(8)        (24 bytes each)
     LP(b)  = uint32_be(len(b)) || b      (src/lib/crypto/lp-tlv.ts)
 
 fp strings are 64 lowercase hex; inside LP() in K_line they are the UTF-8 hex string (as psi-epoch-note does),
@@ -44,20 +45,24 @@ def lp(b: bytes) -> bytes:
     return struct.pack(">I", len(b)) + b
 
 
-def line_key(k_bs: bytes, fp_p: str, fp_v: str) -> bytes:
-    assert fp_p < fp_v
-    return hkdf_sha256(k_bs, b"", INFO + lp(fp_p.encode()) + lp(fp_v.encode()), 32)
+ROLES = ("alpha", "beta")
 
 
-def prf16(k_line: bytes, label: bytes, fp_viewer: str, roll: int) -> bytes:
-    return hmac.new(k_line, label + bytes.fromhex(fp_viewer) + struct.pack(">Q", roll), hashlib.sha256).digest()[:16]
+def line_key(k_bs: bytes, fp_p: str, fp_v: str, role: str) -> bytes:
+    assert fp_p < fp_v and role in ROLES
+    return hkdf_sha256(k_bs, b"", INFO + lp(role.encode()) + lp(fp_p.encode()) + lp(fp_v.encode()), 32)
+
+
+def prf8(k_line: bytes, label: bytes, fp_viewer: str, roll: int) -> bytes:
+    return hmac.new(k_line, label + bytes.fromhex(fp_viewer) + struct.pack(">Q", roll), hashlib.sha256).digest()[:8]
 
 
 def slots(k_line: bytes, fp_p: str, fp_v: str, fp_viewer: str, roll: int):
-    t = prf16(k_line, b"t", fp_viewer, roll)
-    k = prf16(k_line, b"k", fp_viewer, roll)
+    t = prf8(k_line, b"t", fp_viewer, roll)
+    k = prf8(k_line, b"k", fp_viewer, roll)
     c = hashlib.sha256(lp(CHECK_DOMAIN) + lp(k) + lp(bytes.fromhex(fp_v))).digest()[:16]
     z = hashlib.sha256(lp(VOUCH_DOMAIN) + lp(t) + lp(bytes.fromhex(fp_p))).digest()[:16]
+    assert len(t + c) == len(z + k) == 24
     return t + c, z + k
 
 
@@ -65,8 +70,10 @@ def main() -> None:
     k_bs = bytes([0x5A]) * 32
     lo, hi = "22" * 32, "33" * 32
     viewer, viewer2 = "44" * 32, "11" * 32
-    k = line_key(k_bs, lo, hi)
+    k = line_key(k_bs, lo, hi, "alpha")
+    kb = line_key(k_bs, lo, hi, "beta")
     p, v = slots(k, lo, hi, viewer, 20061)
+    pb, vb = slots(kb, lo, hi, viewer, 20061)
     print(json.dumps({
         "k_bs_hex": k_bs.hex(),
         "presenter_fp": lo,
@@ -75,6 +82,9 @@ def main() -> None:
         "viewer2_fp": viewer2,
         "roll": 20061,
         "k_line_hex": k.hex(),
+        "k_line_beta_hex": kb.hex(),
+        "presenter_slot_beta_hex": pb.hex(),
+        "voucher_slot_beta_hex": vb.hex(),
         "presenter_slot_hex": p.hex(),
         "voucher_slot_hex": v.hex(),
         "presenter_slot_next_roll_hex": slots(k, lo, hi, viewer, 20062)[0].hex(),
