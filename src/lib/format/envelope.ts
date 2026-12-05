@@ -38,6 +38,9 @@ export const DOMAIN_MUTUAL_VOUCH = 'svrnty:mutual-vouch:v1';
 // provenance, not a live dependency.
 export const DOMAIN_INTRODUCTION = 'svrnty:introduction:v1';
 export const DOMAIN_INTRODUCTION_CONSENT = 'svrnty:introduction-consent:v1';
+// Roll frame: one signature over the frame's digest (header + every section), never cross-verifiable with a
+// contact update. The signed input is hex(SHA-256(...)), so the attached classical leg embeds 64 hex, not the frame.
+export const DOMAIN_ROLL_FRAME = 'svrnty:roll-frame:v1';
 // T1 DID-Document mutation (add/revoke a device verificationMethod, serviceEndpoint move, key-rotation
 // folded in). Signed by the COLD-SEED rotation-authority key (Flint X5) over canonicalize(DID-Doc w/ seq).
 // DISTINCT from DOMAIN_ROTATION so a DID-Doc-update signature can never verify as a rotation-successor and
