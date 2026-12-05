@@ -61,6 +61,7 @@ import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from 
 import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { SHOWS_ME_KEY } from '../contacts/contact-visibility';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
@@ -3188,6 +3189,8 @@ export function contactFromPlaintextBackup(
     delete meta.grow_gate;
     delete meta.grow_invite_nonce;
     delete meta.grow_mint_channel;
+    // What other people's frames say about me is learned only from a verified frame, never from a file.
+    delete meta[SHOWS_ME_KEY];
     next.metadata = meta;
   }
   return next as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>;
