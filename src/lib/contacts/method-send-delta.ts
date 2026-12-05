@@ -45,6 +45,9 @@ export function methodValueProblem(kind: string, cleaned: string): MethodValueRe
   return k ? contactValueProblem(k, cleaned) : null;
 }
 
+/** Empty, or whitespace only: every character is whitespace other than BOM (U+FEFF), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029). */
+const BLANK = /^[^\S\u2028\u2029\ufeff]*$/;
+
 /** The delta a single method revise produces — one allowlisted field, shaped for apply's FIELD_MAP. */
 export type MethodDelta = Record<string, unknown>;
 
@@ -56,12 +59,16 @@ export type MethodDelta = Record<string, unknown>;
  * @param value the new value; an EMPTY string clears the method — for a handle that is the '' delete
  *              sentinel (apply deletes the key); for a list field it is an empty list.
  * @throws on an unknown kind (fail loud — never silently produce an empty/mis-shaped delta), and MethodValueRejected
- *         when the cleaned value is one every recipient's verify would refuse.
+ *         when the cleaned value is one every recipient's verify would refuse, or when non-blank input cleans to nothing
+ *         (marks only: 'forbidden-char', never a clear).
  */
 export function buildMethodDelta(kind: string, value: string): MethodDelta {
   const v = cleanMethodValue(kind, value);
   const problem = methodValueProblem(kind, v);
   if (problem) throw new MethodValueRejected(problem); // never sign what every recipient would refuse
+  // A value made only of invisible marks cleans to '' and would go out as a CLEAR of this method for every recipient: refuse it. Only truly
+  // empty or whitespace-only input is a clear. "Whitespace" leaves out BOM, LINE and PARAGRAPH SEPARATOR, which trim() strips but which are marks.
+  if (v === '' && methodValueKind(kind) !== null && !BLANK.test(value)) throw new MethodValueRejected('forbidden-char');
 
   // Handle-kinds MERGE into `handles` — carry ONLY the changed sub-key. Empty ⇒ '' delete sentinel.
   if (CONTACT_HANDLE_KEYS.has(kind)) {
