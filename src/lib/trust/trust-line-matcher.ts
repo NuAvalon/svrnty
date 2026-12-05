@@ -24,10 +24,10 @@
  * Retention: a held table is the only copy of a sender's slots; this module never copies one elsewhere. Lit lines
  * are the only thing a caller may keep past the window.
  */
-import { lineHolds, voucherKeyFor } from './trust-line-slot';
+import { TRUST_LINE_BIND_BYTES, TRUST_LINE_SLOT_BYTES, lineHolds, voucherKeyFor } from './trust-line-slot';
 
 export const TRUST_LINE_TABLE_VERSION = 1;
-const SLOT_BYTES = 32;
+const SLOT_BYTES = TRUST_LINE_SLOT_BYTES;
 const CANONICAL_FP = /^[0-9a-f]{64}$/;
 const U32_MAX = 2 ** 32 - 1;
 
@@ -114,22 +114,23 @@ const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '
  *  `holds` is lineHolds (tests pass a spy). */
 export function litLines(state: MatcherState, currentRoll: number, holds: typeof lineHolds = lineHolds): LitLine[] {
   const cur = u32('currentRoll', currentRoll);
-  // Index every slot by its first half; a presenter's lookup key is the first half its voucher's slot carries. A slot
-  // from outside the window is indexed but never matched: a match needs the presenter in the window and the same roll.
-  const byFirstHalf = new Map<string, { sender: string; roll: number; slot: Uint8Array }[]>();
+  // Index every slot by its binding part (its first TRUST_LINE_BIND_BYTES); a presenter's lookup key is the binding
+  // part its voucher's slot carries. A slot from outside the window is indexed but never matched: a match needs the
+  // presenter in the window and the same roll.
+  const byBinding = new Map<string, { sender: string; roll: number; slot: Uint8Array }[]>();
   for (const [sender, t] of state) {
     for (const slot of t.slots) {
-      const k = hex(slot.subarray(0, 16));
-      const list = byFirstHalf.get(k);
+      const k = hex(slot.subarray(0, TRUST_LINE_BIND_BYTES));
+      const list = byBinding.get(k);
       if (list) list.push({ sender, roll: t.roll, slot });
-      else byFirstHalf.set(k, [{ sender, roll: t.roll, slot }]);
+      else byBinding.set(k, [{ sender, roll: t.roll, slot }]);
     }
   }
   const lit = new Map<string, LitLine>();
   for (const [p, t] of state) {
     if (!inWindow(t.roll, cur)) continue;
     for (const a of t.slots) {
-      for (const c of byFirstHalf.get(hex(voucherKeyFor(a, p))) ?? []) {
+      for (const c of byBinding.get(hex(voucherKeyFor(a, p))) ?? []) {
         if (!(p < c.sender) || c.roll !== t.roll) continue;
         const key = `${p}:${c.sender}`;
         if (holds(a, p, c.slot, c.sender)) lit.set(key, { presenter: p, voucher: c.sender, roll: t.roll });

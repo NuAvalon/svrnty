@@ -5,7 +5,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { lineHolds, mySlotFor, voucherKeyFor } from './trust-line-slot';
+import {
+  TRUST_LINE_BIND_BYTES,
+  TRUST_LINE_PRF_BYTES,
+  TRUST_LINE_SLOT_BYTES,
+  lineHolds,
+  mySlotFor,
+  voucherKeyFor,
+  type TrustLineRole,
+} from './trust-line-slot';
 import {
   TRUST_LINE_TABLE_VERSION,
   TrustLineMatcherError,
@@ -26,10 +34,12 @@ const R = 20061; // the current roll in most tests
 /** A stand-in pair secret: both ends of a pair derive the same one, every pair a different one. */
 const pairSecret = (a: string, b: string) => sha256(utf8ToBytes(a < b ? a + b : b + a));
 
-/** `sender`'s table for Alice in `roll`: one real slot per peer it shows, plus random filler to 6 slots. */
-function table(sender: string, roll: number, peers: string[], rollSeq = 0): HeldTable {
-  const slots = peers.map((peer) => mySlotFor({ kBS: pairSecret(sender, peer), myFp: sender, peerFp: peer, viewerFp: alice, roll }));
-  while (slots.length < 6) slots.push(randomBytes(32));
+/** `sender`'s table for Alice in `roll`: one real slot of `role` per peer it shows, plus random filler to 6 slots. */
+function table(sender: string, roll: number, peers: string[], rollSeq = 0, role: TrustLineRole = 'alpha'): HeldTable {
+  const slots = peers.map((peer) =>
+    mySlotFor({ kBS: pairSecret(sender, peer), myFp: sender, peerFp: peer, viewerFp: alice, roll, role }),
+  );
+  while (slots.length < 6) slots.push(randomBytes(TRUST_LINE_SLOT_BYTES));
   return { roll, rollSeq, version: TRUST_LINE_TABLE_VERSION, slots };
 }
 
@@ -65,6 +75,19 @@ test('one end alone lights nothing', () => {
   s = accept(s, bob, table(bob, R, [sally]));
   s = accept(s, sally, table(sally, R, []));
   assert.deepEqual(lit(s), []);
+});
+
+test('roles: a line lights when both ends send the same role (alpha or beta); one alpha and one beta light nothing', () => {
+  const both = (rb: TrustLineRole, rs: TrustLineRole) => {
+    let s: MatcherState = new Map();
+    s = accept(s, bob, table(bob, R, [sally], 0, rb));
+    s = accept(s, sally, table(sally, R, [bob], 0, rs));
+    return lit(s);
+  };
+  assert.deepEqual(both('alpha', 'alpha'), ['bob-sally@0']);
+  assert.deepEqual(both('beta', 'beta'), ['bob-sally@0']);
+  assert.deepEqual(both('alpha', 'beta'), []); // a viewer who Knows both ends and trusts neither
+  assert.deepEqual(both('beta', 'alpha'), []);
 });
 
 test('relabel: Sally hands her slot for Bob-Sally to Carol (Bob still shows Bob-Sally) -> nothing lights', () => {
@@ -201,10 +224,10 @@ test('every check is made with presenter < voucher; a swapped orientation is nev
   for (const [p, v] of calls) assert.ok(p < v, `checked ${names[p]}-${names[v]}`);
   // Adversarial slots that DO hit the lookup in the swapped orientation: Carol (higher fp) sends a, Dave (lower fp)
   // sends b whose first half is a's lookup key under Carol. The P < V rule must skip it before any check.
-  const a = randomBytes(32);
-  const b = new Uint8Array(32);
+  const a = randomBytes(TRUST_LINE_SLOT_BYTES);
+  const b = new Uint8Array(TRUST_LINE_SLOT_BYTES);
   b.set(voucherKeyFor(a, carol), 0);
-  b.set(randomBytes(16), 16);
+  b.set(randomBytes(TRUST_LINE_PRF_BYTES), TRUST_LINE_BIND_BYTES);
   let t: MatcherState = new Map();
   t = accept(t, carol, { ...table(carol, R, []), slots: [a] });
   t = accept(t, dave, { ...table(dave, R, []), slots: [b] });
@@ -236,7 +259,10 @@ test('strict input: bad fingerprint, roll, rollSeq or slots throw; a refusal nev
     assert.equal(code(() => litLines(s, r)), 'bad-roll');
   }
   assert.equal(code(() => acceptTable(s, bob, { ...table(bob, R, []), rollSeq: 2 ** 32 - 1 }, R)), 'no-throw');
-  for (const slots of [[new Uint8Array(31)], [new Uint8Array(33)], ['x'], 'x'] as unknown as Uint8Array[][]) {
+  const L = TRUST_LINE_SLOT_BYTES;
+  // 32 = the slot size before roles (never sent); refused like any other wrong length.
+  const bad = [[new Uint8Array(L - 1)], [new Uint8Array(L + 1)], [new Uint8Array(32)], ['x'], 'x'];
+  for (const slots of bad as unknown as Uint8Array[][]) {
     assert.equal(code(() => acceptTable(s, bob, { ...table(bob, R, []), slots }, R)), 'bad-table');
   }
 });
