@@ -5,8 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
+import { TRUST_LINE_SLOT_BYTES } from './trust-line-slot';
 import {
-  TABLE_SLOT_BYTES,
   TrustLineTableError,
   decodeSlotTable,
   encodeSlotTable,
@@ -51,22 +51,23 @@ function scripted(bytes: number[]): RandomSource & { used: () => number } {
   return f;
 }
 
-const slot = (b: number) => new Uint8Array(TABLE_SLOT_BYTES).fill(b);
+const L = TRUST_LINE_SLOT_BYTES;
+const slot = (b: number) => new Uint8Array(L).fill(b);
 
-test('round trip: every real slot comes back exactly once, in a table of capacity x 32 bytes', () => {
+test('round trip: every real slot comes back exactly once, in a table of capacity x 24 bytes', () => {
   const real = [slot(1), slot(2), slot(3)];
   const table = encodeSlotTable(real, 10);
-  assert.equal(table.length, 10 * TABLE_SLOT_BYTES);
+  assert.equal(table.length, 10 * L);
   const back = decodeSlotTable(table, 10).map(bytesToHex);
   assert.equal(back.length, 10);
   for (const r of real) assert.equal(back.filter((h) => h === bytesToHex(r)).length, 1);
-  assert.equal(TABLE_SLOT_BYTES, 32);
+  assert.equal(L, 24); // B1: the slot size is trust-line-slot.ts's (t8||c16 / z16||k8)
 });
 
 test('no real slots: the whole table is distinct, non-zero filler; a full table is exactly the real slots', () => {
   const back = decodeSlotTable(encodeSlotTable([], 150), 150).map(bytesToHex);
   assert.equal(new Set(back).size, 150);
-  assert.ok(!back.includes('00'.repeat(32)));
+  assert.ok(!back.includes('00'.repeat(L)));
   const full = Array.from({ length: 4 }, (_, i) => slot(10 + i));
   assert.deepEqual(decodeSlotTable(encodeSlotTable(full, 4), 4).map(bytesToHex).sort(), full.map(bytesToHex).sort());
 });
@@ -104,7 +105,7 @@ test('filler and positions come from the source: the same seed repeats, another 
   // Filler is exactly the bytes the source gave: a source of all 0xee makes every non-real slot 0xee.
   const ee = (n: number) => new Uint8Array(n).fill(0xee);
   const back = decodeSlotTable(encodeSlotTable([slot(1)], 3, ee), 3).map(bytesToHex);
-  assert.equal(back.filter((h) => h === 'ee'.repeat(32)).length, 2);
+  assert.equal(back.filter((h) => h === 'ee'.repeat(L)).length, 2);
 });
 
 test('uniformIndex rejects the biased tail of a 32-bit draw and redraws', () => {
@@ -124,18 +125,20 @@ test('uniformIndex rejects the biased tail of a 32-bit draw and redraws', () => 
 test('strict input: bad capacity, slot, duplicate, over capacity, table length or random source is refused', () => {
   for (const c of [0, -1, 1.5, Number.NaN, 65_536, '3' as unknown as number]) {
     assert.equal(code(() => encodeSlotTable([], c)), 'bad-capacity', String(c));
-    assert.equal(code(() => decodeSlotTable(new Uint8Array(32), c)), 'bad-capacity', String(c));
+    assert.equal(code(() => decodeSlotTable(new Uint8Array(L), c)), 'bad-capacity', String(c));
   }
-  assert.doesNotThrow(() => decodeSlotTable(new Uint8Array(32), 1));
-  assert.equal(decodeSlotTable(new Uint8Array(65_535 * 32), 65_535).length, 65_535);
-  for (const bad of [new Uint8Array(31), new Uint8Array(33), new Uint8Array(0), 'x' as unknown as Uint8Array]) {
+  assert.doesNotThrow(() => decodeSlotTable(new Uint8Array(L), 1));
+  assert.equal(decodeSlotTable(new Uint8Array(65_535 * L), 65_535).length, 65_535);
+  const wrongLength = [new Uint8Array(L - 1), new Uint8Array(L + 1), new Uint8Array(32), new Uint8Array(0)];
+  const badSlots = [...wrongLength, 'x' as unknown as Uint8Array];
+  for (const bad of badSlots) {
     assert.equal(code(() => encodeSlotTable([slot(1), bad], 4)), 'bad-slot');
   }
   assert.equal(code(() => encodeSlotTable('x' as unknown as Uint8Array[], 4)), 'bad-slot');
   assert.equal(code(() => encodeSlotTable([slot(1), slot(2), slot(1)], 4)), 'duplicate-slot');
   assert.equal(code(() => encodeSlotTable([slot(1), slot(2), slot(3)], 2)), 'over-capacity');
   assert.doesNotThrow(() => encodeSlotTable([slot(1), slot(2)], 2));
-  for (const len of [0, 31, 33, 4 * 32 - 1, 4 * 32 + 1, 5 * 32]) {
+  for (const len of [0, L - 1, L + 1, 4 * L - 1, 4 * L + 1, 5 * L, 4 * 32]) {
     assert.equal(code(() => decodeSlotTable(new Uint8Array(len), 4)), 'bad-table', String(len));
   }
   assert.equal(code(() => decodeSlotTable('x' as unknown as Uint8Array, 4)), 'bad-table');
@@ -157,7 +160,7 @@ test('no shared memory: changing an input slot, the source\'s buffer, a decoded 
   decoded[0]!.fill(0);
   assert.equal(keep(table), before);
   table.fill(0);
-  assert.notEqual(keep(decoded[1]!), '00'.repeat(32));
+  assert.notEqual(keep(decoded[1]!), '00'.repeat(L));
   // A source that hands back the same buffer every time: the table must hold copies.
   const shared = new Uint8Array(64);
   let k = 0;

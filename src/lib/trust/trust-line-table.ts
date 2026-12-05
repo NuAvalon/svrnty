@@ -2,12 +2,12 @@
 /**
  * Trust-line slot table codec. Library only: nothing calls it yet.
  *
- * A sender's table for one viewer in one roll is `capacity` slots of 32 bytes. The real slots (one per trust line the
- * sender shows that viewer, from trust-line-slot.ts) go at uniformly random positions, and every other position is
- * filled from the CSPRNG. Each encode draws fresh positions and fresh filler, so neither the positions nor the filler
- * carry over between viewers or rolls.
+ * A sender's table for one viewer in one roll is `capacity` slots of TRUST_LINE_SLOT_BYTES (24) bytes. The real
+ * slots (one per trust line the sender shows that viewer, from trust-line-slot.ts) go at uniformly random positions,
+ * and every other position is filled from the CSPRNG. Each encode draws fresh positions and fresh filler, so neither
+ * the positions nor the filler carry over between viewers or rolls.
  *
- * WHY RANDOM FILLER IS RIGHT HERE: every real slot is a uniform 32-byte hash/HMAC output, so a random slot can't be
+ * WHY RANDOM FILLER IS RIGHT HERE: every real slot is made of uniform hash/HMAC output, so a random slot can't be
  * told from a real one, and the table never shows how many lines it carries. This does NOT carry over to sections
  * that hold curve points (the roll frame's PSI section and its trust sub-record): there, random bytes are not a valid
  * cover, and cover must be built with the same functions as the real thing.
@@ -15,12 +15,14 @@
  * Decoding returns every slot; the viewer can't tell real from filler and doesn't need to: the matcher looks each one
  * up, and filler matches nothing.
  *
- * The roll frame fixes the capacity (its table section size); the caller passes it, and the wiring pins that this
- * codec's slot size equals both the frame's table slot and trust-line-slot.ts's slot.
+ * The roll frame fixes the capacity (its table section size); the caller passes it. The slot size is
+ * trust-line-slot.ts's, imported, so the codec and the slots can't disagree; the frame v1 table PR pins the frame's
+ * table region to the same constant.
  */
 import { randomBytes } from '@noble/hashes/utils.js';
+import { TRUST_LINE_SLOT_BYTES } from './trust-line-slot';
 
-export const TABLE_SLOT_BYTES = 32;
+const TABLE_SLOT_BYTES = TRUST_LINE_SLOT_BYTES;
 const CAPACITY_MAX = 65_535;
 const U32 = 0x1_0000_0000;
 
@@ -60,8 +62,9 @@ export function uniformIndex(n: number, rand: RandomSource): number {
 }
 
 /**
- * The table bytes for one viewer: `capacity` x 32 bytes, the real slots at uniformly random positions, the rest
- * random filler. Refuses a slot that isn't 32 bytes, a repeated slot, more slots than capacity, or a bad capacity.
+ * The table bytes for one viewer: `capacity` x TRUST_LINE_SLOT_BYTES, the real slots at uniformly random positions,
+ * the rest random filler. Refuses a slot of any other length, a repeated slot, more slots than capacity, or a bad
+ * capacity.
  * The result shares no memory with the inputs.
  */
 export function encodeSlotTable(realSlots: readonly Uint8Array[], capacity: number, rand: RandomSource = randomBytes): Uint8Array {
@@ -92,7 +95,7 @@ export function encodeSlotTable(realSlots: readonly Uint8Array[], capacity: numb
   return out;
 }
 
-/** Every slot of a table received for `capacity` slots, as fresh 32-byte arrays. Refuses any other length. */
+/** Every slot of a table received for `capacity` slots, as fresh slot-size arrays. Refuses any other length. */
 export function decodeSlotTable(table: Uint8Array, capacity: number): Uint8Array[] {
   const cap = capacityOf(capacity);
   if (!(table instanceof Uint8Array) || table.length !== cap * TABLE_SLOT_BYTES) {
