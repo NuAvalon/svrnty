@@ -26,25 +26,25 @@ export function toVCard(edge: TrustEdge): string {
 
   // Email
   if (edge.peer_email) {
-    lines.push(`EMAIL;TYPE=INTERNET:${edge.peer_email}`);
+    lines.push(`EMAIL;TYPE=INTERNET:${oneLine(edge.peer_email)}`);
   }
   if (edge.contact_info?.emails) {
     for (const email of edge.contact_info.emails) {
-      lines.push(`EMAIL;TYPE=INTERNET:${email}`);
+      lines.push(`EMAIL;TYPE=INTERNET:${oneLine(email)}`);
     }
   }
 
   // Phones (multiple TEL lines — real vCards are phone-centric)
   if (edge.contact_info?.phones) {
     for (const phone of edge.contact_info.phones) {
-      lines.push(`TEL;TYPE=CELL:${phone}`);
+      lines.push(`TEL;TYPE=CELL:${oneLine(phone)}`);
     }
   }
 
   // URLs
   if (edge.contact_info?.urls) {
     for (const url of edge.contact_info.urls) {
-      lines.push(`URL:${url}`);
+      lines.push(`URL:${oneLine(url)}`);
     }
   }
 
@@ -70,7 +70,9 @@ export function toVCard(edge: TrustEdge): string {
   // Handles as X-fields
   if (edge.contact_info?.handles) {
     for (const [platform, handle] of Object.entries(edge.contact_info.handles)) {
-      lines.push(`X-${platform.toUpperCase()}:${escapeVCard(handle)}`);
+      const key = platform.replace(/[^A-Za-z0-9-]/g, '').toUpperCase();
+      if (!key || !handle) continue;
+      lines.push(`X-${key}:${escapeVCard(handle)}`);
     }
   }
 
@@ -145,7 +147,7 @@ export function fromVCard(vcf: string): Partial<TrustEdge>[] {
         // Inbound only — we no longer WRITE this on export. Old .vcf files may still carry it.
         edge.peer_fingerprint = unescapeVCard(value);
       } else if (PROP === 'NOTE') {
-        edge.notes = unescapeVCard(value).replace(/\\n/g, '\n');
+        edge.notes = unescapeVCard(value);
       } else if (PROP.startsWith('X-') && !PROP.startsWith('X-AB')) {
         // X-<platform> handles (twitter, signal, …). Skip Apple's internal X-AB* label
         // metadata (X-ABLabel/X-ABADR), which aren't reachable contact channels.
@@ -171,10 +173,25 @@ export function fromVCard(vcf: string): Partial<TrustEdge>[] {
   return cards;
 }
 
+// Every exported value can come from another person's card, so no value may break out of its own line.
+// Characters that end a line somewhere (CR, LF, NEL, U+2028/2029) or that hide or reorder text (other C0/C1 controls,
+// DEL, bidi marks and overrides) are dropped from single-line values; TEXT values keep a line break as the two characters backslash-n.
+const LINE_BREAK = /\r\n|[\r\n\u0085\u2028\u2029]/g;
+const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
 function escapeVCard(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,');
+  return s
+    .replace(LINE_BREAK, '\n')
+    .split('\n')
+    .map((part) => part.replace(UNSAFE, '').replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,'))
+    .join('\\n');
+}
+
+/** For EMAIL / TEL / URL: one plain line, nothing that can end it or hide part of it. */
+function oneLine(s: string): string {
+  return s.replace(LINE_BREAK, ' ').replace(UNSAFE, '').trim();
 }
 
 function unescapeVCard(s: string): string {
-  return s.replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\');
+  return s.replace(/\\([\\;,nN])/g, (_m, c: string) => (c === 'n' || c === 'N' ? '\n' : c));
 }

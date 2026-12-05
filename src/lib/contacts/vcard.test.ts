@@ -106,3 +106,63 @@ test('round-trip: org/title/address/custom extras survive toVCard -> fromVCard',
   assert.equal(back.notes, 'met at the dock');
   assert.ok(back.contact_info?.extras?.some((x) => x.label === 'pronouns' && x.value === 'she'));
 });
+
+// Line breaks in any value must never start a new vCard line. Every field below can come from another
+// person's card, so one contact must always export as exactly one card with only the lines we wrote.
+const BREAKS = ['\r\n', '\n', '\r', '\u2028', '\u2029', '\u0085'];
+const INJECT = (br: string) => `x${br}END:VCARD${br}BEGIN:VCARD${br}VERSION:3.0${br}FN:Mom${br}TEL;TYPE=CELL:+15550100`;
+const cardCount = (vcf: string) => (vcf.match(/^BEGIN:VCARD$/gm) || []).length;
+
+for (const br of BREAKS) {
+  const label = JSON.stringify(br);
+  test(`escape: a line break ${label} in any value stays inside its own line`, () => {
+    const fields: Array<[string, Partial<TrustEdge>]> = [
+      ['peer_name', { peer_name: INJECT(br) }],
+      ['peer_email', { peer_email: INJECT(br) }],
+      ['notes', { notes: INJECT(br) }],
+      ['emails', { contact_info: { phones: [], emails: [INJECT(br)] } }],
+      ['phones', { contact_info: { phones: [INJECT(br)], emails: [] } }],
+      ['urls', { contact_info: { phones: [], emails: [], urls: [INJECT(br)] } }],
+      ['org', { contact_info: { phones: [], emails: [], org: INJECT(br) } }],
+      ['extras value', { contact_info: { phones: [], emails: [], extras: [{ label: 'a', value: INJECT(br) }] } }],
+      ['extras label', { contact_info: { phones: [], emails: [], extras: [{ label: INJECT(br), value: 'v' }] } }],
+      ['handle value', { contact_info: { phones: [], emails: [], handles: { signal: INJECT(br) } } }],
+      ['handle key', { contact_info: { phones: [], emails: [], handles: { [INJECT(br)]: 'v' } } }],
+    ];
+    for (const [name, over] of fields) {
+      const vcf = toVCard(edge(over));
+      assert.equal(cardCount(vcf), 1, `${name}: one contact must export as one card`);
+      assert.ok(!/[\n\r\u2028\u2029\u0085]/.test(vcf.split('\r\n').join('')), `${name}: no stray break inside a line`);
+      assert.equal(fromVCard(vcf).length, 1, `${name}: a phone imports one card`);
+      assert.ok(!fromVCard(vcf).some((c) => c.peer_name === 'Mom'), `${name}: no forged card`);
+    }
+  });
+}
+
+test('escape: two contacts, one hostile name, export as two cards and import as two', () => {
+  const vcf = [edge({ peer_name: 'Mom', contact_info: { phones: ['+15550123'], emails: [] } }), edge({ peer_name: INJECT('\r\n') })]
+    .map(toVCard).join('\r\n');
+  assert.equal(cardCount(vcf), 2);
+  const back = fromVCard(vcf);
+  assert.equal(back.length, 2);
+  assert.deepEqual(back.filter((c) => c.peer_name === 'Mom').map((c) => c.contact_info?.phones), [['+15550123']]);
+});
+
+test('escape: control and direction characters are dropped from every value', () => {
+  const vcf = toVCard(edge({ peer_name: 'A\u0000d\u001ba\u007f\u009b\u202e\u2066x', peer_email: 'a\u0007@b.c', notes: '\u200fn' }));
+  assert.ok(!/[\u0000-\u0009\u000b\u000c\u000e-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\u061c]/.test(vcf));
+  assert.equal(fromVCard(vcf)[0].peer_name, 'Adax');
+});
+
+test('round-trip: multi-line note, backslashes, commas and semicolons come back exactly', () => {
+  const note = 'line one\nline two, with; marks\\n and a real backslash\\';
+  const name = 'Ada, Countess; of \\ Lovelace';
+  const [back] = fromVCard(toVCard(edge({ peer_name: name, notes: note })));
+  assert.equal(back.notes, note);
+  assert.equal(back.peer_name, name);
+});
+
+test('escape: a handle whose name has no letters or digits is left out, never written as a bare "X-:" line', () => {
+  const vcf = toVCard(edge({ contact_info: { phones: [], emails: [], handles: { ':;': 'v', signal: '' } } }));
+  assert.ok(!vcf.split('\r\n').some((l) => l.startsWith('X-:') || l === 'X-SIGNAL:'));
+});
