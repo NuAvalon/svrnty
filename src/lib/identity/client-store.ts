@@ -18,6 +18,7 @@ import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, encryptContactRecord, dec
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
+import type { Decision } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
@@ -100,6 +101,32 @@ function fireSessionLockHooks(): void {
   for (const h of _sessionLockHooks) {
     try { h(); } catch { /* a hook must never block the lock/switch */ }
   }
+}
+
+// The facts "trusted" is decided from live in three owner-sealed lists: the owner's grants, the passes held FROM people, the passes ISSUED to people. The in-memory mirror that
+// answers "is this person trusted" (trust/effective-trust.ts) registers here and is told, with the owner, after a write to any of the three has COMMITTED (never for a refused or
+// empty write). The holder registers inward so this file imports no feature module.
+const _trustEvidenceHooks: Array<(ownerFingerprint: string) => void> = [];
+export function onTrustEvidenceChange(fn: (ownerFingerprint: string) => void): void {
+  _trustEvidenceHooks.push(fn);
+}
+export function fireTrustEvidenceChange(ownerFingerprint: string): void {
+  for (const h of _trustEvidenceHooks) {
+    try { h(ownerFingerprint); } catch { /* a hook must never fail a write that already committed */ }
+  }
+}
+/** An update that tells the trust-evidence hooks AFTER a write decision has committed. A decision with no write commits nothing and fires nothing; a throw fires nothing. */
+function notifyingUpdate<T>(ownerFingerprint: string, update: Update<T>): Update<T> {
+  return async <R,>(decide: (held: SealedRead<T>) => Decision<T, R>): Promise<R> => {
+    let wrote = false;
+    const result = await update((held) => {
+      const d = decide(held);
+      wrote = 'write' in d; // the last attempt is the one that commits, so the last value is the right one
+      return d;
+    });
+    if (wrote) fireTrustEvidenceChange(ownerFingerprint);
+    return result;
+  };
 }
 
 const PBKDF2_ITERATIONS = 600_000;
@@ -882,6 +909,23 @@ export async function isPeerLatched(
   return (await ports.kindOf(await ports.pairIdFor(peer), 'local')) !== null;
 }
 
+/**
+ * Is this person latched on EITHER side right now: my own Block or Remove (local), or a row saying they removed me (remote), any kind? This is what "trusted" asks: a bond one side has
+ * ended is not mutual. It reads only rows already on THIS device (never a request to the other side), and a Block on the other side writes no row here, so it cannot become a tell for one.
+ * isPeerLatched above stays local-only: it is the send gate. Same refusals: a peer that is not a canonical durable id is refused; an unreadable latch or pair id THROWS.
+ */
+export async function isPeerLatchedAnySource(
+  ownerFingerprint: string,
+  peer: string,
+  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string) => Promise<unknown> } = {
+    pairIdFor: beaconPairIdFor,
+    kindOf: (pairId) => createBeaconPorts(ownerFingerprint).latch.kindOf(pairId),
+  },
+): Promise<boolean> {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; the latch is not looked up loosely');
+  return (await ports.kindOf(await ports.pairIdFor(peer))) !== null;
+}
+
 /** Each contact's durable id and whether it is BLOCKED, by the same rule admitContact applies everywhere else (the blocked flag, top level or in metadata). */
 async function blockedContactsOf(ownerFingerprint: string): Promise<Array<{ durableId: string; blocked: boolean }>> {
   return (await getAllContacts(ownerFingerprint)).map((c) => ({ durableId: String((c as { fingerprint?: unknown }).fingerprint ?? ''), blocked: !admitContact(c) }));
@@ -1446,7 +1490,7 @@ export async function readGateHighWater(ownerFingerprint: string): Promise<numbe
 }
 
 const updateGatePasses = (ownerFingerprint: string): Update<GateBook> =>
-  updateSealed<GateBook>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook, (v) => sealGatePasses(ownerFingerprint, v));
+  notifyingUpdate(ownerFingerprint, updateSealed<GateBook>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook, (v) => sealGatePasses(ownerFingerprint, v)));
 
 function requireUnlockedBook(): void {
   if (!_sessionKey) throw new Error('Session locked — refusing to touch the pass book. Call initSessionKey() first.');
@@ -1614,7 +1658,7 @@ export const readOutboundGatePasses = (ownerFingerprint: string): Promise<Sealed
   readSealed(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
 
 const updateOutboundGatePasses = (ownerFingerprint: string): Update<OutboundGatePass[]> =>
-  updateSealed<OutboundGatePass[]>(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses, (v) => sealOutboundGatePasses(ownerFingerprint, v));
+  notifyingUpdate(ownerFingerprint, updateSealed<OutboundGatePass[]>(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses, (v) => sealOutboundGatePasses(ownerFingerprint, v)));
 
 /** One person's pass, or null when none is held. Locked or an unreadable record THROWS: an unreadable list is never taken for an empty one. */
 export async function getOutboundGatePass(ownerFingerprint: string, peerFingerprint: string): Promise<OutboundGatePass | null> {
@@ -1901,6 +1945,127 @@ export async function deletePairKey(ownerFingerprint: string, peer: string): Pro
   throw new Error('The pair keys changed too often while one was being deleted; nothing was written');
 }
 
+// ── Trust grants: the owner's own "I trust this person", and who holds a pass ────────────────────────────────────────────────────────────────────────────────
+// Trust only for mutual contacts. A person counts as trusted only when THREE sealed facts all name them (trust/effective-trust.ts holds the one decision): this record, a pass
+// FROM them, and a pass issued TO them. This record is ONE owner-sealed list of canonical person ids (AAD id reserved, owner as authenticated data, fail-closed when locked, listed in
+// OWNER_SEALED_SETTINGS), never a field on a contact row: a plaintext file, an import or an update can carry a row, so nothing on a row can mean "trusted". It is in NO export, NO
+// backup and NOT in the vault: a restore comes back without it and Trust is given again (it fails closed). Nothing here writes a grant except grantTrust, which refuses unless the
+// two pass lists, read at THAT moment, both name the person.
+const TRUST_GRANTS_RECORD_ID = 'trust:grants'; // reserved AAD id
+function trustGrantsSettingKey(ownerFingerprint: string): string {
+  return `trust_grants:${ownerFingerprint}`;
+}
+
+/** The strict reader: an array of canonical person ids, no repeat; anything else is null (the record is then UNREADABLE, never partly used). */
+export function parseTrustGrants(x: unknown): string[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (typeof e !== 'string' || !CANONICAL_PEER_ID.test(e) || seen.has(e)) return null;
+    seen.add(e);
+    out.push(e);
+  }
+  return out;
+}
+
+async function sealTrustGrants(ownerFingerprint: string, list: string[]): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the trust grants unencrypted (fail-closed)');
+  return encryptContactRecord(_sessionKey, TRUST_GRANTS_RECORD_ID, ownerFingerprint, list);
+}
+
+export const readTrustGrants = (ownerFingerprint: string): Promise<SealedRead<string[]>> =>
+  readSealed(ownerFingerprint, trustGrantsSettingKey(ownerFingerprint), TRUST_GRANTS_RECORD_ID, parseTrustGrants);
+
+const updateTrustGrants = (ownerFingerprint: string): Update<string[]> =>
+  notifyingUpdate(ownerFingerprint, updateSealed<string[]>(ownerFingerprint, trustGrantsSettingKey(ownerFingerprint), TRUST_GRANTS_RECORD_ID, parseTrustGrants, (v) => sealTrustGrants(ownerFingerprint, v)));
+
+/** The people the owner has chosen to trust. Absent is []; locked or an unreadable record THROWS: an unreadable list is never taken for an empty one. */
+export async function listTrustGrants(ownerFingerprint: string): Promise<string[]> {
+  requireUnlockedBook();
+  const r = await readTrustGrants(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the trust grants are unreadable; refusing to treat them as empty');
+  return r.state === 'ok' ? [...r.value] : [];
+}
+
+/** Who has given the owner a pass (the passes HELD from people, one per person): their ids only, never a pass. Absent is []; locked or unreadable THROWS. */
+export async function listOutboundGatePassPeers(ownerFingerprint: string): Promise<string[]> {
+  requireUnlockedBook();
+  const r = await readOutboundGatePasses(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the outbound passes are unreadable; refusing to treat them as empty');
+  return r.state === 'ok' ? r.value.map((e) => e.peer) : [];
+}
+
+/** Who the owner has issued a pass to: their ids only, never a pass, each once. Every pass in the book is LIVE (an issued pass has no revoked or expired state: a removal deletes the row), so
+ * a person listed here holds one. Absent is []; locked or unreadable THROWS. */
+export async function listIssuedGatePassPeers(ownerFingerprint: string): Promise<string[]> {
+  requireUnlockedBook();
+  const r = await readIssuedGatePasses(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
+  return r.state === 'ok' ? [...new Set(r.value.map((e) => e.peer))] : [];
+}
+
+export type GrantTrustResult = { ok: true; changed: boolean } | { ok: false; reason: 'bad-peer' | 'not-mutual' };
+
+/**
+ * Give Trust to one person. ONLY while the two pass lists, read now from the sealed records (never from the in-memory mirror, which is for readers), both name the person; otherwise
+ * { ok:false } and NOTHING is written or sent. A person id that is not canonical is refused before any read. The same grant again writes nothing. Locked, or an unreadable pass list or
+ * grants record, THROWS (an unreadable list is not "not mutual", and an unreadable record is never written over). The two pass reads and the grants write are separate steps, so a pass
+ * dropped in between can leave a grant that no pass backs: it reads untrusted (the decision needs all three) and stays untrusted until the pair is mutual AND granted again at read time.
+ */
+export async function grantTrust(ownerFingerprint: string, peer: string): Promise<GrantTrustResult> {
+  requireUnlockedBook();
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return { ok: false, reason: 'bad-peer' };
+  const theirs = await listOutboundGatePassPeers(ownerFingerprint);
+  const mine = await listIssuedGatePassPeers(ownerFingerprint);
+  if (!theirs.includes(peer) || !mine.includes(peer)) return { ok: false, reason: 'not-mutual' };
+  return updateTrustGrants(ownerFingerprint)<GrantTrustResult>((held) => {
+    if (held.state === 'unreadable') throw new Error('the trust grants are unreadable; refusing to write over them');
+    const list = held.state === 'ok' ? held.value : [];
+    if (list.includes(peer)) return { result: { ok: true, changed: false } };
+    return { write: [...list, peer], result: { ok: true, changed: true } };
+  });
+}
+
+/**
+ * Delete the UNREADABLE grants row (the store's reset pattern, as the pair keys' and resetTrustLineTables): only while unlocked (a locked session reads every row as unreadable), and only
+ * if the row is still exactly the unreadable one that was read, so a good row written in between is never erased. Any other state is left alone.
+ */
+async function resetUnreadableTrustGrants(ownerFingerprint: string): Promise<'reset' | 'not-unreadable' | 'raced'> {
+  const key = trustGrantsSettingKey(ownerFingerprint);
+  const row = await txGet<SealedRow>('settings', key);
+  if (!row) return 'not-unreadable';
+  const held = await decodeSealed(row, ownerFingerprint, TRUST_GRANTS_RECORD_ID, parseTrustGrants);
+  if (held.state !== 'unreadable') return 'not-unreadable';
+  if (!_sessionKey) throw new Error('Session locked — refusing to reset the trust grants (fail-closed)');
+  const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
+  return won ? 'reset' : 'raced';
+}
+
+/**
+ * Take Trust back from one person: 'revoked', or 'absent' (never granted, not a person id, or no record), which writes nothing. NEVER gated by the evidence: Break, Block and Remove must
+ * always work, mutual or not. An UNREADABLE record is RESET, never a refusal: dropping every grant fails closed (nobody reads as trusted until Trust is given again), while a revoke
+ * that our own storage fault could stop would not. Locked throws.
+ */
+export async function revokeTrust(ownerFingerprint: string, peer: string): Promise<'revoked' | 'absent'> {
+  requireUnlockedBook();
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return 'absent';
+  for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    const r = await updateTrustGrants(ownerFingerprint)<'revoked' | 'absent' | 'unreadable'>((held) => {
+      if (held.state === 'unreadable') return { result: 'unreadable' };
+      if (held.state !== 'ok' || !held.value.includes(peer)) return { result: 'absent' };
+      return { write: held.value.filter((g) => g !== peer), result: 'revoked' };
+    });
+    if (r !== 'unreadable') return r;
+    if ((await resetUnreadableTrustGrants(ownerFingerprint)) === 'reset') {
+      fireTrustEvidenceChange(ownerFingerprint);
+      return 'revoked';
+    }
+    // 'not-unreadable' or 'raced': the row changed in between; decide again on the newer row.
+  }
+  throw new Error('the trust grants changed too often while they were being revoked; nothing was written');
+}
+
 /**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
@@ -1921,6 +2086,8 @@ export async function deletePairKey(ownerFingerprint: string, peer: string): Pro
  *  - 'suppression-pending': not a stop. Left by a restore when the backup said global off and this device had no record; losing it means the person is never asked and stays private.
  *  - 'restored-from-old-backup': not a stop. A reminder left by the restore of an older-format file; losing it means the owner is not reminded to make a new backup (the restore screen already warned).
  *    It is never in a backup file: a restore of the new backup must not come back with the reminder set.
+ *  - 'trust-grants': TIGHTENING. The owner's own "I trust this person"; trust also needs a pass from them and a pass issued to them. Losing it means nobody reads as trusted until Trust is given again.
+ *    It is in NO export, NO backup and NOT in the vault.
  */
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
@@ -1936,6 +2103,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
   { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
   { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
+  { name: 'trust-grants', recordId: TRUST_GRANTS_RECORD_ID, settingKey: trustGrantsSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -4110,7 +4278,7 @@ function beaconSessionSealer(ownerFingerprint: string): Sealer {
 export function createBeaconPorts(ownerFingerprint: string): { store: BeaconStorePort; latch: LatchPort } {
   const kv = beaconSettingsKV();
   const sealer = beaconSessionSealer(ownerFingerprint);
-  return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint) };
+  return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint, fireTrustEvidenceChange) }; // a latch write is a trust-evidence write: the mirror hears of it
 }
 
 

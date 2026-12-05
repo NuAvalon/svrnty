@@ -145,9 +145,18 @@ export function createBeaconStore(kv: BeaconKV, sealer: Sealer, owner: string): 
 type Kind = 'removed' | 'frozen';
 type Source = 'local' | 'remote';
 
-/** The latch: one sealed row per (owner, source, pair). ANY doubt reads as 'removed'. */
-export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string): LatchPort {
+/**
+ * The latch: one sealed row per (owner, source, pair). ANY doubt reads as 'removed'.
+ * `onChange` is told the owner AFTER a write has landed (a set that wrote, a clear that removed a row), never for a write that did not (already removed, nothing to clear,
+ * a failure). It is REQUIRED: whoever mirrors "who is latched" (the trust mirror) must hear of every latch write, so no writer can be built that stays silent.
+ */
+export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string, onChange: (owner: string) => void): LatchPort {
   need('owner', owner);
+  if (typeof onChange !== 'function') throw new Error('beacon latch: onChange is required (every latch write must be told to the trust mirror)');
+  /** A notice must never fail a write that already landed (a Block that wrote its latch is not a failed Block). */
+  const notify = (): void => {
+    try { onChange(owner); } catch { /* the write is done */ }
+  };
   const keyOf = (source: Source, pairId: string) => `${LATCH_PREFIX}${owner}:${source}:${need('pairId', pairId)}`;
   const aadOf = (source: Source, pairId: string) => latchAad(owner, source, pairId);
   const row = (kind: Kind) => ({ v: 1, kind });
@@ -193,7 +202,10 @@ export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string): 
         // session sees a 'frozen' row as unopenable) is NOT known to be removed. It falls through to the write, which throws while locked (never a success that wrote
         // nothing, which would leave a Block as a Freeze after unlock) and replaces a garbage row with a fresh 'removed' (overwriting is restrictive-safe).
         if (cur !== undefined && (await openedKind(cur, pairId, source)) === 'removed') return; // already removed: idempotent, and 'frozen' is upgraded below
-        if (await kv.swap(key, cur, await sealer.seal(aadOf(source, pairId), row('removed')))) return;
+        if (await kv.swap(key, cur, await sealer.seal(aadOf(source, pairId), row('removed')))) {
+          notify();
+          return;
+        }
       }
       throw new Error('beacon latch: could not write the latch');
     },
@@ -202,7 +214,10 @@ export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string): 
       for (let i = 0; i < MAX_SWAP_ATTEMPTS; i++) {
         const cur = await kv.get(key);
         if (cur === undefined) return;
-        if (await kv.swap(key, cur, undefined)) return;
+        if (await kv.swap(key, cur, undefined)) {
+          notify();
+          return;
+        }
       }
       throw new Error('beacon latch: could not clear the latch');
     },

@@ -8,7 +8,7 @@ import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
 import { signIdentityCard, type SignedIdentityCard } from '../identity/identity-card-sign';
 import { signWithEnvelope } from '../crypto/sign-envelope';
-import { DOMAIN_AGENT_CERT_SET, DOMAIN_MUTUAL_VOUCH, DOMAIN_IDENTITY_CARD } from '../format/envelope';
+import { DOMAIN_AGENT_CERT_SET, RETIRED_DOMAINS, DOMAIN_IDENTITY_CARD } from '../format/envelope';
 import {
   agentCardSha256, agentCertSetSigningInput, agentOf, applyAgentCertSet, checkAgentCertSetShape,
   entryCoversCard, signAgentCertSet, verifyAgentCertSet,
@@ -120,7 +120,7 @@ test('P6 each signature half is bound: swapping EITHER half for a valid signatur
 
 test('P7 cross-domain replay: this human\'s hybrid signatures over the SAME bytes under the vouch, card and a made-up domain never verify as a cert', async () => {
   const input = agentCertSetSigningInput(one());
-  for (const d of [DOMAIN_MUTUAL_VOUCH, DOMAIN_IDENTITY_CARD, 'svrnty:something-else:v1']) {
+  for (const d of [...RETIRED_DOMAINS, DOMAIN_IDENTITY_CARD, 'svrnty:something-else:v1']) {
     const sg = await signWithEnvelope(d, input, human.privateKey, human.passphrase, human.sigSecretKey);
     const r = await verifyAgentCertSet({ ...one(), signature: sg.classical, pq_signature: sg.pq_signature! }, human, NOW);
     assert.equal(r.ok, false, d);

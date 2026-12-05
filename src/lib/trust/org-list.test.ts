@@ -7,10 +7,10 @@ import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { generatePQKeypairBundle, uint8ToBase64, base64ToUint8 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
 import { signWithEnvelope, verifyWithEnvelope } from '../crypto/sign-envelope';
-import { DOMAIN_ORG_MEMBER_LIST, DOMAIN_MUTUAL_VOUCH, DOMAIN_IDENTITY_CARD, DOMAIN_JOINER_RESPONSE } from '../format/envelope';
+import { DOMAIN_ORG_MEMBER_LIST, RETIRED_DOMAINS, DOMAIN_IDENTITY_CARD, DOMAIN_JOINER_RESPONSE } from '../format/envelope';
 // INT-4's tag, as a literal: this branch is cut from dev without INT-4, and an undefined import would silently fall back.
 const DOMAIN_AGENT_CERT_SET = 'svrnty:agent-cert-set:v1';
-const OTHER_DOMAINS = [DOMAIN_AGENT_CERT_SET, DOMAIN_MUTUAL_VOUCH, DOMAIN_IDENTITY_CARD, DOMAIN_JOINER_RESPONSE];
+const OTHER_DOMAINS = [DOMAIN_AGENT_CERT_SET, ...RETIRED_DOMAINS, DOMAIN_IDENTITY_CARD, DOMAIN_JOINER_RESPONSE];
 import {
   applyOrgMemberList, checkOrgMemberListShape, membershipOf, orgMemberListSigningInput, signOrgMemberList,
   verifyOrgMemberList, ORG_LIST_MAX_LIFETIME_MS, type OrgMemberList, type OrgPublicKeys,

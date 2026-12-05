@@ -33,6 +33,8 @@ export interface BeaconWireDeps {
   kv: BeaconKV;
   sealer: Sealer;
   owner: string;
+  /** told the owner after a latch write landed (a Remove recorded even while the switch is off). The trust mirror drops its answer for that owner. Required: the wire cannot be built without one. */
+  onLatchChange: (owner: string) => void;
   /** the STRICT seed store (absent = {}, unreadable or locked throws). The blind setter is not an option here. */
   seeds: SeedStore;
   /** the identity's beacon secret scalar; undefined = no beacon key yet */
@@ -84,7 +86,7 @@ export function createBeaconWire(deps: BeaconWireDeps): BeaconWire {
 /** The same wire with the switch injected. For tests only: a static guard fails if any other source file names it. */
 export function createBeaconWireWithGate(deps: BeaconWireDeps, live: () => boolean): BeaconWire {
   const store = createBeaconStore(deps.kv, deps.sealer, deps.owner);
-  const latch = createBeaconLatch(deps.kv, deps.sealer, deps.owner);
+  const latch = createBeaconLatch(deps.kv, deps.sealer, deps.owner, deps.onLatchChange);
   const secrets = createBeaconSecrets({
     seeds: deps.seeds,
     secretX: deps.secretX,
