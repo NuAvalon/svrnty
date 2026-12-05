@@ -17,7 +17,7 @@ import type { VaultContents } from '../sync/vault';
 import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, encryptContactRecord, decryptContactRecord, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
-import { confirmPendingGlobalOff, makeUpdate, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
+import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
@@ -1781,6 +1781,126 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
   });
 }
 
+// ── The owner's PAIR KEYS (K: one secret per person, made at the joiner's Admit, carried once in the joiner-response) ───────────────────────────────────
+// #1105 M1b. ONE owner-sealed record, ONE entry per person, listed in OWNER_SEALED_SETTINGS. K is a long-lived pair secret, so: never in exportAll, the plaintext
+// or encrypted backup, an import or a contact.update; NOT in the vault yet (M6 adds the passphrase vault, under its own review: until then a restore has no K and
+// that person's trust lines stay dark until a re-Grow). FIRST K WINS per person (Flint 607 S3): a different K for a person who already has one is a CONFLICT that
+// writes nothing and is returned for the caller to report; the same K again writes nothing. A Remove / Block deletes the person's K in the same commit as both
+// passes (Flint 611, M4), so a re-Grow can store a fresh one. Every change is ONE compare-and-swap (updateSealed). Nothing calls these yet.
+const PAIR_KEYS_RECORD_ID = 'trust:pair-keys'; // reserved AAD id
+function pairKeysSettingKey(ownerFingerprint: string): string {
+  return `pair_keys:${ownerFingerprint}`;
+}
+
+export interface PairKeyEntry {
+  /** The person (their canonical durable id, 64 lower-case hex). */
+  peer: string;
+  /** K: 32 bytes as 64 lower-case hex. */
+  key: string;
+}
+
+const PAIR_KEY_HEX = /^[0-9a-f]{64}$/;
+
+/** The strict reader of the list: exactly {peer, key}, a canonical person id, 64 lower-case hex, one entry per person; anything else is null (never partly used). */
+export function parsePairKeys(x: unknown): PairKeyEntry[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: PairKeyEntry[] = [];
+  const seen = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+    const r = e as Record<string, unknown>;
+    if (Object.keys(r).length !== 2) return null;
+    const { peer, key } = r;
+    if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return null;
+    if (typeof key !== 'string' || !PAIR_KEY_HEX.test(key)) return null;
+    if (seen.has(peer)) return null;
+    seen.add(peer);
+    out.push({ peer, key });
+  }
+  return out;
+}
+
+async function sealPairKeys(ownerFingerprint: string, list: PairKeyEntry[]): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the pair keys unencrypted (fail-closed)');
+  return encryptContactRecord(_sessionKey, PAIR_KEYS_RECORD_ID, ownerFingerprint, list);
+}
+
+export const readPairKeys = (ownerFingerprint: string): Promise<SealedRead<PairKeyEntry[]>> =>
+  readSealed(ownerFingerprint, pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys);
+
+const updatePairKeys = (ownerFingerprint: string): Update<PairKeyEntry[]> =>
+  updateSealed<PairKeyEntry[]>(ownerFingerprint, pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys, (v) => sealPairKeys(ownerFingerprint, v));
+
+function requireCanonicalPeer(peer: unknown): asserts peer is string {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; nothing was changed');
+}
+
+/** One person's K, or null when none is held. Locked or an unreadable record THROWS: an unreadable record is never "no key". */
+export async function getPairKey(ownerFingerprint: string, peer: string): Promise<string | null> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  const r = await readPairKeys(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the pair keys are unreadable; refusing to treat them as empty');
+  if (r.state === 'absent') return null;
+  return r.value.find((e) => e.peer === peer)?.key ?? null;
+}
+
+/**
+ * Keep this person's K. FIRST K WINS: 'stored' (new), 'same' (this exact K is already held; nothing written) or 'conflict' (a DIFFERENT K is held; nothing written,
+ * the held one stays, the caller reports it). A bad person or key is refused before anything is read, and the error never carries the key.
+ */
+export async function setPairKey(ownerFingerprint: string, peer: string, key: string): Promise<'stored' | 'same' | 'conflict'> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  if (typeof key !== 'string' || !PAIR_KEY_HEX.test(key)) throw new Error('not a pair key (32 bytes as 64 lower-case hex); nothing was written');
+  return updatePairKeys(ownerFingerprint)<'stored' | 'same' | 'conflict'>((held) => {
+    if (held.state === 'unreadable') throw new Error('the pair keys are unreadable; refusing to write over them');
+    const list = held.state === 'ok' ? held.value : [];
+    const mine = list.find((e) => e.peer === peer);
+    if (mine) return { result: mine.key === key ? 'same' : 'conflict' };
+    return { write: [...list, { peer, key }], result: 'stored' };
+  });
+}
+
+/**
+ * Delete an UNREADABLE pair-keys row, the store's reset pattern (as resetTrustLineTables): only while unlocked (a locked session reads every row as unreadable), and only if
+ * the row is still exactly the unreadable one that was read, so a good row written in between is never erased. Any other state is left alone.
+ */
+async function resetUnreadablePairKeys(ownerFingerprint: string): Promise<'reset' | 'not-unreadable' | 'raced'> {
+  const key = pairKeysSettingKey(ownerFingerprint);
+  const row = await txGet<SealedRow>('settings', key);
+  if (!row) return 'not-unreadable';
+  const held = await decodeSealed(row, ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
+  if (held.state !== 'unreadable') return 'not-unreadable';
+  if (!_sessionKey) throw new Error('Session locked — refusing to reset the pair keys (fail-closed)');
+  const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
+  return won ? 'reset' : 'raced';
+}
+
+/**
+ * Delete ONE person's K (the M4 Remove / Block reset): 'deleted'; or 'absent' (no K for them, or no record at all) which writes NOTHING. Locked throws; a person id
+ * that is not canonical is refused, never matched loosely.
+ * An UNREADABLE record is RESET, never a refusal (Flint 635, Archie 636): Remove / Block must never be stoppable by our own storage fault. The unreadable row is
+ * deleted (resetUnreadablePairKeys: exact row, one compare-and-swap) and 'reset' is returned, so the caller shows a visible notice: every K is lost and those trust
+ * lines stay dark until a re-Grow (fails closed), while a blocked person staying reachable would fail open. Reading and storing still refuse an unreadable record
+ * and never write over it.
+ */
+export async function deletePairKey(ownerFingerprint: string, peer: string): Promise<'deleted' | 'absent' | 'reset'> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    const r = await updatePairKeys(ownerFingerprint)<'deleted' | 'absent' | 'unreadable'>((held) => {
+      if (held.state === 'unreadable') return { result: 'unreadable' };
+      if (held.state !== 'ok' || !held.value.some((e) => e.peer === peer)) return { result: 'absent' };
+      return { write: held.value.filter((e) => e.peer !== peer), result: 'deleted' };
+    });
+    if (r !== 'unreadable') return r;
+    if ((await resetUnreadablePairKeys(ownerFingerprint)) === 'reset') return 'reset';
+    // 'not-unreadable' or 'raced': the row changed in between; decide again on the newer row.
+  }
+  throw new Error('The pair keys changed too often while one was being deleted; nothing was written');
+}
+
 /**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
@@ -1815,6 +1935,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'restored-from-old-backup', recordId: RESTORED_FROM_OLD_BACKUP_RECORD_ID, settingKey: restoredFromOldBackupSettingKey },
   { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
   { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
+  { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {

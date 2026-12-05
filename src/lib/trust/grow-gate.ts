@@ -30,7 +30,9 @@ import {
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
 import { ownerVerifyPersistPatch } from '@/lib/trust/trust-recipe';
-import type { PendingJoiner } from '@/lib/trust/joiner-response';
+import type { JoinerCarriedPass, PendingJoiner } from '@/lib/trust/joiner-response';
+import { holdCarried, holdEpoch, noteGateReport, type GateReport } from '@/lib/trust/carried-pass-hold';
+import '@/lib/trust/carried-pass-hold-lock';
 
 export type { GateArrival, GrowMintChannel };
 
@@ -232,8 +234,36 @@ export function arrivalFromPendingJoiner(
 }
 
 /**
+ * #1105 M1c: what acceptJoinerAtGate needs for a carried pass: the in-memory hold and the report sink. Nothing here writes to any store: the
+ * outbound passes have LIVE readers (v2-send-route), so the Gate stays dark until the go-live slice (gate-outbound-passes.test.ts O11).
+ */
+export interface CarriedPassDeps {
+  hold: (owner: string, inviteNonce: string, joinerFp: string, carried: JoinerCarriedPass, atEpoch: number) => 'held' | 'same' | 'conflict' | 'stale';
+  /** Person + kind only. */
+  report: (r: GateReport) => void;
+}
+
+export function carriedPassDepsFor(): CarriedPassDeps {
+  return { hold: holdCarried, report: noteGateReport };
+}
+
+/** #1105 M1c: hold an arrival's carried pass in memory until the giver's Admit; a different second one for the same arrival is reported, the first kept. */
+function holdForArrival(ownerFp: string, pj: PendingJoiner, c: JoinerCarriedPass, deps: CarriedPassDeps, atEpoch: number): void {
+  let r: 'held' | 'same' | 'conflict' | 'stale';
+  try {
+    r = deps.hold(ownerFp, pj.inviteNonce, pj.fingerprint, c, atEpoch);
+  } catch {
+    r = 'conflict';
+  }
+  if (r === 'conflict') deps.report({ person: pj.fingerprint, kind: 'hold-conflict' });
+}
+
+/**
  * Giver consume: persist at the Gate, consume the code slot, do NOT addContact.
  * Injected store in tests; production passes the real IndexedDB helpers.
+ * #1105 M1c: a carried pass (pj.carriedPass) is held in memory for a new arrival or a redelivery of the SAME arrival (holdForArrival), and
+ * dropped + reported for a waiting arrival from ANOTHER invite and for someone ALREADY in the book ('existing-contact': storing their pass would
+ * feed live send routing before go-live; that write belongs to the go-live slice). It never reaches the Gate map or any store.
  */
 export async function acceptJoinerAtGate(
   ownerFp: string,
@@ -250,15 +280,27 @@ export async function acceptJoinerAtGate(
     enqueueGateArrival,
     recordAcceptedJoiner,
   },
+  pass: CarriedPassDeps = carriedPassDepsFor(),
 ): Promise<{ ignited: boolean } | null> {
+  const carried = pj.carriedPass;
+  // The session epoch, read BEFORE the first await (Apollo 664): a lock, logout or identity switch during any await below clears the holds and moves it, and
+  // then this call neither fills a hold nor files a report (a report names a person; it must not outlive the session either).
+  const atEpoch = holdEpoch();
+  const live = (): boolean => holdEpoch() === atEpoch;
+  const deps: CarriedPassDeps = { ...pass, report: (r) => { if (live()) pass.report(r); } };
   const existing = await store.getContactByFingerprint(ownerFp, pj.fingerprint);
   if (existing) {
+    if (carried) deps.report({ person: pj.fingerprint, kind: 'existing-contact' });
     markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
     await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
     return null;
   }
   const waiting = await store.getGateArrival(ownerFp, pj.fingerprint);
   if (waiting) {
+    if (carried) {
+      if (waiting.inviteNonce === pj.inviteNonce) holdForArrival(ownerFp, pj, carried, deps, atEpoch);
+      else deps.report({ person: pj.fingerprint, kind: 'other-arrival' });
+    }
     markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
     await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
     return null;
@@ -266,6 +308,7 @@ export async function acceptJoinerAtGate(
   const mintChannel = issuedCodeChannel(codes, ownerFp, pj.inviteNonce);
   const arrival = arrivalFromPendingJoiner(pj, mintChannel);
   await store.enqueueGateArrival(ownerFp, arrival);
+  if (carried) holdForArrival(ownerFp, pj, carried, deps, atEpoch);
   markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
   await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
   emitContactChange({ ids: [], reason: 'live-apply' });
