@@ -19,7 +19,7 @@ export const CONTACT_REFUSAL_MESSAGES = Object.freeze({
   verifyBeforeTrust: 'Verify this person in person or another way before you trust them. Nothing was changed.',
   /** R5: the existing TrustRefusedError sentence, from a constant. */
   blocked: 'This contact is blocked. Unblock them before trusting them.',
-  /** R7: a Trust tap on a contact who has not added the owner back (the call refused before writing). Says what opens Trust and nothing about the other person's side: neither person may learn the other's state from it. The copy owner's words (DEC-084). */
+  /** R7: a Trust tap on a contact who has not added the owner back (the call refused before writing). Says what opens Trust and nothing about the other person's side: neither person may learn the other's state from it. */
   notMutual: "Trust opens once you've both added each other.",
   /** R6: a change of fingerprint on a contact that already has one. */
   identityImmutable: "Nothing was saved: a contact's fingerprint can't be changed. If they have a new key, add them as a new contact.",

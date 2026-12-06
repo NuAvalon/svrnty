@@ -186,7 +186,7 @@ test('U6 source pins: the hook is fired from exactly two places (the end of init
   assert.ok(importers.some((f) => f.startsWith('app/') || f.startsWith('src/components/')), `the app loads effective-trust-store (importers: ${importers.join(', ') || 'none'})`);
 });
 
-// ── the notice can arrive late: nothing of an owner who is no longer active may be readable (DEC-084 I4, Flint's probes P0-P3) ─────────────────────────────────────────
+// ── the notice can arrive late: nothing of an owner who is no longer active may be readable ─────────────────────────────────────────
 const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 test('U7 (P0, control) a lock right after an unlock leaves nothing loaded', async () => {
