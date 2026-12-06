@@ -36,6 +36,7 @@ import {
   setActiveFingerprint,
   recordRemovedContact,
   revokeLatchedTrustForOwner,
+  revokeGrantsTheRecordContradicts,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
@@ -718,6 +719,20 @@ test('S-E7 the sweep never writes over an unreadable grants record: it says so, 
   const junk = { not: 'a sealed record' };
   await putRawSetting(`trust_grants:${o}`, junk); // the grants record can no longer be opened
   assert.deepEqual(await revokeLatchedTrustForOwner(o), { outcome: 'unreadable', dropped: 0 });
+  assert.deepEqual((await grantsRowOf(o))?.value, junk, 'untouched: never written over');
+  lockSession();
+  await unlocked();
+});
+
+test('S-E8 the record sweep never writes over an unreadable grants record either: it says so, and the row is exactly as it was', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  await mutual(o, 1);
+  await grantTrust(o, peerOf(1));
+  const junk = { not: 'a sealed record' };
+  await putRawSetting(`trust_grants:${o}`, junk); // the grants record can no longer be opened
+  assert.deepEqual(await revokeGrantsTheRecordContradicts(o, async () => [{ fingerprint: peerOf(1), trust_level: 'unverified' }]), { outcome: 'unreadable', dropped: 0 });
   assert.deepEqual((await grantsRowOf(o))?.value, junk, 'untouched: never written over');
   lockSession();
   await unlocked();

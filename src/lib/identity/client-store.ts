@@ -4,7 +4,7 @@
 
 // C2 / Invariant-1: the ONE crypto import this storage layer takes —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact.
-import { fingerprintMatchesKey } from './fingerprint';
+import { fingerprintMatchesKey, normalizeFingerprintHex } from './fingerprint';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -1021,6 +1021,8 @@ async function repairBlocksOnUnlock(): Promise<void> {
       console.info(`[beacon-latch] unlock repair: outbound passes ${outbound.outcome} (${outbound.dropped} dropped)`);
       const grants = await revokeLatchedTrustForOwner(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
       console.info(`[beacon-latch] unlock repair: trust grants ${grants.outcome} (${grants.dropped} dropped)`);
+      const contradicted = await revokeGrantsTheRecordContradicts(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
+      console.info(`[beacon-latch] unlock repair: trust grants against records ${contradicted.outcome} (${contradicted.dropped} dropped)`);
     } catch {
       console.warn('[beacon-latch] unlock repair did not finish; the device stays as private as it was');
     }
@@ -1803,6 +1805,39 @@ export async function revokeLatchedTrustForOwner(ownerFingerprint: string): Prom
     if (held.state === 'unreadable') return { result: report('unreadable') };
     if (held.state !== 'ok') return { result: report('nothing-to-drop') };
     const kept = held.value.filter((g) => !latched.has(g));
+    const dropped = held.value.length - kept.length;
+    return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
+  });
+}
+
+/**
+ * The unlock sweep for a Trust tap that failed half-way. The tap makes the owner's sealed grant BEFORE it writes the contact record; if a lock or a fault lands between the two, the roll-back
+ * cannot undo the grant (a locked store refuses the revoke), and a grant is left behind a contact whose record says not trusted. This takes such grants away, on POSITIVE evidence only: a
+ * contact record that can be read and says not trusted (no trusted flag, and a level that is neither trusted nor verified). A record that cannot be read, or no record at all, revokes
+ * NOTHING (an unreadable book is reported as unknown, never read as "nobody is trusted"); an unreadable grants record is reported and never written over. The record reader is injectable
+ * for the tests. Counts only, never an id.
+ */
+export async function revokeGrantsTheRecordContradicts(
+  ownerFingerprint: string,
+  readContacts: () => Promise<unknown[]> = () => getAllContacts(ownerFingerprint),
+): Promise<OutboundSweepReport> {
+  requireUnlockedBook();
+  const report = (outcome: OutboundSweepReport['outcome'], dropped = 0): OutboundSweepReport => ({ outcome, dropped });
+  let rows: unknown[];
+  try { rows = await readContacts(); } catch { return report('unknown'); }
+  const contradicted = new Set<string>();
+  for (const row of rows) {
+    const c = (row ?? {}) as { fingerprint?: unknown; trusted?: unknown; trust_level?: unknown };
+    const fp = typeof c.fingerprint === 'string' ? normalizeFingerprintHex(c.fingerprint) : '';
+    if (!CANONICAL_PEER_ID.test(fp)) continue;
+    const saysTrusted = c.trusted === true || c.trust_level === 'trusted' || c.trust_level === 'verified';
+    if (!saysTrusted) contradicted.add(fp);
+  }
+  if (contradicted.size === 0) return report('nothing-to-drop');
+  return updateTrustGrants(ownerFingerprint)<OutboundSweepReport>((held) => {
+    if (held.state === 'unreadable') return { result: report('unreadable') };
+    if (held.state !== 'ok') return { result: report('nothing-to-drop') };
+    const kept = held.value.filter((g) => !contradicted.has(g));
     const dropped = held.value.length - kept.length;
     return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
   });

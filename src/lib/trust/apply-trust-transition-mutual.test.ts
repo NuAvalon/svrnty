@@ -15,10 +15,13 @@ import { applyTrustTransition, TrustRefusedError, type TrustTransitionDeps } fro
 import { contactRefusalMessage } from '@/lib/contacts/contact-refusal';
 import {
   initSessionKey,
+  lockSession,
   setActiveFingerprint,
   setOutboundGatePass,
   issueGatePass,
   listTrustGrants,
+  grantTrust,
+  revokeGrantsTheRecordContradicts,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 
@@ -282,4 +285,53 @@ test('M18 source pins: the held record is read and checked for a block BEFORE th
   assert.match(body, /normalizeFingerprintHex\(peer\.fingerprint/);
   assert.doesNotMatch(body, /grantTrust\(owner\.fingerprint, peer\.fingerprint\)/);
   assert.doesNotMatch(body, /revokeTrust\(owner\.fingerprint, peer\.fingerprint\)/);
+});
+
+test('M20 REAL STORE: a lock that lands between the grant and the record write leaves a grant behind a tap that reported failure (the hole), and the unlock sweep takes it away because the record says not trusted', async () => {
+  const PASS = 'apply-trust-mutual-test-passphrase';
+  await initSessionKey(PASS);
+  const o = 'c2'.repeat(32);
+  const mutual = 'e2'.repeat(32);
+  await setActiveFingerprint(o);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  await setOutboundGatePass(o, outbound(mutual), async () => false);
+  await issueGatePass(o, mutual);
+  // The grant is made for real; then the session locks as the record write starts, and the write throws, as a locked store does.
+  const locking: TrustTransitionDeps = {
+    updateContact: async () => { lockSession(); throw new Error('Session locked'); },
+    getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW,
+  };
+  const { out } = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c20', fingerprint: mutual }, true, locking));
+  assert.ok(out.error, 'the tap reported a failure');
+  await initSessionKey(PASS); // the next unlock
+  assert.deepEqual(await listTrustGrants(o), [mutual], 'the hole: the roll-back could not revoke while locked, so the grant is still there');
+  const stored = [{ fingerprint: mutual, trust_level: 'unverified' }]; // the record the failed tap never wrote
+  assert.deepEqual(await revokeGrantsTheRecordContradicts(o, async () => stored), { outcome: 'dropped', dropped: 1 });
+  assert.deepEqual(await listTrustGrants(o), [], 'the failed tap left no grant behind');
+});
+
+test('M21 the sweep acts on POSITIVE evidence only: a record that says trusted keeps its grant; no record, or a book that cannot be read, revokes nothing; an unreadable grants record is not written over', async () => {
+  await initSessionKey('apply-trust-mutual-test-passphrase');
+  const o = 'c3'.repeat(32);
+  const [p1, p2, p3, p4] = ['e3', 'e4', 'e5', 'e6'].map((x) => x.repeat(32));
+  await setActiveFingerprint(o);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  for (const p of [p1, p2, p3, p4]) { await setOutboundGatePass(o, outbound(p), async () => false); await issueGatePass(o, p); await grantTrust(o, p); }
+  assert.deepEqual(await listTrustGrants(o), [p1, p2, p3, p4], 'control');
+  const rows = [{ fingerprint: p1, trust_level: 'trusted' }, { fingerprint: p2, trusted: true, trust_level: 'unverified' }, { fingerprint: p4, trust_level: 'verified' }, { fingerprint: 'not-a-fingerprint', trust_level: 'unverified' }, null];
+  assert.deepEqual(await revokeGrantsTheRecordContradicts(o, async () => rows), { outcome: 'nothing-to-drop', dropped: 0 }, 'trusted by level, by the flag or by being verified keeps the grant; p3 has NO record: kept; junk rows are ignored');
+  assert.deepEqual(await revokeGrantsTheRecordContradicts(o, async () => { throw new Error('a row would not decrypt'); }), { outcome: 'unknown', dropped: 0 });
+  assert.deepEqual(await listTrustGrants(o), [p1, p2, p3, p4], 'an unreadable book revokes nothing');
+  assert.deepEqual(await revokeGrantsTheRecordContradicts(o, async () => [{ fingerprint: p1.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1), trust_level: 'unverified' }]), { outcome: 'dropped', dropped: 1 }, 'a record stored with capitals and colons is the same person');
+  assert.deepEqual(await listTrustGrants(o), [p2, p3, p4]);
+});
+
+test('M22 source pins: the unlock repair runs the record sweep after the grants sweep, and the sweep revokes only for a record that is readable and says not trusted', () => {
+  const src = strip(readFileSync(join(REPO, 'src/lib/identity/client-store.ts'), 'utf8'));
+  const rep = src.slice(src.indexOf('async function repairBlocksOnUnlock'), src.indexOf('async function repairBlocksOnUnlock') + 2200);
+  assert.ok(rep.indexOf('revokeLatchedTrustForOwner(owner)') > 0 && rep.indexOf('revokeGrantsTheRecordContradicts(owner)') > rep.indexOf('revokeLatchedTrustForOwner(owner)'), 'after the latched-people sweep');
+  const fn = src.slice(src.indexOf('export async function revokeGrantsTheRecordContradicts'), src.indexOf('export async function revokeGrantsTheRecordContradicts') + 1800);
+  assert.match(fn, /try \{ rows = await readContacts\(\); \} catch \{ return report\('unknown'\); \}/, 'an unreadable book is unknown, never nobody');
+  assert.match(fn, /if \(!saysTrusted\) contradicted\.add\(fp\);/, 'only a record that says not trusted counts');
+  assert.match(fn, /CANONICAL_PEER_ID\.test\(fp\)/, 'only a canonical person id is ever matched');
 });
