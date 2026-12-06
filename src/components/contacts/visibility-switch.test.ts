@@ -190,7 +190,7 @@ test('T20 screen 2 start-value matrix — existing contact shows stored; else pe
   const g = read(GATE);
   assert.match(g, /await getContactByFingerprint\(ownerFp, a\.fingerprint\)/, 'screen 2 learns contact-ness first');
   assert.ok(g.indexOf('getContactByFingerprint') < g.indexOf('pendingVisibilityFor(a)'), 'the stored-value read precedes the pending read');
-  assert.match(g, /await contactVisibilityFor\(ownerFp\)\.getVisible\(existing\.id\)/, 'an existing contact shows its STORED value');
+  assert.match(g, /await contactVisibilityFor\(ownerFp\)\.getVisible\(existing\.fingerprint\)/, 'an existing contact shows its STORED value, keyed by fingerprint');
   assert.match(g, /if \(v === 'off'\) setVis\(\{ read: 'ready', on: false \}\)/, "'off' starts OFF");
   assert.match(g, /v === 'on' \|\| v === 'none'[^O]*on: true/, "'on' and 'none' start ON");
   assert.match(g, /else setVis\(\{ read: 'error', on: false \}\)/, 'an unknown value starts OFF and unchangeable');

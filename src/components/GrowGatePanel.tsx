@@ -118,7 +118,7 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
         const existing = await getContactByFingerprint(ownerFp, a.fingerprint);
         if (visFocusRef.current !== a.fingerprint) return;
         if (existing) {
-          const stored = await contactVisibilityFor(ownerFp).getVisible(existing.id);
+          const stored = await contactVisibilityFor(ownerFp).getVisible(existing.fingerprint);
           if (visFocusRef.current !== a.fingerprint) return;
           if (stored === true || stored === false) setVis({ read: 'ready', on: stored });
           else setVis({ read: 'error', on: false });

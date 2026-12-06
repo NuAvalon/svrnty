@@ -336,7 +336,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         // never writes setVisible. Now that we have LEARNED this peer is a contact, the switch shows
         // that contact's stored value, not the default.)
         try {
-          const stored = await contactVisibilityFor(ownerFp).getVisible(existing.id);
+          const stored = await contactVisibilityFor(ownerFp).getVisible(existing.fingerprint);
           if (stored === true || stored === false) setVisOn(stored);
         } catch {
           // a failed display-read stays fail-closed: the value is never forced ON
