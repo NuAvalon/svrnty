@@ -8,12 +8,13 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
-import { GATE_COPY, dismissGateArrival, matchGateQuery } from '@/lib/trust/grow-gate';
+import { GATE_COPY, dismissGateArrival, matchGateQuery, parseTagList } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { loadGateArrivals, type GateArrival } from '@/lib/identity/client-store';
+import { getContactByFingerprint, loadGateArrivals, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { growGateFailureMessage } from './grow-gate-copy';
 import { admitWithVisibility, pendingVisibilityFor } from '@/lib/contacts/pending-visibility';
+import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 
 type Props = {
@@ -61,9 +62,11 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Gate switch (v8.1): the start value comes from pendingVisibilityFor(arrival) — 'off' -> OFF,
-  // 'on'/'none' -> ON; a reject or unknown value starts OFF and unchangeable until a read succeeds.
-  // 'pending' keeps the switch absent until the read resolves.
+  // Gate switch (v8.2): when the arrival is already a contact the switch shows that contact's
+  // stored value (getVisible), never the default. Otherwise the start value comes from
+  // pendingVisibilityFor(arrival) — 'off' -> OFF, 'on'/'none' -> ON; a reject or unknown value
+  // starts OFF and unchangeable until a read succeeds. 'pending' keeps the switch absent until
+  // the read resolves.
   const [vis, setVis] = useState<{ read: 'pending' | 'ready' | 'error'; on: boolean }>({ read: 'pending', on: false });
   const [visSaveError, setVisSaveError] = useState(false);
   const visFocusRef = useRef<string | null>(null);
@@ -110,6 +113,17 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
     visFocusRef.current = a.fingerprint;
     void (async () => {
       try {
+        // Learn contact-ness first: an arrival can resolve to a contact we already hold, and then
+        // the switch shows the STORED value (getVisible), not the pending/default start (v8.2).
+        const existing = await getContactByFingerprint(ownerFp, a.fingerprint);
+        if (visFocusRef.current !== a.fingerprint) return;
+        if (existing) {
+          const stored = await contactVisibilityFor(ownerFp).getVisible(existing.id);
+          if (visFocusRef.current !== a.fingerprint) return;
+          if (stored === true || stored === false) setVis({ read: 'ready', on: stored });
+          else setVis({ read: 'error', on: false });
+          return;
+        }
         const v = await pendingVisibilityFor(a);
         if (visFocusRef.current !== a.fingerprint) return;
         if (v === 'off') setVis({ read: 'ready', on: false });
@@ -127,7 +141,12 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
     setError(null);
     try {
       const fp = focus.fingerprint;
-      await admitWithVisibility(focus, vis.on);
+      await admitWithVisibility(focus, vis.on, {
+        name,
+        tags: parseTagList(tags),
+        notes,
+        verify: null,
+      });
       setFocus(null);
       await refresh();
       onAdmitted?.(fp);

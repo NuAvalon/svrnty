@@ -1,5 +1,5 @@
 // Run: npx tsx --test src/components/contacts/visibility-switch.test.ts
-// The per-contact visibility switch slice (Autobots spec v8.1). Source scans over app/ and src/ —
+// The per-contact visibility switch slice (Autobots spec v8.2a). Source scans over app/ and src/ —
 // the strings are byte-pinned, the boundary is an import grep, and the behavioural anchors pin the
 // control flow the screens must have: screen 1 reads/writes through contactVisibilityFor only;
 // screen 2 takes its start value from pendingVisibilityFor and writes once via admitWithVisibility;
@@ -105,11 +105,11 @@ test('T2 gate order — GATE_LINE + switch sit above the Admit/Confirm control',
 
 test('T9 gate atomicity — one write, never admit followed by setVisible', () => {
   const g = codeOnly(read(GATE));
-  assert.match(g, /await admitWithVisibility\(focus, vis\.on\)/, 'the gate screen calls the one provided write');
+  assert.match(g, /await admitWithVisibility\(focus, vis\.on, \{/, 'the gate screen calls the one provided write');
   assert.equal(g.includes('admitGateArrival'), false, 'screen 2 never calls admitGateArrival itself');
-  assert.equal(/setVisible|contactVisibilityFor/.test(g), false, 'screen 2 never sequences a second write');
+  assert.equal(g.includes('setVisible'), false, 'screen 2 never sequences a second write');
   const j = codeOnly(read(JOINER));
-  assert.equal(/setVisible|contactVisibilityFor/.test(j), false, 'screen 3 never writes the contact bit');
+  assert.equal(j.includes('setVisible'), false, 'screen 3 never writes the contact bit');
 });
 
 test('T14 failed save — SAVE_ERROR and the stored/recorded value stands', () => {
@@ -133,17 +133,23 @@ test('T17 failed read — OFF and unavailable until a read succeeds', () => {
 });
 
 test('T8 boundary — screens import only the provided calls', () => {
-  // screen 1: the ONE bound import, and only .getVisible / .setVisible are called on its result
-  const d = read(DIALOG);
-  const boundImports = [...d.matchAll(/import\s*\{([^}]*)\}\s*from\s*'([^']*contact-visibility[^']*)'/g)];
-  assert.equal(boundImports.length, 1, 'screen 1 imports the bound module once');
-  assert.equal(boundImports[0][2], '@/lib/contacts/contact-visibility-bound');
-  assert.deepEqual(boundImports[0][1].split(',').map((x) => x.trim()), ['contactVisibilityFor']);
-  const methods = [...d.matchAll(/contactVisibilityFor\([^)]*\)\.(\w+)/g)].map((m) => m[1]);
-  assert.ok(methods.length > 0 && methods.every((m) => m === 'getVisible' || m === 'setVisible'), `screen 1 calls only getVisible/setVisible, saw ${methods}`);
-
-  // screens 2 and 3: only the three provided calls, from the pending-visibility module — never
-  // the bound factory, never the store
+  // the bound factory is the ONE permitted contact-visibility import, in every screen it appears;
+  // on its result only .getVisible / .setVisible are ever called (a mutant other member must fail)
+  for (const f of SCREENS) {
+    const src = read(f);
+    for (const m of src.matchAll(/import\s*\{([^}]*)\}\s*from\s*'([^']*contact-visibility[^']*)'/g)) {
+      assert.equal(m[2], '@/lib/contacts/contact-visibility-bound', `${f}: only the bound module is imported`);
+      assert.deepEqual(m[1].split(',').map((x) => x.trim()), ['contactVisibilityFor'], `${f}: only the bound factory enters the component`);
+    }
+    const methods = [...src.matchAll(/contactVisibilityFor\([^)]*\)\.(\w+)/g)].map((m) => m[1]);
+    assert.ok(methods.every((m) => m === 'getVisible' || m === 'setVisible'), `${f}: only getVisible/setVisible called, saw ${methods}`);
+  }
+  // screens 2 and 3 never WRITE the stored bit — only .getVisible for the existing-contact display
+  for (const f of [GATE, JOINER]) {
+    const methods = [...read(f).matchAll(/contactVisibilityFor\([^)]*\)\.(\w+)/g)].map((m) => m[1]);
+    assert.ok(methods.every((m) => m === 'getVisible'), `${f}: gate screens call only getVisible, saw ${methods}`);
+  }
+  // screens 2 and 3: the provided calls come only from the pending-visibility module
   const g = read(GATE);
   assert.match(g, /import\s*\{\s*admitWithVisibility,\s*pendingVisibilityFor\s*\}\s*from\s*'@\/lib\/contacts\/pending-visibility'/);
   const j = read(JOINER);
@@ -152,10 +158,9 @@ test('T8 boundary — screens import only the provided calls', () => {
     const src = codeOnly(read(f));
     assert.equal(/updateContactIf|applyVisibility|readVisibility|share_settings\s*[:=]|per_contact_private/.test(src), false, `${f}: no store/metadata access for this feature`);
   }
-  // mutant check: no component reaches the raw contact-visibility module or the bound factory
-  // except screen 1's ONE bound import
+  // mutant check: no component reaches the raw contact-visibility module; pending-visibility
+  // imports live only in the two gate screens
   assert.equal(filesWith(/from '[^']*contact-visibility'/).filter((f) => /components\//.test(f)).length, 0);
-  assert.equal(filesWith(/from '[^']*contact-visibility-bound'/).filter((f) => /components\//.test(f)).join(','), DIALOG);
   assert.equal(filesWith(/from '[^']*pending-visibility'/).filter((f) => /components\//.test(f)).join(','), [GATE, JOINER].sort().join(','));
 });
 
@@ -181,12 +186,37 @@ test('T19 screen 3 reject — a failed record never reaches Confirm', () => {
   );
 });
 
-test('T20 screen 2 start-value matrix — pendingVisibilityFor maps to the switch state', () => {
+test('T20 screen 2 start-value matrix — existing contact shows stored; else pendingVisibilityFor maps', () => {
   const g = read(GATE);
+  assert.match(g, /await getContactByFingerprint\(ownerFp, a\.fingerprint\)/, 'screen 2 learns contact-ness first');
+  assert.ok(g.indexOf('getContactByFingerprint') < g.indexOf('pendingVisibilityFor(a)'), 'the stored-value read precedes the pending read');
+  assert.match(g, /await contactVisibilityFor\(ownerFp\)\.getVisible\(existing\.id\)/, 'an existing contact shows its STORED value');
   assert.match(g, /if \(v === 'off'\) setVis\(\{ read: 'ready', on: false \}\)/, "'off' starts OFF");
   assert.match(g, /v === 'on' \|\| v === 'none'[^O]*on: true/, "'on' and 'none' start ON");
   assert.match(g, /else setVis\(\{ read: 'error', on: false \}\)/, 'an unknown value starts OFF and unchangeable');
   assert.match(g, /\} catch \{[\s\S]*?setVis\(\{ read: 'error', on: false \}\)/, 'a reject starts OFF and unchangeable');
   // the read is keyed to the arrival itself
   assert.match(g, /await pendingVisibilityFor\(a\)/);
+});
+
+test('T21 Admit fields kept — the sheet fields ride the one write', () => {
+  const g = read(GATE);
+  assert.match(g, /await admitWithVisibility\(focus, vis\.on, \{\s*name,[\s\S]*?tags: parseTagList\(tags\),[\s\S]*?notes,[\s\S]*?\}\)/, 'the Admit sheet fields (name/tags/notes) are passed to the one write');
+});
+
+test('T22 existing contact, never reopened — gate screens never write the stored bit', () => {
+  for (const f of [GATE, JOINER]) {
+    const src = codeOnly(read(f));
+    assert.equal(src.includes('setVisible'), false, `${f}: no direct bit write — 'on' can never reopen a private contact`);
+  }
+  // screen 2 renders the stored value for an existing contact, not the default
+  assert.match(read(GATE), /setVis\(\{ read: 'ready', on: stored \}\)/);
+});
+
+test('T23 existing contact, made private — screen 3 records off through the provided call', () => {
+  const j = codeOnly(read(JOINER));
+  // screen 3's only write for the feature is recordPendingVisibility — off is applied at once by
+  // the call itself (only-more-private); a screen that wrote the bit directly would fail T8/T22
+  assert.match(j, /await recordPendingVisibility\(peer, visOn\)/);
+  assert.equal(j.includes('setVisible'), false, 'off must not be written by the screen');
 });

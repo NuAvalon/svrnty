@@ -64,6 +64,7 @@ import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage } from './joiner-ceremony-copy';
 import { recordPendingVisibility } from '@/lib/contacts/pending-visibility';
+import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
@@ -331,8 +332,15 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         }
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
-        // (v8.1: the switch choice was already saved above via recordPendingVisibility — screen 3
-        // never writes setVisible, not even for an existing contact.)
+        // (v8.2: the switch choice was already saved above via recordPendingVisibility — screen 3
+        // never writes setVisible. Now that we have LEARNED this peer is a contact, the switch shows
+        // that contact's stored value, not the default.)
+        try {
+          const stored = await contactVisibilityFor(ownerFp).getVisible(existing.id);
+          if (stored === true || stored === false) setVisOn(stored);
+        } catch {
+          // a failed display-read stays fail-closed: the value is never forced ON
+        }
         setAlreadyKnown(true);
         setGiverBlocked(!admitContact(existing)); // read here, from the row just loaded: no need to wait for the deposit to know this
       } else {
