@@ -13,6 +13,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { applyTrustTransition, TrustRefusedError, type TrustTransitionDeps } from './apply-trust-transition';
 import { contactRefusalMessage } from '@/lib/contacts/contact-refusal';
+import { blockWithLatch, removeWithLatch } from '@/lib/trust/block-latch';
+import { emptySuppression } from '@/lib/trust/suppression';
+import { decideBlock } from '@/lib/trust/block-suppression';
 import {
   initSessionKey,
   lockSession,
@@ -22,6 +25,8 @@ import {
   listTrustGrants,
   grantTrust,
   revokeGrantsTheRecordContradicts,
+  blockLatchPortsFor,
+  isPeerLatched,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 
@@ -225,8 +230,8 @@ test('M14 a grant refused for ANY reason (bad-peer, or one this code has never s
   }
 });
 
-test('M15 the peer reaches the store in its CANONICAL form on all three calls (grant, revoke, roll-back): a fingerprint stored with capitals and separators is the same person', async () => {
-  const ugly = PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
+test('M15 the peer reaches the store in ONE canonical form on all three calls (grant, revoke, roll-back): a fingerprint stored with capitals, padding or colons is the same person', async () => {
+  const ugly = `  ${PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1)}\t`;
   assert.notEqual(ugly, PEER);
   const grants: Array<[string, string]> = [];
   const revokes: Array<[string, string]> = [];
@@ -243,8 +248,8 @@ test('M15 the peer reaches the store in its CANONICAL form on all three calls (g
   assert.deepEqual(revokes, [[OWNER, PEER], [OWNER, PEER]], 'the untrust and the roll-back, both canonical');
 });
 
-test('M16 a fingerprint that is nothing but separators or junk is no fingerprint at all: refused as not mutual without asking', async () => {
-  for (const fp of ['::', 'zz-zz', ' ']) {
+test('M16 a fingerprint that is not a person id by the ONE rule (separators and case removed, then exactly 64 hex) is refused as not mutual WITHOUT asking: junk, a legacy 40-hex value, a short or long hex string, a 0x prefix, a stray letter inside', async () => {
+  for (const fp of ['::', 'zz-zz', ' ', 'bb'.repeat(20), 'bb'.repeat(31), 'bb'.repeat(33), `0x${PEER}`, `${PEER.slice(0, 30)}g${PEER.slice(31)}`, `${PEER}z`]) {
     const r = rig();
     const { out } = await withFetchSpy(() => applyTrustTransition(owner, { contactId: 'c_x', fingerprint: fp }, true, r.deps));
     assert.ok(out.error instanceof TrustRefusedError, JSON.stringify(fp));
@@ -253,7 +258,7 @@ test('M16 a fingerprint that is nothing but separators or junk is no fingerprint
   }
 });
 
-test('M17 REAL STORE: a mutual contact whose fingerprint is stored with capitals and colons IS granted (the passes are held under the canonical id); a 40-hex legacy value is refused as not mutual with no grant row', async () => {
+test('M17 REAL STORE: a mutual contact whose fingerprint is stored with capitals or with colons IS granted and untrusted under the canonical id; a 40-hex legacy value is refused as not mutual with no grant row', async () => {
   const PASS = 'apply-trust-mutual-test-passphrase';
   await initSessionKey(PASS);
   const o = 'c1'.repeat(32);
@@ -263,26 +268,28 @@ test('M17 REAL STORE: a mutual contact whose fingerprint is stored with capitals
   await setOutboundGatePass(o, outbound(mutual), async () => false);
   await issueGatePass(o, mutual);
   const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW };
-  const ugly = mutual.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
-  await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: ugly }, true, stubs);
-  assert.deepEqual(await listTrustGrants(o), [mutual], 'granted, in the canonical form');
-  await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: ugly }, false, stubs);
-  assert.deepEqual(await listTrustGrants(o), [], 'and the same stored form untrusts');
-  const legacy = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c8', fingerprint: 'e1'.repeat(20) }, true, stubs));
-  assert.ok(legacy.out.error instanceof TrustRefusedError);
-  assert.equal((legacy.out.error as TrustRefusedError).reason, 'not-mutual');
-  assert.deepEqual(await listTrustGrants(o), [], 'no grant row for a value that can never be mutual');
+  for (const stored of [mutual.toUpperCase(), mutual.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1)]) {
+    await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: stored }, true, stubs);
+    assert.deepEqual(await listTrustGrants(o), [mutual], `${stored.slice(0, 8)}: granted, in the canonical form`);
+    await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: stored }, false, stubs);
+    assert.deepEqual(await listTrustGrants(o), [], 'and the same stored form untrusts');
+  }
+  const refused = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c8', fingerprint: 'e1'.repeat(20) }, true, stubs));
+  assert.ok(refused.out.error instanceof TrustRefusedError);
+  assert.equal((refused.out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(await listTrustGrants(o), [], 'no grant row for a value that is not a person id');
 });
 
-test('M18 source pins: the held record is read and checked for a block BEFORE the grant is asked for, and the peer is normalised with the shared helper', () => {
+test('M18 source pins: the held record is read and checked for a block BEFORE the grant is asked for, and the tap cleans the id with the ONE shared rule, never with a rule of its own', () => {
   const src = strip(readFileSync(join(REPO, 'src/lib/trust/apply-trust-transition.ts'), 'utf8'));
   const body = src.slice(src.indexOf('export async function applyTrustTransition'));
   const pre = body.indexOf('getContact(peer.contactId)');
   const adm = body.indexOf('admitContact(');
   const g = body.indexOf('grantTrust(');
   assert.ok(pre > 0 && adm > pre && g > adm, 'read, then the block check, then the grant');
-  assert.match(src, /import \{ normalizeFingerprintHex \} from '@\/lib\/identity\/fingerprint'/);
-  assert.match(body, /normalizeFingerprintHex\(peer\.fingerprint/);
+  assert.match(src, /import \{ canonicalPersonId \} from '\.\/person-id'/);
+  assert.match(body, /canonicalPersonId\(peer\.fingerprint\)/);
+  assert.doesNotMatch(body, /toLowerCase|normalizeFingerprintHex|\.replace\(/, 'no cleaning of its own in the tap');
   assert.doesNotMatch(body, /grantTrust\(owner\.fingerprint, peer\.fingerprint\)/);
   assert.doesNotMatch(body, /revokeTrust\(owner\.fingerprint, peer\.fingerprint\)/);
 });
@@ -334,4 +341,78 @@ test('M22 source pins: the unlock repair runs the record sweep after the grants 
   assert.match(fn, /try \{ rows = await readContacts\(\); \} catch \{ return report\('unknown'\); \}/, 'an unreadable book is unknown, never nobody');
   assert.match(fn, /if \(!saysTrusted\) contradicted\.add\(fp\);/, 'only a record that says not trusted counts');
   assert.match(fn, /CANONICAL_PEER_ID\.test\(fp\)/, 'only a canonical person id is ever matched');
+});
+
+test('M23 THE TAP AND BLOCK AND REMOVE AGREE ON WHO A PERSON IS: for every stored form the tap accepts, a real Block AND a real Remove through the real ports take the grant away', async () => {
+  const PASS = 'apply-trust-mutual-test-passphrase';
+  await initSessionKey(PASS);
+  const o = 'c4'.repeat(32);
+  await setActiveFingerprint(o);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW };
+  const forms: Array<[string, (c: string) => string]> = [
+    ['canonical', (c) => c], ['capitals', (c) => c.toUpperCase()], ['padded', (c) => `  ${c}\t`], ['colons', (c) => c.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1)],
+    ['spaced groups', (c) => c.replace(/(.{4})/g, '$1 ').trim()], ['dashes', (c) => c.replace(/(.{8})/g, '$1-').slice(0, -1)], ['dots and underscores', (c) => c.replace(/(.{16})/g, '$1._').slice(0, -2)],
+  ];
+  const accepted: string[] = [];
+  let n = 0;
+  for (const op of ['block', 'remove'] as const) {
+    for (const [label, make] of forms) {
+      n += 1;
+      const canon = (0x60 + n).toString(16).repeat(32);
+      await setOutboundGatePass(o, outbound(canon), async () => false);
+      await issueGatePass(o, canon);
+      const stored = make(canon);
+      await applyTrustTransition({ fingerprint: o }, { contactId: `c_${n}`, fingerprint: stored }, true, stubs);
+      assert.ok((await listTrustGrants(o)).includes(canon), `${op} ${label}: control, the tap granted`);
+      if (op === 'block') accepted.push(label);
+      const ports = blockLatchPortsFor(o);
+      const r = op === 'block'
+        ? await blockWithLatch({ peerDurableId: stored, ...ports, writeBlockFlag: async () => undefined, applySuppression: async () => ({ wrote: true, outcome: 'added' as const }) })
+        : await removeWithLatch({ durableId: stored, ...ports, recordRemoved: async () => undefined, removeContactRecord: async () => undefined });
+      assert.equal(r.finished, true, `${op} ${label}: finished`);
+      assert.equal((await listTrustGrants(o)).includes(canon), false, `${op} ${label}: a form the tap accepts must be a form ${op} takes the grant away for`);
+      assert.equal(await isPeerLatched(o, canon), true, `${op} ${label}: and the person is latched`);
+    }
+  }
+  assert.deepEqual(accepted, forms.map(([l]) => l), 'every form the shared rule accepts was exercised');
+});
+
+test('M24 source pin: NO trust or latch path cleans a person id with a rule of its own: Block\'s norm, the tap and the record sweep all call canonicalPersonId (the suppression record is the KNOWN gap of M26)', () => {
+  const read = (rel: string): string => strip(readFileSync(join(REPO, rel), 'utf8'));
+  const bl = read('src/lib/trust/block-latch.ts');
+  assert.match(bl, /import \{ canonicalPersonId \} from '@\/lib\/trust\/person-id'/);
+  assert.match(bl, /const norm = \(id: string \| null \| undefined\): string => canonicalPersonId\(id\) \?\? '';/);
+  assert.doesNotMatch(bl, /toLowerCase\(\)/, 'block-latch.ts lower-cases nothing itself');
+  const cs = read('src/lib/identity/client-store.ts');
+  const sweep = cs.slice(cs.indexOf('export async function revokeGrantsTheRecordContradicts'), cs.indexOf('export async function revokeGrantsTheRecordContradicts') + 1500);
+  assert.match(sweep, /canonicalPersonId\(c\.fingerprint\)/);
+  assert.doesNotMatch(sweep, /normalizeFingerprintHex/);
+  assert.doesNotMatch(cs, /normalizeFingerprintHex/, 'the looser normaliser is not used anywhere in the store');
+});
+
+test('M25 a PREFIX claim (16 to 63 hex, which addContact accepts) is not a person id: the tap refuses it without asking, and a real Block still FLAGS the row (the screen\'s own flag write runs); NO LATCH IS POSSIBLE for it, and nothing throws', async () => {
+  const PASS = 'apply-trust-mutual-test-passphrase';
+  await initSessionKey(PASS);
+  const o = 'c5'.repeat(32);
+  await setActiveFingerprint(o);
+  for (const prefix of [PEER.slice(0, 16), PEER.slice(0, 40), PEER.slice(0, 63)]) {
+    const r = rig();
+    const { out } = await withFetchSpy(() => applyTrustTransition(owner, { contactId: 'c_p', fingerprint: prefix }, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, prefix.length + ' hex');
+    assert.deepEqual(r.log, [], 'the grant was not even asked');
+    let flagged = 0;
+    const b = await blockWithLatch({ peerDurableId: prefix, ...blockLatchPortsFor(o), writeBlockFlag: async () => { flagged += 1; }, applySuppression: async () => ({ wrote: false, outcome: 'no-durable-id' as const }) });
+    assert.equal(flagged, 1, 'the row is still flagged blocked');
+    assert.equal(b.finished, true);
+  }
+});
+
+test('M26 KNOWN GAP, older than this stack and dark (its reader is unwired): the suppression record names a separator-form row AS TYPED, not by its canonical id. This test pins today\'s outcome so it goes RED when the task that makes addContact store the canonical form lands', () => {
+  const colons = PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
+  const d = decideBlock({ state: 'ok', value: emptySuppression() } as never, colons, true);
+  assert.equal(d.result, 'added');
+  const persons = (d as { write: { persons: string[] } }).write.persons;
+  assert.deepEqual(persons, [colons.toLowerCase()], 'today: lower-cased and trimmed, separators kept');
+  assert.notDeepEqual(persons, [PEER], 'NOT the canonical id: when this fails the gap is closed; update the test and say so in the PR');
 });

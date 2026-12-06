@@ -22,7 +22,7 @@ import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import type { TrustEvent } from '@/lib/trust/types';
 import { admitContact } from './admit-contact';
-import { normalizeFingerprintHex } from '@/lib/identity/fingerprint';
+import { canonicalPersonId } from './person-id';
 
 /**
  * Thrown when a trust GRANT is refused, before anything is written, committed or reconciled. Two reasons:
@@ -93,9 +93,10 @@ export async function applyTrustTransition(
   // anything is written, so a one-sided contact can never be marked trusted by any surface that routes through this chokepoint. A contact with no fingerprint (a phone-book
   // row) cannot be mutual. An untrust takes the grant away FIRST: if that fails the error surfaces and the record is not touched, so no person reads trusted behind a record that
   // says not. Both reject when the book is locked or its sealed record will not open: nothing is written then either.
-  // The store keys every pass and grant by the canonical id (64 lowercase hex), but a contact's fingerprint is kept as it was typed or imported (capitals, colons). Normalising here makes
-  // a mutual contact stored in another form the same person; a value that is still not a canonical id after it cannot be mutual and is refused as such.
-  const peerFp = peer.fingerprint ? normalizeFingerprintHex(peer.fingerprint) : '';
+  // WHO A PERSON IS: the store keys every pass and grant by the canonical id (64 lower-case hex). The tap, Block, Remove, the latch set and the sweeps all read a person id by the ONE rule in
+  // person-id.ts (separators and case removed, then exactly 64 hex), so a stored form the tap accepts is a form Block recognises, and a blocked person never keeps a grant. A value that is not
+  // a person id by that rule cannot be mutual and is refused as such.
+  const peerFp = canonicalPersonId(peer.fingerprint) ?? '';
   let grantedHere = false;
   if (nextTrusted) {
     if (!peerFp) throw new TrustRefusedError('not-mutual');

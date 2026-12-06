@@ -9,7 +9,7 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import {
@@ -747,4 +747,21 @@ test('S-E6 source pins: the one drop port both screens use revokes the grant, an
   assert.match(fn, /try \{ await deleteOutboundGatePass[^\n]*catch[^\n]*\n\s*try \{ await revokeTrust[^\n]*catch/, 'each is attempted whatever the other did');
   const rep = src.slice(src.indexOf('async function repairBlocksOnUnlock'), src.indexOf('async function repairBlocksOnUnlock') + 1800);
   assert.ok(rep.indexOf('dropLatchedOutboundForOwner(owner)') > 0 && rep.indexOf('revokeLatchedTrustForOwner(owner)') > rep.indexOf('dropLatchedOutboundForOwner(owner)'), 'the trust sweep follows the outbound sweep');
+});
+
+test('S-E9 (c) removeGatePassesOfPeer has NO live caller: a pass withdrawn is not an ending the app performs today; the day it gains a caller it must take the grant away too (the S-E1 pattern)', () => {
+  const calls: string[] = [];
+  const walk = (dir: string): void => {
+    for (const name of readdirSync(join(REPO, dir))) {
+      const rel = `${dir}/${name}`;
+      const st = statSync(join(REPO, rel));
+      if (st.isDirectory()) { if (name !== 'node_modules' && !name.startsWith('.')) walk(rel); continue; }
+      if (!/\.(ts|tsx)$/.test(name) || /\.test\.(ts|tsx)$/.test(name)) continue;
+      readFileSync(join(REPO, rel), 'utf8').split('\n').forEach((l, i) => {
+        if (/removeGatePassesOfPeer\s*\(/.test(l) && !/export async function removeGatePassesOfPeer/.test(l) && !/^\s*(\/\/|\*|\/\*)/.test(l)) calls.push(`${rel}:${i + 1}`);
+      });
+    }
+  };
+  walk('src'); walk('app');
+  assert.deepEqual(calls, [], 'a live caller appeared: it ends a pass, so it must revoke the grant of that person as well');
 });

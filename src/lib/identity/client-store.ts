@@ -4,7 +4,8 @@
 
 // C2 / Invariant-1: the ONE crypto import this storage layer takes —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact.
-import { fingerprintMatchesKey, normalizeFingerprintHex } from './fingerprint';
+import { fingerprintMatchesKey } from './fingerprint';
+import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -1828,7 +1829,7 @@ export async function revokeGrantsTheRecordContradicts(
   const contradicted = new Set<string>();
   for (const row of rows) {
     const c = (row ?? {}) as { fingerprint?: unknown; trusted?: unknown; trust_level?: unknown };
-    const fp = typeof c.fingerprint === 'string' ? normalizeFingerprintHex(c.fingerprint) : '';
+    const fp = canonicalPersonId(c.fingerprint) ?? '';
     if (!CANONICAL_PEER_ID.test(fp)) continue;
     const saysTrusted = c.trusted === true || c.trust_level === 'trusted' || c.trust_level === 'verified';
     if (!saysTrusted) contradicted.add(fp);
