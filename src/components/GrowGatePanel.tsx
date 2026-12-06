@@ -8,18 +8,12 @@
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
-import {
-  GATE_COPY,
-  admitGateArrival,
-  dismissGateArrival,
-  matchGateQuery,
-  parseTagList,
-} from '@/lib/trust/grow-gate';
+import { GATE_COPY, dismissGateArrival, matchGateQuery } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
 import { loadGateArrivals, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { growGateFailureMessage } from './grow-gate-copy';
-import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
+import { admitWithVisibility, pendingVisibilityFor } from '@/lib/contacts/pending-visibility';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 
 type Props = {
@@ -67,11 +61,12 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Gate switch: local pre-Admit choice, default ON. The arrival has no contact record yet, so
-  // there is nothing getVisible can read; the choice lands via setVisible only after the Admit
-  // write succeeds — an Admit failure stores nothing. (Spec question open: gate read semantics.)
-  const [visOn, setVisOn] = useState(true);
+  // Gate switch (v8.1): the start value comes from pendingVisibilityFor(arrival) — 'off' -> OFF,
+  // 'on'/'none' -> ON; a reject or unknown value starts OFF and unchangeable until a read succeeds.
+  // 'pending' keeps the switch absent until the read resolves.
+  const [vis, setVis] = useState<{ read: 'pending' | 'ready' | 'error'; on: boolean }>({ read: 'pending', on: false });
   const [visSaveError, setVisSaveError] = useState(false);
+  const visFocusRef = useRef<string | null>(null);
 
   const refresh = async () => {
     try {
@@ -110,8 +105,20 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
     setTags('');
     setNotes('');
     setError(null);
-    setVisOn(true);
     setVisSaveError(false);
+    setVis({ read: 'pending', on: false });
+    visFocusRef.current = a.fingerprint;
+    void (async () => {
+      try {
+        const v = await pendingVisibilityFor(a);
+        if (visFocusRef.current !== a.fingerprint) return;
+        if (v === 'off') setVis({ read: 'ready', on: false });
+        else if (v === 'on' || v === 'none') setVis({ read: 'ready', on: true });
+        else setVis({ read: 'error', on: false });
+      } catch {
+        if (visFocusRef.current === a.fingerprint) setVis({ read: 'error', on: false });
+      }
+    })();
   };
 
   const onAdmit = async () => {
@@ -120,26 +127,13 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
     setError(null);
     try {
       const fp = focus.fingerprint;
-      await admitGateArrival(ownerFp, focus, {
-        name,
-        tags: parseTagList(tags),
-        notes,
-        verify: null,
-      });
-      try {
-        await contactVisibilityFor(ownerFp).setVisible(fp, visOn);
-      } catch {
-        // The contact is admitted; only the switch write failed. Keep the sheet open with
-        // SAVE_ERROR — re-tapping Admit is idempotent (existing-contact path) and retries the write.
-        setVisSaveError(true);
-        setBusy(false);
-        return;
-      }
+      await admitWithVisibility(focus, vis.on);
       setFocus(null);
       await refresh();
       onAdmitted?.(fp);
       onClose?.();
     } catch (e: any) {
+      setVisSaveError(true);
       setError(growGateFailureMessage(e, 'admit'));
     } finally {
       setBusy(false);
@@ -231,16 +225,19 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
         style={{ ...fieldStyle, resize: 'vertical' }}
       />
 
-      <VisibilitySwitch
-        name={focus.displayName}
-        checked={visOn}
-        gateLine
-        saveError={visSaveError}
-        onToggle={(next) => {
-          setVisOn(next);
-          setVisSaveError(false);
-        }}
-      />
+      {vis.read === 'pending' ? null : (
+        <VisibilitySwitch
+          name={focus.displayName}
+          checked={vis.on}
+          gateLine
+          disabled={vis.read === 'error' || busy}
+          saveError={visSaveError}
+          onToggle={(next) => {
+            setVis({ read: 'ready', on: next });
+            setVisSaveError(false);
+          }}
+        />
+      )}
 
       {error && <p style={{ color: E.danger, fontSize: 13, marginTop: 12 }}>{error}</p>}
 
@@ -248,7 +245,7 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
         <button
           type="button"
           data-testid="grow-gate-admit-confirm"
-          disabled={busy}
+          disabled={busy || vis.read === 'pending'}
           onClick={() => void onAdmit()}
           style={btnStyle(true)}
         >

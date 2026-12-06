@@ -63,7 +63,7 @@ import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage } from './joiner-ceremony-copy';
-import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
+import { recordPendingVisibility } from '@/lib/contacts/pending-visibility';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
@@ -168,10 +168,10 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [giverBlocked, setGiverBlocked] = useState(false);
   // The line shown on THIS device's own done screen when a newer signed card from a known contact replaced what is saved for them (never on a view the other person sees).
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
-  // The joiner-side visibility switch: local pre-Confirm choice, default ON. It persists only where
-  // the peer already resolves to a contact record (the existing-contact branch) — a scanned giver
-  // enqueued at my Gate has no record for setVisible to write; that path is the open spec question
-  // (the bit would need to ride the GateArrival or land at my own later Admit).
+  // The joiner-side visibility switch (v8.1): local pre-Confirm choice, default ON. On Confirm the
+  // choice is ALWAYS saved first via recordPendingVisibility — on or off — and only if that record
+  // succeeds does the Confirm body run; a reject surfaces SAVE_ERROR and nothing else happens. The
+  // pending choice survives reloads and seeds screen 2 when this peer arrives at our gate.
   const [visOn, setVisOn] = useState(true);
   const [visSaveError, setVisSaveError] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -269,6 +269,15 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   // GrowGatePanel admit tap — scanning is not trusting.
   const addToGate = useCallback(async () => {
     if (!peer || !ownerFp || adding) return;
+    // v8.1 screen 3: save the switch choice FIRST — on or off, always — passing the ceremony object
+    // (the scanned peer card), never a name or id built here. Only a successful record lets Confirm run.
+    try {
+      await recordPendingVisibility(peer, visOn);
+    } catch {
+      setVisSaveError(true);
+      return;
+    }
+    setVisSaveError(false);
     // Adding to the gate + signing the mutual return-channel needs the private key, and the session key is
     // memory-only (does NOT survive the /c/ navigation). Prompt for the passphrase here — unlocking both
     // enables the gate write AND signs the return deposit. If already unlocked (in-app scan), proceed.
@@ -322,14 +331,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         }
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
-        try {
-          await contactVisibilityFor(ownerFp).setVisible(peer.fingerprint, visOn);
-        } catch {
-          // The contact exists but the switch write failed — stay on this step with SAVE_ERROR;
-          // re-tapping retries the whole addToGate path, which is idempotent here.
-          setVisSaveError(true);
-          return;
-        }
+        // (v8.1: the switch choice was already saved above via recordPendingVisibility — screen 3
+        // never writes setVisible, not even for an existing contact.)
         setAlreadyKnown(true);
         setGiverBlocked(!admitContact(existing)); // read here, from the row just loaded: no need to wait for the deposit to know this
       } else {
@@ -371,7 +374,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     } finally {
       setAdding(false);
     }
-  }, [peer, ownerFp, code, adding]);
+  }, [peer, ownerFp, code, adding, visOn]);
 
   // Unlock the identity to sign the mutual connection, then add to the gate + deposit. initSessionKey
   // derives the key WITHOUT validating, so a wrong passphrase yields a key that can't decrypt — verify by a
