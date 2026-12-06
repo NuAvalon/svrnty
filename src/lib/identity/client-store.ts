@@ -97,7 +97,11 @@ const _sessionLockHooks: Array<() => void> = [];
 export function onSessionLock(fn: () => void): void {
   _sessionLockHooks.push(fn);
 }
+// Moved by EVERY lock and EVERY identity switch. An unlock/switch notice is stamped with it when it is fired and DROPPED if it has moved by the time the notice would be
+// delivered: a notice that was already on its way when the owner changed must not load the owner who is no longer active.
+let _notifyEpoch = 0;
 function fireSessionLockHooks(): void {
+  _notifyEpoch += 1;
   for (const h of _sessionLockHooks) {
     try { h(); } catch { /* a hook must never block the lock/switch */ }
   }
@@ -111,11 +115,14 @@ export function onSessionUnlock(fn: (owner: string | null) => unknown): void {
   _sessionUnlockHooks.push(fn);
 }
 function fireSessionUnlockHooks(ownerFp?: string | null): void {
+  const epoch = _notifyEpoch;
   void (async () => {
     let owner: string | null = ownerFp ?? null;
     if (owner === null) {
       try { owner = await getActiveFingerprint(); } catch { owner = null; }
     }
+    // A lock or a switch came in while this notice was reading who is active: it is stale, and delivering it would load an owner who is no longer the active one.
+    if (epoch !== _notifyEpoch || !_sessionKey) return;
     for (const h of _sessionUnlockHooks) {
       try {
         const r = h(owner);
@@ -683,9 +690,11 @@ export async function setActiveFingerprint(fingerprint: string): Promise<void> {
   // prior identity's session-scoped keys (the notes-store _notesKey) FIRST so B never inherits A's loaded
   // key and reads A's plaintext. This is the TRUE switch chokepoint (lockSession alone misses restore + import).
   fireSessionLockHooks();
+  const epoch = _notifyEpoch;
   await txPut('settings', { key: 'active_fingerprint', value: fingerprint });
-  // A switch while unlocked has no unlock of its own: the new owner's holders load now. Locked: nothing to load, the next unlock does it.
-  if (_sessionKey) fireSessionUnlockHooks(fingerprint);
+  // A switch while unlocked has no unlock of its own: the new owner's holders load now, but only if no later lock or switch came in while this one was writing.
+  // Locked: nothing to load, the next unlock does it.
+  if (_sessionKey && epoch === _notifyEpoch) fireSessionUnlockHooks(fingerprint);
 }
 
 // ── Piece-2 mutual-block: durable owner-local SUPPRESSION record (§F2/§F3, spec KB#92246) ──────────

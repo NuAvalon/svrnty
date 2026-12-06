@@ -33,6 +33,7 @@ import {
   blockLatchPortsFor,
   isPeerLatched,
   isPeerLatchedAnySource,
+  setActiveFingerprint,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
@@ -49,6 +50,9 @@ let n = 0;
 const owner = (): string => `${(++n % 256).toString(16).padStart(2, '0')}ee`.repeat(16);
 const peerOf = (i: number): string => `${i.toString(16).padStart(2, '0')}`.repeat(32).slice(0, 64);
 const unlocked = async (): Promise<void> => { await initSessionKey(PASS); };
+// An owner who is the ACTIVE identity, made so the real way: the switch fires the notice that names the owner whose mirror may load. A synthetic owner nobody notified
+// is the state an evidence write must NOT reload for (a write for an owner who is no longer, or never was, the active one).
+const activeOwner = async (): Promise<string> => { const o = owner(); await setActiveFingerprint(o); return o; };
 const NOT_LATCHED = async (): Promise<boolean | null> => false;
 const outboundOf = (i: number): OutboundGatePass => ({
   peer: peerOf(i),
@@ -339,7 +343,7 @@ test('G15c the pass FROM them counts on its own: a granted person I issued a pas
 test('G15b the change hook ITSELF reloads the mirror: after a pass write, with no explicit refresh, a mutual granted person reads trusted again', async () => {
   await unlocked();
   clearTrustMirror();
-  const o = owner();
+  const o = await activeOwner();
   await mutual(o, 1);
   await grantTrust(o, peerOf(1)); // the hook fires: invalidate, then a reload in the background
   const until = async (want: boolean): Promise<boolean> => {
@@ -410,7 +414,7 @@ const untilTrusted = async (o: string, peer: string, want: boolean): Promise<boo
 test('S-L1 a real latch makes a mutual, granted person read untrusted at once and after a refresh; another person is untouched; clearing it brings the person back', async () => {
   await unlocked();
   clearTrustMirror();
-  const o = owner();
+  const o = await activeOwner();
   await mutual(o, 1);
   await mutual(o, 2);
   await grantTrust(o, peerOf(1));
@@ -469,7 +473,7 @@ test('S-L3 an unreadable latch row is a latch: a garbage row, or a row that is n
 test('S-R1 a REMOTE latch row (the peer removed us) makes a mutual, granted person untrusted too, at once and after a refresh; clearing it brings the person back; the send gate still reads the local side only', async () => {
   await unlocked();
   clearTrustMirror();
-  const o = owner();
+  const o = await activeOwner();
   await mutual(o, 1);
   await grantTrust(o, peerOf(1));
   assert.equal(await refreshTrustMirror(o), true);

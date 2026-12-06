@@ -40,11 +40,17 @@ export function refreshTrustMirror(ownerFingerprint: string): Promise<boolean> {
   return loadTrustMirror(ownerFingerprint, storeReaders);
 }
 
-onSessionLock(clearTrustMirror);
+// The owner the last unlock/switch notice named. The mirror is loaded for that owner only: a write for any other owner (one who was active a moment ago) invalidates but never loads.
+let notifiedOwner: string | null = null;
+onSessionLock(() => {
+  notifiedOwner = null;
+  clearTrustMirror();
+});
 onSessionUnlock((owner) => {
+  notifiedOwner = owner;
   if (owner) void refreshTrustMirror(owner);
 });
 onTrustEvidenceChange((ownerFingerprint) => {
   invalidateTrustMirror(ownerFingerprint);
-  void refreshTrustMirror(ownerFingerprint);
+  if (ownerFingerprint === notifiedOwner) void refreshTrustMirror(ownerFingerprint);
 });

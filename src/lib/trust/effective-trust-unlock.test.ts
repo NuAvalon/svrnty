@@ -14,8 +14,10 @@ import {
   isSessionUnlocked,
   lockSession,
   setActiveFingerprint,
+  getActiveFingerprint,
   grantTrust,
   issueGatePass,
+  removeGatePassesOfPeer,
   setOutboundGatePass,
   onSessionUnlock,
   type OutboundGatePass,
@@ -167,9 +169,9 @@ test('U6 source pins: the hook is fired from exactly two places (the end of init
   assert.ok(init.indexOf('await repairBlocksOnUnlock();') > 0 && init.indexOf('fireSessionUnlockHooks(') > init.indexOf('await repairBlocksOnUnlock();'), 'fired after the last unlock step');
   assert.doesNotMatch(store, /await\s+fireSessionUnlockHooks\(/, 'never awaited: a slow hook cannot delay an unlock');
   const sw = store.slice(store.indexOf('export async function setActiveFingerprint'), store.indexOf('// ── Piece-2 mutual-block'));
-  assert.match(sw, /if \(_sessionKey\) fireSessionUnlockHooks\(fingerprint\)/, 'a switch loads the new owner only while unlocked');
+  assert.match(sw, /if \(_sessionKey && epoch === _notifyEpoch\) fireSessionUnlockHooks\(fingerprint\)/, 'a switch loads the new owner only while unlocked, and only if it is still the latest');
   const reg = strip(read('src/lib/trust/effective-trust-store.ts'));
-  assert.match(reg, /onSessionUnlock\(\(owner\) => \{\s*if \(owner\) void refreshTrustMirror\(owner\);\s*\}\);/, 'the store registers the refresh for the owner it is told');
+  assert.match(reg, /onSessionUnlock\(\(owner\) => \{\s*notifiedOwner = owner;\s*if \(owner\) void refreshTrustMirror\(owner\);\s*\}\);/, 'the store registers the refresh for the owner it is told, and remembers who that was');
   const importers: string[] = [];
   const walk = (dir: string): void => {
     for (const name of readdirSync(join(REPO, dir))) {
@@ -182,4 +184,117 @@ test('U6 source pins: the hook is fired from exactly two places (the end of init
   walk('src');
   walk('app');
   assert.ok(importers.some((f) => f.startsWith('app/') || f.startsWith('src/components/')), `the app loads effective-trust-store (importers: ${importers.join(', ') || 'none'})`);
+});
+
+// ── the notice can arrive late: nothing of an owner who is no longer active may be readable (DEC-084 I4, Flint's probes P0-P3) ─────────────────────────────────────────
+const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+test('U7 (P0, control) a lock right after an unlock leaves nothing loaded', async () => {
+  const a = owner();
+  await initSessionKey(PASS);
+  await setActiveFingerprint(a);
+  await mutualAndGranted(a, 11);
+  await settle(() => effectiveTrusted(a, peerOf(11)));
+  assert.equal(effectiveTrusted(a, peerOf(11)), true, 'control: A is loaded while A is active');
+  lockSession();
+  await initSessionKey(PASS);
+  lockSession(); // at once, before the notice has read who is active
+  await wait(300);
+  assert.equal(effectiveTrusted(a, peerOf(11)), false, 'locked: nothing of A is readable');
+});
+
+test('U8 (P1) an unlock whose notice is still reading the active owner, then a switch at once: the owner active BEFORE the switch is not loaded under the new one', async () => {
+  const a = owner();
+  const b = owner();
+  await initSessionKey(PASS);
+  await setActiveFingerprint(a);
+  await mutualAndGranted(a, 12);
+  await settle(() => effectiveTrusted(a, peerOf(12)));
+  lockSession();
+  await initSessionKey(PASS); // A is still the stored active owner
+  await setActiveFingerprint(b); // the create/restore shape: a switch at once
+  assert.equal(await getActiveFingerprint(), b);
+  await wait(300); // time for any late notice to land
+  assert.equal(effectiveTrusted(a, peerOf(12)), false, 'A must not be readable while B is active');
+});
+
+test('U9 (P2) two switches that overlap: the owner of the first is not loaded under the owner of the second', async () => {
+  const a = owner();
+  const b = owner();
+  const c = owner();
+  await initSessionKey(PASS);
+  await setActiveFingerprint(a);
+  await mutualAndGranted(a, 13);
+  await setActiveFingerprint(c);
+  await wait(100);
+  assert.equal(effectiveTrusted(a, peerOf(13)), false, 'control: C active, A cleared');
+  await Promise.all([setActiveFingerprint(a), setActiveFingerprint(b)]);
+  assert.equal(await getActiveFingerprint(), b);
+  await wait(300);
+  assert.equal(effectiveTrusted(a, peerOf(13)), false, 'A must not be readable while B is active');
+});
+
+test('U10 (P3) a write for the previous owner that commits after a switch invalidates that owner but does not load it again', async () => {
+  const a = owner();
+  const b = owner();
+  await initSessionKey(PASS);
+  await setActiveFingerprint(a);
+  await mutualAndGranted(a, 14);
+  await settle(() => effectiveTrusted(a, peerOf(14)));
+  assert.equal(effectiveTrusted(a, peerOf(14)), true, 'control: A is loaded while A is active');
+  const write = issueGatePass(a, peerOf(15)); // a write to A's lists, still in flight
+  await setActiveFingerprint(b);
+  await write;
+  assert.equal(await getActiveFingerprint(), b);
+  await wait(300);
+  assert.equal(effectiveTrusted(a, peerOf(14)), false, 'A must not be readable while B is active');
+});
+
+test('U11 a switch while the session is LOCKED fires nothing (held by behaviour, not only by the source pin), and a later unlock loads the new owner', async () => {
+  const a = owner();
+  const b = owner();
+  await initSessionKey(PASS);
+  await setActiveFingerprint(a);
+  await mutualAndGranted(b, 16);
+  lockSession();
+  const told: Array<string | null> = [];
+  armed = (who) => { told.push(who); };
+  try {
+    await setActiveFingerprint(b); // locked: there is nothing to load and nobody to tell
+    await wait(150);
+    assert.deepEqual(told, [], 'no notice from a switch while locked');
+    await initSessionKey(PASS);
+    await settle(() => effectiveTrusted(b, peerOf(16)));
+  } finally {
+    armed = null;
+  }
+  assert.deepEqual(told, [b], 'one notice, from the unlock, naming the owner who is active now');
+  assert.equal(effectiveTrusted(b, peerOf(16)), true, 'and the unlock loaded B');
+});
+
+test('U13 the owner the last notice named still reloads by itself when their evidence changes: a pass taken away reads untrusted at once, a pass given again reads trusted with no call from here', async () => {
+  const o = owner();
+  await initSessionKey(PASS);
+  await setActiveFingerprint(o);
+  await mutualAndGranted(o, 17);
+  await settle(() => effectiveTrusted(o, peerOf(17)));
+  assert.equal(effectiveTrusted(o, peerOf(17)), true, 'control: loaded');
+  await removeGatePassesOfPeer(o, peerOf(17));
+  assert.equal(effectiveTrusted(o, peerOf(17)), false, 'the write dropped the mirror at once');
+  await issueGatePass(o, peerOf(17)); // their pass is still held; mine is given again
+  await settle(() => effectiveTrusted(o, peerOf(17)));
+  assert.equal(effectiveTrusted(o, peerOf(17)), true, 'and the reload ran by itself for the owner the notice named');
+});
+
+test('U12 source pins for the recut: every lock and switch moves one counter, a notice is dropped when it moved, a switch fires only if it is still the latest, and the store loads only the owner its last notice named', () => {
+  const store = strip(read('src/lib/identity/client-store.ts'));
+  const lockFn = store.slice(store.indexOf('function fireSessionLockHooks'), store.indexOf('const _sessionUnlockHooks'));
+  assert.match(lockFn, /_notifyEpoch \+= 1/, 'a lock or a switch moves the counter');
+  assert.match(store, /const epoch = _notifyEpoch;[\s\S]*?if \(epoch !== _notifyEpoch \|\| !_sessionKey\) return;/, 'the notice is checked against the counter after its await');
+  const sw = store.slice(store.indexOf('export async function setActiveFingerprint'), store.indexOf('// ── Piece-2 mutual-block'));
+  assert.match(sw, /fireSessionLockHooks\(\);\s*const epoch = _notifyEpoch;[\s\S]*?if \(_sessionKey && epoch === _notifyEpoch\) fireSessionUnlockHooks\(fingerprint\)/, 'a switch fires only if no later lock or switch came in while it wrote');
+  const reg = strip(read('src/lib/trust/effective-trust-store.ts'));
+  assert.match(reg, /let notifiedOwner: string \| null = null;/, 'the store keeps the owner its last notice named');
+  assert.match(reg, /onSessionLock\(\(\) => \{\s*notifiedOwner = null;\s*clearTrustMirror\(\);\s*\}\);/, 'a lock forgets who was named and clears the mirror');
+  assert.match(reg, /onTrustEvidenceChange\(\(ownerFingerprint\) => \{\s*invalidateTrustMirror\(ownerFingerprint\);\s*if \(ownerFingerprint === notifiedOwner\) void refreshTrustMirror\(ownerFingerprint\);\s*\}\);/, 'an evidence write loads only the owner the last notice named');
 });
