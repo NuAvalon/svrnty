@@ -64,7 +64,7 @@ test('M1 a contact who is not mutual cannot be trusted: the tap is refused, and 
   assert.ok(out.error instanceof TrustRefusedError, 'refused');
   assert.equal((out.error as TrustRefusedError).code, 'trust-refused');
   assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
-  assert.deepEqual(r.log, ['grant'], 'only the question was asked');
+  assert.deepEqual(r.log, ['read', 'grant'], 'the held record was read, then only the question was asked');
   assert.equal(calls, 0, 'no request');
 });
 
@@ -73,7 +73,7 @@ test('M2 a mutual contact: the grant is asked for BEFORE the record is written, 
   const r = rig({ grant: async (o, p) => { seen.push([o, p]); r.log.push('grant'); return { ok: true, changed: true }; } });
   await applyTrustTransition(owner, peer, true, r.deps);
   assert.deepEqual(seen, [[OWNER, PEER]]);
-  assert.deepEqual(r.log, ['grant', 'update', 'read', 'reconcile']);
+  assert.deepEqual(r.log, ['read', 'grant', 'update', 'read', 'reconcile']);
   assert.equal(r.patches[0].trusted, true);
 });
 
@@ -81,7 +81,7 @@ test('M3 a grant that cannot be made (locked, or the sealed record will not open
   const r = rig({ grant: async () => { r.log.push('grant'); throw new Error('the book is locked'); } });
   const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
   assert.match(String((out.error as Error).message), /locked/);
-  assert.deepEqual(r.log, ['grant'], 'nothing after the failed grant');
+  assert.deepEqual(r.log, ['read', 'grant'], 'nothing after the failed grant');
 });
 
 test('M4 a contact with no fingerprint (a phone-book row) cannot be mutual: refused without asking, nothing written', async () => {
@@ -102,14 +102,14 @@ test('M5 a grant made by THIS tap is taken back when the record write then refus
   assert.ok(out.error instanceof TrustRefusedError);
   assert.equal((out.error as TrustRefusedError).reason, 'blocked', 'the original refusal, not a new one');
   assert.deepEqual(revoked, [[OWNER, PEER]]);
-  assert.deepEqual(r.log, ['grant', 'update', 'revoke'], 'no read-back, no reconcile');
+  assert.deepEqual(r.log, ['read', 'grant', 'update', 'revoke'], 'no read-back, no reconcile');
 });
 
 test('M6 a grant that was ALREADY there (changed: false) is not taken back when the write refuses: it is not this tap\'s to undo', async () => {
   const r = rig({ grant: async () => { r.log.push('grant'); return { ok: true, changed: false }; }, update: () => { throw new TrustRefusedError('blocked'); } });
   const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
   assert.ok(out.error instanceof TrustRefusedError);
-  assert.deepEqual(r.log, ['grant', 'update'], 'no revoke');
+  assert.deepEqual(r.log, ['read', 'grant', 'update'], 'no revoke');
 });
 
 test('M7 untrust takes the grant away FIRST, then writes the record, reads it back and reconciles', async () => {
@@ -177,4 +177,109 @@ test('M12 source pins: the grant is asked for before any write on a grant, the r
   assert.match(src, /import \{[^}]*\brevokeTrust as realRevokeTrust\b[^}]*\} from '@\/lib\/identity\/client-store'/);
   assert.match(body, /deps\.grantTrust \?\? realGrantTrust/);
   assert.match(body, /deps\.revokeTrust \?\? realRevokeTrust/);
+});
+
+test('M13 a BLOCKED contact is refused BEFORE any grant is made: the held record is read first, and no grant, write, revoke or reconcile follows (the in-write check stays as the race backstop, M5)', async () => {
+  for (const held of [{ blocked: true }, { metadata: { blocked: true } }]) {
+    const r = rig();
+    r.deps.getContact = async () => { r.log.push('read'); return held as never; };
+    const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, JSON.stringify(held));
+    assert.equal((out.error as TrustRefusedError).reason, 'blocked');
+    assert.deepEqual(r.log, ['read'], 'only the read: the grant was never asked for, so there is nothing to take back');
+  }
+});
+
+test('M19 the RACE: the first look sees an unblocked contact, but the contact is blocked by the time the write runs: the check inside the write refuses, the grant THIS tap made is taken back, nothing is read back or reconciled', async () => {
+  const r = rig();
+  r.deps.updateContact = async (_id, patch) => {
+    r.log.push('update');
+    if (typeof patch !== 'function') throw new Error('the test expects the write to be a function of the held record');
+    patch({ blocked: true }); // the record the store holds as the write runs: blocked since the first look. The check inside throws.
+  };
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+  assert.ok(out.error instanceof TrustRefusedError);
+  assert.equal((out.error as TrustRefusedError).reason, 'blocked');
+  assert.deepEqual(r.log, ['read', 'grant', 'update', 'revoke'], 'first look clean, grant made, write refused, grant taken back, no read-back, no reconcile');
+});
+
+test('M13b a record that cannot be read before the grant does not stop the tap: the in-write check still decides, and a grant this tap made is still taken back if it refuses', async () => {
+  const r = rig({ update: () => { throw new TrustRefusedError('blocked'); } });
+  r.deps.getContact = async () => { r.log.push('read'); throw new Error('store unavailable'); };
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+  assert.ok(out.error instanceof TrustRefusedError);
+  assert.deepEqual(r.log, ['read', 'grant', 'update', 'revoke']);
+});
+
+test('M14 a grant refused for ANY reason (bad-peer, or one this code has never seen) is a refusal: TrustRefusedError, no write, no revoke, no reconcile', async () => {
+  for (const reason of ['bad-peer', 'a-reason-nobody-has-met']) {
+    const r = rig({ grant: async () => { r.log.push('grant'); return { ok: false, reason }; } });
+    const { out, calls } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, reason);
+    assert.equal((out.error as TrustRefusedError).code, 'trust-refused');
+    assert.deepEqual(r.log, ['read', 'grant'], `${reason}: nothing was written`);
+    assert.equal(calls, 0, 'no request');
+  }
+});
+
+test('M15 the peer reaches the store in its CANONICAL form on all three calls (grant, revoke, roll-back): a fingerprint stored with capitals and separators is the same person', async () => {
+  const ugly = PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
+  assert.notEqual(ugly, PEER);
+  const grants: Array<[string, string]> = [];
+  const revokes: Array<[string, string]> = [];
+  const mk = (over: { update?: () => void } = {}) => rig({
+    grant: async (o, p) => { grants.push([o, p]); return { ok: true, changed: true }; },
+    revoke: async (o, p) => { revokes.push([o, p]); return 'revoked'; },
+    ...over,
+  });
+  await applyTrustTransition(owner, { contactId: 'c_bb', fingerprint: ugly }, true, mk().deps);
+  await applyTrustTransition(owner, { contactId: 'c_bb', fingerprint: ugly }, false, mk().deps);
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, { contactId: 'c_bb', fingerprint: ugly }, true, mk({ update: () => { throw new TrustRefusedError('blocked'); } }).deps));
+  assert.ok(out.error instanceof TrustRefusedError);
+  assert.deepEqual(grants, [[OWNER, PEER], [OWNER, PEER]], 'both grants canonical');
+  assert.deepEqual(revokes, [[OWNER, PEER], [OWNER, PEER]], 'the untrust and the roll-back, both canonical');
+});
+
+test('M16 a fingerprint that is nothing but separators or junk is no fingerprint at all: refused as not mutual without asking', async () => {
+  for (const fp of ['::', 'zz-zz', ' ']) {
+    const r = rig();
+    const { out } = await withFetchSpy(() => applyTrustTransition(owner, { contactId: 'c_x', fingerprint: fp }, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, JSON.stringify(fp));
+    assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+    assert.deepEqual(r.log, [], 'the grant was not even asked');
+  }
+});
+
+test('M17 REAL STORE: a mutual contact whose fingerprint is stored with capitals and colons IS granted (the passes are held under the canonical id); a 40-hex legacy value is refused as not mutual with no grant row', async () => {
+  const PASS = 'apply-trust-mutual-test-passphrase';
+  await initSessionKey(PASS);
+  const o = 'c1'.repeat(32);
+  const mutual = 'e1'.repeat(32);
+  await setActiveFingerprint(o);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  await setOutboundGatePass(o, outbound(mutual), async () => false);
+  await issueGatePass(o, mutual);
+  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW };
+  const ugly = mutual.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
+  await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: ugly }, true, stubs);
+  assert.deepEqual(await listTrustGrants(o), [mutual], 'granted, in the canonical form');
+  await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: ugly }, false, stubs);
+  assert.deepEqual(await listTrustGrants(o), [], 'and the same stored form untrusts');
+  const legacy = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c8', fingerprint: 'e1'.repeat(20) }, true, stubs));
+  assert.ok(legacy.out.error instanceof TrustRefusedError);
+  assert.equal((legacy.out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(await listTrustGrants(o), [], 'no grant row for a value that can never be mutual');
+});
+
+test('M18 source pins: the held record is read and checked for a block BEFORE the grant is asked for, and the peer is normalised with the shared helper', () => {
+  const src = strip(readFileSync(join(REPO, 'src/lib/trust/apply-trust-transition.ts'), 'utf8'));
+  const body = src.slice(src.indexOf('export async function applyTrustTransition'));
+  const pre = body.indexOf('getContact(peer.contactId)');
+  const adm = body.indexOf('admitContact(');
+  const g = body.indexOf('grantTrust(');
+  assert.ok(pre > 0 && adm > pre && g > adm, 'read, then the block check, then the grant');
+  assert.match(src, /import \{ normalizeFingerprintHex \} from '@\/lib\/identity\/fingerprint'/);
+  assert.match(body, /normalizeFingerprintHex\(peer\.fingerprint/);
+  assert.doesNotMatch(body, /grantTrust\(owner\.fingerprint, peer\.fingerprint\)/);
+  assert.doesNotMatch(body, /revokeTrust\(owner\.fingerprint, peer\.fingerprint\)/);
 });

@@ -16,8 +16,8 @@
 //
 // The 5 invariant-change handler sites (ContactManagement trust/block/share-settings + app/page.tsx
 // TrustMap trust/block) call this fire-and-forget (void) AFTER the local updateContact persists, with
-// the POST-change consent — so the satellite row mirrors the FINAL reveal set (trusted ∩ open_vis ∩
-// !blocked) regardless of which axis moved. The DELETE leg is the #111-satellite-completeness fix: the
+// the POST-change consent — so the satellite row mirrors the FINAL reveal set (open_vis ∩ !blocked ∩
+// !per_contact_private; trust is not a term of it) regardless of which axis moved. The DELETE leg is the #111-satellite-completeness fix: the
 // client-side reveal filter (fix#2) only stops the SURVIVOR's client; without the satellite revoke a
 // blocked adversary's stale row keeps the mutual-gate open so THEIR client still discovers the survivor.
 

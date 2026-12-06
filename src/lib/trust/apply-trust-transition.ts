@@ -22,6 +22,7 @@ import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import type { TrustEvent } from '@/lib/trust/types';
 import { admitContact } from './admit-contact';
+import { normalizeFingerprintHex } from '@/lib/identity/fingerprint';
 
 /**
  * Thrown when a trust GRANT is refused, before anything is written, committed or reconciled. Two reasons:
@@ -92,18 +93,26 @@ export async function applyTrustTransition(
   // anything is written, so a one-sided contact can never be marked trusted by any surface that routes through this chokepoint. A contact with no fingerprint (a phone-book
   // row) cannot be mutual. An untrust takes the grant away FIRST: if that fails the error surfaces and the record is not touched, so no person reads trusted behind a record that
   // says not. Both reject when the book is locked or its sealed record will not open: nothing is written then either.
+  // The store keys every pass and grant by the canonical id (64 lowercase hex), but a contact's fingerprint is kept as it was typed or imported (capitals, colons). Normalising here makes
+  // a mutual contact stored in another form the same person; a value that is still not a canonical id after it cannot be mutual and is refused as such.
+  const peerFp = peer.fingerprint ? normalizeFingerprintHex(peer.fingerprint) : '';
   let grantedHere = false;
   if (nextTrusted) {
-    if (!peer.fingerprint) throw new TrustRefusedError('not-mutual');
-    const granted = await grantTrust(owner.fingerprint, peer.fingerprint);
+    if (!peerFp) throw new TrustRefusedError('not-mutual');
+    // A BLOCKED contact is refused before a grant is made, so nothing has to be taken back. This read is only a first look: if it cannot be had, the check inside the write below still
+    // decides (and a grant made here is then taken back), so it never stops a tap by itself.
+    let heldNow: unknown;
+    try { heldNow = await getContact(peer.contactId); } catch { heldNow = undefined; }
+    if (heldNow && !admitContact(heldNow)) throw new TrustRefusedError();
+    const granted = await grantTrust(owner.fingerprint, peerFp);
     if (!granted.ok) throw new TrustRefusedError('not-mutual');
     grantedHere = granted.changed;
-  } else if (peer.fingerprint) {
-    await revokeTrust(owner.fingerprint, peer.fingerprint);
+  } else if (peerFp) {
+    await revokeTrust(owner.fingerprint, peerFp);
   }
 
   // (1) LOCAL trust write. trust_history append + #111 survivor-safety: untrust clears open_visibility
-  // (reveal consent is trust-gated — reveal set = trusted ∩ open_vis ∩ !blocked, by construction).
+  // (the reveal set is open_vis ∩ !blocked ∩ !per_contact_private: trust is not a term of it, so an untrust clears open_visibility itself).
   const historyEvent: TrustEvent = {
     timestamp: now,
     action: nextTrusted ? 'trust' : 'break',
@@ -138,8 +147,8 @@ export async function applyTrustTransition(
   } catch (err) {
     // The record write refused (the contact is blocked as the write runs): a grant THIS call just made is taken back, so nothing reads trusted for a person the record refused.
     // A grant that was already there is not this call's to undo. The original refusal is the one reported.
-    if (grantedHere && peer.fingerprint) {
-      try { await revokeTrust(owner.fingerprint, peer.fingerprint); } catch { /* the original error is the one reported */ }
+    if (grantedHere && peerFp) {
+      try { await revokeTrust(owner.fingerprint, peerFp); } catch { /* the original error is the one reported */ }
     }
     throw err;
   }
