@@ -95,6 +95,9 @@ async function toggleViaChokepoint(A: Id, B: Id, nextTrusted: boolean, relay: Re
     getContact: async () => { if (stored === 'throws') throw new Error('store unavailable'); return stored; },
     reconcile: async (a) => { consents.push(a.consent as PeerConsent); }, // the reveal-set reconcile seam: captured here
     now: () => FIXED_NOW,
+    // The grant is not what these tests are about (apply-trust-transition-mutual.test.ts is): a contact that is mutual, so the rest of the chokepoint is what runs.
+    grantTrust: async () => ({ ok: true, changed: true }),
+    revokeTrust: async () => 'revoked',
   };
   const { urls, error } = await withGlobalFetchSpy(() => applyTrustTransition(
     { fingerprint: A.fp, publicKeyArmored: A.pub, pqKemPublicKey: A.kem, pqSigPublicKey: A.sig },
@@ -216,6 +219,8 @@ async function attempt(A: Id, B: Id, nextTrusted: boolean, held: Record<string, 
       getContact: async () => held as never,
       reconcile: async (a) => { consents.push(a.consent as PeerConsent); },
       now: () => FIXED_NOW,
+      grantTrust: async () => ({ ok: true, changed: true }), // see toggleViaChokepoint: mutual here, so the write and the blocked refusal are what is tested
+      revokeTrust: async () => 'revoked',
     },
   ));
   const error = spied.error ?? null;
