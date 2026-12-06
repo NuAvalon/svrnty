@@ -27,6 +27,7 @@ import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-pat
 import { blockPatch, ownerVerifyHeldPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
+import '@/lib/trust/effective-trust-store'; // registers the trust mirror's own refresh on unlock (nothing else loads it)
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   loadMethodHistory,

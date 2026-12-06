@@ -103,6 +103,28 @@ function fireSessionLockHooks(): void {
   }
 }
 
+// The other half: told which owner is now active after an UNLOCK, or after an identity switch while the session is unlocked. The trust mirror registers here to load
+// itself (nothing else loaded it, so every reader read "untrusted"). Same inward registration as onSessionLock, so this file imports no feature module.
+// Fired AFTER the key is set and never awaited: a hook that throws, rejects or never answers can neither fail nor delay an unlock, and the hooks after it still run.
+const _sessionUnlockHooks: Array<(owner: string | null) => unknown> = [];
+export function onSessionUnlock(fn: (owner: string | null) => unknown): void {
+  _sessionUnlockHooks.push(fn);
+}
+function fireSessionUnlockHooks(ownerFp?: string | null): void {
+  void (async () => {
+    let owner: string | null = ownerFp ?? null;
+    if (owner === null) {
+      try { owner = await getActiveFingerprint(); } catch { owner = null; }
+    }
+    for (const h of _sessionUnlockHooks) {
+      try {
+        const r = h(owner);
+        if (r && typeof (r as { then?: unknown }).then === 'function') (r as Promise<unknown>).then(undefined, () => { /* a rejecting hook is ignored */ });
+      } catch { /* a hook must never block the unlock/switch */ }
+    }
+  })();
+}
+
 // The facts "trusted" is decided from live in three owner-sealed lists: the owner's grants, the passes held FROM people, the passes ISSUED to people. The in-memory mirror that
 // answers "is this person trusted" (trust/effective-trust.ts) registers here and is told, with the owner, after a write to any of the three has COMMITTED (never for a refused or
 // empty write). The holder registers inward so this file imports no feature module.
@@ -228,6 +250,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // Complete a Block whose record write did not finish, and latch every person the record or the removed list names that has no latch yet (a crash between a restore and its
   // rebuild leaves exactly that). Best-effort, never throws into unlock.
   await repairBlocksOnUnlock();
+  // Last of all, once the key is set and every unlock step has run: tell the registered holders (the trust mirror) which owner is now active. Not awaited.
+  fireSessionUnlockHooks();
 }
 
 /**
@@ -660,6 +684,8 @@ export async function setActiveFingerprint(fingerprint: string): Promise<void> {
   // key and reads A's plaintext. This is the TRUE switch chokepoint (lockSession alone misses restore + import).
   fireSessionLockHooks();
   await txPut('settings', { key: 'active_fingerprint', value: fingerprint });
+  // A switch while unlocked has no unlock of its own: the new owner's holders load now. Locked: nothing to load, the next unlock does it.
+  if (_sessionKey) fireSessionUnlockHooks(fingerprint);
 }
 
 // ── Piece-2 mutual-block: durable owner-local SUPPRESSION record (§F2/§F3, spec KB#92246) ──────────
