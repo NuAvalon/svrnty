@@ -77,6 +77,7 @@ import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedCont
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import { toVCardFile } from '@/lib/contacts/vcard';
 import { toContactBookJson } from '@/lib/contacts/book-export';
+import { exportable, exportCountLine } from '@/lib/contacts/exportable';
 import { ContactBookTooLarge, contactBookEntries, contactBookFile, importContactBook, importMessage } from '@/lib/contacts/book-import';
 import { errorTag, plainPasteFailureMessage } from '@/lib/contacts/contact-io-errors';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
@@ -281,6 +282,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [importData, setImportData] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [importNote, setImportNote] = useState<string | null>(null);
+  const [exportNote, setExportNote] = useState<string | null>(null);
   const [importPassword, setImportPassword] = useState('');
   // A pasted password-sealed export (what "Export Contacts" writes) asks for its password; a plain paste does not.
   const importSealed = React.useMemo(() => looksSealed(importData), [importData]);
@@ -858,7 +860,10 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     try {
       setLoading(true);
       setError(null);
-      const records = await getAllContacts(fingerprint);
+      setExportNote(null);
+      // ONE filter for both formats (exportable.ts): blocked, switched-off and unreadable contacts stay home, notes never go, and the owner is told only HOW MANY were left out.
+      const all = await getAllContacts(fingerprint);
+      const { records, leftOut } = exportable(all);
       if (kind === 'json') {
         // Firewall: project each record through the safe-field allowlist (book-export.ts) so
         // device-local metadata (tags/blocked/notes/last_interaction) never lands in the plaintext
@@ -886,6 +891,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         a.remove();
         URL.revokeObjectURL(url);
       }
+      setExportNote(exportCountLine(leftOut));
     } catch (err) {
       setError(contactFailureMessage(err, 'export'));
     } finally {
@@ -1183,6 +1189,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           <Alert variant="destructive" className="mb-4">
             <AlertTitle>Error</AlertTitle>
             <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        {exportNote && (
+          <Alert className="mb-4">
+            <AlertDescription>{exportNote}</AlertDescription>
           </Alert>
         )}
 
