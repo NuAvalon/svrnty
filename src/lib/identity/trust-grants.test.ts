@@ -34,11 +34,14 @@ import {
   isPeerLatched,
   isPeerLatchedAnySource,
   setActiveFingerprint,
+  recordRemovedContact,
+  revokeLatchedTrustForOwner,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 import { decryptBackup } from '@/lib/crypto/encrypted-backup';
 import { BrowserIdentity } from '@/lib/identity/browser-identity';
 import { clearTrustMirror, effectiveTrusted } from '@/lib/trust/effective-trust';
+import { blockWithLatch, removeWithLatch } from '@/lib/trust/block-latch';
 import { refreshTrustMirror, latchedAmong } from '@/lib/trust/effective-trust-store';
 
 const REPO = join(__dirname, '..', '..', '..');
@@ -606,4 +609,127 @@ test('G19 static: no non-test code writes or clears a latch under any source but
   }
   assert.ok(sites.length >= 6, `the scan found the known writers (${sites.length})`);
   assert.deepEqual(sites.filter((x) => !/ 'local'$/.test(x)), [], 'every non-test latch write names the local source as a literal');
+});
+
+// ── Every ending that ends trust takes the sealed grant with it (Block and Remove, through the SAME ports the screens use: blockLatchPortsFor) ─────────────────────────────
+// The contact-row delete and the screen's own flag write are stubbed (they have nothing to do with the grant); the latch, the outbound passes and the grants are the real store.
+const BLOCK_ARGS = { writeBlockFlag: async (): Promise<void> => undefined, applySuppression: async () => ({ wrote: true, outcome: 'added' as const }) };
+
+test('S-E1 BLOCK takes the sealed grant away: later, with the latch cleared and the pair mutual again, the person reads untrusted until a NEW Trust tap; another person keeps theirs', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  await mutual(o, 1);
+  await mutual(o, 2);
+  await grantTrust(o, peerOf(1));
+  await grantTrust(o, peerOf(2));
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), true, 'control: trusted before the Block');
+  const ports = blockLatchPortsFor(o);
+  const r = await blockWithLatch({ peerDurableId: peerOf(1), ...ports, ...BLOCK_ARGS });
+  assert.equal(r.finished, true);
+  assert.deepEqual(await listTrustGrants(o), [peerOf(2)], 'the blocked person lost the grant; the other person kept theirs');
+  await ports.latch.clearLatched(await ports.pairIdFor(peerOf(1)), 'local'); // what the beacon client's Trust tap will do once it is live
+  await theyAdmittedMe(o, 1); // their pass came back: the pair is mutual again
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), false, 'mutual again and no latch: STILL untrusted, nobody decided again');
+  assert.equal(effectiveTrusted(o, peerOf(2)), true, 'the other person is untouched');
+  assert.deepEqual(await grantTrust(o, peerOf(1)), { ok: true, changed: true }, 'a new Trust tap grants again');
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), true);
+  lockSession();
+  await unlocked();
+});
+
+test('S-E2 REMOVE takes the sealed grant away the same way', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  await mutual(o, 1);
+  await mutual(o, 2);
+  await grantTrust(o, peerOf(1));
+  await grantTrust(o, peerOf(2));
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), true, 'control');
+  const ports = blockLatchPortsFor(o);
+  const r = await removeWithLatch({ durableId: peerOf(1), ...ports, recordRemoved: async () => undefined, removeContactRecord: async () => undefined });
+  assert.equal(r.finished, true);
+  assert.deepEqual(await listTrustGrants(o), [peerOf(2)]);
+  await ports.latch.clearLatched(await ports.pairIdFor(peerOf(1)), 'local');
+  await theyAdmittedMe(o, 1);
+  assert.equal(await refreshTrustMirror(o), true);
+  assert.equal(effectiveTrusted(o, peerOf(1)), false, 'removed, added back, mutual again: untrusted until a new Trust tap');
+  assert.equal(effectiveTrusted(o, peerOf(2)), true);
+  lockSession();
+  await unlocked();
+});
+
+test('S-E3 a drop that fails does not skip the other: with the outbound-pass record unreadable the Block says it did not finish AND the grant is gone', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  await mutual(o, 1);
+  await mutual(o, 2);
+  await grantTrust(o, peerOf(1));
+  await grantTrust(o, peerOf(2));
+  await putRawSetting(`gate_outbound:${o}`, { not: 'a sealed record' }); // dropping a pass from it now throws
+  const r = await blockWithLatch({ peerDurableId: peerOf(1), ...blockLatchPortsFor(o), ...BLOCK_ARGS });
+  assert.deepEqual([r.finished, r.reason], [false, 'outbound-drop-failed'], 'reported, never hidden');
+  assert.deepEqual(await listTrustGrants(o), [peerOf(2)], 'and the revoke still ran');
+  lockSession();
+  await unlocked();
+});
+
+test('S-E4 the unlock sweep takes the grant of every person the stored records latch, and only theirs; a second run finds nothing', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  for (const i of [1, 2, 3]) { await mutual(o, i); await grantTrust(o, peerOf(i)); }
+  await recordRemovedContact(o, peerOf(1)); // a Remove whose revoke never ran: the removed list names the person, the grant is still there
+  assert.deepEqual(await listTrustGrants(o), [peerOf(1), peerOf(2), peerOf(3)], 'control');
+  assert.deepEqual(await revokeLatchedTrustForOwner(o), { outcome: 'dropped', dropped: 1 });
+  assert.deepEqual(await listTrustGrants(o), [peerOf(2), peerOf(3)]);
+  assert.deepEqual(await revokeLatchedTrustForOwner(o), { outcome: 'nothing-to-drop', dropped: 0 });
+  lockSession();
+  await unlocked();
+});
+
+test('S-E5 nobody latched touches nothing, and a latch set that cannot be known revokes NOTHING (never read as everyone)', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  for (const i of [1, 2]) { await mutual(o, i); await grantTrust(o, peerOf(i)); }
+  assert.deepEqual(await revokeLatchedTrustForOwner(o), { outcome: 'nothing-to-drop', dropped: 0 });
+  assert.deepEqual(await listTrustGrants(o), [peerOf(1), peerOf(2)], 'nobody latched: untouched');
+  await putRawSetting(`removed_contacts:${o}`, { not: 'a sealed record' }); // the removed list can no longer be read: who is latched is UNKNOWN
+  assert.deepEqual(await revokeLatchedTrustForOwner(o), { outcome: 'unknown', dropped: 0 });
+  assert.deepEqual(await listTrustGrants(o), [peerOf(1), peerOf(2)], 'unknown: untouched');
+  lockSession();
+  await unlocked();
+});
+
+test('S-E7 the sweep never writes over an unreadable grants record: it says so, and the row is exactly as it was', async () => {
+  await unlocked();
+  clearTrustMirror();
+  const o = await activeOwner();
+  await mutual(o, 1);
+  await grantTrust(o, peerOf(1));
+  await recordRemovedContact(o, peerOf(1)); // someone IS latched, so the sweep has something to do
+  const junk = { not: 'a sealed record' };
+  await putRawSetting(`trust_grants:${o}`, junk); // the grants record can no longer be opened
+  assert.deepEqual(await revokeLatchedTrustForOwner(o), { outcome: 'unreadable', dropped: 0 });
+  assert.deepEqual((await grantsRowOf(o))?.value, junk, 'untouched: never written over');
+  lockSession();
+  await unlocked();
+});
+
+test('S-E6 source pins: the one drop port both screens use revokes the grant, and the unlock repair runs the trust sweep right after the outbound one', () => {
+  const src = clientStore();
+  const port = src.slice(src.indexOf('export function blockLatchPortsFor'), src.indexOf('export function blockLatchPortsFor') + 600);
+  assert.match(port, /dropOutbound: \(durableId\) => dropPersonsPassAndTrust\(ownerFingerprint, durableId\)/);
+  const fn = src.slice(src.indexOf('async function dropPersonsPassAndTrust'), src.indexOf('async function dropPersonsPassAndTrust') + 700);
+  assert.ok(fn.indexOf('deleteOutboundGatePass(') > 0 && fn.indexOf('revokeTrust(') > 0, 'both drops are in it');
+  assert.match(fn, /try \{ await deleteOutboundGatePass[^\n]*catch[^\n]*\n\s*try \{ await revokeTrust[^\n]*catch/, 'each is attempted whatever the other did');
+  const rep = src.slice(src.indexOf('async function repairBlocksOnUnlock'), src.indexOf('async function repairBlocksOnUnlock') + 1800);
+  assert.ok(rep.indexOf('dropLatchedOutboundForOwner(owner)') > 0 && rep.indexOf('revokeLatchedTrustForOwner(owner)') > rep.indexOf('dropLatchedOutboundForOwner(owner)'), 'the trust sweep follows the outbound sweep');
 });

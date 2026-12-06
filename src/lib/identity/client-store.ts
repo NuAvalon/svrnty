@@ -922,9 +922,21 @@ export function dropRemovedForOwner(ownerFingerprint: string, durableId: string)
 // DARK: nothing here sends a request. `blockLatchPortsFor` is the ONE place a screen gets the latch from. It writes the same LOCAL latch createBeaconWire writes while the wire is OFF
 // (beacon-wire.ts, removeAtTap). When the beacon client gets its first importer, THIS is what moves to wire.client.removeAtTap (a go-live gate), so Block and Remove also withdraw.
 
-/** What a Block / Remove screen needs: the pair id of a contact (the unlocked session), this owner's latch, and the drop of that person's outbound pass (the LAST step of a Block or Remove). */
+/**
+ * The LAST step of a Block or Remove: the person's outbound pass AND the owner's sealed grant of trust are both taken away. Each is attempted whatever the other did, so one storage fault
+ * never leaves the other behind; a failure of either is reported (the Block or Remove is then told it did not finish, and the unlock sweeps complete both). The grant has to go with the
+ * ending: a latch can be cleared later, and a grant left behind would then make the person read trusted again without anyone deciding.
+ */
+async function dropPersonsPassAndTrust(ownerFingerprint: string, durableId: string): Promise<void> {
+  let failure: unknown;
+  try { await deleteOutboundGatePass(ownerFingerprint, durableId); } catch (e) { failure = e; }
+  try { await revokeTrust(ownerFingerprint, durableId); } catch (e) { failure = failure ?? e; }
+  if (failure !== undefined) throw failure;
+}
+
+/** What a Block / Remove screen needs: the pair id of a contact (the unlocked session), this owner's latch, and the drop of that person's outbound pass and sealed grant of trust (the LAST step of a Block or Remove). */
 export function blockLatchPortsFor(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; latch: LatchPort; dropOutbound: (durableId: string) => Promise<void> } {
-  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch, dropOutbound: (durableId) => deleteOutboundGatePass(ownerFingerprint, durableId) };
+  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch, dropOutbound: (durableId) => dropPersonsPassAndTrust(ownerFingerprint, durableId) };
 }
 
 /**
@@ -1007,6 +1019,8 @@ async function repairBlocksOnUnlock(): Promise<void> {
       console.info(`[beacon-latch] unlock repair: record ${record}; latches ${latches.outcome} (${latches.latched} set, ${latches.failed} failed)`);
       const outbound = await dropLatchedOutboundForOwner(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
       console.info(`[beacon-latch] unlock repair: outbound passes ${outbound.outcome} (${outbound.dropped} dropped)`);
+      const grants = await revokeLatchedTrustForOwner(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
+      console.info(`[beacon-latch] unlock repair: trust grants ${grants.outcome} (${grants.dropped} dropped)`);
     } catch {
       console.warn('[beacon-latch] unlock repair did not finish; the device stays as private as it was');
     }
@@ -1770,6 +1784,26 @@ export async function dropLatchedOutboundForOwner(ownerFingerprint: string): Pro
     if (held.state === 'unreadable') return { result: report('unreadable') };
     if (held.state !== 'ok') return { result: report('nothing-to-drop') };
     const { kept, dropped } = withoutLatched(held.value, latched);
+    return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
+  });
+}
+
+/**
+ * The UNLOCK SWEEP for trust: take away the sealed grant of every person the stored records latch (the same set, by the same rule, as the outbound sweep above), in one update. It completes a
+ * Block or Remove whose revoke failed. An UNKNOWN latch set revokes NOTHING (reported as such): it is never read as "everyone" and never as "nobody". An unreadable grants record is
+ * reported and never written over (it already reads as no grants at all). Counts only, never an id.
+ */
+export async function revokeLatchedTrustForOwner(ownerFingerprint: string): Promise<OutboundSweepReport> {
+  requireUnlockedBook();
+  const latched = await latchedPeersForRestore(ownerFingerprint, undefined);
+  if (latched === null) return { outcome: 'unknown', dropped: 0 };
+  const report = (outcome: OutboundSweepReport['outcome'], dropped = 0): OutboundSweepReport => ({ outcome, dropped });
+  if (latched.size === 0) return report('nothing-to-drop');
+  return updateTrustGrants(ownerFingerprint)<OutboundSweepReport>((held) => {
+    if (held.state === 'unreadable') return { result: report('unreadable') };
+    if (held.state !== 'ok') return { result: report('nothing-to-drop') };
+    const kept = held.value.filter((g) => !latched.has(g));
+    const dropped = held.value.length - kept.length;
     return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
   });
 }
