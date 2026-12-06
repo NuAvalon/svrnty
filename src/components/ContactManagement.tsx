@@ -77,7 +77,7 @@ import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedCont
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import { toVCardFile } from '@/lib/contacts/vcard';
 import { toContactBookJson } from '@/lib/contacts/book-export';
-import { exportable, exportCountLine } from '@/lib/contacts/exportable';
+import { exportable, exportCountLine, vcfEdge } from '@/lib/contacts/exportable';
 import { ContactBookTooLarge, contactBookEntries, contactBookFile, importContactBook, importMessage } from '@/lib/contacts/book-import';
 import { errorTag, plainPasteFailureMessage } from '@/lib/contacts/contact-io-errors';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
@@ -89,7 +89,6 @@ import {
   fieldsToContactInfo,
   type BookField,
 } from '@/components/contacts/ClassicalFieldsEditor';
-import type { TrustEdge } from '@/lib/trust/types';
 import { TrustActionConfirmDialog } from '@/components/trust-actions/TrustActionConfirmDialog';
 import { HeldMessagesView } from '@/components/held/HeldMessagesView';
 import { realHeldPort } from '@/components/held/held-port';
@@ -879,7 +878,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         a.remove();
         URL.revokeObjectURL(url);
       } else {
-        const edges = records.map((r) => contactRecordToEdge(r)) as TrustEdge[];
+        const edges = records.map((r) => vcfEdge(contactRecordToEdge(r)));
         const vcf = toVCardFile(edges);
         const blob = new Blob([vcf], { type: 'text/vcard' });
         const url = URL.createObjectURL(blob);
