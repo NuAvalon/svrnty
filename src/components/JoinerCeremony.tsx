@@ -63,6 +63,8 @@ import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage } from './joiner-ceremony-copy';
+import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
+import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
 // one ceremony.
@@ -166,6 +168,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [giverBlocked, setGiverBlocked] = useState(false);
   // The line shown on THIS device's own done screen when a newer signed card from a known contact replaced what is saved for them (never on a view the other person sees).
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  // The joiner-side visibility switch: local pre-Confirm choice, default ON. It persists only where
+  // the peer already resolves to a contact record (the existing-contact branch) — a scanned giver
+  // enqueued at my Gate has no record for setVisible to write; that path is the open spec question
+  // (the bit would need to ride the GateArrival or land at my own later Admit).
+  const [visOn, setVisOn] = useState(true);
+  const [visSaveError, setVisSaveError] = useState(false);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -314,6 +322,14 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         }
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
+        try {
+          await contactVisibilityFor(ownerFp).setVisible(peer.fingerprint, visOn);
+        } catch {
+          // The contact exists but the switch write failed — stay on this step with SAVE_ERROR;
+          // re-tapping retries the whole addToGate path, which is idempotent here.
+          setVisSaveError(true);
+          return;
+        }
         setAlreadyKnown(true);
         setGiverBlocked(!admitContact(existing)); // read here, from the row just loaded: no need to wait for the deposit to know this
       } else {
@@ -514,6 +530,16 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
                 Add them to your Gate. Scanning isn’t trusting — you choose when to welcome them into your
                 Galaxy.
               </p>
+              <VisibilitySwitch
+                name={peer.name}
+                checked={visOn}
+                gateLine
+                saveError={visSaveError}
+                onToggle={(next) => {
+                  setVisOn(next);
+                  setVisSaveError(false);
+                }}
+              />
               <button
                 style={{ ...primaryBtnStyle, opacity: adding ? 0.6 : 1 }}
                 disabled={adding}

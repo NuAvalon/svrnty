@@ -19,6 +19,8 @@ import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust
 import { loadGateArrivals, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { growGateFailureMessage } from './grow-gate-copy';
+import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
+import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 
 type Props = {
   ownerFp: string;
@@ -65,6 +67,11 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Gate switch: local pre-Admit choice, default ON. The arrival has no contact record yet, so
+  // there is nothing getVisible can read; the choice lands via setVisible only after the Admit
+  // write succeeds — an Admit failure stores nothing. (Spec question open: gate read semantics.)
+  const [visOn, setVisOn] = useState(true);
+  const [visSaveError, setVisSaveError] = useState(false);
 
   const refresh = async () => {
     try {
@@ -103,6 +110,8 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
     setTags('');
     setNotes('');
     setError(null);
+    setVisOn(true);
+    setVisSaveError(false);
   };
 
   const onAdmit = async () => {
@@ -117,6 +126,15 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
         notes,
         verify: null,
       });
+      try {
+        await contactVisibilityFor(ownerFp).setVisible(fp, visOn);
+      } catch {
+        // The contact is admitted; only the switch write failed. Keep the sheet open with
+        // SAVE_ERROR — re-tapping Admit is idempotent (existing-contact path) and retries the write.
+        setVisSaveError(true);
+        setBusy(false);
+        return;
+      }
       setFocus(null);
       await refresh();
       onAdmitted?.(fp);
@@ -211,6 +229,17 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
         onChange={(e) => setNotes(e.target.value)}
         rows={3}
         style={{ ...fieldStyle, resize: 'vertical' }}
+      />
+
+      <VisibilitySwitch
+        name={focus.displayName}
+        checked={visOn}
+        gateLine
+        saveError={visSaveError}
+        onToggle={(next) => {
+          setVisOn(next);
+          setVisSaveError(false);
+        }}
       />
 
       {error && <p style={{ color: E.danger, fontSize: 13, marginTop: 12 }}>{error}</p>}

@@ -65,6 +65,9 @@ import {
   type ContactShareSettings,
   type ClassicalExtras,
 } from '@/lib/contacts/contact-lane';
+import { contactVisibilityFor } from '@/lib/contacts/contact-visibility-bound';
+import { getActiveFingerprint } from '@/lib/identity/client-store';
+import { VisibilitySwitch } from './VisibilitySwitch';
 
 export type ContactDetailModel = {
   id: string;
@@ -172,6 +175,12 @@ export function ContactDetailDialog({
 }: ContactDetailDialogProps) {
   const [tab, setTab] = useState('reach');
   const [verifyOpen, setVerifyOpen] = useState(false);
+  // The visibility switch (slice): 'pending' keeps it absent until getVisible resolves; 'error'
+  // renders it OFF and unchangeable until a read succeeds. The rendered value is always the STORED
+  // one — a failed write returns to it and shows SAVE_ERROR.
+  const [vis, setVis] = useState<{ read: 'pending' | 'ready' | 'error'; on: boolean; saving: boolean; saveError: boolean }>(
+    { read: 'pending', on: false, saving: false, saveError: false },
+  );
 
   useEffect(() => {
     if (open) {
@@ -179,6 +188,42 @@ export function ContactDetailDialog({
       setVerifyOpen(false);
     }
   }, [open, contact?.id]);
+
+  useEffect(() => {
+    let live = true;
+    if (!open || !contact?.fingerprint) return;
+    setVis({ read: 'pending', on: false, saving: false, saveError: false });
+    (async () => {
+      try {
+        const ownerFp = await getActiveFingerprint();
+        if (!ownerFp) throw new Error('no active identity');
+        const stored = await contactVisibilityFor(ownerFp).getVisible(contact.fingerprint);
+        if (typeof stored !== 'boolean') throw new Error('non-boolean read');
+        if (live) setVis({ read: 'ready', on: stored, saving: false, saveError: false });
+      } catch {
+        if (live) setVis({ read: 'error', on: false, saving: false, saveError: false });
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [open, contact?.id, contact?.fingerprint]);
+
+  const onVisibilityToggle = async (next: boolean) => {
+    if (vis.read !== 'ready' || vis.saving || !contact?.fingerprint) return;
+    setVis((v) => ({ ...v, saving: true, saveError: false }));
+    try {
+      const ownerFp = await getActiveFingerprint();
+      if (!ownerFp) throw new Error('no active identity');
+      const cv = contactVisibilityFor(ownerFp);
+      await cv.setVisible(contact.fingerprint, next);
+      const stored = await cv.getVisible(contact.fingerprint);
+      if (typeof stored !== 'boolean') throw new Error('non-boolean read');
+      setVis({ read: 'ready', on: stored, saving: false, saveError: false });
+    } catch {
+      setVis((v) => ({ ...v, saving: false, saveError: true }));
+    }
+  };
 
   const svrn = contact ? isSvrnNetworkContact(contact) : false;
   const pending = contact ? isPendingSvrntyContact(contact) : false;
@@ -420,7 +465,6 @@ export function ContactDetailDialog({
                           ['share_trusted_circle', 'Share trusted-circle membership'],
                           ['share_groups', 'Share overlapping groups I name'],
                           ['open_visibility', 'Open visibility for trusted contacts'],
-                          ['per_contact_private', 'Keep this contact out of your network'],
                         ] as const
                       ).map(([key, label]) => (
                         <label
@@ -443,6 +487,16 @@ export function ContactDetailDialog({
                           {label}
                         </label>
                       ))}
+                      {vis.read === 'pending' ? null : (
+                        <VisibilitySwitch
+                          name={contact.name || 'Unnamed'}
+                          checked={vis.on}
+                          disabled={vis.read === 'error' || vis.saving}
+                          showOffState
+                          saveError={vis.saveError}
+                          onToggle={(next) => void onVisibilityToggle(next)}
+                        />
+                      )}
                     </div>
                   ) : null}
 
