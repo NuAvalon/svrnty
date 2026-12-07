@@ -27,7 +27,7 @@ async function genesis(page: Page, name: string) {
   });
 }
 
-test('Galaxy Verify — guided compare, mismatch fails loud, other-channel match records privately', async ({
+test('Galaxy Verify — the sheet shows the key, the box starts unchecked and Confirm waits for it, the stamp is private', async ({
   page,
 }) => {
   test.setTimeout(90_000);
@@ -48,10 +48,13 @@ test('Galaxy Verify — guided compare, mismatch fails loud, other-channel match
 
   await expect(page.getByTestId('trust-node-detail')).toBeVisible();
   await page.getByTestId('card-actions-toggle').click();
-  await page.getByTestId('galaxy-trust').click();
+  // Verify is its own entry; the Trust item is offered only to a mutual contact, which this sample contact is not.
+  await expect(page.getByTestId('galaxy-trust')).toHaveCount(0);
+  await page.getByTestId('galaxy-verify').click();
 
   const sheet = page.getByTestId('verify-sheet');
   await expect(sheet).toBeVisible();
+  await expect(sheet.getByTestId('verify-before-trust')).toHaveCount(0);
   const grouped = (await sheet.getByTestId('verify-fingerprint').innerText()).trim();
   const hex = (s: string) => s.replace(/[^a-fA-F0-9]/g, '').toLowerCase();
   expect(hex(grouped)).toBe(hex(storedFp));
@@ -59,13 +62,15 @@ test('Galaxy Verify — guided compare, mismatch fails loud, other-channel match
   await expect(sheet.getByText(/only you see whom you've verified/i)).toBeVisible();
 
   await sheet.getByTestId('verify-path-other-channel').click();
-  await sheet.getByTestId('verify-paste').fill('f'.repeat(Math.max(hex(storedFp).length, 16)));
-  await expect(sheet.getByTestId('verify-mismatch')).toContainText(/do not verify/i);
+  // One box in the owner's own words, unchecked at the start (nothing ticks it for them); no paste box; the key stays on the sheet; Confirm waits for the box.
+  await expect(sheet.getByTestId('verify-paste')).toHaveCount(0);
+  await expect(sheet.getByTestId('verify-fingerprint')).toBeVisible();
+  await expect(sheet.getByText("I've checked this code with them, and it's them.")).toBeVisible();
+  const box = sheet.getByTestId('verify-code-matches');
+  await expect(box).not.toBeChecked();
   await expect(sheet.getByTestId('verify-confirm')).toBeDisabled();
-
-  await sheet.getByTestId('verify-paste').fill(grouped);
-  await expect(sheet.getByTestId('verify-mismatch')).toHaveCount(0);
-  await sheet.getByTestId('verify-code-matches').check();
+  await box.check();
+  await expect(sheet.getByTestId('verify-confirm')).toBeEnabled();
   await sheet.getByTestId('verify-confirm').click();
 
   await expect(sheet.getByTestId('verify-saved')).toContainText(/you verified this key on this device/i);
