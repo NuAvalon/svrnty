@@ -139,11 +139,14 @@ test('carry: a readable record is carried with its removed list, global preserve
   }
 });
 
-test('carry: never truncates and never cleans: any entry the parser would refuse, or any list over the cap, omits the WHOLE record', () => {
+test('carry: never truncates and never cleans beyond the one-person-one-id rule: any entry the rule or the parser refuses, or any list over the cap, omits the WHOLE record', () => {
   assert.notEqual(hex(0xabc), hex(0xabc).toUpperCase(), 'the uppercase probe must differ from the lowercase id');
-  assert.equal(carrySuppression(rec({ persons: [hex(1), hex(0xabc).toUpperCase()] }), []), undefined, 'one bad person');
+  assert.equal(carrySuppression(rec({ persons: [hex(1), `${hex(0xabc).slice(0, 63)}g`] }), []), undefined, 'one bad person (a non-hex character is never dropped to make an id)');
+  assert.equal(carrySuppression(rec({ persons: [hex(1), hex(0xabc).slice(1)] }), []), undefined, 'one bad person (63 hex)');
   assert.equal(carrySuppression(rec({ groups: ['Family'] }), []), undefined, 'one bad group');
-  assert.equal(carrySuppression(rec({ persons: [hex(1), hex(1)] }), []), undefined, 'duplicate person');
+  // the rule (person-id.ts) spells a person one way: capitals and duplicates of one person are carried as the canonical id, once (suppression-canonical.test.ts has the full set)
+  assert.deepEqual(carrySuppression(rec({ persons: [hex(1), hex(0xabc).toUpperCase()] }), [])?.persons, [hex(1), hex(0xabc)], 'capitals are carried as the canonical id');
+  assert.deepEqual(carrySuppression(rec({ persons: [hex(1), hex(1)] }), [])?.persons, [hex(1)], 'a duplicate person is carried once');
   assert.equal(carrySuppression(rec({ persons: ids(1, CARRY_MAX_ENTRIES + 1) }), []), undefined, 'persons over cap');
   assert.equal(carrySuppression(rec(), ids(1, CARRY_MAX_ENTRIES + 1)), undefined, 'removed over cap');
   assert.equal(carrySuppression(rec(), ['not-hex']), undefined, 'bad removed id');
@@ -261,10 +264,11 @@ test('removed: exactly the cap is fine; one over REFUSES and is never cut short'
 // ── static pins ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 const SRC = join(process.cwd(), 'src', 'lib', 'trust', 'suppression-carry.ts');
 
-test('PURE pin: the module imports only ./suppression and touches no storage, clock or randomness', () => {
+test('PURE pin: the module imports only ./person-id and ./suppression and touches no storage, clock or randomness', () => {
   const text = readFileSync(SRC, 'utf8');
   const imports = [...text.matchAll(/^import\s[^;]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
-  assert.deepEqual(imports, ['./suppression']);
+  assert.deepEqual(imports, ['./person-id', './suppression']);
+  assert.deepEqual([...readFileSync(SRC.replace('suppression-carry.ts', 'person-id.ts'), 'utf8').matchAll(/^import\s/gm)], [], 'person-id.ts imports nothing, so the carry stays pure');
   const code = text.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
   for (const banned of ['Date.now', 'new Date', 'Math.random', 'crypto.', 'indexedDB', 'localStorage', 'fetch(', 'await ']) assert.ok(!code.includes(banned), `uses ${banned}`);
 });

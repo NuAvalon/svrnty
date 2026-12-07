@@ -7,9 +7,12 @@
 //    with no record the carried persons and groups are written at once with global TRUE (still dark), and a carried global:false waits for the person to confirm.
 //  - A carried value is accepted ONLY by the strict parser below (refuse, never normalise, a malformed value), and the wiring reads it ONLY from a source the passphrase
 //    authenticated (the vault, or a password-sealed file), never from a plaintext file.
+//  - The EXPORT names each person by the one canonical id (person-id.ts: separators and capitals only) before the parser sees it, so a contact stored as 'AB:CD:..' is carried as its id; the PARSER still
+//    never normalises, and an entry the rule refuses is passed on untouched so the record is left out (never repaired by guessing).
 //  - Export is all-or-nothing: a record that could not be read, or is too large to carry, or holds an entry the strict parser would refuse, is OMITTED, never truncated
 //    (a truncated list would loosen the suppression). An omitted record restores dark.
 //  - A REMOVE has its own list (`removed`, durable ids): a removed contact leaves no row to rebuild a latch from, so the list is what lets a restore keep it removed.
+import { canonicalPersonId } from './person-id';
 import { suppressGroup, suppressPerson, setGlobalSuppression, type SuppressionRecord } from './suppression';
 
 /** Cap on each carried list. A list over the cap is not carried at all (export) or not accepted at all (parse); it is never cut short. */
@@ -54,10 +57,23 @@ export function parseCarriedSuppression(x: unknown): CarriedSuppression | null {
   return { v: 1, global: r.global, groups: [...r.groups], persons: [...r.persons], removed: [...r.removed] };
 }
 
+/**
+ * One person = one id (person-id.ts): a stored entry that spells a person with capitals, separators or spaced groups goes into the vault as the canonical id, and two spellings of one person become one entry
+ * (first position kept). An entry the rule REFUSES is passed through untouched, so the strict parser still refuses it and the record is left out: the rule never drops or repairs other characters.
+ */
+function canonicalPersons(persons: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const p of persons) {
+    const id = canonicalPersonId(p) ?? p;
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 /** The export side. `rec` is what getSuppressionRecord returned (null = unreadable or absent). Returns undefined (OMIT the field) unless the whole record can be carried. */
 export function carrySuppression(rec: SuppressionRecord | null, removed: readonly string[]): CarriedSuppression | undefined {
   if (rec === null) return undefined;
-  const candidate = { v: 1, global: rec.global, groups: [...rec.groups], persons: [...rec.persons], removed: [...removed] };
+  const candidate = { v: 1, global: rec.global, groups: [...rec.groups], persons: canonicalPersons(rec.persons), removed: [...removed] };
   return parseCarriedSuppression(candidate) ?? undefined;
 }
 
