@@ -76,7 +76,15 @@ export function decideBlock(held: SealedRead<SuppressionRecord>, id: string, blo
   // One person = one id: the record names a person by the canonical id (person-id.ts), whatever spelling the contact row carries, or the strict carry parser refuses the entry and the whole
   // record is left out of the sealed vault. An id the rule refuses is not a person: nothing is written.
   const person = canonicalPersonId(id);
-  if (person === null) return { result: 'no-durable-id' };
+  if (person === null) {
+    if (blocked) return { result: 'no-durable-id' };
+    // An Unblock is the owner's own act on that row, and the build that wrote the entry stored ANY non-empty id (trim + lower-case: a 40-hex row, a short prefix row): remove what equals it by that old
+    // comparison, so the row's entry can still be cleared and the backup carries again. Nothing is written when no entry equals it.
+    const old = id.trim().toLowerCase();
+    if (!old) return { result: 'no-durable-id' };
+    const kept = rec.persons.filter((p) => p.trim().toLowerCase() !== old);
+    return kept.length === rec.persons.length ? { result: 'no-durable-id' } : { write: { ...rec, persons: kept }, result: 'removed' };
+  }
   // Every stored entry that spells the same person (an older Block wrote the row's own spelling), so a Block replaces it and an Unblock removes it.
   const others = rec.persons.filter((p) => canonicalPersonId(p) !== person);
   if (blocked) {
@@ -94,7 +102,7 @@ export async function applyBlockSuppression(
   store: SuppressionStoreSeam = defaultStore,
 ): Promise<BlockSuppressionResult> {
   const id = (peerDurableId ?? '').trim();
-  if (!id || canonicalPersonId(id) === null) return { wrote: false, outcome: 'no-durable-id' };
+  if (!id || (blocked && canonicalPersonId(id) === null)) return { wrote: false, outcome: 'no-durable-id' };
 
   try {
     const outcome = await store.updateSuppression(ownerFingerprint)<BlockSuppressionOutcome>((held) => decideBlock(held, id, blocked));

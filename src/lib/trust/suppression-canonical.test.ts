@@ -135,3 +135,44 @@ test('C13 the unlock repair + the carry: a blocked contact stored with colons, a
   assert.equal(r.outcome, 'repaired');
   assert.deepEqual(carrySuppression(m.current(), [])?.persons, [PEER]);
 });
+
+// ---- an Unblock must still clear an OLD entry of a row whose id the rule refuses (the old Block stored trim + lower-case of any non-empty id: a 40-hex row, a 16 to 63 hex prefix row) ----
+const FORTY = 'ab'.repeat(20);
+const PREFIX = 'cd'.repeat(10);
+const REFUSED = [FORTY, PREFIX];
+
+test('S1a Unblock of a row the rule refuses removes the old entry that equals it (trim + lower-case), whatever the case of the row, and leaves everyone else', () => {
+  for (const id of REFUSED) {
+    const d = decideBlock(ok(rec([id, PEER, OTHER])), id.toUpperCase(), false);
+    assert.equal(d.result, 'removed', id.length + ' hex');
+    assert.deepEqual(written(d).persons, [PEER, OTHER], id.length + ' hex');
+    assert.ok(carrySuppression(written(d), [REMOVED]), 'after the Unblock the record is carried again (removed list included)');
+  }
+});
+
+test('S1b Block of a row the rule refuses still writes nothing, and touches no entry', () => {
+  for (const id of REFUSED) {
+    const d = decideBlock(ok(rec([id, PEER])), id, true);
+    assert.equal(d.result, 'no-durable-id');
+    assert.equal('write' in d, false);
+  }
+});
+
+test('S1c Unblock of a refused row that matches no entry writes nothing', () => {
+  for (const id of REFUSED) {
+    const d = decideBlock(ok(rec([PEER, OTHER])), id.toUpperCase(), false);
+    assert.equal('write' in d, false);
+  }
+});
+
+test('S1d applyBlockSuppression end to end: Unblock of the 40-hex row clears its old entry and the record is carried; Block of the same row never opens the store', async () => {
+  const m = oneRecordStore(rec([FORTY, PEER]));
+  const un = await applyBlockSuppression(OWNER, FORTY.toUpperCase(), false, m.store);
+  assert.deepEqual([un.wrote, un.outcome], [true, 'removed']);
+  assert.deepEqual(m.current().persons, [PEER]);
+  assert.ok(carrySuppression(m.current(), [REMOVED]), 'S1e: the record is carried after the Unblock');
+  const opened = m.opened();
+  const bl = await applyBlockSuppression(OWNER, FORTY, true, m.store);
+  assert.deepEqual([bl.wrote, bl.outcome], [false, 'no-durable-id']);
+  assert.equal(m.opened(), opened, 'a Block of an id the rule refuses never opens the store');
+});
