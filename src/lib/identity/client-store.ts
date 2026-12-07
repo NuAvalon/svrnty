@@ -27,7 +27,7 @@ import { dropSender, parseTables, serializeTables } from '../trust/trust-line-re
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
-import { parseCarriedSuppression } from '../trust/suppression-carry';
+import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { admitContact } from '../trust/admit-contact';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
@@ -890,6 +890,17 @@ export async function exportSuppressionCarry(ownerFingerprint: string): Promise<
 export async function readSuppressionCarryStatus(ownerFingerprint: string): Promise<CarryStatus> {
   const record = await readSealed<SuppressionRecord>(ownerFingerprint, suppressionSettingKey(ownerFingerprint), SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
   return suppressionCarryStatus(record, await readRemovedList(ownerFingerprint));
+}
+
+/**
+ * How many entries in the owner's block list the sealed vault sets aside (an old entry that is not a person id) that match NO contact in the same backup, for the export screen to say so BEFORE the
+ * file is saved. The rows are the ones exportAll puts in the backup (getAllContacts), and the count is the carry's own splitter (suppression-carry.ts), so the notice and the file cannot disagree. An
+ * unreadable record counts 0 here: that case is the left-out notice's (readSuppressionCarryStatus), not this one's.
+ */
+export async function readRefusedBlockCount(ownerFingerprint: string): Promise<number> {
+  const record = await readSealed<SuppressionRecord>(ownerFingerprint, suppressionSettingKey(ownerFingerprint), SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
+  if (record.state !== 'ok') return 0;
+  return refusedPersonsWithoutRow(record.value, (await getAllContacts(ownerFingerprint)).map((c) => c.fingerprint));
 }
 
 /**
