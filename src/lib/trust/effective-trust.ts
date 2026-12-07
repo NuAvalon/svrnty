@@ -42,7 +42,43 @@ export function effectiveTrustedIn(ev: TrustEvidence | null | undefined, peer: u
   return ev.grants?.has(peer) === true && ev.outbound?.has(peer) === true && ev.issued?.has(peer) === true && ev.latched instanceof Set && ev.latched.has(peer) === false;
 }
 
+/**
+ * Is Trust OFFERED for this person on a screen? Only when the person is a canonical id, the owner holds a pass FROM them and has issued one TO them: the two facts that make them a mutual contact. The owner's grant is not
+ * part of it (the grant is what Trust makes) and neither is the latch: a blocked contact is hidden by its own check on the screens, and the tap and effectiveTrusted still refuse and still decide. This only chooses what a screen
+ * shows; it never says a person is trusted. Anything not loaded or not well formed answers false, so a locked, unread or unreadable mirror can only HIDE the option.
+ */
+export function trustOfferedIn(ev: TrustEvidence | null | undefined, peer: unknown): boolean {
+  if (!ev || typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
+  return ev.outbound instanceof Set && ev.issued instanceof Set && ev.outbound.has(peer) && ev.issued.has(peer);
+}
+
 const mirror = new Map<string, TrustEvidence>();
+
+/**
+ * A screen that offers Trust has to redraw when the mirror changes (it loads after an unlock, is dropped and reloaded on every write to the lists, and is cleared on lock). The notice says ONLY that
+ * something changed: it carries no owner, no person and no list, and a subscriber re-reads through trustOffered. It fires AFTER the mirror was set, deleted or cleared, never before and never between two
+ * steps of one change, and ONLY when what a reader can see changed: a successful load always, a delete or a clear only if something was there; a load that loses a race changes nothing and fires nothing.
+ * A subscriber must only note that a redraw is due (bump a counter): it must not start a load or write the mirror from inside a notice. Each subscriber runs in its own try/catch (one that throws stops neither the change nor the others), the loop is synchronous
+ * (no await), and it runs over a copy of the list, so a subscriber that subscribes or unsubscribes during a notice cannot break it. State of this module only: the decision readers above do not read it.
+ */
+const mirrorSubscribers: Array<{ fn: () => void }> = [];
+export function onTrustMirrorChange(fn: () => void): () => void {
+  const entry = { fn };
+  mirrorSubscribers.push(entry);
+  return () => {
+    const at = mirrorSubscribers.indexOf(entry);
+    if (at >= 0) mirrorSubscribers.splice(at, 1);
+  };
+}
+function notifyMirrorChanged(): void {
+  for (const entry of [...mirrorSubscribers]) {
+    try {
+      entry.fn();
+    } catch {
+      /* a subscriber's fault is its own */
+    }
+  }
+}
 /** Moved by every load start and every invalidate, per owner: a read that finishes under an older number is dropped. */
 const generation = new Map<string, number>();
 /** Moved by every clear (lock, logout, identity switch). A read that finishes under an older epoch is dropped. */
@@ -62,18 +98,27 @@ export function effectiveTrusted(owner: string, peer: unknown): boolean {
   return effectiveTrustedIn(mirror.get(k), peer);
 }
 
+/** Is Trust offered for this person right now, for a screen? Sync; never throws; false for anything not loaded (see trustOfferedIn). */
+export function trustOffered(owner: string, peer: unknown): boolean {
+  const k = ownerKey(owner);
+  if (!k) return false;
+  return trustOfferedIn(mirror.get(k), peer);
+}
+
 /** A write to the grants, the issued passes or the passes held changed the facts: read false until the next load. */
 export function invalidateTrustMirror(owner: string): void {
   const k = ownerKey(owner);
   if (!k) return;
   generation.set(k, (generation.get(k) ?? 0) + 1);
-  mirror.delete(k);
+  if (mirror.delete(k)) notifyMirrorChanged();
 }
 
 /** Forget every owner (the session-lock hook: lock, logout and identity switch). Anything still being read is dropped when it lands. */
 export function clearTrustMirror(): void {
   sessionEpoch++;
+  const held = mirror.size > 0;
   mirror.clear();
+  if (held) notifyMirrorChanged();
 }
 
 /** One list, strictly: an array of canonical ids with no repeat, else null (the source is then unreadable, never partly used). */
@@ -115,9 +160,10 @@ export async function loadTrustMirror(owner: string, readers: TrustEvidenceReade
   }
   if (epoch !== sessionEpoch || generation.get(k) !== gen) return false; // lost the race: not ours to publish or to clear
   if (!ev) {
-    mirror.delete(k);
+    if (mirror.delete(k)) notifyMirrorChanged();
     return false;
   }
   mirror.set(k, ev);
+  notifyMirrorChanged();
   return true;
 }

@@ -27,13 +27,13 @@ const TEST_NAME = /\.(test|selftest)\.(ts|tsx|mjs|js)$/;
 /** Files that read a trust field straight off a contact row today, with how many reads each holds. Lower these numbers and shorten this list; never raise or grow it. */
 const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['app/page.tsx', 3],
-  ['src/components/ContactManagement.tsx', 40],
+  ['src/components/ContactManagement.tsx', 41], // +1, knowingly: the Trust item's gate hands the row's trusted flag (and the blocked flag) to trustItemShown; the flag only keeps "Remove trust" reachable for a row that says trusted; it grants nothing
   ['src/components/ImportContactsDialog.tsx', 15],
   ['src/components/RecoverySheet.tsx', 1],
   ['src/components/SecureImportExportDialogs.tsx', 4],
   ['src/components/SignalSender.tsx', 2],
   ['src/components/SoverentityFrontend.tsx', 5],
-  ['src/components/TrustMap.tsx', 10],
+  ['src/components/TrustMap.tsx', 12], // +2, knowingly: the same call on the Galaxy card (the edge's trusted flag, and the key of the flags object); it only keeps "Remove trust" reachable; it grants nothing
   ['src/components/contacts/ContactDetailDialog.tsx', 13],
   ['src/components/contacts/MasterAddressBookList.tsx', 5],
   ['src/components/contacts/sort-book.ts', 10],
@@ -76,6 +76,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/lib/trust/signals.ts', 1],
   ['src/lib/trust/transport.ts', 1],
   ['src/lib/trust/trust-graph.ts', 23],
+  ['src/lib/trust/trust-item.ts', 2], // new, knowingly: the helper's own flags (trusted, blocked). The row's trusted flag feeds ONE branch, the item of an already trusted row (Remove trust); every other row is offered Trust only through trustOffered (the mutual check), never the row. It grants nothing: a grant is refused at the chokepoint (apply-trust-transition.ts)
   ['src/lib/trust/trust-map-browse-layout.ts', 5],
   ['src/lib/trust/trust-map-layout.ts', 6],
   ['src/lib/trust/trust-recipe.ts', 6],

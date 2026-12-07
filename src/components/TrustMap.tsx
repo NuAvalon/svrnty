@@ -68,6 +68,7 @@ import { MethodHistoryPanel } from '@/components/identity/MethodHistoryPanel';
 import {
   ownerHasVerified,
   TRUST_RECIPE_COPY,
+  type OwnerLocalVerify,
 } from '@/lib/trust/trust-recipe';
 import { ownerLocalBadge } from '@/lib/trust/grow-gate';
 import { StarEmber, VivreCaution } from '@/components/VivreBurn';
@@ -79,6 +80,9 @@ import {
   type MethodRevision,
 } from '@/components/identity/method-history';
 import { VerifySheet } from '@/components/verify/VerifySheet';
+import { VERIFY_ENTRY_COPY } from '@/components/verify/verify-copy';
+import { trustItemShown } from '@/lib/trust/trust-item';
+import { useTrustMirrorTick } from '@/lib/trust/use-trust-mirror-tick';
 import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { REFRESH_NOTE, refreshNoteAfter } from '@/components/trust-map-refresh-note';
 import type { PollOnceStatus } from '@/lib/sync/live-book-poll';
@@ -122,7 +126,7 @@ interface TrustMapProps {
     patch: { name?: string; email?: string; notes?: string; phones?: string[] }
   ) => void | Promise<void>;
   /** Owner-local verify (trust prereq). Private — not a badge. */
-  onOwnerVerify?: (edge: TrustEdge, method: 'in_person' | 'other_channel') => void | Promise<void>;
+  onOwnerVerify?: (edge: TrustEdge, method: OwnerLocalVerify['method']) => void | Promise<void>;
   /** CUR-1 — open revise/send flow for this peer as notify target */
   onSendMethodUpdate?: (edge: TrustEdge) => void;
   /** CUR-2 — owner method-revision log (local). Parent may refresh after restore. */
@@ -545,6 +549,8 @@ export function TrustMap({
   const [confirmKind, setConfirmKind] = useState<TrustActionKind | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  // Redraw when the trust mirror changes (the Trust item below reads it): the hook only bumps a counter.
+  useTrustMirrorTick();
   const [trustAfterVerify, setTrustAfterVerify] = useState(false);
   const verifiedForTrust = useRef(false);
   const [sampleBusy, setSampleBusy] = useState(false);
@@ -1537,7 +1543,19 @@ export function TrustMap({
                       closeMenu();
                     }}
                   />
-                  {!isPending(focusEdge) && onTrustToggle && (
+                  {!isPending(focusEdge) && onOwnerVerify && (
+                    <CardMenuItem
+                      testId="galaxy-verify"
+                      label={ownerHasVerified(focusEdge) ? VERIFY_ENTRY_COPY.verified : VERIFY_ENTRY_COPY.verify}
+                      onClick={() => {
+                        verifiedForTrust.current = false;
+                        setTrustAfterVerify(false);
+                        setVerifyOpen(true);
+                        closeMenu();
+                      }}
+                    />
+                  )}
+                  {!isPending(focusEdge) && onTrustToggle && trustItemShown(ownerFingerprint, focusEdge.peer_fingerprint, { trusted: !!focusEdge.trusted, blocked: !!focusEdge.blocked }) && (
                     <CardMenuItem
                       testId={focusEdge.trusted ? 'galaxy-trust-remove' : 'galaxy-trust'}
                       label={focusEdge.trusted ? 'Remove trust' : busy ? '…' : 'Trust'}
@@ -1785,6 +1803,7 @@ export function TrustMap({
         }}
         displayName={focusEdge?.peer_name || focusNode?.name || ''}
         fingerprint={focusEdge?.peer_fingerprint || ''}
+        beforeTrust={trustAfterVerify}
         onConfirm={async (method) => {
           if (!focusEdge || !onOwnerVerify) return;
           await onOwnerVerify(focusEdge, method);
