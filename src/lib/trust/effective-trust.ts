@@ -53,6 +53,31 @@ export function trustOfferedIn(ev: TrustEvidence | null | undefined, peer: unkno
 }
 
 const mirror = new Map<string, TrustEvidence>();
+
+/**
+ * A screen that offers Trust has to redraw when the mirror changes (it loads after an unlock, is dropped and reloaded on every write to the lists, and is cleared on lock). The notice says ONLY that
+ * something changed: it carries no owner, no person and no list, and a subscriber re-reads through trustOffered. It fires AFTER the mirror was set, deleted or cleared, never before and never between two
+ * steps of one change; a load that loses a race changes nothing and fires nothing. Each subscriber runs in its own try/catch (one that throws stops neither the change nor the others), the loop is synchronous
+ * (no await), and it runs over a copy of the list, so a subscriber that subscribes or unsubscribes during a notice cannot break it. State of this module only: the decision readers above do not read it.
+ */
+const mirrorSubscribers: Array<{ fn: () => void }> = [];
+export function onTrustMirrorChange(fn: () => void): () => void {
+  const entry = { fn };
+  mirrorSubscribers.push(entry);
+  return () => {
+    const at = mirrorSubscribers.indexOf(entry);
+    if (at >= 0) mirrorSubscribers.splice(at, 1);
+  };
+}
+function notifyMirrorChanged(): void {
+  for (const entry of [...mirrorSubscribers]) {
+    try {
+      entry.fn();
+    } catch {
+      /* a subscriber's fault is its own */
+    }
+  }
+}
 /** Moved by every load start and every invalidate, per owner: a read that finishes under an older number is dropped. */
 const generation = new Map<string, number>();
 /** Moved by every clear (lock, logout, identity switch). A read that finishes under an older epoch is dropped. */
@@ -85,12 +110,14 @@ export function invalidateTrustMirror(owner: string): void {
   if (!k) return;
   generation.set(k, (generation.get(k) ?? 0) + 1);
   mirror.delete(k);
+  notifyMirrorChanged();
 }
 
 /** Forget every owner (the session-lock hook: lock, logout and identity switch). Anything still being read is dropped when it lands. */
 export function clearTrustMirror(): void {
   sessionEpoch++;
   mirror.clear();
+  notifyMirrorChanged();
 }
 
 /** One list, strictly: an array of canonical ids with no repeat, else null (the source is then unreadable, never partly used). */
@@ -133,8 +160,10 @@ export async function loadTrustMirror(owner: string, readers: TrustEvidenceReade
   if (epoch !== sessionEpoch || generation.get(k) !== gen) return false; // lost the race: not ours to publish or to clear
   if (!ev) {
     mirror.delete(k);
+    notifyMirrorChanged();
     return false;
   }
   mirror.set(k, ev);
+  notifyMirrorChanged();
   return true;
 }
