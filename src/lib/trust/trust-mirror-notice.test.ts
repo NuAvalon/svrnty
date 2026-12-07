@@ -84,13 +84,14 @@ test('N4 a failed load drops what the mirror held and fires; a load that LOSES a
 
 test('N5 the notice carries NO data: the subscriber is called with no arguments', async () => {
   E.clearTrustMirror();
-  const argCounts: number[] = [];
+  const argCounts: number[] = []; // load, invalidate, load, clear: four changes
   const off = subscribe((...args) => { argCounts.push(args.length); });
   await E.loadTrustMirror(OWNER, readers([A], [A]));
   E.invalidateTrustMirror(OWNER);
+  await E.loadTrustMirror(OWNER, readers([A], [A]));
   E.clearTrustMirror();
   off();
-  assert.deepEqual(argCounts, [0, 0, 0]);
+  assert.deepEqual(argCounts, [0, 0, 0, 0]);
 });
 
 test('N6 a subscriber that throws stops neither the change nor the other subscribers', async () => {
@@ -108,18 +109,21 @@ test('N6 a subscriber that throws stops neither the change nor the other subscri
 
 test('N7 unsubscribe stops the calls and is safe to call twice', async () => {
   E.clearTrustMirror();
+  assert.equal(await E.loadTrustMirror(OWNER, readers([A], [A])), true);
   let n = 0;
   const off = subscribe(() => { n += 1; });
   E.invalidateTrustMirror(OWNER);
   assert.equal(n, 1);
   off();
   assert.doesNotThrow(() => off());
+  assert.equal(await E.loadTrustMirror(OWNER, readers([A], [A])), true);
   E.invalidateTrustMirror(OWNER);
   assert.equal(n, 1, 'no call after unsubscribe');
 });
 
-test('N8 the loop is synchronous and survives a subscriber that subscribes or unsubscribes during the notice', () => {
+test('N8 the loop is synchronous and survives a subscriber that subscribes or unsubscribes during the notice', async () => {
   E.clearTrustMirror();
+  assert.equal(await E.loadTrustMirror(OWNER, readers([A], [A])), true);
   const calls: string[] = [];
   let offB: () => void = () => undefined;
   const offA = subscribe(() => { calls.push('A'); offB(); const offC = subscribe(() => { calls.push('C'); }); offC(); });
@@ -127,6 +131,8 @@ test('N8 the loop is synchronous and survives a subscriber that subscribes or un
   E.clearTrustMirror();
   assert.deepEqual(calls, ['A', 'B'], 'synchronous: both ran before clearTrustMirror returned; the list was copied, so B still ran although A unsubscribed it');
   calls.length = 0;
+  assert.equal(await E.loadTrustMirror(OWNER, readers([A], [A])), true);
+  calls.length = 0; // the load itself fired a notice: count only the clear
   E.clearTrustMirror();
   assert.deepEqual(calls, ['A'], 'the next notice: B is gone, C was unsubscribed at once');
   offA();
@@ -137,4 +143,44 @@ test('N9 GUARD: the module still imports nothing, and the decision readers stay 
   assert.deepEqual([...text.matchAll(/^import\s[^;]*?from\s+'([^']+)'/gm)].map((m) => m[1]), [], 'effective-trust.ts imports nothing');
   const code = text.split('\n').filter((l) => !l.trim().startsWith('//') && !l.trim().startsWith('*') && !l.trim().startsWith('/*')).join('\n');
   for (const banned of ['await fetch', 'indexedDB', 'localStorage', 'Date.now', 'Math.random']) assert.ok(!code.includes(banned), `uses ${banned}`);
+  // the decision readers do not touch the subscriber list or the notice
+  for (const name of ['effectiveTrustedIn', 'trustOfferedIn']) {
+    const at = text.indexOf(`export function ${name}(`);
+    assert.ok(at >= 0, name);
+    const end = text.indexOf('\n}\n', at);
+    const body = text.slice(at, end);
+    assert.ok(!body.includes('mirrorSubscribers') && !body.includes('notifyMirrorChanged'), `${name} names the subscriber list or the notice`);
+  }
+});
+
+test('N10 the notice fires only when what a reader can see changed: an invalidate with nothing loaded, a FAILED load with nothing loaded, and a clear of an empty mirror fire nothing; a failed load over a loaded mirror still fires once', async () => {
+  E.clearTrustMirror();
+  let n = 0;
+  subscribe(() => { n += 1; });
+  E.invalidateTrustMirror(OWNER);
+  assert.equal(n, 0, 'invalidate with nothing loaded');
+  const failing: E.TrustEvidenceReaders = { ...readers([A], [A]), outbound: async () => { throw new Error('locked'); } };
+  assert.equal(await E.loadTrustMirror(OWNER, failing), false);
+  assert.equal(n, 0, 'a failed load with nothing loaded');
+  E.clearTrustMirror();
+  assert.equal(n, 0, 'a clear of an empty mirror');
+  assert.equal(await E.loadTrustMirror(OWNER, readers([A], [A])), true);
+  assert.equal(n, 1, 'a successful load always fires');
+  assert.equal(await E.loadTrustMirror(OWNER, failing), false);
+  assert.equal(n, 2, 'a failed load over a loaded mirror fires: the mirror was deleted');
+  E.clearTrustMirror();
+  assert.equal(n, 2, 'and that clear found it already empty');
+});
+
+test('N11 no loop: a subscriber that starts a load whenever the option is not offered, with readers that fail (a locked session), makes ONE load, not a stream of them', async () => {
+  E.clearTrustMirror();
+  const failing: E.TrustEvidenceReaders = { ...readers([A], [A]), outbound: async () => { throw new Error('locked'); } };
+  let loads = 0;
+  subscribe(() => {
+    if (!E.trustOffered(OWNER, A) && loads < 50) { loads += 1; void E.loadTrustMirror(OWNER, failing); }
+  });
+  loads += 1;
+  await E.loadTrustMirror(OWNER, failing); // the first load, started by the screen
+  await new Promise((res) => setTimeout(res, 20));
+  assert.equal(loads, 1, 'the failed load fired nothing (nothing was loaded), so nothing started another');
 });
