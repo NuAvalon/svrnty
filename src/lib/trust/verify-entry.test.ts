@@ -67,7 +67,7 @@ test('V5 WIRING (both mounts): the sheet is told it was opened from Trust exactl
   }
 });
 
-test('V6 the Trust item itself is unchanged by S-B: still opens the sheet with the trust follow-up when the owner has not verified (CM and TM)', () => {
+test('V6 the Trust item itself is unchanged by the Verify entry: still opens the sheet with the trust follow-up when the owner has not verified (CM and TM)', () => {
   const cm = strip(read(CM));
   const tm = strip(read(TM));
   assert.match(cm, /else if \(!verified\) \{\s*verifiedForTrust\.current = false;\s*setTrustAfterVerify\(true\);\s*setVerifyOpen\(true\);\s*\} else setConfirmKind\('trust'\);/);

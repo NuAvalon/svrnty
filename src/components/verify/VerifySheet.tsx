@@ -28,6 +28,7 @@ import {
   fingerprintsMatch,
 } from './fingerprint-from-scan';
 import { VERIFY_ENTRY_COPY, VERIFY_SHEET_COPY, boundVerifyName } from './verify-copy';
+import { confirmByTickEnabled, tickBoxEnabled } from './verify-gate';
 
 // The two ways in the sheet, and the two stamp values it writes: the scan is the optional proof ('in_person'); the box is the owner's own confirmation ('owner_confirmed').
 type Path = 'in_person' | 'other_channel';
@@ -128,7 +129,7 @@ export function VerifySheet({
     if (busy) return;
     if (method === 'in_person' && !scanMatched) return;
     if (method === 'owner_confirmed') {
-      if (!codeMatches) return;
+      if (!confirmByTickEnabled(grouped, codeMatches, false)) return;
     }
     setBusy(true);
     try {
@@ -293,6 +294,7 @@ export function VerifySheet({
                   type="checkbox"
                   data-testid="verify-code-matches"
                   checked={codeMatches}
+                  disabled={!tickBoxEnabled(grouped, busy)}
                   onChange={(e) => setCodeMatches(e.target.checked)}
                 />
                 {VERIFY_SHEET_COPY.checkedWithThem}
@@ -301,7 +303,7 @@ export function VerifySheet({
                 label: busy ? '…' : VERIFY_SHEET_COPY.confirmOther,
                 testId: 'verify-confirm',
                 primary: true,
-                disabled: !codeMatches || busy,
+                disabled: !confirmByTickEnabled(grouped, codeMatches, busy),
                 onClick: () => void confirm('owner_confirmed'),
               })}
             </div>

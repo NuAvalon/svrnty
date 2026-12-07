@@ -15,6 +15,8 @@ import {
   trustGrantRefused,
 } from '@/lib/trust/trust-recipe';
 import { VERIFY_SHEET_COPY } from '@/components/verify/verify-copy';
+import { codeIsShown, tickBoxEnabled, confirmByTickEnabled } from '@/components/verify/verify-gate';
+import { formatFingerprintForVerify } from '@/lib/trust/trust-recipe';
 
 const FP_A = 'a'.repeat(64);
 const FP_B = 'b'.repeat(64);
@@ -75,10 +77,13 @@ test('O6 WIRING (sheet): the other-channel path has NO paste box and writes owne
   assert.match(src, /type Method = 'in_person' \| 'owner_confirmed';/);
 });
 
-test('O7 WIRING (sheet): Confirm needs the box and nothing else; the box shows the owner\'s sentence', () => {
+test('O7 WIRING (sheet): Confirm and the box go through the one gate (a code shown, the tick, not busy); the box shows the owner\'s sentence', () => {
   const src = strip(read(SHEET));
-  assert.match(src, /if \(method === 'owner_confirmed'\) \{\s*if \(!codeMatches\) return;\s*\}/, 'the confirm function itself refuses without the box');
-  assert.match(src, /disabled: !codeMatches \|\| busy,\s*onClick: \(\) => void confirm\('owner_confirmed'\),/, 'the button is disabled without the box');
+  assert.match(src, /import \{ confirmByTickEnabled, tickBoxEnabled \} from '\.\/verify-gate';/);
+  assert.match(src, /if \(method === 'owner_confirmed'\) \{\s*if \(!confirmByTickEnabled\(grouped, codeMatches, false\)\) return;\s*\}/, 'the confirm function itself refuses without a code shown and the tick');
+  assert.match(src, /disabled: !confirmByTickEnabled\(grouped, codeMatches, busy\),\s*onClick: \(\) => void confirm\('owner_confirmed'\),/, 'the button is disabled without a code shown and the tick');
+  assert.match(src, /disabled=\{!tickBoxEnabled\(grouped, busy\)\}/, 'the box is disabled with no code shown');
+  assert.equal([...src.matchAll(/confirmByTickEnabled\(/g)].length, 2, 'two uses: the guard and the button');
   assert.match(src, /\{VERIFY_SHEET_COPY\.checkedWithThem\}/);
   assert.match(src, /data-testid="verify-code-matches"/);
 });
@@ -110,4 +115,29 @@ test('O10 WIRING (types): every place that carries the method follows the stamp 
     ['src/lib/contacts/metadata-patches.ts', /ownerVerifyHeldPatch\(fresh: ContactRecord, method: OwnerLocalVerify\['method'\]\)/],
   ] as const) assert.match(strip(read(f)), re, f);
   assert.match(strip(read('src/lib/trust/trust-recipe.ts')), /method: 'in_person' \| 'other_channel' \| 'owner_confirmed';/);
+});
+
+test('O11 "a code is shown" means non-blank text: empty, undefined, null and white space are not; the formatter\'s own output for them is not either', () => {
+  for (const v of ['', '   ', '\n\t ', formatFingerprintForVerify(''), formatFingerprintForVerify('   '), formatFingerprintForVerify(undefined as never), formatFingerprintForVerify(null as never)]) assert.equal(codeIsShown(v), false, JSON.stringify(v));
+  for (const v of [formatFingerprintForVerify(FP_A), 'zz', 'AB:CD']) assert.equal(codeIsShown(v), true, JSON.stringify(v));
+});
+
+test('O12 the gate: with no code shown the box AND Confirm are off whatever the tick says; with one, Confirm needs the tick and waits while busy', () => {
+  const shown = formatFingerprintForVerify(FP_A);
+  for (const grouped of ['', '   ']) {
+    for (const ticked of [false, true]) for (const busy of [false, true]) {
+      assert.equal(tickBoxEnabled(grouped, busy), false, `box, empty ${JSON.stringify(grouped)} ticked=${ticked} busy=${busy}`);
+      assert.equal(confirmByTickEnabled(grouped, ticked, busy), false, `confirm, empty ${JSON.stringify(grouped)} ticked=${ticked} busy=${busy}`);
+    }
+  }
+  assert.equal(tickBoxEnabled(shown, false), true, 'a code is shown: the owner can tick');
+  assert.equal(tickBoxEnabled(shown, true), false, 'busy: the box waits');
+  assert.equal(confirmByTickEnabled(shown, false, false), false, 'not ticked: Confirm is off');
+  assert.equal(confirmByTickEnabled(shown, true, false), true, 'a code shown and ticked: Confirm is on');
+  assert.equal(confirmByTickEnabled(shown, true, true), false, 'busy: Confirm waits');
+});
+
+test('O13 the gate file is pure: it imports nothing and its code names no store, no fetch, no await', () => {
+  const code = strip(read('src/components/verify/verify-gate.ts'));
+  assert.doesNotMatch(code, /\bimport\b|\bfetch\b|\bawait\b|\basync\b|indexedDB|localStorage|client-store/);
 });
