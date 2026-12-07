@@ -55,7 +55,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/lib/contacts/types.ts', 1],
   ['src/lib/headless/headless-store.ts', 2],
   ['src/lib/headless/join-grow-link.ts', 3],
-  ['src/lib/identity/client-store.ts', 47],
+  ['src/lib/identity/client-store.ts', 52], // +5, knowingly: revokeGrantsTheRecordContradicts compares a sealed grant with what the contact RECORD says (its whole job); it revokes, it never grants
   ['src/lib/lenses/lens-consume.ts', 4],
   ['src/lib/sync/allowed-sync.ts', 1],
   ['src/lib/sync/know-layer-sync.ts', 1],

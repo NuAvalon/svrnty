@@ -27,6 +27,7 @@ const CASES: Case[] = [
   { name: 'ContactUpdateRefused verify-before-trust', make: () => new ContactUpdateRefused('verify-before-trust', 'x'), expect: () => M.verifyBeforeTrust },
   { name: 'ContactUpdateRefused identity-immutable', make: () => new ContactUpdateRefused('identity-immutable', 'x'), expect: () => M.identityImmutable },
   { name: 'TrustRefusedError blocked', make: () => new TrustRefusedError(), expect: () => M.blocked },
+  { name: 'TrustRefusedError not-mutual', make: () => new TrustRefusedError('not-mutual'), expect: () => M.notMutual },
 ];
 
 test('A1 each real refusal class maps to its ledgered sentence, by code and reason, in each context', () => {
@@ -41,6 +42,8 @@ test('A2 the sentences are the ledger row 233 words', () => {
   assert.equal(M.identityImmutable, "Nothing was saved: a contact's fingerprint can't be changed. If they have a new key, add them as a new contact.");
   assert.equal(M.blocked, 'This contact is blocked. Unblock them before trusting them.');
   assert.equal(M.blocked, new TrustRefusedError().message, 'the blocked sentence is the one TrustRefusedError already carried');
+  assert.equal(M.notMutual, "Trust opens once you've both added each other.");
+  assert.equal(M.notMutual, new TrustRefusedError('not-mutual').message, 'one sentence for the refusal and its error');
   assert.equal(Object.values(M).length, new Set(Object.values(M)).size, 'no two refusals share a sentence');
 });
 
@@ -49,7 +52,7 @@ test('A3 a tampered card names the RISK on screen: the import context carries th
   assert.match(M.importBinding, WARNING);
   assert.match(contactRefusalMessage(new ContactRefused('binding', 'x'), 'import')!, WARNING, 'the refusal the store throws on import carries the warning');
   assert.match(contactFailureMessage(new ContactRefused('binding', 'x'), 'import'), WARNING, 'and so does what the screen shows');
-  for (const [name, text] of [['add', M.addBinding], ['update', M.updateBinding], ['verify-before-trust', M.verifyBeforeTrust], ['blocked', M.blocked], ['identity-immutable', M.identityImmutable]] as const) {
+  for (const [name, text] of [['add', M.addBinding], ['update', M.updateBinding], ['verify-before-trust', M.verifyBeforeTrust], ['blocked', M.blocked], ['not-mutual', M.notMutual], ['identity-immutable', M.identityImmutable]] as const) {
     assert.doesNotMatch(text, /signed/, `${name}: there is no signed card on this path, so a clause about one would be false`);
   }
   // the spec asserts the WARNING is on screen, not just a refusal: its pattern must accept R1 and must NOT accept a refusal without the warning
@@ -160,4 +163,11 @@ test('E5 the paste import shows R1 from the shared constant when it refuses the 
   const cm = read('components/ContactManagement.tsx');
   assert.equal((cm.match(/message: CONTACT_REFUSAL_MESSAGES\.importBinding/g) || []).length, 1);
   assert.doesNotMatch(cm, /could not be verified — its fingerprint/, 'the sentence lives in one place');
+});
+
+test('A-not-mutual the refusal for a contact who is not mutual says what opens Trust and NOTHING about the other person (neither side may learn the other\'s state from it)', () => {
+  assert.match(M.notMutual, /both added each other/);
+  assert.doesNotMatch(M.notMutual, /\b(they|them|their|he|she|hasn't|has not|haven't|never|yet)\b/i, 'no sentence about the other person\'s side');
+  assert.equal(contactRefusalMessage({ code: 'trust-refused', reason: 'not-mutual' }), M.notMutual, 'by code and reason, not by instance');
+  assert.equal(contactRefusalMessage({ code: 'trust-refused', reason: 'something-else' }), null, 'an unknown reason has no sentence (the caller\'s own fixed sentence is used)');
 });

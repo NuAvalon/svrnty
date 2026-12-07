@@ -5,6 +5,7 @@
 // C2 / Invariant-1: the ONE crypto import this storage layer takes —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact.
 import { fingerprintMatchesKey } from './fingerprint';
+import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -97,10 +98,39 @@ const _sessionLockHooks: Array<() => void> = [];
 export function onSessionLock(fn: () => void): void {
   _sessionLockHooks.push(fn);
 }
+// Moved by EVERY lock and EVERY identity switch. An unlock/switch notice is stamped with it when it is fired and DROPPED if it has moved by the time the notice would be
+// delivered: a notice that was already on its way when the owner changed must not load the owner who is no longer active.
+let _notifyEpoch = 0;
 function fireSessionLockHooks(): void {
+  _notifyEpoch += 1;
   for (const h of _sessionLockHooks) {
     try { h(); } catch { /* a hook must never block the lock/switch */ }
   }
+}
+
+// The other half: told which owner is now active after an UNLOCK, or after an identity switch while the session is unlocked. The trust mirror registers here to load
+// itself (nothing else loaded it, so every reader read "untrusted"). Same inward registration as onSessionLock, so this file imports no feature module.
+// Fired AFTER the key is set and never awaited: a hook that throws, rejects or never answers can neither fail nor delay an unlock, and the hooks after it still run.
+const _sessionUnlockHooks: Array<(owner: string | null) => unknown> = [];
+export function onSessionUnlock(fn: (owner: string | null) => unknown): void {
+  _sessionUnlockHooks.push(fn);
+}
+function fireSessionUnlockHooks(ownerFp?: string | null): void {
+  const epoch = _notifyEpoch;
+  void (async () => {
+    let owner: string | null = ownerFp ?? null;
+    if (owner === null) {
+      try { owner = await getActiveFingerprint(); } catch { owner = null; }
+    }
+    // A lock or a switch came in while this notice was reading who is active: it is stale, and delivering it would load an owner who is no longer the active one.
+    if (epoch !== _notifyEpoch || !_sessionKey) return;
+    for (const h of _sessionUnlockHooks) {
+      try {
+        const r = h(owner);
+        if (r && typeof (r as { then?: unknown }).then === 'function') (r as Promise<unknown>).then(undefined, () => { /* a rejecting hook is ignored */ });
+      } catch { /* a hook must never block the unlock/switch */ }
+    }
+  })();
 }
 
 // The facts "trusted" is decided from live in three owner-sealed lists: the owner's grants, the passes held FROM people, the passes ISSUED to people. The in-memory mirror that
@@ -228,6 +258,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // Complete a Block whose record write did not finish, and latch every person the record or the removed list names that has no latch yet (a crash between a restore and its
   // rebuild leaves exactly that). Best-effort, never throws into unlock.
   await repairBlocksOnUnlock();
+  // Last of all, once the key is set and every unlock step has run: tell the registered holders (the trust mirror) which owner is now active. Not awaited.
+  fireSessionUnlockHooks();
 }
 
 /**
@@ -659,7 +691,11 @@ export async function setActiveFingerprint(fingerprint: string): Promise<void> {
   // prior identity's session-scoped keys (the notes-store _notesKey) FIRST so B never inherits A's loaded
   // key and reads A's plaintext. This is the TRUE switch chokepoint (lockSession alone misses restore + import).
   fireSessionLockHooks();
+  const epoch = _notifyEpoch;
   await txPut('settings', { key: 'active_fingerprint', value: fingerprint });
+  // A switch while unlocked has no unlock of its own: the new owner's holders load now, but only if no later lock or switch came in while this one was writing.
+  // Locked: nothing to load, the next unlock does it.
+  if (_sessionKey && epoch === _notifyEpoch) fireSessionUnlockHooks(fingerprint);
 }
 
 // ── Piece-2 mutual-block: durable owner-local SUPPRESSION record (§F2/§F3, spec KB#92246) ──────────
@@ -887,9 +923,21 @@ export function dropRemovedForOwner(ownerFingerprint: string, durableId: string)
 // DARK: nothing here sends a request. `blockLatchPortsFor` is the ONE place a screen gets the latch from. It writes the same LOCAL latch createBeaconWire writes while the wire is OFF
 // (beacon-wire.ts, removeAtTap). When the beacon client gets its first importer, THIS is what moves to wire.client.removeAtTap (a go-live gate), so Block and Remove also withdraw.
 
-/** What a Block / Remove screen needs: the pair id of a contact (the unlocked session), this owner's latch, and the drop of that person's outbound pass (the LAST step of a Block or Remove). */
+/**
+ * The LAST step of a Block or Remove: the person's outbound pass AND the owner's sealed grant of trust are both taken away. Each is attempted whatever the other did, so one storage fault
+ * never leaves the other behind; a failure of either is reported (the Block or Remove is then told it did not finish, and the unlock sweeps complete both). The grant has to go with the
+ * ending: a latch can be cleared later, and a grant left behind would then make the person read trusted again without anyone deciding.
+ */
+async function dropPersonsPassAndTrust(ownerFingerprint: string, durableId: string): Promise<void> {
+  let failure: unknown;
+  try { await deleteOutboundGatePass(ownerFingerprint, durableId); } catch (e) { failure = e; }
+  try { await revokeTrust(ownerFingerprint, durableId); } catch (e) { failure = failure ?? e; }
+  if (failure !== undefined) throw failure;
+}
+
+/** What a Block / Remove screen needs: the pair id of a contact (the unlocked session), this owner's latch, and the drop of that person's outbound pass and sealed grant of trust (the LAST step of a Block or Remove). */
 export function blockLatchPortsFor(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; latch: LatchPort; dropOutbound: (durableId: string) => Promise<void> } {
-  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch, dropOutbound: (durableId) => deleteOutboundGatePass(ownerFingerprint, durableId) };
+  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch, dropOutbound: (durableId) => dropPersonsPassAndTrust(ownerFingerprint, durableId) };
 }
 
 /**
@@ -972,6 +1020,10 @@ async function repairBlocksOnUnlock(): Promise<void> {
       console.info(`[beacon-latch] unlock repair: record ${record}; latches ${latches.outcome} (${latches.latched} set, ${latches.failed} failed)`);
       const outbound = await dropLatchedOutboundForOwner(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
       console.info(`[beacon-latch] unlock repair: outbound passes ${outbound.outcome} (${outbound.dropped} dropped)`);
+      const grants = await revokeLatchedTrustForOwner(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
+      console.info(`[beacon-latch] unlock repair: trust grants ${grants.outcome} (${grants.dropped} dropped)`);
+      const contradicted = await revokeGrantsTheRecordContradicts(owner).catch(() => ({ outcome: 'error' as const, dropped: 0 }));
+      console.info(`[beacon-latch] unlock repair: trust grants against records ${contradicted.outcome} (${contradicted.dropped} dropped)`);
     } catch {
       console.warn('[beacon-latch] unlock repair did not finish; the device stays as private as it was');
     }
@@ -1735,6 +1787,59 @@ export async function dropLatchedOutboundForOwner(ownerFingerprint: string): Pro
     if (held.state === 'unreadable') return { result: report('unreadable') };
     if (held.state !== 'ok') return { result: report('nothing-to-drop') };
     const { kept, dropped } = withoutLatched(held.value, latched);
+    return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
+  });
+}
+
+/**
+ * The UNLOCK SWEEP for trust: take away the sealed grant of every person the stored records latch (the same set, by the same rule, as the outbound sweep above), in one update. It completes a
+ * Block or Remove whose revoke failed. An UNKNOWN latch set revokes NOTHING (reported as such): it is never read as "everyone" and never as "nobody". An unreadable grants record is
+ * reported and never written over (it already reads as no grants at all). Counts only, never an id.
+ */
+export async function revokeLatchedTrustForOwner(ownerFingerprint: string): Promise<OutboundSweepReport> {
+  requireUnlockedBook();
+  const latched = await latchedPeersForRestore(ownerFingerprint, undefined);
+  if (latched === null) return { outcome: 'unknown', dropped: 0 };
+  const report = (outcome: OutboundSweepReport['outcome'], dropped = 0): OutboundSweepReport => ({ outcome, dropped });
+  if (latched.size === 0) return report('nothing-to-drop');
+  return updateTrustGrants(ownerFingerprint)<OutboundSweepReport>((held) => {
+    if (held.state === 'unreadable') return { result: report('unreadable') };
+    if (held.state !== 'ok') return { result: report('nothing-to-drop') };
+    const kept = held.value.filter((g) => !latched.has(g));
+    const dropped = held.value.length - kept.length;
+    return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
+  });
+}
+
+/**
+ * The unlock sweep for a Trust tap that failed half-way. The tap makes the owner's sealed grant BEFORE it writes the contact record; if a lock or a fault lands between the two, the roll-back
+ * cannot undo the grant (a locked store refuses the revoke), and a grant is left behind a contact whose record says not trusted. This takes such grants away, on POSITIVE evidence only: a
+ * contact record that can be read and says not trusted (no trusted flag, and a level that is neither trusted nor verified). A record that cannot be read, or no record at all, revokes
+ * NOTHING (an unreadable book is reported as unknown, never read as "nobody is trusted"); an unreadable grants record is reported and never written over. The record reader is injectable
+ * for the tests. Counts only, never an id.
+ */
+export async function revokeGrantsTheRecordContradicts(
+  ownerFingerprint: string,
+  readContacts: () => Promise<unknown[]> = () => getAllContacts(ownerFingerprint),
+): Promise<OutboundSweepReport> {
+  requireUnlockedBook();
+  const report = (outcome: OutboundSweepReport['outcome'], dropped = 0): OutboundSweepReport => ({ outcome, dropped });
+  let rows: unknown[];
+  try { rows = await readContacts(); } catch { return report('unknown'); }
+  const contradicted = new Set<string>();
+  for (const row of rows) {
+    const c = (row ?? {}) as { fingerprint?: unknown; trusted?: unknown; trust_level?: unknown };
+    const fp = canonicalPersonId(c.fingerprint) ?? '';
+    if (!CANONICAL_PEER_ID.test(fp)) continue;
+    const saysTrusted = c.trusted === true || c.trust_level === 'trusted' || c.trust_level === 'verified';
+    if (!saysTrusted) contradicted.add(fp);
+  }
+  if (contradicted.size === 0) return report('nothing-to-drop');
+  return updateTrustGrants(ownerFingerprint)<OutboundSweepReport>((held) => {
+    if (held.state === 'unreadable') return { result: report('unreadable') };
+    if (held.state !== 'ok') return { result: report('nothing-to-drop') };
+    const kept = held.value.filter((g) => !contradicted.has(g));
+    const dropped = held.value.length - kept.length;
     return dropped === 0 ? { result: report('nothing-to-drop') } : { write: kept, result: report('dropped', dropped) };
   });
 }

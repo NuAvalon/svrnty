@@ -175,12 +175,15 @@ test('S8 the frozen refusal sentence is exactly the reviewed text (169 character
   assert.match(codeOnly(store), /return r\.state === 'ok' \? \[\.\.\.r\.value\.persons\] : r\.state === 'absent' \? \[\] : null;/, 'absent is no persons; unreadable is null (the same three-way read as the export look)');
 });
 
-test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and Remove both get it from the same port and no screen or helper builds its own: the port deletes through deleteOutboundGatePass for THIS owner; both helpers spread the ports; the Remove helper hands the result back; the Block helper still reports finished from the result', () => {
+test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and Remove both get it from the same port and no screen or helper builds its own: the port drops the pass AND the sealed grant through dropPersonsPassAndTrust for THIS owner; both helpers spread the ports; the Remove helper hands the result back; the Block helper still reports finished from the result', () => {
   const store = codeOnly(read('src/lib/identity/client-store.ts'));
   const a = store.indexOf('export function blockLatchPortsFor(');
   const ports = store.slice(a, store.indexOf('\n}\n', a));
   assert.match(ports, /dropOutbound: \(durableId: string\) => Promise<void>/, 'the return type names the port');
-  assert.match(ports, /dropOutbound: \(\w+\) => deleteOutboundGatePass\(ownerFingerprint, \w+\)/, 'and it deletes through the store function for THIS owner');
+  assert.match(ports, /dropOutbound: \(\w+\) => dropPersonsPassAndTrust\(ownerFingerprint, \w+\)/, 'and it drops through the one store function for THIS owner');
+  const dropFn = store.slice(store.indexOf('async function dropPersonsPassAndTrust('), store.indexOf('async function dropPersonsPassAndTrust(') + 600);
+  assert.match(dropFn, /deleteOutboundGatePass\(ownerFingerprint, durableId\)/, 'that function deletes the pass through the store function for THIS owner');
+  assert.match(dropFn, /revokeTrust\(ownerFingerprint, durableId\)/, 'and takes the sealed grant of THIS owner away with it');
   const wiring = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
   const rem = wiring.slice(wiring.indexOf('export function removeContactWithLatch('), wiring.indexOf('export async function setContactBlocked('));
   assert.match(rem, /\.\.\.blockLatchPortsFor\(ownerFingerprint\)/, 'Remove takes the ports');
