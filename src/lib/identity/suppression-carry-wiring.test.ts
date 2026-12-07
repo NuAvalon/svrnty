@@ -161,16 +161,39 @@ test('W12 the export screen\'s look is the sealed read: it tells absent from unr
   assert.match(body, /readSealed<SuppressionRecord>\(ownerFingerprint, suppressionSettingKey\(ownerFingerprint\), SUPPRESSION_RECORD_ID, \(x\) => \(isSuppressionRecord\(x\) \? x : null\)\);/, 'the record is read as ok / absent / unreadable, not through the null-for-everything getter');
   assert.match(body, /return suppressionCarryStatus\(record, await readRemovedList\(ownerFingerprint\)\);/);
   const d = codeOnly(dialog);
-  assert.match(d, /\.then\(async \(m\) => \{ await m\.repairSuppressionRecord\(fingerprint\)\.catch\(\(\) => undefined\); return m\.readSuppressionCarryStatus\(fingerprint\); \}\)\s*\.then\(\(r\) => \{ if \(!cancelled\) setSuppressionLeftOut\(r === 'left-out'\); \}\)\s*\.catch\(\(\) => \{ if \(!cancelled\) setSuppressionLeftOut\(true\); \}\);/, 'the same repair the export runs, THEN the sealed look; only left-out shows the notice; a failed look is doubt and shows it');
+  assert.match(d, /\.then\(async \(m\) => \{ await m\.repairSuppressionRecord\(fingerprint\)\.catch\(\(\) => undefined\); return Promise\.all\(\[m\.readSuppressionCarryStatus\(fingerprint\), m\.readRefusedBlockCount\(fingerprint\)\]\); \}\)\s*\.then\(\(\[r, refused\]\) => \{ if \(!cancelled\) \{ setSuppressionLeftOut\(r === 'left-out'\); setRefusedBlocks\(r === 'carried' \? refused : 0\); \} \}\)\s*\.catch\(\(\) => \{ if \(!cancelled\) setSuppressionLeftOut\(true\); \}\);/, 'the same repair the export runs, THEN the two sealed looks (status and count); only left-out shows the left-out notice; a failed look is doubt and shows it');
   assert.match(d, /\{suppressionLeftOut && \(\s*<Alert data-testid="suppression-left-out-notice"/);
-  assert.match(d, /setSuppressionLeftOut\(false\);\s*\};/, 'closing the dialog resets it');
+  assert.match(d, /setSuppressionLeftOut\(false\);\s*setRefusedBlocks\(0\);\s*\};/, 'closing the dialog resets both');
 });
 
 test('W13 the notice does not block the export: handleExport never reads the flag', () => {
   const a = dialog.indexOf('const handleExport = async');
   const b = dialog.indexOf('\n  };\n', a);
   assert.ok(a > 0 && b > a);
-  assert.doesNotMatch(dialog.slice(a, b), /suppressionLeftOut/);
+  assert.doesNotMatch(dialog.slice(a, b), /suppressionLeftOut|refusedBlocks/);
+});
+
+test('W12b the count of set-aside blocks is read from the sealed record and the backup rows by the carry module\'s own function, and writes nothing', () => {
+  const body = fnBody('export async function readRefusedBlockCount(');
+  assert.match(body, /readSealed<SuppressionRecord>\(ownerFingerprint, suppressionSettingKey\(ownerFingerprint\), SUPPRESSION_RECORD_ID, \(x\) => \(isSuppressionRecord\(x\) \? x : null\)\);/, 'the record is read as ok / absent / unreadable');
+  assert.match(body, /if \(record\.state !== 'ok'\) return 0;/, 'an unreadable record is the left-out notice\'s case, not this count\'s');
+  assert.match(body, /const rows = await getAllContacts\(ownerFingerprint\);/, 'the same rows exportAll puts in the backup');
+  assert.match(body, /const pk = \(c\.public_key \|\| ''\)\.trim\(\);\s*let covers = false;\s*try \{ covers = pk !== '' && await fingerprintMatchesKey\(c\.fingerprint, pk, \{ kem_public_key: c\.pq_kem_public_key, sig_public_key: c\.pq_sig_public_key \}\); \} catch \{ covers = false; \}[^\n]*\n\s*if \(covers\) covering\.push\(c\.fingerprint\);/, 'only a row the restore will accept covers an entry; a check that THROWS is "does not cover", never "covers"');
+  assert.match(fnBody('export async function addContact('), /fingerprintMatchesKey\(contact\.fingerprint, pk, \{\s*kem_public_key: contact\.pq_kem_public_key,\s*sig_public_key: contact\.pq_sig_public_key,\s*\}\)/, 'the same function with the same two key arguments as the restore\'s own addContact')
+  assert.match(body, /return refusedPersonsWithoutRow\(record\.value, covering\);/, 'the carry module\'s own count');
+  assert.doesNotMatch(body, /txPut|txDelete|updateSuppression|setSuppressionRecord|repair/, 'the look writes nothing');
+  assert.equal([...codeOnly(dialog).matchAll(/readRefusedBlockCount\(/g)].length, 1, 'the dialog calls it once, in the look');
+  assert.match(codeOnly(dialog), /\{refusedBlocks > 0 && \(\s*<Alert data-testid="refused-blocks-notice"/);
+});
+
+test('W15 the set-aside notice is the reviewed copy, byte for byte (n = 1 and n >= 2), and says nothing about WHY the block could not be added', () => {
+  assert.ok(dialog.includes(`"One block couldn't be added to this backup. "`));
+  assert.ok(dialog.includes('`${n} blocks couldn\'t be added to this backup. `'));
+  assert.ok(dialog.includes(`"If you restore from this backup, that person won't be blocked on the restored device; "`));
+  assert.ok(dialog.includes(`"If you restore from this backup, those people won't be blocked on the restored device; "`));
+  assert.ok(dialog.includes(`"if they contact you again, you can block them then."`));
+  const fn = dialog.slice(dialog.indexOf('export function refusedBlocksNotice('), dialog.indexOf('export interface VaultExportDialogProps'));
+  assert.doesNotMatch(fn.replace(/\/\/.*$/gm, ''), /no longer in your contacts|someone|contacts/i, 'the words give no cause: the entry may have no contact, or a contact that will not restore');
 });
 
 test('W14 the left-out notice is the reviewed sentence, byte for byte: ASCII, 269 characters, pinned by hash', () => {

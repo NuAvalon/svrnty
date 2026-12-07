@@ -109,10 +109,11 @@ test('C10 two spellings of one person become ONE carried entry (de-duplicated, f
   assert.deepEqual(c?.persons, [PEER, OTHER]);
 });
 
-test('C11 the carry does not loosen: an entry the rule refuses is NOT turned into an id; the record is still left out (piece 3 decides what changes this)', () => {
-  assert.equal(carrySuppression(rec([PEER, 'ab'.repeat(20)]), [REMOVED]), undefined);
-  assert.equal(carrySuppression(rec([PEER, PEER.slice(1)]), []), undefined);
-  assert.equal(carrySuppression(rec([PEER, `${PEER.slice(0, 63)}g`]), []), undefined, 'a non-hex character is never dropped to make an id');
+test('C11 the carry does not guess: an entry the rule refuses is NOT turned into an id; it is set aside whole and the rest of the record is carried (part B of the block-list carry)', () => {
+  assert.deepEqual(carrySuppression(rec([PEER, 'ab'.repeat(20)]), [REMOVED])?.persons, [PEER]);
+  assert.deepEqual(carrySuppression(rec([PEER, PEER.slice(1)]), [])?.persons, [PEER]);
+  assert.deepEqual(carrySuppression(rec([PEER, `${PEER.slice(0, 63)}g`]), [])?.persons, [PEER], 'a non-hex character is never dropped to make an id: the entry is set aside, not repaired');
+  assert.deepEqual(carrySuppression(rec([PEER, 'ab'.repeat(20)]), [REMOVED])?.removed, [REMOVED], 'the removed list goes with it');
 });
 
 test('C12 the export status and the vault payload agree on a colon-form record: carried, not left-out', () => {
@@ -121,11 +122,11 @@ test('C12 the export status and the vault payload agree on a colon-form record: 
   assert.deepEqual(suppressionToCarry(rec([COLONS_LOWER]), removed)?.persons, [PEER]);
 });
 
-test('C12b the left-out triggers stay: an unreadable record, a Remove with no record, and an entry the rule refuses', () => {
+test('C12b the left-out triggers stay: an unreadable record and a Remove with no record; an entry the rule refuses no longer leaves the record out', () => {
   const removed: SealedRead<string[]> = { state: 'ok', value: [REMOVED] };
   assert.equal(suppressionCarryStatus({ state: 'unreadable' }, removed), 'left-out');
   assert.equal(suppressionCarryStatus({ state: 'absent' }, removed), 'left-out');
-  assert.equal(suppressionCarryStatus(ok(rec(['ab'.repeat(20)])), removed), 'left-out');
+  assert.equal(suppressionCarryStatus(ok(rec(['ab'.repeat(20)])), removed), 'carried', 'the refused entry is set aside; the owner is told about it by its own count, not by the left-out notice');
 });
 
 // ---- the unlock repair is the other writer of the record: with a colon-form entry already stored it adds the canonical id beside it, and the carry still ends with ONE entry ----
