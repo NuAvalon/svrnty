@@ -42,6 +42,16 @@ export function effectiveTrustedIn(ev: TrustEvidence | null | undefined, peer: u
   return ev.grants?.has(peer) === true && ev.outbound?.has(peer) === true && ev.issued?.has(peer) === true && ev.latched instanceof Set && ev.latched.has(peer) === false;
 }
 
+/**
+ * Is Trust OFFERED for this person on a screen? Only when the person is a canonical id, the owner holds a pass FROM them and has issued one TO them: the two facts that make them a mutual contact. The owner's grant is not
+ * part of it (the grant is what Trust makes) and neither is the latch: a blocked contact is hidden by its own check on the screens, and the tap and effectiveTrusted still refuse and still decide. This only chooses what a screen
+ * shows; it never says a person is trusted. Anything not loaded or not well formed answers false, so a locked, unread or unreadable mirror can only HIDE the option.
+ */
+export function trustOfferedIn(ev: TrustEvidence | null | undefined, peer: unknown): boolean {
+  if (!ev || typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
+  return ev.outbound instanceof Set && ev.issued instanceof Set && ev.outbound.has(peer) && ev.issued.has(peer);
+}
+
 const mirror = new Map<string, TrustEvidence>();
 /** Moved by every load start and every invalidate, per owner: a read that finishes under an older number is dropped. */
 const generation = new Map<string, number>();
@@ -60,6 +70,13 @@ export function effectiveTrusted(owner: string, peer: unknown): boolean {
   const k = ownerKey(owner);
   if (!k) return false;
   return effectiveTrustedIn(mirror.get(k), peer);
+}
+
+/** Is Trust offered for this person right now, for a screen? Sync; never throws; false for anything not loaded (see trustOfferedIn). */
+export function trustOffered(owner: string, peer: unknown): boolean {
+  const k = ownerKey(owner);
+  if (!k) return false;
+  return trustOfferedIn(mirror.get(k), peer);
 }
 
 /** A write to the grants, the issued passes or the passes held changed the facts: read false until the next load. */
