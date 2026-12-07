@@ -26,7 +26,8 @@
  * mirrors know-layer-sync.ts's KnowOverlayStore pattern.
  */
 import { updateSuppressionRecord } from '@/lib/identity/client-store';
-import { suppressPerson, unsuppressPerson, type SuppressionRecord } from '@/lib/trust/suppression';
+import { canonicalPersonId } from '@/lib/trust/person-id';
+import { suppressPerson, type SuppressionRecord } from '@/lib/trust/suppression';
 import type { Decision, SealedRead, Update } from '@/lib/trust/suppression-restore';
 
 /**
@@ -72,13 +73,26 @@ export interface BlockSuppressionResult {
 export function decideBlock(held: SealedRead<SuppressionRecord>, id: string, blocked: boolean): Decision<SuppressionRecord, BlockSuppressionOutcome> {
   if (held.state !== 'ok') return { result: 'skipped-fail-closed' };
   const rec = held.value;
-  if (blocked) {
-    const next = suppressPerson(rec, id); // returns the SAME ref if already present (idempotent)
-    return next === rec ? { result: 'already' } : { write: next, result: 'added' };
+  // One person = one id: the record names a person by the canonical id (person-id.ts), whatever spelling the contact row carries, or the strict carry parser refuses the entry and the whole
+  // record is left out of the sealed vault. An id the rule refuses is not a person: nothing is written.
+  const person = canonicalPersonId(id);
+  if (person === null) {
+    if (blocked) return { result: 'no-durable-id' };
+    // An Unblock is the owner's own act on that row, and the build that wrote the entry stored ANY non-empty id (trim + lower-case: a 40-hex row, a short prefix row): remove what equals it by that old
+    // comparison, so the row's entry can still be cleared and the backup carries again. Nothing is written when no entry equals it.
+    const old = id.trim().toLowerCase();
+    if (!old) return { result: 'no-durable-id' };
+    const kept = rec.persons.filter((p) => p.trim().toLowerCase() !== old);
+    return kept.length === rec.persons.length ? { result: 'no-durable-id' } : { write: { ...rec, persons: kept }, result: 'removed' };
   }
-  // unblock: remove the person-entry. unsuppressPerson always returns a NEW object, so compare persons.length (it only ever removes) to skip a redundant write.
-  const next = unsuppressPerson(rec, id);
-  return next.persons.length === rec.persons.length ? { result: 'already' } : { write: next, result: 'removed' };
+  // Every stored entry that spells the same person (an older Block wrote the row's own spelling), so a Block replaces it and an Unblock removes it.
+  const others = rec.persons.filter((p) => canonicalPersonId(p) !== person);
+  if (blocked) {
+    if (others.length === rec.persons.length - 1 && rec.persons.includes(person)) return { result: 'already' }; // exactly the canonical entry, nothing else spelling this person
+    return { write: suppressPerson({ ...rec, persons: others }, person), result: 'added' };
+  }
+  // unblock: remove every entry that names this person; nothing written when there was none.
+  return others.length === rec.persons.length ? { result: 'already' } : { write: { ...rec, persons: others }, result: 'removed' };
 }
 
 export async function applyBlockSuppression(
@@ -88,7 +102,7 @@ export async function applyBlockSuppression(
   store: SuppressionStoreSeam = defaultStore,
 ): Promise<BlockSuppressionResult> {
   const id = (peerDurableId ?? '').trim();
-  if (!id) return { wrote: false, outcome: 'no-durable-id' };
+  if (!id || (blocked && canonicalPersonId(id) === null)) return { wrote: false, outcome: 'no-durable-id' };
 
   try {
     const outcome = await store.updateSuppression(ownerFingerprint)<BlockSuppressionOutcome>((held) => decideBlock(held, id, blocked));

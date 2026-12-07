@@ -408,11 +408,10 @@ test('M25 a PREFIX claim (16 to 63 hex, which addContact accepts) is not a perso
   }
 });
 
-test('M26 KNOWN GAP, older than this stack and dark (its reader is unwired): the suppression record names a separator-form row AS TYPED, not by its canonical id. This test pins today\'s outcome so it goes RED when the task that makes addContact store the canonical form lands', () => {
+test('M26 the suppression record names a separator-form row by its CANONICAL id (Block writes the id person-id.ts gives; the gap this pin once held open is closed)', () => {
   const colons = PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
   const d = decideBlock({ state: 'ok', value: emptySuppression() } as never, colons, true);
   assert.equal(d.result, 'added');
   const persons = (d as { write: { persons: string[] } }).write.persons;
-  assert.deepEqual(persons, [colons.toLowerCase()], 'today: lower-cased and trimmed, separators kept');
-  assert.notDeepEqual(persons, [PEER], 'NOT the canonical id: when this fails the gap is closed; update the test and say so in the PR');
+  assert.deepEqual(persons, [PEER], 'the canonical id, not the row as typed');
 });
