@@ -7,6 +7,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { ContactRecord } from '../identity/client-store';
 import { toContactBookJson, toSafeExportContact } from './book-export';
 
@@ -21,7 +23,6 @@ const ALLOWED_KEYS = new Set([
   'public_key',
   'pq_sig_public_key',
   'pq_kem_public_key',
-  'trust_level',
   'added_at',
 ]);
 
@@ -116,7 +117,7 @@ test('no over-strip: every safe identity field survives the projection', () => {
   assert.deepEqual(missing, [], 'OVER-STRIP: safe identity field(s) dropped from export: ' + missing.join(', '));
 
   const safe = toSafeExportContact(FULL_RECORD);
-  assert.equal(safe.trust_level, 'trusted', 'trust_level must survive (enum value, not a sentinel)');
+  assert.equal('trust_level' in safe, false, 'no trust label leaves in the book file: nothing reads it back');
   assert.equal(safe.name, 'SAFE_name');
   assert.equal(safe.fingerprint, 'SAFE_fingerprint');
 });
@@ -134,4 +135,18 @@ test('optional public keys omitted cleanly when absent (no undefined noise / no 
   const safe = toSafeExportContact(minimal);
   assert.ok(!('pq_sig_public_key' in safe), 'absent pq_sig must be omitted, not undefined');
   assert.ok(!('pq_kem_public_key' in safe), 'absent pq_kem must be omitted, not undefined');
+});
+
+test('B5 the .json book file carries no trust label, whatever the contact\'s level: the key is absent and no trust word is in the text', () => {
+  for (const level of ['trusted', 'verified', 'unverified', 'known']) {
+    const json = toContactBookJson([{ ...FULL_RECORD, trust_level: level }], EXPORTED_AT);
+    assert.equal(/trust/i.test(json), false, `no trust word in the file for level ${level}`);
+    assert.equal(json.includes(`"${level}"`), false, `the level value ${level} is not in the file`);
+    assert.equal('trust_level' in toSafeExportContact({ ...FULL_RECORD, trust_level: level }), false);
+  }
+});
+
+test('B6 the export source names no trust field at all: the interface, the projection and the comments of book-export.ts carry no trust word', () => {
+  const src = readFileSync(join(__dirname, 'book-export.ts'), 'utf8');
+  assert.equal(/trust/i.test(src), false, 'book-export.ts does not so much as say the word');
 });

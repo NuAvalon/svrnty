@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ContactRecord } from '../identity/client-store';
-import { exportable, exportCountLine, mayLeave } from './exportable';
+import { exportable, exportCountLine, mayLeave, vcfEdge } from './exportable';
 import { toContactBookJson } from './book-export';
 import { toVCardFile } from './vcard';
 import { contactRecordToEdge } from '@/lib/trust/contact-edge';
@@ -150,7 +150,7 @@ test('E7 through BOTH formats: a blocked, a switched-off and an unreadable conta
   ];
   const { records } = exportable(all);
   const json = toContactBookJson(records, '2026-01-02T03:04:05.000Z');
-  const vcf = toVCardFile(records.map((r) => contactRecordToEdge(r)) as TrustEdge[]);
+  const vcf = toVCardFile(records.map((r) => vcfEdge(contactRecordToEdge(r))));
   for (const [label, text] of [['json', json], ['vcf', vcf]] as const) {
     assert.ok(text.includes('KeepMe'), `${label}: the kept contact is there`);
     for (const gone of ['BlockedName', 'PrivateName', 'UnreadableName', 'PRIVNOTE']) assert.equal(text.includes(gone), false, `${label} must not carry ${gone}`);
@@ -170,6 +170,70 @@ test('E8 the count line: nothing when 0, the number only otherwise, never a name
   assert.equal(exportCountLine(2), "2 contacts weren't included.");
   assert.equal(exportCountLine(40), "40 contacts weren't included.");
   for (const n of [1, 2, 40]) assert.equal(/blocked|private|unreadable|name/i.test(exportCountLine(n) ?? ''), false);
+});
+
+// ── the .vcf projection: field by field, no X- line ───────────────────────────────────────────────────────────────────────────────────
+
+const RICH = rec(1, {
+  name: 'Ada Lovelace',
+  email: 'ada@example.org',
+  tags: ['TAGSENTINEL'],
+  verification: { method: 'qr', verified_at: 'VERIFIEDSENTINEL' },
+  contact_info: {
+    emails: ['ada2@example.org'],
+    phones: ['+15550001'],
+    handles: { instagram: 'HANDLESENTINEL', signal: 'HANDLESENTINEL2' },
+    urls: ['https://example.org/ada'],
+    extras: [{ label: 'Custom Thing', value: 'EXTRASENTINEL' }],
+    org: 'Analytical Engines',
+    title: 'Countess',
+    nickname: 'Ada',
+    bday: '1815-12-10',
+    adr: '12 Rue Example',
+  },
+});
+const ALLOWED_LINE = /^(BEGIN:VCARD|VERSION:3\.0|FN:|N:|EMAIL;TYPE=INTERNET:|TEL;TYPE=CELL:|URL:|ORG:|TITLE:|NICKNAME:|BDAY:|ADR;TYPE=HOME:|END:VCARD)/;
+const vcfOf = (records: ContactRecord[]): string => toVCardFile(records.map((r) => vcfEdge(contactRecordToEdge(r))));
+
+test('V1 the .vcf carries the phone-book fields and NOTHING else: every line is one of the allowed kinds, there is no X- line, and no handle, custom field, note, tag or trust word is in it', () => {
+  const vcf = vcfOf(exportable([RICH]).records);
+  for (const line of vcf.split(/\r\n/)) assert.ok(ALLOWED_LINE.test(line), `a line outside the allowlist: ${line.slice(0, 40)}`);
+  assert.equal(/^X-/m.test(vcf), false, 'no X- line at all');
+  for (const gone of ['HANDLESENTINEL', 'HANDLESENTINEL2', 'EXTRASENTINEL', 'CUSTOMTHING', 'TOPSECRETNOTE', 'METANOTE', 'TAGSENTINEL', 'VERIFIEDSENTINEL', 'trust', 'fingerprint']) {
+    assert.equal(vcf.toLowerCase().includes(gone.toLowerCase()), false, `${gone} is not in the file`);
+  }
+  // the control: the same record through the edge WITHOUT the projection does carry the handles, the extras and the note
+  const raw = toVCardFile([contactRecordToEdge(RICH)] as TrustEdge[]);
+  assert.ok(raw.includes('HANDLESENTINEL') && raw.includes('EXTRASENTINEL') && raw.includes('TOPSECRETNOTE1'), 'control: without the projection they would all ride along');
+});
+
+test('V2 every phone-book field still goes out: name, both emails, phone, url, org, title, nickname, birthday and address', () => {
+  const vcf = vcfOf(exportable([RICH]).records);
+  for (const want of ['FN:Ada Lovelace', 'N:Lovelace;Ada;;;', 'EMAIL;TYPE=INTERNET:ada@example.org', 'EMAIL;TYPE=INTERNET:ada2@example.org', 'TEL;TYPE=CELL:+15550001', 'URL:https://example.org/ada', 'ORG:Analytical Engines', 'TITLE:Countess', 'NICKNAME:Ada', 'BDAY:1815-12-10', 'ADR;TYPE=HOME:;;12 Rue Example;;;;']) {
+    assert.ok(vcf.includes(want), `${want} is in the file`);
+  }
+});
+
+test('V3b vcfEdge on a fully loaded edge returns exactly the name, the email and the allowed contact fields: no notes, no tags, no trust, no keys, no handles, no extras', () => {
+  const loaded = contactRecordToEdge({ ...RICH, notes: 'NOTESENTINEL', pq_sig_public_key: 'PQSENTINEL', trust_level: 'trusted' });
+  const out = vcfEdge(loaded) as unknown as Record<string, unknown>;
+  assert.deepEqual(Object.keys(out).sort(), ['contact_info', 'peer_email', 'peer_name']);
+  assert.deepEqual(Object.keys(out.contact_info as object).sort(), ['adr', 'bday', 'emails', 'nickname', 'org', 'phones', 'title', 'urls']);
+  assert.equal(JSON.stringify(out).includes('SENTINEL'), false, 'no sentinel of any private or extra field survives');
+});
+
+test('V3 vcfEdge never throws and never lets an odd value through: a missing edge, a name that is not text, contact info that is not an object, a list holding non-text', () => {
+  assert.doesNotThrow(() => vcfEdge(undefined as never));
+  assert.doesNotThrow(() => vcfEdge(null as never));
+  const e = vcfEdge({ peer_name: 5, peer_email: {}, contact_info: 'x' } as never) as unknown as { peer_name: string; peer_email: string; contact_info: Record<string, unknown> };
+  assert.equal(e.peer_name, '');
+  assert.equal(e.peer_email, '');
+  assert.deepEqual(e.contact_info.phones, []);
+  const f = vcfEdge({ peer_name: 'N', peer_email: '', contact_info: { phones: ['1', 2, null, '3'], org: 7, bday: '' } } as never) as unknown as { contact_info: Record<string, unknown> };
+  assert.deepEqual(f.contact_info.phones, ['1', '3']);
+  assert.equal(f.contact_info.org, undefined);
+  assert.equal(f.contact_info.bday, undefined);
+  assert.deepEqual(Object.keys(f.contact_info).sort(), ['adr', 'bday', 'emails', 'nickname', 'org', 'phones', 'title', 'urls'], 'exactly the allowed keys: no handles, no extras');
 });
 
 // ── static pins: the source says what the tests above assume ───────────────────────────────────────────────────────────────────────────────
@@ -197,7 +261,7 @@ test('E9 the screen: BOTH formats are built only from what exportable() returned
   assert.match(body, new RegExp(`const ${raw} = await getAllContacts\\(`), 'the raw list comes from the store');
   assert.equal(new RegExp(`\\b${raw}\\b`).test(body.replace(new RegExp(`exportable\\(\\s*${raw}\\s*\\)`), '').replace(new RegExp(`const ${raw} = await getAllContacts`), '')), false, 'the raw list is not used anywhere else');
   assert.match(body, new RegExp(`toContactBookJson\\(\\s*${kept}\\b`), 'the .json is built from the kept records');
-  assert.match(body, new RegExp(`${kept}\\.map\\(\\(\\w+\\) => contactRecordToEdge`), 'the .vcf is built from the kept records');
+  assert.match(body, new RegExp(`${kept}\\.map\\(\\(\\w+\\) => vcfEdge\\(contactRecordToEdge\\(`), 'the .vcf is built from the kept records, through the field-by-field projection');
   assert.match(body, /exportCountLine\(\s*leftOut\s*\)/, 'the count line is built from the count');
 });
 
@@ -234,6 +298,12 @@ test('E11 the introduction sender is DARK and stays so: no non-test file imports
   walk('src');
   walk('app');
   assert.deepEqual(importers, [], 'sendIntroduction is not wired anywhere yet: when it is, route its recipients through exportable() (src/lib/contacts) and move this pin on purpose');
+});
+
+test('E12b vcfEdge is written field by field: no spread and no delete in its body, and it names no handle, extra or note', () => {
+  const body = code(fnBody(read('src/lib/contacts/exportable.ts'), 'export function vcfEdge'));
+  assert.equal(/\.\.\./.test(body), false, 'nothing is spread from the edge');
+  assert.equal(/\b(handles|extras|notes|tags)\b/.test(body), false, 'it does not so much as name the fields that stay out');
 });
 
 test('E12 exportable uses the SAME two predicates as the rest of the app (isContactBlocked, readVisibility), not a copy of either', () => {
