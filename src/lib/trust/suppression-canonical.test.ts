@@ -24,11 +24,13 @@ const rec = (persons: string[], extra: Partial<SuppressionRecord> = {}): Suppres
 const ok = (value: SuppressionRecord): SealedRead<SuppressionRecord> => ({ state: 'ok', value });
 const written = (d: ReturnType<typeof decideBlock>): SuppressionRecord => (d as { write: SuppressionRecord }).write;
 
-function oneRecordStore(initial: SuppressionRecord): { store: SuppressionStoreSeam; current: () => SuppressionRecord; writes: () => number } {
+function oneRecordStore(initial: SuppressionRecord): { store: SuppressionStoreSeam; current: () => SuppressionRecord; writes: () => number; opened: () => number } {
   let value = initial;
   let writes = 0;
+  let opened = 0;
   return {
-    store: { updateSuppression: () => makeUpdate<SuppressionRecord>({ read: async () => ({ token: writes, held: { state: 'ok', value } }), commit: async (_t, v) => { value = v; writes += 1; return true; } }) },
+    opened: () => opened,
+    store: { updateSuppression: () => { opened += 1; return makeUpdate<SuppressionRecord>({ read: async () => ({ token: writes, held: { state: 'ok', value } }), commit: async (_t, v) => { value = v; writes += 1; return true; } }); } },
     current: () => value,
     writes: () => writes,
   };
@@ -84,6 +86,7 @@ test('C9 applyBlockSuppression end to end through the real atomic-update loop: a
   const bad = await applyBlockSuppression(OWNER, 'ab'.repeat(20), true, m.store);
   assert.deepEqual([bad.wrote, bad.outcome], [false, 'no-durable-id']);
   assert.equal(m.writes(), 1);
+  assert.equal(m.opened(), 1, 'an id the rule refuses never opens the store (no read of the sealed record for nothing)');
 });
 
 // ---- piece 2: the carry names every person by the canonical id ----
