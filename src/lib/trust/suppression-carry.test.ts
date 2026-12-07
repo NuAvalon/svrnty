@@ -139,10 +139,10 @@ test('carry: a readable record is carried with its removed list, global preserve
   }
 });
 
-test('carry: never truncates and never cleans beyond the one-person-one-id rule: any entry the rule or the parser refuses, or any list over the cap, omits the WHOLE record', () => {
+test('carry: never truncates and never cleans beyond the one-person-one-id rule: any group or removed id the parser refuses, or any list over the cap, omits the WHOLE record (a persons entry the rule refuses is set aside: suppression-carry-partly.test.ts)', () => {
   assert.notEqual(hex(0xabc), hex(0xabc).toUpperCase(), 'the uppercase probe must differ from the lowercase id');
-  assert.equal(carrySuppression(rec({ persons: [hex(1), `${hex(0xabc).slice(0, 63)}g`] }), []), undefined, 'one bad person (a non-hex character is never dropped to make an id)');
-  assert.equal(carrySuppression(rec({ persons: [hex(1), hex(0xabc).slice(1)] }), []), undefined, 'one bad person (63 hex)');
+  assert.deepEqual(carrySuppression(rec({ persons: [hex(1), `${hex(0xabc).slice(0, 63)}g`] }), [])?.persons, [hex(1)], 'one bad person is set aside whole (a non-hex character is never dropped to make an id)');
+  assert.deepEqual(carrySuppression(rec({ persons: [hex(1), hex(0xabc).slice(1)] }), [])?.persons, [hex(1)], 'one bad person is set aside (63 hex)');
   assert.equal(carrySuppression(rec({ groups: ['Family'] }), []), undefined, 'one bad group');
   // the rule (person-id.ts) spells a person one way: capitals and duplicates of one person are carried as the canonical id, once (suppression-canonical.test.ts has the full set)
   assert.deepEqual(carrySuppression(rec({ persons: [hex(1), hex(0xabc).toUpperCase()] }), [])?.persons, [hex(1), hex(0xabc)], 'capitals are carried as the canonical id');

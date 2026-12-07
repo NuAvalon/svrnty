@@ -8,9 +8,10 @@
 //  - A carried value is accepted ONLY by the strict parser below (refuse, never normalise, a malformed value), and the wiring reads it ONLY from a source the passphrase
 //    authenticated (the vault, or a password-sealed file), never from a plaintext file.
 //  - The EXPORT names each person by the one canonical id (person-id.ts: separators and capitals only) before the parser sees it, so a contact stored as 'AB:CD:..' is carried as its id; the PARSER still
-//    never normalises, and an entry the rule refuses is passed on untouched so the record is left out (never repaired by guessing).
-//  - Export is all-or-nothing: a record that could not be read, or is too large to carry, or holds an entry the strict parser would refuse, is OMITTED, never truncated
-//    (a truncated list would loosen the suppression). An omitted record restores dark.
+//    never normalises. A persons entry the rule refuses (an old entry that is not a person id) is SET ASIDE by one splitter, never repaired by guessing, and the rest of the record is carried; the
+//    entries set aside are counted by the same splitter (refusedPersonsWithoutRow) so the owner is told about the ones no contact row covers.
+//  - Everything else is all-or-nothing: a record that could not be read, or is too large to carry (any list over the cap), or holds a group or removed id the strict parser would refuse, is OMITTED,
+//    never truncated (a truncated list would loosen the suppression). An omitted record restores dark.
 //  - A REMOVE has its own list (`removed`, durable ids): a removed contact leaves no row to rebuild a latch from, so the list is what lets a restore keep it removed.
 import { canonicalPersonId } from './person-id';
 import { suppressGroup, suppressPerson, setGlobalSuppression, type SuppressionRecord } from './suppression';
@@ -59,22 +60,46 @@ export function parseCarriedSuppression(x: unknown): CarriedSuppression | null {
 
 /**
  * One person = one id (person-id.ts): a stored entry that spells a person with capitals, separators or spaced groups goes into the vault as the canonical id, and two spellings of one person become one entry
- * (first position kept). An entry the rule REFUSES is passed through untouched, so the strict parser still refuses it and the record is left out: the rule never drops or repairs other characters.
+ * (first position kept). An entry the rule REFUSES (an old record entry that is not a person id) is SET ASIDE here, once, and nowhere else: it is not carried, never repaired or guessed at, and it is
+ * handed back so the carry and the owner's notice count the same entries. The rest of the record still goes.
  */
-function canonicalPersons(persons: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const p of persons) {
-    const id = canonicalPersonId(p) ?? p;
-    if (!out.includes(id)) out.push(id);
+function splitPersons(persons: readonly string[]): { accepted: string[]; refused: string[]; malformed: boolean } {
+  const accepted: string[] = [];
+  const refused: string[] = [];
+  const seenRefused = new Set<string>();
+  let malformed = false;
+  for (let i = 0; i < persons.length; i++) {
+    const p = persons[i];
+    if (typeof p !== 'string') { malformed = true; continue; } // a hole or a non-string is corruption, not an old entry: the carry omits the whole record
+    const id = canonicalPersonId(p);
+    if (id === null) {
+      const key = refusedKey(p);
+      if (!seenRefused.has(key)) { seenRefused.add(key); refused.push(p); }
+    } else if (!accepted.includes(id)) accepted.push(id);
   }
-  return out;
+  return { accepted, refused, malformed };
 }
 
-/** The export side. `rec` is what getSuppressionRecord returned (null = unreadable or absent). Returns undefined (OMIT the field) unless the whole record can be carried. */
+/** The old comparison for "is this the same entry": trim and lower-case, nothing else (a separator is not removed). */
+const refusedKey = (s: string): string => s.trim().toLowerCase();
+
+/** The export side. `rec` is what getSuppressionRecord returned (null = unreadable or absent). Returns undefined (OMIT the field) unless the record can be carried; a persons entry the rule refuses is set aside, every other refusal omits the whole record. */
 export function carrySuppression(rec: SuppressionRecord | null, removed: readonly string[]): CarriedSuppression | undefined {
   if (rec === null) return undefined;
-  const candidate = { v: 1, global: rec.global, groups: [...rec.groups], persons: canonicalPersons(rec.persons), removed: [...removed] };
+  const split = splitPersons(rec.persons);
+  if (split.malformed) return undefined;
+  const candidate = { v: 1, global: rec.global, groups: [...rec.groups], persons: split.accepted, removed: [...removed] };
   return parseCarriedSuppression(candidate) ?? undefined;
+}
+
+/**
+ * How many persons entries the carry sets aside that match NO row in the book (`rowIds`: the fingerprints of the contacts that go in the same backup), by the old comparison. A set-aside entry
+ * with a row is blocked by that row's own flag on the new device; one with no row is covered by nothing after a restore, so the owner is told. The same splitter as the carry, so the two never disagree.
+ */
+export function refusedPersonsWithoutRow(rec: SuppressionRecord | null, rowIds: readonly string[]): number {
+  if (rec === null) return 0;
+  const rows = new Set(rowIds.map(refusedKey));
+  return splitPersons(rec.persons).refused.filter((p) => !rows.has(refusedKey(p))).length;
 }
 
 /** A device that already holds a READABLE record: persons and groups union, global OR. Never loosens: a stale or hostile carried record can only add. Pure; no input is changed. */
