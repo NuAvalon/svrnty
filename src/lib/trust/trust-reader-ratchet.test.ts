@@ -45,7 +45,6 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/components/trust/trust-phase-visual.ts', 1],
   ['src/lib/claim-gates.ts', 1],
   ['src/lib/contacts/apply-contact-update.ts', 7],
-  ['src/lib/contacts/book-export.ts', 3],
   ['src/lib/contacts/book-import.ts', 2],
   ['src/lib/contacts/contact-lane.ts', 1],
   ['src/lib/contacts/dedup.ts', 1],

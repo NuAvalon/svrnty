@@ -5,7 +5,7 @@ import {
   initSessionKey, lockSession, exportAll, addContact, storeKey, storeVault, verifyPassphrase,
   removeContact, loadIdentity, loadKey, loadPQKeys, loadDeviceMailbox, getAllContacts, storeIdentity, storeDeviceMailbox, writeDeliveryDefault,
   setSuppressionRecord, setHeldAffirmatives, writeLensGrantBook, setBeaconSeedsUnsafeForTest, ensureBeaconKeyRecord, storeShards,
-  markBeaconPairConfirmed, createBeaconPorts,
+  markBeaconPairConfirmed, createBeaconPorts, getActiveFingerprint,
 } from '@/lib/identity/client-store';
 import { serializeMailboxKeypair } from '@/lib/crypto/mailbox-keys';
 import { emptySuppression } from '@/lib/trust/suppression';
@@ -25,6 +25,7 @@ async function writeSealed(fp: string, name: string) {
   else throw new Error(`unknown sealed record ${name}`);
 }
 
+type TrustRow = { fingerprint?: string; name: string; trust_level: string; trusted?: boolean; owner_verify?: boolean; verification?: boolean; metadata?: { owner_verify?: boolean } };
 window.__rh = {
   async all(fp: string, pw: string) { await initSessionKey(pw); return exportAll(fp, true); },
   async addContacts(fp: string, pw: string, rows: any[]) { await initSessionKey(pw); for (const r of rows) await addContact(fp, r); lockSession(); return true; },
@@ -118,6 +119,17 @@ window.__rh = {
     lockSession(); return true;
   },
   async verify(fp: string, pw: string) { return verifyPassphrase(fp, pw); },
+  /** Everything the STORE holds that could make a contact count as trusted, per contact, read under `pw` through the store's own read (never through an export file): the level, the trusted flag, and
+   *  each verification stamp an import could carry. Keyed by fingerprint, else by name. */
+  async contactTrust(pw: string) {
+    await initSessionKey(pw);
+    const fp = await getActiveFingerprint();
+    const out: Record<string, { trust_level: string; trusted: boolean; owner_verify: boolean; verification: boolean; metadata_owner_verify: boolean }> = {};
+    for (const c of (await getAllContacts(fp as string)) as unknown as TrustRow[]) {
+      out[c.fingerprint || c.name] = { trust_level: c.trust_level, trusted: !!c.trusted, owner_verify: !!c.owner_verify, verification: !!c.verification, metadata_owner_verify: !!c.metadata?.owner_verify };
+    }
+    lockSession(); return out;
+  },
   /** The logical state of the owner after a restore, read under `pw`. Volatile fields (ids, added_at) are left out. */
   async snapshot(fp: string, pw: string) {
     await initSessionKey(pw);
