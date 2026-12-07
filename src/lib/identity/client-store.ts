@@ -894,13 +894,21 @@ export async function readSuppressionCarryStatus(ownerFingerprint: string): Prom
 
 /**
  * How many entries in the owner's block list the sealed vault sets aside (an old entry that is not a person id) that match NO contact in the same backup, for the export screen to say so BEFORE the
- * file is saved. The rows are the ones exportAll puts in the backup (getAllContacts), and the count is the carry's own splitter (suppression-carry.ts), so the notice and the file cannot disagree. An
+ * file is saved. The rows are the ones exportAll puts in the backup (getAllContacts) that the restore will accept, and the count is the carry's own splitter (suppression-carry.ts), so the notice and the file cannot disagree. An
  * unreadable record counts 0 here: that case is the left-out notice's (readSuppressionCarryStatus), not this one's.
  */
 export async function readRefusedBlockCount(ownerFingerprint: string): Promise<number> {
   const record = await readSealed<SuppressionRecord>(ownerFingerprint, suppressionSettingKey(ownerFingerprint), SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
   if (record.state !== 'ok') return 0;
-  return refusedPersonsWithoutRow(record.value, (await getAllContacts(ownerFingerprint)).map((c) => c.fingerprint));
+  const rows = await getAllContacts(ownerFingerprint);
+  // Only a row the RESTORE will accept covers an entry: addContact refuses a keyed row whose fingerprint does not bind to its key (the same call as there), and a keyless row loses its fingerprint. A row
+  // that would not come back leaves its person unblocked on the new device, so its entry is counted like one with no row.
+  const covering: string[] = [];
+  for (const c of rows) {
+    const pk = (c.public_key || '').trim();
+    if (pk && await fingerprintMatchesKey(c.fingerprint, pk, { kem_public_key: c.pq_kem_public_key, sig_public_key: c.pq_sig_public_key })) covering.push(c.fingerprint);
+  }
+  return refusedPersonsWithoutRow(record.value, covering);
 }
 
 /**

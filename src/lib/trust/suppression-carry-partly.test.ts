@@ -58,7 +58,7 @@ test('P6 the two statuses do not mix: a refused persons entry AND a removed list
   const over = list(ids(5000, CARRY_MAX_ENTRIES + 1));
   assert.equal(suppressionCarryStatus(ok(r), over), 'left-out');
   assert.equal(suppressionToCarry(r, over), undefined);
-  assert.equal(withoutRow(r, []), 1, 'the refused entry is still counted: the owner sees both lines');
+  assert.equal(withoutRow(r, []), 1, 'the refused entry is still counted by the function; the dialog shows the left-out notice alone (the line shows only when carried)');
 });
 
 test('P7 the count: a refused entry with a row in the book is 0, with no row is 1, two of three is 2', () => {
@@ -116,4 +116,10 @@ test('P13 B-3: what goes into the file is the five fields and nothing else: no c
   const text = JSON.stringify(out);
   assert.ok(!text.includes(BAD63) && !text.includes(BADG), 'the set-aside entries are not in the file in any form');
   assert.ok(!/refused|partly|count/i.test(text));
+});
+
+test('P14 a blank or white-space entry names nobody: it is set aside but never counted, and a row with an empty fingerprint covers nothing', () => {
+  assert.equal(withoutRow(rec(['', '   ', '\t']), []), 0, 'blank entries are not counted');
+  assert.equal(withoutRow(rec(['', BAD63]), ['']), 1, 'an empty row fingerprint does not cover the real entry, and the blank entry adds nothing');
+  assert.deepEqual(carrySuppression(rec([hex(1), '', '  ']), [])?.persons, [hex(1)], 'they are still set aside from the carry');
 });

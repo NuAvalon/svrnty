@@ -177,7 +177,9 @@ test('W12b the count of set-aside blocks is read from the sealed record and the 
   const body = fnBody('export async function readRefusedBlockCount(');
   assert.match(body, /readSealed<SuppressionRecord>\(ownerFingerprint, suppressionSettingKey\(ownerFingerprint\), SUPPRESSION_RECORD_ID, \(x\) => \(isSuppressionRecord\(x\) \? x : null\)\);/, 'the record is read as ok / absent / unreadable');
   assert.match(body, /if \(record\.state !== 'ok'\) return 0;/, 'an unreadable record is the left-out notice\'s case, not this count\'s');
-  assert.match(body, /return refusedPersonsWithoutRow\(record\.value, \(await getAllContacts\(ownerFingerprint\)\)\.map\(\(c\) => c\.fingerprint\)\);/, 'the same rows exportAll puts in the backup, the carry module\'s own count');
+  assert.match(body, /const rows = await getAllContacts\(ownerFingerprint\);/, 'the same rows exportAll puts in the backup');
+  assert.match(body, /const pk = \(c\.public_key \|\| ''\)\.trim\(\);\s*if \(pk && await fingerprintMatchesKey\(c\.fingerprint, pk, \{ kem_public_key: c\.pq_kem_public_key, sig_public_key: c\.pq_sig_public_key \}\)\) covering\.push\(c\.fingerprint\);/, 'only a row the restore will accept covers an entry: the same binding call addContact makes');
+  assert.match(body, /return refusedPersonsWithoutRow\(record\.value, covering\);/, 'the carry module\'s own count');
   assert.doesNotMatch(body, /txPut|txDelete|updateSuppression|setSuppressionRecord|repair/, 'the look writes nothing');
   assert.equal([...codeOnly(dialog).matchAll(/readRefusedBlockCount\(/g)].length, 1, 'the dialog calls it once, in the look');
   assert.match(codeOnly(dialog), /\{refusedBlocks > 0 && \(\s*<Alert data-testid="refused-blocks-notice"/);

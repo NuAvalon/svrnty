@@ -99,7 +99,7 @@ export function carrySuppression(rec: SuppressionRecord | null, removed: readonl
 export function refusedPersonsWithoutRow(rec: SuppressionRecord | null, rowIds: readonly string[]): number {
   if (rec === null) return 0;
   const rows = new Set(rowIds.map(refusedKey));
-  return splitPersons(rec.persons).refused.filter((p) => !rows.has(refusedKey(p))).length;
+  return splitPersons(rec.persons).refused.filter((p) => refusedKey(p) !== '' && !rows.has(refusedKey(p))).length; // a blank entry names nobody
 }
 
 /** A device that already holds a READABLE record: persons and groups union, global OR. Never loosens: a stale or hostile carried record can only add. Pure; no input is changed. */
