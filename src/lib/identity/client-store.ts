@@ -40,6 +40,7 @@ import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
 import { trustGrantRefused } from '../trust/trust-recipe';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
+import { isExactBlockUpdate } from '../contacts/block-exception';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
 import { newGatePass } from '../crypto/gate-token';
 // ★★ TRUSTED-DEFINITION CONSISTENCY (#158853): the §G sweep derives "trusted" from the ONE shared
@@ -3092,11 +3093,17 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
   if (!pk) {
     next.public_key = '';
     delete (next as { fingerprint?: string }).fingerprint;
-  } else if (!(await fingerprintMatchesKey(next.fingerprint, pk, {
-    kem_public_key: next.pq_kem_public_key,
-    sig_public_key: next.pq_sig_public_key,
-  }))) {
-    throw new ContactUpdateRefused('binding', 'fingerprint↔key binding failed — refusing to update a contact whose fingerprint does not match its public key');
+  } else {
+    let bound = false;
+    let failure: { thrown: unknown } | null = null;
+    try { bound = await fingerprintMatchesKey(next.fingerprint, pk, { kem_public_key: next.pq_kem_public_key, sig_public_key: next.pq_sig_public_key }); } catch (e) { failure = { thrown: e }; }
+    // A row whose fingerprint does not bind to its key (stored by an older build) is not updated, with ONE exception: exactly the Block patch applied to the row this write read (existing is the
+    // compare-and-swap's own read). A Block only tightens, and refusing it protects nobody. A check that THROWS counts as a failed one for that exception, and for every other write the thrown
+    // error reaches the caller as it always did (never the binding refusal text for a fault). See block-exception.ts.
+    if (!bound && !isExactBlockUpdate(existing, next)) {
+      if (failure) throw failure.thrown;
+      throw new ContactUpdateRefused('binding', 'fingerprint↔key binding failed — refusing to update a contact whose fingerprint does not match its public key');
+    }
   }
   // pt5 verify-before-trust (survivor-safety SINK gate — Flint seal-criteria #158146 / Archie #92153):
   // block the unverified/known → trusted PROMOTION unless a REAL owner-verification backs it. Every
