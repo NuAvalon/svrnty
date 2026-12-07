@@ -906,7 +906,9 @@ export async function readRefusedBlockCount(ownerFingerprint: string): Promise<n
   const covering: string[] = [];
   for (const c of rows) {
     const pk = (c.public_key || '').trim();
-    if (pk && await fingerprintMatchesKey(c.fingerprint, pk, { kem_public_key: c.pq_kem_public_key, sig_public_key: c.pq_sig_public_key })) covering.push(c.fingerprint);
+    let covers = false;
+    try { covers = pk !== '' && await fingerprintMatchesKey(c.fingerprint, pk, { kem_public_key: c.pq_kem_public_key, sig_public_key: c.pq_sig_public_key }); } catch { covers = false; } // a check that throws is "does not cover", never "covers"
+    if (covers) covering.push(c.fingerprint);
   }
   return refusedPersonsWithoutRow(record.value, covering);
 }

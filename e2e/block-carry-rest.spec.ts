@@ -146,8 +146,8 @@ async function restoreOnNewDevice(browser: Browser, vaultPath: string) {
  */
 const commaForm = (fp: string): string => fp.replace(/(..)/g, '$1,').slice(0, -1);
 
-const NOTICE_ONE = "One block couldn't be added to this backup. It's for someone who is no longer in your contacts. If you restore from this backup, they won't be blocked on the restored device; if they contact you again, you can block them then.";
-const NOTICE_TWO = "2 blocks couldn't be added to this backup. They're for people who are no longer in your contacts. If you restore from this backup, they won't be blocked on the restored device; if they contact you again, you can block them then.";
+const NOTICE_ONE = "One block couldn't be added to this backup. If you restore from this backup, that person won't be blocked on the restored device; if they contact you again, you can block them then.";
+const NOTICE_TWO = "2 blocks couldn't be added to this backup. If you restore from this backup, those people won't be blocked on the restored device; if they contact you again, you can block them then.";
 const REFUSED = 'refused-blocks-notice';
 
 type Rows = Array<{ id: string; fingerprint: unknown; blocked: unknown; metaBlocked: unknown }>;
