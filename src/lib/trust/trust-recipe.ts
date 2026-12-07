@@ -82,7 +82,7 @@ export function clampGrowCap(n: unknown): number {
 export type OwnerLocalVerify = {
   /** You confirmed this key is the person you mean. Private to this device. */
   owner_verified_at: string;
-  method: 'in_person' | 'other_channel';
+  method: 'in_person' | 'other_channel' | 'owner_confirmed';
   /**
    * The fingerprint of the key you checked (lowercase). It is written once, from the stored record, when you confirm. A stamp from before this
    * field existed has none: it says nothing about WHICH key was checked, so it does not count for a new Trust grant, and nothing fills it in later.

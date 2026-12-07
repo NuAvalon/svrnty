@@ -36,9 +36,12 @@ import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
 import { ContactMethodLink } from '@/components/contacts/ContactMethodLink';
 import { safeEmailLink, safePhoneLink } from '@/lib/contacts/safe-contact-link';
 import { VerifySheet } from '@/components/verify/VerifySheet';
+import { VERIFY_ENTRY_COPY } from '@/components/verify/verify-copy';
+import { trustItemShown } from '@/lib/trust/trust-item';
+import { useTrustMirrorTick } from '@/lib/trust/use-trust-mirror-tick';
 import { isSvrnNetworkContact } from '@/lib/contacts/is-svrn-contact';
 import { contactRecordToEdge, edgeTrusted } from '@/lib/trust/contact-edge';
-import { ownerHasVerified } from '@/lib/trust/trust-recipe';
+import { ownerHasVerified, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { visualForEdge } from '@/components/trust/trust-phase-visual';
 import {
@@ -216,6 +219,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [bookActionsOpen, setBookActionsOpen] = useState(false);
   const bookCardRef = useRef<HTMLDivElement>(null);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  // Redraw when the trust mirror changes (the Trust item below reads it): the hook only bumps a counter.
+  useTrustMirrorTick();
   const [trustAfterVerify, setTrustAfterVerify] = useState(false);
   const verifiedForTrust = useRef(false);
 
@@ -604,7 +609,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
-  const handleOwnerVerify = async (contact: Contact, method: 'in_person' | 'other_channel') => {
+  const handleOwnerVerify = async (contact: Contact, method: OwnerLocalVerify['method']) => {
     if (!fingerprint) return;
     try {
       setLoading(true);
@@ -1900,9 +1905,22 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                     label="Edit"
                     onClick={() => { openEditDialog(focused); closeMenu(); }}
                   />
+                  {/* Verify is its own entry, reachable whatever the trust or block state; the Trust item below still opens the same sheet first when the owner has not verified. */}
+                  {svrn && !pending ? (
+                    <CardMenuItem
+                      testId="galaxy-verify"
+                      label={verified ? VERIFY_ENTRY_COPY.verified : VERIFY_ENTRY_COPY.verify}
+                      onClick={() => {
+                        verifiedForTrust.current = false;
+                        setTrustAfterVerify(false);
+                        setVerifyOpen(true);
+                        closeMenu();
+                      }}
+                    />
+                  ) : null}
                   {/* A blocked contact is not offered "Trust" (a mis-tap would deposit trust for someone the owner is hiding from; Unblock first).
                       Retracting trust that already exists stays available. */}
-                  {svrn && !pending && (trusted || !isContactBlocked(focused)) ? (
+                  {svrn && !pending && trustItemShown(fingerprint, focused.fingerprint, { trusted, blocked: isContactBlocked(focused) }) ? (
                     <CardMenuItem
                       testId={trusted ? 'galaxy-trust-remove' : 'galaxy-trust'}
                       label={trusted ? 'Remove trust' : 'Trust'}
@@ -2148,6 +2166,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           }}
           displayName={selectedContact?.name || ''}
           fingerprint={selectedContact?.fingerprint || ''}
+          beforeTrust={trustAfterVerify}
           onConfirm={async (method) => {
             if (!selectedContact) return;
             if (!isSvrnNetworkContact(selectedContact)) {
