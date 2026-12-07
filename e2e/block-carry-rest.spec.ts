@@ -169,7 +169,10 @@ test('REAL UI: an old entry WITH its contact in the backup: the rest of the list
   test.setTimeout(420_000);
   const alice = await realCard('Alice Keyed');
   const carol = await realCard('Carol Comma');
+  const bob = await realCard('Bob Removed');
   const owner = await setUp(page, 'Carry Rest Owner A', alice);
+  await importCard(page, bob.card);
+  await removeViaUI(page, 'Bob Removed'); // a REAL Remove: the removed list holds him, and he must stay refused on the restored device
   const carolId = await page.evaluate(([o, c, f]) => window.__ck.addKeyed(o, c, f), [owner, carol.card, commaForm(carol.fingerprint)] as const);
   await page.evaluate((id) => window.__bl.flagOnly(id, true), carolId); // blocked by its flag; the record entry below is what an older build wrote
   await page.evaluate(([o, p]) => window.__bl.plantRecord(o, p), [owner, [alice.fingerprint, commaForm(carol.fingerprint)]] as [string, string[]]);
@@ -183,8 +186,9 @@ test('REAL UI: an old entry WITH its contact in the backup: the rest of the list
   await finishExport(page, dest);
 
   const { contents } = await unpackVault(readFileSync(dest).buffer.slice(0) as ArrayBuffer, EXPORT_PW);
-  const graph = (contents as unknown as { trustGraph: { suppression?: { persons: string[] }; contacts: Array<{ fingerprint: string }> } }).trustGraph;
+  const graph = (contents as unknown as { trustGraph: { suppression?: { persons: string[]; removed?: string[] }; contacts: Array<{ fingerprint: string }> } }).trustGraph;
   expect(graph.suppression?.persons, 'the vault carries the canonical person and sets the old entry aside').toEqual([alice.fingerprint]);
+  expect((graph.suppression as { removed?: string[] } | undefined)?.removed, 'and the removed list whole').toEqual([bob.fingerprint]);
   expect(graph.contacts.map((c) => c.fingerprint), 'the old entry\'s contact IS in the backup').toContain(commaForm(carol.fingerprint));
 
   const { ctx, p } = await restoreOnNewDevice(browser, dest);
@@ -194,7 +198,11 @@ test('REAL UI: an old entry WITH its contact in the backup: the rest of the list
   expect(carolRow, '(i) the contact arrives on the new device').toBeTruthy();
   expect(blockedFlag(carolRow!), '(i) with its own blocked flag').toBe(true);
   expect(await p.evaluate((id) => window.__ck.admits(id), carolRow!.id), '(ii) the inbound gate refuses it by the flag alone').toBe(false);
-  expect((await p.evaluate((o) => window.__sup.read(o), owner2)).record?.persons, 'restored: the record holds the canonical person').toEqual([alice.fingerprint]);
+  const after = await p.evaluate((o) => window.__sup.read(o), owner2);
+  expect(after.record?.persons, 'restored: the record holds the canonical person').toEqual([alice.fingerprint]);
+  expect((after.removed as { state: string; value?: string[] }).value, 'restored: the removed list is whole').toEqual([bob.fingerprint]);
+  expect(await p.evaluate(([o, i]) => window.__lat.latched(o, i), [owner2, bob.fingerprint] as const), 'the removed person is still refused on the new device (latched), not only listed').toBe(true);
+  expect(await p.evaluate(([o, i]) => window.__lat.latched(o, i), [owner2, alice.fingerprint] as const), 'and the blocked person is latched').toBe(true);
   await ctx.close();
 });
 
@@ -239,4 +247,20 @@ test('REAL UI: two old entries with no contact and one with a contact: the notic
   await toPassphraseStep(page);
   await expect(page.getByTestId(NOTICE)).toHaveCount(0);
   await expect(page.getByTestId(REFUSED)).toHaveText(NOTICE_TWO);
+});
+
+test('REAL UI: a refused entry AND a removed list that cannot be read: the record is LEFT OUT whole, only the left-out notice shows, and the set-aside line does not', async ({ page }) => {
+  test.setTimeout(300_000);
+  const alice = await realCard('Alice Keyed');
+  const bob = await realCard('Bob Removed');
+  const owner = await setUp(page, 'Carry Rest Owner D', alice);
+  await importCard(page, bob.card);
+  await removeViaUI(page, 'Bob Removed');
+  await page.evaluate(([o, p]) => window.__bl.plantRecord(o, p), [owner, [alice.fingerprint, 'ab'.repeat(20)]] as [string, string[]]);
+  await page.evaluate((o) => window.__ck.corruptRemoved(o), owner);
+  expect(await page.evaluate((o) => window.__sup.status(o), owner), 'the removed list cannot be read, so the whole record is left out').toBe('left-out');
+
+  await toPassphraseStep(page);
+  await expect(page.getByTestId(NOTICE), 'the existing notice is the true one').toHaveCount(1);
+  await expect(page.getByTestId(REFUSED), 'and the set-aside line must not contradict it').toHaveCount(0);
 });

@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as carry from '@/lib/trust/suppression-carry';
 import { CARRY_MAX_ENTRIES, carrySuppression } from '@/lib/trust/suppression-carry';
-import { suppressionCarryStatus, suppressionToCarry, type SealedRead } from '@/lib/trust/suppression-restore';
+import { restoreSuppression, suppressionCarryStatus, suppressionToCarry, type RestorePorts, type SealedRead } from '@/lib/trust/suppression-restore';
 import type { SuppressionRecord } from '@/lib/trust/suppression';
 
 const hex = (n: number): string => n.toString(16).padStart(64, '0');
@@ -98,4 +98,22 @@ test('P11 a HOLE or a non-string in the persons list is corruption, not an old e
   assert.equal(carrySuppression(rec([hex(1), null as unknown as string, BAD63]), []), undefined, 'a null beside a refused string still omits the whole record');
   assert.doesNotThrow(() => withoutRow(rec(hole), []));
   assert.equal(withoutRow(rec([BAD63, undefined as unknown as string]), []), 1, 'the count never throws on a non-string; it counts the strings it can read');
+});
+
+test('P12 B-2: the RESTORE reader does not change. A hand-built file whose record holds a refused persons entry is refused whole: nothing is written, no port is touched, the tally says none', async () => {
+  const touched: string[] = [];
+  const trap = (name: string) => async (): Promise<never> => { touched.push(name); throw new Error(`port ${name} touched`); };
+  const ports = { updateSuppression: trap('updateSuppression'), updateRemoved: trap('updateRemoved'), readPending: trap('readPending'), writePending: trap('writePending'), clearPending: trap('clearPending') } as unknown as RestorePorts;
+  const file = { v: 1, global: false, groups: [], persons: [hex(1), BAD63], removed: [hex(9)] };
+  const report = await restoreSuppression(file, { backupAt: '2026-12-01T00:00:00Z', restoredAt: '2026-12-07T00:00:00Z' }, ports);
+  assert.deepEqual(report, { suppression: 'none-no-carried-record', pendingGlobalOff: false, removed: 'none-no-carried-record' });
+  assert.deepEqual(touched, []);
+});
+
+test('P13 B-3: what goes into the file is the five fields and nothing else: no count, no status word, no trace of the entry that was set aside', () => {
+  const out = carrySuppression(rec([hex(1), BAD63, BADG], { groups: ['family'] }), [hex(9)]);
+  assert.deepEqual(Object.keys(out ?? {}).sort(), ['global', 'groups', 'persons', 'removed', 'v']);
+  const text = JSON.stringify(out);
+  assert.ok(!text.includes(BAD63) && !text.includes(BADG), 'the set-aside entries are not in the file in any form');
+  assert.ok(!/refused|partly|count/i.test(text));
 });

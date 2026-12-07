@@ -45,7 +45,7 @@ export const SUPPRESSION_LEFT_OUT_NOTICE =
   + "If you restore from this backup, you'll need to block or remove those people again; until then, the restored device stays private.";
 
 // Shown BEFORE the file is saved, only when the blocks are carried but one or more old entries in the list could not be: an entry that is not a person id AND matches no contact in this backup, so
-// nothing on a restored device would block that person. An entry that does match a contact in the backup says nothing (that contact comes back blocked by its own flag). It does not block the export.
+// nothing on a restored device would block that person. An entry that does match a contact in the backup says nothing (that contact comes back blocked by its own flag). It does not block the export, and it never shows beside the left-out notice: when the whole list is left out that notice is the true one, and the two would contradict each other.
 // The words are the reviewed copy (n = 1 and n >= 2), and they ask for no action the owner cannot take.
 export function refusedBlocksNotice(n: number): string {
   return (n === 1 ? "One block couldn't be added to this backup. It's for someone who is no longer in your contacts. " : `${n} blocks couldn't be added to this backup. They're for people who are no longer in your contacts. `)
@@ -134,7 +134,7 @@ export function VaultExportDialog({
     import('@/lib/identity/client-store')
       // The same repair the export runs, so the notice describes the record the export will actually read. Its outcome does not change the notice (a failed look is doubt).
       .then(async (m) => { await m.repairSuppressionRecord(fingerprint).catch(() => undefined); return Promise.all([m.readSuppressionCarryStatus(fingerprint), m.readRefusedBlockCount(fingerprint)]); })
-      .then(([r, refused]) => { if (!cancelled) { setSuppressionLeftOut(r === 'left-out'); setRefusedBlocks(refused); } })
+      .then(([r, refused]) => { if (!cancelled) { setSuppressionLeftOut(r === 'left-out'); setRefusedBlocks(r === 'carried' ? refused : 0); } })
       .catch(() => { if (!cancelled) setSuppressionLeftOut(true); });
     return () => { cancelled = true; };
   }, [step, fingerprint]);
