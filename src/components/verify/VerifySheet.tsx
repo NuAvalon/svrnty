@@ -27,9 +27,11 @@ import {
   extractFingerprintFromScan,
   fingerprintsMatch,
 } from './fingerprint-from-scan';
-import { VERIFY_SHEET_COPY, boundVerifyName } from './verify-copy';
+import { VERIFY_ENTRY_COPY, VERIFY_SHEET_COPY, boundVerifyName } from './verify-copy';
 
-type Method = 'in_person' | 'other_channel';
+// The two ways in the sheet, and the two stamp values it writes: the scan is the optional proof ('in_person'); the box is the owner's own confirmation ('owner_confirmed').
+type Path = 'in_person' | 'other_channel';
+type Method = 'in_person' | 'owner_confirmed';
 
 type Props = {
   open: boolean;
@@ -37,6 +39,8 @@ type Props = {
   displayName: string;
   fingerprint: string;
   onConfirm: (method: Method) => void | Promise<void>;
+  /** True only when the sheet was opened by tapping Trust: one line says why Verify comes first. */
+  beforeTrust?: boolean;
 };
 
 function sheetBtn(opts: {
@@ -80,14 +84,14 @@ export function VerifySheet({
   displayName,
   fingerprint,
   onConfirm,
+  beforeTrust,
 }: Props) {
   const name = boundVerifyName(displayName);
   const grouped = formatFingerprintForVerify(fingerprint);
-  const [path, setPath] = useState<Method | null>(null);
+  const [path, setPath] = useState<Path | null>(null);
   const [scanning, setScanning] = useState(false);
   const [scanMatched, setScanMatched] = useState(false);
   const [codeMatches, setCodeMatches] = useState(false);
-  const [paste, setPaste] = useState('');
   const [mismatch, setMismatch] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -98,14 +102,10 @@ export function VerifySheet({
     setScanning(false);
     setScanMatched(false);
     setCodeMatches(false);
-    setPaste('');
     setMismatch(null);
     setSaved(false);
     setBusy(false);
   }, [open, fingerprint]);
-
-  const pasteMatch =
-    paste.trim().length === 0 ? null : fingerprintsMatch(fingerprint, extractFingerprintFromScan(paste) ?? paste);
 
   const handleDecoded = useCallback(
     (text: string): QrScanOutcome | void => {
@@ -127,9 +127,8 @@ export function VerifySheet({
   const confirm = async (method: Method) => {
     if (busy) return;
     if (method === 'in_person' && !scanMatched) return;
-    if (method === 'other_channel') {
+    if (method === 'owner_confirmed') {
       if (!codeMatches) return;
-      if (pasteMatch === false) return;
     }
     setBusy(true);
     try {
@@ -172,6 +171,12 @@ export function VerifySheet({
         </DialogHeader>
 
         <div style={{ padding: '8px 16px 16px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {beforeTrust ? (
+            <p
+              data-testid="verify-before-trust"
+              style={{ margin: 0, fontSize: 13, color: E.text, lineHeight: 1.45 }}
+            >{VERIFY_ENTRY_COPY.beforeTrust}</p>
+          ) : null}
           <p
             data-testid="verify-fingerprint"
             style={{
@@ -275,42 +280,6 @@ export function VerifySheet({
           {!saved && path === 'other_channel' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <label
-                htmlFor="verify-paste"
-                style={{ fontSize: 11, color: E.dim, letterSpacing: '0.06em', textTransform: 'uppercase' }}
-              >
-                {VERIFY_SHEET_COPY.pasteCompare}
-              </label>
-              <textarea
-                id="verify-paste"
-                data-testid="verify-paste"
-                value={paste}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setPaste(next);
-                  if (!next.trim()) {
-                    setMismatch(null);
-                    return;
-                  }
-                  const extracted = extractFingerprintFromScan(next) ?? next;
-                  if (fingerprintsMatch(fingerprint, extracted)) setMismatch(null);
-                  else setMismatch(VERIFY_SHEET_COPY.mismatch(name));
-                }}
-                rows={3}
-                style={{
-                  width: '100%',
-                  boxSizing: 'border-box',
-                  borderRadius: 8,
-                  border: `1px solid ${E.border}`,
-                  background: E.inputBg,
-                  color: E.text,
-                  fontFamily: E.fontMono,
-                  fontSize: 12,
-                  letterSpacing: '0.06em',
-                  padding: 10,
-                  resize: 'vertical',
-                }}
-              />
-              <label
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -326,14 +295,14 @@ export function VerifySheet({
                   checked={codeMatches}
                   onChange={(e) => setCodeMatches(e.target.checked)}
                 />
-                {VERIFY_SHEET_COPY.codeMatches}
+                {VERIFY_SHEET_COPY.checkedWithThem}
               </label>
               {sheetBtn({
                 label: busy ? '…' : VERIFY_SHEET_COPY.confirmOther,
                 testId: 'verify-confirm',
                 primary: true,
-                disabled: !codeMatches || pasteMatch === false || busy,
-                onClick: () => void confirm('other_channel'),
+                disabled: !codeMatches || busy,
+                onClick: () => void confirm('owner_confirmed'),
               })}
             </div>
           ) : null}
@@ -353,7 +322,6 @@ export function VerifySheet({
                     setScanning(false);
                     setScanMatched(false);
                     setCodeMatches(false);
-                    setPaste('');
                     setMismatch(null);
                   },
                 })

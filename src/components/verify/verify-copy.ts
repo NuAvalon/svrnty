@@ -13,12 +13,18 @@ export function boundVerifyName(raw: string | null | undefined): string {
   return stripped.length > NAME_MAX ? stripped.slice(0, NAME_MAX) : stripped;
 }
 
+// The Verify entry on a contact card and the one line the sheet shows when it was opened by tapping Trust.
+export const VERIFY_ENTRY_COPY = {
+  verify: 'Verify',
+  verified: 'Verified',
+  beforeTrust: 'Before you Trust them, make sure this key is theirs.',
+} as const;
+
 export const VERIFY_SHEET_COPY = {
   title: 'Verify',
   scanTheirQr: 'Scan their QR',
   scanAgain: 'Scan again',
-  pasteCompare: 'Paste the code from the other channel',
-  codeMatches: 'the code matches.',
+  checkedWithThem: "I've checked this code with them, and it's them.",
   confirmOther: 'Confirm',
   notYet: 'Not yet',
   close: 'Close',
