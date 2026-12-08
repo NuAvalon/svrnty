@@ -78,7 +78,7 @@ import { threadAliasPort } from '@/lib/messaging/thread-alias-store';
 import { noteOpenpgpDecryptor, parseNoteWire } from '@/lib/messaging/seal';
 import { parseReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
 import { receiptKeyFromHex, verifyReceiptTag } from '@/lib/crypto/receipt-mac';
-import { initNotesStore, isNotesStoreUnlocked, notesStoreOwner, getNote, putNote } from '@/lib/messaging/store';
+import { initNotesStore, isNotesStoreUnlocked, notesStoreOwner, getNote, putNote, putThread, listThreadsIncludingHeld } from '@/lib/messaging/store';
 import { getDeadLetter, pruneDeadLetters, putDeadLetter, releasedByReset, removeDeadLetter } from '@/lib/messaging/dead-letter-store';
 import { assertNotesStoreOpenFor } from '@/lib/messaging/notes-owner-guard';
 import type { NoteWireV0 } from '@/lib/messaging/types';
@@ -212,6 +212,8 @@ export function buildNoteSeam(
   adoptCounts?: AdoptCounter, // #720 R5: stored notes the adopt replay guard ignored for being future-dated (counts only)
   gate?: GateSession, // v2: the hybrid opener is the gate's, and the classical leg refuses
 ): NoteResponseSeam {
+  // spec win 3: per-seam-build thread-listing memo (invalidated by putThread via the io injection below).
+  let threadsMemo: Awaited<ReturnType<typeof listThreadsIncludingHeld>> | undefined;
   // Single dual-read chokepoint: hybrid-FIRST (makeHybridOpener → openMailboxEnvelope + parseNoteWire),
   // classical FALLBACK (noteOpenpgpDecryptor, off the N10 unlock cycle). parseNoteWire is the type-gate on BOTH legs → no-cross-swallow.
   const classicalNote = noteOpenpgpDecryptor(owner.privateKeyArmored, owner.passphrase, owner.cycle);
@@ -245,6 +247,22 @@ export function buildNoteSeam(
       };
       let created = false; // #714 R1: did THIS delivery create the note row? (a redelivery, a refused rewrite and a spent frame did not)
       const rec = await deps.accept({
+        // lab-perf-longpoll-impl-001 (spec win 3, DIRECT THREAD-ID LOOKUP): each
+        // accept ran TWO full decrypt-all thread scans (membership test + join
+        // lookup, transport.ts) — per note, per poll. The io port carries a
+        // memoized listing for THIS seam build's lifetime (= one poll cycle);
+        // putThread invalidates. Plaintext thread-ids stay in-memory only —
+        // never persisted (spec §1).
+        io: {
+          listThreadsIncludingHeld: async () => {
+            if (threadsMemo === undefined) threadsMemo = await listThreadsIncludingHeld();
+            return threadsMemo;
+          },
+          putThread: async (t) => {
+            threadsMemo = undefined;
+            return putThread(t);
+          },
+        },
         onCreated: () => {
           created = true;
         },
@@ -403,14 +421,37 @@ export function buildReceiptSeam(
  * package actually reaches this opener, and the cycle is re-checked after it resolves.
  */
 export function openHybridForCycle(owner: { cycle?: UnlockCycle }, hybrid: HybridSecretsSource, gate?: GateSession): EnvelopeOpener {
+  // lab-perf-longpoll-impl-001 (spec win 1, OPEN-ONCE HYBRID DEMUX): every seam's
+  // makeHybridOpener calls this opener on the SAME blob until a wire-parser
+  // matches — the same package used to be decapsulated once per tried seam
+  // (2×/note, 3×/receipt). The decap result is memoized per hybrid SOURCE (the
+  // source is minted per poll cycle → the memo lives exactly one cycle and GCs
+  // with it). Invariants unchanged: the inner wire-type still discriminates
+  // per seam (no-cross-swallow), a cached null still falls to classical
+  // (no-silent-loss), and an unopenable package still dead-letters via demux
+  // fall-through (fail-closed).
   const open: EnvelopeOpener = async (pkg) => {
-    if (owner.cycle?.ended) return null;
-    const h = await resolveHybrid(hybrid);
-    if (!h || owner.cycle?.ended) return null; // no derivable secret, or a lock landed while deriving
-    return openMailboxEnvelope(pkg, h.secrets, h.myFp);
+    const cycle = owner.cycle;
+    if (cycle?.ended) return null;
+    // No cycle object → no shared op-scope to hang the memo on: open directly (the old path).
+    const cache = cycle ? _openOnceCaches.get(cycle) ?? _openOnceCaches.set(cycle, new Map()).get(cycle) : undefined;
+    const key = `${pkg.epk}|${pkg.kem_ct}|${pkg.nonce}|${pkg.ct}`;
+    let pending = cache?.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const h = await resolveHybrid(hybrid);
+        if (!h || cycle?.ended) return null; // no derivable secret, or a lock landed while deriving
+        return openMailboxEnvelope(pkg, h.secrets, h.myFp);
+      })();
+      cache?.set(key, pending);
+    }
+    return pending;
   };
   return gate ? gate.wrap(open) : open; // v2: the ONE wrap point; the gate decides once per envelope and returns the body with the frame stripped
 }
+
+/** Per-poll-cycle decap memo: keyed on the poll's shared UnlockCycle object → on (epk|kem_ct|nonce|ct) → open result. GCs with the cycle. */
+const _openOnceCaches = new WeakMap<UnlockCycle, Map<string, Promise<Uint8Array | null>>>();
 
 /** v2 has no classical leg: a blob only a classical opener could read is refused, never read (that would bypass the gate). */
 const REFUSING_LEG = async (): Promise<null> => null;

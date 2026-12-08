@@ -67,6 +67,9 @@ function db(): DatabaseSync {
     PRIMARY KEY (mailbox_id, envelope_id)
   );`);
   d.exec('CREATE INDEX IF NOT EXISTS idx_mailbox_exp ON envelopes(mailbox_id, expires_at);');
+  // lab-perf-longpoll-impl-001 (spec win 5): expiry-first index for the GLOBAL
+  // lazy sweep — idx_mailbox_exp leads on mailbox_id and can't serve it.
+  d.exec('CREATE INDEX IF NOT EXISTS idx_envelopes_expires ON envelopes(expires_at);');
   if (path !== ':memory:') {
     try { chmodSync(path, 0o600); } catch { /* best-effort; dir is 0700 */ }
   }
@@ -74,9 +77,16 @@ function db(): DatabaseSync {
   return d;
 }
 
-/** Backstop TTL GC (ack-delete is primary): drop expired envelopes. Swept lazily on every access. */
+// lab-perf-longpoll-impl-001 (spec win 5): each sweep pass deletes a bounded
+// batch so an access never pays an unbounded write lock; repeated accesses
+// drain a deeper backlog. Never deletes an unexpired row (the WHERE is the
+// same expiry test — only the shape changed).
+const SWEEP_BATCH = 500;
+/** Backstop TTL GC (ack-delete is primary): drop expired envelopes, bounded. Swept lazily on every access. */
 function sweepExpired(now: number): void {
-  db().prepare('DELETE FROM envelopes WHERE expires_at <= ?').run(now);
+  db()
+    .prepare('DELETE FROM envelopes WHERE rowid IN (SELECT rowid FROM envelopes WHERE expires_at <= ? LIMIT ?)')
+    .run(now, SWEEP_BATCH);
 }
 
 /** Test-only reset (replaces the old getMailboxStore().clear()). Truncates all mailboxes. */
@@ -171,6 +181,7 @@ export function depositEnvelope(
   d.prepare(
     'INSERT INTO envelopes (mailbox_id, envelope_id, blob, deposited_at, expires_at) VALUES (?, ?, ?, ?, ?)',
   ).run(mailboxId, envId, blob, now, now + cfg.envelopeTtlMs);
+  notifyDeposit(mailboxId); // spec §2.2: wake held long-polls on this mailbox (keyed by mailbox, never content)
   return { ok: true };
 }
 
@@ -184,15 +195,74 @@ export function depositEnvelope(
 export function pollMailbox(
   mailboxId: string,
   now: number,
+  limit?: number,
 ): Array<{ envelope_id: string; blob: string; expires_at: number }> {
   const d = db();
   sweepExpired(now);
+  // spec win 6 (bounded queue batches): an explicit LIMIT on the poll path.
+  // The mailbox cap already bounds the row count; the LIMIT is the contract.
+  const bound = Math.max(1, Math.min(limit ?? mailboxConfig().cap, mailboxConfig().cap));
   const rows = d
     .prepare(
-      'SELECT envelope_id, blob, expires_at FROM envelopes WHERE mailbox_id = ? AND expires_at > ? ORDER BY deposited_at ASC, rowid ASC',
+      'SELECT envelope_id, blob, expires_at FROM envelopes WHERE mailbox_id = ? AND expires_at > ? ORDER BY deposited_at ASC, rowid ASC LIMIT ?',
     )
-    .all(mailboxId, now) as Array<{ envelope_id: string; blob: string; expires_at: number }>;
+    .all(mailboxId, now, bound) as Array<{ envelope_id: string; blob: string; expires_at: number }>;
   return rows.map((r) => ({ envelope_id: r.envelope_id, blob: r.blob, expires_at: r.expires_at }));
+}
+
+// ── Long-poll wake registry (lab-perf-longpoll-impl-001, spec §2.2) ──
+// Held queue-polls wait on resolvers keyed BY MAILBOX — never by content: a
+// deposit wakes on WHICH mailbox, never WHAT (blind-relay invariant). Correct
+// on the single Next.js node process; a multi-replica deployment needs the
+// spec §2.3 sharding story (replica pinning by mailbox) — documented, not built.
+const LONGPOLL_MAX_HELD_PER_MAILBOX = 4;
+const _waiters = new Map<string, Set<() => void>>();
+
+export interface DepositWaiter {
+  /** Resolves when a deposit lands on the mailbox, or after timeoutMs. */
+  promise: Promise<void>;
+  /** Remove the registration (idempotent) — call when answering without waiting. */
+  release: () => void;
+}
+
+/**
+ * Register a held-poll waiter on `mailboxId`. Returns null when the mailbox's
+ * held budget is full — the caller then answers with the short-poll shape.
+ * REGISTER BEFORE QUERYING: a deposit landing between the registration and the
+ * mailbox read resolves the promise immediately, closing the check-then-wait race.
+ */
+export function registerDepositWaiter(mailboxId: string, timeoutMs: number): DepositWaiter | null {
+  let set = _waiters.get(mailboxId);
+  if (set && set.size >= LONGPOLL_MAX_HELD_PER_MAILBOX) return null;
+  if (!set) {
+    set = new Set();
+    _waiters.set(mailboxId, set);
+  }
+  let wake!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    wake = () => {
+      clearTimeout(timer);
+      release();
+      resolve();
+    };
+  });
+  const release = () => {
+    const s = _waiters.get(mailboxId);
+    if (s) {
+      s.delete(wake);
+      if (s.size === 0) _waiters.delete(mailboxId);
+    }
+  };
+  const timer = setTimeout(wake, Math.max(0, timeoutMs));
+  set.add(wake);
+  return { promise, release };
+}
+
+/** Called by depositEnvelope after a row lands — wakes every held poll on the mailbox. */
+export function notifyDeposit(mailboxId: string): void {
+  const set = _waiters.get(mailboxId);
+  if (!set) return;
+  for (const wake of [...set]) wake();
 }
 
 /** Ack-delete (owner-only). Removes the listed ids from the mailbox. Returns the count removed. */
