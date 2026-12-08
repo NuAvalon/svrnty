@@ -1,0 +1,103 @@
+// src/lib/android/ble.ts — ANDROID-PORT
+// BLE local transport: peripheral leg via the native SvrntyBle plugin,
+// central leg via @capacitor-community/bluetooth-le.
+//
+// WHAT MOVES: only already-sealed blobs — the exact bytes the app would POST
+// to a relay's dumb mailbox. This module is a byte pipe. It never sees,
+// creates, or modifies key material; the envelope format is untouched.
+// (Seam note for fleet review: relay.ts speaks HTTP to /api/relay; this
+// module is the same shape over BLE — a Transport abstraction both could
+// implement is the clean merge point.)
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import { BleClient, numbersToDataView, dataViewToNumbers } from '@capacitor-community/bluetooth-le';
+
+const SERVICE_UUID = '5a7a0001-4f66-4e61-8f4d-8b7f3a1c2e55';
+const CHAR_OUTBOX_UUID = '5a7a0002-4f66-4e61-8f4d-8b7f3a1c2e55';
+const CHAR_INBOX_UUID = '5a7a0003-4f66-4e61-8f4d-8b7f3a1c2e55';
+
+interface SvrntyBlePlugin {
+  startHosting(opts: { payloadB64: string }): Promise<{ hosting: boolean; bytes: number }>;
+  stopHosting(): Promise<void>;
+  drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string }>;
+}
+
+const native = registerPlugin<SvrntyBlePlugin>('SvrntyBle');
+
+export function bleAvailable(): boolean {
+  return Capacitor.isNativePlatform();
+}
+
+export function bytesToB64(bytes: Uint8Array): string {
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+export function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** Peripheral: advertise + serve `payload` on the outbox characteristic. */
+export async function hostBlob(payload: Uint8Array): Promise<void> {
+  await native.startHosting({ payloadB64: bytesToB64(payload) });
+}
+
+export async function stopHosting(): Promise<void> {
+  await native.stopHosting();
+}
+
+/** Peripheral: pull the next deposited blob a remote peer wrote to us. */
+export async function drainInbox(): Promise<{ payload: Uint8Array; fromDevice: string } | null> {
+  const r = await native.drainInbox();
+  if (!r.pending || !r.payloadB64) return null;
+  return { payload: b64ToBytes(r.payloadB64), fromDevice: r.fromDevice ?? '' };
+}
+
+export interface BlePeer {
+  deviceId: string;
+  name?: string;
+}
+
+/** Central: scan for svrnty hosts (SERVICE_UUID in the advertisement). */
+export async function scanPeers(timeoutMs = 8000): Promise<BlePeer[]> {
+  const found = new Map<string, BlePeer>();
+  await BleClient.initialize();
+  await BleClient.requestLEScan(
+    { services: [SERVICE_UUID], allowDuplicates: false },
+    (r) => found.set(r.device.deviceId, { deviceId: r.device.deviceId, name: r.device.name ?? undefined }),
+  );
+  await new Promise((res) => setTimeout(res, timeoutMs));
+  await BleClient.stopLEScan();
+  return [...found.values()];
+}
+
+/** Central: read a host's outbox blob (long read handled by the stack). */
+export async function pullBlob(deviceId: string): Promise<Uint8Array> {
+  await BleClient.connect(deviceId);
+  try {
+    const view = await BleClient.read(deviceId, SERVICE_UUID, CHAR_OUTBOX_UUID);
+    return new Uint8Array(dataViewToNumbers(view));
+  } finally {
+    await BleClient.disconnect(deviceId).catch(() => {});
+  }
+}
+
+/** Central: deposit a framed blob into a host's inbox characteristic. */
+export async function pushBlob(deviceId: string, payload: Uint8Array): Promise<void> {
+  await BleClient.connect(deviceId);
+  try {
+    const framed = new Uint8Array(4 + payload.length);
+    new DataView(framed.buffer).setUint32(0, payload.length, false);
+    framed.set(payload, 4);
+    const CHUNK = 508; // conservative default MTU payload
+    for (let off = 0; off < framed.length; off += CHUNK) {
+      const slice = framed.subarray(off, Math.min(off + CHUNK, framed.length));
+      await BleClient.write(deviceId, SERVICE_UUID, CHAR_INBOX_UUID, numbersToDataView([...slice]));
+    }
+  } finally {
+    await BleClient.disconnect(deviceId).catch(() => {});
+  }
+}

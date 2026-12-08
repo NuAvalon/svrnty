@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">svrnty</string>
+    <string name="title_activity_main">svrnty</string>
+    <string name="package_name">is.svrnty.app</string>
+    <string name="custom_url_scheme">is.svrnty.app</string>
+</resources>
