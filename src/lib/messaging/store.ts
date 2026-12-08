@@ -967,3 +967,6 @@ export async function getRatchetSession(peerFingerprint: string): Promise<Ratche
   const r = await readRatchetSession(peerFingerprint);
   return r.state === 'ok' ? r.snapshot : null;
 }
+
+// §6.3 durable sender outbox: rows live in the existing 'settings' store under 'note_outbox:' — see
+// outbox.ts and settings-row-keys.ts (NO schema bump, same no-rollback-lockout rule as #720).

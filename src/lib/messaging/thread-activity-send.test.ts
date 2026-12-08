@@ -12,6 +12,7 @@ import { mintHeadlessAgent } from '../identity/headless-mint';
 import { sendNoteToPeer } from './transport';
 import { ACTIVITY_FUTURE_SLACK_MS } from './thread-activity';
 import { memIO } from './ratchet-test-io';
+import { memOutboxIO } from './outbox';
 import type { NoteRecord, NoteThread } from './types';
 
 function ratchetIdentity(): RatchetIdentity {
@@ -51,6 +52,7 @@ async function flow() {
       putNote: async (_n: NoteRecord) => {},
       listThreads: async () => threads,
       putThread: async (t: NoteThread) => { puts.push(t); },
+      outbox: memOutboxIO(),
     },
   });
   return { send, puts, setThreads: (t: NoteThread[]) => { threads = t; } };

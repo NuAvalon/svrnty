@@ -19,6 +19,7 @@ import {
 } from './direct-session';
 import { sendNoteToPeer } from './transport';
 import { memIO } from './ratchet-test-io';
+import { memOutboxIO } from './outbox';
 import type { NoteRecord } from './types';
 
 function ratchetIdentity(): RatchetIdentity {
@@ -134,7 +135,7 @@ async function flowArgs(over: { kem: boolean; io: RatchetIO }) {
     ownerRatchet: me,
     peerRatchet: peerOf(them),
     fetchImpl: (async (url: string) => { fetched.push(String(url)); return new Response('{"ok":true}', { status: 200 }); }) as typeof fetch,
-    io: { ratchet: over.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {} },
+    io: { ratchet: over.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {}, outbox: memOutboxIO() },
   });
   return { call, stored, fetched, me, them };
 }

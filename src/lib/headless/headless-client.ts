@@ -24,6 +24,7 @@ import { mayEmitReceipt } from '@/lib/trust/delivery-receipt-setting';
 import { noteOpenpgpDecryptor, sealNoteTo, parseNoteWire } from '@/lib/messaging/seal';
 import { verifyNoteSender, signNoteWire } from '@/lib/messaging/note-auth';
 import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
+import { clientEnvelopeId } from '@/lib/messaging/deliver';
 import { depositWithFailover, mergeRelaySummaries, type DepositOutcome, type RelayPoll, type UnconfirmedAttempt } from '@/lib/sync/relay-tiers';
 import { noteRewriteRefused } from '@/lib/messaging/rewrite-refused';
 import { nextLastActivity } from '@/lib/messaging/thread-activity';
@@ -543,7 +544,9 @@ export async function sendNoteFromHeadless(args: {
     const peer = trailPeer(args.store, args.peerFingerprint); // layer 3 (fail-open; never a fingerprint)
     recordHop(args.hopTrailDir, 'sealed', { note_id }, peer);
     const mailbox_id = deriveMailboxId(args.peerFingerprint);
-    const body = JSON.stringify({ mailbox_id, blob }); // sealed ONCE: every relay gets these exact bytes
+    // §6.2 client-envelope-ID, minted exactly like the FE path (transport.ts) — FE≡headless parity: the
+    // failover relays each see the SAME deposit with the SAME CID, so relay-side dedupe stays free.
+    const body = JSON.stringify({ mailbox_id, blob, client_envelope_id: await clientEnvelopeId(args.owner.fingerprint, note_id, Date.now()) }); // sealed ONCE: every relay gets these exact bytes
     recordHop(args.hopTrailDir, 'deposited', { note_id }, peer); // the REQUEST, about to be sent: proves nothing about any relay
     outcome = await depositWithFailover(relays, (relayBase) =>
       fetchImpl(`${relayBase}/envelope`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }),

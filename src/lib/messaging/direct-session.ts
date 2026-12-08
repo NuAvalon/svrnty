@@ -299,14 +299,38 @@ export async function openDirectNote(
  *     travels inside the hybrid outer seal, so it is end-to-end encrypted either way. The plain body is NEVER labelled ratcheted.
  */
 export async function chooseWireBody(
-  a: { body: string; peerFingerprint: string; canDeposit: boolean; ownerRatchet?: RatchetIdentity; peerRatchet?: RatchetPeer },
+  a: {
+    body: string;
+    peerFingerprint: string;
+    canDeposit: boolean;
+    ownerRatchet?: RatchetIdentity;
+    peerRatchet?: RatchetPeer;
+    /** D1-fix (spec §4.1): the peer's SIGNED card advertised `ratchet_v1` — "my client implements
+     *  svrnty-tr-v1 open". Absent ⇒ not-capable: the observed-gate stays the whole story (fail-closed). */
+    peerAdvertisedRatchetV1?: boolean;
+    /** Our own fingerprint — the deterministic tie-break input (lower fp initiates). Required for the
+     *  advertisement path to start a session; without it an advertised-but-sessionless peer stays plain. */
+    selfFingerprint?: string;
+  },
   io: RatchetIO = realRatchetIO,
 ): Promise<{ wireBody: string; ratcheted: boolean }> {
   if (!a.canDeposit || !a.ownerRatchet || !a.peerRatchet) return { wireBody: a.body, ratcheted: false };
   // R5: the capability check, the advance and the persist are ONE read-modify-write; two tabs must not both advance from the same state.
   const unlock = await lockSession(io, a.peerFingerprint);
   try {
-    if (!(await ratchetCapabilityObserved(a.peerFingerprint, io))) return { wireBody: a.body, ratcheted: false };
+    const cur = await io.read(a.peerFingerprint);
+    if (cur.state === 'unreadable') throw new RatchetSessionUnreadableError();
+    let mayRatchet: boolean;
+    if (cur.state === 'ok' && cur.snapshot.recvCk !== null) {
+      mayRatchet = true; // D1 observed: we opened a frame from them — the standing gate, unchanged.
+    } else if (cur.state === 'ok' && a.peerAdvertisedRatchetV1) {
+      mayRatchet = true; // we hold an initiator-only session (recvCk null) — keep ratcheting; the peer's acceptFirst resolves it.
+    } else if (cur.state !== 'ok' && a.peerAdvertisedRatchetV1 && a.selfFingerprint && a.selfFingerprint < a.peerFingerprint) {
+      mayRatchet = true; // §4.2 deterministic initiator: advertised capability + no session + lower fp ⇒ WE initiate.
+    } else {
+      mayRatchet = false; // unadvertised peer, or the higher fp staying passive until a first frame arrives (acceptFirst).
+    }
+    if (!mayRatchet) return { wireBody: a.body, ratcheted: false };
     const sealed = await sealDirectNote(a.peerFingerprint, a.body, a.ownerRatchet, a.peerRatchet, io);
     if (!sealed) throw new Error('direct ratchet could not seal');
     return { wireBody: sealed, ratcheted: true };

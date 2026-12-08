@@ -89,6 +89,8 @@ interface PeerCard {
   deviceMailbox: DeviceMailboxPublic | null;
   // #787: the card's authority pin, non-null ONLY under a valid signature (branch 4). Kept on an already-known contact that holds none (first write wins).
   authorityPin: string | null;
+  // D1-fix (pq-groups §4.1): the card's signed ratchet_v1 capability — true ONLY under a valid signature.
+  ratchetV1: boolean;
   // The parsed card, kept so the beacon key can be checked at PERSIST time: that needs my own key and the key this contact holds, and reading my own key needs
   // the unlocked session, which this screen only has after the person unlocks.
   card: unknown;
@@ -238,6 +240,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           pq: d.pq,
           deviceMailbox: d.deviceMailbox,
           authorityPin: d.authorityPin,
+          ratchetV1: d.ratchetV1,
           card: parsed,
           alarm: d.alarm === 'reject' ? 'quiet' : d.alarm,
         });
@@ -296,8 +299,10 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           setError(authorityPinConflictMessage(existing.name));
           return;
         }
-        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill') {
+        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill' || (existing.ratchet_v1 === true) !== (peer.ratchetV1 === true)) {
           await updateContact(existing.id, {
+            // ratchet_v1 rewrites on EVERY card: a later valid card without the bit clears it (fail-closed), a first signed card sets it.
+            ratchet_v1: peer.ratchetV1 === true,
             ...beaconIntake.fields,
             ...(peer.pq
               ? { pq_kem_public_key: peer.pq.pq_kem_public_key, pq_sig_public_key: peer.pq.pq_sig_public_key }

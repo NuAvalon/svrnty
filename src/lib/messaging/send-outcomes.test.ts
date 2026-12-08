@@ -19,6 +19,7 @@ import { NoteSendError, sendNoteToPeer, type SendNoteToPeerArgs } from './transp
 import { RatchetSessionBusyError } from './peer-session-lock';
 import type { NoteRecord } from './types';
 import { memIO } from './ratchet-test-io';
+import { memOutboxIO } from './outbox';
 import { NOTES_COPY } from '../../components/notes/notes-copy';
 import { sendNoteFromInbox } from '../../components/notes/notes-send';
 
@@ -60,6 +61,7 @@ async function flow(over: Over = {}) {
       putNote: over.putNote ?? (async (n: NoteRecord) => { stored.push(n); }),
       listThreads: over.listThreads ?? (async () => []),
       putThread: over.putThread ?? (async () => {}),
+      outbox: over.outbox ?? memOutboxIO(), // §6.3 seam: the durable outbox is injected like every other store
     },
   });
   return { call, stored, posts };

@@ -18,6 +18,9 @@ export type NoteableContact = {
   /** The recipient's ML-DSA-87 pubkey (base64), if any. With the KEM key it binds the canonical fingerprint
    *  (isCanonicalNoteSender); the send site threads BOTH. */
   pqSigPublicKey?: string;
+  /** D1-fix (pq-groups §4.1): the peer's SIGNED `ratchet_v1` card bit, true only when stored from a
+   *  verified signature. Absent ⇒ not-capable — the observed-gate stays the whole story. */
+  ratchetV1Advertised?: boolean;
 };
 
 export type ContactRow = {
@@ -27,6 +30,7 @@ export type ContactRow = {
   public_key?: string | null;
   pq_kem_public_key?: string | null;
   pq_sig_public_key?: string | null;
+  ratchet_v1?: boolean | null;
   peer_public_key?: string | null;
   peer_pq_kem_public_key?: string | null;
   peer_pq_sig_public_key?: string | null;
@@ -56,6 +60,7 @@ function noteableFromRow(row: ContactRow): NoteableContact | null {
     publicKeyArmored,
     ...(pqKemPublicKey ? { pqKemPublicKey } : {}),
     ...(pqSigPublicKey ? { pqSigPublicKey } : {}),
+    ...(row.ratchet_v1 === true ? { ratchetV1Advertised: true } : {}),
   };
 }
 

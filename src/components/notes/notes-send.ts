@@ -29,6 +29,8 @@ export async function sendNoteFromInbox(args: {
   peerPqKemPublicKey?: string;
   /** Recipient's ML-DSA-87 pubkey (base64): with the KEM key it binds the canonical fingerprint (isCanonicalNoteSender). */
   peerPqSigPublicKey?: string;
+  /** D1-fix (pq-groups §4.1): the peer's signed `ratchet_v1` card bit. Absent ⇒ not-capable (observed-gate only). */
+  peerRatchetV1Advertised?: boolean;
   /** Required: reads the address book when Send runs. Inside this function's try, so a failed read is shown as not sent. */
   loadRecipientGate: () => Promise<RecipientGate>;
   body: string;
@@ -63,6 +65,7 @@ export async function sendNoteFromInbox(args: {
       threadId: args.threadId,
       ownerRatchet: ownerRatchet ?? undefined,
       peerRatchet: peerRatchet ?? undefined,
+      peerRatchetV1Advertised: args.peerRatchetV1Advertised,
     });
     return {
       ok: true,
