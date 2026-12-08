@@ -21,7 +21,7 @@ import java.util.Set;
 public class MainActivity extends BridgeActivity {
 
     private static final Set<String> RESERVED = new HashSet<>(Arrays.asList(
-        "_next", "api", "c", "u", "msg", "dev", "favicon.ico",
+        "_next", "api", "c", "u", "msg", "local", "dev", "favicon.ico",
         "icon-192.svg", "manifest.json", "sw.js", "health",
         "register", "slug", "index.html", "404.html", "fonts"
     ));
@@ -37,7 +37,11 @@ public class MainActivity extends BridgeActivity {
     protected void load() {
         bridgeBuilder.setRouteProcessor((basePath, path) -> {
             ProcessedRoute route = new ProcessedRoute();
-            route.setPath(mapPath(path));
+            String mapped = mapPath(path);
+            // Capacitor calls process("public", "/index.html") at L495 (expects basePath
+            // included) and process("", urlPath) at L738 (prepends assetPath itself).
+            String prefix = (basePath != null && !basePath.isEmpty()) ? basePath : "";
+            route.setPath(prefix + mapped);
             route.setAsset(true);
             return route;
         });
