@@ -2,7 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { NextConfig } from 'next';
 
+const ANDROID_EXPORT = process.env.SVRNTY_ANDROID === '1';
+
 const nextConfig: NextConfig = {
+  // ANDROID-PORT: static export for the Capacitor WebView shell. Gated on
+  // SVRNTY_ANDROID=1 so web builds are byte-identical. Server-only surface
+  // (app/api, app/beacon-dev route handlers) is moved aside by
+  // scripts/android-build.sh during the export — it cannot and should not
+  // ship inside the APK.
+  ...(ANDROID_EXPORT && {
+    output: 'export' as const,
+    images: { unoptimized: true },
+  }),
   eslint: {
     ignoreDuringBuilds: true,
   },
