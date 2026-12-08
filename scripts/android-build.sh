@@ -11,7 +11,21 @@ cd "$(dirname "$0")/.."
 PARKLOT=.android-park
 PARK=()
 PARKED_PAGES=()
+PARKED_FILES=()
 park() { if [ -d "$1" ]; then mkdir -p "$PARKLOT"; mv "$1" "$PARKLOT/$(basename "$1")"; PARK+=("$1"); fi; }
+
+# Single-file variant of park_page for app/layout.tsx: dev's layout calls
+# headers() for per-request CSP nonces, which fails `next build` under
+# output:'export'. layout.export.tsx is the same file minus the headers()
+# call — scripts/android-csp.cjs stamps SHA-256 CSP hashes post-export.
+park_file() {
+  local f="$1" key="$2" swap="${3:-}"
+  [ -f "$f" ] || return 0
+  mkdir -p "$PARKLOT"
+  mv "$f" "$PARKLOT/$key"
+  [ -n "$swap" ] && cp "$swap" "$f"
+  PARKED_FILES+=("$f:$key")
+}
 
 # Dynamic routes need placeholder params for the export, but those params must
 # NOT exist in the in-tree page.tsx (Next requires route config to be a static
@@ -32,6 +46,10 @@ restore() {
     rel="${spec%%:*}"; key="${spec##*:}"
     [ -f "$PARKLOT/$key" ] && mv -f "$PARKLOT/$key" "app/$rel/page.tsx"
   done
+  for spec in "${PARKED_FILES[@]+"${PARKED_FILES[@]}"}"; do
+    rel="${spec%%:*}"; key="${spec##*:}"
+    [ -f "$PARKLOT/$key" ] && mv -f "$PARKLOT/$key" "$rel"
+  done
   for d in "${PARK[@]+"${PARK[@]}"}"; do
     [ -d "$PARKLOT/$(basename "$d")" ] && mv "$PARKLOT/$(basename "$d")" "$d"
   done
@@ -44,6 +62,8 @@ park app/beacon-dev
 park_page "[name]" name-page
 park_page "u/[name]" u-name-page
 park_page "c/[code]" c-code-page
+
+park_file app/layout.tsx layout app/layout.export.tsx
 
 SVRNTY_ANDROID=1 npx next build
 
