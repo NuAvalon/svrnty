@@ -176,6 +176,10 @@ export async function buildSignedIdentityCard(
       pq_sig_public_key: pq?.sig_public_key || '',
       pq_kem_public_key: pq?.kem_public_key || '',
       next_authority_commitment,
+      // D1-fix (pq-groups spec §4.1): advertise `ratchet_v1` — this build implements svrnty-tr-v1
+      // open (direct-session openDirectNote). Signed under identity.*; a receiver honors it ONLY
+      // under a valid signature (branch 4), and absent = not-capable (fail-closed).
+      ratchet_v1: true,
     },
   };
   // Bind the self-attested entity_type into the signed card (immutable, G-attest). Optional + byte-preserving:
@@ -258,6 +262,12 @@ export interface ImportDisposition {
    * drop it, like deviceMailbox. First write wins is the CALLER's job (it knows what is already stored).
    */
   authorityPin: string | null;
+  /**
+   * D1-fix (pq-groups spec §4.1): the card's signed `ratchet_v1` capability bit — true ONLY under a VALID
+   * signature (branch 4) and an explicit `ratchet_v1: true`. Every other case (absent field, branches 1/2/3)
+   * is false — a stripped or unsigned bit reads NOT-capable, never capable (fail-closed).
+   */
+  ratchetV1: boolean;
 }
 
 export interface ClassifyOptions {
@@ -293,7 +303,7 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
     typeof id.public_key !== 'string' || id.public_key.length === 0 ||
     typeof id.fingerprint !== 'string' || id.fingerprint.length === 0
   ) {
-    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, ratchetV1: false };
   }
   // BRANCH 1: fp↔classical-key binding (Invariant-1). Checked independently of verify — branch 2
   // never calls verify, and this decides classical-import for every branch.
@@ -301,13 +311,13 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
     kem_public_key: id.pq_kem_public_key,
     sig_public_key: id.pq_sig_public_key,
   }))) {
-    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, ratchetV1: false };
   }
   // fp↔key OK → the classical contact imports for branches 2/3/4.
   const hasSig = typeof card.signature === 'string' && card.signature.length > 0;
   // BRANCH 2: no signature → classical-only, quiet. Must NOT alarm (benign transition-era peer).
   if (!hasSig) {
-    return { importClassical: true, pq: null, alarm: 'quiet', branch: 2, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: true, pq: null, alarm: 'quiet', branch: 2, deviceMailbox: null, authorityPin: null, beaconKey: null, ratchetV1: false };
   }
   // Signature present → verify (re-checks fp↔key internally; keeps verify self-contained).
   // The canonicalizer THROWS on a float / null / NaN anywhere in a signed structure, and a hostile card can carry one. We cannot canonicalize it, so we
@@ -316,28 +326,29 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
   try {
     valid = await verifySignedIdentityCard(card as SignedIdentityCard);
   } catch {
-    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, ratchetV1: false };
   }
   // BRANCH 3: present but invalid → classical-only, LOUD. Reserve the tamper alarm for THIS only.
   if (!valid) {
-    return { importClassical: true, pq: null, alarm: 'loud', branch: 3, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: true, pq: null, alarm: 'loud', branch: 3, deviceMailbox: null, authorityPin: null, beaconKey: null, ratchetV1: false };
   }
   // BRANCH 4: valid signature. The seal-target (device-mailbox) is now authenticated under identity.* —
   // extract + content-fp-validate it ONCE here (orthogonal to the pq suite decision below). Absent/invalid
   // → null (emit under-reveals). Dropped by construction in branches 1/2/3 above (no valid signature).
   const deviceMailbox = extractValidMailboxFromCard(id);
   const authorityPin = canonicalAuthorityPin(id.next_authority_commitment); // valid signature only: branches 1/2/3 returned above
+  const ratchetV1 = id.ratchet_v1 === true; // signed bit only: an absent/non-true field is not-capable
   const beacon = await classifyBeaconKey(id, opts);
   // pq sub-disposition:
   const kem = typeof id.pq_kem_public_key === 'string' ? id.pq_kem_public_key : '';
   // 4a: absent/empty pq_kem under a valid sig → legit v1/no-PQ signer. Quiet, no pq.
   if (kem === '') {
-    return { importClassical: true, pq: null, alarm: 'quiet', branch: '4a', deviceMailbox, authorityPin, ...beacon };
+    return { importClassical: true, pq: null, alarm: 'quiet', branch: '4a', deviceMailbox, authorityPin, ratchetV1, ...beacon };
   }
   const suite = suiteFromKemLength(kem);
   // 4c: valid sig, unsupported/malformed suite length → sender bug, NOT tampering. Soft-info, no pq.
   if (!suite) {
-    return { importClassical: true, pq: null, alarm: 'soft-info', branch: '4c', deviceMailbox, authorityPin, ...beacon };
+    return { importClassical: true, pq: null, alarm: 'soft-info', branch: '4c', deviceMailbox, authorityPin, ratchetV1, ...beacon };
   }
   // 4b: valid sig + supported suite → STORE the authenticated pq (both keys, as carried).
   const sig = typeof id.pq_sig_public_key === 'string' ? id.pq_sig_public_key : '';
@@ -349,6 +360,7 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
     suite,
     deviceMailbox,
     authorityPin,
+    ratchetV1,
     ...beacon,
   };
 }

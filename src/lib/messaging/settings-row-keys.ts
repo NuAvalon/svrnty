@@ -8,7 +8,9 @@
 // 'thread_alias:' (thread membership): per sender, the newest few (claimed thread id -> local thread id) pairs, so a sender who names a thread they are not in keeps ONE fresh thread. Local only.
 // 'held_counts:' (Freeze keep): the ONE row that says how many held notes each frozen sender has, so the per-arrival cap check does not decrypt the whole store (held-counts.ts). It is in this DB, not
 // the identity DB, because only here can it change in the SAME transaction as the note rows. Sealed with the notes key, padded to a fixed size; no backup carries this DB.
-export const SETTINGS_ROW_PREFIXES = ['dead_letter:', 'reset_flag:', 'notice_seen:', 'adopt_floor:', 'thread_alias:', 'held_counts:'] as const;
+// 'note_outbox:' (pq-groups §6.3): ONE durable encrypted sender-outbox row per client-envelope-ID — the exact sealed
+// deposit bytes + their delivery state, so a retry carries identical bytes (never re-sealed). Encrypted under the notes key.
+export const SETTINGS_ROW_PREFIXES = ['dead_letter:', 'reset_flag:', 'notice_seen:', 'adopt_floor:', 'thread_alias:', 'held_counts:', 'note_outbox:'] as const;
 
 const MAX_KEY_LENGTH = 200;
 // A plain charset: a key is built from validated parts, never from raw wire text.

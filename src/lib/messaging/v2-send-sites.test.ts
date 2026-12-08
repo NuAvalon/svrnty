@@ -24,6 +24,7 @@ import { deriveMailboxId } from '../relay/mailbox-auth';
 import type { OutboundGatePass } from '../identity/client-store';
 import { NOTE_WIRE_TYPE } from './domains';
 import { memIO } from './ratchet-test-io';
+import { memOutboxIO } from './outbox';
 import { NoteSendError, sendNoteToPeer, type SendNoteToPeerArgs } from './transport';
 import { emitDeliveredReceipt } from './receipt-emit';
 import { parseReceiptWireV1, buildReceiptWireV1 } from './receipt-wire-v1';
@@ -132,6 +133,7 @@ async function noteFlow(a: { rows?: OutboundGatePass[]; ports?: ReturnType<typeo
       listThreads: async () => [],
       putThread: async () => {},
       route: liveRoute(log, a.routeHook),
+      outbox: memOutboxIO(),
     },
   } as SendNoteToPeerArgs);
   return { call, log, stored, posts: rel.posts, peer, sender, peerFp, ports: p };

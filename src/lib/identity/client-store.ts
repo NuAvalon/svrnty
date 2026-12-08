@@ -404,6 +404,13 @@ export interface ContactRecord {
   // export allowlist, plain or sealed.
   beacon_public_key?: string;
   beacon_key_generation?: number;
+  // ── D1-fix ratchet capability (pq-groups spec §4.1) ──────────────────────────────────────────
+  // The contact's signed `ratchet_v1` bit — true ONLY from a card whose signature VERIFIED
+  // (classifyImportedCard branch 4) and that explicitly carried it. Overwritten on every card
+  // import: an absent bit on a later valid card clears it (the peer advertises nothing →
+  // not-capable, fail-closed). Read at send: peers with it get the deterministic-initiator
+  // bootstrap; peers without keep the observed-gate only.
+  ratchet_v1?: boolean;
   trust_level: string;
   added_at: string;
   metadata?: any;

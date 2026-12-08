@@ -17,6 +17,8 @@ import { isTripleRatchetBody, chooseWireBody, ownerBoundRatchetIO, type OpenFail
 import type { RatchetIdentity, RatchetPeer } from '@/lib/crypto/message-ratchet';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import { routeV2Send, sameRouteClass, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
+import { clientEnvelopeId, httpRelayTransport, type NoteTransport, type PreparedDeposit } from './deliver';
+import { recordPrepared, recordReceipt, realOutboxIO, type OutboxIO } from './outbox';
 
 export interface NoteSenderIdentity {
   fingerprint: string;
@@ -91,15 +93,20 @@ export type SendNoteToPeerArgs = {
    *  triple-ratchet packet; otherwise it is the plain body, which still travels inside the hybrid outer seal. */
   ownerRatchet?: RatchetIdentity;
   peerRatchet?: RatchetPeer;
+  /** D1-fix (spec §4.1): the peer's signed card advertised `ratchet_v1`. Absent ⇒ not-capable:
+   *  the observed-gate (recvCk) stays the whole story for unadvertised peers. */
+  peerRatchetV1Advertised?: boolean;
   /** Test seam: shortens the deposit POST wait (default POST_TIMEOUT_MS). */
   postTimeoutMs?: number;
+  /** §6.1 pluggable transport — absent = `http-relay` (today's POST /envelope semantics verbatim). */
+  transport?: NoteTransport;
   /**
    * DARK (4d-2): the explicit switch for a v2 (gated) send. Absent = today's v1 send, byte for byte, and the route helper is never called. Nothing in the app passes it; it also needs the live
    * flag, which is a constant false. `ports` is a test seam for the store and latch readers.
    */
   v2?: { gate: RouteGate; ports?: RoutePorts };
   /** Test seam: the stores this flow writes through. Defaults are the real encrypted IndexedDB stores. */
-  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send };
+  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send; outbox?: OutboxIO };
 };
 
 type SendNoteToPeerResult = { note_id: string; thread_id: string; deposited: boolean };
@@ -162,6 +169,8 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
       canDeposit,
       ownerRatchet: args.ownerRatchet,
       peerRatchet: args.peerRatchet,
+      peerAdvertisedRatchetV1: args.peerRatchetV1Advertised,
+      selfFingerprint: args.sender.fingerprint,
     },
     args.io?.ratchet ?? ownerBoundRatchetIO(args.sender.fingerprint),   // R2: every session read/write is checked against the acting owner
   );
@@ -202,40 +211,35 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   }
   let deposited = false;
   if (canDeposit) {
+    // §6.1/§6.3 seal-vs-POST split: prepare ONCE (seal → mailbox → CID), persist to the durable
+    // outbox, then hand identical opaque bytes to the pluggable transport. A retry NEVER re-seals.
     const blob = await sealNoteTo(wire, args.peerPublicKeyArmored, args.peerPqKemPublicKey!, plan ? frameFromPlan(plan, plannedBody!) : undefined);
     const mailbox_id = plan ? plan.mailboxId : deriveMailboxId(args.peerFingerprint);
-    // From here a throw means the relay MAY hold the note (unconfirmed). A bounded wait turns a hang into that same outcome.
+    const prepared_at = Date.now();
+    const prepared: PreparedDeposit = {
+      mailbox_id,
+      bytes: blob,
+      client_envelope_id: await clientEnvelopeId(args.sender.fingerprint, note_id, prepared_at),
+      note_id,
+      thread_id,
+      peer_fingerprint: args.peerFingerprint,
+      prepared_at,
+    };
+    const outbox = args.io?.outbox ?? realOutboxIO;
+    const row = await recordPrepared(outbox, prepared);
+    // From here a failure means the relay MAY hold the note (unconfirmed). The transport owns the
+    // bounded wait (http-relay = today's POST_TIMEOUT_MS + abort race, byte-for-byte).
     prog.stage = 'posting';
-    // A hard race, not just an abort signal: a fetch implementation that ignores the signal must not be able to hang the send.
-    const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        abort.abort();
-        reject(new Error('the relay did not answer in time'));
-      }, args.postTimeoutMs ?? POST_TIMEOUT_MS);
-    });
-    const posted = fetchImpl(`${relayBase}/envelope`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mailbox_id, blob }),
-      signal: abort.signal,
-    });
-    posted.catch(() => {}); // if the timeout wins, a later rejection of this promise must not surface as an unhandled one
-    let res: Response;
-    try {
-      res = await Promise.race([posted, timedOut]);
-    } finally {
-      clearTimeout(timer);
-    }
-    deposited = res.ok;
-    // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx is a DEFINITE refusal (400/413/429-at-cap: the
-    // relay looked at it and stored nothing), and it is its own stage ('refused'): the sealed message did reach the relay, so it is not
-    // "nothing left this device". Anything else without a 2xx (a 5xx, and especially a 502/504 from the gateway in front of the relay) can
-    // come back AFTER the relay stored the envelope (an upstream timeout, a crash after insert), so it is UNCONFIRMED, never "not sent":
-    // "not sent, still in the box" would invite a resend that duplicates, with no relay-side dedupe yet (Flint #852).
-    if (!res.ok && !(res.status >= 400 && res.status < 500)) {
-      throw new Error(`the relay answered ${res.status}; it may have stored the message`);
+    const transport = args.transport ?? httpRelayTransport({ relayBase, fetchImpl, timeoutMs: args.postTimeoutMs });
+    const receipt = await transport.deliver(prepared);
+    await recordReceipt(outbox, row, receipt, Date.now());
+    deposited = receipt.status === 'delivered';
+    // delivered (2xx): the relay holds it — a failure to save locally is "sent, not saved". refused (4xx): the relay looked at it
+    // and stored nothing — DEFINITE, and its own stage since the sealed message did reach the relay. unconfirmed (timeout/5xx/network):
+    // the answer can come back AFTER the relay stored the envelope — UNCONFIRMED, never "not sent": "not sent, still in the box" would
+    // invite a resend that duplicates. The outbox row now carries exactly that: the CID makes the relay-side retry safe (Flint #852).
+    if (receipt.status === 'unconfirmed') {
+      throw new Error(receipt.detail ?? 'the relay did not confirm the deposit; it may have stored the message');
     }
     prog.stage = deposited ? 'after-deposit' : 'refused';
   } else {

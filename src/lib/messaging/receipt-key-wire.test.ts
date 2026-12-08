@@ -18,6 +18,7 @@ import { noteSigningInput } from './canonical';
 import { verifyNoteSender } from './note-auth';
 import { sendNoteToPeer } from './transport';
 import { memIO } from './ratchet-test-io';
+import { memOutboxIO } from './outbox';
 import type { NoteRecord, NoteWireV0 } from './types';
 
 const ROOT = join(__dirname, '..', '..', '..');
@@ -55,7 +56,7 @@ async function sendOne(sender: Minted, peer: Minted, body = 'hello there') {
     ownerRatchet: me,
     peerRatchet: peerOf(them),
     fetchImpl,
-    io: { ratchet: memIO().io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {} },
+    io: { ratchet: memIO().io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {}, outbox: memOutboxIO() },
   });
   const m = peer.secret_material;
   const opened = await openLivingBookHybrid(blob, { x25519Sec: m.x25519Sec, mlkem1024Sec: m.mlkem1024Sec }, deriveMailboxFp(m.x25519Pub, m.mlkem1024Pub));

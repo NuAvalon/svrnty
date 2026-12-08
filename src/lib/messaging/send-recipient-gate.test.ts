@@ -10,6 +10,7 @@ import { mintHeadlessAgent } from '../identity/headless-mint';
 import { deriveMailboxId } from '../relay/mailbox-auth';
 import { NoteSendError, sendNoteToPeer, type SendNoteToPeerArgs } from './transport';
 import { memIO } from './ratchet-test-io';
+import { memOutboxIO } from './outbox';
 import type { NoteRecord } from './types';
 import { NOTES_COPY } from '../../components/notes/notes-copy';
 import { sendNoteFromInbox } from '../../components/notes/notes-send';
@@ -49,7 +50,7 @@ async function flow(admit: unknown) {
     peerRatchet: peerOf(ratchetIdentity()),
     fetchImpl,
     admit: (typeof admit === 'function' ? (fp: string) => { calls.push(fp); return (admit as (f: string) => boolean)(fp); } : admit) as SendNoteToPeerArgs['admit'],
-    io: { ratchet: ratchet.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {} },
+    io: { ratchet: ratchet.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {}, outbox: memOutboxIO() },
   });
   return { call, stored, posts, ratchet, calls, peerFingerprint };
 }

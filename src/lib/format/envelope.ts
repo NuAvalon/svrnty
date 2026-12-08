@@ -241,6 +241,12 @@ export interface IdentityCard {
     // card built without a beacon key, so such a card canonicalizes exactly as before. A receiver stores them ONLY under a valid signature.
     beacon_public_key?: string;
     beacon_key_generation?: number;
+    // ── D1-fix ratchet capability advertisement (spec §4.1) ───────────────────────────────────────
+    // One signed bit: "my client implements svrnty-tr-v1 open". Under identity.* so the card
+    // signature covers it (a stripped bit fails closed — ABSENT means NOT-capable, never
+    // "capable"). OPTIONAL + byte-preserving: absent on legacy cards → canonicalizes identically.
+    // The bit asserts ONLY that the client can open triple-ratchet frames — nothing more.
+    ratchet_v1?: boolean;
   };
   // Self-attested entity type, bound in the signed card (identityCardSigningInput canonicalizes the whole
   // card minus signature/pq_signature, so a top-level entity_type IS signed) → immutable for the identity's

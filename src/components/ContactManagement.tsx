@@ -784,6 +784,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       const mailboxField = d.deviceMailbox ? { device_mailbox: d.deviceMailbox } : {};
       // #787: keep the card's authority pin, ONLY under a valid signature (branch 4), and FIRST WRITE WINS (see the back-fill below).
       const pinField = d.authorityPin ? { next_authority_commitment: d.authorityPin } : {};
+      // D1-fix (pq-groups §4.1): the signed ratchet_v1 bit, rewritten on EVERY card — a later valid card
+      // without the bit clears it (fail-closed: absent = not-capable).
+      const ratchetField = { ratchet_v1: d.ratchetV1 === true };
       // The beacon key: ONE decision shared with the Grow-link path. It writes only on 'add' / 'backfill'; a held key is never replaced here.
       const beaconIntake = decideBeaconIntake(heldContact ?? undefined, d, ownBeacon);
 
@@ -792,7 +795,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         // Upgrade-on-re-exchange (§7#5): a known contact re-sharing a VALID pq card back-fills
         // pq on the existing edge — no duplicate; NEVER silently replaces a different stored pq
         // (that's a deliberate, lineage-tracked rotation, not a re-import side effect).
-        const backfillsKeyMaterial = (d.pq && !existing.pq_kem_public_key) || (d.deviceMailbox && !existing.device_mailbox) || (d.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill';
+        const backfillsKeyMaterial = (d.pq && !existing.pq_kem_public_key) || (d.deviceMailbox && !existing.device_mailbox) || (d.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill' || (existing.ratchet_v1 === true) !== (d.ratchetV1 === true);
         if (d.alarm === 'loud') {
           // Security warnings name the BOOK's contact (existing.name), never the card's display name.
           setExchangeResult({ success: false, message: unverifiedCardMessage(existing.name) });
@@ -806,7 +809,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           // Back-fill authenticated pq, the device-mailbox and/or the authority pin onto a known edge that lacks them (the pin only if none is held). For a 'replace' verdict
           // `fields` is EMPTY, so this one write can never carry the new beacon key: that goes through the release-first function below, AFTER this write.
           if (backfillsKeyMaterial) {
-            await updateContact(existing.id, { ...pqFields, ...mailboxField, ...(existing.next_authority_commitment ? {} : pinField), ...beaconIntake.fields });
+            await updateContact(existing.id, { ...pqFields, ...mailboxField, ...(existing.next_authority_commitment ? {} : pinField), ...beaconIntake.fields, ...ratchetField });
           }
           if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
             // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature, for the contact whose identity key signed it:
@@ -831,6 +834,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           ...pqFields, // present ONLY on branch 4b (authenticated pq); dropped on 2/3/4a/4c
           ...mailboxField, // present ONLY under a valid signature (branch 4); dropped on 1/2/3
           ...pinField, // #787: present ONLY under a valid signature (branch 4) and only if canonical; dropped on 1/2/3
+          ...ratchetField, // D1-fix: false unless a valid signature carried ratchet_v1 (branches 1/2/3 → false)
           ...beaconIntake.fields, // the beacon key and its generation: ONLY under a valid signature, a key that passed the checks and a readable own key
         } as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>);
         // Message tracks the pq disposition — loud only on a present-but-invalid signature (branch 3).

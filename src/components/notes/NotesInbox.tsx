@@ -447,6 +447,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
         peerPublicKeyArmored: selected.publicKeyArmored,
         peerPqKemPublicKey: selected.pqKemPublicKey, // HNDL: present ⇒ hybrid seal; absent ⇒ fail-closed skip
         peerPqSigPublicKey: selected.pqSigPublicKey,
+        peerRatchetV1Advertised: selected.ratchetV1Advertised,
         loadRecipientGate: async () => recipientGateFromBook(await getAllContacts(fp)),
         body,
         threadId: existing?.thread_id,
