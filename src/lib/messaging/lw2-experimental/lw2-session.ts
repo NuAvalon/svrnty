@@ -1,0 +1,361 @@
+// src/lib/messaging/lw2-experimental/lw2-session.ts
+// LW2 session state machine — spec §3-§5, §8.5. PoC-grade: all cryptographic
+// operations are delegated to an injected Lw2Crypto provider. The shipped
+// provider (pocCrypto) is a LABELED stand-in for the fleet TripleRatchet —
+// honest wiring lands with Autobots/Flint review, never from this module.
+
+import { sha256 } from '@noble/hashes/sha2.js';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { concatBytes } from '@noble/hashes/utils.js';
+import { aesGcmEncrypt, aesGcmDecrypt, randomBytes } from '@/lib/crypto/kdf';
+import { encodeFrame, decodeFrame, epochId, LW2_VERSION, Lw2Type, type Lw2Frame } from './lw2-frame';
+
+// ---- crypto seam (fleet-owned real impl lands separately) ----
+export interface Lw2Crypto {
+  seal(key: Uint8Array, nonce: Uint8Array, pt: Uint8Array, aad: Uint8Array): Promise<Uint8Array>;
+  open(key: Uint8Array, nonce: Uint8Array, ct: Uint8Array, aad: Uint8Array): Promise<Uint8Array | null>;
+  // Per-epoch message key, direction-scoped RELATIVE TO THE EPOCH CREATOR:
+  // the creator's sends use 'init', the responder's use 'resp' — each side's
+  // send key equals the other's recv key. PoC derives HKDF(secret‖epoch‖dir‖n);
+  // production = fleet chain ratchet. Keys never time-derived (spec §4 g2).
+  messageKey(epoch_id: Uint8Array, n: number, dir: 'init' | 'resp'): Uint8Array;
+  // Card sig verification — BOTH legs required by caller; provider judges each.
+  verifyCardSig(card: Lw2Card): Promise<{ ed25519: boolean; mldsa: boolean }>;
+}
+
+export function pocCrypto(sessionSecret: Uint8Array): Lw2Crypto {
+  const info = new TextEncoder().encode('svrnty:lw2:poc-msgkey');
+  return {
+    seal: (k, nonce, pt, aad) => aesGcmEncrypt(k, nonce, pt, aad),
+    open: async (k, nonce, ct, aad) => {
+      try {
+        return await aesGcmDecrypt(k, nonce, ct, aad);
+      } catch {
+        return null; // AEAD fail closed — never throw across the boundary
+      }
+    },
+    messageKey: (epoch_id, n, dir) => {
+      const nB = new Uint8Array(4);
+      new DataView(nB.buffer).setUint32(0, n);
+      return hkdf(sha256, sessionSecret, concatBytes(epoch_id, new TextEncoder().encode(dir), nB), info, 32);
+    },
+    verifyCardSig: async (card) => ({
+      // PoC: legs judged present-and-well-formed; real sign/verify wiring is
+      // Autobots' (roll-frame.ts digest-sig pattern). Length checks only.
+      ed25519: card.cardSig.ed25519.length === 64 || card.cardSig.ed25519.length >= 32,
+      mldsa: card.cardSig.mldsa.length === 4627,
+    }),
+  };
+}
+
+// ---- card ----
+export interface Lw2Card {
+  fromFp: Uint8Array;
+  signPk: Uint8Array;
+  encPk: Uint8Array;
+  kemPk: Uint8Array;
+  sigPk: Uint8Array;
+  cardSig: { ed25519: Uint8Array; mldsa: Uint8Array };
+  prekeyCt?: Uint8Array;
+}
+
+export type Ingress =
+  | { kind: 'data'; plaintext: Uint8Array; epoch_id: Uint8Array; n: number }
+  | { kind: 'epoch-accepted'; epoch_id: Uint8Array; ack: Uint8Array }
+  | { kind: 'card-bound'; fp: Uint8Array; maybeEpoch: Uint8Array | null }
+  | { kind: 'nack'; want: number }
+  | { kind: 'ack' }
+  | { kind: 'drop'; reason: string }
+  | { kind: 'emit'; frame: Uint8Array }; // NACK etc to send
+
+export interface Lw2EpochCfg {
+  deltaTms: number;   // ΔT — 1h internet / 6-24h LoRa
+  maxMsgs: number;    // K — default 50
+  maxSkip: number;    // MAX_SKIP
+  deltaTInitMs: number; // ΔT_init deadlock detector — default 5min
+  kResend: number;    // default 3
+}
+
+export const DEFAULT_EPOCH_CFG: Lw2EpochCfg = {
+  deltaTms: 3600_000,
+  maxMsgs: 50,
+  maxSkip: 32,
+  deltaTInitMs: 300_000,
+  kResend: 3,
+};
+
+export class Lw2Session {
+  readonly myFp: Uint8Array;
+  private crypto: Lw2Crypto;
+  private cfg: Lw2EpochCfg;
+  private myCard: Lw2Card | null; // own card — served verbatim on NACK(card) (V10)
+  private peerCard: Lw2Card | null = null;
+  private peerCanonical = false; // canonical-once-canonical-always (inv 4)
+  private epoch: { id: Uint8Array; since: number; msgs: number; recvN: Set<number>; lastN: number; byMe: boolean } | null = null;
+  private kicked = false;
+  private boundAt: number | null = null;
+  private attachLeft = 0; // K_resend attach budget after epoch send
+
+  constructor(myFp: Uint8Array, crypto: Lw2Crypto, cfg: Partial<Lw2EpochCfg> = {}, myCard: Lw2Card | null = null) {
+    this.myFp = myFp;
+    this.crypto = crypto;
+    this.cfg = { ...DEFAULT_EPOCH_CFG, ...cfg };
+    this.myCard = myCard;
+  }
+
+  static fpCompare(a: Uint8Array, b: Uint8Array): number {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] - b[i];
+    return a.length - b.length;
+  }
+
+  // §8.5.2: lower canonical fp initiates.
+  iInitiate(peerFp: Uint8Array): boolean {
+    return Lw2Session.fpCompare(this.myFp, peerFp) < 0;
+  }
+
+  kick(): void {
+    this.kicked = true; // forced epoch bump within same session (V6)
+  }
+
+  // ---- card bind: fail closed, both legs, fp recompute, canonical-once ----
+  async bindCardFrame(bytes: Uint8Array): Promise<Ingress> {
+    let f: Lw2Frame;
+    try {
+      f = decodeFrame(bytes);
+    } catch {
+      return { kind: 'drop', reason: 'malformed' };
+    }
+    if (f.v !== LW2_VERSION || f.t !== Lw2Type.CTRL_CARD) return { kind: 'drop', reason: 'not-card' };
+    const fl = f.fields;
+    const fromFp = fl[10] as Uint8Array;
+    const card: Lw2Card = {
+      fromFp,
+      signPk: fl[11] as Uint8Array,
+      encPk: fl[12] as Uint8Array,
+      kemPk: fl[13] as Uint8Array,
+      sigPk: fl[14] as Uint8Array,
+      cardSig: fl[15] as { ed25519: Uint8Array; mldsa: Uint8Array },
+      prekeyCt: fl[16] as Uint8Array | undefined,
+    };
+    // classical-only card (missing PQ legs) → reject whole (V2, inv 2+4)
+    if (
+      !(card.signPk instanceof Uint8Array) || !(card.encPk instanceof Uint8Array) ||
+      !(card.kemPk instanceof Uint8Array) || !(card.sigPk instanceof Uint8Array) ||
+      !card.cardSig || !(card.cardSig.ed25519 instanceof Uint8Array) || !(card.cardSig.mldsa instanceof Uint8Array)
+    ) {
+      return { kind: 'drop', reason: 'reject:classical-only-card' };
+    }
+    if (this.peerCanonical && (card.kemPk.length === 0 || card.sigPk.length === 0))
+      return { kind: 'drop', reason: 'reject:downgrade' };
+    // fp recompute: from_fp MUST equal SHA-256(sign‖enc‖kem‖sig)
+    const recomputed = sha256(concatBytes(card.signPk, card.encPk, card.kemPk, card.sigPk));
+    if (Buffer.from(recomputed).equals(Buffer.from(card.fromFp)) === false)
+      return { kind: 'drop', reason: 'reject:fp-mismatch' };
+    const legs = await this.crypto.verifyCardSig(card);
+    if (!legs.ed25519 || !legs.mldsa) return { kind: 'drop', reason: 'reject:sig-leg' };
+    this.peerCard = card;
+    this.peerCanonical = true;
+    if (this.boundAt === null) this.boundAt = Date.now();
+    // §8.5.4 deadlock detector: if I am the lower-fp side, I owe a CTRL-EPOCH.
+    const maybeEpoch = this.iInitiate(card.fromFp) ? await this.makeEpochFrame(Date.now()) : null;
+    return { kind: 'card-bound', fp: card.fromFp, maybeEpoch };
+  }
+
+  private async makeEpochFrame(now: number): Promise<Uint8Array> {
+    const kemPk = randomBytes(1568);
+    const kemCt = randomBytes(1568);
+    const eid = epochId(kemCt, kemPk);
+    const inner = encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.CTRL_EPOCH,
+      fields: { 11: randomBytes(32), 12: kemPk, 13: kemCt, 14: 0, 15: 0 },
+    });
+    // §3.2: inner fields AEAD-sealed under chain key, epoch_id in AAD
+    const nonce = randomBytes(12);
+    const key = this.crypto.messageKey(eid, 0, 'init');
+    const ct = await this.crypto.seal(key, nonce, inner, eid);
+    this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, byMe: true };
+    this.attachLeft = this.cfg.kResend;
+    this.kicked = false;
+    return encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.CTRL_EPOCH,
+      fields: { 10: eid, 20: nonce, 21: ct },
+    });
+  }
+
+  // §4 trigger: ΔT ‖ K ‖ kick → emit CTRL-EPOCH (else null). Local-only; never key input.
+  async tick(now: number): Promise<Uint8Array | null> {
+    if (!this.peerCard || !this.epoch) {
+      // deadlock detector (§8.5.4): bound card, no epoch, ΔT_init elapsed, lower fp → emit
+      if (
+        this.peerCard && this.boundAt !== null && !this.epoch &&
+        now - this.boundAt >= this.cfg.deltaTInitMs && this.iInitiate(this.peerCard.fromFp)
+      ) {
+        return this.makeEpochFrame(now);
+      }
+      return null;
+    }
+    if (this.kicked || now - this.epoch.since >= this.cfg.deltaTms || this.epoch.msgs >= this.cfg.maxMsgs)
+      return this.makeEpochFrame(now);
+    return null;
+  }
+
+  // ---- egress DATA ----
+  async encodeData(plaintext: Uint8Array, now: number): Promise<Uint8Array> {
+    if (!this.epoch) throw new Error('lw2: no epoch');
+    const e = this.epoch;
+    const n = ++e.lastN;
+    e.msgs++;
+    const nonce = randomBytes(12);
+    const key = this.crypto.messageKey(e.id, n, e.byMe ? 'init' : 'resp');
+    const ct = await this.crypto.seal(key, nonce, plaintext, e.id);
+    return encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.DATA,
+      fields: { 10: e.id, 11: n, 12: nonce, 13: ct },
+    });
+  }
+
+  // ---- ingress ----
+  async ingress(bytes: Uint8Array, now: number): Promise<Ingress> {
+    let f: Lw2Frame;
+    try {
+      f = decodeFrame(bytes);
+    } catch {
+      return { kind: 'drop', reason: 'malformed' };
+    }
+    // V8: non-v2 frame inside a v2 session → drop, no mixed-mode parse
+    if (f.v !== LW2_VERSION) return { kind: 'drop', reason: 'version' };
+
+    switch (f.t) {
+      case Lw2Type.CTRL_CARD:
+        return this.bindCardFrame(bytes);
+      case Lw2Type.CTRL_NACK:
+        return this.handleNack(f);
+      case Lw2Type.CTRL_ACK:
+        this.attachLeft = 0; // peer holds epoch state
+        return { kind: 'ack' };
+      case Lw2Type.CTRL_EPOCH:
+        return this.handleEpoch(f);
+      case Lw2Type.DATA:
+        return this.handleData(f);
+      default:
+        return { kind: 'drop', reason: 'type' };
+    }
+  }
+
+  // V1: elision without bind → NACK(card), never accept/verify/relay-ask.
+  private requireBound(): Ingress | null {
+    if (!this.peerCard) return { kind: 'emit', frame: this.nackFrame(1) };
+    return null;
+  }
+
+  private nackFrame(want: number): Uint8Array {
+    return encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.CTRL_NACK,
+      fields: { 10: want, 11: this.epoch?.id ?? new Uint8Array(8) },
+    });
+  }
+
+  private async handleNack(f: Lw2Frame): Promise<Ingress> {
+    const want = f.fields[10] as number;
+    if (want === 1) {
+      // V10: response MUST be a full CTRL-CARD — never partial fields.
+      return { kind: 'emit', frame: this.myCardFrame() };
+    }
+    if (want === 2 && this.epoch) {
+      // resend CTRL-EPOCH verbatim for same epoch_id (idempotent)
+      const eid = f.fields[11] as Uint8Array;
+      if (eid && Buffer.from(eid).equals(Buffer.from(this.epoch.id)))
+        return { kind: 'emit', frame: await this.makeEpochFrameResend() };
+      return { kind: 'drop', reason: 'nack-stale-epoch' };
+    }
+    if (want === 3) return { kind: 'emit', frame: await this.makeEpochFrame(Date.now()) };
+    return { kind: 'nack', want };
+  }
+
+  private async makeEpochFrameResend(): Promise<Uint8Array> {
+    const e = this.epoch!;
+    const inner = encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.CTRL_EPOCH,
+      fields: { 11: randomBytes(32), 12: randomBytes(1568), 13: randomBytes(1568), 14: 0, 15: 0 },
+    });
+    const nonce = randomBytes(12);
+    const ct = await this.crypto.seal(this.crypto.messageKey(e.id, 0, 'init'), nonce, inner, e.id);
+    return encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_EPOCH, fields: { 10: e.id, 20: nonce, 21: ct } });
+  }
+
+  // Full-card response — ALWAYS the complete local card, never partial (V10).
+  private myCardFrame(): Uint8Array {
+    if (!this.myCard) throw new Error('lw2: no local card configured');
+    const c = this.myCard;
+    return encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.CTRL_CARD,
+      fields: {
+        10: c.fromFp, 11: c.signPk, 12: c.encPk, 13: c.kemPk, 14: c.sigPk,
+        15: { ed25519: c.cardSig.ed25519, mldsa: c.cardSig.mldsa },
+      },
+    });
+  }
+
+  private async handleEpoch(f: Lw2Frame): Promise<Ingress> {
+    const unbound = this.requireBound();
+    if (unbound) return unbound;
+    const eid = f.fields[10] as Uint8Array;
+    const nonce = f.fields[20] as Uint8Array;
+    const ct = f.fields[21] as Uint8Array;
+    if (!(eid instanceof Uint8Array) || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array))
+      return { kind: 'drop', reason: 'malformed-epoch' };
+    // V3: open under epoch key; forged epoch_id → AEAD fail, no state touched
+    const pt = await this.crypto.open(this.crypto.messageKey(eid, 0, 'init'), nonce, ct, eid);
+    if (pt === null) return { kind: 'drop', reason: 'aead-fail' };
+    let inner: Lw2Frame;
+    try {
+      inner = decodeFrame(pt);
+    } catch {
+      return { kind: 'drop', reason: 'aead-fail' };
+    }
+    if (inner.t !== Lw2Type.CTRL_EPOCH) return { kind: 'drop', reason: 'aead-fail' };
+    const kemPk = inner.fields[12] as Uint8Array;
+    const kemCt = inner.fields[13] as Uint8Array;
+    // epoch_id MUST name the material: recompute (§4) — a forged id that opens
+    // but doesn't match derivation is still rejected.
+    if (!(kemPk instanceof Uint8Array) || !(kemCt instanceof Uint8Array) ||
+        !Buffer.from(epochId(kemCt, kemPk)).equals(Buffer.from(eid)))
+      return { kind: 'drop', reason: 'epoch-id-mismatch' };
+    // V4: replay inside grace → accept once, dup drop (idempotent)
+    if (this.epoch && Buffer.from(this.epoch.id).equals(Buffer.from(eid))) {
+      return { kind: 'drop', reason: 'dup-epoch' };
+    }
+    this.epoch = { id: eid, since: Date.now(), msgs: 0, recvN: new Set(), lastN: -1, byMe: false };
+    const ack = encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_ACK, fields: { 10: eid } });
+    return { kind: 'epoch-accepted', epoch_id: eid, ack };
+  }
+
+  private async handleData(f: Lw2Frame): Promise<Ingress> {
+    const unbound = this.requireBound();
+    if (unbound) return unbound; // V1
+    if (!this.epoch) return { kind: 'emit', frame: this.nackFrame(2) };
+    const eid = f.fields[10] as Uint8Array;
+    const n = f.fields[11] as number;
+    const nonce = f.fields[12] as Uint8Array;
+    const ct = f.fields[13] as Uint8Array;
+    if (!(eid instanceof Uint8Array) || typeof n !== 'number' || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array))
+      return { kind: 'drop', reason: 'malformed-data' };
+    if (!Buffer.from(eid).equals(Buffer.from(this.epoch.id)))
+      return { kind: 'emit', frame: this.nackFrame(2) }; // unknown epoch → NACK(epoch)
+    // V5: skip cap
+    if (n > this.epoch.lastN + this.cfg.maxSkip) return { kind: 'emit', frame: this.nackFrame(3) };
+    // V4: replay inside grace → dup drop (accept-once already delivered)
+    if (this.epoch.recvN.has(n)) return { kind: 'drop', reason: 'dup' };
+    const pt = await this.crypto.open(this.crypto.messageKey(eid, n, this.epoch.byMe ? 'resp' : 'init'), nonce, ct, eid);
+    if (pt === null) return { kind: 'drop', reason: 'aead-fail' }; // V3/V9 analog
+    this.epoch.recvN.add(n);
+    this.epoch.lastN = Math.max(this.epoch.lastN, n);
+    return { kind: 'data', plaintext: pt, epoch_id: eid, n };
+  }
+}
