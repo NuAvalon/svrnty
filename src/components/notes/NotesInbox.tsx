@@ -32,7 +32,7 @@ import { peerRatchetFromCard } from '@/lib/messaging/ratchet-keys';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
-import { emitNoteArrival, subscribeNoteArrivals } from '@/lib/notes/note-events';
+import { emitNoteArrival, subscribeNoteArrivalsCoalesced } from '@/lib/notes/note-events';
 import { getHeldReport, subscribeHeld, type HeldReport } from '@/lib/notes/held-events';
 import { formatRelayDeadline, heldNotices } from './held-notice';
 import { RatchetRows } from './RatchetRows';
@@ -261,7 +261,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     if (!storeReady) return;
     void loadDeadLetters();
     const id = window.setInterval(() => void loadDeadLetters(), DEAD_LETTER_REREAD_MS);
-    const unsub = subscribeNoteArrivals(() => void loadDeadLetters());
+    const unsub = subscribeNoteArrivalsCoalesced(() => void loadDeadLetters());
     return () => {
       window.clearInterval(id);
       unsub();
@@ -280,7 +280,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
 
   useEffect(() => {
     if (!storeReady) return;
-    return subscribeNoteArrivals(() => {
+    return subscribeNoteArrivalsCoalesced(() => {
       void loadThreads();
       void loadNotes(activeThreadId);
     });

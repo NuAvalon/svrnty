@@ -58,6 +58,35 @@ export function subscribeNoteArrivals(listener: Listener): () => void {
   };
 }
 
+// lab-perf-longpoll-impl-001 (spec win 4, COALESCED INBOX REFRESH): a burst of
+// arrivals (backlog drain, reconnect) used to fire every listener once per
+// note — N arrivals ⇒ N full inbox rereads. The coalesced subscriber sets a
+// dirty flag and fires ONCE per window carrying the last event; the window
+// bounds staleness, never drops a repaint (a dirty flag is not an event queue
+// — nothing about which note arrived is lost that a reread wouldn't show).
+export function subscribeNoteArrivalsCoalesced(listener: Listener, windowMs = 250): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pending: NoteArrivalEvent | null = null;
+  const unsub = subscribeNoteArrivals((evt) => {
+    pending = evt;
+    if (timer === undefined) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        const evt2 = pending;
+        pending = null;
+        if (evt2) listener(evt2);
+      }, windowMs);
+    }
+  });
+  return () => {
+    unsub();
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+}
+
 export function __resetNoteEventsForTest(): void {
   listeners.clear();
   if (channel) {

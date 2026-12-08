@@ -61,7 +61,7 @@ import {
   getBiometricEnrollment,
   probeBiometricCapability,
 } from '@/components/biometric/biometric-seam';
-import { subscribeNoteArrivals } from '@/lib/notes/note-events';
+import { subscribeNoteArrivalsCoalesced } from '@/lib/notes/note-events';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { TabActivityEmber } from '@/components/activity/TabActivityEmber';
 import { galaxyActivitySignature, shouldMarkGalaxyActivity } from '@/components/activity/tab-activity';
@@ -370,7 +370,7 @@ export default function Home() {
   }, [mainTab, identity?.identity?.fingerprint]);
 
   useEffect(() => {
-    return subscribeNoteArrivals(() => {
+    return subscribeNoteArrivalsCoalesced(() => {
       if (mainTab !== 'notes') setNotesActivity(true);
     });
   }, [mainTab]);

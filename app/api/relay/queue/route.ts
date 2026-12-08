@@ -8,7 +8,7 @@
 
 import { NextResponse } from 'next/server';
 import { ownerRouteGate } from '@/lib/relay/owner-route-budget';
-import { pollMailbox } from '@/lib/relay/mailbox-store';
+import { pollMailbox, registerDepositWaiter } from '@/lib/relay/mailbox-store';
 import { verifyMailboxPollAuth } from '@/lib/relay/mailbox-auth';
 import { isMailboxIdV2, verifyOwnerRequestV2 } from '@/lib/relay/mailbox-auth-v2';
 import { mailboxConfig } from '@/lib/relay/mailbox-config';
@@ -51,8 +51,27 @@ export async function GET(request: Request) {
     // Authenticated owner only: an absent mailbox reads as empty ([]), which the owner already knows.
     // expires_at goes out as ISO. It is the stored sweep column, so it can't drift from when the envelope is really deleted. Additive:
     // an older client ignores the field.
-    const list = pollMailbox(mailboxId, Date.now()).map((e) => ({ ...e, expires_at: new Date(e.expires_at).toISOString() }));
-    return NextResponse.json(list);
+    // lab-perf-longpoll-impl-001 (spec §2): additive long-poll — wait_s∈[0,30] holds an EMPTY
+    // response for a deposit to land (wake-on-deposit via registerDepositWaiter). The hold sits ONLY on
+    // this owner-authed path: a non-owner returns 401 above immediately and can never measure it.
+    const waitS = Math.min(Math.max(Number(searchParams.get('wait_s') ?? 0) || 0, 0), 30);
+    const deadline = Date.now() + waitS * 1000;
+    let list = pollMailbox(mailboxId, Date.now());
+    while (list.length === 0 && waitS > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      // Register BEFORE re-querying: a deposit between the two resolves the
+      // waiter at once — no check-then-wait gap (mirrors satellite.py /retrieve).
+      const waiter = registerDepositWaiter(mailboxId, remaining);
+      if (!waiter) break; // held budget full → answer empty now
+      list = pollMailbox(mailboxId, Date.now());
+      if (list.length > 0) {
+        waiter.release();
+        break;
+      }
+      await waiter.promise;
+    }
+    return NextResponse.json(list.map((e) => ({ ...e, expires_at: new Date(e.expires_at).toISOString() })));
   } catch {
     // Even on error, return the uniform non-owner shape — never leak state via an error path.
     return nonOwner();

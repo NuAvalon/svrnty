@@ -80,9 +80,24 @@ export function noteOpenpgpDecryptor(
   passphrase: string,
   cycle?: UnlockCycle,
 ): (blob: string) => Promise<NoteWireV0 | null> {
+  // lab-perf-longpoll-impl-001 (spec win 2, OP-SCOPED UNLOCK): without a cycle the
+  // private key was decrypted once PER BLOB — a full-mailbox poll re-ran the KDF
+  // per envelope. Unlock once lazily per decryptor instance (= the op scope; the
+  // decrypted key lives no longer than this closure — the cycle path is unchanged).
+  let keyPromise: ReturnType<typeof decryptKey> | undefined;
+  const unlockedKey = () => {
+    if (cycle) return cycle.key();
+    if (!keyPromise) {
+      const p = (async () =>
+        decryptKey({ privateKey: await readPrivateKey({ armoredKey: recipientPrivateKeyArmored }), passphrase }))();
+      keyPromise = p;
+      p.catch(() => { if (keyPromise === p) keyPromise = undefined; }); // failed unlock → next blob retries
+    }
+    return keyPromise;
+  };
   return async (blob: string): Promise<NoteWireV0 | null> => {
     try {
-      const decryptionKeys = cycle ? await cycle.key() : await decryptKey({ privateKey: await readPrivateKey({ armoredKey: recipientPrivateKeyArmored }), passphrase });
+      const decryptionKeys = await unlockedKey();
       const message = await readMessage({ armoredMessage: blob });
       const { data } = await decrypt({ message, decryptionKeys });
       const text = typeof data === 'string' ? data : await streamToText(data);

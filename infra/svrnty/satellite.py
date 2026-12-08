@@ -97,6 +97,16 @@ CLEANUP_STAMP_NAME = "cleanup_last.json"
 PORT = int(os.environ.get("PORT", "8100"))
 SATELLITE_MODE = os.environ.get("SATELLITE_MODE", "registry")  # "registry" (T1) or "full" (T2)
 
+# lab-perf-longpoll-impl-001 (spec docs/relay-perf-longpoll-spec-2026-12-08.md):
+# 25-30s authenticated long-poll on /retrieve (wait_s + after_id + wake-on-deposit).
+# wait_s is additive — wait_s=0 ≡ today's short-poll; after_id is the client's
+# durable resume watermark (only id > after_id is returned).
+LONGPOLL_MAX_WAIT_S = int(os.environ.get("SATELLITE_LONGPOLL_MAX_WAIT_S", "30"))
+LONGPOLL_MAX_HELD_PER_FP = 4   # bounded held-connection budget per mailbox
+RETRIEVE_MAX_LIMIT = 200       # bounded queue batches (spec win 6): ?limit clamps here
+CLEANUP_BATCH = 500            # bounded cleanup batches (spec win 5)
+CLEANUP_MAX_BATCHES = 40       # ≤20k rows per scheduled run; deeper backlog drains next run
+
 # Onion blind-router (K0 outer-peel / K1 route). The satellite holds its OWN routing keypair
 # (satellite_keys.py) to PEEL the OUTER shell; it can never read the device-sealed inner. Secret
 # file (mode 0600) in the data volume — NOT in git. See satellite_keys.py threat-model note.
@@ -174,6 +184,14 @@ def init_db():
 
         CREATE INDEX IF NOT EXISTS idx_messages_recipient
             ON messages(recipient, retrieved, created_at);
+
+        -- lab-perf-longpoll-impl-001 (spec win 5): expiry-first indexes so the
+        -- retention purges range-scan on the expiry column instead of scanning
+        -- every recipient's prefix of idx_messages_recipient.
+        CREATE INDEX IF NOT EXISTS idx_messages_unacked_expiry
+            ON messages(retrieved, created_at);
+        CREATE INDEX IF NOT EXISTS idx_messages_retained_expiry
+            ON messages(retrieved, retrieved_at);
 
         -- Mailbox registry (spec §4.1 owner_sig pin). Stores ONLY the
         -- mailbox pubkeys + owner-proof epoch — NO durable user content (I-E / §4.1:
@@ -497,6 +515,9 @@ RATE_LIMITS = {
     "/onion": 60,             # POST outer-onion deposits per min per IP
     "/route": 180,            # GET route_id polls per min per IP
     "/satellite/key": 30,     # GET satellite routing pubkey (clients cache it)
+    # lab-perf-longpoll-impl-001 (spec §2.4): long-poll LOWERS /retrieve call
+    # volume; the cap is a floor against a buggy tight-loop draining a mailbox.
+    "/retrieve": 120,         # 120 polls/min/IP
 }
 RATE_WINDOW = 60  # seconds
 
@@ -2092,7 +2113,13 @@ async def rendezvous_deposit(req: RendezvousDepositRequest):
         # by the beacon's sealed epoch. Mirrors the PSI-session TTL sweep pattern.
         cutoff = datetime.now(timezone.utc).timestamp() - RENDEZVOUS_TTL_SECONDS
         cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
-        db.execute("DELETE FROM rendezvous WHERE deposited_at < ?", (cutoff_iso,))
+        # bounded expiry batch (spec win 5): ≤500 rows per deposit;
+        # idx_rendezvous_deposited serves the range scan.
+        db.execute(
+            "DELETE FROM rendezvous WHERE id IN ("
+            " SELECT id FROM rendezvous WHERE deposited_at < ? LIMIT ?)",
+            (cutoff_iso, CLEANUP_BATCH),
+        )
         cur = db.execute(
             "INSERT OR IGNORE INTO rendezvous (r_tag, blob, blob_hash, deposited_at) VALUES (?, ?, ?, ?)",
             (req.r, req.blob, blob_hash, now_iso()),
@@ -2187,7 +2214,13 @@ async def onion_deposit(pkg: OnionPackage):
     try:
         cutoff = datetime.now(timezone.utc).timestamp() - ONION_TTL_SECONDS
         cutoff_iso = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
-        db.execute("DELETE FROM route_buckets WHERE deposited_at < ?", (cutoff_iso,))
+        # bounded expiry batch (spec win 5): one ≤500-row delete per deposit
+        # keeps the write lock short; idx_route_buckets_deposited serves the range.
+        db.execute(
+            "DELETE FROM route_buckets WHERE id IN ("
+            " SELECT id FROM route_buckets WHERE deposited_at < ? LIMIT ?)",
+            (cutoff_iso, CLEANUP_BATCH),
+        )
         cur = db.execute(
             "INSERT OR IGNORE INTO route_buckets (route_id, inner_json, inner_hash, deposited_at) "
             "VALUES (?, ?, ?, ?)",
@@ -2225,6 +2258,43 @@ async def route_poll(route_id: str):
         return {"inners": [json.loads(row["inner_json"]) for row in rows]}
     finally:
         db.close()
+
+
+# ── Long-poll wake registry (lab-perf-longpoll-impl-001, spec §2.2) ──
+# Held /retrieve polls wait on asyncio.Events keyed BY MAILBOX FINGERPRINT —
+# never by content: a deposit wakes on WHICH queue, never WHAT (the relay
+# stays blind). Correct single-worker; multi-worker deployments need the
+# spec §2.3 sharding story (per-worker fp%workers) — documented, not built.
+
+_pending_waiters: dict = defaultdict(list)
+
+
+def _register_pending_waiter(fingerprint: str) -> Optional[asyncio.Event]:
+    waiters = _pending_waiters[fingerprint]
+    if len(waiters) >= LONGPOLL_MAX_HELD_PER_FP:
+        return None  # held budget full — caller falls back to short-poll
+    ev = asyncio.Event()
+    waiters.append(ev)
+    return ev
+
+
+def _drop_pending_waiter(fingerprint: str, ev: asyncio.Event) -> None:
+    waiters = _pending_waiters.get(fingerprint)
+    if not waiters:
+        return
+    try:
+        waiters.remove(ev)
+    except ValueError:
+        pass
+    if not waiters:
+        _pending_waiters.pop(fingerprint, None)
+
+
+def _notify_pending(fingerprint: str) -> None:
+    """Wake every held long-poll on this mailbox. Called AFTER the deposit's
+    db.commit() — a waiter re-queries and sees the row."""
+    for ev in _pending_waiters.pop(fingerprint, []):
+        ev.set()
 
 
 # ── Messaging ─────────────────────────────────────────────
@@ -2292,6 +2362,10 @@ async def send_message(req: SendMessageRequest):
         audit(db, "message_queued", req.recipient, f"from={req.sender_fingerprint}, id={msg_id}")
         db.commit()
 
+        # lab-perf-longpoll-impl-001 (spec §2.2): wake held long-polls on this
+        # mailbox — deposit→response target p95 <100ms.
+        _notify_pending(req.recipient)
+
         return {"status": "queued", "message_id": msg_id, "pending": pending + 1}
     finally:
         db.close()
@@ -2301,6 +2375,8 @@ async def send_message(req: SendMessageRequest):
 async def retrieve_messages(
     fingerprint: str,
     limit: int = 50,
+    wait_s: int = 0,
+    after_id: Optional[int] = None,
     x_signature: Optional[str] = Header(None, alias="X-Signature"),
 ):
     """Retrieve pending messages for a planet that just came online.
@@ -2311,7 +2387,20 @@ async def retrieve_messages(
 
     Messages are marked as retrieved but kept for the retention period.
     The planet decrypts them locally with its private key.
+
+    lab-perf-longpoll-impl-001 (spec §2): additive long-poll — wait_s∈[0,30]
+    holds an EMPTY response up to that long for a deposit to land (wake-on-
+    deposit via _notify_pending in /send); wait_s=0 ≡ short-poll. after_id is
+    the client's durable resume watermark: only id > after_id is returned, so a
+    dropped mid-flight connection re-issues the same watermark with zero loss.
+    The hold happens ONLY after signature verification — a non-owner request
+    is refused immediately and can never measure the hold (I-4: no timing
+    oracle on mailbox occupancy).
     """
+    limit = max(1, min(limit, RETRIEVE_MAX_LIMIT))  # bounded queue batches (spec win 6)
+    wait_s = max(0, min(wait_s, LONGPOLL_MAX_WAIT_S))
+    deadline = time.monotonic() + wait_s
+    started = time.monotonic()
     db = get_db()
     try:
         # Verify identity exists
@@ -2326,17 +2415,45 @@ async def retrieve_messages(
         if not verify_request_signature(fingerprint, x_signature, db):
             raise HTTPException(status_code=403, detail="Invalid or missing signature. Sign: Ed25519(sk, fingerprint:timestamp_minute)")
 
-        # Get pending messages
-        messages = db.execute(
-            "SELECT id, sender_fingerprint, encrypted_blob, created_at FROM messages WHERE recipient = ? AND retrieved = 0 ORDER BY created_at ASC LIMIT ?",
-            (fingerprint, limit)
-        ).fetchall()
+        # Get pending messages — ordered by id (the durable cursor column; a
+        # watermark in id-space can never skip an earlier-but-slower-timestamp row).
+        sql = ("SELECT id, sender_fingerprint, encrypted_blob, created_at FROM messages "
+               "WHERE recipient = ? AND retrieved = 0")
+        params: list = [fingerprint]
+        if after_id is not None:
+            sql += " AND id > ?"
+            params.append(after_id)
+
+        while True:
+            # Register BEFORE the query: a deposit committing between the two
+            # sets our event (not missed), and ev.wait() then returns at once —
+            # no check-then-wait gap. Each iteration registers a fresh event;
+            # a consumed one is simply dropped below.
+            ev = _register_pending_waiter(fingerprint)
+            messages = db.execute(
+                sql + " ORDER BY id ASC LIMIT ?", (*params, limit)
+            ).fetchall()
+            remaining = deadline - time.monotonic()
+            if messages or remaining <= 0 or ev is None:
+                if ev is not None:
+                    _drop_pending_waiter(fingerprint, ev)
+                break  # rows, or deadline hit, or held budget full — answer now
+            # Release the DB connection for the hold: a held poll must not pin a
+            # sqlite handle (or its WAL snapshot) for the whole wait window.
+            db.close()
+            db = None
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                _drop_pending_waiter(fingerprint, ev)
+            db = get_db()
 
         # NOTE: Messages are NOT marked as retrieved here.
         # Client must call POST /ack/{fingerprint} with message IDs
         # after saving them to disk. This prevents message loss if the
         # client crashes between retrieve and write.
-        msg_ids = [m["id"] for m in messages]
 
         # Update last_seen
         db.execute(
@@ -2348,6 +2465,7 @@ async def retrieve_messages(
         return {
             "fingerprint": fingerprint,
             "count": len(messages),
+            "waited_ms": int((time.monotonic() - started) * 1000),
             "messages": [
                 {
                     "id": m["id"],
@@ -2359,7 +2477,8 @@ async def retrieve_messages(
             ],
         }
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 # ── Acknowledge Retrieved Messages ─────────────────────────
@@ -4085,15 +4204,29 @@ async def cleanup_old_messages(admin_key: str = Header(None, alias="X-Admin-Key"
 # the task call the SAME helpers, so a scheduled run can never delete anything a manual run
 # wouldn't. The task is OFF unless SATELLITE_CLEANUP_INTERVAL_S > 0 (see _parse_cleanup_interval).
 
+def _delete_bounded(db, where_sql: str, params: tuple) -> int:
+    """lab-perf-longpoll-impl-001 (spec win 5): expiry-first bounded cleanup.
+    Every DELETE is a ≤CLEANUP_BATCH id-subquery, so no single statement holds
+    the write lock long enough to starve the request path; a run caps at
+    CLEANUP_MAX_BATCHES batches and the next slow-timer run continues."""
+    total = 0
+    for _ in range(CLEANUP_MAX_BATCHES):
+        n = db.execute(
+            f"DELETE FROM messages WHERE id IN (SELECT id FROM messages WHERE {where_sql} LIMIT ?)",
+            (*params, CLEANUP_BATCH),
+        ).rowcount
+        total += n
+        if n < CLEANUP_BATCH:
+            break
+    return total
+
+
 def _purge_unacknowledged(db, now: Optional[datetime] = None) -> int:
     """Delete messages never acknowledged by the recipient's app, older than UNDELIVERED_MSG_TTL."""
     from datetime import timedelta
     now = now or datetime.now(timezone.utc)
     cutoff = (now - timedelta(seconds=UNDELIVERED_MSG_TTL_SECONDS)).isoformat()
-    count = db.execute(
-        "DELETE FROM messages WHERE retrieved = 0 AND created_at < ?",
-        (cutoff,)
-    ).rowcount
+    count = _delete_bounded(db, "retrieved = 0 AND created_at < ?", (cutoff,))
     if count > 0:
         audit(db, "ttl_cleanup", None, f"purged {count} expired messages")
     return count
@@ -4103,15 +4236,12 @@ def _purge_retained(db, now: Optional[datetime] = None) -> tuple:
     """Delete collected messages past RETENTION_DAYS and expired PSI sessions. Returns (messages, psi)."""
     now = now or datetime.now(timezone.utc)
     cutoff_iso = datetime.fromtimestamp(now.timestamp() - (RETENTION_DAYS * 86400), timezone.utc).isoformat()
-    deleted = db.execute(
-        "DELETE FROM messages WHERE retrieved = 1 AND retrieved_at < ?",
-        (cutoff_iso,)
-    ).rowcount
+    deleted = _delete_bounded(db, "retrieved = 1 AND retrieved_at < ?", (cutoff_iso,))
     psi_cutoff_iso = datetime.fromtimestamp(now.timestamp() - PSI_SESSION_TTL, timezone.utc).isoformat()
     try:
         psi_deleted = db.execute(
-            "DELETE FROM psi_sessions WHERE status IN ('complete', 'pending') AND created_at < ?",
-            (psi_cutoff_iso,)
+            "DELETE FROM psi_sessions WHERE rowid IN (SELECT rowid FROM psi_sessions WHERE status IN ('complete', 'pending') AND created_at < ? LIMIT ?)",
+            (psi_cutoff_iso, CLEANUP_BATCH)
         ).rowcount
     except sqlite3.OperationalError:
         psi_deleted = 0  # table may not exist yet

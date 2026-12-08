@@ -316,6 +316,9 @@ export interface ConsumeDeps {
   lens?: LensResponseSeam; // lenses-v1.3 routing (flag-off draft); omit → lens cells drop via the contact-update path (the safe old-client behaviour, R7)
   relayBase?: string; // default '/api/relay'
   fetchImpl?: typeof fetch; // default global fetch (inject for tests)
+  /** lab-perf-longpoll-impl-001 (spec §2.5): owner-auth long-poll hold (0–30s) requested of the relay.
+   *  0/absent ≡ short-poll — additive opt-in, never a downgrade path. */
+  waitS?: number;
   openLegs?: OpenLegCounter; // #720: the counter the openers bump; consume reads it per poll (omit = opened_* stay 0)
   /** Layer 3 hop trail (headless only): told, by the RELAY's envelope id, which envelopes were listed, dropped (recorded + acked: told only
    *  after that envelope's ack returned 2xx) or held (told once its held row is durable). Omit = no-op (FE). It can never change what is
@@ -481,7 +484,11 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     sigPublicKey: deps.owner.sigPublicKey,
     now: Date.now(),
   });
-  const res = await doFetch(`${relayBase}/queue?mailbox_id=${encodeURIComponent(mailboxId)}`, { headers: pollHeaders });
+  const waitS = Math.min(Math.max(deps.waitS ?? 0, 0), 30);
+  const res = await doFetch(
+    `${relayBase}/queue?mailbox_id=${encodeURIComponent(mailboxId)}${waitS > 0 ? `&wait_s=${waitS}` : ''}`,
+    { headers: pollHeaders },
+  );
   if (!res.ok) {
     summary.rejected = res.status;
     return summary;
