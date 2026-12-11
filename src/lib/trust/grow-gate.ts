@@ -29,7 +29,6 @@ import {
 } from '@/lib/identity/client-store';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
-import { ownerVerifyPersistPatch } from '@/lib/trust/trust-recipe';
 import type { JoinerCarriedPass, PendingJoiner } from '@/lib/trust/joiner-response';
 import { holdCarried, holdEpoch, noteGateReport, type GateReport } from '@/lib/trust/carried-pass-hold';
 import '@/lib/trust/carried-pass-hold-lock';
@@ -140,7 +139,6 @@ export type AdmitOptions = {
   name?: string;
   tags?: string[];
   notes?: string;
-  verify?: 'in_person' | 'other_channel' | null;
 };
 
 export function buildAdmitRecord(
@@ -156,7 +154,6 @@ export function buildAdmitRecord(
     grow_invite_nonce: arrival.inviteNonce,
     grow_mint_channel: arrival.mintChannel,
   };
-  const verifyPatch = opts.verify ? ownerVerifyPersistPatch(localMeta, opts.verify, arrival.fingerprint) : null;
   const rec: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'> = {
     name,
     fingerprint: arrival.fingerprint,
@@ -167,13 +164,12 @@ export function buildAdmitRecord(
     version: 0,
     tags,
     notes,
-    metadata: verifyPatch?.metadata ?? localMeta,
+    metadata: localMeta,
   };
   if (arrival.pqKemPublicKey) rec.pq_kem_public_key = arrival.pqKemPublicKey;
   if (arrival.pqSigPublicKey) rec.pq_sig_public_key = arrival.pqSigPublicKey;
   const pin = canonicalAuthorityPin(arrival.nextAuthorityCommitment);
   if (pin) rec.next_authority_commitment = pin;
-  if (verifyPatch) rec.owner_verify = verifyPatch.owner_verify;
   return rec;
 }
 

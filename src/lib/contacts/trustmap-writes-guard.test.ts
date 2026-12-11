@@ -16,12 +16,18 @@ const FRESH_BODY = /^updateContact\([^,]+,\s*\(fresh\)\s*=>\s*\(?\s*\w+Patch\(\s
 
 test('GUARD: every updateContact in app/page.tsx is a function-form write of ONE patch helper on the held record, and reads no screen or snapshot copy', () => {
   const calls = callsOf(code, 'updateContact');
-  assert.equal(calls.length, 6, 'bulk tags, owner verify, distress, block, accept introduction, contact edit; a new write here needs a guard line');
+  assert.equal(calls.length, 5, 'bulk tags, distress, block, accept introduction, contact edit; a new write here needs a guard line. The owner Verify is NOT one of them: it is the named entry (next test)');
   for (const c of calls) {
     assert.match(c, FRESH_BODY, `not one patch helper called on fresh: ${c.replace(/\s+/g, ' ').slice(0, 140)}`);
     const body = c.slice(c.indexOf('=>'));
     assert.doesNotMatch(body, /\bedge\b|\brec\b|\brecords\b|\brecMeta\b|\bcontacts\b|\bselectedContact\b/, `the body reads a captured record: ${body.replace(/\s+/g, ' ').slice(0, 140)}`);
   }
+});
+
+test('GUARD: the owner Verify in app/page.tsx calls the named entry with the contact id and the method, and nothing else', () => {
+  const calls = callsOf(code, 'ownerVerifyContact');
+  assert.equal(calls.length, 1);
+  assert.match(calls[0], /^ownerVerifyContact\(edge\.id, method\)$/, 'no stamp, no fingerprint, no record: a screen hands over only who and how');
 });
 
 test('GUARD: the trust-map block is an owner-protecting write: under the safety lock, on the held record, with the consent read back and plain words when it cannot be saved', () => {

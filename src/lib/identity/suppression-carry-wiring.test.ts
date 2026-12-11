@@ -179,7 +179,7 @@ test('W12b the count of set-aside blocks is read from the sealed record and the 
   assert.match(body, /if \(record\.state !== 'ok'\) return 0;/, 'an unreadable record is the left-out notice\'s case, not this count\'s');
   assert.match(body, /const rows = await getAllContacts\(ownerFingerprint\);/, 'the same rows exportAll puts in the backup');
   assert.match(body, /const pk = \(c\.public_key \|\| ''\)\.trim\(\);\s*let covers = false;\s*try \{ covers = pk !== '' && await fingerprintMatchesKey\(c\.fingerprint, pk, \{ kem_public_key: c\.pq_kem_public_key, sig_public_key: c\.pq_sig_public_key \}\); \} catch \{ covers = false; \}[^\n]*\n\s*if \(covers\) covering\.push\(c\.fingerprint\);/, 'only a row the restore will accept covers an entry; a check that THROWS is "does not cover", never "covers"');
-  assert.match(fnBody('export async function addContact('), /fingerprintMatchesKey\(contact\.fingerprint, pk, \{\s*kem_public_key: contact\.pq_kem_public_key,\s*sig_public_key: contact\.pq_sig_public_key,\s*\}\)/, 'the same function with the same two key arguments as the restore\'s own addContact')
+  assert.match(fnBody('async function addContactChecked('), /fingerprintMatchesKey\(contact\.fingerprint, pk, \{\s*kem_public_key: contact\.pq_kem_public_key,\s*sig_public_key: contact\.pq_sig_public_key,\s*\}\)/, 'the same function with the same two key arguments as the restore\'s own addContact')
   assert.match(body, /return refusedPersonsWithoutRow\(record\.value, covering\);/, 'the carry module\'s own count');
   assert.doesNotMatch(body, /txPut|txDelete|updateSuppression|setSuppressionRecord|repair/, 'the look writes nothing');
   assert.equal([...codeOnly(dialog).matchAll(/readRefusedBlockCount\(/g)].length, 1, 'the dialog calls it once, in the look');

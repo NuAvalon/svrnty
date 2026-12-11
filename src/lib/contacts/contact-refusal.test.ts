@@ -124,7 +124,8 @@ test('E1 the update path throws typed refusals only: no plain Error that says "r
   const store = read('lib/identity/client-store.ts');
   const fn = store.slice(store.indexOf('export async function finalizeContactUpdate'), store.indexOf('Write `ops` in one transaction'));
   assert.ok(fn.length > 500, 'sliced the function');
-  assert.equal((fn.match(/throw new ContactUpdateRefused\(/g) || []).length, 2);
+  assert.equal((fn.match(/throw new ContactUpdateRefused\(/g) || []).length, 3);
+  assert.match(fn, /throw new ContactUpdateRefused\('owner-stamp', 'owner-stamp: refusing to change/, 'the stamp refusal carries its own reason');
   assert.match(fn, /throw new ContactUpdateRefused\('binding', 'fingerprint↔key binding failed/, 'the binding refusal carries the binding reason');
   assert.match(fn, /throw new ContactUpdateRefused\('verify-before-trust', 'verify-before-trust: refusing to promote/, 'the promotion refusal carries its reason');
   assert.doesNotMatch(fn, /throw new Error\(/, 'a plain Error here is a refusal a screen cannot recognise');

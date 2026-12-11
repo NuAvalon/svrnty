@@ -56,7 +56,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, addContact, updateContact,
+  getAllContacts, addContact, updateContact, ownerVerifyContact,
   getContact, getContactByFingerprint, loadKey, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -73,7 +73,7 @@ import { reconcileAllowedOnConsentChange, reconcileAllowedOnRemove, runAllowedRe
 import { toggleTagPatch, renameTagPatch, removeTagPatch, addTagPatch } from '@/lib/contacts/tag-patches';
 import { shareSettingsPatch, consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import { withSafetyWrite, describeSafetyWriteFailure } from '@/lib/contacts/safety-write';
-import { editFormPatch, ownerVerifyHeldPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
+import { editFormPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
 import { removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
 import { buildSignedIdentityCard, classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedContactMessage } from '@/lib/identity/authority-pin-copy';
@@ -617,7 +617,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // Owner-local verify (trust prereq): persist owner_verified_at via the REAL recipe patch
       // (in-person / other-channel) — NOT a flag-flip/force-true. This is the missing card leg:
       // once verified, confirmTarget.ownerVerified flips true → card-Trust (PR#149) applies.
-      await updateContact(contact.id, (fresh) => ownerVerifyHeldPatch(fresh, method));
+      await ownerVerifyContact(contact.id, method);
       await loadContacts();
     } catch (err) {
       setError(contactFailureMessage(err, 'verify'));

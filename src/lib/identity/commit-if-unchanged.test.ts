@@ -246,7 +246,9 @@ test('a write that fails first is the error reported, with a later write aborted
 
 test('PIN: addContact still turns a ConstraintError into the existing record (the branch this error name feeds)', () => {
   const src = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('export async function addContact('), src.indexOf('\nexport ', src.indexOf('export async function addContact(') + 1));
+  const head = 'async function addContactChecked(';
+  const body = src.slice(src.indexOf(head), src.indexOf('\nexport ', src.indexOf(head) + 1));
+  assert.ok(body.length > 500, 'sliced the one add body (addContact and the restore add are thin wrappers over it)');
   assert.match(body, /\.name === 'ConstraintError'/);
   assert.match(body, /getContactByFingerprint\(ownerFingerprint, record\.fingerprint\)/);
   // a ConstraintError whose lookup finds nothing, and every other error, still rethrows (fail closed)

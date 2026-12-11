@@ -38,7 +38,8 @@ import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort, PairConfirmedPort } from '../crypto/beacon-client';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
-import { trustGrantRefused } from '../trust/trust-recipe';
+import { trustGrantRefused, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
+import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged } from '../trust/owner-made-state';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
@@ -2980,14 +2981,31 @@ async function buildStoredContact(record: ContactRecord): Promise<Record<string,
  */
 export class ContactRefused extends Error {
   readonly code = 'contact-refused' as const;
-  constructor(public readonly reason: 'binding' | 'verify-before-trust', message: string) { super(message); this.name = 'ContactRefused'; }
+  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp', message: string) { super(message); this.name = 'ContactRefused'; }
 }
 
 export async function addContact(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
+  return addContactChecked(ownerFingerprint, contact, false);
+}
+
+/**
+ * The ONE add that keeps a stamp the record carries: the owner's own sealed-vault restore, after it proved the identity's secret keys. A stamp
+ * rides a vault by design. Every other caller of addContact that hands a stamp is refused (a stamp is written only by the owner's Verify tap).
+ * The ratchet test counts the callers of this name: exactly one, inside restoreFromVault.
+ */
+export async function addContactFromProvenRestore(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
+  return addContactChecked(ownerFingerprint, contact, true);
+}
+
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
     throw new Error('Session locked — addContact refuses to store plaintext (enc-b fail-closed)');
+  }
+  // An in-app caller that hands a stamp is a programming fault, refused loudly (hostile input is dropped by its intake before it gets here).
+  if (!keepStamp && carriesOwnerStamp(contact)) {
+    throw new ContactRefused('owner-stamp', 'owner-stamp: refusing to store a contact that carries a verification; only the owner\'s own Verify tap writes one');
   }
   // Invariant-1: a fingerprint exists only with a bound key.
   // Keyless rows MUST NOT carry a fingerprint (even a placeholder).
@@ -3085,7 +3103,7 @@ export function mergeContactUpdate(existing: ContactRecord, updates: ContactUpda
  * The gates a finished contact record must pass before it is stored. They run on every attempt of a write, on the record that attempt
  * decided from. Throws to refuse.
  */
-export async function finalizeContactUpdate(existing: ContactRecord, next: ContactRecord): Promise<ContactRecord> {
+export async function finalizeContactUpdate(existing: ContactRecord, next: ContactRecord, opts?: { stampEntry?: boolean }): Promise<ContactRecord> {
   // #724: a row's fingerprint is its identity; trust + visibility hang off the row, so an update may never replace it.
   assertFingerprintUnchanged(existing.fingerprint, next.fingerprint);
   const pk = (next.public_key || '').trim();
@@ -3104,6 +3122,11 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
       if (failure) throw failure.thrown;
       throw new ContactUpdateRefused('binding', 'fingerprint↔key binding failed — refusing to update a contact whose fingerprint does not match its public key');
     }
+  }
+  // The owner's verification is written by ONE entry (ownerVerifyContact, which sets stampEntry). Any other write that adds, removes or changes a
+  // stamp (equality on its named fields) is a programming fault and is refused loudly.
+  if (!opts?.stampEntry && ownerStampChanged(existing, next)) {
+    throw new ContactUpdateRefused('owner-stamp', 'owner-stamp: refusing to change a contact\'s verification; only the owner\'s own Verify tap writes one');
   }
   // pt5 verify-before-trust (survivor-safety SINK gate — Flint seal-criteria #158146 / Archie #92153):
   // block the unverified/known → trusted PROMOTION unless a REAL owner-verification backs it. Every
@@ -3166,7 +3189,7 @@ const contactCasIO: CasIO<ContactRecord> = {
   manifestKey: contactManifestSettingKey,
   readManifest: (owner) => txGet<Record<string, unknown>>('settings', contactManifestSettingKey(owner)),
   decrypt: (raw) => decryptContactIfNeeded(raw),
-  finalize: finalizeContactUpdate,
+  finalize: (existing, next) => finalizeContactUpdate(existing, next),
   encrypt: (next) => buildStoredContact(next),
   // enc-b B4: the manifest over the post-update set (this id's version replaced), written in the SAME tx as the record.
   manifestOp: async (owner, next) => {
@@ -3176,6 +3199,12 @@ const contactCasIO: CasIO<ContactRecord> = {
     return buildContactManifestOp(owner, entries);
   },
   commit: async (expects, ops) => commitIfUnchanged(await openDB(), expects, ops),
+};
+
+// The same store, with the one gate that lets a stamp change. Only ownerVerifyContact uses it.
+const ownerVerifyCasIO: CasIO<ContactRecord> = {
+  ...contactCasIO,
+  finalize: (existing, next) => finalizeContactUpdate(existing, next, { stampEntry: true }),
 };
 
 function assertUnlockedForContactWrite(what: string): void {
@@ -3199,6 +3228,17 @@ export async function updateContact(id: string, updates: ContactUpdate): Promise
  * Like updateContact, for a decision that may be "do not write": `decide` returns the patch, or null when the record it was given does
  * not call for a write (nothing is written and it is not a conflict). `applied` tells which. `decide` is subject to the same purity rule.
  */
+/**
+ * THE owner's Verify: record that the owner checked the contact's key. It takes NO stamp. The stamp is built here, inside the compare-and-swap,
+ * from the HELD record's own fingerprint, never from one a screen or a scan carried. A keyless row cannot be verified (it has no key). This is the
+ * only write that may add or change a stamp; the ratchet test counts its callers (the two Verify screens).
+ */
+export async function ownerVerifyContact(id: string, method: OwnerLocalVerify['method']): Promise<void> {
+  assertUnlockedForContactWrite('ownerVerifyContact');
+  await casUpdateWith(ownerVerifyCasIO, id, (existing) =>
+    mergeContactUpdate(existing, (fresh) => ownerVerifyPersistPatch(fresh.metadata, method, currentFingerprintOf(fresh)) as unknown as Partial<ContactRecord>));
+}
+
 export async function updateContactIf(
   id: string,
   decide: (existing: ContactRecord) => Partial<ContactRecord> | null,
@@ -3342,8 +3382,13 @@ export async function getContactBookIntegrity(ownerFingerprint: string): Promise
  *  - Best-effort: never throws into the unlock path. A manifest MISMATCH sets a per-owner corrupt flag
  *    (settings:contact_integrity:${owner}) for the recovery/cloud-restore UI — it does not raise.
  */
+let _healReport = { rowsStripped: 0, fieldsStripped: 0 };
+/** What the last unlock heal dropped from plaintext-shape rows before sealing them (counted, not shown on any screen). */
+export function getUnlockHealReport(): { rowsStripped: number; fieldsStripped: number } { return { ..._healReport }; }
+
 async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
   if (!_sessionKey || !_contactKeys) return; // guard; never called locked
+  _healReport = { rowsStripped: 0, fieldsStripped: 0 };
   let stored: Array<Record<string, unknown>>;
   try {
     stored = await txGetAll<Record<string, unknown>>('contacts');
@@ -3357,7 +3402,11 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
     if (rec && rec.enc_version) continue; // already encrypted — idempotent skip
     if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint))) continue;
     try {
-      await txPut('contacts', await buildStoredContact(rec as unknown as ContactRecord));
+      // A plaintext-shape row may have been written by anything that holds no key; whatever it says about the owner's own marks is dropped
+      // BEFORE it is sealed, so sealing never makes an unproven stamp, grant, mutual or distress look like the owner's. Counted, not shown.
+      const { clean, stripped } = stripOwnerMadeState(rec);
+      if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
+      await txPut('contacts', await buildStoredContact(clean as unknown as ContactRecord));
     } catch (e) {
       console.warn('[enc-b] contact migration skipped a record (retries next unlock)', e);
     }
@@ -3589,14 +3638,11 @@ export async function exportAll(fingerprint: string, includePrivateKeys: boolean
 export function contactFromPlaintextBackup(
   raw: ContactRecord,
 ): Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'> {
-  const next: Record<string, unknown> = { ...(raw as unknown as Record<string, unknown>) };
+  // The owner-made state (stamp, grant, mutual, distress) comes off through the ONE shared list; the import-only provenance is dropped here.
+  const next: Record<string, unknown> = { ...stripOwnerMadeState(raw as unknown as Record<string, unknown>).clean };
   delete next.id;
   delete next.added_at;
   delete next.owner_fingerprint;
-  delete next.owner_verify;
-  delete next.trusted;
-  delete next.trusted_since;
-  delete next.verified_at;
   delete next.grow_gate;
   delete next.grow_invite_nonce;
   delete next.grow_mint_channel;
@@ -3607,7 +3653,6 @@ export function contactFromPlaintextBackup(
   next.verification = { method: 'none', verified_at: null };
   if (next.metadata && typeof next.metadata === 'object') {
     const meta = { ...(next.metadata as Record<string, unknown>) };
-    delete meta.owner_verify;
     delete meta.grow_gate;
     delete meta.grow_invite_nonce;
     delete meta.grow_mint_channel;
@@ -3970,7 +4015,7 @@ export async function importVaultContentsReport(
   // A single unbindable/malformed contact is skipped (fail-closed) rather than aborting
   // the whole restore: the identity + keys are the launch-blocker, not one bad contact.
   const contacts = (contents.trustGraph as unknown as { contacts?: any[] } | null)?.contacts;
-  const contactsReport = await restoreVaultContacts(contacts, (contact) => addContact(fp, contact));
+  const contactsReport = await restoreVaultContacts(contacts, (contact) => addContactFromProvenRestore(fp, contact));
 
   // The outbound passes ride the passphrase-authenticated vault only (keys.gate_outbound, optional and additive). Strict, never lowering a pass held here, NONE stored for a person the re-latch
   // below will latch (a block means vanish), REPORTED either way; a throw (locked, or an unreadable record that is never written over) leaves the field out and must not fail the restore.

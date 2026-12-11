@@ -24,7 +24,7 @@ import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
-import { blockPatch, ownerVerifyHeldPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
+import { blockPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import '@/lib/trust/effective-trust-store'; // registers the trust mirror's own refresh on unlock (nothing else loads it)
@@ -46,6 +46,7 @@ import {
   listIdentities,
   setActiveFingerprint,
   updateContact,
+  ownerVerifyContact,
   storeIdentity,
   loadGateArrivals,
 } from '@/lib/identity/client-store';
@@ -766,7 +767,7 @@ export default function Home() {
                   await refreshContacts();
                 }}
                 onOwnerVerify={async (edge, method) => {
-                  await updateContact(edge.id, (fresh) => ownerVerifyHeldPatch(fresh, method));
+                  await ownerVerifyContact(edge.id, method);
                   await refreshContacts();
                 }}
                 onDistressWent={async (edge) => {
