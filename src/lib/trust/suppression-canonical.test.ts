@@ -129,11 +129,13 @@ test('C12b the left-out triggers stay: an unreadable record and a Remove with no
   assert.equal(suppressionCarryStatus(ok(rec(['ab'.repeat(20)])), removed), 'carried', 'the refused entry is set aside; the owner is told about it by its own count, not by the left-out notice');
 });
 
-// ---- the unlock repair is the other writer of the record: with a colon-form entry already stored it adds the canonical id beside it, and the carry still ends with ONE entry ----
-test('C13 the unlock repair + the carry: a blocked contact stored with colons, an old colon-form entry in the record: repair adds the canonical id, the carry has one entry', async () => {
+// ---- the unlock repair is the other writer of the record: with a colon-form entry already stored it replaces it with the canonical id (one entry per person), and the carry ends with ONE entry ----
+test('C13 the unlock repair + the carry: a blocked contact stored with colons, an old colon-form entry in the record: repair replaces it with the canonical id, the record and the carry each hold one entry', async () => {
   const m = oneRecordStore(rec([COLONS_LOWER]));
   const r = await repairBlockedButUnsuppressed({ contacts: async () => [{ durableId: COLONS_UPPER, blocked: true }], updateSuppression: m.store.updateSuppression(OWNER) });
   assert.equal(r.outcome, 'repaired');
+  assert.deepEqual(m.current().persons, [PEER], 'the old entry is replaced, not left beside it');
+  assert.equal(m.writes(), 1, 'the replace is ONE write: the person is never absent from the record in between');
   assert.deepEqual(carrySuppression(m.current(), [])?.persons, [PEER]);
 });
 

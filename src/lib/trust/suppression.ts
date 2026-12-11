@@ -36,6 +36,8 @@
  * under Peter/Hypatia's open default-discoverable/opt-out fork).
  */
 
+import { canonicalPersonId } from '@/lib/trust/person-id';
+
 /** Marker (type-level doc): this record NEVER serializes to any peer/relay path (§C firewall). */
 export const SUPPRESSION_NEVER_ON_WIRE = true;
 
@@ -73,6 +75,14 @@ function norm(id: string | undefined | null): string {
 }
 
 /**
+ * A PERSON is named by the one rule (person-id.ts): capitals, colons and spaced groups are the same person. A value that is not a person id keeps the plain form, so an entry an older build
+ * wrote still matches itself. Group ids are NOT people and keep `norm` (separators are not stripped from them).
+ */
+function normPerson(id: string | undefined | null): string {
+  return canonicalPersonId(id) ?? norm(id);
+}
+
+/**
  * ★ THE §F3 FAIL-CLOSED PREDICATE. Returns true = SUPPRESS (do NOT emit a visible-affirm to this party).
  *   · rec === null (UNREADABLE: locked / decrypt-failed / malformed) ⇒ TRUE — default-EXCLUDED-on-doubt.
  *   · global ⇒ TRUE (go-private: no one).
@@ -88,8 +98,8 @@ export function isPartySuppressed(
 ): boolean {
   if (rec === null) return true;               // §F3 fail-closed-on-doubt
   if (rec.global === true) return true;
-  const id = norm(party?.durableId);
-  if (id.length > 0 && rec.persons.some((p) => norm(p) === id)) return true;
+  const id = normPerson(party?.durableId);
+  if (id.length > 0 && rec.persons.some((p) => normPerson(p) === id)) return true;
   const groupIds = party?.groupIds ?? [];
   for (const g of groupIds) {
     const gi = norm(g);
@@ -102,14 +112,25 @@ export function isPartySuppressed(
 // De-duplicated, normalized. Idempotent — suppressing an already-suppressed target is a no-op-equivalent.
 
 export function suppressPerson(rec: SuppressionRecord, durableId: string): SuppressionRecord {
-  const id = norm(durableId);
-  if (!id || rec.persons.some((p) => norm(p) === id)) return rec;
-  return { ...rec, persons: [...rec.persons, id] };
+  const id = normPerson(durableId);
+  if (!id) return rec;
+  // A value that is NOT a person id keeps the plain behaviour exactly: already there (by the plain form) = the record comes back untouched; otherwise it is appended. Nothing is folded or rewritten.
+  if (canonicalPersonId(durableId) === null) return rec.persons.some((p) => normPerson(p) === id) ? rec : { ...rec, persons: [...rec.persons, id] };
+  // ONE entry per person: every form of this person already held (an older build wrote them as typed) is replaced by the canonical id, in the first one's place. The SAME reference comes back
+  // when the record already holds exactly that one entry.
+  const persons: string[] = [];
+  let placed = false;
+  for (const p of rec.persons) {
+    if (normPerson(p) !== id) { persons.push(p); continue; }
+    if (!placed) { persons.push(id); placed = true; }
+  }
+  if (!placed) persons.push(id);
+  return persons.length === rec.persons.length && persons.every((p, i) => p === rec.persons[i]) ? rec : { ...rec, persons };
 }
 
 export function unsuppressPerson(rec: SuppressionRecord, durableId: string): SuppressionRecord {
-  const id = norm(durableId);
-  return { ...rec, persons: rec.persons.filter((p) => norm(p) !== id) };
+  const id = normPerson(durableId);
+  return { ...rec, persons: rec.persons.filter((p) => normPerson(p) !== id) };
 }
 
 export function suppressGroup(rec: SuppressionRecord, groupId: string): SuppressionRecord {
