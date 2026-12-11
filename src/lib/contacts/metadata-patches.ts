@@ -6,7 +6,6 @@
 
 import type { ContactRecord } from '@/lib/identity/client-store';
 import { linkToSvrntyPatch } from '@/lib/contacts/contact-lane';
-import { currentFingerprintOf, ownerVerifyPersistPatch, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { distressWentPersistPatch } from '@/lib/trust/distress';
 
 type Patch = Partial<ContactRecord>;
@@ -22,14 +21,6 @@ export function editFormPatch(
     contact_info: form.contact_info,
     metadata: { ...fresh.metadata, notes: form.notes },
   };
-}
-
-/**
- * Record an owner-local verification on top of the metadata the held record carries. The fingerprint of the key checked is the HELD record's own
- * (the store's record, inside the compare-and-swap), never one a screen or a scan carried.
- */
-export function ownerVerifyHeldPatch(fresh: ContactRecord, method: OwnerLocalVerify['method']): Patch {
-  return ownerVerifyPersistPatch(fresh.metadata, method, currentFingerprintOf(fresh)) as unknown as Patch;
 }
 
 /**

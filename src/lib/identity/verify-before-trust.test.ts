@@ -11,7 +11,8 @@ import { readFileSync } from 'node:fs';
 const src = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
 
 function bodyOf(fn: string): string {
-  const start = src.indexOf(`export async function ${fn}(`);
+  const exported = src.indexOf(`export async function ${fn}(`);
+  const start = exported >= 0 ? exported : src.indexOf(`async function ${fn}(`);
   assert.ok(start >= 0, `${fn} not found`);
   const body = src.slice(start, src.indexOf('\nexport ', start + 1));
   assert.ok(body.length > 0, `${fn} body empty`);
@@ -39,7 +40,7 @@ test('updateContact gates the unverified→trusted PROMOTION on a real owner-ver
 test('EVERY contact update path reaches that gate: updateContact and updateContactIf both run through the compare-and-swap, which finalizes each attempt before it encrypts', () => {
   assert.match(bodyOf('updateContact'), /casUpdateWith\(contactCasIO, /, 'updateContact goes through the compare-and-swap');
   assert.match(bodyOf('updateContactIf'), /casUpdateWith\(contactCasIO, /, 'updateContactIf (a new write path) goes through it too');
-  assert.match(src, /finalize: finalizeContactUpdate,/, 'the store wires the gate in as the finalize step');
+  assert.match(src, /finalize: \(existing, next\) => finalizeContactUpdate\(existing, next\),/, 'the store wires the gate in as the finalize step');
   const loop = casSrc.slice(casSrc.indexOf('export async function casUpdateWith'));
   const iFinalize = loop.indexOf('await io.finalize(existing, built)');
   const iEncrypt = loop.indexOf('await io.encrypt(next)');
@@ -49,7 +50,7 @@ test('EVERY contact update path reaches that gate: updateContact and updateConta
 });
 
 test('addContact gates CREATING a trusted contact on a real owner-verify (fail-closed)', () => {
-  const body = bodyOf('addContact');
+  const body = bodyOf('addContactChecked'); // addContact and addContactFromProvenRestore are thin wrappers over this one body
   assert.match(body, /verify-before-trust/, 'pt5 gate marker must be present on the create path');
   assert.match(body, /trustGrantRefused\(false, addTrusted, record/, 'must check the real owner-verify on create, through the ONE decision both sinks share');
   assert.match(body, /throw new Error\(/, 'must throw (fail-closed) on an unverified trusted-create');
@@ -59,6 +60,6 @@ test('the gate reads the REAL owner-verify (ownerHasVerified), NOT the top-level
   // ownerHasVerified (trust-recipe) reads owner_verified_at / verification.verified_at(method in_person|
   // other_channel) — NEVER the top-level contact.verified_at a bare trust-toggle auto-stamps. The gate
   // must not be satisfiable by that stamp.
-  assert.match(src, /import \{ trustGrantRefused \} from '\.\.\/trust\/trust-recipe'/, 'imports the one shared decision (which reads the real verify predicate)');
+  assert.match(src, /import \{ trustGrantRefused[^}]*\} from '\.\.\/trust\/trust-recipe'/, 'imports the one shared decision (which reads the real verify predicate)');
   assert.doesNotMatch(gateBody(), /\.verified_at/, 'the promotion gate must not read a top-level verified_at stamp');
 });

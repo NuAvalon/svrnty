@@ -112,7 +112,7 @@ test('O10 WIRING (types): every place that carries the method follows the stamp 
   for (const [f, re] of [
     ['src/components/ContactManagement.tsx', /handleOwnerVerify = async \(contact: Contact, method: OwnerLocalVerify\['method'\]\)/],
     ['src/components/TrustMap.tsx', /onOwnerVerify\?: \(edge: TrustEdge, method: OwnerLocalVerify\['method'\]\) => void \| Promise<void>;/],
-    ['src/lib/contacts/metadata-patches.ts', /ownerVerifyHeldPatch\(fresh: ContactRecord, method: OwnerLocalVerify\['method'\]\)/],
+    ['src/lib/identity/client-store.ts', /export async function ownerVerifyContact\(id: string, method: OwnerLocalVerify\['method'\]\)/],
   ] as const) assert.match(strip(read(f)), re, f);
   assert.match(strip(read('src/lib/trust/trust-recipe.ts')), /method: 'in_person' \| 'other_channel' \| 'owner_confirmed';/);
 });

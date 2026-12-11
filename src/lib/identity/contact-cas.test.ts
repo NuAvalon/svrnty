@@ -281,11 +281,11 @@ test('casRetry: the cap is configurable, and an error from an attempt propagates
 test('GUARD: addContact and removeContact write the record and the manifest only through the compare-and-put transaction', () => {
   const store = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, '');
   const fn = (name: string) => {
-    const a = store.indexOf(`export async function ${name}(`);
+    const a = store.indexOf(`export async function ${name}(`) !== -1 ? store.indexOf(`export async function ${name}(`) : store.indexOf(`async function ${name}(`);
     assert.notEqual(a, -1, `${name} not found`);
     return store.slice(a, store.indexOf('\nexport ', a + 1));
   };
-  for (const name of ['addContact', 'removeContact']) {
+  for (const name of ['addContactChecked', 'removeContact']) {
     const body = fn(name);
     assert.match(body, /casRetry\(/, `${name} retries a lost comparison`);
     assert.match(body, /commitIfUnchanged\(/, `${name} commits through the compare-and-put transaction`);
@@ -294,13 +294,13 @@ test('GUARD: addContact and removeContact write the record and the manifest only
   }
   // The manifest value must be read BEFORE the book it summarises: read after, a write landing in between would be missed (the book read is stale
   // but the manifest compared is fresh), and a stale manifest would be committed.
-  for (const name of ['addContact', 'removeContact']) {
+  for (const name of ['addContactChecked', 'removeContact']) {
     const body = fn(name);
     const iManifest = body.indexOf('const manifestBefore = await txGet');
     const iBook = body.indexOf('await getAllContacts(');
     assert.ok(iManifest > 0 && iBook > 0 && iManifest < iBook, `${name} reads the manifest value before it reads the book`);
   }
-  assert.match(fn('addContact'), /expected: null/, 'an add expects its new id to be absent');
+  assert.match(fn('addContactChecked'), /expected: null/, 'an add expects its new id to be absent');
   assert.match(fn('removeContact'), /expected: raw/, 'a remove expects the record it read');
   assert.match(fn('removeContact'), /if \(!raw\) return true;/, 'removing a contact that is already gone is idempotent, not a conflict');
 });

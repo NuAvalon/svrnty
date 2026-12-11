@@ -56,8 +56,9 @@ test('storeIdentity: writing the same identity again keeps the row\'s created_at
 test('importPlaintextContacts: only a row addContact REFUSED is skipped; a failed write stops the restore (so the same file can be run again)', () => {
   const s = body('export async function importPlaintextContacts(', 'export async function importAll(');
   assert.match(s, /if \(!\(e instanceof ContactRefused\)\) throw e;/);
-  const add = body('export async function addContact(', '\n}\n');
-  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 2, 'the two deliberate refusals are typed, with their messages unchanged');
+  const add = body('async function addContactChecked(', '\n}\n'); // the one add body: addContact and the restore add are thin wrappers over it
+  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 3, 'the three deliberate refusals are typed, the first two with their messages unchanged');
+  assert.match(add, /ContactRefused\('owner-stamp'/);
   assert.match(add, /fingerprint↔key binding failed/);
   assert.match(add, /verify-before-trust/);
 });

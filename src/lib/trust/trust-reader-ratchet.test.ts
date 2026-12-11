@@ -54,7 +54,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/lib/contacts/types.ts', 1],
   ['src/lib/headless/headless-store.ts', 2],
   ['src/lib/headless/join-grow-link.ts', 3],
-  ['src/lib/identity/client-store.ts', 52], // +5, knowingly: revokeGrantsTheRecordContradicts compares a sealed grant with what the contact RECORD says (its whole job); it revokes, it never grants
+  ['src/lib/identity/client-store.ts', 50], // (-2 in the stamp change: the plaintext import's own deletes moved to the shared strip list) +5, knowingly: revokeGrantsTheRecordContradicts compares a sealed grant with what the contact RECORD says (its whole job); it revokes, it never grants
   ['src/lib/lenses/lens-consume.ts', 4],
   ['src/lib/sync/allowed-sync.ts', 1],
   ['src/lib/sync/know-layer-sync.ts', 1],
@@ -70,6 +70,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/lib/trust/living-edge-status.ts', 6],
   ['src/lib/trust/migration.ts', 5],
   ['src/lib/trust/mutual-trust-sync.ts', 1],
+  ['src/lib/trust/owner-made-state.ts', 5], // new, knowingly: the strip list NAMES trust_level, trusted_since and the trusted key in order to DROP them from a row that carries them; it reads nothing to decide trust, and it lowers a claimed grant to known
   ['src/lib/trust/peer-trust-chords.ts', 4],
   ['src/lib/trust/signals.ts', 1],
   ['src/lib/trust/transport.ts', 1],

@@ -64,17 +64,34 @@ test('buildAdmitRecord is Known, not trusted; provenance is owner-local', () => 
     name: 'Robert',
     tags: ['core'],
     notes: 'met at the market',
-    verify: 'in_person',
   });
   assert.equal(rec.trust_level, 'known');
   assert.equal(rec.trusted, undefined);
   assert.equal(rec.name, 'Robert');
-  assert.equal(rec.owner_verify?.method, 'in_person');
-  assert.equal(rec.owner_verify?.fingerprint, rec.fingerprint.toLowerCase(), 'the stamp is for the arrival\'s own key');
-  assert.equal(ownerHasVerified(rec), true, 'and it counts for that key');
+  assert.equal(rec.owner_verify, undefined, 'admitting never writes a verification');
+  assert.equal(ownerHasVerified(rec), false);
   assert.equal((rec.metadata as { grow_invite_nonce?: string }).grow_invite_nonce, 'CODE1');
   assert.equal((rec.metadata as { grow_mint_channel?: string }).grow_mint_channel, 'in_person');
   assert.deepEqual(rec.tags, ['core']);
+});
+
+test('NEG: admit called with ANY arguments never writes a stamp (a verify choice, a cast verify object, a smuggled owner_verify)', () => {
+  const stamp = { owner_verified_at: '2026-12-01T00:00:00.000Z', method: 'in_person', fingerprint: 'ab'.repeat(32) };
+  const attempts: unknown[] = [
+    { verify: 'in_person' },
+    { verify: 'other_channel' },
+    { verify: { method: 'in_person', fingerprint: stamp.fingerprint } },
+    { owner_verify: stamp },
+    { metadata: { owner_verify: stamp } },
+    { name: 'X', tags: ['t'], notes: 'n', verify: 'in_person', owner_verify: stamp },
+  ];
+  for (const opts of attempts) {
+    const rec = buildAdmitRecord(arrival({ mintChannel: 'in_person' }), opts as never);
+    assert.equal(rec.owner_verify, undefined, JSON.stringify(opts));
+    assert.equal((rec.metadata as { owner_verify?: unknown }).owner_verify, undefined, JSON.stringify(opts));
+    assert.equal(ownerHasVerified(rec), false);
+    assert.equal(rec.trust_level, 'known');
+  }
 });
 
 test('buildAdmitRecord without verify does not write owner_verify', () => {
@@ -92,7 +109,7 @@ test('joinerPersistPlan: in-person admits Known (not verified); remote gates; mi
 });
 
 test('in-person admit-known keeps provenance and does not write owner_verify', () => {
-  const rec = buildAdmitRecord(arrival({ mintChannel: 'in_person' }), { verify: null });
+  const rec = buildAdmitRecord(arrival({ mintChannel: 'in_person' }));
   assert.equal(rec.trust_level, 'known');
   assert.equal(rec.owner_verify, undefined);
   assert.equal((rec.metadata as { grow_mint_channel?: string }).grow_mint_channel, 'in_person');

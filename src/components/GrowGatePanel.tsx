@@ -115,7 +115,6 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
         name,
         tags: parseTagList(tags),
         notes,
-        verify: null,
       });
       setFocus(null);
       await refresh();

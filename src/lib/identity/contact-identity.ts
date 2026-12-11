@@ -10,7 +10,7 @@
  * updateContact REFUSED this change on purpose, before writing anything. Typed, with a reason, so a screen can tell a refusal from a write that FAILED and say
  * why. It is not ContactRefused: client-store's restore loop skips and counts a ContactRefused from addContact, and an update refusal must still stop it.
  */
-export type ContactUpdateRefusalReason = 'binding' | 'verify-before-trust' | 'identity-immutable';
+export type ContactUpdateRefusalReason = 'binding' | 'verify-before-trust' | 'identity-immutable' | 'owner-stamp';
 export class ContactUpdateRefused extends Error {
   readonly code = 'contact-update-refused' as const;
   constructor(public readonly reason: ContactUpdateRefusalReason, message: string) { super(message); this.name = 'ContactUpdateRefused'; }
