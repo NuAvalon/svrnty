@@ -38,3 +38,14 @@ export async function importCard(page: Page, text: string): Promise<void> {
   await page.keyboard.press('Escape');
 }
 
+
+/** Import one real signed card per name through the real dialog; returns each person's name and canonical fingerprint. */
+export async function importKeyedContacts(page: Page, names: string[]): Promise<Array<{ name: string; fingerprint: string }>> {
+  const people: Array<{ name: string; fingerprint: string }> = [];
+  for (const name of names) {
+    const person = await realCard(name);
+    await importCard(page, person.card);
+    people.push({ name, fingerprint: person.fingerprint });
+  }
+  return people;
+}

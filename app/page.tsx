@@ -31,7 +31,6 @@ import '@/lib/trust/effective-trust-store'; // registers the trust mirror's own 
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   loadMethodHistory,
-  seedDemoMethodHistory,
 } from '@/components/identity/method-history';
 import {
   hasIdentity,
@@ -413,41 +412,6 @@ export default function Home() {
     return loadMethodHistory(identity.identity.fingerprint);
   }, [identity, methodHistoryTick]);
 
-  // Playwright-only in production. In next dev the hook exists so we can
-  // grow a demo mesh without shipping a Load-sample button.
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const webdriver = !!(navigator as Navigator & { webdriver?: boolean }).webdriver;
-    if (!webdriver && process.env.NODE_ENV === 'production') return;
-    const w = window as Window & { __svrntySeedSampleCircle?: () => Promise<number> };
-    w.__svrntySeedSampleCircle = async () => {
-      const fp = identity?.identity?.fingerprint;
-      if (!fp) return 0;
-      const { seedSampleCircle } = await import('@/lib/trust/sample-circle');
-      const n = await seedSampleCircle(fp);
-      seedDemoMethodHistory(fp);
-      setMethodHistoryTick((t) => t + 1);
-      try {
-        const key = await loadKey(fp);
-        if (key?.passphrase) {
-          const { seedDemoNotes } = await import('@/components/notes/seed-demo-notes');
-          await seedDemoNotes({
-            ownerFingerprint: fp,
-            ownerName: identity?.identity?.name || 'You',
-            passphrase: key.passphrase,
-          });
-        }
-      } catch {
-        /* notes optional */
-      }
-      await refreshContacts();
-      return n;
-    };
-    return () => {
-      delete w.__svrntySeedSampleCircle;
-    };
-  }, [identity, refreshContacts]);
-
   // Loading state
   if (appState === 'checking') {
     return (
@@ -777,40 +741,6 @@ export default function Home() {
                 ownerName={identity.identity.name}
                 contacts={contacts}
                 onGrow={() => setGrowOpen(true)}
-                onLoadSample={async () => {
-                  const fp = identity.identity.fingerprint;
-                  const { seedSampleCircle } = await import('@/lib/trust/sample-circle');
-                  await seedSampleCircle(fp);
-                  seedDemoMethodHistory(fp);
-                  setMethodHistoryTick((t) => t + 1);
-                  try {
-                    const { seedLinkedDemo } = await import('@/components/demo/seed-linked-demo');
-                    await seedLinkedDemo({
-                      name: identity.identity.name,
-                      email: identity.identity.email || '',
-                      fingerprint: fp,
-                      public_key: identity.identity.public_key || '',
-                      pq_kem_public_key: identity.post_quantum?.kem_public_key,
-                      pq_sig_public_key: identity.post_quantum?.sig_public_key,
-                    });
-                  } catch {
-                    /* living vaults optional — keyless sample still loads */
-                  }
-                  try {
-                    const key = await loadKey(fp);
-                    if (key?.passphrase) {
-                      const { seedDemoNotes } = await import('@/components/notes/seed-demo-notes');
-                      await seedDemoNotes({
-                        ownerFingerprint: fp,
-                        ownerName: identity.identity.name,
-                        passphrase: key.passphrase,
-                      });
-                    }
-                  } catch {
-                    /* notes optional — graph still loads */
-                  }
-                  await refreshContacts();
-                }}
                 onRefresh={async () => {
                   const { pollLiveBookOnce } = await import('@/lib/sync/live-book-poll');
                   const status = await pollLiveBookOnce(identity);

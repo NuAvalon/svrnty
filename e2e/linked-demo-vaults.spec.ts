@@ -1,4 +1,6 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
+import { importClassicalContacts } from './helpers/classical-contacts';
+import { importKeyedContacts } from './helpers/real-card';
 
 /**
  * Open a star's detail card and wait until it is THAT contact's card. A star click can land while the galaxy is still settling (a cold
@@ -31,24 +33,16 @@ async function genesis(page: Page, name: string) {
   });
 }
 
-test('Load sample mints linked vaults; Chat and Actions match', async ({ page }) => {
+test('A classical and a living contact: Chat and Actions match', async ({ page }) => {
   test.setTimeout(210_000);
   await page.setViewportSize({ width: 390, height: 844 });
   await genesis(page, 'Demo Owner');
 
-  await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-  const load = page.getByTestId('trust-map-load-sample');
-  await expect(load).toBeVisible();
-  await load.click();
-  await expect(load).toHaveText('Loading…');
-  await expect(load).toBeHidden({ timeout: 150_000 });
-
+  await importClassicalContacts(page, ['Hypatia']);
+  await importKeyedContacts(page, ['River Vale']);
   await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
-  await expect(page.getByTestId('contact-row').filter({ hasText: 'Hypatia' })).toBeVisible({
-    timeout: 15_000,
-  });
+  await expect(page.getByTestId('contact-row').filter({ hasText: 'Hypatia' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('contact-row').filter({ hasText: 'River Vale' })).toBeVisible();
-  await expect(page.getByTestId('contact-row').filter({ hasText: 'Sage Quinn' })).toBeVisible();
 
   await page.getByTestId('contact-row').filter({ hasText: 'Hypatia' }).click();
   const classical = page.getByTestId('contact-action-card');
@@ -83,6 +77,7 @@ test('Load sample mints linked vaults; Chat and Actions match', async ({ page })
   });
 
   await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
+  await page.getByRole('button', { name: 'Check for updates' }).click(); // the Galaxy re-reads the book here
   const riverStar = page.locator('[data-testid="trust-node"][data-name="River Vale"]');
   await expect(riverStar).toBeVisible({ timeout: 15_000 });
   const galaxyCard = await openStarCard(page, riverStar, 'River Vale');
@@ -113,26 +108,4 @@ test('Load sample mints linked vaults; Chat and Actions match', async ({ page })
   await expect(page.getByRole('heading', { name: /tear off a piece/i })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('heading', { name: /tear off a piece/i })).toHaveCount(0);
-
-  // Keyless sample (Hypatia) is a disclosed Known contact — no living-key verbs, nothing inferred.
-  const hypatiaStar = page.locator('[data-testid="trust-node"][data-name="Hypatia"]');
-  await expect(hypatiaStar).toBeVisible();
-  const hypatiaCard = await openStarCard(page, hypatiaStar, 'Hypatia');
-  await expect(hypatiaCard.getByTestId('galaxy-open-note')).toHaveCount(0);
-  await expect(hypatiaCard.getByTestId('contact-send-update')).toHaveCount(0);
-  await hypatiaCard.getByTestId('card-actions-toggle').click();
-  await expect(page.getByRole('menuitem', { name: 'Give a piece' })).toHaveCount(0);
-
-  await page.getByTestId('top-nav-menu-btn').click();
-  await page.getByTestId('nav-lock-menu').click();
-  await expect(page.getByTestId('switch-identity')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByTestId('switch-identity-option').filter({ hasText: 'River Vale' })).toBeVisible();
-  await expect(page.getByTestId('switch-identity-option').filter({ hasText: 'Sage Quinn' })).toBeVisible();
-  await expect(
-    page.getByTestId('switch-identity-option').filter({ hasText: 'River Vale' }).getByTestId('switch-identity-seal'),
-  ).toBeVisible();
-  await page.screenshot({
-    path: '/opt/cursor/artifacts/screenshots/switch-identity-linked-vaults.png',
-    fullPage: true,
-  });
 });

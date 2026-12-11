@@ -192,27 +192,3 @@ export function summarizeRevision(r: MethodRevision): string {
   const val = r.value.length > 36 ? `${r.value.slice(0, 34)}…` : r.value;
   return `${r.kind}: ${val || '(empty)'}`;
 }
-
-/** Seed 2 local demo revisions when the log is empty (Trust Map sample / UI lab). */
-export function seedDemoMethodHistory(
-  ownerFingerprint: string,
-  peerFingerprint?: string
-): boolean {
-  const existing = loadMethodHistory(ownerFingerprint);
-  if (existing.length > 0) return false;
-  const recipients = peerFingerprint ? [peerFingerprint] : [];
-  appendMethodRevision(ownerFingerprint, {
-    kind: 'email',
-    value: 'before@example.invalid',
-    recipientFingerprints: recipients,
-    note: 'Demo revision (local only — not sent)',
-  });
-  appendMethodRevision(ownerFingerprint, {
-    kind: 'email',
-    value: 'after@example.invalid',
-    previousValue: 'before@example.invalid',
-    recipientFingerprints: recipients,
-    note: 'Demo revision (local only — not sent)',
-  });
-  return true;
-}

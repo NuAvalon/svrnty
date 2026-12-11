@@ -27,14 +27,13 @@ const MARKS = /markDeliveryRestored\(|markDeliveryDefaultUnknown\(|writeDelivery
 const count = (rel: string) => (read(rel).match(MARKS) ?? []).length;
 
 // kind: 'restore' = brings an identity in from outside (must mark); 'genesis' = a brand-new identity (default On is right); 'update' = rewrites an
-// identity that is already here; 'other' = not the browser store (a different class, or demo data).
+// identity that is already here; 'other' = not the browser store (a different class).
 const CLASSIFIED: Record<string, 'restore' | 'genesis' | 'update' | 'other'> = {
   'src/lib/identity/client-store.ts': 'restore', // importAll, importVaultContentsReport (+ the definition)
   'src/lib/identity/browser-identity.ts': 'restore', // generateIdentity (genesis) AND importIdentity (restore): checked in S2
   'src/components/recovery/seedVaultRestore.ts': 'restore',
   'src/components/SoverentityFrontend.tsx': 'restore', // three restore sites + one card_version bump (update)
   'src/lib/identity/core.ts': 'other', // its own private storeIdentity method on a separate legacy class
-  'src/components/demo/seed-linked-demo.ts': 'other', // demo data
 };
 
 test('S1 (axis) every non-test file that calls storeIdentity( is classified, and every file classified as a restore marks', () => {

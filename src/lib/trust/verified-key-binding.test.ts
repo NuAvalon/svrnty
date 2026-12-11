@@ -66,11 +66,6 @@ test('both store sinks make the ONE decision, from the WHOLE record, and neither
   assert.equal((store.match(/\bownerHasVerified\(/g) ?? []).length, 0, 'the store does not compare stamps itself');
 });
 
-test('a trusted demo contact carries a REAL stamp for its own fingerprint (the store refuses a trusted create without one)', () => {
-  assert.match(code('src/lib/trust/sample-circle.ts'), /ownerVerifyPersistPatch\(\{\}, 'in_person', c\.fingerprint\)\.owner_verify/);
-  assert.match(code('src/components/demo/seed-linked-demo.ts'), /ownerVerifyPersistPatch\(\{\}, 'in_person', peer\.fingerprint\)\.owner_verify/);
-});
-
 test('the Verify confirm takes the key from the held record inside the compare-and-swap, never from a screen', () => {
   const patches = code('src/lib/contacts/metadata-patches.ts');
   assert.match(patches, /ownerVerifyPersistPatch\(fresh\.metadata, method, currentFingerprintOf\(fresh\)\)/);

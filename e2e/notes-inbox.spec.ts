@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { importKeyedContacts } from './helpers/real-card';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -59,11 +60,7 @@ test('galaxy star Chat opens that conversation in the Thread Field', async ({ pa
   await page.getByRole('button', { name: /i have it/i }).click();
 
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
-  await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-  await expect(page.getByTestId('trust-map')).toBeVisible();
-  const load = page.getByTestId('trust-map-load-sample');
-  await load.click();
-  await expect(load).toBeHidden({ timeout: 150_000 });
+  await importKeyedContacts(page, ['River Vale']);
 
   await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
   await page.getByTestId('contact-row').filter({ hasText: 'River Vale' }).click();
@@ -74,6 +71,7 @@ test('galaxy star Chat opens that conversation in the Thread Field', async ({ pa
   expect(fp.length).toBeGreaterThanOrEqual(16);
 
   await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
+  await page.getByRole('button', { name: 'Check for updates' }).click(); // the Galaxy re-reads the book here
   const star = page.locator(`[data-testid="trust-node"][data-fingerprint="${fp}"]`);
   await expect(star).toBeVisible({ timeout: 15_000 });
   // The star must be the hit target at its own centre: a click retry must not hide an overlap (e.g. the Gate).

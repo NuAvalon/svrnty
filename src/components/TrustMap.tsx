@@ -112,8 +112,6 @@ interface TrustMapProps {
   contacts: TrustEdge[];
   /** Empty galaxy CTA — opens Grow (share / in-person). */
   onGrow?: () => void;
-  /** Demo mesh + local notes. No-op when a living book already exists. */
-  onLoadSample?: () => void | Promise<void>;
   /** Assign a local group label (tag) to selected peers */
   onAssignGroup?: (fingerprints: string[], groupName: string) => void | Promise<void>;
   onTrustToggle?: (edge: TrustEdge) => void | Promise<void>;
@@ -206,7 +204,6 @@ export function TrustMap({
   ownerName,
   contacts,
   onGrow,
-  onLoadSample,
   onAssignGroup,
   onTrustToggle,
   onRemoveContact,
@@ -553,7 +550,6 @@ export function TrustMap({
   useTrustMirrorTick();
   const [trustAfterVerify, setTrustAfterVerify] = useState(false);
   const verifiedForTrust = useRef(false);
-  const [sampleBusy, setSampleBusy] = useState(false);
   const [sheetExpanded, setSheetExpanded] = useState(true);
   const [shardGiveOpen, setShardGiveOpen] = useState(false);
 
@@ -1397,13 +1393,6 @@ export function TrustMap({
                 In person they can become a star you Know. Remote, they wait at the Gate.
                 Make sure it&apos;s them before you trust. Mutual confirmation is coming.
               </p>
-              {onLoadSample ? (
-                <p style={{ margin: '8px 0 0' }}>
-                  Sample people on this device. Classical cards have no key.
-                  River Vale and Sage Quinn are living SVRNTY cards — bound keys
-                  — and extra vaults under Switch identity.
-                </p>
-              ) : null}
             </FirstVisitHint>
           </div>
           <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
@@ -1425,30 +1414,6 @@ export function TrustMap({
                 }}
               >
                 Grow
-              </button>
-            ) : null}
-            {onLoadSample ? (
-              <button
-                type="button"
-                data-testid="trust-map-load-sample"
-                disabled={sampleBusy}
-                onClick={() => {
-                  setSampleBusy(true);
-                  void Promise.resolve(onLoadSample()).finally(() => setSampleBusy(false));
-                }}
-                style={{
-                  fontFamily: E.fontSans,
-                  fontSize: 12,
-                  letterSpacing: '0.08em',
-                  color: T.myEdge,
-                  background: 'transparent',
-                  border: `1px solid ${T.dimStroke}`,
-                  borderRadius: 8,
-                  padding: '8px 14px',
-                  cursor: sampleBusy ? 'wait' : 'pointer',
-                }}
-              >
-                {sampleBusy ? 'Loading…' : 'Load sample circle'}
               </button>
             ) : null}
           </div>

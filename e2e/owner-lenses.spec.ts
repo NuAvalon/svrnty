@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy } from './helpers/seed-sample-galaxy';
+import { importClassicalContacts } from './helpers/classical-contacts';
 
 async function genesis(page: Page, name: string) {
   await page.goto('/');
@@ -81,12 +81,10 @@ test.describe('Owner lenses + living vs classical sample circle', () => {
     await expect(grow.getByTestId('grow-lens-face')).toContainText('@archie.fest');
   });
 
-  test('Contacts: sample Hypatia is classical (no fingerprint)', async ({ page }) => {
+  test('Contacts: an imported Hypatia is classical (no fingerprint)', async ({ page }) => {
     test.setTimeout(60_000);
     await genesis(page, 'Circle Owner');
-    await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-    await seedSampleGalaxy(page);
-    await page.getByRole('tab', { name: 'Contacts' }).click();
+    await importClassicalContacts(page, ['Ada Lovelace', 'Hypatia', 'Nikola Tesla']);
 
     const scroller = page.getByTestId('contacts-book-scroll');
     await expect(scroller).toBeVisible();
@@ -100,15 +98,11 @@ test.describe('Owner lenses + living vs classical sample circle', () => {
     await expect(bookRow.first()).toContainText('Nikola');
     await page.getByTestId('contacts-book-sort').selectOption('name-asc');
 
-    // Scope to master-book rows (not any other contact-row surface).
-    // Today's sample-circle seed writes public_key:'' for every demo row, so after
-    // #83 (fingerprint only with a bound key) Ada is classical too. The old 80-peer
-    // SAMPLE_SVRNTY_PEERS fixture (classical-era keys) is retired, so the sample circle
-    // has no living demo keys. Assert the classical Hypatia card.
+    // Scope to master-book rows (not any other contact-row surface). A vCard import lands every row classical
+    // (fingerprint only with a bound key, #83), so all three are classical; assert the classical Hypatia card.
     const hypatia = page
       .locator('[data-testid="contact-row"][data-master-book-row="1"][data-svrn="0"]')
-      .filter({ hasText: 'Hypatia' })
-      .filter({ hasNotText: 'Alexandria' });
+      .filter({ hasText: 'Hypatia' });
     await expect(hypatia).toBeVisible({ timeout: 25_000 });
     await expect(hypatia).toHaveAttribute('data-svrn', '0');
 

@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy } from './helpers/seed-sample-galaxy';
+import { importClassicalContacts } from './helpers/classical-contacts';
 
 /**
  * PR#221 regression — the remove-contact confirm had TWO stacked occlusion layers:
@@ -35,9 +35,7 @@ test.describe('Remove-contact confirm — portals above the detail dialog (PR#22
 
   test('confirm renders above and is clickable; remove lands', async ({ page }) => {
     await genesis(page, 'Remove Confirm');
-    await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-    await seedSampleGalaxy(page);
-    await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+    await importClassicalContacts(page, ['Alan Turing']);
 
     const alanRow = page.locator('[data-testid="contact-row"]').filter({ hasText: 'Alan Turing' });
     await expect(alanRow).toBeVisible();
@@ -63,9 +61,7 @@ test.describe('Remove-contact confirm — portals above the detail dialog (PR#22
 
   test('cancel keeps the contact (overlay path also was occluded)', async ({ page }) => {
     await genesis(page, 'Remove Cancel');
-    await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-    await seedSampleGalaxy(page);
-    await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+    await importClassicalContacts(page, ['Alan Turing']);
 
     const alanRow = page.locator('[data-testid="contact-row"]').filter({ hasText: 'Alan Turing' });
     await expect(alanRow).toBeVisible();

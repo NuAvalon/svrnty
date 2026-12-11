@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy } from './helpers/seed-sample-galaxy';
+import { realCard, importCard } from './helpers/real-card';
 
 /**
  * R2b: the Delivery setting, in the real app. Settings (Identity tab): the one-time upgrade notice, the global On/Off, the one-time ask after a
@@ -140,14 +140,9 @@ for (const [vpName, viewport] of VIEWPORTS) {
 
     test('per-contact choice: three states, stored, and the card menu opens it', async ({ page }) => {
       await genesis(page, 'Delivery Contact');
-      await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-      await seedSampleGalaxy(page);
+      await importCard(page, (await realCard('Hypatia')).card);
       await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
-      const row = page
-        .locator('[data-testid="contact-row"]')
-        .filter({ hasText: 'Hypatia' })
-        .filter({ hasNotText: 'Alexandria' })
-        .first();
+      const row = page.locator('[data-testid="contact-row"]').filter({ hasText: 'Hypatia' }).first();
       await expect(row).toBeVisible({ timeout: 25_000 });
       await row.click();
 
