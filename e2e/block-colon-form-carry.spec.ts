@@ -1,4 +1,4 @@
-import { test, expect, type Browser, type Page } from '@playwright/test';
+import { test, expect, type Browser, type Page, type TestInfo } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
@@ -144,21 +144,39 @@ async function restoreOnNewDevice(browser: Browser, vaultPath: string) {
   return { ctx, p };
 }
 
-test('REAL UI: a colon-form contact blocked by a click, another removed by a click: the sealed backup carries both and a new device holds both', async ({ page, browser }, testInfo) => {
+/**
+ * The shared flow: Alice is blocked by a real click, Bob is removed by a real click, the sealed backup carries both, a new device holds both.
+ *  - 'added': Alice is ADDED with her fingerprint in colon form. The add now stores the canonical id (one person, one stored id), so her row is canonical from the start.
+ *  - 'leftover': the one way a colon-form row exists after the sweep: the same person is held in TWO rows (a colon-form row and a canonical one, both left at rest by an older build), so the
+ *    unlock sweep keeps BOTH untouched (it never merges or deletes). The colon-form row really IS in colon form while she is blocked, exported and restored: the regression this spec was
+ *    written for. The state is reached the way a user's device reaches it: the rows are at rest, then an unlock heals and sweeps them.
+ */
+async function blockedAndRemovedSurviveTheBackup(page: Page, browser: Browser, testInfo: TestInfo, how: 'added' | 'leftover') {
   test.setTimeout(420_000);
   const alice = await realCard('Alice Colon');
   const bob = await realCard('Bob Removed');
   await genesis(page, 'Carry Owner');
-  await importCard(page, bob.card);
   await page.addScriptTag({ content: bundle('e2e/helpers/block-carry-harness.ts') });
   await page.evaluate((p) => window.__bl.init(p), PASS);
   const owner = await page.evaluate(() => window.__bl.ownerFp());
   await page.evaluate((o) => window.__bl.initRecord(o), owner);
-  // A KEYED contact whose row carries the fingerprint in colon form, the spelling an older import left (addContact keeps the string it is given); the keys come from a real signed card.
-  const aliceId = await page.evaluate(([o, c, f]) => window.__ck.addKeyed(o, c, f), [owner, alice.card, colonForm(alice.fingerprint)] as const);
+  let aliceId: string;
+  let twinId = '';
+  if (how === 'added') {
+    await importCard(page, bob.card);
+    aliceId = await page.evaluate(([o, c, f]) => window.__ck.addKeyed(o, c, f), [owner, alice.card, colonForm(alice.fingerprint)] as const);
+  } else {
+    // At rest, before any contact exists (so no book manifest yet): the colon-form row and a canonical row of the same person. Then an unlock: the heal seals both, the sweep keeps both.
+    aliceId = await page.evaluate(([o, c, f]) => window.__ck.putPlainKeyed(o, c, f, 'Alice Colon'), [owner, alice.card, colonForm(alice.fingerprint)] as const);
+    twinId = await page.evaluate(([o, c, f]) => window.__ck.putPlainKeyed(o, c, f, 'Alice Twin'), [owner, alice.card, alice.fingerprint] as const);
+    await page.evaluate((p) => window.__bl.init(p), PASS);
+    await importCard(page, bob.card);
+  }
   const dump = await page.evaluate((o) => window.__bl.dump(o), owner);
-  expect(dump.length).toBe(2);
-  expect(dump.find((d) => d.id === aliceId)?.fingerprint, 'precondition: the row is in colon form').toBe(colonForm(alice.fingerprint));
+  expect(dump.length).toBe(how === 'added' ? 2 : 3);
+  expect(dump.find((d) => d.id === aliceId)?.fingerprint, how === 'added' ? 'precondition: the add stored the CANONICAL id although it was given the colon form' : 'precondition: the colon-form row SURVIVED the unlock sweep (its person is held twice)')
+    .toBe(how === 'added' ? alice.fingerprint : colonForm(alice.fingerprint));
+  if (how === 'leftover') expect(dump.find((d) => d.id === twinId)?.fingerprint, 'and the canonical row of the same person is untouched').toBe(alice.fingerprint);
 
   // The book list reads the store when its tab mounts: a row written straight into the store shows after the tab is left and entered again. Pin that the row IS on screen before the click, so a missing row fails here and not 7 minutes later.
   await page.getByRole('tab', { name: 'Identity' }).click();
@@ -173,7 +191,7 @@ test('REAL UI: a colon-form contact blocked by a click, another removed by a cli
   expect(await page.evaluate((o) => window.__sup.status(o), owner), 'the export looks at the record and finds all of it carriable').toBe('carried');
   await toPassphraseStep(page);
   await expect(page.getByTestId(NOTICE), 'no "left out" notice on the export screen').toHaveCount(0);
-  const dest = testInfo.outputPath('colon.svrnty');
+  const dest = testInfo.outputPath(`${how}.svrnty`);
   await finishExport(page, dest);
 
   const { contents } = await unpackVault(readFileSync(dest).buffer.slice(0) as ArrayBuffer, EXPORT_PW);
@@ -190,6 +208,39 @@ test('REAL UI: a colon-form contact blocked by a click, another removed by a cli
   expect(await p.evaluate(([o, i]) => window.__lat.latched(o, i), [owner2, alice.fingerprint] as const), 'the blocked person is latched on the new device').toBe(true);
   expect(await p.evaluate(([o, i]) => window.__lat.latched(o, i), [owner2, bob.fingerprint] as const), 'the removed person is latched on the new device').toBe(true);
   await ctx.close();
+}
+
+test('REAL UI: a contact ADDED with a colon-form fingerprint is stored canonical; blocked by a click, another removed by a click: the sealed backup carries both and a new device holds both', async ({ page, browser }, testInfo) => {
+  await blockedAndRemovedSurviveTheBackup(page, browser, testInfo, 'added');
+});
+
+test('REAL UI: a colon-form row the unlock sweep LEAVES (its person is held twice), blocked by a click, another removed by a click: the sealed backup carries both and a new device holds both', async ({ page, browser }, testInfo) => {
+  await blockedAndRemovedSurviveTheBackup(page, browser, testInfo, 'leftover');
+});
+
+// KNOWN GAP, MEASURED and pinned (not fixed here): the Block flag is written on the ONE row that is clicked, and the inbound gate (admitContact) reads only a row's OWN flag, so the other row of a
+// person held in two rows is still admitted after the owner blocked that person. A pair like this exists only as an old leftover (the add can no longer make one; the unlock sweep keeps an
+// existing pair untouched). Tracked on the team board. Turn this into a plain `test` when a Block covers every row of the person, or the inbound gate checks the person.
+test.fixme('REAL UI: a person held in TWO rows (a colon-form row the unlock sweep left and its canonical twin): a Block clicked on one row refuses BOTH at the inbound gate', async ({ page }) => {
+  test.setTimeout(240_000);
+  const alice = await realCard('Alice Colon');
+  await genesis(page, 'Twin Owner');
+  await page.addScriptTag({ content: bundle('e2e/helpers/block-carry-harness.ts') });
+  await page.evaluate((p) => window.__bl.init(p), PASS);
+  const owner = await page.evaluate(() => window.__bl.ownerFp());
+  await page.evaluate((o) => window.__bl.initRecord(o), owner);
+  const colonId = await page.evaluate(([o, c, f]) => window.__ck.putPlainKeyed(o, c, f, 'Alice Colon'), [owner, alice.card, colonForm(alice.fingerprint)] as const);
+  const twinId = await page.evaluate(([o, c, f]) => window.__ck.putPlainKeyed(o, c, f, 'Alice Twin'), [owner, alice.card, alice.fingerprint] as const);
+  await page.evaluate((p) => window.__bl.init(p), PASS); // the unlock: the heal seals both rows, the sweep keeps both (one person, two rows)
+  const dump = await page.evaluate((o) => window.__bl.dump(o), owner);
+  expect(dump.find((d) => d.id === colonId)?.fingerprint, 'precondition: the colon-form row survived the sweep').toBe(colonForm(alice.fingerprint));
+  expect(dump.find((d) => d.id === twinId)?.fingerprint, 'precondition: the canonical twin is untouched').toBe(alice.fingerprint);
+  await page.getByRole('tab', { name: 'Identity' }).click();
+  await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+  await expect(rowOf(page, 'Alice Colon').first(), 'precondition: the colon-form row is in the book').toBeVisible({ timeout: 20_000 });
+  await blockViaUI(page, 'Alice Colon');
+  expect(await page.evaluate((id) => window.__ck.admits(id), colonId), 'control: the row the owner clicked is refused by the inbound gate').toBe(false);
+  expect(await page.evaluate((id) => window.__ck.admits(id), twinId), 'the other row of the same blocked person is refused by the inbound gate too').toBe(false);
 });
 
 test('REAL UI: an OLDER colon-form entry already stored in the record (written before the fix) is carried as its canonical id, with the removed list, and both are latched on the new device', async ({ page, browser }, testInfo) => {
