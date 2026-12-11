@@ -2,7 +2,9 @@
 // and a RAW row reader, so a spec can check both behaviour (which reader returns a held note) and what is at rest (which plaintext keys a held row has).
 import { initNotesStore, sweepHeldAge, deleteHeldNote, releaseHeldNote, listHeldFrom, listHeldSenders, readHeldCount, countHeldFromFast, reconcileHeldCounts, putThread, putNoteReportingCreated, listThreads, listNotesForThread, listThreadsIncludingHeld, listNotesIncludingHeld, countHeldFrom, deleteThread, getNote, listInboundSentAtFrom } from '../../src/lib/messaging/store';
 import type { NoteRecord, NoteThread } from '../../src/lib/messaging/types';
-import { initSessionKey, loadKey, updateContact } from '../../src/lib/identity/client-store';
+import { initSessionKey, loadKey, updateContact, ownerVerifyContact, getContact } from '../../src/lib/identity/client-store';
+import { ownerHasVerified } from '../../src/lib/trust/trust-recipe';
+import { contactRecordToEdge } from '../../src/lib/trust/contact-edge';
 import { blockPatch } from '../../src/lib/contacts/metadata-patches';
 
 interface RawRow { store: string; keys: string[]; encKeys: string[]; plaintext: Record<string, unknown>; encBytes: number }
@@ -15,8 +17,15 @@ declare global {
       initApp(owner: string, typedPassphrase: string): Promise<void>;
       /** Set or clear the block flag through the app's own contact store (it handles a sealed or a plaintext record), the state the Block action leaves. */
       setBlocked(contactId: string, blocked: boolean): Promise<void>;
-      /** Make a contact trusted with open visibility ON (or off), through the app's own contact store: the state in which the satellite mirror holds a row for them. */
+      /**
+       * Make a contact trusted with open visibility ON (or off), the way a person does it: ON means the owner Verifies the contact first (the app's own entry,
+       * the only writer of a verification) and then Trusts. This is the state in which the satellite mirror holds a row for them.
+       */
       setOpenVisible(contactId: string, on: boolean): Promise<void>;
+      /** Try to make a contact trusted with NO Verify, through the app's own contact store. The store must refuse it; a spec uses this to prove it still does. */
+      promoteWithoutVerify(contactId: string): Promise<void>;
+      /** What the store holds about this contact's trust right now: its level, and whether a verification for its current key counts. null if the contact is not there. */
+      contactTrust(contactId: string): Promise<{ trust_level: string | null; verified: boolean } | null>;
       putThread(t: NoteThread): Promise<void>;
       putNote(n: NoteRecord): Promise<boolean>;
       threads(): Promise<NoteThread[]>;
@@ -91,7 +100,13 @@ window.__fz = {
   },
   setBlocked: async (contactId, blocked) => { await updateContact(contactId, (fresh) => blockPatch(fresh, blocked)); },
   setOpenVisible: async (contactId, on) => {
+    if (on) await ownerVerifyContact(contactId, 'in_person');   // Verify first, as the app requires; a row seeded with a trust claim and no verification is not trusted
     await updateContact(contactId, (fresh) => ({ trusted: on, trust_level: on ? 'trusted' : 'unverified', metadata: { ...fresh.metadata, share_settings: { ...(fresh.metadata?.share_settings || {}), open_visibility: on } } }) as never);
+  },
+  promoteWithoutVerify: async (contactId) => { await updateContact(contactId, { trusted: true, trust_level: 'trusted' } as never); },
+  contactTrust: async (contactId) => {
+    const c = await getContact(contactId);
+    return c ? { trust_level: c.trust_level ?? null, verified: ownerHasVerified(contactRecordToEdge(c)) } : null;
   },
   putThread: (t) => putThread(t),
   putNote: (n) => putNoteReportingCreated(n),
