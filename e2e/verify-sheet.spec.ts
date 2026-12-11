@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy, SAMPLE_TESLA_FP } from './helpers/seed-sample-galaxy';
+import { realCard, importCard } from './helpers/real-card';
 
 async function genesis(page: Page, name: string) {
   await page.goto('/');
@@ -33,13 +33,15 @@ test('Galaxy Verify — the sheet shows the key, the box starts unchecked and Co
   test.setTimeout(90_000);
   await genesis(page, 'Verify Sheet E2E');
 
+  const person = await realCard('Verify Subject');
+  await importCard(page, person.card);
   await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
   await expect(page.getByTestId('trust-map')).toBeVisible();
-  await seedSampleGalaxy(page);
+  await page.getByRole('button', { name: 'Check for updates' }).click(); // the Galaxy re-reads the book here
   await expect(page.getByTestId('trust-node').first()).toBeVisible({ timeout: 20_000 });
 
   const known = page.locator(
-    `[data-testid="trust-node"][data-fingerprint="${SAMPLE_TESLA_FP}"][data-trust-state="known"][data-verified="false"][data-ignite="false"]`,
+    `[data-testid="trust-node"][data-fingerprint="${person.fingerprint}"][data-trust-state="known"][data-verified="false"][data-ignite="false"]`,
   );
   await expect(known).toBeVisible({ timeout: 15_000 });
   const storedFp = (await known.getAttribute('data-fingerprint')) || '';
@@ -48,13 +50,25 @@ test('Galaxy Verify — the sheet shows the key, the box starts unchecked and Co
 
   await expect(page.getByTestId('trust-node-detail')).toBeVisible();
   await page.getByTestId('card-actions-toggle').click();
-  // Verify is its own entry; the Trust item is offered only to a mutual contact, which this sample contact is not.
+  // Verify is its own entry; the Trust item is offered only to a mutual contact, which this contact is not.
   await expect(page.getByTestId('galaxy-trust')).toHaveCount(0);
   await page.getByTestId('galaxy-verify').click();
 
   const sheet = page.getByTestId('verify-sheet');
   await expect(sheet).toBeVisible();
   await expect(sheet.getByTestId('verify-before-trust')).toHaveCount(0);
+
+  // Dismissed without confirming (Escape): nothing is verified and nothing is trusted. Then open it again.
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await expect(known).toHaveAttribute('data-verified', 'false');
+  await expect(known).not.toHaveAttribute('data-bond-state', 'trust-sent');
+  if (!(await page.getByTestId('trust-node-detail').isVisible())) await known.click();
+  await expect(page.getByTestId('trust-node-detail')).toBeVisible();
+  if (!(await page.getByTestId('galaxy-verify').isVisible())) await page.getByTestId('card-actions-toggle').click();
+  await page.getByTestId('galaxy-verify').click();
+  await expect(sheet).toBeVisible();
+
   const grouped = (await sheet.getByTestId('verify-fingerprint').innerText()).trim();
   const hex = (s: string) => s.replace(/[^a-fA-F0-9]/g, '').toLowerCase();
   expect(hex(grouped)).toBe(hex(storedFp));

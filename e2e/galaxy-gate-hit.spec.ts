@@ -4,8 +4,9 @@
  * Render-glass only: pointer-events + camera fit. Nothing here touches what the Gate opens.
  */
 import { expect, test, type Page } from '@playwright/test';
+import { importKeyedContacts } from './helpers/real-card';
 
-async function genesisWithSample(page: Page, name: string) {
+async function genesisWithStars(page: Page, name: string) {
   await page.goto('/');
   await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
   await page.getByPlaceholder('Your name').fill(name);
@@ -15,12 +16,12 @@ async function genesisWithSample(page: Page, name: string) {
   await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
   await page.getByRole('button', { name: /i have it/i }).click();
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
+  const names = ['Gate Star 1', 'Gate Star 2', 'Gate Star 3', 'Gate Star 4', 'Gate Star 5', 'Gate Star 6'];
+  await importKeyedContacts(page, names);
   await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
   await expect(page.getByTestId('trust-map')).toBeVisible();
-  const load = page.getByTestId('trust-map-load-sample');
-  await load.click();
-  await expect(load).toBeHidden({ timeout: 150_000 });
-  await expect(page.locator('[data-testid="trust-node"]').first()).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Check for updates' }).click(); // the Galaxy re-reads the book here
+  await expect(page.locator('[data-testid="trust-node"]')).toHaveCount(names.length, { timeout: 20_000 });
   await page.waitForTimeout(800); // let the intro fit settle
 }
 
@@ -66,7 +67,7 @@ for (const vp of [
   test(`after the fit, no star sits under the Gate box (${vp.label})`, async ({ page }) => {
     test.setTimeout(180_000);
     await page.setViewportSize({ width: vp.width, height: vp.height });
-    await genesisWithSample(page, 'Gate Fit E2E');
+    await genesisWithStars(page, 'Gate Fit E2E');
     const box = await gateBox(page);
     const stars = await starCentres(page);
     expect(stars.length).toBeGreaterThan(3);
@@ -81,7 +82,7 @@ for (const vp of [
 test('the Gate box corners take no click; the drawn membrane does', async ({ page }) => {
   test.setTimeout(180_000);
   await page.setViewportSize({ width: 1280, height: 800 });
-  await genesisWithSample(page, 'Gate Corner E2E');
+  await genesisWithStars(page, 'Gate Corner E2E');
   const b = await gateBox(page);
   // corners of the 248 x 96 box, outside the drawn arc
   for (const [x, y] of [
@@ -105,7 +106,7 @@ test('the Gate box corners take no click; the drawn membrane does', async ({ pag
 test('a star panned under the Gate box corner is clicked as the star, not the Gate', async ({ page }) => {
   test.setTimeout(180_000);
   await page.setViewportSize({ width: 1280, height: 800 });
-  await genesisWithSample(page, 'Gate Pan E2E');
+  await genesisWithStars(page, 'Gate Pan E2E');
   const b = await gateBox(page);
   const target = { x: b.x + 14, y: b.y + b.height - 14 }; // inside the box, outside the arc
 
@@ -155,7 +156,7 @@ test('a star panned under the Gate box corner is clicked as the star, not the Ga
 test('clicking the drawn membrane opens the Gate; Enter and Space still open it', async ({ page }) => {
   test.setTimeout(120_000);
   await page.setViewportSize({ width: 1280, height: 800 });
-  await genesisWithSample(page, 'Gate Open E2E');
+  await genesisWithStars(page, 'Gate Open E2E');
   const gate = page.getByTestId('galaxy-gate');
   const overlay = page.getByTestId('galaxy-gate-overlay');
 

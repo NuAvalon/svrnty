@@ -109,12 +109,6 @@ test('S2 importers: block-latch-wiring is imported only by the two screens; bloc
   assert.deepEqual(importersOf("/trust/block-latch'"), ['src/components/export/vault-export-copy.ts', 'src/lib/identity/client-store.ts', 'src/lib/trust/block-latch-wiring.ts']);
 });
 
-test('S3 sample data never reaches the user Remove path: sample-circle calls removeContact directly and names none of the latch modules', () => {
-  const c = codeOnly(read('src/lib/trust/sample-circle.ts'));
-  assert.match(c, /removeContact\(/);
-  for (const forbidden of ['block-latch', 'removeContactWithLatch', 'setContactBlocked', 'ContactManagement', 'recordRemovedContact']) assert.ok(!c.includes(forbidden), `sample-circle must not name ${forbidden}`);
-});
-
 test('S4 Unblock cannot clear a latch: unblockKeepingLatch has no latch port, and nothing in the latch modules names clearLatched', () => {
   const latch = codeOnly(read('src/lib/trust/block-latch.ts'));
   const head = latch.indexOf('export async function unblockKeepingLatch(');

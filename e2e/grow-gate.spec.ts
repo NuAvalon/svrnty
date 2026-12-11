@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy } from './helpers/seed-sample-galaxy';
+import { realCard, importCard } from './helpers/real-card';
 
 async function genesis(page: Page, name: string) {
   await page.goto('/');
@@ -136,20 +136,22 @@ test.describe('Grow Gate chrome', () => {
     await page.screenshot({ path: '/opt/cursor/artifacts/galaxy_usphere_overlay.png' });
   });
 
-  test('sample Known stars ignite on first appearance', async ({ page }) => {
+  test('Known stars ignite on first appearance', async ({ page }) => {
     test.setTimeout(90_000);
     await page.setViewportSize({ width: 1280, height: 800 });
     await genesis(page, 'Gate Ignite');
 
+    await importCard(page, (await realCard('Known Star')).card);
     await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-    await seedSampleGalaxy(page);
+    // The star must first appear while the Galaxy is the open tab; the Galaxy re-reads the book on "Check for updates".
+    await page.getByRole('button', { name: 'Check for updates' }).click();
     await expect(page.locator('[data-testid="trust-node"][data-ignite="true"]').first()).toBeVisible({
       timeout: 20_000,
     });
     await expect(page.locator('[data-testid="trust-node"][data-shape="hex"]').first()).toBeVisible();
     await expect(page.locator('[data-testid="trust-edge"][data-spoke="known"]').first()).toBeVisible();
     // Honest post-#593 state (Hypatia #912): the white core light is for MUTUAL bonds only, and nothing in-app can make one until PSI (#588),
-    // so the sample galaxy has none. The owner's own light still shows.
+    // so this galaxy has none. The owner's own light still shows.
     await expect(page.locator('[data-testid="trust-node-light"]')).toHaveCount(0);
     await expect(page.getByTestId('trust-self-light')).toBeVisible();
     await page.screenshot({ path: '/opt/cursor/artifacts/galaxy_known_stars_ignite.png' });
