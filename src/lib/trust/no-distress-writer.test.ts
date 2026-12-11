@@ -1,6 +1,7 @@
 // Distress is not wired: no path in this app can put a contact in the distress state, so nothing may set `distress_inbound` to anything but
 // false. This is a static guard over every non-test source file under src and app. There is NO allow-list of writers. There is ONE exempt line,
-// and it is a read: the edge projection in src/lib/trust/contact-edge.ts, matched by its exact text and only in that file, exactly once. A copy
+// and it is a read: the edge projection in src/lib/trust/contact-edge.ts, matched by its exact text and only in that file, let through exactly once
+// (the count is of the exemption's own hits, in whatever write form it appears). A copy
 // of the field off any other object (a message, an envelope, a payload) is a writer and is flagged.
 // NOT covered: a static scan cannot see a spread (`{ ...incoming }`), Object.assign from a message, or a computed key.
 //
@@ -37,7 +38,7 @@ const PROJECTION = /^\s*!!\(\s*c\.distress_inbound\s*\?\?\s*c\.metadata\?\.distr
 const PROJECTION_FILE = 'src/lib/trust/contact-edge.ts';
 
 /** Every place the field name is written, or may be written, with anything other than false, null or undefined. With `allowProjection`, the one exact projection value is let through. */
-function violations(text: string, allowProjection = false): { line: number; text: string }[] {
+function violations(text: string, allowProjection = false, onExempt?: () => void): { line: number; text: string }[] {
   const lines = text.split('\n').map((l) => (WHOLE_LINE_COMMENT.test(l) ? '' : l));
   const s = lines.join('\n');
   const out: { line: number; text: string }[] = [];
@@ -45,7 +46,11 @@ function violations(text: string, allowProjection = false): { line: number; text
     const i = m.index as number; const end = i + m[0].length;
     const prev = s.slice(0, i).replace(/\s+$/, ''); const after = s.slice(end, end + 120);
     const last = prev.slice(-1);
-    const okValue = (v: string) => FALSE_OR_NULL.test(v) || (allowProjection && PROJECTION.test(v));
+    const okValue = (v: string) => {
+      if (FALSE_OR_NULL.test(v)) return true;
+      if (allowProjection && PROJECTION.test(v)) { onExempt?.(); return true; } // the exemption counts its OWN hits, whatever write form let it through
+      return false;
+    };
     let ok: boolean;
     if (last === '.') { // member access (also ?.): a read unless it is assigned
       const a = after.match(/^\s*=(?!=)([\s\S]*)/);
@@ -95,6 +100,10 @@ test('the scanner flags every form of a writer (control: each form alone) and pa
   assert.equal(violations('const o = { distress_inbound: !!(m.distress_inbound ?? m.metadata?.distress_inbound) };', true).length >= 1, true, 'another variable name is not the exempt line');
   assert.equal(violations('const o = { distress_inbound: !!(c.distress_inbound ?? c.metadata?.distress_inbound) || true };', true).length >= 1, true, 'the exempt text with anything added is not the exempt line');
   assert.equal(violations('const o = { distress_inbound: msg.distress_inbound };', true).length >= 1, true, 'the exemption lets no other copy through');
+  // The exemption counts its own hits: the key form and the assignment form are both counted.
+  let hits = 0;
+  violations(`${projection}\nedge.distress_inbound = !!(c.distress_inbound ?? c.metadata?.distress_inbound);`, true, () => { hits++; });
+  assert.equal(hits, 2, 'a second copy in the assignment form is counted too');
 });
 
 test('the guard really scans the source tree (control: it sees the files it must see)', () => {
@@ -106,14 +115,16 @@ test('the guard really scans the source tree (control: it sees the files it must
 });
 
 test('NEG: Distress is not wired, so no source file sets distress_inbound to anything but false (one exact read line is exempt, once)', () => {
-  const all = files.flatMap((f) => violations(readFileSync(f, 'utf8'), rel(f) === PROJECTION_FILE).map((v) => `${rel(f)}:${v.line} ${v.text}`));
+  let exempted = 0;
+  const all = files.flatMap((f) => {
+    const exempt = rel(f) === PROJECTION_FILE;
+    return violations(readFileSync(f, 'utf8'), exempt, exempt ? () => { exempted++; } : undefined).map((v) => `${rel(f)}:${v.line} ${v.text}`);
+  });
   assert.deepEqual(
     all,
     [],
     'Distress was wired: a path now sets distress_inbound. Before anything claims that Distress works, bring back the DOM-level proof that a contact in distress renders zero paint, made through that real path.',
   );
-  // The exemption is exact and counted: the exempt file holds that projection exactly once (a second copy, or none, is a change to look at).
-  const edge = files.find((f) => rel(f) === PROJECTION_FILE) as string;
-  const copies = readFileSync(edge, 'utf8').match(/distress_inbound\s*:\s*!!\(\s*c\.distress_inbound\s*\?\?\s*c\.metadata\?\.distress_inbound\s*\)/g) ?? [];
-  assert.equal(copies.length, 1, 'the one projection line in contact-edge.ts');
+  // The exemption is exact and counted by its own hits: the exempt file lets that projection through exactly once, in any write form (a second copy, or none, is a change to look at).
+  assert.equal(exempted, 1, 'the one projection line in contact-edge.ts');
 });
