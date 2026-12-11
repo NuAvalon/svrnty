@@ -57,7 +57,7 @@ import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   getAllContacts, addContact, updateContact, ownerVerifyContact,
-  getContact, getContactByFingerprint, loadKey, readBeaconKeyRecord,
+  getContact, getContactByFingerprint, getContactOfPerson, loadKey, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
 } from '@/lib/identity/client-store';
@@ -764,7 +764,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // The beacon key on the card is checked against MY OWN key (a card must not reflect it back) and against the key this contact already holds (no rollback,
       // no conflict). Both are read here and passed in: the strict reader never mints, and an unreadable own key drops the card's beacon key (it is counted, not stored).
       const ownBeacon = await ownBeaconFrom(() => readBeaconKeyRecord(fingerprint), beaconPublicKeyOf);
-      const heldContact = await getContactByFingerprint(fingerprint, contactIdentity.fingerprint);
+      // The held contact is found by the PERSON (its own body), so a row whose index was swapped at rest still pins its beacon key: a miss would read as "no key held" and quietly skip the key-change check.
+      const heldContact = (await getContactOfPerson(fingerprint, contactIdentity.fingerprint)) ?? (await getContactByFingerprint(fingerprint, contactIdentity.fingerprint));
       const d = await classifyImportedCard(card, {
         ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
         knownBeacon: knownBeaconOf(heldContact ?? undefined),
@@ -931,7 +932,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       }
       // A file carries identity only: book-import builds each contact field by field, always 'unverified', and the store still checks every binding.
       const summary = await importContactBook(entries, async (contact) => {
-        const before = await getContactByFingerprint(fingerprint, contact.fingerprint);
+        const before = (await getContactOfPerson(fingerprint, contact.fingerprint)) ?? (await getContactByFingerprint(fingerprint, contact.fingerprint)); // the person in any stored form, the way the add decides it; a value that is not a person id by its own string
         await addContact(fingerprint, contact); // checks the binding first, so a mismatch still throws; an existing fingerprint returns the existing record
         return before ? 'existing' : 'added';
       });

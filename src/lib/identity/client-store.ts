@@ -245,6 +245,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // never throws into the unlock path (a hiccup just leaves work for next unlock; a manifest MISMATCH
   // sets a corrupt flag for the recovery UI rather than raising).
   await migrateAndVerifyContactsOnUnlock();
+  // One person, one stored id: move rows stored in another form to the canonical id. After the heal (every row is sealed by now), before anything reads the book. Best-effort, never throws.
+  await canonicalizeContactIdsOnUnlock();
   // piece-1 #111-legacy sweep (Archie do-no-harm #158835): clear open_visibility on every NON-trusted
   // contact so B1's `&& e.trusted` drop has zero transitional-reveal. Must run WITH the mask-drop. Best-effort.
   await migratePerContactPrivacyOnUnlock();
@@ -2975,6 +2977,11 @@ async function buildStoredContact(record: ContactRecord): Promise<Record<string,
   return stored;
 }
 
+/** Thrown inside the add's compare-and-commit read when a row of the same person is already held (in any form): the add returns that row UNCHANGED and writes nothing. Never leaves addContact. */
+class PersonAlreadyHeld extends Error {
+  constructor(public readonly row: ContactRecord) { super('person already held'); this.name = 'PersonAlreadyHeld'; }
+}
+
 /**
  * addContact REFUSED this row on purpose (its fingerprint does not bind to its key, or it would land trusted without a verification). Typed so a caller can
  * tell a row that was refused from a write that FAILED: only the first is a row to skip and count.
@@ -3020,6 +3027,12 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     // refuse mismatched attacker-key + victim-fingerprint pairs.
     throw new ContactRefused('binding', 'fingerprint↔key binding failed — refusing to store a contact whose fingerprint does not match its public key');
   }
+  // ONE PERSON, ONE STORED ID. The binding check above cleans the fingerprint it is given, so a row may arrive in capitals, colons or spaced groups; it is STORED as the canonical id (person-id.ts)
+  // when it is one, and as given when it is not (a value the one rule does not accept is never guessed at). The at-rest index is an HMAC of the stored string, so two forms of one person would
+  // be two index values and the UNIQUE index would never fire: if a row of this person is already held, in ANY form, that row is returned UNCHANGED (nothing of this input is merged into it),
+  // the same answer the ConstraintError path below gives for an equal string. That is decided inside the commit loop below, on the same book read the manifest needs (manifest first, then book).
+  const canonicalId = canonicalPersonId(contact.fingerprint);
+  if (canonicalId) contact = { ...contact, fingerprint: canonicalId };
   const id = crypto.randomUUID();
   const record: ContactRecord = {
     ...contact,
@@ -3052,8 +3065,13 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   try {
     await casRetry(record.id, async () => {
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
+      const book = await getAllContacts(ownerFingerprint);
+      if (canonicalId) {
+        const held = book.find((c) => canonicalPersonId(c.fingerprint) === canonicalId);
+        if (held) throw new PersonAlreadyHeld(held); // decided on the same read the commit would compare: nothing is written
+      }
       const postAddEntries = [
-        ...(await getAllContacts(ownerFingerprint)).map(toManifestEntry),
+        ...book.map(toManifestEntry),
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
@@ -3064,6 +3082,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       );
     });
   } catch (e) {
+    if (e instanceof PersonAlreadyHeld) return e.row;
     // Idempotent-by-fingerprint (fix at the source, not per-caller): two concurrent add-paths for the
     // same joiner (interval poll vs Galaxy pull-to-refresh; a future websocket live-add) can each pass
     // a getContactByFingerprint pre-check as null, then both insert. The UNIQUE (blinded) fingerprint
@@ -3345,10 +3364,38 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
   // Blinded index: encrypted records store idx = HMAC(indexKey, fp) in the `fingerprint` field.
   // Compute the same idx to look them up. Mixed-state during the on-unlock migration: legacy
   // plaintext records still hold the raw fp, so match either. (idx needs an unlocked session.)
-  const idx = _contactKeys ? await blindFingerprint(_contactKeys.indexKey, fingerprint) : null;
+  // ONE PERSON, ONE ID: the id asked for is cleaned by the one rule first, and the canonical form is tried BEFORE the string as given, so a row stored in another form (one the sweep could
+  // not move: a person held twice, an unreadable neighbour) is still found by its own stored string. A row is returned only if its OWN decrypted fingerprint is the person asked for: the
+  // index sits outside the encryption binding, so an index swapped at rest must be a MISS, never the other person's row.
+  const canonical = canonicalPersonId(fingerprint);
+  const forms = [...new Set([canonical, fingerprint].filter((f): f is string => typeof f === 'string' && f.length > 0))];
   const recs = await txGetByIndex<any>('contacts', 'owner', ownerFingerprint);
-  const found = recs.find(c => (idx !== null && c.fingerprint === idx) || c.fingerprint === fingerprint);
-  return found ? decryptContactIfNeeded(found) : null;
+  for (const form of forms) {
+    const idx = _contactKeys ? await blindFingerprint(_contactKeys.indexKey, form) : null;
+    for (const found of recs.filter((c) => (idx !== null && c.fingerprint === idx) || c.fingerprint === form)) {
+      const rec = await decryptContactIfNeeded(found);
+      const names = canonical !== null ? canonicalPersonId(rec.fingerprint) === canonical : String(rec.fingerprint ?? '').trim() === fingerprint.trim();
+      if (names) return rec;
+    }
+  }
+  return null;
+}
+
+/**
+ * The row of a PERSON, wherever it sits in the book and whatever form its fingerprint is stored in (found by its own decrypted body, not by the index): what the add itself uses to decide a
+ * person is already held. For a reader that must tell "already there" from "new" the way the add does.
+ */
+export async function getContactOfPerson(ownerFingerprint: string, fingerprint: string): Promise<ContactRecord | null> {
+  const canonical = canonicalPersonId(fingerprint);
+  if (!canonical) return null;
+  // Row by row, NOT the whole book at once: one row that will not open must not break a reader that only needs ONE person. A row that will not open is a miss for THAT row only; the reader's
+  // exact-index fallback then runs as it always did, and if the person's own row is the one that will not open, that fallback still fails loudly.
+  for (const rec of await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint)) {
+    let c: ContactRecord;
+    try { c = await decryptContactIfNeeded(rec); } catch { continue; }
+    if (canonicalPersonId(c.fingerprint) === canonical) return c;
+  }
+  return null;
 }
 
 export async function getAllContacts(ownerFingerprint: string): Promise<ContactRecord[]> {
@@ -3442,6 +3489,69 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
     }
   } catch (e) {
     console.warn('[enc-b] contact manifest establish/verify skipped this unlock', e);
+  }
+}
+
+/** What the last unlock's canonical-form sweep did, in COUNTS only (no id, no name, nothing shown on a screen). */
+export type CanonicalFormReport = { migrated: number; already: number; notPersonId: number; unreadable: number; collision: number; indexMismatch: number };
+const emptyCanonicalReport = (): CanonicalFormReport => ({ migrated: 0, already: 0, notPersonId: 0, unreadable: 0, collision: 0, indexMismatch: 0 });
+let _canonicalReport: CanonicalFormReport = emptyCanonicalReport();
+export function getCanonicalFormReport(): CanonicalFormReport { return { ..._canonicalReport }; }
+
+/**
+ * ONE PERSON, ONE STORED ID, for the rows already at rest: a contact stored in capitals, colons or spaced groups is rewritten with the canonical id (person-id.ts) and a re-blinded index.
+ *  - A row is moved ONLY when it can be read, its stored index is the blind of its own body's fingerprint, and no other row of that owner (readable or not) holds that person or that index.
+ *  - Never touched, only counted: an UNREADABLE row (and its index counts as taken); a row whose index disagrees with its body (a swapped index is not made to look consistent); every row of a person
+ *    held in more than one row (the first is not moved ahead of the second: nobody is merged or deleted); a value that is not a person id (a legacy 40-hex, junk).
+ *  - Idempotent and crash-safe: each rewrite is one compare-and-commit of that row (the row is unchanged since it was read, or nothing is written and the next unlock retries); the id and the version
+ *    are kept, so the {id,version} book manifest stays valid.
+ *  - NO LOCK is held across the sweep. A writer that changes a row after the sweep read it WINS: the commit sees a different row, writes nothing, and the next unlock retries (the book's
+ *    compare-and-commit discipline, the same one every other writer uses). Pinned by a test that changes a row mid-sweep. A ConstraintError on a rewrite is a collision: the row stays and the sweep goes on. Never throws into unlock.
+ */
+async function canonicalizeContactIdsOnUnlock(): Promise<void> {
+  _canonicalReport = emptyCanonicalReport();
+  if (!_sessionKey || !_contactKeys) return;
+  const rep = _canonicalReport;
+  try {
+    const all = await txGetAll<Record<string, unknown>>('contacts');
+    const owners = new Set<string>();
+    for (const r of all) if (typeof r?.owner_fingerprint === 'string' && _unlockVerifiedOwners.has(r.owner_fingerprint)) owners.add(r.owner_fingerprint);
+    // The UNIQUE index is ONE index across every owner's rows, so "taken" is every stored index on the device (unreadable rows and other owners' rows included), kept current as rows move.
+    // A person is "held twice" only WITHIN one owner's book (below): the same person in two identities' books is not a duplicate, but only one of them can hold the canonical index.
+    const taken = new Set<string>();
+    for (const r of all) if (typeof r?.fingerprint === 'string') taken.add(r.fingerprint);
+    for (const owner of owners) {
+      const rows = all.filter((r) => r?.owner_fingerprint === owner);
+      type Open = { row: Record<string, unknown>; rec: ContactRecord; fp: string };
+      const open: Open[] = [];
+      for (const row of rows) {
+        if (!row.enc_version || typeof row.ciphertext !== 'string') { if (row.enc_version) rep.unreadable++; continue; } // a plaintext-shape row waits for the heal
+        let rec: ContactRecord;
+        try { rec = await decryptContactIfNeeded(row); } catch { rep.unreadable++; continue; }
+        const fp = (rec.fingerprint || '').trim();
+        if (!fp) continue; // a keyless row has no id to move
+        if (row.fingerprint !== await blindFingerprint(_contactKeys.indexKey, fp)) { rep.indexMismatch++; continue; }
+        open.push({ row, rec, fp });
+      }
+      const holders = new Map<string, number>(); // canonical id -> how many readable rows name that person
+      for (const o of open) { const c = canonicalPersonId(o.fp); if (c) holders.set(c, (holders.get(c) ?? 0) + 1); }
+      for (const o of open) {
+        const canonical = canonicalPersonId(o.fp);
+        if (!canonical) { rep.notPersonId++; continue; }
+        if (o.fp === canonical) { rep.already++; continue; }
+        const canonicalIndex = await blindFingerprint(_contactKeys.indexKey, canonical);
+        if ((holders.get(canonical) ?? 0) > 1 || taken.has(canonicalIndex)) { rep.collision++; continue; }
+        try {
+          const next = await buildStoredContact({ ...o.rec, fingerprint: canonical });
+          if (await commitIfUnchanged(await openDB(), [{ store: 'contacts', key: String(o.row.id), expected: o.row as StoredRow }], [{ store: 'contacts', value: next }])) { rep.migrated++; taken.add(canonicalIndex); }
+        } catch (e) {
+          if ((e as { name?: string } | null)?.name === 'ConstraintError') rep.collision++;
+          else console.warn('[canonical-id] a contact rewrite was skipped (retries next unlock)', e);
+        }
+      }
+    }
+  } catch (e) {
+    console.warn('[canonical-id] contact id sweep skipped this unlock', e);
   }
 }
 
