@@ -27,6 +27,8 @@ import {
   revokeGrantsTheRecordContradicts,
   blockLatchPortsFor,
   isPeerLatched,
+  addContact,
+  getContact,
   type OutboundGatePass,
 } from '@/lib/identity/client-store';
 
@@ -36,6 +38,8 @@ const PEER = 'bb'.repeat(32);
 const NOW = '2026-12-06T18:00:00.000Z';
 const owner = { fingerprint: OWNER };
 const peer = { contactId: 'c_bb', fingerprint: PEER };
+/** The record the store holds for `peer`: it names the same person, as a real contact row does. */
+const HELD = { fingerprint: PEER };
 
 type Grant = NonNullable<TrustTransitionDeps['grantTrust']>;
 type Revoke = NonNullable<TrustTransitionDeps['revokeTrust']>;
@@ -50,9 +54,9 @@ function rig(over: { grant?: Grant; revoke?: Revoke; update?: (patch: unknown) =
     updateContact: async (_id, patch) => {
       log.push('update');
       over.update?.(patch);
-      patches.push(typeof patch === 'function' ? patch({}) : patch);
+      patches.push(typeof patch === 'function' ? patch(HELD) : patch);
     },
-    getContact: async () => { log.push('read'); return {} as never; },
+    getContact: async () => { log.push('read'); return HELD as never; },
     reconcile: async () => { log.push('reconcile'); },
     now: () => NOW,
   };
@@ -162,7 +166,7 @@ test('M11 the DEFAULT wiring reaches the real store: with no injected grant, a o
   await setOutboundGatePass(o, outbound(oneSided), async () => false); // only THEIR pass: they admitted me, I did not admit them
   await setOutboundGatePass(o, outbound(mutual), async () => false);
   await issueGatePass(o, mutual);
-  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW };
+  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async (id) => ({ fingerprint: id === 'c1' ? oneSided : mutual } as never), reconcile: async () => undefined, now: () => NOW };
   const refused = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c1', fingerprint: oneSided }, true, stubs));
   assert.ok(refused.out.error instanceof TrustRefusedError, 'one-sided: refused');
   assert.equal((refused.out.error as TrustRefusedError).reason, 'not-mutual');
@@ -267,8 +271,10 @@ test('M17 REAL STORE: a mutual contact whose fingerprint is stored with capitals
   const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
   await setOutboundGatePass(o, outbound(mutual), async () => false);
   await issueGatePass(o, mutual);
-  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW };
+  let heldAs = '';
+  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({ fingerprint: heldAs } as never), reconcile: async () => undefined, now: () => NOW };
   for (const stored of [mutual.toUpperCase(), mutual.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1)]) {
+    heldAs = stored;
     await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: stored }, true, stubs);
     assert.deepEqual(await listTrustGrants(o), [mutual], `${stored.slice(0, 8)}: granted, in the canonical form`);
     await applyTrustTransition({ fingerprint: o }, { contactId: 'c9', fingerprint: stored }, false, stubs);
@@ -306,7 +312,7 @@ test('M20 REAL STORE: a lock that lands between the grant and the record write l
   // The grant is made for real; then the session locks as the record write starts, and the write throws, as a locked store does.
   const locking: TrustTransitionDeps = {
     updateContact: async () => { lockSession(); throw new Error('Session locked'); },
-    getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW,
+    getContact: async () => ({ fingerprint: mutual } as never), reconcile: async () => undefined, now: () => NOW,
   };
   const { out } = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c20', fingerprint: mutual }, true, locking));
   assert.ok(out.error, 'the tap reported a failure');
@@ -349,7 +355,8 @@ test('M23 THE TAP AND BLOCK AND REMOVE AGREE ON WHO A PERSON IS: for every store
   const o = 'c4'.repeat(32);
   await setActiveFingerprint(o);
   const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
-  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async () => ({} as never), reconcile: async () => undefined, now: () => NOW };
+  const heldAs = new Map<string, string>();
+  const stubs: TrustTransitionDeps = { updateContact: async () => undefined, getContact: async (id) => ({ fingerprint: heldAs.get(id) } as never), reconcile: async () => undefined, now: () => NOW };
   const forms: Array<[string, (c: string) => string]> = [
     ['canonical', (c) => c], ['capitals', (c) => c.toUpperCase()], ['padded', (c) => `  ${c}\t`], ['colons', (c) => c.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1)],
     ['spaced groups', (c) => c.replace(/(.{4})/g, '$1 ').trim()], ['dashes', (c) => c.replace(/(.{8})/g, '$1-').slice(0, -1)], ['dots and underscores', (c) => c.replace(/(.{16})/g, '$1._').slice(0, -2)],
@@ -363,6 +370,7 @@ test('M23 THE TAP AND BLOCK AND REMOVE AGREE ON WHO A PERSON IS: for every store
       await setOutboundGatePass(o, outbound(canon), async () => false);
       await issueGatePass(o, canon);
       const stored = make(canon);
+      heldAs.set(`c_${n}`, stored);
       await applyTrustTransition({ fingerprint: o }, { contactId: `c_${n}`, fingerprint: stored }, true, stubs);
       assert.ok((await listTrustGrants(o)).includes(canon), `${op} ${label}: control, the tap granted`);
       if (op === 'block') accepted.push(label);
@@ -414,4 +422,221 @@ test('M26 the suppression record names a separator-form row by its CANONICAL id 
   assert.equal(d.result, 'added');
   const persons = (d as { write: { persons: string[] } }).write.persons;
   assert.deepEqual(persons, [PEER], 'the canonical id, not the row as typed');
+});
+
+// ---- a grant is made only for the person whose RECORD is being trusted ----
+// The tap is handed a record id and a person id by its caller. The grant is keyed by the person id, the write goes to the record: nothing tied the two together. A record that
+// does not name the person (it stores no fingerprint, or another person's) is refused as not mutual, before any grant is asked for. Retracting trust is never refused.
+const OTHER = 'cc'.repeat(32);
+
+/** The record the store holds as the write runs. The function the tap hands over is run on it, as the real store does. */
+function writeSees(r: ReturnType<typeof rig>, existing: Record<string, unknown>): void {
+  r.deps.updateContact = async (_id, patch) => {
+    r.log.push('update');
+    if (typeof patch !== 'function') throw new Error('the test expects the write to be a function of the held record');
+    patch(existing);
+  };
+}
+
+test('N1 a held record that stores NO fingerprint is not the person the tap was handed: refused as not mutual, and the grant is never asked for (nothing to take back)', async () => {
+  for (const held of [{}, { name: 'a phone-book row' }, { fingerprint: '' }, { fingerprint: undefined }, { fingerprint: null }]) {
+    const r = rig();
+    r.deps.getContact = async () => { r.log.push('read'); return held as never; };
+    const { out, calls } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, JSON.stringify(held));
+    assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+    assert.deepEqual(r.log, ['read'], `${JSON.stringify(held)}: only the read; no grant, write, revoke or reconcile`);
+    assert.equal(calls, 0, 'no request');
+  }
+});
+
+test('N2 a held record that names ANOTHER person is refused as not mutual before any grant: the tap cannot grant one person\'s id against another person\'s row', async () => {
+  const r = rig();
+  r.deps.getContact = async () => { r.log.push('read'); return { fingerprint: OTHER } as never; };
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+  assert.ok(out.error instanceof TrustRefusedError);
+  assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(r.log, ['read']);
+});
+
+test('N3 a held fingerprint that is not a person id by the ONE rule (junk, a 40-hex legacy value, a short or long string, a number, an object) names nobody: refused as not mutual', async () => {
+  for (const stored of ['::', 'bb'.repeat(20), 'bb'.repeat(31), 'bb'.repeat(33), `0x${PEER}`, 42, { x: PEER }, [PEER]]) {
+    const r = rig();
+    r.deps.getContact = async () => { r.log.push('read'); return { fingerprint: stored } as never; };
+    const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, JSON.stringify(stored));
+    assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+    assert.deepEqual(r.log, ['read'], `${JSON.stringify(stored)}: the grant was not asked for`);
+  }
+});
+
+test('N4 CONTROL: a held record that names the same person in ANY form the shared rule accepts is the person: the tap goes through (grant, write, read-back, reconcile)', async () => {
+  const forms = [PEER, PEER.toUpperCase(), `  ${PEER}\t`, PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1), PEER.replace(/(.{4})/g, '$1 ').trim()];
+  for (const stored of forms) {
+    const r = rig();
+    r.deps.getContact = async () => { r.log.push('read'); return { fingerprint: stored } as never; };
+    writeSees(r, { fingerprint: stored });
+    await applyTrustTransition(owner, peer, true, r.deps);
+    assert.deepEqual(r.log, ['read', 'grant', 'update', 'read', 'reconcile'], JSON.stringify(stored));
+  }
+  // and the peer id the caller hands over may be in a form of its own: both sides are cleaned by the one rule before they are compared
+  const r = rig();
+  r.deps.getContact = async () => { r.log.push('read'); return { fingerprint: PEER.toUpperCase() } as never; };
+  writeSees(r, { fingerprint: PEER.toUpperCase() });
+  await applyTrustTransition(owner, { contactId: 'c_bb', fingerprint: PEER.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1) }, true, r.deps);
+  assert.deepEqual(r.log, ['read', 'grant', 'update', 'read', 'reconcile']);
+});
+
+test('N5 the first look cannot be had: the grant is asked for, the check INSIDE the write still decides, and the grant THIS tap made is taken back (same pair, canonical)', async () => {
+  const revoked: Array<[string, string]> = [];
+  const r = rig({ revoke: async (o, p) => { revoked.push([o, p]); r.log.push('revoke'); return 'revoked'; } });
+  r.deps.getContact = async () => { r.log.push('read'); throw new Error('store unavailable'); };
+  writeSees(r, { name: 'a row with no fingerprint' });
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+  assert.ok(out.error instanceof TrustRefusedError);
+  assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(revoked, [[OWNER, PEER]]);
+  assert.deepEqual(r.log, ['read', 'grant', 'update', 'revoke'], 'no read-back, no reconcile');
+});
+
+test('N6 the RACE: the first look sees the right person, but the record held as the write runs is another person\'s (or none): the check inside refuses, the grant this tap made is taken back', async () => {
+  for (const existing of [{ fingerprint: OTHER }, {}, { fingerprint: 'bb'.repeat(20) }]) {
+    const r = rig();
+    writeSees(r, existing);
+    const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+    assert.ok(out.error instanceof TrustRefusedError, JSON.stringify(existing));
+    assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+    assert.deepEqual(r.log, ['read', 'grant', 'update', 'revoke'], JSON.stringify(existing));
+  }
+});
+
+test('N7 a grant that was ALREADY there (changed: false) is not taken back when the write refuses for a record that is not the person: it is not this tap\'s to undo', async () => {
+  const r = rig({ grant: async () => { r.log.push('grant'); return { ok: true, changed: false }; } });
+  writeSees(r, { fingerprint: OTHER });
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, r.deps));
+  assert.ok(out.error instanceof TrustRefusedError);
+  assert.deepEqual(r.log, ['read', 'grant', 'update'], 'no revoke');
+});
+
+test('N8 retracting trust is NEVER refused for this reason: an untrust of a record that names nobody, or another person, still takes the grant away, writes the record, and reconciles', async () => {
+  for (const held of [{}, { fingerprint: OTHER }]) {
+    const r = rig();
+    r.deps.getContact = async () => { r.log.push('read'); return held as never; };
+    writeSees(r, held);
+    await applyTrustTransition(owner, peer, false, r.deps);
+    assert.deepEqual(r.log, ['revoke', 'update', 'read', 'reconcile'], JSON.stringify(held));
+  }
+});
+
+test('N9 a BLOCKED record is still refused as blocked (the more specific reason wins), at the first look and inside the write, even when it also names nobody', async () => {
+  const first = rig();
+  first.deps.getContact = async () => { first.log.push('read'); return { blocked: true, fingerprint: OTHER } as never; };
+  const a = await withFetchSpy(() => applyTrustTransition(owner, peer, true, first.deps));
+  assert.equal((a.out.error as TrustRefusedError).reason, 'blocked');
+  assert.deepEqual(first.log, ['read']);
+  const inWrite = rig();
+  writeSees(inWrite, { blocked: true });
+  const b = await withFetchSpy(() => applyTrustTransition(owner, peer, true, inWrite.deps));
+  assert.equal((b.out.error as TrustRefusedError).reason, 'blocked');
+  assert.deepEqual(inWrite.log, ['read', 'grant', 'update', 'revoke']);
+});
+
+test('N10 REAL STORE: a KEYLESS row (no stored fingerprint) and a mutual person\'s id handed with it: refused as not mutual, and NO grant row is left for that person', async () => {
+  await initSessionKey('apply-trust-mutual-test-passphrase');
+  const o = 'c6'.repeat(32);
+  const mutual = 'e7'.repeat(32);
+  await setActiveFingerprint(o);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  await setOutboundGatePass(o, outbound(mutual), async () => false);
+  await issueGatePass(o, mutual);
+  const row = await addContact(o, { name: 'A phone-book row', public_key: '', fingerprint: '' } as never);
+  assert.equal((await getContact(row.id))?.fingerprint ?? '', '', 'control: the row stores no fingerprint');
+  // the record write is a stub that succeeds (the end state of the old hole); the held record is read from the REAL store
+  const deps: TrustTransitionDeps = { updateContact: async () => undefined, reconcile: async () => undefined, now: () => NOW };
+  const { out } = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: row.id, fingerprint: mutual }, true, deps));
+  assert.ok(out.error instanceof TrustRefusedError, 'refused');
+  assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(await listTrustGrants(o), [], 'no grant row: the person does not read trusted behind a row that names nobody');
+});
+
+test('N11 THE STORE AFTER A REFUSED TAP (real grants, a record store the test reads): a refusal inside the write leaves NO grant and NO trusted record; a grant that was already there is left alone', async () => {
+  await initSessionKey('apply-trust-mutual-test-passphrase');
+  const o = 'c7'.repeat(32);
+  const mutual = 'e8'.repeat(32);
+  await setActiveFingerprint(o);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  await setOutboundGatePass(o, outbound(mutual), async () => false);
+  await issueGatePass(o, mutual);
+  // The record store the test can read: a write applies the patch to it, as the real store does. The row names nobody (it stores no fingerprint), but the FIRST look is shown a
+  // record that names the person, so the check inside the write is the only one that can stop the tap (the row was replaced after the first look).
+  const store = new Map<string, Record<string, unknown>>([['c11', { name: 'a row', trust_level: 'unverified' }]]);
+  let looks = 0;
+  const deps: TrustTransitionDeps = {
+    getContact: async (id) => { looks += 1; return (looks === 1 ? { fingerprint: mutual } : (store.get(id) ?? null)) as never; },
+    updateContact: async (id, patch) => { const cur = store.get(id) ?? {}; store.set(id, { ...cur, ...(typeof patch === 'function' ? patch(cur) : patch) }); },
+    reconcile: async () => undefined, now: () => NOW,
+  };
+  const unchanged = (): void => {
+    const rec = store.get('c11') as Record<string, unknown>;
+    assert.equal(rec.trust_level, 'unverified', 'the record was not marked trusted');
+    assert.notEqual(rec.trusted, true);
+    assert.equal(rec.trusted_since, undefined);
+    assert.equal(rec.trust_history, undefined, 'and no history was appended');
+  };
+  const first = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c11', fingerprint: mutual }, true, deps));
+  assert.ok(first.out.error instanceof TrustRefusedError, 'refused');
+  assert.equal((first.out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(await listTrustGrants(o), [], 'the grant this tap made is gone from the STORE, not only asked to be revoked');
+  unchanged();
+  // the same tap when the grant was ALREADY there: it is not this tap's to undo
+  await grantTrust(o, mutual);
+  looks = 0;
+  const second = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c11', fingerprint: mutual }, true, deps));
+  assert.ok(second.out.error instanceof TrustRefusedError, 'refused again');
+  assert.deepEqual(await listTrustGrants(o), [mutual], 'a grant that was already there is still there');
+  unchanged();
+});
+
+/** A real-grants rig for a record that is GONE when the write runs: the first look is shown a record that names the person, the store then holds no such row. */
+async function goneRig(ownerHex: string, mutual: string, write: (store: Map<string, Record<string, unknown>>, id: string, patch: Parameters<NonNullable<TrustTransitionDeps['updateContact']>>[1]) => void) {
+  await initSessionKey('apply-trust-mutual-test-passphrase');
+  await setActiveFingerprint(ownerHex);
+  const outbound = (peerFp: string): OutboundGatePass => ({ peer: peerFp, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: 'mbx2_' + 'ef'.repeat(32), seq: 1 });
+  await setOutboundGatePass(ownerHex, outbound(mutual), async () => false);
+  await issueGatePass(ownerHex, mutual);
+  const store = new Map<string, Record<string, unknown>>();
+  let looks = 0;
+  const deps: TrustTransitionDeps = {
+    getContact: async (id) => { looks += 1; return (looks === 1 ? { fingerprint: mutual } : (store.get(id) ?? null)) as never; },
+    updateContact: async (id, patch) => { write(store, id, patch); },
+    reconcile: async () => undefined, now: () => NOW,
+  };
+  return { store, deps };
+}
+
+test('N12 THE STORE AFTER A TAP WHOSE ROW IS GONE (the real store refuses an update of a missing record before the updater runs): the grant this tap made is taken back, the refusal reported is the store\'s own, and nothing is written', async () => {
+  const o = 'c8'.repeat(32);
+  const mutual = 'e9'.repeat(32);
+  const { store, deps } = await goneRig(o, mutual, (st, id, patch) => {
+    if (!st.has(id)) throw new Error('Contact not found');
+    st.set(id, { ...st.get(id), ...(typeof patch === 'function' ? patch(st.get(id) as never) : patch) });
+  });
+  const { out } = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c12', fingerprint: mutual }, true, deps));
+  assert.match(String((out.error as Error)?.message), /Contact not found/, 'the store\'s own error is the one reported');
+  assert.deepEqual(await listTrustGrants(o), [], 'no grant row is left for a person with no record: they would read trusted the moment they are added again');
+  assert.equal(store.size, 0, 'nothing was written');
+});
+
+test('N13 THE STORE AFTER A WRITE THAT RUNS THE UPDATER WITH NO RECORD (a store that does not refuse first): refused as not mutual BY THE TAP, the grant is taken back, nothing is written', async () => {
+  const o = 'c9'.repeat(32);
+  const mutual = 'ea'.repeat(32);
+  const { store, deps } = await goneRig(o, mutual, (st, id, patch) => {
+    const next = typeof patch === 'function' ? patch(undefined as never) : patch; // the updater is called with nothing
+    st.set(id, next as Record<string, unknown>);
+  });
+  const { out } = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: 'c13', fingerprint: mutual }, true, deps));
+  assert.ok(out.error instanceof TrustRefusedError, 'refused by the tap itself, not by a later line failing');
+  assert.equal((out.error as TrustRefusedError).reason, 'not-mutual');
+  assert.deepEqual(await listTrustGrants(o), [], 'the grant this tap made is gone from the store');
+  assert.equal(store.size, 0, 'nothing was written');
 });

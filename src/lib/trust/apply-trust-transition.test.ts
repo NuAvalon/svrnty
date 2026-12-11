@@ -89,11 +89,13 @@ async function toggleViaChokepoint(A: Id, B: Id, nextTrusted: boolean, relay: Re
   const patches: Array<Record<string, unknown>> = [];
   const consents: PeerConsent[] = [];
   let wrote = false;
+  // The held record names B, as a real contact row does (a Trust tap is refused for a record that names nobody, or someone else: apply-trust-transition-mutual.test.ts N1-N10); `held` adds to it.
+  const heldRec = { fingerprint: B.fp, ...held };
   const deps: TrustTransitionDeps = {
     // `held` stands for the record the store holds when the write runs: a function updater is applied to it, as updateContact does.
-    updateContact: async (_id, patch) => { wrote = true; patches.push(typeof patch === 'function' ? patch(held) : patch); },
+    updateContact: async (_id, patch) => { wrote = true; patches.push(typeof patch === 'function' ? patch(heldRec) : patch); },
     // Before the write the store holds `held` (the first look at a Trust tap reads it); `stored` stands for the record the store holds AFTER the write: the satellite consent is read back from it.
-    getContact: async () => { if (!wrote) return held as never; if (stored === 'throws') throw new Error('store unavailable'); return stored; },
+    getContact: async () => { if (!wrote) return heldRec as never; if (stored === 'throws') throw new Error('store unavailable'); return stored; },
     reconcile: async (a) => { consents.push(a.consent as PeerConsent); }, // the reveal-set reconcile seam: captured here
     now: () => FIXED_NOW,
     // The grant is not what these tests are about (apply-trust-transition-mutual.test.ts is): a contact that is mutual, so the rest of the chokepoint is what runs.
@@ -208,6 +210,7 @@ test('NEG: a trust toggle on a contact blocked AFTER the caller took its copy re
 
 /** Like toggleViaChokepoint, but returns the outcome instead of throwing, plus every side effect that ran. */
 async function attempt(A: Id, B: Id, nextTrusted: boolean, held: Record<string, unknown>) {
+  const heldRec = { fingerprint: B.fp, ...held }; // names B, as a real contact row does; `held` adds to it
   const relay = mockRelay();
   const patches: Array<Record<string, unknown>> = [];
   const consents: PeerConsent[] = [];
@@ -216,8 +219,8 @@ async function attempt(A: Id, B: Id, nextTrusted: boolean, held: Record<string, 
     { contactId: 'c_' + B.fp.slice(0, 8), fingerprint: B.fp, publicKeyArmored: B.pub },
     nextTrusted,
     {
-      updateContact: async (_id, patch) => { patches.push(typeof patch === 'function' ? patch(held) : patch); },
-      getContact: async () => held as never,
+      updateContact: async (_id, patch) => { patches.push(typeof patch === 'function' ? patch(heldRec) : patch); },
+      getContact: async () => heldRec as never,
       reconcile: async (a) => { consents.push(a.consent as PeerConsent); },
       now: () => FIXED_NOW,
       grantTrust: async () => ({ ok: true, changed: true }), // see toggleViaChokepoint: mutual here, so the write and the blocked refusal are what is tested

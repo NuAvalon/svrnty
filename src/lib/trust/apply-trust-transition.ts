@@ -76,6 +76,12 @@ export interface TrustTransitionDeps {
   revokeTrust?: (ownerFingerprint: string, peerFingerprint: string) => Promise<'revoked' | 'absent'>;
 }
 
+/** True when the stored record names the person `peerFp` (already a canonical id): its stored fingerprint, cleaned by the one rule, is that id. No stored fingerprint, or one that is not a person id, names nobody. */
+function recordNames(record: unknown, peerFp: string): boolean {
+  const stored = canonicalPersonId((record as { fingerprint?: unknown } | null)?.fingerprint);
+  return stored !== null && stored === peerFp;
+}
+
 export async function applyTrustTransition(
   owner: TrustTransitionOwner,
   peer: TrustTransitionPeer,
@@ -105,6 +111,9 @@ export async function applyTrustTransition(
     let heldNow: unknown;
     try { heldNow = await getContact(peer.contactId); } catch { heldNow = undefined; }
     if (heldNow && !admitContact(heldNow)) throw new TrustRefusedError();
+    // THE RECORD MUST NAME THIS PERSON. The grant is keyed by the person id but the write goes to the record `contactId` names; a record that stores no fingerprint, or another
+    // person's, is not the person being trusted, so it is refused as not mutual before any grant is asked for. Both sides are cleaned by the one rule; a stored value that is not a person id names nobody.
+    if (heldNow && !recordNames(heldNow, peerFp)) throw new TrustRefusedError('not-mutual');
     const granted = await grantTrust(owner.fingerprint, peerFp);
     if (!granted.ok) throw new TrustRefusedError('not-mutual');
     grantedHere = granted.changed;
@@ -124,9 +133,14 @@ export async function applyTrustTransition(
   // A trust change is a write that protects the owner: it takes the book lock (shared) and the contact's lock so a poll-driven write cannot make it lose its comparison.
   try {
     await withSafetyWrite(peer.contactId, () => updateContact(peer.contactId, (existing: Record<string, unknown>) => {
+      // No record held as the write runs (the row was removed after the first look): a GRANT is refused, said out loud. The real store refuses an update of a missing record before this runs
+      // (so the grant made here is taken back by the catch below); this line is for any store that calls the updater with nothing, so the take-back never depends on a later line failing by accident.
+      if (nextTrusted && !existing) throw new TrustRefusedError('not-mutual');
       // A GRANT is refused for a contact the record held WHEN THE WRITE RUNS calls blocked (never the caller's copy), so no entry point,
       // button or future shortcut can add trust to someone the owner blocked. Throwing here writes nothing, and step (2) never runs.
       if (nextTrusted && existing && !admitContact(existing)) throw new TrustRefusedError();
+      // The same question for the record held as the write runs: the first look is only a look (it can fail, or the row can be replaced after it). Throwing here takes back a grant made by this call.
+      if (nextTrusted && existing && !recordNames(existing, peerFp)) throw new TrustRefusedError('not-mutual');
       const md = (existing.metadata ?? {}) as Record<string, unknown>;
       return {
         trust_level: nextTrusted ? 'trusted' : 'unverified',
