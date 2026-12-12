@@ -179,8 +179,9 @@ test('IK17 the signer travels with the key into the ONE compare-and-set: the wri
   const k = ports(); withRow(k.store);
   const seen: Array<[unknown, unknown]> = [];
   k.p.writeKeyIf = async (_id, expected, next) => { seen.push([expected.signer, next.signer]); return true; };
-  assert.equal((await replaceContactBeaconKeyWith(k.p, TARGET)).kind, 'replaced');
-  assert.deepEqual(seen, [[SIGNER, SIGNER]]);
+  const HELD_SIGNER = 'b'.repeat(64);
+  assert.equal((await replaceContactBeaconKeyWith(k.p, { contact: { ...CONTACT, beacon_key_signer: HELD_SIGNER }, next: TARGET.next })).kind, 'replaced');
+  assert.deepEqual(seen, [[HELD_SIGNER, SIGNER]], 'the write is told the signer the row holds NOW (expected) and the new key\'s signer (next): two different values, so neither can stand in for the other');
 });
 
 test('IK18 REFUSED, nothing touched: a replacement whose new key carries no durable signer (missing, a spelling, or not 64 lowercase hex) is never written: a key never lands without its signer', async () => {
