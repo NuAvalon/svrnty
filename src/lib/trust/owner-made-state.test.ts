@@ -105,10 +105,10 @@ const REVIEWED_NOT_OWNER_MADE_TOP: Record<string, string> = {
   added_at: 'when the row was made', blocked: 'a block only tightens; it is not a trust or verify mark', connection_channels: 'contact channels',
   connection_status: 'a display lifecycle', contact_info: 'phones, emails, links', decay_days: 'display', disclosed_circle: 'a computed visibility output, not a mark of trust',
   email: 'the contact\'s address', fingerprint: 'the key identity', id: 'the row id', last_interaction: 'display', metadata: 'the container (its own keys are classified below)',
-  name: 'the contact\'s name', notes: 'the owner\'s note', open_visibility: 'a share setting', peer_discoverable_as_trusted: 'the peer\'s own consent signal, not a mark here',
+  name: 'the contact\'s name', notes: 'the owner\'s note', peer_discoverable_as_trusted: 'the peer\'s own consent signal, not a mark here',
   peer_email: 'projection alias', peer_fingerprint: 'projection alias', peer_name: 'projection alias', peer_pq_kem_public_key: 'a key', peer_pq_sig_public_key: 'a key',
   peer_public_key: 'a key', pending_intro: 'a display lifecycle', per_contact_private: 'a share setting', pq_kem_public_key: 'a key', pq_sig_public_key: 'a key',
-  public_key: 'a key', tags: 'labels', trust_history: 'display history, grants nothing', trust_visibility: 'a share setting', verification: 'reset by the strip (legacy shape; ownerHasVerified does not read it)',
+  public_key: 'a key', tags: 'labels', trust_history: 'display history, grants nothing', verification: 'reset by the strip (legacy shape; ownerHasVerified does not read it)',
 };
 const REVIEWED_NOT_OWNER_MADE_META: Record<string, string> = {
   blocked: 'a block only tightens', connection_status: 'display', disclosed_circle: 'a visibility output', grow_gate: 'Gate provenance, dropped by the import itself',

@@ -14,10 +14,20 @@ export const OWNER_MADE_TOP_LEVEL = [
   'mutual',
   'they_trust',
   'distress_inbound',
+  // The owner's consent to be revealed: the edge reads these at the top level BEFORE it reads metadata.share_settings, so a row that
+  // holds no key could otherwise enrol its own key in the Know set.
+  'open_visibility',
+  'trust_visibility',
 ] as const;
 
 /** The same state when it rides inside `metadata` (the edge projection reads both places). */
 export const OWNER_MADE_IN_METADATA = ['owner_verify', 'distress_inbound', 'they_trust'] as const;
+
+/**
+ * The share settings that GRANT a reveal. A row at rest or in a file may not carry one: each is set to false. A restriction it carries
+ * (per_contact_private, share_card off) is left as it was, because a file may only tighten.
+ */
+export const CONSENT_GRANT_SHARE_KEYS = ['open_visibility', 'trust_visibility', 'share_trusted_circle', 'share_groups'] as const;
 
 type Bag = Record<string, unknown>;
 const isBag = (v: unknown): v is Bag => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -33,6 +43,12 @@ export function stripOwnerMadeState<T extends object>(record: T): { clean: T; st
     if (k in clean && clean[k] !== undefined) stripped++;
     delete clean[k];
   }
+  // A restriction only counts at the top level when it is true. The edge reads the top level BEFORE metadata.share_settings (`??`), so a planted
+  // top-level `false` would hide a nested `true`: a restriction removed. Dropping it lets the nested value govern; a truthy one stays (it tightens).
+  if ('per_contact_private' in clean && !clean.per_contact_private) {
+    if (clean.per_contact_private !== undefined) stripped++;
+    delete clean.per_contact_private;
+  }
   if (clean.trust_level === 'trusted' || clean.trust_level === 'verified') {
     clean.trust_level = 'known';
     stripped++;
@@ -47,6 +63,13 @@ export function stripOwnerMadeState<T extends object>(record: T): { clean: T; st
     for (const k of OWNER_MADE_IN_METADATA) {
       if (k in meta && meta[k] !== undefined) stripped++;
       delete meta[k];
+    }
+    if (isBag(meta.share_settings)) {
+      const ss: Bag = { ...meta.share_settings };
+      for (const k of CONSENT_GRANT_SHARE_KEYS) {
+        if (ss[k] !== undefined && ss[k] !== false) { ss[k] = false; stripped++; }
+      }
+      meta.share_settings = ss;
     }
     clean.metadata = meta;
   }
