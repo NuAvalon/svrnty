@@ -65,7 +65,7 @@ import {
 import { wasRemovedBefore } from '@/lib/trust/readd-removed';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
 import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
@@ -813,7 +813,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         // Upgrade-on-re-exchange (§7#5): a known contact re-sharing a VALID pq card back-fills
         // pq on the existing edge — no duplicate; NEVER silently replaces a different stored pq
         // (that's a deliberate, lineage-tracked rotation, not a re-import side effect).
-        const backfillsKeyMaterial = (d.pq && !existing.pq_kem_public_key) || (d.deviceMailbox && !existing.device_mailbox) || (d.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill';
+        const needsGenericWrite = (d.pq && !existing.pq_kem_public_key) || (d.deviceMailbox && !existing.device_mailbox) || (d.authorityPin && !existing.next_authority_commitment);
+        const backfillsKeyMaterial = needsGenericWrite || beaconIntake.verdict === 'backfill';
         if (d.alarm === 'loud') {
           // Security warnings name the BOOK's contact (existing.name), never the card's display name.
           setExchangeResult({ success: false, message: unverifiedCardMessage(existing.name) });
@@ -826,8 +827,12 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         } else if (backfillsKeyMaterial || beaconIntake.verdict === 'replace') {
           // Back-fill authenticated pq, the device-mailbox and/or the authority pin onto a known edge that lacks them (the pin only if none is held). For a 'replace' verdict
           // `fields` is EMPTY, so this one write can never carry the new beacon key: that goes through the release-first function below, AFTER this write.
-          if (backfillsKeyMaterial) {
-            await updateContact(existing.id, { ...pqFields, ...mailboxField, ...(existing.next_authority_commitment ? {} : pinField), ...beaconIntake.fields });
+          if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+            // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+            await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
+          }
+          if (needsGenericWrite) {
+            await updateContact(existing.id, { ...pqFields, ...mailboxField, ...(existing.next_authority_commitment ? {} : pinField) });
           }
           await backfillSigner();
           if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {

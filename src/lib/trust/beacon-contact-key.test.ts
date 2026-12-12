@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { decideBeaconIntake, ownBeaconFrom, knownBeaconOf, keyReplacePatch, signerBackfillPatch, type CardBeacon, type OwnBeacon } from './beacon-contact-key';
+import { decideBeaconIntake, ownBeaconFrom, knownBeaconOf, keyReplacePatch, signerBackfillPatch, keyBackfillPatch, type CardBeacon, type OwnBeacon } from './beacon-contact-key';
 import { signIdentityCard, classifyImportedCard } from '../identity/identity-card-sign';
 import type { IdentityCard } from '../format/envelope';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
@@ -62,7 +62,7 @@ async function dispositionFor(key: string, gen: number, held?: { beacon_public_k
 test('K1 a new contact: the card key is ADDED; a known contact with no key: BACKFILLED; both carry the key and its generation', async () => {
   const d = await dispositionFor(KEY_A, G(3));
   assert.deepEqual(decideBeaconIntake(undefined, d, READABLE, alice.fingerprint), { verdict: 'add', fields: { beacon_public_key: KEY_A, beacon_key_generation: G(3), beacon_key_signer: alice.fingerprint } });
-  assert.deepEqual(decideBeaconIntake({}, d, READABLE, alice.fingerprint), { verdict: 'backfill', fields: { beacon_public_key: KEY_A, beacon_key_generation: G(3), beacon_key_signer: alice.fingerprint } });
+  assert.deepEqual(decideBeaconIntake({}, d, READABLE, alice.fingerprint), { verdict: 'backfill', fields: {}, keyBackfill: { publicKey: KEY_A, keyGeneration: G(3), signer: alice.fingerprint } });
 });
 
 test('K2 TRUST-BLIND: a trusted and an untrusted contact both get the key (the decision never looks at trust)', async () => {
@@ -70,7 +70,7 @@ test('K2 TRUST-BLIND: a trusted and an untrusted contact both get the key (the d
   for (const trust of ['trusted', 'unverified', 'blocked']) {
     const out = decideBeaconIntake({ trust_level: trust } as any, d, READABLE, alice.fingerprint);
     assert.equal(out.verdict, 'backfill', `trust_level ${trust}`);
-    assert.equal(out.fields.beacon_public_key, KEY_A, `trust_level ${trust}`);
+    assert.equal(out.keyBackfill?.publicKey, KEY_A, `trust_level ${trust}`);
   }
 });
 
@@ -134,14 +134,21 @@ test('K22 a contact that holds a key but a missing or garbled generation STILL h
 // rowId = the FULL id the contact row's own stored keys hash to (derived by the caller, never a stored spelling). The signer is the full id the card's VERIFYING key hashes to.
 const NOTHING = { verdict: 'none', fields: {}, counted: 'signer-mismatch' };
 const LOUD_MISMATCH = { verdict: 'loud', fields: {}, counted: 'signer-mismatch' };
+// the ROW binds to no id (its keys are incomplete: a contact stored without post-quantum keys): not a conflict, just no key stored; the rest of the card applies as before
+const UNBOUND = { verdict: 'none', fields: {}, counted: 'signer-unbound' };
 
-test('KS1 add and backfill write the key, the generation AND the signer together, and the signer is the id the card was verified under (byte for byte)', async () => {
+test('KS1 ADD writes the key, the generation AND the signer together (fields); BACKFILL onto an existing row carries them APART in keyBackfill with EMPTY fields; the signer is the id the card was verified under (byte for byte)', async () => {
   const d = await dispositionFor(KEY_A, G(3));
   assert.equal(d.beaconKeySigner, alice.fingerprint, 'CONTROL: the real classifier names the signer');
-  for (const held of [undefined, {}, { trust_level: 'trusted' } as any]) {
+  const add = decideBeaconIntake(undefined, d, READABLE, alice.fingerprint);
+  assert.deepEqual(Object.keys(add.fields).sort(), ['beacon_key_generation', 'beacon_key_signer', 'beacon_public_key']);
+  assert.equal(add.fields.beacon_key_signer, alice.fingerprint);
+  assert.equal(add.keyBackfill, undefined);
+  for (const held of [{}, { trust_level: 'trusted' } as any]) {
     const out = decideBeaconIntake(held, d, READABLE, alice.fingerprint);
-    assert.deepEqual(Object.keys(out.fields).sort(), ['beacon_key_generation', 'beacon_key_signer', 'beacon_public_key']);
-    assert.equal(out.fields.beacon_key_signer, alice.fingerprint);
+    assert.equal(out.verdict, 'backfill');
+    assert.deepEqual(out.fields, {}, 'no generic write can carry the key onto an existing row');
+    assert.deepEqual(out.keyBackfill, { publicKey: KEY_A, keyGeneration: G(3), signer: alice.fingerprint });
   }
 });
 
@@ -152,9 +159,9 @@ test('KS2 a signer that is not the row\'s own derived id stores NOTHING (no key,
   const asCard: CardBeacon = { beaconKey: dBob.beaconKey, beaconKeyDropped: dBob.beaconKeyDropped, beaconKeySigner: dBob.beaconKeySigner };
   // an EXISTING row: LOUD (the callers apply NOTHING from the card, not even its pq / mailbox / pin); a contact not stored yet: nothing is stored
   assert.deepEqual(decideBeaconIntake({}, asCard, READABLE, alice.fingerprint), LOUD_MISMATCH, 'row = alice, card signed by bob');
-  assert.deepEqual(decideBeaconIntake({}, asCard, READABLE, null), LOUD_MISMATCH, 'the row derives to no id');
+  assert.deepEqual(decideBeaconIntake({}, asCard, READABLE, null), UNBOUND, 'the row derives to no id: no key, but NOT a conflict');
   assert.deepEqual(decideBeaconIntake(undefined, asCard, READABLE, alice.fingerprint), NOTHING);
-  assert.deepEqual(decideBeaconIntake(undefined, asCard, READABLE, null), NOTHING);
+  assert.deepEqual(decideBeaconIntake(undefined, asCard, READABLE, null), UNBOUND);
   // never a key without its signer, whatever the classifier hands over
   const noSigner: CardBeacon = { beaconKey: { publicKey: KEY_A, keyGeneration: G(3) } };
   assert.deepEqual(decideBeaconIntake(undefined, noSigner, READABLE, alice.fingerprint), NOTHING);
@@ -162,7 +169,7 @@ test('KS2 a signer that is not the row\'s own derived id stores NOTHING (no key,
   assert.deepEqual(decideBeaconIntake(undefined, { ...noSigner, beaconKeySigner: null }, READABLE, alice.fingerprint), NOTHING);
   for (const bad of [alice.fingerprint.toUpperCase(), alice.fingerprint.slice(0, 16), ' ' + alice.fingerprint, alice.fingerprint + '\n', 'ab:' + alice.fingerprint.slice(2)]) {
     assert.deepEqual(decideBeaconIntake({}, { ...noSigner, beaconKeySigner: bad }, READABLE, alice.fingerprint), LOUD_MISMATCH, `signer ${JSON.stringify(bad).slice(0, 24)} is a spelling, not the id`);
-    assert.deepEqual(decideBeaconIntake({}, { ...noSigner, beaconKeySigner: alice.fingerprint }, READABLE, bad), LOUD_MISMATCH, `rowId ${JSON.stringify(bad).slice(0, 24)} is a spelling, not the id`);
+    assert.deepEqual(decideBeaconIntake({}, { ...noSigner, beaconKeySigner: alice.fingerprint }, READABLE, bad), UNBOUND, `rowId ${JSON.stringify(bad).slice(0, 24)} is a spelling, not an id: the row binds to none`);
   }
 });
 
@@ -220,22 +227,38 @@ test('KS7 across every input: a write of the key always carries the signer, the 
     const out = decideBeaconIntake(h, { beaconKey: k, beaconKeySigner: sg as any }, READABLE, r);
     const f = out.fields as Record<string, unknown>;
     assert.equal(out.signerBackfill !== undefined, out.verdict === 'backfill-signer', '`signerBackfill` is present exactly on a backfill-signer verdict');
-    if (out.signerBackfill) {
+    assert.equal(out.keyBackfill !== undefined, out.verdict === 'backfill', '`keyBackfill` is present exactly on a backfill verdict');
+    const carried = out.signerBackfill ?? out.keyBackfill;
+    if (carried) {
       signerOnly++;
-      assert.deepEqual(out.fields, {});
-      assert.equal(out.signerBackfill.signer, r);
+      assert.deepEqual(out.fields, {}, 'a backfill never writes through fields');
+      assert.equal(carried.signer, r);
       assert.equal(sg, r);
       assert.match(String(r), /^[0-9a-f]{64}$/);
       continue;
     }
     if (Object.keys(f).length === 0) continue;
     writes++;
+    assert.equal(out.verdict, 'add', 'fields are written ONLY by an add (a contact not stored yet)');
     assert.match(String(r), /^[0-9a-f]{64}$/, 'only a durable id (64 lowercase hex) is ever written');
     assert.equal(f.beacon_key_signer, r, 'the signer written is the row id');
     assert.equal(sg, r, 'and it was the card\'s signer too');
     assert.ok('beacon_public_key' in f && 'beacon_key_generation' in f, 'a signer never travels in fields without its key and generation');
   }
   assert.ok(writes > 0 && signerOnly > 0, 'CONTROL: the matrix produced key writes and signer backfills');
+});
+
+test('KS13 A CONTACT STORED WITHOUT POST-QUANTUM KEYS (its row binds to no id) re-sharing a valid card with a beacon key: NOT loud, no key and no signer written, the card\'s other material is left to apply as before; the key can land in a LATER exchange once the row holds its keys', async () => {
+  const d = await dispositionFor(KEY_A, G(3));
+  assert.deepEqual(decideBeaconIntake({}, d, READABLE, null), UNBOUND, 'a row with no key held');
+  const held = { beacon_public_key: KEY_A, beacon_key_generation: G(5) };
+  assert.deepEqual(decideBeaconIntake(held, await dispositionFor(KEY_B, G(6), held), READABLE, null), { verdict: 'keep', fields: {}, counted: 'signer-unbound' }, 'a held key on such a row is not replaced');
+  assert.deepEqual(decideBeaconIntake(held, await dispositionFor(KEY_A, G(5), held), READABLE, null), { verdict: 'keep', fields: {}, counted: 'signer-unbound' }, 'and gets no signer');
+  for (const out of [decideBeaconIntake({}, d, READABLE, null), decideBeaconIntake(held, await dispositionFor(KEY_B, G(6), held), READABLE, null)]) {
+    assert.notEqual(out.verdict, 'loud', 'no conflict sentence for an event that never happened');
+    assert.equal(out.replace, undefined); assert.equal(out.keyBackfill, undefined); assert.equal(out.signerBackfill, undefined);
+  }
+  assert.equal(decideBeaconIntake({}, d, READABLE, alice.fingerprint).verdict, 'backfill', 'CONTROL: the same card, once the row derives to its id, lands the key');
 });
 
 // ---------- the two compare-and-set patches: decided on the FRESH row, bound to the keys the id was derived from ----------
@@ -267,6 +290,18 @@ test('KP2 keyReplacePatch: key, generation and signer in ONE patch, only while t
   for (const f of ['public_key', 'pq_kem_public_key', 'pq_sig_public_key']) assert.equal(keyReplacePatch(curRow({ beacon_key_signer: SID, [f]: 'changed' }), expected, next), null, `the row's ${f} changed between the read and the write: refused`);
   assert.equal(keyReplacePatch(curRow({ beacon_key_signer: SID }), expected, { ...next, rowKeys: undefined }), null, 'no keys to bind to');
   for (const bad of [undefined, '', SID.toUpperCase(), SID.slice(0, 16)]) assert.equal(keyReplacePatch(curRow({ beacon_key_signer: SID }), expected, { ...next, signer: bad as any }), null, `new signer ${JSON.stringify(bad)}`);
+});
+
+test('KP3 keyBackfillPatch: key, generation and signer in ONE patch, only while the FRESH row still holds NO key, no generation and no signer, and the SAME keys the id was derived from', () => {
+  const t = { publicKey: KEY_A, keyGeneration: G(3), signer: SID, rowKeys: PK };
+  const bare = (over: Record<string, unknown> = {}) => ({ ...PK, ...over }) as any;
+  assert.deepEqual(keyBackfillPatch(bare(), t), { beacon_public_key: KEY_A, beacon_key_generation: G(3), beacon_key_signer: SID });
+  assert.equal(keyBackfillPatch(bare({ beacon_public_key: KEY_B }), t), null, 'a key arrived meanwhile');
+  assert.equal(keyBackfillPatch(bare({ beacon_key_generation: G(1) }), t), null, 'a generation arrived meanwhile');
+  assert.equal(keyBackfillPatch(bare({ beacon_key_signer: SID }), t), null, 'a signer arrived meanwhile');
+  for (const f of ['public_key', 'pq_kem_public_key', 'pq_sig_public_key']) assert.equal(keyBackfillPatch(bare({ [f]: 'changed' }), t), null, `the row's ${f} changed between the read and the write: no key, no signer`);
+  assert.equal(keyBackfillPatch(bare(), { ...t, rowKeys: undefined as any }), null, 'no keys to bind to');
+  for (const bad of [undefined, '', SID.toUpperCase(), SID.slice(0, 16), SID + '\n']) assert.equal(keyBackfillPatch(bare(), { ...t, signer: bad as any }), null, `signer ${JSON.stringify(bad)}`);
 });
 
 // ---------- the own key (fail closed) ----------
@@ -342,7 +377,7 @@ test('K13 only the card format, the card signer, the store type, the decision mo
 
 test('K14 the decision never lets a replace write through `fields`: the replace verdict carries the key in `replace` with EMPTY fields, and across every input only add and backfill ever return fields', async () => {
   const mod = SRC.find((f) => rel(f.path) === 'lib/trust/beacon-contact-key.ts')!;
-  assert.match(codeOnly(mod.text), /k\.keyGeneration\s*>\s*held\.keyGeneration\)\s*\{\s*if\s*\(!signer\)\s*return\s*\{\s*verdict:\s*'loud',\s*fields:\s*\{\},\s*counted:\s*'signer-mismatch'\s*\};\s*return\s*\{\s*verdict:\s*'replace',\s*fields:\s*\{\},\s*replace:/);
+  assert.match(codeOnly(mod.text), /k\.keyGeneration\s*>\s*held\.keyGeneration\)\s*\{\s*if\s*\(!bound\)\s*return\s*\{\s*verdict:\s*'keep',\s*fields:\s*\{\},\s*counted:\s*'signer-unbound'\s*\};\s*if\s*\(!signer\)\s*return\s*\{\s*verdict:\s*'loud',\s*fields:\s*\{\},\s*counted:\s*'signer-mismatch'\s*\};\s*return\s*\{\s*verdict:\s*'replace',\s*fields:\s*\{\},\s*replace:/);
   // behavioural: a matrix of held x card x own-key states; any non-empty `fields` must come from add or backfill, and `replace` is present only on a replace
   const helds = [undefined, {}, { beacon_public_key: KEY_A, beacon_key_generation: G(5) }, { beacon_public_key: KEY_A, beacon_key_generation: 'x' as unknown as number }];
   const SG = { beaconKeySigner: alice.fingerprint };
@@ -351,7 +386,8 @@ test('K14 the decision never lets a replace write through `fields`: the replace 
   let replaces = 0;
   for (const h of helds) for (const c of cards) for (const o of owns) {
     const out = decideBeaconIntake(h, c as CardBeacon, o, alice.fingerprint);
-    if (Object.keys(out.fields).length > 0) assert.ok(out.verdict === 'add' || out.verdict === 'backfill', `fields only on add/backfill (got ${out.verdict})`);
+    if (Object.keys(out.fields).length > 0) assert.ok(out.verdict === 'add', `fields only on add (got ${out.verdict})`);
+    assert.equal(out.keyBackfill !== undefined, out.verdict === 'backfill', '`keyBackfill` is present exactly on a backfill verdict');
     assert.equal(out.replace !== undefined, out.verdict === 'replace', '`replace` is present exactly on a replace verdict');
     assert.equal(out.signerBackfill !== undefined, out.verdict === 'backfill-signer', '`signerBackfill` is present exactly on a backfill-signer verdict');
     if (out.verdict === 'replace') { replaces++; assert.deepEqual(out.fields, {}); }

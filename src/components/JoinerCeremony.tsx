@@ -58,7 +58,7 @@ import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
 import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
@@ -307,9 +307,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           setError(authorityPinConflictMessage(existing.name));
           return;
         }
-        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill') {
+        if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+          // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+          await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
+        }
+        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment)) {
           await updateContact(existing.id, {
-            ...beaconIntake.fields,
             ...(peer.pq
               ? { pq_kem_public_key: peer.pq.pq_kem_public_key, pq_sig_public_key: peer.pq.pq_sig_public_key }
               : {}),

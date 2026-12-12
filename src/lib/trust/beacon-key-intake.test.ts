@@ -218,3 +218,10 @@ test('IK21 the row keys ride into the write with the new key (so the compare-and
   assert.equal((await replaceContactBeaconKeyWith(k.p, TARGET)).kind, 'replaced');
   assert.deepEqual(seen, [ROWKEYS]);
 });
+
+test('IK22 (source shape) the key BACKFILL onto an existing row is its own compare-and-set on the fresh row (no key, no generation, no signer, the same row keys), never the generic update; it never throws', () => {
+  const src = realSrc();
+  assert.match(src, /export async function backfillContactBeaconKey\(contactId: string, target: KeyBackfillTarget\): Promise<boolean>/);
+  assert.match(src, /updateContactIf\(contactId, \(cur\) => keyBackfillPatch\(cur, target\)\)/, 'the decision is the pure patch builder (KP3), run on the FRESH row each attempt');
+  assert.match(src, /return r\.applied;\s*\} catch \{\s*return false;\s*\}/);
+});

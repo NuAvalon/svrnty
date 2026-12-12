@@ -16,6 +16,9 @@
 //  - The key is stored WITH its signer: the id of the identity whose signed card it came from (the classifier derives it from the verifying keys). Key, generation and signer are
 //    written together or not at all, and only when the signer is exactly the id the contact row's OWN keys hash to (`rowId`, derived by the caller with rowDerivedId; this module
 //    never derives). A valid card from ANOTHER identity never puts a key on this row, and a higher generation signed by another identity is refused loud, never a replace.
+//  - A key for a contact that holds none (an existing row) is a 'backfill' verdict with `fields` EMPTY and the key, generation and signer apart in `keyBackfill`: the write is a compare-and-set that
+//    re-checks the fresh row (no key yet, the same keys the id was derived from). `fields` is written ONLY for an 'add' (a contact not stored yet).
+//  - A row whose own keys bind to no id (stored without its post-quantum keys) gets no key this time ('signer-unbound', not a conflict); the rest of the card applies as before.
 //  - A held key with NO signer (stored before signers existed) gets its signer from a valid card at the SAME key and generation, signed by the row's own id: its own verdict
 //    (`backfill-signer`), with `fields` EMPTY, applied only through a compare-and-set that re-checks the row (beacon-key-intake-real.ts). A row that already has a signer is never
 //    written by a keep, even with the same value.
@@ -43,6 +46,8 @@ export interface BeaconIntake {
   replace?: { publicKey: string; keyGeneration: number; signer: string };
   /** the signer to add to the key a contact ALREADY holds (same key, same generation): present ONLY for 'backfill-signer', and applied ONLY by the compare-and-set that re-checks the row */
   signerBackfill?: { publicKey: string; keyGeneration: number; signer: string };
+  /** the key to put on a contact that holds NONE (an existing row): present ONLY for 'backfill', with `fields` EMPTY; applied ONLY by the compare-and-set that re-checks the row (keyBackfillPatch), never by a generic update */
+  keyBackfill?: { publicKey: string; keyGeneration: number; signer: string };
   /** a fixed word counting why a present key was not stored, or undefined */
   counted?: string;
 }
@@ -97,16 +102,23 @@ export function decideBeaconIntake(existing: HeldBeaconKey | undefined, card: Ca
   }
   // From here a key would be written or moved: only for the identity this row IS. Another identity's valid card (or a row whose keys bind to no id) stores nothing.
   const signer = signerForRow(card, rowId);
+  // A row whose own keys bind to NO id (a contact stored without its post-quantum keys) is not a conflict: no key is stored this time, counted, and the rest of the card applies exactly as before.
+  // The key can land in a LATER exchange, once the row holds its keys and its id derives.
+  const bound = typeof rowId === 'string' && DURABLE_ID.test(rowId);
   if (!held) {
+    if (!bound) return { verdict: 'none', fields: {}, counted: 'signer-unbound' };
     if (!signer) return existing ? { verdict: 'loud', fields: {}, counted: 'signer-mismatch' } : { verdict: 'none', fields: {}, counted: 'signer-mismatch' }; // an existing row: nothing from this card applies
-    return { verdict: existing ? 'backfill' : 'add', fields: { beacon_public_key: k.publicKey, beacon_key_generation: k.keyGeneration, beacon_key_signer: signer } };
+    if (existing) return { verdict: 'backfill', fields: {}, keyBackfill: { publicKey: k.publicKey, keyGeneration: k.keyGeneration, signer } };
+    return { verdict: 'add', fields: { beacon_public_key: k.publicKey, beacon_key_generation: k.keyGeneration, beacon_key_signer: signer } };
   }
   if (k.keyGeneration > held.keyGeneration) {
+    if (!bound) return { verdict: 'keep', fields: {}, counted: 'signer-unbound' };
     if (!signer) return { verdict: 'loud', fields: {}, counted: 'signer-mismatch' }; // a rotation signed by someone else is not designed: refused, never a replace
     return { verdict: 'replace', fields: {}, replace: { publicKey: k.publicKey, keyGeneration: k.keyGeneration, signer } };
   }
   if (k.keyGeneration === held.keyGeneration && k.publicKey === held.publicKey) {
     if (existing && existing.beacon_key_signer !== undefined) return { verdict: 'keep', fields: {} }; // a signer is already there (any spelling): never written by a keep
+    if (!bound) return { verdict: 'keep', fields: {}, counted: 'signer-unbound' };
     if (!signer) return { verdict: 'loud', fields: {}, counted: 'signer-mismatch' }; // a card signed by someone else at our key: nothing from it applies
     return { verdict: 'backfill-signer', fields: {}, signerBackfill: { publicKey: held.publicKey, keyGeneration: held.keyGeneration, signer } };
   }
@@ -141,4 +153,15 @@ export function signerBackfillPatch(
   if (!sameRowKeys(cur, target.rowKeys)) return null;
   if (cur.beacon_public_key !== target.publicKey || cur.beacon_key_generation !== target.keyGeneration || cur.beacon_key_signer !== undefined) return null;
   return { beacon_key_signer: target.signer };
+}
+
+/** The patch of a key backfill onto an existing row: key, generation and signer TOGETHER, only while the fresh row still holds NO key, no generation and no signer, and has the bound keys. */
+export function keyBackfillPatch(
+  cur: Held,
+  target: { publicKey: string; keyGeneration: number; signer: string; rowKeys?: RowKeys },
+): { beacon_public_key: string; beacon_key_generation: number; beacon_key_signer: string } | null {
+  if (typeof target.signer !== 'string' || !DURABLE_ID.test(target.signer)) return null;
+  if (!sameRowKeys(cur, target.rowKeys)) return null;
+  if (cur.beacon_public_key !== undefined || cur.beacon_key_generation !== undefined || cur.beacon_key_signer !== undefined) return null;
+  return { beacon_public_key: target.publicKey, beacon_key_generation: target.keyGeneration, beacon_key_signer: target.signer };
 }

@@ -70,6 +70,8 @@ test('KS10 both intake screens hand the decision the id the ROW\'s own keys deri
     assert.match(t, /rowDerivedId\([^;]*\);[\s\S]{0,600}decideBeaconIntake\([^;]*,\s*rowId\)/, `${scr} derives the row id and HANDS it to the decision`);
     assert.equal((t.match(/rowDerivedId\(/g) ?? []).length, 1, `${scr} derives it once`);
     assert.match(t, /beaconIntake\.verdict === 'backfill-signer'[\s\S]{0,300}backfillContactBeaconSigner\(/, `${scr} writes a signer backfill through its own function`);
+    assert.match(t, /beaconIntake\.verdict === 'backfill'[\s\S]{0,300}backfillContactBeaconKey\(/, `${scr} writes the key onto an existing row through its own compare-and-set`);
+    assert.equal((t.match(/beaconIntake\.fields/g) ?? []).length, scr.includes('Contact') ? 1 : 0, `${scr}: the decision's fields reach only the add of a new contact (a generic update never carries a beacon field)`);
     assert.match(t, /rowKeysOf\(/, `${scr} binds the writes to the keys the id was derived from`);
     assert.ok((t.match(/backfillContactBeaconSigner\(/g) ?? []).length >= 1 && (t.match(/rowKeys/g) ?? []).length >= 4, `${scr} hands the bound keys to BOTH writers`);
     assert.doesNotMatch(t, /beacon_key_signer/, `${scr} never names the signer field itself (K13)`);
@@ -90,10 +92,10 @@ test('KS11 a signer mismatch (the LOUD verdict) is handled BEFORE any write from
     const body = t.slice(from);
     const loud = body.indexOf("beaconIntake.verdict === 'loud'");
     assert.ok(loud > 0, `${scr} has the loud branch`);
-    const firstWrite = Math.min(...['await updateContact(existing.id', 'await replaceContactBeaconKey(', 'await backfillContactBeaconSigner(', 'await backfillSigner()', 'await addContact('].map((w) => body.indexOf(w)).filter((i) => i >= 0));
+    const firstWrite = Math.min(...['await updateContact(existing.id', 'await replaceContactBeaconKey(', 'await backfillContactBeaconSigner(', 'await backfillContactBeaconKey(', 'await backfillSigner()', 'await addContact('].map((w) => body.indexOf(w)).filter((i) => i >= 0));
     assert.ok(Number.isFinite(firstWrite), `${scr}: CONTROL: the intake has writes after the decision`);
     assert.ok(loud < firstWrite, `${scr}: the loud branch comes before the first write`);
     const branch = body.slice(loud, loud + 400).split(/\n\s*\} else|\n\s*if \(/)[0];
-    assert.doesNotMatch(branch, /updateContact|addContact|replaceContactBeaconKey|backfillContactBeaconSigner|backfillSigner/, `${scr}: the loud branch writes nothing`);
+    assert.doesNotMatch(branch, /updateContact|addContact|replaceContactBeaconKey|backfillContactBeaconSigner|backfillContactBeaconKey|backfillSigner/, `${scr}: the loud branch writes nothing`);
   }
 });
