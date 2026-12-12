@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- svrnty: nothing leaves the device via backup or device-to-device transfer.
+     The book, sealed keys, notes and settings are device-local by constitution;
+     custody/export is a user-driven deliberate act (.svrnty-book / .svrnty-archive),
+     never an OS-side silent copy. Athena review B1 (2026-12-12). -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+    </device-transfer>
+</data-extraction-rules>
