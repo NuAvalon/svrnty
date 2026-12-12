@@ -33,7 +33,8 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite PORT=3017 npm run start',
+    // RELAY_DISK_WATERMARK_PCT=95: test servers only, so a nearly full dev machine doesn't refuse e2e deposits; see playwright.config.ts.
+    command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_DISK_WATERMARK_PCT=95 PORT=3017 npm run start',
     url: 'http://localhost:3017',
     reuseExistingServer: false,
     timeout: 120_000,
