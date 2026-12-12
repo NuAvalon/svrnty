@@ -30,7 +30,8 @@ test('RI1 the id is the full 64-hex id the row\'s keys hash to, whatever fingerp
   const row = { fingerprint: 'whatever-was-stored', public_key: a.publicKey, pq_kem_public_key: a.kemB64, pq_sig_public_key: a.sigB64 };
   assert.equal(await rowDerivedId(row), a.fingerprint);
   assert.match(String(await rowDerivedId(row)), /^[0-9a-f]{64}$/);
-  assert.equal(await rowDerivedId({ ...row, fingerprint: a.fingerprint.slice(0, 16) }), a.fingerprint, 'a prefix on the row does not change the answer');
+  const prefixed = { ...row, fingerprint: a.fingerprint.slice(0, 16) };
+  assert.equal(await rowDerivedId(prefixed), a.fingerprint, 'a prefix on the row does not change the answer');
 });
 
 test('RI2 a row whose keys are missing, mixed from two people, not a key, or not full length derives to NO id (null), and the function never throws', async () => {

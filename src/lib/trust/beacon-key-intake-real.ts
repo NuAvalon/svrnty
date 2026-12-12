@@ -9,6 +9,10 @@ import { secretOf } from '../identity/beacon-key-record';
 import { checkBeaconPublicKey } from '../crypto/beacon-key';
 import { replaceContactBeaconKeyWith, type KeyIntakePorts, type ReplaceTarget } from './beacon-key-intake';
 import type { KeyReplaceOutcome } from './beacon-key-replace';
+import type { BeaconIntake } from './beacon-contact-key';
+
+/** What a 'backfill-signer' verdict carries: the key the row holds, and the signer to add to it. */
+export type SignerBackfill = NonNullable<BeaconIntake['signerBackfill']>;
 
 export function realKeyIntakePorts(ownerFingerprint: string): KeyIntakePorts {
   const beacon = createBeaconPorts(ownerFingerprint); // ONE index view for the pair id and the store rows of this intake
@@ -33,8 +37,8 @@ export function realKeyIntakePorts(ownerFingerprint: string): KeyIntakePorts {
     confirmed: createBeaconConfirmedPort(ownerFingerprint),
     writeKeyIf: async (contactId, expected, next) => {
       const r = await updateContactIf(contactId, (cur) =>
-        cur.beacon_public_key === expected.publicKey && cur.beacon_key_generation === expected.generation
-          ? { beacon_public_key: next.publicKey, beacon_key_generation: next.generation }
+        cur.beacon_public_key === expected.publicKey && cur.beacon_key_generation === expected.generation && cur.beacon_key_signer === expected.signer
+          ? { beacon_public_key: next.publicKey, beacon_key_generation: next.generation, beacon_key_signer: next.signer }
           : null);
       return r.applied;
     },
@@ -49,5 +53,19 @@ export async function replaceContactBeaconKey(ownerFingerprint: string, target: 
     return await replaceContactBeaconKeyWith(realKeyIntakePorts(ownerFingerprint), target);   // building the ports can throw too (a locked session)
   } catch {
     return { kind: 'refused' };
+  }
+}
+
+/** What a screen calls on a 'backfill-signer' verdict: add the signer to a held key. A compare-and-set on the fresh row: it applies only while the row STILL holds that key at that
+ *  generation and STILL has no signer; it writes the signer alone. Never throws: any failure answers false and changes nothing. */
+export async function backfillContactBeaconSigner(contactId: string, target: SignerBackfill): Promise<boolean> {
+  try {
+    const r = await updateContactIf(contactId, (cur) =>
+      cur.beacon_public_key === target.publicKey && cur.beacon_key_generation === target.keyGeneration && cur.beacon_key_signer === undefined
+        ? { beacon_key_signer: target.signer }
+        : null);
+    return r.applied;
+  } catch {
+    return false;
   }
 }

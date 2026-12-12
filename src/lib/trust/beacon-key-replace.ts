@@ -32,7 +32,8 @@ import { commitRecord } from '../crypto/beacon-pair-record';
 import { isBugError, queueUnqueuedLiveRows, queueWithdraws, type ReleaseQueueDeps } from '../crypto/beacon-release-queue';
 import type { PairConfirmedPort, PairRecord } from '../crypto/beacon-client';
 
-export interface HeldKey { publicKey: string; generation: number }
+/** `signer` = the id of the identity the key came from (beacon_key_signer): the row's current one in `held`, the new key's in `next`. */
+export interface HeldKey { publicKey: string; generation: number; signer?: string }
 
 /** NOTE on `secrets`: its held key must be the OLD key for the whole replacement, including after the key write (the composer builds it from the old point), because the
  *  post-write sweep asks it which rows are under the old key. */

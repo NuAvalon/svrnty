@@ -58,7 +58,8 @@ import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { rowDerivedId } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
@@ -292,7 +293,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
           knownBeacon: knownBeaconOf(existing),
         });
-        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon);
+        const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
+        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
         if (beaconIntake.verdict === 'loud') {
           // The same generation with a DIFFERENT beacon key is loud and changes nothing; the sentence carries no key and no generation.
           setError(beaconKeyConflictMessage(existing.name));
@@ -313,6 +315,10 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
             ...(peer.deviceMailbox ? { device_mailbox: peer.deviceMailbox } : {}),
             ...(peer.authorityPin && !existing.next_authority_commitment ? { next_authority_commitment: peer.authorityPin } : {}),
           });
+        }
+        if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
+          // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).
+          await backfillContactBeaconSigner(existing.id, beaconIntake.signerBackfill);
         }
         if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
           // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature; `existing` was looked up by the card's verified

@@ -266,12 +266,23 @@ test('K11 knownBeaconOf: both fields present and typed, or nothing', () => {
 test('K12 the plain contact-book export carries NO beacon field: the projection is an allowlist, pinned by behaviour', () => {
   const rec = {
     id: 'c1', owner_fingerprint: 'o', name: 'A', email: 'a@x.test', fingerprint: 'f'.repeat(64), public_key: 'pk', trust_level: 'trusted', added_at: '2026-01-01T00:00:00.000Z',
-    beacon_public_key: KEY_A, beacon_key_generation: G(3),
+    beacon_public_key: KEY_A, beacon_key_generation: G(3), beacon_key_signer: alice.fingerprint,
   } as ContactRecord;
   const safe = JSON.stringify(toSafeExportContact(rec));
   assert.doesNotMatch(safe, /beacon/i);
   assert.doesNotMatch(toContactBookJson([rec], '2026-01-01T00:00:00.000Z'), /beacon/i);
   assert.ok(safe.includes('"name":"A"'), 'CONTROL: the same record DID export its allowlisted fields');
+});
+
+test('KS8 an UNTRUSTED plaintext backup never carries a signer: a crafted file cannot plant a key together with the signer that would make it look like it came from a signed card (the key may stay, signerless)', () => {
+  const rec = {
+    id: 'c1', owner_fingerprint: 'o', name: 'A', email: 'a@x.test', fingerprint: 'f'.repeat(64), public_key: 'pk', trust_level: 'trusted', added_at: '2026-01-01T00:00:00.000Z',
+    beacon_public_key: KEY_A, beacon_key_generation: G(3), beacon_key_signer: alice.fingerprint,
+  } as ContactRecord;
+  const out = contactFromPlaintextBackup(rec) as Record<string, unknown>;
+  assert.equal(out.beacon_key_signer, undefined, 'no signer from a file');
+  assert.equal(out.beacon_public_key, KEY_A, 'CONTROL: the rest of the record came through, so the projection really ran');
+  assert.equal(out.name, 'A');
 });
 
 // ---------- static pins ----------
@@ -289,15 +300,15 @@ const codeOnly = (t: string) => t.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)
 const rel = (p: string) => p.replace(/\\/g, '/').split('/src/').pop();
 const namersOf = (files: { path: string; text: string }[], re: RegExp) => files.filter((f) => re.test(codeOnly(f.text))).map((f) => rel(f.path)).sort();
 
-test('K13 only the card format, the card signer, the store type, the decision module, the confirm rule, the real-ports file of the key replacement (its compare-and-set write) and the real-ports file of the confirm glue name the contact\'s beacon fields in non-test source: a new consumer fails here until it is reviewed (the guard FIRES on a synthetic one, CONTROL)', () => {
+test('K13 only the card format, the card signer, the store type, the decision module, the confirm rule, the real-ports file of the key replacement (its compare-and-set write), the composer that hands it the signer the row holds now, and the real-ports file of the confirm glue name the contact\'s beacon fields in non-test source: a new consumer fails here until it is reviewed (the guard FIRES on a synthetic one, CONTROL)', () => {
   const RE = /beacon_public_key|beacon_key_generation|beacon_key_signer/;
   assert.deepEqual(namersOf([{ path: '/x/src/lib/new-consumer.ts', text: 'const k = contact.beacon_public_key;' }, { path: '/x/src/lib/new-signer-reader.ts', text: 'const s = contact.beacon_key_signer;' }, { path: '/x/src/lib/c.ts', text: '// beacon_public_key is the card field' }], RE), ['lib/new-consumer.ts', 'lib/new-signer-reader.ts']);
-  assert.deepEqual(namersOf(SRC, RE), ['lib/format/envelope.ts', 'lib/identity/client-store.ts', 'lib/identity/identity-card-sign.ts', 'lib/trust/beacon-confirm-wiring.ts', 'lib/trust/beacon-confirmed.ts', 'lib/trust/beacon-contact-key.ts', 'lib/trust/beacon-key-intake-real.ts']);
+  assert.deepEqual(namersOf(SRC, RE), ['lib/format/envelope.ts', 'lib/identity/client-store.ts', 'lib/identity/identity-card-sign.ts', 'lib/trust/beacon-confirm-wiring.ts', 'lib/trust/beacon-confirmed.ts', 'lib/trust/beacon-contact-key.ts', 'lib/trust/beacon-key-intake-real.ts', 'lib/trust/beacon-key-intake.ts']);
 });
 
 test('K14 the decision never lets a replace write through `fields`: the replace verdict carries the key in `replace` with EMPTY fields, and across every input only add and backfill ever return fields', async () => {
   const mod = SRC.find((f) => rel(f.path) === 'lib/trust/beacon-contact-key.ts')!;
-  assert.match(codeOnly(mod.text), /k\.keyGeneration\s*>\s*held\.keyGeneration\)\s*return\s*\{\s*verdict:\s*'replace',\s*fields:\s*\{\},\s*replace:/);
+  assert.match(codeOnly(mod.text), /k\.keyGeneration\s*>\s*held\.keyGeneration\)\s*\{\s*if\s*\(!signer\)\s*return\s*\{\s*verdict:\s*'loud',\s*fields:\s*\{\},\s*counted:\s*'signer-mismatch'\s*\};\s*return\s*\{\s*verdict:\s*'replace',\s*fields:\s*\{\},\s*replace:/);
   // behavioural: a matrix of held x card x own-key states; any non-empty `fields` must come from add or backfill, and `replace` is present only on a replace
   const helds = [undefined, {}, { beacon_public_key: KEY_A, beacon_key_generation: G(5) }, { beacon_public_key: KEY_A, beacon_key_generation: 'x' as unknown as number }];
   const SG = { beaconKeySigner: alice.fingerprint };
