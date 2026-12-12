@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { decideBeaconIntake, ownBeaconFrom, knownBeaconOf, keyReplacePatch, signerBackfillPatch, keyBackfillPatch, type CardBeacon, type OwnBeacon } from './beacon-contact-key';
+import { decideBeaconIntake, ownBeaconFrom, knownBeaconOf, keyReplacePatch, signerBackfillPatch, keyBackfillPatch, updateLineAfterBackfill, type CardBeacon, type OwnBeacon } from './beacon-contact-key';
 import { signIdentityCard, classifyImportedCard } from '../identity/identity-card-sign';
 import type { IdentityCard } from '../format/envelope';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
@@ -290,6 +290,13 @@ test('KP2 keyReplacePatch: key, generation and signer in ONE patch, only while t
   for (const f of ['public_key', 'pq_kem_public_key', 'pq_sig_public_key']) assert.equal(keyReplacePatch(curRow({ beacon_key_signer: SID, [f]: 'changed' }), expected, next), null, `the row's ${f} changed between the read and the write: refused`);
   assert.equal(keyReplacePatch(curRow({ beacon_key_signer: SID }), expected, { ...next, rowKeys: undefined }), null, 'no keys to bind to');
   for (const bad of [undefined, '', SID.toUpperCase(), SID.slice(0, 16)]) assert.equal(keyReplacePatch(curRow({ beacon_key_signer: SID }), expected, { ...next, signer: bad as any }), null, `new signer ${JSON.stringify(bad)}`);
+});
+
+test('KB1 the Contacts line after a key backfill: "already have" ONLY when the key backfill was refused AND no generic write ran (nothing was stored: the contact is unchanged); "updated" otherwise (the key landed, or a post-quantum / mailbox / pin write did)', () => {
+  assert.equal(updateLineAfterBackfill(true, false), 'already-have', 'the compare-and-set answered false and nothing else was written');
+  assert.equal(updateLineAfterBackfill(true, true), 'updated', 'refused, but the generic write stored something: "Updated" is still true');
+  assert.equal(updateLineAfterBackfill(false, false), 'updated', 'the key landed');
+  assert.equal(updateLineAfterBackfill(false, true), 'updated');
 });
 
 test('KP3 keyBackfillPatch: key, generation and signer in ONE patch, only while the FRESH row still holds NO key, no generation and no signer, and the SAME keys the id was derived from', () => {

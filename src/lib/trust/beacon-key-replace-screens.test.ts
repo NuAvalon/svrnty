@@ -42,7 +42,8 @@ test('KS3 the Contacts import replaces only the contact looked up by the card\'s
   assert.match(t, /const existing = await getContactByFingerprint\(fingerprint, contactIdentity\.fingerprint\);/, 'existing is looked up by the card\'s fingerprint, after the binding check refused a mismatch');
   const start = t.indexOf("beaconIntake.verdict === 'replace' && beaconIntake.replace");
   assert.ok(start > 0, 'the replace branch was found');
-  const branch = t.slice(start, t.indexOf('} else {', start));                 // the replace clause only: its sibling message (the back-fill result) legitimately names the card
+  const end = Math.min(...['} else if (updateLineAfterBackfill', '} else {'].map((x) => t.indexOf(x, start)).filter((i) => i > 0));
+  const branch = t.slice(start, end);                 // the replace clause only: its sibling message (the back-fill result) legitimately names the card
   assert.match(branch, /replaceContactBeaconKey\(fingerprint, \{ contact: existing, next: \{ \.\.\.beaconIntake\.replace, rowKeys \} \}\)/, 'the replace targets `existing`, nothing else, bound to the keys its id was derived from');
   assert.match(branch, /replaceNotice\(replaced, existing\.name\)/, 'the words name the book\'s contact');
   assert.doesNotMatch(branch, /displayName|contactIdentity\.(name|display_name)|card\./, 'never the name the card carries');
@@ -76,6 +77,15 @@ test('KS10 both intake screens hand the decision the id the ROW\'s own keys deri
     assert.ok((t.match(/backfillContactBeaconSigner\(/g) ?? []).length >= 1 && (t.match(/rowKeys/g) ?? []).length >= 4, `${scr} hands the bound keys to BOTH writers`);
     assert.doesNotMatch(t, /beacon_key_signer/, `${scr} never names the signer field itself (K13)`);
   }
+});
+
+test('KS14 the Contacts import shows "You already have" when the key backfill was refused and nothing else was written: it captures the compare-and-set\'s answer and picks the line with the one pure rule; the Grow ceremony is unchanged (it only says "already known", true either way)', () => {
+  const t = text('components/ContactManagement.tsx');
+  assert.match(t, /keyBackfillRefused = !\(await backfillContactBeaconKey\(/, 'the answer of the key backfill is captured');
+  assert.match(t, /updateLineAfterBackfill\(keyBackfillRefused, needsGenericWrite\)/, 'the line is chosen by the pure rule, from the refusal and from whether a generic write ran');
+  assert.match(t, /=== 'already-have'[\s\S]{0,160}You already have "\$\{displayName\}"\./, 'and the "already have" line is dev\'s own sentence');
+  assert.match(t, /Updated "\$\{displayName\}" — their key material is now stored\./, 'CONTROL: the update line still exists for the other case');
+  assert.doesNotMatch(text('components/JoinerCeremony.tsx'), /updateLineAfterBackfill/);
 });
 
 test('KS12 the Contacts import runs the signer backfill on BOTH of its non-refusing branches (the update branch and the already-have branch): a key held without a signer is fixed by a plain re-share', () => {

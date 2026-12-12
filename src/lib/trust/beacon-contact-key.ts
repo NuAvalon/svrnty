@@ -165,3 +165,9 @@ export function keyBackfillPatch(
   if (cur.beacon_public_key !== undefined || cur.beacon_key_generation !== undefined || cur.beacon_key_signer !== undefined) return null;
   return { beacon_public_key: target.publicKey, beacon_key_generation: target.keyGeneration, beacon_key_signer: target.signer };
 }
+
+/** Which line the Contacts import shows after a non-replace update. A key backfill that was REFUSED (raced, or the row's keys moved) stored nothing: if no generic write (post-quantum, mailbox, pin)
+ *  ran either, the contact is unchanged and the line says so; otherwise something WAS stored and the update line is true. */
+export function updateLineAfterBackfill(keyBackfillRefused: boolean, genericWriteRan: boolean): 'updated' | 'already-have' {
+  return keyBackfillRefused && !genericWriteRan ? 'already-have' : 'updated';
+}
