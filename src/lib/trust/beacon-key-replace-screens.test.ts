@@ -63,3 +63,12 @@ test('KS4 the Grow ceremony replaces only the contact looked up by the peer\'s v
   const done = t.slice(t.indexOf("phase === 'done'"));
   assert.ok(done.includes('keyNotice'), 'it renders inside the done phase only');
 });
+
+test('KS10 both intake screens hand the decision the id the ROW\'s own keys derive to, and send a signer-only backfill through its own compare-and-set (never the generic update)', () => {
+  for (const scr of SCREENS) {
+    const t = text(scr);
+    assert.match(t, /decideBeaconIntake\([^;]*rowDerivedId\(|rowDerivedId\([^;]*\);[\s\S]{0,400}decideBeaconIntake\(/, `${scr} derives the row id for the decision`);
+    assert.match(t, /beaconIntake\.verdict === 'backfill-signer'[\s\S]{0,300}backfillContactBeaconSigner\(/, `${scr} writes a signer backfill through its own function`);
+    assert.doesNotMatch(t, /beacon_key_signer/, `${scr} never names the signer field itself (K13)`);
+  }
+});
