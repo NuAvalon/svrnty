@@ -254,3 +254,23 @@ test('CS4 the two travel together over a matrix of cards: a signer is non-null e
   }
   assert.ok(kept > 0, 'CONTROL: some card in the matrix kept its key');
 });
+
+test('CS5 every DROP keeps the pair together: a key dropped as a rollback, a conflict, my own key, a past or future generation or a bad key carries NO signer either', async () => {
+  const known = { publicKey: KEY_B, keyGeneration: G(5) };
+  const cases: Array<[string, any]> = [
+    ['rollback', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(4) }), { knownBeacon: known })],
+    ['conflict', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(5) }), { knownBeacon: known })],
+    ['own key', await classifyImportedCard(await signed({ beacon_public_key: KEY_OWN, beacon_key_generation: G(5) }), { ownBeaconPublicKey: KEY_OWN })],
+    ['past', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: GENERATION_FLOOR - 1 }))],
+    ['bad key', await classifyImportedCard(await signed({ beacon_public_key: 'not-a-key', beacon_key_generation: G(5) }))],
+    ['key without generation', await classifyImportedCard(await signed({ beacon_public_key: KEY_A }))],
+    ['generation without key', await classifyImportedCard(await signed({ beacon_key_generation: G(5) }))],
+  ];
+  for (const [name, d] of cases) {
+    assert.equal(d.beaconKey, null, `${name}: no key`);
+    assert.ok(d.beaconKeyDropped, `${name}: CONTROL: it IS a counted drop`);
+    assert.equal(d.beaconKeySigner, null, `${name}: no signer`);
+  }
+  const ok = await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(5) }), { knownBeacon: { publicKey: KEY_A, keyGeneration: G(5) } });
+  assert.ok(ok.beaconKey && ok.beaconKeySigner, 'CONTROL: the same key at the same generation, kept, DOES carry its signer');
+});

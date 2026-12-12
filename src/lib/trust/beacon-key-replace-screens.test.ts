@@ -67,11 +67,18 @@ test('KS4 the Grow ceremony replaces only the contact looked up by the peer\'s v
 test('KS10 both intake screens hand the decision the id the ROW\'s own keys derive to, and send a signer-only backfill through its own compare-and-set (never the generic update)', () => {
   for (const scr of SCREENS) {
     const t = text(scr);
-    assert.match(t, /decideBeaconIntake\([^;]*rowDerivedId\(|rowDerivedId\([^;]*\);[\s\S]{0,400}decideBeaconIntake\(/, `${scr} derives the row id for the decision`);
+    assert.match(t, /rowDerivedId\([^;]*\);[\s\S]{0,600}decideBeaconIntake\([^;]*,\s*rowId\)/, `${scr} derives the row id and HANDS it to the decision`);
+    assert.equal((t.match(/rowDerivedId\(/g) ?? []).length, 1, `${scr} derives it once`);
     assert.match(t, /beaconIntake\.verdict === 'backfill-signer'[\s\S]{0,300}backfillContactBeaconSigner\(/, `${scr} writes a signer backfill through its own function`);
     assert.match(t, /rowKeysOf\(/, `${scr} binds the writes to the keys the id was derived from`);
+    assert.ok((t.match(/backfillContactBeaconSigner\(/g) ?? []).length >= 1 && (t.match(/rowKeys/g) ?? []).length >= 4, `${scr} hands the bound keys to BOTH writers`);
     assert.doesNotMatch(t, /beacon_key_signer/, `${scr} never names the signer field itself (K13)`);
   }
+});
+
+test('KS12 the Contacts import runs the signer backfill on BOTH of its non-refusing branches (the update branch and the already-have branch): a key held without a signer is fixed by a plain re-share', () => {
+  const t = text('components/ContactManagement.tsx');
+  assert.equal((t.match(/await backfillSigner\(\)/g) ?? []).length, 2);
 });
 
 test('KS11 a signer mismatch (the LOUD verdict) is handled BEFORE any write from the card in both screens, and the loud branch itself writes nothing: no key, no pq, no device mailbox, no pin from such a card', () => {

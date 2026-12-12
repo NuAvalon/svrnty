@@ -197,6 +197,7 @@ test('IK19 (source shape) the signer-only backfill is its own compare-and-set on
   const src = realSrc();
   assert.match(src, /export async function backfillContactBeaconSigner\(contactId: string, target: SignerBackfillTarget\): Promise<boolean>/);
   assert.match(src, /updateContactIf\(contactId, \(cur\) => signerBackfillPatch\(cur, target\)\)/, 'the decision is the pure patch builder (KP1), run on the FRESH row each attempt');
+  assert.match(src, /return r\.applied;\s*\} catch \{\s*return false;\s*\}/, 'it never throws: any failure answers false');
 });
 
 test('IK20 REFUSED, nothing touched: a replacement with no row keys to bind to (missing, or a key that is not a string) is never written: the id and the row it is checked against must be one read', async () => {
