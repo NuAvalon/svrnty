@@ -446,3 +446,22 @@ test('HOLD-4 a held note does not disturb the batch: the notes around it are app
   assert.deepEqual(repaints.map((r) => r.note_id).sort(), ['NOTE-a', 'NOTE-b']);
   assert.deepEqual(acks.flat().sort(), ['e1', 'e2', 'e3']);
 });
+
+// #1177 B-1: the looked-up row is NOT flagged, but the PERSON is blocked on another row of theirs (a twin). The store's admitsPerson says so, and the
+// update is dropped exactly like NEG a: nothing written, acked. Control: admitsPerson true -> the update applies.
+test('NEG #1177: a person blocked on a TWIN row: the update named by the unflagged row is not written, the envelope is acked', async () => {
+  for (const personBlocked of [true, false]) {
+    const signed = await nameChange(1, 'Bob (NEW name)');
+    const book = heldBook();
+    const asked: unknown[] = [];
+    const store: ContactStore = { ...book.store, admitsPerson: async (current) => { asked.push(current); return !personBlocked; } };
+    const acks: string[][] = [];
+    const r = relay([{ envelope_id: 'e1', blob: 'B1' }], acks);
+    const s = await consumeInboundContactUpdates(deps({ decrypt: async () => signed, store, fetchImpl: r.fetchImpl }));
+    assert.ok(asked.length >= 1, 'the person was asked about');
+    assert.equal(book.writes(), personBlocked ? 0 : 1, personBlocked ? 'no write' : 'control: written');
+    assert.equal(book.held.name, personBlocked ? 'Bob (old name)' : 'Bob (NEW name)');
+    assert.equal(s.applied, personBlocked ? 0 : 1);
+    assert.deepEqual(acks, [['e1']], 'acked either way');
+  }
+});

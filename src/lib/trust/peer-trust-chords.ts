@@ -49,6 +49,7 @@
 
 import type { TrustEdge } from '@/lib/trust/types';
 import { admitContact } from '@/lib/trust/admit-contact';
+import { blockedPersonIndex } from './admit-person';
 import type { LitLine } from '@/lib/trust/trust-line-matcher';
 import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
 
@@ -167,7 +168,9 @@ export function witnessedPeerTrustChords(
   contacts: TrustEdge[],
   globals?: GlobalOpenVisibility,
 ): WitnessedPeerChord[] {
-  const eligible = contacts.filter((c) => isOpenVisibilityMutual(c, globals) && fpOf(c));
+  // #1177: a person with ANY blocked edge (a colon-form or prefix twin) draws no chord through any of their edges.
+  const blockedOf = blockedPersonIndex(contacts);
+  const eligible = contacts.filter((c) => isOpenVisibilityMutual(c, globals) && fpOf(c) && !blockedOf(c));
   const chords: WitnessedPeerChord[] = [];
   const seen = new Set<string>();
 
@@ -234,7 +237,8 @@ export function witnessedPeerKnowChords(
   contacts: TrustEdge[],
   globals?: GlobalOpenVisibility,
 ): WitnessedPeerChord[] {
-  const eligible = contacts.filter((c) => isOpenVisibilityKnown(c, globals));
+  const blockedOf = blockedPersonIndex(contacts);
+  const eligible = contacts.filter((c) => isOpenVisibilityKnown(c, globals) && !blockedOf(c)); // #1177: per person
   const chords: WitnessedPeerChord[] = [];
   const seen = new Set<string>();
 
@@ -291,10 +295,11 @@ export function trustLayerSource(read?: TrustLinesRead): TrustLayerSource {
 export function trustLineChords(lit: readonly LitLine[], contacts: TrustEdge[]): WitnessedPeerChord[] {
   const out = new Set<string>();
   const byFp = new Map<string, TrustEdge>();
+  const blockedOf = blockedPersonIndex(contacts);
   for (const c of contacts) {
     const f = fpOf(c);
     if (!f) continue;
-    if (!chordEligible(c) || isPendingStar(c)) out.add(f);
+    if (!chordEligible(c) || blockedOf(c) || isPendingStar(c)) out.add(f); // #1177: per person
     else if (!byFp.has(f)) byFp.set(f, c);
   }
   const chords: WitnessedPeerChord[] = [];

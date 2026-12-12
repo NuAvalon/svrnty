@@ -18,6 +18,7 @@ const IDENTITY_KEY_FIELDS = ['public_key', 'pq_sig_public_key', 'pq_kem_public_k
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import type { KnownContactIdentity } from '@/lib/trust/contact-update';
 import { admitContact } from '@/lib/trust/admit-contact';
+import { admitPerson, admitsPersonOfRow } from '@/lib/trust/admit-person';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
 import type { KnownContact, ContactStore, ChunkTxn, ListingScope } from '@/lib/sync/consume-mailbox';
 import type { NoteRecord, NoteThread } from '@/lib/messaging/types';
@@ -429,9 +430,10 @@ export class HeadlessStore {
    * 'created' (#714 R1) is a NEW row; 'stored' is the same note stored again (a byte-identical redelivery): only 'created' earns a receipt.
    * The op returns false ONLY for not-admitted: that is the refusal commitChunk reports (a 'kept' note is stored, the stored row stands).
    */
-  acceptInboundNote(n: NoteRecord, threadFor: (existing: NoteThread | undefined) => NoteThread, admit: (c: HeadlessContact | null) => boolean): 'created' | 'stored' | 'kept' | 'not-admitted' {
+  acceptInboundNote(n: NoteRecord, threadFor: (existing: NoteThread | undefined) => NoteThread, admit: (c: HeadlessContact | null) => boolean, senderId?: string): 'created' | 'stored' | 'kept' | 'not-admitted' {
     const r = this.mutate((): 'created' | 'stored' | 'kept' | false => {
-      if (!admit(this.getContactByFingerprint(n.from_fingerprint))) return false;
+      // #1177: given the sender's DERIVED id (verifiedNoteSenderId), admission is for the PERSON over every row of theirs; without it, the row as before.
+      if (senderId !== undefined ? !admitPerson(this.data.contacts, senderId) : !admit(this.getContactByFingerprint(n.from_fingerprint))) return false;
       // same key as putNote: sender + direction + id (Chaos #170)
       const i = this.data.notes.findIndex((x) =>
         x.note_id === n.note_id && x.direction === n.direction && x.from_fingerprint === n.from_fingerprint);
@@ -507,9 +509,11 @@ export class HeadlessStore {
       persist: async (id: string, next: StoredContact): Promise<{ applied: boolean }> => {
         const held = this.data.contacts.find((x) => x.id === id);
         if (held && !admitContact(held)) return { applied: false }; // blocked since the lookup: not written
+        if (held && !(await admitsPersonOfRow(this.data.contacts, held))) return { applied: false }; // #1177: a twin row of theirs is blocked
         this.updateContact(id, next as Partial<HeadlessContact>);
         return { applied: true };
       },
+      admitsPerson: async (current: StoredContact) => admitsPersonOfRow(this.data.contacts, current), // #1177
     };
   }
 }

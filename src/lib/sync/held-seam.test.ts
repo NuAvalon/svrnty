@@ -18,7 +18,8 @@ const WIRE: NoteWireV0 = { type: NOTE_WIRE_TYPE, note_id: 'n1', thread_id: 't1',
 const REC = { note_id: 'n1', thread_id: 't1', from_fingerprint: SENDER } as NoteRecord;
 const HELD_REC = { ...REC, held: true } as NoteRecord;
 const settle = () => new Promise((r) => setTimeout(r, 20));
-const createdBy = (rec: NoteRecord, pre?: () => Promise<void>) => (async (a: { onCreated?: () => void }) => { await pre?.(); a.onCreated?.(); return rec; }) as never;
+// Like the real acceptInboundNote, the fake asks isAdmitted (with the derived id) before it creates anything (#1177: the seam's receipt re-check uses that id).
+const createdBy = (rec: NoteRecord, pre?: () => Promise<void>) => (async (a: { onCreated?: () => void; isAdmitted: (fp: string) => Promise<boolean> }) => { await a.isAdmitted(SENDER); await pre?.(); a.onCreated?.(); return rec; }) as never;
 
 type Spy = { args: unknown[][]; fn: NonNullable<NoteSeamDeps['receiptAllowed']> };
 const allowSpy = (answer: boolean): Spy => {
@@ -26,7 +27,7 @@ const allowSpy = (answer: boolean): Spy => {
   return { args, fn: (async (...a: unknown[]) => { args.push(a); return answer; }) as never };
 };
 function seam(accept: NoteSeamDeps['accept'], sendReceipt: (w: NoteWireV0) => Promise<void>, over: Partial<NoteSeamDeps> = {}) {
-  const deps: NoteSeamDeps = { openOwner: () => OWNER.fingerprint, accept, ...over } as NoteSeamDeps;
+  const deps: NoteSeamDeps = { openOwner: () => OWNER.fingerprint, accept, getBook: async () => [], ...over } as NoteSeamDeps;
   return buildNoteSeam(OWNER, deps, undefined, sendReceipt);
 }
 
@@ -95,7 +96,8 @@ function bookProbe(contact: unknown) {
   const reads: string[] = [];
   let seen: { isAdmitted: (fp: string) => Promise<boolean>; isFrozen?: (fp: string) => Promise<boolean> } | undefined;
   const deps: Partial<NoteSeamDeps> = {
-    getContact: (async (_o: string, fp: string) => { reads.push(fp); return contact; }) as never,
+    // #1177: the WHOLE book is read (once per accept); `contact` is the sender's one row, or no row.
+    getBook: (async (o: string) => { reads.push(o); return contact == null ? [] : [{ fingerprint: SENDER, ...(contact as object) }]; }) as never,
     receiptAllowed: allowSpy(true).fn,
   };
   const s = seam((async (a: never) => { seen = a; return null; }) as never, async () => {}, deps);
@@ -107,7 +109,7 @@ test('HS9 a BLOCKED contact in the book: not admitted, frozen; read ONCE for bot
   const a = await b.probe();
   assert.equal(await a.isAdmitted(SENDER), false);
   assert.equal(await a.isFrozen!(SENDER), true);
-  assert.deepEqual(b.reads, [SENDER], 'one read of the book answered both');
+  assert.equal(b.reads.length, 1, 'one read of the book answered both');
 });
 
 test('HS10 an UNBLOCKED contact: admitted, not frozen', async () => {
@@ -140,14 +142,14 @@ test('HS14 the snapshot is keyed on the fingerprint: asking about a DIFFERENT se
   const reads: string[] = [];
   let seen: { isAdmitted: (fp: string) => Promise<boolean>; isFrozen?: (fp: string) => Promise<boolean> } | undefined;
   const s = seam((async (a: never) => { seen = a; return null; }) as never, async () => {}, {
-    getContact: (async (_o: string, fp: string) => { reads.push(fp); return fp === SENDER ? { blocked: true } : {}; }) as never,
+    getBook: (async (o: string) => { reads.push(o); return [{ fingerprint: SENDER, blocked: true }, { fingerprint: OTHER }]; }) as never,
     receiptAllowed: allowSpy(true).fn,
   });
   await s.accept(WIRE);
   assert.equal(await seen!.isFrozen!(SENDER), true);
   assert.equal(await seen!.isFrozen!(OTHER), false, 'not answered from the first sender\'s row');
   assert.equal(await seen!.isAdmitted(OTHER), true);
-  assert.deepEqual(reads, [SENDER, OTHER]);
+  assert.equal(reads.length, 2, 'a different sender is a new read');
 });
 
 // ── the consume mapping is pinned in consume-mailbox-blocked.test.ts; these two pin the source that makes it ──
@@ -158,4 +160,20 @@ test('HS13 consume-mailbox maps a held result to the benign terminal BEFORE the 
   const note = c.indexOf("{ kind: 'note', event: { note_id: accepted.note_id");
   assert.ok(held > 0 && note > 0 && held < note, 'the held branch comes first');
   assert.match(c, /\{ kind: 'terminal', cls: \{ benign: 'note-frozen-stored' \} \}/);
+});
+
+// #1177: the book is judged per PERSON. Bob held in two rows (canonical SENDER + a colon-form twin): a Block on EITHER row makes him not admitted and frozen.
+test('HS-1177 a Block on a TWIN row (colon form) refuses and freezes the person; a Block on another person does not', async () => {
+  const colonOf = (fp: string) => fp.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
+  for (const [rows, admitted] of [
+    [[{ fingerprint: SENDER }, { fingerprint: colonOf(SENDER), blocked: true }], false],
+    [[{ fingerprint: SENDER, blocked: true }, { fingerprint: colonOf(SENDER) }], false],
+    [[{ fingerprint: SENDER }, { fingerprint: colonOf(SENDER) }, { fingerprint: 'ef'.repeat(32), blocked: true }], true],
+  ] as Array<[unknown[], boolean]>) {
+    let seen: { isAdmitted: (fp: string) => Promise<boolean>; isFrozen?: (fp: string) => Promise<boolean> } | undefined;
+    const s = seam((async (a: never) => { seen = a; return null; }) as never, async () => {}, { getBook: (async () => rows) as never, receiptAllowed: allowSpy(true).fn });
+    await s.accept(WIRE);
+    assert.equal(await seen!.isAdmitted(SENDER), admitted);
+    assert.equal(await seen!.isFrozen!(SENDER), !admitted);
+  }
 });

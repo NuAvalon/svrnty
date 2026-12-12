@@ -640,3 +640,44 @@ test('N13 THE STORE AFTER A WRITE THAT RUNS THE UPDATER WITH NO RECORD (a store 
   assert.deepEqual(await listTrustGrants(o), [], 'the grant this tap made is gone from the store');
   assert.equal(store.size, 0, 'nothing was written');
 });
+
+// #1177: a GRANT is refused when ANY row of the person is blocked: a colon-form twin row next to the unflagged row the tap names. Nothing is asked or written.
+test('M-1177 a person blocked on a TWIN row cannot be trusted through the unflagged row; another person blocked does not stop it; an unreadable book refuses', async () => {
+  const colonOf = (fp: string) => fp.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
+  const r1 = rig();
+  const { out } = await withFetchSpy(() => applyTrustTransition(owner, peer, true, { ...r1.deps, getBook: async () => [HELD, { fingerprint: colonOf(PEER), blocked: true }] }));
+  assert.ok(out.error instanceof TrustRefusedError, 'refused');
+  assert.deepEqual(r1.log, ['read'], 'no grant asked, nothing written');
+  const r2 = rig();
+  await applyTrustTransition(owner, peer, true, { ...r2.deps, getBook: async () => [HELD, { fingerprint: 'cc'.repeat(32), blocked: true }] });
+  assert.deepEqual(r2.log, ['read', 'grant', 'update', 'read', 'reconcile'], 'control: another person blocked changes nothing');
+  const r3 = rig();
+  const o3 = await withFetchSpy(() => applyTrustTransition(owner, peer, true, { ...r3.deps, getBook: async () => { throw new Error('locked'); } }));
+  assert.ok(o3.out.error instanceof TrustRefusedError, 'a book that cannot be read refuses the grant');
+  assert.deepEqual(r3.log, ['read']);
+});
+
+// #1177 (Apollo read point 2): the person check is skipped only for a TEST that injects getContact without getBook. Pin that no production caller passes
+// deps at all: every non-test call of applyTrustTransition has exactly 3 top-level arguments (owner, peer, nextTrusted).
+test('M-1177 PIN: production callers of applyTrustTransition pass no deps, so the book check always runs', () => {
+  const { execFileSync } = require('node:child_process') as typeof import('node:child_process');
+  const files = execFileSync('git', ['grep', '-l', 'applyTrustTransition(', '--', 'src', 'app', ':!*.test.ts', ':!*.test.tsx'], { cwd: REPO, encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+  let calls = 0;
+  for (const f of files) {
+    const s = readFileSync(join(REPO, f), 'utf8');
+    for (let i = s.indexOf('applyTrustTransition('); i !== -1; i = s.indexOf('applyTrustTransition(', i + 1)) {
+      if (/function\s+$/.test(s.slice(Math.max(0, i - 20), i))) continue; // the definition
+      let depth = 0, args = 1, j = i + 'applyTrustTransition('.length - 1;
+      for (; j < s.length; j++) {
+        const ch = s[j];
+        if ('([{'.includes(ch)) depth++;
+        else if (')]}'.includes(ch)) { depth--; if (depth === 0) break; }
+        else if (ch === ',' && depth === 1) args++;
+      }
+      const trailingComma = /,\s*$/.test(s.slice(i, j));
+      calls++;
+      assert.equal(args - (trailingComma ? 1 : 0), 3, `${f}: applyTrustTransition call with deps`);
+    }
+  }
+  assert.ok(calls >= 2, `found ${calls} production call(s)`);
+});

@@ -22,12 +22,13 @@ import {
 import { openpgpEnvelopeDecryptor, parseContactUpdateWire } from '@/lib/sync/contact-update-envelope';
 import { mayEmitReceipt } from '@/lib/trust/delivery-receipt-setting';
 import { noteOpenpgpDecryptor, sealNoteTo, parseNoteWire } from '@/lib/messaging/seal';
-import { verifyNoteSender, signNoteWire } from '@/lib/messaging/note-auth';
+import { verifiedNoteSenderId, signNoteWire } from '@/lib/messaging/note-auth';
 import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
 import { depositWithFailover, mergeRelaySummaries, type DepositOutcome, type RelayPoll, type UnconfirmedAttempt } from '@/lib/sync/relay-tiers';
 import { noteRewriteRefused } from '@/lib/messaging/rewrite-refused';
 import { nextLastActivity } from '@/lib/messaging/thread-activity';
 import { admitContact } from '@/lib/trust/admit-contact';
+import { admitPerson } from '@/lib/trust/admit-person';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { headlessDeadLetterSink } from './headless-dead-letter';
 import { emitDeliveredReceipt } from '@/lib/messaging/receipt-emit';
@@ -148,7 +149,8 @@ function buildNoteSeam(owner: HeadlessOwner, store: HeadlessStore, now: () => st
       // #720 say-why, mirroring the FE seam (live-book-poll.ts): a DroppedNote carries the REASON, so the record is honest. A bare null was
       // recorded as 'verify-failed' for BOTH cases, which made a stranger's genuine note look like forged crypto (Peter→Athena 10-31).
       // No fingerprint travels with 'unverified' (from_fingerprint is attacker-controlled until verified: F3).
-      if (!(await verifyNoteSender(wire))) return { dropped: 'unverified' }; // unsigned / forged
+      const senderId = await verifiedNoteSenderId(wire); // #1177: the DERIVED id; admission keys on it, never on the claimed spelling
+      if (!senderId) return { dropped: 'unverified' }; // unsigned / forged
       const sent_at = wire.sent_at || now();
       const rec: NoteRecord = {
         note_id: wire.note_id,
@@ -180,7 +182,7 @@ function buildNoteSeam(owner: HeadlessOwner, store: HeadlessStore, now: () => st
               retention: { expires_at: null },
             };
       recordHop(trail, DECRYPTED_HOP, { note_id: wire.note_id }, trailPeer(store, wire.from_fingerprint, rec.participant_kind)); // decrypted on this host
-      const r = store.acceptInboundNote(rec, threadFor, admitContact);
+      const r = store.acceptInboundNote(rec, threadFor, admitContact, senderId);
       if (r === 'not-admitted') return { dropped: 'not-in-book', fp: wire.from_fingerprint };
       // Layer 1 R1 (#714: created-only): only a NEW row is a receipt CANDIDATE. A byte-identical redelivery ('stored') is not (Flint withdrew C2:
       // a stored-and-acked note is not redelivered by an honest relay), and neither is a FWW refusal ('kept'). Nothing is sent here: the note is durable
@@ -261,8 +263,11 @@ export async function sendHeadlessReceipts(store: HeadlessStore, candidates: Rec
       recordHop(opts.hopTrailDir, 'persisted', { note_id: wire.note_id }, peer);
     }
     const contactNow = store.getContactByFingerprint(wire.from_fingerprint);
+    // #1177: admitted as a PERSON, by the derived id (the wire verified at accept; re-derived here, unverifiable = not admitted).
+    const senderId = durable ? await verifiedNoteSenderId(wire) : null;
+    const admittedNow = !!senderId && admitPerson(store.listContacts(), senderId);
     // G2 + G3 (#714): still admitted AND the Delivery setting (the contact's choice over the book's default) allows it, both read NOW.
-    if (!durable || !mayEmitReceipt({ admitted: admitContact(contactNow), perContact: contactNow?.delivery_receipts, global: store.getDeliveryDefault() })) {
+    if (!durable || !mayEmitReceipt({ admitted: admittedNow, perContact: contactNow?.delivery_receipts, global: store.getDeliveryDefault() })) {
       out.skipped++;
       continue;
     }

@@ -280,9 +280,22 @@ export async function fingerprintMatchesKey(
   publicKey: string,
   pq?: PqPublicOverlay,
 ): Promise<boolean> {
-  if (!claimedFingerprint || !publicKey) return false;
+  return (await derivedIdIfKeyMatches(claimedFingerprint, publicKey, pq)) !== null;
+}
+
+/**
+ * #1177: the same binding as fingerprintMatchesKey, but returns the DERIVED 64-hex id (computed from the keys) when the claim matches, else null.
+ * The claim may be any accepted spelling (full id or 16+ hex prefix, case and separators ignored); the derived id is the one name of the person,
+ * so admission keys on it, never on the claimed string. Never throws.
+ */
+export async function derivedIdIfKeyMatches(
+  claimedFingerprint: string,
+  publicKey: string,
+  pq?: PqPublicOverlay,
+): Promise<string | null> {
+  if (!claimedFingerprint || !publicKey) return null;
   const claimed = normalizeFingerprintHex(claimedFingerprint);
-  if (!claimed) return false;
+  if (!claimed) return null;
 
   const kem = b64ToBytes(pq?.kem_public_key || '');
   const sig = b64ToBytes(pq?.sig_public_key || '');
@@ -291,7 +304,7 @@ export async function fingerprintMatchesKey(
   // REMOVED — SHA-1 chosen-prefix collision = mint-time equivocation (one fp, two valid
   // bundles); un-retrofittable once real users mint. Zero real model-A users (Athena #130331).
   if (!(kem && sig && kem.length === KEM_PUB_LEN && sig.length === SIG_PUB_LEN)) {
-    return false;
+    return null;
   }
   try {
     const pubs = await canonicalPubsFromArmoredPublicKey(
@@ -299,9 +312,9 @@ export async function fingerprintMatchesKey(
       pq!.kem_public_key!,
       pq!.sig_public_key!,
     );
-    return canonicalClaimMatches(claimed, pubs.fingerprint);
+    return canonicalClaimMatches(claimed, pubs.fingerprint) ? pubs.fingerprint : null;
   } catch {
-    return false; // unreadable key / length mismatch → binding cannot be established → refuse
+    return null; // unreadable key / length mismatch → binding cannot be established → refuse
   }
 }
 

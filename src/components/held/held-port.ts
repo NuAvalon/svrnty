@@ -7,7 +7,7 @@
 import { getAllContacts } from '@/lib/identity/client-store';
 import { normalizeFingerprintHex } from '@/lib/identity/fingerprint';
 import { deleteHeldNote, listHeldFrom, listHeldSenders, releaseHeldNote } from '@/lib/messaging/store';
-import { isFrozenContact } from '@/lib/trust/admit-contact';
+import { blockedPersonIndex } from '@/lib/trust/admit-person';
 import type { HeldPort } from './hold-view-model';
 
 export const realHeldPort: HeldPort = {
@@ -29,10 +29,12 @@ export function makeHeldSectionPort(ownerFingerprint: string): HeldSectionPort {
     senders: listHeldSenders,
     frozen: async () => {
       const out = new Set<string>();
-      for (const c of await getAllContacts(ownerFingerprint)) {
+      const rows = await getAllContacts(ownerFingerprint);
+      const blockedOf = blockedPersonIndex(rows);
+      for (const c of rows) {
         const row = c as { fingerprint?: unknown; peer_fingerprint?: unknown };
         const fp = normalizeFingerprintHex(String(row.fingerprint ?? row.peer_fingerprint ?? ''));
-        if (fp && isFrozenContact(c)) out.add(fp);
+        if (fp && blockedOf(c)) out.add(fp); // #1177: every row of a blocked person, a twin row's spelling included
       }
       return out;
     },

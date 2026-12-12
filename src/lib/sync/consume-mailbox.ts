@@ -93,6 +93,11 @@ export interface ContactStore {
    * is left on the relay and applied on a later poll (not dropped). Omit = always write, as before.
    */
   guard?<T>(run: () => Promise<T>): Promise<{ deferred: true } | { deferred: false; value: T }>;
+  /**
+   * #1177: is the PERSON this stored row belongs to admitted (no row of theirs blocked, admit-person.ts admitsPersonOfRow)? Both production stores
+   * (live-book-poll buildContactStore, headless asContactStore) implement it, pinned by a test. Omit (test fakes) = the row's own flag only.
+   */
+  admitsPerson?(current: StoredContact): Promise<boolean>;
 }
 
 /** Emitted after a successful apply so the live book repaints (reason:'live-apply' seam). */
@@ -1027,7 +1032,8 @@ async function isBlockedInBook(store: ContactStore, fp: string | undefined): Pro
   if (!fp) return false;
   try {
     const c = await store.lookup(fp);
-    return !!c && !admitContact(c.current);
+    if (!c) return false;
+    return !admitContact(c.current) || (store.admitsPerson ? !(await store.admitsPerson(c.current)) : false);
   } catch {
     return false;
   }
@@ -1305,7 +1311,10 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
   if (!contact) return { kind: 'terminal', cls: { reason: 'unverified-frame' } };
   // A contact the owner blocked sends nothing that changes their record: dropped and acked, nothing replayed on unblock. persist decides this
   // again on the record it holds when the write runs, for a block that lands after this read.
-  if (!admitContact(contact.current)) return { kind: 'terminal', cls: { benign: 'contact-update-blocked' } };
+  // #1177: for the PERSON, not the row: a blocked person's update must not land on an unflagged twin row of theirs, whichever spelling the envelope names.
+  if (!admitContact(contact.current) || (deps.store.admitsPerson && !(await deps.store.admitsPerson(contact.current)))) {
+    return { kind: 'terminal', cls: { benign: 'contact-update-blocked' } };
+  }
 
   // verify — the one gate. epoch-ahead needs lineage catch-up first → retryable; all else terminal.
   let verified;
