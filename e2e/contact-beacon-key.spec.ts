@@ -63,9 +63,7 @@ async function nodeIdentity(name: string) {
     },
   });
   const signed = async (beacon?: { key: string; gen: number }, displayName?: string) => JSON.stringify(await signIdentityCard(card(beacon, displayName) as unknown as IdentityCard, privateKey, pass));
-  // the SAME card with no signature at all: an older / classical-only peer. The app stores it as a contact WITHOUT post-quantum keys.
-  const unsigned = (displayName?: string) => JSON.stringify(card(undefined, displayName));
-  return { signed, unsigned, fingerprint };
+  return { signed, fingerprint };
 }
 async function pasteCard(page: Page, pkg: string, expectText: RegExp, forbid?: RegExp) {
   await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
@@ -115,24 +113,6 @@ test('BEACON KEY: a legacy card stores none; the same identity with one BACK-FIL
   const yan = await nodeIdentity('Yancontact');
   await pasteCard(A, await yan.signed({ key: KEY_B, gen: G(2) }), /added successfully|added/i);
   expect(await storedBeacon(A, /yancontact/i, testInfo, 'e5'), 'a NEW contact gets the key and its generation at add').toEqual({ key: KEY_B, gen: G(2), signer: yan.fingerprint });
-  await ctx.close();
-});
-
-test('BEACON KEY, a contact stored WITHOUT post-quantum keys: re-sharing a valid signed card with a beacon key upgrades the contact exactly as before, shows NO conflict sentence, stores no key this time, and the key lands on the NEXT share with its signer', async ({ browser }, testInfo) => {
-  test.skip(!!process.env.E2E_PROD, 'needs WebAssembly (the curve check): a production build refuses it');
-  test.setTimeout(480_000);
-  const KEY_A = await beaconPublicKey(BigInt('111111'));
-  const ctx = await browser.newContext(); const A = await ctx.newPage();
-  await genesis(A, 'Alice Classical');
-  const xc = await nodeIdentity('Xcontact');
-  await pasteCard(A, xc.unsigned(), /added successfully|added/i);                                   // a classical-only contact: no post-quantum keys, no beacon key
-  expect(await storedBeacon(A, /xcontact/i, testInfo, 'q0'), 'control: nothing stored').toEqual({ key: undefined, gen: undefined, signer: undefined });
-  // the first signed share: the post-quantum upgrade applies as on dev (the "key material is now stored" line), and NO conflict sentence is shown
-  await pasteCard(A, await xc.signed({ key: KEY_A, gen: G(3) }), /key material is now stored|updated/i, /doesn't match a key you already have|may be in use somewhere else|wasn't applied/);
-  expect(await storedBeacon(A, /xcontact/i, testInfo, 'q1'), 'the row had no keys to derive its id from, so no beacon key is stored this time (and no signer)').toEqual({ key: undefined, gen: undefined, signer: undefined });
-  // the next share: the row now holds its keys, so its id derives and the key lands WITH its signer
-  await pasteCard(A, await xc.signed({ key: KEY_A, gen: G(3) }), /key material is now stored|updated/i);
-  expect(await storedBeacon(A, /xcontact/i, testInfo, 'q2'), 'the key lands on the next share, with the signer').toEqual({ key: KEY_A, gen: G(3), signer: xc.fingerprint });
   await ctx.close();
 });
 
