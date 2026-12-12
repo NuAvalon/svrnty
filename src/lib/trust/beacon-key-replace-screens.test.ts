@@ -43,7 +43,7 @@ test('KS3 the Contacts import replaces only the contact looked up by the card\'s
   const start = t.indexOf("beaconIntake.verdict === 'replace' && beaconIntake.replace");
   assert.ok(start > 0, 'the replace branch was found');
   const branch = t.slice(start, t.indexOf('} else {', start));                 // the replace clause only: its sibling message (the back-fill result) legitimately names the card
-  assert.match(branch, /replaceContactBeaconKey\(fingerprint, \{ contact: existing, next: beaconIntake\.replace \}\)/, 'the replace targets `existing`, nothing else');
+  assert.match(branch, /replaceContactBeaconKey\(fingerprint, \{ contact: existing, next: \{ \.\.\.beaconIntake\.replace, rowKeys \} \}\)/, 'the replace targets `existing`, nothing else, bound to the keys its id was derived from');
   assert.match(branch, /replaceNotice\(replaced, existing\.name\)/, 'the words name the book\'s contact');
   assert.doesNotMatch(branch, /displayName|contactIdentity\.(name|display_name)|card\./, 'never the name the card carries');
   assert.doesNotMatch(branch, /beacon_public_key|beacon_key_generation/, 'and the replace branch itself never names the key fields');
@@ -56,7 +56,7 @@ test('KS3 the Contacts import replaces only the contact looked up by the card\'s
 test('KS4 the Grow ceremony replaces only the contact looked up by the peer\'s verified fingerprint, names the book\'s contact, and shows the line only on this device\'s own done screen', () => {
   const t = text('components/JoinerCeremony.tsx');
   assert.match(t, /const existing = peer\.fingerprint\s*\?\s*await getContactByFingerprint\(ownerFp, peer\.fingerprint\)/);
-  assert.match(t, /replaceNotice\(await replaceContactBeaconKey\(ownerFp, \{ contact: existing, next: beaconIntake\.replace \}\), existing\.name\)/);
+  assert.match(t, /replaceNotice\(await replaceContactBeaconKey\(ownerFp, \{ contact: existing, next: \{ \.\.\.beaconIntake\.replace, rowKeys \} \}\), existing\.name\)/);
   assert.match(t, /\{keyNotice && <p style=\{subStyle\}>\{keyNotice\}<\/p>\}/, 'the line is a paragraph of the done screen');
   assert.equal((t.match(/keyNotice/g) ?? []).length, 3, 'the value: declared once and rendered once (a guard and the text), nowhere else');
   assert.equal((t.match(/setKeyNotice/g) ?? []).length, 2, 'the setter: declared once and called once, in the replace branch');
@@ -69,6 +69,24 @@ test('KS10 both intake screens hand the decision the id the ROW\'s own keys deri
     const t = text(scr);
     assert.match(t, /decideBeaconIntake\([^;]*rowDerivedId\(|rowDerivedId\([^;]*\);[\s\S]{0,400}decideBeaconIntake\(/, `${scr} derives the row id for the decision`);
     assert.match(t, /beaconIntake\.verdict === 'backfill-signer'[\s\S]{0,300}backfillContactBeaconSigner\(/, `${scr} writes a signer backfill through its own function`);
+    assert.match(t, /rowKeysOf\(/, `${scr} binds the writes to the keys the id was derived from`);
     assert.doesNotMatch(t, /beacon_key_signer/, `${scr} never names the signer field itself (K13)`);
+  }
+});
+
+test('KS11 a signer mismatch (the LOUD verdict) is handled BEFORE any write from the card in both screens, and the loud branch itself writes nothing: no key, no pq, no device mailbox, no pin from such a card', () => {
+  for (const scr of SCREENS) {
+    // only the intake that calls the decision: skip the helper's own definition line and any write earlier in the file (other import paths)
+    const t = text(scr).split('\n').filter((l) => !/const backfillSigner/.test(l)).join('\n');
+    const from = t.indexOf('decideBeaconIntake(');
+    assert.ok(from > 0, `${scr} calls the decision`);
+    const body = t.slice(from);
+    const loud = body.indexOf("beaconIntake.verdict === 'loud'");
+    assert.ok(loud > 0, `${scr} has the loud branch`);
+    const firstWrite = Math.min(...['await updateContact(existing.id', 'await replaceContactBeaconKey(', 'await backfillContactBeaconSigner(', 'await backfillSigner()', 'await addContact('].map((w) => body.indexOf(w)).filter((i) => i >= 0));
+    assert.ok(Number.isFinite(firstWrite), `${scr}: CONTROL: the intake has writes after the decision`);
+    assert.ok(loud < firstWrite, `${scr}: the loud branch comes before the first write`);
+    const branch = body.slice(loud, loud + 400).split(/\n\s*\} else|\n\s*if \(/)[0];
+    assert.doesNotMatch(branch, /updateContact|addContact|replaceContactBeaconKey|backfillContactBeaconSigner|backfillSigner/, `${scr}: the loud branch writes nothing`);
   }
 });

@@ -23,6 +23,8 @@
 //    re-share fills the key in. No "pending, unchecked" key is ever stored.
 import type { BeaconKeyRead } from '../identity/client-store';
 import type { BeaconKeyRecord } from '../identity/beacon-key-record';
+import { sameRowKeys, type RowKeys } from './beacon-row-id';
+import type { HeldKey } from './beacon-key-replace';
 
 export interface HeldBeaconKey { beacon_public_key?: string; beacon_key_generation?: number; beacon_key_signer?: unknown }
 export interface CardBeacon {
@@ -96,7 +98,7 @@ export function decideBeaconIntake(existing: HeldBeaconKey | undefined, card: Ca
   // From here a key would be written or moved: only for the identity this row IS. Another identity's valid card (or a row whose keys bind to no id) stores nothing.
   const signer = signerForRow(card, rowId);
   if (!held) {
-    if (!signer) return { verdict: 'none', fields: {}, counted: 'signer-mismatch' };
+    if (!signer) return existing ? { verdict: 'loud', fields: {}, counted: 'signer-mismatch' } : { verdict: 'none', fields: {}, counted: 'signer-mismatch' }; // an existing row: nothing from this card applies
     return { verdict: existing ? 'backfill' : 'add', fields: { beacon_public_key: k.publicKey, beacon_key_generation: k.keyGeneration, beacon_key_signer: signer } };
   }
   if (k.keyGeneration > held.keyGeneration) {
@@ -105,10 +107,38 @@ export function decideBeaconIntake(existing: HeldBeaconKey | undefined, card: Ca
   }
   if (k.keyGeneration === held.keyGeneration && k.publicKey === held.publicKey) {
     if (existing && existing.beacon_key_signer !== undefined) return { verdict: 'keep', fields: {} }; // a signer is already there (any spelling): never written by a keep
-    if (!signer) return { verdict: 'keep', fields: {}, counted: 'signer-mismatch' };
+    if (!signer) return { verdict: 'loud', fields: {}, counted: 'signer-mismatch' }; // a card signed by someone else at our key: nothing from it applies
     return { verdict: 'backfill-signer', fields: {}, signerBackfill: { publicKey: held.publicKey, keyGeneration: held.keyGeneration, signer } };
   }
   // the classifier drops these two before they get here; refuse them anyway so a classifier change cannot turn them into a write
   if (k.keyGeneration === held.keyGeneration) return { verdict: 'loud', fields: {}, counted: 'conflict' };
   return { verdict: 'keep', fields: {}, counted: 'rollback' };
+}
+
+// ---------- the two compare-and-set decisions (run by updateContactIf on the FRESH row, once per attempt) ----------
+// Each write is bound to the row keys the id was derived from (sameRowKeys): the id and the row it is checked against are then one read, and a row whose keys changed between the
+// read and the write is refused. A decision returns the patch, or null for "do not write".
+type Held = HeldBeaconKey & RowKeys;
+
+/** The patch of a key replacement: key, generation and signer TOGETHER, only while the fresh row still holds the old key, generation and signer and the bound keys. */
+export function keyReplacePatch(
+  cur: Held,
+  expected: HeldKey,
+  next: HeldKey,
+): { beacon_public_key: string; beacon_key_generation: number; beacon_key_signer: string } | null {
+  if (typeof next.signer !== 'string' || !DURABLE_ID.test(next.signer)) return null;
+  if (!sameRowKeys(cur, next.rowKeys)) return null;
+  if (cur.beacon_public_key !== expected.publicKey || cur.beacon_key_generation !== expected.generation || cur.beacon_key_signer !== expected.signer) return null;
+  return { beacon_public_key: next.publicKey, beacon_key_generation: next.generation, beacon_key_signer: next.signer };
+}
+
+/** The patch of a signer backfill: the signer ALONE, only while the fresh row still holds that key at that generation, has NO signer, and has the bound keys. */
+export function signerBackfillPatch(
+  cur: Held,
+  target: { publicKey: string; keyGeneration: number; signer: string; rowKeys?: RowKeys },
+): { beacon_key_signer: string } | null {
+  if (typeof target.signer !== 'string' || !DURABLE_ID.test(target.signer)) return null;
+  if (!sameRowKeys(cur, target.rowKeys)) return null;
+  if (cur.beacon_public_key !== target.publicKey || cur.beacon_key_generation !== target.keyGeneration || cur.beacon_key_signer !== undefined) return null;
+  return { beacon_key_signer: target.signer };
 }

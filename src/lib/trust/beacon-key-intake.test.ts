@@ -13,7 +13,8 @@ const WEEK_MS = 604_800_000, E = 3000, MID = E * WEEK_MS + 3_600_000;
 const OLD_PT: Point = [BigInt(11), BigInt(22)];
 const SIGNER = 'a'.repeat(64);
 const CONTACT = { id: 'c1', fingerprint: 'fp-contact', beacon_public_key: 'KEY_OLD', beacon_key_generation: 5, beacon_key_signer: SIGNER };
-const TARGET: ReplaceTarget = { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: SIGNER } };
+const ROWKEYS = { public_key: 'PK', pq_kem_public_key: 'KEM', pq_sig_public_key: 'SIG' };
+const TARGET: ReplaceTarget = { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: SIGNER, rowKeys: ROWKEYS } };
 
 const memStore = (): BeaconStorePort & { data: Map<string, PairRecord>; writes: { n: number } } => {
   const data = new Map<string, PairRecord>(); const writes = { n: 0 };
@@ -119,9 +120,9 @@ test('IK9 (source shape) an own beacon key that is held but unreadable THROWS in
   assert.doesNotMatch(src, /unreadable'\)\s*return\s+undefined/, 'an unreadable key is never "no key"');
 });
 
-test('IK10 (source shape) the real key write is a compare-and-set on BOTH the old key and the old generation, applied only if both still match', () => {
+test('IK10 (source shape) the real key write is a compare-and-set on the old key, generation and signer and the same row keys, applied only if all still match', () => {
   const src = realSrc();
-  assert.match(src, /updateContactIf\(contactId, \(cur\) =>\s*cur\.beacon_public_key === expected\.publicKey && cur\.beacon_key_generation === expected\.generation && cur\.beacon_key_signer === expected\.signer\s*\?\s*\{ beacon_public_key: next\.publicKey, beacon_key_generation: next\.generation, beacon_key_signer: next\.signer \}\s*:\s*null\)/);
+  assert.match(src, /updateContactIf\(contactId, \(cur\) => keyReplacePatch\(cur, expected, next\)\)/, 'the decision is the pure patch builder (tested on its own: KP2), run on the FRESH row each attempt');
   assert.match(src, /return r\.applied;/);
 });
 
@@ -185,15 +186,33 @@ test('IK17 the signer travels with the key into the ONE compare-and-set: the wri
 test('IK18 REFUSED, nothing touched: a replacement whose new key carries no durable signer (missing, a spelling, or not 64 lowercase hex) is never written: a key never lands without its signer', async () => {
   for (const signer of [undefined, null, '', SIGNER.toUpperCase(), SIGNER.slice(0, 16), SIGNER + '\n', ' ' + SIGNER, 42]) {
     const k = ports(); withRow(k.store);
-    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: signer as any } });
+    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: signer as any, rowKeys: ROWKEYS } });
     assert.deepEqual(out, { kind: 'refused' }, `signer ${JSON.stringify(signer)}`);
     assert.ok(!k.log.some((l) => l.startsWith('writeKeyIf')), `signer ${JSON.stringify(signer)}: the key was never written`);
     assert.equal(k.store.data.get('pair-1')!.pendingWithdraws.length, 0, `signer ${JSON.stringify(signer)}: and nothing was queued either (refused BEFORE the release)`);
   }
 });
 
-test('IK19 (source shape) the signer-only backfill is its own compare-and-set: it applies only while the row still holds THAT key at THAT generation and has NO signer, and it writes the signer alone', () => {
+test('IK19 (source shape) the signer-only backfill is its own compare-and-set on the fresh row: THAT key at THAT generation, NO signer, the same row keys; it writes the signer alone', () => {
   const src = realSrc();
-  assert.match(src, /export async function backfillContactBeaconSigner\(contactId: string, target: SignerBackfill\): Promise<boolean>/);
-  assert.match(src, /updateContactIf\(contactId, \(cur\) =>\s*cur\.beacon_public_key === target\.publicKey && cur\.beacon_key_generation === target\.keyGeneration && cur\.beacon_key_signer === undefined\s*\?\s*\{ beacon_key_signer: target\.signer \}\s*:\s*null\)/);
+  assert.match(src, /export async function backfillContactBeaconSigner\(contactId: string, target: SignerBackfillTarget\): Promise<boolean>/);
+  assert.match(src, /updateContactIf\(contactId, \(cur\) => signerBackfillPatch\(cur, target\)\)/, 'the decision is the pure patch builder (KP1), run on the FRESH row each attempt');
+});
+
+test('IK20 REFUSED, nothing touched: a replacement with no row keys to bind to (missing, or a key that is not a string) is never written: the id and the row it is checked against must be one read', async () => {
+  for (const rowKeys of [undefined, {}, { ...ROWKEYS, public_key: undefined }, { ...ROWKEYS, pq_kem_public_key: 5 }, { ...ROWKEYS, pq_sig_public_key: '' }]) {
+    const k = ports(); withRow(k.store);
+    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: SIGNER, rowKeys: rowKeys as any } });
+    assert.deepEqual(out, { kind: 'refused' }, JSON.stringify(rowKeys));
+    assert.ok(!k.log.some((l) => l.startsWith('writeKeyIf')), 'the key was never written');
+    assert.equal(k.store.data.get('pair-1')!.pendingWithdraws.length, 0, 'and nothing was queued (refused BEFORE the release)');
+  }
+});
+
+test('IK21 the row keys ride into the write with the new key (so the compare-and-set can bind to them)', async () => {
+  const k = ports(); withRow(k.store);
+  const seen: unknown[] = [];
+  k.p.writeKeyIf = async (_id, _expected, next) => { seen.push(next.rowKeys); return true; };
+  assert.equal((await replaceContactBeaconKeyWith(k.p, TARGET)).kind, 'replaced');
+  assert.deepEqual(seen, [ROWKEYS]);
 });

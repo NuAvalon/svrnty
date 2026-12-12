@@ -4,7 +4,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { rowDerivedId } from './beacon-row-id';
+import { rowDerivedId, rowKeysOf, sameRowKeys } from './beacon-row-id';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
 
@@ -52,4 +52,17 @@ test('RI2 a row whose keys are missing, mixed from two people, not a key, or not
 test('RI3 it is the one derivation: a row of bob\'s keys derives to bob\'s id, not alice\'s (CONTROL for RI1)', async () => {
   assert.equal(await rowDerivedId({ public_key: b.publicKey, pq_kem_public_key: b.kemB64, pq_sig_public_key: b.sigB64 }), b.fingerprint);
   assert.notEqual(a.fingerprint, b.fingerprint);
+});
+
+test('RI4 rowKeysOf takes exactly the three key strings (nothing else, nothing that is not a string); sameRowKeys is strict equality of all three and false when any is missing', () => {
+  const r = { fingerprint: 'f', name: 'n', public_key: 'PK', pq_kem_public_key: 'KEM', pq_sig_public_key: 'SIG', beacon_key_signer: 'x' };
+  assert.deepEqual(rowKeysOf(r), { public_key: 'PK', pq_kem_public_key: 'KEM', pq_sig_public_key: 'SIG' });
+  assert.deepEqual(rowKeysOf({ public_key: 42, pq_kem_public_key: 'KEM' } as any), { public_key: undefined, pq_kem_public_key: 'KEM', pq_sig_public_key: undefined });
+  assert.deepEqual(rowKeysOf(undefined), { public_key: undefined, pq_kem_public_key: undefined, pq_sig_public_key: undefined });
+  const k = rowKeysOf(r);
+  const renamed = { ...r, name: 'other' };
+  assert.equal(sameRowKeys(k, rowKeysOf(renamed)), true, 'CONTROL: only the keys count');
+  for (const f of ['public_key', 'pq_kem_public_key', 'pq_sig_public_key']) assert.equal(sameRowKeys(k, rowKeysOf({ ...r, [f]: 'changed' })), false, `${f} changed`);
+  assert.equal(sameRowKeys(rowKeysOf({}), rowKeysOf({})), false, 'a row with no keys is the same as nothing: never "unchanged"');
+  assert.equal(sameRowKeys(k, undefined as any), false);
 });

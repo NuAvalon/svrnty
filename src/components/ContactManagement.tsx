@@ -66,7 +66,7 @@ import { wasRemovedBefore } from '@/lib/trust/readd-removed';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
 import { backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
-import { rowDerivedId } from '@/lib/trust/beacon-row-id';
+import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
@@ -801,13 +801,15 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       const pinField = d.authorityPin ? { next_authority_commitment: d.authorityPin } : {};
       // The beacon key: ONE decision shared with the Grow-link path. It writes only on 'add' / 'backfill'; a held key is never replaced here.
       // The id the ROW's own keys hash to (for a contact not stored yet: the keys about to be stored). The decision stores the key only for the identity this row IS.
-      const rowId = await rowDerivedId(heldContact ?? { public_key: contactIdentity.public_key, ...pqFields });
+      const rowSource = heldContact ?? { public_key: contactIdentity.public_key, ...pqFields };
+      const rowId = await rowDerivedId(rowSource);
+      const rowKeys = rowKeysOf(rowSource); // the keys that id came from: the writes below refuse a row whose keys are not these
       const beaconIntake = decideBeaconIntake(heldContact ?? undefined, d, ownBeacon, rowId);
 
       const existing = await getContactByFingerprint(fingerprint, contactIdentity.fingerprint);
       if (existing) {
         // A held key with no signer gets it from a valid card at the same key and generation: its own compare-and-set, which re-checks the row (never the generic update).
-        const backfillSigner = async () => { if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) await backfillContactBeaconSigner(existing.id, beaconIntake.signerBackfill); };
+        const backfillSigner = async () => { if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys }); };
         // Upgrade-on-re-exchange (§7#5): a known contact re-sharing a VALID pq card back-fills
         // pq on the existing edge — no duplicate; NEVER silently replaces a different stored pq
         // (that's a deliberate, lineage-tracked rotation, not a re-import side effect).
@@ -832,7 +834,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
             // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature, for the contact whose identity key signed it:
             // `existing` was looked up by that verified fingerprint). The new key goes through the one release-first function, which queues the old key's withdraws
             // before it writes anything. The words name the BOOK's contact (existing.name), never the card's display name: the card may be the impersonator's.
-            const replaced = await replaceContactBeaconKey(fingerprint, { contact: existing, next: beaconIntake.replace });
+            const replaced = await replaceContactBeaconKey(fingerprint, { contact: existing, next: { ...beaconIntake.replace, rowKeys } });
             setExchangeResult({ success: replaced.kind === 'replaced', message: replaceNotice(replaced, existing.name) });
           } else {
             setExchangeResult({ success: true, message: `Updated "${displayName}" — their key material is now stored.` });

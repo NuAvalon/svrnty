@@ -29,11 +29,12 @@
 // It is a TIGHTENING (a local write that sends nothing), so it runs whatever the wire switch says, like a Remove's local latch: it takes no switch and no client.
 // The contact record and the pair record use different compare-and-swap protocols, so this ORDER is the only crash-safe way to move from one to the other.
 import { commitRecord } from '../crypto/beacon-pair-record';
+import type { RowKeys } from './beacon-row-id';
 import { isBugError, queueUnqueuedLiveRows, queueWithdraws, type ReleaseQueueDeps } from '../crypto/beacon-release-queue';
 import type { PairConfirmedPort, PairRecord } from '../crypto/beacon-client';
 
 /** `signer` = the id of the identity the key came from (beacon_key_signer): the row's current one in `held`, the new key's in `next`. */
-export interface HeldKey { publicKey: string; generation: number; signer?: string }
+export interface HeldKey { publicKey: string; generation: number; signer?: string; /** `next` only: the row keys the signer's id was derived from; the write refuses a row whose keys are not these */ rowKeys?: RowKeys }
 
 /** NOTE on `secrets`: its held key must be the OLD key for the whole replacement, including after the key write (the composer builds it from the old point), because the
  *  post-write sweep asks it which rows are under the old key. */

@@ -12,6 +12,7 @@
 import { createBeaconSecrets, type BeaconSecretsDeps, type SeedStore } from './beacon-secrets';
 import { replaceHeldBeaconKey, type HeldKey, type KeyReplaceOutcome } from './beacon-key-replace';
 import { knownBeaconOf, type HeldBeaconKey } from './beacon-contact-key';
+import type { RowKeys } from './beacon-row-id';
 import { isBugError } from '../crypto/beacon-release-queue';
 import type { BeaconStorePort, PairConfirmedPort } from '../crypto/beacon-client';
 import type { Point } from '../crypto/beacon-prover';
@@ -43,7 +44,7 @@ export interface ReplaceTarget {
   contact: { id: string; fingerprint: string } & HeldBeaconKey;
   /** the newer key the verdict carries */
   /** the newer key the verdict carries, with the id of the identity that signed it (the decision proved it is this row's own id) */
-  next: { publicKey: string; keyGeneration: number; signer: string };
+  next: { publicKey: string; keyGeneration: number; signer: string; rowKeys: RowKeys };
 }
 
 export async function replaceContactBeaconKeyWith(ports: KeyIntakePorts, target: ReplaceTarget): Promise<KeyReplaceOutcome> {
@@ -52,6 +53,8 @@ export async function replaceContactBeaconKeyWith(ports: KeyIntakePorts, target:
     if (!held) return { kind: 'refused' };                               // no well-formed key is held: there is nothing to replace, and nothing to name
     if (!(target.next.keyGeneration > held.keyGeneration)) return { kind: 'refused' };
     if (typeof target.next.signer !== 'string' || !DURABLE_ID.test(target.next.signer)) return { kind: 'refused' };   // a key never lands without its signer: refused BEFORE anything is released
+    const rk = target.next.rowKeys;
+    if (!rk || [rk.public_key, rk.pq_kem_public_key, rk.pq_sig_public_key].some((x) => typeof x !== 'string' || x === '')) return { kind: 'refused' };   // the signer's id must be bound to the row's keys it was derived from
     const oldPoint = await ports.decodeKey(held.publicKey);
     if (!oldPoint) return { kind: 'refused' };                           // the old rows cannot be named, so they cannot be planned for withdrawal
     const pairId = await ports.pairIdFor(target.contact.fingerprint);
@@ -65,7 +68,7 @@ export async function replaceContactBeaconKeyWith(ports: KeyIntakePorts, target:
     return await replaceHeldBeaconKey(
       { pairId, store: ports.store, secrets, now: ports.now, confirmed: ports.confirmed, writeKey: (expected, next) => ports.writeKeyIf(target.contact.id, expected, next), onUnexpected: ports.onUnexpected },
       { publicKey: held.publicKey, generation: held.keyGeneration, signer: typeof target.contact.beacon_key_signer === 'string' ? target.contact.beacon_key_signer : undefined },
-      { publicKey: target.next.publicKey, generation: target.next.keyGeneration, signer: target.next.signer },
+      { publicKey: target.next.publicKey, generation: target.next.keyGeneration, signer: target.next.signer, rowKeys: target.next.rowKeys },
     );
   } catch (e) {
     if (isBugError(e)) { try { ports.onUnexpected?.('replace', e); } catch { /* a reporter that throws changes nothing */ } }   // a refusal with no trace would hide a defect behind "could not save"
