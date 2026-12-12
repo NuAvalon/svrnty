@@ -198,7 +198,7 @@ test('IK19 (source shape) the signer-only backfill is its own compare-and-set on
   const src = realSrc();
   assert.match(src, /export async function backfillContactBeaconSigner\(contactId: string, target: SignerBackfillTarget\): Promise<boolean>/);
   assert.match(src, /updateContactIf\(contactId, \(cur\) => signerBackfillPatch\(cur, target\)\)/, 'the decision is the pure patch builder (KP1), run on the FRESH row each attempt');
-  assert.match(src, /return r\.applied;\s*\} catch \{\s*return false;\s*\}/, 'it never throws: any failure answers false');
+  assert.match(src, /export async function backfillContactBeaconSigner[\s\S]*?return r\.applied;\s*\} catch \{\s*return false;\s*\}/, 'it never throws: any failure answers false (anchored to THIS function)');
 });
 
 test('IK20 REFUSED, nothing touched: a replacement with no row keys to bind to (missing, or a key that is not a string) is never written: the id and the row it is checked against must be one read', async () => {
@@ -223,5 +223,5 @@ test('IK22 (source shape) the key BACKFILL onto an existing row is its own compa
   const src = realSrc();
   assert.match(src, /export async function backfillContactBeaconKey\(contactId: string, target: KeyBackfillTarget\): Promise<boolean>/);
   assert.match(src, /updateContactIf\(contactId, \(cur\) => keyBackfillPatch\(cur, target\)\)/, 'the decision is the pure patch builder (KP3), run on the FRESH row each attempt');
-  assert.match(src, /return r\.applied;\s*\} catch \{\s*return false;\s*\}/);
+  assert.match(src, /export async function backfillContactBeaconKey[\s\S]*?return r\.applied;\s*\} catch \{\s*return false;\s*\}/, 'it never throws: any failure answers false (anchored to THIS function)');
 });
