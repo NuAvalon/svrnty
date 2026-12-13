@@ -8,7 +8,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { concatBytes } from '@noble/hashes/utils.js';
 import { aesGcmEncrypt, aesGcmDecrypt, randomBytes } from '@/lib/crypto/kdf';
-import { encodeFrame, decodeFrame, epochId, LW2_VERSION, Lw2Type, type Lw2Frame } from './lw2-frame';
+import { encodeFrame, decodeFrame, epochId, airTag, encodeDataFrameFlat, decodeDataFrameFlat, LW2_VERSION, Lw2Type, type Lw2Frame } from './lw2-frame';
 
 // ---- crypto seam (fleet-owned real impl lands separately) ----
 export interface Lw2Crypto {
@@ -74,6 +74,9 @@ export interface Lw2EpochCfg {
   maxSkip: number;    // MAX_SKIP
   deltaTInitMs: number; // ΔT_init deadlock detector — default 5min
   kResend: number;    // default 3
+  cardServeBudget: number;   // C3: full-card serves per cooldown window — default 2
+  cardServeCooldownMs: number; // C3: budget refill window — default ΔT_init
+  nackCooldownMs: number;    // C3: min interval between same-want NACK emissions — default 1s
 }
 
 export const DEFAULT_EPOCH_CFG: Lw2EpochCfg = {
@@ -82,6 +85,9 @@ export const DEFAULT_EPOCH_CFG: Lw2EpochCfg = {
   maxSkip: 32,
   deltaTInitMs: 300_000,
   kResend: 3,
+  cardServeBudget: 2,
+  cardServeCooldownMs: 300_000,
+  nackCooldownMs: 1_000,
 };
 
 export class Lw2Session {
@@ -95,12 +101,22 @@ export class Lw2Session {
   private kicked = false;
   private boundAt: number | null = null;
   private attachLeft = 0; // K_resend attach budget after epoch send
+  // C3 amendment (Athena review 2026-12-12): NACK(card) is an unauthenticated
+  // small-request → large-response (~9KB card) amplification surface. Card
+  // serves are budgeted per cooldown window; when the budget is empty the
+  // NACK is dropped silently. This is a rate-limit mitigation, NOT
+  // authentication — the residual (control plane is unauthenticated
+  // pre-session) is spec-v2 work, see README.
+  private cardServesLeft: number;
+  private cardServeWindowStart = 0;
+  private nackLastEmittedAt: { [want: number]: number } = {};
 
   constructor(myFp: Uint8Array, crypto: Lw2Crypto, cfg: Partial<Lw2EpochCfg> = {}, myCard: Lw2Card | null = null) {
     this.myFp = myFp;
     this.crypto = crypto;
     this.cfg = { ...DEFAULT_EPOCH_CFG, ...cfg };
     this.myCard = myCard;
+    this.cardServesLeft = this.cfg.cardServeBudget;
   }
 
   static fpCompare(a: Uint8Array, b: Uint8Array): number {
@@ -201,24 +217,30 @@ export class Lw2Session {
     return null;
   }
 
-  // ---- egress DATA ----
+  // ---- egress DATA — C5/C7: flat binary layout, on-air airtag, no CBOR, no raw epoch_id ----
   async encodeData(plaintext: Uint8Array, now: number): Promise<Uint8Array> {
     if (!this.epoch) throw new Error('lw2: no epoch');
     const e = this.epoch;
     const n = ++e.lastN;
     e.msgs++;
     const nonce = randomBytes(12);
-    const key = this.crypto.messageKey(e.id, n, e.byMe ? 'init' : 'resp');
-    const ct = await this.crypto.seal(key, nonce, plaintext, e.id);
-    return encodeFrame({
-      v: LW2_VERSION,
-      t: Lw2Type.DATA,
-      fields: { 10: e.id, 11: n, 12: nonce, 13: ct },
-    });
+    const dir = e.byMe ? 'init' : 'resp';
+    const key = this.crypto.messageKey(e.id, n, dir);
+    // AAD binds the airtag as well as the epoch_id — a tag transplant across
+    // epochs/directions fails AEAD even if the epoch_id somehow collided.
+    const tag = airTag(e.id, dir);
+    const ct = await this.crypto.seal(key, nonce, plaintext, concatBytes(e.id, tag));
+    return encodeDataFrameFlat(tag, n, nonce, ct);
   }
 
   // ---- ingress ----
   async ingress(bytes: Uint8Array, now: number): Promise<Ingress> {
+    // C5: the DATA hot path is flat, never CBOR — dispatch on the fixed
+    // two-byte prefix before any CBOR parse happens. CBOR-encoded DATA frames
+    // (pre-amendment shape) fall through to decodeFrame and are dropped as
+    // 'type' — the codec no longer admits them on the hot path.
+    const flat = decodeDataFrameFlat(bytes);
+    if (flat) return this.handleDataFlat(flat, now);
     let f: Lw2Frame;
     try {
       f = decodeFrame(bytes);
@@ -232,26 +254,36 @@ export class Lw2Session {
       case Lw2Type.CTRL_CARD:
         return this.bindCardFrame(bytes);
       case Lw2Type.CTRL_NACK:
-        return this.handleNack(f);
+        return this.handleNack(f, now);
       case Lw2Type.CTRL_ACK:
         this.attachLeft = 0; // peer holds epoch state
         return { kind: 'ack' };
       case Lw2Type.CTRL_EPOCH:
-        return this.handleEpoch(f);
+        return this.handleEpoch(f, now);
       case Lw2Type.DATA:
-        return this.handleData(f);
+        // C5: CBOR-shaped DATA is a pre-amendment artifact — never admitted.
+        return { kind: 'drop', reason: 'data-must-be-flat' };
       default:
         return { kind: 'drop', reason: 'type' };
     }
   }
 
   // V1: elision without bind → NACK(card), never accept/verify/relay-ask.
-  private requireBound(): Ingress | null {
-    if (!this.peerCard) return { kind: 'emit', frame: this.nackFrame(1) };
+  private requireBound(now: number): Ingress | null {
+    if (!this.peerCard) {
+      const f = this.nackFrame(1, now);
+      return f.length ? { kind: 'emit', frame: f } : { kind: 'drop', reason: 'nack-cooldown' };
+    }
     return null;
   }
 
-  private nackFrame(want: number): Uint8Array {
+  // C3: NACK emissions are cooldown-limited per want-kind — an unauthenticated
+  // peer spraying garbage must not turn this session into a NACK fountain.
+  // Within the cooldown the frame returned is empty and callers drop silently.
+  private nackFrame(want: number, now = 0): Uint8Array {
+    const last = this.nackLastEmittedAt[want];
+    if (last !== undefined && now - last < this.cfg.nackCooldownMs) return new Uint8Array(0);
+    this.nackLastEmittedAt[want] = now;
     return encodeFrame({
       v: LW2_VERSION,
       t: Lw2Type.CTRL_NACK,
@@ -259,10 +291,25 @@ export class Lw2Session {
     });
   }
 
-  private async handleNack(f: Lw2Frame): Promise<Ingress> {
+  // Emit the NACK when the cooldown admitted one, else drop silently.
+  private emitNack(want: number, now: number): Ingress {
+    const f = this.nackFrame(want, now);
+    return f.length ? { kind: 'emit', frame: f } : { kind: 'drop', reason: 'nack-cooldown' };
+  }
+
+  private async handleNack(f: Lw2Frame, now: number): Promise<Ingress> {
     const want = f.fields[10] as number;
     if (want === 1) {
-      // V10: response MUST be a full CTRL-CARD — never partial fields.
+      // C3: card serves are budgeted per cooldown window. The requester is
+      // unauthenticated; an unbounded serve is a small-request/large-response
+      // amplification oracle. Budget exhausted → silent drop, no signal.
+      if (now - this.cardServeWindowStart >= this.cfg.cardServeCooldownMs) {
+        this.cardServeWindowStart = now;
+        this.cardServesLeft = this.cfg.cardServeBudget;
+      }
+      if (this.cardServesLeft <= 0) return { kind: 'drop', reason: 'card-serve-budget' };
+      this.cardServesLeft--;
+      // V10: when served, response MUST be a full CTRL-CARD — never partial.
       return { kind: 'emit', frame: this.myCardFrame() };
     }
     if (want === 2 && this.epoch) {
@@ -302,8 +349,8 @@ export class Lw2Session {
     });
   }
 
-  private async handleEpoch(f: Lw2Frame): Promise<Ingress> {
-    const unbound = this.requireBound();
+  private async handleEpoch(f: Lw2Frame, now: number): Promise<Ingress> {
+    const unbound = this.requireBound(now);
     if (unbound) return unbound;
     const eid = f.fields[10] as Uint8Array;
     const nonce = f.fields[20] as Uint8Array;
@@ -336,26 +383,30 @@ export class Lw2Session {
     return { kind: 'epoch-accepted', epoch_id: eid, ack };
   }
 
-  private async handleData(f: Lw2Frame): Promise<Ingress> {
-    const unbound = this.requireBound();
+  // C5/C7 flat DATA ingress. State-machine semantics preserved verbatim from
+  // the pre-amendment vectors: V1 elision, V4 replay, V5 skip cap, V3 AEAD.
+  // C6 amendment: n is u32-decoded by the flat codec (integer, non-negative by
+  // construction); the skip-beyond-cap path mutates NO state — no recvN write,
+  // no lastN write, no epoch write — before refusal.
+  private async handleDataFlat(f: { tag: Uint8Array; n: number; nonce: Uint8Array; ct: Uint8Array }, now: number): Promise<Ingress> {
+    const unbound = this.requireBound(now);
     if (unbound) return unbound; // V1
-    if (!this.epoch) return { kind: 'emit', frame: this.nackFrame(2) };
-    const eid = f.fields[10] as Uint8Array;
-    const n = f.fields[11] as number;
-    const nonce = f.fields[12] as Uint8Array;
-    const ct = f.fields[13] as Uint8Array;
-    if (!(eid instanceof Uint8Array) || typeof n !== 'number' || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array))
-      return { kind: 'drop', reason: 'malformed-data' };
-    if (!Buffer.from(eid).equals(Buffer.from(this.epoch.id)))
-      return { kind: 'emit', frame: this.nackFrame(2) }; // unknown epoch → NACK(epoch)
-    // V5: skip cap
-    if (n > this.epoch.lastN + this.cfg.maxSkip) return { kind: 'emit', frame: this.nackFrame(3) };
+    if (!this.epoch) return this.emitNack(2, now);
+    const e = this.epoch;
+    const dir = e.byMe ? 'resp' : 'init'; // peer's send direction
+    // C7: match the on-air airtag, never a raw epoch_id. A mismatch is
+    // indistinguishable from garbage or a stale epoch — NACK(epoch), no state.
+    const expected = airTag(e.id, dir);
+    if (!Buffer.from(f.tag).equals(Buffer.from(expected)))
+      return this.emitNack(2, now);
+    // V5: skip cap — refusal is state-free (C6 vector V13).
+    if (f.n > e.lastN + this.cfg.maxSkip) return this.emitNack(3, now);
     // V4: replay inside grace → dup drop (accept-once already delivered)
-    if (this.epoch.recvN.has(n)) return { kind: 'drop', reason: 'dup' };
-    const pt = await this.crypto.open(this.crypto.messageKey(eid, n, this.epoch.byMe ? 'resp' : 'init'), nonce, ct, eid);
+    if (e.recvN.has(f.n)) return { kind: 'drop', reason: 'dup' };
+    const pt = await this.crypto.open(this.crypto.messageKey(e.id, f.n, dir), f.nonce, f.ct, concatBytes(e.id, f.tag));
     if (pt === null) return { kind: 'drop', reason: 'aead-fail' }; // V3/V9 analog
-    this.epoch.recvN.add(n);
-    this.epoch.lastN = Math.max(this.epoch.lastN, n);
-    return { kind: 'data', plaintext: pt, epoch_id: eid, n };
+    e.recvN.add(f.n);
+    e.lastN = Math.max(e.lastN, f.n);
+    return { kind: 'data', plaintext: pt, epoch_id: e.id, n: f.n };
   }
 }

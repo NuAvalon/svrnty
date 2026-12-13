@@ -43,6 +43,58 @@ export function epochId(kemCt: Uint8Array, kemPk: Uint8Array): Uint8Array {
   return sha256(concatBytes(EPOCH_DOMAIN, kemCt, kemPk)).slice(0, 8);
 }
 
+
+// ---- C5/C7 amendment (Athena review 2026-12-12): flat-DATA hot path + on-air tag ----
+// DATA frames are NOT CBOR: fixed flat layout, no parser on the hot path.
+// Control frames (CARD/EPOCH/ACK/NACK/CHUNK) remain CBOR definite-length.
+//
+// Flat layout (26B fixed overhead + ciphertext):
+//   [v:1B=0x02][t:1B=0x03][airtag:8B][n:u32BE][nonce:12B][ct:rest]
+//
+// C7: airtag replaces the raw epoch_id on the air. It is derived per
+// epoch+direction — constant within one epoch-direction, independent random
+// across epochs — so a passive observer cannot correlate DATA frames with the
+// CTRL-EPOCH exchange nor across epoch boundaries. Within-epoch linkability
+// remains (inherent to radio timing; honest residual, see README).
+//   airtag = SHA-256("svrnty:lw2:airtag:v1" ║ epoch_id ║ dir ║ 0x00)[0:8]
+// n travels in cleartext (receiver needs it for key derivation without
+// trial-scanning; it reveals ordering only — already observable at radio level).
+
+export const FLAT_V = 0x02;
+export const FLAT_T_DATA = 0x03;
+export const FLAT_DATA_HEADER_LEN = 2 + 8 + 4 + 12; // 26B before ciphertext
+
+const AIRTAG_DOMAIN = new TextEncoder().encode('svrnty:lw2:airtag:v1');
+export function airTag(epoch_id: Uint8Array, dir: 'init' | 'resp'): Uint8Array {
+  return sha256(concatBytes(AIRTAG_DOMAIN, epoch_id, new TextEncoder().encode(dir), new Uint8Array([0]))).slice(0, 8);
+}
+
+export function encodeDataFrameFlat(tag: Uint8Array, n: number, nonce: Uint8Array, ct: Uint8Array): Uint8Array {
+  if (tag.length !== 8 || nonce.length !== 12) throw new Error('lw2: flat frame field lengths');
+  if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new Error('lw2: n out of u32 range');
+  const out = new Uint8Array(FLAT_DATA_HEADER_LEN + ct.length);
+  out[0] = FLAT_V;
+  out[1] = FLAT_T_DATA;
+  out.set(tag, 2);
+  new DataView(out.buffer).setUint32(10, n, false); // big-endian
+  out.set(nonce, 14);
+  out.set(ct, 26);
+  return out;
+}
+
+// Fail closed: throws on malformed. Returns null when the buffer is not a flat
+// DATA frame at all (caller uses this to dispatch vs the CBOR control path —
+// CBOR frames open with a major-type-5 map header 0xa0..0xbf, never 0x02).
+export function decodeDataFrameFlat(buf: Uint8Array): { tag: Uint8Array; n: number; nonce: Uint8Array; ct: Uint8Array } | null {
+  if (buf.length < FLAT_DATA_HEADER_LEN + 1) return null; // ct must be non-empty (AEAD tag)
+  if (buf[0] !== FLAT_V || buf[1] !== FLAT_T_DATA) return null;
+  const tag = buf.slice(2, 10);
+  const n = new DataView(buf.buffer, buf.byteOffset).getUint32(10, false);
+  const nonce = buf.slice(14, 26);
+  const ct = buf.slice(26);
+  return { tag, n, nonce, ct };
+}
+
 // §3.4 reassembly bounds
 export const CHUNK_MAX_PARTS = 64;
 export const CHUNK_BUF_MAX = 64 * 1024;

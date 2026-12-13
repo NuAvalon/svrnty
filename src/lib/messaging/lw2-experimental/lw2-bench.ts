@@ -90,7 +90,7 @@ async function main() {
   for (let i = 0; i < N; i++) JSON.stringify({ packet: uint8ToBase64(nobleRand(14000)) });
   const jsonMs = (performance.now() - t0) / N;
   console.log('=== CPU (avg/op over ' + N + ' ops) ===');
-  console.log(`LW2 encodeData (CBOR+AEAD): ${encMs.toFixed(3)} ms`);
+  console.log(`LW2 encodeData (flat+AEAD): ${encMs.toFixed(3)} ms`);
   console.log(`LW2 frame encode only:      ${cborMs.toFixed(3)} ms`);
   console.log(`legacy JSON+b64 serialize:  ${jsonMs.toFixed(3)} ms`);
 }

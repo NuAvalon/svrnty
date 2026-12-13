@@ -11,7 +11,7 @@ if (!globalThis.crypto) (globalThis as { crypto?: unknown }).crypto = webcrypto;
 import { sha256 } from '@noble/hashes/sha2.js';
 import { concatBytes, randomBytes as nobleRand } from '@noble/hashes/utils.js';
 import { Lw2Session, pocCrypto, type Lw2Card } from './lw2-session';
-import { encodeFrame, decodeFrame, epochId, chunkFrame, ChunkReassembler, LW2_VERSION, Lw2Type } from './lw2-frame';
+import { encodeFrame, decodeFrame, epochId, airTag, encodeDataFrameFlat, decodeDataFrameFlat, chunkFrame, ChunkReassembler, LW2_VERSION, Lw2Type } from './lw2-frame';
 import { decode as cborDecode } from './cbor';
 
 // ---- fixtures ----
@@ -77,8 +77,8 @@ function parseEmit(r: { kind: string; frame?: Uint8Array }) {
 // ---- V1: elision without bind → NACK(card) ----
 test('V1 elision-without-bind → NACK(card)', async () => {
   const s = new Lw2Session(fpOf('victim'), pocCrypto(SECRET));
-  const eid = nobleRand(8);
-  const data = encodeFrame({ v: 2, t: Lw2Type.DATA, fields: { 10: eid, 11: 0, 12: nobleRand(12), 13: nobleRand(64) } });
+  // C5 amendment: DATA is flat on the air — the elision probe uses the real shape.
+  const data = encodeDataFrameFlat(nobleRand(8), 0, nobleRand(12), nobleRand(64));
   const r = await s.ingress(data, Date.now());
   const nack = parseEmit(r as never);
   assert.equal(nack.t, Lw2Type.CTRL_NACK);
@@ -130,11 +130,12 @@ test('V4 epoch replay → accept once, dup drop', async () => {
 // ---- V5: skip > MAX_SKIP → NACK(resync) ----
 test('V5 skip > MAX_SKIP → NACK(resync)', async () => {
   const p = await liveEpoch();
-  const eid = (p.resp.s as unknown as { epoch: { id: Uint8Array } }).epoch.id;
-  const data = encodeFrame({
-    v: 2, t: Lw2Type.DATA,
-    fields: { 10: eid, 11: 10_000, 12: nobleRand(12), 13: nobleRand(64) }, // n far ahead
-  });
+  const st = p.resp.s as unknown as { epoch: { id: Uint8Array; byMe: boolean } };
+  const eid = st.epoch.id;
+  // C7: the skip check sits behind the airtag match — a valid probe needs the
+  // true tag for the peer's send direction (resp side receives 'init'-dir frames).
+  const dir = st.epoch.byMe ? 'resp' : 'init';
+  const data = encodeDataFrameFlat(airTag(eid, dir), 10_000, nobleRand(12), nobleRand(64));
   const r = await p.resp.s.ingress(data, Date.now());
   const nack = parseEmit(r as never);
   assert.equal(nack.t, Lw2Type.CTRL_NACK);
@@ -204,4 +205,128 @@ test('V10 NACK(card) response is full CTRL-CARD', async () => {
   for (const k of [10, 11, 12, 13, 14, 15]) assert.ok(k in card.fields, `missing card field ${k}`);
   const sig = card.fields[15] as { ed25519: Uint8Array; mldsa: Uint8Array };
   assert.ok(sig.ed25519.length > 0 && sig.mldsa.length === 4627);
+});
+
+// ---- C5/C7 amendment vectors (Athena review 2026-12-12) ----
+
+// V11: flat DATA roundtrip; CBOR-shaped DATA refused; tampered flat header refused
+test('V11 flat-DATA roundtrip + CBOR DATA refused + header tamper refused', async () => {
+  const p = await liveEpoch();
+  const out = await p.init.s.encodeData(new TextEncoder().encode('flat path'), Date.now());
+  // wire shape really is flat: v/t prefix, not a CBOR map header
+  assert.equal(out[0], 0x02);
+  assert.equal(out[1], 0x03);
+  assert.ok(decodeDataFrameFlat(out), 'flat decode');
+  const r = await p.resp.s.ingress(out, Date.now());
+  assert.equal(r.kind, 'data');
+  assert.equal(new TextDecoder().decode((r as { plaintext: Uint8Array }).plaintext), 'flat path');
+  // CBOR-shaped DATA is a pre-amendment artifact — never admitted
+  const st = p.resp.s as unknown as { epoch: { id: Uint8Array } };
+  const cborData = encodeFrame({ v: 2, t: Lw2Type.DATA, fields: { 10: st.epoch.id, 11: 1, 12: nobleRand(12), 13: nobleRand(64) } });
+  const rc = await p.resp.s.ingress(cborData, Date.now());
+  assert.equal(rc.kind, 'drop');
+  assert.equal((rc as { reason: string }).reason, 'data-must-be-flat');
+  // header tamper: flip the type byte — no longer a flat DATA frame, drops closed
+  const tampered = Uint8Array.from(out);
+  tampered[1] = 0x07;
+  const rt = await p.resp.s.ingress(tampered, Date.now());
+  assert.equal(rt.kind, 'drop');
+});
+
+// V12: airtag unlinkability — per-frame wire carries NO raw epoch_id; tags differ by direction/epoch
+test('V12 on-air tag: no raw epoch_id on wire, tag rotates with epoch', async () => {
+  const p = await liveEpoch();
+  const st = p.init.s as unknown as { epoch: { id: Uint8Array } };
+  const eid = st.epoch.id;
+  const out1 = await p.init.s.encodeData(new TextEncoder().encode('m1'), Date.now());
+  const out2 = await p.init.s.encodeData(new TextEncoder().encode('m2'), Date.now());
+  // raw epoch_id bytes appear NOWHERE in either frame
+  const contains = (hay: Uint8Array, needle: Uint8Array) => {
+    outer: for (let i = 0; i + needle.length <= hay.length; i++) {
+      for (let j = 0; j < needle.length; j++) if (hay[i + j] !== needle[j]) continue outer;
+      return true;
+    }
+    return false;
+  };
+  assert.ok(!contains(out1, eid), 'epoch_id leaked in frame 1');
+  assert.ok(!contains(out2, eid), 'epoch_id leaked in frame 2');
+  // both frames carry the same within-epoch airtag (honest residual: within-epoch
+  // linkability remains) — but it is NOT the epoch_id
+  const tag1 = decodeDataFrameFlat(out1)!.tag;
+  assert.deepEqual(Array.from(decodeDataFrameFlat(out2)!.tag), Array.from(tag1));
+  assert.notDeepEqual(Array.from(tag1), Array.from(eid));
+  assert.deepEqual(Array.from(tag1), Array.from(airTag(eid, 'init')));
+  // direction separation: resp tag differs from init tag for same epoch
+  assert.notDeepEqual(Array.from(airTag(eid, 'resp')), Array.from(tag1));
+  // epoch bump rotates the tag
+  (p.init.s as unknown as { kick(): void }).kick();
+  const bump = await p.init.s.tick(Date.now());
+  assert.ok(bump);
+  const out3 = await p.init.s.encodeData(new TextEncoder().encode('m3'), Date.now());
+  assert.notDeepEqual(Array.from(decodeDataFrameFlat(out3)!.tag), Array.from(tag1));
+});
+
+// V13 (C6): skip MAX_SKIP+1 → refused with NO state change
+test('V13 skip beyond cap mutates no state', async () => {
+  const p = await liveEpoch();
+  const s = p.resp.s as unknown as {
+    epoch: { id: Uint8Array; recvN: Set<number>; lastN: number; byMe: boolean };
+    ingress(b: Uint8Array, n: number): Promise<{ kind: string }>;
+  };
+  const eid = s.epoch.id.slice();
+  const dir = s.epoch.byMe ? 'resp' : 'init';
+  // deliver one legitimate frame so lastN/recvN are non-trivial
+  const good = await p.init.s.encodeData(new TextEncoder().encode('baseline'), Date.now());
+  const rg = await s.ingress(good, Date.now());
+  assert.equal(rg.kind, 'data');
+  const lastN0 = s.epoch.lastN;
+  const recvN0 = new Set(s.epoch.recvN);
+  // probe: valid tag, n far beyond the skip cap
+  const probe = encodeDataFrameFlat(airTag(eid, dir), lastN0 + 32 + 1, nobleRand(12), nobleRand(64));
+  const rp = await s.ingress(probe, Date.now() + 2_000); // beyond nack cooldown
+  assert.equal(rp.kind, 'emit'); // NACK(resync) — but state untouched
+  assert.equal(s.epoch.lastN, lastN0, 'lastN mutated');
+  assert.equal(s.epoch.recvN.size, recvN0.size, 'recvN mutated');
+  for (const n of recvN0) assert.ok(s.epoch.recvN.has(n));
+  assert.deepEqual(Array.from(s.epoch.id), Array.from(eid), 'epoch mutated');
+  // proof of no corruption: the NEXT legitimate frame still decrypts
+  const good2 = await p.init.s.encodeData(new TextEncoder().encode('after'), Date.now());
+  const r2 = await s.ingress(good2, Date.now());
+  assert.equal(r2.kind, 'data');
+});
+
+// V14 (C3): card-serve budget — bounded serves per window, silent beyond, refill after cooldown
+test('V14 NACK(card) serve budget enforced + refills', async () => {
+  const p = await liveEpoch();
+  const s = p.init.s;
+  const nack = encodeFrame({ v: 2, t: Lw2Type.CTRL_NACK, fields: { 10: 1, 11: nobleRand(8) } });
+  const t0 = 1_000_000;
+  // budget = 2 by default: first two serves emit full cards (V10 shape)
+  for (const i of [0, 1]) {
+    const r = await s.ingress(nack, t0 + i);
+    assert.equal(r.kind, 'emit', `serve ${i} should emit`);
+    assert.equal(decodeFrame((r as { frame: Uint8Array }).frame).t, Lw2Type.CTRL_CARD);
+  }
+  // third inside the same window → silent drop
+  const r3 = await s.ingress(nack, t0 + 2);
+  assert.equal(r3.kind, 'drop');
+  assert.equal((r3 as { reason: string }).reason, 'card-serve-budget');
+  // after the cooldown window the budget refills
+  const r4 = await s.ingress(nack, t0 + 300_001);
+  assert.equal(r4.kind, 'emit');
+});
+
+// V15 (C3): NACK emission cooldown — garbage spray yields at most one NACK per window
+test('V15 NACK emission cooldown under garbage spray', async () => {
+  const p = await liveEpoch();
+  const s = p.resp.s;
+  const t0 = 2_000_000;
+  const garbage = encodeDataFrameFlat(nobleRand(8), 0, nobleRand(12), nobleRand(64)); // wrong tag
+  const r1 = await s.ingress(garbage, t0);
+  assert.equal(r1.kind, 'emit'); // first mismatch → NACK(epoch)
+  const r2 = await s.ingress(encodeDataFrameFlat(nobleRand(8), 0, nobleRand(12), nobleRand(64)), t0 + 10);
+  assert.equal(r2.kind, 'drop'); // inside cooldown → silent
+  assert.equal((r2 as { reason: string }).reason, 'nack-cooldown');
+  const r3 = await s.ingress(encodeDataFrameFlat(nobleRand(8), 0, nobleRand(12), nobleRand(64)), t0 + 1_001);
+  assert.equal(r3.kind, 'emit'); // cooldown elapsed → NACK again
 });
