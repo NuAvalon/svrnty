@@ -215,6 +215,29 @@ test('T1 a put that THROWS inside a sealed write reaches the caller as that erro
   assert.ok(!(await all<{ fingerprint: string }>('keys')).some((r) => r.fingerprint === fp), 'no key record');
 });
 
+test('T1b the same through an add: an add that THROWS inside a sealed write reaches the caller as that error, and nothing is written', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { add: (...a: unknown[]) => unknown } } }).IDBObjectStore.prototype;
+  const real = proto.add;
+  proto.add = function (this: { name: string }, ...args: unknown[]) {
+    if (this.name === 'settings') throw new Error('injected: add on settings');
+    return real.apply(this, args);
+  };
+  const o = owner();
+  try {
+    await assert.rejects(store.ensureBeaconKeyRecord(o), /injected: add on settings/);
+  } finally { proto.add = real; }
+  assert.equal((await settings()).filter((r) => r.key.includes(o)).length, 0, 'no row for this owner');
+});
+
+test('T2 no snapshot, no write: a sealed-store commit that carries NO snapshot (a claim row this module did not seal) is refused as locked and writes nothing', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const o = owner();
+  const key = `gc:${o}:forged`;
+  await assert.rejects(store.gateClaimDeps(o).rows.add(key, { key, value: 'not-sealed-here' }, null as never), (e: unknown) => isLocked(e));
+  assert.equal((await settings()).filter((r) => r.key === key).length, 0, 'no row was written');
+});
+
 // ── no snapshot, no write; the epoch is never read from the database to build a snapshot; one snapshot per operation ───────────
 /** The function bodies of the file, by name, as source slices (comments already removed). */
 function functionsOf(source: string): Map<string, string> {
@@ -261,6 +284,14 @@ test('P4 pin (one snapshot per operation, and no seal with the raw session key):
   const FACTORIES = ['gateClaimRows', 'gateClaimSalt'];
   assert.deepEqual(calls.filter(([name, c]) => c > 1 && !FACTORIES.includes(name)).map(([name]) => name), [], 'no function takes a second snapshot mid-operation');
   assert.deepEqual(calls.filter(([name, c]) => c > 1 && FACTORIES.includes(name)).map(([name]) => name).sort(), FACTORIES, 'and the two named factories are the only ones with one snapshot per method');
+});
+
+test('P6 pin (a thrown write is not lost): every guarded primitive\'s abort handler rejects with the error its write threw, before the transaction\'s own error', () => {
+  const s = code(STORE);
+  const lines = s.split('\n').filter((l) => l.includes('state.moved') && l.includes('new KeyEpochMoved()'));
+  assert.equal(lines.length, 6, 'the six guarded primitives: put, put-if-absent, add, delete, put-many, range delete');
+  assert.ok(lines.every((l) => l.includes('state.thrown ??')), 'each abort handler names state.thrown');
+  assert.ok(/try \{ write\(\); \} catch \(e\) \{ state\.thrown = e; tx\.abort\(\); \}/.test(functionsOf(s).get('guarded') ?? ''), 'guarded keeps the error its write threw and aborts');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {
