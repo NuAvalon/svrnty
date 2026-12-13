@@ -55,3 +55,30 @@ test('GW5 the port builder takes the gate as a REQUIRED parameter and refuses a 
   assert.match(t, /typeof gate !== 'function'\) throw/);
   assert.match(text('lib/identity/client-store.ts'), /export function createBeaconConfirmedPort\(ownerFingerprint: string, gate: /);
 });
+
+/** the top-level arguments of every call of `name(` in a text (balanced brackets, strings and template literals skipped crudely: enough for these call sites) */
+function callArgCounts(src: string, name: string): number[] {
+  const out: number[] = [];
+  let i = 0;
+  while ((i = src.indexOf(name + '(', i)) >= 0) {
+    let k = i + name.length + 1, depth = 1, args = 0, seen = false;
+    for (; k < src.length && depth > 0; k++) {
+      const c = src[k];
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') { depth--; if (depth === 0) break; }
+      else if (c === ',' && depth === 1) { args++; seen = false; continue; }
+      if (!/\s/.test(c)) seen = true;
+    }
+    out.push(seen ? args + 1 : args);
+    i = k;
+  }
+  return out;
+}
+
+test('GW6 no non-test caller reaches the test seam: every createGatedBeaconConfirmedPort call has at most two arguments (the owner and the reporter), so the readers and the base port cannot be swapped in production; the guard FIRES on a planted three-argument call', () => {
+  assert.deepEqual(callArgCounts("x = createGatedBeaconConfirmedPort(owner, (w, e) => log(w, e), { basePort });", 'createGatedBeaconConfirmedPort'), [3]);
+  assert.deepEqual(callArgCounts("x = createGatedBeaconConfirmedPort(owner);", 'createGatedBeaconConfirmedPort'), [1]);
+  const calls = SRC.filter((f) => rel(f.path) !== 'lib/trust/beacon-pair-gate-real.ts').flatMap((f) => callArgCounts(codeOnly(f.text), 'createGatedBeaconConfirmedPort').map((n) => [rel(f.path), n] as const));
+  assert.ok(calls.length >= 1, 'CONTROL: the real caller was found, so the check is not vacuous');
+  assert.deepEqual(calls.filter(([, n]) => n > 2), [], 'no production call passes a third argument');
+});
