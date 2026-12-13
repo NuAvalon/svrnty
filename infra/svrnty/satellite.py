@@ -733,6 +733,10 @@ def now_iso() -> str:
 
 
 def audit(db: sqlite3.Connection, event: str, fingerprint: str = None, details: str = None):
+    """Append one audit_log row. Rows are never deleted, so `details` must NEVER name another party (no other fingerprint,
+    not even a prefix) and never carry an id that joins to a row that does (message, handshake, PSI session, group). The
+    owner's own fingerprint goes in `fingerprint`; the event name and the time are the fact; pure counts may go in details.
+    test_audit_no_counterpart.py enforces this on every call site (#1178)."""
     db.execute(
         "INSERT INTO audit_log (event, fingerprint, details, timestamp) VALUES (?, ?, ?, ?)",
         (event, fingerprint, details, now_iso())
@@ -1874,7 +1878,7 @@ async def add_allowed_sender(owner_fingerprint: str, req: AllowedSenderRequest):
             db.commit()
             return {"status": "already_allowed", "sender_fingerprint": req.sender_fingerprint}
 
-        audit(db, "allowed_added", owner_fingerprint, f"sender={req.sender_fingerprint[:16]}...")
+        audit(db, "allowed_added", owner_fingerprint)   # #1178: never who (the audit log is kept forever)
 
         # Check for mutual add — if the other person already added us, notify both
         mutual = db.execute(
@@ -1904,7 +1908,7 @@ async def add_allowed_sender(owner_fingerprint: str, req: AllowedSenderRequest):
                     "INSERT INTO messages (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
                     (recipient, "satellite:system", notification, now)
                 )
-            audit(db, "mutual_contact", owner_fingerprint, f"mutual with {req.sender_fingerprint[:16]}...")
+            audit(db, "mutual_contact", owner_fingerprint)   # #1178: never who
 
         db.commit()
         return {
@@ -1948,7 +1952,7 @@ async def remove_allowed_sender(
             db.commit()
             raise HTTPException(status_code=404, detail="Sender not in allowed list")
 
-        audit(db, "allowed_removed", owner_fingerprint, f"sender={sender_fingerprint[:16]}...")
+        audit(db, "allowed_removed", owner_fingerprint)   # #1178: a Block or removal must not leave a line naming the person
         db.commit()
         return {"status": "removed", "sender_fingerprint": sender_fingerprint}
     finally:
@@ -2272,7 +2276,7 @@ async def send_message(req: SendMessageRequest):
         # Encryption enforcement — reject plaintext
         plaintext_err = reject_plaintext(req.encrypted_blob)
         if plaintext_err:
-            audit(db, "plaintext_rejected", req.recipient, f"from={req.sender_fingerprint}")
+            audit(db, "plaintext_rejected", req.recipient)   # #1178: never the sender
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
@@ -2289,7 +2293,7 @@ async def send_message(req: SendMessageRequest):
             (req.recipient, req.sender_fingerprint, req.encrypted_blob, now_iso())
         )
         msg_id = cursor.lastrowid
-        audit(db, "message_queued", req.recipient, f"from={req.sender_fingerprint}, id={msg_id}")
+        audit(db, "message_queued", req.recipient)   # #1178: no sender, no message id (a join key to who sent it)
         db.commit()
 
         return {"status": "queued", "message_id": msg_id, "pending": pending + 1}
@@ -2606,7 +2610,7 @@ async def initiate_handshake(req: HandshakeInitRequest):
             (req.initiator_fingerprint, req.target_fingerprint, messages, now_iso(), now_iso())
         )
         handshake_id = cursor.lastrowid
-        audit(db, "handshake_initiated", req.initiator_fingerprint, f"target={req.target_fingerprint},id={handshake_id}")
+        audit(db, "handshake_initiated", req.initiator_fingerprint)   # #1178: no target, no handshake id (handshakes rows are kept)
         db.commit()
         return {"status": "hello_sent", "handshake_id": handshake_id}
     finally:
@@ -2683,7 +2687,7 @@ async def respond_to_handshake(req: HandshakeRespondRequest):
             "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
             (next_state, json.dumps(messages), now_iso(), req.handshake_id)
         )
-        audit(db, f"handshake_{step.lower()}", req.responder_fingerprint, f"id={req.handshake_id}")
+        audit(db, f"handshake_{step.lower()}", req.responder_fingerprint)   # #1178: no handshake id
         db.commit()
 
         return {"status": next_state, "handshake_id": req.handshake_id, "step": step}
@@ -2753,7 +2757,7 @@ async def block_identity(req: BlockRequest):
         except sqlite3.IntegrityError:
             return {"status": "already_blocked"}
 
-        audit(db, "block", req.blocker_fingerprint, f"blocked={req.blocked_fingerprint[:16]}...")
+        audit(db, "block", req.blocker_fingerprint)   # #1178: never who was blocked
         db.commit()
 
         return {"status": "blocked", "message": "Identity blocked. They will not be notified."}
@@ -2777,7 +2781,7 @@ async def unblock_identity(req: BlockRequest):
         if result.rowcount == 0:
             raise HTTPException(status_code=404, detail="No block found")
 
-        audit(db, "unblock", req.blocker_fingerprint, f"unblocked={req.blocked_fingerprint[:16]}...")
+        audit(db, "unblock", req.blocker_fingerprint)   # #1178: never who
         db.commit()
 
         return {"status": "unblocked"}
@@ -2959,8 +2963,7 @@ async def store_contact_card(req: ContactCardStoreRequest):
             (req.recipient_fingerprint, "satellite:contact", notification, now)
         )
 
-        audit(db, "contact_card_stored", req.owner_fingerprint,
-              f"recipient={req.recipient_fingerprint[:16]}...")
+        audit(db, "contact_card_stored", req.owner_fingerprint)   # #1178: never the recipient
         db.commit()
 
         return {"status": "stored", "updated_at": now}
@@ -3013,8 +3016,7 @@ async def revoke_contact_card(owner_fingerprint: str, recipient_fingerprint: str
         if result.rowcount == 0:
             raise HTTPException(status_code=404, detail="Contact card not found")
 
-        audit(db, "contact_card_revoked", owner_fingerprint,
-              f"recipient={recipient_fingerprint[:16]}...")
+        audit(db, "contact_card_revoked", owner_fingerprint)   # #1178: never the recipient
         db.commit()
 
         return {"status": "revoked"}
@@ -3359,7 +3361,7 @@ async def create_group(req: CreateGroupRequest):
                 (group_id, fp, json.dumps(req.encrypted_keys[fp]), now_iso())
             )
 
-        audit(db, "group_created", req.creator_fingerprint, f"group={group_id},members={len(all_members)}")
+        audit(db, "group_created", req.creator_fingerprint, f"members={len(all_members)}")   # #1178: a count, no group id
         db.commit()
         return {"status": "created", "group_id": group_id, "members": len(all_members)}
     finally:
@@ -3391,7 +3393,7 @@ async def send_group_message(group_id: str, req: GroupSendRequest):
         # Encryption enforcement
         plaintext_err = reject_plaintext(req.encrypted_blob)
         if plaintext_err:
-            audit(db, "group_plaintext_rejected", req.sender_fingerprint, f"group={group_id}")
+            audit(db, "group_plaintext_rejected", req.sender_fingerprint)   # #1178: no group id
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
@@ -3405,7 +3407,7 @@ async def send_group_message(group_id: str, req: GroupSendRequest):
             "INSERT INTO group_messages (group_id, sender, encrypted_blob, thread_id, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (group_id, req.sender_fingerprint, req.encrypted_blob, req.thread_id, next_seq, now_iso())
         )
-        audit(db, "group_message", req.sender_fingerprint, f"group={group_id},seq={next_seq}")
+        audit(db, "group_message", req.sender_fingerprint, f"seq={next_seq}")   # #1178: no group id
         db.commit()
         return {"status": "sent", "group_id": group_id, "sequence": next_seq}
     finally:
@@ -3799,7 +3801,7 @@ async def psi_initiate(body: dict):
             (req.responder_fingerprint, "satellite:psi", notification, now_iso())
         )
         audit(db, "psi_initiated", req.initiator_fingerprint,
-              f"session={session_id},responder={req.responder_fingerprint[:16]}...,set_size={len(req.blinded_set)}")
+              f"set_size={len(req.blinded_set)}")   # #1178: no responder, no session id
         db.commit()
         return {
             "status": "pending",
@@ -3959,7 +3961,7 @@ async def psi_respond(session_id: str, body: dict):
         )
 
         audit(db, "psi_responded", req.responder_fingerprint,
-              f"session={session_id},set_size={len(req.blinded_set)}")
+              f"set_size={len(req.blinded_set)}")   # #1178: no session id
         db.commit()
 
         return {
@@ -4018,7 +4020,7 @@ async def psi_get_result(
             "UPDATE psi_sessions SET status = 'complete' WHERE session_id = ?",
             (session_id,)
         )
-        audit(db, "psi_completed", fingerprint, f"session={session_id}")
+        audit(db, "psi_completed", fingerprint)   # #1178: no session id
         db.commit()
 
         return sealed
@@ -4052,7 +4054,7 @@ async def psi_cancel(
             (session_id, fingerprint, fingerprint)
         ).rowcount
         if deleted:
-            audit(db, "psi_cancelled", fingerprint, f"session={session_id}")
+            audit(db, "psi_cancelled", fingerprint)   # #1178: no session id
         else:
             _psi_sinkhole_touch(db)
         db.commit()
