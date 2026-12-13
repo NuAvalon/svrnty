@@ -19,7 +19,7 @@ import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Eye, EyeOff, Lock, RefreshCw } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
-import { verifyUnlockPassphrase } from './verifyUnlock';
+import { verifyUnlockPassphrase, exportUnlockErrorLine } from './verifyUnlock';
 
 export interface ExportAuthGateProps {
   open: boolean;
@@ -69,11 +69,7 @@ export function ExportAuthGate({
         onAuthenticated();
         return;
       }
-      setError(
-        result === 'no-keys'
-          ? 'Could not decrypt keys with that passphrase.'
-          : 'Incorrect unlock passphrase. Your session was locked for safety — unlock again to continue.',
-      );
+      setError(exportUnlockErrorLine(result));
       onSessionLocked?.();
     } catch {
       setError('Could not verify unlock passphrase.');
