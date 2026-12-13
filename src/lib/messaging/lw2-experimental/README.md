@@ -59,3 +59,27 @@ mesh-layer rotating aliases (A1) are the mesh spec's revision, not this module's
 Conformance: **15/15** vectors pass (V1–V10 amended + V11–V15 new).
 Bench after amendment: DATA overhead **42B** (was 50B CBOR), steady-state
 ~**268×** smaller than legacy v0.
+
+## Flint v1 review fixes (2026-12-13, R-series)
+
+Flint's review of the resync machine (@5b0ffed7, carried by athena 17:41Z)
+produced 8 findings; the v1 fixes landed here the same day:
+
+| Finding | Fix | Vector |
+|---|---|---|
+| **R2** rollback+replay — older epoch re-accepted, recvN resets | monotone per-creator counter sealed in inner field 14; seen-set of past epoch ids; older/seen → drop | V16 |
+| **R8** resend never works — rebuilt material fails id recompute | verbatim resend of the original wire bytes | V17 |
+| **R9** NACK names wrong epoch + staleness check kills recovery | resend is always the CURRENT epoch; unmatched airtag carried in NACK field 12 for diagnostics | V17 |
+| **R4** type confusion — epoch ct rewraps as DATA n=0 | control frames open under a separate `'ctrl'` key label + structured AAD (type ‖ epoch_id) — distinct key AND distinct AAD | V19 |
+| **R11** rebind — any valid card replaces peerCard | peer fp pinned at construction or first bind; foreign-fp card dropped even with valid sigs | V18 |
+| **R1** shared send/recv counter | independent `sendN`/`lastN`; receiving high-n no longer moves sends nor widens the skip cap | V20 |
+| **R3** glare — concurrent rotation diverges | deterministic tie-break: lower-fp epoch wins while fresh (<ΔT), higher-fp always yields | V21 |
+| **R7** unauthenticated control | partially mitigated by C3 rate-limiting (landed earlier same day); durable fix = AEAD'd control under epoch keys — spec-v2, open | — |
+
+One implementation lesson honestly recorded: inner field 15 (seconds since
+epoch, informational) initially carried raw `Date.now()` ms — u32 overflow in
+the CBOR subset, caught instantly by the conformance harness (13/15 red).
+Seconds-precision fixed it; the harness proving its worth on the very pass
+that extended it.
+
+Conformance: **21/21** (V1–V10 amended, V11–V15 C-series, V16–V21 R-series).
