@@ -177,7 +177,7 @@ export interface BeaconClientDeps {
    * Told when the hold or the self-heal meets one of the language's own bug errors (TypeError, ReferenceError, SyntaxError, RangeError). Never needed for safety: the
    * pair stays held either way. A store or IO failure is none of these and stays the heal's to retry quietly. This module prints nothing itself.
    */
-  onUnexpected?: (where: 'hold' | 'self-heal', err: unknown) => void;
+  onUnexpected?: (where: 'hold' | 'self-heal' | 'renew-drain', err: unknown) => void;
 }
 
 // ---- typed results: the ONLY shapes that cross the wire boundary ----
@@ -420,7 +420,7 @@ export function createBeaconClient(deps: BeaconClientDeps): BeaconClient {
    * match the row's epoch (relayDead), so a relay that never answers holds for about a week plus the margin at most.
    */
   /** #956 S1b: a bug error is REPORTED, never swallowed (a bare catch once turned a ReferenceError into a silent no-op heal). Reporting itself can never throw into the caller. */
-  const reportUnexpected = (where: 'hold' | 'self-heal', e: unknown): void => {
+  const reportUnexpected = (where: 'hold' | 'self-heal' | 'renew-drain', e: unknown): void => {
     if (!isBugError(e)) return;
     try { deps.onUnexpected?.(where, e); } catch { /* a reporter that throws changes nothing */ }
   };
@@ -924,7 +924,13 @@ export function createBeaconClient(deps: BeaconClientDeps): BeaconClient {
 
     /** the scheduled action (v1 s3.4 + v2 L3): owed deposits, then poll, then the withdraw queue. */
     async renew(pairId) {
-      if (!(await deps.confirmed.isConfirmed(pairId))) return;
+      // The gate is read ONCE, outside any catch: a port that throws rejects renew, it never reads as NO. For a pair it answers NO for, ONLY the withdraw side runs: the drain (it repairs a
+      // half-done Remove, retires queued withdraws and closes epochs the relay can no longer match; its only network traffic is the withdraws and their nonces), then renew returns: no deposit,
+      // no poll, no re-tap, no proof. A pair that lost its confirmation must still have its old rows withdrawn, but must leak no new activity while they drain.
+      if (!(await deps.confirmed.isConfirmed(pairId))) {
+        try { await this.drainPendingWithdraws(); } catch (e) { reportUnexpected('renew-drain', e); }
+        return;
+      }
       if (await removed(pairId)) {
         // L6c: a half-done Remove (local latch set, intent still true) is repaired here too —
         // same commit, then the normal drain retires the queue. Remote 'removed' never triggers.
@@ -986,7 +992,8 @@ export function createBeaconClient(deps: BeaconClientDeps): BeaconClient {
       for (const stored of await deps.store.pairs()) {
         // L6c: repair a half-done Remove before touching the pair's queue — same single commit,
         // then THIS drain retires the entries it queued.
-        if (await repairHalfDoneRemove(stored.pairId)) { /* committed inside repair; rec reload below */ }
+        // a repair that fails must not stop the drain for the other pairs (or for this pair's own queue): it is reported, and a later drain repairs it
+        try { await repairHalfDoneRemove(stored.pairId); /* committed inside repair; rec reload below */ } catch (e) { reportUnexpected('self-heal', e); }
         try { await queueStaleRows(stored.pairId); } catch (e) { reportUnexpected('self-heal', e); /* a failed self-heal must not stop the drain: it runs again next tick */ }
         const rec = (await deps.store.get(stored.pairId)) ?? stored;      // refresh after a repair
         let dirty = false;
