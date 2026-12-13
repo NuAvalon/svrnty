@@ -16,6 +16,7 @@ import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
 import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { KEY_EPOCH_UNREADABLE_COPY } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
@@ -90,6 +91,38 @@ let _contactKeys: ContactCryptoKeys | null = null;
 // each owner's OWN index key (deriveOwnerIndexKey), derived from _contactKeys when first needed and cleared with it. Used only for an owner
 // whose marker (index_v2:<owner>) is written; before that the owner's rows stay on the shared _contactKeys.indexKey (see indexKeyFor).
 let _ownerIndexKeys = new Map<string, Promise<CryptoKey>>();
+
+// ── the device's key epoch ─────────────────────────────────────────────────────────────────────────────────────────────────────
+// The settings row `key_epoch` is read ONCE, at unlock, and kept exactly as read: null = the row is absent (epoch 0, every device today), an object = the row. Every write
+// of this context to the svrnty database puts that row in its compare set (rwTx / sealedCommit), so a write sealed under keys that a re-key has since replaced can never
+// commit. undefined = never read = locked: it is NEVER taken for "absent". Nothing in this file writes the row.
+let _keyEpochRow = undefined as StoredRow | undefined;
+const KEY_EPOCH_KEY = 'key_epoch';
+
+/** The device's key_epoch row is present but is not exactly {key:'key_epoch', value: n}, n a safe integer >= 1. The unlock refuses; the message is the neutral lock-screen line. */
+export class KeyEpochUnreadable extends Error {
+  readonly code = 'key-epoch-unreadable' as const;
+  constructor() { super(KEY_EPOCH_UNREADABLE_COPY); this.name = 'KeyEpochUnreadable'; }
+}
+/** The device's key epoch changed since this context unlocked, so this context's keys are stale. Nothing was written, and retrying in the same context cannot help. */
+export class KeyEpochMoved extends Error {
+  readonly code = 'key-epoch-moved' as const;
+  constructor() { super('the device key epoch changed since this session unlocked; nothing was written'); this.name = 'KeyEpochMoved'; }
+}
+
+function parseKeyEpochRow(row: Record<string, unknown> | undefined | null): StoredRow {
+  if (row === undefined || row === null) return null;
+  const keys = Object.keys(row);
+  const v = row.value;
+  if (keys.length === 2 && row.key === KEY_EPOCH_KEY && typeof v === 'number' && Number.isSafeInteger(v) && v >= 1) return row as StoredRow;
+  throw new KeyEpochUnreadable();
+}
+
+/** The compare-set entry for this context's epoch. An epoch that was never read (a locked context) THROWS; it is never treated as "absent". */
+function epochExpect(): Expect {
+  if (_keyEpochRow === undefined) throw new Error('Session locked — call initSessionKey() first');
+  return { store: 'settings', key: KEY_EPOCH_KEY, expected: _keyEpochRow };
+}
 
 // ── session-lock hooks (P1#1 cross-identity notes-leak fix, Flint co-verify #169668) ─────────
 // Session-scoped keys held OUTSIDE this module — notably the notes store's passphrase-derived
@@ -229,15 +262,26 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   _ownerIndexKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
+  // The device key epoch, read in the same step as the salt and BEFORE anything is written: a row that is not exactly what a re-key writes refuses the unlock (and leaves
+  // this context locked), so the first-unlock salt below is never created on a device whose epoch row cannot be used.
+  let epochRow: StoredRow;
+  try {
+    epochRow = parseKeyEpochRow(await txGet<Record<string, unknown>>('settings', KEY_EPOCH_KEY));
+  } catch (e) {
+    lockSession();
+    console.error('[key-epoch] the device key_epoch row is not usable; the unlock was refused and nothing was changed');
+    throw e;
+  }
   let salt: Uint8Array;
   if (setting?.value) {
     salt = fromBase64(setting.value);
   } else {
     salt = new Uint8Array(32);
     crypto.getRandomValues(salt);
-    await txPut('settings', { key: 'key_encryption_salt', value: toBase64(salt) });
+    await txPut('settings', { key: 'key_encryption_salt', value: toBase64(salt) }, { plain: true });
   }
   _sessionKey = await deriveSessionKey(passphrase, salt);
+  _keyEpochRow = epochRow; // the same synchronous step as _sessionKey: a context never holds keys without the epoch they were derived under
   _sessionSalt = salt;
   // enc-b: derive the two HMAC subkeys {index, manifest} from the passphrase via the salt-(b)
   // HMAC-master. Contact-record AES reuses _sessionKey (◆5701) — no separate AES key derived here.
@@ -323,6 +367,7 @@ export function isSessionUnlocked(): boolean {
 /** Lock the session — clear the key from memory. */
 export function lockSession(): void {
   _sessionKey = null;
+  _keyEpochRow = undefined;
   _sessionSalt = null;
   _contactKeys = null;
   _ownerIndexKeys = new Map();
@@ -562,63 +607,101 @@ async function txGet<T>(storeName: string, key: string): Promise<T | null> {
   });
 }
 
-async function txPut<T>(storeName: string, value: T): Promise<void> {
+/** The ONE place a readwrite transaction on the svrnty database is opened. */
+function rwTx(db: IDBDatabase, stores: string | string[]): IDBTransaction {
+  return db.transaction(stores, 'readwrite');
+}
+
+type PlainOpt = { plain?: true };
+const storesOf = (names: string[], opts: PlainOpt): string[] => (opts.plain ? [...new Set(names)] : [...new Set([...names, 'settings'])]);
+
+/**
+ * Inside a readwrite transaction that also spans `settings`: read the key_epoch row, compare it with the one this context holds, and run `write` only if they are the same.
+ * A moved epoch aborts the transaction (state.moved tells the abort handler to reject with KeyEpochMoved). A write that opts out (`plain`) runs at once: only the
+ * device salt, the identities, the held-shards store, the active-identity pointer and a few plaintext flags and counters opt out.
+ */
+function guarded(tx: IDBTransaction, opts: PlainOpt, state: { moved: boolean }, write: () => void): void {
+  if (opts.plain) { write(); return; }
+  const want = epochExpect().expected;
+  const req = tx.objectStore('settings').get(KEY_EPOCH_KEY);
+  req.onsuccess = () => {
+    if (sameStoredRow((req.result ?? null) as StoredRow, want)) write();
+    else { state.moved = true; tx.abort(); }
+  };
+}
+
+async function txPut<T>(storeName: string, value: T, opts: PlainOpt = {}): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    store.put(value);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
+    const state = { moved: false };
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => { tx.objectStore(storeName).put(value); });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
 /** Put `value` under `key` ONLY IF no row exists, in one readwrite transaction (no await between the get and the put). Returns whether it wrote. */
-async function txPutIfAbsent(storeName: string, key: string, value: unknown): Promise<boolean> {
+async function txPutIfAbsent(storeName: string, key: string, value: unknown, opts: PlainOpt = {}): Promise<boolean> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const os = tx.objectStore(storeName);
+    const state = { moved: false };
     let wrote = false;
-    const existing = os.get(key);
-    existing.onsuccess = () => {
-      if (existing.result === undefined) {
-        os.put(value);
-        wrote = true;
-      }
-    };
-    tx.oncomplete = () => resolve(wrote);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(wrote); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => {
+        const os = tx.objectStore(storeName);
+        const existing = os.get(key);
+        existing.onsuccess = () => {
+          if (existing.result === undefined) {
+            os.put(value);
+            wrote = true;
+          }
+        };
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
 /** Atomic create-if-absent: a single readwrite transaction whose `add` fails with ConstraintError if the key exists. Resolves 'exists' for that case
  * (never overwrites), rejects on any other failure. Two tabs racing to create the same record: exactly one 'added'. */
-async function txAdd<T>(storeName: string, value: T): Promise<'added' | 'exists'> {
+async function txAdd<T>(storeName: string, value: T, opts: PlainOpt = {}): Promise<'added' | 'exists'> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
+    const state = { moved: false };
     let exists = false;
-    const req = store.add(value);
-    req.onerror = (ev) => {
-      if (req.error && req.error.name === 'ConstraintError') { exists = true; ev.preventDefault(); ev.stopPropagation(); }
-    };
-    tx.oncomplete = () => { db.close(); resolve(exists ? 'exists' : 'added'); };
-    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(exists ? 'exists' : 'added'); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => {
+        const req = tx.objectStore(storeName).add(value);
+        req.onerror = (ev) => {
+          if (req.error && req.error.name === 'ConstraintError') { exists = true; ev.preventDefault(); ev.stopPropagation(); }
+        };
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
-async function txDelete(storeName: string, key: string): Promise<void> {
+async function txDelete(storeName: string, key: string, opts: PlainOpt = {}): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    store.delete(key);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
+    const state = { moved: false };
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => { tx.objectStore(storeName).delete(key); });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
@@ -654,20 +737,25 @@ async function txGetByIndex<T>(storeName: string, indexName: string, key: string
 // calling this; the body here does synchronous puts/deletes only, never an awaited non-IDB op mid-tx.
 type TxOp = { store: string; value: unknown } | { store: string; delete: string };
 
-async function txPutMany(ops: TxOp[]): Promise<void> {
+async function txPutMany(ops: TxOp[], opts: PlainOpt = {}): Promise<void> {
   const db = await openDB();
-  const stores = [...new Set(ops.map((o) => o.store))];
+  const stores = storesOf(ops.map((o) => o.store), opts);
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, 'readwrite');
+    const state = { moved: false };
     let firstError: unknown = null;
-    for (const op of ops) {
-      const store = tx.objectStore(op.store);
-      const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
-      req.onerror = () => { firstError = firstError ?? req.error; }; // capture the FIRST error (e.g. ConstraintError) before the abort; later requests report AbortError
-    }
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onabort = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction aborted')); };
-    tx.onerror = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction error')); };
+    try {
+      const tx = rwTx(db, stores);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : firstError ?? tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction error')); };
+      guarded(tx, opts, state, () => {
+        for (const op of ops) {
+          const store = tx.objectStore(op.store);
+          const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
+          req.onerror = () => { firstError = firstError ?? req.error; }; // capture the FIRST error (e.g. ConstraintError) before the abort; later requests report AbortError
+        }
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
@@ -681,7 +769,7 @@ export async function storeIdentity(fingerprint: string, data: any): Promise<voi
     fingerprint,
     data,
     created_at: data.created_at || existing?.created_at || new Date().toISOString(),
-  });
+  }, { plain: true });
   // S22: an identity first stored on this device while unlocked is BORN on its own index key: the same all-or-nothing move as at unlock, over
   // an owner that holds no rows yet (its key-set compare still aborts if any row appeared). Best effort and not counted; a miss is moved at the next unlock.
   if (isNew && _contactKeys) await migrateIndexKeysForOwner(fingerprint, { count: false }).catch(() => undefined);
@@ -706,7 +794,7 @@ export async function setActiveFingerprint(fingerprint: string): Promise<void> {
   // key and reads A's plaintext. This is the TRUE switch chokepoint (lockSession alone misses restore + import).
   fireSessionLockHooks();
   const epoch = _notifyEpoch;
-  await txPut('settings', { key: 'active_fingerprint', value: fingerprint });
+  await txPut('settings', { key: 'active_fingerprint', value: fingerprint }, { plain: true });
   // A switch while unlocked has no unlock of its own: the new owner's holders load now, but only if no later lock or switch came in while this one was writing.
   // Locked: nothing to load, the next unlock does it.
   if (_sessionKey && epoch === _notifyEpoch) fireSessionUnlockHooks(fingerprint);
@@ -831,7 +919,7 @@ export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
     },
     commit: async (token, value) => {
       const payload = await deps.seal(value);
-      return commitIfUnchanged(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }]);
+      return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }]);
     },
   });
 }
@@ -1165,7 +1253,7 @@ export async function readDeliveryDefaultMigrating(ownerFingerprint: string): Pr
     // A restore path that could not seal a marker (no session yet) left the plaintext flag: that identity was restored here, so its choice is unknown.
     const restored = await txGet<{ key: string; value: string }>('settings', deliveryRestoredFlagKey(ownerFingerprint));
     await writeDeliveryDefaultIfAbsent(ownerFingerprint, restored ? { v: 1, value: 'unknown' } : { v: 1, value: 'on', notice_pending: true });
-    if (restored) await txDelete('settings', deliveryRestoredFlagKey(ownerFingerprint)).catch(() => {});
+    if (restored) await txDelete('settings', deliveryRestoredFlagKey(ownerFingerprint), { plain: true }).catch(() => {});
   } catch {
     return { state: 'unreadable' };
   }
@@ -1181,7 +1269,7 @@ function deliveryRestoredFlagKey(ownerFingerprint: string): string {
  * secret in it). The first send's migration reads it and records 'unknown' instead of 'on'. Never throws on a locked session.
  */
 export async function markDeliveryRestored(ownerFingerprint: string): Promise<void> {
-  await txPut('settings', { key: deliveryRestoredFlagKey(ownerFingerprint), value: '1' });
+  await txPut('settings', { key: deliveryRestoredFlagKey(ownerFingerprint), value: '1' }, { plain: true });
 }
 
 /** A restore's marker: the choice is not known on this device, so the owner is asked once and nothing is sent until they answer. */
@@ -1326,7 +1414,7 @@ export async function updateBeaconSeeds(ownerFingerprint: string, mutate: (cur: 
     const next = mutate({ ...cur });
     if (!isBeaconSeeds(next)) throw new Error('refusing to store a malformed beacon seed map');
     const payload = await encryptContactRecord(_sessionKey, BEACON_SEEDS_RECORD_ID, ownerFingerprint, next);
-    const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row ?? null }], [{ store: 'settings', value: { key, value: payload } }]);
+    const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row ?? null }], [{ store: 'settings', value: { key, value: payload } }]);
     if (won) return next;
   }
   throw new Error('beacon seeds: could not commit the update');
@@ -1381,7 +1469,7 @@ async function updateBeaconConfirmed(ownerFingerprint: string, mutate: (cur: Bea
     const next = mutate({ ...cur });
     if (!isBeaconConfirmed(next)) throw new Error('refusing to store a malformed confirmed map');
     const payload = await encryptContactRecord(_sessionKey, BEACON_CONFIRMED_RECORD_ID, ownerFingerprint, next);
-    const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row ?? null }, ...(await bound())], [{ store: 'settings', value: { key, value: payload } }]);
+    const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row ?? null }, ...(await bound())], [{ store: 'settings', value: { key, value: payload } }]);
     if (won) return next;
   }
   throw new Error('beacon confirmed: could not commit the update');
@@ -2146,7 +2234,7 @@ async function resetUnreadablePairKeys(ownerFingerprint: string): Promise<'reset
   const held = await decodeSealed(row, ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
   if (held.state !== 'unreadable') return 'not-unreadable';
   if (!_sessionKey) throw new Error('Session locked — refusing to reset the pair keys (fail-closed)');
-  const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
+  const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
   return won ? 'reset' : 'raced';
 }
 
@@ -2267,7 +2355,7 @@ async function resetUnreadableTrustGrants(ownerFingerprint: string): Promise<'re
   const held = await decodeSealed(row, ownerFingerprint, TRUST_GRANTS_RECORD_ID, parseTrustGrants);
   if (held.state !== 'unreadable') return 'not-unreadable';
   if (!_sessionKey) throw new Error('Session locked — refusing to reset the trust grants (fail-closed)');
-  const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
+  const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
   return won ? 'reset' : 'raced';
 }
 
@@ -2450,7 +2538,7 @@ export async function resetTrustLineTables(ownerFingerprint: string, currentRoll
   const marker = await readResetMarker(ownerFingerprint);
   // A malformed marker is loud, and a reset must not quiet it: it becomes two resets at this roll, loud for the next 2 rolls.
   const resets = marker.rolls === null ? [currentRoll, currentRoll] : [...marker.rolls, currentRoll].slice(-2);
-  const won = await commitIfUnchanged(
+  const won = await sealedCommit(
     await openDB(),
     [{ store: 'settings', key, expected: row as StoredRow }, { store: 'settings', key: trustLineResetsSettingKey(ownerFingerprint), expected: marker.row as StoredRow }],
     [{ store: 'settings', delete: key }, { store: 'settings', value: { key: trustLineResetsSettingKey(ownerFingerprint), value: { resets } } }],
@@ -3017,7 +3105,7 @@ export async function storeHeldShard(
     holder_fingerprint: holderFingerprint,
     received_at: new Date().toISOString(),
   };
-  await txPut('held_shards', record);
+  await txPut('held_shards', record, { plain: true });
   return record;
 }
 
@@ -3161,7 +3249,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
       const stored = await buildStoredContact(record); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
-      return commitIfUnchanged(
+      return sealedCommit(
         await openDB(),
         [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...stored.expects],
         [{ store: 'contacts', value: stored.row }, addManifestOp],
@@ -3256,7 +3344,7 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
 export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
   const stores = [...new Set([...expects.map((e) => e.store), ...ops.map((o) => o.store)])];
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, 'readwrite');
+    const tx = rwTx(db, stores);
     let firstError: unknown = null;
     let conflict = false;
     let waiting = expects.length;
@@ -3288,6 +3376,27 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
   });
 }
 
+/**
+ * Every compare-and-commit this context makes goes through one of these two. sealedCommit puts the device key epoch (as this context read it at unlock) in the compare
+ * set, so a write sealed under keys that a re-key has since replaced cannot commit. A lost compare is then asked WHY: if the epoch moved, this whole context is stale and
+ * the answer is a typed refusal that retrying cannot fix (KeyEpochMoved), never an ordinary lost race. plainCommit is the deliberate exception: a plaintext counter that
+ * holds no sealed data.
+ */
+async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+  const epoch = epochExpect();
+  if (await commitIfUnchanged(db, [...expects, epoch], ops)) return true;
+  await throwIfEpochMoved(epoch);
+  return false;
+}
+/** After a lost compare: if the device epoch is no longer the one this context holds, the whole context is stale (a typed refusal, not a lost race to retry). */
+async function throwIfEpochMoved(epoch: Expect): Promise<void> {
+  const now = (await txGet<Record<string, unknown>>('settings', KEY_EPOCH_KEY)) ?? null;
+  if (!sameStoredRow(now as StoredRow, epoch.expected)) throw new KeyEpochMoved();
+}
+function plainCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+  return commitIfUnchanged(db, expects, ops);
+}
+
 const contactCasIO: CasIO<ContactRecord> = {
   readRaw: (id) => txGet<Record<string, unknown>>('contacts', id),
   manifestKey: contactManifestSettingKey,
@@ -3303,7 +3412,7 @@ const contactCasIO: CasIO<ContactRecord> = {
     );
     return buildContactManifestOp(owner, entries);
   },
-  commit: async (expects, ops) => commitIfUnchanged(await openDB(), expects, ops),
+  commit: async (expects, ops) => sealedCommit(await openDB(), expects, ops),
 };
 
 // The same store, with the one gate that lets a stamp change. Only ownerVerifyContact uses it.
@@ -3413,7 +3522,7 @@ export async function removeContact(id: string): Promise<void> {
     const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
     const postRemoveEntries = (await getAllContacts(owner)).filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
-    return commitIfUnchanged(
+    return sealedCommit(
       await openDB(),
       [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }],
       [{ store: 'contacts', delete: id }, removeManifestOp],
@@ -3521,7 +3630,7 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
       if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
       // S15: compared like every other write: the plaintext row must be unchanged and the owner's marker as read.
       const sealedRow = await buildStoredContact(clean as unknown as ContactRecord);
-      if (!(await commitIfUnchanged(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]))) {
+      if (!(await sealedCommit(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]))) {
         console.warn('[enc-b] contact migration: a record changed while it was sealed (retries next unlock)');
       }
     } catch (e) {
@@ -3550,11 +3659,11 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
       }
       const ok = await verifyManifestMAC(_contactKeys.manifestKey, entries, entries.length, existing.value);
       if (!ok) {
-        await txPut('settings', { key: contactIntegritySettingKey(owner), value: 'corrupt' });
+        await txPut('settings', { key: contactIntegritySettingKey(owner), value: 'corrupt' }, { plain: true });
         console.warn(`[enc-b] contact book manifest MISMATCH for ${owner} — flagged for recovery`);
       } else {
         // Book verifies → clear any stale corrupt flag from a prior false-alarm/repair.
-        await txDelete('settings', contactIntegritySettingKey(owner)).catch(() => {});
+        await txDelete('settings', contactIntegritySettingKey(owner), { plain: true }).catch(() => {});
       }
     }
   } catch (e) {
@@ -4169,7 +4278,7 @@ export async function clearAll(confirm: 'I understand this deletes all keys'): P
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const storeNames = Array.from(db.objectStoreNames);
-    const tx = db.transaction(storeNames, 'readwrite');
+    const tx = rwTx(db, storeNames);
     for (const name of storeNames) {
       tx.objectStore(name).clear();
     }
@@ -4316,7 +4425,7 @@ async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
 }
 
 async function saveIssuedCodeMap(map: IssuedCodeMap): Promise<void> {
-  await txPut('settings', { key: ISSUED_GROW_CODES_KEY, value: JSON.stringify(map) });
+  await txPut('settings', { key: ISSUED_GROW_CODES_KEY, value: JSON.stringify(map) }, { plain: true });
 }
 
 /**
@@ -4445,7 +4554,7 @@ async function loadRawGateMap(): Promise<GateArrivalMap> {
 }
 
 async function saveGateMap(map: GateArrivalMap): Promise<void> {
-  await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) });
+  await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) }, { plain: true });
 }
 
 function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
@@ -4555,7 +4664,7 @@ function beaconSettingsKV(view: IndexView): BeaconKV {
     },
     async swap(key, expected, next) {
       if (_beaconSwapHook) await _beaconSwapHook();
-      const won = await commitIfUnchanged(
+      const won = await sealedCommit(
         await openDB(),
         [{ store: 'settings', key, expected: expected === undefined ? null : { key, value: expected } }, ...(await view.expects())],
         [next === undefined ? { store: 'settings', delete: key } : { store: 'settings', value: { key, value: next } }],
@@ -4652,7 +4761,7 @@ async function bumpIndexStallRow(ownerFingerprint: string, reason: IndexStallRea
     const row = ((await txGet<Record<string, unknown>>('settings', key)) ?? null) as StoredRow;
     const cur = parseIndexStall(row) ?? { consecutive: 0, by_reason: {}, skipped: 0 };
     const next: IndexStall = { consecutive: cur.consecutive + 1, by_reason: { ...cur.by_reason, [reason]: (cur.by_reason[reason] ?? 0) + 1 }, skipped: cur.skipped };
-    if (await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row }, indexMarkerExpect(ownerFingerprint, null)], [{ store: 'settings', value: { key, value: next } }])) {
+    if (await plainCommit(await openDB(), [{ store: 'settings', key, expected: row }, indexMarkerExpect(ownerFingerprint, null)], [{ store: 'settings', value: { key, value: next } }])) {
       if (next.consecutive > 3 && process.env.NODE_ENV !== 'production') console.warn(`[index-v2] an owner's index migration has not completed ${next.consecutive} unlocks in a row (counts only)`);
       return;
     }
@@ -4686,7 +4795,7 @@ export function setIndexBetweenForTests(f: (() => Promise<void>) | null): void {
 /** M2: ONE transaction. Compares the key sets and every row, then writes everything. Decisions in request callbacks only (no awaited non-IndexedDB promise). */
 function commitIndexMigration(db: IDBDatabase, plan: IndexMigrationPlan): Promise<boolean> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['contacts', 'settings'], 'readwrite');
+    const tx = rwTx(db, ['contacts', 'settings']);
     const contacts = tx.objectStore('contacts');
     const settings = tx.objectStore('settings');
     let conflict = false;
@@ -4746,6 +4855,7 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
     settingsExpect.set(key, row);
     return row;
   };
+  settingsExpect.set(KEY_EPOCH_KEY, epochExpect().expected); // a plan sealed under an epoch that has since moved is not committed (M2 compares it with the rest)
   const markerRow = await readSetting(indexV2MarkerKey(owner));
   if (markerRow !== null) throw new Error('index migration: the owner is already migrated');
   const stallRow = await readSetting(indexV2StallKey(owner));
@@ -4938,13 +5048,13 @@ async function txCountPrefix(storeName: string, prefix: string): Promise<number>
 }
 
 /** ONE transaction: write `ops` only if NO row exists under `prefix` AND `expect` still holds. The decision is made in request callbacks (no awaited non-IndexedDB promise), like commitIfUnchanged. */
-export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[]): Promise<boolean> {
+export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[], also: Expect[] = []): Promise<boolean> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('settings', 'readwrite');
+    const tx = rwTx(db, 'settings');
     const store = tx.objectStore('settings');
     let refused = false;
     let firstError: unknown = null;
-    let waiting = 2;
+    let waiting = 2 + also.length;
     const decide = () => {
       if (--waiting > 0) return;
       if (refused) { tx.abort(); return; } // nothing has been written; onabort resolves false
@@ -4959,6 +5069,11 @@ export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expe
     const held = store.get(expect.key);
     held.onsuccess = () => { if (!sameStoredRow((held.result ?? null) as StoredRow, expect.expected)) refused = true; decide(); };
     held.onerror = () => { firstError = firstError ?? held.error; };
+    for (const e of also) {
+      const r = store.get(e.key); // extra compare rows (the device key epoch), decided in the same transaction as the rest
+      r.onsuccess = () => { if (!sameStoredRow((r.result ?? null) as StoredRow, e.expected)) refused = true; decide(); };
+      r.onerror = () => { firstError = firstError ?? r.error; };
+    }
     tx.oncomplete = () => { db.close(); resolve(true); };
     tx.onabort = () => {
       db.close();
@@ -4973,12 +5088,17 @@ export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expe
 async function txDeleteRangeAndKey(prefix: string, key: string): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('settings', 'readwrite');
-    const store = tx.objectStore('settings');
-    store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
-    store.delete(key);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+    const state = { moved: false };
+    try {
+      const tx = rwTx(db, 'settings');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : tx.error ?? new Error('transaction aborted')); };
+      guarded(tx, {}, state, () => {
+        const store = tx.objectStore('settings');
+        store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+        store.delete(key);
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
@@ -5022,7 +5142,7 @@ function gateClaimRows(ownerFingerprint: string): ClaimRows {
     async add(key, sealed, token) {
       const row = sealed as { key?: unknown } | null;
       if (!row || row.key !== key) throw new Error('replay row: the sealed value is not for this key');
-      if (await commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }, { store: 'settings', key, expected: null }], [{ store: 'settings', value: row }])) return 'added';
+      if (await sealedCommit(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }, { store: 'settings', key, expected: null }], [{ store: 'settings', value: row }])) return 'added';
       return (await saltIs(token)) ? 'exists' : 'stale';
     },
     async get(key) {
@@ -5031,18 +5151,18 @@ function gateClaimRows(ownerFingerprint: string): ClaimRows {
     async cas(key, expected, next, token) {
       const expects: Expect[] = [{ store: 'settings', key, expected: expected as StoredRow }];
       if (token !== undefined) expects.unshift({ store: 'settings', key: saltKey, expected: token as StoredRow }); // no token = settle's cas, the one write without the salt expectation
-      if (await commitIfUnchanged(await openDB(), expects, [{ store: 'settings', value: next }])) return 'ok';
+      if (await sealedCommit(await openDB(), expects, [{ store: 'settings', value: next }])) return 'ok';
       return token !== undefined && !(await saltIs(token)) ? 'stale' : 'lost';
     },
     async remove(key, expected) {
-      return commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', delete: key }]);
+      return sealedCommit(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', delete: key }]);
     },
     count: (prefix) => txCountPrefix('settings', prefix),
     keys: (prefix, limit) => txKeysWithPrefix('settings', prefix, limit),
     keysOutside: (range, keep, limit) => txKeysOutside('settings', range, keep, limit),
     async removeAllIfSalt(keys, token) {
       const ops = keys.map((key) => ({ store: 'settings' as const, delete: key }));
-      return (await commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }], ops)) ? 'ok' : 'stale';
+      return (await sealedCommit(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }], ops)) ? 'ok' : 'stale';
     },
   };
 }
@@ -5078,7 +5198,7 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
       const token = failing;
       failing = null;
       if (!token) return false;
-      return commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token }], [{ store: 'settings', value: await sealSalt(fresh) }]);
+      return sealedCommit(await openDB(), [{ store: 'settings', key: saltKey, expected: token }], [{ store: 'settings', value: await sealSalt(fresh) }]);
     },
     async create(salt) {
       return (await txAdd('settings', await sealSalt(salt))) === 'added';
@@ -5088,7 +5208,10 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
       if (!held) return false;
       const current = await decode(held);
       if (current === null || current.length !== expected.length || !current.every((b, i) => b === expected[i])) return false;
-      return commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: await sealSalt(next) }]);
+      const epoch = epochExpect();
+      const won = await commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: await sealSalt(next) }], [epoch]);
+      if (!won) await throwIfEpochMoved(epoch);
+      return won;
     },
     async purge(prefix) {
       await txDeleteRangeAndKey(prefix, saltKey);

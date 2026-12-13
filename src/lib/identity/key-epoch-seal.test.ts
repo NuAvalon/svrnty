@@ -223,7 +223,7 @@ test('E6 pin: client-store.ts opens a readwrite transaction in exactly ONE place
 test('E7 pin: every commitIfUnchanged in client-store.ts goes through sealedCommit (adds the epoch) or plainCommit (a deliberate, named exception)', () => {
   const s = code('src/lib/identity/client-store.ts');
   const calls = (s.match(/\bcommitIfUnchanged\(/g) ?? []).length;
-  assert.equal(calls, 2, 'exactly two direct calls: the two wrappers');
+  assert.equal(calls, 3, 'the definition and the two wrapper calls, nothing else');
   assert.match(s, /function sealedCommit\(/);
   assert.match(s, /function plainCommit\(/);
 });
