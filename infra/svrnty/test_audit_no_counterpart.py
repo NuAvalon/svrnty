@@ -297,6 +297,9 @@ def audit_findings(source: str):
     for n in ast.walk(tree):
         if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "audit":
             ev = n.args[1].value if len(n.args) > 1 and isinstance(n.args[1], ast.Constant) else "<computed>"
+            if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
+                out.append((n.lineno, ev, "details passed through * or ** expansion (fail closed)"))   # Apollo e19
+                continue
             det = n.args[3] if len(n.args) > 3 else next((k.value for k in n.keywords if k.arg == "details"), None)
             out += [(n.lineno, ev, why) for why in details_findings(det, ev)]
     located = set()   # SQL constants that sit as args[0] of a write call (handled below, details located)
@@ -328,6 +331,25 @@ def audit_findings(source: str):
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and RAW_WRITE.search(n.value) \
                 and id(n) not in located and not in_audit(n):
             out.append((n.lineno, "<raw sql>", "audit_log SQL outside a locatable write (fail closed)"))
+    # Apollo e16/e17: a quoted or schema-qualified name ("audit_log", main.audit_log) escapes RAW_WRITE. So ANY other string
+    # that names audit_log fails closed, unless it is a docstring, a read-only SELECT, or the schema's own CREATE lines.
+    docstrings = {id(b.body[0].value) for b in ast.walk(tree)
+                  if isinstance(b, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and b.body
+                  and isinstance(b.body[0], ast.Expr) and isinstance(b.body[0].value, ast.Constant)}
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Constant) and isinstance(n.value, str) and re.search("audit_log", n.value, re.I)):
+            continue
+        if id(n) in docstrings or id(n) in located or in_audit(n):
+            continue
+        norm = " ".join(n.value.split()).lower()
+        if norm.startswith("select ") and not re.search(r"\b(insert|update|replace|delete|drop|alter)\b", norm):
+            continue
+        rest = norm.replace("create table if not exists audit_log (", "").replace("on audit_log(", "")
+        if "audit_log" not in rest:
+            continue
+        if RAW_WRITE.search(n.value):
+            continue   # already reported above as "<raw sql>"
+        out.append((n.lineno, "<audit_log sql>", "a string names audit_log outside the known statements (fail closed)"))
     return out
 
 
@@ -366,6 +388,10 @@ def h(db, req, o, d, x):
     q = "UPDATE audit_log SET details = ? WHERE id = ?"
     db.execute(q, (x, 1))
     db.execute(f"INSERT INTO audit_log (event, details, timestamp) VALUES ('{x}', ?, ?)", (1, 2))
+    db.execute('INSERT INTO "audit_log" (event, details, timestamp) VALUES (?, ?, ?)', ("q", x, 1))
+    db.execute("INSERT INTO main.audit_log (event, details, timestamp) VALUES (?, ?, ?)", ("m", x, 1))
+    audit(db, "s", o, **{"details": f"ids={x}"})
+    audit(db, "t", *rest)
 '''
     found = audit_findings(bad)
     by_line = {}
@@ -378,4 +404,6 @@ def h(db, req, o, d, x):
     assert len(raw_lines) == 5, f"every raw write form must be flagged (insert, insert or ignore, replace, spaced, update): {found}"
     assert any(f[1] == "<raw details>" and "target_fingerprint" in f[2] for f in found), f"R1: an id in a raw write's details: {found}"
     assert sum(1 for f in found if f[1] == "<raw sql>") == 2, f"R3: SQL in a variable and in an f-string: {found}"
+    assert sum(1 for f in found if f[1] == "<audit_log sql>") == 2, f"e16/e17: quoted + schema-qualified names: {found}"
+    assert {f[1] for f in found if "expansion" in f[2]} == {"s", "t"}, f"e19: ** and * into audit(): {found}"
     assert any(f[1] == "<raw details>" and "be located" in f[2] for f in found), f"UPDATE's details can't be located: {found}"
