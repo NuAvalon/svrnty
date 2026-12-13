@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { HeadlessStore, type HeadlessContact } from './headless-store';
+import { sendHeadlessReceipts } from './headless-client';
 import { admitContact } from '@/lib/trust/admit-contact';
 import { derivedIdOfStoredRow, admitsPersonOfRow } from '@/lib/trust/admit-person';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
@@ -168,4 +169,26 @@ test('a FROZEN person is held only under the canonical spelling: any other spell
     assert.equal(r, null, claim);
     assert.deepEqual(drops, ['not-in-book'], claim);
   }
+});
+
+
+// The receipt re-check judges the PERSON (headless-client.ts sendHeadlessReceipts: admitPerson over the whole book by the derived id), never
+// the one row the claimed spelling looks up. Cap 0 keeps it offline: a receipt that passes every gate is counted `capped`, one the gate refuses
+// is counted `skipped`, so the two outcomes are told apart without a relay.
+test('headless receipt: a Block on the canonical row refuses the receipt for a note claiming the unflagged colon TWIN spelling', async () => {
+  const b = await bob();
+  const claim = colon(b.fingerprint);
+  const w = await wire(b, claim);
+  const id = (await verifiedNoteSenderId(w))!;
+  const run = async (blockCanon: boolean) => {
+    const s = storeWith([row(b, 'canon', b.fingerprint), row(b, 'twin', claim)]);
+    assert.equal(s.acceptInboundNote(note(w), threadFor(note(w)), admitContact, id), 'created');
+    if (blockCanon) s.upsertContact(row(b, 'canon', b.fingerprint, { blocked: true } as never)); // the Block lands after the accept, before the receipt
+    assert.equal(admitContact(s.getContactByFingerprint(claim)), true, 'precondition: the row the claim looks up is the UNFLAGGED twin');
+    return sendHeadlessReceipts(s, new Map([[w.note_id, w]]), { receiptsPerPoll: 0 });
+  };
+  const open = await run(false);
+  assert.deepEqual({ capped: open.capped, skipped: open.skipped }, { capped: 1, skipped: 0 }, 'control: not blocked, the receipt passes the gate');
+  const blocked = await run(true);
+  assert.deepEqual({ capped: blocked.capped, skipped: blocked.skipped, sent: blocked.sent }, { capped: 0, skipped: 1, sent: 0 });
 });
