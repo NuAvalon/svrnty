@@ -281,6 +281,30 @@ test('T5b removeContact refuses once the epoch has moved: KeyEpochMoved, and the
   } finally { await deleteRaw('settings', 'key_epoch'); }
 });
 
+test('T2b no snapshot, no write, through the compare-and-swap too: a claim row this module did not seal is refused as locked by cas, and writes nothing', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const o = owner();
+  const key = `gc:${o}:forged-cas`;
+  const rows = store.gateClaimDeps(o).rows as unknown as { cas: (k: string, expected: unknown, next: unknown, token?: unknown) => Promise<unknown> };
+  await assert.rejects(rows.cas(key, null, { key, value: 'not-sealed-here' }), (e: unknown) => isLocked(e));
+  assert.equal((await settings()).filter((r) => r.key === key).length, 0, 'no row was written');
+});
+
+test('E0c an unlock REFUSED for an unusable key_epoch row locks the session it found: nothing stays unlocked, and a write sealed in the old session is refused as locked', { timeout: 180_000 }, async () => {
+  await unlockAbsent();
+  const fp = owner();
+  try {
+    const out = await hold(() => store.storeKey(fp, 'private-key-material', 'p'), async () => {
+      await putRaw('settings', { key: 'key_epoch', value: '1' });
+      await assert.rejects(store.initSessionKey(PASS), (e: unknown) => typeof ns.KeyEpochUnreadable === 'function' && e instanceof (ns.KeyEpochUnreadable as new (...a: never[]) => Error));
+      assert.equal(store.isSessionUnlocked(), false, 'the refused unlock leaves NO unlocked session behind');
+    });
+    assert.equal(out.ok, false, 'the write sealed before the refused unlock does not land');
+    assert.ok(isLocked((out as { error: unknown }).error), `refused as locked: ${String((out as { error: unknown }).error)}`);
+    assert.ok(!(await all<{ fingerprint: string }>('keys')).some((r) => r.fingerprint === fp), 'nothing was committed');
+  } finally { await deleteRaw('settings', 'key_epoch'); }
+});
+
 // ── no snapshot, no write; the epoch is never read from the database to build a snapshot; one snapshot per operation ───────────
 /** The function bodies of the file, by name, as source slices (comments already removed). */
 function functionsOf(source: string): Map<string, string> {
@@ -342,6 +366,33 @@ test('P4b pin (the key data is sealed with the snapshot, whole): the body of enc
   assert.ok(body.length > 200, 'the function is found');
   assert.ok(!/\b_sessionKey\b|\b_sessionSalt\b/.test(body), 'the key AND the salt come from the snapshot it was handed');
   assert.ok(/snap\.key/.test(body) && /snap\.salt/.test(body), 'and it uses both');
+});
+
+test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } writes, by primitive, store and enclosing function, plus the one plainCommit caller; a new one is a review, not an accident', () => {
+  const s = code(STORE);
+  const heads = [...s.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index as number }));
+  const fnAt = (pos: number) => heads.filter((h) => h.at <= pos).at(-1)?.name ?? '?';
+  const plain: string[] = [];
+  for (const m of s.matchAll(/\{ plain: true \}/g)) {
+    const before = s.slice(0, m.index);
+    if (/type PlainOpt = $/.test(before)) continue; // the type itself
+    const call = [...before.matchAll(/\b(txPut|txDelete|txAdd|txPutIfAbsent|txPutMany)\(\s*'?([A-Za-z_]*)'?/g)].at(-1);
+    plain.push(`${call?.[1] ?? '?'}:${call?.[2] ?? '?'}@${fnAt(m.index as number)}`);
+  }
+  const plainCommits = [...s.matchAll(/\bplainCommit\(/g)].filter((m) => !/function $/.test(s.slice(0, m.index))).map((m) => `plainCommit@${fnAt(m.index as number)}`);
+  assert.deepEqual(plain.sort(), [
+    'txDelete:settings@migrateAndVerifyContactsOnUnlock', // the contact-integrity flag, cleared
+    'txDelete:settings@readDeliveryDefaultMigrating',     // the delivery-restored flag, cleared
+    'txPut:held_shards@storeHeldShard',                   // the held shards (plaintext by design)
+    'txPut:identities@storeIdentity',                     // the identities store
+    'txPut:settings@initSessionKey',                      // the device salt, written before any key exists
+    'txPut:settings@markDeliveryRestored',                // the delivery-restored flag
+    'txPut:settings@migrateAndVerifyContactsOnUnlock',    // the contact-integrity flag
+    'txPut:settings@saveGateMap',                         // the grow-gate arrivals counter
+    'txPut:settings@saveIssuedCodeMap',                   // the issued grow codes
+    'txPut:settings@setActiveFingerprint',                // the active-identity pointer
+  ], 'a { plain: true } write skips the epoch compare: a new one must be reviewed and added here on purpose');
+  assert.deepEqual(plainCommits, ['plainCommit@bumpIndexStallRow'], 'the index stall counter is the only plain compare-and-commit');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {
