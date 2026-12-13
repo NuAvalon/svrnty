@@ -149,7 +149,7 @@ function buildNoteSeam(owner: HeadlessOwner, store: HeadlessStore, now: () => st
       // #720 say-why, mirroring the FE seam (live-book-poll.ts): a DroppedNote carries the REASON, so the record is honest. A bare null was
       // recorded as 'verify-failed' for BOTH cases, which made a stranger's genuine note look like forged crypto (Peter→Athena 10-31).
       // No fingerprint travels with 'unverified' (from_fingerprint is attacker-controlled until verified: F3).
-      const senderId = await verifiedNoteSenderId(wire); // #1177: the DERIVED id; admission keys on it, never on the claimed spelling
+      const senderId = await verifiedNoteSenderId(wire); // the DERIVED id; admission keys on it, never on the claimed spelling
       if (!senderId) return { dropped: 'unverified' }; // unsigned / forged
       const sent_at = wire.sent_at || now();
       const rec: NoteRecord = {
@@ -263,7 +263,7 @@ export async function sendHeadlessReceipts(store: HeadlessStore, candidates: Rec
       recordHop(opts.hopTrailDir, 'persisted', { note_id: wire.note_id }, peer);
     }
     const contactNow = store.getContactByFingerprint(wire.from_fingerprint);
-    // #1177: admitted as a PERSON, by the derived id (the wire verified at accept; re-derived here, unverifiable = not admitted).
+    // admitted as a PERSON, by the derived id (the wire verified at accept; re-derived here, unverifiable = not admitted).
     const senderId = durable ? await verifiedNoteSenderId(wire) : null;
     const admittedNow = !!senderId && admitPerson(store.listContacts(), senderId);
     // G2 + G3 (#714): still admitted AND the Delivery setting (the contact's choice over the book's default) allows it, both read NOW.

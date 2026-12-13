@@ -15,7 +15,7 @@ function rowFingerprint(row: { fingerprint?: unknown; peer_fingerprint?: unknown
 }
 
 /**
- * #1177: a blocked row also refuses the person when either id is a 16+ hex PREFIX of the other (a row stored as a prefix, as older builds left some):
+ * a blocked row also refuses the person when either id is a 16+ hex PREFIX of the other (a row stored as a prefix, as older builds left some):
  * the same grouping canonicalClaimMatches uses. Ids under 16 hex are matched exactly, as before. The error is toward refusing.
  */
 function blockedMatches(blocked: ReadonlySet<string>, fp: string): boolean {

@@ -34,7 +34,7 @@ export function makeHeldSectionPort(ownerFingerprint: string): HeldSectionPort {
       for (const c of rows) {
         const row = c as { fingerprint?: unknown; peer_fingerprint?: unknown };
         const fp = normalizeFingerprintHex(String(row.fingerprint ?? row.peer_fingerprint ?? ''));
-        if (fp && blockedOf(c)) out.add(fp); // #1177: every row of a blocked person, a twin row's spelling included
+        if (fp && blockedOf(c)) out.add(fp); // every row of a blocked person, a twin row's spelling included
       }
       return out;
     },

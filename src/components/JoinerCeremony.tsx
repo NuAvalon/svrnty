@@ -315,7 +315,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
         setAlreadyKnown(true);
-        // #1177: for the PERSON: a Block on any row of theirs (a twin) counts. Read here, from the book just loaded: no need to wait for the deposit to know this.
+        // for the PERSON: a Block on any row of theirs (a twin) counts. Read here, from the book just loaded: no need to wait for the deposit to know this.
         setGiverBlocked(!(await admitsPersonOfRow(await getAllContacts(ownerFp), existing)));
       } else {
         // The beacon key is NOT threaded through the gate pipeline either (a gated joiner is not a contact record yet): a new contact lands WITHOUT one until a

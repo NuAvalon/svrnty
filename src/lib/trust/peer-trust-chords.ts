@@ -168,7 +168,7 @@ export function witnessedPeerTrustChords(
   contacts: TrustEdge[],
   globals?: GlobalOpenVisibility,
 ): WitnessedPeerChord[] {
-  // #1177: a person with ANY blocked edge (a colon-form or prefix twin) draws no chord through any of their edges.
+  // a person with ANY blocked edge (a colon-form or prefix twin) draws no chord through any of their edges.
   const blockedOf = blockedPersonIndex(contacts);
   const eligible = contacts.filter((c) => isOpenVisibilityMutual(c, globals) && fpOf(c) && !blockedOf(c));
   const chords: WitnessedPeerChord[] = [];
@@ -238,7 +238,7 @@ export function witnessedPeerKnowChords(
   globals?: GlobalOpenVisibility,
 ): WitnessedPeerChord[] {
   const blockedOf = blockedPersonIndex(contacts);
-  const eligible = contacts.filter((c) => isOpenVisibilityKnown(c, globals) && !blockedOf(c)); // #1177: per person
+  const eligible = contacts.filter((c) => isOpenVisibilityKnown(c, globals) && !blockedOf(c)); // per person
   const chords: WitnessedPeerChord[] = [];
   const seen = new Set<string>();
 
@@ -299,7 +299,7 @@ export function trustLineChords(lit: readonly LitLine[], contacts: TrustEdge[]):
   for (const c of contacts) {
     const f = fpOf(c);
     if (!f) continue;
-    if (!chordEligible(c) || blockedOf(c) || isPendingStar(c)) out.add(f); // #1177: per person
+    if (!chordEligible(c) || blockedOf(c) || isPendingStar(c)) out.add(f); // per person
     else if (!byFp.has(f)) byFp.set(f, c);
   }
   const chords: WitnessedPeerChord[] = [];

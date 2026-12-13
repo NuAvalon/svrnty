@@ -284,7 +284,7 @@ export async function fingerprintMatchesKey(
 }
 
 /**
- * #1177: the same binding as fingerprintMatchesKey, but returns the DERIVED 64-hex id (computed from the keys) when the claim matches, else null.
+ * the same binding as fingerprintMatchesKey, but returns the DERIVED 64-hex id (computed from the keys) when the claim matches, else null.
  * The claim may be any accepted spelling (full id or 16+ hex prefix, case and separators ignored); the derived id is the one name of the person,
  * so admission keys on it, never on the claimed string. Never throws.
  */

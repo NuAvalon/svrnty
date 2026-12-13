@@ -6,7 +6,7 @@ import { makeE2EIdentity, depositNote, type E2EIdentity } from './fixtures/depos
 test.use({ bypassCSP: true });
 
 /**
- * #1177 M-1, END TO END in a real browser: a Block must hold for the PERSON, whatever row their data lands on and however they spell their id.
+ * M-1, END TO END in a real browser: a Block must hold for the PERSON, whatever row their data lands on and however they spell their id.
  *
  * Alice's book holds Bob in TWO rows: one with his canonical 64-hex id, one with the same id in colon form (capitals and colons, the spelling older builds left).
  * Alice blocks the CANONICAL row with a real click. Bob then sends a genuine signed + sealed note through the real relay, the real shell poll and the real
@@ -113,14 +113,14 @@ async function setup(page: Page) {
   await expect(rowOf(page, 'Bob Canon').first(), 'precondition: the canonical row is in the book').toBeVisible({ timeout: 20_000 });
   await expect(rowOf(page, 'Twin Spelling').first(), 'precondition: the colon-form twin row is in the book').toBeVisible();
   await blockViaUI(page, 'Bob Canon');
-  // #1177 change 1: the book reads the PERSON, so the unflagged twin row of a blocked person leaves the main book too (it shows as blocked).
+  // Change 1: the book reads the PERSON, so the unflagged twin row of a blocked person leaves the main book too (it shows as blocked).
   await expect(rowOf(page, 'Twin Spelling'), 'the twin row of a blocked person is not shown as an open contact').toHaveCount(0);
   await page.getByTestId('tab-notes').click();
   await expect(page.getByTestId('notes-inbox')).toBeVisible();
   return { ...seeded, bob };
 }
 
-test('#1177 M-1 CONTROL canonical spelling: a note from a person whose canonical row is blocked is HELD and shown nowhere', async ({ page, request, baseURL }) => {
+test('M-1 CONTROL canonical spelling: a note from a person whose canonical row is blocked is HELD and shown nowhere', async ({ page, request, baseURL }) => {
   test.setTimeout(240_000);
   const { aliceFp, aliceArmoredPub, bob } = await setup(page);
   const dep = await depositNote(request, { baseURL, sender: bob, recipientFingerprint: aliceFp, recipientPublicKeyArmored: aliceArmoredPub, fields: { body: 'm1 control' } });
@@ -129,9 +129,9 @@ test('#1177 M-1 CONTROL canonical spelling: a note from a person whose canonical
   await expect(page.getByTestId(`notes-thread-${dep.thread_id}`)).toHaveCount(0);
 });
 
-// A frozen person is held only under the canonical spelling (#1177: otherwise each spelling would get its own hold cap). The TWIN note (colon spelling) is
+// A frozen person is held only under the canonical spelling (otherwise each spelling would get its own hold cap). The TWIN note (colon spelling) is
 // deposited FIRST, then a canonical note: once the canonical one is held, the poll has processed the twin, which must be stored nowhere and shown nowhere.
-test('#1177 M-1 TWIN colon spelling: the note is NOT admitted and NOT shown (dropped: only the canonical spelling is held)', async ({ page, request, baseURL }) => {
+test('M-1 TWIN colon spelling: the note is NOT admitted and NOT shown (dropped: only the canonical spelling is held)', async ({ page, request, baseURL }) => {
   test.setTimeout(240_000);
   const { aliceFp, aliceArmoredPub, bob } = await setup(page);
   const twin = await depositNote(request, { baseURL, sender: bob, recipientFingerprint: aliceFp, recipientPublicKeyArmored: aliceArmoredPub, fields: { body: 'm1 twin', claimedFrom: colonForm(bob.fingerprint) } });

@@ -1,7 +1,7 @@
-// src/lib/headless/block-person-1177.test.ts
-// #1177 at the STORE level, with a real canonical identity: one person held in two rows (canonical + colon-form twin, and a 16-hex prefix row).
+// src/lib/headless/block-person-twin.test.ts
+// Block per person, at the STORE level, with a real canonical identity: one person held in two rows (canonical + colon-form twin, and a 16-hex prefix row).
 // A Block on any row refuses the person on every inbound path the stores serve, and admission keys on the DERIVED id, never the claimed spelling.
-// Run: npx tsx --test src/lib/headless/block-person-1177.test.ts
+// Run: npx tsx --test src/lib/headless/block-person-twin.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -109,7 +109,7 @@ test('a row whose keys cannot be read is grouped by its stored 64-hex id; a junk
   assert.equal(await admitsPersonOfRow([{ fingerprint: b.fingerprint, blocked: true }, bare], bare), false);
   assert.equal(await derivedIdOfStoredRow({ fingerprint: 'nope' }), null);
   assert.equal(await admitsPersonOfRow([{ fingerprint: b.fingerprint, blocked: true }], { fingerprint: 'nope' }), true);
-  // a KEYLESS PREFIX row of a blocked person: no keys, no full id -> the display rule decides, toward blocked (Archie nit)
+  // a KEYLESS PREFIX row of a blocked person: no keys, no full id -> the display rule decides, toward blocked
   assert.equal(await admitsPersonOfRow([{ fingerprint: b.fingerprint, blocked: true }], { fingerprint: b.fingerprint.slice(0, 20) }), false);
 });
 

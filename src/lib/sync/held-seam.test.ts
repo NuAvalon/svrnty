@@ -18,7 +18,7 @@ const WIRE: NoteWireV0 = { type: NOTE_WIRE_TYPE, note_id: 'n1', thread_id: 't1',
 const REC = { note_id: 'n1', thread_id: 't1', from_fingerprint: SENDER } as NoteRecord;
 const HELD_REC = { ...REC, held: true } as NoteRecord;
 const settle = () => new Promise((r) => setTimeout(r, 20));
-// Like the real acceptInboundNote, the fake asks isAdmitted (with the derived id) before it creates anything (#1177: the seam's receipt re-check uses that id).
+// Like the real acceptInboundNote, the fake asks isAdmitted (with the derived id) before it creates anything (the seam's receipt re-check uses that id).
 const createdBy = (rec: NoteRecord, pre?: () => Promise<void>) => (async (a: { onCreated?: () => void; isAdmitted: (fp: string) => Promise<boolean> }) => { await a.isAdmitted(SENDER); await pre?.(); a.onCreated?.(); return rec; }) as never;
 
 type Spy = { args: unknown[][]; fn: NonNullable<NoteSeamDeps['receiptAllowed']> };
@@ -96,7 +96,7 @@ function bookProbe(contact: unknown) {
   const reads: string[] = [];
   let seen: { isAdmitted: (fp: string) => Promise<boolean>; isFrozen?: (fp: string) => Promise<boolean> } | undefined;
   const deps: Partial<NoteSeamDeps> = {
-    // #1177: the WHOLE book is read (once per accept); `contact` is the sender's one row, or no row.
+    // the WHOLE book is read (once per accept); `contact` is the sender's one row, or no row.
     getBook: (async (o: string) => { reads.push(o); return contact == null ? [] : [{ fingerprint: SENDER, ...(contact as object) }]; }) as never,
     receiptAllowed: allowSpy(true).fn,
   };
@@ -162,8 +162,8 @@ test('HS13 consume-mailbox maps a held result to the benign terminal BEFORE the 
   assert.match(c, /\{ kind: 'terminal', cls: \{ benign: 'note-frozen-stored' \} \}/);
 });
 
-// #1177: the book is judged per PERSON. Bob held in two rows (canonical SENDER + a colon-form twin): a Block on EITHER row makes him not admitted and frozen.
-test('HS-1177 a Block on a TWIN row (colon form) refuses and freezes the person; a Block on another person does not', async () => {
+// the book is judged per PERSON. Bob held in two rows (canonical SENDER + a colon-form twin): a Block on EITHER row makes him not admitted and frozen.
+test('HS-twin a Block on a TWIN row (colon form) refuses and freezes the person; a Block on another person does not', async () => {
   const colonOf = (fp: string) => fp.toUpperCase().replace(/(..)/g, '$1:').slice(0, -1);
   for (const [rows, admitted] of [
     [[{ fingerprint: SENDER }, { fingerprint: colonOf(SENDER), blocked: true }], false],

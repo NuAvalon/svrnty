@@ -1,6 +1,6 @@
-// src/lib/sync/block-person-1177-gates.test.ts
-// #1177 at three more readers: the outbound recipient gate (prefix rows), the receipt gate (person mode), and the peer chords (a twin edge).
-// Run: npx tsx --test src/lib/sync/block-person-1177-gates.test.ts
+// src/lib/sync/block-person-twin-gates.test.ts
+// Block per person, at three more readers: the outbound recipient gate (prefix rows), the receipt gate (person mode), and the peer chords (a twin edge).
+// Run: npx tsx --test src/lib/sync/block-person-twin-gates.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { recipientGateFromBook, blockedInBook } from '@/lib/sync/contact-update-gate';

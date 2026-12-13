@@ -1,5 +1,5 @@
 // src/lib/trust/admit-person.test.ts
-// #1177: a Block holds for the PERSON, whatever row their data lands on. The person = every row whose stored id matches the sender's DERIVED
+// a Block holds for the PERSON, whatever row their data lands on. The person = every row whose stored id matches the sender's DERIVED
 // (key-computed) 64-hex id under canonicalClaimMatches (full id, colon form, other case, or a stored 16+ hex prefix). Admitted only if the person has
 // a row and NONE of their rows is blocked; frozen (held) if they have a row and ANY is blocked.
 // Run: npx tsx --test src/lib/trust/admit-person.test.ts

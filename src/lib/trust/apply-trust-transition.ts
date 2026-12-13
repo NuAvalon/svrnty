@@ -76,7 +76,7 @@ export interface TrustTransitionDeps {
   /** Takes the grant away (default: client-store revokeTrust). */
   revokeTrust?: (ownerFingerprint: string, peerFingerprint: string) => Promise<'revoked' | 'absent'>;
   /**
-   * #1177: the owner's whole book, so a GRANT is refused when ANY row of the person is blocked (a twin row's Block counts). Default: client-store
+   * the owner's whole book, so a GRANT is refused when ANY row of the person is blocked (a twin row's Block counts). Default: client-store
    * getAllContacts, except when a test injects getContact without it (a fake world with no book), where only the row is judged, as before.
    */
   getBook?: (ownerFingerprint: string) => Promise<unknown[]>;
@@ -117,7 +117,7 @@ export async function applyTrustTransition(
     let heldNow: unknown;
     try { heldNow = await getContact(peer.contactId); } catch { heldNow = undefined; }
     if (heldNow && !admitContact(heldNow)) throw new TrustRefusedError();
-    // #1177: the PERSON, not the row: a Block on any row of theirs (a colon-form or prefix twin) refuses the grant. A book that cannot be read refuses it too.
+    // the PERSON, not the row: a Block on any row of theirs (a colon-form or prefix twin) refuses the grant. A book that cannot be read refuses it too.
     const getBook = deps.getBook ?? (deps.getContact ? undefined : realGetAllContacts);
     if (getBook) {
       let rows: unknown[];

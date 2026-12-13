@@ -305,7 +305,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setLoading(true);
       setError(null);
       const records = await getAllContacts(fingerprint);
-      // #1177 (Archie change 1): a row shows blocked if ANY row of its person is blocked (isBlockedPerson), the same rule inbound admission uses, so a
+      // a row shows blocked if ANY row of its person is blocked (isBlockedPerson), the same rule inbound admission uses, so a
       // blocked person's twin row never reads "not blocked" in the book.
       const blockedOf = blockedPersonIndex(records);
       setContacts(records.map((r) => ({ ...recordToContact(r), blocked: blockedOf(r) })));
@@ -640,10 +640,10 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // A write that protects the owner: it takes the book lock (shared) and the contact's lock so a poll-driven write cannot make it lose its comparison.
       // Block sets the beacon latch FIRST (it is the write that stops deposits), then the flag, then the suppression-record write, which is now AWAITED: a record write that did
       // not finish is said out loud (and the repair at the next unlock or export completes it). Unblock undoes the flag and the record entry and leaves the latch (a later Trust tap clears its own).
-      // #1177 (Archie change 2): Unblock clears the flag on EVERY row of the person (a twin row left flagged would keep them refused: an unblock that does not
+      // Unblock clears the flag on EVERY row of the person (a twin row left flagged would keep them refused: an unblock that does not
       // unblock). One row at a time, each under its own safety lock; a failure part-way leaves the person refused (the safe side) and the error is shown. Block writes the clicked row only:
       // admission reads every row of the person, so one flag is enough.
-      // #1177: the person's durable id comes from the row's KEYS, so a Block clicked on a row stored as a short prefix or in colon form still latches and suppresses
+      // the person's durable id comes from the row's KEYS, so a Block clicked on a row stored as a short prefix or in colon form still latches and suppresses
       // the PERSON (the stored string alone would be 'no-durable-id': flag only). Falls back to the stored string when the keys can't be read.
       const clickedRow = (await getContact(contact.id)) ?? { id: contact.id, fingerprint: contact.fingerprint };
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;

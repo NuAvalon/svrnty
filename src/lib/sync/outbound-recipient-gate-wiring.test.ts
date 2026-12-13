@@ -54,7 +54,7 @@ test('the send paths have no default that could admit everyone', () => {
   assert.doesNotMatch(between(joiner, 'export async function sendJoinerResponse', '): Promise<JoinerResponseSendResult>'), /= \{\}/);
 });
 
-test('Joiner done screen: the person of the row already loaded decides it (#1177: a Block on any row of theirs), and the blocked copy is what renders', () => {
+test('Joiner done screen: the person of the row already loaded decides it (a Block on any row of theirs), and the blocked copy is what renders', () => {
   const s = src('src/components/JoinerCeremony.tsx');
   assert.match(between(s, 'const addToGate = useCallback', 'setPhase(\'done\')'), /setGiverBlocked\(!\(await admitsPersonOfRow\(await getAllContacts\(ownerFp\), existing\)\)\)/);
   const done = between(s, "{phase === 'done' && (", 'Open SVRNTY');

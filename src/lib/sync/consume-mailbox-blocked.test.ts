@@ -447,9 +447,9 @@ test('HOLD-4 a held note does not disturb the batch: the notes around it are app
   assert.deepEqual(acks.flat().sort(), ['e1', 'e2', 'e3']);
 });
 
-// #1177 B-1: the looked-up row is NOT flagged, but the PERSON is blocked on another row of theirs (a twin). The store's admitsPerson says so, and the
+// B-1: the looked-up row is NOT flagged, but the PERSON is blocked on another row of theirs (a twin). The store's admitsPerson says so, and the
 // update is dropped exactly like NEG a: nothing written, acked. Control: admitsPerson true -> the update applies.
-test('NEG #1177: a person blocked on a TWIN row: the update named by the unflagged row is not written, the envelope is acked', async () => {
+test('NEG: a person blocked on a TWIN row: the update named by the unflagged row is not written, the envelope is acked', async () => {
   for (const personBlocked of [true, false]) {
     const signed = await nameChange(1, 'Bob (NEW name)');
     const book = heldBook();

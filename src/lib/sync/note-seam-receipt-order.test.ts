@@ -20,7 +20,7 @@ function seam(accept: NoteSeamDeps['accept'], log: string[], sendReceipt: (w: No
   return buildNoteSeam(OWNER, deps, undefined, sendReceipt);
 }
 // #714 R1: a receipt is queued only for the delivery that CREATED the note row; the real acceptInboundNote reports that through args.onCreated.
-// Like the real acceptInboundNote, the fake asks isAdmitted (with the derived id) before it creates anything (#1177: the seam's receipt re-check uses that id).
+// Like the real acceptInboundNote, the fake asks isAdmitted (with the derived id) before it creates anything (the seam's receipt re-check uses that id).
 const createdBy = (rec: NoteRecord, pre?: () => Promise<void>) => (async (a: { onCreated?: () => void; isAdmitted: (fp: string) => Promise<boolean> }) => { await a.isAdmitted(WIRE.from_fingerprint); await pre?.(); a.onCreated?.(); return rec; }) as never;
 const settle = () => new Promise((r) => setTimeout(r, 20)); // the send re-checks the contact at send time, so it starts a few ticks after accept returns
 

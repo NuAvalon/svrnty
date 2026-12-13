@@ -71,7 +71,7 @@ export async function verifyNoteSender(wire: NoteWireV0): Promise<boolean> {
 }
 
 /**
- * #1177: verifyNoteSender, returning the sender's DERIVED 64-hex id (recomputed from the carried keys) when the note verifies, else null.
+ * verifyNoteSender, returning the sender's DERIVED 64-hex id (recomputed from the carried keys) when the note verifies, else null.
  * The claimed from_fingerprint may be any accepted spelling of that id; admission must key on THIS value, never on the claim, or a sender
  * picks which of the owner's rows is checked by how they spell their id. Never throws.
  */

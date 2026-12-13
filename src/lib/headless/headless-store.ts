@@ -432,7 +432,7 @@ export class HeadlessStore {
    */
   acceptInboundNote(n: NoteRecord, threadFor: (existing: NoteThread | undefined) => NoteThread, admit: (c: HeadlessContact | null) => boolean, senderId?: string): 'created' | 'stored' | 'kept' | 'not-admitted' {
     const r = this.mutate((): 'created' | 'stored' | 'kept' | false => {
-      // #1177: given the sender's DERIVED id (verifiedNoteSenderId), admission is for the PERSON over every row of theirs; without it, the row as before.
+      // given the sender's DERIVED id (verifiedNoteSenderId), admission is for the PERSON over every row of theirs; without it, the row as before.
       if (senderId !== undefined ? !admitPerson(this.data.contacts, senderId) : !admit(this.getContactByFingerprint(n.from_fingerprint))) return false;
       // same key as putNote: sender + direction + id (Chaos #170)
       const i = this.data.notes.findIndex((x) =>
@@ -509,11 +509,11 @@ export class HeadlessStore {
       persist: async (id: string, next: StoredContact): Promise<{ applied: boolean }> => {
         const held = this.data.contacts.find((x) => x.id === id);
         if (held && !admitContact(held)) return { applied: false }; // blocked since the lookup: not written
-        if (held && !(await admitsPersonOfRow(this.data.contacts, held))) return { applied: false }; // #1177: a twin row of theirs is blocked
+        if (held && !(await admitsPersonOfRow(this.data.contacts, held))) return { applied: false }; // a twin row of theirs is blocked
         this.updateContact(id, next as Partial<HeadlessContact>);
         return { applied: true };
       },
-      admitsPerson: async (current: StoredContact) => admitsPersonOfRow(this.data.contacts, current), // #1177
+      admitsPerson: async (current: StoredContact) => admitsPersonOfRow(this.data.contacts, current),
     };
   }
 }

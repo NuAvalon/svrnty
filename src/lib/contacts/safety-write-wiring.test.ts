@@ -20,10 +20,10 @@ function body(text: string, startMarker: string, endMarker: string): string {
 test('block / unblock takes the contact lock around its write', () => {
   const ui = src('../../components/ContactManagement.tsx');
   const h = body(ui, 'const handleSetBlocked', 'const confirmTarget');
-  // #1177: Unblock writes every row of the person (blockFlagRowIds), each row under its OWN lock: the lock and the write name the same id.
+  // Unblock writes every row of the person (blockFlagRowIds), each row under its OWN lock: the lock and the write name the same id.
   assert.match(h, /for \(const id of ids\) await withSafetyWrite\(id, \(\) => updateContact\(id, \(fresh\) => blockPatch\(fresh, blocked\)\)\)/);
   assert.match(h, /const ids = blocked \? blockFlagRowIds\(\[\], \{ id: contact\.id \}, true\) : await unblockRowIds\(/);
-  // #1177: the durable id handed to the latch/suppression is the one derived from the row's KEYS (a prefix or colon row still names the person).
+  // the durable id handed to the latch/suppression is the one derived from the row's KEYS (a prefix or colon row still names the person).
   assert.match(h, /const durableId = \(await derivedIdOfStoredRow\(clickedRow\)\) \?\? contact\.fingerprint;/);
   assert.match(h, /await setContactBlocked\(fingerprint, durableId, blocked, writeBlockFlag\)/);
 });

@@ -1,5 +1,5 @@
 // src/lib/trust/admit-person.ts
-// #1177: INBOUND admission for the PERSON, not the row. A Block lives on a row (admit-contact.ts reads one row's flag), but one person can be held in
+// INBOUND admission for the PERSON, not the row. A Block lives on a row (admit-contact.ts reads one row's flag), but one person can be held in
 // more than one row: a colon-form or re-cased row next to the canonical one, or a row that stores a 16+ hex prefix (older builds made such twins by
 // accident). Admitting per row let a blocked person in through their unflagged twin, and the SENDER picks the twin: verifyNoteSender accepts any
 // spelling of the key-derived id (canonicalClaimMatches), and the old lookup matched the stored spelling exactly.
@@ -63,7 +63,7 @@ export function isBlockedPerson(rows: readonly unknown[], row: unknown): boolean
 
 /**
  * isBlockedPerson for many rows of one book: the blocked ids are collected ONCE (O(blocked) per question instead of O(rows)), so a chord build or a
- * book render over n rows costs n x blocked, not n squared (Apollo, #1177 read point 3). Same rule as isBlockedPerson.
+ * book render over n rows costs n x blocked, not n squared. Same rule as isBlockedPerson.
  */
 export function blockedPersonIndex(rows: readonly unknown[]): (row: unknown) => boolean {
   const blocked = rows.filter((r) => !admitContact(r)).map((r) => normalizeFingerprintHex(storedIdOf(r))).filter((b) => b.length >= 16 && b.length <= 64);
@@ -95,7 +95,7 @@ export async function derivedIdOfStoredRow(row: unknown): Promise<string | null>
 
 /**
  * Admission for a looked-up STORED row: its person (derivedIdOfStoredRow) over the whole book. A row with neither readable keys nor a full stored id
- * (a keyless prefix row) falls back to the display rule (blockedPersonIndex), which errs toward blocked (Archie, #1177 ARCH nit).
+ * (a keyless prefix row) falls back to the display rule (blockedPersonIndex), which errs toward blocked.
  */
 export async function admitsPersonOfRow(rows: readonly unknown[], row: unknown): Promise<boolean> {
   if (!admitContact(row)) return false;
@@ -104,7 +104,7 @@ export async function admitsPersonOfRow(rows: readonly unknown[], row: unknown):
 }
 
 /**
- * The rows a Block/Unblock click writes the flag on (#1177, Archie change 2). Block: the clicked row only (admission reads every row of the person, so one
+ * The rows a Block/Unblock click writes the flag on. Block: the clicked row only (admission reads every row of the person, so one
  * flag is enough). Unblock: EVERY row of the person, the clicked one first, so no twin row is left flagged (an unblock that does not unblock).
  */
 export function blockFlagRowIds(rows: ReadonlyArray<{ id: string }>, clicked: { id: string; fingerprint?: string }, blocked: boolean): string[] {
@@ -114,7 +114,7 @@ export function blockFlagRowIds(rows: ReadonlyArray<{ id: string }>, clicked: { 
 }
 
 /**
- * The rows an Unblock click clears (#1177, Apollo read point 1): every row of the person by the display rule (blockFlagRowIds), but a row whose KEYS name a
+ * The rows an Unblock click clears: every row of the person by the display rule (blockFlagRowIds), but a row whose KEYS name a
  * different person than the clicked row's keys is left alone, so a legacy short row that only shares a prefix can never have its Block lifted by
  * someone else's Unblock. A row without readable keys stays in (it can't authenticate anything; the clicked row always stays first).
  */

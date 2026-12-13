@@ -130,7 +130,7 @@ export function buildContactStore(ownerFingerprint: string): ContactStore {
       // The write re-checks the fail-closed fingerprint↔key binding. A verified apply keeps the fingerprint immutable and only rotates
       // public_key to a validly-bound key, so the binding holds. Decided on the record held when the write commits (compare-and-swap), so a
       // block that lands after the poll's read still stops it: blocked → no write.
-      // #1177: the PERSON is re-checked too (a Block on a twin row since the read). The book read is outside the row's compare-and-swap, so a Block
+      // the PERSON is re-checked too (a Block on a twin row since the read). The book read is outside the row's compare-and-swap, so a Block
       // landing between the two is caught by the row check only if it is on THIS row; the next update is refused either way.
       const existingNow = await getAllContacts(ownerFingerprint);
       const row = existingNow.find((c) => c.id === id);
@@ -201,7 +201,7 @@ export interface NoteSeamDeps {
    * A throw means "no": nothing is sent.
    */
   isAdmittedNow?: (fromFingerprint: string) => Promise<boolean>;
-  /** Test seam: the book read behind isAdmitted and isFrozen (default getAllContacts). #1177: the WHOLE book, judged per person (admit-person.ts). */
+  /** Test seam: the book read behind isAdmitted and isFrozen (default getAllContacts). The WHOLE book, judged per person (admit-person.ts). */
   getBook?: (ownerFingerprint: string) => Promise<unknown[]>;
   /** Test seam: the receipt gate (default receiptAllowedNow). */
   receiptAllowed?: typeof receiptAllowedNow;
@@ -247,7 +247,7 @@ export function buildNoteSeam(
       let dropCause: string | undefined;
       // ONE read of the book per accept: isAdmitted and isFrozen both answer from it, so a contact cannot unfreeze between the two questions (which could keep
       // or drop a note the book said otherwise). The next note is a new accept, so a new read. Keyed on the fingerprint too: a different sender is never answered from it.
-      // #1177: `fp` is the sender's DERIVED id (acceptInboundNote passes verifiedNoteSenderId), and the answer is for the PERSON: every row of theirs.
+      // `fp` is the sender's DERIVED id (acceptInboundNote passes verifiedNoteSenderId), and the answer is for the PERSON: every row of theirs.
       let book: { fp: string; read: Promise<unknown[]> } | undefined;
       let senderId: string | undefined;
       const bookRows = (fp: string): Promise<unknown[]> => {
@@ -344,7 +344,7 @@ export function buildNoteSeam(
           : (fp: string) => gate(owner.fingerprint, fp));
         (deps.receipts ?? receiptOutbox).enqueue(owner.fingerprint, `${wire.from_fingerprint}|${wire.note_id}`, async () => {
           let ok = false;
-          // #1177: re-checked for the PERSON, by the derived id the accept was judged on (never the claimed spelling); no id = no receipt.
+          // re-checked for the PERSON, by the derived id the accept was judged on (never the claimed spelling); no id = no receipt.
           // A seam whose accept did not ask isAdmitted here re-derives the id from the verified wire; unverifiable = no receipt.
           try { const id = senderId ?? (await verifiedNoteSenderId(wire)); ok = id ? await stillAdmitted(id) : false; } catch { ok = false; } // can't tell => don't send
           return ok ? sendReceipt(wire) : undefined; // returned, not awaited here: the OUTBOX runs this callback, never the note path

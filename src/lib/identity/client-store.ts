@@ -1000,7 +1000,7 @@ export async function isPeerLatchedAnySource(
 /** Each contact's durable id and whether it is BLOCKED, by the same rule admitContact applies everywhere else (the blocked flag, top level or in metadata). */
 async function blockedContactsOf(ownerFingerprint: string): Promise<Array<{ durableId: string; blocked: boolean }>> {
   const rows = await getAllContacts(ownerFingerprint);
-  // #1177: blocked per PERSON: a twin row of a blocked person reads blocked too (isBlockedPerson), so the repair never treats them as open.
+  // blocked per PERSON: a twin row of a blocked person reads blocked too (isBlockedPerson), so the repair never treats them as open.
   const blockedOf = blockedPersonIndex(rows);
   return rows.map((c) => ({ durableId: String((c as { fingerprint?: unknown }).fingerprint ?? ''), blocked: blockedOf(c) }));
 }

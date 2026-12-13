@@ -11,7 +11,7 @@ export interface ReceiptAllowedIo {
   getContact: (ownerFingerprint: string, senderFingerprint: string) => Promise<{ delivery_receipts?: unknown } | null | undefined>;
   readGlobal: (ownerFingerprint: string) => Promise<DeliveryDefaultRead>;
   /**
-   * #1177: the whole book. When present (production), the sender is judged as a PERSON: `senderFingerprint` is then their DERIVED 64-hex id, admitted
+   * the whole book. When present (production), the sender is judged as a PERSON: `senderFingerprint` is then their DERIVED 64-hex id, admitted
    * only if no row of theirs is blocked, and their Delivery choice is the tightest over all their rows (any row off = off, else any on = on).
    */
   getBook?: (ownerFingerprint: string) => Promise<unknown[]>;

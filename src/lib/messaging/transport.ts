@@ -305,7 +305,7 @@ export { noteOpenpgpDecryptor };
  */
 export async function acceptInboundNote(args: {
   wire: NoteWireV0;
-  /** #1177: called with the sender's DERIVED 64-hex id (verifiedNoteSenderId), never the claimed wire string: answer for the PERSON (admitPerson). */
+  /** called with the sender's DERIVED 64-hex id (verifiedNoteSenderId), never the claimed wire string: answer for the PERSON (admitPerson). */
   isAdmitted: (fingerprint: string) => Promise<boolean>;
   /** Freeze keep: asked ONLY when isAdmitted said no. True = the sender is FROZEN (in the book and blocked): the note is authenticated, opened and stored
    *  HELD (kept as evidence, hidden from every default reader) instead of dropped. Absent or false = today's drop, unchanged. */
@@ -349,7 +349,7 @@ export async function acceptInboundNote(args: {
   // AUTHENTICATE before admit (Flint #55 merge-gate): a note's from_fingerprint is attacker-controlled
   // until the signature is verified and bound to the carried public_key. Unsigned or forged ⇒ drop
   // HERE, before isAdmitted — admission is not authentication.
-  // #1177: admission keys on the DERIVED id (from the verified keys), never the claimed from_fingerprint: the claim may be any spelling of the id
+  // admission keys on the DERIVED id (from the verified keys), never the claimed from_fingerprint: the claim may be any spelling of the id
   // (case, separators, a 16+ hex prefix), and a per-spelling lookup let a blocked person pick an unflagged twin row of themselves.
   const senderId = await verifiedNoteSenderId(args.wire);
   if (!senderId) {
@@ -359,9 +359,9 @@ export async function acceptInboundNote(args: {
   let held = false;
   if (!(await args.isAdmitted(senderId))) {
     if (args.isFrozen && (await args.isFrozen(senderId))) {
-      // #1177: a HELD note is kept only under the CANONICAL spelling (the derived id, exactly). The per-sender hold cap counts stored notes by the claimed
+      // a HELD note is kept only under the CANONICAL spelling (the derived id, exactly). The per-sender hold cap counts stored notes by the claimed
       // string, and any 16-64 hex spelling with any separators now verifies, so other spellings would each get their own cap: no cap at all. An honest
-      // client always sends the canonical id; another spelling from a frozen person is dropped, as an unmatched spelling was before #1177.
+      // client always sends the canonical id; another spelling from a frozen person is dropped, as an unmatched spelling was before this change.
       if (args.wire.from_fingerprint !== senderId) {
         args.onDrop?.('not-in-book');
         return null;
