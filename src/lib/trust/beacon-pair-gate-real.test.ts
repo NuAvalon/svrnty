@@ -148,3 +148,26 @@ test('RG11 ownerStampNames: the stamp counts only against the id handed in (the 
   assert.equal(ownerStampNames({ owner_verify: stamp(alice.fingerprint) } as any, null as any), false);
   assert.equal(ownerStampNames({} as any, alice.fingerprint), false);
 });
+
+test('RG12 the reporter handed to the one builder reaches the port: a gate that throws a bug error through the REAL builder is reported once with the pair-gate word', async () => {
+  const reports: Array<[string, unknown]> = [];
+  const port = createGatedBeaconConfirmedPort(OWNER, (w, e) => void reports.push([w, e]), {
+    contacts: async () => { throw new TypeError('broken reader'); },
+    pairIdOf,
+    basePort: (_o: string, gate: any, report: any) => createConfirmedPort(async () => ({ [alice.fingerprint]: { generation: 3 } }), async () => 3, gate, report),
+  } as any);
+  assert.equal(await port.isConfirmed(alice.fingerprint), false);
+  assert.equal(await port.isConfirmed(alice.fingerprint), false);
+  assert.deepEqual(reports.map(([w]) => w), []);   // the PURE gate turns a throwing contact list into NO itself (it never throws out): the reporter hears only a bug that escapes the gate
+});
+
+test('RG13 a bug that ESCAPES the gate (the gate function itself throws) is reported once through the one builder\'s reporter, and counted', async () => {
+  const reports: Array<[string, unknown]> = [];
+  const port = createGatedBeaconConfirmedPort(OWNER, (w, e) => void reports.push([w, e]), {
+    contacts: async () => [], pairIdOf,
+    basePort: (_o: string, _gate: any, report: any) => createConfirmedPort(async () => ({ [alice.fingerprint]: { generation: 3 } }), async () => 3, async () => { throw new ReferenceError('escaped'); }, report),
+  } as any);
+  for (let i = 0; i < 3; i++) assert.equal(await port.isConfirmed(alice.fingerprint), false);
+  assert.deepEqual(reports.map(([w]) => w), ['pair-gate']);
+  assert.deepEqual(port.faults(), { ReferenceError: 3 });
+});
