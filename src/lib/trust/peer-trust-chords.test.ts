@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  ownerVisibilityToward,
   peerTrustNeighbors,
   witnessedPeerChords,
   witnessedPeerKnowChords,
@@ -355,4 +356,96 @@ test('#255 scope boundary: peer-trust-chords does NOT import allowed-sync (disco
   const src = readFileSync(new URL('./peer-trust-chords.ts', import.meta.url), 'utf8');
   // match an actual import/re-export (`from '…allowed-sync…'`), not a prose mention in comments
   assert.equal(/from\s+['"][^'"]*allowed-sync/.test(src), false, 'global visibility must never reach discovery/allowed_senders');
+});
+
+// ---------- #1189: the two per-person reads take every copy of a flag into account ----------
+// open_visibility is kept twice (record + metadata.share_settings). A grant needs one source to say yes and none to
+// say no, so a stale "yes" cannot override a "no" kept in the other place. known_visibility is its OWN field (#255
+// split the tiers on purpose): when it is set it alone decides the known tier; only when it is unset does the known
+// tier fall back to the trusted-tier value above.
+
+type Tri = boolean | undefined;
+const TRI: Tri[] = [undefined, true, false];
+const named = (t: Tri) => (t === undefined ? 'unset' : String(t));
+
+/** One edge whose visibility copies are placed as given (an unset copy is absent, not false). */
+function visEdge(fp: string, copies: { top?: unknown; mirror?: unknown; known?: unknown }, extra: Partial<TrustEdge> = {}): TrustEdge {
+  const ss: Record<string, unknown> = {};
+  if (copies.mirror !== undefined) ss.open_visibility = copies.mirror;
+  if (copies.known !== undefined) ss.known_visibility = copies.known;
+  return edge(fp, {
+    ...(copies.top !== undefined ? { open_visibility: copies.top as boolean } : {}),
+    ...(Object.keys(ss).length ? { metadata: { share_settings: ss } } : {}),
+    ...extra,
+  } as unknown as Partial<TrustEdge>);
+}
+
+/** The ruling (a): any false -> false; else any true -> true; else unset (inherit the global default). */
+const mergedTrusted = (top: Tri, mirror: Tri): Tri => (top === false || mirror === false ? false : top === true || mirror === true ? true : undefined);
+
+test('#1189 (a) trusted tier: a stale yes in one copy cannot override a no in the other, with the global default on or off', () => {
+  for (const globalOn of [true, false]) {
+    const globals = { known: false, trusted: globalOn };
+    for (const top of TRI) for (const mirror of TRI) {
+      const expected = mergedTrusted(top, mirror) ?? globalOn;
+      assert.equal(
+        ownerVisibilityToward(visEdge('a', { top, mirror }), 'trust', globals),
+        expected,
+        `trust tier, record ${named(top)}, share_settings ${named(mirror)}, global ${globalOn}`,
+      );
+    }
+  }
+});
+
+test('#1189 (b) known tier: known_visibility alone decides when it is set; only when unset does it take the merged trusted value', () => {
+  for (const globalOn of [true, false]) {
+    const globals = { known: globalOn, trusted: false };
+    for (const known of TRI) for (const top of TRI) for (const mirror of TRI) {
+      const expected = known !== undefined ? known : (mergedTrusted(top, mirror) ?? globalOn);
+      assert.equal(
+        ownerVisibilityToward(visEdge('b', { top, mirror, known }), 'know', globals),
+        expected,
+        `know tier, known ${named(known)}, record ${named(top)}, share_settings ${named(mirror)}, global ${globalOn}`,
+      );
+    }
+  }
+});
+
+test('#1189 red-first: known unset, record open_visibility true, share_settings open_visibility false -> the known tier reads false', () => {
+  // With the known default OFF a stale record-level yes used to light the tier through the legacy fallback
+  assert.equal(ownerVisibilityToward(visEdge('r', { top: true, mirror: false }), 'know', ALL_OFF), false);
+  // and with the known default ON the owner's no must still close it
+  assert.equal(ownerVisibilityToward(visEdge('r', { top: true, mirror: false }), 'know', KNOWN_GLOBAL_ON), false);
+});
+
+test('#1189 PIN (green before and after): known_visibility true stays true whatever the two trusted-tier copies say; known false stays false', () => {
+  for (const [top, mirror] of [[true, false], [false, true], [false, false], [true, true]] as [boolean, boolean][]) {
+    assert.equal(ownerVisibilityToward(visEdge('p', { top, mirror, known: true }), 'know', ALL_OFF), true, `known true, record ${top}, share_settings ${mirror}`);
+    assert.equal(ownerVisibilityToward(visEdge('p', { top, mirror, known: false }), 'know', KNOWN_GLOBAL_ON), false, `known false, record ${top}, share_settings ${mirror}`);
+  }
+});
+
+test('#1189 a value that is not a boolean has no say in either read (unchanged: tri-state)', () => {
+  assert.equal(ownerVisibilityToward(visEdge('n', { top: 'yes', mirror: undefined }), 'trust', ALL_OFF), false);
+  assert.equal(ownerVisibilityToward(visEdge('n', { top: 'yes', mirror: undefined }), 'trust', TRUST_GLOBAL_ON), true);
+  assert.equal(ownerVisibilityToward(visEdge('n', { top: 1, mirror: true }), 'trust', ALL_OFF), true);
+  assert.equal(ownerVisibilityToward(visEdge('n', { top: 'no', mirror: false }), 'trust', TRUST_GLOBAL_ON), false);
+  assert.equal(ownerVisibilityToward(visEdge('n', { top: 1, mirror: undefined, known: 'yes' }), 'know', KNOWN_GLOBAL_ON), true);
+});
+
+test('#1189 through the chords: a record-level yes over a share_settings no draws no trust chord and no know chord (default off)', () => {
+  const stale = { metadata: { share_settings: { open_visibility: false } } } as unknown as Partial<TrustEdge>;
+  // positive controls: the same pair without the stale copy lights
+  assert.equal(witnessedPeerTrustChords([openMutual('sally', ['joe']), openMutual('joe', ['sally'])], ALL_OFF).length, 1);
+  assert.equal(
+    witnessedPeerKnowChords([edge('sally', { open_visibility: true, disclosed_circle: ['joe'] }), edge('joe', { open_visibility: true, disclosed_circle: ['sally'] })], ALL_OFF).length,
+    1,
+  );
+  // the trust chord: one end carries the no in the other copy
+  assert.equal(witnessedPeerTrustChords([openMutual('sally', ['joe'], stale), openMutual('joe', ['sally'])], ALL_OFF).length, 0);
+  // the know chord, known_visibility unset on both ends
+  assert.equal(
+    witnessedPeerKnowChords([edge('sally', { open_visibility: true, disclosed_circle: ['joe'], ...stale }), edge('joe', { open_visibility: true, disclosed_circle: ['sally'] })], ALL_OFF).length,
+    0,
+  );
 });

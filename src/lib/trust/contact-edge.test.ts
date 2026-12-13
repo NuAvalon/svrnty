@@ -180,3 +180,68 @@ test('over odd values the new reads are never more disclosing and never less blo
     assert.equal(newBlocked, !!((a as never) || (b as never)), `blocked (${String(a)}, ${String(b)}) is the || of the two`);
   }
 });
+
+// ---------- #1189: per_contact_private and peer_discoverable_as_trusted read every copy ----------
+
+const privateOf = (top: unknown, ss: unknown) =>
+  contactRecordToEdge({ id: 'pr', per_contact_private: top, metadata: { share_settings: { per_contact_private: ss } } }).per_contact_private;
+const discoverableOf = (top: unknown, meta: unknown) =>
+  contactRecordToEdge({ id: 'pd', peer_discoverable_as_trusted: top, metadata: { peer_discoverable_as_trusted: meta } }).peer_discoverable_as_trusted;
+
+test('per_contact_private is a restriction: a yes in either copy makes the contact private, a stale false cannot undo it', () => {
+  assert.equal(privateOf(false, true), true, 'record false, share_settings true');
+  assert.equal(privateOf(true, false), true, 'record true, share_settings false');
+  assert.equal(privateOf(undefined, true), true);
+  assert.equal(privateOf(true, undefined), true);
+  assert.equal(privateOf(true, true), true);
+  assert.equal(privateOf(false, false), false);
+  assert.equal(privateOf(undefined, undefined), false);
+  assert.equal(privateOf(false, undefined), false);
+});
+
+test('per_contact_private over odd values is the || of the two copies, and never less private than the old ?? read', () => {
+  for (const a of odd) for (const b of odd) {
+    const now = privateOf(a, b);
+    assert.equal(now, !!((a as never) || (b as never)), `per_contact_private (${String(a)}, ${String(b)}) is the || of the two`);
+    const old = !!((a as never) ?? (b as never));
+    assert.ok(!(old && !now), `per_contact_private (${String(a)}, ${String(b)}): old private but now not`);
+  }
+});
+
+test('peer_discoverable_as_trusted is the peer\'s consent: true only when every present copy is exactly true and at least one is present', () => {
+  assert.equal(discoverableOf('yes', undefined), false, 'a non-boolean record value is not consent');
+  assert.equal(discoverableOf(true, 'true'), false, 'a non-boolean copy beside a true is not consent');
+  assert.equal(discoverableOf(true, false), false, 'a record-level true planted over a false the peer filled in reads false');
+  assert.equal(discoverableOf(true, undefined), true);
+  assert.equal(discoverableOf(undefined, true), true);
+  assert.equal(discoverableOf(true, true), true);
+  assert.equal(discoverableOf(false, true), false);
+  assert.equal(discoverableOf(undefined, undefined), false);
+  assert.equal(discoverableOf(false, undefined), false);
+  assert.equal(discoverableOf(1, undefined), false);
+  assert.equal(discoverableOf(true, 0), false);
+  assert.equal(discoverableOf(null, true), true, 'null is absent, as it is for ??');
+  assert.equal(discoverableOf(true, null), true);
+});
+
+test('peer_discoverable_as_trusted over odd values: exactly the every-present-is-true rule, and never wider than the old ?? read', () => {
+  for (const a of odd) for (const b of odd) {
+    const vals = [a, b].filter(present);
+    const expected = vals.length > 0 && vals.every((v) => v === true);
+    const now = discoverableOf(a, b);
+    assert.equal(now, expected, `peer_discoverable_as_trusted (${String(a)}, ${String(b)})`);
+    const old = !!((a as never) ?? (b as never));
+    assert.ok(!(now && !old), `peer_discoverable_as_trusted (${String(a)}, ${String(b)}): now true but old false`);
+  }
+});
+
+test('the three owner-side share flags and the peer consent do not bleed into each other', () => {
+  const e = contactRecordToEdge({
+    id: 'x', per_contact_private: true, open_visibility: true, trust_visibility: true,
+    metadata: { peer_discoverable_as_trusted: false, share_settings: { per_contact_private: false, open_visibility: false, trust_visibility: false } },
+  });
+  assert.equal(e.per_contact_private, true);
+  assert.equal(e.open_visibility, false);
+  assert.equal(e.trust_visibility, false);
+  assert.equal(e.peer_discoverable_as_trusted, false);
+});
