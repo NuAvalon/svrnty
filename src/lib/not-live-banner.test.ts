@@ -5,13 +5,18 @@ import { showNotLiveBanner } from './not-live-banner';
 
 const src = (p: string) => readFileSync(p, 'utf8');
 
-test('shown only on the home page, and only when set to exactly "on"', () => {
-  assert.equal(showNotLiveBanner('/', 'on'), true);
-  for (const setting of [undefined, '', 'off', 'ON', 'On', '1', 'true', 'on ', ' on']) {
-    assert.equal(showNotLiveBanner('/', setting), false, `setting ${JSON.stringify(setting)}`);
+test('shown on the home page unless the setting is exactly "off"; every other value, empty, or unset shows it', () => {
+  assert.equal(showNotLiveBanner('/', 'off'), false, 'only the exact string off hides it');
+  for (const setting of [undefined, '', 'on', 'ON', 'On', 'Off', 'OFF', ' off', 'off ', 'off\n', '0', 'false', 'no', '1', 'true', 'disabled']) {
+    assert.equal(showNotLiveBanner('/', setting), true, `setting ${JSON.stringify(setting)}`);
   }
-  for (const path of [null, '', '/u/alice', '/alice', '/c/abc', '//', '/?x=1']) {
-    assert.equal(showNotLiveBanner(path, 'on'), false, `path ${JSON.stringify(path)}`);
+});
+
+test('shown only on the home page, whatever the setting', () => {
+  for (const setting of [undefined, '', 'on', 'off', 'whatever']) {
+    for (const path of [null, '', '/u/alice', '/alice', '/c/abc', '//', '/?x=1']) {
+      assert.equal(showNotLiveBanner(path, setting), false, `path ${JSON.stringify(path)} setting ${JSON.stringify(setting)}`);
+    }
   }
 });
 
@@ -31,7 +36,17 @@ test('the page no longer renders its own banner', () => {
   assert.doesNotMatch(src('app/page.tsx'), /NotLiveBanner/);
 });
 
-test('self-hosters get it off by default, and the setting reaches the app container', () => {
-  assert.match(src('docker-compose.yml'), /SVRNTY_NOT_LIVE_BANNER: \$\{SVRNTY_NOT_LIVE_BANNER:-off\}/);
-  assert.match(src('.env.example'), /SVRNTY_NOT_LIVE_BANNER=/);
+test('self-hosters get it ON by default, and the setting reaches the app container', () => {
+  assert.match(src('docker-compose.yml'), /SVRNTY_NOT_LIVE_BANNER: \$\{SVRNTY_NOT_LIVE_BANNER:-on\}/);
+  assert.doesNotMatch(src('docker-compose.yml'), /SVRNTY_NOT_LIVE_BANNER:-off/);
+  const example = src('.env.example');
+  assert.match(example, /SVRNTY_NOT_LIVE_BANNER=/);
+  assert.match(example, /exactly off/);
+  assert.match(example, /unset, shows it/);
+});
+
+test('the test servers set the notice off explicitly, so a spec that needs the home page without it keeps working', () => {
+  for (const f of ['playwright.config.ts', 'playwright.beat3.config.ts']) {
+    assert.match(src(f), /SVRNTY_NOT_LIVE_BANNER=off/, `${f} starts its server with the notice off`);
+  }
 });

@@ -1,11 +1,12 @@
 import { test, expect } from '@playwright/test';
 
-// CI runs with the setting unset, which must mean off. E2E_EXPECT_BANNER=on is for a server started with it on.
+// The notice is on unless the setting is exactly off. CI's test servers set it off explicitly (playwright.config.ts, playwright.beat3.config.ts).
+// E2E_EXPECT_BANNER=on is for a server started with the setting unset (or anything but off), where the notice must show.
 const expectOn = process.env.E2E_EXPECT_BANNER === 'on';
 const WORDS = "svrnty isn't live yet. It's in development, so please don't rely on it. If you're using it, please email nuavalon@proton.me so we know.";
 
-test.describe('setting on', () => {
-  test.skip(!expectOn, 'needs a server started with SVRNTY_NOT_LIVE_BANNER=on');
+test.describe('setting unset or not off', () => {
+  test.skip(!expectOn, 'needs a server started with SVRNTY_NOT_LIVE_BANNER unset or anything but off');
 
   test('the home page says it is not live, and how to reach us', async ({ page }) => {
     await page.goto('/');
@@ -27,7 +28,7 @@ test.describe('setting on', () => {
 });
 
 test.describe('setting off', () => {
-  test.skip(expectOn, 'the server has the setting on');
+  test.skip(expectOn, 'the server has the setting unset or not off');
 
   test('no banner in the first HTML or on the page', async ({ page, request }) => {
     expect(await (await request.get('/')).text()).not.toContain('data-testid="not-live-banner"');
