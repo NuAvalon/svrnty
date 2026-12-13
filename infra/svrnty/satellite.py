@@ -53,6 +53,10 @@ MAX_BLOBS_PER_RENDEZVOUS = 64  # Track C: cap blobs per rendezvous tag R (ring-b
 # a real beacon before an async / just-migrated peer polls it (breaks §46 rehydrate). Tunable.
 RENDEZVOUS_TTL_SECONDS = int(os.environ.get("SATELLITE_RENDEZVOUS_TTL", str(15 * 86400)))
 RETENTION_DAYS = int(os.environ.get("SATELLITE_RETENTION_DAYS", "30"))
+# The audit log keeps 30 days. A fixed constant: no environment variable or request can widen it.
+AUDIT_RETENTION_DAYS = 30
+# A handshake that never finishes is kept until this is switched on (an idle-deletion rule that is not decided yet).
+HANDSHAKE_IDLE_DELETE = False
 # Undelivered-mailbox expiry: SINGLE source of truth for how long an UNRETRIEVED
 # message survives before GC — consumed by /msg status (~L2242) and /msg/cleanup
 # DELETE (~L2274), previously two independent hardcoded timedelta(days=30) literals
@@ -134,6 +138,9 @@ def get_db() -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
+    # Every delete zeroes the freed bytes (messages, discovery sessions, finished handshakes, audit lines say who was with
+    # whom). Set here, not left to the SQLite build's default, which differs between builds.
+    db.execute("PRAGMA secure_delete=ON")
     return db
 
 
@@ -733,7 +740,7 @@ def now_iso() -> str:
 
 
 def audit(db: sqlite3.Connection, event: str, fingerprint: str = None, details: str = None):
-    """Append one audit_log row. Rows are never deleted, so `details` must NEVER name another party (no other fingerprint,
+    """Append one audit_log row. Rows are kept AUDIT_RETENTION_DAYS (see _purge_audit); `details` must still NEVER name another party (no other fingerprint,
     not even a prefix) and never carry an id that joins to a row that does (message, handshake, PSI session, group). The
     owner's own fingerprint goes in `fingerprint`; the event name and the time are the fact; pure counts may go in details.
     test_audit_no_counterpart.py enforces this on every call site."""
@@ -2683,10 +2690,14 @@ async def respond_to_handshake(req: HandshakeRespondRequest):
 
         messages.append({"step": step, "from": req.responder_fingerprint, "payload": req.response_message, "at": now_iso()})
 
-        db.execute(
-            "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
-            (next_state, json.dumps(messages), now_iso(), req.handshake_id)
-        )
+        if next_state == "trust_established":
+            # Done: the row (both fingerprints and every step's payload) is not kept. Nothing reads a finished handshake.
+            db.execute("DELETE FROM handshakes WHERE id = ?", (req.handshake_id,))
+        else:
+            db.execute(
+                "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
+                (next_state, json.dumps(messages), now_iso(), req.handshake_id)
+            )
         audit(db, f"handshake_{step.lower()}", req.responder_fingerprint)   # audit: no handshake id
         db.commit()
 
@@ -4077,6 +4088,7 @@ async def cleanup_old_messages(admin_key: str = Header(None, alias="X-Admin-Key"
     try:
         deleted, psi_deleted = _purge_retained(db)
         db.commit()
+        _checkpoint_after_purge(db)
         return {"deleted": deleted, "psi_deleted": psi_deleted, "retention_days": RETENTION_DAYS}
     finally:
         db.close()
@@ -4101,6 +4113,59 @@ def _purge_unacknowledged(db, now: Optional[datetime] = None) -> int:
     return count
 
 
+# Line formats that ever named another person, or carried an id that joins two people, per event, taken from the history of
+# every audit() call site in both copies of this file. Matched exactly (case-sensitive event AND details prefix), so a current
+# line of the same event ("members=3", "seq=9", or no details) and any other event are never touched.
+_AUDIT_NAMING_FORMATS = {
+    "allowed_added": ("sender=",), "allowed_removed": ("sender=",), "mutual_contact": ("mutual with ",),
+    "plaintext_rejected": ("from=",), "message_queued": ("from=",),
+    "handshake_initiated": ("target=",), "handshake_hello_response": ("id=",), "handshake_verify": ("id=",),
+    "handshake_trust_established": ("id=",),
+    "block": ("blocked=",), "unblock": ("unblocked=",),
+    "contact_card_stored": ("recipient=",), "contact_card_revoked": ("recipient=",),
+    "group_created": ("group=",), "group_plaintext_rejected": ("group=",), "group_message": ("group=",),
+    "psi_completed": ("session=",), "psi_cancelled": ("session=",),
+    "psi_initiated": ("session=",), "psi_responded": ("session=",),
+    "trust_committed": ("hash=",), "trust_matched": ("hash=", "mutual with "), "trust_revoked": ("hash=",),
+    "delegation_issued": ("principal=",), "delegation_revoked": ("cert=",),
+}
+
+
+def _checkpoint_after_purge(db) -> None:
+    """Move the purge's pages into the main file and empty the write-ahead log, so deleted lines don't linger there. Never
+    fatal: with a reader open the checkpoint is partial and returns no error; the next run finishes it."""
+    try:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+
+
+def _purge_audit(db, now: Optional[datetime] = None) -> dict:
+    """Delete audit_log rows older than AUDIT_RETENTION_DAYS, old lines that named another person (any age), and finished
+    handshakes. Returns counts only."""
+    from datetime import timedelta
+    now = now or datetime.now(timezone.utc)
+    cutoff_iso = (now - timedelta(days=AUDIT_RETENTION_DAYS)).isoformat()
+    # datetime() normalises "T"/space separators and a "Z" or "+00:00" suffix; a timestamp it can't read is NULL and is kept.
+    aged = db.execute("DELETE FROM audit_log WHERE datetime(timestamp) < datetime(?)", (cutoff_iso,)).rowcount
+    naming = 0
+    for event, prefixes in _AUDIT_NAMING_FORMATS.items():
+        for prefix in prefixes:
+            naming += db.execute(
+                "DELETE FROM audit_log WHERE event = ? AND substr(details, 1, ?) = ?",
+                (event, len(prefix), prefix),
+            ).rowcount
+    try:
+        handshakes = db.execute("DELETE FROM handshakes WHERE state = 'trust_established'").rowcount
+        if HANDSHAKE_IDLE_DELETE:
+            handshakes += db.execute(
+                "DELETE FROM handshakes WHERE state != 'trust_established' AND datetime(updated_at) < datetime(?)", (cutoff_iso,)
+            ).rowcount
+    except sqlite3.OperationalError:
+        handshakes = 0  # table may not exist yet
+    return {"audit": aged, "audit_naming": naming, "handshakes": handshakes}
+
+
 def _purge_retained(db, now: Optional[datetime] = None) -> tuple:
     """Delete collected messages past RETENTION_DAYS and expired PSI sessions. Returns (messages, psi)."""
     now = now or datetime.now(timezone.utc)
@@ -4117,7 +4182,9 @@ def _purge_retained(db, now: Optional[datetime] = None) -> tuple:
         ).rowcount
     except sqlite3.OperationalError:
         psi_deleted = 0  # table may not exist yet
-    audit(db, "cleanup", details=f"messages={deleted},psi_sessions={psi_deleted}")
+    a = _purge_audit(db, now)
+    audit(db, "cleanup", details=f"messages={deleted},psi_sessions={psi_deleted},"
+                                 f"audit={a['audit']},audit_naming={a['audit_naming']},handshakes={a['handshakes']}")
     return deleted, psi_deleted
 
 
@@ -4152,6 +4219,7 @@ def _run_cleanup_db() -> dict:
         unacked = _purge_unacknowledged(db)
         retained, psi = _purge_retained(db)
         db.commit()
+        _checkpoint_after_purge(db)
     finally:
         db.close()
     return {"unacknowledged": unacked, "retained": retained, "psi_sessions": psi}

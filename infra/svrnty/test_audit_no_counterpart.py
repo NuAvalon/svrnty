@@ -1,7 +1,7 @@
 """The satellite's audit_log never names the OTHER person, and never carries an id that joins to a row that does.
 
-audit_log rows are never deleted, so anything written there is kept forever. A Block, a removal, a message, a handshake or a PSI run must
-not leave a permanent line saying who it was with. The owner's own fingerprint column stays (the owner reads their own trail); the event
+audit_log rows are kept for 30 days (and in every backup taken meanwhile). A Block, a removal, a message, a handshake or a PSI run must
+not leave a line saying who it was with. The owner's own fingerprint column stays (the owner reads their own trail); the event
 name and the time stay; pure counts stay.
 
 Run (from infra/svrnty, with the packages pinned in the Dockerfile plus pytest and httpx installed):
@@ -259,9 +259,16 @@ ALLOWED_INTERP = {
     ("identity_deleted", "allowed_count"), ("identity_deleted", "msg_count"), ("identity_deleted", "now"),
     ("group_message", "next_seq"),
     ("ttl_cleanup", "count"), ("cleanup", "deleted"), ("cleanup", "psi_deleted"),
+    ("cleanup", "a['audit']"), ("cleanup", "a['audit_naming']"), ("cleanup", "a['handshakes']"),   # row counts from _purge_audit
     ("candle_stored", "version"),   # raw insert: a candle version number (len(matched) in the migration is a count)
 }
 RAW_INSERT_ALLOWED = {"migration_trust_to_allowed", "candle_stored"}   # their details are counts / a version number
+# The retention cleanup's two DELETEs, by exact text (whitespace-normalised, lower case). A DELETE adds no name, but any
+# OTHER statement naming audit_log still fails closed: a changed WHERE clause is a new statement and needs review here.
+AUDIT_DELETES_ALLOWED = {
+    "delete from audit_log where datetime(timestamp) < datetime(?)",
+    "delete from audit_log where event = ? and substr(details, 1, ?) = ?",
+}
 
 
 RAW_WRITE = re.compile(r"\b(insert(\s+or\s+\w+)?\s+into|replace\s+into|update)\s+audit_log\b", re.I)
@@ -343,6 +350,8 @@ def audit_findings(source: str):
             continue
         norm = " ".join(n.value.split()).lower()
         if norm.startswith("select ") and not re.search(r"\b(insert|update|replace|delete|drop|alter)\b", norm):
+            continue
+        if norm in AUDIT_DELETES_ALLOWED:
             continue
         rest = norm.replace("create table if not exists audit_log (", "").replace("on audit_log(", "")
         if "audit_log" not in rest:
