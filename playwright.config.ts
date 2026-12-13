@@ -28,7 +28,9 @@ export default defineConfig({
         // RELAY_RATE_LIMIT_MAX: every e2e deposit comes from ONE client IP, so the notes specs and
         // return-channel's setup share one 10-per-60 s bucket and overflow it when timing lines up (#630
         // condition 3). Raised here only, by env; production keeps 10, pinned by mailbox-rate-limit.test.ts.
-        command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_RATE_LIMIT_MAX=1000 npm run dev',
+        // RELAY_DISK_WATERMARK_PCT=95: test servers only, so a nearly full dev machine doesn't refuse e2e deposits (429 disk_full).
+        // The product default stays 80 (mailbox-config.ts).
+        command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_RATE_LIMIT_MAX=1000 RELAY_DISK_WATERMARK_PCT=95 npm run dev',
         url: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',
         reuseExistingServer: !process.env.CI,
         timeout: 120_000,
