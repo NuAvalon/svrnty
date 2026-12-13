@@ -245,3 +245,17 @@ test('the three owner-side share flags and the peer consent do not bleed into ea
   assert.equal(e.trust_visibility, false);
   assert.equal(e.peer_discoverable_as_trusted, false);
 });
+
+test('peer_discoverable_as_trusted: a present value that is not a boolean (array, object, a string, a number) is not consent, alone or beside a true; two absent copies are not consent', () => {
+  for (const bad of [[], {}, [1], [true], { value: true }, 'true', 'yes', NaN, -1, 2]) {
+    const name = JSON.stringify(bad) ?? String(bad);
+    assert.equal(discoverableOf(bad, undefined), false, `record ${name}`);
+    assert.equal(discoverableOf(undefined, bad), false, `mirror ${name}`);
+    assert.equal(discoverableOf(bad, null), false, `record ${name}, mirror null`);
+    assert.equal(discoverableOf(true, bad), false, `record true beside mirror ${name}`);
+    assert.equal(discoverableOf(bad, true), false, `mirror true beside record ${name}`);
+  }
+  assert.equal(discoverableOf(null, null), false);
+  assert.equal(discoverableOf(undefined, null), false);
+  assert.equal(discoverableOf(null, undefined), false);
+});
