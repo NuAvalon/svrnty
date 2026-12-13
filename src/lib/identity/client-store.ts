@@ -3455,6 +3455,7 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
   for (let attempt = 0; attempt < 2; attempt++) {
     const ik = _contactKeys ? await indexKeyFor(ownerFingerprint) : null;
     const idx = ik ? await blindFingerprint(ik.key, fingerprint) : null;
+    if (_lookupBetween) await _lookupBetween(attempt);
     const recs = await txGetByIndex<any>('contacts', 'owner', ownerFingerprint);
     if (ik && !(await indexMarkerUnchanged(ownerFingerprint, ik.marker))) continue;
     const found = recs.find(c => (idx !== null && c.fingerprint === idx) || c.fingerprint === fingerprint);
@@ -4536,6 +4537,9 @@ async function txKeysOutside(storeName: string, range: string, keep: string, lim
 
 // S15: every read pins the view BEFORE it reads and checks the marker AFTER (a moved marker THROWS, which the latch reads as 'removed' and the store
 // passes up); every swap carries the pinned marker in its compare set, and a lost swap whose marker moved throws instead of looping on a dead name.
+/** For tests: run inside getContactByFingerprint between its marker read and its row read (a migration lands here). */
+let _lookupBetween: ((attempt: number) => Promise<void>) | null = null;
+export function setLookupBetweenForTests(f: ((attempt: number) => Promise<void>) | null): void { _lookupBetween = f; }
 /** For tests: run just before a beacon swap commits (another tab's migration lands here). */
 let _beaconSwapHook: (() => Promise<void>) | null = null;
 export function setBeaconSwapHookForTests(f: (() => Promise<void>) | null): void { _beaconSwapHook = f; }
