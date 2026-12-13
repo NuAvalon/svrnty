@@ -904,6 +904,8 @@ export interface SealedRowDeps<T> {
   openDb(): Promise<IDBDatabase>;
   decode(row: SealedRow | null): Promise<SealedRead<T>>;
   seal(value: T): Promise<unknown>;
+  /** The device key epoch this context holds. REQUIRED: a caller cannot forget it. It is read BEFORE the value is sealed, so a payload sealed under keys that a re-key has replaced cannot commit. */
+  epoch(): Expect;
 }
 
 /**
@@ -918,8 +920,9 @@ export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
       return { token: row, held: await deps.decode(row) };
     },
     commit: async (token, value) => {
+      const epoch = deps.epoch(); // BEFORE sealing
       const payload = await deps.seal(value);
-      return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }]);
+      return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }], epoch);
     },
   });
 }
@@ -931,6 +934,7 @@ function updateSealed<T>(ownerFingerprint: string, settingKey: string, recordId:
     openDb: openDB,
     decode: (row) => decodeSealed(row, ownerFingerprint, recordId, parse),
     seal,
+    epoch: epochExpect,
   });
 }
 
@@ -3341,7 +3345,7 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
  * auto-commit between the compare and the writes. Resolves false, having written nothing, when any row differs. Takes the database as a
  * parameter so it can be tested against a small in-memory fake.
  */
-export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[], lost?: Expect[]): Promise<boolean> {
   const stores = [...new Set([...expects.map((e) => e.store), ...ops.map((o) => o.store)])];
   return new Promise((resolve, reject) => {
     const tx = rwTx(db, stores);
@@ -3360,7 +3364,7 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
     for (const e of expects) {
       const req = tx.objectStore(e.store).get(e.key);
       req.onsuccess = () => {
-        if (!sameStoredRow((req.result ?? null) as StoredRow, e.expected)) conflict = true;
+        if (!sameStoredRow((req.result ?? null) as StoredRow, e.expected)) { conflict = true; lost?.push(e); } // which compares failed, decided in THIS transaction
         if (--waiting === 0) settle();
       };
       req.onerror = () => { firstError = firstError ?? req.error; };
@@ -3382,16 +3386,12 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
  * the answer is a typed refusal that retrying cannot fix (KeyEpochMoved), never an ordinary lost race. plainCommit is the deliberate exception: a plaintext counter that
  * holds no sealed data.
  */
-async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
-  const epoch = epochExpect();
-  if (await commitIfUnchanged(db, [...expects, epoch], ops)) return true;
-  await throwIfEpochMoved(epoch);
+async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[], epoch: Expect = epochExpect()): Promise<boolean> {
+  const lost: Expect[] = [];
+  if (await commitIfUnchanged(db, [...expects, epoch], ops, lost)) return true;
+  // The same transaction says WHICH compares failed: if the epoch row was one of them, this whole context is stale (a typed refusal, not a lost race to retry).
+  if (lost.some((e) => e.store === epoch.store && e.key === epoch.key)) throw new KeyEpochMoved();
   return false;
-}
-/** After a lost compare: if the device epoch is no longer the one this context holds, the whole context is stale (a typed refusal, not a lost race to retry). */
-async function throwIfEpochMoved(epoch: Expect): Promise<void> {
-  const now = (await txGet<Record<string, unknown>>('settings', KEY_EPOCH_KEY)) ?? null;
-  if (!sameStoredRow(now as StoredRow, epoch.expected)) throw new KeyEpochMoved();
 }
 function plainCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
   return commitIfUnchanged(db, expects, ops);
@@ -5048,7 +5048,7 @@ async function txCountPrefix(storeName: string, prefix: string): Promise<number>
 }
 
 /** ONE transaction: write `ops` only if NO row exists under `prefix` AND `expect` still holds. The decision is made in request callbacks (no awaited non-IndexedDB promise), like commitIfUnchanged. */
-export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[], also: Expect[] = []): Promise<boolean> {
+export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[], also: Expect[] = [], lost?: Expect[]): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const tx = rwTx(db, 'settings');
     const store = tx.objectStore('settings');
@@ -5071,7 +5071,7 @@ export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expe
     held.onerror = () => { firstError = firstError ?? held.error; };
     for (const e of also) {
       const r = store.get(e.key); // extra compare rows (the device key epoch), decided in the same transaction as the rest
-      r.onsuccess = () => { if (!sameStoredRow((r.result ?? null) as StoredRow, e.expected)) refused = true; decide(); };
+      r.onsuccess = () => { if (!sameStoredRow((r.result ?? null) as StoredRow, e.expected)) { refused = true; lost?.push(e); } decide(); };
       r.onerror = () => { firstError = firstError ?? r.error; };
     }
     tx.oncomplete = () => { db.close(); resolve(true); };
@@ -5209,8 +5209,9 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
       const current = await decode(held);
       if (current === null || current.length !== expected.length || !current.every((b, i) => b === expected[i])) return false;
       const epoch = epochExpect();
-      const won = await commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: await sealSalt(next) }], [epoch]);
-      if (!won) await throwIfEpochMoved(epoch);
+      const lost: Expect[] = [];
+      const won = await commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: await sealSalt(next) }], [epoch], lost);
+      if (!won && lost.length > 0) throw new KeyEpochMoved();
       return won;
     },
     async purge(prefix) {

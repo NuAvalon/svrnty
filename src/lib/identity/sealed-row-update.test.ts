@@ -63,6 +63,7 @@ function setup(opts: { initial?: SealedRow; unreadable?: boolean; beforeCommit?:
     openDb: async () => { opts.beforeCommit?.(db); return db as unknown as IDBDatabase; },
     decode: async (r): Promise<SealedRead<string>> => (r === null ? { state: 'absent' } : opts.unreadable ? { state: 'unreadable' } : { state: 'ok', value: r.value.ciphertext }),
     seal: async (v) => { seals += 1; return { iv: `iv${seals}`, ciphertext: v }; },
+    epoch: () => ({ store: 'settings', key: 'key_epoch', expected: null }), // a stated stand-in for the device epoch: this fake database holds no key_epoch row
   });
   return { db, update, reads: () => reads, stored: () => (db.stores.settings.get(KEY) as unknown as SealedRow | undefined)?.value.ciphertext };
 }

@@ -77,9 +77,9 @@ test('W5 every change to the record or the removed list is the atomic update: th
   assert.doesNotMatch(block, /txPut\('settings', \{ key: (removedSettingKey|suppressionSettingKey)/, 'no raw put of the record or the list');
   assert.doesNotMatch(block, /txPutIfAbsent\(/, 'no separate put-if-absent: the CAS covers an absent row');
   assert.match(block, /return makeUpdate<T>\(\{/, 'the loop is the pure module\'s makeUpdate (tested there), not a copy of it');
-  assert.match(block, /commitIfUnchanged\(await deps\.openDb\(\), \[\{ store: 'settings', key: deps\.settingKey, expected: token as StoredRow \}\]/, 'the commit compares the row that was read');
+  assert.match(block, /sealedCommit\(await deps\.openDb\(\), \[\{ store: 'settings', key: deps\.settingKey, expected: token as StoredRow \}\]/, 'the commit compares the row that was read (and the device key epoch, captured before sealing)');
   assert.match(block, /const row = await deps\.readRow\(\);\s*return \{ token: row, held: await deps\.decode\(row\) \};/, 'the token IS the row the decision is made on');
-  assert.match(block, /return sealedRowUpdate<T>\(\{\s*settingKey,\s*readRow: \(\) => txGet<SealedRow>\('settings', settingKey\),\s*openDb: openDB,\s*decode: \(row\) => decodeSealed\(row, ownerFingerprint, recordId, parse\),\s*seal,\s*\}\);/, 'the real store supplies the real read, open and decode');
+  assert.match(block, /return sealedRowUpdate<T>\(\{\s*settingKey,\s*readRow: \(\) => txGet<SealedRow>\('settings', settingKey\),\s*openDb: openDB,\s*decode: \(row\) => decodeSealed\(row, ownerFingerprint, recordId, parse\),\s*seal,\s*epoch: epochExpect,\s*\}\);/, 'the real store supplies the real read, open and decode, and the device key epoch');
   assert.doesNotMatch(block, /isPiece2MutualBlockLive/, 'the mutual-block live gate is not touched');
 });
 
