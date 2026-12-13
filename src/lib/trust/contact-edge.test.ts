@@ -181,7 +181,7 @@ test('over odd values the new reads are never more disclosing and never less blo
   }
 });
 
-// ---------- #1189: per_contact_private and peer_discoverable_as_trusted read every copy ----------
+// ---------- per_contact_private and peer_discoverable_as_trusted read every copy ----------
 
 const privateOf = (top: unknown, ss: unknown) =>
   contactRecordToEdge({ id: 'pr', per_contact_private: top, metadata: { share_settings: { per_contact_private: ss } } }).per_contact_private;

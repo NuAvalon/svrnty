@@ -116,7 +116,7 @@ function perPersonTrustedVis(c: ChordSource): boolean | undefined {
 
 /**
  * Per-person KNOWN-tier visibility override (tri-state). known_visibility is the
- * un-swept sibling (#255) and its own field: when it is set it alone decides. Only when it is
+ * un-swept sibling and its own field: when it is set it alone decides. Only when it is
  * unset does the tier fall back to the trusted-tier value above (legacy backward-compat).
  */
 function perPersonKnownVis(c: ChordSource): boolean | undefined {
