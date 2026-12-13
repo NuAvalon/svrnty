@@ -32,7 +32,7 @@ window.__bc = {
   /** The ONLY writer of the confirmed row (a live confirm); monotone upward. It takes the CONTACT's fingerprint and derives the pair id itself. */
   confirm: async (owner: string, contactFingerprint: string, generation: number) => { await markBeaconPairConfirmed(owner, contactFingerprint, generation); },
   /** The production port, as the beacon client asks it. */
-  isConfirmed: (owner: string, pairId: string) => createBeaconConfirmedPort(owner).isConfirmed(pairId),
+  isConfirmed: (owner: string, pairId: string) => createBeaconConfirmedPort(owner, async () => true).isConfirmed(pairId),   // a yes gate: this harness is about the record and the generation, not the pair gate
   /** What the contact book holds for each contact (id, fingerprint as stored, held beacon key and generation): the precondition a spec checks before it asks the port. */
   held: async (owner: string) => (await getAllContacts(owner)).map((c) => ({ id: c.id, fingerprint: c.fingerprint, beacon_public_key: c.beacon_public_key, beacon_key_generation: c.beacon_key_generation })),
 };
