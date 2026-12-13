@@ -56,7 +56,7 @@ test('GW5 the port builder takes the gate as a REQUIRED parameter and refuses a 
   assert.match(text('lib/identity/client-store.ts'), /export function createBeaconConfirmedPort\(ownerFingerprint: string, gate: /);
 });
 
-/** the top-level arguments of every call of `name(` in a text (balanced brackets, strings and template literals skipped crudely: enough for these call sites) */
+/** the number of top-level arguments of every call of `name(` in a text: brackets are balanced and the contents of '...', "..." and `...` strings (with backslash escapes) are skipped, so a bracket or a comma inside a string cannot end the call or split an argument. Template-literal `${...}` is treated as part of the string (enough for these call sites). */
 function callArgCounts(src: string, name: string): number[] {
   const out: number[] = [];
   let i = 0;
@@ -64,6 +64,11 @@ function callArgCounts(src: string, name: string): number[] {
     let k = i + name.length + 1, depth = 1, args = 0, seen = false;
     for (; k < src.length && depth > 0; k++) {
       const c = src[k];
+      if (c === "'" || c === '"' || c === '`') {
+        seen = true;
+        for (k++; k < src.length && src[k] !== c; k++) if (src[k] === '\\') k++;
+        continue;
+      }
       if (c === '(' || c === '[' || c === '{') depth++;
       else if (c === ')' || c === ']' || c === '}') { depth--; if (depth === 0) break; }
       else if (c === ',' && depth === 1) { args++; seen = false; continue; }
@@ -78,6 +83,9 @@ function callArgCounts(src: string, name: string): number[] {
 test('GW6 no non-test caller reaches the test seam: every createGatedBeaconConfirmedPort call has at most two arguments (the owner and the reporter), so the readers and the base port cannot be swapped in production; the guard FIRES on a planted three-argument call', () => {
   assert.deepEqual(callArgCounts("x = createGatedBeaconConfirmedPort(owner, (w, e) => log(w, e), { basePort });", 'createGatedBeaconConfirmedPort'), [3]);
   assert.deepEqual(callArgCounts("x = createGatedBeaconConfirmedPort(owner);", 'createGatedBeaconConfirmedPort'), [1]);
+  // a closing bracket or a quote INSIDE a string argument must not end the call early (it would under-count and let a third argument through)
+  assert.deepEqual(callArgCounts("x = createGatedBeaconConfirmedPort(owner, ')', { basePort });", 'createGatedBeaconConfirmedPort'), [3]);
+  assert.deepEqual(callArgCounts('x = createGatedBeaconConfirmedPort(owner, "a\\"),b", `t)${1}`);', 'createGatedBeaconConfirmedPort'), [3]);
   const calls = SRC.filter((f) => rel(f.path) !== 'lib/trust/beacon-pair-gate-real.ts').flatMap((f) => callArgCounts(codeOnly(f.text), 'createGatedBeaconConfirmedPort').map((n) => [rel(f.path), n] as const));
   assert.ok(calls.length >= 1, 'CONTROL: the real caller was found, so the check is not vacuous');
   assert.deepEqual(calls.filter(([, n]) => n > 2), [], 'no production call passes a third argument');
