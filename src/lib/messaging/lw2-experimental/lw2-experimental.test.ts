@@ -330,3 +330,106 @@ test('V15 NACK emission cooldown under garbage spray', async () => {
   const r3 = await s.ingress(encodeDataFrameFlat(nobleRand(8), 0, nobleRand(12), nobleRand(64)), t0 + 1_001);
   assert.equal(r3.kind, 'emit'); // cooldown elapsed → NACK again
 });
+
+// ---- Flint v1-review vectors (note via athena 2026-12-13, R1/R2/R3/R4/R8/R9/R11) ----
+
+// V16 (R2): replaying an OLDER epoch after a newer one is a rollback — dropped, state untouched
+test('V16 epoch rollback replay refused', async () => {
+  const p = await liveEpoch();
+  const s = p.resp.s as unknown as { epoch: { id: Uint8Array; ctr: number } };
+  const firstId = s.epoch.id.slice();
+  // init rotates to a newer epoch; resp accepts it
+  (p.init.s as unknown as { kick(): void }).kick();
+  const newer = await p.init.s.tick(Date.now());
+  assert.ok(newer);
+  const acc = await p.resp.s.ingress(newer, Date.now());
+  assert.equal(acc.kind, 'epoch-accepted');
+  assert.notDeepEqual(Array.from(s.epoch.id), Array.from(firstId));
+  // now replay the ORIGINAL epoch frame at resp — must be refused
+  const orig = (p.init.r as { kind: 'card-bound'; maybeEpoch: Uint8Array }).maybeEpoch!;
+  const rb = await p.resp.s.ingress(orig, Date.now());
+  assert.equal(rb.kind, 'drop');
+  assert.match((rb as { reason: string }).reason, /dup-epoch|epoch-rollback/);
+});
+
+// V17 (R8): NACK(2) resend is byte-identical to the original and lands on a fresh receiver
+test('V17 epoch resend is verbatim and recovers a missed epoch', async () => {
+  const p = await boundPair();
+  const orig = (p.init.r as { kind: 'card-bound'; maybeEpoch: Uint8Array }).maybeEpoch!;
+  // receiver never sees the original; sender gets NACK(2) asking for it
+  const nack = encodeFrame({ v: 2, t: Lw2Type.CTRL_NACK, fields: { 10: 2, 11: nobleRand(8) } });
+  const r = await p.init.s.ingress(nack, Date.now());
+  assert.equal(r.kind, 'emit');
+  const resent = (r as { frame: Uint8Array }).frame;
+  assert.deepEqual(Array.from(resent), Array.from(orig), 'resend must be byte-identical');
+  // and it must actually land on the receiver that missed it
+  const acc = await p.resp.s.ingress(resent, Date.now());
+  assert.equal(acc.kind, 'epoch-accepted');
+});
+
+// V18 (R11): a valid card of a DIFFERENT identity cannot rebind the session
+test('V18 foreign card rebind refused', async () => {
+  const p = await liveEpoch();
+  const mallory = makeCard('mallory'); // well-formed, both legs, valid fp — wrong identity
+  const r = await p.resp.s.ingress(mallory.frame, Date.now());
+  assert.equal(r.kind, 'drop');
+  assert.equal((r as { reason: string }).reason, 'reject:rebind-fp');
+});
+
+// V19 (R4): CTRL-EPOCH ciphertext rewrapped as DATA n=0 must not open
+test('V19 epoch-ciphertext type confusion refused', async () => {
+  const p = await boundPair();
+  const epochFrame = (p.init.r as { kind: 'card-bound'; maybeEpoch: Uint8Array }).maybeEpoch!;
+  const ef = decodeFrame(epochFrame);
+  const eid = ef.fields[10] as Uint8Array;
+  const nonce = ef.fields[20] as Uint8Array;
+  const ct = ef.fields[21] as Uint8Array;
+  // receiver adopts the epoch first (live epoch state)
+  const acc = await p.resp.s.ingress(epochFrame, Date.now());
+  assert.equal(acc.kind, 'epoch-accepted');
+  // attacker rewraps the epoch ciphertext as DATA n=0 under the airtag
+  const tag = airTag(eid, 'init');
+  const rewrapped = encodeDataFrameFlat(tag, 0, nonce, ct);
+  const r = await p.resp.s.ingress(rewrapped, Date.now() + 2000);
+  assert.equal(r.kind, 'drop');
+  assert.equal((r as { reason: string }).reason, 'aead-fail');
+});
+
+// V20 (R1): receiving high-n does not move my send counter; my sends do not widen the skip cap
+test('V20 send/recv counters independent', async () => {
+  const p = await liveEpoch();
+  const respE = (p.resp.s as unknown as { epoch: { sendN: number; lastN: number; byMe: boolean; id: Uint8Array } }).epoch;
+  // peer (init) sends several messages — receiver lastN advances
+  for (let i = 0; i < 5; i++) {
+    const d = await p.init.s.encodeData(new TextEncoder().encode('m' + i), Date.now());
+    const r = await p.resp.s.ingress(d, Date.now());
+    assert.equal(r.kind, 'data');
+  }
+  assert.equal(respE.lastN, 4, 'recv high-water should be 4');
+  assert.equal(respE.sendN, -1, 'send counter must NOT have moved');
+  // now receiver sends its first message — n must start at 0, not 5
+  const out = await p.resp.s.encodeData(new TextEncoder().encode('reply'), Date.now());
+  const flat = decodeDataFrameFlat(out)!;
+  assert.equal(flat.n, 0);
+});
+
+// V21 (R3): concurrent rotation glare — lower-fp epoch wins, sessions converge on one epoch
+test('V21 glare: concurrent rotation converges on lower-fp epoch', async () => {
+  const p = await liveEpoch();
+  // both sides rotate at the same time
+  (p.init.s as unknown as { kick(): void }).kick();
+  (p.resp.s as unknown as { kick(): void }).kick();
+  const fInit = await p.init.s.tick(Date.now());
+  const fResp = await p.resp.s.tick(Date.now());
+  assert.ok(fInit && fResp);
+  // cross-deliver
+  const rAtResp = await p.resp.s.ingress(fInit!, Date.now());
+  const rAtInit = await p.init.s.ingress(fResp!, Date.now());
+  // exactly one side accepts; the other refuses under the glare tie-break
+  const kinds = [rAtResp.kind, rAtInit.kind].sort();
+  assert.deepEqual(kinds, ['drop', 'epoch-accepted']);
+  // after the loser adopts, both share the same epoch id
+  const idInit = (p.init.s as unknown as { epoch: { id: Uint8Array } }).epoch.id;
+  const idResp = (p.resp.s as unknown as { epoch: { id: Uint8Array } }).epoch.id;
+  assert.deepEqual(Array.from(idInit), Array.from(idResp));
+});

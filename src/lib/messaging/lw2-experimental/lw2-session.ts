@@ -18,7 +18,7 @@ export interface Lw2Crypto {
   // the creator's sends use 'init', the responder's use 'resp' — each side's
   // send key equals the other's recv key. PoC derives HKDF(secret‖epoch‖dir‖n);
   // production = fleet chain ratchet. Keys never time-derived (spec §4 g2).
-  messageKey(epoch_id: Uint8Array, n: number, dir: 'init' | 'resp'): Uint8Array;
+  messageKey(epoch_id: Uint8Array, n: number, dir: 'init' | 'resp' | 'ctrl'): Uint8Array;
   // Card sig verification — BOTH legs required by caller; provider judges each.
   verifyCardSig(card: Lw2Card): Promise<{ ed25519: boolean; mldsa: boolean }>;
 }
@@ -97,7 +97,20 @@ export class Lw2Session {
   private myCard: Lw2Card | null; // own card — served verbatim on NACK(card) (V10)
   private peerCard: Lw2Card | null = null;
   private peerCanonical = false; // canonical-once-canonical-always (inv 4)
-  private epoch: { id: Uint8Array; since: number; msgs: number; recvN: Set<number>; lastN: number; byMe: boolean } | null = null;
+  // R1 amendment: send and receive counters are SEPARATE — receiving a high-n
+  // frame must not move my send counter, and my sends must not widen the
+  // receive skip cap. R2: epochCtr is the monotone epoch counter (sealed inner
+  // field 14); peerEpochCtr is the highest counter accepted from the peer.
+  // R8: lastEpochFrameBytes keeps the original wire bytes for verbatim resend.
+  private epoch: {
+    id: Uint8Array; since: number; msgs: number;
+    recvN: Set<number>; lastN: number; sendN: number;
+    byMe: boolean; ctr: number;
+  } | null = null;
+  private epochCtr = 0;           // my monotone creation counter
+  private peerEpochCtr = -1;      // highest peer counter accepted (R2 monotone rule)
+  private seenEpochIds: string[] = []; // bounded replay memory (R2)
+  private lastEpochFrameBytes: Uint8Array | null = null; // verbatim resend (R8)
   private kicked = false;
   private boundAt: number | null = null;
   private attachLeft = 0; // K_resend attach budget after epoch send
@@ -111,12 +124,18 @@ export class Lw2Session {
   private cardServeWindowStart = 0;
   private nackLastEmittedAt: { [want: number]: number } = {};
 
-  constructor(myFp: Uint8Array, crypto: Lw2Crypto, cfg: Partial<Lw2EpochCfg> = {}, myCard: Lw2Card | null = null) {
+  // R11: once pinned, the peer fp is immutable for the session — a valid card
+  // of a DIFFERENT identity can never rebind. Pin at construction when the
+  // expected peer is known; otherwise the first valid bind pins.
+  private pinnedPeerFp: Uint8Array | null;
+
+  constructor(myFp: Uint8Array, crypto: Lw2Crypto, cfg: Partial<Lw2EpochCfg> = {}, myCard: Lw2Card | null = null, expectedPeerFp: Uint8Array | null = null) {
     this.myFp = myFp;
     this.crypto = crypto;
     this.cfg = { ...DEFAULT_EPOCH_CFG, ...cfg };
     this.myCard = myCard;
     this.cardServesLeft = this.cfg.cardServeBudget;
+    this.pinnedPeerFp = expectedPeerFp;
   }
 
   static fpCompare(a: Uint8Array, b: Uint8Array): number {
@@ -169,6 +188,11 @@ export class Lw2Session {
       return { kind: 'drop', reason: 'reject:fp-mismatch' };
     const legs = await this.crypto.verifyCardSig(card);
     if (!legs.ed25519 || !legs.mldsa) return { kind: 'drop', reason: 'reject:sig-leg' };
+    // R11: rebind resistance — a card naming a different fp than the pinned
+    // peer is dropped even when every sig leg verifies. First valid bind pins.
+    if (this.pinnedPeerFp && !Buffer.from(card.fromFp).equals(Buffer.from(this.pinnedPeerFp)))
+      return { kind: 'drop', reason: 'reject:rebind-fp' };
+    if (!this.pinnedPeerFp) this.pinnedPeerFp = card.fromFp.slice();
     this.peerCard = card;
     this.peerCanonical = true;
     if (this.boundAt === null) this.boundAt = Date.now();
@@ -181,23 +205,31 @@ export class Lw2Session {
     const kemPk = randomBytes(1568);
     const kemCt = randomBytes(1568);
     const eid = epochId(kemCt, kemPk);
+    // R2: monotone creation counter sealed INSIDE the epoch inner (field 14) —
+    // rollback/replay of an older epoch is detectable against peerEpochCtr.
+    const ctr = ++this.epochCtr;
     const inner = encodeFrame({
       v: LW2_VERSION,
       t: Lw2Type.CTRL_EPOCH,
-      fields: { 11: randomBytes(32), 12: kemPk, 13: kemCt, 14: 0, 15: 0 },
+      fields: { 11: randomBytes(32), 12: kemPk, 13: kemCt, 14: ctr, 15: Math.floor(now / 1000) }, // 15: seconds — u32-safe in the CBOR subset
     });
-    // §3.2: inner fields AEAD-sealed under chain key, epoch_id in AAD
+    // R4: control frames open under a SEPARATE key label ('ctrl') and a
+    // structured AAD naming frame type + epoch — a control ciphertext can
+    // never re-wrap as DATA n=0 (distinct key AND distinct AAD).
     const nonce = randomBytes(12);
-    const key = this.crypto.messageKey(eid, 0, 'init');
-    const ct = await this.crypto.seal(key, nonce, inner, eid);
-    this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, byMe: true };
+    const key = this.crypto.messageKey(eid, 0, 'ctrl');
+    const aad = concatBytes(new Uint8Array([Lw2Type.CTRL_EPOCH]), eid);
+    const ct = await this.crypto.seal(key, nonce, inner, aad);
+    this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, sendN: -1, byMe: true, ctr };
     this.attachLeft = this.cfg.kResend;
     this.kicked = false;
-    return encodeFrame({
+    const frame = encodeFrame({
       v: LW2_VERSION,
       t: Lw2Type.CTRL_EPOCH,
       fields: { 10: eid, 20: nonce, 21: ct },
     });
+    this.lastEpochFrameBytes = frame; // R8: verbatim resend material
+    return frame;
   }
 
   // §4 trigger: ΔT ‖ K ‖ kick → emit CTRL-EPOCH (else null). Local-only; never key input.
@@ -221,7 +253,7 @@ export class Lw2Session {
   async encodeData(plaintext: Uint8Array, now: number): Promise<Uint8Array> {
     if (!this.epoch) throw new Error('lw2: no epoch');
     const e = this.epoch;
-    const n = ++e.lastN;
+    const n = ++e.sendN; // R1: send counter is independent of the receive high-water mark
     e.msgs++;
     const nonce = randomBytes(12);
     const dir = e.byMe ? 'init' : 'resp';
@@ -280,20 +312,24 @@ export class Lw2Session {
   // C3: NACK emissions are cooldown-limited per want-kind — an unauthenticated
   // peer spraying garbage must not turn this session into a NACK fountain.
   // Within the cooldown the frame returned is empty and callers drop silently.
-  private nackFrame(want: number, now = 0): Uint8Array {
+  private nackFrame(want: number, now = 0, unmatchedTag: Uint8Array | null = null): Uint8Array {
     const last = this.nackLastEmittedAt[want];
     if (last !== undefined && now - last < this.cfg.nackCooldownMs) return new Uint8Array(0);
     this.nackLastEmittedAt[want] = now;
+    const fields: { [k: number]: number | Uint8Array } = { 10: want, 11: this.epoch?.id ?? new Uint8Array(8) };
+    // R9/C7: name the tag we could not place — the sender can recognise its
+    // own epoch's airtag even though neither side puts raw epoch ids in DATA.
+    if (unmatchedTag) fields[12] = unmatchedTag;
     return encodeFrame({
       v: LW2_VERSION,
       t: Lw2Type.CTRL_NACK,
-      fields: { 10: want, 11: this.epoch?.id ?? new Uint8Array(8) },
+      fields,
     });
   }
 
   // Emit the NACK when the cooldown admitted one, else drop silently.
-  private emitNack(want: number, now: number): Ingress {
-    const f = this.nackFrame(want, now);
+  private emitNack(want: number, now: number, unmatchedTag: Uint8Array | null = null): Ingress {
+    const f = this.nackFrame(want, now, unmatchedTag);
     return f.length ? { kind: 'emit', frame: f } : { kind: 'drop', reason: 'nack-cooldown' };
   }
 
@@ -313,26 +349,22 @@ export class Lw2Session {
       return { kind: 'emit', frame: this.myCardFrame() };
     }
     if (want === 2 && this.epoch) {
-      // resend CTRL-EPOCH verbatim for same epoch_id (idempotent)
-      const eid = f.fields[11] as Uint8Array;
-      if (eid && Buffer.from(eid).equals(Buffer.from(this.epoch.id)))
-        return { kind: 'emit', frame: await this.makeEpochFrameResend() };
-      return { kind: 'drop', reason: 'nack-stale-epoch' };
+      // R9: recovery is about MY CURRENT epoch, whatever the receiver is on —
+      // the pre-amendment staleness comparison (against the receiver's epoch
+      // id, itself the wrong value per R9) made NACK(2) dead. Verbatim resend.
+      return { kind: 'emit', frame: await this.makeEpochFrameResend() };
     }
     if (want === 3) return { kind: 'emit', frame: await this.makeEpochFrame(Date.now()) };
     return { kind: 'nack', want };
   }
 
+  // R8: resend is VERBATIM — the original wire bytes. Rebuilding fresh inner
+  // material under the old epoch id fails the receiver's epoch-id recomputation
+  // (the id names the original kem material), so NACK(2) recovery only works
+  // when the bytes are identical.
   private async makeEpochFrameResend(): Promise<Uint8Array> {
-    const e = this.epoch!;
-    const inner = encodeFrame({
-      v: LW2_VERSION,
-      t: Lw2Type.CTRL_EPOCH,
-      fields: { 11: randomBytes(32), 12: randomBytes(1568), 13: randomBytes(1568), 14: 0, 15: 0 },
-    });
-    const nonce = randomBytes(12);
-    const ct = await this.crypto.seal(this.crypto.messageKey(e.id, 0, 'init'), nonce, inner, e.id);
-    return encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_EPOCH, fields: { 10: e.id, 20: nonce, 21: ct } });
+    if (!this.lastEpochFrameBytes) throw new Error('lw2: no epoch frame to resend');
+    return this.lastEpochFrameBytes;
   }
 
   // Full-card response — ALWAYS the complete local card, never partial (V10).
@@ -357,8 +389,10 @@ export class Lw2Session {
     const ct = f.fields[21] as Uint8Array;
     if (!(eid instanceof Uint8Array) || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array))
       return { kind: 'drop', reason: 'malformed-epoch' };
-    // V3: open under epoch key; forged epoch_id → AEAD fail, no state touched
-    const pt = await this.crypto.open(this.crypto.messageKey(eid, 0, 'init'), nonce, ct, eid);
+    // R4: control opens under the separate 'ctrl' key label + structured AAD.
+    // V3: forged epoch_id → AEAD fail, no state touched.
+    const aad = concatBytes(new Uint8Array([Lw2Type.CTRL_EPOCH]), eid);
+    const pt = await this.crypto.open(this.crypto.messageKey(eid, 0, 'ctrl'), nonce, ct, aad);
     if (pt === null) return { kind: 'drop', reason: 'aead-fail' };
     let inner: Lw2Frame;
     try {
@@ -369,16 +403,34 @@ export class Lw2Session {
     if (inner.t !== Lw2Type.CTRL_EPOCH) return { kind: 'drop', reason: 'aead-fail' };
     const kemPk = inner.fields[12] as Uint8Array;
     const kemCt = inner.fields[13] as Uint8Array;
+    const ctr = inner.fields[14] as number;
     // epoch_id MUST name the material: recompute (§4) — a forged id that opens
     // but doesn't match derivation is still rejected.
     if (!(kemPk instanceof Uint8Array) || !(kemCt instanceof Uint8Array) ||
         !Buffer.from(epochId(kemCt, kemPk)).equals(Buffer.from(eid)))
       return { kind: 'drop', reason: 'epoch-id-mismatch' };
-    // V4: replay inside grace → accept once, dup drop (idempotent)
-    if (this.epoch && Buffer.from(this.epoch.id).equals(Buffer.from(eid))) {
-      return { kind: 'drop', reason: 'dup-epoch' };
-    }
-    this.epoch = { id: eid, since: Date.now(), msgs: 0, recvN: new Set(), lastN: -1, byMe: false };
+    // V4/R2: replay resistance — the current id AND every seen id is a dup.
+    const eidKey = Array.from(eid).join(',');
+    if (this.seenEpochIds.includes(eidKey)) return { kind: 'drop', reason: 'dup-epoch' };
+    // R2: monotone rule — a counter at-or-below the highest accepted is a
+    // rollback attempt; drop before any state moves.
+    if (typeof ctr !== 'number' || ctr <= this.peerEpochCtr)
+      return { kind: 'drop', reason: 'epoch-rollback' };
+    // R3 glare: per-creator counters are NOT comparable across creators, so
+    // the tie-break cannot use ctr equality. Deterministic resolution both
+    // sides compute identically: the LOWER-fp side's epoch wins. The higher-fp
+    // side always yields (abandons its own concurrent rotation); the lower-fp
+    // side refuses the incoming epoch only while its own self-created epoch is
+    // still fresh (< ΔT — beyond that it would have rotated anyway, so the
+    // peer's rotation is legitimate progress, not glare).
+    if (this.epoch && this.epoch.byMe && this.pinnedPeerFp &&
+        Lw2Session.fpCompare(this.myFp, this.pinnedPeerFp) < 0 &&
+        now - this.epoch.since < this.cfg.deltaTms)
+      return { kind: 'drop', reason: 'glare-mine-wins' };
+    this.peerEpochCtr = ctr;
+    this.seenEpochIds.push(eidKey);
+    if (this.seenEpochIds.length > 16) this.seenEpochIds.shift();
+    this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, sendN: -1, byMe: false, ctr };
     const ack = encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_ACK, fields: { 10: eid } });
     return { kind: 'epoch-accepted', epoch_id: eid, ack };
   }
@@ -398,7 +450,7 @@ export class Lw2Session {
     // indistinguishable from garbage or a stale epoch — NACK(epoch), no state.
     const expected = airTag(e.id, dir);
     if (!Buffer.from(f.tag).equals(Buffer.from(expected)))
-      return this.emitNack(2, now);
+      return this.emitNack(2, now, f.tag);
     // V5: skip cap — refusal is state-free (C6 vector V13).
     if (f.n > e.lastN + this.cfg.maxSkip) return this.emitNack(3, now);
     // V4: replay inside grace → dup drop (accept-once already delivered)
