@@ -20,7 +20,8 @@ const OWNER = { fingerprint: 'ab'.repeat(32), publicKeyArmored: 'x', privateKeyA
 const WIRE: NoteWireV0 = { type: NOTE_WIRE_TYPE, note_id: 'n1', thread_id: 't1', from_fingerprint: 'cd'.repeat(32), sent_at: '2026-10-30T12:00:00.000Z', body: 'hi', participant_kind: 'human', receipt_key: 'ab'.repeat(32) };
 const REC = { note_id: 'n1', thread_id: 't1', from_fingerprint: WIRE.from_fingerprint } as NoteRecord;
 // #714 R1: a receipt is queued only for the delivery that CREATED the note row, which the real acceptInboundNote reports through args.onCreated.
-const createdAccept = (async (a: { onCreated?: () => void }) => { a.onCreated?.(); return REC; }) as never;
+// Like the real acceptInboundNote, the fake asks isAdmitted with the sender's id before it creates (the receipt re-check uses that id). No book here: the answer is ignored.
+const createdAccept = (async (a: { onCreated?: () => void; wire: NoteWireV0; isAdmitted: (fp: string) => Promise<boolean> }) => { await a.isAdmitted(a.wire.from_fingerprint).catch(() => false); a.onCreated?.(); return REC; }) as never;
 const tick = () => new Promise((r) => setTimeout(r, 5)); // the send re-checks the contact first, so it starts a few microtasks after accept returns
 const seam = (sendReceipt: (w: NoteWireV0) => Promise<void>) =>
   buildNoteSeam(OWNER, { openOwner: () => OWNER.fingerprint, accept: createdAccept, isAdmittedNow: async () => true } as NoteSeamDeps, undefined, sendReceipt);

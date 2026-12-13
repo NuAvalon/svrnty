@@ -16,11 +16,12 @@ const WIRE: NoteWireV0 = { type: NOTE_WIRE_TYPE, note_id: 'n1', thread_id: 't1',
 const REC = { note_id: 'n1', thread_id: 't1', from_fingerprint: WIRE.from_fingerprint } as NoteRecord;
 
 function seam(accept: NoteSeamDeps['accept'], log: string[], sendReceipt: (w: NoteWireV0) => Promise<void>, over: Partial<NoteSeamDeps> = {}) {
-  const deps: NoteSeamDeps = { openOwner: () => OWNER.fingerprint, accept, isAdmittedNow: async () => true, ...over };
+  const deps: NoteSeamDeps = { openOwner: () => OWNER.fingerprint, accept, isAdmittedNow: async () => true, getBook: async () => [], ...over };
   return buildNoteSeam(OWNER, deps, undefined, sendReceipt);
 }
 // #714 R1: a receipt is queued only for the delivery that CREATED the note row; the real acceptInboundNote reports that through args.onCreated.
-const createdBy = (rec: NoteRecord, pre?: () => Promise<void>) => (async (a: { onCreated?: () => void }) => { await pre?.(); a.onCreated?.(); return rec; }) as never;
+// Like the real acceptInboundNote, the fake asks isAdmitted (with the derived id) before it creates anything (the seam's receipt re-check uses that id).
+const createdBy = (rec: NoteRecord, pre?: () => Promise<void>) => (async (a: { onCreated?: () => void; isAdmitted: (fp: string) => Promise<boolean> }) => { await a.isAdmitted(WIRE.from_fingerprint); await pre?.(); a.onCreated?.(); return rec; }) as never;
 const settle = () => new Promise((r) => setTimeout(r, 20)); // the send re-checks the contact at send time, so it starts a few ticks after accept returns
 
 test('N1 a stored note: the receipt is sent exactly once, and only AFTER accept (the durable store) has returned', async () => {
@@ -72,7 +73,7 @@ test('R1-a a REDELIVERY (accept returns the stored note without reporting a crea
 test('R1-b the same blob delivered twice: the first (creating) delivery sends ONE receipt, the second sends none', async () => {
   const log: string[] = [];
   let first = true;
-  const s = seam((async (a: { onCreated?: () => void }) => { if (first) { first = false; a.onCreated?.(); } return REC; }) as never, log, async () => { log.push('receipt'); });
+  const s = seam((async (a: { onCreated?: () => void; isAdmitted: (fp: string) => Promise<boolean> }) => { await a.isAdmitted(WIRE.from_fingerprint); if (first) { first = false; a.onCreated?.(); } return REC; }) as never, log, async () => { log.push('receipt'); });
   await s.accept(WIRE);
   await s.accept(WIRE);
   await settle();
