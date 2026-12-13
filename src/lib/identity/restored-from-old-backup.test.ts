@@ -58,7 +58,7 @@ test('P5 the record is sealed like its neighbours: reserved id, its own key pref
   // The write refuses a locked session (never unsealed) and seals under the reserved id with the owner as authenticated data.
   const w = store.slice(store.indexOf('export async function writeRestoredFromOldBackup'), store.indexOf('export async function clearRestoredFromOldBackup'));
   assert.match(w, /if \(!_sessionKey\) throw new Error\(/);
-  assert.match(w, /encryptContactRecord\(_sessionKey, RESTORED_FROM_OLD_BACKUP_RECORD_ID, ownerFingerprint, marker\)/);
+  assert.match(w, /encryptContactRecord\(snap\.key, RESTORED_FROM_OLD_BACKUP_RECORD_ID, ownerFingerprint, marker\)/);
   assert.equal((store.match(/txPut\('settings', \{ key: restoredFromOldBackupSettingKey\(/g) ?? []).length, 1, 'one write site');
   assert.equal((store.match(/txDelete\('settings', restoredFromOldBackupSettingKey\(/g) ?? []).length, 1, 'one clear site');
 });

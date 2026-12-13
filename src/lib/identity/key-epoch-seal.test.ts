@@ -203,8 +203,8 @@ test('E4 CONTROL: the same families commit while the epoch row is unchanged sinc
 test('E5 pin: `_keyEpochRow` has ONE setter (beside `_sessionKey` in initSessionKey) and ONE clear (lockSession), and an UNSET epoch throws as locked, never read as absent', () => {
   const s = code('src/lib/identity/client-store.ts');
   assert.equal((s.match(/\b_keyEpochRow\s*=(?!=)/g) ?? []).length, 3, 'the declaration, the one setter and the one clear');
-  const setter = /\b_sessionKey\s*=\s*await deriveSessionKey[\s\S]{0,400}?\b_keyEpochRow\s*=/.test(s) || /\b_keyEpochRow\s*=[\s\S]{0,400}?\b_sessionKey\s*=\s*await deriveSessionKey/.test(s);
-  assert.ok(setter, 'the setter sits right beside the one place _sessionKey is derived (same synchronous step)');
+  const beside = s.match(/\b_sessionKey\s*=\s*derived;([\s\S]{0,200}?)\b_keyEpochRow\s*=/);
+  assert.ok(beside && !/\bawait\b/.test(beside[1]), 'the setter sits right beside the one place _sessionKey is set (same synchronous step, no await between)');
   assert.match(s, /_keyEpochRow\s*===\s*undefined/, 'an epoch that was never read is detected');
   assert.doesNotMatch(s, /_keyEpochRow\s*\?\?\s*null/, 'and is never turned into "absent"');
 });

@@ -34,12 +34,12 @@ const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
   return /\.(ts|tsx)$/.test(f) && !/\.test\.(ts|tsx)$/.test(f) ? [p] : [];
 });
 
-test('S1 every encryptContactRecord(_sessionKey, <RESERVED_ID>, ...) call site in src/ uses an id that is in the list', () => {
+test('S1 every encryptContactRecord(<the snapshot key>, <RESERVED_ID>, ...) call site in src/ uses an id that is in the list', () => {
   const ids = new Set([...listed, ...caches].map((l) => l.recordId));
   const used = new Set<string>();
   for (const file of sources(root)) {
     const text = readFileSync(file, 'utf8');
-    for (const m of text.matchAll(/encryptContactRecord\(\s*_sessionKey\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)) used.add(m[1]);
+    for (const m of text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)) used.add(m[1]);
   }
   assert.ok(used.size >= 6, `the reserved ids are found at their call sites (found ${used.size})`);
   for (const id of used) assert.ok(ids.has(id), `${id} seals a record but is not in OWNER_SEALED_SETTINGS or OWNER_SEALED_CACHES`);
@@ -69,18 +69,18 @@ test('S2 the list has no duplicate name, id or key, and its ids are the reserved
 });
 
 test('S3 the sealed writes that are NOT a listed record are exactly three: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
-  const m = [...store.matchAll(/encryptContactRecord\(\s*_sessionKey\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].map((x) => x[1]);
+  const m = [...store.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].map((x) => x[1]);
   assert.deepEqual(m, ['id', 'aad', 'recordId'], 'the contact row, the beacon sealer, then the replay store\'s sealer: a fourth lowercase-id site must be classified and covered by the restore check before it is added here');
   const a = store.indexOf('function beaconSessionSealer(');
   assert.ok(a >= 0, 'the sealer exists');
-  assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*_sessionKey\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
+  assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
   // The third site, classified: the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
   // held set that the restore's passphrase check opens (a restore must not read as "stopped partway" because of them). Their safety across a re-key lives elsewhere and is pinned there:
   // a restore that changes the key is refused by the domain guard whenever held records exist, the passphrase change purges them BEFORE it re-keys (gate-claim-glue.test.ts G18), and a
   // salt that fails authentication is replaced and counted (gate-claim-store.test.ts B1).
   const g = store.indexOf('async function sealGateClaimRow(');
   assert.ok(g >= 0, 'the replay store\'s sealer exists');
-  assert.match(store.slice(g, store.indexOf('\n}\n', g)), /encryptContactRecord\(\s*_sessionKey\s*,\s*recordId\s*,/, 'the recordId site is the replay store\'s sealer');
+  assert.match(store.slice(g, store.indexOf('\n}\n', g)), /encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*recordId\s*,/, 'the recordId site is the replay store\'s sealer');
   const held = store.indexOf('async function readHeldSet(');
   assert.doesNotMatch(store.slice(held, store.indexOf('\n}\n', held)), /gc:|gc_salt|GateClaim/, 'and the held set does not enumerate it: that exemption is the classification above, stated, not an oversight');
 });
@@ -92,8 +92,8 @@ test('S4 every encryptContactRecord( call in src/ is one S1 or S3 recognises (a 
     const text = readFileSync(file, 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
     // every call, minus the function's own definition
     all += [...text.matchAll(/\bencryptContactRecord\(/g)].length - [...text.matchAll(/function\s+encryptContactRecord\(/g)].length;
-    s1 += [...text.matchAll(/encryptContactRecord\(\s*_sessionKey\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)].length;
-    s3 += [...text.matchAll(/encryptContactRecord\(\s*_sessionKey\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].length;
+    s1 += [...text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)].length;
+    s3 += [...text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].length;
   }
   assert.ok(all >= 7, `the calls are found (found ${all})`);
   assert.equal(all, s1 + s3, `${all} encryptContactRecord( calls in src/ but S1 and S3 recognise ${s1 + s3}: a sealed record written another way is not covered by the list`);

@@ -77,15 +77,15 @@ test('W5 every change to the record or the removed list is the atomic update: th
   assert.doesNotMatch(block, /txPut\('settings', \{ key: (removedSettingKey|suppressionSettingKey)/, 'no raw put of the record or the list');
   assert.doesNotMatch(block, /txPutIfAbsent\(/, 'no separate put-if-absent: the CAS covers an absent row');
   assert.match(block, /return makeUpdate<T>\(\{/, 'the loop is the pure module\'s makeUpdate (tested there), not a copy of it');
-  assert.match(block, /sealedCommit\(await deps\.openDb\(\), \[\{ store: 'settings', key: deps\.settingKey, expected: token as StoredRow \}\]/, 'the commit compares the row that was read (and the device key epoch, captured before sealing)');
+  assert.match(block, /sealedCommit\(await deps\.openDb\(\), \[\{ store: 'settings', key: deps\.settingKey, expected: token as StoredRow \}, epochExpectOf\(snap\)\]/, 'the commit compares the row that was read and the epoch of the snapshot the value was sealed under');
   assert.match(block, /const row = await deps\.readRow\(\);\s*return \{ token: row, held: await deps\.decode\(row\) \};/, 'the token IS the row the decision is made on');
-  assert.match(block, /return sealedRowUpdate<T>\(\{\s*settingKey,\s*readRow: \(\) => txGet<SealedRow>\('settings', settingKey\),\s*openDb: openDB,\s*decode: \(row\) => decodeSealed\(row, ownerFingerprint, recordId, parse\),\s*seal,\s*epoch: epochExpect,\s*\}\);/, 'the real store supplies the real read, open and decode, and the device key epoch');
+  assert.match(block, /return sealedRowUpdate<T>\(\{\s*settingKey,\s*readRow: \(\) => txGet<SealedRow>\('settings', settingKey\),\s*openDb: openDB,\s*decode: \(row\) => decodeSealed\(row, ownerFingerprint, recordId, parse\),\s*seal,\s*snapshot: sealSnapshot,\s*\}\);/, 'the real store supplies the real read, open and decode, and the session snapshot');
   assert.doesNotMatch(block, /isPiece2MutualBlockLive/, 'the mutual-block live gate is not touched');
 });
 
 test('W6 each of the two new records is sealed in ONE place with its own reserved id, and read as ok / absent / unreadable', () => {
   for (const id of ['REMOVED_RECORD_ID', 'SUPPRESSION_PENDING_RECORD_ID']) {
-    assert.equal([...codeOnly(store).matchAll(new RegExp(`encryptContactRecord\\(_sessionKey, ${id},`, 'g'))].length, 1, `${id} is sealed in exactly one place`);
+    assert.equal([...codeOnly(store).matchAll(new RegExp(`encryptContactRecord\\(snap\\.key, ${id},`, 'g'))].length, 1, `${id} is sealed in exactly one place`);
   }
   assert.match(store, /const REMOVED_RECORD_ID = 'piece2:removed';/);
   assert.match(store, /const SUPPRESSION_PENDING_RECORD_ID = 'piece2:suppression-pending';/);
@@ -130,8 +130,8 @@ test('W9 the lines that only the store can hold: the best-effort wrapper, the th
   assert.match(fnBody('export async function exportSuppressionCarry('), /return suppressionToCarry\(await getSuppressionRecord\(ownerFingerprint\), await readRemovedList\(ownerFingerprint\)\);/, 'the export decision is the pure all-or-nothing one, over the two real reads');
   const ports = fnBody('function createRestorePorts(');
   assert.match(ports, /updateSuppression: updateSuppressionRecord\(ownerFingerprint\),/, 'the restore changes the record through the one shared atomic update');
-  assert.match(store, /export const updateSuppressionRecord = \(ownerFingerprint: string\): Update<SuppressionRecord> =>\s*updateSealed<SuppressionRecord>\(ownerFingerprint, suppressionSettingKey\(ownerFingerprint\), SUPPRESSION_RECORD_ID, \(x\) => \(isSuppressionRecord\(x\) \? x : null\), \(v\) => sealSuppression\(ownerFingerprint, v\)\);/);
-  assert.match(ports, /updateRemoved: updateSealed<string\[\]>\(ownerFingerprint, removedSettingKey\(ownerFingerprint\), REMOVED_RECORD_ID, parseRemovedList, \(v\) => sealRemoved\(ownerFingerprint, v\)\),/);
+  assert.match(store, /export const updateSuppressionRecord = \(ownerFingerprint: string\): Update<SuppressionRecord> =>\s*updateSealed<SuppressionRecord>\(ownerFingerprint, suppressionSettingKey\(ownerFingerprint\), SUPPRESSION_RECORD_ID, \(x\) => \(isSuppressionRecord\(x\) \? x : null\), \(v, snap\) => sealSuppression\(ownerFingerprint, v, snap\)\);/);
+  assert.match(ports, /updateRemoved: updateSealed<string\[\]>\(ownerFingerprint, removedSettingKey\(ownerFingerprint\), REMOVED_RECORD_ID, parseRemovedList, \(v, snap\) => sealRemoved\(ownerFingerprint, v, snap\)\),/);
   assert.match(ports, /readPending: \(\) => readPendingGlobalOff\(ownerFingerprint\),\s*writePending: \(marker\) => writePendingGlobalOff\(ownerFingerprint, marker\),\s*clearPending: \(\) => clearPendingGlobalOff\(ownerFingerprint\),/);
   assert.match(store, /export const confirmGlobalOffAfterRestore = \(ownerFingerprint: string\): Promise<ConfirmOutcome> => confirmPendingGlobalOff\(createRestorePorts\(ownerFingerprint\)\);/);
 });

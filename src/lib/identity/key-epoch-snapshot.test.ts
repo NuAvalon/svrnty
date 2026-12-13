@@ -198,6 +198,23 @@ for (const fam of FAMILIES) {
   });
 }
 
+// ── a failure INSIDE a sealed write reaches the caller as itself ──────────────────────────────────────────────────────────────────
+// The write runs inside the epoch read's callback, where a synchronous throw (a put that refuses its key or its value) cannot reach the caller's try/catch.
+test('T1 a put that THROWS inside a sealed write reaches the caller as that error, not as a bare transaction abort, and nothing is written', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (...a: unknown[]) => unknown } } }).IDBObjectStore.prototype;
+  const real = proto.put;
+  proto.put = function (this: { name: string }, ...args: unknown[]) {
+    if (this.name === 'keys') throw new Error('injected: put on keys');
+    return real.apply(this, args);
+  };
+  const fp = owner();
+  try {
+    await assert.rejects(store.storeKey(fp, 'private-key-material', 'p'), /injected: put on keys/);
+  } finally { proto.put = real; }
+  assert.ok(!(await all<{ fingerprint: string }>('keys')).some((r) => r.fingerprint === fp), 'no key record');
+});
+
 // ── no snapshot, no write; the epoch is never read from the database to build a snapshot; one snapshot per operation ───────────
 /** The function bodies of the file, by name, as source slices (comments already removed). */
 function functionsOf(source: string): Map<string, string> {
@@ -240,7 +257,10 @@ test('P4 pin (one snapshot per operation, and no seal with the raw session key):
   const fns = functionsOf(s);
   const calls = [...fns].map(([name, body]) => [name, (body.match(/\bsealSnapshot\(\)/g) ?? []).length] as const).filter(([name, c]) => c > 0 && name !== 'sealSnapshot');
   assert.ok(calls.length >= 20, `at least 20 functions take a snapshot (found ${calls.length})`);
-  assert.deepEqual(calls.filter(([, c]) => c > 1).map(([name]) => name), [], 'no function takes a second snapshot mid-operation');
+  // Two factories expose several INDEPENDENT operations (one method each, every method its own operation with its own snapshot); they are named here so a third cannot appear unnoticed.
+  const FACTORIES = ['gateClaimRows', 'gateClaimSalt'];
+  assert.deepEqual(calls.filter(([name, c]) => c > 1 && !FACTORIES.includes(name)).map(([name]) => name), [], 'no function takes a second snapshot mid-operation');
+  assert.deepEqual(calls.filter(([name, c]) => c > 1 && FACTORIES.includes(name)).map(([name]) => name).sort(), FACTORIES, 'and the two named factories are the only ones with one snapshot per method');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {

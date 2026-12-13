@@ -93,7 +93,7 @@ test('BR7 [static] getBeaconKeyRecord returns null on any doubt; ensureBeaconKey
   assert.match(get, /return r\.state === 'held' \? r\.record : null/);
   const ens = s.slice(s.indexOf('export async function ensureBeaconKeyRecord'), s.indexOf('export async function importBeaconKeyRecord'));
   assert.match(ens, /if \(!_sessionKey\) throw new Error\(/);
-  assert.match(ens, /encryptContactRecord\(_sessionKey, BEACON_KEY_RECORD_ID/);
+  assert.match(ens, /encryptContactRecord\(snap\.key, BEACON_KEY_RECORD_ID/);
   assert.match(ens, /txAdd\('settings'/);
   assert.ok(!/txPut\('settings'/.test(ens), 'creation must not be a blind put (two tabs would overwrite each other)');
   assert.match(ens, /getBeaconKeyRecord\(ownerFingerprint\)/, 'after a lost race it re-reads and adopts the stored record');
