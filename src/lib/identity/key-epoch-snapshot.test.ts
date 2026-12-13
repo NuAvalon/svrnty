@@ -1,0 +1,257 @@
+// src/lib/identity/key-epoch-snapshot.test.ts: a sealed write is judged by the session it was SEALED in, not by the session that happens to be live when it lands.
+// An operation takes ONE snapshot {key, epochRow, revoked} at its start, seals every row of its commit with that snapshot's key, and hands the same snapshot to the write.
+// The write compares the CARRIED epoch row, and refuses a snapshot that a lock, or a later unlock, has revoked, so a payload sealed before a lock can never land after one.
+// A writer is held between its seal and its write by a one-shot gate on crypto.subtle.encrypt; the session then changes under it and the gate opens.
+// Runs the real client-store against fake-indexeddb (a test double). Run: npx tsx --test src/lib/identity/key-epoch-snapshot.test.ts
+import 'fake-indexeddb/auto';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
+import * as store from '@/lib/identity/client-store';
+import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
+import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
+import { emptySuppression } from '@/lib/trust/suppression';
+
+const PASS = 'key-epoch-snapshot-passphrase';
+const ROOT = join(__dirname, '..', '..', '..');
+const src = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
+/** Source with comments removed, so a pin reads code and not the prose around it. */
+const code = (rel: string) => src(rel).replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
+const STORE = 'src/lib/identity/client-store.ts';
+
+let n = 0;
+const owner = (): string => `${(++n % 256).toString(16).padStart(2, '0')}5e`.repeat(16);
+const peer = (c: string): string => c.repeat(64).slice(0, 64);
+const bytes = (from: number, len: number): Uint8Array => Uint8Array.from({ length: len }, (_, i) => (from + i) & 0xff);
+
+async function db(): Promise<IDBDatabase> {
+  return new Promise((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+}
+async function all<T>(storeName: string): Promise<T[]> {
+  const d = await db();
+  try { return await new Promise((res, rej) => { const q = d.transaction(storeName, 'readonly').objectStore(storeName).getAll(); q.onsuccess = () => res(q.result as T[]); q.onerror = () => rej(q.error); }); } finally { d.close(); }
+}
+async function putRaw(storeName: string, value: unknown): Promise<void> {
+  const d = await db();
+  await new Promise<void>((res, rej) => { const t = d.transaction(storeName, 'readwrite'); t.objectStore(storeName).put(value); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  d.close();
+}
+async function deleteRaw(storeName: string, key: string): Promise<void> {
+  const d = await db();
+  await new Promise<void>((res, rej) => { const t = d.transaction(storeName, 'readwrite'); t.objectStore(storeName).delete(key); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  d.close();
+}
+const settings = () => all<{ key: string; value: unknown }>('settings');
+
+async function keyset(name: string) {
+  const pass = 'pw-' + name;
+  const { privateKey, publicKey } = await generateKey({
+    type: 'ecc',
+    // @ts-expect-error openpgp v6 curve-type wart: 'ed25519' is valid at runtime.
+    curve: 'ed25519', userIDs: [{ name, email: 'ks@x.test' }], passphrase: pass, format: 'armored',
+  });
+  const pq = generatePQKeypairBundle();
+  const locked = await readPrivateKey({ armoredKey: privateKey });
+  const unlocked = locked.isDecrypted() ? locked : await decryptKey({ privateKey: locked, passphrase: pass });
+  const { fingerprint } = await mintCanonicalFingerprint({ decryptedIdentityKey: unlocked, kemPublicKey: pq.kem.publicKey, sigPublicKey: pq.signing.publicKey });
+  return { fingerprint: fingerprint.toLowerCase(), public_key: publicKey, pq_kem_public_key: uint8ToBase64(pq.kem.publicKey), pq_sig_public_key: uint8ToBase64(pq.signing.publicKey) };
+}
+
+/** The app creates its object stores on its first open; a raw indexedDB.open() before that would make an EMPTY database. Unlock once, then lock, so the schema exists. */
+let schemaReady: Promise<void> | null = null;
+function ensureSchema(): Promise<void> {
+  return (schemaReady ??= (async () => { store.lockSession(); await store.initSessionKey(PASS); store.lockSession(); })());
+}
+/** A clean unlock with the epoch row ABSENT (the state of every device today). */
+async function unlockAbsent(): Promise<void> {
+  await ensureSchema();
+  store.lockSession();
+  await deleteRaw('settings', 'key_epoch');
+  await store.initSessionKey(PASS);
+}
+const moveEpoch = (value = 2) => putRaw('settings', { key: 'key_epoch', value });
+const ns = store as unknown as Record<string, unknown>;
+const isMoved = (e: unknown): boolean => typeof ns.KeyEpochMoved === 'function' && e instanceof (ns.KeyEpochMoved as new (...a: never[]) => Error);
+/** A typed refusal for a locked session: any family's own "... locked" error (the claim store words it "the replay store is locked"), never KeyEpochMoved and never a raw failure. */
+const isLocked = (e: unknown): boolean => e instanceof Error && e.name !== 'TypeError' && /\blocked\b/i.test(e.message) && !isMoved(e);
+
+// ── the held writer ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// A one-shot gate on crypto.subtle.encrypt: the first seal that runs while the gate is armed parks until released. The writer is then between its seal and its write
+// with no database transaction open, so the session can be changed under it.
+type Gate = { reached: Promise<void>; release: () => void };
+let armed: { reach: () => void; released: Promise<void> } | null = null;
+const subtle = crypto.subtle as unknown as { encrypt: (...a: unknown[]) => Promise<unknown> };
+const realEncrypt = subtle.encrypt.bind(crypto.subtle);
+subtle.encrypt = async (...args: unknown[]) => {
+  const g = armed;
+  if (g) { armed = null; g.reach(); await g.released; }
+  return realEncrypt(...args);
+};
+function arm(): Gate {
+  let reach!: () => void; let release!: () => void;
+  const reached = new Promise<void>((r) => { reach = r; });
+  const released = new Promise<void>((r) => { release = r; });
+  armed = { reach, released };
+  return { reached, release };
+}
+type Outcome = { ok: true } | { ok: false; error: unknown };
+/** Start `write`, park it inside its first seal, run `between` (the session changes), release the gate, and report how the write ended. Fails loudly if the write never sealed. */
+async function hold(write: () => Promise<unknown>, between: () => Promise<void>): Promise<Outcome> {
+  const g = arm();
+  const done: Promise<Outcome> = write().then(() => ({ ok: true as const }), (error) => ({ ok: false as const, error }));
+  const first = await Promise.race([g.reached.then(() => 'sealing' as const), done.then(() => 'finished' as const)]);
+  if (first === 'finished') { armed = null; throw new Error('the writer finished without reaching a seal: the gate proved nothing'); }
+  try { await between(); } finally { g.release(); }
+  return done;
+}
+
+// ── one writer per family ────────────────────────────────────────────────────────────────────────────────────────────────────────
+type Family = { name: string; start: () => Promise<{ write: () => Promise<unknown>; committed: () => Promise<boolean> }> };
+const FAMILIES: Family[] = [
+  { name: 'key stores (storeKey)', start: async () => {
+    const fp = owner();
+    return { write: () => store.storeKey(fp, 'private-key-material', 'p'), committed: async () => (await all<{ fingerprint: string }>('keys')).some((r) => r.fingerprint === fp) };
+  } },
+  { name: 'raw-put sealed writers (the delivery default)', start: async () => {
+    const o = owner();
+    return { write: () => store.writeDeliveryDefault(o, { v: 1, value: 'on' } as never), committed: async () => (await settings()).some((r) => r.key.includes(o)) };
+  } },
+  { name: 'updateSealed writers (the suppression record)', start: async () => {
+    const o = owner();
+    return {
+      write: () => store.updateSuppressionRecord(o)((held) => {
+        const cur = held.state === 'ok' ? held.value : emptySuppression();
+        return { write: { ...cur, persons: [...cur.persons, peer('c')] }, result: undefined };
+      }),
+      committed: async () => (await settings()).some((r) => r.key.includes(o)),
+    };
+  } },
+  { name: 'contact writes (addContact)', start: async () => {
+    const o = owner(); const k = await keyset('snap-' + o.slice(0, 4));
+    return { write: () => store.addContact(o, { name: 'C', email: '', ...k, trust_level: 'known', metadata: {} } as never), committed: async () => (await all<Record<string, unknown>>('contacts')).some((c) => c.owner_fingerprint === o) };
+  } },
+  { name: 'beacon latch writes (setLatched)', start: async () => {
+    const o = owner(); const p = store.blockLatchPortsFor(o); const pid = await p.pairIdFor(peer('d'));
+    return { write: () => p.latch.setLatched(pid, 'local'), committed: async () => (await settings()).some((r) => r.key.startsWith(`beacon_latch:${o}:`)) };
+  } },
+  { name: 'gate-claim writes (claim)', start: async () => {
+    const o = owner(); const claims = store.getGateClaimStore(o);
+    return {
+      write: () => claims.claim({ passId: bytes(0x60, 16), nonce: bytes(0x70, 16), env: 'e-snap-' + o.slice(0, 4), nowEpoch: 100, keepUntilEpoch: 110 } as never),
+      committed: async () => (await settings()).some((r) => r.key.startsWith(`gc:${o}:`)),
+    };
+  } },
+];
+
+for (const fam of FAMILIES) {
+  // ── CONTROL: the gate itself holds nothing back ────────────────────────────────────────────────────────────────────────────────
+  test(`S0 CONTROL [${fam.name}]: held between seal and write with the session untouched, the write commits (the gate is a real hold, not a block)`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const f = await fam.start();
+    const out = await hold(f.write, async () => {});
+    assert.equal(out.ok, true, `the write completes: ${out.ok ? '' : String((out as { error: unknown }).error)}`);
+    assert.equal(await f.committed(), true, 'and its row is there');
+  });
+
+  // ── R-19: sealed under one session, written after another unlock ───────────────────────────────────────────────────────────────
+  test(`R19 [${fam.name}]: sealed before the device epoch moved and this context unlocked again, the write is REFUSED and nothing is committed`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const f = await fam.start();
+    try {
+      const out = await hold(f.write, async () => { await moveEpoch(2); await store.initSessionKey(PASS); });
+      assert.equal(out.ok, false, 'a payload sealed under the old session must not land under the new one');
+      const e = (out as { error: unknown }).error;
+      assert.ok(isMoved(e) || isLocked(e), `refused with a typed error (KeyEpochMoved or Session locked), not an answer and not a raw failure: ${String(e)}`);
+      assert.equal(await f.committed(), false, 'nothing was committed');
+    } finally { await deleteRaw('settings', 'key_epoch'); }
+  });
+
+  // ── R-32: the snapshot is revoked by a lock and by a later unlock ──────────────────────────────────────────────────────────────
+  test(`R32a [${fam.name}]: sealed, then the session is LOCKED, then the write lands: refused as locked (never as moved), nothing committed`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const f = await fam.start();
+    const out = await hold(f.write, async () => { store.lockSession(); });
+    assert.equal(out.ok, false, 'a lock ends the sealed write');
+    const e = (out as { error: unknown }).error;
+    assert.ok(isLocked(e), `the refusal is the locked error, not KeyEpochMoved (the person is not re-keyed, only locked): ${String(e)}`);
+    assert.equal(await f.committed(), false, 'nothing was committed');
+  });
+
+  test(`R32b [${fam.name}]: sealed, the session is LOCKED and UNLOCKED again at the SAME epoch, then the write lands: refused (a lock does not move the epoch, so the carried epoch alone would let it in)`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const f = await fam.start();
+    const out = await hold(f.write, async () => { store.lockSession(); await store.initSessionKey(PASS); });
+    assert.equal(out.ok, false, 'the old snapshot died with the lock; the new session does not adopt it');
+    assert.ok(isLocked((out as { error: unknown }).error) || isMoved((out as { error: unknown }).error), `typed refusal: ${String((out as { error: unknown }).error)}`);
+    assert.equal(await f.committed(), false, 'nothing was committed');
+  });
+
+  test(`R32c [${fam.name}]: sealed, then an unlock runs WITHOUT a lock in between (same epoch), then the write lands: refused (the unlock revokes the snapshot it replaces)`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const f = await fam.start();
+    const out = await hold(f.write, async () => { await store.initSessionKey(PASS); });
+    assert.equal(out.ok, false, 'a snapshot the new unlock replaced is dead');
+    assert.ok(isLocked((out as { error: unknown }).error) || isMoved((out as { error: unknown }).error), `typed refusal: ${String((out as { error: unknown }).error)}`);
+    assert.equal(await f.committed(), false, 'nothing was committed');
+  });
+}
+
+// ── no snapshot, no write; the epoch is never read from the database to build a snapshot; one snapshot per operation ───────────
+/** The function bodies of the file, by name, as source slices (comments already removed). */
+function functionsOf(source: string): Map<string, string> {
+  const heads = [...source.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index as number }));
+  const out = new Map<string, string>();
+  heads.forEach((h, i) => out.set(h.name, source.slice(h.at, i + 1 < heads.length ? heads[i + 1].at : source.length)));
+  return out;
+}
+
+test('P1 pin (no default): no write primitive has a default for its options, so a sealed-store write that carries no snapshot is a COMPILE error, and at runtime it is locked (never compared as absent)', () => {
+  const s = code(STORE);
+  assert.equal((s.match(/\bopts:\s*\w+(?:\s*\|\s*\w+)*\s*=\s*\{\}/g) ?? []).length, 0, 'no `opts: ... = {}` default on a primitive');
+  assert.equal((s.match(/\bepoch:\s*Expect\s*=\s*epochExpect\(\)/g) ?? []).length, 0, 'sealedCommit has no default epoch read at call time');
+  const g = functionsOf(s).get('guarded') ?? '';
+  assert.ok(/Session locked/.test(g) || /assertLive\(/.test(g), 'guarded refuses a sealed write that carries no snapshot as locked');
+});
+
+test('P2 pin (carried epoch): guarded compares the epoch the write CARRIES, and never the context\'s current one; only sealSnapshot, initSessionKey and lockSession touch `_keyEpochRow`', () => {
+  const s = code(STORE);
+  const fns = functionsOf(s);
+  const g = fns.get('guarded') ?? '';
+  assert.ok(/opts\.snap\b/.test(g), 'guarded reads the carried snapshot');
+  assert.ok(!/_keyEpochRow|epochExpect\(/.test(g), 'guarded does not read the context\'s epoch');
+  const touching = [...fns].filter(([, body]) => /\b_keyEpochRow\b/.test(body)).map(([name]) => name).sort();
+  assert.deepEqual(touching, ['initSessionKey', 'lockSession', 'sealSnapshot'], 'the context\'s epoch row is read in ONE place (the snapshot) and set/cleared with the session key');
+});
+
+test('P3 pin (the epoch is never fresh from the database): the key_epoch row is read from the database in exactly two places, the strict read at unlock and the compare inside a write transaction', () => {
+  const s = code(STORE);
+  assert.equal((s.match(/\btxGet\b[^;\n]*KEY_EPOCH_KEY/g) ?? []).length, 1, 'one standalone read, in initSessionKey');
+  assert.equal((s.match(/\.get\(KEY_EPOCH_KEY\)/g) ?? []).length, 1, 'one compare read, inside the write transaction (guarded)');
+  const fns = functionsOf(s);
+  assert.ok(/KEY_EPOCH_KEY/.test(fns.get('initSessionKey') ?? ''), 'the standalone read is in initSessionKey');
+  assert.ok(/\.get\(KEY_EPOCH_KEY\)/.test(fns.get('guarded') ?? ''), 'the compare read is in guarded');
+});
+
+test('P4 pin (one snapshot per operation, and no seal with the raw session key): every seal goes through a snapshot; no function takes a second one; the sites take their snapshot FIRST', () => {
+  const s = code(STORE);
+  assert.equal((s.match(/\bencrypt\w*\(\s*_sessionKey\b/g) ?? []).length, 0, 'no encrypt* call is handed the raw session key');
+  const fns = functionsOf(s);
+  const calls = [...fns].map(([name, body]) => [name, (body.match(/\bsealSnapshot\(\)/g) ?? []).length] as const).filter(([name, c]) => c > 0 && name !== 'sealSnapshot');
+  assert.ok(calls.length >= 20, `at least 20 functions take a snapshot (found ${calls.length})`);
+  assert.deepEqual(calls.filter(([, c]) => c > 1).map(([name]) => name), [], 'no function takes a second snapshot mid-operation');
+});
+
+test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {
+  const s = code(STORE);
+  const fns = functionsOf(s);
+  const lock = fns.get('lockSession') ?? '';
+  assert.ok(/\brevokeSnapshot\(/.test(lock), 'lockSession revokes');
+  assert.ok(lock.indexOf('revokeSnapshot(') < lock.indexOf('_sessionKey = null'), 'and does so before it clears the key, in the same synchronous step');
+  const init = fns.get('initSessionKey') ?? '';
+  const rev = init.indexOf('revokeSnapshot(');
+  const publish = init.search(/\b_snapshot\s*=\s*\{/);
+  assert.ok(rev >= 0 && publish >= 0 && rev < publish, 'initSessionKey revokes the old snapshot before it publishes the new one');
+  assert.ok(/'lock'/.test(fns.get('revokeSnapshot') ?? '') && /'rekey'/.test(s), 'the two reasons exist: a lock, and a re-key');
+});
