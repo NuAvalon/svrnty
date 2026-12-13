@@ -4,7 +4,7 @@
 // latch rows are read from the real settings store.
 import {
   initSessionKey, addContact, updateContact, getContact, getAllContacts, getSuppressionRecord, readRemovedList, updateSuppressionRecord,
-  createBeaconPorts, beaconPairIdFor, listIdentities, repairSuppressionRecord, repairSuppressionOrRefuse, relatchBlocksForOwner,
+  createBeaconPorts, listIdentities, repairSuppressionRecord, repairSuppressionOrRefuse, relatchBlocksForOwner,
 } from '@/lib/identity/client-store';
 import { setContactBlocked, removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
@@ -64,7 +64,7 @@ window.__bl = {
   block: (owner, id, fingerprint, blocked) => setContactBlocked(owner, fingerprint, blocked, async () => { await updateContact(id, (fresh) => blockPatch(fresh, blocked)); }),
   flagOnly: async (id, blocked) => { await updateContact(id, (fresh) => blockPatch(fresh, blocked)); },
   remove: async (owner, id, fingerprint) => { await removeContactWithLatch(owner, id, fingerprint); }, // the harness contract stays void: the result (4d-1: whether the outbound drop finished) is not what the spec checks
-  latchKind: async (owner, fingerprint) => createBeaconPorts(owner).latch.kindOf(await beaconPairIdFor(fingerprint), 'local'),
+  latchKind: async (owner, fingerprint) => { const p = createBeaconPorts(owner); return p.latch.kindOf(await p.pairIdFor(fingerprint), 'local'); },
   latchRows: async () => (await rawKeys()).filter((k) => k.startsWith('beacon_latch:')).length,
   record: async (owner) => { const r = await getSuppressionRecord(owner); return r ? { persons: [...r.persons], global: r.global } : null; },
   removedList: async (owner) => { const r = await readRemovedList(owner); return r.state === 'ok' ? [...r.value] : r.state; },
@@ -73,7 +73,7 @@ window.__bl = {
   repair: (owner) => repairSuppressionRecord(owner),
   gate: async (owner) => { try { await repairSuppressionOrRefuse(owner); return 'ok'; } catch (e) { return (e as { code?: string }).code ?? (e as Error).name; } },
   relatch: (owner) => relatchBlocksForOwner(owner),
-  trustTapClears: async (owner, fingerprint) => { await createBeaconPorts(owner).latch.clearLatched(await beaconPairIdFor(fingerprint), 'local'); },
+  trustTapClears: async (owner, fingerprint) => { const p = createBeaconPorts(owner); await p.latch.clearLatched(await p.pairIdFor(fingerprint), 'local'); },
   ownerFp: async () => (await listIdentities())[0]?.fingerprint ?? '',
   setFingerprint: async (id, fingerprint) => { await updateContact(id, { fingerprint } as never); },
   dump: async (owner) => (await getAllContacts(owner)).map((c) => { const r = c as unknown as { id: string; fingerprint?: unknown; blocked?: unknown; metadata?: { blocked?: unknown } }; return { id: r.id, fingerprint: r.fingerprint, blocked: r.blocked, metaBlocked: r.metadata?.blocked, keys: Object.keys(r).sort() }; }),

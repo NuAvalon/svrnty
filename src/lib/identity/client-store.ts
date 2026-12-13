@@ -15,7 +15,7 @@ import { keyRecordOpens, restoreDomainDecision, RestoreDomainRefused, type Resto
 import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
-import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, encryptContactRecord, decryptContactRecord, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
@@ -28,7 +28,7 @@ import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restor
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
-import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, type BeaconKV, type Sealer } from '../trust/beacon-ports';
+import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { blockedPersonIndex } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
@@ -36,7 +36,7 @@ import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed } from '../trust/beacon-confirmed';
 import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort, PairConfirmedPort } from '../crypto/beacon-client';
-import { withSafetyWrite } from '@/lib/contacts/safety-write';
+import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
 import { trustGrantRefused, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged } from '../trust/owner-made-state';
@@ -87,6 +87,9 @@ let _sessionSalt: Uint8Array | null = null;
 // enc-b HMAC subkeys: index = blinded-fp keyed-PRF; manifest = book-integrity MAC. Derived at
 // initSessionKey (from the passphrase + salt-b), cleared on lock. Contact AES reuses _sessionKey.
 let _contactKeys: ContactCryptoKeys | null = null;
+// each owner's OWN index key (deriveOwnerIndexKey), derived from _contactKeys when first needed and cleared with it. Used only for an owner
+// whose marker (index_v2:<owner>) is written; before that the owner's rows stay on the shared _contactKeys.indexKey (see indexKeyFor).
+let _ownerIndexKeys = new Map<string, Promise<CryptoKey>>();
 
 // ── session-lock hooks (P1#1 cross-identity notes-leak fix, Flint co-verify #169668) ─────────
 // Session-scoped keys held OUTSIDE this module — notably the notes store's passphrase-derived
@@ -223,6 +226,7 @@ async function deriveHmacMasterSalt(keSalt: Uint8Array): Promise<Uint8Array> {
 export async function initSessionKey(passphrase: string): Promise<void> {
   // First, before the key changes: the old verified set must never meet a new, unverified key.
   _unlockVerifiedOwners = new Set();
+  _ownerIndexKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
   let salt: Uint8Array;
@@ -245,6 +249,9 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // never throws into the unlock path (a hiccup just leaves work for next unlock; a manifest MISMATCH
   // sets a corrupt flag for the recovery UI rather than raising).
   await migrateAndVerifyContactsOnUnlock();
+  // move each verified owner's blinded indexes and pair-id rows to the owner's own index key (once; all or nothing per owner). After the heal
+  // above (it reads decrypted fingerprints) and before the block repair below (which then writes under whichever key the marker names).
+  await migrateIndexKeysOnUnlock();
   // piece-1 #111-legacy sweep (Archie do-no-harm #158835): clear open_visibility on every NON-trusted
   // contact so B1's `&& e.trusted` drop has zero transitional-reveal. Must run WITH the mask-drop. Best-effort.
   await migratePerContactPrivacyOnUnlock();
@@ -318,6 +325,7 @@ export function lockSession(): void {
   _sessionKey = null;
   _sessionSalt = null;
   _contactKeys = null;
+  _ownerIndexKeys = new Map();
   _unlockVerifiedOwners = new Set();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
 }
@@ -668,11 +676,15 @@ async function txPutMany(ops: TxOp[]): Promise<void> {
 export async function storeIdentity(fingerprint: string, data: any): Promise<void> {
   // A record already here keeps its created_at when the data carries none, so writing the same identity again leaves the same row.
   const existing = data.created_at ? null : await txGet<IdentityRecord>('identities', fingerprint);
+  const isNew = (existing ?? (await txGet<IdentityRecord>('identities', fingerprint))) == null;
   await txPut('identities', {
     fingerprint,
     data,
     created_at: data.created_at || existing?.created_at || new Date().toISOString(),
   });
+  // S22: an identity first stored on this device while unlocked is BORN on its own index key: the same all-or-nothing move as at unlock, over
+  // an owner that holds no rows yet (its key-set compare still aborts if any row appeared). Best effort and not counted; a miss is moved at the next unlock.
+  if (isNew && _contactKeys) await migrateIndexKeysForOwner(fingerprint, { count: false }).catch(() => undefined);
 }
 
 export async function loadIdentity(fingerprint: string): Promise<any | null> {
@@ -960,7 +972,8 @@ async function dropPersonsPassAndTrust(ownerFingerprint: string, durableId: stri
 
 /** What a Block / Remove screen needs: the pair id of a contact (the unlocked session), this owner's latch, and the drop of that person's outbound pass and sealed grant of trust (the LAST step of a Block or Remove). */
 export function blockLatchPortsFor(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; latch: LatchPort; dropOutbound: (durableId: string) => Promise<void> } {
-  return { pairIdFor: beaconPairIdFor, latch: createBeaconPorts(ownerFingerprint).latch, dropOutbound: (durableId) => dropPersonsPassAndTrust(ownerFingerprint, durableId) };
+  const view = indexViewFor(ownerFingerprint); // the pair id and the latch rows of one Block / Remove are under ONE pinned key
+  return { pairIdFor: view.pairIdFor, latch: createBeaconPorts(ownerFingerprint, view).latch, dropOutbound: (durableId) => dropPersonsPassAndTrust(ownerFingerprint, durableId) };
 }
 
 /**
@@ -971,10 +984,7 @@ export function blockLatchPortsFor(ownerFingerprint: string): { pairIdFor: (dura
 export async function isPeerLatched(
   ownerFingerprint: string,
   peer: string,
-  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string, source: 'local') => Promise<unknown> } = {
-    pairIdFor: beaconPairIdFor,
-    kindOf: (pairId, source) => createBeaconPorts(ownerFingerprint).latch.kindOf(pairId, source),
-  },
+  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string, source: 'local') => Promise<unknown> } = latchReadPorts(ownerFingerprint),
 ): Promise<boolean> {
   if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; the latch is not looked up loosely');
   return (await ports.kindOf(await ports.pairIdFor(peer), 'local')) !== null;
@@ -988,10 +998,7 @@ export async function isPeerLatched(
 export async function isPeerLatchedAnySource(
   ownerFingerprint: string,
   peer: string,
-  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string) => Promise<unknown> } = {
-    pairIdFor: beaconPairIdFor,
-    kindOf: (pairId) => createBeaconPorts(ownerFingerprint).latch.kindOf(pairId),
-  },
+  ports: { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string) => Promise<unknown> } = latchReadPorts(ownerFingerprint),
 ): Promise<boolean> {
   if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; the latch is not looked up loosely');
   return (await ports.kindOf(await ports.pairIdFor(peer))) !== null;
@@ -1357,7 +1364,7 @@ export async function readBeaconConfirmed(ownerFingerprint: string): Promise<Bea
 }
 
 /** ATOMIC read-modify-write of the confirmed map (the same shape as updateBeaconSeeds): an absent row starts empty; an unreadable one THROWS and writes nothing. */
-async function updateBeaconConfirmed(ownerFingerprint: string, mutate: (cur: BeaconConfirmed) => BeaconConfirmed): Promise<BeaconConfirmed> {
+async function updateBeaconConfirmed(ownerFingerprint: string, mutate: (cur: BeaconConfirmed) => BeaconConfirmed, bound: () => Promise<Expect[]> = async () => []): Promise<BeaconConfirmed> {
   if (!_sessionKey) throw new BeaconConfirmedLocked('Session locked — refusing to update the confirmed pairs (fail-closed)');
   const key = beaconConfirmedSettingKey(ownerFingerprint);
   for (let attempt = 0; attempt < 8; attempt++) {
@@ -1374,16 +1381,106 @@ async function updateBeaconConfirmed(ownerFingerprint: string, mutate: (cur: Bea
     const next = mutate({ ...cur });
     if (!isBeaconConfirmed(next)) throw new Error('refusing to store a malformed confirmed map');
     const payload = await encryptContactRecord(_sessionKey, BEACON_CONFIRMED_RECORD_ID, ownerFingerprint, next);
-    const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row ?? null }], [{ store: 'settings', value: { key, value: payload } }]);
+    const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row ?? null }, ...(await bound())], [{ store: 'settings', value: { key, value: payload } }]);
     if (won) return next;
   }
   throw new Error('beacon confirmed: could not commit the update');
 }
 
-/** The LOCAL id of the pair with this contact on THIS device (the blinded id every beacon row is keyed by). Needs the unlocked session. */
-export async function beaconPairIdFor(contactFingerprint: string): Promise<string> {
-  if (!_contactKeys) throw new BeaconConfirmedLocked();
-  return beaconPairId(_contactKeys.indexKey, contactFingerprint);
+// ── owner-scoped index keys, the migration marker, and the index VIEW every beacon reader and writer goes through ───────────────────────
+// An owner's rows are on the SHARED index key until its marker `index_v2:<owner>` is written (by migrateIndexKeysOnUnlock, in the same transaction
+// that moves every row), and on the owner's OWN key after. The key is chosen by reading the marker FRESH at each use, never from a state cached at
+// unlock, so a tab unlocked before another tab migrated follows the marker too. Two rules make a race with the migration fail closed (S15):
+//  - every WRITE that stores a blinded index or a pair-id-keyed row puts the marker row it computed under into its compare set: if the migration
+//    landed meanwhile, nothing is written and the write runs again (or refuses);
+//  - every beacon READ re-reads the marker after reading and THROWS if it moved: the latch reads a throw as 'removed', the store throws. A read
+//    that computed an old pair id never answers "no latch" for a person whose latch just moved.
+const INDEX_V2_PREFIX = 'index_v2:';
+export function indexV2MarkerKey(ownerFingerprint: string): string {
+  return `${INDEX_V2_PREFIX}${ownerFingerprint}`;
+}
+const INDEX_V2_MARKER_VALUE = 2;
+const isIndexV2Marker = (row: StoredRow): boolean => row !== null && row.value === INDEX_V2_MARKER_VALUE && Object.keys(row).length === 2;
+
+/** The owner's index key moved (its migration landed) while a read or write was computed under the old one. Nothing was decided on it. */
+export class IndexKeyMoved extends Error {
+  readonly code = 'index-key-moved' as const;
+  constructor() { super('the owner\'s index key changed during this operation; nothing was decided, try again'); this.name = 'IndexKeyMoved'; }
+}
+
+async function ownerOwnIndexKey(ownerFingerprint: string): Promise<CryptoKey> {
+  const keys = _contactKeys;
+  if (!keys) throw new BeaconConfirmedLocked();
+  let p = _ownerIndexKeys.get(ownerFingerprint);
+  if (!p) {
+    const map = _ownerIndexKeys;
+    p = deriveOwnerIndexKey(keys, ownerFingerprint);
+    map.set(ownerFingerprint, p);
+    p.catch(() => map.delete(ownerFingerprint));
+  }
+  return p;
+}
+
+/** The owner's index key as its marker says NOW, with the marker row exactly as read (for the caller's compare set). Locked = throws. A marker row
+ * that is not the one this file writes THROWS: an unknown state is never read as "not migrated" (that would write under the old key). */
+export async function indexKeyFor(ownerFingerprint: string): Promise<{ key: CryptoKey; marker: StoredRow; v2: boolean }> {
+  const keys = _contactKeys;
+  if (!keys) throw new BeaconConfirmedLocked();
+  const marker = ((await txGet<Record<string, unknown>>('settings', indexV2MarkerKey(ownerFingerprint))) ?? null) as StoredRow;
+  if (marker === null) return { key: keys.indexKey, marker, v2: false };
+  if (!isIndexV2Marker(marker)) throw new Error('index marker: the stored row is not readable; refusing to choose a key');
+  return { key: await ownerOwnIndexKey(ownerFingerprint), marker, v2: true };
+}
+
+function indexMarkerExpect(ownerFingerprint: string, marker: StoredRow): Expect {
+  return { store: 'settings', key: indexV2MarkerKey(ownerFingerprint), expected: marker };
+}
+
+async function indexMarkerUnchanged(ownerFingerprint: string, marker: StoredRow): Promise<boolean> {
+  return sameStoredRow(((await txGet<Record<string, unknown>>('settings', indexV2MarkerKey(ownerFingerprint))) ?? null) as StoredRow, marker);
+}
+
+/**
+ * ONE operation's view of an owner's index key: pinned at its first use, so every pair id it computes and every row it reads or writes are under the
+ * SAME key. Build one per operation (a Block, a send check, a key intake), never one for the life of a tab.
+ */
+export interface IndexView {
+  readonly owner: string;
+  pairIdFor(durableId: string): Promise<string>;
+  /** The marker row this view is pinned to (pins it on first use). */
+  expects(): Promise<Expect[]>;
+  /** Throws IndexKeyMoved when the marker is no longer the one this view is pinned to. */
+  check(): Promise<void>;
+}
+
+export function indexViewFor(ownerFingerprint: string): IndexView {
+  let pinned: Promise<{ key: CryptoKey; marker: StoredRow }> | null = null;
+  const pin = () => {
+    if (!pinned) {
+      const p = indexKeyFor(ownerFingerprint);
+      pinned = p;
+      p.catch(() => { if (pinned === p) pinned = null; }); // a failed pin (locked, unreadable marker) is not remembered
+    }
+    return pinned;
+  };
+  return {
+    owner: ownerFingerprint,
+    async pairIdFor(durableId) {
+      return beaconPairId((await pin()).key, durableId);
+    },
+    async expects() {
+      return [indexMarkerExpect(ownerFingerprint, (await pin()).marker)];
+    },
+    async check() {
+      if (!(await indexMarkerUnchanged(ownerFingerprint, (await pin()).marker))) throw new IndexKeyMoved();
+    },
+  };
+}
+
+/** The LOCAL id of the pair with this contact for THIS owner (the blinded id every beacon row is keyed by), under the owner's key as its marker says
+ * now. Needs the unlocked session. For a read or write that follows, use ONE indexViewFor(owner) for both, so they cannot straddle a migration. */
+export async function beaconPairIdFor(ownerFingerprint: string, contactFingerprint: string): Promise<string> {
+  return indexViewFor(ownerFingerprint).pairIdFor(contactFingerprint);
 }
 
 /**
@@ -1391,11 +1488,11 @@ export async function beaconPairIdFor(contactFingerprint: string): Promise<strin
  * contact's own pair id and comparing (a contact whose fingerprint is not a durable id has no pair and is skipped). Needs the unlocked session; a locked or failing read throws, which the confirmed
  * port turns into "not confirmed". DARK: only the confirmed port asks.
  */
-async function heldBeaconGenerationOf(ownerFingerprint: string, pairId: string): Promise<number | undefined> {
+async function heldBeaconGenerationOf(ownerFingerprint: string, pairId: string, view: IndexView = indexViewFor(ownerFingerprint)): Promise<number | undefined> {
   for (const c of await getAllContacts(ownerFingerprint)) {
     let id: string;
     try {
-      id = await beaconPairIdFor(c.fingerprint);
+      id = await view.pairIdFor(c.fingerprint);
     } catch (e) {
       if (e instanceof BeaconConfirmedLocked) throw e;
       continue;
@@ -1414,8 +1511,9 @@ export function createBeaconConfirmedPort(ownerFingerprint: string): PairConfirm
 
 /** Mark this contact's pair confirmed at this generation. The ONLY writer: called from the live ceremony, never from an import, a file or the wire. */
 export async function markBeaconPairConfirmed(ownerFingerprint: string, contactFingerprint: string, generation: number): Promise<void> {
-  const pairId = await beaconPairIdFor(contactFingerprint);
-  await updateBeaconConfirmed(ownerFingerprint, (cur) => withConfirmed(cur, pairId, generation));
+  const view = indexViewFor(ownerFingerprint);
+  const pairId = await view.pairIdFor(contactFingerprint);
+  await updateBeaconConfirmed(ownerFingerprint, (cur) => withConfirmed(cur, pairId, generation), () => view.expects()); // never written under a pair id the migration just retired
 }
 
 // ── #588 D1/D2: the identity's beacon key record (x + generation + jitter secret) — IDENTITY STATE, DARK ─────────────────────
@@ -2966,16 +3064,19 @@ async function buildContactManifestOp(ownerFingerprint: string, entries: Manifes
  * enc_version/iv/ciphertext = AES-GCM(body, AAD id+owner) }. The body is the full record minus the
  * plaintext envelope keys; the real fingerprint stays inside the ciphertext.
  */
-async function buildStoredContact(record: ContactRecord): Promise<Record<string, unknown>> {
+async function buildStoredContact(record: ContactRecord): Promise<{ row: Record<string, unknown>; expects: Expect[] }> {
   if (!_sessionKey || !_contactKeys) {
     throw new Error('Session locked — refusing to store a contact unencrypted (enc-b fail-closed)');
   }
   const { id, owner_fingerprint, ...body } = record;
   const payload = await encryptContactRecord(_sessionKey, id, owner_fingerprint, body);
   const stored: Record<string, unknown> = { id, owner_fingerprint, ...payload };
+  // S15: the index is computed under the owner's key AS THE MARKER SAYS NOW, and the marker row read joins the caller's compare set, so a
+  // write computed under the old key is never committed after the owner's migration landed (it runs again, under the new key).
+  const ik = await indexKeyFor(owner_fingerprint);
   const rawFp = (record.fingerprint || '').trim();
-  if (rawFp) stored.fingerprint = await blindFingerprint(_contactKeys.indexKey, rawFp);
-  return stored;
+  if (rawFp) stored.fingerprint = await blindFingerprint(ik.key, rawFp);
+  return { row: stored, expects: [indexMarkerExpect(owner_fingerprint, ik.marker)] };
 }
 
 /**
@@ -3045,7 +3146,6 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
     }
   }
-  const stored = await buildStoredContact(record);
   // enc-b B4: recompute the book manifest over the POST-insert set (existing owner contacts + this new
   // record) and write it in the SAME tx as the record. Decrypt-all + MAC happen BEFORE the tx (the
   // auto-commit footgun). A ConstraintError aborts BOTH puts → the book and manifest stay consistent.
@@ -3060,10 +3160,11 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
+      const stored = await buildStoredContact(record); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
       return commitIfUnchanged(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }],
-        [{ store: 'contacts', value: stored }, addManifestOp],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...stored.expects],
+        [{ store: 'contacts', value: stored.row }, addManifestOp],
       );
     });
   } catch (e) {
@@ -3193,7 +3294,8 @@ const contactCasIO: CasIO<ContactRecord> = {
   readManifest: (owner) => txGet<Record<string, unknown>>('settings', contactManifestSettingKey(owner)),
   decrypt: (raw) => decryptContactIfNeeded(raw),
   finalize: (existing, next) => finalizeContactUpdate(existing, next),
-  encrypt: (next) => buildStoredContact(next),
+  encrypt: async (next) => (await buildStoredContact(next)).row,
+  encryptBound: (next) => buildStoredContact(next),
   // enc-b B4: the manifest over the post-update set (this id's version replaced), written in the SAME tx as the record.
   manifestOp: async (owner, next) => {
     const entries = (await getAllContacts(owner)).map((c) =>
@@ -3348,10 +3450,17 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
   // Blinded index: encrypted records store idx = HMAC(indexKey, fp) in the `fingerprint` field.
   // Compute the same idx to look them up. Mixed-state during the on-unlock migration: legacy
   // plaintext records still hold the raw fp, so match either. (idx needs an unlocked session.)
-  const idx = _contactKeys ? await blindFingerprint(_contactKeys.indexKey, fingerprint) : null;
-  const recs = await txGetByIndex<any>('contacts', 'owner', ownerFingerprint);
-  const found = recs.find(c => (idx !== null && c.fingerprint === idx) || c.fingerprint === fingerprint);
-  return found ? decryptContactIfNeeded(found) : null;
+  // S15: the key follows the owner's marker, and the marker is read again AFTER the rows: if the owner's migration landed in between, the
+  // index was computed under the wrong key, so the look runs once more and then refuses (a miss here would read as "not a contact").
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ik = _contactKeys ? await indexKeyFor(ownerFingerprint) : null;
+    const idx = ik ? await blindFingerprint(ik.key, fingerprint) : null;
+    const recs = await txGetByIndex<any>('contacts', 'owner', ownerFingerprint);
+    if (ik && !(await indexMarkerUnchanged(ownerFingerprint, ik.marker))) continue;
+    const found = recs.find(c => (idx !== null && c.fingerprint === idx) || c.fingerprint === fingerprint);
+    return found ? decryptContactIfNeeded(found) : null;
+  }
+  throw new IndexKeyMoved();
 }
 
 export async function getAllContacts(ownerFingerprint: string): Promise<ContactRecord[]> {
@@ -3409,7 +3518,11 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
       // BEFORE it is sealed, so sealing never makes an unproven stamp, grant, mutual or distress look like the owner's. Counted, not shown.
       const { clean, stripped } = stripOwnerMadeState(rec);
       if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
-      await txPut('contacts', await buildStoredContact(clean as unknown as ContactRecord));
+      // S15: compared like every other write: the plaintext row must be unchanged and the owner's marker as read.
+      const sealedRow = await buildStoredContact(clean as unknown as ContactRecord);
+      if (!(await commitIfUnchanged(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]))) {
+        console.warn('[enc-b] contact migration: a record changed while it was sealed (retries next unlock)');
+      }
     } catch (e) {
       console.warn('[enc-b] contact migration skipped a record (retries next unlock)', e);
     }
@@ -4387,7 +4500,7 @@ export async function removeGateArrival(ownerFp: string, peerFp: string): Promis
 //    transaction; the row is compared by its JSON (no top-level enc_version), and `expected` is built in the same property order as the put.
 //  - the sealer is the same AAD-bound AES path as the records above, keyed by the session key. A locked session THROWS (the store then cannot read or
 //    write, and the latch reads 'removed'); a stored blob that does not open is an error, never "absent".
-// Rows are `beacon_pair:<owner>:<pairId>` and `beacon_latch:<owner>:<pairId>:<kind>`; nothing else in this file enumerates the settings store EXCEPT the gate-claim rows (gc:<owner>:<tag>:), which are read by the same bounded key range and never by a whole-store read.
+// Rows are `beacon_pair:<owner>:<pairId>` and `beacon_latch:<owner>:<source>:<pairId>` (source local|remote; the kind is inside the sealed value); nothing else in this file enumerates the settings store EXCEPT the gate-claim rows (gc:<owner>:<tag>:), which are read by the same bounded key range and never by a whole-store read.
 async function txKeysWithPrefix(storeName: string, prefix: string, limit?: number): Promise<string[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
@@ -4421,22 +4534,37 @@ async function txKeysOutside(storeName: string, range: string, keep: string, lim
   });
 }
 
-function beaconSettingsKV(): BeaconKV {
+// S15: every read pins the view BEFORE it reads and checks the marker AFTER (a moved marker THROWS, which the latch reads as 'removed' and the store
+// passes up); every swap carries the pinned marker in its compare set, and a lost swap whose marker moved throws instead of looping on a dead name.
+/** For tests: run just before a beacon swap commits (another tab's migration lands here). */
+let _beaconSwapHook: (() => Promise<void>) | null = null;
+export function setBeaconSwapHookForTests(f: (() => Promise<void>) | null): void { _beaconSwapHook = f; }
+function beaconSettingsKV(view: IndexView): BeaconKV {
   return {
     async get(key) {
+      await view.expects();
       const row = await txGet<{ key: string; value: unknown }>('settings', key);
+      await view.check();
       if (!row) return undefined;
       if (typeof row.value !== 'string') throw new Error('beacon kv: a stored row is not readable');
       return row.value;
     },
     async swap(key, expected, next) {
-      return commitIfUnchanged(
+      if (_beaconSwapHook) await _beaconSwapHook();
+      const won = await commitIfUnchanged(
         await openDB(),
-        [{ store: 'settings', key, expected: expected === undefined ? null : { key, value: expected } }],
+        [{ store: 'settings', key, expected: expected === undefined ? null : { key, value: expected } }, ...(await view.expects())],
         [next === undefined ? { store: 'settings', delete: key } : { store: 'settings', value: { key, value: next } }],
       );
+      if (!won) await view.check();
+      return won;
     },
-    keys: (prefix) => txKeysWithPrefix('settings', prefix),
+    async keys(prefix) {
+      await view.expects();
+      const keys = await txKeysWithPrefix('settings', prefix);
+      await view.check();
+      return keys;
+    },
   };
 }
 
@@ -4455,11 +4583,324 @@ function beaconSessionSealer(ownerFingerprint: string): Sealer {
   };
 }
 
-/** The two persistence ports createBeaconClient needs, over the app's IndexedDB, scoped to one owner. DARK: no caller yet. */
-export function createBeaconPorts(ownerFingerprint: string): { store: BeaconStorePort; latch: LatchPort } {
-  const kv = beaconSettingsKV();
+/** The two persistence ports createBeaconClient needs, over the app's IndexedDB, scoped to one owner, plus the pair id under the SAME pinned index key
+ * (build one per operation; a pair id from another view would not be covered by this view's marker checks). */
+export function createBeaconPorts(ownerFingerprint: string, view: IndexView = indexViewFor(ownerFingerprint)): { store: BeaconStorePort; latch: LatchPort; pairIdFor: (durableId: string) => Promise<string> } {
+  if (view.owner !== ownerFingerprint) throw new Error('beacon ports: the index view is for another owner');
+  const kv = beaconSettingsKV(view);
   const sealer = beaconSessionSealer(ownerFingerprint);
-  return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint, fireTrustEvidenceChange) }; // a latch write is a trust-evidence write: the mirror hears of it
+  return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint, fireTrustEvidenceChange), pairIdFor: view.pairIdFor }; // a latch write is a trust-evidence write: the mirror hears of it
+}
+
+// ── the one-time move of an owner's rows from the shared index key to the owner's own ─────────────────────
+// Per owner, at unlock, once: M0 durable ids from the contacts, the suppression record's persons and the removed list; M1 every new value computed
+// OUTSIDE any transaction (WebCrypto awaits would auto-commit one); M2 ONE readwrite transaction over [contacts, settings], taken only under the book
+// lock EXCLUSIVE + ifAvailable (S12; no lock manager = no migration, S13), that re-reads the owner's whole KEY SET and every row M1 read and commits
+// only if all are unchanged (S8), then writes every new value, deletes every old beacon row, re-keys the confirmed map (S14) and writes the marker.
+// All or nothing: an owner is wholly old or wholly new. The marker is only ever ADDED: nothing in this file deletes or rewrites index_v2:<owner> (S21).
+// Any attempt that ends without the marker adds 1 to the owner's stall counter (`index_v2_stall:<owner>`, counts only); the marker's commit clears it.
+export type IndexStallReason = 'lock_busy' | 'no_lock_manager' | 'compare_failed' | 'cant_rebuild' | 'unopenable_latch';
+export interface IndexStall { consecutive: number; by_reason: Partial<Record<IndexStallReason, number>>; skipped: number }
+export type IndexMigrationOutcome =
+  | { outcome: 'migrated'; contacts: number; beaconRows: number; rebuilt: number; skipped: number; confirmedDropped: number }
+  | { outcome: 'already' }
+  | { outcome: 'stalled'; reason: IndexStallReason }
+  | { outcome: 'locked' };
+
+export function indexV2StallKey(ownerFingerprint: string): string {
+  return `index_v2_stall:${ownerFingerprint}`;
+}
+const STALL_REASONS: ReadonlyArray<IndexStallReason> = ['lock_busy', 'no_lock_manager', 'compare_failed', 'cant_rebuild', 'unopenable_latch'];
+export function parseIndexStall(row: StoredRow): IndexStall | null {
+  const v = row?.value as Record<string, unknown> | undefined;
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const n = (x: unknown) => (Number.isSafeInteger(x) && (x as number) >= 0 ? (x as number) : null);
+  const consecutive = n(v.consecutive), skipped = n(v.skipped);
+  const br = v.by_reason as Record<string, unknown> | undefined;
+  if (consecutive === null || skipped === null || !br || typeof br !== 'object' || Array.isArray(br)) return null;
+  const by_reason: IndexStall['by_reason'] = {};
+  for (const [k, c] of Object.entries(br)) {
+    if (!STALL_REASONS.includes(k as IndexStallReason) || n(c) === null) return null;
+    by_reason[k as IndexStallReason] = c as number;
+  }
+  return { consecutive, by_reason, skipped };
+}
+/** The owner's stall counter (counts only), or null when there is none. For tests and a future surface; nothing outside this device reads it. */
+export async function readIndexStall(ownerFingerprint: string): Promise<IndexStall | null> {
+  return parseIndexStall(((await txGet<Record<string, unknown>>('settings', indexV2StallKey(ownerFingerprint))) ?? null) as StoredRow);
+}
+
+/** The part of LockManager the migration uses (a test supplies a fake). */
+type IndexLocks = { request(name: string, options: { mode?: 'exclusive' | 'shared'; ifAvailable?: boolean }, cb: (lock: unknown) => Promise<unknown>): Promise<unknown> };
+let _indexLocksOverride: { locks: IndexLocks | null } | null = null;
+/** For tests: the lock manager the migration sees (null = none). Pass undefined to go back to navigator.locks. */
+export function setIndexMigrationLocksForTests(locks: IndexLocks | null | undefined): void {
+  _indexLocksOverride = locks === undefined ? null : { locks };
+}
+function indexLocks(): IndexLocks | null {
+  if (_indexLocksOverride) return _indexLocksOverride.locks;
+  try { return ((globalThis as { navigator?: { locks?: IndexLocks } }).navigator?.locks) ?? null; } catch { return null; }
+}
+
+async function bumpIndexStallRow(ownerFingerprint: string, reason: IndexStallReason): Promise<void> {
+  const key = indexV2StallKey(ownerFingerprint);
+  for (let i = 0; i < 4; i++) {
+    const row = ((await txGet<Record<string, unknown>>('settings', key)) ?? null) as StoredRow;
+    const cur = parseIndexStall(row) ?? { consecutive: 0, by_reason: {}, skipped: 0 };
+    const next: IndexStall = { consecutive: cur.consecutive + 1, by_reason: { ...cur.by_reason, [reason]: (cur.by_reason[reason] ?? 0) + 1 }, skipped: cur.skipped };
+    if (await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row }, indexMarkerExpect(ownerFingerprint, null)], [{ store: 'settings', value: { key, value: next } }])) {
+      if (next.consecutive > 3 && process.env.NODE_ENV !== 'production') console.warn(`[index-v2] an owner's index migration has not completed ${next.consecutive} unlocks in a row (counts only)`);
+      return;
+    }
+    if (!(await indexMarkerUnchanged(ownerFingerprint, null))) return; // migrated meanwhile (another tab): nothing to count
+  }
+}
+
+const DURABLE = /^[0-9a-f]{64}$/;
+
+interface IndexMigrationPlan {
+  owner: string;
+  contactIds: string[];
+  contactExpect: Map<string, StoredRow>;
+  contactPuts: Array<Record<string, unknown>>;
+  beaconKeys: { pair: string[]; latch: string[] };
+  beaconExpect: Map<string, StoredRow>;
+  beaconPuts: Array<{ key: string; value: string }>;
+  beaconDeletes: string[];
+  settingsExpect: Map<string, StoredRow>; // suppression, removed, confirmed, marker (null), stall
+  confirmedPut: { key: string; value: unknown } | null;
+  stallAfter: IndexStall | null; // what the stall row becomes in the marker's commit (null = deleted)
+}
+
+/** For tests: break M2 at a point (after N write requests were issued, the transaction is aborted). */
+let _indexCommitFault: { abortAfterOps: number } | null = null;
+export function setIndexCommitFaultForTests(f: { abortAfterOps: number } | null): void { _indexCommitFault = f; }
+/** For tests: run between M1 and M2 (a concurrent write lands here). */
+let _indexBetween: (() => Promise<void>) | null = null;
+export function setIndexBetweenForTests(f: (() => Promise<void>) | null): void { _indexBetween = f; }
+
+/** M2: ONE transaction. Compares the key sets and every row, then writes everything. Decisions in request callbacks only (no awaited non-IndexedDB promise). */
+function commitIndexMigration(db: IDBDatabase, plan: IndexMigrationPlan): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(['contacts', 'settings'], 'readwrite');
+    const contacts = tx.objectStore('contacts');
+    const settings = tx.objectStore('settings');
+    let conflict = false;
+    let firstError: unknown = null;
+    let waiting = 0;
+    const sameSet = (got: unknown, want: string[]) => {
+      const g = (got as IDBValidKey[]).filter((k): k is string => typeof k === 'string').sort();
+      const w = [...want].sort();
+      return g.length === w.length && g.every((k, i) => k === w[i]);
+    };
+    const look = (req: IDBRequest, ok: (r: unknown) => boolean) => {
+      waiting++;
+      req.onsuccess = () => { if (!ok(req.result)) conflict = true; if (--waiting === 0) settle(); };
+      req.onerror = () => { firstError = firstError ?? req.error; };
+    };
+    const settle = () => {
+      if (conflict) { tx.abort(); return; }
+      let issued = 0;
+      const write = (req: IDBRequest) => {
+        req.onerror = () => { firstError = firstError ?? req.error; };
+        issued++;
+        if (_indexCommitFault && issued >= _indexCommitFault.abortAfterOps) { firstError = firstError ?? new Error('injected fault'); tx.abort(); throw new Error('stop'); }
+      };
+      try {
+        for (const row of plan.contactPuts) write(contacts.put(row));
+        for (const key of plan.beaconDeletes) write(settings.delete(key));
+        for (const row of plan.beaconPuts) write(settings.put(row));
+        if (plan.confirmedPut) write(settings.put(plan.confirmedPut));
+        const stallKey = indexV2StallKey(plan.owner);
+        write(plan.stallAfter ? settings.put({ key: stallKey, value: plan.stallAfter }) : settings.delete(stallKey));
+        write(settings.put({ key: indexV2MarkerKey(plan.owner), value: INDEX_V2_MARKER_VALUE }));
+      } catch { /* the injected fault aborted the transaction */ }
+    };
+    look(contacts.index('owner').getAllKeys(plan.owner), (r) => sameSet(r, plan.contactIds));
+    for (const [id, want] of plan.contactExpect) look(contacts.get(id), (r) => sameStoredRow((r ?? null) as StoredRow, want));
+    const [pairPrefix, latchPrefix] = beaconRowPrefixes(plan.owner);
+    look(settings.getAllKeys(IDBKeyRange.bound(pairPrefix, `${pairPrefix}\uffff`)), (r) => sameSet(r, plan.beaconKeys.pair));
+    look(settings.getAllKeys(IDBKeyRange.bound(latchPrefix, `${latchPrefix}\uffff`)), (r) => sameSet(r, plan.beaconKeys.latch));
+    for (const [key, want] of plan.beaconExpect) look(settings.get(key), (r) => sameStoredRow((r ?? null) as StoredRow, want));
+    for (const [key, want] of plan.settingsExpect) look(settings.get(key), (r) => sameStoredRow((r ?? null) as StoredRow, want));
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onabort = () => { db.close(); if (conflict && firstError === null) resolve(false); else reject(firstError ?? tx.error ?? new Error('transaction aborted')); };
+    tx.onerror = () => { firstError = firstError ?? tx.error; };
+  });
+}
+
+/** M0 + M1 for one owner: reads only, then computes every new value. Returns the plan, or the reason the owner must stay on the old key. */
+async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | { stall: IndexStallReason }> {
+  const keys = _contactKeys;
+  const sessionKey = _sessionKey;
+  if (!keys || !sessionKey) throw new BeaconConfirmedLocked();
+  const oldKey = keys.indexKey;
+  const newKey = await ownerOwnIndexKey(owner);
+  const settingsExpect = new Map<string, StoredRow>();
+  const readSetting = async (key: string): Promise<StoredRow> => {
+    const row = ((await txGet<Record<string, unknown>>('settings', key)) ?? null) as StoredRow;
+    settingsExpect.set(key, row);
+    return row;
+  };
+  const markerRow = await readSetting(indexV2MarkerKey(owner));
+  if (markerRow !== null) throw new Error('index migration: the owner is already migrated');
+  const stallRow = await readSetting(indexV2StallKey(owner));
+  const suppressionRow = await readSetting(suppressionSettingKey(owner));
+  const removedRow = await readSetting(removedSettingKey(owner));
+  const confirmedRow = await readSetting(beaconConfirmedSettingKey(owner));
+
+  // M0: the durable ids, from all three sources (S3).
+  const persons = await decodeSealed<SuppressionRecord>(suppressionRow as SealedRow | null, owner, SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
+  const removed = await decodeSealed<string[]>(removedRow as SealedRow | null, owner, REMOVED_RECORD_ID, parseRemovedList);
+  const rawContacts = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', owner);
+  const contactExpect = new Map<string, StoredRow>();
+  const contactIds: string[] = [];
+  const contactPuts: Array<Record<string, unknown>> = [];
+  const bookIds: string[] = [];
+  let skipped = 0;
+  for (const raw of rawContacts) {
+    const id = String(raw.id);
+    contactIds.push(id);
+    contactExpect.set(id, raw as StoredRow);
+    if (!raw.enc_version || typeof raw.ciphertext !== 'string') { if (typeof raw.fingerprint === 'string' && raw.fingerprint) skipped++; continue; } // a plaintext row is not ours to re-blind here
+    let rec: ContactRecord;
+    try { rec = await decryptContactRecord<ContactRecord>(sessionKey, id, owner, { enc_version: raw.enc_version as number, iv: raw.iv as string, ciphertext: raw.ciphertext as string }); }
+    catch { skipped++; continue; } // M5: a contact that won't open is skipped, never deleted, and counted (a lost contact)
+    const fp = String((rec as { fingerprint?: unknown }).fingerprint ?? '').trim();
+    if (DURABLE.test(fp.toLowerCase())) bookIds.push(fp.toLowerCase());
+    if (raw.fingerprint === undefined) continue; // keyless: no index
+    if (!fp) { skipped++; continue; }
+    contactPuts.push({ ...raw, fingerprint: await blindFingerprint(newKey, fp) }); // an ENVELOPE-INDEX write: version and manifest untouched (S5)
+  }
+  const durable = new Set<string>(bookIds);
+  if (persons.state === 'ok') for (const p of persons.value.persons) if (DURABLE.test(String(p).toLowerCase())) durable.add(String(p).toLowerCase());
+  if (removed.state === 'ok') for (const r of removed.value) if (DURABLE.test(String(r).toLowerCase())) durable.add(String(r).toLowerCase());
+  const oldToDurable = new Map<string, string>();
+  for (const d of durable) oldToDurable.set(await beaconPairId(oldKey, d), d);
+  const newPairOf = async (d: string) => beaconPairId(newKey, d);
+  // The rebuild set for a latch that won't open is EXACTLY latchTargets (M3c); an unreadable source means it can't be known, so nothing is rebuilt.
+  const targets = persons.state !== 'unreadable' && removed.state !== 'unreadable'
+    ? latchTargets({ persons: persons.state === 'ok' ? persons.value.persons : [], removed: removed.state === 'ok' ? removed.value : [], bookIds }).ids
+    : new Set<string>();
+
+  // M1, beacon rows (S1: open under the OLD AAD, rewrite the inner pairId, re-seal under the NEW AAD).
+  const sealer = beaconSessionSealer(owner);
+  const [pairPrefix, latchPrefix] = beaconRowPrefixes(owner);
+  const pairKeys = await txKeysWithPrefix('settings', pairPrefix);
+  const latchKeys = await txKeysWithPrefix('settings', latchPrefix);
+  const beaconExpect = new Map<string, StoredRow>();
+  const beaconPuts: Array<{ key: string; value: string }> = [];
+  const beaconDeletes: string[] = [];
+  let rebuilt = 0;
+  for (const key of pairKeys) {
+    const row = ((await txGet<Record<string, unknown>>('settings', key)) ?? null) as StoredRow;
+    beaconExpect.set(key, row);
+    const oldPid = key.slice(pairPrefix.length);
+    const d = oldToDurable.get(oldPid);
+    const aad = beaconRowAad(owner, key);
+    if (!d || aad === null || typeof row?.value !== 'string') return { stall: 'unopenable_latch' };
+    let rec: unknown;
+    try { rec = await sealer.open(aad, row.value); } catch { return { stall: 'unopenable_latch' }; }
+    if (!isPairRecord(rec, oldPid)) return { stall: 'unopenable_latch' };
+    const newPid = await newPairOf(d);
+    const newKeyName = `${pairPrefix}${newPid}`;
+    beaconPuts.push({ key: newKeyName, value: await sealer.seal(beaconRowAad(owner, newKeyName)!, { ...(rec as object), pairId: newPid }) });
+    beaconDeletes.push(key);
+  }
+  for (const key of latchKeys) {
+    const row = ((await txGet<Record<string, unknown>>('settings', key)) ?? null) as StoredRow;
+    beaconExpect.set(key, row);
+    const rest = key.slice(latchPrefix.length);
+    const cut = rest.indexOf(':');
+    const source = cut < 0 ? '' : rest.slice(0, cut);
+    const oldPid = cut < 0 ? '' : rest.slice(cut + 1);
+    const aad = beaconRowAad(owner, key);
+    const d = oldToDurable.get(oldPid);
+    let value: { v: 1; kind: 'removed' | 'frozen' } | null = null;
+    if (aad !== null && typeof row?.value === 'string') {
+      try {
+        const v = (await sealer.open(aad, row.value)) as { v?: unknown; kind?: unknown } | null;
+        if (v && typeof v === 'object' && v.v === 1 && (v.kind === 'removed' || v.kind === 'frozen') && Object.keys(v).length === 2) value = { v: 1, kind: v.kind };
+      } catch { value = null; }
+    }
+    if (!d) return { stall: value === null ? 'cant_rebuild' : 'unopenable_latch' }; // an orphan latch (no durable id from M0) is NEVER skipped: it blocks the marker
+    if (value === null) {
+      if (!targets.has(d) || (source !== 'local' && source !== 'remote')) return { stall: 'cant_rebuild' }; // M3c: only a latch the restore rule would set again is rebuilt
+      value = { v: 1, kind: 'removed' };
+      rebuilt++;
+    }
+    const newKeyName = `${latchPrefix}${source}:${await newPairOf(d)}`;
+    beaconPuts.push({ key: newKeyName, value: await sealer.seal(beaconRowAad(owner, newKeyName)!, value) });
+    beaconDeletes.push(key);
+  }
+
+  // S14: the confirmed map's keys are pair ids. An unreadable row is left as it is (its pair ids then point nowhere = not confirmed, the safe side; nothing is deleted).
+  let confirmedPut: IndexMigrationPlan['confirmedPut'] = null;
+  let confirmedDropped = 0;
+  if (confirmedRow && (confirmedRow as { value?: unknown }).value) {
+    let m: unknown = null;
+    try { m = await decryptContactRecord<unknown>(sessionKey, BEACON_CONFIRMED_RECORD_ID, owner, (confirmedRow as { value: { iv: string; ciphertext: string; enc_version?: number } }).value); } catch { m = null; }
+    if (isBeaconConfirmed(m)) {
+      const next: BeaconConfirmed = {};
+      for (const [pid, entry] of Object.entries(m)) {
+        const d = oldToDurable.get(pid);
+        if (!d) { confirmedDropped++; continue; }
+        next[await newPairOf(d)] = entry;
+      }
+      if (!_sessionKey) throw new BeaconConfirmedLocked(); // locked meanwhile: nothing is written (the caller reports 'locked')
+      confirmedPut = { key: beaconConfirmedSettingKey(owner), value: await encryptContactRecord(_sessionKey, BEACON_CONFIRMED_RECORD_ID, owner, next) };
+    }
+  }
+  const prevStall = parseIndexStall(stallRow);
+  return {
+    owner, contactIds, contactExpect, contactPuts,
+    beaconKeys: { pair: pairKeys, latch: latchKeys }, beaconExpect, beaconPuts, beaconDeletes,
+    settingsExpect, confirmedPut,
+    stallAfter: skipped > 0 ? { consecutive: 0, by_reason: {}, skipped } : null,
+    ...{ _report: { rebuilt, skipped, confirmedDropped, prevStall } },
+  } as IndexMigrationPlan;
+}
+
+/**
+ * Move ONE owner to its own index key, or count why not. Never throws into unlock (a fault is counted as compare_failed and retried at the next unlock).
+ * One attempt per call; the caller is the unlock (and the birth of a new identity, which has no rows).
+ */
+export async function migrateIndexKeysForOwner(owner: string, opts: { count?: boolean } = {}): Promise<IndexMigrationOutcome> {
+  if (!_contactKeys || !_sessionKey) return { outcome: 'locked' };
+  const bumpIndexStall = opts.count === false ? async () => undefined : bumpIndexStallRow;
+  try {
+    if (!(await indexMarkerUnchanged(owner, null))) return { outcome: 'already' };
+    const locks = indexLocks();
+    if (!locks) { await bumpIndexStall(owner, 'no_lock_manager'); return { outcome: 'stalled', reason: 'no_lock_manager' }; } // S13
+    const plan = await planIndexMigration(owner);
+    if ('stall' in plan) { await bumpIndexStall(owner, plan.stall); return { outcome: 'stalled', reason: plan.stall }; }
+    if (_indexBetween) await _indexBetween();
+    const result = (await locks.request(SAFETY_BOOK_LOCK, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+      if (!lock) return 'lock_busy' as const; // S12: never queued; a safety write in flight or waiting wins
+      return (await commitIndexMigration(await openDB(), plan)) ? ('ok' as const) : ('compare_failed' as const);
+    })) as 'ok' | 'lock_busy' | 'compare_failed';
+    if (result !== 'ok') { await bumpIndexStall(owner, result); return { outcome: 'stalled', reason: result }; }
+    const r = (plan as unknown as { _report: { rebuilt: number; skipped: number; confirmedDropped: number } })._report;
+    return { outcome: 'migrated', contacts: plan.contactPuts.length, beaconRows: plan.beaconPuts.length, rebuilt: r.rebuilt, skipped: r.skipped, confirmedDropped: r.confirmedDropped };
+  } catch (e) {
+    if (e instanceof BeaconConfirmedLocked) return { outcome: 'locked' };
+    try { if (opts.count !== false && (await indexMarkerUnchanged(owner, null))) await bumpIndexStallRow(owner, 'compare_failed'); } catch { /* storage gone: nothing to count */ }
+    return { outcome: 'stalled', reason: 'compare_failed' };
+  }
+}
+
+/** At unlock: every owner this session verifies. Counts only in the log. */
+async function migrateIndexKeysOnUnlock(): Promise<void> {
+  for (const owner of _unlockVerifiedOwners) {
+    const r = await migrateIndexKeysForOwner(owner);
+    if (r.outcome === 'stalled') console.info(`[index-v2] an owner stays on the shared index key this unlock (${r.reason})`);
+  }
+}
+
+/** The send gate's and the trust read's default ports: one view per call, so the pair id and the latch read cannot straddle a migration. */
+function latchReadPorts(ownerFingerprint: string): { pairIdFor: (durableId: string) => Promise<string>; kindOf: (pairId: string, source?: 'local' | 'remote') => Promise<unknown> } {
+  const ports = createBeaconPorts(ownerFingerprint);
+  return { pairIdFor: ports.pairIdFor, kindOf: (pairId, source) => ports.latch.kindOf(pairId, source) };
 }
 
 

@@ -3,7 +3,7 @@
 // This is the only place that connects the key replacement to storage. It is small on purpose: every decision is in beacon-key-intake.ts and
 // beacon-key-replace.ts, which are tested with fakes; this file is exercised by the browser spec against the real stores.
 import {
-  beaconPairIdFor, createBeaconConfirmedPort, createBeaconPorts, destroyBeaconSeedsAndStartOver, readBeaconKeyRecord, readBeaconSeeds, updateBeaconSeeds, updateContactIf,
+  createBeaconConfirmedPort, createBeaconPorts, destroyBeaconSeedsAndStartOver, readBeaconKeyRecord, readBeaconSeeds, updateBeaconSeeds, updateContactIf,
 } from '../identity/client-store';
 import { secretOf } from '../identity/beacon-key-record';
 import { checkBeaconPublicKey } from '../crypto/beacon-key';
@@ -11,8 +11,9 @@ import { replaceContactBeaconKeyWith, type KeyIntakePorts, type ReplaceTarget } 
 import type { KeyReplaceOutcome } from './beacon-key-replace';
 
 export function realKeyIntakePorts(ownerFingerprint: string): KeyIntakePorts {
+  const beacon = createBeaconPorts(ownerFingerprint); // ONE index view for the pair id and the store rows of this intake
   return {
-    pairIdFor: beaconPairIdFor,
+    pairIdFor: beacon.pairIdFor,
     decodeKey: async (publicKey) => {
       const c = await checkBeaconPublicKey(publicKey);
       return c.ok ? ([c.point[0], c.point[1]] as const) : null;
@@ -28,7 +29,7 @@ export function realKeyIntakePorts(ownerFingerprint: string): KeyIntakePorts {
       update: (mutate) => updateBeaconSeeds(ownerFingerprint, mutate),
       reset: () => destroyBeaconSeedsAndStartOver(ownerFingerprint),
     },
-    store: createBeaconPorts(ownerFingerprint).store,
+    store: beacon.store,
     confirmed: createBeaconConfirmedPort(ownerFingerprint),
     writeKeyIf: async (contactId, expected, next) => {
       const r = await updateContactIf(contactId, (cur) =>

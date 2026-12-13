@@ -131,7 +131,9 @@ export async function decryptContactRecord<T = unknown>(
  * Blinded keyed-PRF index value for a fingerprint: idx = HMAC-SHA256(indexKey, fp).
  * Deterministic → preserves O(1) getContactByFingerprint and the UNIQUE dedup constraint
  * (same fp → same idx) without decrypting, while hiding the raw fingerprint set at rest.
- * `indexKey` = the HKDF index subkey; it is per-identity, so idx values don't correlate across identities.
+ * `indexKey` = an OWNER's index key (deriveOwnerIndexKey): two identities on one device unlocked with the same passphrase get
+ * different keys, so their idx values for one shared contact differ. (The shared ContactCryptoKeys.indexKey is the pre-owner-key key: it is the
+ * same for every identity under one passphrase, and is used only for an owner whose rows have not been migrated yet.)
  */
 export async function blindFingerprint(indexKey: CryptoKey, fingerprint: string): Promise<string> {
   const mac = new Uint8Array(
@@ -216,8 +218,11 @@ export async function verifyManifestMAC(
 export interface ContactCryptoKeys {
   // NO AES record key: contact-record AES reuses client-store's _sessionKey (◆5701). These are the
   // only two subkeys the HKDF-master derives.
-  indexKey: CryptoKey;    // HMAC SHA-256, ['sign']          — blinded fingerprint index
+  indexKey: CryptoKey;    // HMAC SHA-256, ['sign']          — the pre-owner-key SHARED index key (same for every owner under one passphrase)
   manifestKey: CryptoKey; // HMAC SHA-256, ['sign','verify'] — book-integrity manifest
+  /** the HKDF master (non-extractable, deriveKey only) and its salt, kept until lock so an owner's own index key can be derived when first needed. */
+  indexBase: CryptoKey;
+  indexSalt: Uint8Array;
 }
 
 /**
@@ -273,5 +278,28 @@ export async function deriveContactCryptoKeys(
     expand(HKDF_INFO.index, ['sign']),
     expand(HKDF_INFO.manifest, ['sign', 'verify']),
   ]);
-  return { indexKey, manifestKey };
+  return { indexKey, manifestKey, indexBase: master, indexSalt: hmacMasterSalt };
+}
+
+/**
+ * D1: ONE owner's index key: HKDF-Expand(master, info = HKDF_INFO.index || 0x00 || ownerFingerprint). The owner is in the info, so two
+ * identities unlocked with one passphrase get unrelated keys, and neither their blinded contact indexes nor their beacon pair ids correlate
+ * at rest. The 0x00 separates the label from the owner (the label holds no 0x00), so no (label, owner) pair can spell another.
+ * Non-extractable, ['sign'] only, like the shared key it replaces.
+ */
+export async function deriveOwnerIndexKey(keys: Pick<ContactCryptoKeys, 'indexBase' | 'indexSalt'>, ownerFingerprint: string): Promise<CryptoKey> {
+  if (typeof ownerFingerprint !== 'string' || ownerFingerprint.length === 0 || ownerFingerprint.includes('\u0000')) throw new Error('owner index key: a non-empty owner without NUL is required');
+  const label = new TextEncoder().encode(HKDF_INFO.index);
+  const owner = new TextEncoder().encode(ownerFingerprint);
+  const info = new Uint8Array(label.length + 1 + owner.length);
+  info.set(label, 0);
+  info[label.length] = 0;
+  info.set(owner, label.length + 1);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: keys.indexSalt, info },
+    keys.indexBase,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
 }
