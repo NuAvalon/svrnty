@@ -14,7 +14,8 @@ import { ownerStampNames } from './trust-recipe';
 import { rowDerivedId } from './beacon-row-id';
 import { beaconPairIdFor, createBeaconConfirmedPort, getAllContacts } from '../identity/client-store';
 
-type RealContact = GateContact & { public_key?: string; pq_kem_public_key?: string; pq_sig_public_key?: string; owner_verify?: Parameters<typeof ownerStampNames>[0]['owner_verify']; metadata?: Record<string, unknown> };
+/** a contact as the gate's readers see it: the gate's own fields, the three keys the id derives from, and whatever the stamp reader takes (this file names no stamp field) */
+type RealContact = GateContact & { public_key?: string; pq_kem_public_key?: string; pq_sig_public_key?: string } & Parameters<typeof ownerStampNames>[0];
 
 export interface RealGateDeps {
   contacts(owner: string): Promise<ReadonlyArray<RealContact>>;
