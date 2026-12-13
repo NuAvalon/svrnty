@@ -76,18 +76,17 @@ test('the same race through the SEALED path (a live snapshot, the write sits beh
       r.onsuccess = () => resolve(r.result);
       r.onerror = () => reject(r.error);
     });
-    // eslint-disable-next-line no-new-func
     const { txAdd } = new Function('openDB', fnSource + '\nreturn { txAdd };')(openDB) as { txAdd: (s: string, v: unknown, o: unknown) => Promise<'added' | 'exists'> };
     const live = () => ({ snap: { key: {}, salt: new Uint8Array(32), epochRow: null, revoked: false as false | 'lock' | 'rekey' } });
-    const read = async (key: string) => new Promise<any>(async (resolve) => {
+    const read = async (key: string) => new Promise<{ value?: unknown } | undefined>(async (resolve) => {
       const db = await openDB(); const q = db.transaction('settings', 'readonly').objectStore('settings').get(key); q.onsuccess = () => { resolve(q.result); db.close(); };
     });
     const put = async (v: unknown) => { const db = await openDB(); await new Promise<void>((res) => { const t = db.transaction('settings', 'readwrite'); t.objectStore('settings').put(v); t.oncomplete = () => { db.close(); res(); }; }); };
     const first = await txAdd('settings', { key: 'k1', value: 'first' }, live());
     const second = await txAdd('settings', { key: 'k1', value: 'second' }, live());
-    const afterTwo = (await read('k1')).value;
+    const afterTwo = (await read('k1'))?.value;
     const racers = await Promise.all(Array.from({ length: 20 }, (_, i) => txAdd('settings', { key: 'race', value: 'racer-' + i }, live())));
-    const winner = (await read('race')).value;
+    const winner = (await read('race'))?.value;
     const revoked = live(); revoked.snap.revoked = 'lock';
     const revokedMsg = await txAdd('settings', { key: 'k9', value: 'x' }, revoked).then(() => 'wrote', (e: Error) => e.message);
     const rekeyed = live(); rekeyed.snap.revoked = 'rekey';
