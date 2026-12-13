@@ -857,6 +857,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         setExchangeResult({ success: d.alarm !== 'loud', message });
       }
       await loadContacts();
+      onContactsChange?.(); // the Galaxy shows svrnty contacts: tell the parent this import added some (a phone .vcf import does not: it adds address-book rows)
     } catch (err) {
       if (err instanceof SyntaxError) {
         setExchangeResult({ success: false, message: 'Invalid JSON — paste a valid identity exchange package' });
@@ -950,6 +951,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         return before ? 'existing' : 'added';
       });
       await loadContacts();
+      onContactsChange?.(); // the Galaxy shows svrnty contacts: tell the parent this import added some (a phone .vcf import does not: it adds address-book rows)
       // A sealed file's keyless rows get one fixed sentence (a count, no names from the file); its owner, when it is not this identity, one fixed notice.
       const keyless = importSealed ? splitMissingKeys(summary.failed) : { missingKeys: 0, other: summary.failed };
       const withoutKeys = keyless.missingKeys + unbindable;
