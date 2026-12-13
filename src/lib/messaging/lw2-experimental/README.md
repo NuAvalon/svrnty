@@ -36,3 +36,26 @@ Crypto logic is composed, never authored: AES-GCM via `@/lib/crypto/kdf`,
 HKDF/SHA-256 via `@noble/hashes`. The ratchet *design* (chain keys, KEM
 schedule, real card verification) remains fleet-owned — this module proves the
 framing/session rules fail closed, nothing more.
+
+## Athena-review amendment pass (2026-12-13, C3/C5/C6/C7)
+
+Following the claude-fleet security review (note_e54b1d47, 2026-12-12), this
+branch now carries the accepted LW2 amendments:
+
+| Item | What changed | Status |
+|---|---|---|
+| **C5** CBOR off the hot path | DATA frames are a fixed flat layout `[0x02][0x03][tag:8][n:u32BE][nonce:12][ct]` — no parser on the hot path; CBOR definite-length remains for control frames only. CBOR-shaped DATA is refused (`data-must-be-flat`) | Implemented, V11 |
+| **C7** epoch_id linkability | DATA frames carry a derived on-air `airtag = SHA256("svrnty:lw2:airtag:v1" ‖ epoch_id ‖ dir ‖ 0x00)[0:8]` instead of the raw epoch_id; AEAD AAD binds `(epoch_id ‖ tag)`. Raw epoch_id nowhere on the wire; tag rotates per epoch, separates per direction | Implemented, V12 |
+| **C6** MAX_SKIP no-state-change | skip-beyond-cap refusal provably mutates no state (recvN/lastN/epoch untouched; next valid frame still decrypts); n is u32 by flat-layout construction | Implemented, V13 |
+| **C3** NACK amplification | card serves budgeted (2 per 5min window, then silent drop, refill after cooldown); NACK emissions cooldown-limited (1s per want-kind — garbage spray cannot fountain NACKs) | Implemented, V14/V15 |
+
+**Honest residuals (not fixed here):** within-epoch linkability of DATA frames
+is inherent (radio timing + constant per-epoch tag — same class as WireGuard
+receiver indices); the pre-session control plane remains unauthenticated, so
+C3 is rate-limiting, not authentication — the durable fix (AEAD'd control post-
+bind, bounded GATT pre-session writes) is spec-v2 + Android-plugin work;
+mesh-layer rotating aliases (A1) are the mesh spec's revision, not this module's.
+
+Conformance: **15/15** vectors pass (V1–V10 amended + V11–V15 new).
+Bench after amendment: DATA overhead **42B** (was 50B CBOR), steady-state
+~**268×** smaller than legacy v0.
