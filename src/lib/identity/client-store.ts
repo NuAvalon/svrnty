@@ -84,7 +84,6 @@ const DB_VERSION = 5;
 // Lost on tab close/refresh — user must re-enter passphrase to unlock.
 
 let _sessionKey: CryptoKey | null = null;
-let _sessionSalt: Uint8Array | null = null;
 // enc-b HMAC subkeys: index = blinded-fp keyed-PRF; manifest = book-integrity MAC. Derived at
 // initSessionKey (from the passphrase + salt-b), cleared on lock. Contact AES reuses _sessionKey.
 let _contactKeys: ContactCryptoKeys | null = null;
@@ -320,7 +319,6 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   revokeSnapshot('lock');
   _sessionKey = derived;
   _keyEpochRow = epochRow;
-  _sessionSalt = salt;
   _snapshot = { key: derived, salt, epochRow, revoked: false };
   // enc-b: derive the two HMAC subkeys {index, manifest} from the passphrase via the salt-(b)
   // HMAC-master. Contact-record AES reuses _sessionKey (◆5701) — no separate AES key derived here.
@@ -409,7 +407,6 @@ export function lockSession(): void {
   _snapshot = null;
   _sessionKey = null;
   _keyEpochRow = undefined;
-  _sessionSalt = null;
   _contactKeys = null;
   _ownerIndexKeys = new Map();
   _unlockVerifiedOwners = new Set();
@@ -2667,7 +2664,7 @@ export async function loadKey(fingerprint: string): Promise<{ privateKey: string
  * loadKey().passphrase: that plaintext field can diverge from the live unlock passphrase
  * (restore/import paths store '', and a passphrase change re-keys the record without rewriting
  * the field). Fail-closed: returns false for a missing, legacy-unencrypted, or malformed record,
- * or on any decrypt failure. Non-destructive: never mutates _sessionKey/_sessionSalt.
+ * or on any decrypt failure. Non-destructive: never mutates _sessionKey.
  */
 export async function verifyPassphrase(fingerprint: string, passphrase: string): Promise<boolean> {
   const record = await txGet<any>('keys', fingerprint);

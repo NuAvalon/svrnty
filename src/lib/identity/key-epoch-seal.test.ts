@@ -45,7 +45,6 @@ async function deleteRaw(storeName: string, key: string): Promise<void> {
   d.close();
 }
 const settings = () => all<{ key: string; value: unknown }>('settings');
-const setting = async (key: string) => (await settings()).find((r) => r.key === key);
 
 async function keyset(name: string) {
   const pass = 'pw-' + name;
