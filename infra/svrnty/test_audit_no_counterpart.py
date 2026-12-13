@@ -1,4 +1,4 @@
-"""#1178: the satellite's audit_log never names the OTHER person, and never carries an id that joins to a row that does.
+"""The satellite's audit_log never names the OTHER person, and never carries an id that joins to a row that does.
 
 audit_log rows are never deleted, so anything written there is kept forever. A Block, a removal, a message, a handshake or a PSI run must
 not leave a permanent line saying who it was with. The owner's own fingerprint column stays (the owner reads their own trail); the event
@@ -205,7 +205,7 @@ def test_every_flow_writes_its_event(world):
 def test_T1_no_counterpart_in_any_audit_row(world):
     client, db = world
     owner, counterparts, _ = run_flows(client, db)
-    # F1 (Apollo): symmetric. EVERY party, owner included, must not be named in any row that isn't their own: a line in the
+    # F1: symmetric. EVERY party, owner included, must not be named in any row that isn't their own: a line in the
     # other person's trail naming the owner is the same defect seen from the other side.
     parties = dict(counterparts, owner=owner)
     found = {name: leaks(db, pieces(x), own_fp=x) for name, x in parties.items()}
@@ -247,7 +247,7 @@ def test_T3_owner_still_reads_the_events(world):
 # T2: the source guard
 # ---------------------------------------------------------------------------------------------------------------------
 
-# F3 (Apollo, Archie): an ALLOW-list of what may be interpolated into audit details, per event. Anything else fails closed,
+# F3: an ALLOW-list of what may be interpolated into audit details, per event. Anything else fails closed,
 # so a new call site with an innocent-looking variable name can't slip an id past the guard. len(...) is always a count.
 # Every entry is the owner's OWN data, a count, or already public. Adding an entry is a review decision, not a test fix.
 ALLOWED_INTERP = {
@@ -255,7 +255,7 @@ ALLOWED_INTERP = {
     ("key_revocation", "req.reason"),
     ("key_revocation", "req.successor"),       # already public: revocations table + GET /revocation/{fp}
     ("mailbox_register", "stored_epoch"),
-    ("mailbox_register", "req.mailbox_fp[:16]"),   # the owner's OWN mailbox<->identity link: out of #1178, tracked as #1197
+    ("mailbox_register", "req.mailbox_fp[:16]"),   # the owner's OWN mailbox<->identity link: a separate change, tracked
     ("identity_deleted", "allowed_count"), ("identity_deleted", "msg_count"), ("identity_deleted", "now"),
     ("group_message", "next_seq"),
     ("ttl_cleanup", "count"), ("cleanup", "deleted"), ("cleanup", "psi_deleted"),
@@ -287,7 +287,7 @@ def details_findings(det, ev):
 def audit_findings(source: str):
     """Every audit(...) whose details could carry an id, and every raw write to audit_log outside audit() (its details scanned
     the same way). BOUND: audit called as an attribute or through an alias (x.audit(...), a = audit) is not seen, and an id
-    put in a local first and then allow-listed by mistake passes it: T1/T1b catch those (Archie's mutants A/B, Apollo e4)."""
+    put in a local first and then allow-listed by mistake passes it: T1/T1b catch those (mutants A/B and e4)."""
     tree = ast.parse(source)
     out = []
     audit_def = None
@@ -298,7 +298,7 @@ def audit_findings(source: str):
         if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "audit":
             ev = n.args[1].value if len(n.args) > 1 and isinstance(n.args[1], ast.Constant) else "<computed>"
             if any(isinstance(a, ast.Starred) for a in n.args) or any(k.arg is None for k in n.keywords):
-                out.append((n.lineno, ev, "details passed through * or ** expansion (fail closed)"))   # Apollo e19
+                out.append((n.lineno, ev, "details passed through * or ** expansion (fail closed)"))
                 continue
             det = n.args[3] if len(n.args) > 3 else next((k.value for k in n.keywords if k.arg == "details"), None)
             out += [(n.lineno, ev, why) for why in details_findings(det, ev)]
@@ -325,13 +325,13 @@ def audit_findings(source: str):
         ev_node = values.elts[names.index("event")] if "event" in names else None
         raw_ev = ev_node.value if isinstance(ev_node, ast.Constant) else "<raw>"   # the allow-list is per event here too
         out += [(n.lineno, "<raw details>", why) for why in details_findings(values.elts[names.index("details")], raw_ev)]
-    # R3 (Athena): SQL held in a variable or built as an f-string is not args[0] of a write call, so its details can't be
+    # R3: SQL held in a variable or built as an f-string is not args[0] of a write call, so its details can't be
     # located: any other string piece that writes audit_log fails closed.
     for n in ast.walk(tree):
         if isinstance(n, ast.Constant) and isinstance(n.value, str) and RAW_WRITE.search(n.value) \
                 and id(n) not in located and not in_audit(n):
             out.append((n.lineno, "<raw sql>", "audit_log SQL outside a locatable write (fail closed)"))
-    # Apollo e16/e17: a quoted or schema-qualified name ("audit_log", main.audit_log) escapes RAW_WRITE. So ANY other string
+    # e16/e17: a quoted or schema-qualified name ("audit_log", main.audit_log) escapes RAW_WRITE. So ANY other string
     # that names audit_log fails closed, unless it is a docstring, a read-only SELECT, or the schema's own CREATE lines.
     docstrings = {id(b.body[0].value) for b in ast.walk(tree)
                   if isinstance(b, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and b.body
