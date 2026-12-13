@@ -15,6 +15,10 @@ export enum Lw2Type {
   CTRL_ACK = 0x04,
   CTRL_NACK = 0x05,
   CHUNK = 0x06,
+  // v1 R7-durable: AEAD-secured control envelope. The inner plaintext frame
+  // (CTRL_ACK / CTRL_NACK) rides sealed under the current epoch's 'ctrl' key;
+  // outer fields 10=epoch_id, 20=nonce, 21=ct mirror CTRL-EPOCH's shape.
+  CTRL_SEC = 0x07,
 }
 
 export type Lw2Frame = { v: number; t: Lw2Type; fields: { [k: string]: CborValue } };
