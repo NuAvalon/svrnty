@@ -117,6 +117,27 @@ test('K15 DEFENSIVE: if the classifier ever let a lower generation or a differen
   assert.deepEqual(decideBeaconIntake(held, { beaconKey: { publicKey: KEY_B, keyGeneration: G(5) }, beaconKeySigner: alice.fingerprint }, READABLE, alice.fingerprint), { verdict: 'loud', fields: {}, counted: 'conflict' });
 });
 
+test('K27 a row id that is not 64 lowercase hex binds nothing: with the card signer equal to it ("ABC", the upper-case form, one char short), no branch writes a key or a signer and each is counted as unbound', () => {
+  const oddIds = ['ABC', 'A'.repeat(64), 'a'.repeat(63)];
+  for (const odd of oddIds) {
+    const card = { beaconKey: { publicKey: KEY_B, keyGeneration: G(5) }, beaconKeySigner: odd };
+    const sameKeyCard = { beaconKey: { publicKey: KEY_A, keyGeneration: G(5) }, beaconKeySigner: odd };
+    const cases: [string, ReturnType<typeof decideBeaconIntake>][] = [
+      ['add (a contact not stored yet)', decideBeaconIntake(undefined, card, READABLE, odd)],
+      ['key backfill (an existing row with no key)', decideBeaconIntake({}, card, READABLE, odd)],
+      ['replace (a newer generation than the held one)', decideBeaconIntake({ beacon_public_key: KEY_A, beacon_key_generation: G(3) }, card, READABLE, odd)],
+      ['signer backfill (the held key again, no signer yet)', decideBeaconIntake({ beacon_public_key: KEY_A, beacon_key_generation: G(5) }, sameKeyCard, READABLE, odd)],
+    ];
+    for (const [name, out] of cases) {
+      const where = `${name}, row id ${JSON.stringify(odd)}`;
+      assert.equal(out.counted, 'signer-unbound', where);
+      assert.deepEqual(out.fields, {}, `${where}: nothing to write on the row`);
+      assert.ok(!out.keyBackfill && !out.signerBackfill && !out.replace, `${where}: no backfill and no replace`);
+      assert.ok(!JSON.stringify(out).includes(odd), `${where}: the odd id appears nowhere in the result`);
+    }
+  }
+});
+
 test('K22 a contact that holds a key but a missing or garbled generation STILL holds it: a valid card never overwrites it (kept, counted held-malformed); a card with no beacon key just does nothing', async () => {
   const valid = await dispositionFor(KEY_B, G(4));
   assert.ok(valid.beaconKey, 'the card carries a valid key');
