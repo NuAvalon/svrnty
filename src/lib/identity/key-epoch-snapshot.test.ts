@@ -305,6 +305,54 @@ test('E0c an unlock REFUSED for an unusable key_epoch row locks the session it f
   } finally { await deleteRaw('settings', 'key_epoch'); }
 });
 
+// ── a lock that lands INSIDE the write transaction: after the early liveness check passed, before the compare callback that issues the writes ─────────────────────────
+// The hook wraps IDBObjectStore.prototype.get: when key_epoch is fetched inside a READWRITE transaction it counts it, and (armed) locks the session on the Nth. A control run counts how many
+// such fetches the operation makes; the armed run fires on the LAST, so the lock lands in the commit under test and not in an earlier commit of the same operation.
+let windowSeen = 0;
+let windowFireAt = -1;
+const idbStoreProto = (globalThis as unknown as { IDBObjectStore: { prototype: { get: (...a: unknown[]) => unknown } } }).IDBObjectStore.prototype;
+const realStoreGet = idbStoreProto.get;
+idbStoreProto.get = function (this: { transaction?: { mode?: string } }, ...args: unknown[]) {
+  const req = realStoreGet.apply(this, args);
+  if (args[0] === 'key_epoch' && this.transaction?.mode === 'readwrite') { windowSeen += 1; if (windowSeen === windowFireAt) store.lockSession(); }
+  return req;
+};
+const WINDOW_SITES: Array<{ id: string; family: string; site: string }> = [
+  { id: 'W1', family: 'key stores (storeKey)', site: 'guarded' },
+  { id: 'W2', family: 'beacon seeds (updateBeaconSeeds)', site: 'commitIfUnchanged' },
+  { id: 'W3', family: 'gate-claim salt rotation (the range commit)', site: 'commitIfRangeEmpty' },
+];
+for (const w of WINDOW_SITES) {
+  const fam = FAMILIES.find((f) => f.name === w.family)!;
+  test(`${w.id} CONTROL [${w.site}]: with the hook counting and never firing, the write lands and the commit fetches key_epoch inside its transaction`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const f = await fam.start();
+    windowSeen = 0; windowFireAt = -1;
+    await f.write();
+    const seen = windowSeen; windowFireAt = -1;
+    assert.ok(seen >= 1, 'the commit fetched key_epoch inside a readwrite transaction (the hook sees the window)');
+    assert.equal(await f.committed(), true, 'and the write landed');
+    store.lockSession();
+  });
+  test(`${w.id} [${w.site}]: a lock that lands INSIDE the write transaction refuses the write as locked, leaves the session locked, and nothing lands`, { timeout: 180_000 }, async () => {
+    await unlockAbsent();
+    const control = await fam.start();
+    windowSeen = 0; windowFireAt = -1;
+    await control.write();
+    const last = windowSeen; // how many readwrite key_epoch fetches the operation makes
+    await unlockAbsent();
+    const f = await fam.start();
+    windowSeen = 0; windowFireAt = last;
+    let thrown: unknown;
+    try { await f.write(); } catch (e) { thrown = e; }
+    windowFireAt = -1;
+    assert.equal(windowSeen >= last, true, 'the hook reached the commit it was aimed at');
+    assert.equal(store.isSessionUnlocked(), false, 'the lock fired');
+    assert.ok(thrown !== undefined && isLocked(thrown), `the write is refused as locked, not landed and not a raw error: ${String(thrown)}`);
+    assert.equal(await f.committed(), false, 'nothing landed');
+  });
+}
+
 // ── no snapshot, no write; the epoch is never read from the database to build a snapshot; one snapshot per operation ───────────
 /** The function bodies of the file, by name, as source slices (comments already removed). */
 function functionsOf(source: string): Map<string, string> {
@@ -358,7 +406,7 @@ test('P6 pin (a thrown write is not lost): every guarded primitive\'s abort hand
   const lines = s.split('\n').filter((l) => l.includes('state.moved') && l.includes('new KeyEpochMoved()'));
   assert.equal(lines.length, 6, 'the six guarded primitives: put, put-if-absent, add, delete, put-many, range delete');
   assert.ok(lines.every((l) => l.includes('state.thrown ??')), 'each abort handler names state.thrown');
-  assert.ok(/try \{ write\(\); \} catch \(e\) \{ state\.thrown = e; tx\.abort\(\); \}/.test(functionsOf(s).get('guarded') ?? ''), 'guarded keeps the error its write threw and aborts');
+  assert.ok(/try \{ (?:assertLive\(opts\.snap\); )?write\(\); \} catch \(e\) \{ state\.thrown = e; tx\.abort\(\); \}/.test(functionsOf(s).get('guarded') ?? ''), 'guarded keeps the error its write (or its liveness check) threw and aborts');
 });
 
 test('P4b pin (the key data is sealed with the snapshot, whole): the body of encryptKeyData reads neither the module key nor the module salt', () => {
@@ -406,4 +454,18 @@ test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessio
   const publish = init.search(/\b_snapshot\s*=\s*\{/);
   assert.ok(rev >= 0 && publish >= 0 && rev < publish, 'initSessionKey revokes the old snapshot before it publishes the new one');
   assert.ok(/'lock'/.test(fns.get('revokeSnapshot') ?? '') && /'rekey'/.test(s), 'the two reasons exist: a lock, and a re-key');
+  // A lock can land INSIDE an open transaction, after the early check and before the callback that issues the writes: so each of the four places that issue writes in a callback checks
+  // liveness again there, before the first write. (The early check stays: it saves a transaction. A write already issued before the lock completes, as it always did.)
+  const inCallback = (fn: string, call: string, callbackStart: string, firstWrite: string): void => {
+    const body = fns.get(fn) ?? '';
+    const start = body.indexOf(callbackStart);
+    const write = body.indexOf(firstWrite, start);
+    const at = body.indexOf(call, start);
+    assert.ok(start >= 0 && write > start, `${fn}: the issuing callback is found`);
+    assert.ok(at > start && at < write, `${fn}: ${call} sits in the callback that issues the writes, before the first one`);
+  };
+  inCallback('guarded', 'assertLive(opts.snap)', 'req.onsuccess = () => {', 'write()');
+  inCallback('commitIfUnchanged', 'assertLive(carried)', 'const settle = () => {', 'for (const op of ops)');
+  inCallback('commitIndexMigration', 'assertLive(plan.snap)', 'const settle = () => {', 'for (const row of plan.contactPuts)');
+  inCallback('commitIfRangeEmpty', 'assertLive(carried)', 'const decide = () => {', 'for (const op of ops)');
 });

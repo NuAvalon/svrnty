@@ -670,8 +670,9 @@ function guarded(tx: IDBTransaction, opts: WriteOpt, state: GuardState, write: (
   const req = tx.objectStore('settings').get(KEY_EPOCH_KEY);
   req.onsuccess = () => {
     if (!sameStoredRow((req.result ?? null) as StoredRow, want)) { state.moved = true; tx.abort(); return; }
+    // A lock can land INSIDE this open transaction, after the early check above and before this callback: a revoked snapshot's write is never issued (a write already issued completes, as it always did).
     // The write runs in a callback, where a synchronous throw would abort the transaction and be lost: keep it, abort, and let the abort handler reject with it.
-    try { write(); } catch (e) { state.thrown = e; tx.abort(); }
+    try { assertLive(opts.snap); write(); } catch (e) { state.thrown = e; tx.abort(); }
   };
 }
 
@@ -3425,6 +3426,7 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
  */
 export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[], lost?: Expect[]): Promise<boolean> {
   const stores = [...new Set([...expects.map((e) => e.store), ...ops.map((o) => o.store)])];
+  const carried = expects.find(isEpochExpect)?.snap;
   return new Promise((resolve, reject) => {
     const tx = rwTx(db, stores);
     let firstError: unknown = null;
@@ -3432,6 +3434,8 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
     let waiting = expects.length;
     const settle = () => {
       if (conflict) { tx.abort(); return; } // nothing has been written; onabort resolves false
+      // A lock can land inside this open transaction, after the early check and before the writes are issued here: a revoked snapshot's writes are never issued.
+      if (carried) { try { assertLive(carried); } catch (e) { firstError = firstError ?? e; tx.abort(); return; } }
       for (const op of ops) {
         const store = tx.objectStore(op.store);
         const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
@@ -4905,6 +4909,8 @@ function commitIndexMigration(db: IDBDatabase, plan: IndexMigrationPlan): Promis
     };
     const settle = () => {
       if (conflict) { tx.abort(); return; }
+      // A lock can land inside this open transaction, after the early check and before the writes are issued here: a plan sealed in a session that has ended is never written.
+      try { assertLive(plan.snap); } catch (e) { firstError = firstError ?? e; tx.abort(); return; }
       let issued = 0;
       const write = (req: IDBRequest) => {
         req.onerror = () => { firstError = firstError ?? req.error; };
@@ -5153,6 +5159,8 @@ export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expe
     const decide = () => {
       if (--waiting > 0) return;
       if (refused) { tx.abort(); return; } // nothing has been written; onabort resolves false
+      // A lock can land inside this open transaction, after the early check and before the writes are issued here: a revoked snapshot's writes are never issued.
+      if (carried) { try { assertLive(carried); } catch (e) { firstError = firstError ?? e; tx.abort(); return; } }
       for (const op of ops) {
         const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
         req.onerror = () => { firstError = firstError ?? req.error; };
