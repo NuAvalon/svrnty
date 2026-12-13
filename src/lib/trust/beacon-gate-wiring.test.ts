@@ -41,7 +41,7 @@ test('GW3 only the real-binding file reads a stamp FOR THE GATE (ownerStampNames
 
 test('GW4 the one builder is the only place the two are paired: the replace asks for it with ONE owner variable, and the real file builds the gate and the base port from the SAME owner argument', () => {
   const intake = text('lib/trust/beacon-key-intake-real.ts');
-  assert.match(intake, /confirmed:\s*createGatedBeaconConfirmedPort\(ownerFingerprint\)/);
+  assert.match(intake, /confirmed:\s*createGatedBeaconConfirmedPort\(ownerFingerprint[,)]/);
   assert.equal((intake.match(/createGatedBeaconConfirmedPort\(/g) ?? []).length, 1);
   const real = text('lib/trust/beacon-pair-gate-real.ts');
   assert.match(real, /export function createGatedBeaconConfirmedPort\(owner: string/);

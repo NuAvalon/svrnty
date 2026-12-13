@@ -102,6 +102,14 @@ function fingerprintKey(v: unknown): string {
  * ownerHasVerified, so there is nowhere for them to drift. Length-strict, because it is plain equality. A stamp with no fingerprint (legacy), a
  * record with no fingerprint, or two different fingerprints never match.
  */
+/**
+ * Does the owner's Verify stamp on this row name THIS id, in either of the two places it is kept (the top-level field and its copy in the metadata)? Handed the id the row's own keys derive to
+ * (never the row's stored spelling). The pair gate is the only caller outside tests; it names no stamp field itself.
+ */
+export function ownerStampNames(source: { owner_verify?: OwnerLocalVerify; metadata?: Record<string, unknown> }, id: unknown): boolean {
+  return stampMatchesKey(source.owner_verify, id) || stampMatchesKey(source.metadata?.[META_KEY] as OwnerLocalVerify | undefined, id);
+}
+
 export function stampMatchesKey(stamp: OwnerLocalVerify | undefined, currentFingerprint: unknown): boolean {
   const checked = fingerprintKey(stamp?.fingerprint);
   const current = fingerprintKey(currentFingerprint);

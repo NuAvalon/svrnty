@@ -3,9 +3,10 @@
 // This is the only place that connects the key replacement to storage. It is small on purpose: every decision is in beacon-key-intake.ts and
 // beacon-key-replace.ts, which are tested with fakes; this file is exercised by the browser spec against the real stores.
 import {
-  createBeaconConfirmedPort, createBeaconPorts, destroyBeaconSeedsAndStartOver, readBeaconKeyRecord, readBeaconSeeds, updateBeaconSeeds, updateContactIf,
+  createBeaconPorts, destroyBeaconSeedsAndStartOver, readBeaconKeyRecord, readBeaconSeeds, updateBeaconSeeds, updateContactIf,
 } from '../identity/client-store';
 import { secretOf } from '../identity/beacon-key-record';
+import { createGatedBeaconConfirmedPort } from './beacon-pair-gate-real';
 import { checkBeaconPublicKey } from '../crypto/beacon-key';
 import { replaceContactBeaconKeyWith, type KeyIntakePorts, type ReplaceTarget } from './beacon-key-intake';
 import type { KeyReplaceOutcome } from './beacon-key-replace';
@@ -39,7 +40,7 @@ export function realKeyIntakePorts(ownerFingerprint: string): KeyIntakePorts {
       reset: () => destroyBeaconSeedsAndStartOver(ownerFingerprint),
     },
     store: beacon.store,
-    confirmed: createBeaconConfirmedPort(ownerFingerprint),
+    confirmed: createGatedBeaconConfirmedPort(ownerFingerprint, (where, err) => console.error('beacon pair gate:', where, err)),   // record AND held generation AND the pair gate, all for THIS owner
     writeKeyIf: async (contactId, expected, next) => {
       const r = await updateContactIf(contactId, (cur) => keyReplacePatch(cur, expected, next));
       return r.applied;

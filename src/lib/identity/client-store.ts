@@ -34,7 +34,7 @@ import { blockedPersonIndex } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
-import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed } from '../trust/beacon-confirmed';
+import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed, type PairGateFn, type GateReporter, type ConfirmedPortWithFaults } from '../trust/beacon-confirmed';
 import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort, PairConfirmedPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
@@ -1681,8 +1681,8 @@ async function heldBeaconGenerationOf(ownerFingerprint: string, pairId: string, 
 }
 
 /** The port the beacon client asks "is this pair confirmed?" through: the pair must be in the confirmed row AND confirmed at the generation of the key held NOW; ANY doubt answers false. */
-export function createBeaconConfirmedPort(ownerFingerprint: string): PairConfirmedPort {
-  return createConfirmedPort(() => readBeaconConfirmed(ownerFingerprint), (pairId) => heldBeaconGenerationOf(ownerFingerprint, pairId));
+export function createBeaconConfirmedPort(ownerFingerprint: string, gate: PairGateFn, report?: GateReporter): ConfirmedPortWithFaults {
+  return createConfirmedPort(() => readBeaconConfirmed(ownerFingerprint), (pairId) => heldBeaconGenerationOf(ownerFingerprint, pairId), gate, report);
 }
 
 /** Mark this contact's pair confirmed at this generation. The ONLY writer: called from the live ceremony, never from an import, a file or the wire. */
