@@ -123,6 +123,11 @@ export class Lw2Session {
   private cardServesLeft: number;
   private cardServeWindowStart = 0;
   private nackLastEmittedAt: { [want: number]: number } = {};
+  // R7-receive (Flint, 2026-12-13): a received NACK(3) mints a fresh epoch —
+  // unauthenticated rotation-forcing burns keys and churns state. Bounded per
+  // window. Rate-limit, not authentication: the durable fix is MAC'd control.
+  private nackEpochMintsLeft: number = 2;
+  private nackEpochMintWindowStart = 0;
 
   // R11: once pinned, the peer fp is immutable for the session — a valid card
   // of a DIFFERENT identity can never rebind. Pin at construction when the
@@ -354,7 +359,15 @@ export class Lw2Session {
       // id, itself the wrong value per R9) made NACK(2) dead. Verbatim resend.
       return { kind: 'emit', frame: await this.makeEpochFrameResend() };
     }
-    if (want === 3) return { kind: 'emit', frame: await this.makeEpochFrame(Date.now()) };
+    if (want === 3) {
+      if (now - this.nackEpochMintWindowStart >= this.cfg.cardServeCooldownMs) {
+        this.nackEpochMintWindowStart = now;
+        this.nackEpochMintsLeft = 2;
+      }
+      if (this.nackEpochMintsLeft <= 0) return { kind: 'drop', reason: 'epoch-mint-budget' };
+      this.nackEpochMintsLeft--;
+      return { kind: 'emit', frame: await this.makeEpochFrame(now) };
+    }
     return { kind: 'nack', want };
   }
 

@@ -433,3 +433,24 @@ test('V21 glare: concurrent rotation converges on lower-fp epoch', async () => {
   const idResp = (p.resp.s as unknown as { epoch: { id: Uint8Array } }).epoch.id;
   assert.deepEqual(Array.from(idInit), Array.from(idResp));
 });
+
+// V22 (R7-receive): inbound NACK(3) epoch-minting is budgeted — spray cannot force unbounded rotation
+test('V22 NACK(3) epoch-mint budget enforced + refills', async () => {
+  const p = await liveEpoch();
+  const s = p.init.s;
+  const nack3 = encodeFrame({ v: 2, t: Lw2Type.CTRL_NACK, fields: { 10: 3, 11: nobleRand(8) } });
+  const t0 = 3_000_000;
+  // budget = 2 per window: first two mint epochs
+  for (const i of [0, 1]) {
+    const r = await s.ingress(nack3, t0 + i * 2_000); // spaced past nack-emission cooldown; mint path is what matters
+    assert.equal(r.kind, 'emit', `mint ${i} should emit`);
+    assert.equal(decodeFrame((r as { frame: Uint8Array }).frame).t, Lw2Type.CTRL_EPOCH);
+  }
+  // third inside the same window → silent drop
+  const r3 = await s.ingress(nack3, t0 + 4_000);
+  assert.equal(r3.kind, 'drop');
+  assert.equal((r3 as { reason: string }).reason, 'epoch-mint-budget');
+  // refill after the window
+  const r4 = await s.ingress(nack3, t0 + 300_001);
+  assert.equal(r4.kind, 'emit');
+});
