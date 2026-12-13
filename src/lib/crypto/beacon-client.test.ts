@@ -3582,7 +3582,7 @@ test('HK28 CONTROL for HK27: the same slow deposit with that port and the key UN
 const rsRig = (over: Partial<BeaconClientDeps> = {}) => {
   const calls: string[] = [];
   let mode: 'ok' | 'throw' = 'ok';
-  let gate = true; let seq: boolean[] | null = null; let gateReads = 0;
+  let gate = true; let seq: boolean[] | null = null; let gateReads = 0; let t = MID;
   const fetch = (async (url: string) => {
     calls.push(url);
     if (mode === 'throw') throw new TypeError('fetch failed');
@@ -3591,10 +3591,10 @@ const rsRig = (over: Partial<BeaconClientDeps> = {}) => {
   }) as unknown as BeaconClientDeps['fetch'];
   const confirmed: PairConfirmedPort = { isConfirmed: async () => { gateReads++; return seq ? (seq.shift() ?? true) : gate; } };
   const reports: Array<[string, unknown]> = [];
-  const h = harness({ fetch, confirmed, onUnexpected: (w: string, e: unknown) => void reports.push([w, e]), ...over } as Partial<BeaconClientDeps>);
+  const h = harness({ fetch, confirmed, now: () => t, onUnexpected: (w: string, e: unknown) => void reports.push([w, e]), ...over } as Partial<BeaconClientDeps>);
   return {
     ...h, calls, reports,
-    mode: (m: 'ok' | 'throw') => { mode = m; }, setGate: (g: boolean) => { gate = g; }, seqGate: (s: boolean[]) => { seq = s; },
+    setNow: (ms: number) => { t = ms; }, mode: (m: 'ok' | 'throw') => { mode = m; }, setGate: (g: boolean) => { gate = g; }, seqGate: (s: boolean[]) => { seq = s; },
     get gateReads() { return gateReads; },
   };
 };
@@ -3624,6 +3624,14 @@ test('S2 REQUEST SHAPE under NO: every request is a withdraw or its nonce: never
   await r.client.renew('pair-1');
   assert.ok(r.calls.length > 0, 'CONTROL: requests were made, so the shape check is not vacuous');
   assert.deepEqual(r.calls.filter((u) => !isWithdrawSide(u)), [], 'nothing but nonce / withdraw requests');
+});
+
+test('S2b gate NO with a deposit OWED (a fresh epoch is depositable): renew makes no deposit and no poll; CONTROL: with the gate YES the same setup DOES deposit, so this check can fail', async () => {
+  const owed = async () => { const r = rsRig(); await r.client.trustAtTap('pair-1'); r.setNow(MID + EPOCH_SECONDS * 1000); r.calls.length = 0; return r; };
+  const yes = await owed(); await yes.client.renew('pair-1');
+  assert.ok(yes.calls.some((u) => u.endsWith('/deposit')), 'CONTROL: with the gate YES the owed deposit is made');
+  const no = await owed(); no.setGate(false); await no.client.renew('pair-1');
+  assert.deepEqual(no.calls.filter((u) => u.endsWith('/deposit') || u.endsWith('/poll')), [], 'with the gate NO: no deposit, no poll');
 });
 
 test('S3 gate NO, nothing queued, a standing live row: renew makes ZERO requests and builds no proof (control)', async () => {

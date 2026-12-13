@@ -48,7 +48,7 @@ export interface BeaconWireDeps {
   now?: () => number;
   requestTimeoutMs?: number;
   backoffMs?: (attempt: number) => number;
-  /** told when the hold or the self-heal meets one of the language's own bug errors; see BeaconClientDeps.onUnexpected. The wire prints nothing. */
+  /** told when the hold, the self-heal or the renew drain meets one of the language's own bug errors; see BeaconClientDeps.onUnexpected. The wire prints nothing. */
   onUnexpected?: (where: 'hold' | 'self-heal' | 'renew-drain', err: unknown) => void;
   random?: (n: number) => Uint8Array;
 }
