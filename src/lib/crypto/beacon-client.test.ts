@@ -3575,3 +3575,146 @@ test('HK28 CONTROL for HK27: the same slow deposit with that port and the key UN
   await building; release(); await tap;
   assert.equal(deposits(c), 1);
 });
+
+// ---------- renew for a pair the confirmed port answers NO for: only the withdraw side runs ----------
+// A pair that lost its confirmation (a stale stamp, a lost trust, a key that moved) must still have its queued withdraws retired and a half-done Remove repaired, and must send NOTHING else
+// (no deposit, no poll, no re-tap, no proof, no prover). The gate is read ONCE, outside any catch. Routed fetch: the answer depends on the request, not on the order.
+const rsRig = (over: Partial<BeaconClientDeps> = {}) => {
+  const calls: string[] = [];
+  let mode: 'ok' | 'throw' = 'ok';
+  let gate = true; let seq: boolean[] | null = null; let gateReads = 0;
+  const fetch = (async (url: string) => {
+    calls.push(url);
+    if (mode === 'throw') throw new TypeError('fetch failed');
+    const body = url.endsWith('/nonce') ? JSON.stringify({ nonce: NONCE_A }) : url.endsWith('/deposit') ? '{"status":"accepted"}' : '{"status":"match"}';
+    return { status: 200, headers: { get: (k: string) => (k.toLowerCase() === 'content-type' ? 'application/json' : null) }, text: async () => body };
+  }) as unknown as BeaconClientDeps['fetch'];
+  const confirmed: PairConfirmedPort = { isConfirmed: async () => { gateReads++; return seq ? (seq.shift() ?? true) : gate; } };
+  const reports: Array<[string, unknown]> = [];
+  const h = harness({ fetch, confirmed, onUnexpected: (w: string, e: unknown) => void reports.push([w, e]), ...over } as Partial<BeaconClientDeps>);
+  return {
+    ...h, calls, reports,
+    mode: (m: 'ok' | 'throw') => { mode = m; }, setGate: (g: boolean) => { gate = g; }, seqGate: (s: boolean[]) => { seq = s; },
+    get gateReads() { return gateReads; },
+  };
+};
+type RsRig = ReturnType<typeof rsRig>;
+/** trust the pair (a deposit), then Remove it with the network down: one withdraw stays QUEUED for that pair */
+const rsQueue = async (r: RsRig, pair: string) => {
+  r.mode('ok'); await r.client.trustAtTap(pair);
+  r.mode('throw'); await r.client.removeAtTap(pair);
+  r.mode('ok');
+  assert.equal((await r.store.get(pair))!.pendingWithdraws.length, 1, `CONTROL: ${pair} has one queued withdraw`);
+};
+const isWithdrawSide = (u: string) => u.endsWith('/nonce') || u.endsWith('/withdraw');
+const queued = async (r: RsRig, pair: string) => (await r.store.get(pair))!.pendingWithdraws.length;
+
+test('S1 gate NO + a queued withdraw: renew RETIRES it with real requests, and S10: builds no proof', async () => {
+  const r = rsRig(); await rsQueue(r, 'pair-1');
+  r.setGate(false); const proofs = r.prover.proveCalls.length; r.calls.length = 0;
+  await r.client.renew('pair-1');
+  assert.equal(await queued(r, 'pair-1'), 0, 'the withdraw was retired');
+  assert.ok(r.calls.length > 0, 'with real requests');
+  assert.equal(r.prover.proveCalls.length, proofs, 'S10: no proof was built');
+});
+
+test('S2 REQUEST SHAPE under NO: every request is a withdraw or its nonce: never a deposit, a poll or a re-tap', async () => {
+  const r = rsRig(); await rsQueue(r, 'pair-1');
+  r.setGate(false); r.calls.length = 0;
+  await r.client.renew('pair-1');
+  assert.ok(r.calls.length > 0, 'CONTROL: requests were made, so the shape check is not vacuous');
+  assert.deepEqual(r.calls.filter((u) => !isWithdrawSide(u)), [], 'nothing but nonce / withdraw requests');
+});
+
+test('S3 gate NO, nothing queued, a standing live row: renew makes ZERO requests and builds no proof (control)', async () => {
+  const r = rsRig();
+  await r.client.trustAtTap('pair-1');
+  r.setGate(false); r.calls.length = 0; const proofs = r.prover.proveCalls.length;
+  await r.client.renew('pair-1');
+  assert.deepEqual(r.calls, []); assert.equal(r.prover.proveCalls.length, proofs);
+});
+
+test('S4 gate NO + a half-done Remove (latch set, intent still true): renew repairs it and drains it; only withdraw-side requests; no proof', async () => {
+  const r = rsRig();
+  await r.client.trustAtTap('pair-1');
+  r.latch.local.set('pair-1', 'removed');                             // the latch landed, the commit did not
+  r.setGate(false); r.calls.length = 0; const proofs = r.prover.proveCalls.length;
+  await r.client.renew('pair-1');
+  const rec = (await r.store.get('pair-1'))!;
+  assert.equal(rec.tap?.trust, false, 'the Remove was committed');
+  assert.equal(rec.pendingWithdraws.length, 0, 'and its withdraw retired');
+  assert.ok(r.calls.length > 0 && r.calls.every(isWithdrawSide), 'only withdraw-side requests');
+  assert.equal(r.prover.proveCalls.length, proofs);
+});
+
+test('S5 the drain ALONE retires a queued withdraw while the gate says NO (permanent: a scheduler may call it on its own tick)', async () => {
+  const r = rsRig(); await rsQueue(r, 'pair-1');
+  r.setGate(false); r.calls.length = 0;
+  await r.client.drainPendingWithdraws();
+  assert.equal(await queued(r, 'pair-1'), 0); assert.ok(r.calls.length > 0);
+});
+
+/** two pairs with a queued withdraw each; then the repair THROWS EVERY TIME for pair P */
+const rsTwoPairs = async (err: Error) => {
+  const r = rsRig();
+  await rsQueue(r, 'pair-P'); await rsQueue(r, 'pair-Q');
+  const real = r.latch.kindOf;
+  r.latch.kindOf = async (p: string, s?: 'local' | 'remote') => { if (p === 'pair-P' && s === 'local') throw err; return real(p, s); };
+  return r;
+};
+
+test('S6a a repair that throws EVERY time for pair P (a bug error): the drain still retires P\'s and Q\'s withdraws and reports once for P', async () => {
+  const r = await rsTwoPairs(new TypeError('boom'));
+  await r.client.drainPendingWithdraws();
+  assert.equal(await queued(r, 'pair-Q'), 0, 'Q was not blocked by P');
+  assert.equal(await queued(r, 'pair-P'), 0, 'P\'s own queued withdraw was retired too');
+  assert.deepEqual(r.reports.map(([w]) => w), ['self-heal'], 'reported once for the one failing pair');
+});
+
+test('S6b the same through renew with the gate NO', async () => {
+  const r = await rsTwoPairs(new TypeError('boom'));
+  r.setGate(false); r.calls.length = 0;
+  await r.client.renew('pair-Q');
+  assert.equal(await queued(r, 'pair-Q'), 0); assert.equal(await queued(r, 'pair-P'), 0);
+  assert.ok(r.calls.every(isWithdrawSide));
+});
+
+test('S6q a repair that throws a NON-bug error (a network-type failure) is quiet: nothing is reported, the drain still goes on (so the report path cannot widen silently)', async () => {
+  const r = await rsTwoPairs(new Error('network down'));
+  await r.client.drainPendingWithdraws();
+  assert.equal(await queued(r, 'pair-Q'), 0);
+  assert.deepEqual(r.reports, []);
+});
+
+test('S6c the drain ITSELF throws (the store cannot list pairs): renew with the gate NO returns, reports once as renew-drain, sends nothing, builds no proof, and does not open the gate', async () => {
+  const r = rsRig(); await rsQueue(r, 'pair-1');
+  r.store.pairs = async () => { throw new TypeError('store down'); };
+  r.setGate(false); r.calls.length = 0; const proofs = r.prover.proveCalls.length;
+  await r.client.renew('pair-1');
+  assert.deepEqual(r.reports.map(([w]) => w), ['renew-drain']);
+  assert.deepEqual(r.calls, []); assert.equal(r.prover.proveCalls.length, proofs);
+});
+
+test('S7b gate YES + a repair that throws for P: renew for another pair now COMPLETES (it used to reject: the drain aborted for every pair), and reports once', async () => {
+  const r = await rsTwoPairs(new TypeError('boom'));
+  await r.client.trustAtTap('pair-R');
+  await r.client.renew('pair-R');
+  assert.deepEqual(r.reports.map(([w]) => w), ['self-heal']);
+  assert.equal(await queued(r, 'pair-Q'), 0);
+});
+
+test('S8 gate NO: renew(pair-1) also retires ANOTHER pair\'s queued withdraw (the drain is all-pairs, as the scheduler\'s own drain)', async () => {
+  const r = rsRig(); await rsQueue(r, 'pair-1'); await rsQueue(r, 'pair-2');
+  r.setGate(false);
+  await r.client.renew('pair-1');
+  assert.equal(await queued(r, 'pair-1'), 0); assert.equal(await queued(r, 'pair-2'), 0);
+});
+
+test('S9 the gate is read ONCE: a port that answers NO first and YES later: exactly one read, no deposit, no poll, no re-tap', async () => {
+  const r = rsRig(); await r.client.trustAtTap('pair-1');
+  r.calls.length = 0; const reads = r.gateReads;
+  r.seqGate([false, true, true, true, true]);
+  await r.client.renew('pair-1');
+  assert.equal(r.gateReads - reads, 1, 'one read');
+  assert.deepEqual(r.calls.filter((u) => u.endsWith('/deposit') || u.endsWith('/poll')), []);
+});
