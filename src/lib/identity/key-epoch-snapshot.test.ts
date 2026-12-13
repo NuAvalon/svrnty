@@ -13,6 +13,7 @@ import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { emptySuppression } from '@/lib/trust/suppression';
+import { seedKey } from '@/lib/identity/beacon-seeds';
 
 const PASS = 'key-epoch-snapshot-passphrase';
 const ROOT = join(__dirname, '..', '..', '..');
@@ -143,6 +144,29 @@ const FAMILIES: Family[] = [
       committed: async () => (await settings()).some((r) => r.key.startsWith(`gc:${o}:`)),
     };
   } },
+  { name: 'beacon seeds (updateBeaconSeeds)', start: async () => {
+    const o = owner();
+    const entry = { epoch: '2900', H_e: '12345', N: '67890', seed: Buffer.from(new Uint8Array(32).fill(7)).toString('base64'), expiresAtMs: 2_000_000_000_000 };
+    return {
+      write: () => store.updateBeaconSeeds(o, (cur) => ({ ...cur, [seedKey('12345', '67890')]: entry })),
+      committed: async () => (await settings()).some((r) => r.key.startsWith(`beacon_seeds:${o}`)),
+    };
+  } },
+  { name: 'gate-claim settle (the compare-and-swap path)', start: async () => {
+    const o = owner(); const claims = store.getGateClaimStore(o);
+    const a = { passId: bytes(0x61, 16), nonce: bytes(0x71, 16), env: 'e-settle-' + o.slice(0, 4), nowEpoch: 100, keepUntilEpoch: 110 };
+    await claims.claim(a as never); // not held: this is the row the held settle will change
+    const claimRows = async () => JSON.stringify((await settings()).filter((r) => r.key.startsWith(`gc:${o}:`)).sort((x, y) => x.key.localeCompare(y.key)));
+    const before = await claimRows();
+    return { write: () => claims.settle({ passId: a.passId, nonce: a.nonce, env: a.env, nowEpoch: a.nowEpoch } as never), committed: async () => (await claimRows()) !== before };
+  } },
+  { name: 'gate-claim salt rotation (the range commit)', start: async () => {
+    const o = owner(); const claims = store.getGateClaimStore(o);
+    await claims.claim({ passId: bytes(0x62, 16), nonce: bytes(0x72, 16), env: 'e-rot-' + o.slice(0, 4), nowEpoch: 100, keepUntilEpoch: 110 } as never); // expired by the rotation's nowEpoch, so the range is empty then
+    const saltRow = async () => JSON.stringify((await settings()).filter((r) => r.key.includes(o) && !r.key.startsWith(`gc:${o}:`)));
+    const before = await saltRow();
+    return { write: () => claims.rotateSalt(200), committed: async () => (await saltRow()) !== before };
+  } },
 ];
 
 for (const fam of FAMILIES) {
@@ -238,6 +262,25 @@ test('T2 no snapshot, no write: a sealed-store commit that carries NO snapshot (
   assert.equal((await settings()).filter((r) => r.key === key).length, 0, 'no row was written');
 });
 
+test('T5a CONTROL: removeContact deletes the contact when nothing has moved', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const o = owner(); const k = await keyset('t5a');
+  const c = await store.addContact(o, { name: 'C', email: '', ...k, trust_level: 'known', metadata: {} } as never);
+  await store.removeContact(c.id);
+  assert.equal((await all<Record<string, unknown>>('contacts')).filter((r) => r.owner_fingerprint === o).length, 0, 'the contact is gone');
+});
+
+test('T5b removeContact refuses once the epoch has moved: KeyEpochMoved, and the contact stays', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const o = owner(); const k = await keyset('t5b');
+  const c = await store.addContact(o, { name: 'C', email: '', ...k, trust_level: 'known', metadata: {} } as never);
+  await moveEpoch(2);
+  try {
+    await assert.rejects(store.removeContact(c.id), (e: unknown) => isMoved(e));
+    assert.equal((await all<Record<string, unknown>>('contacts')).filter((r) => r.owner_fingerprint === o).length, 1, 'the contact is still there');
+  } finally { await deleteRaw('settings', 'key_epoch'); }
+});
+
 // ── no snapshot, no write; the epoch is never read from the database to build a snapshot; one snapshot per operation ───────────
 /** The function bodies of the file, by name, as source slices (comments already removed). */
 function functionsOf(source: string): Map<string, string> {
@@ -292,6 +335,13 @@ test('P6 pin (a thrown write is not lost): every guarded primitive\'s abort hand
   assert.equal(lines.length, 6, 'the six guarded primitives: put, put-if-absent, add, delete, put-many, range delete');
   assert.ok(lines.every((l) => l.includes('state.thrown ??')), 'each abort handler names state.thrown');
   assert.ok(/try \{ write\(\); \} catch \(e\) \{ state\.thrown = e; tx\.abort\(\); \}/.test(functionsOf(s).get('guarded') ?? ''), 'guarded keeps the error its write threw and aborts');
+});
+
+test('P4b pin (the key data is sealed with the snapshot, whole): the body of encryptKeyData reads neither the module key nor the module salt', () => {
+  const body = functionsOf(code(STORE)).get('encryptKeyData') ?? '';
+  assert.ok(body.length > 200, 'the function is found');
+  assert.ok(!/\b_sessionKey\b|\b_sessionSalt\b/.test(body), 'the key AND the salt come from the snapshot it was handed');
+  assert.ok(/snap\.key/.test(body) && /snap\.salt/.test(body), 'and it uses both');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {
