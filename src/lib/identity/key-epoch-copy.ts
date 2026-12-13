@@ -5,6 +5,10 @@
 export const KEY_EPOCH_UNREADABLE_COPY =
   "svrnty can't unlock on this device because some of its stored data isn't in a form it can use. This isn't about your passphrase, and nothing was changed.";
 
+/** The line the create-identity screen shows for the same refusal. It is for CREATING, not unlocking: it does not say "unlock", does not blame the new passphrase, and gives no "try again" or "reload" (neither can help). */
+export const KEY_EPOCH_UNREADABLE_CREATE_COPY =
+  "svrnty can't create an identity on this device because some of its stored data isn't in a form it can use. This isn't about the passphrase you chose, and nothing was changed.";
+
 export const INCORRECT_PASSPHRASE_COPY = 'Incorrect passphrase';
 
 /** The typed refusal, recognised by its code so this module does not import the store (the store imports this module for the message). */

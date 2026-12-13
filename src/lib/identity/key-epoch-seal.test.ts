@@ -100,6 +100,23 @@ test('E0 a key_epoch row that is not exactly {key, value: safe integer >= 1} mak
   }
 });
 
+test('E0b creating an identity against an unusable key_epoch row is refused with the typed error BEFORE anything is written (the screen\'s "nothing was changed" is true)', { timeout: 120_000 }, async () => {
+  await ensureSchema();
+  store.lockSession();
+  await putRaw('settings', { key: 'key_epoch', value: '1' });
+  try {
+    const { BrowserIdentity } = await import('@/lib/identity/browser-identity');
+    const identities = async () => (await all<Record<string, unknown>>('identities')).length;
+    const before = JSON.stringify({ s: await rowsSnapshot(), i: await identities(), v: (await all('vaults')).length, p: (await all('pq_keys')).length, sh: (await all('shards')).length });
+    let thrown: unknown;
+    try { await new BrowserIdentity().generateIdentity({ name: 'Unusable', email: 'unusable@example.com' } as never, { unlockPassphrase: PASS }); } catch (e) { thrown = e; }
+    assert.ok(typeof ns.KeyEpochUnreadable === 'function' && thrown instanceof (ns.KeyEpochUnreadable as new (...a: never[]) => Error), `the create throws KeyEpochUnreadable (it threw: ${String(thrown)})`);
+    const after = JSON.stringify({ s: await rowsSnapshot(), i: await identities(), v: (await all('vaults')).length, p: (await all('pq_keys')).length, sh: (await all('shards')).length });
+    assert.equal(after, before, 'no identity, key, vault, shard or setting was written');
+    assert.equal(store.isSessionUnlocked(), false, 'and the session stays locked');
+  } finally { await deleteRaw('settings', 'key_epoch'); }
+});
+
 test('E1 CONTROL: with no key_epoch row the unlock works and a sealed write commits', { timeout: 120_000 }, async () => {
   await unlockAbsent();
   const fp = owner();
