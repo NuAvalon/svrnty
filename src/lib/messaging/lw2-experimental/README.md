@@ -39,7 +39,7 @@ framing/session rules fail closed, nothing more.
 
 ## Athena-review amendment pass (2026-12-13, C3/C5/C6/C7)
 
-Following the claude-fleet security review (note_e54b1d47, 2026-12-12), this
+Following the claude-fleet security review (note_d725dd1b-52bd-498b-bd36-cdbf4822eb3f, 2026-12-12), this
 branch now carries the accepted LW2 amendments:
 
 | Item | What changed | Status |
