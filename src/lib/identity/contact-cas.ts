@@ -54,6 +54,12 @@ export interface CasIO<R extends { id: string }> {
   /** The gates that must hold on the finished record (key binding, verify-before-trust); throws to refuse. Runs on every attempt. */
   finalize(existing: R, next: R): Promise<R>;
   encrypt(next: R): Promise<Record<string, unknown>>;
+  /**
+   * when present, used INSTEAD of encrypt. It returns the row AND the rows the encryption depended on (the owner's index-key marker the
+   * blinded index was computed under). Those rows join this write's compare set, so a write computed under a key that changed meanwhile is
+   * not committed and runs again from fresh reads.
+   */
+  encryptBound?(next: R): Promise<{ row: Record<string, unknown>; expects: Expect[] }>;
   /** The manifest write over the post-write book (the target replaced by `next`). */
   manifestOp(owner: string, next: R): Promise<PutOp>;
   /** One transaction: write `ops` only if every `expects` row is still exactly what was read. false = a row changed, nothing was written. */
@@ -95,12 +101,14 @@ export async function casUpdateWith<R extends { id: string }>(
     const built = build(existing);
     if (built === null) return { applied: false, attempts: attempt };
     const next = await io.finalize(existing, built);
-    const stored = await io.encrypt(next);
+    const bound = io.encryptBound ? await io.encryptBound(next) : { row: await io.encrypt(next), expects: [] as Expect[] };
+    const stored = bound.row;
     const manifest = await io.manifestOp(owner, next);
     const ok = await io.commit(
       [
         { store: 'contacts', key: id, expected: raw },
         { store: 'settings', key: io.manifestKey(owner), expected: manifestBefore },
+        ...bound.expects,
       ],
       [{ store: 'contacts', value: stored }, manifest],
     );
