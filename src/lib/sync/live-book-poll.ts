@@ -41,6 +41,7 @@ import {
   loadPQKeys,
   onSessionLock,
   getContactByFingerprint,
+  getAllContacts,
   updateContactIf,
   loadIssuedCodeMap,
   listLiveGatePasses,
@@ -68,6 +69,8 @@ import { createAdoptCounter, type AdoptCounter } from '@/lib/messaging/session-a
 import { openMailboxEnvelope } from '@/lib/crypto/mailbox-envelope';
 import type { KnownContactIdentity } from '@/lib/trust/contact-update';
 import { admitContact, isFrozenContact } from '@/lib/trust/admit-contact';
+import { admitPerson, admitsPersonOfRow, isFrozenPerson } from '@/lib/trust/admit-person';
+import { verifiedNoteSenderId } from '@/lib/messaging/note-auth';
 import { isHeldNote } from '@/lib/messaging/held-note';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
 import { verifyJoinerResponse, type PendingJoiner } from '@/lib/trust/joiner-response';
@@ -127,8 +130,14 @@ export function buildContactStore(ownerFingerprint: string): ContactStore {
       // The write re-checks the fail-closed fingerprint↔key binding. A verified apply keeps the fingerprint immutable and only rotates
       // public_key to a validly-bound key, so the binding holds. Decided on the record held when the write commits (compare-and-swap), so a
       // block that lands after the poll's read still stops it: blocked → no write.
+      // the PERSON is re-checked too (a Block on a twin row since the read). The book read is outside the row's compare-and-swap, so a Block
+      // landing between the two is caught by the row check only if it is on THIS row; the next update is refused either way.
+      const existingNow = await getAllContacts(ownerFingerprint);
+      const row = existingNow.find((c) => c.id === id);
+      if (row && !(await admitsPersonOfRow(existingNow, row))) return { applied: false };
       return updateContactIf(id, (existing) => (admitContact(existing) ? (next as Partial<ContactRecord>) : null));
     },
+    admitsPerson: async (current) => admitsPersonOfRow(await getAllContacts(ownerFingerprint), current),
     // A contact can make this write happen as often as they like, so it yields to a write that protects the owner (block, trust, go-private).
     guard: (run) => pollWriteUnlessSafety(run),
   };
@@ -192,8 +201,8 @@ export interface NoteSeamDeps {
    * A throw means "no": nothing is sent.
    */
   isAdmittedNow?: (fromFingerprint: string) => Promise<boolean>;
-  /** Test seam: the book read behind isAdmitted and isFrozen (default getContactByFingerprint). */
-  getContact?: (ownerFingerprint: string, fingerprint: string) => Promise<unknown>;
+  /** Test seam: the book read behind isAdmitted and isFrozen (default getAllContacts). The WHOLE book, judged per person (admit-person.ts). */
+  getBook?: (ownerFingerprint: string) => Promise<unknown[]>;
   /** Test seam: the receipt gate (default receiptAllowedNow). */
   receiptAllowed?: typeof receiptAllowedNow;
 }
@@ -238,9 +247,12 @@ export function buildNoteSeam(
       let dropCause: string | undefined;
       // ONE read of the book per accept: isAdmitted and isFrozen both answer from it, so a contact cannot unfreeze between the two questions (which could keep
       // or drop a note the book said otherwise). The next note is a new accept, so a new read. Keyed on the fingerprint too: a different sender is never answered from it.
-      let book: { fp: string; read: Promise<unknown> } | undefined;
-      const bookRow = (fp: string): Promise<unknown> => {
-        if (!book || book.fp !== fp) book = { fp, read: (deps.getContact ?? getContactByFingerprint)(owner.fingerprint, fp) };
+      // `fp` is the sender's DERIVED id (acceptInboundNote passes verifiedNoteSenderId), and the answer is for the PERSON: every row of theirs.
+      let book: { fp: string; read: Promise<unknown[]> } | undefined;
+      let senderId: string | undefined;
+      const bookRows = (fp: string): Promise<unknown[]> => {
+        senderId = fp;
+        if (!book || book.fp !== fp) book = { fp, read: (deps.getBook ?? getAllContacts)(owner.fingerprint) as Promise<unknown[]> };
         return book.read;
       };
       let created = false; // #714 R1: did THIS delivery create the note row? (a redelivery, a refused rewrite and a spent frame did not)
@@ -256,8 +268,8 @@ export function buildNoteSeam(
         // A sender who names a thread they are not in gets a fresh local thread, remembered here so their next notes join it (thread-alias.ts).
         threadAliases: threadAliasPort,
         wire,
-        isAdmitted: async (fp) => admitContact(await bookRow(fp)),
-        isFrozen: async (fp) => isFrozenContact(await bookRow(fp)),
+        isAdmitted: async (fp) => admitPerson(await bookRows(fp), fp),
+        isFrozen: async (fp) => isFrozenPerson(await bookRows(fp), fp),
         openRatchet: async (fromFp, body, ctx) => {
           const { loadOwnerRatchetIdentity, loadPeerRatchet } = await import('@/lib/messaging/ratchet-keys');
           const { openDirectNoteStagedTyped, ownerBoundRatchetIO } = await import('@/lib/messaging/direct-session');
@@ -332,7 +344,9 @@ export function buildNoteSeam(
           : (fp: string) => gate(owner.fingerprint, fp));
         (deps.receipts ?? receiptOutbox).enqueue(owner.fingerprint, `${wire.from_fingerprint}|${wire.note_id}`, async () => {
           let ok = false;
-          try { ok = await stillAdmitted(wire.from_fingerprint); } catch { ok = false; } // can't tell => don't send
+          // re-checked for the PERSON, by the derived id the accept was judged on (never the claimed spelling); no id = no receipt.
+          // A seam whose accept did not ask isAdmitted here re-derives the id from the verified wire; unverifiable = no receipt.
+          try { const id = senderId ?? (await verifiedNoteSenderId(wire)); ok = id ? await stillAdmitted(id) : false; } catch { ok = false; } // can't tell => don't send
           return ok ? sendReceipt(wire) : undefined; // returned, not awaited here: the OUTBOX runs this callback, never the note path
         }); // note_id is SENDER-chosen: key on the sender too (Flint #2105)
       }

@@ -201,7 +201,9 @@ export function makeLensSeam(deps: LensSeamDeps): LensSeam {
     if (!claimed) return null;
     let contact = await deps.store.lookup(claimed.fpSender);
     if (!contact) return null; // custody whitelist-on-fetch: a stranger's lens is dropped unread
-    if (!admitContact(contact.current)) return null; // a blocked sender has no channel at all
+    // a blocked sender has no channel at all; for the PERSON (a Block on a twin row counts). This path is DARK (no importer); when it is wired,
+    // sPairFor must take the person's derived id, never the claimed string.
+    if (!admitContact(contact.current) || (deps.store.admitsPerson && !(await deps.store.admitsPerson(contact.current)))) return null;
     const sPair = await deps.sPairFor(claimed.fpSender);
     if (!(sPair instanceof Uint8Array) || sPair.length !== 32) return null;
     const opened = openLensPayload(raw, { sPair, fpSender: claimed.fpSender, fpReceiver: deps.ownerFingerprint });

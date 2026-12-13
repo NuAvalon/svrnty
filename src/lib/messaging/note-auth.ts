@@ -19,7 +19,7 @@
 // Run tests: npx tsx --test src/lib/messaging/note-auth.test.ts
 
 import { signWithEnvelope, verifyWithEnvelope } from '@/lib/crypto/sign-envelope';
-import { fingerprintMatchesKey, KEM_PUB_LEN, SIG_PUB_LEN } from '@/lib/identity/fingerprint';
+import { derivedIdIfKeyMatches, KEM_PUB_LEN, SIG_PUB_LEN } from '@/lib/identity/fingerprint';
 import { DOMAIN_NOTE } from './domains';
 import { noteSigningInput } from './canonical';
 import type { NoteWireV0 } from './types';
@@ -67,17 +67,26 @@ export async function signNoteWire(
  * failures are distinct: an unsigned/forged note fails HERE; a genuine stranger fails at admit.
  */
 export async function verifyNoteSender(wire: NoteWireV0): Promise<boolean> {
-  if (!wire.public_key || !wire.signature) return false; // unsigned ⇒ unauthenticated
+  return (await verifiedNoteSenderId(wire)) !== null;
+}
+
+/**
+ * verifyNoteSender, returning the sender's DERIVED 64-hex id (recomputed from the carried keys) when the note verifies, else null.
+ * The claimed from_fingerprint may be any accepted spelling of that id; admission must key on THIS value, never on the claim, or a sender
+ * picks which of the owner's rows is checked by how they spell their id. Never throws.
+ */
+export async function verifiedNoteSenderId(wire: NoteWireV0): Promise<string | null> {
+  if (!wire.public_key || !wire.signature) return null; // unsigned ⇒ unauthenticated
   try {
     // (0) §5 defense-in-depth: length-gate the PQ pubkeys at the boundary (fail-loud). A CANONICAL note
     //     carries BOTH kem+sig at FIPS length; a half-present or wrong-length pair is malformed ⇒ refuse
     //     rather than let a malformed pair reach the fp-match. (atob throws on bad base64 → caught.)
     const hasKem = typeof wire.pq_kem_public_key === 'string';
     const hasSig = typeof wire.pq_sig_public_key === 'string';
-    if (hasKem !== hasSig) return false; // half-present ⇒ malformed
+    if (hasKem !== hasSig) return null; // half-present ⇒ malformed
     if (hasKem && hasSig) {
-      if (atob(wire.pq_kem_public_key!).length !== KEM_PUB_LEN) return false;
-      if (atob(wire.pq_sig_public_key!).length !== SIG_PUB_LEN) return false;
+      if (atob(wire.pq_kem_public_key!).length !== KEM_PUB_LEN) return null;
+      if (atob(wire.pq_sig_public_key!).length !== SIG_PUB_LEN) return null;
     }
     // (1) fp↔key binding (Canon Invariant-1): the carried key MUST hash to the claimed sender
     //     fingerprint — else an attacker pairs a victim's fingerprint with the attacker's own key. §5:
@@ -87,18 +96,19 @@ export async function verifyNoteSender(wire: NoteWireV0): Promise<boolean> {
     //     BASIS, not an exact-match rule: the claimed fp may still be a 16–64-hex PREFIX of the derived one
     //     (canonicalClaimMatches), with case and separators ignored.
     //     This binding runs BEFORE the signature (step 2): the PQ pubkeys are self-protected by the fp-match.
-    if (!(await fingerprintMatchesKey(wire.from_fingerprint, wire.public_key, {
+    const derived = await derivedIdIfKeyMatches(wire.from_fingerprint, wire.public_key, {
       kem_public_key: wire.pq_kem_public_key,
       sig_public_key: wire.pq_sig_public_key,
-    }))) return false;
+    });
+    if (!derived) return null;
     // (2) possession: the note content (incl. from_fingerprint) was signed by that key under DOMAIN_NOTE.
-    return await verifyWithEnvelope(
+    return (await verifyWithEnvelope(
       DOMAIN_NOTE,
       noteSigningInput(wire),
       wire.signature,
       wire.public_key,
-    );
+    )) ? derived : null;
   } catch {
-    return false; // any crypto/parse failure ⇒ refuse (fail-closed)
+    return null; // any crypto/parse failure ⇒ refuse (fail-closed)
   }
 }

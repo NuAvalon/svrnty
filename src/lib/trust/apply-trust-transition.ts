@@ -17,11 +17,12 @@
 // it writes NOTHING to reciprocal / they_trust_me, and it makes no request of its own.
 
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
-import { updateContact as realUpdateContact, getContact as realGetContact, grantTrust as realGrantTrust, revokeTrust as realRevokeTrust } from '@/lib/identity/client-store';
+import { updateContact as realUpdateContact, getContact as realGetContact, getAllContacts as realGetAllContacts, grantTrust as realGrantTrust, revokeTrust as realRevokeTrust } from '@/lib/identity/client-store';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import type { TrustEvent } from '@/lib/trust/types';
 import { admitContact } from './admit-contact';
+import { isFrozenPerson } from './admit-person';
 import { canonicalPersonId } from './person-id';
 
 /**
@@ -74,6 +75,11 @@ export interface TrustTransitionDeps {
   grantTrust?: (ownerFingerprint: string, peerFingerprint: string) => Promise<{ ok: true; changed: boolean } | { ok: false; reason: string }>;
   /** Takes the grant away (default: client-store revokeTrust). */
   revokeTrust?: (ownerFingerprint: string, peerFingerprint: string) => Promise<'revoked' | 'absent'>;
+  /**
+   * the owner's whole book, so a GRANT is refused when ANY row of the person is blocked (a twin row's Block counts). Default: client-store
+   * getAllContacts, except when a test injects getContact without it (a fake world with no book), where only the row is judged, as before.
+   */
+  getBook?: (ownerFingerprint: string) => Promise<unknown[]>;
 }
 
 /** True when the stored record names the person `peerFp` (already a canonical id): its stored fingerprint, cleaned by the one rule, is that id. No stored fingerprint, or one that is not a person id, names nobody. */
@@ -111,6 +117,13 @@ export async function applyTrustTransition(
     let heldNow: unknown;
     try { heldNow = await getContact(peer.contactId); } catch { heldNow = undefined; }
     if (heldNow && !admitContact(heldNow)) throw new TrustRefusedError();
+    // the PERSON, not the row: a Block on any row of theirs (a colon-form or prefix twin) refuses the grant. A book that cannot be read refuses it too.
+    const getBook = deps.getBook ?? (deps.getContact ? undefined : realGetAllContacts);
+    if (getBook) {
+      let rows: unknown[];
+      try { rows = await getBook(owner.fingerprint); } catch { throw new TrustRefusedError(); }
+      if (isFrozenPerson(rows, peerFp)) throw new TrustRefusedError(); // has a row of theirs, and one of them is blocked
+    }
     // THE RECORD MUST NAME THIS PERSON. The grant is keyed by the person id but the write goes to the record `contactId` names; a record that stores no fingerprint, or another
     // person's, is not the person being trusted, so it is refused as not mutual before any grant is asked for. Both sides are cleaned by the one rule; a stored value that is not a person id names nobody.
     if (heldNow && !recordNames(heldNow, peerFp)) throw new TrustRefusedError('not-mutual');
