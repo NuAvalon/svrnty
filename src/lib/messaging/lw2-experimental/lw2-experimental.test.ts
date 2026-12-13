@@ -137,9 +137,13 @@ test('V5 skip > MAX_SKIP → NACK(resync)', async () => {
   const dir = st.epoch.byMe ? 'resp' : 'init';
   const data = encodeDataFrameFlat(airTag(eid, dir), 10_000, nobleRand(12), nobleRand(64));
   const r = await p.resp.s.ingress(data, Date.now());
-  const nack = parseEmit(r as never);
-  assert.equal(nack.t, Lw2Type.CTRL_NACK);
-  assert.equal(nack.fields[10], 3); // want=resync
+  // R7-durable: the resync request is a SECURED envelope now, not plaintext —
+  // and the strongest check is end-to-end: the peer must accept it and mint.
+  const outer = parseEmit(r as never);
+  assert.equal(outer.t, Lw2Type.CTRL_SEC);
+  const mint = await p.init.s.ingress((r as { frame: Uint8Array }).frame, Date.now());
+  assert.equal(mint.kind, 'emit');
+  assert.equal(decodeFrame((mint as { frame: Uint8Array }).frame).t, Lw2Type.CTRL_EPOCH);
 });
 
 // ---- V6: kick → forced epoch bump within same session ----
@@ -435,22 +439,76 @@ test('V21 glare: concurrent rotation converges on lower-fp epoch', async () => {
 });
 
 // V22 (R7-receive): inbound NACK(3) epoch-minting is budgeted — spray cannot force unbounded rotation
-test('V22 NACK(3) epoch-mint budget enforced + refills', async () => {
+test('V22 NACK(3): plaintext refused, secured mint budget enforced + refills', async () => {
   const p = await liveEpoch();
   const s = p.init.s;
-  const nack3 = encodeFrame({ v: 2, t: Lw2Type.CTRL_NACK, fields: { 10: 3, 11: nobleRand(8) } });
   const t0 = 3_000_000;
-  // budget = 2 per window: first two mint epochs
+  // R7-durable property 1: a PLAINTEXT NACK(3) never mints — it is dropped.
+  const plain = encodeFrame({ v: 2, t: Lw2Type.CTRL_NACK, fields: { 10: 3, 11: nobleRand(8) } });
+  const rp = await s.ingress(plain, t0);
+  assert.equal(rp.kind, 'drop');
+  assert.equal((rp as { reason: string }).reason, 'unsecured-ctrl');
+  // build real secured NACK(3)s via the peer's own skip path
+  const mkSecNack3 = async (t: number): Promise<Uint8Array> => {
+    const st = p.resp.s as unknown as { epoch: { id: Uint8Array; byMe: boolean } };
+    const dir = st.epoch.byMe ? 'resp' : 'init';
+    const probe = encodeDataFrameFlat(airTag(st.epoch.id, dir), 10_000, nobleRand(12), nobleRand(64));
+    const rr = await p.resp.s.ingress(probe, t);
+    assert.equal(rr.kind, 'emit');
+    return (rr as { frame: Uint8Array }).frame;
+  };
+  // budget = 2 per window over VERIFIED frames: first two mint epochs.
+  // Reality modeling: each minted epoch is DELIVERED to the peer before the
+  // next round — post-rotation the peer's control only authenticates once it
+  // has adopted the new epoch (the unsecured gap is exactly why plaintext
+  // NACK(2) recovery stays open, V24).
   for (const i of [0, 1]) {
-    const r = await s.ingress(nack3, t0 + i * 2_000); // spaced past nack-emission cooldown; mint path is what matters
+    const sec = await mkSecNack3(t0 + i * 2_000);
+    const r = await s.ingress(sec, t0 + i * 2_000);
     assert.equal(r.kind, 'emit', `mint ${i} should emit`);
     assert.equal(decodeFrame((r as { frame: Uint8Array }).frame).t, Lw2Type.CTRL_EPOCH);
+    const adopt = await p.resp.s.ingress((r as { frame: Uint8Array }).frame, t0 + i * 2_000);
+    assert.equal(adopt.kind, 'epoch-accepted');
   }
-  // third inside the same window → silent drop
-  const r3 = await s.ingress(nack3, t0 + 4_000);
+  // third inside the same window → budget drop
+  const sec3 = await mkSecNack3(t0 + 4_000);
+  const r3 = await s.ingress(sec3, t0 + 4_000);
   assert.equal(r3.kind, 'drop');
   assert.equal((r3 as { reason: string }).reason, 'epoch-mint-budget');
   // refill after the window
-  const r4 = await s.ingress(nack3, t0 + 300_001);
+  const sec4 = await mkSecNack3(t0 + 300_001);
+  const r4 = await s.ingress(sec4, t0 + 300_001);
   assert.equal(r4.kind, 'emit');
+  assert.equal(decodeFrame((r4 as { frame: Uint8Array }).frame).t, Lw2Type.CTRL_EPOCH);
+});
+
+// V23 (R7-durable): plaintext ACK post-bind cannot zero the resend budget; verified ACK can
+test('V23 forged plaintext ACK refused, verified ACK zeroes attachLeft', async () => {
+  const p = await boundPair();
+  const epochFrame = (p.init.r as { kind: 'card-bound'; maybeEpoch: Uint8Array }).maybeEpoch!;
+  // attach budget is live after epoch creation
+  const stI = p.init.s as unknown as { attachLeft: number };
+  assert.ok(stI.attachLeft > 0);
+  // forgery: plaintext ACK
+  const forged = encodeFrame({ v: 2, t: Lw2Type.CTRL_ACK, fields: { 10: nobleRand(8) } });
+  const rf = await p.init.s.ingress(forged, Date.now());
+  assert.equal(rf.kind, 'drop');
+  assert.equal((rf as { reason: string }).reason, 'unsecured-ctrl');
+  assert.ok(stI.attachLeft > 0, 'forged ACK must not zero the resend budget');
+  // genuine path: peer accepts epoch and its ACK is secured — the budget zeroes
+  const acc = await p.resp.s.ingress(epochFrame, Date.now());
+  assert.equal(acc.kind, 'epoch-accepted');
+  const ra = await p.init.s.ingress((acc as { ack: Uint8Array }).ack, Date.now());
+  assert.equal(ra.kind, 'ack');
+  assert.equal(stI.attachLeft, 0);
+});
+
+// V24 (R7-durable): plaintext NACK(2) still recovers — the documented bootstrapping exception
+test('V24 plaintext NACK(2) recovery preserved (bootstrapping exception)', async () => {
+  const p = await boundPair();
+  const orig = (p.init.r as { kind: 'card-bound'; maybeEpoch: Uint8Array }).maybeEpoch!;
+  const nack2 = encodeFrame({ v: 2, t: Lw2Type.CTRL_NACK, fields: { 10: 2, 11: nobleRand(8) } });
+  const r = await p.init.s.ingress(nack2, Date.now());
+  assert.equal(r.kind, 'emit');
+  assert.deepEqual(Array.from((r as { frame: Uint8Array }).frame), Array.from(orig));
 });

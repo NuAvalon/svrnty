@@ -293,8 +293,12 @@ export class Lw2Session {
       case Lw2Type.CTRL_NACK:
         return this.handleNack(f, now);
       case Lw2Type.CTRL_ACK:
-        this.attachLeft = 0; // peer holds epoch state
-        return { kind: 'ack' };
+        // R7-durable: a plaintext ACK post-bind proves nothing — a forgery
+        // zeroed the resend budget in the pre-amendment machine. Refuse it;
+        // the secured envelope is the only accepted shape.
+        return { kind: 'drop', reason: 'unsecured-ctrl' };
+      case Lw2Type.CTRL_SEC:
+        return this.handleSecCtrl(f, now);
       case Lw2Type.CTRL_EPOCH:
         return this.handleEpoch(f, now);
       case Lw2Type.DATA:
@@ -338,7 +342,59 @@ export class Lw2Session {
     return f.length ? { kind: 'emit', frame: f } : { kind: 'drop', reason: 'nack-cooldown' };
   }
 
-  private async handleNack(f: Lw2Frame, now: number): Promise<Ingress> {
+  // R7-durable (Flint v1, 2026-12-13): post-bind control frames that change
+  // state (ACK, NACK(3)) are AEAD-secured under the current epoch's 'ctrl'
+  // key — the same separation R4 established. NACK(2) is deliberately NOT in
+  // this set: it is the recovery path for a receiver who is an epoch behind
+  // and therefore CANNOT authenticate under the sender's current epoch — it
+  // stays plaintext-and-budgeted, and the expensive response (epoch resend)
+  // is budgeted instead. NACK(1) pre-bind is unauthenticatable by definition.
+  private async secCtrlFrame(innerType: Lw2Type, innerFields: { [k: number]: number | Uint8Array }): Promise<Uint8Array> {
+    if (!this.epoch) throw new Error('lw2: secured control requires an epoch');
+    const eid = this.epoch.id;
+    const inner = encodeFrame({ v: LW2_VERSION, t: innerType, fields: innerFields });
+    const nonce = randomBytes(12);
+    const key = this.crypto.messageKey(eid, 0, 'ctrl');
+    const aad = concatBytes(new Uint8Array([innerType]), eid);
+    const ct = await this.crypto.seal(key, nonce, inner, aad);
+    return encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_SEC, fields: { 10: eid, 20: nonce, 21: ct } });
+  }
+
+  // Open a CTRL_SEC envelope. Returns the verified inner frame or null.
+  private async openSecCtrl(f: Lw2Frame): Promise<Lw2Frame | null> {
+    const eid = f.fields[10] as Uint8Array;
+    const nonce = f.fields[20] as Uint8Array;
+    const ct = f.fields[21] as Uint8Array;
+    if (!(eid instanceof Uint8Array) || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array)) return null;
+    if (!this.epoch || !Buffer.from(eid).equals(Buffer.from(this.epoch.id))) return null;
+    // inner type is not known before opening — trial AAD over the securable types
+    for (const t of [Lw2Type.CTRL_ACK, Lw2Type.CTRL_NACK]) {
+      const aad = concatBytes(new Uint8Array([t]), eid);
+      const pt = await this.crypto.open(this.crypto.messageKey(eid, 0, 'ctrl'), nonce, ct, aad);
+      if (pt === null) continue;
+      try {
+        const inner = decodeFrame(pt);
+        if (inner.t === t) return inner;
+      } catch { /* try next */ }
+    }
+    return null;
+  }
+
+  // Verified-control ingress: only ACK and NACK are securable; anything else
+  // inside the envelope is dropped. A verified ACK zeroes the resend budget —
+  // the state change now requires possession of the epoch's control key.
+  private async handleSecCtrl(f: Lw2Frame, now: number): Promise<Ingress> {
+    const inner = await this.openSecCtrl(f);
+    if (!inner) return { kind: 'drop', reason: 'sec-ctrl-auth-fail' };
+    if (inner.t === Lw2Type.CTRL_ACK) {
+      this.attachLeft = 0; // peer holds epoch state — now authenticated
+      return { kind: 'ack' };
+    }
+    if (inner.t === Lw2Type.CTRL_NACK) return this.handleNack(inner, now, true);
+    return { kind: 'drop', reason: 'sec-ctrl-type' };
+  }
+
+  private async handleNack(f: Lw2Frame, now: number, verified = false): Promise<Ingress> {
     const want = f.fields[10] as number;
     if (want === 1) {
       // C3: card serves are budgeted per cooldown window. The requester is
@@ -360,6 +416,8 @@ export class Lw2Session {
       return { kind: 'emit', frame: await this.makeEpochFrameResend() };
     }
     if (want === 3) {
+      // R7-durable: rotation-forcing requires a verified envelope now.
+      if (!verified) return { kind: 'drop', reason: 'unsecured-ctrl' };
       if (now - this.nackEpochMintWindowStart >= this.cfg.cardServeCooldownMs) {
         this.nackEpochMintWindowStart = now;
         this.nackEpochMintsLeft = 2;
@@ -444,7 +502,7 @@ export class Lw2Session {
     this.seenEpochIds.push(eidKey);
     if (this.seenEpochIds.length > 16) this.seenEpochIds.shift();
     this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, sendN: -1, byMe: false, ctr };
-    const ack = encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_ACK, fields: { 10: eid } });
+    const ack = await this.secCtrlFrame(Lw2Type.CTRL_ACK, { 10: eid });
     return { kind: 'epoch-accepted', epoch_id: eid, ack };
   }
 
@@ -465,7 +523,13 @@ export class Lw2Session {
     if (!Buffer.from(f.tag).equals(Buffer.from(expected)))
       return this.emitNack(2, now, f.tag);
     // V5: skip cap — refusal is state-free (C6 vector V13).
-    if (f.n > e.lastN + this.cfg.maxSkip) return this.emitNack(3, now);
+    if (f.n > e.lastN + this.cfg.maxSkip) {
+      // R7-durable: resync requests are secured so the peer can trust them.
+      const last = this.nackLastEmittedAt[3];
+      if (last !== undefined && now - last < this.cfg.nackCooldownMs) return { kind: 'drop', reason: 'nack-cooldown' };
+      this.nackLastEmittedAt[3] = now;
+      return { kind: 'emit', frame: await this.secCtrlFrame(Lw2Type.CTRL_NACK, { 10: 3, 11: e.id }) };
+    }
     // V4: replay inside grace → dup drop (accept-once already delivered)
     if (e.recvN.has(f.n)) return { kind: 'drop', reason: 'dup' };
     const pt = await this.crypto.open(this.crypto.messageKey(e.id, f.n, dir), f.nonce, f.ct, concatBytes(e.id, f.tag));
