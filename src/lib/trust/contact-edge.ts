@@ -41,6 +41,17 @@ function shareGranted(record: unknown, shareSettings: unknown): boolean {
 }
 
 /**
+ * The PEER's own consent (peer_discoverable_as_trusted) is filled from their side; a copy on the owner's row is only a
+ * claim about them. So it is NOT the owner-grant rule above (where any truthy value is a yes): it reads true only when
+ * every present copy is exactly `true` and at least one is present. A false, or any value that is not a boolean, reads
+ * false. An absent copy (undefined / null) has no say. Never wider than the `??` read it replaces.
+ */
+function peerConsentGranted(record: unknown, mirror: unknown): boolean {
+  const present = [record, mirror].filter((v) => v !== undefined && v !== null);
+  return present.length > 0 && present.every((v) => v === true);
+}
+
+/**
  * Project a stored contact record onto a TrustEdge for display / trust-graph / encryption use.
  * Accepts the open-bag ContactRecord (or an already-edge-shaped object) via `peer_X || X` fallbacks.
  *
@@ -93,16 +104,18 @@ export function contactRecordToEdge(c: any): TrustEdge {
     they_trust: c.they_trust || c.metadata?.they_trust,
     open_visibility: shareGranted(c.open_visibility, c.metadata?.share_settings?.open_visibility),
     // piece-1: per-contact-private (owner-local, mirrors open_visibility's storage in share_settings).
+    // A restriction: a yes in either copy makes the contact private, so a stale false in the other copy cannot undo it.
     per_contact_private: !!(
-      c.per_contact_private ?? c.metadata?.share_settings?.per_contact_private
+      c.per_contact_private || c.metadata?.share_settings?.per_contact_private
     ),
     // piece-2 trust tier: owner-local trust-PSI opt-in (mirrors open_visibility's share_settings storage).
     // Default false = fail-closed (trusting ≠ consenting to disclose that trust).
     trust_visibility: shareGranted(c.trust_visibility, c.metadata?.share_settings?.trust_visibility),
     // piece-2 trust tier: the PEER's OWN published discoverable-as-trusted consent, synced to this edge
     // (like they_trust/disclosed_circle — fleet-filled). Default false = fail-closed (true-3-way C3).
-    peer_discoverable_as_trusted: !!(
-      c.peer_discoverable_as_trusted ?? c.metadata?.peer_discoverable_as_trusted
+    peer_discoverable_as_trusted: peerConsentGranted(
+      c.peer_discoverable_as_trusted,
+      c.metadata?.peer_discoverable_as_trusted,
     ),
     // Living-book glass phases (local / demo metadata — fleet fills receipts later).
     metadata: c.metadata

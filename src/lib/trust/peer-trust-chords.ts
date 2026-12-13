@@ -105,21 +105,22 @@ function theyTrustSet(c: ChordSource): Set<string> {
 /**
  * Per-person TRUSTED-tier visibility override (tri-state). open_visibility is the
  * trusted-tier owner intent; share_settings.open_visibility is its metadata mirror.
+ * A grant needs one copy to say yes and none to say no: any false -> false, else any true -> true,
+ * else unset (inherit the global default). A stale yes in one copy cannot override a no in the other.
  */
 function perPersonTrustedVis(c: ChordSource): boolean | undefined {
-  return triState(c.open_visibility) ?? triState(c.metadata?.share_settings?.open_visibility);
+  const copies = [triState(c.open_visibility), triState(c.metadata?.share_settings?.open_visibility)];
+  if (copies.includes(false)) return false;
+  return copies.includes(true) ? true : undefined;
 }
 
 /**
  * Per-person KNOWN-tier visibility override (tri-state). known_visibility is the
- * un-swept sibling (#255); falls back to legacy open_visibility for backward-compat.
+ * un-swept sibling (#255) and its own field: when it is set it alone decides. Only when it is
+ * unset does the tier fall back to the trusted-tier value above (legacy backward-compat).
  */
 function perPersonKnownVis(c: ChordSource): boolean | undefined {
-  return (
-    triState(c.metadata?.share_settings?.known_visibility) ??
-    triState(c.open_visibility) ??
-    triState(c.metadata?.share_settings?.open_visibility)
-  );
+  return triState(c.metadata?.share_settings?.known_visibility) ?? perPersonTrustedVis(c);
 }
 
 /**
