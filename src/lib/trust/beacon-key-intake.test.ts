@@ -187,7 +187,7 @@ test('IK17 the signer travels with the key into the ONE compare-and-set: the wri
 test('IK18 REFUSED, nothing touched: a replacement whose new key carries no durable signer (missing, a spelling, or not 64 lowercase hex) is never written: a key never lands without its signer', async () => {
   for (const signer of [undefined, null, '', SIGNER.toUpperCase(), SIGNER.slice(0, 16), SIGNER + '\n', ' ' + SIGNER, 42]) {
     const k = ports(); withRow(k.store);
-    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: signer as any, rowKeys: ROWKEYS } });
+    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: signer as unknown as string, rowKeys: ROWKEYS } });
     assert.deepEqual(out, { kind: 'refused' }, `signer ${JSON.stringify(signer)}`);
     assert.ok(!k.log.some((l) => l.startsWith('writeKeyIf')), `signer ${JSON.stringify(signer)}: the key was never written`);
     assert.equal(k.store.data.get('pair-1')!.pendingWithdraws.length, 0, `signer ${JSON.stringify(signer)}: and nothing was queued either (refused BEFORE the release)`);
@@ -204,7 +204,7 @@ test('IK19 (source shape) the signer-only backfill is its own compare-and-set on
 test('IK20 REFUSED, nothing touched: a replacement with no row keys to bind to (missing, or a key that is not a string) is never written: the id and the row it is checked against must be one read', async () => {
   for (const rowKeys of [undefined, {}, { ...ROWKEYS, public_key: undefined }, { ...ROWKEYS, pq_kem_public_key: 5 }, { ...ROWKEYS, pq_sig_public_key: '' }]) {
     const k = ports(); withRow(k.store);
-    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: SIGNER, rowKeys: rowKeys as any } });
+    const out = await replaceContactBeaconKeyWith(k.p, { contact: CONTACT, next: { publicKey: 'KEY_NEW', keyGeneration: 6, signer: SIGNER, rowKeys: rowKeys as unknown as typeof ROWKEYS } });
     assert.deepEqual(out, { kind: 'refused' }, JSON.stringify(rowKeys));
     assert.ok(!k.log.some((l) => l.startsWith('writeKeyIf')), 'the key was never written');
     assert.equal(k.store.data.get('pair-1')!.pendingWithdraws.length, 0, 'and nothing was queued (refused BEFORE the release)');
