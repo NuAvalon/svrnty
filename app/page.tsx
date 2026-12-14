@@ -41,6 +41,8 @@ import {
   hasEncryptedKeys,
   initSessionKey,
   readKeyRecordForm,
+  deviceKeyState,
+  proveUnlockFor,
   isSessionUnlocked,
   loadKey,
   lockSession,
@@ -55,6 +57,7 @@ import { INCORRECT_PASSPHRASE_COPY } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, missingKeyLine, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
+import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
 import type { MethodKind } from '@/components/identity/SovereignIdentityCard';
 import { loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
@@ -69,7 +72,8 @@ import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { TabActivityEmber } from '@/components/activity/TabActivityEmber';
 import { galaxyActivitySignature, shouldMarkGalaxyActivity } from '@/components/activity/tab-activity';
 
-type AppState = 'checking' | 'locked' | 'gate' | 'unlocked';
+// 'set-passphrase': the active identity's key record is the old plaintext form and nothing of it is under any passphrase (deviceKeyState 'legacy-only'): the one-time set step.
+type AppState = 'checking' | 'locked' | 'set-passphrase' | 'gate' | 'unlocked';
 
 const shellBg: CSSProperties = {
   minHeight: '100vh',
@@ -139,8 +143,18 @@ export default function Home() {
           if (fp) {
             const id = await loadIdentity(fp);
             if (id) {
-              const encrypted = await hasEncryptedKeys(fp);
-              if (encrypted && !isSessionUnlocked()) {
+              // What the device holds decides the screen, not "loadKey did not throw": a plaintext key opens for any passphrase.
+              const state = await deviceKeyState(fp);
+              if (state === 'legacy-only') {
+                setLockedIdentity({ name: id.identity?.name || 'Identity', fingerprint: fp });
+                setIdentity(null);
+                setCanLock(false);
+                setAppState('set-passphrase');
+                return;
+              }
+              const encrypted = state === 'sealed';
+              // 'mixed' (a plaintext key beside something sealed) always shows the lock screen: only the unlock's proof may open it.
+              if ((encrypted && !isSessionUnlocked()) || state === 'mixed') {
                 setLockedIdentity({
                   name: id.identity?.name || 'Identity',
                   fingerprint: fp,
@@ -203,6 +217,12 @@ export default function Home() {
     try {
       // User unlock passphrase derives the session key — it is NOT the PGP key passphrase.
       await initSessionKey(passphrase);
+      // What the device holds decides the proof (the store's one rule): a plaintext key beside sealed records opens only when this session opens every sealed record.
+      if ((await proveUnlockFor(lockedIdentity.fingerprint)) === 'needs-set-step') {
+        setPassphrase('');
+        setAppState('set-passphrase');
+        return;
+      }
       await finishUnlockFromSession();
     } catch (e) {
       lockSession();
@@ -289,6 +309,36 @@ export default function Home() {
     setLockedIdentity({ name, fingerprint });
     setPassphrase('');
     setUnlockError('');
+    // The chosen vault may be one whose key is still plaintext: the lock screen would then accept any passphrase.
+    if ((await deviceKeyState(fingerprint)) === 'legacy-only') setAppState('set-passphrase');
+  };
+
+  /** The set step sealed the key. Session still open and verifying the owner: the same finish as an unlock (loadKey now decrypts). Otherwise: the lock screen. */
+  const handleSetStepDone = async (r: { open: boolean }) => {
+    if (!r.open) {
+      setPassphrase('');
+      setAppState('locked');
+      return;
+    }
+    setUnlocking(true);
+    try {
+      await finishUnlockFromSession();
+    } catch {
+      lockSession();
+      setAppState('locked');
+    } finally {
+      setUnlocking(false);
+    }
+  };
+  /** The store refused because the device is no longer what the step started from (another tab, a restore): route again from what it holds now; a notice (379b) is
+   *  shown once on the lock screen. */
+  const handleSetStepRecheck = async (notice?: string) => {
+    if (!lockedIdentity) return;
+    const state = await deviceKeyState(lockedIdentity.fingerprint).catch(() => 'mixed' as const);
+    if (state !== 'legacy-only') {
+      setAppState('locked');
+      if (notice) setUnlockError(notice);
+    }
   };
 
   const handleIdentityUpdate = (newIdentity: any) => {
@@ -429,6 +479,34 @@ export default function Home() {
         color: E.dim,
       }}>
         RESOLVING...
+      </div>
+    );
+  }
+
+  // The one-time set step: no unlock view, no skip (the key here is plaintext; every sealed write already fails on this device).
+  if (appState === 'set-passphrase' && lockedIdentity) {
+    return (
+      <div style={{ ...shellBg, display: 'flex', justifyContent: 'center', alignItems: 'center', padding: '20px', position: 'relative' as const }}>
+        <div style={{ position: 'absolute', top: 20, right: 20 }}>
+          <AppearanceToggle />
+        </div>
+        <div style={{
+          maxWidth: '400px',
+          width: '100%',
+          background: E.surfaceSolid,
+          border: `1px solid ${E.borderLit}`,
+          borderRadius: '16px',
+          padding: '40px',
+          boxShadow: '0 4px 60px rgba(0, 0, 0, 0.45), 0 0 80px rgba(249, 168, 37, 0.06)',
+          textAlign: 'center' as const,
+          backdropFilter: 'blur(20px)',
+        }}>
+          <div style={{ width: 72, height: 72, margin: '0 auto 16px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <IdentitySeal fingerprint={lockedIdentity.fingerprint} size={72} />
+          </div>
+          <p style={{ fontFamily: E.fontMono, fontSize: '12px', color: E.muted, marginBottom: '20px' }}>{lockedIdentity.name}</p>
+          <LegacyDeviceSetStep fingerprint={lockedIdentity.fingerprint} onDone={(r) => { void handleSetStepDone(r); }} onRecheck={(notice) => { void handleSetStepRecheck(notice); }} />
+        </div>
       </div>
     );
   }

@@ -38,7 +38,17 @@ for (const fn of ['migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTain
 test('the contact heal and the manifest step are each gated', () => {
   const s = fnBody('async function migrateAndVerifyContactsOnUnlock(');
   assert.equal(s.split(GATE).length - 1, 2);
-  assert.ok(s.indexOf(GATE) < s.indexOf('buildStoredContactNow('), 'gate before the heal write');
+  assert.ok(s.indexOf(GATE) >= 0 && s.indexOf(GATE) < s.indexOf('sealLegacyContactRow('), 'gate before the heal write');
+});
+
+test('the shared contact heal runs only behind a gate: the unlock migrate (gated above) and the legacy-device heal, after its proof mark', () => {
+  const callers = [...src.matchAll(/await sealLegacyContactRow\(/g)].map((m) => {
+    const head = [...src.slice(0, m.index).matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].at(-1);
+    return head?.[1];
+  }).sort();
+  assert.deepEqual(callers, ['markVerifiedAndHealOwner', 'migrateAndVerifyContactsOnUnlock']);
+  const mark = fnBody('async function markVerifiedAndHealOwner(');
+  assert.ok(mark.indexOf('_unlockVerifiedOwners.add(fingerprint)') >= 0 && mark.indexOf('_unlockVerifiedOwners.add(fingerprint)') < mark.indexOf('sealLegacyContactRow('), 'the mark comes first');
 });
 
 for (const [fn, field] of [['loadKey', 'privateKey'], ['loadPQKeys', 'bundle'], ['loadVault', 'vault'], ['loadShards', 'shards_data']]) {

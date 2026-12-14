@@ -76,12 +76,17 @@ test('A8 NEG (the named bound): a fault whose form read races a delete of the ke
 
 test('A9 the seam: the typed wrong-passphrase signals are a small list, pinned by name (an addition is a visible diff)', () => {
   assert.ok(Array.isArray(uf.TYPED_WRONG_PASSPHRASE_SIGNALS));
-  assert.deepEqual(uf.TYPED_WRONG_PASSPHRASE_SIGNALS.map((s) => s.name), ['key-record-wrong-passphrase']);
+  assert.deepEqual(uf.TYPED_WRONG_PASSPHRASE_SIGNALS.map((s) => s.name), ['key-record-wrong-passphrase', 'legacy-device-does-not-open']);
   for (const s of uf.TYPED_WRONG_PASSPHRASE_SIGNALS) assert.equal(typeof s.matches, 'function');
   assert.equal(uf.TYPED_WRONG_PASSPHRASE_SIGNALS[0].matches(typedWrong()), true);
   assert.equal(uf.TYPED_WRONG_PASSPHRASE_SIGNALS[0].matches(new Error('Decryption failed — wrong passphrase')), false, 'the text is not a signal');
   assert.equal(uf.TYPED_WRONG_PASSPHRASE_SIGNALS[0].matches({ code: 'key-record-wrong-passphrase' }), true, 'recognised by code, like the epoch refusal');
   for (const v of [null, undefined, 'key-record-wrong-passphrase', 0, {}]) assert.equal(uf.TYPED_WRONG_PASSPHRASE_SIGNALS[0].matches(v), false);
+  // The mixed-device refusal (a plaintext key beside sealed records): ONLY its 'does-not-open' reason is a wrong passphrase; a race or a locked session is not, and the text is never read.
+  const legacy = uf.TYPED_WRONG_PASSPHRASE_SIGNALS[1];
+  assert.equal(legacy.matches({ code: 'legacy-device-refused', reason: 'does-not-open' }), true);
+  for (const reason of ['not-mixed', 'not-legacy-only', 'changed', 'read-back', 'passphrase-too-short', undefined]) assert.equal(legacy.matches({ code: 'legacy-device-refused', reason }), false, String(reason));
+  for (const v of [null, undefined, 'legacy-device-refused', 0, {}, new Error('refused (does-not-open); nothing was written and the session is locked')]) assert.equal(legacy.matches(v), false);
 });
 
 test('A10 the line mapping: epoch -> the existing neutral line, fault -> 374b, and the other two classes pass the screen\'s own sentence through untouched', () => {

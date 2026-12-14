@@ -87,13 +87,13 @@ test('X4 shown text: the export gate shows the neutral line for "unreadable", an
   assert.ok(!line!('wrong').includes("isn't about your passphrase"), 'a wrong passphrase never reads as "not about your passphrase"');
 });
 
-test('X5 pin: the gate shows exportUnlockErrorLine(result) and keeps no sentence of its own; verifyUnlock maps ONLY the typed refusal to "unreadable"', () => {
+test('X5 pin: the gate shows exportUnlockErrorLine(result) and keeps no sentence of its own; verifyUnlock maps ONLY the typed refusal to "unreadable" (and the unreadable-record and nothing-to-check refusals each to its own result, never "wrong")', () => {
   const gate = code('src/components/export/ExportAuthGate.tsx');
   assert.match(gate, /exportUnlockErrorLine\(result\)/, 'the gate shows the mapped line');
   assert.ok(!/Incorrect unlock passphrase/.test(gate) && !/Could not decrypt keys with that passphrase/.test(gate), 'no literal of its own left in the gate');
   assert.match(gate, /onSessionLocked\?\.\(\);/, 'the session is still reported locked after any refusal');
   const v = code('src/components/export/verifyUnlock.ts');
-  assert.match(v, /catch \(e\) \{\s*lockSession\(\);\s*const cls = await classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(fingerprint\)\);\s*if \(cls === 'epoch-unreadable'\) return 'unreadable';\s*if \(cls === 'fault'\) return 'fault';\s*return 'wrong';\s*\}/, 'only the typed epoch refusal is "unreadable", a fault is "fault", and every other class is "wrong" as before');
+  assert.match(v, /catch \(e\) \{\s*lockSession\(\);\s*const cls = await classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(fingerprint\)\);\s*if \(cls === 'epoch-unreadable'\) return 'unreadable';\s*if \(cls === 'unreadable-record'\) return 'unreadable-record';\s*if \(cls === 'nothing-to-check'\) return 'nothing-to-check';\s*if \(cls === 'fault'\) return 'fault';\s*return 'wrong';\s*\}/, 'only the typed epoch refusal is "unreadable", a fault is "fault", and every other class is "wrong" as before');
 });
 
 test('J1 pin: the joiner screen\'s unlock catch classifies the thrown error and keeps its existing sentence for a real wrong passphrase', () => {

@@ -65,11 +65,10 @@ async function plantUnreadableRow(page: Page, fp: string) {
 }
 
 /**
- * Make this a LEGACY identity: its key record is no longer marked encrypted at rest, which is exactly what the app's own hasEncryptedKeys() reads. Such an
- * identity opens with no passphrase and NEVER gets a session key (app/page.tsx), and the export gate accepts it as 'skipped-plaintext'. Returns whether the
- * record lost its marker, so a test can assert its own premise instead of assuming it.
+ * Take away the key record's encrypted-at-rest marker and nothing else: the row still holds its ciphertext, so it is neither the old plaintext form nor a
+ * readable sealed record. Returns whether the record lost its marker, so a test can assert its own premise instead of assuming it.
  */
-async function makeLegacyUnencrypted(page: Page, fp: string): Promise<boolean> {
+async function stripKeyMarker(page: Page, fp: string): Promise<boolean> {
   return page.evaluate((fingerprint) => new Promise<boolean>((resolve, reject) => {
     const r = indexedDB.open('svrnty');
     r.onerror = () => reject(r.error);
@@ -90,11 +89,20 @@ async function makeLegacyUnencrypted(page: Page, fp: string): Promise<boolean> {
   }), fp);
 }
 
-/** Reload as a legacy identity: the app must open straight to its tabs, with no unlock prompt (no session key is ever set). */
-async function reloadAsLegacy(page: Page) {
+/** After a reload the app must ask for the passphrase (the lock screen), never open straight to its tabs. */
+async function expectLockScreenAfterReload(page: Page) {
   await page.reload();
-  await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByRole('heading', { name: /welcome back/i })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByPlaceholder('Enter passphrase')).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toHaveCount(0);
 }
+
+async function unlockWith(page: Page, passphrase: string) {
+  await page.getByPlaceholder('Enter passphrase').fill(passphrase);
+  await page.getByRole('button', { name: /^UNLOCK$/i }).click();
+}
+
+const UNREADABLE_RECORD = "svrnty can't read some of what this device stores for this identity, so it can't unlock it here. That doesn't mean your passphrase is wrong. If you have a copy, restore it in another browser.";
 
 test('NONE: an identity with no trust key sees no notice on the export screen (nothing is lost, so nothing is said)', async ({ page }) => {
   test.setTimeout(150_000);
@@ -123,25 +131,31 @@ test('UNREADABLE: a trust key row that cannot be read shows the notice BEFORE th
   expect(download.suggestedFilename()).toMatch(/\.svrnty$/);
 });
 
-test('LEGACY NONE: an identity whose keys are not encrypted at rest (no session key all session) and that has NO trust key sees NO notice', async ({ page }) => {
+test('MARKER GONE: a key record that lost its encrypted-at-rest marker is never opened without a passphrase, and the right passphrase is refused as unreadable, not as wrong', async ({ page }) => {
+  // Before, this device opened straight to its tabs with NO passphrase and no session key (the old LEGACY tests' premise). The key row is not the old
+  // plaintext form (it still holds ciphertext) and it does not open, so the device asks for the passphrase and refuses even the right one, in words that
+  // don't call it wrong. The tabs must never show, so no export, and no notice, is reachable here at all.
   test.setTimeout(240_000);
-  await genesis(page, 'Notice Legacy None');
+  await genesis(page, 'Notice Marker Gone');
   const fp = await ownerFingerprint(page);
-  expect(await makeLegacyUnencrypted(page, fp), 'premise: the key record lost its encrypted-at-rest marker').toBe(true);
-  await reloadAsLegacy(page); // straight to the tabs: the app never asked for a passphrase, so no session key was set
-  await openExportPassphraseStep(page);
-  await page.waitForTimeout(2_500); // the look is asynchronous; give it the time the unreadable case needs
-  // nothing is held, so nothing can be lost, so nothing may be said (before the fix this read 'unreadable' only because the session key was null)
-  await expect(page.getByTestId('beacon-key-unreadable-notice')).toHaveCount(0);
+  expect(await stripKeyMarker(page, fp), 'premise: the key record lost its encrypted-at-rest marker').toBe(true);
+  await expectLockScreenAfterReload(page);
+  await unlockWith(page, PW);
+  await expect(page.getByText(UNREADABLE_RECORD, { exact: true })).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText('Incorrect passphrase', { exact: true })).toHaveCount(0);
+  await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toHaveCount(0);
 });
 
-test('LEGACY ROW: the same identity WITH a trust key row it cannot open still shows the notice (a held key that cannot be read stays loud)', async ({ page }) => {
+test('RELOAD ROW: after a reload and an unlock, a trust key row that cannot be read still shows the notice (a held key that cannot be read stays loud)', async ({ page }) => {
+  // The UNREADABLE test reads the notice in the session genesis opened; this one reads it in a session the lock screen opened after a reload, which is how
+  // a person meets it on a later visit.
   test.setTimeout(240_000);
-  await genesis(page, 'Notice Legacy Row');
+  await genesis(page, 'Notice Reload Row');
   const fp = await ownerFingerprint(page);
-  expect(await makeLegacyUnencrypted(page, fp), 'premise: the key record lost its encrypted-at-rest marker').toBe(true);
   await plantUnreadableRow(page, fp);
-  await reloadAsLegacy(page);
+  await expectLockScreenAfterReload(page);
+  await unlockWith(page, PW);
+  await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 30_000 });
   await openExportPassphraseStep(page);
   const notice = page.getByTestId('beacon-key-unreadable-notice');
   await expect(notice).toBeVisible({ timeout: 15_000 });
