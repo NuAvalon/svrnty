@@ -37,6 +37,8 @@ import {
   updateContact,
   getContactByFingerprint,
   storeHeldShard,
+  HeldShardLocked,
+  HeldShardHolderNotOpen,
   SHARD_CUSTODY_TYPE,
   isSessionUnlocked,
   initSessionKey,
@@ -62,7 +64,7 @@ import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
 import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
-import { joinerFailureMessage } from './joiner-ceremony-copy';
+import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
@@ -183,6 +185,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [shardFrom, setShardFrom] = useState<string>('Someone');
   const [shardState, setShardState] = useState<'idle' | 'accepting' | 'accepted' | 'exists'>('idle');
   const [shardMsg, setShardMsg] = useState<string>('');
+  // The piece is kept sealed under the session key, so keeping it needs the OPEN identity's passphrase. The prompt stays until an unlock keeps it (no dismiss control);
+  // while it is open, the heading with the giver's name is hidden (ledger row 375 v4) and 375b sits under the prompt.
+  const [shardNeedsUnlock, setShardNeedsUnlock] = useState(false);
 
   const startedRef = useRef(false);
 
@@ -381,7 +386,10 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   }, [ownerFp, unlockPass, unlockBusy, addToGate]);
 
   // --- Shard ("the tear") accept ---
-  const acceptShard = useCallback(async () => {
+  // The piece is kept SEALED under the session key, for the identity that is OPEN (ownerFp). The store refuses, writing nothing, when the device is locked
+  // (HeldShardLocked) or when the session does not open that identity (HeldShardHolderNotOpen). Both refusals bring the passphrase prompt back; they are never
+  // shown as "couldn't be saved". Only after a TYPED passphrase does a refusal say why: another identity's passphrase (375c) or a wrong one (the peer branch's line).
+  const keepShard = useCallback(async (afterTypedUnlock: boolean): Promise<void> => {
     if (!ownerFp) return;
     const raw = (window as any).__svrnty_shard;
     if (!raw || !raw.shard) {
@@ -397,16 +405,61 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         threshold: raw.threshold || raw.shard.threshold || 0,
         total: raw.total || 0,
       } as any);
+      setShardNeedsUnlock(false);
       setShardMsg(
         `You are now holding a piece of ${raw.from?.name || 'their'} recovery. Keep it safe — any few keepers together can help them restore.`,
       );
       setShardState('accepted');
       try { delete (window as any).__svrnty_shard; } catch { /* ignore */ }
     } catch (err: any) {
-      setShardMsg(joinerFailureMessage(err, 'keepPiece'));
       setShardState('idle');
+      if (err instanceof HeldShardLocked || err instanceof HeldShardHolderNotOpen) {
+        // Nothing was written. Back to the prompt (375a + 375b). After a typed passphrase, lock again so the screen stays honest, and say which refusal it was.
+        if (afterTypedUnlock && err instanceof HeldShardHolderNotOpen) {
+          lockSession();
+          setUnlockError(err.anyOpen ? SHARD_KEEP_COPY.otherIdentity : 'That passphrase didn’t unlock your identity. Please try again.');
+        }
+        setShardNeedsUnlock(true);
+        return;
+      }
+      // The open identity is unlocked and the store failed: the prompt closes, and the retry is real (375b would be false here: they did unlock).
+      setShardNeedsUnlock(false);
+      setShardMsg(joinerFailureMessage(err, 'keepPiece'));
     }
   }, [ownerFp]);
+
+  const acceptShard = useCallback(async () => {
+    if (!ownerFp) return;
+    if (!isSessionUnlocked()) {
+      // Locked: ask for the passphrase first. Nothing is written until a store succeeds.
+      setShardNeedsUnlock(true);
+      return;
+    }
+    await keepShard(false);
+  }, [ownerFp, keepShard]);
+
+  // The passphrase typed in the shard prompt. initSessionKey checks nothing by itself, so the STORE decides: it keeps the piece only if this session opens the
+  // open identity. KeyEpochUnreadable (the device's epoch row) is refused here, with its own neutral line.
+  const submitShardKeepUnlock = useCallback(async () => {
+    if (!ownerFp || !unlockPass || unlockBusy) return;
+    setUnlockBusy(true);
+    setUnlockError(null);
+    try {
+      try {
+        await initSessionKey(unlockPass);
+      } catch (e) {
+        lockSession();
+        // A wrong passphrase never throws here (it reaches the store and comes back as HeldShardHolderNotOpen). What throws is the device's epoch row (its own
+        // neutral line) or a fault, where "couldn't be saved, try again" is true (no piece was written, and the piece is still in the page) and the wrong line would not be.
+        setUnlockError(unlockFailureLine(e, JOINER_FAILURE_MESSAGES.keepPiece));
+        return;
+      }
+      setUnlockPass('');
+      await keepShard(true);
+    } finally {
+      setUnlockBusy(false);
+    }
+  }, [ownerFp, unlockPass, unlockBusy, keepShard]);
 
   // ============================ NO IDENTITY — open your vault first ============================
   if (noIdentity) {
@@ -428,7 +481,32 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     return (
       <Shell>
         <Badge tone="gold" label="A piece entrusted to you" />
-        {shardState !== 'accepted' ? (
+        {shardState !== 'accepted' && shardNeedsUnlock ? (
+          // Ledger row 375 v4: while the prompt shows, no heading or sub line (no name on this screen); 375b under the prompt until an unlock keeps the piece.
+          <div style={{ marginTop: 18 }}>
+            <p style={{ ...subStyle, marginBottom: 12 }}>{SHARD_KEEP_COPY.prompt}</p>
+            <input
+              type="password"
+              value={unlockPass}
+              onChange={(e) => setUnlockPass(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void submitShardKeepUnlock(); }}
+              placeholder="Your passphrase"
+              autoFocus
+              style={unlockInputStyle}
+            />
+            <button
+              style={{ ...primaryBtnStyle, opacity: !unlockPass || unlockBusy ? 0.5 : 1 }}
+              disabled={!unlockPass || unlockBusy}
+              onClick={() => void submitShardKeepUnlock()}
+            >
+              {unlockBusy ? 'Unlocking…' : 'Unlock →'}
+            </button>
+            {unlockError && (
+              <p style={{ color: C.err, fontSize: 12, marginTop: 8 }}>{unlockError}</p>
+            )}
+            <p style={{ color: C.faint, fontSize: 12, marginTop: 8 }}>{SHARD_KEEP_COPY.notKeptYet}</p>
+          </div>
+        ) : shardState !== 'accepted' ? (
           <>
             <h2 style={headingStyle}>{shardFrom} tore off a piece</h2>
             <p style={subStyle}>
