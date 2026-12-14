@@ -52,7 +52,7 @@ import {
   loadGateArrivals,
 } from '@/lib/identity/client-store';
 import { INCORRECT_PASSPHRASE_COPY } from '@/lib/identity/key-epoch-copy';
-import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
+import { classifyUnlockFailure, missingKeyLine, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
@@ -262,7 +262,7 @@ export default function Home() {
     const key = await loadKey(lockedIdentity.fingerprint);
     if (!key) {
       lockSession();
-      setUnlockError('Could not decrypt keys — wrong passphrase?');
+      setUnlockError(await missingKeyLine(() => readKeyRecordForm(lockedIdentity.fingerprint), 'Could not decrypt keys — wrong passphrase?'));
       return;
     }
     const id = await loadIdentity(lockedIdentity.fingerprint);

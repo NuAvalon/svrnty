@@ -24,6 +24,9 @@ export function unlockFailureLine(e: unknown, fallback: string = INCORRECT_PASSP
 /** What an unlock screen shows when the unlock failed but NOT because the passphrase was wrong (a storage or engine fault). It says what is known, blames nothing, and a retry is real. */
 export const UNLOCK_FAULT_COPY = "svrnty couldn't unlock. That doesn't mean your passphrase is wrong. Try again.";
 
+/** What the main lock screen shows when this device holds NO key for the identity (the key read found no row and the row's form reads 'missing'). It says only what that proves: the key is not here. It does not mention the passphrase (no passphrase was checked against a key that is not there), names no other identity, and promises no restore. */
+export const NO_KEY_ON_DEVICE_COPY = "This device doesn't have this identity's key, so svrnty can't unlock it here.";
+
 /** The same for the export confirmation, which re-checks a passphrase on a device that is usually already unlocked; its session is locked by the time this shows. */
 export const EXPORT_UNLOCK_FAULT_COPY = "svrnty couldn't check your passphrase. That doesn't mean it's wrong. Your session was locked, so unlock again to continue.";
 
