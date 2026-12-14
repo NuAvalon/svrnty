@@ -514,6 +514,9 @@ export interface ContactRecord {
   // export allowlist, plain or sealed.
   beacon_public_key?: string;
   beacon_key_generation?: number;
+  // The id of the identity whose SIGNED card the held key came from: the FULL id (64 lowercase hex) the card's keys hash to, written together with the key and only when it is the
+  // id this row's own keys hash to (beacon-contact-key.ts). A key without it is not trusted to have come from that person's card. An untrusted plaintext backup never carries it.
+  beacon_key_signer?: string;
   trust_level: string;
   added_at: string;
   metadata?: any;
@@ -4118,6 +4121,8 @@ export function contactFromPlaintextBackup(
   delete next.grow_gate;
   delete next.grow_invite_nonce;
   delete next.grow_mint_channel;
+  // A file never says which signed card a beacon key came from: the signer is written only by the intake of a verified card (a key kept from a file stays signerless).
+  delete next.beacon_key_signer;
   // An untrusted file may only TIGHTEN the delivery-receipt choice for a contact; 'on' (or anything else) is dropped.
   const dr = restrictOnly(next.delivery_receipts);
   if (dr) next.delivery_receipts = dr; else delete next.delivery_receipts;

@@ -205,3 +205,72 @@ test('C12 D3 bounds: below the build floor is dropped as past, beyond now + 1 da
   await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: GENERATION_FLOOR - 1 }), /past/);
   await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: now + FUTURE_SLACK_SECONDS + 100 }), /future/);
 });
+
+// ---------- G2: the signer of a beacon key ----------
+// d.beaconKeySigner = the FULL id (64 lowercase hex) the VERIFYING card's own keys hash to, present exactly when d.beaconKey is. It is never the string the card pasted.
+test('CS1 a valid card with a beacon key names its signer: the full id derived from the card\'s own keys, and it is present exactly when the key is', async () => {
+  const d = await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(3) }));
+  assert.ok(d.beaconKey);
+  assert.match(String(d.beaconKeySigner), /^[0-9a-f]{64}$/);
+  const { canonicalPubsFromArmoredPublicKey } = await import('./fingerprint');
+  assert.equal(d.beaconKeySigner, (await canonicalPubsFromArmoredPublicKey(alice.publicKey, alice.kemB64, alice.sigB64)).fingerprint, 'CONTROL: an independent derivation from the same keys');
+});
+
+test('CS2 the signer is the DERIVED id, not the pasted one: a card that pasted its fingerprint in upper case, or as a 16-hex prefix, still names the full lower-case id', async () => {
+  for (const pasted of [alice.fingerprint.toUpperCase(), alice.fingerprint.slice(0, 16)]) {
+    const d = await classifyImportedCard(await signed({ fingerprint: pasted, beacon_public_key: KEY_A, beacon_key_generation: G(3) }));
+    assert.equal(d.importClassical, true, `CONTROL: the card imports (pasted ${pasted.length} chars)`);
+    assert.ok(d.beaconKey);
+    assert.equal(d.beaconKeySigner, alice.fingerprint);
+  }
+});
+
+test('CS3 NO key, NO signer: a card with no beacon key, a dropped key, no signature, a broken signature, or a binding failure all carry a null signer', async () => {
+  const cases: Array<[string, any]> = [
+    ['no beacon key', await classifyImportedCard(await signed({}))],
+    ['bad generation', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: GENERATION_FLOOR - 1 }))],
+    ['own key reflected', await classifyImportedCard(await signed({ beacon_public_key: KEY_OWN, beacon_key_generation: G(3) }), { ownBeaconPublicKey: KEY_OWN })],
+    ['unsigned (branch 2)', await classifyImportedCard(card(alice, { beacon_public_key: KEY_A, beacon_key_generation: G(3) }))],
+    ['fingerprint of another key (branch 1)', await classifyImportedCard(await signed({ fingerprint: 'a'.repeat(64), beacon_public_key: KEY_A, beacon_key_generation: G(3) }))],
+  ];
+  const tampered = await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(3) });
+  (tampered.identity as any).display_name = 'Mallory';
+  cases.push(['tampered (branch 3)', await classifyImportedCard(tampered)]);
+  for (const [name, d] of cases) {
+    assert.equal(d.beaconKey, null, `${name}: no key`);
+    assert.equal(d.beaconKeySigner, null, `${name}: no signer`);
+  }
+});
+
+test('CS4 the two travel together over a matrix of cards: a signer is non-null exactly when a key is, and then it is the derived id', async () => {
+  const gens = [G(1), GENERATION_FLOOR - 1, G(2)];
+  const keys = [KEY_A, KEY_OWN, 'not-a-key'];
+  let kept = 0;
+  for (const k of keys) for (const g of gens) for (const signedCard of [true, false]) {
+    const c = signedCard ? await signed({ beacon_public_key: k, beacon_key_generation: g }) : card(alice, { beacon_public_key: k, beacon_key_generation: g });
+    const d = await classifyImportedCard(c, { ownBeaconPublicKey: KEY_OWN });
+    assert.equal(d.beaconKey === null, d.beaconKeySigner === null, `key ${k.slice(0, 6)} gen ${g} signed ${signedCard}`);
+    if (d.beaconKey) { kept++; assert.equal(d.beaconKeySigner, alice.fingerprint); }
+  }
+  assert.ok(kept > 0, 'CONTROL: some card in the matrix kept its key');
+});
+
+test('CS5 every DROP keeps the pair together: a key dropped as a rollback, a conflict, my own key, a past or future generation or a bad key carries NO signer either', async () => {
+  const known = { publicKey: KEY_B, keyGeneration: G(5) };
+  const cases: Array<[string, any]> = [
+    ['rollback', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(4) }), { knownBeacon: known })],
+    ['conflict', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(5) }), { knownBeacon: known })],
+    ['own key', await classifyImportedCard(await signed({ beacon_public_key: KEY_OWN, beacon_key_generation: G(5) }), { ownBeaconPublicKey: KEY_OWN })],
+    ['past', await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: GENERATION_FLOOR - 1 }))],
+    ['bad key', await classifyImportedCard(await signed({ beacon_public_key: 'not-a-key', beacon_key_generation: G(5) }))],
+    ['key without generation', await classifyImportedCard(await signed({ beacon_public_key: KEY_A }))],
+    ['generation without key', await classifyImportedCard(await signed({ beacon_key_generation: G(5) }))],
+  ];
+  for (const [name, d] of cases) {
+    assert.equal(d.beaconKey, null, `${name}: no key`);
+    assert.ok(d.beaconKeyDropped, `${name}: CONTROL: it IS a counted drop`);
+    assert.equal(d.beaconKeySigner, null, `${name}: no signer`);
+  }
+  const ok = await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: G(5) }), { knownBeacon: { publicKey: KEY_A, keyGeneration: G(5) } });
+  assert.ok(ok.beaconKey && ok.beaconKeySigner, 'CONTROL: the same key at the same generation, kept, DOES carry its signer');
+});

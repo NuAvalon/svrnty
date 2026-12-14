@@ -63,7 +63,7 @@ async function nodeIdentity(name: string) {
     },
   });
   const signed = async (beacon?: { key: string; gen: number }, displayName?: string) => JSON.stringify(await signIdentityCard(card(beacon, displayName) as unknown as IdentityCard, privateKey, pass));
-  return { signed };
+  return { signed, fingerprint };
 }
 async function pasteCard(page: Page, pkg: string, expectText: RegExp, forbid?: RegExp) {
   await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
@@ -75,14 +75,14 @@ async function pasteCard(page: Page, pkg: string, expectText: RegExp, forbid?: R
   if (forbid) await expect(page.locator('[role="dialog"] [role="alert"]')).not.toContainText(forbid);
   await page.keyboard.press('Escape');
 }
-async function storedBeacon(page: Page, who: RegExp, testInfo: TestInfo, tag: string): Promise<{ key?: string; gen?: number }> {
+async function storedBeacon(page: Page, who: RegExp, testInfo: TestInfo, tag: string): Promise<{ key?: string; gen?: number; signer?: string }> {
   const dest = testInfo.outputPath(`${tag}.svrnty`);
   await exportVault(page, dest);
   const { contents } = await unpackVault(readFileSync(dest).buffer.slice(0) as ArrayBuffer, EXPORT_PW);
   const contacts = ((contents as unknown as { trustGraph: { contacts: Array<Record<string, unknown>> } }).trustGraph.contacts) ?? [];
   const c = contacts.find((x) => who.test(String(x.name)));
   expect(c, `control: the contact ${who} is in the export`).toBeTruthy();
-  return { key: c!.beacon_public_key as string | undefined, gen: c!.beacon_key_generation as number | undefined };
+  return { key: c!.beacon_public_key as string | undefined, gen: c!.beacon_key_generation as number | undefined, signer: c!.beacon_key_signer as string | undefined };
 }
 
 // The sentence for a same-generation DIFFERENT key: it names the EXISTING contact (from the person's own book), never the name the card carries.
@@ -99,20 +99,20 @@ test('BEACON KEY: a legacy card stores none; the same identity with one BACK-FIL
   await pasteCard(A, await zed.signed(), /added successfully|added/i);
   expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e0'), 'control: a legacy card (no beacon key) stores none').toEqual({ key: undefined, gen: undefined });
   await pasteCard(A, await zed.signed({ key: KEY_A, gen: G(3) }), /key material is now stored|updated/i);
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e1'), 'the same identity with a beacon key back-fills it, with its generation').toEqual({ key: KEY_A, gen: G(3) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e1'), 'the same identity with a beacon key back-fills it, with its generation').toEqual({ key: KEY_A, gen: G(3), signer: zed.fingerprint });
   await pasteCard(A, await zed.signed({ key: KEY_A, gen: G(3) }), /already have/i);
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e2'), 'the same key again changes nothing').toEqual({ key: KEY_A, gen: G(3) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e2'), 'the same key again changes nothing').toEqual({ key: KEY_A, gen: G(3), signer: zed.fingerprint });
   await pasteCard(A, await zed.signed({ key: KEY_B, gen: G(3) }, 'Someone Else'), CONFLICT, /Someone Else/);
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e3'), 'a different key at the same generation leaves the held key alone').toEqual({ key: KEY_A, gen: G(3) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e3'), 'a different key at the same generation leaves the held key alone').toEqual({ key: KEY_A, gen: G(3), signer: zed.fingerprint });
   // A newer SIGNED card (the card carries another display name on purpose): the held key is REPLACED, release-first, and the line names the BOOK's contact, never the card's name.
   // The pair was never confirmed (nothing writes the confirmed set in production yet), so only the first sentence appears, not "unconfirmed again".
   await pasteCard(A, await zed.signed({ key: KEY_B, gen: G(4) }, 'Someone Else'), /A newer signed card from Zedcontact has changed the security details saved here for them\./, /Someone Else|unconfirmed/);
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e4'), 'a valid HIGHER generation replaces the held key and its generation').toEqual({ key: KEY_B, gen: G(4) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e4'), 'a valid HIGHER generation replaces the held key and its generation').toEqual({ key: KEY_B, gen: G(4), signer: zed.fingerprint });
   await pasteCard(A, await zed.signed({ key: KEY_A, gen: G(3) }), /already have/i);
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e4b'), 'CONTROL: an OLDER generation afterwards is a rollback: kept as it is, nothing replaced back').toEqual({ key: KEY_B, gen: G(4) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'e4b'), 'CONTROL: an OLDER generation afterwards is a rollback: kept as it is, nothing replaced back').toEqual({ key: KEY_B, gen: G(4), signer: zed.fingerprint });
   const yan = await nodeIdentity('Yancontact');
   await pasteCard(A, await yan.signed({ key: KEY_B, gen: G(2) }), /added successfully|added/i);
-  expect(await storedBeacon(A, /yancontact/i, testInfo, 'e5'), 'a NEW contact gets the key and its generation at add').toEqual({ key: KEY_B, gen: G(2) });
+  expect(await storedBeacon(A, /yancontact/i, testInfo, 'e5'), 'a NEW contact gets the key and its generation at add').toEqual({ key: KEY_B, gen: G(2), signer: yan.fingerprint });
   await ctx.close();
 });
 
@@ -196,11 +196,11 @@ test('NO SOURCE CONFIRMS A PAIR (runtime): a held contact + a MATCHING card thro
   await pasteCard(A, await zed.signed(), /added successfully|added/i);                                 // Zed is now a HELD contact with no beacon key
   // 1. the real ceremony, existing-contact branch, a card carrying the key: it back-fills (the ceremony's key branch, in a browser for the first time)
   await joinExisting(A, await craftLink(A, await zed.signed({ key: KEY_A, gen: G(3) })));
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'r1'), 'the ceremony back-fills the key').toEqual({ key: KEY_A, gen: G(3) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'r1'), 'the ceremony back-fills the key').toEqual({ key: KEY_A, gen: G(3), signer: zed.fingerprint });
   // 2. a MATCHING card (same key, same generation) through the ceremony and through the paste import: the case that would confirm if any source could
   await joinExisting(A, await craftLink(A, await zed.signed({ key: KEY_A, gen: G(3) })));
   await pasteCard(A, await zed.signed({ key: KEY_A, gen: G(3) }), /already have/i);
-  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'r2'), 'a matching card changes nothing').toEqual({ key: KEY_A, gen: G(3) });
+  expect(await storedBeacon(A, /zedcontact/i, testInfo, 'r2'), 'a matching card changes nothing').toEqual({ key: KEY_A, gen: G(3), signer: zed.fingerprint });
   // 3. the empty set: NO confirmed row exists, and the reader is not simply broken (CONTROL: the settings store is readable and holds other rows)
   const keys = await settingsKeys(A);
   expect(keys.length, 'CONTROL: the settings store is readable and not empty').toBeGreaterThan(0);
