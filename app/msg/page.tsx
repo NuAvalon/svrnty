@@ -9,12 +9,14 @@ import {
   getActiveFingerprint,
   hasEncryptedKeys,
   initSessionKey,
+  readKeyRecordForm,
   isSessionUnlocked,
   listIdentities,
   loadIdentity,
   loadKey,
   lockSession,
 } from '@/lib/identity/client-store';
+import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { initNotesStore, isNotesStoreUnlocked, lockNotesStore } from '@/lib/messaging';
 import { NotesInbox } from '@/components/notes/NotesInbox';
 import { NOTES_COPY } from '@/components/notes/notes-copy';
@@ -78,10 +80,10 @@ export default function NotesPage() {
       await initNotesStore(passphrase, fingerprint); // owner-scope: per-identity notes DB (P1#1)
       setPassphrase('');
       setGate('ready');
-    } catch {
+    } catch (e) {
       lockSession();
       lockNotesStore();
-      setUnlockError('Unlock failed — check passphrase.');
+      setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(fingerprint)), 'Unlock failed — check passphrase.'));
     }
   };
 

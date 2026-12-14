@@ -37,9 +37,12 @@ import {
   updateContact,
   getContactByFingerprint,
   storeHeldShard,
+  HeldShardLocked,
+  HeldShardHolderNotOpen,
   SHARD_CUSTODY_TYPE,
   isSessionUnlocked,
   initSessionKey,
+  readKeyRecordForm,
   lockSession,
   enqueueGateArrival,
   getGateArrival,
@@ -55,14 +58,17 @@ import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
 import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
-import { joinerFailureMessage } from './joiner-ceremony-copy';
+import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
+import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
+import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
 // one ceremony.
@@ -182,6 +188,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [shardFrom, setShardFrom] = useState<string>('Someone');
   const [shardState, setShardState] = useState<'idle' | 'accepting' | 'accepted' | 'exists'>('idle');
   const [shardMsg, setShardMsg] = useState<string>('');
+  // The piece is kept sealed under the session key, so keeping it needs the OPEN identity's passphrase. The prompt stays until an unlock keeps it (no dismiss control);
+  // while it is open, the heading with the giver's name is hidden (ledger row 375 v4) and 375b sits under the prompt.
+  const [shardNeedsUnlock, setShardNeedsUnlock] = useState(false);
 
   const startedRef = useRef(false);
 
@@ -284,7 +293,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
           knownBeacon: knownBeaconOf(existing),
         });
-        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon);
+        const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
+        const rowKeys = rowKeysOf(existing); // the keys that id came from: the writes below refuse a row whose keys are not these
+        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
         if (beaconIntake.verdict === 'loud') {
           // The same generation with a DIFFERENT beacon key is loud and changes nothing; the sentence carries no key and no generation.
           setError(beaconKeyConflictMessage(existing.name));
@@ -296,9 +307,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           setError(authorityPinConflictMessage(existing.name));
           return;
         }
-        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill') {
+        if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+          // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+          await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
+        }
+        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment)) {
           await updateContact(existing.id, {
-            ...beaconIntake.fields,
             ...(peer.pq
               ? { pq_kem_public_key: peer.pq.pq_kem_public_key, pq_sig_public_key: peer.pq.pq_sig_public_key }
               : {}),
@@ -306,11 +320,15 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
             ...(peer.authorityPin && !existing.next_authority_commitment ? { next_authority_commitment: peer.authorityPin } : {}),
           });
         }
+        if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
+          // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).
+          await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys });
+        }
         if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
           // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature; `existing` was looked up by the card's verified
           // fingerprint). The new key is NEVER written by the back-fill above: `fields` is empty for a replace. It goes through the one release-first function.
           // The words name the BOOK's contact (existing.name), never the name the card carries.
-          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: beaconIntake.replace }), existing.name));
+          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: { ...beaconIntake.replace, rowKeys } }), existing.name));
         }
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
@@ -371,16 +389,19 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
       setNeedsUnlock(false);
       setUnlockPass('');
       await addToGate(); // now unlocked → adds to the gate + signs & deposits the joiner-response + advances
-    } catch {
+    } catch (e) {
       lockSession(); // clear the bad session key so the gate stays honest
-      setUnlockError('That passphrase didn’t unlock your identity. Please try again.');
+      setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(ownerFp)), 'That passphrase didn’t unlock your identity. Please try again.'));
     } finally {
       setUnlockBusy(false);
     }
   }, [ownerFp, unlockPass, unlockBusy, addToGate]);
 
   // --- Shard ("the tear") accept ---
-  const acceptShard = useCallback(async () => {
+  // The piece is kept SEALED under the session key, for the identity that is OPEN (ownerFp). The store refuses, writing nothing, when the device is locked
+  // (HeldShardLocked) or when the session does not open that identity (HeldShardHolderNotOpen). Both refusals bring the passphrase prompt back; they are never
+  // shown as "couldn't be saved". Only after a TYPED passphrase does a refusal say why: another identity's passphrase (375c) or a wrong one (the peer branch's line).
+  const keepShard = useCallback(async (afterTypedUnlock: boolean): Promise<void> => {
     if (!ownerFp) return;
     const raw = (window as any).__svrnty_shard;
     if (!raw || !raw.shard) {
@@ -396,16 +417,61 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         threshold: raw.threshold || raw.shard.threshold || 0,
         total: raw.total || 0,
       } as any);
+      setShardNeedsUnlock(false);
       setShardMsg(
         `You are now holding a piece of ${raw.from?.name || 'their'} recovery. Keep it safe — any few keepers together can help them restore.`,
       );
       setShardState('accepted');
       try { delete (window as any).__svrnty_shard; } catch { /* ignore */ }
     } catch (err: any) {
-      setShardMsg(joinerFailureMessage(err, 'keepPiece'));
       setShardState('idle');
+      if (err instanceof HeldShardLocked || err instanceof HeldShardHolderNotOpen) {
+        // Nothing was written. Back to the prompt (375a + 375b). After a typed passphrase, lock again so the screen stays honest, and say which refusal it was.
+        if (afterTypedUnlock && err instanceof HeldShardHolderNotOpen) {
+          lockSession();
+          setUnlockError(err.anyOpen ? SHARD_KEEP_COPY.otherIdentity : 'That passphrase didn’t unlock your identity. Please try again.');
+        }
+        setShardNeedsUnlock(true);
+        return;
+      }
+      // The open identity is unlocked and the store failed: the prompt closes, and the retry is real (375b would be false here: they did unlock).
+      setShardNeedsUnlock(false);
+      setShardMsg(joinerFailureMessage(err, 'keepPiece'));
     }
   }, [ownerFp]);
+
+  const acceptShard = useCallback(async () => {
+    if (!ownerFp) return;
+    if (!isSessionUnlocked()) {
+      // Locked: ask for the passphrase first. Nothing is written until a store succeeds.
+      setShardNeedsUnlock(true);
+      return;
+    }
+    await keepShard(false);
+  }, [ownerFp, keepShard]);
+
+  // The passphrase typed in the shard prompt. initSessionKey checks nothing by itself, so the STORE decides: it keeps the piece only if this session opens the
+  // open identity. KeyEpochUnreadable (the device's epoch row) is refused here, with its own neutral line.
+  const submitShardKeepUnlock = useCallback(async () => {
+    if (!ownerFp || !unlockPass || unlockBusy) return;
+    setUnlockBusy(true);
+    setUnlockError(null);
+    try {
+      try {
+        await initSessionKey(unlockPass);
+      } catch (e) {
+        lockSession();
+        // A wrong passphrase never throws here (it reaches the store and comes back as HeldShardHolderNotOpen). What throws is the device's epoch row (its own
+        // neutral line) or a fault, where "couldn't be saved, try again" is true (no piece was written, and the piece is still in the page) and the wrong line would not be.
+        setUnlockError(unlockFailureLine(e, JOINER_FAILURE_MESSAGES.keepPiece));
+        return;
+      }
+      setUnlockPass('');
+      await keepShard(true);
+    } finally {
+      setUnlockBusy(false);
+    }
+  }, [ownerFp, unlockPass, unlockBusy, keepShard]);
 
   // ============================ NO IDENTITY — open your vault first ============================
   if (noIdentity) {
@@ -427,7 +493,32 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     return (
       <Shell>
         <Badge tone="gold" label="A piece entrusted to you" />
-        {shardState !== 'accepted' ? (
+        {shardState !== 'accepted' && shardNeedsUnlock ? (
+          // Ledger row 375 v4: while the prompt shows, no heading or sub line (no name on this screen); 375b under the prompt until an unlock keeps the piece.
+          <div style={{ marginTop: 18 }}>
+            <p style={{ ...subStyle, marginBottom: 12 }}>{SHARD_KEEP_COPY.prompt}</p>
+            <input
+              type="password"
+              value={unlockPass}
+              onChange={(e) => setUnlockPass(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void submitShardKeepUnlock(); }}
+              placeholder="Your passphrase"
+              autoFocus
+              style={unlockInputStyle}
+            />
+            <button
+              style={{ ...primaryBtnStyle, opacity: !unlockPass || unlockBusy ? 0.5 : 1 }}
+              disabled={!unlockPass || unlockBusy}
+              onClick={() => void submitShardKeepUnlock()}
+            >
+              {unlockBusy ? 'Unlocking…' : 'Unlock →'}
+            </button>
+            {unlockError && (
+              <p style={{ color: C.err, fontSize: 12, marginTop: 8 }}>{unlockError}</p>
+            )}
+            <p style={{ color: C.faint, fontSize: 12, marginTop: 8 }}>{SHARD_KEEP_COPY.notKeptYet}</p>
+          </div>
+        ) : shardState !== 'accepted' ? (
           <>
             <h2 style={headingStyle}>{shardFrom} tore off a piece</h2>
             <p style={subStyle}>

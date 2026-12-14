@@ -40,6 +40,7 @@ import {
   getContact,
   hasEncryptedKeys,
   initSessionKey,
+  readKeyRecordForm,
   isSessionUnlocked,
   loadKey,
   lockSession,
@@ -50,6 +51,8 @@ import {
   storeIdentity,
   loadGateArrivals,
 } from '@/lib/identity/client-store';
+import { INCORRECT_PASSPHRASE_COPY } from '@/lib/identity/key-epoch-copy';
+import { classifyUnlockFailure, missingKeyLine, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
@@ -201,9 +204,9 @@ export default function Home() {
       // User unlock passphrase derives the session key — it is NOT the PGP key passphrase.
       await initSessionKey(passphrase);
       await finishUnlockFromSession();
-    } catch {
+    } catch (e) {
       lockSession();
-      setUnlockError('Incorrect passphrase');
+      setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(lockedIdentity.fingerprint)), INCORRECT_PASSPHRASE_COPY));
     } finally {
       setUnlocking(false);
     }
@@ -259,7 +262,7 @@ export default function Home() {
     const key = await loadKey(lockedIdentity.fingerprint);
     if (!key) {
       lockSession();
-      setUnlockError('Could not decrypt keys — wrong passphrase?');
+      setUnlockError(await missingKeyLine(() => readKeyRecordForm(lockedIdentity.fingerprint), 'Could not decrypt keys — wrong passphrase?'));
       return;
     }
     const id = await loadIdentity(lockedIdentity.fingerprint);

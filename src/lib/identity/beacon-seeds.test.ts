@@ -111,7 +111,7 @@ test('BS11 [static] setBeaconSeedsUnsafeForTest throws when locked and encrypts 
   const s = store();
   const set = s.slice(s.indexOf('export async function setBeaconSeedsUnsafeForTest'), s.indexOf('export async function listIdentities'));
   assert.match(set, /if \(!_sessionKey\) throw new Error\(/);
-  const encAt = set.indexOf('encryptContactRecord(_sessionKey, BEACON_SEEDS_RECORD_ID');
+  const encAt = set.indexOf('encryptContactRecord(snap.key, BEACON_SEEDS_RECORD_ID');
   const putAt = set.indexOf("txPut('settings'");
   assert.ok(encAt > -1 && putAt > encAt, 'encrypt, then put');
   assert.ok(!/txPut\('settings', \{ key: beaconSeedsSettingKey\(ownerFingerprint\), value: map/.test(s), 'the plain map is never the stored value');
