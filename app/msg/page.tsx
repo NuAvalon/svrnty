@@ -15,6 +15,7 @@ import {
   loadKey,
   lockSession,
 } from '@/lib/identity/client-store';
+import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { initNotesStore, isNotesStoreUnlocked, lockNotesStore } from '@/lib/messaging';
 import { NotesInbox } from '@/components/notes/NotesInbox';
 import { NOTES_COPY } from '@/components/notes/notes-copy';
@@ -78,10 +79,10 @@ export default function NotesPage() {
       await initNotesStore(passphrase, fingerprint); // owner-scope: per-identity notes DB (P1#1)
       setPassphrase('');
       setGate('ready');
-    } catch {
+    } catch (e) {
       lockSession();
       lockNotesStore();
-      setUnlockError('Unlock failed — check passphrase.');
+      setUnlockError(unlockFailureLine(e, 'Unlock failed — check passphrase.'));
     }
   };
 

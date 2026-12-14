@@ -467,3 +467,108 @@ test('T6/S21 a contact restored into a migrated owner is written under the owner
   await store.initSessionKey(PASS);
   assert.deepEqual(await setting(store.indexV2MarkerKey(A)), marker);
 });
+
+// ── TH: a migration plan is judged by the session it was sealed in ─────────────────────────────────────────────────────────────
+// The plan seals the owner's beacon rows under ONE snapshot and compares that snapshot's epoch with the rest in its one transaction. A one-shot gate on crypto.subtle.encrypt holds the
+// plan inside its first seal; the session then changes under it and the gate opens. The commit must refuse: the owner stays on the shared key, with its marker absent.
+type PlanGate = { reached: Promise<void>; release: () => void };
+let planGate: { reach: () => void; released: Promise<void> } | null = null;
+const planSubtle = crypto.subtle as unknown as { encrypt: (...a: unknown[]) => Promise<unknown> };
+const planRealEncrypt = planSubtle.encrypt.bind(crypto.subtle);
+planSubtle.encrypt = async (...args: unknown[]) => {
+  const g = planGate;
+  if (g) { planGate = null; g.reach(); await g.released; }
+  return planRealEncrypt(...args);
+};
+function armPlanGate(): PlanGate {
+  let reach!: () => void; let release!: () => void;
+  const reached = new Promise<void>((r) => { reach = r; });
+  const released = new Promise<void>((r) => { release = r; });
+  planGate = { reach, released };
+  return { reached, release };
+}
+async function heldMigration(o: string, between: () => Promise<void>): Promise<Awaited<ReturnType<typeof store.migrateIndexKeysForOwner>>> {
+  const g = armPlanGate();
+  const done = migrate(o);
+  const first = await Promise.race([g.reached.then(() => 'sealing' as const), done.then(() => 'finished' as const)]);
+  if (first === 'finished') { planGate = null; throw new Error('the migration finished without reaching a seal: the gate proved nothing'); }
+  try { await between(); } finally { g.release(); }
+  return done;
+}
+async function deleteRawRow(storeName: string, key: string): Promise<void> {
+  const d = await db();
+  await new Promise<void>((res, rej) => { const t = d.transaction(storeName, 'readwrite'); t.objectStore(storeName).delete(key); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  d.close();
+}
+async function ownerWithABlockedContact(tag: string) {
+  await fresh();
+  const A = owner();
+  const C = await keyset(tag);
+  await add(A, C);
+  await block(A, C.fingerprint); // a latch under the OLD pair id: the plan must re-seal it under the owner's own
+  return { A, C };
+}
+
+test('TH0 CONTROL: a migration held inside its seal, with the session untouched, migrates', { timeout: 120_000 }, async () => {
+  const { A } = await ownerWithABlockedContact('th0');
+  const out = await heldMigration(A, async () => {});
+  assert.equal(out.outcome, 'migrated', `the plan lands when nothing changed under it: ${JSON.stringify(out)}`);
+  assert.ok(await setting(store.indexV2MarkerKey(A)), 'the marker is written');
+});
+
+test('TH1 a migration planned under one epoch is NOT committed once the device epoch has moved: the owner stays on the shared key', { timeout: 120_000 }, async () => {
+  const { A } = await ownerWithABlockedContact('th1');
+  const beforeKeys = await beaconKeys(A);
+  try {
+    const out = await heldMigration(A, async () => { await putRaw('settings', { key: 'key_epoch', value: 2 }); });
+    assert.notEqual(out.outcome, 'migrated', `the plan must not land: ${JSON.stringify(out)}`);
+    assert.equal(await setting(store.indexV2MarkerKey(A)), undefined, 'no marker');
+    assert.deepEqual(await beaconKeys(A), beforeKeys, 'the beacon rows are exactly as they were');
+  } finally { await deleteRawRow('settings', 'key_epoch'); }
+});
+
+test('TH2 a migration planned in one session is NOT committed once the session was locked: the owner stays on the shared key', { timeout: 120_000 }, async () => {
+  const { A } = await ownerWithABlockedContact('th2');
+  const beforeKeys = await beaconKeys(A);
+  const out = await heldMigration(A, async () => { store.lockSession(); });
+  assert.notEqual(out.outcome, 'migrated', `the plan must not land: ${JSON.stringify(out)}`);
+  assert.equal(await setting(store.indexV2MarkerKey(A)), undefined, 'no marker');
+  assert.deepEqual(await beaconKeys(A), beforeKeys, 'the beacon rows are exactly as they were');
+});
+
+// ── W4: a lock that lands INSIDE the migration's one transaction (after the early liveness check, before the compare callback that issues the writes) ──────────────────
+// The hook counts key_epoch fetches inside readwrite transactions and, armed, locks the session on the Nth; a control run counts them so the armed run fires on the last.
+let migWindowSeen = 0;
+let migWindowFireAt = -1;
+const migStoreProto = (globalThis as unknown as { IDBObjectStore: { prototype: { get: (...a: unknown[]) => unknown } } }).IDBObjectStore.prototype;
+const migRealGet = migStoreProto.get;
+migStoreProto.get = function (this: { transaction?: { mode?: string } }, ...args: unknown[]) {
+  const req = migRealGet.apply(this, args);
+  if (args[0] === 'key_epoch' && this.transaction?.mode === 'readwrite') { migWindowSeen += 1; if (migWindowSeen === migWindowFireAt) store.lockSession(); }
+  return req;
+};
+
+test('W4 CONTROL [commitIndexMigration]: with the hook counting and never firing, the migration lands and its commit fetches key_epoch inside its transaction', { timeout: 120_000 }, async () => {
+  const { A } = await ownerWithABlockedContact('w4c');
+  migWindowSeen = 0; migWindowFireAt = -1;
+  const out = await migrate(A);
+  assert.equal(out.outcome, 'migrated', JSON.stringify(out));
+  assert.ok(migWindowSeen >= 1, 'the commit fetched key_epoch inside a readwrite transaction');
+  assert.ok(await setting(store.indexV2MarkerKey(A)), 'the marker is written');
+});
+
+test('W4 [commitIndexMigration]: a lock that lands INSIDE the migration transaction means it is NOT committed: the owner stays on the shared key and the session is locked', { timeout: 120_000 }, async () => {
+  const c = await ownerWithABlockedContact('w4a');
+  migWindowSeen = 0; migWindowFireAt = -1;
+  await migrate(c.A);
+  const last = migWindowSeen;
+  const { A } = await ownerWithABlockedContact('w4b');
+  const beforeKeys = await beaconKeys(A);
+  migWindowSeen = 0; migWindowFireAt = last;
+  const out = await migrate(A);
+  migWindowFireAt = -1;
+  assert.equal(store.isSessionUnlocked(), false, 'the lock fired');
+  assert.notEqual(out.outcome, 'migrated', `the plan must not land: ${JSON.stringify(out)}`);
+  assert.equal(await setting(store.indexV2MarkerKey(A)), undefined, 'no marker');
+  assert.deepEqual(await beaconKeys(A), beforeKeys, 'the beacon rows are exactly as they were');
+});

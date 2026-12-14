@@ -283,6 +283,6 @@ test('the reset compares the exact unreadable row and writes the marker in the s
   const a = src.indexOf('export async function resetTrustLineTables(');
   const body = src.slice(a, src.indexOf('\n}\n', a));
   assert.match(body, /if \(!_sessionKey\) return 'locked';/);
-  assert.match(body, /\[\{ store: 'settings', key, expected: row as StoredRow \}, \{ store: 'settings', key: trustLineResetsSettingKey\(ownerFingerprint\), expected: marker\.row as StoredRow \}\]/);
+  assert.match(body, /\[\{ store: 'settings', key, expected: row as StoredRow \}, \{ store: 'settings', key: trustLineResetsSettingKey\(ownerFingerprint\), expected: marker\.row as StoredRow \}, epochExpectOf\(snap\)\]/);
   assert.match(body, /\[\{ store: 'settings', delete: key \}, \{ store: 'settings', value: \{ key: trustLineResetsSettingKey\(ownerFingerprint\), value: \{ resets \} \} \}\]/);
 });

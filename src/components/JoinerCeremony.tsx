@@ -63,6 +63,7 @@ import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage } from './joiner-ceremony-copy';
+import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
 // one ceremony.
@@ -371,9 +372,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
       setNeedsUnlock(false);
       setUnlockPass('');
       await addToGate(); // now unlocked → adds to the gate + signs & deposits the joiner-response + advances
-    } catch {
+    } catch (e) {
       lockSession(); // clear the bad session key so the gate stays honest
-      setUnlockError('That passphrase didn’t unlock your identity. Please try again.');
+      setUnlockError(unlockFailureLine(e, 'That passphrase didn’t unlock your identity. Please try again.'));
     } finally {
       setUnlockBusy(false);
     }

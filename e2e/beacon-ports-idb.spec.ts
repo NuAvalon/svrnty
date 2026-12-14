@@ -165,8 +165,11 @@ test('damaged, moved, locked and wrong-passphrase rows THROW on the store and re
     w.__h.lockSession(); await w.__h.initSessionKey('pw');
     out.backWho = (await a.store.get('pair-1'))?.rows?.[0]?.who; out.backVersion = (await a.store.get('pair-1'))?.version;
     out.backLatch = await a.latch.kindOf('pair-9', 'local');
-    // 7. the latch can be cleared, and that sticks
-    await a.latch.clearLatched('pair-9', 'local'); out.cleared = await a.latch.kindOf('pair-9');
+    // 7. ports built BEFORE the lock cannot write after it: their snapshot died with that session (refused as locked, and nothing changed); ports built in this session can, and that sticks
+    out.staleClear = await a.latch.clearLatched('pair-9', 'local').then(() => 'wrote', (e: Error) => e.message);
+    const fresh = w.__h.createBeaconPorts('alice');
+    out.afterStale = await fresh.latch.kindOf('pair-9', 'local');
+    await fresh.latch.clearLatched('pair-9', 'local'); out.cleared = await fresh.latch.kindOf('pair-9');
     return out;
   }, REC);
   expect(r.latchSet).toBe('removed');
@@ -184,6 +187,8 @@ test('damaged, moved, locked and wrong-passphrase rows THROW on the store and re
   expect(r.backWho).toBe('a');
   expect(r.backVersion).toBe(1);
   expect(r.backLatch).toBe('removed');
+  expect(r.staleClear).toMatch(/Session locked/); // the OLD ports are refused for the right reason
+  expect(r.afterStale).toBe('removed');            // and the refused write left the latch exactly as it was
   expect(r.cleared).toBeNull();
 });
 

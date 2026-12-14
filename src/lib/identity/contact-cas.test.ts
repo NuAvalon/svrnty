@@ -288,7 +288,7 @@ test('GUARD: addContact and removeContact write the record and the manifest only
   for (const name of ['addContactChecked', 'removeContact']) {
     const body = fn(name);
     assert.match(body, /casRetry\(/, `${name} retries a lost comparison`);
-    assert.match(body, /commitIfUnchanged\(/, `${name} commits through the compare-and-put transaction`);
+    assert.match(body, /sealedCommit\(/, `${name} commits through the compare-and-put transaction (sealedCommit: commitIfUnchanged plus the device key epoch)`);
     assert.match(body, /expected: manifestBefore/, `${name} compares the manifest it read first`);
     assert.doesNotMatch(body, /txPutMany\(/, `${name} no longer writes the book with an unconditional transaction`);
   }

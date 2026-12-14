@@ -66,3 +66,28 @@ test('SF4 a blocked database upgrade shows THE one sentence at both sites, is no
     assert.equal(frontendFailureMessage(new Error('svrnty database is upgrading — close other svrnty tabs and reload'), 'createIdentity'), FRONTEND_FAILURE_MESSAGES.createIdentity);
   } finally { console.error = real; }
 });
+
+// ── an unusable device key_epoch row: creating an identity is refused before anything is written, and the screen says so (not "reload", which cannot help) ──
+const CREATE_UNUSABLE_LINE = 'svrnty can\'t create an identity on this device because some of its stored data isn\'t in a form it can use. This isn\'t about the passphrase you chose, and nothing was changed.';
+const typedRefusal = () => Object.assign(new Error('internal text that must never be shown'), { code: 'key-epoch-unreadable' });
+
+test('SF5 the typed refusal shows the create-specific sentence at the create site only; every other failure, and the other site, keep their own sentence', () => {
+  const calls: unknown[][] = [];
+  const real = console.error; console.error = (...a: unknown[]) => { calls.push(a); };
+  try {
+    assert.equal(frontendFailureMessage(typedRefusal(), 'createIdentity'), CREATE_UNUSABLE_LINE, 'the typed refusal at the create site');
+    assert.equal(calls.length, 0, 'an expected stop is not logged as an unknown failure (the store already logged the refusal once)');
+    assert.equal(frontendFailureMessage(typedRefusal(), 'sendUpdate'), FRONTEND_FAILURE_MESSAGES.sendUpdate, 'NEG: at the send site it is just a failure');
+    assert.equal(frontendFailureMessage(new TypeError(HOSTILE), 'createIdentity'), FRONTEND_FAILURE_MESSAGES.createIdentity, 'NEG: any other create failure keeps its sentence');
+    assert.equal(frontendFailureMessage(Object.assign(new Error('x'), { code: 'key-epoch-moved' }), 'createIdentity'), FRONTEND_FAILURE_MESSAGES.createIdentity, 'NEG: another typed error is not this one');
+    assert.ok(!CREATE_UNUSABLE_LINE.includes('Reload') && !CREATE_UNUSABLE_LINE.toLowerCase().includes('try again'), 'no advice that cannot help');
+  } finally { console.error = real; }
+});
+
+test('SF6 pin: the create-specific sentence is exported from the one copy module for this refusal, byte for byte, and is not one of the two site sentences', () => {
+  const copy = code('../lib/identity/key-epoch-copy.ts');
+  assert.ok(copy.includes(`export const KEY_EPOCH_UNREADABLE_CREATE_COPY =\n  "${CREATE_UNUSABLE_LINE}";`) || copy.includes(`"${CREATE_UNUSABLE_LINE}"`), 'the exported constant holds the sentence byte for byte');
+  const m = code('soverentity-frontend-copy.ts');
+  assert.match(m, /site === 'createIdentity' && isKeyEpochUnreadable\(err\)/, 'only the create site, only the typed refusal');
+  assert.ok(!(Object.values(FRONTEND_FAILURE_MESSAGES) as string[]).includes(CREATE_UNUSABLE_LINE), 'it is not one of the two site sentences');
+});
