@@ -60,7 +60,8 @@ import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
@@ -301,7 +302,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
           knownBeacon: knownBeaconOf(existing),
         });
-        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon);
+        const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
+        const rowKeys = rowKeysOf(existing); // the keys that id came from: the writes below refuse a row whose keys are not these
+        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
         if (beaconIntake.verdict === 'loud') {
           // The same generation with a DIFFERENT beacon key is loud and changes nothing; the sentence carries no key and no generation.
           setError(beaconKeyConflictMessage(existing.name));
@@ -313,9 +316,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           setError(authorityPinConflictMessage(existing.name));
           return;
         }
-        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill') {
+        if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+          // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+          await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
+        }
+        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment)) {
           await updateContact(existing.id, {
-            ...beaconIntake.fields,
             ...(peer.pq
               ? { pq_kem_public_key: peer.pq.pq_kem_public_key, pq_sig_public_key: peer.pq.pq_sig_public_key }
               : {}),
@@ -323,11 +329,15 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
             ...(peer.authorityPin && !existing.next_authority_commitment ? { next_authority_commitment: peer.authorityPin } : {}),
           });
         }
+        if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
+          // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).
+          await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys });
+        }
         if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
           // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature; `existing` was looked up by the card's verified
           // fingerprint). The new key is NEVER written by the back-fill above: `fields` is empty for a replace. It goes through the one release-first function.
           // The words name the BOOK's contact (existing.name), never the name the card carries.
-          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: beaconIntake.replace }), existing.name));
+          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: { ...beaconIntake.replace, rowKeys } }), existing.name));
         }
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.

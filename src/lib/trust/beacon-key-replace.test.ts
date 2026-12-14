@@ -131,7 +131,7 @@ test('KR9 NO NETWORK, NO SWITCH, NO CLIENT: the module imports only the queue, t
   const src = readFileSync(join(process.cwd(), 'src/lib/trust/beacon-key-replace.ts'), 'utf8').replace(/\/\/[^\n]*/g, '');
   assert.doesNotMatch(src, /\bfetch\b|isBeaconWireLive|claim-gates|createBeaconClient|createBeaconWire/);
   const imports = [...src.matchAll(/^import\s+(type\s+)?[^;]*from\s+'([^']+)'/gm)].map((m) => `${m[1] ? 'type ' : ''}${m[2]}`);
-  assert.deepEqual(imports.sort(), ['../crypto/beacon-pair-record', '../crypto/beacon-release-queue', 'type ../crypto/beacon-client'].sort());
+  assert.deepEqual(imports.sort(), ['../crypto/beacon-pair-record', '../crypto/beacon-release-queue', 'type ../crypto/beacon-client', 'type ./beacon-row-id'].sort());
   assert.doesNotMatch(src, /pendingWithdraws\s*=|\.put\(|unqueue|delete\s/, 'nothing here undoes the queue: it is never rolled back once the key write was attempted');
 });
 
