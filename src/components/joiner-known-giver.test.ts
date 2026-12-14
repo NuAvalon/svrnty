@@ -101,3 +101,9 @@ test('S5 the state decides the deposit by equality with "not-blocked" and nothin
   assert.notEqual(r.state, 'not-blocked');
   assert.ok(!r.log.includes('deposit'));
 });
+
+test('S6 an admission answer that is anything but the boolean true is "blocked", never "not-blocked" (fail closed on the answer too)', async () => {
+  for (const v of [1, 'yes', {}, [], null, undefined]) {
+    assert.equal(await giverBlockedState(readOk, async () => v as unknown as boolean, ROW), 'blocked', String(v));
+  }
+});
