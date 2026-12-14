@@ -255,11 +255,9 @@ test('PIN: addContact still turns a ConstraintError into the existing record (th
   assert.match(body, /if \(existing\) return existing;\s*\}\s*throw e;/);
 });
 
-test('PIN: txPutMany keeps the first error too (it rejects from tx.onerror on the first bubble today; this stops the overwrite form from being copied back)', () => {
+test('PIN: the unconditional multi-store writer (txPutMany) is gone, and commitIfUnchanged keeps the FIRST error (this stops the overwrite form from being copied back)', () => {
   const src = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('async function txPutMany('), src.indexOf('\n}\n', src.indexOf('async function txPutMany(')) + 3);
-  assert.match(body, /firstError = firstError \?\? req\.error;/);
-  assert.doesNotMatch(body, /firstError = req\.error;/);
+  assert.doesNotMatch(src, /function txPutMany\(/, 'every multi-store write is a compare-and-commit now (the manifest establish expects no row)');
   const commit = src.slice(src.indexOf('export function commitIfUnchanged('), src.indexOf('\nconst contactCasIO'));
   assert.equal((commit.match(/firstError = firstError \?\? req\.error;/g) ?? []).length, 2, 'both handlers in commitIfUnchanged');
   assert.doesNotMatch(commit, /firstError = req\.error;/);

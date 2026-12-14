@@ -43,6 +43,8 @@ import {
   isSessionUnlocked,
   initSessionKey,
   readKeyRecordForm,
+  deviceKeyState,
+  proveUnlockFor,
   lockSession,
   enqueueGateArrival,
   getGateArrival,
@@ -68,6 +70,8 @@ import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
+import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
+import { LEGACY_DEVICE_COPY } from '@/components/legacy-device-copy';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
 // one ceremony.
@@ -182,6 +186,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [unlockPass, setUnlockPass] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
+  // The open identity's key record is the old plaintext form and nothing of it is under a passphrase: no unlock here proves anything, so the set step comes first (377e).
+  const [legacyOnly, setLegacyOnly] = useState(false);
+  const [setStepOpen, setSetStepOpen] = useState(false);
 
   // Shard ("the tear") landing on this device.
   const [shardFrom, setShardFrom] = useState<string>('Someone');
@@ -210,6 +217,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           return;
         }
         setOwnerFp(fp);
+        // Read-only: whether this device can check a passphrase for the open identity at all. Any doubt reads as not legacy-only (the store refuses on its own).
+        void deviceKeyState(fp).then((st) => { if (!cancelled) setLegacyOnly(st === 'legacy-only'); }).catch(() => {});
 
         const decrypted = await resolveRelay(code, keyFragment);
         if (cancelled) return;
@@ -367,15 +376,17 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   }, [peer, ownerFp, code, adding]);
 
   // Unlock the identity to sign the mutual connection, then add to the gate + deposit. initSessionKey
-  // derives the key WITHOUT validating, so a wrong passphrase yields a key that can't decrypt — verify by a
-  // loadKey (which throws on a bad passphrase) and lock again on failure so isSessionUnlocked stays honest.
+  // derives the key WITHOUT validating, so the store's proveUnlockFor decides what proves the passphrase (a sealed key
+  // decrypts, or every sealed record of a mixed owner opens; a plaintext key alone proves nothing and sends to the set
+  // step), and the session is locked again on failure so isSessionUnlocked stays honest.
   const submitUnlock = useCallback(async () => {
     if (!ownerFp || !unlockPass || unlockBusy) return;
     setUnlockBusy(true);
     setUnlockError(null);
     try {
       await initSessionKey(unlockPass);
-      await loadKey(ownerFp); // throws on a wrong passphrase (can't decrypt the stored key)
+      // The store's one rule for what proves this passphrase (a plaintext key never does): sealed -> the key decrypts; mixed -> every sealed record opens.
+      if ((await proveUnlockFor(ownerFp)) === 'needs-set-step') { setUnlockPass(''); setLegacyOnly(true); return; }
       setNeedsUnlock(false);
       setUnlockPass('');
       await addToGate(); // now unlocked → adds to the gate + signs & deposits the joiner-response + advances
@@ -463,6 +474,25 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     }
   }, [ownerFp, unlockPass, unlockBusy, keepShard]);
 
+  // 377e: on a legacy-only device the passphrase prompt would prove nothing, so it is replaced by the line and the set step. onDone runs with the key sealed and the
+  // session open under the new passphrase, the open identity verified: the action that was waiting (add / keep) then runs as after an unlock.
+  const legacyGate = (onDone: () => void) => (
+    <div style={{ marginTop: 18 }} data-testid="joiner-legacy-gate">
+      {!setStepOpen ? (
+        <>
+          <p style={{ ...subStyle, marginBottom: 12 }}>{LEGACY_DEVICE_COPY.joinerNeedsPassphrase}</p>
+          <button style={primaryBtnStyle} onClick={() => setSetStepOpen(true)}>{LEGACY_DEVICE_COPY.openSetStep}</button>
+        </>
+      ) : (
+        <LegacyDeviceSetStep
+          fingerprint={ownerFp ?? ''}
+          onDone={(r) => { setLegacyOnly(false); setSetStepOpen(false); if (r.open) onDone(); /* else: the session is locked: the passphrase prompt shows (legacyOnly is off) */ }}
+          onRecheck={(notice) => { setLegacyOnly(false); setSetStepOpen(false); if (notice) setUnlockError(notice); }}
+        />
+      )}
+    </div>
+  );
+
   // ============================ NO IDENTITY — open your vault first ============================
   if (noIdentity) {
     return (
@@ -483,7 +513,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     return (
       <Shell>
         <Badge tone="gold" label="A piece entrusted to you" />
-        {shardState !== 'accepted' && shardNeedsUnlock ? (
+        {shardState !== 'accepted' && shardNeedsUnlock && legacyOnly && ownerFp ? (
+          legacyGate(() => { setShardNeedsUnlock(false); void keepShard(false); })
+        ) : shardState !== 'accepted' && shardNeedsUnlock ? (
           // Ledger row 375 v4: while the prompt shows, no heading or sub line (no name on this screen); 375b under the prompt until an unlock keeps the piece.
           <div style={{ marginTop: 18 }}>
             <p style={{ ...subStyle, marginBottom: 12 }}>{SHARD_KEEP_COPY.prompt}</p>
@@ -605,6 +637,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
                 {adding ? 'Adding…' : 'Add to my Gate →'}
               </button>
             </>
+          ) : legacyOnly && ownerFp ? (
+            legacyGate(() => { setNeedsUnlock(false); void addToGate(); })
           ) : (
             <div style={{ marginTop: 18 }}>
               {/* Anti-phishing: the secret is demanded BY and FOR the user's OWN vault (owner act) — never

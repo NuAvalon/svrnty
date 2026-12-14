@@ -404,7 +404,7 @@ test('P4 pin (one snapshot per operation, and no seal with the raw session key):
 test('P6 pin (a thrown write is not lost): every guarded primitive\'s abort handler rejects with the error its write threw, before the transaction\'s own error', () => {
   const s = code(STORE);
   const lines = s.split('\n').filter((l) => l.includes('state.moved') && l.includes('new KeyEpochMoved()'));
-  assert.equal(lines.length, 6, 'the six guarded primitives: put, put-if-absent, add, delete, put-many, range delete');
+  assert.equal(lines.length, 5, 'the five guarded primitives: put, put-if-absent, add, delete, range delete (put-many is gone: every multi-store write is a compare-and-commit)');
   assert.ok(lines.every((l) => l.includes('state.thrown ??')), 'each abort handler names state.thrown');
   assert.ok(/try \{ (?:assertLive\(opts\.snap\); )?write\(\); \} catch \(e\) \{ state\.thrown = e; tx\.abort\(\); \}/.test(functionsOf(s).get('guarded') ?? ''), 'guarded keeps the error its write (or its liveness check) threw and aborts');
 });
@@ -429,17 +429,19 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
   }
   const plainCommits = [...s.matchAll(/\bplainCommit\(/g)].filter((m) => !/function $/.test(s.slice(0, m.index))).map((m) => `plainCommit@${fnAt(m.index as number)}`);
   assert.deepEqual(plain.sort(), [
-    'txDelete:settings@migrateAndVerifyContactsOnUnlock', // the contact-integrity flag, cleared
+    'txDelete:settings@establishOrVerifyContactManifest', // the contact-integrity flag, cleared (the one per-owner manifest step)
     'txDelete:settings@readDeliveryDefaultMigrating',     // the delivery-restored flag, cleared
     'txPut:identities@storeIdentity',                     // the identities store
+    'txPut:settings@establishOrVerifyContactManifest',    // the contact-integrity flag
     'txPut:settings@initSessionKey',                      // the device salt, written before any key exists
     'txPut:settings@markDeliveryRestored',                // the delivery-restored flag
-    'txPut:settings@migrateAndVerifyContactsOnUnlock',    // the contact-integrity flag
     'txPut:settings@saveGateMap',                         // the grow-gate arrivals counter
     'txPut:settings@saveIssuedCodeMap',                   // the issued grow codes
     'txPut:settings@setActiveFingerprint',                // the active-identity pointer
   ], 'a { plain: true } write skips the epoch compare: a new one must be reviewed and added here on purpose');
-  assert.deepEqual(plainCommits, ['plainCommit@bumpIndexStallRow'], 'the index stall counter is the only plain compare-and-commit');
+  // sealLegacyDevice: the put-back of an unopenable seal writes the OLD PLAINTEXT key row (under no session key), so a lock or a switch that landed meanwhile must not
+  // stop it; its compare is the row the commit wrote + no manifest.
+  assert.deepEqual(plainCommits, ['plainCommit@sealLegacyDevice', 'plainCommit@bumpIndexStallRow'], 'the set step\'s put-back and the index stall counter are the only plain compare-and-commits');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {

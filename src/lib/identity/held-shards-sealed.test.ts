@@ -232,7 +232,10 @@ test('T7 pins: held_shards is named only by the schema, the keep, the reader and
   const heads = [...s.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index as number }));
   const fnAt = (pos: number) => heads.filter((h) => h.at <= pos).at(-1)?.name ?? '?';
   const where = [...new Set([...s.matchAll(/'held_shards'/g)].map((m) => fnAt(m.index as number)))].sort();
-  assert.deepEqual(where, ['healHeldShardsForHolder', 'openDB', 'readHeldShards', 'storeHeldShard']);
+  // heldPieceForms: the legacy-device classifier's READ of a holder's pieces (their form only, never a field of a piece).
+  assert.deepEqual(where, ['healHeldShardsForHolder', 'heldPieceForms', 'openDB', 'readHeldShards', 'storeHeldShard']);
+  const forms = s.slice(s.indexOf('async function heldPieceForms('), s.indexOf('\n}\n', s.indexOf('async function heldPieceForms(')));
+  assert.doesNotMatch(forms, /txPut|txDelete|sealedCommit|commitIfUnchanged|decrypt/, 'heldPieceForms reads forms only: it writes nothing and opens nothing');
   assert.doesNotMatch(s, /txPut\('held_shards',[^;]*plain: true/, 'no plaintext write of a held piece');
   const keep = s.slice(s.indexOf('export async function storeHeldShard'));
   assert.ok(/throw new HeldShardLocked\(\)/.test(keep.slice(0, 600)), 'locked = typed refusal, first');

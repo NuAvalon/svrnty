@@ -7,15 +7,17 @@ import { useCallback, useEffect, useState, type CSSProperties, type FormEvent } 
 import Link from 'next/link';
 import {
   getActiveFingerprint,
-  hasEncryptedKeys,
+  deviceKeyState,
+  proveUnlockFor,
   initSessionKey,
   readKeyRecordForm,
   isSessionUnlocked,
   listIdentities,
   loadIdentity,
-  loadKey,
   lockSession,
 } from '@/lib/identity/client-store';
+import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
+import { LEGACY_DEVICE_COPY } from '@/components/legacy-device-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { initNotesStore, isNotesStoreUnlocked, lockNotesStore } from '@/lib/messaging';
 import { NotesInbox } from '@/components/notes/NotesInbox';
@@ -41,6 +43,10 @@ export default function NotesPage() {
     post_quantum?: { kem_public_key?: string; sig_public_key?: string };
   } | null>(null);
   const [fingerprint, setFingerprint] = useState('');
+  // 377g: the key record is plaintext and nothing of the owner is under a passphrase. The keys EXIST, so "missing the keys" would be false; the set step comes first,
+  // then the ordinary unlock below (the notes store needs the passphrase typed once more: the set step never hands it out).
+  const [legacyOnly, setLegacyOnly] = useState(false);
+  const [setStepOpen, setSetStepOpen] = useState(false);
 
   const boot = useCallback(async () => {
     try {
@@ -52,6 +58,7 @@ export default function NotesPage() {
       const fp = (await getActiveFingerprint()) || ids[0].fingerprint;
       const id = await loadIdentity(fp);
       setFingerprint(fp);
+      setLegacyOnly((await deviceKeyState(fp)) === 'legacy-only');
       setIdentity(id);
       if (isSessionUnlocked() && isNotesStoreUnlocked()) {
         setGate('ready');
@@ -71,12 +78,15 @@ export default function NotesPage() {
     e.preventDefault();
     setUnlockError('');
     try {
-      if (!(await hasEncryptedKeys(fingerprint))) {
-        setUnlockError(NOTES_COPY.identityKeysMissing);
+      const state = await deviceKeyState(fingerprint);
+      if (state === 'none') {
+        setUnlockError(NOTES_COPY.identityKeysMissing); // only where the key record is really absent
         return;
       }
+      if (state === 'legacy-only') { setPassphrase(''); setLegacyOnly(true); return; }
       await initSessionKey(passphrase);
-      await loadKey(fingerprint);
+      // The store's one rule: a sealed key decrypts, a mixed owner opens only when every sealed record does (its key is sealed then).
+      if ((await proveUnlockFor(fingerprint)) === 'needs-set-step') { setPassphrase(''); setLegacyOnly(true); return; }
       await initNotesStore(passphrase, fingerprint); // owner-scope: per-identity notes DB (P1#1)
       setPassphrase('');
       setGate('ready');
@@ -106,6 +116,21 @@ export default function NotesPage() {
       {gate === 'locked' && (
         <div style={{ ...solarGlass, maxWidth: 480, margin: '40px auto', padding: 24 }}>
           <h1 style={{ fontSize: 22, color: E.accent, margin: '0 0 12px' }}>{NOTES_COPY.tabLabel}</h1>
+          {legacyOnly && fingerprint ? (
+            <div data-testid="msg-legacy-gate">
+              {!setStepOpen ? (
+                <>
+                  <p style={{ color: E.muted, fontSize: 14, lineHeight: 1.5, margin: '0 0 16px' }}>{LEGACY_DEVICE_COPY.msgNeedsPassphrase}</p>
+                  <button type="button" onClick={() => setSetStepOpen(true)} style={{ fontFamily: E.fontSans, fontSize: 13, color: E.bg, background: E.accent, border: 'none', borderRadius: 999, padding: '10px 18px', cursor: 'pointer' }}>
+                    {LEGACY_DEVICE_COPY.openSetStep}
+                  </button>
+                </>
+              ) : (
+                <LegacyDeviceSetStep fingerprint={fingerprint} onDone={() => { setLegacyOnly(false); setSetStepOpen(false); }} onRecheck={(notice) => { setLegacyOnly(false); setSetStepOpen(false); if (notice) setUnlockError(notice); }} />
+              )}
+            </div>
+          ) : (
+          <>
           <p style={{ color: E.muted, fontSize: 14, lineHeight: 1.5, margin: '0 0 16px' }}>
             {NOTES_COPY.identityLocked}
           </p>
@@ -149,6 +174,8 @@ export default function NotesPage() {
               Unlock
             </button>
           </form>
+          </>
+          )}
           <p style={{ margin: '16px 0 0' }}>
             <Link href="/" style={{ color: E.accent, fontSize: 13 }}>
               Trust book

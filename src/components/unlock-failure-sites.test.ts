@@ -44,7 +44,9 @@ test('D3 joiner peer unlock: classifies, keeps its existing sentence, still lock
   assert.ok(body.includes(`'${JOINER_WRONG}'`), 'its own existing sentence');
   assert.ok(body.includes('lockSession();'));
   assert.ok(!/unlockFailureLine\(e,/.test(body));
-  assert.ok(body.indexOf('await initSessionKey(unlockPass)') < body.indexOf('await loadKey(ownerFp)') && body.indexOf('await loadKey(ownerFp)') < body.indexOf('await addToGate()'), 'the unlock steps come first');
+  // The second unlock step is the store's one rule (proveUnlockFor), not loadKey: a plaintext key never throws, so "loadKey did not throw" proved nothing on it.
+  assert.ok(!body.includes('await loadKey(ownerFp)'), 'loadKey is not the proof');
+  assert.ok(body.indexOf('await initSessionKey(unlockPass)') >= 0 && body.indexOf('await initSessionKey(unlockPass)') < body.indexOf('await proveUnlockFor(ownerFp)') && body.indexOf('await proveUnlockFor(ownerFp)') < body.indexOf('await addToGate()'), 'the unlock steps come first');
 });
 
 test('D4 NEG (joiner): a fault INSIDE addToGate after a good unlock shows the joiner\'s own failure line; addToGate never classifies and never shows the unlock-fault sentence', () => {
