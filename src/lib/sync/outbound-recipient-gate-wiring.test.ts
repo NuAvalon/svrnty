@@ -56,10 +56,11 @@ test('the send paths have no default that could admit everyone', () => {
 
 test('Joiner done screen: the person of the row already loaded decides it (a Block on any row of theirs), and the blocked copy is what renders', () => {
   const s = src('src/components/JoinerCeremony.tsx');
-  assert.match(between(s, 'const addToGate = useCallback', 'setPhase(\'done\')'), /setGiverBlocked\(!\(await admitsPersonOfRow\(await getAllContacts\(ownerFp\), existing\)\)\)/);
+  // The PERSON-level admission (admitsPersonOfRow, over the whole book) is what the known-giver tail uses; the book is read by getAllContacts inside the tail's own guard (a failed read is 'unknown').
+  assert.match(between(s, 'const addToGate = useCallback', 'setPhase(\'done\')'), /runKnownGiverTail\(\{\s*readBook: \(\) => getAllContacts\(ownerFp\),\s*admits: admitsPersonOfRow,/);
   const done = between(s, "{phase === 'done' && (", 'Open SVRNTY');
-  assert.match(done, /alreadyKnownCopy\(peer\?\.name, giverBlocked\)\.heading/);
-  assert.match(done, /alreadyKnownCopy\(peer\?\.name, giverBlocked\)\.sub/);
+  assert.match(done, /alreadyKnownCopy\(peer\?\.name, giverState\)\.heading/);
+  assert.match(done, /alreadyKnownCopy\(peer\?\.name, giverState\)\.sub/);
   assert.doesNotMatch(done, /already connected/, 'the old fixed heading is gone');
 });
 
