@@ -5,7 +5,7 @@
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { createRealPairGate, createGatedBeaconConfirmedPort } from './beacon-pair-gate-real';
+import { createRealPairGate, createGatedBeaconConfirmedPort, ownerBoundPairIdOf } from './beacon-pair-gate-real';
 import { loadTrustMirror, clearTrustMirror } from './effective-trust';
 import { ownerStampNames } from './trust-recipe';
 import { createConfirmedPort } from './beacon-confirmed';
@@ -170,4 +170,14 @@ test('RG13 a bug that ESCAPES the gate (the gate function itself throws) is repo
   for (let i = 0; i < 3; i++) assert.equal(await port.isConfirmed(alice.fingerprint), false);
   assert.deepEqual(reports.map(([w]) => w), ['pair-gate']);
   assert.deepEqual(port.faults(), { ReferenceError: 3 });
+});
+
+test('RG14 the store\'s pair id takes the OWNER first and the contact second; the gate\'s reader takes the contact alone: ownerBoundPairIdOf binds the owner, for each owner, and the order is (owner, contact); CONTROL: a reader that swaps the two is caught', async () => {
+  const seen: Array<[string, string]> = [];
+  const store = async (owner: string, contact: string) => { seen.push([owner, contact]); return `${owner}|${contact}`; };
+  assert.equal(await ownerBoundPairIdOf('o1', store)('c1'), 'o1|c1');
+  assert.equal(await ownerBoundPairIdOf('o2', store)('c1'), 'o2|c1');
+  assert.deepEqual(seen, [['o1', 'c1'], ['o2', 'c1']]);
+  const swapped = async (owner: string, contact: string) => `${contact}|${owner}`;
+  assert.notEqual(await ownerBoundPairIdOf('o1', swapped)('c1'), 'o1|c1');
 });

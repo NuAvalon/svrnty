@@ -19,16 +19,23 @@ type RealContact = GateContact & { public_key?: string; pq_kem_public_key?: stri
 
 export interface RealGateDeps {
   contacts(owner: string): Promise<ReadonlyArray<RealContact>>;
-  pairIdOf(fingerprint: string): Promise<string>;
+  /** Optional: the store's own, bound to the gate's owner, is the default. An injected one takes the contact alone. */
+  pairIdOf?(fingerprint: string): Promise<string>;
   basePort(owner: string, gate: PairGateFn, report?: GateReporter): ConfirmedPortWithFaults;
 }
-const REAL: RealGateDeps = { contacts: (owner) => getAllContacts(owner) as Promise<ReadonlyArray<RealContact>>, pairIdOf: beaconPairIdFor, basePort: createBeaconConfirmedPort };
+const REAL: RealGateDeps = { contacts: (owner) => getAllContacts(owner) as Promise<ReadonlyArray<RealContact>>, basePort: createBeaconConfirmedPort };
+
+/** The store's pair id takes the OWNER first (the owner's own index key blinds it) and the contact second; the gate's reader takes the contact alone. This binds the owner, once, in one place. */
+export function ownerBoundPairIdOf(owner: string, pairIdFor: (owner: string, contactFingerprint: string) => Promise<string>): (fingerprint: string) => Promise<string> {
+  return (fingerprint) => pairIdFor(owner, fingerprint);
+}
 
 /** The gate as the port asks it: true only when the pure gate says ok. Any throw (a locked session, an unreadable store) is handled by the pure gate as NO. */
 export function createRealPairGate(owner: string, deps: Pick<RealGateDeps, 'contacts' | 'pairIdOf'> = REAL): PairGateFn {
+  const pairIdOf = deps.pairIdOf ?? ownerBoundPairIdOf(owner, beaconPairIdFor);
   const gate = createPairGate<RealContact>({
     contacts: () => deps.contacts(owner),
-    pairIdOf: (fingerprint) => deps.pairIdOf(fingerprint),
+    pairIdOf: (fingerprint) => pairIdOf(fingerprint),
     deriveId: (c) => rowDerivedId(c),
     stampMatches: (c, derivedId) => ownerStampNames(c, derivedId),
     trustAnswer: (_c, derivedId) => effectiveTrusted(owner, derivedId),

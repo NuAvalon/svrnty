@@ -90,3 +90,10 @@ test('GW6 no non-test caller reaches the test seam: every createGatedBeaconConfi
   assert.ok(calls.length >= 1, 'CONTROL: the real caller was found, so the check is not vacuous');
   assert.deepEqual(calls.filter(([, n]) => n > 2), [], 'no production call passes a third argument');
 });
+
+test('GW7 the store\'s beaconPairIdFor takes (owner, contact) but the gate\'s reader takes the contact alone: the real file hands it over ONLY through ownerBoundPairIdOf(owner, beaconPairIdFor), never bare; the guard FIRES on a synthetic unbound hand-over', () => {
+  const unbound = (t: string) => /pairIdOf\s*:\s*beaconPairIdFor\b/.test(t) || (t.match(/\bbeaconPairIdFor\b/g) ?? []).length !== (t.match(/ownerBoundPairIdOf\(\s*owner\s*,\s*beaconPairIdFor\s*\)/g) ?? []).length + 1;   // +1: the import
+  assert.equal(unbound('import { beaconPairIdFor } from "x"; const REAL = { pairIdOf: beaconPairIdFor };'), true);
+  assert.equal(unbound('import { beaconPairIdFor } from "x"; const r = ownerBoundPairIdOf(owner, beaconPairIdFor);'), false);
+  assert.equal(unbound(text('lib/trust/beacon-pair-gate-real.ts')), false);
+});
