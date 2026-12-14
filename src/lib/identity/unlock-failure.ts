@@ -3,7 +3,7 @@
 // engine fault. Here the failure is classified, and only a REAL passphrase failure keeps the screen's existing sentence. Pure: the key-record reader is injected, nothing here imports the
 // store or React.
 
-import { isKeyEpochUnreadable, isKeyRecordWrongPassphrase, KEY_EPOCH_UNREADABLE_COPY, UNLOCK_FAULT_COPY } from './key-epoch-copy';
+import { isKeyEpochUnreadable, isKeyRecordWrongPassphrase, KEY_EPOCH_UNREADABLE_COPY, NO_KEY_ON_DEVICE_COPY, UNLOCK_FAULT_COPY } from './key-epoch-copy';
 
 /** The form of the stored key row, as the store's label reader reports it. */
 export type KeyRecordFormLabel = 'encrypted' | 'legacy' | 'malformed' | 'missing';
@@ -39,6 +39,19 @@ export async function classifyUnlockFailure(e: unknown, readForm: () => Promise<
     return 'fault';
   }
   return form === 'encrypted' ? 'fault' : 'no-sealed-record';
+}
+
+/**
+ * The sentence for a key read that found NO row (loadKey answered null). The main lock screen showed its wrong-passphrase sentence for it, but nothing was decrypted and every typed passphrase
+ * ends here (the session key is derived without checking anything), so that sentence was false. The missing-key sentence is shown ONLY while the key row's form still reads 'missing': today a
+ * null read means exactly that, and this read keeps a future second null return from making the sentence untrue. Any other form, or a form read that throws, keeps the screen's own sentence unchanged.
+ */
+export async function missingKeyLine(readForm: () => Promise<KeyRecordFormLabel>, existing: string): Promise<string> {
+  try {
+    return (await readForm()) === 'missing' ? NO_KEY_ON_DEVICE_COPY : existing;
+  } catch {
+    return existing;
+  }
 }
 
 /** The sentence for a class: the epoch line, the fault line, or (for the other two) the screen's OWN existing sentence, unchanged. */
