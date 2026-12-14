@@ -62,7 +62,7 @@ test('item 6: the grant book is SEALED at rest — never plaintext localStorage'
   assert.match(clientStore, /export async function readLensGrantBook\(/);
   const write = clientStore.slice(clientStore.indexOf('export async function writeLensGrantBook('));
   assert.match(write, /if \(!_sessionKey\) throw new Error\(/, 'write must throw when locked');
-  assert.match(write, /encryptContactRecord\(_sessionKey, LENS_BOOK_RECORD_ID/, 'must seal via the AAD-bound contact-crypto path');
+  assert.match(write, /encryptContactRecord\(snap\.key, LENS_BOOK_RECORD_ID/, 'must seal via the AAD-bound contact-crypto path');
   const readFn = clientStore.slice(clientStore.indexOf('export async function readLensGrantBook('), clientStore.indexOf('export async function writeLensGrantBook('));
   // v1.10 B1/A4: only a GENUINELY ABSENT record may read as null — locked, decrypt/tag failure,
   // a non-string payload and a store error all THROW so the book reads unreadable, never empty.

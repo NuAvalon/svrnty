@@ -50,6 +50,7 @@ import {
   storeIdentity,
   loadGateArrivals,
 } from '@/lib/identity/client-store';
+import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
@@ -201,9 +202,9 @@ export default function Home() {
       // User unlock passphrase derives the session key — it is NOT the PGP key passphrase.
       await initSessionKey(passphrase);
       await finishUnlockFromSession();
-    } catch {
+    } catch (e) {
       lockSession();
-      setUnlockError('Incorrect passphrase');
+      setUnlockError(unlockFailureLine(e));
     } finally {
       setUnlocking(false);
     }

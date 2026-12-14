@@ -1,0 +1,22 @@
+// src/lib/identity/key-epoch-copy.ts: what a person reads on the lock screen when the device's key_epoch row cannot be used.
+// The line is device-wide: it names no identity, it does not read as a wrong passphrase (the refusal happens whatever was typed), and it gives no "try again"
+// (retrying cannot fix it). Every other unlock failure reads exactly as it did before.
+
+export const KEY_EPOCH_UNREADABLE_COPY =
+  "svrnty can't unlock on this device because some of its stored data isn't in a form it can use. This isn't about your passphrase, and nothing was changed.";
+
+/** The line the create-identity screen shows for the same refusal. It is for CREATING, not unlocking: it does not say "unlock", does not blame the new passphrase, and gives no "try again" or "reload" (neither can help). */
+export const KEY_EPOCH_UNREADABLE_CREATE_COPY =
+  "svrnty can't create an identity on this device because some of its stored data isn't in a form it can use. This isn't about the passphrase you chose, and nothing was changed.";
+
+export const INCORRECT_PASSPHRASE_COPY = 'Incorrect passphrase';
+
+/** The typed refusal, recognised by its code so this module does not import the store (the store imports this module for the message). */
+export function isKeyEpochUnreadable(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { code?: unknown }).code === 'key-epoch-unreadable';
+}
+
+/** The line a lock screen shows when initSessionKey threw. Only the typed refusal gets the neutral line; every other failure shows the screen's own existing text (`fallback`). */
+export function unlockFailureLine(e: unknown, fallback: string = INCORRECT_PASSPHRASE_COPY): string {
+  return isKeyEpochUnreadable(e) ? KEY_EPOCH_UNREADABLE_COPY : fallback;
+}

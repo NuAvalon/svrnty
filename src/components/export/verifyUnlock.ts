@@ -2,7 +2,7 @@
 // Pattern mirrors app/page.tsx unlock: initSessionKey → loadKey → lockSession on failure.
 //
 // ⚠️ Wrong passphrase REPLACES the in-memory session key, then lockSession() clears it.
-// Caller must treat 'wrong' / 'no-keys' as "session may now be locked — send user to unlock".
+// Caller must treat 'wrong' / 'no-keys' / 'unreadable' as "session may now be locked — send user to unlock".
 
 import {
   hasEncryptedKeys,
@@ -10,8 +10,17 @@ import {
   loadKey,
   lockSession,
 } from '@/lib/identity/client-store';
+import { isKeyEpochUnreadable, KEY_EPOCH_UNREADABLE_COPY } from '@/lib/identity/key-epoch-copy';
 
-export type UnlockVerifyResult = 'ok' | 'wrong' | 'no-keys' | 'skipped-plaintext';
+/** 'unreadable' = the device's stored data cannot be used at all (the unlock was refused whatever was typed); it is NOT a wrong passphrase and must never read as one. */
+export type UnlockVerifyResult = 'ok' | 'wrong' | 'no-keys' | 'skipped-plaintext' | 'unreadable';
+
+/** The line the export confirmation shows for a result that is not a pass. The two older sentences are unchanged, word for word. */
+export function exportUnlockErrorLine(result: Exclude<UnlockVerifyResult, 'ok' | 'skipped-plaintext'>): string {
+  if (result === 'unreadable') return KEY_EPOCH_UNREADABLE_COPY;
+  if (result === 'no-keys') return 'Could not decrypt keys with that passphrase.';
+  return 'Incorrect unlock passphrase. Your session was locked for safety — unlock again to continue.';
+}
 
 /**
  * Re-verify the unlock passphrase before a sensitive export.
@@ -34,8 +43,8 @@ export async function verifyUnlockPassphrase(
       return 'no-keys';
     }
     return 'ok';
-  } catch {
+  } catch (e) {
     lockSession();
-    return 'wrong';
+    return isKeyEpochUnreadable(e) ? 'unreadable' : 'wrong';
   }
 }

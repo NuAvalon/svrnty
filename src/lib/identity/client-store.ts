@@ -16,6 +16,7 @@ import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
 import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { KEY_EPOCH_UNREADABLE_COPY } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
@@ -83,13 +84,79 @@ const DB_VERSION = 5;
 // Lost on tab close/refresh — user must re-enter passphrase to unlock.
 
 let _sessionKey: CryptoKey | null = null;
-let _sessionSalt: Uint8Array | null = null;
 // enc-b HMAC subkeys: index = blinded-fp keyed-PRF; manifest = book-integrity MAC. Derived at
 // initSessionKey (from the passphrase + salt-b), cleared on lock. Contact AES reuses _sessionKey.
 let _contactKeys: ContactCryptoKeys | null = null;
 // each owner's OWN index key (deriveOwnerIndexKey), derived from _contactKeys when first needed and cleared with it. Used only for an owner
 // whose marker (index_v2:<owner>) is written; before that the owner's rows stay on the shared _contactKeys.indexKey (see indexKeyFor).
 let _ownerIndexKeys = new Map<string, Promise<CryptoKey>>();
+
+// ── the device's key epoch ─────────────────────────────────────────────────────────────────────────────────────────────────────
+// The settings row `key_epoch` is read ONCE, at unlock, and kept exactly as read: null = the row is absent (epoch 0, every device today), an object = the row. Every write
+// of this context to the svrnty database puts that row in its compare set (rwTx / sealedCommit), so a write sealed under keys that a re-key has since replaced can never
+// commit. undefined = never read = locked: it is NEVER taken for "absent". Nothing in this file writes the row.
+let _keyEpochRow = undefined as StoredRow | undefined;
+const KEY_EPOCH_KEY = 'key_epoch';
+
+/** The device's key_epoch row is present but is not exactly {key:'key_epoch', value: n}, n a safe integer >= 1. The unlock refuses; the message is the neutral lock-screen line. */
+export class KeyEpochUnreadable extends Error {
+  readonly code = 'key-epoch-unreadable' as const;
+  constructor() { super(KEY_EPOCH_UNREADABLE_COPY); this.name = 'KeyEpochUnreadable'; }
+}
+/** The device's key epoch changed since this context unlocked, so this context's keys are stale. Nothing was written, and retrying in the same context cannot help. */
+export class KeyEpochMoved extends Error {
+  readonly code = 'key-epoch-moved' as const;
+  constructor() { super('the device key epoch changed since this session unlocked; nothing was written'); this.name = 'KeyEpochMoved'; }
+}
+
+function parseKeyEpochRow(row: Record<string, unknown> | undefined | null): StoredRow {
+  if (row === undefined || row === null) return null;
+  const keys = Object.keys(row);
+  const v = row.value;
+  if (keys.length === 2 && row.key === KEY_EPOCH_KEY && typeof v === 'number' && Number.isSafeInteger(v) && v >= 1) return row as StoredRow;
+  throw new KeyEpochUnreadable();
+}
+
+// ── the session snapshot ─────────────────────────────────────────────────────────────────────────────────────────────────────
+// What one sealed operation is judged by. It is taken ONCE, at the start of the operation, in one synchronous step: the key it seals with, the salt the sealed record
+// names, and the epoch row it will be compared under, all from the same unlock. The operation seals EVERY row of its commit with this snapshot and hands the same object
+// to the write, so a payload sealed in one session can never be written under another. A lock, or a later unlock, REVOKES the snapshot it ends: a write that carries a
+// revoked snapshot is refused as locked (a lock does not move the epoch, so the epoch compare alone would let it in). 'rekey' is the reason a re-key will give.
+export interface SessionSnapshot {
+  readonly key: CryptoKey;
+  readonly salt: Uint8Array;
+  readonly epochRow: StoredRow;
+  revoked: false | 'lock' | 'rekey';
+}
+let _snapshot: SessionSnapshot | null = null;
+
+/** The live snapshot of this context. Locked (no key, no epoch row read, or a revoked snapshot) THROWS: an epoch that was never read is never taken for "absent". */
+function sealSnapshot(): SessionSnapshot {
+  const snap = _snapshot;
+  if (!snap || snap.revoked || _keyEpochRow === undefined || snap.epochRow !== _keyEpochRow) throw new Error('Session locked — call initSessionKey() first');
+  return snap;
+}
+
+/** End the live snapshot: every operation that holds it is refused from now on. */
+function revokeSnapshot(reason: 'lock' | 'rekey'): void {
+  if (_snapshot && !_snapshot.revoked) _snapshot.revoked = reason;
+}
+
+/** A write may land only under a snapshot that is still live. None carried = locked, never "absent"; a lock = locked; a re-key = the epoch moved. */
+function assertLive(snap: SessionSnapshot | undefined): asserts snap is SessionSnapshot {
+  if (!snap) throw new Error('Session locked — a sealed write must carry the snapshot it was sealed under');
+  if (snap.revoked === 'rekey') throw new KeyEpochMoved();
+  if (snap.revoked) throw new Error('Session locked — the session this write was sealed in has ended; nothing was written');
+}
+
+/** The compare-set entry for a snapshot's epoch. It carries the snapshot, so a commit that is handed only its compare set can still refuse a revoked one. */
+export type EpochExpect = Expect & { readonly snap: SessionSnapshot };
+function epochExpectOf(snap: SessionSnapshot): EpochExpect {
+  return { store: 'settings', key: KEY_EPOCH_KEY, expected: snap.epochRow, snap };
+}
+function isEpochExpect(e: Expect): e is EpochExpect {
+  return e.store === 'settings' && e.key === KEY_EPOCH_KEY && 'snap' in e;
+}
 
 // ── session-lock hooks (P1#1 cross-identity notes-leak fix, Flint co-verify #169668) ─────────
 // Session-scoped keys held OUTSIDE this module — notably the notes store's passphrase-derived
@@ -229,16 +296,30 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   _ownerIndexKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
+  // The device key epoch, read in the same step as the salt and BEFORE anything is written: a row that is not exactly what a re-key writes refuses the unlock (and leaves
+  // this context locked), so the first-unlock salt below is never created on a device whose epoch row cannot be used.
+  let epochRow: StoredRow;
+  try {
+    epochRow = parseKeyEpochRow(await txGet<Record<string, unknown>>('settings', KEY_EPOCH_KEY));
+  } catch (e) {
+    lockSession();
+    console.error('[key-epoch] the device key_epoch row is not usable; the unlock was refused and nothing was changed');
+    throw e;
+  }
   let salt: Uint8Array;
   if (setting?.value) {
     salt = fromBase64(setting.value);
   } else {
     salt = new Uint8Array(32);
     crypto.getRandomValues(salt);
-    await txPut('settings', { key: 'key_encryption_salt', value: toBase64(salt) });
+    await txPut('settings', { key: 'key_encryption_salt', value: toBase64(salt) }, { plain: true });
   }
-  _sessionKey = await deriveSessionKey(passphrase, salt);
-  _sessionSalt = salt;
+  const derived = await deriveSessionKey(passphrase, salt);
+  // One synchronous step: the snapshot this unlock replaces is revoked BEFORE the new one is published, and a context never holds keys without the epoch they were derived under.
+  revokeSnapshot('lock');
+  _sessionKey = derived;
+  _keyEpochRow = epochRow;
+  _snapshot = { key: derived, salt, epochRow, revoked: false };
   // enc-b: derive the two HMAC subkeys {index, manifest} from the passphrase via the salt-(b)
   // HMAC-master. Contact-record AES reuses _sessionKey (◆5701) — no separate AES key derived here.
   _contactKeys = await deriveContactCryptoKeys(passphrase, await deriveHmacMasterSalt(salt), PBKDF2_ITERATIONS);
@@ -322,25 +403,27 @@ export function isSessionUnlocked(): boolean {
 
 /** Lock the session — clear the key from memory. */
 export function lockSession(): void {
+  revokeSnapshot('lock'); // the same synchronous step as clearing the key: no operation that holds the snapshot can write after this
+  _snapshot = null;
   _sessionKey = null;
-  _sessionSalt = null;
+  _keyEpochRow = undefined;
   _contactKeys = null;
   _ownerIndexKeys = new Map();
   _unlockVerifiedOwners = new Set();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
 }
 
-async function encryptKeyData(data: { privateKey: string; passphrase: string }): Promise<Omit<EncryptedKeyRecord, 'fingerprint'>> {
-  if (!_sessionKey) throw new Error('Session locked — call initSessionKey() first');
+async function encryptKeyData(data: { privateKey: string; passphrase: string }, snap: SessionSnapshot): Promise<Omit<EncryptedKeyRecord, 'fingerprint'>> {
+  assertLive(snap); // the key AND the salt come from the snapshot: a lock or a later unlock cannot change either under a seal that is already running
   const iv = new Uint8Array(12);
   crypto.getRandomValues(iv);
   const plaintext = new TextEncoder().encode(JSON.stringify(data));
   const ciphertext = new Uint8Array(
-    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, _sessionKey, plaintext)
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, snap.key, plaintext)
   );
   return {
     enc_version: ENC_VERSION,
-    salt: toBase64(_sessionSalt!),
+    salt: toBase64(snap.salt),
     iv: toBase64(iv),
     ciphertext: toBase64(ciphertext),
   };
@@ -562,63 +645,109 @@ async function txGet<T>(storeName: string, key: string): Promise<T | null> {
   });
 }
 
-async function txPut<T>(storeName: string, value: T): Promise<void> {
+/** The ONE place a readwrite transaction on the svrnty database is opened. */
+function rwTx(db: IDBDatabase, stores: string | string[]): IDBTransaction {
+  return db.transaction(stores, 'readwrite');
+}
+
+/** A write that opts out of the epoch compare (a deliberate, named exception), or one that carries the snapshot it was sealed under. There is no default. */
+/** What a guarded write tells its transaction's abort handler: the epoch moved, or the write itself threw (a put that refuses its key or value throws synchronously, inside a request callback). */
+type GuardState = { moved: boolean; thrown?: unknown };
+type PlainOpt = { plain: true };
+type SealedOpt = { snap: SessionSnapshot };
+type WriteOpt = PlainOpt | SealedOpt;
+const storesOf = (names: string[], opts: WriteOpt): string[] => ('plain' in opts ? [...new Set(names)] : [...new Set([...names, 'settings'])]);
+
+/**
+ * Inside a readwrite transaction that also spans `settings`: read the key_epoch row, compare it with the one this context holds, and run `write` only if they are the same.
+ * A moved epoch aborts the transaction (state.moved tells the abort handler to reject with KeyEpochMoved). A write that opts out (`plain`) runs at once: only the
+ * device salt, the identities, the held-shards store, the active-identity pointer and a few plaintext flags and counters opt out.
+ */
+function guarded(tx: IDBTransaction, opts: WriteOpt, state: GuardState, write: () => void): void {
+  if ('plain' in opts) { write(); return; }
+  assertLive(opts.snap);
+  const want = opts.snap.epochRow;
+  const req = tx.objectStore('settings').get(KEY_EPOCH_KEY);
+  req.onsuccess = () => {
+    if (!sameStoredRow((req.result ?? null) as StoredRow, want)) { state.moved = true; tx.abort(); return; }
+    // A lock can land INSIDE this open transaction, after the early check above and before this callback: a revoked snapshot's write is never issued (a write already issued completes, as it always did).
+    // The write runs in a callback, where a synchronous throw would abort the transaction and be lost: keep it, abort, and let the abort handler reject with it.
+    try { assertLive(opts.snap); write(); } catch (e) { state.thrown = e; tx.abort(); }
+  };
+}
+
+async function txPut<T>(storeName: string, value: T, opts: WriteOpt): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    store.put(value);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
+    const state: GuardState = { moved: false };
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => { tx.objectStore(storeName).put(value); });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
 /** Put `value` under `key` ONLY IF no row exists, in one readwrite transaction (no await between the get and the put). Returns whether it wrote. */
-async function txPutIfAbsent(storeName: string, key: string, value: unknown): Promise<boolean> {
+async function txPutIfAbsent(storeName: string, key: string, value: unknown, opts: WriteOpt): Promise<boolean> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const os = tx.objectStore(storeName);
+    const state: GuardState = { moved: false };
     let wrote = false;
-    const existing = os.get(key);
-    existing.onsuccess = () => {
-      if (existing.result === undefined) {
-        os.put(value);
-        wrote = true;
-      }
-    };
-    tx.oncomplete = () => resolve(wrote);
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(wrote); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => {
+        const os = tx.objectStore(storeName);
+        const existing = os.get(key);
+        existing.onsuccess = () => {
+          if (existing.result === undefined) {
+            os.put(value);
+            wrote = true;
+          }
+        };
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
 /** Atomic create-if-absent: a single readwrite transaction whose `add` fails with ConstraintError if the key exists. Resolves 'exists' for that case
  * (never overwrites), rejects on any other failure. Two tabs racing to create the same record: exactly one 'added'. */
-async function txAdd<T>(storeName: string, value: T): Promise<'added' | 'exists'> {
+async function txAdd<T>(storeName: string, value: T, opts: WriteOpt): Promise<'added' | 'exists'> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
+    const state: GuardState = { moved: false };
     let exists = false;
-    const req = store.add(value);
-    req.onerror = (ev) => {
-      if (req.error && req.error.name === 'ConstraintError') { exists = true; ev.preventDefault(); ev.stopPropagation(); }
-    };
-    tx.oncomplete = () => { db.close(); resolve(exists ? 'exists' : 'added'); };
-    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(exists ? 'exists' : 'added'); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => {
+        const req = tx.objectStore(storeName).add(value);
+        req.onerror = (ev) => {
+          if (req.error && req.error.name === 'ConstraintError') { exists = true; ev.preventDefault(); ev.stopPropagation(); }
+        };
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
-async function txDelete(storeName: string, key: string): Promise<void> {
+async function txDelete(storeName: string, key: string, opts: WriteOpt): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    store.delete(key);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
+    const state: GuardState = { moved: false };
+    try {
+      const tx = rwTx(db, storesOf([storeName], opts));
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      guarded(tx, opts, state, () => { tx.objectStore(storeName).delete(key); });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
@@ -654,20 +783,25 @@ async function txGetByIndex<T>(storeName: string, indexName: string, key: string
 // calling this; the body here does synchronous puts/deletes only, never an awaited non-IDB op mid-tx.
 type TxOp = { store: string; value: unknown } | { store: string; delete: string };
 
-async function txPutMany(ops: TxOp[]): Promise<void> {
+async function txPutMany(ops: TxOp[], opts: WriteOpt): Promise<void> {
   const db = await openDB();
-  const stores = [...new Set(ops.map((o) => o.store))];
+  const stores = storesOf(ops.map((o) => o.store), opts);
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, 'readwrite');
+    const state: GuardState = { moved: false };
     let firstError: unknown = null;
-    for (const op of ops) {
-      const store = tx.objectStore(op.store);
-      const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
-      req.onerror = () => { firstError = firstError ?? req.error; }; // capture the FIRST error (e.g. ConstraintError) before the abort; later requests report AbortError
-    }
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onabort = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction aborted')); };
-    tx.onerror = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction error')); };
+    try {
+      const tx = rwTx(db, stores);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? firstError ?? tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction error')); };
+      guarded(tx, opts, state, () => {
+        for (const op of ops) {
+          const store = tx.objectStore(op.store);
+          const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
+          req.onerror = () => { firstError = firstError ?? req.error; }; // capture the FIRST error (e.g. ConstraintError) before the abort; later requests report AbortError
+        }
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
@@ -681,7 +815,7 @@ export async function storeIdentity(fingerprint: string, data: any): Promise<voi
     fingerprint,
     data,
     created_at: data.created_at || existing?.created_at || new Date().toISOString(),
-  });
+  }, { plain: true });
   // S22: an identity first stored on this device while unlocked is BORN on its own index key: the same all-or-nothing move as at unlock, over
   // an owner that holds no rows yet (its key-set compare still aborts if any row appeared). Best effort and not counted; a miss is moved at the next unlock.
   if (isNew && _contactKeys) await migrateIndexKeysForOwner(fingerprint, { count: false }).catch(() => undefined);
@@ -706,7 +840,7 @@ export async function setActiveFingerprint(fingerprint: string): Promise<void> {
   // key and reads A's plaintext. This is the TRUE switch chokepoint (lockSession alone misses restore + import).
   fireSessionLockHooks();
   const epoch = _notifyEpoch;
-  await txPut('settings', { key: 'active_fingerprint', value: fingerprint });
+  await txPut('settings', { key: 'active_fingerprint', value: fingerprint }, { plain: true });
   // A switch while unlocked has no unlock of its own: the new owner's holders load now, but only if no later lock or switch came in while this one was writing.
   // Locked: nothing to load, the next unlock does it.
   if (_sessionKey && epoch === _notifyEpoch) fireSessionUnlockHooks(fingerprint);
@@ -747,8 +881,9 @@ export async function getSuppressionRecord(ownerFingerprint: string): Promise<Su
 /** Persist F's suppression record, encrypted at rest (fail-closed: throws if locked — never write plaintext). */
 export async function setSuppressionRecord(ownerFingerprint: string, rec: SuppressionRecord): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store suppression record unencrypted (§C/enc-b fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, SUPPRESSION_RECORD_ID, ownerFingerprint, rec);
-  await txPut('settings', { key: suppressionSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, SUPPRESSION_RECORD_ID, ownerFingerprint, rec);
+  await txPut('settings', { key: suppressionSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 // ── Restoring the owner's suppression: two more sealed records, and the export, restore, record-a-Remove and confirm entry points ──────────────────────
@@ -801,13 +936,13 @@ export const readPendingGlobalOff = (ownerFingerprint: string): Promise<SealedRe
   readSealed(ownerFingerprint, suppressionPendingSettingKey(ownerFingerprint), SUPPRESSION_PENDING_RECORD_ID, parsePendingGlobalOff);
 
 // One seal function per record, each with its own direct call, so the sealed-record list test can see which reserved id every write uses.
-async function sealSuppression(ownerFingerprint: string, rec: SuppressionRecord): Promise<unknown> {
+async function sealSuppression(ownerFingerprint: string, rec: SuppressionRecord, snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store suppression record unencrypted (§C/enc-b fail-closed)');
-  return encryptContactRecord(_sessionKey, SUPPRESSION_RECORD_ID, ownerFingerprint, rec);
+  return encryptContactRecord(snap.key, SUPPRESSION_RECORD_ID, ownerFingerprint, rec);
 }
-async function sealRemoved(ownerFingerprint: string, list: string[]): Promise<unknown> {
+async function sealRemoved(ownerFingerprint: string, list: string[], snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the removed list unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, REMOVED_RECORD_ID, ownerFingerprint, list);
+  return encryptContactRecord(snap.key, REMOVED_RECORD_ID, ownerFingerprint, list);
 }
 
 export interface SealedRowDeps<T> {
@@ -815,7 +950,9 @@ export interface SealedRowDeps<T> {
   readRow(): Promise<SealedRow | null>;
   openDb(): Promise<IDBDatabase>;
   decode(row: SealedRow | null): Promise<SealedRead<T>>;
-  seal(value: T): Promise<unknown>;
+  seal(value: T, snap: SessionSnapshot): Promise<unknown>;
+  /** The snapshot this operation seals and commits under. REQUIRED: a caller cannot forget it. It is taken BEFORE the value is sealed, and the same object seals the value and fixes the epoch the commit compares. */
+  snapshot(): SessionSnapshot;
 }
 
 /**
@@ -830,30 +967,33 @@ export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
       return { token: row, held: await deps.decode(row) };
     },
     commit: async (token, value) => {
-      const payload = await deps.seal(value);
-      return commitIfUnchanged(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }]);
+      const snap = deps.snapshot(); // ONE snapshot for the whole operation: BEFORE sealing, and the same object seals the value and fixes the epoch the commit compares
+      const payload = await deps.seal(value, snap);
+      return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }]);
     },
   });
 }
 
-function updateSealed<T>(ownerFingerprint: string, settingKey: string, recordId: string, parse: (x: unknown) => T | null, seal: (value: T) => Promise<unknown>): Update<T> {
+function updateSealed<T>(ownerFingerprint: string, settingKey: string, recordId: string, parse: (x: unknown) => T | null, seal: (value: T, snap: SessionSnapshot) => Promise<unknown>): Update<T> {
   return sealedRowUpdate<T>({
     settingKey,
     readRow: () => txGet<SealedRow>('settings', settingKey),
     openDb: openDB,
     decode: (row) => decodeSealed(row, ownerFingerprint, recordId, parse),
     seal,
+    snapshot: sealSnapshot,
   });
 }
 
 async function writePendingGlobalOff(ownerFingerprint: string, marker: PendingGlobalOff): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the restore marker unencrypted (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, SUPPRESSION_PENDING_RECORD_ID, ownerFingerprint, marker);
-  await txPut('settings', { key: suppressionPendingSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, SUPPRESSION_PENDING_RECORD_ID, ownerFingerprint, marker);
+  await txPut('settings', { key: suppressionPendingSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 async function clearPendingGlobalOff(ownerFingerprint: string): Promise<void> {
-  await txDelete('settings', suppressionPendingSettingKey(ownerFingerprint));
+  await txDelete('settings', suppressionPendingSettingKey(ownerFingerprint), { snap: sealSnapshot() });
 }
 
 // ── The "restored from an older backup" marker (restored-from-old-backup.ts has the rules) ─────────────────────────────────────────────────────────
@@ -864,12 +1004,13 @@ export const readRestoredFromOldBackup = (ownerFingerprint: string): Promise<Sea
 
 export async function writeRestoredFromOldBackup(ownerFingerprint: string, marker: RestoredFromOldBackup): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the restored-from-older-backup marker unencrypted (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, RESTORED_FROM_OLD_BACKUP_RECORD_ID, ownerFingerprint, marker);
-  await txPut('settings', { key: restoredFromOldBackupSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, RESTORED_FROM_OLD_BACKUP_RECORD_ID, ownerFingerprint, marker);
+  await txPut('settings', { key: restoredFromOldBackupSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 export async function clearRestoredFromOldBackup(ownerFingerprint: string): Promise<void> {
-  await txDelete('settings', restoredFromOldBackupSettingKey(ownerFingerprint));
+  await txDelete('settings', restoredFromOldBackupSettingKey(ownerFingerprint), { snap: sealSnapshot() });
 }
 
 /**
@@ -877,12 +1018,12 @@ export async function clearRestoredFromOldBackup(ownerFingerprint: string): Prom
  * between a read and a commit (a second tab, a restore) is kept, because the commit only happens if the record is still what was read.
  */
 export const updateSuppressionRecord = (ownerFingerprint: string): Update<SuppressionRecord> =>
-  updateSealed<SuppressionRecord>(ownerFingerprint, suppressionSettingKey(ownerFingerprint), SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null), (v) => sealSuppression(ownerFingerprint, v));
+  updateSealed<SuppressionRecord>(ownerFingerprint, suppressionSettingKey(ownerFingerprint), SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null), (v, snap) => sealSuppression(ownerFingerprint, v, snap));
 
 function createRestorePorts(ownerFingerprint: string): RestorePorts {
   return {
     updateSuppression: updateSuppressionRecord(ownerFingerprint),
-    updateRemoved: updateSealed<string[]>(ownerFingerprint, removedSettingKey(ownerFingerprint), REMOVED_RECORD_ID, parseRemovedList, (v) => sealRemoved(ownerFingerprint, v)),
+    updateRemoved: updateSealed<string[]>(ownerFingerprint, removedSettingKey(ownerFingerprint), REMOVED_RECORD_ID, parseRemovedList, (v, snap) => sealRemoved(ownerFingerprint, v, snap)),
     readPending: () => readPendingGlobalOff(ownerFingerprint),
     writePending: (marker) => writePendingGlobalOff(ownerFingerprint, marker),
     clearPending: () => clearPendingGlobalOff(ownerFingerprint),
@@ -1111,8 +1252,9 @@ export async function getHeldAffirmatives(ownerFingerprint: string): Promise<Hel
 /** Persist Anna's held-affirmatives map, encrypted at rest (fail-closed: throws if locked). Receive-path only. */
 export async function setHeldAffirmatives(ownerFingerprint: string, map: HeldAffirmatives): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store held-affirmatives unencrypted (§C/enc-b fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, HELD_AFFIRMS_RECORD_ID, ownerFingerprint, map);
-  await txPut('settings', { key: heldAffirmsSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, HELD_AFFIRMS_RECORD_ID, ownerFingerprint, map);
+  await txPut('settings', { key: heldAffirmsSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 // ── Delivery-receipt setting (task #714 R2a): the GLOBAL default, a sealed per-owner record ───────────────────────
@@ -1139,8 +1281,9 @@ export async function readDeliveryDefault(ownerFingerprint: string): Promise<Del
 /** Replace the record (the owner's own choice, or answering the one-time question). Throws when locked: never stored unencrypted. */
 export async function writeDeliveryDefault(ownerFingerprint: string, rec: DeliveryDefault): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the delivery-receipt setting unencrypted (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, DELIVERY_RECORD_ID, ownerFingerprint, rec);
-  await txPut('settings', { key: deliverySettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, DELIVERY_RECORD_ID, ownerFingerprint, rec);
+  await txPut('settings', { key: deliverySettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 /**
@@ -1149,8 +1292,9 @@ export async function writeDeliveryDefault(ownerFingerprint: string, rec: Delive
  */
 export async function writeDeliveryDefaultIfAbsent(ownerFingerprint: string, rec: DeliveryDefault): Promise<boolean> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the delivery-receipt setting unencrypted (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, DELIVERY_RECORD_ID, ownerFingerprint, rec);
-  return txPutIfAbsent('settings', deliverySettingKey(ownerFingerprint), { key: deliverySettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, DELIVERY_RECORD_ID, ownerFingerprint, rec);
+  return txPutIfAbsent('settings', deliverySettingKey(ownerFingerprint), { key: deliverySettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 /**
@@ -1165,7 +1309,7 @@ export async function readDeliveryDefaultMigrating(ownerFingerprint: string): Pr
     // A restore path that could not seal a marker (no session yet) left the plaintext flag: that identity was restored here, so its choice is unknown.
     const restored = await txGet<{ key: string; value: string }>('settings', deliveryRestoredFlagKey(ownerFingerprint));
     await writeDeliveryDefaultIfAbsent(ownerFingerprint, restored ? { v: 1, value: 'unknown' } : { v: 1, value: 'on', notice_pending: true });
-    if (restored) await txDelete('settings', deliveryRestoredFlagKey(ownerFingerprint)).catch(() => {});
+    if (restored) await txDelete('settings', deliveryRestoredFlagKey(ownerFingerprint), { plain: true }).catch(() => {});
   } catch {
     return { state: 'unreadable' };
   }
@@ -1181,7 +1325,7 @@ function deliveryRestoredFlagKey(ownerFingerprint: string): string {
  * secret in it). The first send's migration reads it and records 'unknown' instead of 'on'. Never throws on a locked session.
  */
 export async function markDeliveryRestored(ownerFingerprint: string): Promise<void> {
-  await txPut('settings', { key: deliveryRestoredFlagKey(ownerFingerprint), value: '1' });
+  await txPut('settings', { key: deliveryRestoredFlagKey(ownerFingerprint), value: '1' }, { plain: true });
 }
 
 /** A restore's marker: the choice is not known on this device, so the owner is asked once and nothing is sent until they answer. */
@@ -1221,8 +1365,9 @@ export async function readLensGrantBook(ownerFingerprint: string): Promise<strin
 /** Persist the serialized grant book, encrypted at rest (fail-closed: throws if locked — never plaintext). */
 export async function writeLensGrantBook(ownerFingerprint: string, raw: string): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the lens grant book unencrypted (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, LENS_BOOK_RECORD_ID, ownerFingerprint, raw);
-  await txPut('settings', { key: lensBookSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, LENS_BOOK_RECORD_ID, ownerFingerprint, raw);
+  await txPut('settings', { key: lensBookSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 // ── #588 piece B: one-time BEACON deposit seeds (DARK; nothing calls these yet) ────────────────────────────────
@@ -1285,8 +1430,9 @@ export async function getBeaconSeeds(ownerFingerprint: string): Promise<BeaconSe
  */
 export async function destroyBeaconSeedsAndStartOver(ownerFingerprint: string): Promise<void> {
   if (!_sessionKey) throw new BeaconSeedsLocked('Session locked — refusing to reset beacon seeds (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, BEACON_SEEDS_RECORD_ID, ownerFingerprint, {});
-  await txPut('settings', { key: beaconSeedsSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, BEACON_SEEDS_RECORD_ID, ownerFingerprint, {});
+  await txPut('settings', { key: beaconSeedsSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 /**
@@ -1297,8 +1443,9 @@ export async function destroyBeaconSeedsAndStartOver(ownerFingerprint: string): 
 export async function setBeaconSeedsUnsafeForTest(ownerFingerprint: string, map: BeaconSeeds): Promise<void> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store beacon seeds unencrypted (fail-closed)');
   if (!isBeaconSeeds(map)) throw new Error('refusing to store a malformed beacon seed map');
-  const payload = await encryptContactRecord(_sessionKey, BEACON_SEEDS_RECORD_ID, ownerFingerprint, map);
-  await txPut('settings', { key: beaconSeedsSettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, BEACON_SEEDS_RECORD_ID, ownerFingerprint, map);
+  await txPut('settings', { key: beaconSeedsSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 /**
@@ -1313,20 +1460,21 @@ export async function updateBeaconSeeds(ownerFingerprint: string, mutate: (cur: 
   if (!_sessionKey) throw new BeaconSeedsLocked('Session locked — refusing to update beacon seeds (fail-closed)');
   const key = beaconSeedsSettingKey(ownerFingerprint);
   for (let attempt = 0; attempt < 8; attempt++) {
+    const snap = sealSnapshot(); // ONE snapshot per attempt: the read, the seal and the commit are all judged by it
     const row = await txGet<{ key: string; value: { iv: string; ciphertext: string; enc_version?: number } }>('settings', key);
     let cur: BeaconSeeds = {};
     if (row) {
       if (!row.value) throw new BeaconSeedsUnreadable('beacon seeds: a stored row is not readable; refusing to overwrite it');
       let m: unknown;
-      try { m = await decryptContactRecord<unknown>(_sessionKey, BEACON_SEEDS_RECORD_ID, ownerFingerprint, row.value); }
+      try { m = await decryptContactRecord<unknown>(snap.key, BEACON_SEEDS_RECORD_ID, ownerFingerprint, row.value); }
       catch { throw new BeaconSeedsUnreadable(); }
       if (!isBeaconSeeds(m)) throw new BeaconSeedsUnreadable('beacon seeds: a stored row is not a valid seed map; refusing to overwrite it');
       cur = m;
     }
     const next = mutate({ ...cur });
     if (!isBeaconSeeds(next)) throw new Error('refusing to store a malformed beacon seed map');
-    const payload = await encryptContactRecord(_sessionKey, BEACON_SEEDS_RECORD_ID, ownerFingerprint, next);
-    const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row ?? null }], [{ store: 'settings', value: { key, value: payload } }]);
+    const payload = await encryptContactRecord(snap.key, BEACON_SEEDS_RECORD_ID, ownerFingerprint, next);
+    const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row ?? null }, epochExpectOf(snap)], [{ store: 'settings', value: { key, value: payload } }]);
     if (won) return next;
   }
   throw new Error('beacon seeds: could not commit the update');
@@ -1368,20 +1516,21 @@ async function updateBeaconConfirmed(ownerFingerprint: string, mutate: (cur: Bea
   if (!_sessionKey) throw new BeaconConfirmedLocked('Session locked — refusing to update the confirmed pairs (fail-closed)');
   const key = beaconConfirmedSettingKey(ownerFingerprint);
   for (let attempt = 0; attempt < 8; attempt++) {
+    const snap = sealSnapshot(); // ONE snapshot per attempt: the read, the seal and the commit are all judged by it
     const row = await txGet<{ key: string; value: { iv: string; ciphertext: string; enc_version?: number } }>('settings', key);
     let cur: BeaconConfirmed = {};
     if (row) {
       if (!row.value) throw new BeaconConfirmedUnreadable('beacon confirmed: a stored row is not readable; refusing to overwrite it');
       let m: unknown;
-      try { m = await decryptContactRecord<unknown>(_sessionKey, BEACON_CONFIRMED_RECORD_ID, ownerFingerprint, row.value); }
+      try { m = await decryptContactRecord<unknown>(snap.key, BEACON_CONFIRMED_RECORD_ID, ownerFingerprint, row.value); }
       catch { throw new BeaconConfirmedUnreadable(); }
       if (!isBeaconConfirmed(m)) throw new BeaconConfirmedUnreadable('beacon confirmed: a stored row is not a valid map; refusing to overwrite it');
       cur = m;
     }
     const next = mutate({ ...cur });
     if (!isBeaconConfirmed(next)) throw new Error('refusing to store a malformed confirmed map');
-    const payload = await encryptContactRecord(_sessionKey, BEACON_CONFIRMED_RECORD_ID, ownerFingerprint, next);
-    const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row ?? null }, ...(await bound())], [{ store: 'settings', value: { key, value: payload } }]);
+    const payload = await encryptContactRecord(snap.key, BEACON_CONFIRMED_RECORD_ID, ownerFingerprint, next);
+    const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row ?? null }, ...(await bound()), epochExpectOf(snap)], [{ store: 'settings', value: { key, value: payload } }]);
     if (won) return next;
   }
   throw new Error('beacon confirmed: could not commit the update');
@@ -1560,8 +1709,9 @@ export async function ensureBeaconKeyRecord(ownerFingerprint: string, nowMs: num
   const held = await getBeaconKeyRecord(ownerFingerprint);
   if (held) return held;
   const rec = await newBeaconKeyRecord(nowMs);
-  const payload = await encryptContactRecord(_sessionKey, BEACON_KEY_RECORD_ID, ownerFingerprint, rec);
-  const r = await txAdd('settings', { key: beaconKeySettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, BEACON_KEY_RECORD_ID, ownerFingerprint, rec);
+  const r = await txAdd('settings', { key: beaconKeySettingKey(ownerFingerprint), value: payload }, { snap });
   if (r === 'exists') {
     const winner = await getBeaconKeyRecord(ownerFingerprint);
     if (winner) return winner;
@@ -1574,8 +1724,9 @@ export async function ensureBeaconKeyRecord(ownerFingerprint: string, nowMs: num
 export async function importBeaconKeyRecord(ownerFingerprint: string, candidate: unknown): Promise<'added' | 'exists' | 'invalid'> {
   if (!isBeaconKeyRecord(candidate)) return 'invalid';
   if (!_sessionKey) throw new Error('Session locked — refusing to store the beacon key unencrypted (fail-closed)');
-  const payload = await encryptContactRecord(_sessionKey, BEACON_KEY_RECORD_ID, ownerFingerprint, candidate);
-  return txAdd('settings', { key: beaconKeySettingKey(ownerFingerprint), value: payload });
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, BEACON_KEY_RECORD_ID, ownerFingerprint, candidate);
+  return txAdd('settings', { key: beaconKeySettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
 // ── The owner's BOOK of issued passes (the blinded mailbox gate) ──────────────────────────────────────────────────────────────────────────────────────────
@@ -1644,9 +1795,9 @@ export function parseGateBook(x: unknown): GateBook | null {
   return { hwm, passes: list };
 }
 
-async function sealGatePasses(ownerFingerprint: string, book: GateBook): Promise<unknown> {
+async function sealGatePasses(ownerFingerprint: string, book: GateBook, snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the pass book unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, GATE_PASSES_RECORD_ID, ownerFingerprint, book);
+  return encryptContactRecord(snap.key, GATE_PASSES_RECORD_ID, ownerFingerprint, book);
 }
 
 const readGateBook = (ownerFingerprint: string): Promise<SealedRead<GateBook>> => readSealed(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook);
@@ -1666,7 +1817,7 @@ export async function readGateHighWater(ownerFingerprint: string): Promise<numbe
 }
 
 const updateGatePasses = (ownerFingerprint: string): Update<GateBook> =>
-  notifyingUpdate(ownerFingerprint, updateSealed<GateBook>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook, (v) => sealGatePasses(ownerFingerprint, v)));
+  notifyingUpdate(ownerFingerprint, updateSealed<GateBook>(ownerFingerprint, gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook, (v, snap) => sealGatePasses(ownerFingerprint, v, snap)));
 
 function requireUnlockedBook(): void {
   if (!_sessionKey) throw new Error('Session locked — refusing to touch the pass book. Call initSessionKey() first.');
@@ -1825,16 +1976,16 @@ export function parseOutboundGatePasses(x: unknown): OutboundGatePass[] | null {
   return out;
 }
 
-async function sealOutboundGatePasses(ownerFingerprint: string, list: OutboundGatePass[]): Promise<unknown> {
+async function sealOutboundGatePasses(ownerFingerprint: string, list: OutboundGatePass[], snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the outbound passes unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, GATE_OUTBOUND_RECORD_ID, ownerFingerprint, list);
+  return encryptContactRecord(snap.key, GATE_OUTBOUND_RECORD_ID, ownerFingerprint, list);
 }
 
 export const readOutboundGatePasses = (ownerFingerprint: string): Promise<SealedRead<OutboundGatePass[]>> =>
   readSealed(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
 
 const updateOutboundGatePasses = (ownerFingerprint: string): Update<OutboundGatePass[]> =>
-  notifyingUpdate(ownerFingerprint, updateSealed<OutboundGatePass[]>(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses, (v) => sealOutboundGatePasses(ownerFingerprint, v)));
+  notifyingUpdate(ownerFingerprint, updateSealed<OutboundGatePass[]>(ownerFingerprint, gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses, (v, snap) => sealOutboundGatePasses(ownerFingerprint, v, snap)));
 
 /** One person's pass, or null when none is held. Locked or an unreadable record THROWS: an unreadable list is never taken for an empty one. */
 export async function getOutboundGatePass(ownerFingerprint: string, peerFingerprint: string): Promise<OutboundGatePass | null> {
@@ -2093,16 +2244,16 @@ export function parsePairKeys(x: unknown): PairKeyEntry[] | null {
   return out;
 }
 
-async function sealPairKeys(ownerFingerprint: string, list: PairKeyEntry[]): Promise<unknown> {
+async function sealPairKeys(ownerFingerprint: string, list: PairKeyEntry[], snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the pair keys unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, PAIR_KEYS_RECORD_ID, ownerFingerprint, list);
+  return encryptContactRecord(snap.key, PAIR_KEYS_RECORD_ID, ownerFingerprint, list);
 }
 
 export const readPairKeys = (ownerFingerprint: string): Promise<SealedRead<PairKeyEntry[]>> =>
   readSealed(ownerFingerprint, pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys);
 
 const updatePairKeys = (ownerFingerprint: string): Update<PairKeyEntry[]> =>
-  updateSealed<PairKeyEntry[]>(ownerFingerprint, pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys, (v) => sealPairKeys(ownerFingerprint, v));
+  updateSealed<PairKeyEntry[]>(ownerFingerprint, pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys, (v, snap) => sealPairKeys(ownerFingerprint, v, snap));
 
 function requireCanonicalPeer(peer: unknown): asserts peer is string {
   if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) throw new Error('not a canonical person id; nothing was changed');
@@ -2143,10 +2294,11 @@ async function resetUnreadablePairKeys(ownerFingerprint: string): Promise<'reset
   const key = pairKeysSettingKey(ownerFingerprint);
   const row = await txGet<SealedRow>('settings', key);
   if (!row) return 'not-unreadable';
+  if (!_sessionKey) throw new Error('Session locked — refusing to reset the pair keys (fail-closed)');
+  const snap = sealSnapshot(); // BEFORE the decision is made on the row: the read, the decision and the commit are judged by one session
   const held = await decodeSealed(row, ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
   if (held.state !== 'unreadable') return 'not-unreadable';
-  if (!_sessionKey) throw new Error('Session locked — refusing to reset the pair keys (fail-closed)');
-  const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
+  const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', delete: key }]);
   return won ? 'reset' : 'raced';
 }
 
@@ -2198,16 +2350,16 @@ export function parseTrustGrants(x: unknown): string[] | null {
   return out;
 }
 
-async function sealTrustGrants(ownerFingerprint: string, list: string[]): Promise<unknown> {
+async function sealTrustGrants(ownerFingerprint: string, list: string[], snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store the trust grants unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, TRUST_GRANTS_RECORD_ID, ownerFingerprint, list);
+  return encryptContactRecord(snap.key, TRUST_GRANTS_RECORD_ID, ownerFingerprint, list);
 }
 
 export const readTrustGrants = (ownerFingerprint: string): Promise<SealedRead<string[]>> =>
   readSealed(ownerFingerprint, trustGrantsSettingKey(ownerFingerprint), TRUST_GRANTS_RECORD_ID, parseTrustGrants);
 
 const updateTrustGrants = (ownerFingerprint: string): Update<string[]> =>
-  notifyingUpdate(ownerFingerprint, updateSealed<string[]>(ownerFingerprint, trustGrantsSettingKey(ownerFingerprint), TRUST_GRANTS_RECORD_ID, parseTrustGrants, (v) => sealTrustGrants(ownerFingerprint, v)));
+  notifyingUpdate(ownerFingerprint, updateSealed<string[]>(ownerFingerprint, trustGrantsSettingKey(ownerFingerprint), TRUST_GRANTS_RECORD_ID, parseTrustGrants, (v, snap) => sealTrustGrants(ownerFingerprint, v, snap)));
 
 /** The people the owner has chosen to trust. Absent is []; locked or an unreadable record THROWS: an unreadable list is never taken for an empty one. */
 export async function listTrustGrants(ownerFingerprint: string): Promise<string[]> {
@@ -2264,10 +2416,11 @@ async function resetUnreadableTrustGrants(ownerFingerprint: string): Promise<'re
   const key = trustGrantsSettingKey(ownerFingerprint);
   const row = await txGet<SealedRow>('settings', key);
   if (!row) return 'not-unreadable';
+  if (!_sessionKey) throw new Error('Session locked — refusing to reset the trust grants (fail-closed)');
+  const snap = sealSnapshot(); // BEFORE the decision is made on the row: the read, the decision and the commit are judged by one session
   const held = await decodeSealed(row, ownerFingerprint, TRUST_GRANTS_RECORD_ID, parseTrustGrants);
   if (held.state !== 'unreadable') return 'not-unreadable';
-  if (!_sessionKey) throw new Error('Session locked — refusing to reset the trust grants (fail-closed)');
-  const won = await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }], [{ store: 'settings', delete: key }]);
+  const won = await sealedCommit(await openDB(), [{ store: 'settings', key, expected: row as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', delete: key }]);
   return won ? 'reset' : 'raced';
 }
 
@@ -2362,13 +2515,13 @@ export const OWNER_SEALED_CACHES: ReadonlyArray<{ name: string; recordId: string
   { name: 'trust-line-tables', recordId: TRUST_LINE_TABLES_RECORD_ID, settingKey: trustLineTablesSettingKey },
 ];
 
-async function sealTrustLineTables(ownerFingerprint: string, state: MatcherState): Promise<unknown> {
+async function sealTrustLineTables(ownerFingerprint: string, state: MatcherState, snap: SessionSnapshot): Promise<unknown> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store trust-line tables unencrypted (fail-closed)');
-  return encryptContactRecord(_sessionKey, TRUST_LINE_TABLES_RECORD_ID, ownerFingerprint, serializeTables(state));
+  return encryptContactRecord(snap.key, TRUST_LINE_TABLES_RECORD_ID, ownerFingerprint, serializeTables(state));
 }
 
 const updateTrustLineTables = (ownerFingerprint: string): Update<MatcherState> =>
-  updateSealed<MatcherState>(ownerFingerprint, trustLineTablesSettingKey(ownerFingerprint), TRUST_LINE_TABLES_RECORD_ID, parseTables, (v) => sealTrustLineTables(ownerFingerprint, v));
+  updateSealed<MatcherState>(ownerFingerprint, trustLineTablesSettingKey(ownerFingerprint), TRUST_LINE_TABLES_RECORD_ID, parseTables, (v, snap) => sealTrustLineTables(ownerFingerprint, v, snap));
 
 function requireUnlockedTables(): void {
   if (!_sessionKey) throw new Error('Session locked — refusing to touch the trust-line tables. Call initSessionKey() first.');
@@ -2441,6 +2594,7 @@ export type TrustLineResetOutcome = 'reset' | 'not-unreadable' | 'locked' | 'rac
 export async function resetTrustLineTables(ownerFingerprint: string, currentRoll: number): Promise<TrustLineResetOutcome> {
   if (!U32(currentRoll)) throw new Error('resetTrustLineTables: currentRoll must be a u32');
   if (!_sessionKey) return 'locked';
+  const snap = sealSnapshot(); // BEFORE the decision is made on the row: the read, the decision and the commit are judged by one session
   const key = trustLineTablesSettingKey(ownerFingerprint);
   const row = await txGet<SealedRow>('settings', key);
   if (!row) return 'not-unreadable';
@@ -2450,9 +2604,9 @@ export async function resetTrustLineTables(ownerFingerprint: string, currentRoll
   const marker = await readResetMarker(ownerFingerprint);
   // A malformed marker is loud, and a reset must not quiet it: it becomes two resets at this roll, loud for the next 2 rolls.
   const resets = marker.rolls === null ? [currentRoll, currentRoll] : [...marker.rolls, currentRoll].slice(-2);
-  const won = await commitIfUnchanged(
+  const won = await sealedCommit(
     await openDB(),
-    [{ store: 'settings', key, expected: row as StoredRow }, { store: 'settings', key: trustLineResetsSettingKey(ownerFingerprint), expected: marker.row as StoredRow }],
+    [{ store: 'settings', key, expected: row as StoredRow }, { store: 'settings', key: trustLineResetsSettingKey(ownerFingerprint), expected: marker.row as StoredRow }, epochExpectOf(snap)],
     [{ store: 'settings', delete: key }, { store: 'settings', value: { key: trustLineResetsSettingKey(ownerFingerprint), value: { resets } } }],
   );
   return won ? 'reset' : 'raced';
@@ -2474,8 +2628,9 @@ export async function storeKey(fingerprint: string, privateKey: string, passphra
   if (!_sessionKey) {
     throw new Error('Session locked — refusing to store key material as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
   }
-  const encrypted = await encryptKeyData({ privateKey, passphrase });
-  await txPut('keys', { fingerprint, ...encrypted });
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey, passphrase }, snap);
+  await txPut('keys', { fingerprint, ...encrypted }, { snap });
 }
 
 export async function loadKey(fingerprint: string): Promise<{ privateKey: string; passphrase: string } | null> {
@@ -2491,8 +2646,9 @@ export async function loadKey(fingerprint: string): Promise<{ privateKey: string
   // Legacy unencrypted record — return as-is
   // Auto-migrate: re-encrypt if session key is available
   if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.privateKey) {
-    const encrypted = await encryptKeyData({ privateKey: record.privateKey, passphrase: record.passphrase });
-    await txPut('keys', { fingerprint, ...encrypted });
+    const snap = sealSnapshot();
+    const encrypted = await encryptKeyData({ privateKey: record.privateKey, passphrase: record.passphrase }, snap);
+    await txPut('keys', { fingerprint, ...encrypted }, { snap });
   }
 
   return { privateKey: record.privateKey, passphrase: record.passphrase };
@@ -2509,7 +2665,7 @@ export async function loadKey(fingerprint: string): Promise<{ privateKey: string
  * loadKey().passphrase: that plaintext field can diverge from the live unlock passphrase
  * (restore/import paths store '', and a passphrase change re-keys the record without rewriting
  * the field). Fail-closed: returns false for a missing, legacy-unencrypted, or malformed record,
- * or on any decrypt failure. Non-destructive: never mutates _sessionKey/_sessionSalt.
+ * or on any decrypt failure. Non-destructive: never mutates _sessionKey.
  */
 export async function verifyPassphrase(fingerprint: string, passphrase: string): Promise<boolean> {
   const record = await txGet<any>('keys', fingerprint);
@@ -2746,8 +2902,9 @@ export async function storePQKeys(fingerprint: string, bundle: any): Promise<voi
   if (!_sessionKey) {
     throw new Error('Session locked — refusing to store PQ key material as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
   }
-  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(bundle), passphrase: '' });
-  await txPut('pq_keys', { fingerprint, ...encrypted });
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(bundle), passphrase: '' }, snap);
+  await txPut('pq_keys', { fingerprint, ...encrypted }, { snap });
 }
 
 export async function loadPQKeys(fingerprint: string): Promise<any | null> {
@@ -2761,8 +2918,9 @@ export async function loadPQKeys(fingerprint: string): Promise<any | null> {
 
   // Legacy unencrypted — auto-migrate if session key available
   if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.bundle) {
-    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.bundle), passphrase: '' });
-    await txPut('pq_keys', { fingerprint, ...encrypted });
+    const snap = sealSnapshot();
+    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.bundle), passphrase: '' }, snap);
+    await txPut('pq_keys', { fingerprint, ...encrypted }, { snap });
   }
 
   return record.bundle ?? null;
@@ -2775,8 +2933,9 @@ export async function storeVault(fingerprint: string, vault: any): Promise<void>
   if (!_sessionKey) {
     throw new Error('Session locked — refusing to store vault key material as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
   }
-  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(vault), passphrase: '' });
-  await txPut('vaults', { fingerprint, ...encrypted });
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(vault), passphrase: '' }, snap);
+  await txPut('vaults', { fingerprint, ...encrypted }, { snap });
 }
 
 export async function loadVault(fingerprint: string): Promise<any | null> {
@@ -2790,8 +2949,9 @@ export async function loadVault(fingerprint: string): Promise<any | null> {
 
   // Legacy unencrypted — auto-migrate if session key available
   if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.vault) {
-    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.vault), passphrase: '' });
-    await txPut('vaults', { fingerprint, ...encrypted });
+    const snap = sealSnapshot();
+    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.vault), passphrase: '' }, snap);
+    await txPut('vaults', { fingerprint, ...encrypted }, { snap });
   }
 
   return record.vault ?? null;
@@ -2813,8 +2973,9 @@ export async function storeDeviceMailbox(
   if (!_sessionKey) {
     throw new Error('Session locked — refusing to store device-mailbox key material as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
   }
-  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(serialized), passphrase: '' });
-  await txPut('device_mailbox', { fingerprint, ...encrypted });
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(serialized), passphrase: '' }, snap);
+  await txPut('device_mailbox', { fingerprint, ...encrypted }, { snap });
 }
 
 /**
@@ -2885,8 +3046,9 @@ export async function storeMailboxAuthRoot(fingerprint: string, rec: MailboxAuth
   if (!_sessionKey) {
     throw new Error('Session locked — refusing to store the mailbox auth root as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
   }
-  const encrypted = await encryptKeyData({ privateKey: JSON.stringify({ generation: rec.generation, counter: rec.counter, root: bytesToHex(rec.root) }), passphrase: '' });
-  return txAdd('mailbox_auth', { fingerprint, ...encrypted });
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify({ generation: rec.generation, counter: rec.counter, root: bytesToHex(rec.root) }), passphrase: '' }, snap);
+  return txAdd('mailbox_auth', { fingerprint, ...encrypted }, { snap });
 }
 
 /**
@@ -2964,8 +3126,9 @@ export async function storeShards(fingerprint: string, shardsData: ShardsData): 
   if (!_sessionKey) {
     throw new Error('Session locked — refusing to store shard key material as plaintext (Blocker-C fail-closed). Call initSessionKey() first.');
   }
-  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(shardsData), passphrase: '' });
-  await txPut('shards', { fingerprint, ...encrypted });
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(shardsData), passphrase: '' }, snap);
+  await txPut('shards', { fingerprint, ...encrypted }, { snap });
 }
 
 export async function loadShards(fingerprint: string): Promise<ShardsData | null> {
@@ -2979,8 +3142,9 @@ export async function loadShards(fingerprint: string): Promise<ShardsData | null
 
   // Legacy unencrypted — auto-migrate if session key available
   if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.shards_data) {
-    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.shards_data), passphrase: '' });
-    await txPut('shards', { fingerprint, ...encrypted });
+    const snap = sealSnapshot();
+    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.shards_data), passphrase: '' }, snap);
+    await txPut('shards', { fingerprint, ...encrypted }, { snap });
   }
 
   return record.shards_data ?? null;
@@ -3017,7 +3181,7 @@ export async function storeHeldShard(
     holder_fingerprint: holderFingerprint,
     received_at: new Date().toISOString(),
   };
-  await txPut('held_shards', record);
+  await txPut('held_shards', record, { plain: true });
   return record;
 }
 
@@ -3064,19 +3228,25 @@ async function buildContactManifestOp(ownerFingerprint: string, entries: Manifes
  * enc_version/iv/ciphertext = AES-GCM(body, AAD id+owner) }. The body is the full record minus the
  * plaintext envelope keys; the real fingerprint stays inside the ciphertext.
  */
-async function buildStoredContact(record: ContactRecord): Promise<{ row: Record<string, unknown>; expects: Expect[] }> {
+async function buildStoredContact(record: ContactRecord, snap: SessionSnapshot): Promise<{ row: Record<string, unknown>; expects: Expect[] }> {
   if (!_sessionKey || !_contactKeys) {
     throw new Error('Session locked — refusing to store a contact unencrypted (enc-b fail-closed)');
   }
+  // The caller's snapshot (taken BEFORE its manifest MAC was built) seals this row, and its epoch joins the compare set returned below.
   const { id, owner_fingerprint, ...body } = record;
-  const payload = await encryptContactRecord(_sessionKey, id, owner_fingerprint, body);
+  const payload = await encryptContactRecord(snap.key, id, owner_fingerprint, body);
   const stored: Record<string, unknown> = { id, owner_fingerprint, ...payload };
   // S15: the index is computed under the owner's key AS THE MARKER SAYS NOW, and the marker row read joins the caller's compare set, so a
   // write computed under the old key is never committed after the owner's migration landed (it runs again, under the new key).
   const ik = await indexKeyFor(owner_fingerprint);
   const rawFp = (record.fingerprint || '').trim();
   if (rawFp) stored.fingerprint = await blindFingerprint(ik.key, rawFp);
-  return { row: stored, expects: [indexMarkerExpect(owner_fingerprint, ik.marker)] };
+  return { row: stored, expects: [indexMarkerExpect(owner_fingerprint, ik.marker), epochExpectOf(snap)] };
+}
+
+/** The row for one operation that has no manifest of its own to build first (the CAS, the unlock heal): one snapshot, taken here, for the seal and for the commit that follows. */
+function buildStoredContactNow(record: ContactRecord): Promise<{ row: Record<string, unknown>; expects: Expect[] }> {
+  return buildStoredContact(record, sealSnapshot());
 }
 
 /**
@@ -3154,14 +3324,15 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   const manifestKey = contactManifestSettingKey(ownerFingerprint);
   try {
     await casRetry(record.id, async () => {
+      const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC, the row seal and the commit are all judged by this one snapshot
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
       const postAddEntries = [
         ...(await getAllContacts(ownerFingerprint)).map(toManifestEntry),
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
-      const stored = await buildStoredContact(record); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
-      return commitIfUnchanged(
+      const stored = await buildStoredContact(record, snap); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
+      return sealedCommit(
         await openDB(),
         [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...stored.expects],
         [{ store: 'contacts', value: stored.row }, addManifestOp],
@@ -3253,15 +3424,18 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
  * auto-commit between the compare and the writes. Resolves false, having written nothing, when any row differs. Takes the database as a
  * parameter so it can be tested against a small in-memory fake.
  */
-export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[], lost?: Expect[]): Promise<boolean> {
   const stores = [...new Set([...expects.map((e) => e.store), ...ops.map((o) => o.store)])];
+  const carried = expects.find(isEpochExpect)?.snap;
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, 'readwrite');
+    const tx = rwTx(db, stores);
     let firstError: unknown = null;
     let conflict = false;
     let waiting = expects.length;
     const settle = () => {
       if (conflict) { tx.abort(); return; } // nothing has been written; onabort resolves false
+      // A lock can land inside this open transaction, after the early check and before the writes are issued here: a revoked snapshot's writes are never issued.
+      if (carried) { try { assertLive(carried); } catch (e) { firstError = firstError ?? e; tx.abort(); return; } }
       for (const op of ops) {
         const store = tx.objectStore(op.store);
         const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
@@ -3272,7 +3446,7 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
     for (const e of expects) {
       const req = tx.objectStore(e.store).get(e.key);
       req.onsuccess = () => {
-        if (!sameStoredRow((req.result ?? null) as StoredRow, e.expected)) conflict = true;
+        if (!sameStoredRow((req.result ?? null) as StoredRow, e.expected)) { conflict = true; lost?.push(e); } // which compares failed, decided in THIS transaction
         if (--waiting === 0) settle();
       };
       req.onerror = () => { firstError = firstError ?? req.error; };
@@ -3288,14 +3462,33 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
   });
 }
 
+/**
+ * Every compare-and-commit this context makes goes through one of these two. sealedCommit puts the device key epoch (as this context read it at unlock) in the compare
+ * set, so a write sealed under keys that a re-key has since replaced cannot commit. A lost compare is then asked WHY: if the epoch moved, this whole context is stale and
+ * the answer is a typed refusal that retrying cannot fix (KeyEpochMoved), never an ordinary lost race. plainCommit is the deliberate exception: a plaintext counter that
+ * holds no sealed data.
+ */
+async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+  // The epoch compare rides in the compare set the caller built from its snapshot. None there = no snapshot carried = locked; a revoked one = refused before a transaction opens.
+  assertLive(expects.find(isEpochExpect)?.snap);
+  const lost: Expect[] = [];
+  if (await commitIfUnchanged(db, expects, ops, lost)) return true;
+  // The same transaction says WHICH compares failed: if the epoch row was one of them, this whole context is stale (a typed refusal, not a lost race to retry).
+  if (lost.some((e) => e.store === 'settings' && e.key === KEY_EPOCH_KEY)) throw new KeyEpochMoved();
+  return false;
+}
+function plainCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+  return commitIfUnchanged(db, expects, ops);
+}
+
 const contactCasIO: CasIO<ContactRecord> = {
   readRaw: (id) => txGet<Record<string, unknown>>('contacts', id),
   manifestKey: contactManifestSettingKey,
   readManifest: (owner) => txGet<Record<string, unknown>>('settings', contactManifestSettingKey(owner)),
   decrypt: (raw) => decryptContactIfNeeded(raw),
   finalize: (existing, next) => finalizeContactUpdate(existing, next),
-  encrypt: async (next) => (await buildStoredContact(next)).row,
-  encryptBound: (next) => buildStoredContact(next),
+  encrypt: async (next) => (await buildStoredContactNow(next)).row,
+  encryptBound: (next) => buildStoredContactNow(next),
   // enc-b B4: the manifest over the post-update set (this id's version replaced), written in the SAME tx as the record.
   manifestOp: async (owner, next) => {
     const entries = (await getAllContacts(owner)).map((c) =>
@@ -3303,7 +3496,7 @@ const contactCasIO: CasIO<ContactRecord> = {
     );
     return buildContactManifestOp(owner, entries);
   },
-  commit: async (expects, ops) => commitIfUnchanged(await openDB(), expects, ops),
+  commit: async (expects, ops) => sealedCommit(await openDB(), expects, ops),
 };
 
 // The same store, with the one gate that lets a stamp change. Only ownerVerifyContact uses it.
@@ -3408,14 +3601,15 @@ export async function removeContact(id: string): Promise<void> {
   const manifestKey = contactManifestSettingKey(owner);
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
   await casRetry(id, async () => {
+    const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
     const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
     const postRemoveEntries = (await getAllContacts(owner)).filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
-    return commitIfUnchanged(
+    return sealedCommit(
       await openDB(),
-      [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }],
+      [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)],
       [{ store: 'contacts', delete: id }, removeManifestOp],
     );
   });
@@ -3520,8 +3714,8 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
       const { clean, stripped } = stripOwnerMadeState(rec);
       if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
       // S15: compared like every other write: the plaintext row must be unchanged and the owner's marker as read.
-      const sealedRow = await buildStoredContact(clean as unknown as ContactRecord);
-      if (!(await commitIfUnchanged(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]))) {
+      const sealedRow = await buildStoredContactNow(clean as unknown as ContactRecord);
+      if (!(await sealedCommit(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]))) {
         console.warn('[enc-b] contact migration: a record changed while it was sealed (retries next unlock)');
       }
     } catch (e) {
@@ -3545,16 +3739,17 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
       const existing = await txGet<{ key: string; value: string }>('settings', contactManifestSettingKey(owner));
       if (!existing) {
         // No baseline yet (existing user upgrading, or first contact) → establish over current book.
-        await txPutMany([await buildContactManifestOp(owner, entries)]);
+        const snap = sealSnapshot(); // taken BEFORE the manifest is built, so the MAC and the write are judged by the same session
+        await txPutMany([await buildContactManifestOp(owner, entries)], { snap });
         continue;
       }
       const ok = await verifyManifestMAC(_contactKeys.manifestKey, entries, entries.length, existing.value);
       if (!ok) {
-        await txPut('settings', { key: contactIntegritySettingKey(owner), value: 'corrupt' });
+        await txPut('settings', { key: contactIntegritySettingKey(owner), value: 'corrupt' }, { plain: true });
         console.warn(`[enc-b] contact book manifest MISMATCH for ${owner} — flagged for recovery`);
       } else {
         // Book verifies → clear any stale corrupt flag from a prior false-alarm/repair.
-        await txDelete('settings', contactIntegritySettingKey(owner)).catch(() => {});
+        await txDelete('settings', contactIntegritySettingKey(owner), { plain: true }).catch(() => {});
       }
     }
   } catch (e) {
@@ -4169,7 +4364,7 @@ export async function clearAll(confirm: 'I understand this deletes all keys'): P
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const storeNames = Array.from(db.objectStoreNames);
-    const tx = db.transaction(storeNames, 'readwrite');
+    const tx = rwTx(db, storeNames);
     for (const name of storeNames) {
       tx.objectStore(name).clear();
     }
@@ -4316,7 +4511,7 @@ async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
 }
 
 async function saveIssuedCodeMap(map: IssuedCodeMap): Promise<void> {
-  await txPut('settings', { key: ISSUED_GROW_CODES_KEY, value: JSON.stringify(map) });
+  await txPut('settings', { key: ISSUED_GROW_CODES_KEY, value: JSON.stringify(map) }, { plain: true });
 }
 
 /**
@@ -4445,7 +4640,7 @@ async function loadRawGateMap(): Promise<GateArrivalMap> {
 }
 
 async function saveGateMap(map: GateArrivalMap): Promise<void> {
-  await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) });
+  await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) }, { plain: true });
 }
 
 function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
@@ -4543,7 +4738,13 @@ export function setLookupBetweenForTests(f: ((attempt: number) => Promise<void>)
 /** For tests: run just before a beacon swap commits (another tab's migration lands here). */
 let _beaconSwapHook: (() => Promise<void>) | null = null;
 export function setBeaconSwapHookForTests(f: (() => Promise<void>) | null): void { _beaconSwapHook = f; }
-function beaconSettingsKV(view: IndexView): BeaconKV {
+/** One operation's snapshot, pinned at its FIRST use like the index view: every seal and every commit of the ports built around it are judged by the same session. Reused across a lock it is refused as locked, never replaced. */
+function pinnedSnapshot(): () => SessionSnapshot {
+  let pinned: SessionSnapshot | null = null;
+  return () => (pinned ??= sealSnapshot());
+}
+
+function beaconSettingsKV(view: IndexView, snapshot: () => SessionSnapshot): BeaconKV {
   return {
     async get(key) {
       await view.expects();
@@ -4555,9 +4756,10 @@ function beaconSettingsKV(view: IndexView): BeaconKV {
     },
     async swap(key, expected, next) {
       if (_beaconSwapHook) await _beaconSwapHook();
-      const won = await commitIfUnchanged(
+      const snap = snapshot();
+      const won = await sealedCommit(
         await openDB(),
-        [{ store: 'settings', key, expected: expected === undefined ? null : { key, value: expected } }, ...(await view.expects())],
+        [{ store: 'settings', key, expected: expected === undefined ? null : { key, value: expected } }, ...(await view.expects()), epochExpectOf(snap)],
         [next === undefined ? { store: 'settings', delete: key } : { store: 'settings', value: { key, value: next } }],
       );
       if (!won) await view.check();
@@ -4572,11 +4774,11 @@ function beaconSettingsKV(view: IndexView): BeaconKV {
   };
 }
 
-function beaconSessionSealer(ownerFingerprint: string): Sealer {
+function beaconSessionSealer(ownerFingerprint: string, snapshot: () => SessionSnapshot): Sealer {
   return {
     async seal(aad, value) {
       if (!_sessionKey) throw new Error('Session locked — refusing to store a beacon record unencrypted (fail-closed)');
-      return JSON.stringify(await encryptContactRecord(_sessionKey, aad, ownerFingerprint, value));
+      return JSON.stringify(await encryptContactRecord(snapshot().key, aad, ownerFingerprint, value));
     },
     async open(aad, blob) {
       if (!_sessionKey) throw new Error('beacon record unreadable: session locked');
@@ -4591,8 +4793,9 @@ function beaconSessionSealer(ownerFingerprint: string): Sealer {
  * (build one per operation; a pair id from another view would not be covered by this view's marker checks). */
 export function createBeaconPorts(ownerFingerprint: string, view: IndexView = indexViewFor(ownerFingerprint)): { store: BeaconStorePort; latch: LatchPort; pairIdFor: (durableId: string) => Promise<string> } {
   if (view.owner !== ownerFingerprint) throw new Error('beacon ports: the index view is for another owner');
-  const kv = beaconSettingsKV(view);
-  const sealer = beaconSessionSealer(ownerFingerprint);
+  const snapshot = pinnedSnapshot(); // the seal and the swap of one operation share it
+  const kv = beaconSettingsKV(view, snapshot);
+  const sealer = beaconSessionSealer(ownerFingerprint, snapshot);
   return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint, fireTrustEvidenceChange), pairIdFor: view.pairIdFor }; // a latch write is a trust-evidence write: the mirror hears of it
 }
 
@@ -4652,7 +4855,7 @@ async function bumpIndexStallRow(ownerFingerprint: string, reason: IndexStallRea
     const row = ((await txGet<Record<string, unknown>>('settings', key)) ?? null) as StoredRow;
     const cur = parseIndexStall(row) ?? { consecutive: 0, by_reason: {}, skipped: 0 };
     const next: IndexStall = { consecutive: cur.consecutive + 1, by_reason: { ...cur.by_reason, [reason]: (cur.by_reason[reason] ?? 0) + 1 }, skipped: cur.skipped };
-    if (await commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: row }, indexMarkerExpect(ownerFingerprint, null)], [{ store: 'settings', value: { key, value: next } }])) {
+    if (await plainCommit(await openDB(), [{ store: 'settings', key, expected: row }, indexMarkerExpect(ownerFingerprint, null)], [{ store: 'settings', value: { key, value: next } }])) {
       if (next.consecutive > 3 && process.env.NODE_ENV !== 'production') console.warn(`[index-v2] an owner's index migration has not completed ${next.consecutive} unlocks in a row (counts only)`);
       return;
     }
@@ -4674,6 +4877,7 @@ interface IndexMigrationPlan {
   settingsExpect: Map<string, StoredRow>; // suppression, removed, confirmed, marker (null), stall
   confirmedPut: { key: string; value: unknown } | null;
   stallAfter: IndexStall | null; // what the stall row becomes in the marker's commit (null = deleted)
+  snap: SessionSnapshot; // the ONE snapshot the whole plan was sealed under; its epoch is in settingsExpect and the commit refuses it once revoked
 }
 
 /** For tests: break M2 at a point (after N write requests were issued, the transaction is aborted). */
@@ -4686,7 +4890,8 @@ export function setIndexBetweenForTests(f: (() => Promise<void>) | null): void {
 /** M2: ONE transaction. Compares the key sets and every row, then writes everything. Decisions in request callbacks only (no awaited non-IndexedDB promise). */
 function commitIndexMigration(db: IDBDatabase, plan: IndexMigrationPlan): Promise<boolean> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(['contacts', 'settings'], 'readwrite');
+    assertLive(plan.snap); // a plan sealed in a session that has since ended is refused before any transaction opens
+    const tx = rwTx(db, ['contacts', 'settings']);
     const contacts = tx.objectStore('contacts');
     const settings = tx.objectStore('settings');
     let conflict = false;
@@ -4704,6 +4909,8 @@ function commitIndexMigration(db: IDBDatabase, plan: IndexMigrationPlan): Promis
     };
     const settle = () => {
       if (conflict) { tx.abort(); return; }
+      // A lock can land inside this open transaction, after the early check and before the writes are issued here: a plan sealed in a session that has ended is never written.
+      try { assertLive(plan.snap); } catch (e) { firstError = firstError ?? e; tx.abort(); return; }
       let issued = 0;
       const write = (req: IDBRequest) => {
         req.onerror = () => { firstError = firstError ?? req.error; };
@@ -4736,8 +4943,9 @@ function commitIndexMigration(db: IDBDatabase, plan: IndexMigrationPlan): Promis
 /** M0 + M1 for one owner: reads only, then computes every new value. Returns the plan, or the reason the owner must stay on the old key. */
 async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | { stall: IndexStallReason }> {
   const keys = _contactKeys;
-  const sessionKey = _sessionKey;
-  if (!keys || !sessionKey) throw new BeaconConfirmedLocked();
+  if (!keys || !_sessionKey) throw new BeaconConfirmedLocked();
+  const snap = sealSnapshot(); // ONE snapshot for the whole plan: every row below is sealed with it, and its epoch is what the commit compares
+  const sessionKey = snap.key;
   const oldKey = keys.indexKey;
   const newKey = await ownerOwnIndexKey(owner);
   const settingsExpect = new Map<string, StoredRow>();
@@ -4746,6 +4954,7 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
     settingsExpect.set(key, row);
     return row;
   };
+  settingsExpect.set(KEY_EPOCH_KEY, snap.epochRow); // a plan sealed under an epoch that has since moved is not committed (M2 compares it with the rest)
   const markerRow = await readSetting(indexV2MarkerKey(owner));
   if (markerRow !== null) throw new Error('index migration: the owner is already migrated');
   const stallRow = await readSetting(indexV2StallKey(owner));
@@ -4788,7 +4997,7 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
     : new Set<string>();
 
   // M1, beacon rows (S1: open under the OLD AAD, rewrite the inner pairId, re-seal under the NEW AAD).
-  const sealer = beaconSessionSealer(owner);
+  const sealer = beaconSessionSealer(owner, () => snap);
   const [pairPrefix, latchPrefix] = beaconRowPrefixes(owner);
   const pairKeys = await txKeysWithPrefix('settings', pairPrefix);
   const latchKeys = await txKeysWithPrefix('settings', latchPrefix);
@@ -4852,14 +5061,14 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
         next[await newPairOf(d)] = entry;
       }
       if (!_sessionKey) throw new BeaconConfirmedLocked(); // locked meanwhile: nothing is written (the caller reports 'locked')
-      confirmedPut = { key: beaconConfirmedSettingKey(owner), value: await encryptContactRecord(_sessionKey, BEACON_CONFIRMED_RECORD_ID, owner, next) };
+      confirmedPut = { key: beaconConfirmedSettingKey(owner), value: await encryptContactRecord(snap.key, BEACON_CONFIRMED_RECORD_ID, owner, next) };
     }
   }
   const prevStall = parseIndexStall(stallRow);
   return {
     owner, contactIds, contactExpect, contactPuts,
     beaconKeys: { pair: pairKeys, latch: latchKeys }, beaconExpect, beaconPuts, beaconDeletes,
-    settingsExpect, confirmedPut,
+    settingsExpect, confirmedPut, snap,
     stallAfter: skipped > 0 ? { consecutive: 0, by_reason: {}, skipped } : null,
     ...{ _report: { rebuilt, skipped, confirmedDropped, prevStall } },
   } as IndexMigrationPlan;
@@ -4938,16 +5147,20 @@ async function txCountPrefix(storeName: string, prefix: string): Promise<number>
 }
 
 /** ONE transaction: write `ops` only if NO row exists under `prefix` AND `expect` still holds. The decision is made in request callbacks (no awaited non-IndexedDB promise), like commitIfUnchanged. */
-export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[]): Promise<boolean> {
+export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expect, ops: TxOp[], also: Expect[] = [], lost?: Expect[]): Promise<boolean> {
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('settings', 'readwrite');
+    const carried = also.find(isEpochExpect)?.snap;
+    if (carried) assertLive(carried); // a revoked snapshot is refused before a transaction opens; a raw range commit with no epoch in its compare set is not a sealed write
+    const tx = rwTx(db, 'settings');
     const store = tx.objectStore('settings');
     let refused = false;
     let firstError: unknown = null;
-    let waiting = 2;
+    let waiting = 2 + also.length;
     const decide = () => {
       if (--waiting > 0) return;
       if (refused) { tx.abort(); return; } // nothing has been written; onabort resolves false
+      // A lock can land inside this open transaction, after the early check and before the writes are issued here: a revoked snapshot's writes are never issued.
+      if (carried) { try { assertLive(carried); } catch (e) { firstError = firstError ?? e; tx.abort(); return; } }
       for (const op of ops) {
         const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
         req.onerror = () => { firstError = firstError ?? req.error; };
@@ -4959,6 +5172,11 @@ export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expe
     const held = store.get(expect.key);
     held.onsuccess = () => { if (!sameStoredRow((held.result ?? null) as StoredRow, expect.expected)) refused = true; decide(); };
     held.onerror = () => { firstError = firstError ?? held.error; };
+    for (const e of also) {
+      const r = store.get(e.key); // extra compare rows (the device key epoch), decided in the same transaction as the rest
+      r.onsuccess = () => { if (!sameStoredRow((r.result ?? null) as StoredRow, e.expected)) { refused = true; lost?.push(e); } decide(); };
+      r.onerror = () => { firstError = firstError ?? r.error; };
+    }
     tx.oncomplete = () => { db.close(); resolve(true); };
     tx.onabort = () => {
       db.close();
@@ -4970,21 +5188,32 @@ export function commitIfRangeEmpty(db: IDBDatabase, prefix: string, expect: Expe
 }
 
 /** ONE transaction: delete every row under `prefix` and the one row `key`. */
-async function txDeleteRangeAndKey(prefix: string, key: string): Promise<void> {
+async function txDeleteRangeAndKey(prefix: string, key: string, snap: SessionSnapshot): Promise<void> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('settings', 'readwrite');
-    const store = tx.objectStore('settings');
-    store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
-    store.delete(key);
-    tx.oncomplete = () => { db.close(); resolve(); };
-    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+    const state: GuardState = { moved: false };
+    try {
+      const tx = rwTx(db, 'settings');
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? tx.error ?? new Error('transaction aborted')); };
+      guarded(tx, { snap }, state, () => {
+        const store = tx.objectStore('settings');
+        store.delete(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+        store.delete(key);
+      });
+    } catch (e) { db.close(); reject(e); }
   });
 }
 
-async function sealGateClaimRow(recordId: string, ownerFingerprint: string, rowKey: string, value: unknown): Promise<{ key: string; value: string }> {
+/** The snapshot each sealed claim row was sealed under, keyed by the row object itself: the store seals a row in one call and hands it to add / cas in another, and this is what ties the two. */
+const _claimRowSealedUnder = new WeakMap<object, SessionSnapshot>();
+
+async function sealGateClaimRow(recordId: string, ownerFingerprint: string, rowKey: string, value: unknown, carried?: SessionSnapshot): Promise<{ key: string; value: string }> {
   if (!_sessionKey) throw new Error('Session locked — refusing to store a replay record unencrypted (fail-closed)');
-  return { key: rowKey, value: JSON.stringify(await encryptContactRecord(_sessionKey, recordId, ownerFingerprint, value)) };
+  const snap = carried ?? sealSnapshot();
+  const row = { key: rowKey, value: JSON.stringify(await encryptContactRecord(snap.key, recordId, ownerFingerprint, value)) };
+  _claimRowSealedUnder.set(row, snap);
+  return row;
 }
 
 /** The opened value, or null when the row is CORRUPT (see above). A locked session and every other failure THROW. */
@@ -5022,7 +5251,8 @@ function gateClaimRows(ownerFingerprint: string): ClaimRows {
     async add(key, sealed, token) {
       const row = sealed as { key?: unknown } | null;
       if (!row || row.key !== key) throw new Error('replay row: the sealed value is not for this key');
-      if (await commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }, { store: 'settings', key, expected: null }], [{ store: 'settings', value: row }])) return 'added';
+      const sealedUnder = _claimRowSealedUnder.get(row); // none = this row was not sealed by this module's sealer: the commit refuses it as locked
+      if (await sealedCommit(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }, { store: 'settings', key, expected: null }, ...(sealedUnder ? [epochExpectOf(sealedUnder)] : [])], [{ store: 'settings', value: row }])) return 'added';
       return (await saltIs(token)) ? 'exists' : 'stale';
     },
     async get(key) {
@@ -5031,18 +5261,22 @@ function gateClaimRows(ownerFingerprint: string): ClaimRows {
     async cas(key, expected, next, token) {
       const expects: Expect[] = [{ store: 'settings', key, expected: expected as StoredRow }];
       if (token !== undefined) expects.unshift({ store: 'settings', key: saltKey, expected: token as StoredRow }); // no token = settle's cas, the one write without the salt expectation
-      if (await commitIfUnchanged(await openDB(), expects, [{ store: 'settings', value: next }])) return 'ok';
+      const sealedUnder = next !== null && typeof next === 'object' ? _claimRowSealedUnder.get(next) : undefined; // none = not sealed by this module's sealer: refused as locked
+      if (sealedUnder) expects.push(epochExpectOf(sealedUnder));
+      if (await sealedCommit(await openDB(), expects, [{ store: 'settings', value: next }])) return 'ok';
       return token !== undefined && !(await saltIs(token)) ? 'stale' : 'lost';
     },
     async remove(key, expected) {
-      return commitIfUnchanged(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }], [{ store: 'settings', delete: key }]);
+      const snap = sealSnapshot(); // a delete seals nothing: it is judged by the session it runs in
+      return sealedCommit(await openDB(), [{ store: 'settings', key, expected: expected as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', delete: key }]);
     },
     count: (prefix) => txCountPrefix('settings', prefix),
     keys: (prefix, limit) => txKeysWithPrefix('settings', prefix, limit),
     keysOutside: (range, keep, limit) => txKeysOutside('settings', range, keep, limit),
     async removeAllIfSalt(keys, token) {
       const ops = keys.map((key) => ({ store: 'settings' as const, delete: key }));
-      return (await commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }], ops)) ? 'ok' : 'stale';
+      const snap = sealSnapshot(); // a delete seals nothing: it is judged by the session it runs in
+      return (await sealedCommit(await openDB(), [{ store: 'settings', key: saltKey, expected: token as StoredRow }, epochExpectOf(snap)], ops)) ? 'ok' : 'stale';
     },
   };
 }
@@ -5062,7 +5296,7 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
     }
     return bytes.length === 32 ? bytes : null;
   };
-  const sealSalt = (salt: Uint8Array) => sealGateClaimRow(GATE_CLAIM_SALT_RECORD_ID, ownerFingerprint, saltKey, { s: toBase64(salt) });
+  const sealSalt = (salt: Uint8Array, snap: SessionSnapshot) => sealGateClaimRow(GATE_CLAIM_SALT_RECORD_ID, ownerFingerprint, saltKey, { s: toBase64(salt) }, snap);
   return {
     async load() {
       const row = await txGet<Record<string, unknown>>('settings', saltKey);
@@ -5078,20 +5312,28 @@ export function gateClaimSalt(ownerFingerprint: string): ClaimSalt {
       const token = failing;
       failing = null;
       if (!token) return false;
-      return commitIfUnchanged(await openDB(), [{ store: 'settings', key: saltKey, expected: token }], [{ store: 'settings', value: await sealSalt(fresh) }]);
+      const snap = sealSnapshot(); // ONE snapshot: the salt is sealed with it and its epoch is what the commit compares
+      const sealed = await sealSalt(fresh, snap);
+      return sealedCommit(await openDB(), [{ store: 'settings', key: saltKey, expected: token }, epochExpectOf(snap)], [{ store: 'settings', value: sealed }]);
     },
     async create(salt) {
-      return (await txAdd('settings', await sealSalt(salt))) === 'added';
+      const snap = sealSnapshot();
+      return (await txAdd('settings', await sealSalt(salt, snap), { snap })) === 'added';
     },
     async rotateIfEmpty(prefix, expected, next) {
       const held = await txGet<Record<string, unknown>>('settings', saltKey);
       if (!held) return false;
       const current = await decode(held);
       if (current === null || current.length !== expected.length || !current.every((b, i) => b === expected[i])) return false;
-      return commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: await sealSalt(next) }]);
+      const snap = sealSnapshot();
+      const sealed = await sealSalt(next, snap);
+      const lost: Expect[] = [];
+      const won = await commitIfRangeEmpty(await openDB(), prefix, { store: 'settings', key: saltKey, expected: held }, [{ store: 'settings', value: sealed }], [epochExpectOf(snap)], lost);
+      if (!won && lost.length > 0) throw new KeyEpochMoved();
+      return won;
     },
     async purge(prefix) {
-      await txDeleteRangeAndKey(prefix, saltKey);
+      await txDeleteRangeAndKey(prefix, saltKey, sealSnapshot());
     },
   };
 }

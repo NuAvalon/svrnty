@@ -19,9 +19,9 @@ test('initSessionKey decides who is verified before the first migration runs', (
   const decided = s.indexOf('_unlockVerifiedOwners = await ownersVerifiedBySession()');
   const first = s.indexOf('await migrateAndVerifyContactsOnUnlock()');
   assert.ok(decided > 0 && first > decided);
-  assert.ok(s.indexOf('_sessionKey = await deriveSessionKey') < decided, 'it needs the session key');
+  assert.ok(s.indexOf('const derived = await deriveSessionKey') < decided, 'it needs the session key');
   const cleared = s.indexOf('_unlockVerifiedOwners = new Set()');
-  assert.ok(cleared > 0 && cleared < s.indexOf('_sessionKey = await deriveSessionKey'), 'the old verified set must be gone before the key changes');
+  assert.ok(cleared > 0 && cleared < s.indexOf('const derived = await deriveSessionKey'), 'the old verified set must be gone before the key changes');
   assert.ok(cleared < s.indexOf('await txGet'), 'it is the first thing the function changes');
 });
 
@@ -38,7 +38,7 @@ for (const fn of ['migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTain
 test('the contact heal and the manifest step are each gated', () => {
   const s = fnBody('async function migrateAndVerifyContactsOnUnlock(');
   assert.equal(s.split(GATE).length - 1, 2);
-  assert.ok(s.indexOf(GATE) < s.indexOf('buildStoredContact('), 'gate before the heal write');
+  assert.ok(s.indexOf(GATE) < s.indexOf('buildStoredContactNow('), 'gate before the heal write');
 });
 
 for (const [fn, field] of [['loadKey', 'privateKey'], ['loadPQKeys', 'bundle'], ['loadVault', 'vault'], ['loadShards', 'shards_data']]) {
