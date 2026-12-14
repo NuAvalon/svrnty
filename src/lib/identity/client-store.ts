@@ -431,16 +431,32 @@ async function encryptKeyData(data: { privateKey: string; passphrase: string }, 
   };
 }
 
+/**
+ * Thrown by decryptKeyData ONLY when the AES-GCM check on the key record rejects: the one place that knows the passphrase failed. It carries the same message text as before and is still an
+ * Error, so no catcher on the text can behave differently; a screen recognises it by its code. A payload that opens but will not parse is NOT this error (a damaged record is not a wrong passphrase).
+ */
+export class KeyRecordWrongPassphrase extends Error {
+  readonly code = 'key-record-wrong-passphrase';
+  constructor() {
+    super('Decryption failed — wrong passphrase');
+    this.name = 'KeyRecordWrongPassphrase';
+  }
+}
+
 async function decryptKeyData(record: EncryptedKeyRecord): Promise<{ privateKey: string; passphrase: string }> {
   if (!_sessionKey) throw new Error('Session locked — call initSessionKey() first');
   const iv = fromBase64(record.iv);
   const ciphertext = fromBase64(record.ciphertext);
+  let decrypted: Uint8Array;
   try {
-    const decrypted = new Uint8Array(
-      await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, _sessionKey, ciphertext)
-    );
+    decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, _sessionKey, ciphertext));
+  } catch {
+    throw new KeyRecordWrongPassphrase();
+  }
+  try {
     return JSON.parse(new TextDecoder().decode(decrypted));
   } catch {
+    // It opened but will not parse: a damaged record, not a wrong passphrase. The text is the old one, the typed error is NOT used.
     throw new Error('Decryption failed — wrong passphrase');
   }
 }
@@ -2681,6 +2697,16 @@ export async function loadKey(fingerprint: string): Promise<{ privateKey: string
   }
 
   return { privateKey: record.privateKey, passphrase: record.passphrase };
+}
+
+/**
+ * Which form the stored key row of `fingerprint` is in, and nothing else: 'encrypted' | 'legacy' | 'malformed' | 'missing'. It returns only the label, never the row or a field of it, so a
+ * screen can tell "this device holds a sealed key record" from "it does not" without being handed key material. It wraps the one private definition of a key row's form.
+ */
+export async function readKeyRecordForm(fingerprint: string): Promise<'encrypted' | 'legacy' | 'malformed' | 'missing'> {
+  const row = await txGet<Record<string, unknown>>('keys', fingerprint);
+  if (!row) return 'missing';
+  return keyRecordForm('keys', row);
 }
 
 /**

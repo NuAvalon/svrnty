@@ -258,7 +258,7 @@ test('E8 the copy module exports the neutral unlock line byte for byte, and maps
 test('E9 pin: the lock screens show the mapped line (not a literal "Incorrect passphrase" for every throw)', () => {
   for (const f of ['app/page.tsx', 'app/msg/page.tsx']) {
     const s = code(f);
-    assert.match(s, /unlockFailureLine\(/, `${f}: the unlock catch asks unlockFailureLine`);
+    assert.match(s, /unlockFailureLineFor\(/, `${f}: the unlock catch asks the mapper`);
   }
   assert.doesNotMatch(code('app/page.tsx'), /setUnlockError\(\s*'Incorrect passphrase'\s*\)/, 'app/page.tsx no longer sets the literal for every throw');
 });

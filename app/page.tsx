@@ -40,6 +40,7 @@ import {
   getContact,
   hasEncryptedKeys,
   initSessionKey,
+  readKeyRecordForm,
   isSessionUnlocked,
   loadKey,
   lockSession,
@@ -50,7 +51,8 @@ import {
   storeIdentity,
   loadGateArrivals,
 } from '@/lib/identity/client-store';
-import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
+import { INCORRECT_PASSPHRASE_COPY } from '@/lib/identity/key-epoch-copy';
+import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
@@ -204,7 +206,7 @@ export default function Home() {
       await finishUnlockFromSession();
     } catch (e) {
       lockSession();
-      setUnlockError(unlockFailureLine(e));
+      setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(lockedIdentity.fingerprint)), INCORRECT_PASSPHRASE_COPY));
     } finally {
       setUnlocking(false);
     }
