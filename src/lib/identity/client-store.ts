@@ -15,7 +15,7 @@ import { keyRecordOpens, restoreDomainDecision, RestoreDomainRefused, type Resto
 import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
-import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { KEY_EPOCH_UNREADABLE_COPY } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
@@ -342,6 +342,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // enc-b Blocker-C (eager half): proactively heal plaintext-fallback identity-store records (keys/
   // pq_keys/vaults/shards) so never-read-post-unlock stragglers (esp. shards) don't sit plaintext.
   await eagerMigrateIdentityStoresOnUnlock();
+  // Seal each verified holder's legacy plaintext held pieces (the shards other people entrusted to this device). Best-effort, never throws into unlock.
+  await healHeldShardsOnUnlock();
   // piece-2: lazily ensure every identity has a device mailbox (heals pre-v4 identities). Best-effort,
   // never throws into unlock; regenerates only on genuine absence, never on a decrypt-fail (see fn).
   await ensureDeviceMailboxesOnUnlock();
@@ -429,16 +431,32 @@ async function encryptKeyData(data: { privateKey: string; passphrase: string }, 
   };
 }
 
+/**
+ * Thrown by decryptKeyData ONLY when the AES-GCM check on the key record rejects: the one place that knows the passphrase failed. It carries the same message text as before and is still an
+ * Error, so no catcher on the text can behave differently; a screen recognises it by its code. A payload that opens but will not parse is NOT this error (a damaged record is not a wrong passphrase).
+ */
+export class KeyRecordWrongPassphrase extends Error {
+  readonly code = 'key-record-wrong-passphrase';
+  constructor() {
+    super('Decryption failed — wrong passphrase');
+    this.name = 'KeyRecordWrongPassphrase';
+  }
+}
+
 async function decryptKeyData(record: EncryptedKeyRecord): Promise<{ privateKey: string; passphrase: string }> {
   if (!_sessionKey) throw new Error('Session locked — call initSessionKey() first');
   const iv = fromBase64(record.iv);
   const ciphertext = fromBase64(record.ciphertext);
+  let decrypted: Uint8Array;
   try {
-    const decrypted = new Uint8Array(
-      await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, _sessionKey, ciphertext)
-    );
+    decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, _sessionKey, ciphertext));
+  } catch {
+    throw new KeyRecordWrongPassphrase();
+  }
+  try {
     return JSON.parse(new TextDecoder().decode(decrypted));
   } catch {
+    // It opened but will not parse: a damaged record, not a wrong passphrase. The text is the old one, the typed error is NOT used.
     throw new Error('Decryption failed — wrong passphrase');
   }
 }
@@ -555,7 +573,7 @@ interface ShardsData {
   shards: StoredShard[];
 }
 
-/** A shard someone else entrusted to me (I am the custodian). */
+/** A shard someone else entrusted to me (I am the custodian). What the store hands out; at rest it is a SealedHeldShardRow. */
 interface HeldShardRecord {
   id: string;
   holder_fingerprint: string;   // me (the custodian)
@@ -565,6 +583,33 @@ interface HeldShardRecord {
   threshold: number;
   total: number;
   received_at: string;
+}
+
+/**
+ * A held piece AT REST. Only the row id and the holder stay plaintext (the id is the key; the holder feeds the 'holder' index and is this device's own identity,
+ * already plaintext in `identities`). Everything else (who gave it, the raw Shamir share of their master secret, threshold, total, time) is sealed under the
+ * session key, bound to (id, holder) in the held-piece AAD domain.
+ */
+interface SealedHeldShardRow {
+  id: string;
+  holder_fingerprint: string;
+  enc_version: number;
+  iv: string;
+  ciphertext: string;
+}
+
+/** Keeping a piece needs the session: a locked device never writes one in plaintext. Nothing was written. */
+export class HeldShardLocked extends Error {
+  readonly code = 'held-shard-locked' as const;
+  constructor() { super('Session locked — a held recovery piece is never stored unsealed; nothing was written'); this.name = 'HeldShardLocked'; }
+}
+/**
+ * This session does not open the identity the piece would be kept for, so a row sealed now could never open for it. Nothing was written.
+ * anyOpen = the session opens SOME identity on this device (the passphrase typed was another identity's), as opposed to none (a wrong passphrase).
+ */
+export class HeldShardHolderNotOpen extends Error {
+  readonly code = 'held-shard-holder-not-open' as const;
+  constructor(readonly anyOpen: boolean) { super('the open session does not verify the holder of this piece; nothing was written'); this.name = 'HeldShardHolderNotOpen'; }
 }
 
 function openDB(): Promise<IDBDatabase> {
@@ -661,7 +706,7 @@ const storesOf = (names: string[], opts: WriteOpt): string[] => ('plain' in opts
 /**
  * Inside a readwrite transaction that also spans `settings`: read the key_epoch row, compare it with the one this context holds, and run `write` only if they are the same.
  * A moved epoch aborts the transaction (state.moved tells the abort handler to reject with KeyEpochMoved). A write that opts out (`plain`) runs at once: only the
- * device salt, the identities, the held-shards store, the active-identity pointer and a few plaintext flags and counters opt out.
+ * device salt, the identities, the active-identity pointer and a few plaintext flags and counters opt out. (Held pieces are sealed and carry the snapshot: they do not opt out.)
  */
 function guarded(tx: IDBTransaction, opts: WriteOpt, state: GuardState, write: () => void): void {
   if ('plain' in opts) { write(); return; }
@@ -2655,6 +2700,16 @@ export async function loadKey(fingerprint: string): Promise<{ privateKey: string
 }
 
 /**
+ * Which form the stored key row of `fingerprint` is in, and nothing else: 'encrypted' | 'legacy' | 'malformed' | 'missing'. It returns only the label, never the row or a field of it, so a
+ * screen can tell "this device holds a sealed key record" from "it does not" without being handed key material. It wraps the one private definition of a key row's form.
+ */
+export async function readKeyRecordForm(fingerprint: string): Promise<'encrypted' | 'legacy' | 'malformed' | 'missing'> {
+  const row = await txGet<Record<string, unknown>>('keys', fingerprint);
+  if (!row) return 'missing';
+  return keyRecordForm('keys', row);
+}
+
+/**
  * Non-destructively verify a passphrase against the at-rest key record — WITHOUT touching the
  * live session key. Derives a candidate key from `passphrase` + the record's stored salt and
  * attempts to AES-GCM-decrypt the record; a successful GCM auth proves `passphrase` is the real
@@ -3170,24 +3225,129 @@ export async function markShardGiven(
   return data;
 }
 
-/** Store a shard someone entrusted to me (the receiving side of the tear). */
+// ── Held pieces (shards OTHER people entrusted to me) ─────────────
+// A held piece is a RAW Shamir share of the giver's master secret, plus who gave it. Sealed at rest: the disks of enough keepers of one person must not rebuild that
+// person's identity, and one disk must not show who trusts whom with their recovery. Never exported, never in a backup (exportAll / importAll do not name the store).
+
+/** The sealed fields of a held piece: everything but the row id and the holder. */
+type HeldShardContents = Omit<HeldShardRecord, 'id' | 'holder_fingerprint'>;
+
+function heldContentsOf(r: HeldShardRecord): HeldShardContents {
+  return { owner_fingerprint: r.owner_fingerprint, owner_name: r.owner_name, shard: r.shard, threshold: r.threshold, total: r.total, received_at: r.received_at };
+}
+
+// One seal function per record (see sealSuppression): the held piece, under the snapshot it is written with.
+async function sealHeldShard(record: HeldShardRecord, snap: SessionSnapshot): Promise<SealedHeldShardRow> {
+  assertLive(snap);
+  const payload = await encryptHeldShardRecord(snap.key, record.id, record.holder_fingerprint, heldContentsOf(record));
+  return { id: record.id, holder_fingerprint: record.holder_fingerprint, ...payload };
+}
+
+/**
+ * The STRICT legacy shape: a row written before held pieces were sealed. No enc_version, and every field of a HeldShardRecord present with its type. Anything else
+ * (an unknown version, a half row, a field of the wrong type) is NOT taken for plaintext: the heal leaves it as it is and the reader counts it.
+ */
+function isLegacyHeldShard(r: unknown): r is HeldShardRecord {
+  if (!r || typeof r !== 'object') return false;
+  const o = r as Record<string, unknown>;
+  return !('enc_version' in o) && !('ciphertext' in o) && !('iv' in o)
+    && typeof o.id === 'string' && typeof o.holder_fingerprint === 'string' && typeof o.owner_fingerprint === 'string' && typeof o.owner_name === 'string'
+    && !!o.shard && typeof o.shard === 'object' && typeof o.threshold === 'number' && typeof o.total === 'number' && typeof o.received_at === 'string';
+}
+
+/**
+ * Keep a piece someone entrusted to me (the receiving side of the tear), sealed. Refuses, writing nothing:
+ *  - locked: HeldShardLocked (never a plaintext fallback);
+ *  - a holder this session did not verify at unlock: HeldShardHolderNotOpen (a row sealed under a key that does not open the holder could never open for them).
+ * The write carries the session snapshot it was sealed under, so a lock or a re-key between the seal and the write refuses it.
+ */
 export async function storeHeldShard(
   holderFingerprint: string,
   held: Omit<HeldShardRecord, 'id' | 'holder_fingerprint' | 'received_at'>,
 ): Promise<HeldShardRecord> {
+  if (!_sessionKey) throw new HeldShardLocked();
+  if (!_unlockVerifiedOwners.has(holderFingerprint)) throw new HeldShardHolderNotOpen(_unlockVerifiedOwners.size > 0);
+  const snap = sealSnapshot(); // ONE snapshot: it seals the row and fixes the epoch the write compares
   const record: HeldShardRecord = {
-    ...held,
+    owner_fingerprint: held.owner_fingerprint,
+    owner_name: held.owner_name,
+    shard: held.shard,
+    threshold: held.threshold,
+    total: held.total,
     id: crypto.randomUUID(),
     holder_fingerprint: holderFingerprint,
     received_at: new Date().toISOString(),
   };
-  await txPut('held_shards', record, { plain: true });
+  await txPut('held_shards', await sealHeldShard(record, snap), { snap });
   return record;
 }
 
-/** List shards I am holding on behalf of others. */
+/**
+ * The pieces I hold for others, opened. A row that does not open (locked, another passphrase, moved to another id or holder, an unknown version or shape) is
+ * SKIPPED and COUNTED in `unreadable`, never deleted and never taken for absent.
+ */
+export async function readHeldShards(holderFingerprint: string): Promise<{ held: HeldShardRecord[]; unreadable: number }> {
+  const rows = await txGetByIndex<Record<string, unknown>>('held_shards', 'holder', holderFingerprint);
+  const held: HeldShardRecord[] = [];
+  let unreadable = 0;
+  const key = _sessionKey;
+  for (const row of rows) {
+    if (!key || typeof row?.id !== 'string' || typeof row.iv !== 'string' || typeof row.ciphertext !== 'string') { unreadable += 1; continue; }
+    try {
+      const c = await decryptHeldShardRecord<HeldShardContents>(key, row.id, holderFingerprint, row as { iv: string; ciphertext: string; enc_version?: number });
+      held.push({ id: row.id, holder_fingerprint: holderFingerprint, owner_fingerprint: c.owner_fingerprint, owner_name: c.owner_name, shard: c.shard, threshold: c.threshold, total: c.total, received_at: c.received_at });
+    } catch {
+      unreadable += 1;
+    }
+  }
+  return { held, unreadable };
+}
+
+/** List the pieces I hold for others (the ones this session opens). No caller today; kept correct for a future hand-back path. */
 export async function getHeldShards(holderFingerprint: string): Promise<HeldShardRecord[]> {
-  return txGetByIndex('held_shards', 'holder', holderFingerprint);
+  return (await readHeldShards(holderFingerprint)).held;
+}
+
+/**
+ * Seal one verified holder's legacy plaintext pieces, all in ONE transaction: each plaintext row is REPLACED by its sealed row under the same id (never dropped),
+ * and only if every one of them, and the key epoch, is still exactly as read. A lost compare writes nothing and is tried again at the next unlock.
+ * Returns how many rows it sealed, and how many rows of this holder it left as they were (not the strict legacy shape and not sealed by this session).
+ */
+async function healHeldShardsForHolder(holderFingerprint: string): Promise<{ sealed: number; left: number }> {
+  const rows = await txGetByIndex<Record<string, unknown>>('held_shards', 'holder', holderFingerprint);
+  const legacy: HeldShardRecord[] = [];
+  for (const r of rows) if (isLegacyHeldShard(r)) legacy.push(r);
+  const isSealedShape = (r: Record<string, unknown>) => r?.enc_version === HELD_SHARD_ENC_VERSION && typeof r.iv === 'string' && typeof r.ciphertext === 'string';
+  const left = rows.filter((r) => !isLegacyHeldShard(r) && !isSealedShape(r)).length;
+  if (legacy.length === 0) return { sealed: 0, left };
+  const snap = sealSnapshot();
+  const puts: TxOp[] = [];
+  for (const r of legacy) puts.push({ store: 'held_shards', value: await sealHeldShard(r, snap) });
+  const expects: Expect[] = legacy.map((r) => ({ store: 'held_shards', key: r.id, expected: r as unknown as StoredRow }));
+  const ok = await sealedCommit(await openDB(), [...expects, epochExpectOf(snap)], puts);
+  return { sealed: ok ? legacy.length : 0, left };
+}
+
+/** At unlock: heal each VERIFIED holder's legacy plaintext pieces. A holder this session did not verify keeps its rows until it unlocks. Best-effort: never throws into unlock. */
+async function healHeldShardsOnUnlock(): Promise<void> {
+  if (!_sessionKey) return; // guard; never called locked
+  let identities: IdentityRecord[];
+  try {
+    identities = await listIdentities();
+  } catch {
+    return;
+  }
+  for (const idRec of identities) {
+    const fp = idRec.fingerprint;
+    if (!_unlockVerifiedOwners.has(fp)) continue;
+    try {
+      const { sealed, left } = await healHeldShardsForHolder(fp);
+      if (sealed > 0) console.info(`[held-shards] sealed ${sealed} legacy piece(s) at rest`);
+      if (left > 0) console.info(`[held-shards] ${left} held row(s) of an unknown shape left as they were`);
+    } catch (e) {
+      console.warn('[held-shards] heal skipped (tried again at the next unlock)', (e as { name?: unknown })?.name); // the class name only: never the message
+    }
+  }
 }
 
 // ── Contact operations ───────────────────────────────────────────

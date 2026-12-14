@@ -431,7 +431,6 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
   assert.deepEqual(plain.sort(), [
     'txDelete:settings@migrateAndVerifyContactsOnUnlock', // the contact-integrity flag, cleared
     'txDelete:settings@readDeliveryDefaultMigrating',     // the delivery-restored flag, cleared
-    'txPut:held_shards@storeHeldShard',                   // the held shards (plaintext by design)
     'txPut:identities@storeIdentity',                     // the identities store
     'txPut:settings@initSessionKey',                      // the device salt, written before any key exists
     'txPut:settings@markDeliveryRestored',                // the delivery-restored flag

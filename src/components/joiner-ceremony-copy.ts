@@ -21,6 +21,17 @@ export const JOINER_FAILURE_MESSAGES = Object.freeze({
 
 export type JoinerFailureSite = keyof typeof JOINER_FAILURE_MESSAGES;
 
+// Keeping someone's recovery piece needs the open identity's passphrase: the piece is sealed at rest under the session key, and a locked device never keeps one unsealed.
+// Copy ledger row 375. None of them names a person, shows a fingerprint, or says the piece is safe.
+//   - prompt (375a): shown before keeping it when the device is locked.
+//   - notKeptYet (375b): shown UNDER the prompt while it is open and no unlock has succeeded (nothing is kept until a store succeeds; the piece is lost if the page closes).
+//   - otherIdentity (375c v2): the typed passphrase opens a different identity than the one that's open; refused, nothing written.
+export const SHARD_KEEP_COPY = Object.freeze({
+  prompt: 'Enter your passphrase to keep this piece on this device.',
+  notKeptYet: "This piece isn't kept yet. Unlock to keep it. If you close this page first, it isn't kept.",
+  otherIdentity: "That passphrase is for a different identity than the one that's open, so this piece wasn't kept. Enter the open identity's passphrase to keep it.",
+});
+
 /** A contact refusal's own sentence (add-to-Gate only), else the site's fixed sentence; the real error is logged by tag only. */
 export function joinerFailureMessage(err: unknown, site: JoinerFailureSite): string {
   const refusal = site === 'addToGate' ? contactRefusalMessage(err, 'import') : null;   // only this site reaches the contact store; the giver's card arrives like a pasted or scanned card, so a card that fails its check says so
