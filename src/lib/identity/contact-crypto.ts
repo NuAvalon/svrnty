@@ -29,6 +29,10 @@
 
 export const CONTACT_ENC_VERSION = 1;
 const CONTACT_AAD_DOMAIN = 'svrnty/contacts/v1';
+// The recovery pieces other people entrust to this device (held_shards): sealed with the same session key, in their OWN domain, so a held ciphertext never opens as a
+// contact and a contact never opens as a held piece (same key, same id, same owner: the domain alone separates them).
+export const HELD_SHARD_ENC_VERSION = 1;
+const HELD_SHARD_AAD_DOMAIN = 'svrnty/held_shard/v1';
 const DEFAULT_PBKDF2_ITERATIONS = 600_000; // matches client-store.ts deriveSessionKey
 
 // HKDF-Expand domain-separation labels — one per subkey. Frozen: changing a label re-derives that
@@ -56,12 +60,13 @@ function fromB64(b64: string): Uint8Array {
  * Each field → [4-byte big-endian length][utf-8 bytes], concatenated in fixed order.
  * Injective (unlike a delimiter-join): distinct field-tuples always produce distinct byte
  * strings, even if a field could contain the delimiter — no boundary-shift 2nd-preimage.
+ * Module-private, and the domain has NO default: a caller reaches it only through a builder below that names its own domain.
  */
-export function buildContactAAD(schemeVersion: number, id: string, ownerFingerprint: string): Uint8Array {
+function encodeAAD(schemeVersion: number, domain: string, id: string, ownerFingerprint: string): Uint8Array {
   const enc = new TextEncoder();
   const fields: Uint8Array[] = [
     enc.encode(String(schemeVersion)),
-    enc.encode(CONTACT_AAD_DOMAIN),
+    enc.encode(domain),
     enc.encode(id),
     enc.encode(ownerFingerprint),
   ];
@@ -77,6 +82,16 @@ export function buildContactAAD(schemeVersion: number, id: string, ownerFingerpr
     off += f.length;
   }
   return out;
+}
+
+/** The contacts AAD: (scheme_version, 'svrnty/contacts/v1', id, owner). Byte-identical to before the encoder was shared (a pinned vector holds it). */
+export function buildContactAAD(schemeVersion: number, id: string, ownerFingerprint: string): Uint8Array {
+  return encodeAAD(schemeVersion, CONTACT_AAD_DOMAIN, id, ownerFingerprint);
+}
+
+/** A held piece's AAD: (scheme_version, 'svrnty/held_shard/v1', row id, HOLDER). Moving the ciphertext to another id, another holder or another store makes it fail to open. */
+export function buildHeldShardAAD(schemeVersion: number, id: string, holderFingerprint: string): Uint8Array {
+  return encodeAAD(schemeVersion, HELD_SHARD_AAD_DOMAIN, id, holderFingerprint);
 }
 
 export interface EncryptedContactPayload {
@@ -123,6 +138,37 @@ export async function decryptContactRecord<T = unknown>(
   const aad = buildContactAAD(payload.enc_version ?? CONTACT_ENC_VERSION, id, ownerFingerprint);
   const pt = new Uint8Array(
     await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, sessionKey, ct),
+  );
+  return JSON.parse(new TextDecoder().decode(pt)) as T;
+}
+
+/** Seal a held piece's contents under the session key, bound to (row id, holder) in the held-piece domain. Same envelope shape as a contact payload. */
+export async function encryptHeldShardRecord(
+  sessionKey: CryptoKey,
+  id: string,
+  holderFingerprint: string,
+  plaintext: unknown,
+): Promise<EncryptedContactPayload> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = buildHeldShardAAD(HELD_SHARD_ENC_VERSION, id, holderFingerprint);
+  const data = new TextEncoder().encode(JSON.stringify(plaintext));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, sessionKey, data),
+  );
+  return { enc_version: HELD_SHARD_ENC_VERSION, iv: toB64(iv), ciphertext: toB64(ct) };
+}
+
+/** Open a held piece. Only the one known version opens: any other enc_version throws (never guessed), as does a wrong key, id, holder or domain. */
+export async function decryptHeldShardRecord<T = unknown>(
+  sessionKey: CryptoKey,
+  id: string,
+  holderFingerprint: string,
+  payload: { iv: string; ciphertext: string; enc_version?: number },
+): Promise<T> {
+  if (payload.enc_version !== HELD_SHARD_ENC_VERSION) throw new Error('held piece: unknown enc_version');
+  const aad = buildHeldShardAAD(HELD_SHARD_ENC_VERSION, id, holderFingerprint);
+  const pt = new Uint8Array(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: aad }, sessionKey, fromB64(payload.ciphertext)),
   );
   return JSON.parse(new TextDecoder().decode(pt)) as T;
 }
