@@ -33,10 +33,27 @@ test('A4 CONTROL: a typed error with a DIFFERENT message is still the wrong-pass
   assert.equal(await uf.classifyUnlockFailure(other, never), 'wrong-passphrase');
 });
 
-test('A5 an untyped throw on a device whose key row is missing, legacy or malformed keeps TODAY\'s behaviour (no-sealed-record)', async () => {
-  for (const f of ['missing', 'legacy', 'malformed'] as const) {
-    assert.equal(await uf.classifyUnlockFailure(new Error('boom'), form(f)), 'no-sealed-record', f);
+/** One test per form, so a mutant that mishandles only one of them cannot hide in a loop. Each pins the CLASS and the SENTENCE: today's line, never the fault sentence. */
+async function pinsTodaysBehaviour(f: uf.KeyRecordFormLabel): Promise<void> {
+  const cls = await uf.classifyUnlockFailure(new Error('boom'), form(f));
+  assert.equal(cls, 'no-sealed-record', f);
+  assert.notEqual(cls, 'fault', f);
+  for (const wrong of WRONG_LINES) {
+    assert.equal(uf.unlockFailureLineFor(cls, wrong), wrong, f);
+    assert.notEqual(uf.unlockFailureLineFor(cls, wrong), FAULT_LINE, f);
   }
+}
+
+test('A5a a LEGACY plaintext key row + an untyped throw keeps TODAY\'s sentence and is NOT the fault sentence (no passphrase was ever checked on that device, so "that doesn\'t mean your passphrase is wrong" would describe a check that never ran)', async () => {
+  await pinsTodaysBehaviour('legacy');
+});
+
+test('A5b a MALFORMED key row + an untyped throw keeps TODAY\'s sentence and is NOT a fault (a damaged record is not a storage fault)', async () => {
+  await pinsTodaysBehaviour('malformed');
+});
+
+test('A5c a MISSING key row + an untyped throw keeps TODAY\'s sentence', async () => {
+  await pinsTodaysBehaviour('missing');
 });
 
 test('A6 an untyped throw on a device whose key row is sealed is a fault', async () => {

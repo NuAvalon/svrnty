@@ -4,6 +4,8 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import * as store from './client-store';
 import * as uf from './unlock-failure';
 import * as copy from './key-epoch-copy';
@@ -150,4 +152,38 @@ test('B9 CONTROL: initSessionKey still does not validate the passphrase (a wrong
   await assert.doesNotReject(store.initSessionKey('not-the-passphrase'));
   assert.ok(fp.length > 0);
   store.lockSession();
+});
+
+test('B10 a LEGACY plaintext key row on a real device + a WebCrypto fault is neither the fault class nor the wrong-passphrase class: today\'s sentence (no passphrase is ever checked there)', { timeout: 120_000 }, async () => {
+  await deviceWithEncryptedKey();
+  const legacy = '9a'.repeat(32);
+  await putRaw('keys', { fingerprint: legacy, privateKey: 'plain-private-key', passphrase: 'plain-pass' });
+  store.lockSession();
+  const e = await patched('importKey', async () => { throw new Error('injected WebCrypto fault'); }, () => caught(store.initSessionKey(PASS)));
+  const cls = await uf.classifyUnlockFailure(e, () => store.readKeyRecordForm(legacy) as Promise<uf.KeyRecordFormLabel>);
+  assert.equal(cls, 'no-sealed-record');
+  assert.equal(uf.unlockFailureLineFor(cls, 'Incorrect passphrase'), 'Incorrect passphrase');
+  assert.notEqual(uf.unlockFailureLineFor(cls, 'Incorrect passphrase'), copy.UNLOCK_FAULT_COPY);
+  await deleteRaw('keys', legacy);
+});
+
+const ROOT = join(__dirname, '..', '..', '..');
+const stripComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
+
+test('B11 the typed refusal is the ONLY road to the wrong-passphrase class, so it is constructed at EXACTLY ONE site: inside decryptKeyData\'s decrypt-rejection catch, before the parse step, and nowhere else in the app source', () => {
+  const hits: string[] = [];
+  for (const dir of ['src', 'app']) {
+    for (const rel of readdirSync(join(ROOT, dir), { recursive: true }) as string[]) {
+      if (!/\.tsx?$/.test(rel) || /\.test\.tsx?$/.test(rel)) continue;
+      const n = (stripComments(readFileSync(join(ROOT, dir, rel), 'utf8')).match(/new KeyRecordWrongPassphrase\(/g) ?? []).length;
+      for (let i = 0; i < n; i++) hits.push(`${dir}/${rel.split('\\').join('/')}`);
+    }
+  }
+  assert.deepEqual(hits, ['src/lib/identity/client-store.ts'], 'one construction, in the store');
+  const cs = stripComments(readFileSync(join(ROOT, 'src/lib/identity/client-store.ts'), 'utf8'));
+  const fn = cs.slice(cs.indexOf('async function decryptKeyData'), cs.indexOf('interface IdentityRecord'));
+  const at = fn.indexOf('new KeyRecordWrongPassphrase(');
+  assert.ok(at > fn.indexOf('crypto.subtle.decrypt'), 'after the decrypt call');
+  assert.ok(fn.slice(fn.indexOf('crypto.subtle.decrypt'), at).includes('} catch {'), 'inside the catch that follows it');
+  assert.ok(at < fn.indexOf('JSON.parse'), 'before the parse step, so a parse failure can never be typed');
 });
