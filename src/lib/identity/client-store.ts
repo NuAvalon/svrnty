@@ -66,6 +66,7 @@ import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from 
 import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
 import { SHOWS_ME_KEY } from '../contacts/contact-visibility';
 
 const DB_NAME = 'svrnty';
@@ -824,34 +825,12 @@ async function txGetByIndex<T>(storeName: string, indexName: string, key: string
   });
 }
 
-// Multi-store atomic write (enc-b B4): put/delete across several stores in ONE IndexedDB transaction,
-// so a contact record and its book-manifest (or a delete and the manifest) commit together or not at
-// all. FOOTGUN (why this helper exists): an IDB txn auto-commits as soon as the microtask queue drains
-// with no pending IDB request — so callers must compute the manifest MAC + gather all entries BEFORE
-// calling this; the body here does synchronous puts/deletes only, never an awaited non-IDB op mid-tx.
+// One operation of a multi-store atomic write (commitIfUnchanged / sealedCommit): put/delete across several stores in ONE IndexedDB transaction, so a
+// contact record and its book-manifest commit together or not at all. FOOTGUN: an IDB txn auto-commits as soon as the microtask queue drains with no pending
+// IDB request, so callers compute the manifest MAC and gather every entry BEFORE the commit; the commit body does synchronous puts/deletes only.
+// (The unconditional multi-store writer is gone: its last caller, the manifest establish, is a compare-and-commit expecting no row.)
 type TxOp = { store: string; value: unknown } | { store: string; delete: string };
 
-async function txPutMany(ops: TxOp[], opts: WriteOpt): Promise<void> {
-  const db = await openDB();
-  const stores = storesOf(ops.map((o) => o.store), opts);
-  return new Promise((resolve, reject) => {
-    const state: GuardState = { moved: false };
-    let firstError: unknown = null;
-    try {
-      const tx = rwTx(db, stores);
-      tx.oncomplete = () => { db.close(); resolve(); };
-      tx.onabort = () => { db.close(); reject(state.moved ? new KeyEpochMoved() : state.thrown ?? firstError ?? tx.error ?? new Error('transaction aborted')); };
-      tx.onerror = () => { db.close(); reject(firstError ?? tx.error ?? new Error('transaction error')); };
-      guarded(tx, opts, state, () => {
-        for (const op of ops) {
-          const store = tx.objectStore(op.store);
-          const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
-          req.onerror = () => { firstError = firstError ?? req.error; }; // capture the FIRST error (e.g. ConstraintError) before the abort; later requests report AbortError
-        }
-      });
-    } catch (e) { db.close(); reject(e); }
-  });
-}
 
 // ── Identity operations ──────────────────────────────────────────
 
@@ -2749,6 +2728,271 @@ export async function verifyPassphrase(fingerprint: string, passphrase: string):
   }
 }
 
+// ── A device whose key record is still the old plaintext form ──────────────
+// The old key row ({fingerprint, privateKey, passphrase}, no enc_version) predates sealing at rest. Nothing on such a device can check a passphrase for the owner, so
+// loadKey not throwing proves nothing and the unlock heal never runs for it (an owner is verified only when a SEALED record of it opens). deviceKeyState says which case
+// a device is in; sealLegacyDevice is the one-time way out for the only case where no passphrase exists anywhere; openMixedDevice is the way in for the case where one does.
+
+/** 'sealed': the key record is sealed (the ordinary lock screen). 'legacy-only': the key is plaintext and NOTHING of the owner is under any passphrase. 'mixed': the key is
+ *  plaintext but something of the owner is sealed, malformed, or could not be read (a passphrase may already exist). 'none': no key record. Any doubt is 'mixed'. */
+export type DeviceKeyState = 'sealed' | 'legacy-only' | 'mixed' | 'none';
+
+const BIOMETRIC_DB_NAME_FOR_STATE = 'svrnty-biometric'; // biometric-seam.ts BIOMETRIC_DB_NAME; pinned equal by the test
+const BIOMETRIC_STORE_FOR_STATE = 'wrapped_blobs'; // biometric-seam.ts BIOMETRIC_STORE
+const notesDbNameOf = (fingerprint: string) => `svrnty-notes-${fingerprint}`; // messaging/store.ts per-identity notes DB; pinned equal by the test
+
+/** The names of every IndexedDB database this origin holds, or null when the browser cannot list them (the caller then fails closed). */
+async function listDatabaseNames(): Promise<Set<string> | null> {
+  const f = indexedDB as unknown as { databases?: () => Promise<Array<{ name?: string }>> };
+  if (typeof f.databases !== 'function') return null;
+  try { return new Set((await f.databases()).map((d) => d.name).filter((n): n is string => typeof n === 'string')); } catch { return null; }
+}
+
+/** Whether the biometric database holds a wrapped blob for this owner. Opened ONLY when the list already names it (an open of a missing database would create it); throws when unreadable. */
+async function biometricBlobExists(fingerprint: string): Promise<boolean> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const r = indexedDB.open(BIOMETRIC_DB_NAME_FOR_STATE);
+    r.onupgradeneeded = () => { r.transaction?.abort(); }; // it vanished after the list: create nothing
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.onblocked = () => reject(new DbUpgradeBlocked()); // never hang the start screen behind another connection; the caller reads a throw as 'mixed'
+  });
+  try {
+    if (!db.objectStoreNames.contains(BIOMETRIC_STORE_FOR_STATE)) return false;
+    return await new Promise<boolean>((res, rej) => {
+      const q = db.transaction(BIOMETRIC_STORE_FOR_STATE, 'readonly').objectStore(BIOMETRIC_STORE_FOR_STATE).get(fingerprint);
+      q.onsuccess = () => res(q.result !== undefined);
+      q.onerror = () => rej(q.error);
+    });
+  } finally { db.close(); }
+}
+
+/** The form of each held piece kept for this holder (sealed at rest since held pieces were sealed): sealed -> 'encrypted'; the pre-sealing plaintext shape -> 'legacy' (healed by the set step); anything else -> 'malformed'. Reads only. */
+async function heldPieceForms(holderFingerprint: string): Promise<HeldForm[]> {
+  return (await txGetByIndex<Record<string, unknown>>('held_shards', 'holder', holderFingerprint)).map((r): HeldForm => {
+    if (isLegacyHeldShard(r)) return 'legacy';
+    return r?.enc_version === HELD_SHARD_ENC_VERSION && typeof r.iv === 'string' && typeof r.ciphertext === 'string' ? 'encrypted' : 'malformed';
+  });
+}
+
+/**
+ * The places an owner's data can be under a passphrase that readHeldSet does not cover, each classified by FORM like readHeldSet does. A member that is not 'legacy'
+ * makes a plaintext-key owner 'mixed'. Exported for the pins only: a new object store or database must be accounted for here, in the held set, or as not owner-sealed.
+ */
+export const LEGACY_DEVICE_EXTRAS: ReadonlyArray<{ name: string; forms: (fingerprint: string, databases: Set<string>) => Promise<HeldForm[]> }> = [
+  // Held pieces: sealed -> a passphrase exists; the pre-sealing plaintext shape -> legacy (healed by the set step); anything else -> malformed.
+  { name: 'held_shards', forms: (fp) => heldPieceForms(fp) },
+  // The mailbox auth root was born sealed (Blocker-C): ANY row is under a passphrase, or malformed. Never legacy.
+  { name: 'mailbox_auth', forms: async (fp) => {
+    const r = await txGet<Record<string, unknown>>('mailbox_auth', fp);
+    if (!r) return [];
+    return [r.enc_version !== undefined && typeof r.iv === 'string' && typeof r.ciphertext === 'string' ? 'encrypted' : 'malformed'];
+  } },
+  // The per-identity notes database: its key is derived from a passphrase, so its existence alone means one exists.
+  { name: 'notes-db', forms: async (fp, databases) => (databases.has(notesDbNameOf(fp)) ? ['encrypted'] : []) },
+  // A biometric blob wraps a passphrase that must keep working.
+  { name: 'biometric', forms: async (fp, databases) => (databases.has(BIOMETRIC_DB_NAME_FOR_STATE) && (await biometricBlobExists(fp)) ? ['encrypted'] : []) },
+];
+
+/**
+ * What this device holds for `fingerprint`, for the unlock paths. Built on readHeldSet (THE ONE DEFINITION of what a device holds for an owner) plus LEGACY_DEVICE_EXTRAS.
+ * NOT counted, following the code's own rules: the contact manifest (readHeldSet excludes it; sealLegacyDevice rebuilds it), OWNER_SEALED_CACHES (reset when unreadable),
+ * and the gate-claim rows (switched off: live-book-poll opts.v2.state.persisted). Reads only, needs no session, never throws: a read that fails is 'mixed'.
+ */
+export async function deviceKeyState(fingerprint: string): Promise<DeviceKeyState> {
+  try {
+    const keyRow = await txGet<Record<string, unknown>>('keys', fingerprint);
+    if (!keyRow) return 'none';
+    const keyForm = keyRecordForm('keys', keyRow);
+    if (keyForm === 'encrypted') return 'sealed';
+    if (keyForm === 'malformed') return 'mixed';
+    if ((await readHeldSet(fingerprint)).some((r) => r.form !== 'legacy')) return 'mixed';
+    const databases = await listDatabaseNames();
+    if (!databases) return 'mixed'; // cannot see the other databases: a passphrase may exist there
+    for (const extra of LEGACY_DEVICE_EXTRAS) {
+      if ((await extra.forms(fingerprint, databases)).some((f) => f !== 'legacy')) return 'mixed';
+    }
+    return 'legacy-only';
+  } catch {
+    return 'mixed';
+  }
+}
+
+/**
+ * The set step or the mixed unlock refused, and the session is locked. Every reason but one means nothing of this step stands on the device:
+ *  'passphrase-too-short', 'not-legacy-only', 'not-mixed', 'does-not-open', 'unreadable-record', 'nothing-to-check': refused before any write;
+ *  'changed': the device changed under the step (its compare-and-commit lost, or another writer replaced the sealed row right after it and the commit removed no manifest);
+ *  'read-back': the sealed row did not open (or could not be read) and the exact plaintext row was put back.
+ *  'changed-after-seal' is the one where it is NOT known: the step's commit landed, then either another writer replaced the row after the commit had removed a stray
+ *  manifest, or the put-back of an unopenable row lost its compare or failed. The passphrase just set did not take; the key row now is the step's own (opens under no
+ *  passphrase) or another writer's (its passphrase may open it). The screen says so and routes by what deviceKeyState reads then.
+ */
+export class LegacyDeviceRefused extends Error {
+  readonly code = 'legacy-device-refused' as const;
+  constructor(readonly reason: 'not-legacy-only' | 'not-mixed' | 'passphrase-too-short' | 'changed' | 'read-back' | 'changed-after-seal' | 'does-not-open' | 'unreadable-record' | 'nothing-to-check') {
+    super(`refused (${reason}); nothing was written and the session is locked`);
+    this.name = 'LegacyDeviceRefused';
+  }
+}
+
+/**
+ * The key is sealed and opens either way. finished = every plaintext row of the owner is sealed now (false: a heal did not complete; the next unlock heals the rest).
+ * open = the session is still open and verifies the owner, so the action that was waiting may run; false = a lock, a switch or a failed proof landed after the key was
+ * sealed: the session is locked (when it was this step's own) and the screen must go to its lock / passphrase view, never run the waiting action.
+ */
+export interface LegacyDeviceResult { finished: boolean; open: boolean }
+
+/**
+ * After a PROOF that this session opens the owner (its key row, freshly sealed, opens; or every sealed record it holds opens): add the owner to the verified set in the
+ * same synchronous step as the snapshot check (a lock or another unlock in between refuses here), then run the heals that the unlock ran BEFORE the owner was verified,
+ * explicitly, for this owner only. A heal that throws is not swallowed: the result says 'not finished'. The outcome is read back, not assumed from the calls.
+ * The verified set is in memory only and cleared by lockSession and initSessionKey; nothing here is exported, so no caller can mark an owner without a proof.
+ */
+async function markVerifiedAndHealOwner(fingerprint: string, snap: SessionSnapshot): Promise<LegacyDeviceResult> {
+  assertLive(snap);
+  _unlockVerifiedOwners.add(fingerprint);
+  let finished = true;
+  const step = async (what: string, run: () => Promise<unknown>) => {
+    try { await run(); } catch (e) {
+      finished = false;
+      console.warn(`[legacy-device] ${what} not finished (tried again at the next unlock)`, (e as { name?: unknown })?.name); // the class name only: never the message
+    }
+  };
+  await step('key', () => loadKey(fingerprint)); // seals a still-plaintext key row (the mixed path); a no-op on a sealed one
+  await step('pq keys', () => loadPQKeys(fingerprint));
+  await step('vault', () => loadVault(fingerprint));
+  await step('shards', () => loadShards(fingerprint));
+  await step('contacts', async () => {
+    for (const rec of await txGetByIndex<Record<string, unknown>>('contacts', 'owner', fingerprint)) {
+      if (contactRowForm(rec) !== 'legacy') continue;
+      if (!(await sealLegacyContactRow(rec))) throw new Error('a contact changed while it was being sealed');
+    }
+  });
+  await step('held pieces', () => healHeldShardsForHolder(fingerprint));
+  await step('contact manifest', async () => {
+    const book = await getAllContacts(fingerprint);
+    if (book.length > 0) await establishOrVerifyContactManifest(fingerprint, book); // as the unlock does: an owner with no contacts has no manifest to keep
+  });
+  if (!finished) return { finished, open: true };
+  try {
+    const leftLegacy = (await readHeldSet(fingerprint)).some((r) => r.form === 'legacy') || (await heldPieceForms(fingerprint)).includes('legacy');
+    return { finished: !leftLegacy, open: true };
+  } catch {
+    return { finished: false, open: true }; // the outcome could not be read: never claimed finished
+  }
+}
+
+/**
+ * The one-time "set a passphrase for this device" step, ONLY for a 'legacy-only' owner (nothing of it is under any passphrase, so nothing can be orphaned):
+ *  1. refuse unless 'legacy-only' and the passphrase meets the genesis minimum; 2. unlock under the new passphrase; 3. seal the key row in ONE compare-and-commit that
+ *  expects the plaintext row exactly as classified (a second tab, a restore, any write in between: nothing is written, refused); 4. read it back by DECRYPTING it under
+ *  the new session key; when it does not open, write the exact plaintext row back and refuse (never a key sealed under a key nobody holds); 5. verify the owner by that
+ *  proof and heal everything else it holds, then rebuild the contact manifest over the book as found.
+ * A refusal locks the session; every reason but 'changed-after-seal' leaves nothing of this step on the device (see LegacyDeviceRefused). Once the key is sealed and
+ * opens it never refuses: it returns finished/open (a lock or switch that lands after the seal gives open:false; the key stays sealed and opens).
+ */
+export async function sealLegacyDevice(fingerprint: string, newPassphrase: string): Promise<LegacyDeviceResult> {
+  let snap: SessionSnapshot;
+  try {
+    if (typeof newPassphrase !== 'string' || newPassphrase.length < MIN_PASSPHRASE_LENGTH) throw new LegacyDeviceRefused('passphrase-too-short');
+    const keyRow = await txGet<Record<string, unknown>>('keys', fingerprint);
+    // A manifest of a legacy-only owner can only be a stray one (a MAC under keys no passphrase here holds): it would fail at the next unlock and raise a false integrity alarm.
+    // It is REMOVED in the key's own commit (the book is re-anchored as found: trust on first use, like the key), and established again below, or at the next unlock.
+    const manifestKey = contactManifestSettingKey(fingerprint);
+    const stray = await txGet<Record<string, unknown>>('settings', manifestKey);
+    if (!keyRow || keyRecordForm('keys', keyRow) !== 'legacy' || (await deviceKeyState(fingerprint)) !== 'legacy-only') throw new LegacyDeviceRefused('not-legacy-only');
+    await initSessionKey(newPassphrase);
+    snap = sealSnapshot();
+    const sealed = { fingerprint, ...(await encryptKeyData({ privateKey: keyRow.privateKey as string, passphrase: keyRow.passphrase as string }, snap)) };
+    const sealExpects: Expect[] = [{ store: 'keys', key: fingerprint, expected: keyRow as StoredRow }, { store: 'settings', key: manifestKey, expected: (stray ?? null) as StoredRow }, epochExpectOf(snap)];
+    const sealOps: TxOp[] = [{ store: 'keys', value: sealed }, ...(stray ? [{ store: 'settings', delete: manifestKey }] : [])];
+    if (!(await sealedCommit(await openDB(), sealExpects, sealOps))) throw new LegacyDeviceRefused('changed');
+    // Read back what the commit wrote. When it is not byte for byte that row, another writer replaced it in between (a restore in another tab): theirs stands as it is
+    // and nothing more is written. A read that fails is treated as "does not open".
+    let written: Record<string, unknown> | null = null;
+    let readFailed = false;
+    try { written = await txGet<Record<string, unknown>>('keys', fingerprint); } catch { readFailed = true; }
+    if (!readFailed && !sameStoredRow(written as StoredRow, sealed as StoredRow)) throw new LegacyDeviceRefused(stray ? 'changed-after-seal' : 'changed');
+    if (readFailed || !(await keyRecordOpens(written, snap.key, ENC_VERSION))) {
+      // Put back EXACTLY what the commit changed (the plaintext key row, and the stray manifest it removed), expecting EXACTLY the row the commit wrote: never the row
+      // just read, which could be another writer's. A plain compare-and-commit: what it writes back is the old plaintext, under no session key, so a lock or a switch
+      // that landed meanwhile must not stop it. When it loses its compare (another writer, a manifest written meanwhile), or fails, what the device holds is not known.
+      let restored = false;
+      try {
+        restored = await plainCommit(await openDB(), [{ store: 'keys', key: fingerprint, expected: sealed as StoredRow }, { store: 'settings', key: manifestKey, expected: null }],
+          [{ store: 'keys', value: keyRow }, ...(stray ? [{ store: 'settings', value: stray }] : [])]);
+      } catch { restored = false; }
+      throw new LegacyDeviceRefused(restored ? 'read-back' : 'changed-after-seal');
+    }
+  } catch (e) {
+    lockSession();
+    throw e;
+  }
+  // POINT OF NO RETURN: the key is sealed under the new passphrase and opens. Nothing below refuses (pinned): every outcome is a result.
+  return finishAfterSeal(fingerprint, snap);
+}
+
+/**
+ * The set step after its point of no return: verify the owner by the sealed key's proof, then heal. Never throws: a lock, a switch or a failed proof that lands here
+ * returns open:false (the screen goes to its lock view; the key stays sealed and opens), and only a session that is still this step's own is locked.
+ */
+async function finishAfterSeal(fingerprint: string, snap: SessionSnapshot): Promise<LegacyDeviceResult> {
+  let verified = false;
+  try { verified = await sessionVerifiesOwner(fingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', fingerprint)); } catch { verified = false; }
+  if (!verified) { if (!snap.revoked) lockSession(); return { finished: false, open: false }; }
+  try {
+    return await markVerifiedAndHealOwner(fingerprint, snap);
+  } catch {
+    if (!snap.revoked) lockSession(); // the snapshot check refused the mark: this step's session is gone or replaced; never lock a session that isn't ours
+    return { finished: false, open: false };
+  }
+}
+
+/**
+ * The unlock for a 'mixed' owner, after the screen has called initSessionKey with the typed passphrase. loadKey not throwing is no proof here (the key row is plaintext):
+ * the unlock is accepted ONLY when the open session decrypts EVERY sealed record the device holds for the owner (sessionOpensOwner, at least one). Then the owner is
+ * verified by that proof and healed, the plaintext key row included. A wrong passphrase, or an owner held under two passphrases, refuses: locked, nothing written.
+ * 'sealed' is accepted on the same proof: the unlock's own verify can already have healed the key (a sealed device mailbox or contact opened), so by the time the screen
+ * asks the owner is no longer mixed. 'legacy-only' (the set step's case) and 'none' are refused.
+ * BOUND: an owner with nothing in the held set the session could open (its only passphrase-held data is outside it: the notes database, a biometric blob, a sealed held
+ * piece, the mailbox auth root; or the browser cannot list its databases) is refused under every passphrase as 'nothing-to-check', its own class: never "wrong passphrase".
+ * Restore is the way out. A malformed held record refuses as 'does-not-open' (the same line the sealed path keeps for a malformed key row).
+ */
+export async function openMixedDevice(fingerprint: string): Promise<LegacyDeviceResult> {
+  try {
+    if (!_sessionKey) throw new LegacyDeviceRefused('does-not-open');
+    const snap = sealSnapshot();
+    const state = await deviceKeyState(fingerprint);
+    if (state !== 'mixed' && state !== 'sealed') throw new LegacyDeviceRefused('not-mixed');
+    // No passphrase can be judged here, so neither refusal is "wrong passphrase". FIRST, a held record svrnty can't read ('malformed': damaged, or another version) refuses
+    // as 'unreadable-record', whether or not a sealed record is also held: the opening loop refuses on it without trying any passphrase. THEN, nothing the session could open
+    // is held (every held record is plaintext; what made it 'mixed' is outside the held set, or the browser cannot list its databases): 'nothing-to-check'.
+    const held = await readHeldSet(fingerprint);
+    if (held.some((r) => r.form === 'malformed')) throw new LegacyDeviceRefused('unreadable-record');
+    if (!held.some((r) => r.form === 'encrypted')) throw new LegacyDeviceRefused('nothing-to-check');
+    if (!(await sessionOpensOwner(fingerprint))) throw new LegacyDeviceRefused('does-not-open');
+    return await markVerifiedAndHealOwner(fingerprint, snap);
+  } catch (e) {
+    lockSession();
+    throw e;
+  }
+}
+
+/**
+ * The ONE rule an unlock screen applies after initSessionKey(typed), by what the device holds for the owner (the main screen, the joiner, the export confirmation and
+ * /msg call it):
+ *  'sealed' -> loadKey decrypts the key row (a wrong passphrase throws the typed refusal); 'mixed' -> openMixedDevice (the store decides, and seals the key on success);
+ *  'legacy-only' -> nothing can be proved: the session is locked and the caller shows the set step; 'none' -> loadKey as before (no key row: nothing to open).
+ * Throws on a refusal, with the session locked (openMixedDevice and the typed key refusal both leave it locked; a loadKey throw is locked here).
+ */
+export async function proveUnlockFor(fingerprint: string): Promise<'opened' | 'needs-set-step'> {
+  const state = await deviceKeyState(fingerprint);
+  if (state === 'legacy-only') { lockSession(); return 'needs-set-step'; }
+  if (state === 'mixed') { await openMixedDevice(fingerprint); return 'opened'; }
+  try { await loadKey(fingerprint); } catch (e) { lockSession(); throw e; }
+  return 'opened';
+}
+
 // ── Restore key-domain guard ──────────────────────────────
 
 /** One record this device holds for an owner, and where the key that opens it comes from. */
@@ -3359,10 +3603,10 @@ async function healHeldShardsOnUnlock(): Promise<void> {
 // A per-owner HMAC over {(id, version)…, count} (contact-crypto.serializeManifest) catches book-level
 // tampering that per-record AES-GCM tags miss: delete, truncation, rollback, insert/reorder. Stored as
 // a keyed record in `settings` under `contact_manifest:${owner}`, written in the SAME tx as every
-// contact mutation (add/update/remove) via txPutMany so the record and its manifest never diverge
+// contact mutation (add/update/remove) via the compare-and-commit (sealedCommit), so the record and its manifest never diverge
 // across a crash. The manifest subkey is per-identity (deriveContactCryptoKeys) and never leaves memory.
 // `version` lives INSIDE the encrypted contact body, so entries are gathered by decrypting the owner's
-// book (getAllContacts) BEFORE the write tx — never mid-tx (the txPutMany auto-commit footgun).
+// book (getAllContacts) BEFORE the write tx — never mid-tx (an await inside an IndexedDB transaction auto-commits it).
 function contactManifestSettingKey(ownerFingerprint: string): string {
   return `contact_manifest:${ownerFingerprint}`;
 }
@@ -3374,7 +3618,7 @@ function toManifestEntry(c: ContactRecord): ManifestEntry {
 /**
  * Build the settings-store write op carrying the book manifest for `ownerFingerprint` over the given
  * POST-mutation entries. Async (HMAC) — call BEFORE opening the write tx, then hand the returned op to
- * txPutMany alongside the record put/delete. Fail-closed: needs the unlocked manifest subkey.
+ * sealedCommit alongside the record put/delete. Fail-closed: needs the unlocked manifest subkey.
  */
 async function buildContactManifestOp(ownerFingerprint: string, entries: ManifestEntry[]): Promise<TxOp> {
   if (!_contactKeys) {
@@ -3856,6 +4100,47 @@ let _healReport = { rowsStripped: 0, fieldsStripped: 0 };
 /** What the last unlock heal dropped from plaintext-shape rows before sealing them (counted, not shown on any screen). */
 export function getUnlockHealReport(): { rowsStripped: number; fieldsStripped: number } { return { ..._healReport }; }
 
+/**
+ * Seal ONE plaintext contact row in place: the unlock heal and the legacy-device step share it. true = sealed; false = the row (or the owner's index marker) changed
+ * meanwhile and nothing was written. A plaintext-shape row may have been written by anything that holds no key; whatever it says about the owner's own marks is dropped
+ * BEFORE it is sealed, so sealing never makes an unproven stamp, grant, mutual or distress look like the owner's. Counted, not shown.
+ */
+async function sealLegacyContactRow(rec: Record<string, unknown>): Promise<boolean> {
+  const { clean, stripped } = stripOwnerMadeState(rec);
+  if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
+  // S15: compared like every other write: the plaintext row must be unchanged and the owner's marker as read.
+  const sealedRow = await buildStoredContactNow(clean as unknown as ContactRecord);
+  return sealedCommit(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]);
+}
+
+/**
+ * ONE owner's book manifest, over the given (decrypted) book: establish it when the owner has none (first run, after an upgrade, or after the legacy-device step removed a
+ * stray one), otherwise VERIFY it and, on a mismatch, set the owner's integrity flag for the recovery screen (never raise, never silently re-anchor a book that a
+ * passphrase already anchored). The unlock runs it for every verified owner; the mixed-device unlock runs it for the owner it just verified. Throws when it cannot finish.
+ * The establish is one compare-and-commit expecting no manifest row, so a manifest written meanwhile is never overwritten.
+ */
+async function establishOrVerifyContactManifest(owner: string, book: ContactRecord[]): Promise<void> {
+  if (!_contactKeys) throw new Error('Session locked — cannot compute contact manifest (enc-b fail-closed)');
+  const entries = book.map(toManifestEntry);
+  const existing = await txGet<{ key: string; value: string }>('settings', contactManifestSettingKey(owner));
+  if (!existing) {
+    const snap = sealSnapshot(); // taken BEFORE the manifest is built, so the MAC and the write are judged by the same session
+    const op = await buildContactManifestOp(owner, entries);
+    if (!(await sealedCommit(await openDB(), [{ store: 'settings', key: contactManifestSettingKey(owner), expected: null }, epochExpectOf(snap)], [op]))) {
+      throw new Error('a contact manifest was written while this one was being established');
+    }
+    return;
+  }
+  const ok = await verifyManifestMAC(_contactKeys.manifestKey, entries, entries.length, existing.value);
+  if (!ok) {
+    await txPut('settings', { key: contactIntegritySettingKey(owner), value: 'corrupt' }, { plain: true });
+    console.warn(`[enc-b] contact book manifest MISMATCH for ${owner} — flagged for recovery`);
+  } else {
+    // Book verifies → clear any stale corrupt flag from a prior false-alarm/repair.
+    await txDelete('settings', contactIntegritySettingKey(owner), { plain: true }).catch(() => {});
+  }
+}
+
 async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
   if (!_sessionKey || !_contactKeys) return; // guard; never called locked
   _healReport = { rowsStripped: 0, fieldsStripped: 0 };
@@ -3872,13 +4157,7 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
     if (rec && rec.enc_version) continue; // already encrypted — idempotent skip
     if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint))) continue;
     try {
-      // A plaintext-shape row may have been written by anything that holds no key; whatever it says about the owner's own marks is dropped
-      // BEFORE it is sealed, so sealing never makes an unproven stamp, grant, mutual or distress look like the owner's. Counted, not shown.
-      const { clean, stripped } = stripOwnerMadeState(rec);
-      if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
-      // S15: compared like every other write: the plaintext row must be unchanged and the owner's marker as read.
-      const sealedRow = await buildStoredContactNow(clean as unknown as ContactRecord);
-      if (!(await sealedCommit(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]))) {
+      if (!(await sealLegacyContactRow(rec))) {
         console.warn('[enc-b] contact migration: a record changed while it was sealed (retries next unlock)');
       }
     } catch (e) {
@@ -3898,21 +4177,12 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
       byOwner.set(c.owner_fingerprint, list);
     }
     for (const [owner, contacts] of byOwner) {
-      const entries = contacts.map(toManifestEntry);
-      const existing = await txGet<{ key: string; value: string }>('settings', contactManifestSettingKey(owner));
-      if (!existing) {
-        // No baseline yet (existing user upgrading, or first contact) → establish over current book.
-        const snap = sealSnapshot(); // taken BEFORE the manifest is built, so the MAC and the write are judged by the same session
-        await txPutMany([await buildContactManifestOp(owner, entries)], { snap });
-        continue;
-      }
-      const ok = await verifyManifestMAC(_contactKeys.manifestKey, entries, entries.length, existing.value);
-      if (!ok) {
-        await txPut('settings', { key: contactIntegritySettingKey(owner), value: 'corrupt' }, { plain: true });
-        console.warn(`[enc-b] contact book manifest MISMATCH for ${owner} — flagged for recovery`);
-      } else {
-        // Book verifies → clear any stale corrupt flag from a prior false-alarm/repair.
-        await txDelete('settings', contactIntegritySettingKey(owner), { plain: true }).catch(() => {});
+      // No baseline yet (existing user upgrading, or first contact) → establish over current book; else verify.
+      // One owner per try: a throw for one owner does not skip the others; that owner is tried again at the next unlock.
+      try {
+        await establishOrVerifyContactManifest(owner, contacts);
+      } catch (e) {
+        console.warn('[enc-b] contact manifest establish/verify skipped for one owner this unlock', (e as { name?: unknown })?.name);
       }
     }
   } catch (e) {
