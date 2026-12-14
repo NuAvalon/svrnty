@@ -131,9 +131,17 @@ test('B7 readKeyRecordForm returns ONLY a label: encrypted | legacy | malformed 
   await deleteRaw('keys', legacy); await deleteRaw('keys', noSalt); await deleteRaw('keys', oldVersion);
 });
 
-test('B8 the module surface: exactly one new class and one new reader on client-store, and the private form function is NOT exported', () => {
+test('B8 the module surface: the exports of client-store that name a key record are EXACTLY these seven (the five that were already there plus the typed class and the label reader), and the private form function is NOT exported', () => {
   const names = Object.keys(store).filter((k) => /KeyRecord/.test(k)).sort();
-  assert.deepEqual(names, ['KeyRecordWrongPassphrase', 'readKeyRecordForm']);
+  assert.deepEqual(names, [
+    'KeyRecordWrongPassphrase', // new: the typed refusal of the key record's integrity check
+    'ensureBeaconKeyRecord',
+    'getBeaconKeyRecord',
+    'importBeaconKeyRecord',
+    'passphraseOpensEveryHeldKeyRecord',
+    'readBeaconKeyRecord',
+    'readKeyRecordForm', // new: the label-only reader
+  ]);
   assert.ok(!('keyRecordForm' in ns), 'the private classifier of a row stays private');
 });
 

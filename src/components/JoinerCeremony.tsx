@@ -42,6 +42,7 @@ import {
   SHARD_CUSTODY_TYPE,
   isSessionUnlocked,
   initSessionKey,
+  readKeyRecordForm,
   lockSession,
   enqueueGateArrival,
   getGateArrival,
@@ -66,6 +67,7 @@ import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
+import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
 // one ceremony.
@@ -379,7 +381,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
       await addToGate(); // now unlocked → adds to the gate + signs & deposits the joiner-response + advances
     } catch (e) {
       lockSession(); // clear the bad session key so the gate stays honest
-      setUnlockError(unlockFailureLine(e, 'That passphrase didn’t unlock your identity. Please try again.'));
+      setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(ownerFp)), 'That passphrase didn’t unlock your identity. Please try again.'));
     } finally {
       setUnlockBusy(false);
     }

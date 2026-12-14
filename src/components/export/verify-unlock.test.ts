@@ -93,15 +93,15 @@ test('X5 pin: the gate shows exportUnlockErrorLine(result) and keeps no sentence
   assert.ok(!/Incorrect unlock passphrase/.test(gate) && !/Could not decrypt keys with that passphrase/.test(gate), 'no literal of its own left in the gate');
   assert.match(gate, /onSessionLocked\?\.\(\);/, 'the session is still reported locked after any refusal');
   const v = code('src/components/export/verifyUnlock.ts');
-  assert.match(v, /catch \(e\) \{\s*lockSession\(\);\s*return isKeyEpochUnreadable\(e\) \? 'unreadable' : 'wrong';\s*\}/, 'only the typed refusal is "unreadable"; every other throw is "wrong" as before');
+  assert.match(v, /catch \(e\) \{\s*lockSession\(\);\s*const cls = await classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(fingerprint\)\);\s*if \(cls === 'epoch-unreadable'\) return 'unreadable';\s*if \(cls === 'fault'\) return 'fault';\s*return 'wrong';\s*\}/, 'only the typed epoch refusal is "unreadable", a fault is "fault", and every other class is "wrong" as before');
 });
 
-test('J1 pin: the joiner screen\'s unlock catch maps the thrown error with unlockFailureLine and keeps its existing sentence as the fallback', () => {
+test('J1 pin: the joiner screen\'s unlock catch classifies the thrown error and keeps its existing sentence for a real wrong passphrase', () => {
   const j = code('src/components/JoinerCeremony.tsx');
   const a = j.indexOf('const submitUnlock');
   assert.ok(a >= 0, 'the unlock handler exists');
   const body = j.slice(a, j.indexOf('[ownerFp, unlockPass, unlockBusy, addToGate]', a));
   assert.ok(body.includes('} catch (e) {'), 'the catch takes the error');
-  assert.ok(body.includes(`setUnlockError(unlockFailureLine(e, '${JOINER_WRONG_LINE}'));`), 'the neutral line for the typed refusal, the existing sentence for everything else');
+  assert.ok(body.includes(`setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(ownerFp)), '${JOINER_WRONG_LINE}'));`), 'the neutral line for the typed refusal, the fault line for a fault, the existing sentence for a real wrong passphrase');
   assert.ok(/lockSession\(\);/.test(body), 'a failed unlock still locks the session');
 });
