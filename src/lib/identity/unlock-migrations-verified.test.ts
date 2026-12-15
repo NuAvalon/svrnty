@@ -61,9 +61,13 @@ test('verification fails closed and reads only', () => {
   const owners = fnBody('async function ownersVerifiedBySession(');
   assert.match(owners, /catch \{\s*verified\.clear\(\);/);
   assert.doesNotMatch(owners, /txPut|txDelete|store[A-Z]/);
+  // The sources the check tries live in ONE list (ownerVerifyChecks), shared with the question "why was a held piece refused?": the facts about them are pinned on the list, and the check walks it.
   const one = fnBody('async function sessionVerifiesOwner(');
-  assert.match(one, /keyRecordOpens\(/);
+  const list = fnBody('function ownerVerifyChecks(');
+  assert.match(one, /ownerVerifyChecks\(/, 'the unlock check walks the shared list');
   assert.doesNotMatch(one, /txPut|txDelete/);
-  assert.match(one, /r\.enc_version && typeof r\.ciphertext === 'string'/,
+  assert.match(list, /keyRecordOpens\(/);
+  assert.doesNotMatch(list, /txPut|txDelete/);
+  assert.match(list, /r\.enc_version && typeof r\.ciphertext === 'string'/,
     'a row without real ciphertext proves nothing: decryptContactIfNeeded would return it unchanged');
 });
