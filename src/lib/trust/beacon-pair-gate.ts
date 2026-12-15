@@ -31,7 +31,7 @@ export interface PairGateDeps<C extends GateContact = GateContact> {
   contacts(): Promise<ReadonlyArray<C>>;
   /** the local blinded pair id for a durable fingerprint; throws for a fingerprint that is not a durable id (that contact has no pair) */
   pairIdOf(fingerprint: string): Promise<string>;
-  /** the FULL 64-hex durable id the keys stored on this row hash to, or null when they bind to none (the real one derives it from the keys, as fingerprintMatchesKey does); never a stored spelling */
+  /** the FULL 64-hex durable id the keys stored on this row hash to, or null when they bind to none (the real one is rowDerivedId in beacon-row-id.ts: it computes the id from the stored keys and takes no claim, so it never goes through fingerprintMatchesKey, which accepts a prefix); never a stored spelling */
   deriveId(contact: C): Promise<string | null>;
   /** true iff the owner's stamp on this row names `derivedId` and says it was verified (the real one is the stamp comparison in trust-recipe.ts); it is handed the DERIVED id, never the stored string */
   stampMatches(contact: C, derivedId: string): boolean | Promise<boolean>;

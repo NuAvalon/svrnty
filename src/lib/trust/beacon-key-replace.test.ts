@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { replaceHeldBeaconKey, type HeldKey, type KeyReplaceDeps } from './beacon-key-replace';
+import { createConfirmedPort } from './beacon-confirmed';
+import { replaceNotice } from './beacon-key-replace-copy';
 import type { BeaconStorePort, PairRecord, RowRecord } from '../crypto/beacon-client';
 
 const WEEK_MS = 604_800_000;
@@ -164,4 +166,20 @@ test('KR14 a reporter that THROWS changes nothing: the outcome is still replaced
   const r = rig({ postWriteReadThrows: 'bug', reporterThrows: true }); seed(r.store, [row('a', E)]);
   assert.deepEqual(await replaceHeldBeaconKey(r.deps, OLD, NEW), { kind: 'replaced', wasConfirmed: false });
   assert.equal(r.reported.length, 1, 'it was called, and its throw went nowhere');
+});
+
+test('KR-G (G4) the SHOWN TEXT follows the real port: record yes + held generation yes + gate NO: the notice is the update sentence ALONE (no "unconfirmed again" line); CONTROL: the same with the gate YES shows both', async () => {
+  const P64 = 'c'.repeat(64);
+  const record = async () => ({ [P64]: { generation: OLD.generation } });
+  const run = async (gateYes: boolean) => {
+    const r = rig(); seed(r.store, [row('a', E)]);
+    const deps = { ...r.deps, pairId: P64, confirmed: createConfirmedPort(record, async () => OLD.generation, async () => gateYes) };
+    return replaceHeldBeaconKey(deps, OLD, NEW);
+  };
+  const no = await run(false), yes = await run(true);
+  assert.deepEqual(no, { kind: 'replaced', wasConfirmed: false });
+  assert.deepEqual(yes, { kind: 'replaced', wasConfirmed: true });
+  const first = replaceNotice(no, 'Zed');
+  assert.ok(replaceNotice(yes, 'Zed').startsWith(first) && replaceNotice(yes, 'Zed').length > first.length, 'with the gate YES the notice is the first sentence plus the "unconfirmed again" line');
+  assert.ok(!/unconfirmed/i.test(first), 'with the gate NO there is no "unconfirmed again" line');
 });
