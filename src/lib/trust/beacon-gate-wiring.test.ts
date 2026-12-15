@@ -92,8 +92,21 @@ test('GW6 no non-test caller reaches the test seam: every createGatedBeaconConfi
 });
 
 test('GW7 the store\'s beaconPairIdFor takes (owner, contact) but the gate\'s reader takes the contact alone: the real file hands it over ONLY through ownerBoundPairIdOf(owner, beaconPairIdFor), never bare; the guard FIRES on a synthetic unbound hand-over', () => {
-  const unbound = (t: string) => /pairIdOf\s*:\s*beaconPairIdFor\b/.test(t) || (t.match(/\bbeaconPairIdFor\b/g) ?? []).length !== (t.match(/ownerBoundPairIdOf\(\s*owner\s*,\s*beaconPairIdFor\s*\)/g) ?? []).length + 1;   // +1: the import
+  const unbound = (t: string) => /pairIdOf\s*:\s*beaconPairIdFor\b/.test(t) || (t.match(/\bbeaconPairIdFor\b/g) ?? []).length !== (t.match(/ownerBoundPairIdOf\(\s*owner\s*,\s*beaconPairIdFor\s*\)/g) ?? []).length + (/import[^;]*\bbeaconPairIdFor\b/.test(t) ? 1 : 0);   // +1 only when the file imports it (the real file no longer does)
   assert.equal(unbound('import { beaconPairIdFor } from "x"; const REAL = { pairIdOf: beaconPairIdFor };'), true);
   assert.equal(unbound('import { beaconPairIdFor } from "x"; const r = ownerBoundPairIdOf(owner, beaconPairIdFor);'), false);
   assert.equal(unbound(text('lib/trust/beacon-pair-gate-real.ts')), false);
+});
+
+test('GW8 the gate\'s default pair ids come from ONE index view of the OWNER per check: the real file builds it from `(deps.indexView ?? indexViewFor)(owner)` inside the returned check, and NO other production file passes an `indexView` dep; the guards FIRE on synthetic shapes', () => {
+  const realText = text('lib/trust/beacon-pair-gate-real.ts');
+  assert.match(realText, /\(deps\.indexView \?\? indexViewFor\)\(owner\)/, 'the default view is the REAL indexViewFor, bound to the gate\'s owner');
+  // the view is built INSIDE the per-check function, never at gate creation (a view built once per gate would outlive its check)
+  const insideCheck = (t: string) => { const i = t.indexOf('return async (pairId) =>'); const k = t.search(/\(deps\.indexView \?\? indexViewFor\)\(owner\)/); return i >= 0 && k > i; };
+  assert.equal(insideCheck(realText), true);
+  assert.equal(insideCheck('export function f(owner, deps) { const v = (deps.indexView ?? indexViewFor)(owner); return async (pairId) => v.pairIdFor(pairId); }'), false, 'CONTROL: a view built at gate creation is caught');
+  const passesView = (t: string) => /\bindexView\s*:/.test(t) || /\bindexView\s*=/.test(t.replace(/^\s*import .*$/gm, ''));
+  assert.equal(passesView('createGatedBeaconConfirmedPort(owner, report, { indexView: fake })'), true, 'CONTROL: a production caller passing a view is caught');
+  const callers = SRC.filter((f) => rel(f.path) !== 'lib/trust/beacon-pair-gate-real.ts').filter((f) => passesView(codeOnly(f.text))).map((f) => rel(f.path));
+  assert.deepEqual(callers, [], 'no other production file passes an indexView dep');
 });
