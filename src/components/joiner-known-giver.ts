@@ -6,7 +6,7 @@
 
 export type GiverBlockedState = 'blocked' | 'not-blocked' | 'unknown';
 
-/** What the book says about this giver. Any failure (the read throws, the check throws, the book is not a list) is 'unknown'; only a successful read can say 'blocked' or 'not-blocked'. */
+/** What the book says about this giver. Any failure (the read throws, the check throws, the book is not a list) and any answer that is not a boolean is 'unknown'; only a successful read with a boolean answer can say 'blocked' or 'not-blocked'. */
 export async function giverBlockedState(
   readBook: () => Promise<readonly unknown[]>,
   admits: (rows: readonly unknown[], row: unknown) => Promise<boolean>,
@@ -15,7 +15,8 @@ export async function giverBlockedState(
   try {
     const rows = await readBook();
     if (!Array.isArray(rows)) return 'unknown';
-    return (await admits(rows, existing)) === true ? 'not-blocked' : 'blocked';
+    const admitted = await admits(rows, existing);
+    return admitted === true ? 'not-blocked' : admitted === false ? 'blocked' : 'unknown';   // the blocked words need an answer that SAYS blocked: anything that is not a boolean is "unknown"
   } catch {
     return 'unknown';
   }

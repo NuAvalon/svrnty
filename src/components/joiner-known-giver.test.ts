@@ -102,8 +102,20 @@ test('S5 the state decides the deposit by equality with "not-blocked" and nothin
   assert.ok(!r.log.includes('deposit'));
 });
 
-test('S6 an admission answer that is anything but the boolean true is "blocked", never "not-blocked" (fail closed on the answer too)', async () => {
+test('S6 an admission answer that is neither the boolean true nor the boolean false is "unknown": never "not-blocked", and never "blocked" either (the blocked words must not show for an answer nothing proved)', async () => {
   for (const v of [1, 'yes', {}, [], null, undefined]) {
-    assert.equal(await giverBlockedState(readOk, async () => v as unknown as boolean, ROW), 'blocked', String(v));
+    assert.equal(await giverBlockedState(readOk, async () => v as unknown as boolean, ROW), 'unknown', String(v));
+  }
+});
+
+test('S7 through the tail: an admission answer that is not a boolean shows the unknown words, deposits nothing, and still finishes the screen', async () => {
+  for (const v of [undefined, null, 'yes', 1]) {
+    const r = await tail(readOk, async () => v as unknown as boolean);
+    assert.equal(r.state, 'unknown', String(v));
+    assert.deepEqual(r.log, ['show:unknown', 'done'], String(v));
+    const copy = alreadyKnownCopy('Bob', r.state);
+    assert.equal(copy.sub, 'svrnty couldn’t check whether you’ve blocked them, so nothing was sent to them.');
+    assert.notEqual(copy.heading, 'You’ve blocked this person');
+    assert.notEqual(copy.heading, 'You’re already connected');
   }
 });
