@@ -401,9 +401,11 @@ function ownerVerifyChecks(owner: string, contactRows: Array<Record<string, unkn
 }
 
 async function sessionVerifiesOwner(owner: string, contactRows: Array<Record<string, unknown>>): Promise<boolean> {
-  if (!_sessionKey) return false;
-  for (const source of ownerVerifyChecks(owner, contactRows, _sessionKey)) {
-    if (await source.opens()) return true;
+  const key = _sessionKey;
+  if (!key) return false;
+  for (const source of ownerVerifyChecks(owner, contactRows, key)) {
+    // The walk holds ONE key. A yes counts only while that key is still the open one: a lock, or another unlock publishing its own key, in the middle of the walk would otherwise make this a yes for a key that is no longer open.
+    if (await source.opens()) return _sessionKey === key;
   }
   return false;
 }
