@@ -115,3 +115,17 @@ test('PC7 ONE list of sources: the unlock check and the refusal cause are both b
   assert.doesNotMatch(body('pieceRefusalCause'), /OWNER_KEY_STORES/, 'and none in the refusal cause');
   assert.match(body('ownerVerifyChecks'), /OWNER_KEY_STORES/, 'the list lives in ONE place');
 });
+
+test('PC8 a record that OPENS after the unlock\'s own check failed (a fault only during the unlock): the cause is "a-record-opens", and it STILL adds nobody to the verified set: the piece is refused afterwards, nothing written', async () => {
+  const f = await sealedKeyOwner();
+  await unlock(PASS_A);   // the right passphrase; now redo the unlock with the owner check failing (a decrypt fault during the unlock only)
+  store.lockSession();
+  const subtle = crypto.subtle as unknown as Record<string, unknown>;
+  const realDecrypt = subtle.decrypt;
+  subtle.decrypt = async () => { throw new Error('fault during the unlock check'); };
+  try { await store.initSessionKey(PASS_A); } finally { subtle.decrypt = realDecrypt; }
+  const before = await dumpEverything();
+  assert.equal(await cause(f), 'a-record-opens', 'the right passphrase, the store works now: a record opens');
+  await assert.rejects(store.storeHeldShard(f, { owner_fingerprint: 'b'.repeat(64), owner_name: 'x', shard: { index: 1 }, threshold: 2, total: 3 } as never), (e: unknown) => e instanceof store.HeldShardHolderNotOpen, 'asking why did not verify the holder: the piece is still refused');
+  assert.equal(await dumpEverything(), before, 'nothing was written');
+});
