@@ -129,3 +129,19 @@ test('GV6 a view that cannot be built is NO, never a throw, and never the old pe
   const gate = createRealPairGate(OWNER, { contacts: async () => [row(alice), row(bob)], indexView: () => { throw new Error('view refused'); } } as any);
   assert.equal(await gate(mine), false, 'a failing view reads NO even for the pair id the real store would have answered YES to');
 });
+
+test('GV7 a session lock in the MIDDLE of a check still answers NO: the view holds the owner\'s key for the whole walk, so the lock hook that clears the trust mirror is what stops the answer', async () => {
+  await import('./effective-trust-store');   // registers the lock hook (the hook lists are append-only; this is the only test that needs it)
+  await trust([alice.fingerprint, bob.fingerprint]);
+  const mine = await beaconPairIdFor(OWNER, alice.fingerprint);
+  const contacts = async () => [row(alice), row(bob)];
+  // CONTROL: the same gate with no lock answers YES, so the NO below is the lock's doing
+  assert.equal(await createRealPairGate(OWNER, { contacts })(mine), true, 'CONTROL: no lock during the check');
+  await trust([alice.fingerprint, bob.fingerprint]);   // the control may have been the last reader: load the mirror again
+  let asked = 0;
+  const lockingView = (o: string) => { const v = indexViewFor(o); return { pairIdFor: async (d: string) => { const id = await v.pairIdFor(d); if (++asked === 1) lockSession(); return id; } }; };
+  const answer = await createRealPairGate(OWNER, { contacts, indexView: lockingView } as any)(mine);
+  assert.equal(asked, 2, 'the walk carried on to the second contact AFTER the lock: the lock really came in the middle of the check');
+  assert.equal(answer, false, 'a lock during the walk answers NO: the lock cleared the trust mirror, and the trust answer is read after the walk');
+  await initSessionKey(PASS);   // unlock again for anything after this test
+});
