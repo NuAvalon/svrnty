@@ -36,7 +36,7 @@ import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed, type PairGateFn, type GateReporter, type ConfirmedPortWithFaults } from '../trust/beacon-confirmed';
 import { beaconPairId } from '../trust/beacon-pair-id';
-import type { BeaconStorePort, LatchPort, PairConfirmedPort } from '../crypto/beacon-client';
+import type { BeaconStorePort, LatchPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
 import { trustGrantRefused, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
