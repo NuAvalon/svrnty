@@ -128,3 +128,55 @@ test('a contact with no pq → edge pq is undefined (no crash, classical-only ed
   assert.equal(edge.peer_pq_sig_public_key, undefined);
   assert.equal(edge.peer_fingerprint, 'fp3');
 });
+
+// ── One precedence for the two places a block lives and the two places a share flag lives ──────────────
+// blocked: a block in EITHER the record or its metadata is a block (the same rule as isContactBlocked).
+// open_visibility / trust_visibility: a grant needs one source to say yes and NO source to say no.
+// Both are the fail-safe reading: a block is never lost, a "no" is never overridden by a stale "yes".
+const odd: unknown[] = [undefined, null, true, false, 0, 1, '', 'yes'];
+const present = (v: unknown) => v !== undefined && v !== null;
+
+test('a block kept only in metadata still makes the edge blocked, even when the record says false', () => {
+  assert.equal(contactRecordToEdge({ id: 'b1', blocked: false, metadata: { blocked: true } }).blocked, true);
+  assert.equal(contactRecordToEdge({ id: 'b2', blocked: true, metadata: { blocked: false } }).blocked, true);
+  assert.equal(contactRecordToEdge({ id: 'b3', metadata: { blocked: true } }).blocked, true);
+  assert.equal(contactRecordToEdge({ id: 'b4', blocked: true }).blocked, true);
+  assert.equal(contactRecordToEdge({ id: 'b5', blocked: false, metadata: { blocked: false } }).blocked, false);
+  assert.equal(contactRecordToEdge({ id: 'b6' }).blocked, false);
+});
+
+test('a stale record-level open_visibility true cannot override share_settings saying false', () => {
+  const e = (top: unknown, ss: unknown) =>
+    contactRecordToEdge({ id: 'o', open_visibility: top, metadata: { share_settings: { open_visibility: ss } } }).open_visibility;
+  assert.equal(e(true, false), false);
+  assert.equal(e(false, true), false);
+  assert.equal(e(true, true), true);
+  assert.equal(e(undefined, true), true);
+  assert.equal(e(true, undefined), true);
+  assert.equal(e(undefined, undefined), false);
+  assert.equal(e(false, false), false);
+});
+
+test('trust_visibility reads the same way as open_visibility', () => {
+  const e = (top: unknown, ss: unknown) =>
+    contactRecordToEdge({ id: 't', trust_visibility: top, metadata: { share_settings: { trust_visibility: ss } } }).trust_visibility;
+  assert.equal(e(true, false), false);
+  assert.equal(e(false, true), false);
+  assert.equal(e(undefined, true), true);
+  assert.equal(e(true, undefined), true);
+  assert.equal(e(undefined, undefined), false);
+});
+
+test('over odd values the new reads are never more disclosing and never less blocking than the old ?? reads', () => {
+  for (const a of odd) for (const b of odd) {
+    const oldOpen = !!((a as never) ?? (b as never));
+    const newOpen = contactRecordToEdge({ id: 'g', open_visibility: a, metadata: { share_settings: { open_visibility: b } } }).open_visibility;
+    assert.ok(!(newOpen && !oldOpen), `open_visibility (${String(a)}, ${String(b)}): new true but old false`);
+    // a present falsy value is a "no": it must win over the other source
+    if ((present(a) && !a) || (present(b) && !b)) assert.equal(newOpen, false, `open_visibility (${String(a)}, ${String(b)}) has a no`);
+    const oldBlocked = !!((a as never) ?? (b as never));
+    const newBlocked = contactRecordToEdge({ id: 'g', blocked: a, metadata: { blocked: b } }).blocked;
+    assert.ok(!(oldBlocked && !newBlocked), `blocked (${String(a)}, ${String(b)}): old true but new false`);
+    assert.equal(newBlocked, !!((a as never) || (b as never)), `blocked (${String(a)}, ${String(b)}) is the || of the two`);
+  }
+});
