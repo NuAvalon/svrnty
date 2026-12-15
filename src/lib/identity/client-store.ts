@@ -3864,7 +3864,7 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
   // through updateContact, so gating here is by-construction — no caller can bypass. Reads the REAL
   // owner-verify (trustGrantRefused → ownerHasVerified: a stamp for THIS key, in_person|other_channel), NEVER the top-level
   // trusted-since stamp. Fail-closed. Non-regression: only the TRANSITION is gated (re-saving an already-
-  // trusted contact, or un-trusting, passes). This is Peter's pt5 "resistance between known and trusted".
+  // trusted contact, or un-trusting, passes). Going from Known to Trusted takes a deliberate step of its own.
   const wasTrusted = existing.trust_level === 'trusted' || existing.trust_level === 'verified' || (existing as { trusted?: boolean }).trusted === true;
   const nowTrusted = next.trust_level === 'trusted' || next.trust_level === 'verified' || (next as { trusted?: boolean }).trusted === true;
   if (trustGrantRefused(wasTrusted, nowTrusted, next as Parameters<typeof trustGrantRefused>[2])) {

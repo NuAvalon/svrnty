@@ -1,6 +1,6 @@
 // src/lib/sync/vault-download.test.ts
-// REGRESSION GATE (Archie #166248, Peter #166207): the .svrnty vault backup "spins then stops,
-// nothing downloads" was downloadVault clicking a DETACHED anchor (never appended to the DOM) —
+// REGRESSION GATE: the .svrnty vault backup showed its spinner and then no file arrived.
+// The cause was downloadVault clicking a DETACHED anchor (never appended to the DOM) —
 // Firefox/Safari/mobile no-op that. This test asserts the anchor is IN THE DOM before click() so the
 // bug cannot silently regress ("fixed" = a file downloads, enforced at the test level, not "looks right").
 // Stubs the DOM globals (no jsdom dep — matches the node-test style here).
