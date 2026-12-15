@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { createRealPairGate } from './beacon-pair-gate-real';
 import { loadTrustMirror, clearTrustMirror } from './effective-trust';
-import { beaconPairIdFor, initSessionKey, lockSession, migrateIndexKeysForOwner, setIndexMigrationLocksForTests } from '../identity/client-store';
+import { beaconPairIdFor, indexViewFor, initSessionKey, lockSession, migrateIndexKeysForOwner, setIndexMigrationLocksForTests } from '../identity/client-store';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
 
@@ -72,4 +72,60 @@ test('RG15 the gate\'s DEFAULT pair-id reader, over the real store: only the con
   assert.equal(await gate(theirs), false, 'another owner\'s pair id for the same contact');
   assert.equal(await gate(alice.fingerprint), false, 'the bare fingerprint is not a pair id');
   assert.equal(await gate('0'.repeat(64)), false, 'an id that names no contact');
+});
+
+// ── ONE index view per gate check ──────────────────────────────────────────────────────────────────────────────────────────────────────
+// Before this change the gate asked the store for each contact's pair id separately, and every ask built its own index view (a settings-row read and a key derivation each). The gate now builds ONE
+// view per check (a local of the check, never kept) and takes every contact's pair id from it. The seam `indexView` defaults to the REAL indexViewFor; an injected pairIdOf still wins.
+const hex64 = (i: number) => i.toString(16).padStart(64, '0');
+const bareRow = (i: number): any => ({ id: 'c-' + i, fingerprint: hex64(i + 1) });   // a contact the gate only has to map to a pair id (it fails the later checks: fine, this counts reads)
+const countingView = () => {
+  const c = { builds: 0, pairIdCalls: 0 };
+  const indexView = (o: string) => { c.builds++; const v = indexViewFor(o); return { pairIdFor: (d: string) => { c.pairIdCalls++; return v.pairIdFor(d); } }; };
+  return { c, indexView };
+};
+
+for (const n of [1, 50]) {
+  test(`GV1 a gate check builds ONE index view and asks it once per contact (${n} contact${n === 1 ? '' : 's'}); a view per contact again would fail this`, async () => {
+    const rows = Array.from({ length: n }, (_, i) => bareRow(i));
+    const { c, indexView } = countingView();
+    const gate = createRealPairGate(OWNER, { contacts: async () => rows, indexView } as any);
+    const target = await beaconPairIdFor(OWNER, rows[n - 1].fingerprint);   // a pair id the walk reaches only at the END of the list
+    await gate(target);
+    assert.equal(c.builds, 1, `one view for the whole check at ${n} contact(s)`);
+    assert.equal(c.pairIdCalls, n, 'and every contact\'s pair id came from THAT view (a seam that is built but not asked would pass the line above)');
+    await gate(target);
+    assert.equal(c.builds, 2, 'a second check builds its own view (one per check, not one ever)');
+  });
+}
+
+test('GV3 a view never outlives its check: the owner\'s index key moves between two checks of the SAME gate, and the second check follows the new key', async () => {
+  const O3 = 'd'.repeat(64);
+  const trustO3 = async (ids: string[]) => { clearTrustMirror(); assert.equal(await loadTrustMirror(O3, { grants: async () => ids, outbound: async () => ids, issued: async () => ids, latched: async () => [] }), true); };
+  await trustO3([alice.fingerprint]);
+  const gate = createRealPairGate(O3, { contacts: async () => [row(alice)] });   // ONE gate for both checks; the real default view
+  const before = await beaconPairIdFor(O3, alice.fingerprint);   // blinded under the SHARED key: this owner has not moved yet
+  assert.equal(await gate(before), true, 'before the move: the shared-key id names the contact');
+  assert.equal((await migrateIndexKeysForOwner(O3)).outcome, 'migrated', 'the owner\'s index key moves (the real migration)');
+  const after = await beaconPairIdFor(O3, alice.fingerprint);
+  assert.notEqual(after, before, 'CONTROL: the move changed the pair id (else this test proves nothing)');
+  assert.equal(await gate(after), true, 'the second check follows the NEW key');
+  assert.equal(await gate(before), false, 'and the old id no longer names the contact (a view kept from the first check would still answer on the old key)');
+});
+
+test('GV4 an injected pairIdOf still wins: no view is built and the injected reader decides', async () => {
+  const { c, indexView } = countingView();
+  const seen: string[] = [];
+  const gate = createRealPairGate(OWNER, { contacts: async () => [row(alice), row(bob)], pairIdOf: async (fp: string) => { seen.push(fp); return 'inj-' + fp.slice(0, 6); }, indexView } as any);
+  await trust([alice.fingerprint, bob.fingerprint]);
+  assert.equal(await gate('inj-' + alice.fingerprint.slice(0, 6)), true, 'the injected reader\'s id names Alice');
+  assert.deepEqual(seen, [alice.fingerprint, bob.fingerprint], 'the gate walks every contact and asked the injected reader for each');
+  assert.equal(c.builds, 0, 'no view was built when a reader is injected');
+});
+
+test('GV6 a view that cannot be built is NO, never a throw, and never the old per-contact path', async () => {
+  await trust([alice.fingerprint, bob.fingerprint]);
+  const mine = await beaconPairIdFor(OWNER, alice.fingerprint);
+  const gate = createRealPairGate(OWNER, { contacts: async () => [row(alice), row(bob)], indexView: () => { throw new Error('view refused'); } } as any);
+  assert.equal(await gate(mine), false, 'a failing view reads NO even for the pair id the real store would have answered YES to');
 });
