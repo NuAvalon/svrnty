@@ -55,6 +55,7 @@ import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
 import { admitsPersonOfRow } from '@/lib/trust/admit-person';
 import { alreadyKnownCopy } from './joiner-done-copy';
+import { runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
@@ -173,7 +174,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [ownerFp, setOwnerFp] = useState<string | null>(null);
   const [noIdentity, setNoIdentity] = useState(false);
   const [alreadyKnown, setAlreadyKnown] = useState(false);
-  const [giverBlocked, setGiverBlocked] = useState(false);
+  const [giverState, setGiverState] = useState<GiverBlockedState>('unknown');
   // The line shown on THIS device's own done screen when a newer signed card from a known contact replaced what is saved for them (never on a view the other person sees).
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -342,8 +343,17 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
         setAlreadyKnown(true);
-        // for the PERSON: a Block on any row of theirs (a twin) counts. Read here, from the book just loaded: no need to wait for the deposit to know this.
-        setGiverBlocked(!(await admitsPersonOfRow(await getAllContacts(ownerFp), existing)));
+        // for the PERSON: a Block on any row of theirs (a twin) counts. The book is read here, and the read can FAIL: that is the state 'unknown', which gates like 'blocked' (nothing is deposited)
+        // and still finishes the screen, so a key replace that already happened is told. The deposit decision comes from the value computed in this call, never from the state set below.
+        await runKnownGiverTail({
+          readBook: () => getAllContacts(ownerFp),
+          admits: admitsPersonOfRow,
+          existing,
+          show: setGiverState,
+          deposit: () => void depositJoinerResponse(ownerFp, peer, code),
+          done: () => setPhase('done'),
+        });
+        return;
       } else {
         // The beacon key is NOT threaded through the gate pipeline either (a gated joiner is not a contact record yet): a new contact lands WITHOUT one until a
         // re-share back-fills it. Safe: no key means no request for the pair. Same boundary as the device-mailbox below.
@@ -374,7 +384,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         });
         emitContactChange({ ids: [], reason: 'ui-edit' });
       }
-      // R1: fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
+      // R1, for a NEW arrival at the gate (the known-giver road above finishes in its own tail): fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
       // becomes MUTUAL. Done advances regardless of whether the deposit lands (fail-soft).
       void depositJoinerResponse(ownerFp, peer, code);
       setPhase('done');
@@ -687,8 +697,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           <div style={{ fontSize: 40, marginBottom: 8 }}>🜂</div>
           {alreadyKnown ? (
             <>
-              <h2 style={headingStyle}>{alreadyKnownCopy(peer?.name, giverBlocked).heading}</h2>
-              <p style={subStyle}>{alreadyKnownCopy(peer?.name, giverBlocked).sub}</p>
+              <h2 style={headingStyle}>{alreadyKnownCopy(peer?.name, giverState).heading}</h2>
+              <p style={subStyle}>{alreadyKnownCopy(peer?.name, giverState).sub}</p>
               {keyNotice && <p style={subStyle}>{keyNotice}</p>}
             </>
           ) : (
