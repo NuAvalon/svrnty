@@ -44,6 +44,7 @@ import {
   initSessionKey,
   readKeyRecordForm,
   deviceKeyState,
+  pieceRefusalCause,
   proveUnlockFor,
   lockSession,
   enqueueGateArrival,
@@ -70,6 +71,7 @@ import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
+import { pieceRefusalFor } from './joiner-piece-refusal';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
@@ -199,6 +201,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   // The piece is kept sealed under the session key, so keeping it needs the OPEN identity's passphrase. The prompt stays until an unlock keeps it (no dismiss control);
   // while it is open, the heading with the giver's name is hidden (ledger row 375 v4) and 375b sits under the prompt.
   const [shardNeedsUnlock, setShardNeedsUnlock] = useState(false);
+  const [shardNoCheck, setShardNoCheck] = useState(false);
 
   const startedRef = useRef(false);
 
@@ -447,10 +450,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     } catch (err: any) {
       setShardState('idle');
       if (err instanceof HeldShardLocked || err instanceof HeldShardHolderNotOpen) {
-        // Nothing was written. Back to the prompt (375a + 375b). After a typed passphrase, lock again so the screen stays honest, and say which refusal it was.
+        // Nothing was written. Back to the prompt (375a + 375b). After a typed passphrase, the line comes from ONE function that asks why the piece was refused (while the session is still open),
+        // locks the session on every branch so the screen stays honest, and returns the line (row 391: on a device with nothing to check a passphrase against it is the cannot-check sentence).
         if (afterTypedUnlock && err instanceof HeldShardHolderNotOpen) {
-          lockSession();
-          setUnlockError(err.anyOpen ? SHARD_KEEP_COPY.otherIdentity : 'That passphrase didn’t unlock your identity. Please try again.');
+          const r = await pieceRefusalFor({ owner: ownerFp, anyOpen: err.anyOpen, deps: { deviceKeyState, pieceRefusalCause, lockSession } });
+          setShardNoCheck(r.cannotCheck);
+          setUnlockError(r.line);
         }
         setShardNeedsUnlock(true);
         return;
@@ -477,6 +482,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     if (!ownerFp || !unlockPass || unlockBusy) return;
     setUnlockBusy(true);
     setUnlockError(null);
+    setShardNoCheck(false);
     try {
       try {
         await initSessionKey(unlockPass);
@@ -558,7 +564,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
             {unlockError && (
               <p style={{ color: C.err, fontSize: 12, marginTop: 8 }}>{unlockError}</p>
             )}
-            <p style={{ color: C.faint, fontSize: 12, marginTop: 8 }}>{SHARD_KEEP_COPY.notKeptYet}</p>
+            {!shardNoCheck && (
+              <p style={{ color: C.faint, fontSize: 12, marginTop: 8 }}>{SHARD_KEEP_COPY.notKeptYet}</p>
+            )}
           </div>
         ) : shardState !== 'accepted' ? (
           <>

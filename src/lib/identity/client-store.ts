@@ -365,18 +365,45 @@ let _unlockVerifiedOwners: Set<string> = new Set();
 const OWNER_KEY_STORES = ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox'];
 const MAX_CONTACT_SAMPLES = 3;
 
-async function sessionVerifiesOwner(owner: string, contactRows: Array<Record<string, unknown>>): Promise<boolean> {
-  if (!_sessionKey) return false;
+/**
+ * The ONE list of what can verify an owner under a passphrase: the owner's row in each key store, and up to MAX_CONTACT_SAMPLES sealed contact rows. Each entry says whether this version
+ * can try it at all (a missing row, a legacy unencrypted one, or one in a form this version cannot open is not tryable: "nothing it can check") and whether it opens under `key`.
+ * Reads are lazy and one entry at a time, so a caller that stops at the first row that opens reads no further. Reads only; a read error is thrown to the caller.
+ * The unlock check and the question "why was a held piece refused?" both walk THIS list, so they cannot drift apart.
+ */
+function ownerVerifyChecks(owner: string, contactRows: Array<Record<string, unknown>>, key: CryptoKey): Array<{ tryable(): Promise<boolean>; opens(): Promise<boolean> }> {
+  const sources: Array<{ tryable(): Promise<boolean>; opens(): Promise<boolean> }> = [];
   for (const store of OWNER_KEY_STORES) {
-    if (await keyRecordOpens(await txGet<unknown>(store, owner), _sessionKey, ENC_VERSION)) return true;
+    let row: Promise<unknown> | null = null;
+    const read = () => (row ??= txGet<unknown>(store, owner));
+    sources.push({
+      tryable: async () => {
+        const r = (await read()) as { enc_version?: unknown; iv?: unknown; ciphertext?: unknown } | null | undefined;
+        return !!r && r.enc_version === ENC_VERSION && typeof r.iv === 'string' && typeof r.ciphertext === 'string';
+      },
+      opens: async () => keyRecordOpens(await read(), key, ENC_VERSION),
+    });
   }
   for (const rec of contactRows.filter((r) => r.enc_version && typeof r.ciphertext === 'string').slice(0, MAX_CONTACT_SAMPLES)) {
-    try {
-      await decryptContactIfNeeded(rec);
-      return true;
-    } catch {
-      /* wrong key for this row: try the next sample */
-    }
+    sources.push({
+      tryable: async () => true,
+      opens: async () => {
+        try {
+          await decryptContactIfNeeded(rec);
+          return true;
+        } catch {
+          return false; /* wrong key for this row */
+        }
+      },
+    });
+  }
+  return sources;
+}
+
+async function sessionVerifiesOwner(owner: string, contactRows: Array<Record<string, unknown>>): Promise<boolean> {
+  if (!_sessionKey) return false;
+  for (const source of ownerVerifyChecks(owner, contactRows, _sessionKey)) {
+    if (await source.opens()) return true;
   }
   return false;
 }
@@ -397,6 +424,25 @@ async function ownersVerifiedBySession(): Promise<Set<string>> {
     verified.clear();
   }
   return verified;
+}
+
+/**
+ * WHY a held piece was refused, asked after HeldShardHolderNotOpen so the screen can say a true thing. Walks the SAME list as the unlock check (ownerVerifyChecks):
+ *  - 'nothing-to-check': nothing in the list can be tried for this owner, so no passphrase can verify them on this device, whatever is typed;
+ *  - 'a-record-opens': something in the list opens under the open session now (the unlock's own check had failed, e.g. a read fault, and a new try would verify them);
+ *  - 'none-opens': tryable records exist and none opens (a typed mistake, or another identity's passphrase).
+ * A read error is thrown (never turned into an answer). It adds nobody to the verified set and writes nothing: it only picks a line.
+ */
+export async function pieceRefusalCause(owner: string): Promise<'nothing-to-check' | 'a-record-opens' | 'none-opens'> {
+  if (!_sessionKey) throw new HeldShardLocked();
+  const rows = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', owner);
+  let tryable = 0;
+  for (const source of ownerVerifyChecks(owner, rows, _sessionKey)) {
+    if (!(await source.tryable())) continue;
+    tryable += 1;
+    if (await source.opens()) return 'a-record-opens';
+  }
+  return tryable === 0 ? 'nothing-to-check' : 'none-opens';
 }
 
 /** Check if the session is unlocked (key available in memory). */

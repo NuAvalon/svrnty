@@ -26,10 +26,13 @@ export type JoinerFailureSite = keyof typeof JOINER_FAILURE_MESSAGES;
 //   - prompt (375a): shown before keeping it when the device is locked.
 //   - notKeptYet (375b): shown UNDER the prompt while it is open and no unlock has succeeded (nothing is kept until a store succeeds; the piece is lost if the page closes).
 //   - otherIdentity (375c v2): the typed passphrase opens a different identity than the one that's open; refused, nothing written.
+//   - cannotCheck (row 391): the device holds nothing of the owner's that a passphrase could be checked against, so no passphrase can work: it says only that, for any passphrase, and it
+//     replaces BOTH the wrong-passphrase line and 375b (there is no retry to promise). ASCII apostrophes, as in every frozen row.
 export const SHARD_KEEP_COPY = Object.freeze({
   prompt: 'Enter your passphrase to keep this piece on this device.',
   notKeptYet: "This piece isn't kept yet. Unlock to keep it. If you close this page first, it isn't kept.",
   otherIdentity: "That passphrase is for a different identity than the one that's open, so this piece wasn't kept. Enter the open identity's passphrase to keep it.",
+  cannotCheck: "svrnty can't check your passphrase on this device, so this piece isn't kept.",
 });
 
 /** A contact refusal's own sentence (add-to-Gate only), else the site's fixed sentence; the real error is logged by tag only. */
