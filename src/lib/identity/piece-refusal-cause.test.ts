@@ -129,3 +129,41 @@ test('PC8 a record that OPENS after the unlock\'s own check failed (a fault only
   await assert.rejects(store.storeHeldShard(f, { owner_fingerprint: 'b'.repeat(64), owner_name: 'x', shard: { index: 1 }, threshold: 2, total: 3 } as never), (e: unknown) => e instanceof store.HeldShardHolderNotOpen, 'asking why did not verify the holder: the piece is still refused');
   assert.equal(await dumpEverything(), before, 'nothing was written');
 });
+
+/** The IV of the owner's own sealed key row: the one decrypt call that belongs to THIS owner's walk (other owners' rows, left by earlier tests, have other IVs). */
+async function keyRowIvOf(owner: string): Promise<Uint8Array> {
+  const d = await db();
+  const rows = await new Promise<Array<Record<string, unknown>>>((res, rej) => { const q = d.transaction('keys', 'readonly').objectStore('keys').getAll(); q.onsuccess = () => res(q.result as Array<Record<string, unknown>>); q.onerror = () => rej(q.error); });
+  d.close();
+  const r = rows.find((x) => x.fingerprint === owner);
+  assert.ok(r && typeof r.iv === 'string', 'the owner has a sealed key row');
+  return Uint8Array.from(atob(r.iv as string), (c) => c.charCodeAt(0));
+}
+const sameBytes = (a: unknown, b: Uint8Array): boolean => a instanceof Uint8Array && a.length === b.length && a.every((v, i) => v === b[i]);
+
+test('PC9 the unlock check says yes only while ITS key is still the open one: a second unlock that publishes its own key in the middle of THIS owner\'s walk leaves the first walk\'s yes out of the verified set (a piece is refused under the second key)', async () => {
+  const f = await sealedKeyOwner();   // sealed under PASS_A; other owners from earlier tests are in the same database
+  const iv = await keyRowIvOf(f);
+  store.lockSession();
+  const subtle = crypto.subtle as unknown as Record<string, unknown>;
+  const realDecrypt = subtle.decrypt as (...a: unknown[]) => Promise<unknown>;
+  let armed = true;
+  let secondUnlocks = 0;
+  subtle.decrypt = async function (...args: unknown[]) {
+    // Only the decrypt of THIS owner's key row, and only once the first unlock has PUBLISHED its key (so it is inside that owner's walk).
+    if (armed && store.isSessionUnlocked() && sameBytes((args[0] as { iv?: unknown } | undefined)?.iv, iv)) {
+      armed = false;
+      secondUnlocks += 1;
+      await store.initSessionKey(PASS_WRONG);   // another unlock publishes ITS key while the first walk reads this owner's row
+    }
+    return Reflect.apply(realDecrypt, subtle, args);   // the row still opens under the key the first walk holds
+  };
+  try { await store.initSessionKey(PASS_A); } finally { subtle.decrypt = realDecrypt; }
+  assert.equal(secondUnlocks, 1, 'the second unlock ran inside this owner\'s walk');
+  assert.equal(store.isSessionUnlocked(), true, 'the open key is the second unlock\'s');
+  await assert.rejects(
+    store.storeHeldShard(f, { owner_fingerprint: 'c'.repeat(64), owner_name: 'x', shard: { index: 1 }, threshold: 2, total: 3 } as never),
+    (e: unknown) => e instanceof store.HeldShardHolderNotOpen,
+    'the first walk\'s yes (for a key that is no longer the open one) must not make the owner verified under the second key',
+  );
+});
