@@ -17,6 +17,7 @@ import { isTripleRatchetBody, chooseWireBody, ownerBoundRatchetIO, type OpenFail
 import type { RatchetIdentity, RatchetPeer } from '@/lib/crypto/message-ratchet';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import { routeV2Send, sameRouteClass, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
+import { httpRelayTransport, type DeliverTransport } from './transport-deliver';
 
 export interface NoteSenderIdentity {
   fingerprint: string;
@@ -99,7 +100,7 @@ export type SendNoteToPeerArgs = {
    */
   v2?: { gate: RouteGate; ports?: RoutePorts };
   /** Test seam: the stores this flow writes through. Defaults are the real encrypted IndexedDB stores. */
-  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send };
+  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send; transport?: DeliverTransport };
 };
 
 type SendNoteToPeerResult = { note_id: string; thread_id: string; deposited: boolean };
@@ -206,37 +207,29 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     const mailbox_id = plan ? plan.mailboxId : deriveMailboxId(args.peerFingerprint);
     // From here a throw means the relay MAY hold the note (unconfirmed). A bounded wait turns a hang into that same outcome.
     prog.stage = 'posting';
-    // A hard race, not just an abort signal: a fetch implementation that ignores the signal must not be able to hang the send.
-    const abort = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        abort.abort();
-        reject(new Error('the relay did not answer in time'));
-      }, args.postTimeoutMs ?? POST_TIMEOUT_MS);
-    });
-    const posted = fetchImpl(`${relayBase}/envelope`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mailbox_id, blob }),
-      signal: abort.signal,
-    });
-    posted.catch(() => {}); // if the timeout wins, a later rejection of this promise must not surface as an unhandled one
-    let res: Response;
-    try {
-      res = await Promise.race([posted, timedOut]);
-    } finally {
-      clearTimeout(timer);
-    }
-    deposited = res.ok;
-    // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx is a DEFINITE refusal (400/413/429-at-cap: the
-    // relay looked at it and stored nothing), and it is its own stage ('refused'): the sealed message did reach the relay, so it is not
+    // transport.deliver() — the seam of spec §6.1 (migration step 2). The default pipe is the
+    // http-relay adapter: exactly the POST semantics this block used to implement inline — the
+    // bounded race, the abort, the status-class mapping — now carried behind the pluggable shape
+    // so ble-gatt / wifi-aware / meshtastic adapters later plug in with zero send-path edits.
+    const transport = args.io?.transport ?? httpRelayTransport({ relayBase, fetchImpl, timeoutMs: args.postTimeoutMs ?? POST_TIMEOUT_MS });
+    const receipt = await transport.deliver({ mailbox_id, bytes: blob });
+    // 2xx (delivered): the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx is a DEFINITE refusal (400/413/429-at-cap:
+    // the relay looked at it and stored nothing), and it is its own stage ('refused'): the sealed message did reach the relay, so it is not
     // "nothing left this device". Anything else without a 2xx (a 5xx, and especially a 502/504 from the gateway in front of the relay) can
     // come back AFTER the relay stored the envelope (an upstream timeout, a crash after insert), so it is UNCONFIRMED, never "not sent":
-    // "not sent, still in the box" would invite a resend that duplicates, with no relay-side dedupe yet (Flint #852).
-    if (!res.ok && !(res.status >= 400 && res.status < 500)) {
-      throw new Error(`the relay answered ${res.status}; it may have stored the message`);
+    // "not sent, still in the box" would invite a resend that duplicates, with no relay-side dedupe yet (Flint #852). The exact messages are
+    // pinned by send-outcomes.test.ts — reconstruct them byte-identically from the receipt detail.
+    if (receipt.status === 'unconfirmed') {
+      const d = receipt.detail;
+      throw new Error(
+        d?.httpStatus != null
+          ? `the relay answered ${d.httpStatus}; it may have stored the message`
+          : d?.reason === 'network' && d.errorMessage
+            ? d.errorMessage
+            : 'the relay did not answer in time',
+      );
     }
+    deposited = receipt.status === 'delivered';
     prog.stage = deposited ? 'after-deposit' : 'refused';
   } else {
     console.warn('[notes] fail-closed: recipient has no pq_kem — note NOT deposited (never downgrade, HNDL)');
