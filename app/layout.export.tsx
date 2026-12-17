@@ -92,6 +92,13 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <head>
+        {/* ANDROID-EXPORT-CSP-PLACEHOLDER: android-csp.cjs replaces this exact
+            meta in-place post-export (same byte position => React hydration
+            sees identical node structure; only the content attribute differs,
+            which suppressHydrationWarning absorbs). Security invariant: the
+            stamped policy is unchanged — this tag only fixes WHERE it is born.
+            web (non-export) CSP is unaffected: it uses per-response nonces. */}
+        <meta httpEquiv="Content-Security-Policy" content="default-src 'self'" suppressHydrationWarning />
         <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: appearanceBoot }} />
         <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: LEGACY_CHAT_KEYS_BOOT_SCRIPT }} />
         <script nonce={nonce} suppressHydrationWarning dangerouslySetInnerHTML={{ __html: TRUST_MAP_LAYOUT_PURGE_BOOT_SCRIPT }} />
