@@ -59,6 +59,7 @@ import { alreadyKnownCopy } from './joiner-done-copy';
 import { runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
@@ -67,7 +68,7 @@ import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
-import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
+import type { StoredMailbox } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
@@ -99,7 +100,7 @@ interface PeerCard {
   pq: { pq_kem_public_key: string; pq_sig_public_key: string } | null;
   // piece-2: authenticated device-mailbox (onion seal-target), non-null ONLY under a valid signature
   // (classifyImportedCard branch 4). Threaded into the direct persist paths exactly like pq.
-  deviceMailbox: DeviceMailboxPublic | null;
+  deviceMailbox: StoredMailbox | null;
   // #787: the card's authority pin, non-null ONLY under a valid signature (branch 4). Kept on an already-known contact that holds none (first write wins).
   authorityPin: string | null;
   // The parsed card, kept so the beacon key can be checked at PERSIST time: that needs my own key and the key this contact holds, and reading my own key needs
@@ -324,14 +325,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
           await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
         }
-        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment)) {
-          await updateContact(existing.id, {
-            ...(peer.pq
-              ? { pq_kem_public_key: peer.pq.pq_kem_public_key, pq_sig_public_key: peer.pq.pq_sig_public_key }
-              : {}),
-            ...(peer.deviceMailbox ? { device_mailbox: peer.deviceMailbox } : {}),
-            ...(peer.authorityPin && !existing.next_authority_commitment ? { next_authority_commitment: peer.authorityPin } : {}),
-          });
+        if (knownCardBackfill(existing, peer) !== null) {
+          // The same rule as the Contacts import, decided again on the record the write is applied to.
+          await updateContact(existing.id, (held) => knownCardBackfill(held, peer) ?? {});
         }
         if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
           // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).

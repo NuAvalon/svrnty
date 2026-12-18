@@ -58,7 +58,7 @@ import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   getAllContacts, addContact, updateContact, ownerVerifyContact,
-  getContact, getContactByFingerprint, loadKey, readBeaconKeyRecord,
+  getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
 } from '@/lib/identity/client-store';
@@ -77,7 +77,9 @@ import { shareSettingsPatch, consentFromRecord, NO_CONSENT } from '@/lib/contact
 import { withSafetyWrite, describeSafetyWriteFailure } from '@/lib/contacts/safety-write';
 import { editFormPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
 import { removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
-import { buildSignedIdentityCard, classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
+import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedContactMessage } from '@/lib/identity/authority-pin-copy';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import { toVCardFile } from '@/lib/contacts/vcard';
@@ -472,9 +474,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     setInviteError(null);
     setInviteUrl(null);
     try {
-      const key = await loadKey(fingerprint);
-      if (!key) throw new ContactInputError('invite-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('invite-no-key');
       const packed = JSON.stringify(signed);
       const result = await createRelay(packed);
       setInviteUrl(result.url);
@@ -748,9 +749,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // Build + SIGN the exchange package (carries pq_kem/pq_sig under the signature). Copy/paste is
       // an untrusted carrier — the card MUST be signed so the receiver can re-verify pq wasn't swapped
       // (an unsigned card is the HNDL hole). Signing needs the unlocked private key.
-      const key = await loadKey(fingerprint);
-      if (!key) throw new ContactInputError('share-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('share-no-key');
       setExchangePackage(JSON.stringify(signed, null, 2));
       setShowShareIdentityDialog(true);
     } catch (err) {
@@ -813,7 +813,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         // Upgrade-on-re-exchange (§7#5): a known contact re-sharing a VALID pq card back-fills
         // pq on the existing edge — no duplicate; NEVER silently replaces a different stored pq
         // (that's a deliberate, lineage-tracked rotation, not a re-import side effect).
-        const needsGenericWrite = !!((d.pq && !existing.pq_kem_public_key) || (d.deviceMailbox && !existing.device_mailbox) || (d.authorityPin && !existing.next_authority_commitment));
+        const needsGenericWrite = knownCardBackfill(existing, d) !== null;
         const backfillsKeyMaterial = needsGenericWrite || beaconIntake.verdict === 'backfill';
         if (d.alarm === 'loud') {
           // Security warnings name the BOOK's contact (existing.name), never the card's display name.
@@ -833,7 +833,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
             keyBackfillRefused = !(await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys }));
           }
           if (needsGenericWrite) {
-            await updateContact(existing.id, { ...pqFields, ...mailboxField, ...(existing.next_authority_commitment ? {} : pinField) });
+            // Decided again on the record the write is applied to: another tab may have filled a gap meanwhile.
+            await updateContact(existing.id, (held) => knownCardBackfill(held, d) ?? {});
           }
           await backfillSigner();
           if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {

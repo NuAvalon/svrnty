@@ -20,8 +20,7 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRelay } from '@/lib/sync/relay';
-import { loadKey } from '@/lib/identity/client-store';
-import { buildSignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
 import { shareUrlShort } from '@/lib/config/domain';
 import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { ShardGiveDialog } from '@/components/ShardGiveDialog';
@@ -66,12 +65,10 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
   // Build + SIGN the identity-exchange card (same shape ContactManagement produces). The signature
   // binds pq_kem/pq_sig to the classical key so a receiver on an untrusted carrier (QR/relay) can
   // re-verify they weren't swapped — an unsigned card is the HNDL hole. Signing needs the private
-  // key ⇒ the session must be unlocked; buildSignedIdentityCard carries pq from identity.post_quantum.
+  // key ⇒ the session must be unlocked; buildOwnCard carries pq from identity.post_quantum.
   const buildCardPackage = useCallback(async () => {
-    const fp = identity.identity.fingerprint;
-    const key = await loadKey(fp);
-    if (!key) throw new Error('Unlock your identity first to share a signed card.');
-    const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+    const signed = await buildOwnCard(identity);
+    if (!signed) throw new Error('Unlock your identity first to share a signed card.');
     return JSON.stringify(signed);
   }, [identity]);
 

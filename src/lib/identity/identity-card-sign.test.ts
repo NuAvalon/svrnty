@@ -283,7 +283,7 @@ test('entity_type: bound in the signed card (immutable), tamper-detected, byte-p
     post_quantum: { sig_public_key: aid.sigB64, kem_public_key: aid.kemB64 },
   };
   // typed card carries entity_type + verifies
-  const typed = await buildSignedIdentityCard(idInput, aid.privateKey, aid.passphrase, 'agent');
+  const typed = await buildSignedIdentityCard(idInput, aid.privateKey, aid.passphrase, { entityType: 'agent' });
   assert.equal(typed.entity_type, 'agent');
   assert.equal(await verifySignedIdentityCard(typed), true);
   // ★ entity_type is UNDER the signature: flipping it post-sign breaks verification (immutable/non-strippable)
@@ -295,7 +295,7 @@ test('entity_type: bound in the signed card (immutable), tamper-detected, byte-p
   assert.equal(await verifySignedIdentityCard(untyped), true);
   // enum-validated: an out-of-enum type is refused at build
   await assert.rejects(
-    () => buildSignedIdentityCard(idInput, aid.privateKey, aid.passphrase, 'robot' as any),
+    () => buildSignedIdentityCard(idInput, aid.privateKey, aid.passphrase, { entityType: 'robot' as any }),
     /entity_type must be one of/,
   );
 });

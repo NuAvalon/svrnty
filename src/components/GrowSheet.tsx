@@ -13,11 +13,10 @@ import { createRelay } from '@/lib/sync/relay';
 import {
   issuedCodeSpent,
   loadIssuedCodeMap,
-  loadKey,
   recordIssuedGrowCode,
   type GrowMintChannel,
 } from '@/lib/identity/client-store';
-import { buildSignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
 import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
@@ -77,9 +76,8 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     setCopied(false);
     try {
       const fp = identity.identity.fingerprint;
-      const key = await loadKey(fp);
-      if (!key) throw new ContactInputError('invite-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('invite-no-key');
       const result = await createRelay(JSON.stringify(signed));
       const ch = channelRef.current;
       const cap = ch === 'in_person' ? 1 : usesRef.current;

@@ -63,7 +63,7 @@ function mkContact(peer: Identity, extra: Partial<ContactRecord> = {}): ContactR
     name: 'peer',
     email: '',
     public_key: '', // resolved via injected resolvePeerSignPub in tests
-    device_mailbox: peer.mailboxPublic,
+    device_mailbox: { ...peer.mailboxPublic, sealed: true as const }, // a marked block: an unmarked one is never sealed to
     trust_level: 'trusted',
     added_at: '2026-10-05',
     ...extra,

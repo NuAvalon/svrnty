@@ -36,7 +36,7 @@ import { OwnerCardStudio } from '@/components/identity/OwnerCardStudio';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';
 import { CardMorePanel } from '@/components/ui/CardMorePanel';
 import { ContactShareDialog } from '@/components/ContactShareDialog';
-import { buildSignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
 import { loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
@@ -1865,10 +1865,8 @@ export function SoverentityFrontend({
     setShareBusy(true);
     setShareError(null);
     try {
-      const fp = identity.identity.fingerprint as string;
-      const key = await loadKey(fp);
-      if (!key) throw new ContactInputError('share-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('share-no-key');
       setSharePackage(JSON.stringify(signed, null, 2));
       setShowShareIdentity(true);
     } catch (e) {

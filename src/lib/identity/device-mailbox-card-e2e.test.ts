@@ -87,15 +87,16 @@ test('BYTE-PRESERVING: a legacy card with NO mailbox fields still verifies; impo
   assert.equal(d.deviceMailbox, null);
 });
 
-test('buildSignedIdentityCard: carries the wrapper device_mailbox onto a verifiable card', async () => {
+test('buildSignedIdentityCard: carries the sealed-row block it is given onto a verifiable card, with the mark', async () => {
   const id = await makeCanonicalId('mbbuild');
   const mb = freshMailbox();
   const wrapper = {
     identity: { fingerprint: id.fingerprint, display_name: 'Alice', public_key: id.publicKey, email: 'a@x.test' },
     post_quantum: { sig_public_key: id.sigB64, kem_public_key: id.kemB64 },
-    device_mailbox: mb,
+    device_mailbox: freshMailbox(), // another block on the identity row: never read
   };
-  const signed = await buildSignedIdentityCard(wrapper, id.privateKey, id.passphrase);
+  const signed = await buildSignedIdentityCard(wrapper, id.privateKey, id.passphrase, { sealedMailbox: mb });
+  assert.equal(signed.identity.mailbox_sealed, true);
   assert.equal(signed.identity.mailbox_fp, mb.mailbox_fp);
   assert.equal(signed.identity.mailbox_x25519_pk, mb.mailbox_x25519_pk);
   assert.equal(signed.identity.mailbox_mlkem1024_pk, mb.mailbox_mlkem1024_pk);
@@ -114,15 +115,15 @@ test('buildSignedIdentityCard: a wrapper WITHOUT a mailbox omits the fields (and
   assert.equal(await verifySignedIdentityCard(signed), true);
 });
 
-test('buildSignedIdentityCard: an INCONSISTENT wrapper mailbox (fp ≠ H(keys)) is dropped, not carried', async () => {
+test('buildSignedIdentityCard: an INCONSISTENT given mailbox (fp ≠ H(keys)) is dropped, not carried', async () => {
   const id = await makeCanonicalId('mbinc');
   const mb = freshMailbox();
   const wrapper = {
     identity: { fingerprint: id.fingerprint, display_name: 'Eve', public_key: id.publicKey, email: 'e@x.test' },
     post_quantum: { sig_public_key: id.sigB64, kem_public_key: id.kemB64 },
-    device_mailbox: { ...mb, mailbox_fp: '0'.repeat(64) }, // self-inconsistent
   };
-  const signed = await buildSignedIdentityCard(wrapper, id.privateKey, id.passphrase);
+  const signed = await buildSignedIdentityCard(wrapper, id.privateKey, id.passphrase, { sealedMailbox: { ...mb, mailbox_fp: '0'.repeat(64) } }); // self-inconsistent
   assert.equal(signed.identity.mailbox_fp, undefined); // validateMailboxPublic rejected it → omitted
+  assert.equal(signed.identity.mailbox_sealed, undefined); // and no mark without a block
   assert.equal(await verifySignedIdentityCard(signed), true);
 });

@@ -25,7 +25,7 @@ import { canonicalAuthorityPin } from './authority-pin';
 // piece-2 device-mailbox: validate the seal-target the card carries. extractValidMailboxFromCard is the
 // shape/content-fp gate ON TOP of the card signature (the mailbox fields live under identity.* so the
 // signature already covers them); validateMailboxPublic re-checks the owner's own cached block on send.
-import { extractValidMailboxFromCard, validateMailboxPublic, type DeviceMailboxPublic } from './device-mailbox';
+import { extractValidMailboxFromCard, validateMailboxPublic, type DeviceMailboxPublic, type StoredMailbox } from './device-mailbox';
 // #588 T4 (dark): the beacon key's receiver checks. beacon-key.ts loads its curve library lazily, ONLY when a card actually carries the field.
 import { checkBeaconPublicKey, type BeaconKeyReason } from '../crypto/beacon-key';
 
@@ -144,13 +144,23 @@ export async function verifySignedIdentityCard(
 // v1/no-PQ identity yields '' → the card is signed over the ABSENCE, which the receiver reads as
 // branch-4a (quiet, no pq). Signing needs the classical private key ⇒ the session must be unlocked;
 // the caller loads it via loadKey() and handles the locked case.
+export interface CardOptions {
+  entityType?: 'agent' | 'human' | 'org';
+  beacon?: { publicKey: string; keyGeneration: number };
+  /**
+   * The public half of the mailbox pair from the owner's SEALED row. The only road for a block onto a card: the copy beside the identity is
+   * never read. Screens don't pass this themselves: own-card.ts does.
+   */
+  sealedMailbox?: DeviceMailboxPublic | null;
+}
+
 export async function buildSignedIdentityCard(
   identity: any,
   classicalPrivateKeyArmored: string,
   classicalPassphrase: string,
-  entityType?: 'agent' | 'human' | 'org',
-  beacon?: { publicKey: string; keyGeneration: number },
+  opts: CardOptions = {},
 ): Promise<SignedIdentityCard> {
+  const { entityType, beacon, sealedMailbox } = opts;
   const idData = identity?.identity ?? identity;
   if (!idData?.fingerprint || !idData?.public_key) {
     throw new Error('cannot sign identity card — identity is missing fingerprint or public_key');
@@ -186,15 +196,15 @@ export async function buildSignedIdentityCard(
       throw new Error(`buildSignedIdentityCard: entity_type must be one of {agent, human, org}, got ${String(et)}`);
     card.entity_type = et;
   }
-  // piece-2: carry the PUBLIC device-mailbox (onion seal-target) if the identity has one. Read from the
-  // wrapper like post_quantum/next_authority_commitment; validate (content-fp self-consistency) and OMIT
-  // when absent/invalid so a legacy/pre-feature card canonicalizes identically (byte-preserving; never
-  // null). Signed because it sits under identity.* — a receiver re-verifies it the same as pq_kem.
-  const dmb = validateMailboxPublic(idData?.device_mailbox ?? identity?.device_mailbox);
+  // piece-2: carry the PUBLIC device-mailbox (onion seal-target) from the owner's sealed row, with the mark that says so.
+  // Validate (content-fp self-consistency) and OMIT all four fields when absent/invalid, so a card without a block
+  // canonicalizes as before (never null). Signed because it sits under identity.*, like pq_kem.
+  const dmb = validateMailboxPublic(sealedMailbox);
   if (dmb) {
     card.identity.mailbox_fp = dmb.mailbox_fp;
     card.identity.mailbox_x25519_pk = dmb.mailbox_x25519_pk;
     card.identity.mailbox_mlkem1024_pk = dmb.mailbox_mlkem1024_pk;
+    card.identity.mailbox_sealed = true;
   }
   // #588 T4 (dark): carry the beacon PUBLIC key + its generation under identity.* (signed). OMITTED when no beacon is given, so every
   // existing card canonicalizes byte-for-byte as before. The SENDER refuses to sign a key the receiver rule would drop.
@@ -244,7 +254,7 @@ export interface ImportDisposition {
    * invalid-sig) always drop it (emit to that peer under-reveals, fail-closed). Orthogonal to the pq
    * sub-disposition: a valid signer may carry a mailbox but no pq (and vice-versa).
    */
-  deviceMailbox: DeviceMailboxPublic | null;
+  deviceMailbox: StoredMailbox | null;
   /**
    * #588 T4 (dark): the VALIDATED beacon key + generation to STORE on the contact, or null. Non-null ONLY under a VALID signature (branch 4) and a key
    * that passes checkBeaconPublicKey and the generation / anti-rollback rules. Dropped by construction in branches 1/2/3. A drop never rejects the card.
