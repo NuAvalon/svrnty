@@ -42,10 +42,11 @@ import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
-import { trustGrantRefused, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
+import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged } from '../trust/owner-made-state';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
+import { blockPatch } from '../contacts/metadata-patches';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
 import { newGatePass } from '../crypto/gate-token';
 // ★★ TRUSTED-DEFINITION CONSISTENCY (#158853): the §G sweep derives "trusted" from the ONE shared
@@ -4075,12 +4076,14 @@ export async function addContact(ownerFingerprint: string, contact: Omit<Contact
  * The ONE add that keeps a stamp the record carries: the owner's own sealed-vault restore, after it proved the identity's secret keys. A stamp
  * rides a vault by design. Every other caller of addContact that hands a stamp is refused (a stamp is written only by the owner's Verify tap).
  * The ratchet test counts the callers of this name: exactly one, inside restoreFromVault.
+ * Nobody is left out because of a mark: see the trust step in addContactChecked. `backAsKnown` is called when THIS restore stored somebody as known whom the backup
+ * called trusted; never for somebody who was already on the device (the device's own entry wins, and the backup says nothing about it).
  */
-export async function addContactFromProvenRestore(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
-  return addContactChecked(ownerFingerprint, contact, true);
+export async function addContactFromProvenRestore(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, backAsKnown?: () => void): Promise<ContactRecord> {
+  return addContactChecked(ownerFingerprint, contact, true, backAsKnown);
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean): Promise<ContactRecord> {
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -4104,7 +4107,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     throw new ContactRefused('binding', 'fingerprint↔key binding failed — refusing to store a contact whose fingerprint does not match its public key');
   }
   const id = crypto.randomUUID();
-  const record: ContactRecord = {
+  let record: ContactRecord = {
     ...contact,
     id,
     owner_fingerprint: ownerFingerprint,
@@ -4119,11 +4122,22 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // CREATE a contact already-trusted without a real owner-verification, so no path (add OR update)
   // reaches trusted-unverified. Normal adds are unverified → unaffected; a verified add (e.g. in-person
   // sample) passes. Fail-closed.
+  // The ONE softer road is the owner's own proven backup (keepStamp): it puts back what the owner had, so nobody is left out because of a mark. A block in it means what the
+  // app's own Block means (no trust, not open to them). Trust whose mark is from before marks named a key comes back with that mark untouched; trust with no mark, or with
+  // one for another key, comes back as known, and the caller is told.
+  let weakened = false;
   {
+    const carriedBlock = record as { blocked?: unknown; metadata?: { blocked?: unknown } };
+    if (keepStamp && (carriedBlock.blocked === true || carriedBlock.metadata?.blocked === true)) record = { ...record, ...blockPatch(record, true) };
     const addTrusted = record.trust_level === 'trusted' || record.trust_level === 'verified' || (record as { trusted?: boolean }).trusted === true;
     if (trustGrantRefused(false, addTrusted, record as Parameters<typeof trustGrantRefused>[2])) {
-      throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
+      if (!keepStamp) {
+        throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
+      }
+      if (!oldMarkStandsInOwnBackup(record as Parameters<typeof oldMarkStandsInOwnBackup>[0])) { record = stripOwnerMadeState(record).clean; weakened = true; }
     }
+    // Whoever comes back without trust comes back not open to them, at once: the same rule the unlock sweep applies, so there is no gap until the next unlock.
+    if (keepStamp) record = { ...record, ...clearOpenVisibilityIfUntrusted(record) };
   }
   // enc-b B4: recompute the book manifest over the POST-insert set (existing owner contacts + this new
   // record) and write it in the SAME tx as the record. Decrypt-all + MAC happen BEFORE the tx (the
@@ -4159,6 +4173,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     }
     throw e; // any other failure (or missing existing) → preserve the fail-closed contract
   }
+  if (weakened) backAsKnown?.(); // only here: the row written above is this restore's own, not one the device already held
   return record;
 }
 
@@ -5164,7 +5179,7 @@ export async function importVaultContentsReport(
   // A single unbindable/malformed contact is skipped (fail-closed) rather than aborting
   // the whole restore: the identity + keys are the launch-blocker, not one bad contact.
   const contacts = (contents.trustGraph as unknown as { contacts?: any[] } | null)?.contacts;
-  const contactsReport = await restoreVaultContacts(contacts, (contact) => addContactFromProvenRestore(fp, contact));
+  const contactsReport = await restoreVaultContacts(contacts, (contact, backAsKnown) => addContactFromProvenRestore(fp, contact, backAsKnown));
 
   // The outbound passes ride the passphrase-authenticated vault only (keys.gate_outbound, optional and additive). Strict, never lowering a pass held here, NONE stored for a person the re-latch
   // below will latch (a block means vanish), REPORTED either way; a throw (locked, or an unreadable record that is never written over) leaves the field out and must not fail the restore.

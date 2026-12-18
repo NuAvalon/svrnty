@@ -7,14 +7,14 @@ import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 
 // A vault restore tells the owner which contacts it could not bring back.
 //
-// The store refuses a contact whose fingerprint does not match its keys, and refuses to create a trusted contact with no recorded verification. A restore
-// skips those and carries on. The owner must SEE which ones: the note is the proof, and this drives the real screen. (The first version of that note was set
+// The store refuses a contact whose fingerprint does not match its keys; a restore skips it and carries on. Nobody is skipped because of a verify mark: somebody trusted
+// with a mark from before marks named a key comes back trusted, and somebody trusted with no mark at all comes back as known. The owner must SEE who is missing and who is known: the note is the proof, and this drives the real screen. (The first version of that note was set
 // by the component that shows the gate, which the page REPLACES the moment the identity exists, so the note never reached the screen; a source-text test
 // could not see that. This one can.)
 //
-// Shape: mint an identity (context A) -> export an encrypted vault through the UI -> in Node, add three contacts to the vault (one that restores, one with a
-// key that does not match its fingerprint, one marked trusted with no recorded verification) -> restore it in a FRESH context B (a new device) -> the
-// owner's screen must carry the note, naming exactly the two that were refused, with the plain reasons.
+// Shape: mint an identity (context A) -> export an encrypted vault through the UI -> in Node, add four contacts to the vault (one that restores, one with a
+// key that does not match its fingerprint, one trusted with an old mark, one trusted with no mark) -> restore it in a FRESH context B (a new device) -> the
+// owner's screen must carry the note, naming exactly the one that was refused and the one that came back as known.
 //
 // The note names contacts, so it must not outlive the unlocked session it belongs to: after a lock and unlock it is gone, and after switching to another
 // identity on the same device it is gone and none of its names appear.
@@ -63,15 +63,15 @@ async function canonicalContact(name: string) {
   };
 }
 
-const SENTENCE = '1 of 3 contacts from the backup are on this device.';
+const SENTENCE = '3 of 4 contacts from the backup are on this device.';
 const MALLORY = 'Mallory (its key does not match its fingerprint)';
-const TRENT = "Trent (it was marked as trusted, but there's no record of verifying it)";
+const TRENT = "Back as known, not trusted: Trent. Your backup doesn't show that you verified the key you have for them.";
 
 test.describe.configure({ mode: 'serial' });
 
 let vaultPath = '';
 
-/** Mint, export, add three contacts to the vault in Node, and write the result. Built once for the file. */
+/** Mint, export, add four contacts to the vault in Node, and write the result. Built once for the file. */
 test.beforeAll(async ({ browser }, testInfo) => {
   testInfo.setTimeout(240_000);
   const ctxA = await browser.newContext();
@@ -83,11 +83,13 @@ test.beforeAll(async ({ browser }, testInfo) => {
 
   const { contents } = await unpackVault(readFileSync(exported).buffer.slice(0) as ArrayBuffer, EXPORT_PW);
   const dana = await canonicalContact('Dana');                                    // restores
-  const trent = { ...(await canonicalContact('Trent')), trust_level: 'trusted' };  // valid binding, trusted with NO recorded verification: refused
+  const trent = { ...(await canonicalContact('Trent')), trust_level: 'trusted' };  // valid binding, trusted with NO mark: back as known
+  const oldMark = { owner_verified_at: '2026-10-01T09:00:00.000Z', method: 'in_person' };             // what the app wrote before marks named a key
+  const olive = { ...(await canonicalContact('Olive')), trust_level: 'trusted', trusted: true, trusted_since: '2026-10-01T09:01:00.000Z', owner_verify: oldMark, metadata: { owner_verify: oldMark } };
   const mallory = { ...(await canonicalContact('Mallory')) };
   mallory.fingerprint = dana.fingerprint.replace(/.$/, dana.fingerprint.endsWith('0') ? '1' : '0'); // a key that does not match its fingerprint: refused
   mallory.public_key = dana.public_key;
-  (contents as unknown as { trustGraph: { contacts: unknown[] } }).trustGraph.contacts = [dana, mallory, trent];
+  (contents as unknown as { trustGraph: { contacts: unknown[] } }).trustGraph.contacts = [dana, mallory, trent, olive];
   vaultPath = testInfo.outputPath('with-refused-contacts.svrnty');
   writeFileSync(vaultPath, Buffer.from(await packVault(contents, EXPORT_PW)));
 });
@@ -110,7 +112,7 @@ async function lockNow(p: Page) {
   await expect(p.getByPlaceholder('Enter passphrase')).toBeVisible({ timeout: 15_000 });
 }
 
-test('a vault restore shows the owner which contacts it could not restore, and why', async ({ browser }) => {
+test('a vault restore shows the owner who could not be restored, and who came back as known', async ({ browser }) => {
   test.setTimeout(120_000);
   const { ctx, p } = await restoreOnNewDevice(browser);
 
@@ -120,7 +122,9 @@ test('a vault restore shows the owner which contacts it could not restore, and w
   await expect(note).toContainText(SENTENCE);
   await expect(note).toContainText(MALLORY);
   await expect(note).toContainText(TRENT);
-  await expect(note).not.toContainText('Dana'); // the contact that restored is not listed as refused
+  await expect(note).not.toContainText('Dana'); // the contact that restored is not listed
+  await expect(note).not.toContainText('Olive'); // trusted as before: nothing changed for her, so nothing is said
+  await expect(note).not.toContainText(/no record of verifying/i); // the old reason is gone from this road
   await expect(note).not.toContainText(/restored \d+ of/i); // the old over-claiming wording is gone
 
   // Dismissing clears it for good.
