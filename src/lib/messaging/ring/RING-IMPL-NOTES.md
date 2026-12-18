@@ -1,4 +1,34 @@
-# Tier-1 ring core — implementation notes for review (mneme, 2026-12-17)
+# Tier-1 ring core — implementation notes for review (mneme, 2026-12-18, ROUND-2 REWRITE)
+
+**Branch:** `task/ring-channels-tier1-core-003` · **Supersedes the round-1 chain-hash design below** — Archie+Flint's round-2 review measured honest concurrent same-epoch issuance forking receivers permanently, and N3 (one stray delta makes a member unkickable). Both are structural consequences of judging validity against the receiver's set-at-arrival; both are designed out here. The round-1 notes below remain for history — where they conflict with this section, this section wins.
+
+## The redesign in one paragraph
+
+**(a) Validity** is a property of the delta plus its named parents ONLY — parents held (suppliable on request), epoch follows from parents (0 parentless, else 1 + max parent epoch), form and signature check. `prev_epoch_hash` is GONE: the `parents[]` Merkle-DAG carries strictly more ordering truth. A delta whose parents are missing WAITS — reported with the exact missing digests, never silent — and "held" counts at signature+form validity even when the issuer is not a contact (admission decides EFFECT, never validity). **(b) Effect** is a deterministic function of the whole SET of valid deltas, recomputed from scratch on every insert — never of arrival order. `computeEffect` is a pure exported function; the test suite pins insertion-order irrelevance directly.
+
+## The effect rules a reviewer should scrutinize
+
+1. **Concurrent removal wins.** Within one member's introduction/removal timeline, if a removal and an introduction neither reference each other, the removal stands — fail-closed on membership, per the review.
+2. **Re-entry only via a fresh invite that REFERENCES the removal, issued by a live member.** Pinned both directions: a blind re-invite never re-admits (any order), a removal-referencing re-invite always does (any order).
+3. **Everything a removed member signs after the covering removal is void** — unless the removal already named it (the pre-naming exception is what saves N3's victim: a removal that names the stray delta is a removal that has SEEN it, and the supply-parents path then converges). Voided honest acts are surfaced in `effect.voided` so remaining admins can see a kicked member's unheard last word. Pinned: retaliation kicks void in every order; a removed admin's post-removal acts void in every order.
+4. **Admin policy (Peter's Signal logic, as relayed in the review):** the creator is admin from genesis; grants/revocations are deltas (`grant_admin`/`revoke_admin`) under the same validity/effect rules; admins remove members; ordinary members only leave; only the creator removes or demotes admins — the acyclicity hole closed by construction. OPEN, flagged back to Peter in the re-review note: who may ADD (currently: any live admin may invite — the conservative reading), and creator-leave semantics (a creator CAN leave; their admin power does not survive their own leave).
+5. **Creator-bound genesis.** Exactly one genesis, derived from the viewer's own invite chain — a forged parallel self-claim chain cannot fork the honest ring (pinned: the forgery validates as a delta — validity is admission-blind — but never effects anything).
+6. **N4:** the shelf reports `dropped` with the digest so the caller can refetch; a waiting REMOVAL is never crowded out — at a full shelf it evicts the oldest non-removal tenant (eviction reported, victim leaves the pool safely since nothing valid can depend on a non-valid delta), and a non-removal arriving at a full shelf is itself dropped-and-reported. Pinned at the real 256-cap.
+7. **N5:** signature verification is once-per-digest at intake, cached — the whole-shelf recompute never re-verifies.
+
+## What the tests pin
+
+17/17 green — `npx tsx --test src/lib/messaging/ring/ring.test.ts`. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
+
+## Honestly open
+
+- **R2-4's generator is honest but gentle** — invites are mostly creator-issued, actions are meta/leave-heavy. The adversarial concurrent-KICK interleavings are covered by the targeted pinning tests instead; strengthening the random generator toward multi-admin concurrent kicks is the next hardening step if the reviewers want it.
+- Who-may-add and creator-leave semantics (item 4) await Peter.
+- The shelf-eviction policy evicts OLDEST non-removal — a refetch-aware caller can always resurrect; a fancier policy (e.g. prefer evicting tenants whose missing parents are oldest) is possible but not obviously better.
+
+---
+
+## --- ROUND-1 NOTES (superseded, kept for history) ---
 
 **Branch:** `task/ring-channels-tier1-core-001` · **Spec:** `pq-groups-ring-channels-spec-2026-12-08` (aletheia/argon) §3 · **Status:** PURE LOGIC ONLY — no store, no transport, no wire integration yet. Nothing in the existing app calls this code; it cannot affect any live path.
 
