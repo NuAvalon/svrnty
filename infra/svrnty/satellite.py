@@ -3948,8 +3948,10 @@ async def psi_respond(session_id: str, body: dict):
 
         # Store responder's data. The first answer wins: the write is conditional on the session still being pending and
         # the lookup above is not relied on to have kept it so; an answer that lost is refused like one to a closed session.
+        # OR REPLACE: the table holds one row per (initiator, responder, status). An older run of this pair that was answered
+        # and never fetched makes way for this one, in the same statement, so an answer that comes too late removes nothing.
         stored = db.execute(
-            """UPDATE psi_sessions
+            """UPDATE OR REPLACE psi_sessions
                SET responder_blinded = ?, reblinded_initiator = ?,
                    status = 'responded', completed_at = ?
                WHERE session_id = ? AND status = 'pending'""",
@@ -4026,9 +4028,10 @@ async def psi_get_result(
             raise HTTPException(status_code=409, detail="session has no initiator response key (legacy/pre-PQ-wrap session)")
         sealed = _seal_psi_to(result, json.loads(irp))
 
-        # Mark session complete and schedule deletion
+        # Mark session complete. Its row stays: the 24 h cooldown reads it. OR REPLACE: the pair's previous finished run, in
+        # this direction, makes way for this one; without it every run after the first would end in a server error.
         db.execute(
-            "UPDATE psi_sessions SET status = 'complete' WHERE session_id = ?",
+            "UPDATE OR REPLACE psi_sessions SET status = 'complete' WHERE session_id = ?",
             (session_id,)
         )
         audit(db, "psi_completed", fingerprint)   # audit: no session id
