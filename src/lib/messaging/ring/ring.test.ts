@@ -676,3 +676,29 @@ test('the S3+S5 meeting case: grant wins in both delivery orders, the kick is re
     assert.ok(!v.effect.effective.has(ringDeltaDigestHex(kickN)), 'the kick was not reported as no-effect');
   }
 });
+
+test("the reviewers' W4 correction: the creator's own concurrent kick beats the creator's own grant", () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const xm = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
+  const am = issue(BOB, [g, xm], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xm) });
+  const xn = issue(ALICE, [g, xm, am], { op: 'invite', subject_fp: CAROL });
+  const an = issue(CAROL, [g, xm, am, xn], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xn) });
+  // concurrent: the CREATOR kicks CAROL and grants CAROL admin, neither naming the other —
+  // the kick wins (round-4 §7a). Contrast the meeting case above, where a non-creator
+  // admin's concurrent kick loses to the creator's grant.
+  const kickN = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'kick', subject_fp: CAROL, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [an],
+    sign(ALICE),
+  );
+  const grantN = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'grant_admin', subject_fp: CAROL, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [an],
+    sign(ALICE),
+  );
+  for (const order of shuffleOrders([g, xm, am, xn, an, kickN, grantN]).slice(0, 16)) {
+    const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
+    assert.ok(!speakSet(v).includes(CAROL), 'the kick did not win over the concurrent own-grant');
+    assert.ok(!v.effect.admins.has(CAROL), 'CAROL must not be an admin');
+  }
+});

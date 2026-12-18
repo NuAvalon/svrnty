@@ -417,18 +417,20 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
             !voids.has(cand.digest),
         );
         if (introsInAnc.length === 0) continue;
-        // a removal counts only when causally PRIOR — in the grant's own ancestry. Liveness is
-        // judged as of the signing moment; anything concurrent or later cannot rewrite what the
-        // creator demonstrably knew (W4: a concurrent kick, even the creator's own, does not
-        // reach back — the whole-set standing decides, and the grant wins the meeting case).
-        const countingRemovals = order.filter(
-          (cand) =>
-            (cand.d.op === 'leave' || cand.d.op === 'kick') &&
-            cand.d.subject_fp === d.subject_fp &&
-            eligible.has(cand.digest) &&
-            !tainted.has(cand.digest) &&
-            grantAnc.has(cand.digest),
-        );
+        // a removal counts when causally PRIOR — in the grant's own ancestry. Liveness is
+        // judged as of the signing moment; anything later cannot rewrite what the creator
+        // demonstrably knew. One exception, the reviewers' W4 correction (round-4 §7a): the
+        // CREATOR'S OWN concurrent kick of the subject beats the creator's own concurrent
+        // grant — when the two don't name each other, the kick wins. A non-creator admin's
+        // concurrent kick still does NOT count: the grant wins that meeting case.
+        const countingRemovals = order.filter((cand) => {
+          if ((cand.d.op !== 'leave' && cand.d.op !== 'kick') || cand.d.subject_fp !== d.subject_fp) return false;
+          if (!eligible.has(cand.digest) || tainted.has(cand.digest)) return false;
+          if (grantAnc.has(cand.digest)) return true; // causally prior — always counts
+          // concurrent (neither names the other): counts only when the creator signed both.
+          const concurrent = !cand.anc.has(digest);
+          return concurrent && cand.d.op === 'kick' && cand.d.issuer_fp === creator;
+        });
         const liveForGrant = introsInAnc.some(
           (intro) => !countingRemovals.some((r) => removalCovers(anc, r.digest, intro.digest)),
         );
