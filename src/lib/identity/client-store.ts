@@ -373,6 +373,13 @@ function isOwnerBoundKit(store: string, record: unknown): record is { iv: string
   return (store === 'vaults' || store === 'shards') && (record as { enc_version?: unknown } | null | undefined)?.enc_version === OWNER_KIT_ENC_VERSION;
 }
 
+/** Open this owner's row in this key store, in whichever form it is sealed, and throw away what it holds. Throws the engine's own error, so a caller can tell "wrong key" from a fault. */
+async function tryOwnerRow(store: string, owner: string, record: unknown, key: CryptoKey): Promise<void> {
+  if (isOwnerBoundKit(store, record)) { await decryptOwnerKit(key, store as OwnerKitStore, owner, record); return; }
+  const r = record as { iv: string; ciphertext: string };
+  await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(r.iv) }, key, fromBase64(r.ciphertext));
+}
+
 /** Does this key open this owner's row in this key store, in whichever form it is sealed? Reads only; any failure is false. */
 async function ownerRowOpens(store: string, owner: string, record: unknown, key: CryptoKey): Promise<boolean> {
   if (!isOwnerBoundKit(store, record)) return keyRecordOpens(record, key, ENC_VERSION);
@@ -459,6 +466,16 @@ export async function pieceRefusalCause(owner: string): Promise<'nothing-to-chec
     if (await source.opens()) return 'a-record-opens';
   }
   return tryable === 0 ? 'nothing-to-check' : 'none-opens';
+}
+
+const _sessionStamps = new WeakMap<SessionSnapshot, object>();
+/** A token for the session that is open now, or null when locked. Same token = same unlock: a lock or a later unlock gives another. It carries nothing of the session. */
+export function openSessionStamp(): object | null {
+  const snap = _snapshot;
+  if (!_sessionKey || !snap || snap.revoked) return null;
+  let stamp = _sessionStamps.get(snap);
+  if (!stamp) { stamp = Object.freeze({}); _sessionStamps.set(snap, stamp); }
+  return stamp;
 }
 
 /** Check if the session is unlocked (key available in memory). */
@@ -3312,6 +3329,58 @@ export async function proveUnlockFor(fingerprint: string): Promise<'opened' | 'n
   return 'opened';
 }
 
+// ── Checking a passphrase without using it ──────────────────────────────
+
+export type PassphraseCheck = 'ok' | 'wrong' | 'fault' | 'unreadable' | 'unreadable-record' | 'nothing-to-check' | 'needs-passphrase' | 'skipped-plaintext';
+
+/** One sealed record under one key: it opened, its integrity check refused the key ('wrong', WebCrypto's OperationError), or it could not be tried ('fault'). */
+async function tryRecord(attempt: () => Promise<unknown>): Promise<'ok' | 'wrong' | 'fault'> {
+  try { await attempt(); return 'ok'; } catch (e) { return (e as { name?: unknown } | null)?.name === 'OperationError' ? 'wrong' : 'fault'; }
+}
+
+/**
+ * Is this the passphrase this device's records of `fingerprint` are sealed under? It derives on the side, tries the sealed records and throws the key away. It never writes, and
+ * never sets, replaces or clears the open session: a typed passphrase must not become the live key before it has proved itself, or a save in that moment is sealed under it.
+ * Never throws: what can't be tried is 'fault', never 'wrong'. 'ok' says nothing about the OPEN session, which may belong to another unlock: the caller checks that.
+ *  no key record -> 'skipped-plaintext'; a plaintext key and nothing sealed -> 'needs-passphrase'; an unusable key_epoch row -> 'unreadable'; a sealed key record decides alone;
+ *  a plaintext key beside sealed records: every one of them has to open ('unreadable-record' and 'nothing-to-check' as in openMixedDevice).
+ */
+export async function checkPassphraseFor(fingerprint: string, passphrase: string): Promise<PassphraseCheck> {
+  try {
+    const state = await deviceKeyState(fingerprint);
+    if (state === 'none') return 'skipped-plaintext';
+    if (state === 'legacy-only') return 'needs-passphrase';
+    try { parseKeyEpochRow(await txGet<Record<string, unknown>>('settings', KEY_EPOCH_KEY)); } catch (e) { if (e instanceof KeyEpochUnreadable) return 'unreadable'; throw e; }
+    const derived = new Map<string, Promise<CryptoKey>>(); // one derivation per salt
+    const keyUnder = (salt: string): Promise<CryptoKey> => {
+      let key = derived.get(salt);
+      if (!key) { key = deriveSessionKey(passphrase, fromBase64(salt)); derived.set(salt, key); }
+      return key;
+    };
+    if (state === 'sealed') {
+      const row = await txGet<Record<string, unknown>>('keys', fingerprint);
+      if (!row || keyRecordForm('keys', row) !== 'encrypted') return 'fault'; // it changed since the state was read
+      const key = await keyUnder(row.salt as string);
+      return await tryRecord(() => tryOwnerRow('keys', fingerprint, row, key));
+    }
+    const held = await readHeldSet(fingerprint);
+    if (held.some((r) => r.form === 'malformed')) return 'unreadable-record';
+    const sealed = held.filter((r) => r.form === 'encrypted');
+    if (sealed.length === 0) return 'nothing-to-check';
+    const deviceSalt = (await txGet<{ value?: string }>('settings', 'key_encryption_salt'))?.value;
+    for (const record of sealed) {
+      const salt = record.keySource === 'record-salt' ? record.salt : deviceSalt;
+      if (!salt) return 'unreadable-record';
+      const key = await keyUnder(salt);
+      const found = await tryRecord(() => (record.attempt ?? record.open)(key));
+      if (found !== 'ok') return found;
+    }
+    return 'ok';
+  } catch {
+    return 'fault';
+  }
+}
+
 // ── Restore key-domain guard ──────────────────────────────
 
 /** One record this device holds for an owner, and where the key that opens it comes from. */
@@ -3332,6 +3401,8 @@ interface HeldRecord {
   form: HeldForm;
   /** Opens it with this key: false or a throw means "does not open". Only called when the form is 'encrypted'. */
   open: (key: CryptoKey) => Promise<boolean>;
+  /** The same, but every failure is the engine's own error. Set where `open` answers false for all of them (the key stores). */
+  attempt?: (key: CryptoKey) => Promise<void>;
 }
 
 /** The field that identifies a key store's old plaintext form (loadKey, loadPQKeys, loadVault, loadShards). device_mailbox has none: it was born encrypted, so a record there without the current enc_version is corrupt. */
@@ -3375,7 +3446,7 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
   for (const store of OWNER_KEY_STORES) {
     const record = await txGet<{ enc_version?: number; salt?: unknown; iv?: unknown; ciphertext?: unknown }>(store, fingerprint);
     if (!record) continue;
-    held.push({ kind: 'key', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key) });
+    held.push({ kind: 'key', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key), attempt: (key) => tryOwnerRow(store, fingerprint, record, key) });
   }
   // Contacts and every owner-sealed settings record are under the session key (the settings salt), not under a record's own salt. Key rows under B beside a contact or a
   // sealed record (a blocklist, the receipts default, ...) under A is the two-passphrase state, and a restore that wrote more rows there would read as "stopped partway"

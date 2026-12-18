@@ -380,12 +380,13 @@ test('P2 pin (carried epoch): guarded compares the epoch the write CARRIES, and 
   assert.deepEqual(touching, ['initSessionKey', 'lockSession', 'sealSnapshot'], 'the context\'s epoch row is read in ONE place (the snapshot) and set/cleared with the session key');
 });
 
-test('P3 pin (the epoch is never fresh from the database): the key_epoch row is read from the database in exactly two places, the strict read at unlock and the compare inside a write transaction', () => {
+test('P3 pin (the epoch is never fresh from the database): the key_epoch row is read from the database in exactly three places, the strict read at unlock, the compare inside a write transaction, and the passphrase check, which keeps nothing of it', () => {
   const s = code(STORE);
-  assert.equal((s.match(/\btxGet\b[^;\n]*KEY_EPOCH_KEY/g) ?? []).length, 1, 'one standalone read, in initSessionKey');
+  assert.equal((s.match(/\btxGet\b[^;\n]*KEY_EPOCH_KEY/g) ?? []).length, 2, 'two standalone reads, in initSessionKey and checkPassphraseFor');
   assert.equal((s.match(/\.get\(KEY_EPOCH_KEY\)/g) ?? []).length, 1, 'one compare read, inside the write transaction (guarded)');
   const fns = functionsOf(s);
-  assert.ok(/KEY_EPOCH_KEY/.test(fns.get('initSessionKey') ?? ''), 'the standalone read is in initSessionKey');
+  assert.ok(/KEY_EPOCH_KEY/.test(fns.get('initSessionKey') ?? ''), 'the standalone read that is kept is in initSessionKey');
+  assert.match(fns.get('checkPassphraseFor') ?? '', /try \{ parseKeyEpochRow\(await txGet<[^(]*>\('settings', KEY_EPOCH_KEY\)\); \} catch/, 'the check only asks whether the row is usable: what it read is assigned to nothing');
   assert.ok(/\.get\(KEY_EPOCH_KEY\)/.test(fns.get('guarded') ?? ''), 'the compare read is in guarded');
 });
 

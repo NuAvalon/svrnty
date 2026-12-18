@@ -26,8 +26,8 @@ import { Input } from '@/components/ui/input';
 import { ChevronDown, LogOut, RefreshCw, Trash2 } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
+  checkPassphraseFor,
   clearAll,
-  initSessionKey,
   listIdentities,
   lockSession,
   setActiveFingerprint,
@@ -88,8 +88,11 @@ export function SessionAccountMenu({
     setBusy(true);
     setError(null);
     try {
-      // Re-enter passphrase before nuclear wipe (export-behind-auth pattern).
-      await initSessionKey(passphrase);
+      // Only the passphrase this device's records open under may wipe it. The check never touches the open session; anything but a pass deletes nothing.
+      if ((await checkPassphraseFor(activeFingerprint, passphrase)) !== 'ok') {
+        setError('Could not delete local copy');
+        return;
+      }
       await clearAll('I understand this deletes all keys');
       lockSession();
       setDeleteOpen(false);
