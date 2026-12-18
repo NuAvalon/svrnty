@@ -129,7 +129,7 @@ test('JK10 THE REPLY NOTE\'S SENTENCE is row 415 byte for byte (165 B, 28e5ec7ef
   assert.ok(JOIN_ADDED_NOT_SENT.includes('nothing was sent'), 'and that the giver got nothing');
 });
 
-test('JK11 THE SCREEN: the deposit returns its outcome; both callers hand it to replyNoteFor and nothing else sets the note; the done screen shows it once, before the link, and the stop view never does', () => {
+test('JK11 THE SCREEN: the deposit returns its outcome; ONLY the new-contact road hands it to replyNoteFor (the known-giver road adds nothing to the Gate, so it shows no note) and nothing else sets the note; the done screen shows it once, before the link, and the stop view never does', () => {
   const dep = jc.slice(jc.indexOf('async function depositJoinerResponse('), jc.indexOf('export function JoinerCeremony('));
   assert.ok(dep.includes('Promise<DepositOutcome>'), 'it returns an outcome');
   for (const o of ["return 'skipped'", "return 'no-key'", "return 'not-delivered'", "return 'sent'"]) assert.ok(dep.includes(o), o);
@@ -138,9 +138,9 @@ test('JK11 THE SCREEN: the deposit returns its outcome; both callers hand it to 
   assert.ok(/if \(got\.stop === 'not-delivered'\) \{[\s\S]*?return 'not-delivered';/.test(dep), 'a throw at the key read is not-delivered, never the no-key line');
   assert.ok(!/await loadKey\(/.test(dep), 'the deposit does not call loadKey directly any more');
   assert.doesNotMatch(dep, /return;/, 'no bare return left: every path reports');
-  assert.equal(jc.split('replyNoteFor(').length - 1, 2, 'one handler per caller');
-  assert.equal(jc.split('setReplyNote(').length - 1, 2, 'one call per handler (the state declaration is a destructuring, not a call)');
-  assert.equal(jc.split('depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)))').length - 1, 2, 'both callers, the same handler, still not awaited (done advances whether or not the deposit lands)');
+  assert.equal(jc.split('replyNoteFor(').length - 1, 1, 'ONE handler: the new-contact road');
+  assert.equal(jc.split('setReplyNote(').length - 1, 1, 'one call, in that handler (the state declaration is a destructuring, not a call)');
+  assert.equal(jc.split('depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)))').length - 1, 1, 'the new-contact road only, still not awaited (done advances whether or not the deposit lands)');
   const doneAt = jc.indexOf("{phase === 'done' && (");
   assert.ok(doneAt > 0, 'the done block is there');
   const done = jc.slice(doneAt, jc.indexOf('{error && <ErrorLine', doneAt));
@@ -163,4 +163,14 @@ test('JK12 THE KEY AT THE DEPOSIT: ONLY a null/undefined from loadKey is "no-key
     assert.equal(replyNoteFor(r.stop as DepositOutcome), null, 'and gives no note');
   }
   assert.equal(replyNoteFor('no-key'), JOIN_ADDED_NOT_SENT, 'only the null path reaches the sentence');
+});
+
+test('JK13 A KNOWN GIVER GETS NO "ADDED TO YOUR GATE": nothing was added on that road, so the note is never wired to it and the sentence is not in the screen source at all', () => {
+  const from = jc.indexOf('runKnownGiverTail(');
+  assert.ok(from > 0, 'the known-giver road is there');
+  const road = jc.slice(from, jc.indexOf('} else {', from));
+  assert.doesNotMatch(road, /replyNote|ReplyNote|JOIN_ADDED_NOT_SENT|Added to your Gate/, 'no note on the known-giver road');
+  assert.ok(!jc.includes('Added to your Gate'), 'the sentence is never written into the screen: it only comes through replyNoteFor');
+  assert.ok(!/JOIN_ADDED_NOT_SENT/.test(jc), 'the screen does not read the constant directly either');
+  assert.ok(/enqueueGateArrival\(/.test(jc.slice(jc.indexOf('} else {', from))), 'the Gate write is on the other road: the only place the note can be true');
 });

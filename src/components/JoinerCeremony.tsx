@@ -380,7 +380,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           admits: admitsPersonOfRow,
           existing,
           show: setGiverState,
-          deposit: () => void depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o))),
+          deposit: () => void depositJoinerResponse(ownerFp, peer, code),
           done: () => setPhase('done'),
         });
         return;

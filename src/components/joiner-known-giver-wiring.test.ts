@@ -44,8 +44,9 @@ test('W6 on the known-giver road the deposit goes only through the tail\'s depos
   assert.equal(calls.length, 1);
   assert.ok(/deposit:\s*\(\)\s*=>\s*(void\s+)?depositJoinerResponse\(/.test(road));
   assert.doesNotMatch(road, /deposit:\s*async|deposit:[^,]*\bawait\b/, 'the known-giver tail does not wait for the reply either');
-  const kgHandler = (road.match(/deposit:\s*\(\)\s*=>\s*void\s+depositJoinerResponse\(ownerFp, peer, code\)\.then\(([^,]*)\),/) ?? [])[1] ?? '';
-  assert.ok(kgHandler.includes('setReplyNote(replyNoteFor(') && !/await|setPhase|setError/.test(kgHandler), 'its handler only sets the reply note');
+  // The known-giver road adds nothing to the Gate (it updates the contact and ends at the tail), so it hands its reply outcome to NOBODY: no note on that road.
+  assert.ok(/deposit:\s*\(\)\s*=>\s*void\s+depositJoinerResponse\(ownerFp, peer, code\),/.test(road), 'the tail\'s deposit lambda is exactly the unconditional, un-awaited call');
+  assert.doesNotMatch(road, /\.then\(|replyNote|ReplyNote/, 'the known-giver road does not touch the reply note');
 });
 
 test('W7 the known-giver road ENDS at the tail: the call is followed by a return, so the shared deposit below it can never run for a known giver', () => {
