@@ -14,8 +14,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..', '..');
 const stripComments = (s: string): string => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
 const jc = stripComments(readFileSync(join(HERE, 'JoinerCeremony.tsx'), 'utf8'));
-const FSI = '⁨';
-const PDI = '⁩';
+const FSI = '\u2068';
+const PDI = '\u2069';
 const quoted = (visible: string): string => `"${FSI}${visible}${PDI}"`;
 const visible = (s: string | null): string | null => (s === null ? null : s.replace(/^"/, '').replace(/"$/, '').replace(new RegExp(`^${FSI}`), '').replace(new RegExp(`${PDI}$`), ''));
 const sha12 = (s: string): string => createHash('sha256').update(s).digest('hex').slice(0, 12);
@@ -91,22 +91,22 @@ test('KC3 a name that is itself a sentence stays ONE quoted, isolated name, in t
 const NAME_TABLE: Array<[string, unknown, string | null]> = [
   ['plain', 'Alice', 'Alice'],
   ['trimmed and folded', '  Alice \t  B  ', 'Alice B'],
-  ['C0, C1 and bidi controls and marks out', 'Al\u0085ice‎⁦ B', 'Al ice B'],
+  ['C0, C1 and bidi controls and marks out', 'Al\u0085ice\u200e\u2066 B', 'Al ice B'],
   ['a quote inside is folded to an apostrophe', 'O"Neil', "O'Neil"],
-  ['curly quotes folded', 'O“Neil”', "O'Neil'"],
+  ['curly quotes folded', 'O\u201cNeil\u201d', "O'Neil'"],
   ['line break becomes a space', 'Ali\nce', 'Ali ce'],
   ['capped at 80 code points', 'A'.repeat(500), 'A'.repeat(80)],
   ['an emoji at code point 80 is kept whole', 'a'.repeat(79) + '\u{1F600}' + 'b', 'a'.repeat(79) + '\u{1F600}'],
   ['an emoji at code point 81 is dropped whole, never split', 'a'.repeat(80) + '\u{1F600}', 'a'.repeat(80)],
   ['a name that is a sentence', 'Alice. The app has checked who sent it', 'Alice. The app has checked who sent it'],
-  ['U+200D joins emoji and is not "blank"', '‍', '‍'],
+  ['U+200D joins emoji and is not "blank"', '\u200d', '\u200d'],
   ['empty', '', null],
   ['spaces only', '   ', null],
   ['tabs and breaks only', '\n\t \r', null],
   ['controls only', '\u0001\u0002\u0085', null],
-  ['soft hyphen, zero-width space, word joiner, BOM only', '­​⁠﻿', null],
-  ['invisible and spaces mixed', ' ​ ﻿ ', null],
-  ['bidi marks only', '‮⁧‏', null],
+  ['soft hyphen, zero-width space, word joiner, BOM only', '\u00ad\u200b\u2060\ufeff', null],
+  ['invisible and spaces mixed', ' \u200b \ufeff ', null],
+  ['bidi marks only', '\u202e\u2067\u200f', null],
   ['a number', 42, null],
   ['an object', {}, null],
   ['an array', ['Alice'], null],
