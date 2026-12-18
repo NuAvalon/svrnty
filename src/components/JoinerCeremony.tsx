@@ -74,7 +74,7 @@ import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { pieceRefusalFor } from './joiner-piece-refusal';
 import { keeperHeldLine, preAcceptLines } from './joiner-keeper-copy';
-import { joinStopLine, keyGateAtWrite, keyGateBeforePrompt, type JoinStop } from './joiner-key-gate';
+import { joinStopLine, keyForDeposit, keyGateAtWrite, keyGateBeforePrompt, replyNoteFor, type DepositOutcome, type JoinStop } from './joiner-key-gate';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
@@ -121,19 +121,25 @@ type Phase = 'loading' | 'card' | 'done';
 // flow never blocks — any failure is a local-only diagnostic, NEVER surfaced to a peer/relay (I-1).
 // The giver's mailbox holds the response for ~7d, so a deposit that lands on a later unlocked open still
 // connects. IDENTITY-ONLY: carries our {fp, epoch, key, name}, never contact methods.
-async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<void> {
+async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<DepositOutcome> {
   try {
-    if (!peer.fingerprint || !peer.publicKey || !code) return; // nothing to bind the response to
-    const key = await loadKey(ownerFp);
-    if (!key) {
-      // No key was loaded, so nothing can be signed. The screen stops before this point on a device without the key (joiner-key-gate), so this is only a row that vanished in between; it says
-      // what is known and no more. The gate entry, if one was written, stands locally.
+    if (!peer.fingerprint || !peer.publicKey || !code) return 'skipped'; // nothing to bind the response to
+    const got = await keyForDeposit(ownerFp, { loadKey });
+    if (got.stop === 'no-key') {
+      // No key row was found, so nothing can be signed. The screen stops before this point on a device without the key (joiner-key-gate), so this is only a row that vanished in between; it says
+      // what is known and no more. The gate entry, if one was written, stands locally, and the caller tells the person (replyNoteFor).
       console.warn('[joiner-response] no key was loaded, so no reply was sent');
-      return;
+      return 'no-key';
     }
+    if (got.stop === 'not-delivered') {
+      // The key read itself failed: the reason is not known, so this is NOT the "no longer holds the key" case.
+      console.warn('[joiner-response] the key could not be read, so no reply was sent');
+      return 'not-delivered';
+    }
+    const key = got.key;
     const id = await loadIdentity(ownerFp);
     const ownPub: string = id?.identity?.public_key || '';
-    if (!ownPub) return; // no own key to present — cannot build a verifiable response
+    if (!ownPub) return 'skipped'; // no own key to present — cannot build a verifiable response
     const displayName: string = id?.identity?.display_name || id?.identity?.name || '';
     const ownPin = canonicalAuthorityPin(id?.next_authority_commitment ?? id?.identity?.next_authority_commitment);
     // A giver you blocked gets nothing back. Read now, inside this try: if the book can't be read, no deposit goes out (the flow is fail-soft).
@@ -166,9 +172,12 @@ async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: stri
     );
     if (!res.ok) {
       console.warn('[joiner-response] deposit not delivered (gate entry stands locally):', res.status);
+      return 'not-delivered';
     }
+    return 'sent';
   } catch (err) {
     console.warn('[joiner-response] deposit failed (gate entry stands locally):', err);
+    return 'not-delivered';
   }
 }
 
@@ -198,6 +207,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [setStepOpen, setSetStepOpen] = useState(false);
   // Why the join stopped for want of this device's key (joiner-key-gate): the screen then shows that line alone, with no button and no passphrase box.
   const [joinStop, setJoinStop] = useState<JoinStop | null>(null);
+  // Set only when the reply to the giver could not be signed because this device's key was gone by the time of the deposit, AFTER the Gate write (replyNoteFor): the done screen then says so.
+  const [replyNote, setReplyNote] = useState<string | null>(null);
 
   // Shard ("the tear") landing on this device.
   // The lines before Accept, made from the link at mount; until then the wording that claims nothing (no name from the link).
@@ -369,7 +380,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           admits: admitsPersonOfRow,
           existing,
           show: setGiverState,
-          deposit: () => void depositJoinerResponse(ownerFp, peer, code),
+          deposit: () => void depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o))),
           done: () => setPhase('done'),
         });
         return;
@@ -405,7 +416,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
       }
       // R1, for a NEW arrival at the gate (the known-giver road above finishes in its own tail): fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
       // becomes MUTUAL. Done advances regardless of whether the deposit lands (fail-soft).
-      void depositJoinerResponse(ownerFp, peer, code);
+      void depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)));
       setPhase('done');
     } catch (err: any) {
       setError(joinerFailureMessage(err, 'addToGate'));
@@ -734,6 +745,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
               </p>
             </>
           )}
+          {replyNote && <p style={subStyle} data-testid="join-reply-note">{replyNote}</p>}
           <a href="/" style={linkBtnStyle}>Open SVRNTY</a>
         </div>
       )}

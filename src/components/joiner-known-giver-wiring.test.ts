@@ -54,7 +54,8 @@ test('W7 the known-giver road ENDS at the tail: the call is followed by a return
 
 test('W8 the NEW-contact road keeps today\'s deposit and finish (it never sets the state): one unconditional deposit call and the done phase after the if/else', () => {
   const after = addToGate.slice(addToGate.indexOf('} else {'));
-  assert.equal((after.match(/void depositJoinerResponse\(ownerFp, peer, code\);/g) ?? []).length, 1);
-  assert.ok(/void depositJoinerResponse\(ownerFp, peer, code\);\s*setPhase\('done'\);/.test(after));
+  // The call is still unconditional and not awaited (done advances whether or not the deposit lands); it now hands its outcome to the reply note.
+  assert.equal((after.match(/void depositJoinerResponse\(ownerFp, peer, code\)\.then\(\(o\) => setReplyNote\(replyNoteFor\(o\)\)\);/g) ?? []).length, 1);
+  assert.ok(/void depositJoinerResponse\(ownerFp, peer, code\)\.then\(\(o\) => setReplyNote\(replyNoteFor\(o\)\)\);\s*setPhase\('done'\);/.test(after));
   assert.ok(!/setGiverState/.test(after), 'the new-contact road never sets the known-giver state');
 });

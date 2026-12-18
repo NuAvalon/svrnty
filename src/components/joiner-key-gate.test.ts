@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JOIN_KEY_READ_FAILED, JOIN_NO_KEY, joinStopLine, keyGateAtWrite, keyGateBeforePrompt, type JoinStop } from './joiner-key-gate';
+import { JOIN_KEY_READ_FAILED, JOIN_NO_KEY, JOIN_ADDED_NOT_SENT, joinStopLine, keyGateAtWrite, keyForDeposit, keyGateBeforePrompt, replyNoteFor, type DepositOutcome, type JoinStop } from './joiner-key-gate';
 import { KEY_REFUSAL_LINES } from '@/lib/identity/key-epoch-copy';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -109,4 +109,58 @@ test('JK7 THE STOP VIEW is the line alone: no "Add to my Gate" button, no passph
 test('JK8 THE REPLY\'S LOG LINE no longer says "identity locked" (it named a cause nobody knew)', () => {
   assert.doesNotMatch(jc, /identity locked/);
   assert.ok(jc.includes("console.warn('[joiner-response] no key was loaded, so no reply was sent')"));
+});
+
+
+// ── the reply that could not be signed AFTER the Gate write (copy ledger row 415): the screen must not stay silent ───────────────────────────────────────────────────────────
+test('JK9 THE OUTCOME TABLE: only "no-key" gives a note; every other outcome gives none (a missed deposit is still console-only, as before this task)', () => {
+  const table: Array<[DepositOutcome, string | null]> = [['sent', null], ['no-key', JOIN_ADDED_NOT_SENT], ['not-delivered', null], ['skipped', null]];
+  for (const [o, want] of table) assert.equal(replyNoteFor(o), want, o);
+  assert.equal(replyNoteFor('anything else' as DepositOutcome), null, 'an unknown outcome gives no note and never throws');
+});
+
+test('JK10 THE REPLY NOTE\'S SENTENCE is row 415 byte for byte (165 B, 28e5ec7ef14f), pure ASCII; it does not open "Nothing was added" (something WAS added: the person waits at the Gate); no "unlock", no "try again"', () => {
+  assert.deepEqual(pin(JOIN_ADDED_NOT_SENT), [165, '28e5ec7ef14f']);
+  assert.doesNotMatch(JOIN_ADDED_NOT_SENT, /WORDS PENDING|<<|>>/, 'never a placeholder');
+  assert.doesNotMatch(JOIN_ADDED_NOT_SENT, /^\s*Nothing was added/i);
+  assert.ok(/^[\x20-\x7e]+$/.test(JOIN_ADDED_NOT_SENT), 'pure ASCII');
+  assert.doesNotMatch(JOIN_ADDED_NOT_SENT, /unlock|try again/i);
+  assert.ok(JOIN_ADDED_NOT_SENT.startsWith('Added to your Gate'), 'says what WAS done first');
+  assert.ok(JOIN_ADDED_NOT_SENT.includes('nothing was sent'), 'and that the giver got nothing');
+});
+
+test('JK11 THE SCREEN: the deposit returns its outcome; both callers hand it to replyNoteFor and nothing else sets the note; the done screen shows it once, before the link, and the stop view never does', () => {
+  const dep = jc.slice(jc.indexOf('async function depositJoinerResponse('), jc.indexOf('export function JoinerCeremony('));
+  assert.ok(dep.includes('Promise<DepositOutcome>'), 'it returns an outcome');
+  for (const o of ["return 'skipped'", "return 'no-key'", "return 'not-delivered'", "return 'sent'"]) assert.ok(dep.includes(o), o);
+  assert.equal(dep.split("return 'no-key'").length - 1, 1, 'exactly one path says no-key: the loadKey null');
+  assert.ok(/const got = await keyForDeposit\(ownerFp, \{ loadKey \}\);\s*if \(got\.stop === 'no-key'\) \{[\s\S]*?return 'no-key';/.test(dep), 'no-key comes only from the helper, which gives it only for a null from loadKey');
+  assert.ok(/if \(got\.stop === 'not-delivered'\) \{[\s\S]*?return 'not-delivered';/.test(dep), 'a throw at the key read is not-delivered, never the no-key line');
+  assert.ok(!/await loadKey\(/.test(dep), 'the deposit does not call loadKey directly any more');
+  assert.doesNotMatch(dep, /return;/, 'no bare return left: every path reports');
+  assert.equal(jc.split('replyNoteFor(').length - 1, 2, 'one handler per caller');
+  assert.equal(jc.split('setReplyNote(').length - 1, 2, 'one call per handler (the state declaration is a destructuring, not a call)');
+  assert.equal(jc.split('depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)))').length - 1, 2, 'both callers, the same handler, still not awaited (done advances whether or not the deposit lands)');
+  const doneAt = jc.indexOf("{phase === 'done' && (");
+  assert.ok(doneAt > 0, 'the done block is there');
+  const done = jc.slice(doneAt, jc.indexOf('{error && <ErrorLine', doneAt));
+  assert.ok(done.length > 0, 'the end marker comes AFTER the start (an earlier ErrorLine once made this slice empty)');
+  assert.equal(done.split('data-testid="join-reply-note"').length - 1, 1, 'shown once on the done screen');
+  assert.ok(done.indexOf('join-reply-note') < done.indexOf('Open SVRNTY'), 'before the link');
+  const stop = jc.slice(jc.indexOf('{joinStop ? ('), jc.indexOf(') : !needsUnlock ? ('));
+  assert.doesNotMatch(stop, /replyNote/, 'the stop view shows the stop line alone');
+  assert.doesNotMatch(jc, /removeGateArrival|deleteGateArrival/, 'no auto-removal of the Gate entry on this race');
+});
+
+test('JK12 THE KEY AT THE DEPOSIT: ONLY a null/undefined from loadKey is "no-key" (the one case where "no longer holds the private key" is true); a throw of ANY kind is "not-delivered" and never gives the note; a key goes on', async () => {
+  const k = { privateKey: 'p', passphrase: 'q' };
+  assert.deepEqual(await keyForDeposit('o', { loadKey: async () => k }), { stop: null, key: k });
+  assert.deepEqual(await keyForDeposit('o', { loadKey: async () => null }), { stop: 'no-key' });
+  assert.deepEqual(await keyForDeposit('o', { loadKey: async () => undefined as unknown as null }), { stop: 'no-key' });
+  for (const err of [new Error('read fault'), refusal('foreign'), refusal(undefined), 'a string', null, undefined]) {
+    const r = await keyForDeposit('o', { loadKey: async () => { throw err; } });
+    assert.deepEqual(r, { stop: 'not-delivered' }, `a throw (${String(err)}) is not-delivered`);
+    assert.equal(replyNoteFor(r.stop as DepositOutcome), null, 'and gives no note');
+  }
+  assert.equal(replyNoteFor('no-key'), JOIN_ADDED_NOT_SENT, 'only the null path reaches the sentence');
 });

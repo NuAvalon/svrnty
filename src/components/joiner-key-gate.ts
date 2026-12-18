@@ -46,3 +46,33 @@ export function joinStopLine(stop: JoinStop): string {
   if (stop === 'refused-unchecked') return KEY_REFUSAL_LINES.join.unchecked;
   return JOIN_KEY_READ_FAILED;
 }
+
+/**
+ * What the reply to the giver reports back to the screen (JoinerCeremony's depositJoinerResponse). Only 'no-key' is told to the person: the key row went between the write-time check and the deposit,
+ * so a Gate entry exists and the giver was NOT told. The other outcomes keep their old behaviour (the deposit is best-effort and a miss is console-only: a silence that exists whatever this gate does).
+ */
+export type DepositOutcome = 'sent' | 'no-key' | 'not-delivered' | 'skipped';
+
+// Copy ledger row 415 (frozen). Shown only when the Gate entry WAS written and the deposit then found no key (the race), so it says what was added and what was not sent.
+export const JOIN_ADDED_NOT_SENT = "Added to your Gate, but nothing was sent: this device no longer holds the private key for this identity, so it can't join. To join, use a device that holds your key.";
+
+/**
+ * The key for the reply, or why there is none. ONLY a null from loadKey (no key row) is 'no-key': the one case where the sentence "this device no longer holds the private key" is TRUE. A throw
+ * (a read fault, a refusal, anything else) is 'not-delivered': the reason is not known, so the note would be a guess.
+ */
+export async function keyForDeposit(
+  owner: string,
+  deps: Pick<KeyGateDeps, 'loadKey'>,
+): Promise<{ stop: null; key: { privateKey: string; passphrase: string } } | { stop: 'no-key' | 'not-delivered' }> {
+  try {
+    const key = await deps.loadKey(owner);
+    return key === null || key === undefined ? { stop: 'no-key' } : { stop: null, key };
+  } catch {
+    return { stop: 'not-delivered' };
+  }
+}
+
+/** The note for the done screen, or null. */
+export function replyNoteFor(outcome: DepositOutcome): string | null {
+  return outcome === 'no-key' ? JOIN_ADDED_NOT_SENT : null;
+}
