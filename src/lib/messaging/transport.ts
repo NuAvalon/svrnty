@@ -224,8 +224,8 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
       throw new Error(
         d?.httpStatus != null
           ? `the relay answered ${d.httpStatus}; it may have stored the message`
-          : d?.reason === 'network' && d.errorMessage
-            ? d.errorMessage
+          : d?.reason === 'network'
+            ? d.errorMessage ?? ''
             : 'the relay did not answer in time',
       );
     }
