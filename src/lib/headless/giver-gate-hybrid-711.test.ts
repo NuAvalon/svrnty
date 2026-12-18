@@ -15,6 +15,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { mintHeadlessAgent } from '@/lib/identity/headless-mint';
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import { buildJoinerResponse, encryptJoinerResponseTo, type SignedJoinerResponse } from '@/lib/trust/joiner-response';
+import { cliTestEnv } from './cli-test-env';
 
 type Env = { envelope_id: string; mailbox_id: string; blob: string };
 type Stub = { base: string; envelopes: Env[]; acked: string[]; close: () => Promise<void> };
@@ -62,7 +63,7 @@ async function startStubRelay(): Promise<Stub> {
 function cli(dir: string, base: string, args: string[]): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const p = spawn('npx', ['--no-install', 'tsx', 'scripts/devin-comm.ts', ...args], {
-      cwd: join(__dirname, '../../..'), env: { ...process.env, SVRNTY_AGENT_DIR: dir, SVRNTY_RELAY: base, NODE_OPTIONS: '--experimental-global-webcrypto' },
+      cwd: join(__dirname, '../../..'), env: cliTestEnv({ SVRNTY_AGENT_DIR: dir, SVRNTY_RELAY: base, NODE_OPTIONS: '--experimental-global-webcrypto' }),
     });
     let out = ''; p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
     const timer = setTimeout(() => p.kill('SIGKILL'), 120_000);
