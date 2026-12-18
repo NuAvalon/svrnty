@@ -72,6 +72,7 @@ import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { pieceRefusalFor } from './joiner-piece-refusal';
+import { keeperHeldLine, preAcceptLines } from './joiner-keeper-copy';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
@@ -195,7 +196,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [setStepOpen, setSetStepOpen] = useState(false);
 
   // Shard ("the tear") landing on this device.
-  const [shardFrom, setShardFrom] = useState<string>('Someone');
+  // The lines before Accept, made from the link at mount; until then the wording that claims nothing (no name from the link).
+  const [shardIntro, setShardIntro] = useState(() => preAcceptLines(undefined));
   const [shardState, setShardState] = useState<'idle' | 'accepting' | 'accepted' | 'exists'>('idle');
   const [shardMsg, setShardMsg] = useState<string>('');
   // The piece is kept sealed under the session key, so keeping it needs the OPEN identity's passphrase. The prompt stays until an unlock keeps it (no dismiss control);
@@ -231,7 +233,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         const parsed = JSON.parse(decrypted);
         if (parsed?.type === SHARD_CUSTODY_TYPE) {
           setKind('shard');
-          setShardFrom(parsed?.from?.name || 'Someone');
+          setShardIntro(preAcceptLines(parsed));
           setPeer(null);
           (window as any).__svrnty_shard = parsed;
           return;
@@ -442,9 +444,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         total: raw.total || 0,
       } as any);
       setShardNeedsUnlock(false);
-      setShardMsg(
-        `You are now holding a piece of ${raw.from?.name || 'their'} recovery. Keep it safe — any few keepers together can help them restore.`,
-      );
+      setShardMsg(keeperHeldLine(raw));
       setShardState('accepted');
       try { delete (window as any).__svrnty_shard; } catch { /* ignore */ }
     } catch (err: any) {
@@ -570,11 +570,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           </div>
         ) : shardState !== 'accepted' ? (
           <>
-            <h2 style={headingStyle}>{shardFrom} tore off a piece</h2>
-            <p style={subStyle}>
-              They entrusted a shard of their recovery to you — a piece of their survivability,
-              held by someone they trust. It was decrypted on your device; the server never saw it.
-            </p>
+            <h2 style={headingStyle}>{shardIntro.heading}</h2>
+            <p style={subStyle}>{shardIntro.from}</p>
+            <p style={subStyle}>{shardIntro.body}</p>
             <button
               style={primaryBtnStyle}
               disabled={shardState === 'accepting'}

@@ -89,7 +89,7 @@ async function acceptPiece(page: Page, link: string, pass: string) {
   page.on('request', (r) => { if (r.method() !== 'GET' && r.method() !== 'HEAD') sent.push(`${r.method()} ${new URL(r.url()).pathname}`); });
   await page.getByPlaceholder('Your passphrase').fill(pass);
   await page.getByRole('button', { name: /Unlock/ }).click();
-  await expect(page.getByPlaceholder('Your passphrase').or(page.getByText(/You are now holding a piece/))).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByPlaceholder('Your passphrase').or(page.getByText(/You've kept the recovery piece from this link/))).toBeVisible({ timeout: 30_000 });
   await page.waitForTimeout(4000);   // the screen settles after the store answers
   return { text: await bodyText(page), sent, rowsBefore: before, rowsAfter: await snapshot(page) };
 }
@@ -134,7 +134,7 @@ test('C2 CONTROL the same device + the REAL passphrase: the piece is kept', asyn
   test.setTimeout(300_000);
   const d = await device(browser, ['keys']);
   const r = await acceptPiece(d.page, d.link, PW);
-  expect(r.text).toMatch(/You are now holding a piece of Shardgiver recovery/);
+  expect(r.text).toMatch(/You've kept the recovery piece from this link\. The link says it's from "[^"]*Shardgiver[^"]*", and that any 2 of their keepers together hold enough/);
   expect(r.text).not.toContain(CANNOT_CHECK);
   await d.ctx.close();
 });
