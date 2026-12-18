@@ -19,8 +19,10 @@
 //     • exactly one genesis — the parentless join_ack — binds the creator; zero is pending,
 //       two is a fork, and neither admits anyone.
 //     • admins invite and remove members; the creator is the first admin and grants more;
-//       ordinary members only leave. Only the creator removes an admin (the acyclic example —
-//       Peter's interim answer, re-seamable when the demotion question lands).
+//       ordinary members only leave. Removal OF an admin is one seam (mayRemoveAdmin) that
+//       refuses everything until Peter rules — the acyclic rule is separate from the void rule
+//       (Archie+Flint round-2 correction: voiding either side of a mutual admin-removal gives a
+//       different group, so correctness needs the separate acyclic guarantee, not just voiding).
 //     • a removal CONCURRENT with an invite/join_ack (neither references the other) WINS.
 //       Only a fresh invite that references the removal, from a live member, brings someone back.
 //     • THE VOID RULE: everything a removed member signs has no effect unless the removal names
@@ -223,6 +225,18 @@ function removalCovers(anc: Map<string, ScanDelta>, removalDigest: string, intro
 
 /** Compute the effect state. Pure, deterministic, a function of the valid set and the local
  *  admission oracle only. Re-run from scratch whenever either changes — order never enters. */
+/** WHO MAY REMOVE AN ADMIN — the one decision point (Archie+Flint round-2 correction, 2026-12-18).
+ *  The void rule alone does not settle two admins who remove each other without naming the other's
+ *  removal: voiding the first gives one group and voiding the second another, so two correct
+ *  implementations could disagree. The acyclic rule is therefore SEPARATE from the void rule:
+ *  no two people may ever be able to remove each other. Until Peter rules on the exact shape
+ *  (his examples were: only the creator removes admins, or someone on every grant chain), this
+ *  refuses EVERY removal of an admin. The answer, when it comes, goes in this one place — and if
+ *  admin standing ever depends on grants, it must hold on EVERY chain of grants, not on any one. */
+export function mayRemoveAdmin(_removerFp: string, _targetFp: string, _creatorFp: string): boolean {
+  return false;
+}
+
 export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): EffectState {
   const anc = ancestorMap(valid);
   // deterministic topological order: parents always sort before children because epoch strictly
@@ -375,7 +389,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): Ef
           // admins remove members; only the creator removes an admin; nobody removes the creator.
           if (!issuerLive || !admins.has(d.issuer_fp)) return;
           if (d.subject_fp === creator) return;
-          if (admins.has(d.subject_fp) && d.issuer_fp !== creator) return;
+          if (admins.has(d.subject_fp) && !mayRemoveAdmin(d.issuer_fp, d.subject_fp, creator)) return;
           const existing = members.get(d.subject_fp);
           removals.set(d.subject_fp, [...(removals.get(d.subject_fp) ?? []), digest]);
           effectiveDeltas.add(digest);

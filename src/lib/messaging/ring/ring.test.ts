@@ -17,6 +17,7 @@ import {
   computeEffect,
   emptyRingView,
   reduceRingDelta,
+  mayRemoveAdmin,
   speakSet,
 } from './ring-reducer';
 
@@ -170,11 +171,13 @@ function shuffleOrders<T>(arr: T[]): T[][] {
 // ---------------------------------------------------------------------------
 // test 3: an invite issued by a removed member that omits their own removal — no effect.
 // ---------------------------------------------------------------------------
-test('R2-3: a removed member’s invite has no effect', () => {
+test('R2-3: a removed (self-left) admin’s invite has no effect', () => {
   const { g, xb, ab } = ringTraffic();
   // make bob an admin first so the invite is not already dead on the admins-only rule.
+  // removal is by SELF-LEAVE: removal OF an admin is seam-refused (mayRemoveAdmin) until Peter
+  // rules, but a self-removal is not seam-guarded — and the void rule is removal-kind-agnostic.
   const grantB = issue(ALICE, [g, xb, ab], { op: 'grant_admin', subject_fp: BOB });
-  const kickB = issue(ALICE, [g, xb, ab, grantB], { op: 'kick', subject_fp: BOB });
+  const kickB = issue(BOB, [g, xb, ab, grantB], { op: 'leave' });
   const evil = buildRingDelta(
     {
       v: 1,
@@ -297,7 +300,7 @@ test('R2-5: a kick naming an unseen parent waits — reported — then applies o
 // ---------------------------------------------------------------------------
 // test 6: A kicks B; B countersigns kicks of A and C omitting his own kick — B out, A and C in.
 // ---------------------------------------------------------------------------
-test('R2-6: a kicked member’s retaliation kicks are void', () => {
+test('R2-6: a removed (self-left) admin’s retaliation kicks are void', () => {
   const g = issue(ALICE, [], { op: 'join_ack' });
   const xb = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
   const ab = issue(BOB, [g, xb], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xb) });
@@ -305,7 +308,8 @@ test('R2-6: a kicked member’s retaliation kicks are void', () => {
   const ac = issue(CAROL, [g, xb, ab, xc], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xc) });
   // B is admin (so the void rule — not the admins-only rule — is what saves A and C).
   const grantB = issue(ALICE, [g, xb, ab, xc, ac], { op: 'grant_admin', subject_fp: BOB });
-  const kickB = issue(ALICE, [g, xb, ab, xc, ac, grantB], { op: 'kick', subject_fp: BOB });
+  // self-removal again — removal OF an admin is seam-refused for now; the void rule is kind-agnostic.
+  const kickB = issue(BOB, [g, xb, ab, xc, ac, grantB], { op: 'leave' });
   const retaliateA = buildRingDelta(
     { v: 1, ring_id_local: RING, op: 'kick', subject_fp: ALICE, issuer_fp: BOB, witness: { card_epoch: 1, edge: 'mutual' } },
     [g, xb, ab, xc, ac, grantB],
@@ -327,30 +331,38 @@ test('R2-6: a kicked member’s retaliation kicks are void', () => {
 // ---------------------------------------------------------------------------
 // test 7: the creator removes admin Q; Q's omitted-removal kick and invite do nothing.
 // ---------------------------------------------------------------------------
-test('R2-7: a removed admin’s post-removal acts are void, in every order', () => {
+test('R2-7: removal OF an admin is refused at the one seam — even by the creator — until Peter rules', () => {
   const g = issue(ALICE, [], { op: 'join_ack' });
-  const xq = issue(ALICE, [g], { op: 'invite', subject_fp: BOB }); // BOB plays Q
+  const xq = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
   const aq = issue(BOB, [g, xq], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xq) });
-  const xm = issue(ALICE, [g, xq, aq], { op: 'invite', subject_fp: CAROL }); // CAROL ordinary member
-  const am = issue(CAROL, [g, xq, aq, xm], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xm) });
-  const grantQ = issue(ALICE, [g, xq, aq, xm, am], { op: 'grant_admin', subject_fp: BOB });
-  const kickQ = issue(ALICE, [g, xq, aq, xm, am, grantQ], { op: 'kick', subject_fp: BOB });
-  const qKick = buildRingDelta(
-    { v: 1, ring_id_local: RING, op: 'kick', subject_fp: CAROL, issuer_fp: BOB, witness: { card_epoch: 1, edge: 'mutual' } },
-    [g, xq, aq, xm, am, grantQ],
-    sign(BOB),
-  );
-  const qInvite = buildRingDelta(
-    { v: 1, ring_id_local: RING, op: 'invite', subject_fp: EVE, issuer_fp: BOB, witness: { card_epoch: 1, edge: 'mutual' } },
-    [g, xq, aq, xm, am, grantQ],
-    sign(BOB),
-  );
-  for (const order of shuffleOrders([g, xq, aq, xm, am, grantQ, kickQ, qKick, qInvite]).slice(0, 30)) {
+  const grantQ = issue(ALICE, [g, xq, aq], { op: 'grant_admin', subject_fp: BOB });
+  const kickQ = issue(ALICE, [g, xq, aq, grantQ], { op: 'kick', subject_fp: BOB });
+  for (const order of shuffleOrders([g, xq, aq, grantQ, kickQ]).slice(0, 12)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(speakSet(v).includes(CAROL), 'ordinary member kicked by the void kick');
-    assert.ok(!speakSet(v).includes(EVE), 'newcomer in via the void invite');
-    assert.ok(!speakSet(v).includes(BOB), 'Q still in');
+    assert.ok(speakSet(v).includes(BOB), 'the admin was removed — mayRemoveAdmin must refuse everything for now');
   }
+  // the seam refuses EVERY remover, creator included — the acyclic answer goes in that one place.
+  assert.equal(mayRemoveAdmin(ALICE, BOB, ALICE), false, 'the seam opened');
+  // a kick of an ORDINARY member by an admin still applies (the seam only guards admins).
+  const xm = issue(ALICE, [g, xq, aq, grantQ], { op: 'invite', subject_fp: CAROL });
+  const am = issue(CAROL, [g, xq, aq, grantQ, xm], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xm) });
+  const kickM = issue(BOB, [g, xq, aq, grantQ, xm, am], { op: 'kick', subject_fp: CAROL });
+  const v2 = reduceAll(emptyRingView(RING), [g, xq, aq, grantQ, xm, am, kickM], ports(DAVE, EVERYONE));
+  assert.ok(!speakSet(v2).includes(CAROL), 'admin kick of an ordinary member did not apply');
+});
+
+// Archie's round-1 probe, adapted to the DAG api — honest CONCURRENT issuance (X,Y at one moment;
+// Z is B's leave having seen only g,X) must converge in both delivery orders.
+test('probe regression: concurrent invites plus a partial-sight leave converge either order', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const X = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
+  const Y = issue(ALICE, [g], { op: 'invite', subject_fp: CAROL }); // same moment — concurrent with X
+  const Z = issue(BOB, [g, X], { op: 'leave' }); // B saw only g,X
+  const o1 = reduceAll(emptyRingView(RING), [g, X, Y, Z], ports(DAVE, EVERYONE));
+  const o2 = reduceAll(emptyRingView(RING), [g, X, Z, Y], ports(DAVE, EVERYONE));
+  assert.equal(speakSet(o1).join(','), speakSet(o2).join(','), 'group depends on delivery order');
+  assert.ok(!speakSet(o1).includes(BOB), 'B still in after leaving');
+  assert.ok(speakSet(o1).includes(CAROL), 'C missing — the concurrent invite was crowded out');
 });
 
 // ---------------------------------------------------------------------------
