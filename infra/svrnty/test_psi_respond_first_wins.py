@@ -42,7 +42,7 @@ class Interleave:
         self._real, self._sid, self.fired = real, sid, False
 
     def execute(self, sql, params=()):
-        if not self.fired and sql.lstrip().startswith("UPDATE psi_sessions"):
+        if not self.fired and sql.lstrip().startswith(("UPDATE psi_sessions", "UPDATE OR REPLACE psi_sessions")):
             self.fired = True
             other = sqlite3.connect(str(satellite.DB_PATH))
             other.execute("UPDATE psi_sessions SET responder_blinded = ?, reblinded_initiator = ?, status = 'responded' "
