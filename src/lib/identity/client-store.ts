@@ -13,7 +13,7 @@ import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
 import { KeyFileDoesNotMatch, KeyFileDeviceRowDoesNotMatch, RestoreFormatUnrecognized } from './restore-errors';
 import { restoreVaultContacts, type VaultContactsReport } from '../contacts/restore-report';
-import { keyRecordOpens, restoreDomainDecision, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
+import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
@@ -3514,6 +3514,8 @@ type HeldForm = 'encrypted' | 'legacy' | 'malformed';
 /** One record this device holds for an owner, and where the key that opens it comes from. */
 interface HeldRecord {
   kind: 'key' | 'contact' | 'sealed' | 'beacon';
+  /** This is the identity's own key row (the `keys` store), not one of the other key stores. */
+  identityKey?: boolean;
   /** 'record-salt': the key is derived with the salt written in the record itself. 'settings-salt': it is the session key (the device's `key_encryption_salt`). */
   keySource: 'record-salt' | 'settings-salt';
   /** For 'record-salt' records, that salt. */
@@ -3566,7 +3568,7 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
   for (const store of OWNER_KEY_STORES) {
     const record = await txGet<{ enc_version?: number; salt?: unknown; iv?: unknown; ciphertext?: unknown }>(store, fingerprint);
     if (!record) continue;
-    held.push({ kind: 'key', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key), attempt: (key) => tryOwnerRow(store, fingerprint, record, key) });
+    held.push({ kind: 'key', identityKey: store === 'keys', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key), attempt: (key) => tryOwnerRow(store, fingerprint, record, key) });
   }
   // Contacts and every owner-sealed settings record are under the session key (the settings salt), not under a record's own salt. Key rows under B beside a contact or a
   // sealed record (a blocklist, the receipts default, ...) under A is the two-passphrase state, and a restore that wrote more rows there would read as "stopped partway"
@@ -3648,7 +3650,7 @@ export async function snapshotOwnerRows(fingerprint: string): Promise<OwnerSnaps
 export async function sessionOpensOwner(fingerprint: string): Promise<boolean> {
   const sessionKey = _sessionKey;
   if (!sessionKey) return false;
-  return openEveryHeldRecord(fingerprint, async () => sessionKey);
+  return (await openHeldRecords(fingerprint, async () => sessionKey)).every;
 }
 
 /**
@@ -3658,36 +3660,52 @@ export async function sessionOpensOwner(fingerprint: string): Promise<boolean> {
  * old unencrypted form is under no passphrase, so it is skipped, not failed; a malformed encrypted record fails. At least one encrypted record must exist. Reads only.
  */
 export async function passphraseOpensEveryHeldKeyRecord(fingerprint: string, passphrase: string): Promise<boolean> {
-  const derived = new Map<string, CryptoKey>(); // records written in one session share a salt: derive once per salt
-  return openEveryHeldRecord(fingerprint, async (salt) => {
+  return (await openHeldRecords(fingerprint, keyPerSalt(passphrase))).every;
+}
+
+/** A passphrase's key for a record's salt. Records written in one session share a salt: derive once per salt. */
+function keyPerSalt(passphrase: string): (salt: string) => Promise<CryptoKey> {
+  const derived = new Map<string, CryptoKey>();
+  return async (salt) => {
     let key = derived.get(salt);
     if (!key) { key = await deriveSessionKey(passphrase, fromBase64(salt)); derived.set(salt, key); }
     return key;
-  });
+  };
 }
 
-/** The ONE opening loop over the held set: `keyFor(salt)` is where the key comes from (a passphrase derivation, or the open session). false at the first record that does not open. */
-async function openEveryHeldRecord(fingerprint: string, keyFor: (salt: string) => Promise<CryptoKey>): Promise<boolean> {
+/** What one key opens of what the device holds for an owner. Both answers come from ONE read of the held set and one source of keys, so they describe the same moment. */
+interface HeldOpening {
+  /** Every encrypted record opens, and there is at least one. */
+  every: boolean;
+  /** The identity's own key row (the `keys` store) really decrypts. False when it is missing, in the old unencrypted form, or malformed. */
+  identityKey: boolean;
+}
+const OPENS_NOTHING: HeldOpening = { every: false, identityKey: false };
+
+/** The ONE opening loop over the held set: `keyFor(salt)` is where the key comes from (a passphrase derivation, or the open session). It stops at the first record that does not open; the identity's own key row is then judged by itself, not by its place in the order. */
+async function openHeldRecords(fingerprint: string, keyFor: (salt: string) => Promise<CryptoKey>): Promise<HeldOpening> {
   const held = await readHeldSet(fingerprint);
   let settingsSalt: string | undefined;
-  let opened = 0;
-  for (const rec of held) {
-    if (rec.form === 'legacy') continue;
-    if (rec.form === 'malformed') return false;
+  const opens = async (rec: HeldRecord): Promise<boolean> => {
+    if (rec.form !== 'encrypted') return false;
     let salt = rec.salt;
     if (rec.keySource === 'settings-salt') {
       if (settingsSalt === undefined) settingsSalt = (await txGet<{ key: string; value?: string }>('settings', 'key_encryption_salt'))?.value ?? '';
       salt = settingsSalt;
     }
     if (!salt) return false;
-    try {
-      if (!(await rec.open(await keyFor(salt)))) return false;
-    } catch {
-      return false;
+    try { return await rec.open(await keyFor(salt)); } catch { return false; }
+  };
+  let opened = 0;
+  for (const rec of held) {
+    if (rec.form === 'legacy') continue;
+    if (!(await opens(rec))) {
+      const own = held.find((r) => r.identityKey === true);
+      return { every: false, identityKey: own !== undefined && own !== rec && (await opens(own)) };
     }
     opened++;
   }
-  return opened > 0;
+  return { every: opened > 0, identityKey: opened > 0 && held.some((r) => r.identityKey === true && r.form === 'encrypted') };
 }
 
 /**
@@ -3697,14 +3715,12 @@ async function openEveryHeldRecord(fingerprint: string, keyFor: (salt: string) =
  */
 export async function assertRestoreKeepsOwnerDomain(fingerprint: string, passphrase: string, use: RestoreKeyUse): Promise<void> {
   const held = await deviceHoldsOwner(fingerprint);
-  const unlocked = isSessionUnlocked();
-  const decision = restoreDomainDecision(use, {
-    held,
-    unlocked,
-    sessionOpens: held && unlocked ? await sessionOpensOwner(fingerprint) : false,
-    passphraseOpens: held && passphrase ? await passphraseOpensEveryHeldKeyRecord(fingerprint, passphrase) : false,
-  });
-  if (decision === 'refuse') throw new RestoreDomainRefused(use);
+  const sessionKey = _sessionKey;
+  const unlocked = sessionKey !== null;
+  const bySession = held && sessionKey ? await openHeldRecords(fingerprint, async () => sessionKey) : OPENS_NOTHING;
+  const byPassphrase = held && passphrase ? await openHeldRecords(fingerprint, keyPerSalt(passphrase)) : OPENS_NOTHING;
+  const decision = restoreDomainDecision(use, { held, unlocked, sessionOpens: bySession.every, passphraseOpens: byPassphrase.every });
+  if (decision === 'refuse') throw new RestoreDomainRefused(use, restoreDomainPartial(use, unlocked, { session: bySession.identityKey, passphrase: byPassphrase.identityKey }));
 }
 
 // ── PQ key operations ────────────────────────────────────────────

@@ -123,7 +123,14 @@ async function openRestoreScreen(page: Page, file: string) {
   await page.setInputFiles('[data-testid="restore-file-input"]', file);
 }
 const PROMPT = (p: Page) => p.getByTestId('device-password-prompt');
-const ERROR_RE = /didn't open this file|This device already has this identity|has no password yet|can't read|can't be read|isn't a backup|Something went wrong|stopped partway|stopped before any of your data was saved|may have been saved/i;
+const ERROR_RE = /didn't open this file|This device already has this identity|opens this identity's key on this device, but not every other record|has no password yet|can't read|can't be read|isn't a backup|Something went wrong|stopped partway|stopped before any of your data was saved|may have been saved/i;
+const REFUSED_OTHER_PASSPHRASE = /This device already has this identity, protected by a different passphrase/;
+const REFUSED_KEY_OPENS = /The passphrase you entered opens this identity's key on this device, but not every other record stored here for it\./;
+/** A refused restore shows exactly one of two sentences: did the typed passphrase open the identity's key record (but not everything held), or not? The other one must not be there. */
+async function expectRefusal(page: Page, opensKey: boolean) {
+  await expect(page.getByText(opensKey ? REFUSED_KEY_OPENS : REFUSED_OTHER_PASSPHRASE)).toBeVisible();
+  await expect(page.getByText(opensKey ? REFUSED_OTHER_PASSPHRASE : REFUSED_KEY_OPENS)).toHaveCount(0);
+}
 /** After pressing the restore button: wait for the first thing that settles the attempt. */
 async function settle(page: Page): Promise<'restored' | 'prompt' | 'error'> {
   const restored = page.getByRole('tab', { name: 'Contacts', exact: true });
@@ -223,7 +230,7 @@ test('d. the device already holds the owner under another passphrase: refused, n
   const stBefore = await deviceState(page);
   const file = writeFull(testInfo, 'full-d.json', noVault(), OTHER_PW);
   expect(await restoreWith(page, file, OTHER_PW)).toBe('error');
-  await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+  await expectRefusal(page, false);
   await expect(page.getByText(/Your current profile is left as it is\./)).toBeVisible();
   expect(await rawKeyRecord(page, fp)).toBe(before);
   const st = await deviceState(page);
@@ -252,7 +259,7 @@ test('e2. a MIXED device (keys under A, a vault under B) refuses a restore under
     const file = writeFull(testInfo, `full-e2-${pw.slice(0, 4)}.json`, noVault(), pw);
     await page.reload();
     expect(await restoreWith(page, file, pw), `restore under ${pw.slice(0, 4)}…`).toBe('error');
-    await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+    await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
     await expect(page.getByText(/Your current profile is left as it is\./)).toBeVisible();
     expect(await deviceState(page)).toEqual(stBefore);
   }
@@ -269,7 +276,7 @@ test('j. a MIXED device (key under A, a contact under B) refuses a restore under
     const file = writeFull(testInfo, `full-j-${pw.slice(0, 4)}.json`, noVault(), pw);
     await page.reload();
     expect(await restoreWith(page, file, pw), `restore under ${pw.slice(0, 4)}…`).toBe('error');
-    await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+    await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
     await expect(page.getByText(/Your current profile is left as it is\./)).toBeVisible();
     expect(await deviceState(page)).toEqual(stBefore);
   }
@@ -303,7 +310,7 @@ test('l. a device whose receipts default is under another passphrase than its ke
     const file = writeFull(testInfo, `full-l-${pw.slice(0, 4)}.json`, noVault(), pw);
     await page.reload();
     expect(await restoreWith(page, file, pw), `restore under ${pw.slice(0, 4)}…`).toBe('error');
-    await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+    await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
     await expect(page.getByText(/Your current profile is left as it is\./)).toBeVisible();
     expect(await deviceState(page)).toEqual(stBefore);
   }
@@ -321,7 +328,7 @@ test('n. a device with NO contacts whose receipts default is under another passp
     const file = writeFull(testInfo, `full-n-${pw.slice(0, 4)}.json`, noVault(), pw);
     await page.reload();
     expect(await restoreWith(page, file, pw), `restore under ${pw.slice(0, 4)}…`).toBe('error');
-    await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+    await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
     expect(await deviceState(page)).toEqual(stBefore);
   }
   await ctx.close();
@@ -341,7 +348,7 @@ for (const sealed of ['suppression', 'held-affirms', 'lens-book', 'beacon-seeds'
       const file = writeFull(testInfo, `full-o-${sealed}-${pw.slice(0, 4)}.json`, noVault(), pw);
       await page.reload();
       expect(await restoreWith(page, file, pw), `${sealed}: restore under ${pw.slice(0, 4)}…`).toBe('error');
-      await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+      await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
       expect(await deviceState(page)).toEqual(stBefore);
       expect(await ownerSettingKeys(page, fp), 'no settings row was written or removed').toEqual(keysBefore);
     }
@@ -365,7 +372,7 @@ for (const kind of BEACON_KINDS) {
       const file = writeFull(testInfo, `full-p-${kind}-${pw.slice(0, 4)}.json`, noVault(), pw);
       await page.reload();
       expect(await restoreWith(page, file, pw), `${kind}: restore under ${pw.slice(0, 4)}…`).toBe('error');
-      await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+      await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
       expect(await deviceState(page)).toEqual(stBefore);
       expect(await ownerSettingKeys(page, fp), 'no settings row was written or removed').toEqual(keysBefore);
     }
@@ -399,7 +406,7 @@ test('s. two latch rows, the first under the key\'s passphrase and the second un
     const file = writeFull(testInfo, `full-s-${pw.slice(0, 4)}.json`, noVault(), pw);
     await page.reload();
     expect(await restoreWith(page, file, pw), `restore under ${pw.slice(0, 4)}…`).toBe('error');
-    await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+    await expectRefusal(page, pw === UNLOCK_PW); // the key is under UNLOCK_PW
     expect(await deviceState(page)).toEqual(stBefore);
     expect(await ownerSettingKeys(page, fp), 'no settings row was written or removed').toEqual(keysBefore);
   }
@@ -491,7 +498,7 @@ for (let mask = 0; mask < 16; mask++) {
       const wrong = writeFull(testInfo, `full-w-${mask}-wrong.json`, noVault(), OTHER_PW);
       await page.reload();
       expect(await restoreWith(page, wrong, OTHER_PW), `[${label}] a wrong passphrase`).toBe('error');
-      await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+      await expectRefusal(page, false);
       expect(await deviceState(page), `[${label}] nothing was written`).toEqual(stBefore);
       expect(await ownerSettingKeys(page, fp), `[${label}] no settings row was written or removed`).toEqual(keysBefore);
     }
@@ -532,7 +539,7 @@ test('x3. a legacy contact beside an ENCRYPTED record: the check runs on the enc
   const wrong = writeFull(testInfo, 'full-x3-wrong.json', noVault(), OTHER_PW);
   await page.reload();
   expect(await restoreWith(page, wrong, OTHER_PW), 'a wrong passphrase').toBe('error');
-  await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+  await expectRefusal(page, false);
   expect(await deviceState(page), 'nothing was written').toEqual(stBefore);
   expect(await ownerSettingKeys(page, fp)).toEqual(keysBefore);
   const right = writeFull(testInfo, 'full-x3-right.json', noVault(), UNLOCK_PW);
@@ -548,7 +555,7 @@ test('x4. a key record with an enc_version that is NOT the current one is malfor
   const file = writeFull(testInfo, 'full-x4.json', noVault(), UNLOCK_PW);
   await page.reload();
   expect(await restoreWith(page, file, UNLOCK_PW), 'enc_version 99').toBe('error');
-  await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+  await expectRefusal(page, false);
   expect(await deviceState(page), 'nothing was written').toEqual(stBefore);
   await ctx.close();
 });
@@ -560,7 +567,7 @@ test('x5. a contact row with an enc_version but NO ciphertext is malformed, not 
   const file = writeFull(testInfo, 'full-x5.json', noVault(), UNLOCK_PW);
   await page.reload();
   expect(await restoreWith(page, file, UNLOCK_PW), 'enc_version with no ciphertext').toBe('error');
-  await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+  await expectRefusal(page, false);
   expect(await deviceState(page), 'nothing was written').toEqual(stBefore);
   await ctx.close();
 });
@@ -575,7 +582,7 @@ test('x6. a malformed record BESIDE an encrypted one still refuses, under the ri
   const file = writeFull(testInfo, 'full-x6.json', noVault(), UNLOCK_PW);
   await page.reload();
   expect(await restoreWith(page, file, UNLOCK_PW), 'the right passphrase, a malformed key record beside an encrypted sealed record').toBe('error');
-  await expect(page.getByText(/This device already has this identity/)).toBeVisible();
+  await expectRefusal(page, false);
   expect(await deviceState(page), 'nothing was written').toEqual(stBefore);
   expect(await ownerSettingKeys(page, fp)).toEqual(keysBefore);
   await ctx.close();

@@ -5,8 +5,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import {
-  restoreDomainDecision, RestoreDomainRefused, isRestoreDomainRefusal, restoreDomainRefusalMessage, RESTORE_DOMAIN_CODE, keyRecordOpens, type RestoreDomainFacts,
+  restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, isRestoreDomainRefusal, restoreDomainRefusalMessage, RESTORE_DOMAIN_CODE, keyRecordOpens, type RestoreDomainFacts,
 } from './restore-domain';
 
 const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
@@ -86,6 +87,40 @@ test('the screen sentence is chosen by the refusal\'s code and `use` only: a loo
     assert.ok(!m.includes('\u202E') && !m.includes('<b>') && !m.includes('Incorrect'), 'no thrower text');
   }
   for (const odd of [null, undefined, 'a string', 42]) assert.equal(restoreDomainRefusalMessage(odd), LEAD_TEXT, `a non-error ${String(odd)} never throws and shows only the constant`);
+});
+
+// ---- the tested key opens the identity's own key record, but not everything held (copy ledger row 402): no cause is claimed, and the advice that can't work is gone ----
+const PARTIAL_PINS = { typed: [201, '772a7761e6e8'], session: [203, 'ff67c05d1a76'] } as const;
+const PARTIAL_WAY_TEXT = 'To restore now, use a new browser profile. Your current profile is left as it is.';
+const pin = (t: string) => [Buffer.byteLength(t), createHash('sha256').update(t).digest('hex').slice(0, 12)];
+
+test('row 402: the two sentences are the copy owner\'s bytes, each followed by the one way that works, and the older advice is not in them', () => {
+  assert.deepEqual(pin(PARTIAL_WAY_TEXT), [81, '8609caf81c58']);
+  for (const [use, partial] of [['keeps-open-session', 'typed'], ['always-derives', 'typed'], ['keeps-open-session', 'session']] as const) {
+    const e = new RestoreDomainRefused(use, partial);
+    assert.equal(e.partial, partial);
+    const m = restoreDomainRefusalMessage(e);
+    assert.equal(m, e.message);
+    assert.ok(m.endsWith(` ${PARTIAL_WAY_TEXT}`));
+    assert.deepEqual(pin(m.slice(0, -PARTIAL_WAY_TEXT.length - 1)), [...PARTIAL_PINS[partial]]);
+    assert.doesNotMatch(m, /different passphrase|current passphrase|Unlock with|damaged|corrupt|wrong/i);
+  }
+});
+
+test('row 402: a missing, unknown or impossible `partial` shows the older sentence, unchanged', () => {
+  for (const use of ['keeps-open-session', 'always-derives'] as const) {
+    const old = `${LEAD_TEXT} ${WAY_TEXT[use]}`;
+    for (const partial of [undefined, null, '', 'other', 'TYPED', true, 1, {}, ['typed']]) assert.equal(restoreDomainRefusalMessage({ code: RESTORE_DOMAIN_CODE, use, partial }), old, JSON.stringify(partial));
+  }
+  assert.equal(restoreDomainRefusalMessage({ code: RESTORE_DOMAIN_CODE, use: 'always-derives', partial: 'session' }), `${LEAD_TEXT} ${WAY_TEXT['always-derives']}`, 'that path never writes under the session');
+  for (const partial of ['typed', 'session']) assert.equal(restoreDomainRefusalMessage({ code: RESTORE_DOMAIN_CODE, partial }), LEAD_TEXT, 'no valid use: the lead alone, as before');
+});
+
+test('restoreDomainPartial names the key the path would write under, over its whole truth table', () => {
+  for (const unlocked of B) for (const session of B) for (const passphrase of B) {
+    assert.equal(restoreDomainPartial('always-derives', unlocked, { session, passphrase }), passphrase ? 'typed' : undefined);
+    assert.equal(restoreDomainPartial('keeps-open-session', unlocked, { session, passphrase }), unlocked ? (session ? 'session' : undefined) : (passphrase ? 'typed' : undefined));
+  }
 });
 
 test('the wording a user is given differs where the way forward differs', () => {
@@ -217,22 +252,22 @@ test('the store helper computes facts without writing and fails closed', () => {
   assert.doesNotMatch(heldFn, /txPut|txDelete|decrypt|\.open\(/, 'presence only: no writes, no decryption');
   const opens = fnBody(s, 'export async function sessionOpensOwner');
   assert.match(opens, /if \(!sessionKey\) return false;/, 'a locked session opens nothing');
-  assert.match(opens, /return openEveryHeldRecord\(fingerprint, async \(\) => sessionKey\);/, 'the open session opens the SAME held set as the passphrase check');
+  assert.match(opens, /return \(await openHeldRecords\(fingerprint, async \(\) => sessionKey\)\)\.every;/, 'the open session opens the SAME held set as the passphrase check');
   assert.doesNotMatch(opens, /txPut|txDelete|initSessionKey/);
   const guard = fnBody(s, 'export async function assertRestoreKeepsOwnerDomain');
   assert.match(guard, /restoreDomainDecision\(/);
   // These two facts ARE the locked-device case. No unit test can see them without an IndexedDB harness; the browser run is the proof.
-  assert.match(guard, /sessionOpens: held && unlocked \? await sessionOpensOwner\(fingerprint\) : false/);
-  assert.match(guard, /passphraseOpens: held && passphrase \? await passphraseOpensEveryHeldKeyRecord\(fingerprint, passphrase\) : false/);
+  assert.match(guard, /bySession = held && sessionKey \? await openHeldRecords\(fingerprint, async \(\) => sessionKey\) : OPENS_NOTHING/);
+  assert.match(guard, /byPassphrase = held && passphrase \? await openHeldRecords\(fingerprint, keyPerSalt\(passphrase\)\) : OPENS_NOTHING/);
   // EVERY held key record must open, not just the keys row: a half-finished restore can hold records with no keys row, and a device holding the owner under
   // two passphrases must refuse a restore under either one.
   const every = fnBody(s, 'export async function passphraseOpensEveryHeldKeyRecord');
-  const loop = fnBody(s, 'async function openEveryHeldRecord(');
-  assert.match(every, /return openEveryHeldRecord\(fingerprint, async \(salt\) => \{/, 'the passphrase check opens the SAME held set');
-  assert.match(every, /deriveSessionKey\(passphrase, fromBase64\(salt\)\)/, 'with a key derived from the passphrase, per salt');
+  const loop = fnBody(s, 'async function openHeldRecords(');
+  assert.match(every, /return \(await openHeldRecords\(fingerprint, keyPerSalt\(passphrase\)\)\)\.every;/, 'the passphrase check opens the SAME held set');
+  assert.match(fnBody(s, 'function keyPerSalt('), /deriveSessionKey\(passphrase, fromBase64\(salt\)\)/, 'with a key derived from the passphrase, per salt');
   assert.match(set, /open: \(key\) => ownerRowOpens\(store, fingerprint, record, key\)/, 'a key record opens through the one row opener: keyRecordOpens, or the owner-bound reader for a recovery kit');
-  assert.match(loop, /if \(!\(await rec\.open\(await keyFor\(salt\)\)\)\) return false;/, 'one record that does not open fails the whole check');
-  assert.match(loop, /return opened > 0;/, 'at least one encrypted record must exist');
+  assert.match(loop, /if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'one record that does not open fails the whole check');
+  assert.match(loop, /return \{ every: opened > 0,/, 'at least one encrypted record must exist');
   assert.doesNotMatch(every + loop, /txPut|txDelete|initSessionKey/);
   assert.match(guard, /throw new RestoreDomainRefused\(/);
   assert.doesNotMatch(guard, /txPut|txDelete|initSessionKey\(/);
