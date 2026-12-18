@@ -376,17 +376,39 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       }
       if (d.op === 'grant_admin' && d.issuer_fp === creator && isLive(creator)) {
         // S5: for a grant, "live subject" is judged ONLY against removals the grant names, the
-        // subject's own leaves, and the creator's own kicks — never another admin's kick. And a
-        // tombstone is not a live subject: there must be a live introduction.
+        // subject's own leaves, and the creator's own kicks — never another admin's kick.
+        // ANCESTRY-BASED, not scan-based (round-3 rebuild): the introduction must sit in the
+        // grant's own causal ancestry — the creator demonstrably knew the subject was in when
+        // signing. Causal truth is fixed per-delta, so this never depends on pass ordering and
+        // the pass-1/pass-3 circularity dissolves. The removals counted are shape-based for the
+        // same reason: any self-leave of the subject, any creator-signed kick of the subject,
+        // plus whatever removals the grant itself names.
         const grantAnc = sd.anc;
-        const rems = removals.get(d.subject_fp) ?? [];
-        const namedOrOwnOrCreator = rems.filter((r) => {
-          const rd = anc.get(r)?.d;
-          if (!rd) return false;
-          return grantAnc.has(r) || rd.op === 'leave' || rd.issuer_fp === creator;
-        });
-        const intros = liveIntroductions.get(d.subject_fp) ?? [];
-        const liveForGrant = intros.some((intro) => !namedOrOwnOrCreator.some((r) => removalCovers(anc, r, intro)));
+        const introsInAnc = order.filter(
+          (cand) =>
+            (cand.d.op === 'invite' || cand.d.op === 'join_ack') &&
+            cand.d.subject_fp === d.subject_fp &&
+            (grantAnc.has(cand.digest) || cand.digest === digest) &&
+            eligible.has(cand.digest) &&
+            !tainted.has(cand.digest) &&
+            !voids.has(cand.digest),
+        );
+        if (introsInAnc.length === 0) continue;
+        // a removal counts only when causally PRIOR — in the grant's own ancestry. Liveness is
+        // judged as of the signing moment; anything concurrent or later cannot rewrite what the
+        // creator demonstrably knew (W4: a concurrent kick, even the creator's own, does not
+        // reach back — the whole-set standing decides, and the grant wins the meeting case).
+        const countingRemovals = order.filter(
+          (cand) =>
+            (cand.d.op === 'leave' || cand.d.op === 'kick') &&
+            cand.d.subject_fp === d.subject_fp &&
+            eligible.has(cand.digest) &&
+            !tainted.has(cand.digest) &&
+            grantAnc.has(cand.digest),
+        );
+        const liveForGrant = introsInAnc.some(
+          (intro) => !countingRemovals.some((r) => removalCovers(anc, r.digest, intro.digest)),
+        );
         if (liveForGrant) {
           grantsApplied.push(digest);
           effectiveDeltas.add(digest);
@@ -407,6 +429,10 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     // S6) and not covered by an effective removal of the subject (removal ends admin, S5 —
     // re-entry comes back ordinary). The creator is admin while live.
     const standing = new Set<string>();
+    // the creator is the first admin (Peter's Signal logic) — standing holds while the creator
+    // is live, i.e. until their own leave: nobody else can remove them, and the seam refuses
+    // every demotion path but their own.
+    if (!(removals.get(creator) ?? []).length) standing.add(creator);
     for (const gDigest of grantsApplied) {
       const g = anc.get(gDigest)!;
       const subject = g.d.subject_fp;
