@@ -65,6 +65,7 @@ test('REAL STORE, the main unlock\'s road: the RIGHT passphrase on a device hold
 
 test('REAL STORE, the export confirmation: the right passphrase on a planted device -> "does-not-bind" and the export line, never "wrong"', async () => {
   const a = await plantedDevice();
+  await store.initSessionKey(PASS); // the export is asked on an open app
   const r = await verifyUnlockPassphrase(a.fingerprint, PASS);
   assert.equal(r, 'does-not-bind');
   assert.equal(exportUnlockErrorLine(r as never), copy.EXPORT_KEY_DOES_NOT_BIND_COPY);
@@ -77,8 +78,8 @@ test('CONTROL: a WRONG passphrase on a genuine sealed device is still the wrong-
   await store.initSessionKey(PASS);
   await store.storeIdentity(a.fingerprint, a.identity);
   await store.storeKey(a.fingerprint, a.classical.privateKey, a.classical.passphrase);
-  store.lockSession();
   assert.equal(await verifyUnlockPassphrase(a.fingerprint, 'not-the-passphrase'), 'wrong');
+  assert.equal(store.isSessionUnlocked(), false);
 });
 
 // ── row 386: the line follows the REASON. 'unreadable' proves nothing, so it never says "doesn't belong to it" ──
@@ -123,6 +124,7 @@ test('row 386 at the unlock, REAL STORE: corrupt, shifted-boundary plant, other 
       line = uf.unlockFailureLineFor(await uf.classifyUnlockFailure(e, () => store.readKeyRecordForm(a.fingerprint)), copy.INCORRECT_PASSPHRASE_COPY);
     }
     assert.deepEqual(pin(line), A_U, `${name}: ${line}`);
+    await store.initSessionKey(PASS);
     const r = await verifyUnlockPassphrase(a.fingerprint, PASS);
     assert.equal(r, 'key-not-checkable', name);
     assert.deepEqual(pin(exportUnlockErrorLine(r as never)), [144, '608bbb14618e'], name);

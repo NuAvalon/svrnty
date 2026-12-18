@@ -2,7 +2,7 @@
 
 // Export-behind-auth prompt (CUR-4 / L4) — Solar Ember glass.
 // Re-enter unlock passphrase before private-key / vault / sensitive export.
-// Crypto: verifyUnlockPassphrase → fleet initSessionKey + loadKey only.
+// Crypto: verifyUnlockPassphrase → the store's checkPassphraseFor + loadKey only; what is typed here never becomes the live key.
 
 import React, { useState } from 'react';
 import {

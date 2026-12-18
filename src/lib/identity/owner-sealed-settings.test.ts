@@ -145,12 +145,12 @@ test('S9 the passphrase check and the open session iterate the SAME held set, so
   assert.match(fnBody('export async function passphraseOpensEveryHeldKeyRecord'), /return openEveryHeldRecord\(fingerprint, async \(salt\) => \{/, 'the passphrase check');
   assert.match(fnBody('export async function sessionOpensOwner'), /return openEveryHeldRecord\(fingerprint, async \(\) => sessionKey\);/, 'the open session');
   assert.match(openLoopBody, /const held = await readHeldSet\(fingerprint\);/, 'both read the one held set');
-  // Every reader of the held set is named: deviceHoldsOwner, the opening loop, and the legacy-device classifier, outcome check and mixed-unlock guard (deviceKeyState,
-  // markVerifiedAndHealOwner, openMixedDevice), which read the SAME one definition rather than a list of their own.
+  // Every reader of the held set is named: deviceHoldsOwner, the opening loop, and the legacy-device classifier, outcome check, mixed-unlock guard and passphrase check (deviceKeyState,
+  // markVerifiedAndHealOwner, openMixedDevice, checkPassphraseFor), which read the SAME one definition rather than a list of their own.
   const heads = [...store.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index as number }));
   const fnAt = (pos: number) => heads.filter((h) => h.at <= pos).at(-1)?.name ?? '?';
   const readers = [...store.matchAll(/await readHeldSet\(fingerprint\)/g)].map((m) => fnAt(m.index as number)).sort();
-  assert.deepEqual(readers, ['deviceHoldsOwner', 'deviceKeyState', 'markVerifiedAndHealOwner', 'openEveryHeldRecord', 'openMixedDevice']);
+  assert.deepEqual(readers, ['checkPassphraseFor', 'deviceHoldsOwner', 'deviceKeyState', 'markVerifiedAndHealOwner', 'openEveryHeldRecord', 'openMixedDevice']);
 });
 
 test('S8 the snapshot has one entry per beacon collection: the count and the digest of the key-sorted key + value rows', () => {

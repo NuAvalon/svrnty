@@ -103,7 +103,8 @@ test('S4 the export gate never passes a plaintext key: legacy-only -> needs-pass
   const v = code(read('src/components/export/verifyUnlock.ts'));
   assert.doesNotMatch(v, /hasEncryptedKeys/, 'the old test (any non-sealed row skipped the check) is gone');
   assert.match(v, /if \(state === 'legacy-only'\) return 'needs-passphrase';\s*if \(state === 'none'\) return 'skipped-plaintext';/);
-  assert.match(v, /initSessionKey\(passphrase\);\s*if \(\(await proveUnlockFor\(fingerprint\)\) === 'needs-set-step'\) return 'needs-passphrase';/);
+  assert.match(v, /const found = await checkPassphraseFor\(fingerprint, passphrase\);\s*if \(replaced\(\)\) return 'session-ended';\s*if \(found !== 'ok'\) \{\s*lockSession\(\);\s*return found === 'skipped-plaintext' \? 'fault' : found;/, 'the store decides, and anything but its pass is returned');
+  assert.match(v, /\(await deviceKeyState\(fingerprint\)\) === 'sealed' \|\| \(await sessionOpensOwner\(fingerprint\)\)/, 'beside a plaintext key the open session has to open the sealed records too');
   const g = code(read('src/components/export/ExportAuthGate.tsx'));
   assert.match(g, /if \(result === 'needs-passphrase'\) \{[\s\S]*?setNeedsSetStep\(true\);[\s\S]*?return;/, 'needs-passphrase never reaches onAuthenticated directly');
   assert.match(g, /LEGACY_DEVICE_COPY\.exportNeedsPassphrase/);

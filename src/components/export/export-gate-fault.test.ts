@@ -19,6 +19,7 @@ const EXPORT_WRONG_LINE = 'Incorrect unlock passphrase. Your session was locked 
 const EXPORT_NO_KEYS_LINE = 'Could not decrypt keys with that passphrase.';
 /** 374d, byte for byte (ASCII apostrophes): the gate's fault line. */
 const EXPORT_FAULT_LINE = "svrnty couldn't check your passphrase. That doesn't mean it's wrong. Your session was locked, so unlock again to continue.";
+const EXPORT_SESSION_ENDED_LINE = 'svrnty locked before anything was exported. Unlock again to continue.';
 const ROOT = join(__dirname, '..', '..', '..');
 const src = (rel: string) => readFileSync(join(ROOT, rel), 'utf8');
 /** Source with comments removed, so a pin reads code and not the prose around it. */
@@ -46,6 +47,12 @@ async function deviceWithEncryptedKey(): Promise<string> {
   store.lockSession();
   return fp;
 }
+/** The same device with its session open under PASS: the export confirmation is asked on an app that is already unlocked. */
+async function openDevice(): Promise<string> {
+  const fp = await deviceWithEncryptedKey();
+  await store.initSessionKey(PASS);
+  return fp;
+}
 async function withImportKeyFault<T>(run: () => Promise<T>): Promise<T> {
   const subtle = crypto.subtle as unknown as Record<string, unknown>;
   const real = subtle.importKey;
@@ -54,17 +61,18 @@ async function withImportKeyFault<T>(run: () => Promise<T>): Promise<T> {
 }
 
 test('C1 a FAULT while re-checking (a WebCrypto failure inside the unlock) is the result "fault", not "wrong", and the session is locked', { timeout: 120_000 }, async () => {
-  const fp = await deviceWithEncryptedKey();
+  const fp = await openDevice();
   const result = await withImportKeyFault(() => verify.verifyUnlockPassphrase(fp, PASS));
   assert.equal(result as string, 'fault');
   assert.equal(store.isSessionUnlocked(), false, 'the session is locked after a fault, which is what the line says');
 });
 
 test('C2 the pair: a real wrong passphrase is "wrong" (not "fault") and a fault is "fault" (not "wrong"); both leave the session locked', { timeout: 120_000 }, async () => {
-  const fp = await deviceWithEncryptedKey();
+  const fp = await openDevice();
   const wrong = await verify.verifyUnlockPassphrase(fp, 'not-the-passphrase');
   assert.equal(wrong as string, 'wrong');
   assert.equal(store.isSessionUnlocked(), false);
+  await store.initSessionKey(PASS);
   const fault = await withImportKeyFault(() => verify.verifyUnlockPassphrase(fp, PASS));
   assert.equal(fault as string, 'fault');
   assert.equal(store.isSessionUnlocked(), false);
@@ -72,7 +80,7 @@ test('C2 the pair: a real wrong passphrase is "wrong" (not "fault") and a fault 
 });
 
 test('C3 CONTROL: the right passphrase still says "ok"', { timeout: 120_000 }, async () => {
-  const fp = await deviceWithEncryptedKey();
+  const fp = await openDevice();
   assert.equal(await verify.verifyUnlockPassphrase(fp, PASS), 'ok');
   store.lockSession();
 });
@@ -83,12 +91,14 @@ test('C4 every result maps to its OWN line (no fall-through to the wrong-passphr
   assert.equal(line('wrong'), EXPORT_WRONG_LINE);
   assert.equal(line('unreadable'), UNLOCK_LINE);
   assert.equal(line('no-keys'), EXPORT_NO_KEYS_LINE);
-  const all = ['fault', 'wrong', 'unreadable', 'no-keys'].map(line);
-  assert.equal(new Set(all).size, all.length, 'four results, four different lines');
+  assert.equal(line('session-ended'), EXPORT_SESSION_ENDED_LINE);
+  const all = ['fault', 'wrong', 'unreadable', 'no-keys', 'session-ended'].map(line);
+  assert.equal(new Set(all).size, all.length, 'five results, five different lines');
+  assert.ok(!line('session-ended').includes('Incorrect'), 'a session that ended never reads as an incorrect passphrase');
   assert.ok(!line('fault').includes('Incorrect'), 'a fault never reads as an incorrect passphrase');
 });
 
-test('C5 pin: the result type has "fault", and verifyUnlock locks the session BEFORE it classifies, then maps epoch -> unreadable, fault -> fault, everything else -> wrong', () => {
+test('C5 pin: the result type has "fault", and verifyUnlock locks the session BEFORE it classifies a key it could not read; "wrong" comes only from the check itself', () => {
   const v = code('src/components/export/verifyUnlock.ts');
   assert.match(v, /export type UnlockVerifyResult = [^;]*'fault'/);
   const a = v.indexOf('} catch (e) {');
@@ -97,8 +107,8 @@ test('C5 pin: the result type has "fault", and verifyUnlock locks the session BE
   assert.ok(body.indexOf('lockSession()') >= 0 && body.indexOf('lockSession()') < body.indexOf('classifyUnlockFailure('), 'locked first, then classified');
   assert.match(body, /classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(fingerprint\)\)/);
   assert.match(body, /'epoch-unreadable'[\s\S]*'unreadable'/);
-  assert.match(body, /'fault'[\s\S]*'fault'/);
-  assert.match(body, /'wrong'/);
+  assert.match(body, /'no-sealed-record'\) return 'fault'/);
+  assert.doesNotMatch(body, /return 'wrong'/, 'the passphrase passed before the key was read');
 });
 
 test('C6 pin (scope add): ExportAuthGate\'s OUTER catch locks the session BEFORE it reports it locked, so "your session was locked" is true by code and not because every parent happens to reload', () => {

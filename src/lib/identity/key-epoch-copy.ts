@@ -44,6 +44,8 @@ export const UNLOCK_UNREADABLE_RECORD_COPY = "svrnty can't read some of what thi
 
 /** The same for the export confirmation, which re-checks a passphrase on a device that is usually already unlocked; its session is locked by the time this shows. */
 export const EXPORT_UNLOCK_FAULT_COPY = "svrnty couldn't check your passphrase. That doesn't mean it's wrong. Your session was locked, so unlock again to continue.";
+/** The export confirmation when the app was locked, or unlocked again, during the check, or the open session is not this identity's: it claims only the lock and that nothing was exported. */
+export const EXPORT_SESSION_ENDED_COPY = "svrnty locked before anything was exported. Unlock again to continue.";
 
 /**
  * FROZEN (206 B 75e7813ed2a4): what an unlock screen shows when a key row this device holds for the identity does not belong to it
