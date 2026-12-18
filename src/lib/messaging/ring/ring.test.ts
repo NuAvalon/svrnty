@@ -19,7 +19,9 @@ import {
   emptyRingView,
   reduceRingDelta,
   mayRemoveAdmin,
+  promoteEvidence,
   speakSet,
+  VALID_CAP_PER_ISSUER,
 } from './ring-reducer';
 
 // deterministic test identities — 64-hex-shaped, clearly synthetic.
@@ -754,4 +756,133 @@ test('round-4 my-list subtraction: a blocked person is subtracted whoever invite
   assert.ok(speakSet(v).includes(ALICE));
   assert.ok(speakSet(v).includes(BOB));
   assert.ok(!speakSet(v).includes(CAROL));
+});
+
+
+test('round-4 cap attribution: an adopted over-cap parent consumes the namer’s future share', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  let v = reduceAll(emptyRingView(RING), [g], ports(DAVE, EVERYONE));
+  const fill = (by: string, n: number, tag: number) => {
+    for (let i = 0; i < n; i++) {
+      const d = buildRingDelta(
+        { v: 1, ring_id_local: RING, op: 'meta', subject_fp: by, issuer_fp: by, witness: { card_epoch: tag + i, edge: 'mutual' } },
+        [g],
+        sign(by),
+      );
+      v.pool.set(ringDeltaDigestHex(d), d);
+    }
+  };
+  // Genesis already costs Alice one. Fill her to cap-2 and Carol to cap; after Carol's deferred
+  // parent plus Alice's naming child, Alice is exactly full.
+  fill(ALICE, VALID_CAP_PER_ISSUER - 3, 1000);
+  fill(CAROL, VALID_CAP_PER_ISSUER, 3000);
+  v = promoteEvidence(v, ports(DAVE, EVERYONE));
+  assert.equal(v.cost_shares.get(ALICE), VALID_CAP_PER_ISSUER - 2);
+  assert.equal(v.cost_shares.get(CAROL), VALID_CAP_PER_ISSUER);
+
+  const noisy = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'meta', subject_fp: CAROL, issuer_fp: CAROL, witness: { card_epoch: 5999, edge: 'mutual' } },
+    [g],
+    sign(CAROL),
+  );
+  const deferred = reduceRingDelta(v, noisy, ports(DAVE, EVERYONE));
+  assert.equal(deferred.outcome.kind, 'waiting');
+  assert.ok(deferred.view.cap_deferred.has(ringDeltaDigestHex(noisy)));
+
+  const namer = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'kick', subject_fp: CAROL, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [noisy],
+    sign(ALICE),
+  );
+  const rescued = reduceRingDelta(deferred.view, namer, ports(DAVE, EVERYONE)).view;
+  assert.ok(rescued.valid_digests.has(ringDeltaDigestHex(noisy)), 'the named over-cap parent did not activate');
+  assert.equal(rescued.cost_shares.get(ALICE), VALID_CAP_PER_ISSUER);
+
+  const oneMore = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'meta', subject_fp: ALICE, issuer_fp: ALICE, witness: { card_epoch: 9000, edge: 'mutual' } },
+    [g],
+    sign(ALICE),
+  );
+  const after = reduceRingDelta(rescued, oneMore, ports(DAVE, EVERYONE));
+  assert.equal(after.outcome.kind, 'waiting');
+  assert.ok(after.view.cap_deferred.has(ringDeltaDigestHex(oneMore)), 'Alice’s next ordinary change did not defer at her filled share');
+  assert.ok(!after.view.valid_digests.has(ringDeltaDigestHex(oneMore)));
+});
+
+test('round-4 own-ack conflict: two own signed acknowledgements naming different beginnings never resolve by arrival', () => {
+  const genesis = (cardEpoch: number) => buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, witness: { card_epoch: cardEpoch, edge: 'mutual', ring_label: RING_LABEL, ring_random: RING_RANDOM } },
+    [],
+    sign(ALICE),
+  );
+  const g1 = genesis(1);
+  const g2 = genesis(2);
+  const x1 = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [g1],
+    sign(ALICE),
+  );
+  const x2 = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, witness: { card_epoch: 2, edge: 'mutual' } },
+    [g2],
+    sign(ALICE),
+  );
+  const a1 = issue(DAVE, [g1, x1], { op: 'join_ack', invite_digest: ringDeltaDigestHex(x1) });
+  const a2 = issue(DAVE, [g2, x2], { op: 'join_ack', invite_digest: ringDeltaDigestHex(x2) });
+  for (const order of shuffleOrders([g1, x1, a1, g2, x2, a2])) {
+    const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
+    assert.equal(v.effect.genesis_state, 'fork');
+    assert.equal(v.effect.members.size, 0);
+    assert.deepEqual(speakSet(v), []);
+  }
+});
+
+test('round-4 blocked invitations: a blocked or dropped inviter subtracts; the invitee’s admission does not', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const xd = issue(ALICE, [g], { op: 'invite', subject_fp: DAVE });
+  const ad = issue(DAVE, [g, xd], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xd) });
+  const xb = issue(ALICE, [g, xd, ad], { op: 'invite', subject_fp: BOB });
+  const ab = issue(BOB, [g, xd, ad, xb], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xb) });
+  const grantB = issue(ALICE, [g, xd, ad, xb, ab], { op: 'grant_admin', subject_fp: BOB });
+  const xe = issue(BOB, [g, xd, ad, xb, ab, grantB], { op: 'invite', subject_fp: EVE });
+  const ds = [g, xd, ad, xb, ab, grantB, xe];
+  const withContacts = (dropped: string[], blocked: string[] = []) => ({
+    ...ports(DAVE, new Set([...EVERYONE].filter((f) => !dropped.includes(f)))),
+    isBlocked: (f: string) => blocked.includes(f),
+  });
+  const seen = (p: RingReducerPorts) => speakSet(reduceAll(emptyRingView(RING), ds, p));
+  assert.ok(seen(withContacts([])).includes(EVE), 'control: Bob’s invite did not introduce Eve');
+  assert.ok(!seen(withContacts([BOB])).includes(EVE), 'dropping the only inviter did not subtract Eve');
+  assert.ok(!seen(withContacts([], [BOB])).includes(EVE), 'blocking the only inviter did not subtract Eve');
+  assert.ok(seen(withContacts([EVE])).includes(EVE), 'the invitee not being my contact subtracted them — wrong direction');
+  assert.ok(!seen(withContacts([], [EVE])).includes(EVE), 'a blocked person was not subtracted directly');
+});
+
+test('round-4 contact subtraction is monotone: dropping and blocking never add anybody', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const xd = issue(ALICE, [g], { op: 'invite', subject_fp: DAVE });
+  const ad = issue(DAVE, [g, xd], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xd) });
+  const xb = issue(ALICE, [g, xd, ad], { op: 'invite', subject_fp: BOB });
+  const ab = issue(BOB, [g, xd, ad, xb], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xb) });
+  const xc = issue(ALICE, [g, xd, ad, xb, ab], { op: 'invite', subject_fp: CAROL });
+  const ac = issue(CAROL, [g, xd, ad, xb, ab, xc], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xc) });
+  const ds = [g, xd, ad, xb, ab, xc, ac];
+  const people = [ALICE, BOB, CAROL, DAVE, EVE];
+  for (const order of shuffleOrders(ds).slice(0, 4)) {
+    const full = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
+    const baseline = new Set(speakSet(full));
+    // Exhaustive contact subsets x blocked subsets over the fixed witness set: 1,024 local
+    // contact states per order. Validity is contact-independent, so recompute effect only.
+    for (let dropMask = 0; dropMask < (1 << people.length); dropMask++) {
+      const admitted = new Set(people.filter((_, i) => (dropMask & (1 << i)) === 0));
+      for (let blockMask = 0; blockMask < (1 << people.length); blockMask++) {
+        const blocked = new Set(people.filter((_, i) => (blockMask & (1 << i)) !== 0));
+        const p = { ...ports(DAVE, admitted), isBlocked: (f: string) => blocked.has(f) };
+        const narrowed = promoteEvidence(full, p);
+        for (const f of speakSet(narrowed)) {
+          assert.ok(baseline.has(f), `contact subtraction added ${f} (dropMask ${dropMask}, blockMask ${blockMask})`);
+        }
+      }
+    }
+  }
 });

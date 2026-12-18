@@ -93,9 +93,14 @@ export interface RingView {
   valid_digests: Set<string>;
   /** digests held but still missing parents — the waiting set. */
   waiting: Map<string, { delta: RingDeltaV1; missing: string[] }>;
-  /** over-cap arrivals retained inert, bounded per issuer, until somebody else's delta names
-   *  them as a parent — round-4 cap rule (b): once named, they count against the namer. */
+  /** over-cap arrivals, bounded per issuer. They stay inert until somebody else's delta names
+   *  them as a parent — round-4 cap rule (b): once named, they count against the namer. The mark
+   *  remains after activation so the attribution survives later recomputes. */
   cap_deferred: Set<string>;
+  /** deterministic cost attribution for the currently valid set, including adopted deferred
+   *  deltas charged to their namer. Intake uses this, not the issuer field alone, so adoption
+   *  really consumes the namer's future share. */
+  cost_shares: Map<string, number>;
   /** waiting deltas dropped because the shelf was full — reported so the caller can refetch (N4).
    *  Bounded; dropped_count is the total ever reported. */
   dropped: Array<{ digest: string; op: string; issuer_fp: string }>;
@@ -159,6 +164,7 @@ export function emptyRingView(ringIdLocal: string): RingView {
     valid_digests: new Set(),
     waiting: new Map(),
     cap_deferred: new Set(),
+    cost_shares: new Map(),
     dropped: [],
     dropped_count: 0,
     rejected_count: 0,
@@ -328,25 +334,31 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     if (pin && eligible.has(pin.digest) && isGenesisShape(pin)) chosen = pin;
   }
   let ownAckConflict = false;
-  let ownAcks: ScanDelta[] = [];
-  if (!chosen && !pinnedGenesis) {
-    // Round-4 S1b/c: the pin comes only from the owner's OWN SIGNED join_ack. An invite of me is
-    // just an invitation — it neither pins anything nor gives the ring members. For the creator,
-    // their parentless first change is itself that signature. Two own acks leading to different
-    // beginnings are a conflict, never first-arrival-wins; before the signature the speak set is empty.
-    ownAcks = order.filter(
-      (sd) => sd.d.op === 'join_ack' && sd.d.issuer_fp === ports.selfFp && sd.d.subject_fp === ports.selfFp && eligible.has(sd.digest),
-    );
-    const beginnings = new Set<string>();
-    for (const ack of ownAcks) {
-      if (isGenesisShape(ack)) {
-        beginnings.add(ack.digest);
-        continue;
-      }
-      const leadsTo = order.filter((sd) => isGenesisShape(sd) && ack.anc.has(sd.digest));
-      if (leadsTo.length === 1) beginnings.add(leadsTo[0].digest);
-      else if (leadsTo.length > 1) ownAckConflict = true;
+  // Round-4 S1b/c: the pin comes only from the owner's OWN SIGNED join_ack. An invite of me is
+  // just an invitation — it neither pins anything nor gives the ring members. For the creator,
+  // their parentless first change is itself that signature. Two own acks leading to different
+  // beginnings are a conflict, never first-arrival-wins; before the signature the speak set is empty.
+  // This scan must run even after view.genesis_digest has been pinned: the pin may not become a
+  // first-arrival fossil that hides a later conflicting signature by the owner.
+  const ownAcks = order.filter(
+    (sd) => sd.d.op === 'join_ack' && sd.d.issuer_fp === ports.selfFp && sd.d.subject_fp === ports.selfFp && eligible.has(sd.digest),
+  );
+  const beginnings = new Set<string>();
+  for (const ack of ownAcks) {
+    if (isGenesisShape(ack)) {
+      beginnings.add(ack.digest);
+      continue;
     }
+    const leadsTo = order.filter((sd) => isGenesisShape(sd) && ack.anc.has(sd.digest));
+    if (leadsTo.length === 1) beginnings.add(leadsTo[0].digest);
+    else if (leadsTo.length > 1) ownAckConflict = true;
+  }
+  if (pinnedGenesis) {
+    if (beginnings.size > 1 || (beginnings.size === 1 && !beginnings.has(pinnedGenesis))) {
+      ownAckConflict = true;
+      chosen = undefined;
+    }
+  } else if (!chosen) {
     if (beginnings.size === 1) chosen = anc.get([...beginnings][0]);
     if (beginnings.size > 1) ownAckConflict = true;
     // Observer mode: a viewer named by NO invite or ack at all is not being asked to join and
@@ -775,7 +787,13 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
         }
         const intros = finalScan.liveIntroductions.get(fp) ?? [];
         const rems = finalScan.removals.get(fp) ?? [];
-        const liveWays = intros.filter((intro) => !rems.some((r) => removalCovers(anc, r, intro)));
+        // An INVITE is a way in through somebody; the creator's genesis is the ring root.
+        // The invitee's own join_ack is consent evidence for the ring, not an introduction path:
+        // if it counted here, dropping the inviter could never subtract the invitee.
+        const liveWays = intros.filter((intro) => {
+          const sd = anc.get(intro);
+          return (sd?.d.op === 'invite' || sd?.digest === genesis.digest) && !rems.some((r) => removalCovers(anc, r, intro));
+        });
         const visible = liveWays.some((intro) => {
           const sd = anc.get(intro);
           if (!sd) return false;
@@ -922,10 +940,10 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
     if (missing.length > 0) waiting.set(hex, { delta: d, missing });
   }
   const cap_deferred = new Set(
-    [...view.cap_deferred].filter((hex) => poolOut.has(hex) && !valid.has(hex)),
+    [...view.cap_deferred].filter((hex) => poolOut.has(hex)),
   );
   const dropReport = droppedQ4.length > 0 ? reportDropped(view, droppedQ4) : { dropped: view.dropped, dropped_count: view.dropped_count };
-  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, ...dropReport };
+  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, ...dropReport };
 }
 
 export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingReducerPorts): { view: RingView; outcome: ReduceOutcome } {
@@ -972,7 +990,8 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
       if (held.op === 'kick' || held.op === 'leave') issuerValidRemovals++;
     }
     const removalFull = incomingRemoval && issuerValidRemovals >= VALID_CAP_PER_ISSUER;
-    const ordinaryFull = !incomingRemoval && issuerValid >= VALID_CAP_PER_ISSUER;
+    const issuerCostShare = Math.max(issuerValid, view.cost_shares.get(delta.issuer_fp) ?? 0);
+    const ordinaryFull = !incomingRemoval && issuerCostShare >= VALID_CAP_PER_ISSUER;
     if (removalFull) {
       const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
       return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };

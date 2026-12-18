@@ -6,9 +6,9 @@
 Implemented at the round-4 layer while the epoch/state-transition design remains intentionally separate:
 
 - `ring_id_local` is creator-bound: `deriveRingIdLocal(label, creator_fp, random)` is base64 of the first 16 bytes of SHA-256 over the canonical LP preimage; the parentless genesis `join_ack` carries `witness.ring_label` and `witness.ring_random`, and a parentless `join_ack` whose signer does not hash to the id is terminal-invalid. This is a local construction awaiting Flint's byte-level review.
-- Observer reduction no longer pins a genesis. Only the viewer's own signed ack (or creator genesis) can pin; before that signature an invited viewer sees pending/no members. This removes the arrival-order-dependent pin measured in R2-4.
-- Ring state remains contact-independent; contacts and blocking only subtract in the local list. Removed-member tombstones stay in `effect.members` as evidence even when no live way in remains — `speakSet` still excludes them.
-- Cap-deferred deltas activate only through a namer with remaining cost share. Activation ordering is digest order, not arrival order.
+- Observer reduction no longer pins a genesis. Only the viewer's own signed ack (or creator genesis) can pin; before that signature an invited viewer sees pending/no members. A later second own-signature leading to a different beginning is a fork even after the first pin — the pin is not first-arrival-wins.
+- Ring state remains contact-independent; contacts and blocking only subtract in the local list. A live way in is an invite (or the creator's root genesis), never the invitee's own ack; otherwise dropping the inviter could never subtract the invitee. Removed-member tombstones stay in `effect.members` as evidence even when no live way in remains — `speakSet` still excludes them.
+- Cap-deferred deltas activate only through a namer with remaining cost share. Activation ordering is digest order, not arrival order. The deferred mark survives activation and `cost_shares` carries the deterministic attribution forward, so the adopted parent consumes the namer's future ordinary share on later arrivals.
 - The non-monotone void fixed point uses a fail-closed escalation when it retracts a void decision: once the escalation voids an act it stays void, guaranteeing bounded deterministic termination pending the epoch mechanism.
 
 
@@ -31,7 +31,7 @@ Implemented at the round-4 layer while the epoch/state-transition design remains
 
 ## What the tests pin
 
-17/17 green — `npx tsx --test src/lib/messaging/ring/ring.test.ts`. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
+31/31 green — `npx tsx --test src/lib/messaging/ring/ring.test.ts`. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
 
 ## Honestly open
 
