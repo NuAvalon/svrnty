@@ -659,7 +659,12 @@ function recompute(view: RingView, ports: RingReducerPorts): RingView {
       for (const [hex, d] of poolOut) {
         if (valid.has(hex) || poisoned.has(hex)) continue;
         const parentsTerminal = d.parents.some((pp) => poisoned.has(pp));
-        const allParentsValid = d.parents.length > 0 && d.parents.every((pp) => valid.has(pp));
+        // H10: a PARENTLESS delta is terminal-judged intrinsically — vacuously all its parents
+        // are valid — because nothing that arrives later can ever change its epoch or binding.
+        // A parentless wrong-epoch change (or an ack naming an invite it cannot carry) can never
+        // validate and must be dropped+reported, not held forever outside every waiting cap.
+        // The true genesis shape (epoch 0, no invite_digest) passes both checks, untouched.
+        const allParentsValid = d.parents.every((pp) => valid.has(pp));
         const terminalHere = allParentsValid && (!epochFollows(d, poolOut) || !ackBindingHolds(d, poolOut));
         if (parentsTerminal || terminalHere) {
           poisoned.add(hex);
