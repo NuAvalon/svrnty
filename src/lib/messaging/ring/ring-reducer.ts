@@ -347,6 +347,19 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       return intros.some((intro) => !rems.some((r) => removalCovers(anc, r, intro)));
     };
 
+    /** CAUSAL liveness: was fp live at the act's own signing moment? An introduction in the act's
+     *  ancestry, not covered by any removal the act causally follows. A LATER removal must never
+     *  reach back — the same causality lesson as issuer authority (the demotion trap). Concurrent
+     *  removals are the void rule's jurisdiction, not this check's. */
+    const causalLive = (fp: string, sd: ScanDelta): boolean => {
+      const intros = liveIntroductions.get(fp) ?? [];
+      const rems = removals.get(fp) ?? [];
+      return intros.some((intro) => {
+        if (!sd.anc.has(intro) && intro !== sd.digest) return false;
+        return !rems.some((r) => sd.anc.has(r) && removalCovers(anc, r, intro));
+      });
+    };
+
     const recordRemoval = (d: RingDeltaV1, digest: string, by: 'leave' | 'kick') => {
       const existing = members.get(d.subject_fp);
       removals.set(d.subject_fp, [...(removals.get(d.subject_fp) ?? []), digest]);
@@ -384,7 +397,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
         recordRemoval(d, digest, 'leave');
         continue;
       }
-      if (d.op === 'grant_admin' && d.issuer_fp === creator && isLive(creator)) {
+      if (d.op === 'grant_admin' && d.issuer_fp === creator && causalLive(creator, sd)) {
         // S5: for a grant, "live subject" is judged ONLY against removals the grant names, the
         // subject's own leaves, and the creator's own kicks — never another admin's kick.
         // ANCESTRY-BASED, not scan-based (round-3 rebuild): the introduction must sit in the
@@ -425,7 +438,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
         }
         continue;
       }
-      if (d.op === 'revoke_admin' && d.issuer_fp === creator && isLive(creator) && d.subject_fp !== creator) {
+      if (d.op === 'revoke_admin' && d.issuer_fp === creator && causalLive(creator, sd) && d.subject_fp !== creator) {
         // S6: the revoke gets the same issuer-live check the grant has.
         revokesApplied.push(digest);
         demotions.set(d.subject_fp, [...(demotions.get(d.subject_fp) ?? []), digest]);
@@ -463,8 +476,24 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       if (skip(sd)) return;
       if (digest === genesis.digest) return; // applied in pass 1
       if (d.op === 'leave' || d.op === 'grant_admin' || d.op === 'revoke_admin') return; // pass 1
-      const issuerLive = isLive(d.issuer_fp);
-      const issuerPower = d.issuer_fp === creator || standing.has(d.issuer_fp);
+      const issuerLive = causalLive(d.issuer_fp, sd);
+      // ISSUER authority is CAUSAL, not whole-set (the demotion-trap lesson): the act is
+      // authorized when a grant of the issuer sits in the act's OWN causal past — the issuer
+      // demonstrably knew their power when signing — with no covering revoke causally prior.
+      // Whole-set erasure would retroactively kill acts that were legitimate when signed: a
+      // later leave covers the grant, but must not reach back. Post-demotion abuse is the void
+      // rule's job, not the authority check's — the two stay separate (the round-2 correction).
+      const issuerPower =
+        d.issuer_fp === creator ||
+        grantsApplied.some((gd) => {
+          const g = anc.get(gd)!;
+          if (g.d.subject_fp !== d.issuer_fp) return false;
+          if (!sd.anc.has(gd)) return false;
+          return !revokesApplied.some((r) => {
+            const rd = anc.get(r)!;
+            return rd.d.subject_fp === d.issuer_fp && sd.anc.has(r) && removalCovers(anc, r, gd);
+          });
+        });
       switch (d.op) {
         case 'join_ack': {
           const inv = d.witness.invite_digest ? anc.get(d.witness.invite_digest) : undefined;
@@ -672,6 +701,20 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   }
   const digest = ringDeltaDigestHex(delta);
   if (view.pool.has(digest)) return { view, outcome: { kind: 'duplicate', delta } };
+
+  // KEY SOURCE + stranger-holding (round-3, Flint's SEC answer): the 64-hex issuer id is the hash
+  // of the member's public keys, so keys may travel with the ring and nobody can forge an existing
+  // member — but new ids are free to mint, so a stranger's flood is unbounded unless holding is
+  // earned. A change from an issuer who is neither my admitted contact nor myself is held ONLY if
+  // an invite that has effect in my view already introduced that id; otherwise it is reported as
+  // not held (the dropped channel), so it can be fetched again once the introducing invite arrives.
+  if (delta.issuer_fp !== ports.selfFp && !ports.isAdmitted(delta.issuer_fp)) {
+    const introduced = view.effect.members.has(delta.issuer_fp);
+    if (!introduced) {
+      const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
+      return { view: { ...view, dropped: [...view.dropped, entry] }, outcome: { kind: 'dropped', delta, missing: [] } };
+    }
+  }
 
   // cost C: the valid pool is bounded per issuer — over-cap arrivals are dropped and reported,
   // never silently absorbed. Waiting entries are bounded separately by the shelf caps.

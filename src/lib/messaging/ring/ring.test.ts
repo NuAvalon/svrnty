@@ -518,6 +518,8 @@ test('N4: a waiting removal is never crowded out — it evicts a non-removal, re
   );
   let v = emptyRingView(RING);
   // fill the shelf to the total cap with honestly-signed waiters (distinct issuers, each missing a parent).
+  const crowd = new Set(EVERYONE);
+  for (let i = 0; i < 256; i++) crowd.add(fp(0x1000 + i));
   for (let i = 0; i < 256; i++) {
     const issuer = fp(0x1000 + i);
     const w = buildRingDelta(
@@ -525,7 +527,7 @@ test('N4: a waiting removal is never crowded out — it evicts a non-removal, re
       [fakeParent],
       sign(issuer),
     );
-    v = reduceRingDelta(v, w, ports(DAVE, EVERYONE)).view;
+    v = reduceRingDelta(v, w, ports(DAVE, crowd)).view;
   }
   assert.equal(v.waiting.size, 256, `shelf not full: ${v.waiting.size}`);
   // one more non-removal is itself dropped-and-reported.
@@ -534,7 +536,7 @@ test('N4: a waiting removal is never crowded out — it evicts a non-removal, re
     [fakeParent],
     sign(BOB),
   );
-  const r1 = reduceRingDelta(v, extra, ports(DAVE, EVERYONE));
+  const r1 = reduceRingDelta(v, extra, ports(DAVE, crowd));
   assert.equal(r1.outcome.kind, 'dropped', 'non-removal at a full shelf was not dropped');
   assert.ok(r1.view.dropped.some((d) => d.digest === ringDeltaDigestHex(extra)), 'the drop is not reported');
   // a waiting REMOVAL is never crowded out: it evicts a non-removal tenant, reported, and waits.
@@ -543,7 +545,7 @@ test('N4: a waiting removal is never crowded out — it evicts a non-removal, re
     [fakeParent],
     sign(ALICE),
   );
-  const r2 = reduceRingDelta(r1.view, kick, ports(DAVE, EVERYONE));
+  const r2 = reduceRingDelta(r1.view, kick, ports(DAVE, crowd));
   assert.equal(r2.outcome.kind, 'waiting', `removal crowded out: ${r2.outcome.kind}`);
   assert.ok(r2.view.waiting.has(ringDeltaDigestHex(kick)), 'the removal is not waiting');
   assert.equal(r2.view.dropped.length, r1.view.dropped.length + 1, 'the eviction victim is not reported');
@@ -561,4 +563,116 @@ test('the void list surfaces an honest last act the remover had not seen', () =>
     v.effect.voided.some((x) => x.digest === ringDeltaDigestHex(bobLast) && x.op === 'meta'),
     'the honest last act is not surfaced as voided',
   );
+});
+
+// ---------------------------------------------------------------------------
+// round-3 pins beyond Flint's probe files
+// ---------------------------------------------------------------------------
+
+test('stranger-holding: an unadmitted stranger’s change is not held until an effective invite introduces the id', () => {
+  const { g, xb, ab } = ringTraffic();
+  const admitted = new Set([ALICE, BOB, CAROL, DAVE]); // EVE is a stranger
+  // eve floods metas — none are held: no effective invite has introduced her.
+  let v = reduceAll(emptyRingView(RING), [g, xb, ab], ports(DAVE, admitted));
+  const strangerMeta = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'meta', subject_fp: EVE, issuer_fp: EVE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [g],
+    sign(EVE),
+  );
+  const r1 = reduceRingDelta(v, strangerMeta, ports(DAVE, admitted));
+  assert.equal(r1.outcome.kind, 'dropped', 'a stranger’s change was held without an introducing invite');
+  assert.ok(!r1.view.pool.has(ringDeltaDigestHex(strangerMeta)), 'the stranger delta sits in the pool');
+  assert.ok(r1.view.dropped.some((d) => d.digest === ringDeltaDigestHex(strangerMeta)), 'the not-held report is missing');
+  // once an effective-for-me invite introduces her, the SAME delta becomes holdable on redelivery.
+  const xe = issue(ALICE, [g, xb, ab], { op: 'invite', subject_fp: EVE });
+  v = reduceAll(r1.view, [xe], ports(DAVE, admitted));
+  assert.ok(v.effect.members.has(EVE), 'the invite did not introduce eve');
+  const r2 = reduceRingDelta(v, strangerMeta, ports(DAVE, admitted));
+  assert.ok(r2.view.pool.has(ringDeltaDigestHex(strangerMeta)), 'redelivery after introduction is still refused');
+});
+
+test('a thousand made-up ids from invites-without-effect are never held', () => {
+  const { g, xb, ab } = ringTraffic();
+  // bob is a contact but his invites have no effect (he is no admin) — the ids they name stay strangers.
+  const admitted = new Set([ALICE, BOB, CAROL, DAVE]);
+  let v = reduceAll(emptyRingView(RING), [g, xb, ab], ports(DAVE, admitted));
+  let held = 0;
+  for (let i = 0; i < 200; i++) {
+    const fake = fp(0x500 + i);
+    const meta = buildRingDelta(
+      { v: 1, ring_id_local: RING, op: 'meta', subject_fp: fake, issuer_fp: fake, witness: { card_epoch: 1, edge: 'mutual' } },
+      [g],
+      sign(fake),
+    );
+    const r = reduceRingDelta(v, meta, ports(DAVE, admitted));
+    v = r.view;
+    if (v.pool.has(ringDeltaDigestHex(meta))) held++;
+  }
+  assert.equal(held, 0, 'made-up ids were held');
+});
+
+test('an invite naming parents from two geneses has no effect — the foreign taint poisons the merge', () => {
+  const { g, xb, ab } = ringTraffic();
+  // a forged parallel genesis.
+  const forged = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'join_ack', subject_fp: EVE, issuer_fp: EVE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [],
+    sign(EVE),
+  );
+  // alice honestly invites dave — but the invite is poisoned with a parent from the forged chain.
+  const merged = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [ab, forged],
+    sign(ALICE),
+  );
+  const v = reduceAll(emptyRingView(RING), [g, xb, ab, forged, merged], ports(DAVE, EVERYONE));
+  assert.ok(!speakSet(v).includes(DAVE), 'the two-genesis merge invite had effect');
+});
+
+test('the demotion trap: an act named by the demotion stays valid against a later leave that omits it', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const xm = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
+  const am = issue(BOB, [g, xm], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xm) });
+  const xc = issue(ALICE, [g, xm, am], { op: 'invite', subject_fp: CAROL });
+  const ac = issue(CAROL, [g, xm, am, xc], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xc) });
+  const grantM = issue(ALICE, [g, xm, am, xc, ac], { op: 'grant_admin', subject_fp: BOB });
+  // M kicks CAROL — an honest act the creator later names in the demotion.
+  const kickC = issue(BOB, [g, xm, am, xc, ac, grantM], { op: 'kick', subject_fp: CAROL });
+  // the demotion names the kick (references it).
+  const demote = issue(ALICE, [g, xm, am, xc, ac, grantM, kickC], { op: 'revoke_admin', subject_fp: BOB });
+  // M's trap: a leave that omits the kick — if it voided the kick, carol would return.
+  const trapLeave = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'leave', subject_fp: BOB, issuer_fp: BOB, witness: { card_epoch: 1, edge: 'mutual' } },
+    [grantM], // causally after the grant — but sparsely omits the kick and the demotion
+    sign(BOB),
+  );
+  for (const order of shuffleOrders([g, xm, am, xc, ac, grantM, kickC, demote, trapLeave]).slice(0, 16)) {
+    const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
+    assert.ok(!speakSet(v).includes(CAROL), 'the demotion trap resurrected carol');
+  }
+});
+
+test('the S3+S5 meeting case: grant wins in both delivery orders, the kick is reported no-effect', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const xm = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
+  const am = issue(BOB, [g, xm], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xm) });
+  const xn = issue(ALICE, [g, xm, am], { op: 'invite', subject_fp: CAROL });
+  const an = issue(CAROL, [g, xm, am, xn], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xn) });
+  const grantM = issue(ALICE, [g, xm, am, xn, an], { op: 'grant_admin', subject_fp: BOB });
+  // concurrent: M kicks CAROL while the creator grants CAROL admin — neither references the other.
+  const kickN = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'kick', subject_fp: CAROL, issuer_fp: BOB, witness: { card_epoch: 1, edge: 'mutual' } },
+    [am],
+    sign(BOB),
+  );
+  const grantN = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'grant_admin', subject_fp: CAROL, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual' } },
+    [an, grantM],
+    sign(ALICE),
+  );
+  for (const order of shuffleOrders([g, xm, am, xn, an, grantM, kickN, grantN]).slice(0, 16)) {
+    const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
+    assert.ok(speakSet(v).includes(CAROL), 'the grant did not win the meeting case');
+    assert.ok(!v.effect.effective.has(ringDeltaDigestHex(kickN)), 'the kick was not reported as no-effect');
+  }
 });
