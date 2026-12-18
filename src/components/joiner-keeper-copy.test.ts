@@ -99,7 +99,12 @@ const NAME_TABLE: Array<[string, unknown, string | null]> = [
   ['an emoji at code point 80 is kept whole', 'a'.repeat(79) + '\u{1F600}' + 'b', 'a'.repeat(79) + '\u{1F600}'],
   ['an emoji at code point 81 is dropped whole, never split', 'a'.repeat(80) + '\u{1F600}', 'a'.repeat(80)],
   ['a name that is a sentence', 'Alice. The app has checked who sent it', 'Alice. The app has checked who sent it'],
-  ['U+200D joins emoji and is not "blank"', '\u200d', '\u200d'],
+  ['row 412: U+200D alone is blank', '\u200d', null],
+  ['row 412: a joined emoji is not blank', '\u{1F468}\u200d\u{1F469}', '\u{1F468}\u200d\u{1F469}'],
+  ['row 412: a heart with U+FE0F is not blank', '\u2764\ufe0f', '\u2764\ufe0f'],
+  ['row 412: braille blank alone is blank', '\u2800', null],
+  ['row 412: braille blank INSIDE a name stays', 'a\u2800b', 'a\u2800b'],
+  ['row 412: hangul fillers, combining grapheme joiner, variation selector and braille blank only', '\u3164\u115f\uffa0\u034f\ufe0f\u2800', null],
   ['empty', '', null],
   ['spaces only', '   ', null],
   ['tabs and breaks only', '\n\t \r', null],
@@ -200,9 +205,9 @@ test('KC8 THE OLD PHRASES ARE GONE from every source and spec (the keeper side s
 });
 
 // ── row 409: the look-alike quotes ────────────────────────────────────────────────────────────────────────────
-const FOLD_SET = ['"', '\u201c', '\u201d', '\uff02', '\u2033', '\u02ba', '\u201e', '\u201f', '\u2036', '\u301d', '\u301e', '\u301f', '\u275d', '\u275e', '\u02ee'];
-const APOSTROPHES = ["'", '\u2018', '\u2019', '\u02bc', '\u2032', '\uff07'];
-const NOT_FOLDED = ['\u02dd', '\u3003', '\u00ab', '\u00bb'];
+const FOLD_SET = ['"', '\u201c', '\u201d', '\uff02', '\u2033', '\u2034', '\u02ba', '\u201e', '\u201f', '\u2036', '\u2057', '\u301d', '\u301e', '\u301f', '\u275d', '\u275e', '\u02ee'];
+const APOSTROPHES = ["'", '\u2018', '\u2019', '\u201b', '\u02bc', '\u2032', '\uff07'];
+const NOT_FOLDED = ['\u02dd', '\u3003', '\u00ab', '\u00bb', '\u05f4', '\u00b4', '\u0060', '\u02b9'];
 
 test('KC9 ROW 409: each double quote and look-alike folds to ONE apostrophe; the marks with their own use in names, and a lone apostrophe, stay as typed', () => {
   for (const c of FOLD_SET) assert.equal(visible(linkName(`Ada${c}x`)), "Ada'x", `U+${c.codePointAt(0)!.toString(16).toUpperCase()} folds`);
@@ -220,11 +225,57 @@ test('KC10 ROW 409 THE RUN RULE: after the fold, two or more apostrophe-like cha
   }
 });
 
-test('KC11 ROW 409 THE ORDER: cleaning, then the fold, then the run rule, then the 80 cap; and a name of only folded characters is a name, not blank', () => {
+test('KC11 ROWS 409 + 411 THE ORDER: cleaning, then the fold, then the run rule, then the 80 cap; and a name of only folded characters is a name, not blank', () => {
   assert.equal(visible(linkName('a'.repeat(78) + '\u2033\u2033' + 'xy')), 'a'.repeat(78) + "'x", 'the cap comes LAST: the run shrinks first, so the 80 are not used up by it');
   assert.equal(visible(linkName('Ada\u2033\u200e\u2033x')), "Ada'x", 'controls and bidi marks are cleaned FIRST, so the quotes they separated are now a run');
   assert.equal(visible(linkName('Ada\u2033\u0000\u2033x')), "Ada' 'x", 'a control becomes a space, which separates them: not a run');
-  assert.equal(visible(linkName('Ada\u2033\u200b\u2033x')), "Ada'\u200b'x", 'an invisible mark is not removed from the shown name (only from the blank test), so it separates them too');
+  assert.equal(visible(linkName('Ada\u2033\u200b\u2033x')), "Ada'x", 'row 411: an invisible mark between two quotes does not separate them, so they are a run');
   for (const c of [...FOLD_SET, '\u2033\u2033']) assert.equal(visible(linkName(c)), "'", 'only folded characters: still a name');
   assert.ok(linkName('\u2033') !== null && linkName('""') !== null);
+});
+
+
+test('KC12 ROWS 411 + 413 THE RUN RULE ACROSS INVISIBLE MARKS: two apostrophe-likes with ANY default-ignorable code point between them become ONE apostrophe; only the BOM (white space in JavaScript) leaves a visible space', () => {
+  const DI: string[] = [];
+  for (let cp = 0; cp <= 0x10ffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const c = String.fromCodePoint(cp);
+    if (/\p{Default_Ignorable_Code_Point}/u.test(c)) DI.push(c);
+  }
+  assert.ok(DI.length >= 4000, 'the whole property is read, not a hand list');
+  assert.deepEqual(DI.filter((c) => /\s/u.test(c)), ['\ufeff'], 'the BOM is the only white-space member of the property');
+  const PAIRS: Array<[string, string]> = [["'", "'"], ['\u2033', '\u2033'], ['\u201b', '\u2019']];
+  for (const c of DI) {
+    const hex = `U+${c.codePointAt(0)!.toString(16).toUpperCase()}`;
+    // The BOM is white space: it becomes a visible space and the two quotes are then NOT a run, so each stays as the fold leaves it (a double-quote look-alike -> ', a lone apostrophe-like as typed).
+    const shown = (q: string): string => (FOLD_SET.includes(q) ? "'" : q);
+    for (const [a, b] of PAIRS) {
+      const want = c === '\ufeff' ? `Ada${shown(a)} ${shown(b)}x` : "Ada'x";
+      assert.equal(visible(linkName(`Ada${a}${c}${b}x`)), want, `${hex} between U+${a.codePointAt(0)!.toString(16)} and U+${b.codePointAt(0)!.toString(16)}`);
+    }
+  }
+  assert.equal(visible(linkName("Ada'\u200d\ufe0f'x")), "Ada'x", 'the pair U+200D U+FE0F between two quotes');
+  assert.equal(visible(linkName("Ada'\u200b\u2060\u200c'x")), "Ada'x", 'several invisible marks in a row');
+  assert.equal(visible(linkName('\u201b\u201b')), "'", 'row 413: a doubled U+201B is one apostrophe');
+  for (const [input, want] of [
+    ['A\u200bB', 'A\u200bB'],
+    ["Ada'\u200bx", "Ada'\u200bx"],
+    ["O'Brien", "O'Brien"],
+    ["Ada' 'x", "Ada' 'x"],
+    ['O\u2019Brien', 'O\u2019Brien'],
+    ['\u{1F468}\u200d\u{1F469}', '\u{1F468}\u200d\u{1F469}'],
+    ['\u2764\ufe0f', '\u2764\ufe0f'],
+  ] as const) assert.equal(visible(linkName(input)), want, `stays as typed: ${JSON.stringify(input)}`);
+});
+
+test('KC13 ROW 412 THE BLANK TEST: a name of only default-ignorable code points, braille blank and white space is no name; one readable character anywhere makes it a name', () => {
+  for (let cp = 0; cp <= 0x10ffff; cp++) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const c = String.fromCodePoint(cp);
+    if (/\p{Default_Ignorable_Code_Point}/u.test(c)) assert.equal(linkName(c), null, `U+${cp.toString(16).toUpperCase()} alone`);
+  }
+  assert.equal(linkName('\u2800'), null);
+  assert.equal(linkName(' \u2800 \u200b \ufeff '), null);
+  assert.equal(visible(linkName('\u2800Aa\u2800')), '\u2800Aa\u2800', 'a readable character keeps the invisible ones around it, as typed');
+  assert.equal(visible(linkName('\u3164x')), '\u3164x');
 });

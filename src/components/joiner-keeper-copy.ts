@@ -20,19 +20,21 @@ export const PRE_FROM = "It says it's from {name}. The app hasn't checked who se
 export const PRE_FROM_NO_NAME = "It doesn't name its sender. The app hasn't checked who sent it.";
 export const PRE_BODY = "It was decrypted on your device. The server only holds the encrypted copy.";
 
-// Zero-width and soft-hyphen characters that leave nothing to read (row 396's set; U+200D stays, it joins emoji).
-const NAME_INVISIBLE = /[\u00AD\u200B\u2060\uFEFF]/gu;
+// Row 412: what leaves nothing to read. A name is blank when nothing is left after removing the default-ignorable code points (U+200D and U+FE0F among them), U+2800 (braille blank,
+// not default-ignorable) and whitespace. Joined emoji and a braille name with U+2800 INSIDE it keep their readable part, so they are not blank.
+const NAME_BLANK = /[\p{Default_Ignorable_Code_Point}\u2800\s]/gu;
 // Bidi embedding/override/isolate controls and the directional marks (the set a warning's name drops).
 const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
-// Row 409: every double quote and its look-alikes becomes one ASCII apostrophe, so a name can't look as if it closed the quotes it sits in.
-const QUOTE_LIKE = /["\u201C\u201D\uFF02\u2033\u02BA\u201E\u201F\u2036\u301D\u301E\u301F\u275D\u275E\u02EE]/gu;
+// Rows 409 + 413: every double quote and its look-alikes (U+2034 and U+2057 too; U+05F4, U+00B4, U+0060 and U+02B9 stay as typed) becomes one ASCII apostrophe, so a name can't look as if it closed the quotes it sits in.
+const QUOTE_LIKE = /["\u201C\u201D\uFF02\u2033\u2034\u02BA\u201E\u201F\u2036\u2057\u301D\u301E\u301F\u275D\u275E\u02EE]/gu;
 // ...and the fold must not make its own look-alike: two or more apostrophe-like characters in a row read as a closing double quote, so a run becomes ONE apostrophe. A single one stays as typed.
-const APOSTROPHE_RUN = /['\u2018\u2019\u02BC\u2032\uFF07]{2,}/gu;
+// Rows 411 + 413: invisible marks (any default-ignorable code point) between two of them do not break the run; it acts only BETWEEN two apostrophe-likes, so emoji with U+200D and A U+200B B stay.
+const APOSTROPHE_RUN = /['\u2018\u2019\u201B\u02BC\u2032\uFF07](?:\p{Default_Ignorable_Code_Point}*['\u2018\u2019\u201B\u02BC\u2032\uFF07])+/gu;
 const NAME_MAX = 80;
 const FSI = '\u2068';
 const PDI = '\u2069';
 
-// Rows 396 + 409, in this order: controls out, whitespace folded, quotes folded, runs of apostrophes made one, then the cap (at most 80 code points).
+// Rows 396 + 409 + 411 + 413, in this order: controls out, whitespace folded, quotes folded, runs of apostrophes made one, then the cap (at most 80 code points).
 // The cap comes LAST so that what the fold and the run rule remove does not use up the 80.
 function cleanedName(raw: string): string {
   const cleaned = raw.replace(/\p{Cc}/gu, ' ').replace(BIDI_CONTROLS, '').replace(/\s+/gu, ' ').trim();
@@ -40,14 +42,14 @@ function cleanedName(raw: string): string {
 }
 
 /**
- * The name a link gives, cleaned by the rule of rows 396 + 409 (the rule a name in a warning follows; the shared name cleaning takes this over when it lands and must pass the same table),
+ * The name a link gives, cleaned by the rule of rows 396 + 409 + 411 + 412 + 413 (the rule a name in a warning follows; the shared name cleaning takes this over when it lands and must pass the same table),
  * isolated, and put inside ASCII quotes. null when the link gives no usable name: not text, or nothing readable left. Card text is allowed here, unlike in a security warning: these
  * sentences only say what the LINK says.
  */
 export function linkName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const inner = cleanedName(raw);
-  if (inner.replace(NAME_INVISIBLE, '').replace(/\s+/gu, '') === '') return null;
+  if (inner.replace(NAME_BLANK, '') === '') return null;
   return `"${FSI}${inner}${PDI}"`;
 }
 
