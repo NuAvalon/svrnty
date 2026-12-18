@@ -80,7 +80,7 @@ export const JOIN_ADDED_NOT_SENT = "Added to your Gate, but nothing was sent: th
 export async function keyForDeposit(
   owner: string,
   deps: Pick<KeyGateDeps, 'loadKey'>,
-): Promise<{ stop: null; key: { privateKey: string; passphrase: string } } | { stop: 'no-key' | 'not-delivered' }> {
+): Promise<{ stop: null; key: { privateKey: string; passphrase: string } } | { stop: 'no-key' } | { stop: 'not-delivered' }> {
   try {
     const key = await deps.loadKey(owner);
     return key === null || key === undefined ? { stop: 'no-key' } : { stop: null, key };
