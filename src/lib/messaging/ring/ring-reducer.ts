@@ -46,7 +46,10 @@ import {
 export const WAITING_CAP_PER_ISSUER = 64;
 export const WAITING_CAP_TOTAL = 256;
 /** Cost C first bound: valid deltas per issuer are capped, so one contact cannot push unlimited
- *  recompute cost. Incremental ancestry is the real answer; this holds the phone line until then. */
+ *  recompute cost. Incremental ancestry is the real answer; this holds the phone line until then.
+ *  NAMED LIMIT: the order-independence claim is below this resource cap. Exactly at the cap,
+ *  which of a flooding issuer's ordinary changes occupy the share can depend on arrival order;
+ *  the divergence is bounded to that issuer's own changes and never lets them exceed the cap. */
 export const VALID_CAP_PER_ISSUER = 1024;
 /** Inert over-cap retention is bounded separately; validity cost remains capped by attribution. */
 export const CAP_DEFERRED_PER_ISSUER = 64;
