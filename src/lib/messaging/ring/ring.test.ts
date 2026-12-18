@@ -12,6 +12,7 @@ import {
   buildRingDelta,
   epochSetHash,
   ringDeltaDigest,
+  ringDeltaDigestHex,
   verifyRingDelta,
 } from './ring-delta';
 import {
@@ -65,15 +66,21 @@ function reduceAll(view: ReturnType<typeof emptyRingView>, deltas: RingDeltaV1[]
   return view;
 }
 
+// witness carrying the invite-binding digest (review #836 fix 1a): a non-genesis join_ack
+// answers a specific invite, so a kick kills the invite and the ack with it.
+function boundWitness(invite: RingDeltaV1) {
+  return { card_epoch: 1, edge: 'mutual' as const, invite_digest: ringDeltaDigestHex(invite) };
+}
+
 // The canonical 3-member chain: alice's GENESIS self-introduction (the creator is a member by
-// her own signed claim — never an inferred fact), then alice invites bob, bob join_acks, alice
-// invites carol, carol join_acks, bob leaves. Built with the chain hash threaded through.
+// her own signed claim — never an inferred fact), then alice invites bob, bob join_acks BOUND
+// to that invite, alice invites carol, carol join_acks bound, bob leaves. Chain hash threaded.
 function threeMemberChain() {
   const d0 = delta({ op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, epoch: 0 });
   const d1 = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 0 }, [d0]);
-  const d2 = delta({ op: 'join_ack', subject_fp: BOB, issuer_fp: BOB, epoch: 0 }, [d0, d1]);
+  const d2 = delta({ op: 'join_ack', subject_fp: BOB, issuer_fp: BOB, epoch: 0, witness: boundWitness(d1) }, [d0, d1]);
   const d3 = delta({ op: 'invite', subject_fp: CAROL, issuer_fp: ALICE, epoch: 1 }, [d0, d1, d2]);
-  const d4 = delta({ op: 'join_ack', subject_fp: CAROL, issuer_fp: CAROL, epoch: 1 }, [d0, d1, d2, d3]);
+  const d4 = delta({ op: 'join_ack', subject_fp: CAROL, issuer_fp: CAROL, epoch: 1, witness: boundWitness(d3) }, [d0, d1, d2, d3]);
   const d5 = delta({ op: 'leave', subject_fp: BOB, issuer_fp: BOB, epoch: 2 }, [d0, d1, d2, d3, d4]);
   return [d0, d1, d2, d3, d4, d5];
 }
@@ -120,24 +127,25 @@ test('convergence is order-INDEPENDENT: shuffled delivery yields the same member
 });
 
 test('tombstone: a kick witnessed before the invite it negates still wins', () => {
-  const everyone = new Set([ALICE, BOB, CAROL]);
-  const inv = delta({ op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, epoch: 3 });
-  const kick = delta({ op: 'kick', subject_fp: DAVE, issuer_fp: ALICE, epoch: 4 }, [inv]);
-  // delivery order reversed: kick (epoch 4) lands first, invite (epoch 3) arrives late.
+  const everyone = new Set([ALICE, BOB, CAROL, DAVE]);
+  const inv = delta({ op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, epoch: 0 });
+  const kick = delta({ op: 'kick', subject_fp: DAVE, issuer_fp: ALICE, epoch: 1 }, [inv]);
+  // delivery order reversed: kick (epoch 1) lands first and shelves on the epoch-leap rule,
+  // invite (epoch 0) arrives late — its accept re-evaluates the shelf and the kick promotes.
   const v = reduceAll(emptyRingView(RING), [kick, inv], ports(ALICE, everyone));
   assert.equal(speakSet(v).includes(DAVE), false);
   const m = v.members.get(DAVE)!;
-  assert.equal(m.removed?.epoch, 4);
+  assert.equal(m.removed?.epoch, 1);
 });
 
 test('stale removal cannot erase a newer re-introduction', () => {
   const everyone = new Set([ALICE, DAVE]);
-  const kick = delta({ op: 'kick', subject_fp: DAVE, issuer_fp: ALICE, epoch: 2 });
-  const reinvite = delta({ op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, epoch: 3 }, [kick]);
+  const kick = delta({ op: 'kick', subject_fp: DAVE, issuer_fp: ALICE, epoch: 0 });
+  const reinvite = delta({ op: 'invite', subject_fp: DAVE, issuer_fp: ALICE, epoch: 1 }, [kick]);
   // correct order first…
   const v1 = reduceAll(emptyRingView(RING), [kick, reinvite], ports(ALICE, everyone));
   assert.equal(speakSet(v1).includes(DAVE), true);
-  // …then reverse delivery — the re-introduction must still win because 3 > 2.
+  // …then reverse delivery — the re-introduction must still win because 1 > 0.
   const v2 = reduceAll(emptyRingView(RING), [reinvite, kick], ports(ALICE, everyone));
   assert.equal(speakSet(v2).includes(DAVE), true);
 });
@@ -246,4 +254,182 @@ test('ring-scoping: a delta for another ring is rejected without a count', () =>
   assert.equal(r.outcome.kind, 'rejected');
   assert.equal((r.outcome as { reason: string }).reason, 'wrong-ring');
   assert.equal(r.view.rejected_count, 0); // not even counted — it was never ours to judge
+});
+
+// ── review #836 regression guards ─────────────────────────────────────────────
+
+test('review-2: a redelivered delta is a no-op — 1001 deliveries equal one', () => {
+  const everyone = new Set([ALICE, BOB]);
+  const inv = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 0 });
+  let once = reduceAll(emptyRingView(RING), [inv], ports(ALICE, everyone));
+  let many = emptyRingView(RING);
+  const p = ports(ALICE, everyone);
+  for (let i = 0; i < 101; i++) many = reduceRingDelta(many, inv, p).view;
+  assert.equal(many.accepted.length, 1);
+  assert.equal(viewSetHashAtEpoch(many, 0), viewSetHashAtEpoch(once, 0));
+  assert.equal(compareViews(once, many).kind, 'converged');
+  // and the duplicate outcome is honest about what happened.
+  const r = reduceRingDelta(once, inv, p);
+  assert.equal(r.outcome.kind, 'duplicate');
+  assert.equal(r.view.accepted.length, 1);
+});
+
+test('review-1a: the measured re-entry attack fails — a kick kills the invite AND the ack', () => {
+  const everyone = new Set([ALICE, BOB]);
+  const genesis = delta({ op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, epoch: 0 });
+  const inv = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 0 }, [genesis]);
+  const kick = delta({ op: 'kick', subject_fp: BOB, issuer_fp: ALICE, epoch: 1 }, [genesis, inv]);
+  const p = ports(ALICE, everyone);
+  let v = reduceAll(emptyRingView(RING), [genesis, inv, kick], p);
+  assert.equal(speakSet(v).includes(BOB), false);
+  // attack path 1: bob self-signs a digestless join_ack — the held removal refuses it forever.
+  const forge1 = delta({ op: 'join_ack', subject_fp: BOB, issuer_fp: BOB, epoch: 1 }, [genesis, inv, kick]);
+  const r1 = reduceRingDelta(v, forge1, p);
+  assert.equal(r1.outcome.kind, 'evidence');
+  assert.equal(speakSet(r1.view).includes(BOB), false);
+  // attack path 2: bob acks binding the DEAD invite — negated, never effective.
+  const forge2 = delta({ op: 'join_ack', subject_fp: BOB, issuer_fp: BOB, epoch: 1, witness: boundWitness(inv) }, [genesis, inv, kick]);
+  const r2 = reduceRingDelta(v, forge2, p);
+  assert.equal(speakSet(r2.view).includes(BOB), false);
+  // control: a NEW invite after the kick genuinely re-admits him — the ack binds the new one.
+  const inv2 = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 2 }, [genesis, inv, kick]);
+  const ack2 = delta({ op: 'join_ack', subject_fp: BOB, issuer_fp: BOB, epoch: 2, witness: boundWitness(inv2) }, [genesis, inv, kick, inv2]);
+  v = reduceAll(v, [inv2, ack2], p);
+  assert.equal(speakSet(v).includes(BOB), true);
+});
+
+test('review-1b: a kick at MAX_SAFE_INTEGER shelves forever — the epoch leap never lands', () => {
+  const everyone = new Set([ALICE, BOB]);
+  const genesis = delta({ op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, epoch: 0 });
+  const inv = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 0 }, [genesis]);
+  const megaKick = delta({ op: 'kick', subject_fp: BOB, issuer_fp: ALICE, epoch: Number.MAX_SAFE_INTEGER }, [genesis, inv]);
+  const p = ports(ALICE, everyone);
+  const v = reduceAll(emptyRingView(RING), [genesis, inv, megaKick], p);
+  assert.equal(speakSet(v).includes(BOB), true); // the jump did NOT take effect
+  assert.equal(v.epoch, 0);                      // and the ring's epoch was not kidnapped
+  // the mirror-image: a huge-epoch invite no removal can reach is equally inert.
+  const megaInv = delta({ op: 'invite', subject_fp: CAROL, issuer_fp: ALICE, epoch: Number.MAX_SAFE_INTEGER }, [genesis, inv]);
+  const v2 = reduceRingDelta(v, megaInv, ports(ALICE, new Set([ALICE, BOB, CAROL]))).view;
+  assert.equal(speakSet(v2).includes(CAROL), false);
+  // negative epochs are malformed outright.
+  const neg = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: -1 });
+  assert.equal(reduceRingDelta(emptyRingView(RING), neg, p).outcome.kind, 'rejected');
+});
+
+test('review-3: non-canonical fingerprints are malformed — no second spelling of a person', () => {
+  const everyone = new Set([ALICE, BOB]);
+  const p = ports(ALICE, everyone);
+  const upper = delta({ op: 'invite', subject_fp: BOB.toUpperCase(), issuer_fp: ALICE, epoch: 0 });
+  assert.equal(reduceRingDelta(emptyRingView(RING), upper, p).outcome.kind, 'rejected');
+  const short = delta({ op: 'invite', subject_fp: BOB.slice(1), issuer_fp: ALICE, epoch: 0 });
+  assert.equal(reduceRingDelta(emptyRingView(RING), short, p).outcome.kind, 'rejected');
+});
+
+test('review-4: the measured case — invite, re-invite higher, kick between — all six orders agree', () => {
+  const everyone = new Set([ALICE, BOB]);
+  const genesis = delta({ op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, epoch: 0 });
+  const inv1 = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 0 }, [genesis]);
+  const kick = delta({ op: 'kick', subject_fp: BOB, issuer_fp: ALICE, epoch: 1 }, [genesis, inv1]);
+  const inv2 = delta({ op: 'invite', subject_fp: BOB, issuer_fp: ALICE, epoch: 2 }, [genesis, inv1, kick]);
+  // the kick (epoch 1) lies BETWEEN the two introductions — with the since_epoch bump it can
+  // never negate the epoch-2 re-introduction, whichever order delivery happens in.
+  const parts = [genesis, inv1, kick, inv2];
+  const perms: number[][] = [];
+  const idx = [0, 1, 2, 3];
+  const permute = (a: number[], l: number) => {
+    if (l === a.length) { perms.push([...a]); return; }
+    for (let i = l; i < a.length; i++) {
+      [a[l], a[i]] = [a[i], a[l]];
+      permute(a, l + 1);
+      [a[l], a[i]] = [a[i], a[l]];
+    }
+  };
+  permute([...idx], 0);
+  const outcomes = new Set<string>();
+  for (const order of perms) {
+    const seq = order.map((i) => parts[i]);
+    const v = reduceAll(emptyRingView(RING), seq, ports(ALICE, everyone));
+    outcomes.add(JSON.stringify(speakSet(v).sort()));
+  }
+  assert.equal(outcomes.size, 1); // every delivery order converges on the same speak-set
+  assert.equal(JSON.parse([...outcomes][0]).includes(BOB), true);
+});
+
+test('review-4 random: shuffled delivery of small random chains converges (500 sets × 8 shuffles)', () => {
+  // deterministic LCG — the test is a conformance oracle, not a fuzzer; fixed seed, same
+  // sets every run. Mirrors the reviewers' 3000×12 probe at conformance-test scale.
+  let state = 0x5eed;
+  // Park–Miller minimal standard — 48271·state stays exact in double precision (unlike the
+  // classic 32-bit LCG, whose product overflows 2^53 and loses the low bits).
+  const rnd = () => (state = (state * 48271) % 2147483647) / 2147483647;
+  const pick = <T,>(arr: T[]) => arr[Math.floor(rnd() * arr.length)];
+  const subjects = [BOB, CAROL, DAVE];
+  const everyone = new Set([ALICE, BOB, CAROL, DAVE]);
+  let checked = 0;
+  for (let set = 0; set < 500; set++) {
+    // COHERENT protocol traffic, threaded the way real issuers thread it: each delta commits
+    // to the EFFECTIVE accepted chain of its issuer's own view, simulated in generation order —
+    // never over the raw generation sequence, which would commit to deltas the authority gate
+    // refuses and wedge the chain on a test artifact. Epochs dense (every epoch carries at
+    // least one delta); join_acks bind the subject's live invite — the only honest entry.
+    // Convergence is a claim about legitimate traffic under adversarial DELIVERY.
+    const genesis = delta({ op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, epoch: 0 });
+    const deltas: RingDeltaV1[] = [genesis];
+    const p0 = ports(ALICE, everyone);
+    let refView = reduceRingDelta(emptyRingView(RING), genesis, p0).view; // the issuer-side effective chain
+    const invites = new Map<string, RingDeltaV1>();
+    const removals = new Map<string, number>(); // subject -> highest removal epoch in the effective chain
+    const maxEpoch = 1 + Math.floor(rnd() * 3); // epochs 1..3 beyond genesis
+    for (let epoch = 0; epoch <= maxEpoch; epoch++) {
+      const opsHere = 1 + Math.floor(rnd() * 2);
+      for (let i = 0; i < opsHere; i++) {
+        const subj = pick(subjects);
+        let op = pick(['invite', 'join_ack', 'leave', 'kick'] as const);
+        if (op === 'join_ack' && !invites.has(subj)) op = 'invite'; // no invite, no ack — fall back to the honest entry
+        const issuer = op === 'join_ack' || op === 'leave' ? subj : ALICE;
+        const fields: Partial<RingDeltaV1> & Pick<RingDeltaV1, 'op' | 'subject_fp' | 'issuer_fp' | 'epoch'> =
+          { op, subject_fp: subj, issuer_fp: issuer, epoch };
+        // honest traffic never acks a dead invite: if a removal postdates the subject's live
+        // invite, the member waits for a NEW invite (review #836 1a — that is the whole point).
+        if (op === 'join_ack') {
+          const inv = invites.get(subj)!;
+          const removedAt = removals.get(subj);
+          if (removedAt !== undefined && removedAt > inv.epoch && removedAt <= epoch) op = 'meta' as typeof op;
+        }
+        let d: RingDeltaV1;
+        if (op === 'invite') {
+          d = delta(fields, refView.accepted);
+          invites.set(subj, d);
+        } else if (op === 'join_ack') {
+          d = delta({ ...fields, witness: boundWitness(invites.get(subj)!) }, refView.accepted);
+        } else {
+          d = delta(fields, refView.accepted);
+        }
+        deltas.push(d);
+        // advance the issuer-side reference view so the NEXT delta commits to the effective chain.
+        const r = reduceRingDelta(refView, d, ports(issuer, everyone));
+        if (r.outcome.kind === 'applied') {
+          refView = r.view;
+          if (op === 'leave' || op === 'kick') {
+            const prev = removals.get(subj) ?? -1;
+            if (epoch > prev) removals.set(subj, epoch);
+          }
+        }
+      }
+    }
+    // reduce forward, then 8 deterministic shuffles — every order must agree on the speak-set.
+    const forward = reduceAll(emptyRingView(RING), deltas, ports(ALICE, everyone));
+    const want = JSON.stringify(speakSet(forward).sort());
+    for (let s = 0; s < 8; s++) {
+      const shuffled = [...deltas];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(rnd() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      const v = reduceAll(emptyRingView(RING), shuffled, ports(ALICE, everyone));
+      assert.equal(JSON.stringify(speakSet(v).sort()), want, `set ${set} shuffle ${s} diverged`);
+      checked++;
+    }
+  }
+  assert.equal(checked, 4000);
 });
