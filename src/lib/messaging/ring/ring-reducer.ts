@@ -107,6 +107,9 @@ export interface EffectState {
   /** digests that actually DID something — intake distinguishes applied from valid-no-effect
    *  honestly (round-3 Q3). */
   effective: Set<string>;
+  /** S4: the void fixed-point always settles on honest sets. False means the cap was hit — a bug,
+   *  not an outcome; members are emptied (send to nobody) and the state must be shown. */
+  settled: boolean;
   /** 'pending' = no genesis yet; 'fork' = competing geneses — surfaced, never auto-resolved. */
   genesis_state: 'ok' | 'pending' | 'fork';
   /** valid deltas the void rule silenced — issuer removed and the removal did not name them.
@@ -138,6 +141,9 @@ export function emptyRingView(ringIdLocal: string): RingView {
       members: new Map(),
       admins: new Set(),
       creator_fp: null,
+      genesis_digest: null,
+      effective: new Set(),
+      settled: true,
       genesis_state: 'pending',
       voided: [],
       epoch: 0,
@@ -319,7 +325,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
   // kills the oscillation class Flint measured; the cap remains a backstop and hitting it is a
   // bug outcome: members emptied — send to nobody — and the state shown, never a silent answer.
   let voidSet = new Set<string>();
-  let finalScan: { members: Map<string, RingMemberState>; admins: Set<string> } | null = null;
+  let finalScan: ReturnType<typeof scan> | null = null;
   let settled = true;
 
   const scan = (voids: Set<string>) => {
