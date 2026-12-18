@@ -43,6 +43,9 @@ test('W6 on the known-giver road the deposit goes only through the tail\'s depos
   const calls = road.match(/depositJoinerResponse\(/g) ?? [];
   assert.equal(calls.length, 1);
   assert.ok(/deposit:\s*\(\)\s*=>\s*(void\s+)?depositJoinerResponse\(/.test(road));
+  assert.doesNotMatch(road, /deposit:\s*async|deposit:[^,]*\bawait\b/, 'the known-giver tail does not wait for the reply either');
+  const kgHandler = (road.match(/deposit:\s*\(\)\s*=>\s*void\s+depositJoinerResponse\(ownerFp, peer, code\)\.then\(([^,]*)\),/) ?? [])[1] ?? '';
+  assert.ok(kgHandler.includes('setReplyNote(replyNoteFor(') && !/await|setPhase|setError/.test(kgHandler), 'its handler only sets the reply note');
 });
 
 test('W7 the known-giver road ENDS at the tail: the call is followed by a return, so the shared deposit below it can never run for a known giver', () => {
@@ -58,4 +61,9 @@ test('W8 the NEW-contact road keeps today\'s deposit and finish (it never sets t
   assert.equal((after.match(/void depositJoinerResponse\(ownerFp, peer, code\)\.then\(\(o\) => setReplyNote\(replyNoteFor\(o\)\)\);/g) ?? []).length, 1);
   assert.ok(/void depositJoinerResponse\(ownerFp, peer, code\)\.then\(\(o\) => setReplyNote\(replyNoteFor\(o\)\)\);\s*setPhase\('done'\);/.test(after));
   assert.ok(!/setGiverState/.test(after), 'the new-contact road never sets the known-giver state');
+  // THE GUARANTEE, not just the text: the screen never waits for the reply. No await before the call, the handler only sets the note (no await, no phase change), and the finish stays after the statement.
+  assert.doesNotMatch(after, /await\s+(void\s+)?depositJoinerResponse/, 'the deposit is not awaited on the new-contact road');
+  const handler = (after.match(/depositJoinerResponse\(ownerFp, peer, code\)\.then\(([^;]*)\);/) ?? [])[1] ?? '';
+  assert.ok(handler.includes('setReplyNote(replyNoteFor('), 'the handler hands the outcome to the reply note');
+  assert.doesNotMatch(handler, /await|setPhase|setError|setAdding/, 'the handler sets the note and nothing else: done never waits on the reply, and a failed reply sets no error');
 });
