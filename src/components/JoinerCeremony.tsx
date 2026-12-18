@@ -1,10 +1,10 @@
 // src/components/JoinerCeremony.tsx
 'use client';
 //
-// The joiner's side of a Grow connection — COLLAPSED (2026-10-10, Peter #170061).
+// The joiner's side of a Grow connection — COLLAPSED (2026-10-10).
 //
-// Peter's directive: "the Grow link needs to tell you to open your .svrnty vault; when
-// scanned from in your vault, it adds the person to the galaxy or the gate. Simple."
+// The design: somebody who opens a Grow link without an open vault is asked to open it first.
+// Scanned with the vault open, the link needs one tap to put its sender at the Gate.
 // Flint's security refinement (#170073): a scanned Grow link is an INBOUND request —
 // it must land in the GATE (pending), never auto-elevate into the Galaxy. Promotion to a
 // Known star stays a deliberate owner tap in GrowGatePanel. The signed-card verify
@@ -12,7 +12,7 @@
 // spoofable into adding someone else.
 //
 // So the old 5-step ceremony rail (handshake → card → edge → lattice → tear) collapses to:
-//   1. No identity  → "Open your SVRNTY vault first" (Peter's literal ask).
+//   1. No identity  → the screen asks them to open their own SVRNTY vault first.
 //   2. Locked        → unlock inline (owner act — your OWN vault, key never leaves the device).
 //   3. Card verified → ONE tap "Add to my Gate" → enqueueGateArrival + the R1 return-channel.
 //   4. Done          → "They're at your Gate. Admit them to your Galaxy when you're ready."
@@ -216,7 +216,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         const fp = await getActiveFingerprint();
         if (cancelled) return;
         if (!fp) {
-          // Peter's "the Grow link needs to tell you to open your .svrnty vault." No active identity =
+          // Somebody without an open vault is asked to open it first (see the top of this file). No active identity =
           // nothing to add them to. A dedicated screen, not a scary error.
           setNoIdentity(true);
           return;

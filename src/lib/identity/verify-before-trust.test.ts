@@ -1,5 +1,5 @@
-// pt5 verify-before-trust SINK gate (survivor-safety — Peter #158030 "resistance between known and
-// trusted" / Flint seal-criteria #158146 / Archie #92153). Trust promotion OR creation MUST require a
+// pt5 verify-before-trust SINK gate (survivor-safety: going from Known to
+// Trusted takes a deliberate step of its own). Trust promotion OR creation MUST require a
 // REAL owner-verification. Gated BY CONSTRUCTION at the two write sinks (updateContact promotion +
 // addContact creation) so no caller path (bulk-select Trust, TrustMap toggle, card dialog, import,
 // future) can reach trusted-unverified. Static source guard (same style as blocker-c-failclosed.test.ts):

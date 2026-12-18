@@ -1,7 +1,7 @@
 // src/lib/trust/psi-flow.integration.test.ts
 //
 // PSI end-to-end integration — QA-1st-pass for the client-alpha wire-in (PR#127).
-// Peter #134445: "deploy psi to dev and test — need complex know/trust rel's to test thorough."
+// The contact graphs below are dense on purpose, so that PSI is tested on overlaps and partial consent, not only on simple cases.
 //
 // This runs the REAL DH-PSI crypto flow (initiateTrustSync → respondToTrustSync → completeTrustSync)
 // between independent clients through an in-memory BLIND relay (mock satellite), over COMPLEX,
