@@ -1,7 +1,7 @@
 // the pure binding legs. Each identity here is minted the way genesis mints one (browser-identity.ts generateIdentity).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKey, readPrivateKey, decryptKey, encryptKey, reformatKey } from 'openpgp'; // static only: a dynamic import() is a second openpgp instance here, and its keys don't mix
+import { generateKey, readPrivateKey, decryptKey, encryptKey, reformatKey, type SecretSubkeyPacket } from 'openpgp'; // static only: a dynamic import() is a second openpgp instance here, and its keys don't mix
 import { mintCanonicalFingerprint } from './fingerprint';
 import { generatePQKeypairBundle, serializeKeypairBundle } from '../crypto/pq';
 import { publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, ownerIsCanonical } from './key-bind';
@@ -106,7 +106,7 @@ test('the owner\'s publics with ANOTHER key\'s encryption secret are refused by 
   const a = await mintOwner('a'), w = await mintOwner('w');
   const open = async (k: { privateKey: string; passphrase: string }) => decryptKey({ privateKey: await readPrivateKey({ armoredKey: k.privateKey }), passphrase: k.passphrase });
   const ua = await open(a.classical), uw = await open(w.classical);
-  (ua.subkeys[0].keyPacket as any).privateParams = (uw.subkeys[0].keyPacket as any).privateParams;
+  (ua.subkeys[0].keyPacket as SecretSubkeyPacket).privateParams = (uw.subkeys[0].keyPacket as SecretSubkeyPacket).privateParams;
   const unlockedMixed = ua.armor();
   const lockedMixed = (await encryptKey({ privateKey: await readPrivateKey({ armoredKey: unlockedMixed }), passphrase: 'p' })).armor();
   assert.equal((await readPrivateKey({ armoredKey: lockedMixed })).isDecrypted(), false, 'the locked form is locked');
@@ -127,7 +127,7 @@ test('a GENUINE key made one day ahead of this device\'s clock binds on both leg
     });
     const pq = generatePQKeypairBundle();
     const key = await readPrivateKey({ armoredKey: privateKey });
-    const enc = (await key.getEncryptionKey(undefined, key.getCreationTime())).keyPacket.publicParams as any;
+    const enc = (await key.getEncryptionKey(undefined, key.getCreationTime())).keyPacket.publicParams as { Q?: Uint8Array; A?: Uint8Array };
     const raw = (enc.Q ?? enc.A) as Uint8Array;
     const fingerprint = deriveCanonicalFingerprintHex(signPubFromOpenPgpPublic(key as never), raw.length === 33 ? raw.slice(1) : raw, pq.kem.publicKey, pq.signing.publicKey);
     return { fingerprint, privateKey, pq: serializeKeypairBundle(pq) };
@@ -150,9 +150,9 @@ test('a genuine key RE-CERTIFIED after it was made binds, also when both dates a
     const { privateKey } = await reformatKey({ privateKey: await readPrivateKey({ armoredKey: g.privateKey }), userIDs: [{ name: 're' }], passphrase: 'p', format: 'armored', date: new Date(certified) });
     const key = await readPrivateKey({ armoredKey: privateKey as string });
     assert.equal(key.getCreationTime().getTime(), made);
-    assert.equal((key.users[0] as any).selfCertifications[0].created.getTime(), certified, 'the self-signature is newer than the key');
+    assert.equal(key.users[0].selfCertifications[0].created!.getTime(), certified, 'the self-signature is newer than the key');
     const pq = generatePQKeypairBundle();
-    const enc = (await key.getEncryptionKey(undefined, new Date(certified))).keyPacket.publicParams as any;
+    const enc = (await key.getEncryptionKey(undefined, new Date(certified))).keyPacket.publicParams as { Q?: Uint8Array; A?: Uint8Array };
     const raw = (enc.Q ?? enc.A) as Uint8Array;
     const fingerprint = deriveCanonicalFingerprintHex(signPubFromOpenPgpPublic(key as never), raw.length === 33 ? raw.slice(1) : raw, pq.kem.publicKey, pq.signing.publicKey);
     return { fingerprint, privateKey: privateKey as string, pq: serializeKeypairBundle(pq) };
@@ -176,14 +176,14 @@ test('a year-2100 signature by ANOTHER key, appended to a genuine key, moves not
     const genuine = await readPrivateKey({ armoredKey: await gen(new Date(), expiry) });
     const foreign = await readPrivateKey({ armoredKey: await gen(new Date(Date.UTC(2100, 0, 1)), 0) });
     const pq = generatePQKeypairBundle();
-    const enc = (await genuine.getEncryptionKey(undefined, genuine.getCreationTime())).keyPacket.publicParams as any;
+    const enc = (await genuine.getEncryptionKey(undefined, genuine.getCreationTime())).keyPacket.publicParams as { Q?: Uint8Array; A?: Uint8Array };
     const raw = (enc.Q ?? enc.A) as Uint8Array;
     const fp = deriveCanonicalFingerprintHex(signPubFromOpenPgpPublic(genuine as never), raw.length === 33 ? raw.slice(1) : raw, pq.kem.publicKey, pq.signing.publicKey);
-    (genuine.subkeys[0] as any).bindingSignatures.push((foreign.subkeys[0] as any).bindingSignatures[0]);
-    (genuine.users[0] as any).selfCertifications.push((foreign.users[0] as any).selfCertifications[0]);
+    genuine.subkeys[0].bindingSignatures.push(foreign.subkeys[0].bindingSignatures[0]);
+    genuine.users[0].selfCertifications.push(foreign.users[0].selfCertifications[0]);
     const planted = genuine.armor();
     const back = await readPrivateKey({ armoredKey: planted });
-    assert.equal((back.subkeys[0] as any).bindingSignatures.some((s: any) => s.created.getUTCFullYear() === 2100), true, 'the plant survives the armor');
+    assert.equal(back.subkeys[0].bindingSignatures.some((s) => s.created!.getUTCFullYear() === 2100), true, 'the plant survives the armor');
     assert.deepEqual(await publicsBindTo(fp, planted, pqPublicsOfBundle(serializeKeypairBundle(pq))), OK, `public leg, expiry ${expiry}`);
     assert.deepEqual(await classicalSecretMatches({ privateKey: planted, passphrase: '' }), OK, `secret leg, expiry ${expiry}`);
   }
@@ -201,12 +201,12 @@ test('EACH KIND ALONE: only the certification is newer than the key, or only the
   const pq = generatePQKeypairBundle();
   for (const kind of ['certification', 'binding'] as const) {
     const key = await readPrivateKey({ armoredKey: g.privateKey }), newer = await readPrivateKey({ armoredKey: re.privateKey });
-    if (kind === 'certification') (key.users[0] as any).selfCertifications = (newer.users[0] as any).selfCertifications;
-    else (key.subkeys[0] as any).bindingSignatures = (newer.subkeys[0] as any).bindingSignatures;
+    if (kind === 'certification') key.users[0].selfCertifications = newer.users[0].selfCertifications;
+    else key.subkeys[0].bindingSignatures = newer.subkeys[0].bindingSignatures;
     const armored = key.armor(), back = await readPrivateKey({ armoredKey: armored });
-    const cert = (back.users[0] as any).selfCertifications[0].created.getTime(), bind = (back.subkeys[0] as any).bindingSignatures[0].created.getTime();
+    const cert = back.users[0].selfCertifications[0].created!.getTime(), bind = back.subkeys[0].bindingSignatures[0].created!.getTime();
     assert.equal(kind === 'certification' ? cert > bind : bind > cert, true, `${kind}: exactly one is newer`);
-    const enc = (await back.getEncryptionKey(undefined, certified)).keyPacket.publicParams as any;
+    const enc = (await back.getEncryptionKey(undefined, certified)).keyPacket.publicParams as { Q?: Uint8Array; A?: Uint8Array };
     const raw = (enc.Q ?? enc.A) as Uint8Array;
     const fp = deriveCanonicalFingerprintHex(signPubFromOpenPgpPublic(back as never), raw.length === 33 ? raw.slice(1) : raw, pq.kem.publicKey, pq.signing.publicKey);
     assert.deepEqual(await publicsBindTo(fp, armored, pqPublicsOfBundle(serializeKeypairBundle(pq))), OK, `public leg, newer ${kind}`);
@@ -226,12 +226,12 @@ test('an APPENDED SUBKEY dated 2100 moves nothing, with a foreign binding, no bi
     const genuine = await readPrivateKey({ armoredKey: await gen(new Date(), expiry) });
     const foreign = await readPrivateKey({ armoredKey: await gen(new Date(Date.UTC(2100, 0, 1)), 0) });
     const pq = generatePQKeypairBundle();
-    const enc = (await genuine.getEncryptionKey(undefined, genuine.getCreationTime())).keyPacket.publicParams as any;
+    const enc = (await genuine.getEncryptionKey(undefined, genuine.getCreationTime())).keyPacket.publicParams as { Q?: Uint8Array; A?: Uint8Array };
     const raw = (enc.Q ?? enc.A) as Uint8Array;
     const fp = deriveCanonicalFingerprintHex(signPubFromOpenPgpPublic(genuine as never), raw.length === 33 ? raw.slice(1) : raw, pq.kem.publicKey, pq.signing.publicKey);
-    const sub = foreign.subkeys[0] as any;
+    const sub = foreign.subkeys[0];
     if (plant === 'no binding') sub.bindingSignatures = [];
-    if (plant === 'genuine binding copied') sub.bindingSignatures = [...(genuine.subkeys[0] as any).bindingSignatures];
+    if (plant === 'genuine binding copied') sub.bindingSignatures = [...genuine.subkeys[0].bindingSignatures];
     genuine.subkeys.push(sub);
     const planted = genuine.armor();
     const back = await readPrivateKey({ armoredKey: planted });

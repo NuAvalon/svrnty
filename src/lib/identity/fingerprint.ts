@@ -96,7 +96,7 @@ export function canonicalClaimMatches(claimedHex: string, derived64: string): bo
   return claimed.length >= 16 && claimed.length <= 64 && derived.startsWith(claimed);
 }
 
-async function encPubFromOpenPgpKey(key: { getEncryptionKey?: (keyID?: any, date?: Date) => Promise<any> }, at?: Date): Promise<Uint8Array> {
+async function encPubFromOpenPgpKey(key: { getEncryptionKey?: (keyID?: undefined, date?: Date) => Promise<any> }, at?: Date): Promise<Uint8Array> {
   if (typeof key.getEncryptionKey !== 'function') {
     throw new Error('canonical fingerprint: no encryption subkey');
   }

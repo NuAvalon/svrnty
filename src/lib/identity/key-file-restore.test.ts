@@ -50,11 +50,11 @@ function fileOf(o: FixtureOwner, over: Record<string, unknown> = {}): Record<str
   return { fingerprint: o.fingerprint, privateKey: o.classical.privateKey, passphrase: o.classical.passphrase, pq_keys: o.pq, exported_at: '2026-12-18T00:00:00Z', ...over };
 }
 /** The screen's steps, in its order. */
-async function restoreKeyFile(fp: string, keyData: any, pass = PASS): Promise<store.KeyFileRestorePlan> {
+async function restoreKeyFile(fp: string, keyData: Record<string, unknown>, pass = PASS): Promise<store.KeyFileRestorePlan> {
   await store.assertRestoreKeepsOwnerDomain(fp, pass, 'keeps-open-session');
   const plan = await store.checkKeyFileRestore(fp, keyData, pass);
   if (!store.isSessionUnlocked()) await store.initSessionKey(pass);
-  await store.storeKey(fp, keyData.privateKey, typeof keyData.passphrase === 'string' ? keyData.passphrase : '');
+  await store.storeKey(fp, keyData.privateKey as string, typeof keyData.passphrase === 'string' ? keyData.passphrase : '');
   if (plan.storePQ) await store.storePQKeys(fp, keyData.pq_keys);
   return plan;
 }
@@ -115,10 +115,10 @@ test('point 4: a pq row already on the device that binds is kept byte-identical 
   await store.storeKey(a.fingerprint, a.classical.privateKey, a.classical.passphrase);
   await store.storePQKeys(a.fingerprint, a.pq);
   store.lockSession();
-  const pqBefore = JSON.stringify((JSON.parse(await snapshot()) as any).pq_keys);
+  const pqBefore = JSON.stringify((JSON.parse(await snapshot()) as Record<string, unknown>).pq_keys);
   const plan = await restoreKeyFile(a.fingerprint, fileOf(a));
   assert.deepEqual(plan, { storePQ: false });
-  assert.equal(JSON.stringify((JSON.parse(await snapshot()) as any).pq_keys), pqBefore);
+  assert.equal(JSON.stringify((JSON.parse(await snapshot()) as Record<string, unknown>).pq_keys), pqBefore);
 });
 
 test('between-case: a file WITHOUT pq_keys, the device holds this identity\'s profile: a foreign key is refused before any write', async () => {
@@ -146,7 +146,7 @@ test('point 3: a pre-March file (no pq_keys) on a device with no other half is s
   await freshDevice();
   const plan = await restoreKeyFile(a.fingerprint, fileOf(a, { pq_keys: undefined }));
   assert.deepEqual(plan, { storePQ: false });
-  const s = JSON.parse(await snapshot()) as any;
+  const s = JSON.parse(await snapshot()) as Record<string, { keys: unknown[] }>;
   assert.equal(s.keys.keys.length, 1, 'the key row is saved');
   assert.equal(s.pq_keys.keys.length, 0, 'no pq row');
 });

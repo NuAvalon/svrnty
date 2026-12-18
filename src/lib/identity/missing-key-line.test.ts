@@ -30,7 +30,6 @@ const WRONG_LINES = [
 ];
 
 const PASS = 'missing-key-line-test';
-const KEY_TEXT = 'private-key-material';
 const ns = store as unknown as Record<string, unknown>;
 const form = (f: uf.KeyRecordFormLabel) => async (): Promise<uf.KeyRecordFormLabel> => f;
 const missingKeyLine = (readForm: () => Promise<uf.KeyRecordFormLabel>, existing: string): Promise<string> =>

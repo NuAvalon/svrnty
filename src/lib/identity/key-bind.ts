@@ -16,7 +16,7 @@
 // Every openpgp step runs at a date the KEY itself carries (bindDateOf), never at the device clock: binding asks whose key it is, not whether the date is right.
 // Nothing here reads storage, keeps state or throws for a refusal: every outcome is a typed result.
 
-import { readKey, readPrivateKey, decryptKey, createMessage, sign as pgpSign, verify as pgpVerify, readSignature, encrypt as pgpEncrypt, decrypt as pgpDecrypt, readMessage, enums } from 'openpgp';
+import { readKey, readPrivateKey, decryptKey, createMessage, sign as pgpSign, verify as pgpVerify, readSignature, encrypt as pgpEncrypt, decrypt as pgpDecrypt, readMessage, enums, type Key, type SignaturePacket } from 'openpgp';
 import { deriveCanonicalFingerprintHex, normalizeFingerprintHex, signPubFromOpenPgpPublic, encPubFromArmoredPublicKey } from './fingerprint';
 import { sign as pqSign, verify as pqVerify, encapsulate as pqEncapsulate, decapsulate as pqDecapsulate, base64ToUint8 } from '../crypto/pq';
 
@@ -51,9 +51,9 @@ type PqFields = { sigPub: unknown; sigSec: unknown; kemPub: unknown; kemSec: unk
  *  {signing:{publicKey,secretKey}, kem:{...}} (what every writer stores), or the vault bundle's flat pq_* names. */
 function pqFieldsOf(pq: PqMaterial): PqFields | null {
   if (!pq || typeof pq !== 'object') return null;
-  const o = pq as Record<string, any>;
-  const s = o.signing && typeof o.signing === 'object' ? o.signing : null;
-  const k = o.kem && typeof o.kem === 'object' ? o.kem : null;
+  const o = pq as Record<string, unknown>;
+  const s = o.signing && typeof o.signing === 'object' ? (o.signing as Record<string, unknown>) : null;
+  const k = o.kem && typeof o.kem === 'object' ? (o.kem as Record<string, unknown>) : null;
   return {
     sigPub: s?.publicKey ?? o.pq_signing_public_key, sigSec: s?.secretKey ?? o.pq_signing_secret_key,
     kemPub: k?.publicKey ?? o.pq_kem_public_key, kemSec: k?.secretKey ?? o.pq_kem_secret_key,
@@ -73,8 +73,8 @@ async function publicKeyOfArmor(armored: string) {
 }
 
 /** Whether `sig` is a signature the key's OWN primary made over `data`, checked at the signature's own date (never the device clock). */
-async function ownSignatureHolds(sig: any, primary: any, data: object): Promise<boolean> {
-  try { await sig.verify(primary, sig.signatureType, data, sig.created); return true; } catch { return false; }
+async function ownSignatureHolds(sig: SignaturePacket, primary: Key['keyPacket'], data: object): Promise<boolean> {
+  try { await sig.verify(primary, sig.signatureType as enums.signature, data, sig.created as Date); return true; } catch { return false; }
 }
 
 const CERTIFICATION_TYPES: number[] = [enums.signature.certGeneric, enums.signature.certPersona, enums.signature.certCasual, enums.signature.certPositive];
@@ -85,13 +85,13 @@ const CERTIFICATION_TYPES: number[] = [enums.signature.certGeneric, enums.signat
  * genuine key on a device whose date is behind, and the key's creation date alone would refuse one re-certified later. A signature that doesn't verify, a revocation,
  * an unknown type or a subkey with no verified binding gives no date, so a packet appended without the key's secret can't move it. The date never decides whose key it is, and it is used only here: never for a send, never shown.
  */
-async function bindDateOf(key: any): Promise<Date> {
+async function bindDateOf(key: Key): Promise<Date> {
   const primary = key.keyPacket;
   const dates: Date[] = [primary.created]; // never a subkey packet's own date: appending a subkey needs no secret. Its verified binding is at least as new
-  const take = async (sig: any, types: number[], data: object) => {
-    if (types.includes(sig.signatureType) && (await ownSignatureHolds(sig, primary, data))) dates.push(sig.created);
+  const take = async (sig: SignaturePacket, types: number[], data: object) => {
+    if (types.includes(sig.signatureType as number) && (await ownSignatureHolds(sig, primary, data))) dates.push(sig.created as Date);
   };
-  for (const sig of key.directSignatures ?? []) await take(sig, [enums.signature.key], { key: primary });
+  for (const sig of (key as Key & { directSignatures?: SignaturePacket[] }).directSignatures ?? []) await take(sig, [enums.signature.key], { key: primary });
   for (const u of key.users ?? []) for (const sig of u.selfCertifications ?? []) await take(sig, CERTIFICATION_TYPES, { userID: u.userID, userAttribute: u.userAttribute, key: primary });
   for (const k of key.subkeys ?? []) for (const sig of k.bindingSignatures ?? []) await take(sig, [enums.signature.subkeyBinding], { key: primary, bind: k.keyPacket });
   return new Date(Math.max(...dates.map((d) => d.getTime())));
