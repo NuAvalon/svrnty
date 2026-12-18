@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JOIN_KEY_READ_FAILED, JOIN_NO_KEY, JOIN_ADDED_NOT_SENT, joinStopLine, keyGateAtWrite, keyForDeposit, keyGateBeforePrompt, replyNoteFor, type DepositOutcome, type JoinStop } from './joiner-key-gate';
+import { JOIN_KEY_READ_FAILED, JOIN_NO_KEY, JOIN_ADDED_NOT_SENT, joinStopLine, keyGateAtWrite, keyForDeposit, keyGateBeforePrompt, replyNoteFor, retryKeyRead, stopHasRetry, JOIN_RETRY_LABEL, type DepositOutcome, type JoinStop } from './joiner-key-gate';
 import { KEY_REFUSAL_LINES } from '@/lib/identity/key-epoch-copy';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -98,10 +98,15 @@ test('JK6 THE SCREEN asks before the prompt (twice: at mount and at the top of a
   assert.ok(at('keyGateAtWrite(ownerFp, { loadKey })') < at('depositJoinerResponse('), 'before any reply');
 });
 
-test('JK7 THE STOP VIEW is the line alone: no "Add to my Gate" button, no passphrase box, no click handler; the line comes from joinStopLine', () => {
+test('JK7 THE STOP VIEW is the line, plus ONE button that exists only for a failed read (row 415a): no "Add to my Gate" button, no passphrase box; the button runs the retry and nothing else', () => {
   const stop = jc.slice(jc.indexOf('{joinStop ? ('), jc.indexOf(') : !needsUnlock ? ('));
   assert.ok(stop.length > 0 && stop.includes('{joinStopLine(joinStop)}'));
-  assert.doesNotMatch(stop, /join-add-to-gate|Your passphrase|<input|<button|onClick|Add to my Gate/);
+  assert.doesNotMatch(stop, /join-add-to-gate|Your passphrase|<input|Add to my Gate/);
+  assert.equal(stop.split('<button').length - 1, 1, 'exactly one button in the stop view');
+  assert.ok(/\{stopHasRetry\(joinStop\) && ownerFp && \(\s*<button/.test(stop), 'the button is guarded by stopHasRetry');
+  assert.ok(stop.includes('data-testid="join-key-retry"') && stop.includes('{JOIN_RETRY_LABEL}'), 'its label is the frozen one');
+  assert.ok(/onClick=\{\(\) => void retryKeyRead\(joinStop, ownerFp, \{ readKeyRecordForm \}\)\.then\(setJoinStop\)\}/.test(stop), 'the click runs the retry and sets the stop: nothing else');
+  assert.doesNotMatch(stop, /keyGateAtWrite|addToGate|loadKey|setNeedsUnlock|submitUnlock|unlock/i, 'the retry never touches the write-time gate, the unlock or the Gate');
   assert.equal(jc.split('{joinStop ? (').length - 1, 1, 'one stop view');
   assert.ok(jc.includes(') : !needsUnlock ? ('), 'the old button and prompt chain follows it, unchanged');
 });
@@ -173,4 +178,50 @@ test('JK13 A KNOWN GIVER GETS NO "ADDED TO YOUR GATE": nothing was added on that
   assert.ok(!jc.includes('Added to your Gate'), 'the sentence is never written into the screen: it only comes through replyNoteFor');
   assert.ok(!/JOIN_ADDED_NOT_SENT/.test(jc), 'the screen does not read the constant directly either');
   assert.ok(/enqueueGateArrival\(/.test(jc.slice(jc.indexOf('} else {', from))), 'the Gate write is on the other road: the only place the note can be true');
+});
+
+test('JK14 THE BUTTON EXISTS ONLY FOR A FAILED READ (row 415a, 9 B d8b8392e2c54 "Try again"): true for read-failed alone; no-key and both refusals have none, because a retry cannot help them', () => {
+  assert.deepEqual(pin(JOIN_RETRY_LABEL), [9, 'd8b8392e2c54']);
+  const table: Array<[JoinStop | null, boolean]> = [['read-failed', true], ['no-key', false], ['refused-proven', false], ['refused-unchecked', false], [null, false]];
+  for (const [stop, want] of table) assert.equal(stopHasRetry(stop), want, String(stop));
+});
+
+test('JK15 THE RETRY reads ONCE and only the read before the prompt; a stop without a retry is returned as it is, unread; a failed read stays the same stop; a missing row becomes "no-key"; a row that is there goes back to the normal flow', async () => {
+  const calls: string[] = [];
+  const dep = (v: Form | 'throw') => ({ readKeyRecordForm: async (o: string) => { calls.push(o); if (v === 'throw') throw new Error('read fault'); return v; } });
+  for (const form of ['encrypted', 'legacy', 'malformed'] as Form[]) { calls.length = 0; assert.equal(await retryKeyRead('read-failed', 'o', dep(form)), null, form); assert.equal(calls.length, 1, 'one read'); }
+  calls.length = 0; assert.equal(await retryKeyRead('read-failed', 'o', dep('missing')), 'no-key'); assert.equal(calls.length, 1);
+  calls.length = 0; assert.equal(await retryKeyRead('read-failed', 'o', dep('throw')), 'read-failed', 'still failing: the same line stays'); assert.equal(calls.length, 1);
+  for (const stop of ['no-key', 'refused-proven', 'refused-unchecked'] as JoinStop[]) { calls.length = 0; assert.equal(await retryKeyRead(stop, 'o', dep('encrypted')), stop, stop); assert.equal(calls.length, 0, `${stop}: no read, no retry`); }
+});
+
+test('JK16 THE WRITE-TIME GATE IS NOT REMEMBERED: a failed read AT THE WRITE, then "Try again", then Add: both gates run again and nothing is written until the second one passes', async () => {
+  const calls = { before: 0, atWrite: 0, writes: 0 };
+  const deps = { readKeyRecordForm: async () => { calls.before++; return 'encrypted' as Form; }, loadKey: async () => { calls.atWrite++; return { privateKey: '', passphrase: 'p' }; } };
+  // what the screen does on "Add": the read before the prompt, then (unlocked) the read at the write, and only then any write.
+  const add = async (): Promise<JoinStop | null> => {
+    const early = await keyGateBeforePrompt('o', deps); if (early) return early;
+    const atWrite = await keyGateAtWrite('o', deps); if (atWrite) return atWrite;
+    calls.writes++; return null;
+  };
+  assert.equal(await add(), 'read-failed', 'a key with no private text fails AT THE WRITE');
+  assert.equal(await retryKeyRead('read-failed', 'o', deps), null, 'the retry reruns only the before-prompt read, which passes (the row is there): back to the normal flow');
+  assert.deepEqual(calls, { before: 2, atWrite: 1, writes: 0 }, 'the retry did not run the write-time gate and did not write');
+  assert.equal(await add(), 'read-failed', 'the next Add runs BOTH gates again and stops at the same place');
+  assert.deepEqual(calls, { before: 3, atWrite: 2, writes: 0 }, 'zero writes: nothing is written until the write-time gate passes');
+  const good = { ...deps, loadKey: async () => { calls.atWrite++; return { privateKey: 'k', passphrase: 'p' }; } };
+  const addGood = async (): Promise<JoinStop | null> => { const early = await keyGateBeforePrompt('o', good); if (early) return early; const aw = await keyGateAtWrite('o', good); if (aw) return aw; calls.writes++; return null; };
+  assert.equal(await addGood(), null, 'when the key opens, the write happens');
+  assert.equal(calls.writes, 1);
+});
+
+test('JK17 THE SCREEN does not remember that a gate passed: the write-time gate is the first, UNCONDITIONAL statement of the Add\'s try; no state, ref or flag set by the retry can skip it', () => {
+  const add = jc.slice(jc.indexOf('const addToGate = useCallback'), jc.indexOf('const submitUnlock = useCallback'));
+  const tryAt = add.indexOf('try {'); const gateAt = add.indexOf('const atWrite = await keyGateAtWrite(ownerFp, { loadKey });');
+  assert.ok(tryAt > 0 && gateAt > tryAt, 'the gate call is inside the try');
+  assert.doesNotMatch(add.slice(tryAt, gateAt), /\bif\b|\?|&&|\|\||\bwhile\b|\bfor\b/, 'nothing conditional sits between the try and the write-time gate');
+  assert.equal(add.split('keyGateAtWrite(').length - 1, 1, 'one write-time gate');
+  assert.doesNotMatch(jc, /gatePassed|keyChecked|gateOk|readOk|skipGate|retried|\b(gate|key|retry)[A-Za-z]*Ref\b/, 'no state or ref named for a remembered pass (startedRef, the mount guard, is unrelated)');
+  const retry = jc.slice(jc.indexOf('data-testid="join-key-retry"') - 200, jc.indexOf('data-testid="join-key-retry"') + 260);
+  assert.doesNotMatch(retry, /setNeedsUnlock|setAdding|setError|keyGateAtWrite/, 'the click sets the stop and nothing else');
 });

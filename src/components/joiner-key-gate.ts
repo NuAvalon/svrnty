@@ -39,6 +39,23 @@ export async function keyGateAtWrite(owner: string, deps: Pick<KeyGateDeps, 'loa
   }
 }
 
+// Copy ledger row 415a (frozen): the label of the one retry button. The app's own retry label (REMOVED_BEFORE_TRY_AGAIN), and the same words the read-failed line ends with.
+export const JOIN_RETRY_LABEL = 'Try again';
+
+/** Only a failed READ can be tried again: retrying cannot make a missing key row appear or change a refused one. So 'read-failed' is the one stop with a button. */
+export function stopHasRetry(stop: JoinStop | null): boolean {
+  return stop === 'read-failed';
+}
+
+/**
+ * The retry: reruns ONLY the read that runs before the passphrase prompt (readKeyRecordForm). It writes nothing, unlocks nothing, and does not run or remember the write-time gate:
+ * the next "Add to my Gate" runs BOTH gates again from the start. Returns the stop to show next, or null for the normal flow. A stop without a retry is returned as it is, unread.
+ */
+export async function retryKeyRead(stop: JoinStop, owner: string, deps: Pick<KeyGateDeps, 'readKeyRecordForm'>): Promise<JoinStop | null> {
+  if (!stopHasRetry(stop)) return stop;
+  return keyGateBeforePrompt(owner, deps);
+}
+
 /** The sentence for a stop. */
 export function joinStopLine(stop: JoinStop): string {
   if (stop === 'no-key') return JOIN_NO_KEY;

@@ -74,7 +74,7 @@ import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { pieceRefusalFor } from './joiner-piece-refusal';
 import { keeperHeldLine, preAcceptLines } from './joiner-keeper-copy';
-import { joinStopLine, keyForDeposit, keyGateAtWrite, keyGateBeforePrompt, replyNoteFor, type DepositOutcome, type JoinStop } from './joiner-key-gate';
+import { JOIN_RETRY_LABEL, joinStopLine, keyForDeposit, keyGateAtWrite, keyGateBeforePrompt, replyNoteFor, retryKeyRead, stopHasRetry, type DepositOutcome, type JoinStop } from './joiner-key-gate';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
@@ -674,9 +674,21 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           )}
 
           {joinStop ? (
-            <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }} data-testid="join-key-stop">
-              {joinStopLine(joinStop)}
-            </p>
+            <>
+              <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }} data-testid="join-key-stop">
+                {joinStopLine(joinStop)}
+              </p>
+              {/* One button, on a failed read only: it reruns that read and nothing else (no write, no unlock). The next Add runs both gates again. */}
+              {stopHasRetry(joinStop) && ownerFp && (
+                <button
+                  style={primaryBtnStyle}
+                  data-testid="join-key-retry"
+                  onClick={() => void retryKeyRead(joinStop, ownerFp, { readKeyRecordForm }).then(setJoinStop)}
+                >
+                  {JOIN_RETRY_LABEL}
+                </button>
+              )}
+            </>
           ) : !needsUnlock ? (
             <>
               <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }}>
