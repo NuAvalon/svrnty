@@ -198,3 +198,33 @@ test('KC8 THE OLD PHRASES ARE GONE from every source and spec (the keeper side s
   for (const d of ['src', 'app', 'e2e']) walk(join(ROOT, d));
   assert.deepEqual(hits, []);
 });
+
+// ── row 409: the look-alike quotes ────────────────────────────────────────────────────────────────────────────
+const FOLD_SET = ['"', '\u201c', '\u201d', '\uff02', '\u2033', '\u02ba', '\u201e', '\u201f', '\u2036', '\u301d', '\u301e', '\u301f', '\u275d', '\u275e', '\u02ee'];
+const APOSTROPHES = ["'", '\u2018', '\u2019', '\u02bc', '\u2032', '\uff07'];
+const NOT_FOLDED = ['\u02dd', '\u3003', '\u00ab', '\u00bb'];
+
+test('KC9 ROW 409: each double quote and look-alike folds to ONE apostrophe; the marks with their own use in names, and a lone apostrophe, stay as typed', () => {
+  for (const c of FOLD_SET) assert.equal(visible(linkName(`Ada${c}x`)), "Ada'x", `U+${c.codePointAt(0)!.toString(16).toUpperCase()} folds`);
+  for (const c of NOT_FOLDED) assert.equal(visible(linkName(`Ada${c}x`)), `Ada${c}x`, `U+${c.codePointAt(0)!.toString(16).toUpperCase()} is left alone`);
+  for (const a of APOSTROPHES) assert.equal(visible(linkName(`O${a}Brien`)), `O${a}Brien`, `a single U+${a.codePointAt(0)!.toString(16).toUpperCase()} stays as typed`);
+  assert.equal(visible(linkName("Ada' 'x")), "Ada' 'x", 'two apostrophes with a space between them are not a run');
+});
+
+test('KC10 ROW 409 THE RUN RULE: after the fold, two or more apostrophe-like characters in a row become ONE apostrophe, whichever mix they are, so the fold cannot make its own closing quote', () => {
+  const all = [...FOLD_SET, ...APOSTROPHES];
+  for (const a of all) for (const b of all) assert.equal(visible(linkName(`Ada${a}${b}x`)), "Ada'x", `U+${a.codePointAt(0)!.toString(16)} U+${b.codePointAt(0)!.toString(16)}`);
+  assert.equal(visible(linkName('Ada"""x')), "Ada'x", 'three');
+  for (const [input, want] of [['Ada""', "Ada'"], ["Ada''", "Ada'"], ['Ada\u2019\u2019', "Ada'"], ['Ada\u2033', "Ada'"], ['Ada\u201e\u201f', "Ada'"], ['O\u2019Brien', 'O\u2019Brien'], ["O'Brien", "O'Brien"]] as const) {
+    assert.equal(visible(linkName(input)), want, JSON.stringify(input));
+  }
+});
+
+test('KC11 ROW 409 THE ORDER: cleaning, then the fold, then the run rule, then the 80 cap; and a name of only folded characters is a name, not blank', () => {
+  assert.equal(visible(linkName('a'.repeat(78) + '\u2033\u2033' + 'xy')), 'a'.repeat(78) + "'x", 'the cap comes LAST: the run shrinks first, so the 80 are not used up by it');
+  assert.equal(visible(linkName('Ada\u2033\u200e\u2033x')), "Ada'x", 'controls and bidi marks are cleaned FIRST, so the quotes they separated are now a run');
+  assert.equal(visible(linkName('Ada\u2033\u0000\u2033x')), "Ada' 'x", 'a control becomes a space, which separates them: not a run');
+  assert.equal(visible(linkName('Ada\u2033\u200b\u2033x')), "Ada'\u200b'x", 'an invisible mark is not removed from the shown name (only from the blank test), so it separates them too');
+  for (const c of [...FOLD_SET, '\u2033\u2033']) assert.equal(visible(linkName(c)), "'", 'only folded characters: still a name');
+  assert.ok(linkName('\u2033') !== null && linkName('""') !== null);
+});

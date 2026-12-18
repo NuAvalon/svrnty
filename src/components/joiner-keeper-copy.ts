@@ -9,7 +9,6 @@
 //   - Both attributions go when pieces arrive as sealed notes from a known contact; the last sentence goes when collecting pieces back is built.
 // Run: npx tsx --test src/components/joiner-keeper-copy.test.ts
 import { shardCountUsable } from './shard-give-copy';
-import { warningName } from '@/lib/identity/authority-pin-copy';
 
 export const KEEPER_HELD = "You've kept the recovery piece from this link. The link says it's from {name}, and that any {threshold} of their keepers together hold enough to rebuild their recovery key. The app hasn't checked who sent it. Keep it safe. Collecting the pieces back isn't in the app yet.";
 export const KEEPER_HELD_NO_COUNT = "You've kept the recovery piece from this link. The link says it's from {name}, but it doesn't record a usable count, so this device can't tell how many keepers it takes to rebuild their recovery key. The app hasn't checked who sent it. Keep it safe. Collecting the pieces back isn't in the app yet.";
@@ -23,17 +22,33 @@ export const PRE_BODY = "It was decrypted on your device. The server only holds 
 
 // Zero-width and soft-hyphen characters that leave nothing to read (row 396's set; U+200D stays, it joins emoji).
 const NAME_INVISIBLE = /[\u00AD\u200B\u2060\uFEFF]/gu;
+// Bidi embedding/override/isolate controls and the directional marks (the set a warning's name drops).
+const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
+// Row 409: every double quote and its look-alikes becomes one ASCII apostrophe, so a name can't look as if it closed the quotes it sits in.
+const QUOTE_LIKE = /["\u201C\u201D\uFF02\u2033\u02BA\u201E\u201F\u2036\u301D\u301E\u301F\u275D\u275E\u02EE]/gu;
+// ...and the fold must not make its own look-alike: two or more apostrophe-like characters in a row read as a closing double quote, so a run becomes ONE apostrophe. A single one stays as typed.
+const APOSTROPHE_RUN = /['\u2018\u2019\u02BC\u2032\uFF07]{2,}/gu;
+const NAME_MAX = 80;
+const FSI = '\u2068';
+const PDI = '\u2069';
+
+// Rows 396 + 409, in this order: controls out, whitespace folded, quotes folded, runs of apostrophes made one, then the cap (at most 80 code points).
+// The cap comes LAST so that what the fold and the run rule remove does not use up the 80.
+function cleanedName(raw: string): string {
+  const cleaned = raw.replace(/\p{Cc}/gu, ' ').replace(BIDI_CONTROLS, '').replace(/\s+/gu, ' ').trim();
+  return Array.from(cleaned.replace(QUOTE_LIKE, "'").replace(APOSTROPHE_RUN, "'")).slice(0, NAME_MAX).join('');
+}
 
 /**
- * The name a link gives, cleaned like a name in a warning (controls, bidi marks, quotes, line breaks out; whitespace folded; at most 80 code points; isolated), put inside ASCII quotes.
- * null when the link gives no usable name: not text, or nothing readable left. Card text is allowed here, unlike in a security warning: these sentences only say what the LINK says.
+ * The name a link gives, cleaned by the rule of rows 396 + 409 (the rule a name in a warning follows; the shared name cleaning takes this over when it lands and must pass the same table),
+ * isolated, and put inside ASCII quotes. null when the link gives no usable name: not text, or nothing readable left. Card text is allowed here, unlike in a security warning: these
+ * sentences only say what the LINK says.
  */
 export function linkName(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  const shown = warningName(raw);
-  const inner = shown.replace(/^\u2068/u, '').replace(/\u2069$/u, '');
+  const inner = cleanedName(raw);
   if (inner.replace(NAME_INVISIBLE, '').replace(/\s+/gu, '') === '') return null;
-  return `"${shown}"`;
+  return `"${FSI}${inner}${PDI}"`;
 }
 
 export interface KeeperFacts {
