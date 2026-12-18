@@ -9,6 +9,7 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import {
   RingDeltaV1,
   buildRingDelta,
+  deriveRingIdLocal,
   ringDeltaDigestHex,
 } from './ring-delta';
 import {
@@ -28,7 +29,9 @@ const BOB = fp(0xbb);
 const CAROL = fp(0xcc);
 const DAVE = fp(0xdd);
 const EVE = fp(0xee);
-const RING = 'cmluZzEwMDAwMDAwMDAwMDA';
+const RING_LABEL = 'ring conformance test';
+const RING_RANDOM = '00112233445566778899aabbccddeeff';
+const RING = deriveRingIdLocal(RING_LABEL, ALICE, RING_RANDOM);
 
 const sign = (issuer: string) => (digest: Uint8Array) => `sig:${issuer}:${bytesToHex(digest).slice(0, 16)}`;
 const verify = (issuerFp: string, digest: Uint8Array, sig: string) =>
@@ -55,7 +58,12 @@ function issue(
       op: fields.op,
       subject_fp: fields.subject_fp ?? issuer,
       issuer_fp: issuer,
-      witness: { card_epoch: 1, edge: 'mutual', ...(fields.invite_digest ? { invite_digest: fields.invite_digest } : {}) },
+      witness: {
+        card_epoch: 1,
+        edge: 'mutual',
+        ...(fields.invite_digest ? { invite_digest: fields.invite_digest } : {}),
+        ...(fields.op === 'join_ack' && held.length === 0 ? { ring_label: RING_LABEL, ring_random: RING_RANDOM } : {}),
+      },
     },
     tips,
     sign(issuer),
@@ -254,7 +262,7 @@ function honestRandomTraffic(size: number): RingDeltaV1[] {
     const inv = issue(ALICE, held.get(ALICE)!, { op: 'invite', subject_fp: m });
     out.push(inv);
     held.get(ALICE)!.push(inv);
-    if (rand() < 0.9) {
+    if (rand() < 0.9 || m === DAVE) {
       held.get(m)!.push(g, inv);
       const ack = issue(m, held.get(m)!, { op: 'join_ack', invite_digest: ringDeltaDigestHex(inv) });
       out.push(ack);
@@ -701,4 +709,49 @@ test("the reviewers' W4 correction: the creator's own concurrent kick beats the 
     assert.ok(!speakSet(v).includes(CAROL), 'the kick did not win over the concurrent own-grant');
     assert.ok(!v.effect.admins.has(CAROL), 'CAROL must not be an admin');
   }
+});
+
+test('round-4 ring id: a beginning is valid only when label, creator, and random hash to the id', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const v0 = reduceAll(emptyRingView(RING), [g], ports(ALICE, EVERYONE));
+  assert.equal(v0.effect.creator_fp, ALICE);
+  const wrongCreator = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'join_ack', subject_fp: EVE, issuer_fp: EVE, witness: { card_epoch: 1, edge: 'mutual', ring_label: RING_LABEL, ring_random: RING_RANDOM } },
+    [],
+    sign(EVE),
+  );
+  const r1 = reduceRingDelta(emptyRingView(RING), wrongCreator, ports(DAVE, EVERYONE));
+  assert.equal(r1.outcome.kind, 'rejected');
+  assert.equal(r1.view.pool.size, 0);
+  const missingRandom = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'join_ack', subject_fp: ALICE, issuer_fp: ALICE, witness: { card_epoch: 1, edge: 'mutual', ring_label: RING_LABEL } },
+    [],
+    sign(ALICE),
+  );
+  const r2 = reduceRingDelta(emptyRingView(RING), missingRandom, ports(DAVE, EVERYONE));
+  assert.equal(r2.outcome.kind, 'rejected');
+  assert.equal(r2.view.pool.size, 0);
+});
+
+test('round-4 own ack: before my signature the ring is only an invitation', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const xd = issue(ALICE, [g], { op: 'invite', subject_fp: DAVE });
+  const invited = reduceAll(emptyRingView(RING), [g, xd], ports(DAVE, EVERYONE));
+  assert.equal(invited.effect.genesis_state, 'pending');
+  assert.equal(invited.effect.members.size, 0);
+  assert.deepEqual(speakSet(invited), []);
+  const ad = issue(DAVE, [g, xd], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xd) });
+  const joined = reduceAll(emptyRingView(RING), [g, xd, ad], ports(DAVE, EVERYONE));
+  assert.equal(joined.effect.genesis_state, 'ok');
+  assert.ok(joined.effect.members.has(DAVE));
+  assert.ok(speakSet(joined).includes(ALICE));
+});
+
+test('round-4 my-list subtraction: a blocked person is subtracted whoever invited them', () => {
+  const { g, xb, ab, xc, ac } = ringTraffic();
+  const p = { ...ports(DAVE, EVERYONE), isBlocked: (f: string) => f === CAROL };
+  const v = reduceAll(emptyRingView(RING), [g, xb, ab, xc, ac], p);
+  assert.ok(speakSet(v).includes(ALICE));
+  assert.ok(speakSet(v).includes(BOB));
+  assert.ok(!speakSet(v).includes(CAROL));
 });

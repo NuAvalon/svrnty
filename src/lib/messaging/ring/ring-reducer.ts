@@ -34,6 +34,7 @@
 import {
   RingDeltaV1,
   RingDeltaVerifier,
+  deriveRingIdLocal,
   ringDeltaDigestHex,
   verifyRingDelta,
 } from './ring-delta';
@@ -120,6 +121,9 @@ export interface EffectState {
   settled: boolean;
   /** 'pending' = no genesis yet; 'fork' = competing geneses — surfaced, never auto-resolved. */
   genesis_state: 'ok' | 'pending' | 'fork';
+  /** how an unpinned genesis was chosen. Only an own-ack choice may become the permanent pin;
+   *  observer mode is a read-only repair view and must not fossilize into participation state. */
+  genesis_binding: 'own-ack' | 'observer' | 'none';
   /** valid deltas the void rule silenced — issuer removed and the removal did not name them.
    *  Reported honestly (N4 surface): an honest last act the remover had not seen shows here,
    *  so a kick that therefore did not apply is visible to the remaining admins. */
@@ -166,6 +170,7 @@ export function emptyRingView(ringIdLocal: string): RingView {
       effective: new Set(),
       settled: true,
       genesis_state: 'pending',
+      genesis_binding: 'none',
       voided: [],
       epoch: 0,
     },
@@ -207,6 +212,17 @@ function ackBindingHolds(delta: RingDeltaV1, pool: Map<string, RingDeltaV1>): bo
   return !!invite && invite.op === 'invite' && invite.subject_fp === delta.subject_fp;
 }
 
+/** round-4 item 1(a): a parentless join_ack is a beginning only when the ring id really commits
+ *  to its signer. The check is self-contained: the first change carries the label and random value,
+ *  and validity refuses a forged beginning even before effect computation. */
+function genesisBindingHolds(delta: RingDeltaV1): boolean {
+  if (delta.op !== 'join_ack' || delta.parents.length !== 0) return true;
+  const label = delta.witness.ring_label;
+  const random = delta.witness.ring_random;
+  if (typeof label !== 'string' || label.length === 0 || typeof random !== 'string' || random.length === 0) return false;
+  return deriveRingIdLocal(label, delta.issuer_fp, random) === delta.ring_id_local;
+}
+
 // ---------------------------------------------------------------------------------------------
 // effect — the deterministic function of the whole valid set
 // ---------------------------------------------------------------------------------------------
@@ -217,7 +233,10 @@ interface ScanDelta {
   anc: Set<string>; // transitive parent digests, excluding self
 }
 
-/** Ancestor closure, memoized per computation. */
+const ancestorSetCache = new WeakMap<RingDeltaV1, Set<string>>();
+
+/** Ancestor closure. Deltas are immutable content-addressed objects, so the closure is cached on
+ *  the object across the many whole-set recomputes one insertion sequence performs. */
 function ancestorMap(valid: RingDeltaV1[]): Map<string, ScanDelta> {
   const byDigest = new Map<string, RingDeltaV1>();
   for (const d of valid) byDigest.set(ringDeltaDigestHex(d), d);
@@ -226,9 +245,14 @@ function ancestorMap(valid: RingDeltaV1[]): Map<string, ScanDelta> {
   const ancOf = (digest: string): Set<string> => {
     const memo = out.get(digest);
     if (memo) return memo.anc;
-    if (visiting.has(digest)) return new Set(); // a cycle is malformed DAG input — contribute nothing
     const d = byDigest.get(digest);
     if (!d) return new Set();
+    const cached = ancestorSetCache.get(d);
+    if (cached) {
+      out.set(digest, { d, digest, anc: cached });
+      return cached;
+    }
+    if (visiting.has(digest)) return new Set(); // a cycle is malformed DAG input — contribute nothing
     visiting.add(digest);
     const anc = new Set<string>();
     for (const p of d.parents) {
@@ -236,6 +260,7 @@ function ancestorMap(valid: RingDeltaV1[]): Map<string, ScanDelta> {
       for (const q of ancOf(p)) anc.add(q);
     }
     visiting.delete(digest);
+    ancestorSetCache.set(d, anc);
     out.set(digest, { d, digest, anc });
     return anc;
   };
@@ -303,12 +328,13 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     if (pin && eligible.has(pin.digest) && isGenesisShape(pin)) chosen = pin;
   }
   let ownAckConflict = false;
+  let ownAcks: ScanDelta[] = [];
   if (!chosen && !pinnedGenesis) {
     // Round-4 S1b/c: the pin comes only from the owner's OWN SIGNED join_ack. An invite of me is
     // just an invitation — it neither pins anything nor gives the ring members. For the creator,
     // their parentless first change is itself that signature. Two own acks leading to different
     // beginnings are a conflict, never first-arrival-wins; before the signature the speak set is empty.
-    const ownAcks = order.filter(
+    ownAcks = order.filter(
       (sd) => sd.d.op === 'join_ack' && sd.d.issuer_fp === ports.selfFp && sd.d.subject_fp === ports.selfFp && eligible.has(sd.digest),
     );
     const beginnings = new Set<string>();
@@ -342,6 +368,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     effective: new Set(),
     settled: true,
     genesis_state: chosen ? 'ok' : ownAckConflict || genesisShapes.length > 1 ? 'fork' : 'pending',
+    genesis_binding: chosen ? (pinnedGenesis || ownAcks.length > 0 ? 'own-ack' : 'observer') : 'none',
     voided: [],
     epoch: order.length === 0 ? 0 : Math.max(...order.map((sd) => sd.d.epoch)),
   };
@@ -677,15 +704,36 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     return out;
   };
 
+  let failClosedVoiding = false;
   for (let pass = 0; pass <= order.length + 2; pass++) {
     const scanResult = scan(voidSet);
     const newVoids = computeVoids(scanResult);
     let changed = false;
+    let shrank = false;
     for (const v of newVoids) if (!voidSet.has(v)) changed = true;
-    for (const v of voidSet) if (!newVoids.has(v)) changed = true;
-    voidSet = newVoids;
-    finalScan = scanResult;
-    if (!changed) break;
+    for (const v of voidSet) if (!newVoids.has(v)) { changed = true; shrank = true; }
+    if (!changed) {
+      voidSet = newVoids;
+      finalScan = scanResult;
+      break;
+    }
+    if (shrank) failClosedVoiding = true;
+    if (failClosedVoiding) {
+      // The void operator is non-monotone once mutually dependent removals/demotions enter. If an
+      // act ever leaves the void set, the operator is retracting a fail-closed decision on the basis
+      // of state that decision itself shaped — the oscillation class. Resolve that class conservatively:
+      // once voided in the escalation, always voided. The union only grows, so termination is bounded
+      // by the number of valid deltas and the answer remains a deterministic function of the set.
+      const union = new Set(voidSet);
+      for (const v of newVoids) union.add(v);
+      const grew = union.size !== voidSet.size;
+      voidSet = union;
+      finalScan = scan(voidSet);
+      if (!grew) break;
+    } else {
+      voidSet = newVoids;
+      finalScan = scanResult;
+    }
     if (pass === order.length + 2) settled = false;
   }
 
@@ -717,6 +765,14 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
           continue;
         }
         if (blocked(fp)) continue;
+        // Tombstones are ring evidence, not list membership: a removal must remain visible as a
+        // removal even when there is no live way in left. speakSet already excludes them; dropping
+        // the tombstone here would make a fail-closed empty group indistinguishable from the void
+        // loop's bug outcome (H12 uses exactly that surface).
+        if (member.removed) {
+          visibleMembers.set(fp, member);
+          continue;
+        }
         const intros = finalScan.liveIntroductions.get(fp) ?? [];
         const rems = finalScan.removals.get(fp) ?? [];
         const liveWays = intros.filter((intro) => !rems.some((r) => removalCovers(anc, r, intro)));
@@ -744,7 +800,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
 // the incremental reducer — validity intake, then one whole-set effect recompute
 // ---------------------------------------------------------------------------------------------
 
-function recompute(view: RingView, ports: RingReducerPorts): RingView {
+function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false): RingView {
   // validity closure: a pooled delta is valid when every parent is pooled-and-valid, transitively,
   // and its epoch follows and its ack-binding holds. Iterate to a fixed point — one completion
   // can unlock a cascade.
@@ -752,37 +808,74 @@ function recompute(view: RingView, ports: RingReducerPorts): RingView {
   // as a parent; then it counts against the namer and may validate. The reference itself is the
   // transfer of cost, so activation cannot wait on the child's own validity (that would circularly
   // strand exactly the rescue case H15 measures).
-  const referencedByOther = new Set<string>();
-  for (const d of view.pool.values()) {
-    for (const parent of d.parents) {
-      const pd = view.pool.get(parent);
-      if (pd && pd.issuer_fp !== d.issuer_fp) referencedByOther.add(parent);
+  const poolEntries = [...view.pool.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  // Validity is monotone: once valid, a delta cannot become invalid as the pool grows.
+  // Seed the closure with the still-held previously valid set instead of re-proving the whole DAG
+  // on every arrival; the loop below only has to judge waiting/new deltas.
+  const valid = new Set<string>([...view.valid_digests].filter((hex) => view.pool.has(hex)));
+  // Cost attribution is set-deterministic: entries are considered in digest order, never arrival
+  // order. A deferred delta becomes valid only when some other issuer's delta names it AND that
+  // namer still has cost share left; the adoption is charged immediately, before the child's own
+  // validity is known, because the reference itself is the cost transfer (the H15 rescue case).
+  const costByFp = new Map<string, number>();
+  const charge = (fp: string) => costByFp.set(fp, (costByFp.get(fp) ?? 0) + 1);
+  const adoptionFor = (hex: string, issuer: string): string | null => {
+    const namers = poolEntries
+      .filter(([, child]) => child.issuer_fp !== issuer && child.parents.includes(hex))
+      .map(([childHex]) => childHex)
+      .sort();
+    for (const childHex of namers) {
+      const fp = view.pool.get(childHex)!.issuer_fp;
+      if ((costByFp.get(fp) ?? 0) < VALID_CAP_PER_ISSUER) return fp;
     }
+    return null;
+  };
+  // Charge the seeded valid set exactly once. Ordinary deltas charge their issuer; an already
+  // activated deferred delta re-derives its deterministic adopter against those initial costs.
+  for (const hex of valid) {
+    const d = view.pool.get(hex)!;
+    if (!view.cap_deferred.has(hex)) charge(d.issuer_fp);
   }
-  const valid = new Set<string>();
+  for (const hex of [...valid].sort()) {
+    const d = view.pool.get(hex)!;
+    if (view.cap_deferred.has(hex)) charge(adoptionFor(hex, d.issuer_fp) ?? d.issuer_fp);
+  }
   for (;;) {
     let grew = false;
-    for (const [hex, d] of view.pool) {
+    for (const [hex, d] of poolEntries) {
       if (valid.has(hex)) continue;
-      if (view.cap_deferred.has(hex) && !referencedByOther.has(hex)) continue;
+      let adopter: string | null = null;
+      if (view.cap_deferred.has(hex)) {
+        adopter = adoptionFor(hex, d.issuer_fp);
+        if (!adopter) continue;
+      }
       if (!d.parents.every((p) => valid.has(p))) {
         if (d.parents.length !== 0) continue;
       }
       if (!epochFollows(d, view.pool)) continue;
       if (!ackBindingHolds(d, view.pool)) continue;
+      if (!genesisBindingHolds(d)) continue;
       valid.add(hex);
+      charge(adopter ?? d.issuer_fp);
       grew = true;
     }
     if (!grew) break;
   }
   const validDeltas = [...valid].map((hex) => view.pool.get(hex)!);
-  const effect = computeEffect(validDeltas, ports, view.genesis_digest);
+  // Arrival order must never change the answer, and most out-of-order arrivals change only the
+  // waiting report. If the valid SET is exactly what it was, effect is byte-for-byte the same pure
+  // function output; skipping that recompute is the difference between quadratic bookkeeping and
+  // quadratic membership logic. promoteEvidence passes forceEffect because the ports may have moved
+  // even when the set did not.
+  const sameValidSet = valid.size === view.valid_digests.size && [...valid].every((hex) => view.valid_digests.has(hex));
+  const effect = !forceEffect && sameValidSet ? view.effect : computeEffect(validDeltas, ports, view.genesis_digest);
   // S1: pin the genesis forever the first time the owner's introduction has effect — for the
   // creator, when they make it. After this nothing moves it; a different genesis is a different ring.
   let genesis_digest = view.genesis_digest;
-  if (!genesis_digest && effect.genesis_digest) {
-    // Round-4: a chosen genesis can only have been chosen through the owner's own signed ack
-    // (which IS the creator's first change for the creator), so the pin may be taken immediately.
+  if (!genesis_digest && effect.genesis_digest && effect.genesis_binding === 'own-ack') {
+    // Round-4: the permanent pin comes only from the owner's own signed ack (the creator's first
+    // change included). Observer mode may display a consistent witnessed ring, but never fossilizes
+    // it into participation state — otherwise the pin itself becomes arrival-order-dependent.
     genesis_digest = effect.genesis_digest;
   }
   // Q4: a pooled delta whose parents are ALL valid yet which still fails (bad epoch, bad binding)
@@ -803,7 +896,7 @@ function recompute(view: RingView, ports: RingReducerPorts): RingView {
         // validate and must be dropped+reported, not held forever outside every waiting cap.
         // The true genesis shape (epoch 0, no invite_digest) passes both checks, untouched.
         const allParentsValid = d.parents.every((pp) => valid.has(pp));
-        const terminalHere = allParentsValid && (!epochFollows(d, poolOut) || !ackBindingHolds(d, poolOut));
+        const terminalHere = allParentsValid && (!epochFollows(d, poolOut) || !ackBindingHolds(d, poolOut) || !genesisBindingHolds(d));
         if (parentsTerminal || terminalHere) {
           poisoned.add(hex);
           grew = true;
@@ -974,7 +1067,7 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
 /** Local admission changed for some fingerprint — effect is admission-relative, so recompute.
  *  One call, the admit path's exactly-one hook. */
 export function promoteEvidence(view: RingView, ports: RingReducerPorts): RingView {
-  return recompute(view, ports);
+  return recompute(view, ports, true);
 }
 
 /** The speak-set: members not removed. The ONLY set fan-out may encrypt to (§3.4). */

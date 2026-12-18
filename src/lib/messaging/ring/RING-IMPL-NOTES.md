@@ -1,5 +1,17 @@
 # Tier-1 ring core — implementation notes for review (mneme, 2026-12-18, ROUND-2 REWRITE)
 
+
+## ROUND-4 coupled-core addendum (2026-12-18)
+
+Implemented at the round-4 layer while the epoch/state-transition design remains intentionally separate:
+
+- `ring_id_local` is creator-bound: `deriveRingIdLocal(label, creator_fp, random)` is base64 of the first 16 bytes of SHA-256 over the canonical LP preimage; the parentless genesis `join_ack` carries `witness.ring_label` and `witness.ring_random`, and a parentless `join_ack` whose signer does not hash to the id is terminal-invalid. This is a local construction awaiting Flint's byte-level review.
+- Observer reduction no longer pins a genesis. Only the viewer's own signed ack (or creator genesis) can pin; before that signature an invited viewer sees pending/no members. This removes the arrival-order-dependent pin measured in R2-4.
+- Ring state remains contact-independent; contacts and blocking only subtract in the local list. Removed-member tombstones stay in `effect.members` as evidence even when no live way in remains — `speakSet` still excludes them.
+- Cap-deferred deltas activate only through a namer with remaining cost share. Activation ordering is digest order, not arrival order.
+- The non-monotone void fixed point uses a fail-closed escalation when it retracts a void decision: once the escalation voids an act it stays void, guaranteeing bounded deterministic termination pending the epoch mechanism.
+
+
 **Branch:** `task/ring-channels-tier1-core-003` · **Supersedes the round-1 chain-hash design below** — Archie+Flint's round-2 review measured honest concurrent same-epoch issuance forking receivers permanently, and N3 (one stray delta makes a member unkickable). Both are structural consequences of judging validity against the receiver's set-at-arrival; both are designed out here. The round-1 notes below remain for history — where they conflict with this section, this section wins.
 
 ## The redesign in one paragraph

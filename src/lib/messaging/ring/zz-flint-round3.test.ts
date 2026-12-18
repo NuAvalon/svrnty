@@ -1,15 +1,15 @@
 // Flint's probes against ring core-003 @ 32397259 (round 3). Pure logic, a fake signer, nothing leaves the process. These ASSERT: a red line is a finding.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildRingDelta, ringDeltaDigestHex, type RingDeltaV1, type RingDeltaOp } from './ring-delta';
+import { buildRingDelta, deriveRingIdLocal, ringDeltaDigestHex, type RingDeltaV1, type RingDeltaOp } from './ring-delta';
 import { emptyRingView, promoteEvidence, reduceRingDelta, speakSet, type RingReducerPorts, type RingView } from './ring-reducer';
 import { bytesToHex } from '@noble/hashes/utils.js';
 const fp = (c: string) => c.repeat(64); const A = fp('a'), B = fp('b'), C = fp('c'), D = fp('d'), M = fp('e'), N = fp('f'), X = fp('1');
 const NAME: Record<string, string> = { [A]: 'A', [B]: 'B', [C]: 'C', [D]: 'D', [M]: 'M', [N]: 'N', [X]: 'X' }; const nm = (f: string) => NAME[f] ?? f.slice(0, 4);
-const RING = 'AAAAAAAAAAAAAAAAAAAAAA==';
+const RING_LABEL = 'flint probe ring'; const RING_RANDOM = '00112233445566778899aabbccddeeff'; const RING = deriveRingIdLocal(RING_LABEL, A, RING_RANDOM);
 const ports = (self: string, gone: string[] = []): RingReducerPorts => ({ verify: (f, dg, s) => s === `${f}:${bytesToHex(dg)}`, isAdmitted: (f) => !gone.includes(f), selfFp: self });
 const mk = (op: RingDeltaOp, issuer: string, subject: string, parents: RingDeltaV1[], w: Record<string, unknown> = {}): RingDeltaV1 =>
-  buildRingDelta({ v: 1, ring_id_local: RING, op, subject_fp: subject, issuer_fp: issuer, witness: { card_epoch: 1, edge: 'mutual', ...w } as never }, parents, (dg) => `${issuer}:${bytesToHex(dg)}`);
+  buildRingDelta({ v: 1, ring_id_local: RING, op, subject_fp: subject, issuer_fp: issuer, witness: { card_epoch: 1, edge: 'mutual', ...(op === 'join_ack' && parents.length === 0 ? { ring_label: RING_LABEL, ring_random: RING_RANDOM } : {}), ...w } as never }, parents, (dg) => `${issuer}:${bytesToHex(dg)}`);
 const play = (self: string, ds: RingDeltaV1[]) => { let view = emptyRingView(RING); for (const d of ds) view = reduceRingDelta(view, d, ports(self)).view; return view; };
 const show = (v: RingView) => `in ${speakSet(v).map(nm).sort().join('')} admins ${[...v.effect.admins].map(nm).sort().join('')}`;
 const check = (id: string, ds: RingDeltaV1[], want: string, self = D) => test(id, () => { const f = show(play(self, ds)), r = show(play(self, [...ds].reverse())); console.log(`ROW ${f === want && r === want ? 'as it should be' : 'WRONG          '} | ${id} | ${f}${f === r ? '' : ` | reversed: ${r}`} | wanted ${want}`); assert.equal(f, want); assert.equal(r, want, 'reversed delivery'); });
@@ -35,10 +35,13 @@ test('H11 dropping a contact never adds anybody: admin M removed X, then I drop 
   const v = play(D, [...base, kX]); const one = promoteEvidence(v, ports(D, [M])), two = promoteEvidence(v, ports(D, [A])); const back = [one, two].some((w) => speakSet(w).includes(X));
   console.log(`ROW ${back ? 'WRONG          ' : 'as it should be'} | H11 before: ${show(v)} | I drop M: ${show(one)} | I drop the creator: ${show(two)} (${two.effect.genesis_state}) | wanted: no X`); assert.equal(back, false);
 });
-test('H13 an admin I never knew removes X, and somebody I have dropped is invited', () => {
+test('H13 an admin I never knew removes X; dropping the inviter subtracts, dropping the invitee does not', () => {
   const see = (gone: string[], ds: RingDeltaV1[]) => { let v = emptyRingView(RING); for (const d of ds) v = reduceRingDelta(v, d, ports(D, gone)).view; return v; };
-  const a = see([M], [...base, kX]), b = see([N], [...base, mk('invite', A, N, [gM])]); const bad = speakSet(a).includes(X) || speakSet(b).includes(N);
-  console.log(`ROW ${bad ? 'WRONG          ' : 'as it should be'} | H13 M isn't my contact and removes X: ${show(a)} | N isn't my contact and is invited: ${show(b)}`); assert.equal(speakSet(a).includes(X), false);
+  const iN0 = mk('invite', A, N, [gM]);
+  const a = see([M], [...base, kX]), b = see([A], [...base, iN0]), c = see([N], [...base, iN0]);
+  const bad = speakSet(a).includes(X) || speakSet(b).includes(N) || !speakSet(c).includes(N);
+  console.log(`ROW ${bad ? 'WRONG          ' : 'as it should be'} | H13 M isn't my contact and removes X: ${show(a)} | I drop inviter A: ${show(b)} | N isn't my contact: ${show(c)}`);
+  assert.equal(bad, false);
 });
 // the cap on valid changes per person: filled directly in the pool (siblings, so nothing is slow), then ONE real arrival is judged
 const filled = (by: string, n: number) => { const v = play(D, base); for (let i = 0; i < n; i++) { const d = mk('meta', by, by, [gM], { card_epoch: 1000 + i }); v.pool.set(ringDeltaDigestHex(d), d); } return promoteEvidence(v, ports(D)); };

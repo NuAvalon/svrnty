@@ -17,6 +17,7 @@ import { canonicalize } from '@/lib/format/canonical';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { lpStr } from '@/lib/crypto/lp-tlv';
+import { toBase64 } from '@/lib/crypto/kdf';
 
 export type RingDeltaOp = 'invite' | 'join_ack' | 'leave' | 'kick' | 'meta' | 'grant_admin' | 'revoke_admin';
 export type RingEdge = 'mutual' | 'vouched';
@@ -29,6 +30,10 @@ export interface RingDeltaWitness {
    *  re-used after a removal negates it. Must ALSO appear in parents. Absent only on the creator's
    *  genesis self-claim (the one parentless delta of a ring). */
   invite_digest?: string;
+  /** genesis binding only: the human label and random value the ring id commits to. Carried in
+   *  the first change so every receiver can verify hash(label, creator, random) locally. */
+  ring_label?: string;
+  ring_random?: string;
 }
 
 /** The membership artifact of §3.3 — the ONLY membership object that may cross a wire,
@@ -54,6 +59,14 @@ export interface RingDeltaV1 {
 }
 
 export const RING_DELTA_DOMAIN = 'svrnty/ring_delta/v1';
+export const RING_ID_DOMAIN = 'svrnty/ring_id/v1';
+
+/** round-4 item 1: the local ring id is a commitment to history — the label, the creator's full
+ *  fingerprint, and the random value carried in the first change. The id remains base64(16 bytes),
+ *  inside-seal only. The preimage uses the same canonical+LP discipline as delta digests. */
+export function deriveRingIdLocal(label: string, creatorFp: string, random: string): string {
+  return toBase64(sha256(lpStr(canonicalize({ domain: RING_ID_DOMAIN, label, creator_fp: creatorFp, random }))).slice(0, 16));
+}
 
 /** Canonical signing preimage — everything bound except the signature attachment itself. */
 export function ringDeltaPreimage(delta: RingDeltaV1): string {
@@ -61,15 +74,27 @@ export function ringDeltaPreimage(delta: RingDeltaV1): string {
   return canonicalize({ domain: RING_DELTA_DOMAIN, delta: unsigned });
 }
 
+const digestBytesCache = new WeakMap<RingDeltaV1, Uint8Array>();
+const digestHexCache = new WeakMap<RingDeltaV1, string>();
+
 /** Hex digest of one delta's preimage — the delta's identity, the dedup key, and the only
- *  reference form parents and invite_digest ever use. */
+ *  reference form parents and invite_digest ever use. Deltas are immutable after signing; the
+ *  whole-set reducer asks this question repeatedly, so the result is memoized per object. */
 export function ringDeltaDigestHex(delta: RingDeltaV1): string {
-  return bytesToHex(ringDeltaDigest(delta));
+  const hit = digestHexCache.get(delta);
+  if (hit) return hit;
+  const out = bytesToHex(ringDeltaDigest(delta));
+  digestHexCache.set(delta, out);
+  return out;
 }
 
 /** The exact bytes the hybrid signature covers. */
 export function ringDeltaDigest(delta: RingDeltaV1): Uint8Array {
-  return sha256(lpStr(ringDeltaPreimage(delta)));
+  const hit = digestBytesCache.get(delta);
+  if (hit) return hit;
+  const out = sha256(lpStr(ringDeltaPreimage(delta)));
+  digestBytesCache.set(delta, out);
+  return out;
 }
 
 /** Port: verify a hybrid issuer signature. Returns false — never throws — on any mismatch. */
