@@ -42,6 +42,9 @@ import {
  *  total; overflow is REPORTED AS DROPPED so the caller can refetch (review #836 round-2 N4). */
 export const WAITING_CAP_PER_ISSUER = 64;
 export const WAITING_CAP_TOTAL = 256;
+/** Cost C first bound: valid deltas per issuer are capped, so one contact cannot push unlimited
+ *  recompute cost. Incremental ancestry is the real answer; this holds the phone line until then. */
+export const VALID_CAP_PER_ISSUER = 1024;
 
 const FP_RE = /^[0-9a-f]{64}$/;
 const HEX_RE = /^[0-9a-f]{64}$/;
@@ -290,6 +293,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     creator_fp: null,
     genesis_digest: chosen ? chosen.digest : null,
     effective: new Set(),
+    settled: true,
     genesis_state: chosen ? 'ok' : noGenesisAtAll ? 'pending' : pinnedGenesis ? 'pending' : 'fork',
     voided: [],
     epoch: order.length === 0 ? 0 : Math.max(...order.map((sd) => sd.d.epoch)),
@@ -556,6 +560,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       delete restored.removed;
       finalScan.members.set(ports.selfFp, restored);
     }
+    base.settled = settled;
     if (!settled) {
       // S4: the loop did not settle — a bug, not an outcome. Send to NOBODY and show it.
       base.members = new Map();
@@ -661,6 +666,19 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   }
   const digest = ringDeltaDigestHex(delta);
   if (view.pool.has(digest)) return { view, outcome: { kind: 'duplicate', delta } };
+
+  // cost C: the valid pool is bounded per issuer — over-cap arrivals are dropped and reported,
+  // never silently absorbed. Waiting entries are bounded separately by the shelf caps.
+  {
+    let issuerValid = 0;
+    for (const hex of view.valid_digests) {
+      if (view.pool.get(hex)!.issuer_fp === delta.issuer_fp) issuerValid++;
+    }
+    if (issuerValid >= VALID_CAP_PER_ISSUER) {
+      const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
+      return { view: { ...view, dropped: [...view.dropped, entry] }, outcome: { kind: 'dropped', delta, missing: [] } };
+    }
+  }
 
   // the supply-the-parents clause: missing parents mean WAITING — reported with the digests,
   // never silent. The shelf is bounded; overflow is REPORTED AS DROPPED so the caller refetches,

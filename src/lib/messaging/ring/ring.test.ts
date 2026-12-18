@@ -200,16 +200,18 @@ test('R2-3: a removed (self-left) admin’s invite has no effect', () => {
 // ---------------------------------------------------------------------------
 // test 4: random interleavings of honest traffic WITH concurrent same-epoch issuers.
 // ---------------------------------------------------------------------------
-test('R2-4: random concurrent honest traffic converges (300 sets x 6 shuffles)', () => {
+test('R2-4: random concurrent honest traffic converges — any issuer naming ANY held subset (300 sets x 6 shuffles)', () => {
   let checked = 0;
   for (let set = 0; set < 300; set++) {
     seed = set * 7919 + 13;
     const traffic = honestRandomTraffic(4 + (set % 3));
     const reference = reduceAll(emptyRingView(RING), traffic, ports(DAVE, EVERYONE));
+    assert.ok(reference.effect.settled, `set ${set}: the void loop hit its cap — a bug, not an outcome`);
     const expect = speakSet(reference).sort();
     for (let s = 0; s < 6; s++) {
       const order = shuffle(traffic, rand);
       const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
+      assert.ok(v.effect.settled, `set ${set} shuffle ${s}: the void loop hit its cap`);
       assert.deepEqual(speakSet(v).sort(), expect, `set ${set} shuffle ${s} diverged`);
       checked++;
     }
@@ -217,22 +219,41 @@ test('R2-4: random concurrent honest traffic converges (300 sets x 6 shuffles)',
   assert.equal(checked, 1800);
 });
 
-/** Honest random traffic: every issuer signs over a random subset of what reached it — pairwise
- *  fan-out with lossy, reordered forwarding. Concurrent same-epoch issuance happens naturally. */
+/** Honest random traffic, round-3 strength: every issuer names a RANDOM SUBSET of what reached it
+ *  as parents — not just the current tips. Every attack in the review is that move, so honest
+ *  convergence must hold under it. Several members are admins and kick concurrently. */
 function honestRandomTraffic(size: number): RingDeltaV1[] {
   const members = [ALICE, BOB, CAROL, DAVE, EVE].slice(0, size);
   const out: RingDeltaV1[] = [];
   const held = new Map<string, RingDeltaV1[]>(members.map((m) => [m, []]));
-  // genesis
+
+  // random-subset parenting: the attack shape, done honestly.
+  const subsetOf = (mine: RingDeltaV1[]): RingDeltaV1[] => {
+    if (mine.length === 0) return [];
+    const picked = mine.filter(() => rand() < 0.6);
+    return picked.length > 0 ? picked : [mine[mine.length - 1]];
+  };
+  const issueSubset = (issuer: string, mine: RingDeltaV1[], fields: { op: RingDeltaV1['op']; subject_fp?: string; invite_digest?: string }): RingDeltaV1 =>
+    buildRingDelta(
+      {
+        v: 1,
+        ring_id_local: RING,
+        op: fields.op,
+        subject_fp: fields.subject_fp ?? issuer,
+        issuer_fp: issuer,
+        witness: { card_epoch: 1, edge: 'mutual', ...(fields.invite_digest ? { invite_digest: fields.invite_digest } : {}) },
+      },
+      subsetOf(mine),
+      sign(issuer),
+    );
+
   const g = issue(ALICE, [], { op: 'join_ack' });
   out.push(g);
   held.get(ALICE)!.push(g);
-  // seed invitations so a ring exists
   for (const m of members.slice(1)) {
     const inv = issue(ALICE, held.get(ALICE)!, { op: 'invite', subject_fp: m });
     out.push(inv);
     held.get(ALICE)!.push(inv);
-    // the invite reaches the invitee with probability ~0.9, after random other traffic
     if (rand() < 0.9) {
       held.get(m)!.push(g, inv);
       const ack = issue(m, held.get(m)!, { op: 'join_ack', invite_digest: ringDeltaDigestHex(inv) });
@@ -240,24 +261,48 @@ function honestRandomTraffic(size: number): RingDeltaV1[] {
       held.get(m)!.push(ack);
     }
   }
-  // random honest actions: each forwarded to random subsets at random times
-  const actions = 5 + (set_seed() % 5);
-  function set_seed() { return Math.floor(rand() * 1000); }
+  // the creator grants admin to up to two early members — several admins will act concurrently.
+  const admins: string[] = [ALICE];
+  for (const m of members.slice(1, 3)) {
+    if ((held.get(m)?.length ?? 0) > 0 && rand() < 0.8) {
+      const grant = issue(ALICE, held.get(ALICE)!, { op: 'grant_admin', subject_fp: m });
+      out.push(grant);
+      held.get(ALICE)!.push(grant);
+      admins.push(m);
+      // the grant forward reaches the new admin sometimes — they may act on it or not.
+      if (rand() < 0.8) held.get(m)!.push(grant);
+    }
+  }
+  const actions = 6 + Math.floor(rand() * 5);
   for (let i = 0; i < actions; i++) {
     const actor = members[Math.floor(rand() * members.length)];
     const mine = held.get(actor)!;
     if (mine.length === 0) continue;
     const roll = rand();
     if (roll < 0.3 && actor !== ALICE) {
-      const d = issue(actor, mine, { op: 'meta' });
+      const d = issueSubset(actor, mine, { op: 'meta' });
       out.push(d);
       mine.push(d);
-    } else if (roll < 0.5 && actor !== ALICE) {
-      const d = issue(actor, mine, { op: 'leave' });
+    } else if (roll < 0.42 && actor !== ALICE) {
+      const d = issueSubset(actor, mine, { op: 'leave' });
+      out.push(d);
+      mine.push(d);
+    } else if (roll < 0.62 && admins.includes(actor)) {
+      // an admin kicks a random other member — several admins may kick concurrently,
+      // and random-subset parenting means kicks often omit the latest state.
+      const target = members.filter((m) => m !== actor && m !== ALICE)[Math.floor(rand() * Math.max(1, members.length - 2))];
+      if (target) {
+        const d = issueSubset(actor, mine, { op: 'kick', subject_fp: target });
+        out.push(d);
+        mine.push(d);
+      }
+    } else if (roll < 0.72 && admins.includes(actor)) {
+      const target = fp(0x30 + Math.floor(rand() * 8));
+      const d = issueSubset(actor, mine, { op: 'invite', subject_fp: target });
       out.push(d);
       mine.push(d);
     }
-    // forward everything outstanding to random members
+    // lossy reordered forwarding
     for (const d of out) {
       for (const m of members) {
         if (rand() < 0.3 && !held.get(m)!.includes(d)) held.get(m)!.push(d);
