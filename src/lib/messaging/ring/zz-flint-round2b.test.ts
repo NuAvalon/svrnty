@@ -5,7 +5,7 @@ import { emptyRingView, reduceRingDelta, speakSet, type RingReducerPorts, type R
 import { bytesToHex } from '@noble/hashes/utils.js';
 const fp = (c: string) => c.repeat(64); const A = fp('a'), B = fp('b'), C = fp('c'), D = fp('d'), M = fp('e'), N = fp('f');
 const NAME: Record<string, string> = { [A]: 'A', [B]: 'B', [C]: 'C', [D]: 'D', [M]: 'M', [N]: 'N' }; const nm = (f: string | null) => (f ? NAME[f] ?? f.slice(0, 4) : 'none');
-const RING_LABEL = 'flint probe ring'; const RING_RANDOM = '00112233445566778899aabbccddeeff'; const RING = deriveRingIdLocal(RING_LABEL, A, RING_RANDOM);
+const RING_LABEL = 'flint probe ring'; const RING_RANDOM = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff'; const RING = deriveRingIdLocal(RING_LABEL, A, RING_RANDOM);
 const ports = (self: string): RingReducerPorts => ({ verify: (f, dg, s) => s === `${f}:${bytesToHex(dg)}`, isAdmitted: () => true, selfFp: self });
 const mk = (op: RingDeltaOp, issuer: string, subject: string, parents: RingDeltaV1[], w: Record<string, unknown> = {}): RingDeltaV1 =>
   buildRingDelta({ v: 1, ring_id_local: RING, op, subject_fp: subject, issuer_fp: issuer, witness: { card_epoch: 1, edge: 'mutual', ...(op === 'join_ack' && parents.length === 0 ? { ring_label: RING_LABEL, ring_random: RING_RANDOM } : {}), ...w } as never }, parents, (dg) => `${issuer}:${bytesToHex(dg)}`);

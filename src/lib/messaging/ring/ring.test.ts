@@ -19,6 +19,7 @@ import {
   emptyRingView,
   reduceRingDelta,
   mayRemoveAdmin,
+  observeSet,
   promoteEvidence,
   speakSet,
   VALID_CAP_PER_ISSUER,
@@ -32,7 +33,7 @@ const CAROL = fp(0xcc);
 const DAVE = fp(0xdd);
 const EVE = fp(0xee);
 const RING_LABEL = 'ring conformance test';
-const RING_RANDOM = '00112233445566778899aabbccddeeff';
+const RING_RANDOM = '00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
 const RING = deriveRingIdLocal(RING_LABEL, ALICE, RING_RANDOM);
 
 const sign = (issuer: string) => (digest: Uint8Array) => `sig:${issuer}:${bytesToHex(digest).slice(0, 16)}`;
@@ -125,7 +126,7 @@ test('R2-1: concurrent same-epoch issuance converges in every delivery order', (
   ];
   const results = orders.map((order) => {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    return speakSet(v).sort();
+    return observeSet(v).sort();
   });
   for (const r of results) {
     assert.deepEqual(r, [ALICE, CAROL].sort(), `order-dependent outcome: ${JSON.stringify(results)}`);
@@ -156,7 +157,7 @@ test('R2-2: a join_ack that omits the kick never re-enters', () => {
   );
   for (const order of shuffleOrders([g, xb, ab, kickB, sneaky])) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(v).includes(BOB), 'B is back in');
+    assert.ok(!observeSet(v).includes(BOB), 'B is back in');
   }
 });
 
@@ -202,8 +203,8 @@ test('R2-3: a removed (self-left) admin’s invite has no effect', () => {
   );
   for (const order of shuffleOrders([g, xb, ab, grantB, kickB, evil])) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(v).includes(EVE), 'E is in');
-    assert.ok(!speakSet(v).includes(BOB), 'B is in');
+    assert.ok(!observeSet(v).includes(EVE), 'E is in');
+    assert.ok(!observeSet(v).includes(BOB), 'B is in');
   }
 });
 
@@ -217,12 +218,12 @@ test('R2-4: random concurrent honest traffic converges — any issuer naming ANY
     const traffic = honestRandomTraffic(4 + (set % 3));
     const reference = reduceAll(emptyRingView(RING), traffic, ports(DAVE, EVERYONE));
     assert.ok(reference.effect.settled, `set ${set}: the void loop hit its cap — a bug, not an outcome`);
-    const expect = speakSet(reference).sort();
+    const expect = observeSet(reference).sort();
     for (let s = 0; s < 6; s++) {
       const order = shuffle(traffic, rand);
       const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
       assert.ok(v.effect.settled, `set ${set} shuffle ${s}: the void loop hit its cap`);
-      assert.deepEqual(speakSet(v).sort(), expect, `set ${set} shuffle ${s} diverged`);
+      assert.deepEqual(observeSet(v).sort(), expect, `set ${set} shuffle ${s} diverged`);
       checked++;
     }
   }
@@ -346,9 +347,9 @@ test('R2-5: a kick naming an unseen parent waits — reported — then applies o
   for (const order of orders.slice(0, 8)) {
     let vv = reduceAll(emptyRingView(RING), [kickB], ports(DAVE, EVERYONE));
     vv = reduceAll(vv, order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(vv).includes(BOB), 'B still in after parents supplied');
-    if (!finalSpeak) finalSpeak = speakSet(vv).sort();
-    else assert.deepEqual(speakSet(vv).sort(), finalSpeak);
+    assert.ok(!observeSet(vv).includes(BOB), 'B still in after parents supplied');
+    if (!finalSpeak) finalSpeak = observeSet(vv).sort();
+    else assert.deepEqual(observeSet(vv).sort(), finalSpeak);
   }
 });
 
@@ -377,9 +378,9 @@ test('R2-6: a removed (self-left) admin’s retaliation kicks are void', () => {
   );
   for (const order of shuffleOrders([g, xb, ab, xc, ac, grantB, kickB, retaliateA, retaliateC]).slice(0, 30)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(v).includes(BOB), 'B in');
-    assert.ok(speakSet(v).includes(ALICE), 'A out');
-    assert.ok(speakSet(v).includes(CAROL), 'C out');
+    assert.ok(!observeSet(v).includes(BOB), 'B in');
+    assert.ok(observeSet(v).includes(ALICE), 'A out');
+    assert.ok(observeSet(v).includes(CAROL), 'C out');
   }
 });
 
@@ -394,7 +395,7 @@ test('R2-7: removal OF an admin is refused at the one seam — even by the creat
   const kickQ = issue(ALICE, [g, xq, aq, grantQ], { op: 'kick', subject_fp: BOB });
   for (const order of shuffleOrders([g, xq, aq, grantQ, kickQ]).slice(0, 12)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(speakSet(v).includes(BOB), 'the admin was removed — mayRemoveAdmin must refuse everything for now');
+    assert.ok(observeSet(v).includes(BOB), 'the admin was removed — mayRemoveAdmin must refuse everything for now');
   }
   // the seam refuses EVERY remover, creator included — the acyclic answer goes in that one place.
   assert.equal(mayRemoveAdmin(ALICE, BOB, ALICE), false, 'the seam opened');
@@ -403,7 +404,7 @@ test('R2-7: removal OF an admin is refused at the one seam — even by the creat
   const am = issue(CAROL, [g, xq, aq, grantQ, xm], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xm) });
   const kickM = issue(BOB, [g, xq, aq, grantQ, xm, am], { op: 'kick', subject_fp: CAROL });
   const v2 = reduceAll(emptyRingView(RING), [g, xq, aq, grantQ, xm, am, kickM], ports(DAVE, EVERYONE));
-  assert.ok(!speakSet(v2).includes(CAROL), 'admin kick of an ordinary member did not apply');
+  assert.ok(!observeSet(v2).includes(CAROL), 'admin kick of an ordinary member did not apply');
 });
 
 // Archie's round-1 probe, adapted to the DAG api — honest CONCURRENT issuance (X,Y at one moment;
@@ -415,9 +416,9 @@ test('probe regression: concurrent invites plus a partial-sight leave converge e
   const Z = issue(BOB, [g, X], { op: 'leave' }); // B saw only g,X
   const o1 = reduceAll(emptyRingView(RING), [g, X, Y, Z], ports(DAVE, EVERYONE));
   const o2 = reduceAll(emptyRingView(RING), [g, X, Z, Y], ports(DAVE, EVERYONE));
-  assert.equal(speakSet(o1).join(','), speakSet(o2).join(','), 'group depends on delivery order');
-  assert.ok(!speakSet(o1).includes(BOB), 'B still in after leaving');
-  assert.ok(speakSet(o1).includes(CAROL), 'C missing — the concurrent invite was crowded out');
+  assert.equal(observeSet(o1).join(','), observeSet(o2).join(','), 'group depends on delivery order');
+  assert.ok(!observeSet(o1).includes(BOB), 'B still in after leaving');
+  assert.ok(observeSet(o1).includes(CAROL), 'C missing — the concurrent invite was crowded out');
 });
 
 // ---------------------------------------------------------------------------
@@ -446,7 +447,7 @@ test('the genesis binds the creator; a parallel self-claim chain does not fork t
   // the honest ring still resolves — the unreferenced self-claim is noise, not a fork.
   assert.equal(v.effect.genesis_state, 'ok');
   assert.equal(v.effect.creator_fp, ALICE);
-  assert.ok(speakSet(v).includes(ALICE));
+  assert.ok(observeSet(v).includes(ALICE));
 });
 
 test('malformed: self-invite and third-party leave are rejected outright (N1)', () => {
@@ -508,14 +509,14 @@ test('re-entry: only a fresh invite REFERENCING the removal, from a live member,
   );
   for (const order of shuffleOrders([g, xb, ab, kickB, blindReinvite]).slice(0, 12)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(v).includes(BOB), 'blind re-invite re-admitted B');
+    assert.ok(!observeSet(v).includes(BOB), 'blind re-invite re-admitted B');
   }
   // the fresh pattern: referencing the removal, from the live creator — B is back, every order.
   const freshReinvite = issue(ALICE, [g, xb, ab, kickB], { op: 'invite', subject_fp: BOB });
   assert.ok(freshReinvite.parents.includes(ringDeltaDigestHex(kickB)), 'the fresh invite does not reference the removal');
   for (const order of shuffleOrders([g, xb, ab, kickB, freshReinvite]).slice(0, 12)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(speakSet(v).includes(BOB), 'fresh re-invite failed to bring B back');
+    assert.ok(observeSet(v).includes(BOB), 'fresh re-invite failed to bring B back');
   }
 });
 
@@ -636,7 +637,7 @@ test('an invite naming parents from two geneses has no effect — the foreign ta
     sign(ALICE),
   );
   const v = reduceAll(emptyRingView(RING), [g, xb, ab, forged, merged], ports(DAVE, EVERYONE));
-  assert.ok(!speakSet(v).includes(DAVE), 'the two-genesis merge invite had effect');
+  assert.ok(!observeSet(v).includes(DAVE), 'the two-genesis merge invite had effect');
 });
 
 test('the demotion trap: an act named by the demotion stays valid against a later leave that omits it', () => {
@@ -658,7 +659,7 @@ test('the demotion trap: an act named by the demotion stays valid against a late
   );
   for (const order of shuffleOrders([g, xm, am, xc, ac, grantM, kickC, demote, trapLeave]).slice(0, 16)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(v).includes(CAROL), 'the demotion trap resurrected carol');
+    assert.ok(!observeSet(v).includes(CAROL), 'the demotion trap resurrected carol');
   }
 });
 
@@ -682,7 +683,7 @@ test('the S3+S5 meeting case: grant wins in both delivery orders, the kick is re
   );
   for (const order of shuffleOrders([g, xm, am, xn, an, grantM, kickN, grantN]).slice(0, 16)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(speakSet(v).includes(CAROL), 'the grant did not win the meeting case');
+    assert.ok(observeSet(v).includes(CAROL), 'the grant did not win the meeting case');
     assert.ok(!v.effect.effective.has(ringDeltaDigestHex(kickN)), 'the kick was not reported as no-effect');
   }
 });
@@ -708,7 +709,7 @@ test("the reviewers' W4 correction: the creator's own concurrent kick beats the 
   );
   for (const order of shuffleOrders([g, xm, am, xn, an, kickN, grantN]).slice(0, 16)) {
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    assert.ok(!speakSet(v).includes(CAROL), 'the kick did not win over the concurrent own-grant');
+    assert.ok(!observeSet(v).includes(CAROL), 'the kick did not win over the concurrent own-grant');
     assert.ok(!v.effect.admins.has(CAROL), 'CAROL must not be an admin');
   }
 });
@@ -741,21 +742,21 @@ test('round-4 own ack: before my signature the ring is only an invitation', () =
   const invited = reduceAll(emptyRingView(RING), [g, xd], ports(DAVE, EVERYONE));
   assert.equal(invited.effect.genesis_state, 'pending');
   assert.equal(invited.effect.members.size, 0);
-  assert.deepEqual(speakSet(invited), []);
+  assert.deepEqual(observeSet(invited), []);
   const ad = issue(DAVE, [g, xd], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xd) });
   const joined = reduceAll(emptyRingView(RING), [g, xd, ad], ports(DAVE, EVERYONE));
   assert.equal(joined.effect.genesis_state, 'ok');
   assert.ok(joined.effect.members.has(DAVE));
-  assert.ok(speakSet(joined).includes(ALICE));
+  assert.ok(observeSet(joined).includes(ALICE));
 });
 
 test('round-4 my-list subtraction: a blocked person is subtracted whoever invited them', () => {
   const { g, xb, ab, xc, ac } = ringTraffic();
   const p = { ...ports(DAVE, EVERYONE), isBlocked: (f: string) => f === CAROL };
   const v = reduceAll(emptyRingView(RING), [g, xb, ab, xc, ac], p);
-  assert.ok(speakSet(v).includes(ALICE));
-  assert.ok(speakSet(v).includes(BOB));
-  assert.ok(!speakSet(v).includes(CAROL));
+  assert.ok(observeSet(v).includes(ALICE));
+  assert.ok(observeSet(v).includes(BOB));
+  assert.ok(!observeSet(v).includes(CAROL));
 });
 
 
@@ -833,7 +834,7 @@ test('round-4 own-ack conflict: two own signed acknowledgements naming different
     const v = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
     assert.equal(v.effect.genesis_state, 'fork');
     assert.equal(v.effect.members.size, 0);
-    assert.deepEqual(speakSet(v), []);
+    assert.deepEqual(observeSet(v), []);
   }
 });
 
@@ -850,7 +851,7 @@ test('round-4 blocked invitations: a blocked or dropped inviter subtracts; the i
     ...ports(DAVE, new Set([...EVERYONE].filter((f) => !dropped.includes(f)))),
     isBlocked: (f: string) => blocked.includes(f),
   });
-  const seen = (p: RingReducerPorts) => speakSet(reduceAll(emptyRingView(RING), ds, p));
+  const seen = (p: RingReducerPorts) => observeSet(reduceAll(emptyRingView(RING), ds, p));
   assert.ok(seen(withContacts([])).includes(EVE), 'control: Bob’s invite did not introduce Eve');
   assert.ok(!seen(withContacts([BOB])).includes(EVE), 'dropping the only inviter did not subtract Eve');
   assert.ok(!seen(withContacts([], [BOB])).includes(EVE), 'blocking the only inviter did not subtract Eve');
@@ -870,7 +871,7 @@ test('round-4 contact subtraction is monotone: dropping and blocking never add a
   const people = [ALICE, BOB, CAROL, DAVE, EVE];
   for (const order of shuffleOrders(ds).slice(0, 4)) {
     const full = reduceAll(emptyRingView(RING), order, ports(DAVE, EVERYONE));
-    const baseline = new Set(speakSet(full));
+    const baseline = new Set(observeSet(full));
     // Exhaustive contact subsets x blocked subsets over the fixed witness set: 1,024 local
     // contact states per order. Validity is contact-independent, so recompute effect only.
     for (let dropMask = 0; dropMask < (1 << people.length); dropMask++) {
@@ -879,10 +880,52 @@ test('round-4 contact subtraction is monotone: dropping and blocking never add a
         const blocked = new Set(people.filter((_, i) => (blockMask & (1 << i)) !== 0));
         const p = { ...ports(DAVE, admitted), isBlocked: (f: string) => blocked.has(f) };
         const narrowed = promoteEvidence(full, p);
-        for (const f of speakSet(narrowed)) {
+        for (const f of observeSet(narrowed)) {
           assert.ok(baseline.has(f), `contact subtraction added ${f} (dropMask ${dropMask}, blockMask ${blockMask})`);
         }
       }
     }
   }
+});
+
+test('round-5 genesis form: random is 32 bytes as lowercase hex and the label is bounded', () => {
+  const genesisWith = (label: string, random: string) => buildRingDelta(
+    {
+      v: 1,
+      ring_id_local: deriveRingIdLocal(label, ALICE, random),
+      op: 'join_ack',
+      subject_fp: ALICE,
+      issuer_fp: ALICE,
+      witness: { card_epoch: 1, edge: 'mutual', ring_label: label, ring_random: random },
+    },
+    [],
+    sign(ALICE),
+  );
+  const malformed = (label: string, random: string) => {
+    const r = reduceRingDelta(emptyRingView(deriveRingIdLocal(label, ALICE, random)), genesisWith(label, random), ports(DAVE, EVERYONE));
+    assert.equal(r.outcome.kind, 'rejected');
+    assert.equal(r.view.pool.size, 0);
+  };
+  malformed(RING_LABEL, '1');
+  malformed(RING_LABEL, RING_RANDOM.slice(1));
+  malformed(RING_LABEL, RING_RANDOM.toUpperCase());
+  malformed('x'.repeat(129), RING_RANDOM);
+  const okRandom = RING_RANDOM;
+  const ok = reduceRingDelta(emptyRingView(deriveRingIdLocal(RING_LABEL, ALICE, okRandom)), genesisWith(RING_LABEL, okRandom), ports(DAVE, EVERYONE));
+  assert.notEqual(ok.outcome.kind, 'rejected');
+  assert.equal(ok.view.pool.size, 1);
+});
+
+test('round-5 observer/speak separation: witnessing traffic is not fan-out consent', () => {
+  const { g, xb, ab, xc, ac } = ringTraffic();
+  const observer = reduceAll(emptyRingView(RING), [g, xb, ab, xc, ac], ports(DAVE, EVERYONE));
+  assert.ok(observeSet(observer).includes(ALICE), 'observer tooling cannot inspect the ring');
+  assert.deepEqual(speakSet(observer), [], 'observer traffic produced a send list');
+  assert.equal(observer.effect.genesis_binding, 'observer');
+
+  const xd = issue(ALICE, [g, xb, ab, xc, ac], { op: 'invite', subject_fp: DAVE });
+  const ad = issue(DAVE, [g, xb, ab, xc, ac, xd], { op: 'join_ack', invite_digest: ringDeltaDigestHex(xd) });
+  const joined = reduceAll(emptyRingView(RING), [g, xb, ab, xc, ac, xd, ad], ports(DAVE, EVERYONE));
+  assert.equal(joined.effect.genesis_binding, 'own-ack');
+  assert.ok(speakSet(joined).includes(DAVE), 'a signed participant has no send list');
 });

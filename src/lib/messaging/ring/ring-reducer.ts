@@ -34,6 +34,8 @@
 import {
   RingDeltaV1,
   RingDeltaVerifier,
+  RING_LABEL_MAX_BYTES,
+  RING_RANDOM_HEX_RE,
   deriveRingIdLocal,
   ringDeltaDigestHex,
   verifyRingDelta,
@@ -63,6 +65,13 @@ function isWellFormed(delta: RingDeltaV1): { ok: boolean; malformedSelfInvite: b
   if (!Number.isInteger(delta.epoch) || delta.epoch < 0) return { ok: false, malformedSelfInvite: false };
   if (!Array.isArray(delta.parents) || delta.parents.some((p) => typeof p !== 'string' || !HEX_RE.test(p))) return { ok: false, malformedSelfInvite: false };
   if (delta.witness?.invite_digest !== undefined && !HEX_RE.test(delta.witness.invite_digest)) return { ok: false, malformedSelfInvite: false };
+  if (delta.witness?.ring_random !== undefined && !RING_RANDOM_HEX_RE.test(delta.witness.ring_random)) return { ok: false, malformedSelfInvite: false };
+  if (delta.witness?.ring_label !== undefined) {
+    const label = delta.witness.ring_label;
+    if (typeof label !== 'string' || label.length === 0 || new TextEncoder().encode(label).length > RING_LABEL_MAX_BYTES) {
+      return { ok: false, malformedSelfInvite: false };
+    }
+  }
   // kicking yourself is 'leave'; granting/revoking yourself admin is meaningless noise.
   if ((delta.op === 'kick' || delta.op === 'grant_admin' || delta.op === 'revoke_admin') && delta.subject_fp === delta.issuer_fp) return { ok: false, malformedSelfInvite: false };
   if ((delta.op === 'leave' || delta.op === 'join_ack' || delta.op === 'meta') && delta.subject_fp !== delta.issuer_fp) return { ok: false, malformedSelfInvite: false };
@@ -112,7 +121,12 @@ export interface RingView {
 }
 
 export interface EffectState {
+  /** MY local list after contact/blocking subtraction. Never use this to decide whether a delta
+   *  belongs to the ring: blocking a stranger-admin must not make their later removals undeliverable. */
   members: Map<string, RingMemberState>;
+  /** the contact-independent ring list before step-2 local subtraction, including removal
+   *  tombstones. Intake uses THIS for the 'in the ring' holding test. */
+  ring_members: Map<string, RingMemberState>;
   admins: Set<string>;
   creator_fp: string | null;
   /** the genesis this effect settled on — the view pins it the first time the owner's
@@ -170,6 +184,7 @@ export function emptyRingView(ringIdLocal: string): RingView {
     rejected_count: 0,
     effect: {
       members: new Map(),
+      ring_members: new Map(),
       admins: new Set(),
       creator_fp: null,
       genesis_digest: null,
@@ -225,7 +240,13 @@ function genesisBindingHolds(delta: RingDeltaV1): boolean {
   if (delta.op !== 'join_ack' || delta.parents.length !== 0) return true;
   const label = delta.witness.ring_label;
   const random = delta.witness.ring_random;
-  if (typeof label !== 'string' || label.length === 0 || typeof random !== 'string' || random.length === 0) return false;
+  if (
+    typeof label !== 'string' ||
+    label.length === 0 ||
+    new TextEncoder().encode(label).length > RING_LABEL_MAX_BYTES ||
+    typeof random !== 'string' ||
+    !RING_RANDOM_HEX_RE.test(random)
+  ) return false;
   return deriveRingIdLocal(label, delta.issuer_fp, random) === delta.ring_id_local;
 }
 
@@ -374,6 +395,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
   const noGenesisAtAll = genesisShapes.length === 0;
   const base: EffectState = {
     members: new Map(),
+    ring_members: new Map(),
     admins: new Set(),
     creator_fp: null,
     genesis_digest: chosen ? chosen.digest : null,
@@ -717,25 +739,28 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
   };
 
   let failClosedVoiding = false;
+  const voidKey = (set: Set<string>) => [...set].sort().join(',');
+  const seenVoidStates = new Set([voidKey(voidSet)]);
   for (let pass = 0; pass <= order.length + 2; pass++) {
     const scanResult = scan(voidSet);
     const newVoids = computeVoids(scanResult);
     let changed = false;
-    let shrank = false;
     for (const v of newVoids) if (!voidSet.has(v)) changed = true;
-    for (const v of voidSet) if (!newVoids.has(v)) { changed = true; shrank = true; }
+    for (const v of voidSet) if (!newVoids.has(v)) changed = true;
     if (!changed) {
       voidSet = newVoids;
       finalScan = scanResult;
       break;
     }
-    if (shrank) failClosedVoiding = true;
+    // A shrink by itself is not a cycle: mutually dependent removals/demotions can have a stable
+    // answer that only appears after retraction (round-5 K7). Escalate only when the operator
+    // returns to a void state it has already produced — positive proof of a cycle.
+    if (seenVoidStates.has(voidKey(newVoids))) failClosedVoiding = true;
     if (failClosedVoiding) {
-      // The void operator is non-monotone once mutually dependent removals/demotions enter. If an
-      // act ever leaves the void set, the operator is retracting a fail-closed decision on the basis
-      // of state that decision itself shaped — the oscillation class. Resolve that class conservatively:
-      // once voided in the escalation, always voided. The union only grows, so termination is bounded
-      // by the number of valid deltas and the answer remains a deterministic function of the set.
+      // STOPGAP, until epochs replace voiding: resolve the proved cycle by union escalation.
+      // This is deterministic and terminating, but it is NOT always fail-closed on membership:
+      // keeping a voided REMOVAL void can bring its subject back. That danger is inherent to the
+      // stopgap in a real cycle and must be shown as such, never treated as the epoch design.
       const union = new Set(voidSet);
       for (const v of newVoids) union.add(v);
       const grew = union.size !== voidSet.size;
@@ -743,6 +768,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       finalScan = scan(voidSet);
       if (!grew) break;
     } else {
+      seenVoidStates.add(voidKey(newVoids));
       voidSet = newVoids;
       finalScan = scanResult;
     }
@@ -759,6 +785,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       finalScan.members.set(ports.selfFp, restored);
     }
     base.settled = settled;
+    base.ring_members = settled ? new Map(finalScan.members) : new Map();
     if (!settled) {
       // S4: the loop did not settle — a bug, not an outcome. Send to NOBODY and show it.
       base.members = new Map();
@@ -968,7 +995,7 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   // is held ONLY if an invite with effect IN THE RING already introduced that id; otherwise it is
   // reported as not held (the dropped channel), so it can be fetched again once the invite arrives.
   if (delta.issuer_fp !== ports.selfFp && !ports.isAdmitted(delta.issuer_fp)) {
-    const introduced = view.effect.members.has(delta.issuer_fp);
+    const introduced = view.effect.ring_members.has(delta.issuer_fp);
     if (!introduced) {
       const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
       return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
@@ -1019,7 +1046,7 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   if (missing.length > 0) {
     const isRemoval = delta.op === 'kick' || delta.op === 'leave';
     // Q2: priority belongs only to an ADMITTED issuer's removal — a stranger's flood buys nothing.
-    const prioritized = isRemoval && (ports.isAdmitted(delta.issuer_fp) || delta.issuer_fp === ports.selfFp || view.effect.members.has(delta.issuer_fp));
+    const prioritized = isRemoval && (ports.isAdmitted(delta.issuer_fp) || delta.issuer_fp === ports.selfFp || view.effect.ring_members.has(delta.issuer_fp));
     // a removal is refused only when its OWN issuer already fills their share with waiting
     // removals; non-removals count against the issuer's whole share.
     const mine = [...view.waiting.values()].filter((w) => w.delta.issuer_fp === delta.issuer_fp);
@@ -1089,9 +1116,18 @@ export function promoteEvidence(view: RingView, ports: RingReducerPorts): RingVi
   return recompute(view, ports, true);
 }
 
-/** The speak-set: members not removed. The ONLY set fan-out may encrypt to (§3.4). */
-export function speakSet(view: RingView): string[] {
+/** The local member list for observation/repair tooling: members not removed, whether or not
+ *  the viewer has consented to participate. This is NOT a fan-out authorization surface. */
+export function observeSet(view: RingView): string[] {
   return [...view.effect.members.values()].filter((m) => !m.removed).map((m) => m.fp);
+}
+
+/** The speak-set: the ONLY set fan-out may encrypt to (§3.4). Witnessing ring traffic as an
+ *  observer is never enough: until the viewer's own signed ack pins the ring there is nobody
+ *  they may encrypt to. */
+export function speakSet(view: RingView): string[] {
+  if (view.effect.genesis_binding !== 'own-ack') return [];
+  return observeSet(view);
 }
 
 /** §3.2/§5.5 guardrail 1 as a pure fact: has this ring witnessed a removal at its current epoch? */
@@ -1122,8 +1158,8 @@ export function compareViews(a: RingView, b: RingView): ViewDivergence {
   const sharedEpoch = Math.min(a.effect.epoch, b.effect.epoch);
   const convergedChain = viewSetHashAtEpoch(a, sharedEpoch) === viewSetHashAtEpoch(b, sharedEpoch);
   if (convergedChain && a.effect.epoch === b.effect.epoch) return { kind: 'converged' };
-  const aset = new Set(speakSet(a));
-  const bset = new Set(speakSet(b));
+  const aset = new Set(observeSet(a));
+  const bset = new Set(observeSet(b));
   return {
     kind: 'diverged',
     onlyInA: [...aset].filter((f) => !bset.has(f)),

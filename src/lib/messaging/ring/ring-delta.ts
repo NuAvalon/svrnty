@@ -60,6 +60,11 @@ export interface RingDeltaV1 {
 
 export const RING_DELTA_DOMAIN = 'svrnty/ring_delta/v1';
 export const RING_ID_DOMAIN = 'svrnty/ring_id/v1';
+/** Genesis-carried size bounds. The random value is exactly 32 bytes, hex-encoded lowercase;
+ * the human label is bounded so the first change cannot carry unbounded text. The label cap is
+ * the round-5 local closing of Flint's review request and is deliberately conservative. */
+export const RING_RANDOM_HEX_RE = /^[0-9a-f]{64}$/;
+export const RING_LABEL_MAX_BYTES = 128;
 
 /** round-4 item 1: the local ring id is a commitment to history — the label, the creator's full
  *  fingerprint, and the random value carried in the first change. The id remains base64(16 bytes),

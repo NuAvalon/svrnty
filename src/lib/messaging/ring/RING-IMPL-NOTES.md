@@ -12,6 +12,16 @@ Implemented at the round-4 layer while the epoch/state-transition design remains
 - The non-monotone void fixed point uses a fail-closed escalation when it retracts a void decision: once the escalation voids an act it stays void, guaranteeing bounded deterministic termination pending the epoch mechanism.
 
 
+## ROUND-5 review addendum (2026-12-18)
+
+Flint's round-5 probes are disposed as follows:
+
+- Genesis form is bounded: `witness.ring_random` must be exactly 32 bytes as 64 lowercase hex characters, and `witness.ring_label` is capped at 128 UTF-8 bytes. The 128-byte label cap is the local conservative closing of Flint's length-limit request and remains review-visible. Probe fixtures that used the old 16-byte random constant were extended to 32 bytes; no probe logic changed.
+- Intake's "in the ring" holding test uses `effect.ring_members`, the contact-independent ring list before local subtraction. `effect.members` remains MY shortened list only. This closes the blocked-admin removal freeze (K2/K4) without letting blocking add anybody.
+- `speakSet` is now exclusively the fan-out authorization surface and returns empty unless `genesis_binding === 'own-ack'`; `observeSet` is the separate inspection/repair surface for observer mode.
+- Void-cycle escalation is delayed until a void state repeats, so a single retraction can reach the stable K7 answer. The remaining union escalation is explicitly a stopgap: in a real cycle it can keep a removal void and thereby restore the removed person; epochs must replace it.
+
+
 **Branch:** `task/ring-channels-tier1-core-003` · **Supersedes the round-1 chain-hash design below** — Archie+Flint's round-2 review measured honest concurrent same-epoch issuance forking receivers permanently, and N3 (one stray delta makes a member unkickable). Both are structural consequences of judging validity against the receiver's set-at-arrival; both are designed out here. The round-1 notes below remain for history — where they conflict with this section, this section wins.
 
 ## The redesign in one paragraph
@@ -31,7 +41,7 @@ Implemented at the round-4 layer while the epoch/state-transition design remains
 
 ## What the tests pin
 
-31/31 green — `npx tsx --test src/lib/messaging/ring/ring.test.ts`. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
+33/33 green — `npx tsx --test src/lib/messaging/ring/ring.test.ts`. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
 
 ## Honestly open
 
