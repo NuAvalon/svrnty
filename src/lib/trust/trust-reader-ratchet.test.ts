@@ -50,6 +50,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/lib/contacts/exchange.ts', 1],
   ['src/lib/contacts/import-dedup.ts', 1],
   ['src/lib/contacts/metadata-patches.ts', 4],
+  ['src/lib/contacts/restore-report.ts', 1], // new, knowingly: not a read at all, the pattern meets the sentence "Back as known, not trusted: {name}"
   ['src/lib/contacts/share-settings-patch.ts', 11],
   ['src/lib/contacts/types.ts', 1],
   ['src/lib/headless/headless-store.ts', 2],

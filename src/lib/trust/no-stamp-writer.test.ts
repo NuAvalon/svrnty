@@ -40,8 +40,19 @@ test('addContactFromProvenRestore has exactly one caller, inside the vault resto
   const store = FILES.find((f) => f.path === 'src/lib/identity/client-store.ts')!;
   const calls = hits(/\baddContactFromProvenRestore\(/g);
   assert.deepEqual(calls, [{ path: 'src/lib/identity/client-store.ts', n: 2 }], 'its definition and its one call');
-  const at = store.code.indexOf('restoreVaultContacts(contacts, (contact) => addContactFromProvenRestore(');
+  const at = store.code.indexOf('restoreVaultContacts(contacts, (contact, backAsKnown) => addContactFromProvenRestore(');
   assert.ok(at > 0, 'the one call is the vault restore\'s contact loop');
+});
+
+test('the vault restore that uses it is started from ONE place: the step that rebuilds the fingerprint from the secret keys first', () => {
+  assert.deepEqual(hits(/\bimportVaultContentsReport\(/g), [
+    { path: 'src/components/recovery/vaultPassphraseRestore.ts', n: 1 },
+    { path: 'src/lib/identity/client-store.ts', n: 2 }, // its definition, and the wrapper importVaultContents
+  ]);
+  assert.deepEqual(hits(/\bimportVaultContents\(/g), [{ path: 'src/lib/identity/client-store.ts', n: 1 }], 'nothing the app ships calls the wrapper: only its definition is here');
+  const proven = FILES.find((f) => f.path === 'src/components/recovery/vaultPassphraseRestore.ts')!.code;
+  const rebuilt = proven.indexOf('= await reconstructCanonicalIdentityForRestore('), handedOn = proven.indexOf('return importVaultContentsReport(contents, derivedFp)');
+  assert.ok(rebuilt > 0 && handedOn > rebuilt, 'the keys are proven first, and the fingerprint handed on is the rebuilt one');
 });
 
 test('only the entry builds a stamp (ownerVerifyPersistPatch / buildOwnerVerifyMeta have one non-test caller)', () => {
@@ -75,7 +86,7 @@ test('Grow admit takes no verify choice (no option, no caller passes one, no sta
   assert.doesNotMatch(panel, /\bverify\s*:/, 'the panel passes no verify');
 });
 
-test('addContact and addContactFromProvenRestore are thin wrappers over ONE body, differing only in the flag', () => {
+test('addContact and addContactFromProvenRestore are thin wrappers over ONE body, differing only in the flag (and the restore\'s "came back as known" call)', () => {
   const store = FILES.find((f) => f.path === 'src/lib/identity/client-store.ts')!.code;
   const wrapper = (head: string) => {
     const a = store.indexOf(head);
@@ -83,7 +94,7 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
     return store.slice(store.indexOf('{', store.indexOf(')', a + head.length)), store.indexOf('\n}\n', a) + 3).replace(/\s+/g, ' ').trim();
   };
   assert.match(wrapper('export async function addContact('), /^\{ return addContactChecked\(ownerFingerprint, contact, false\); \}$/);
-  assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true\); \}$/);
+  assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true, backAsKnown\); \}$/);
   assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 3, 'its definition and the two wrappers, no other caller');
 });
 
