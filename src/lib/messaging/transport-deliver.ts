@@ -37,6 +37,12 @@ export interface PreparedDelivery {
 
 export interface DeliverTransport {
   readonly name: string;
+  /** CONTRACT NOTE (review #836 fix 6): detail.errorMessage becomes user-facing text above the
+   *  seam — the legacy send path reconstructs its pinned error strings from it byte-identically.
+   *  An adapter must therefore NEVER copy peer-, bridge-, or relay-supplied text into it: only
+   *  the transport's own local error text (a fetch exception message today, a GATT/mesh stack's
+   *  local diagnostic tomorrow). Text that crossed a trust boundary is not a diagnostic — it is
+   *  content, and it does not belong in a user-facing error surface. */
   deliver(prepared: PreparedDelivery): Promise<DeliveryReceipt>;
 }
 
