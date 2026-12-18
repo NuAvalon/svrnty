@@ -75,6 +75,10 @@ export interface RingMemberState {
 
 export interface RingView {
   ring_id_local: string;
+  /** S1: the genesis digest, pinned forever the first time the owner's introduction has effect.
+   *  A different genesis is a different ring whatever id it claims; a valid delta whose ancestry
+   *  holds any parentless join_ack OTHER than the pinned one has no effect, even alongside it. */
+  genesis_digest: string | null;
   /** every form-and-signature-valid delta held, by digest — the validity pool. Includes deltas
    *  whose issuers are not admitted locally: admission decides effect, never validity. */
   pool: Map<string, RingDeltaV1>;
@@ -94,6 +98,12 @@ export interface EffectState {
   members: Map<string, RingMemberState>;
   admins: Set<string>;
   creator_fp: string | null;
+  /** the genesis this effect settled on — the view pins it the first time the owner's
+   *  introduction has effect, and nothing ever moves it again (round-3 S1). */
+  genesis_digest: string | null;
+  /** digests that actually DID something — intake distinguishes applied from valid-no-effect
+   *  honestly (round-3 Q3). */
+  effective: Set<string>;
   /** 'pending' = no genesis yet; 'fork' = competing geneses — surfaced, never auto-resolved. */
   genesis_state: 'ok' | 'pending' | 'fork';
   /** valid deltas the void rule silenced — issuer removed and the removal did not name them.
@@ -115,6 +125,7 @@ export interface RingReducerPorts {
 export function emptyRingView(ringIdLocal: string): RingView {
   return {
     ring_id_local: ringIdLocal,
+    genesis_digest: null,
     pool: new Map(),
     valid_digests: new Set(),
     waiting: new Map(),
@@ -237,7 +248,7 @@ export function mayRemoveAdmin(_removerFp: string, _targetFp: string, _creatorFp
   return false;
 }
 
-export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): EffectState {
+export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pinnedGenesis?: string | null): EffectState {
   const anc = ancestorMap(valid);
   // deterministic topological order: parents always sort before children because epoch strictly
   // increases along every parent edge; ties break on the digest, which is total.
@@ -250,34 +261,36 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): Ef
     if (ports.isAdmitted(sd.d.issuer_fp) || sd.d.issuer_fp === ports.selfFp) eligible.set(sd.digest, sd);
   }
 
-  // genesis, review round-2 N2 — exactly one, bound to a creator the member LEARNS FROM THEIR
-  // INVITE. A bare parentless join_ack is NOT a genesis claim that can fork anything: the
-  // candidate set is parentless join_acks actually REFERENCED (in the ancestry of some other
-  // valid delta) — an unreferenced one is noise and ignored. The canonical genesis is the one
-  // in the ancestry of the VIEWER'S OWN introduction chain when the viewer has one (the view is
-  // a local view, §3.2 — my invite tells me who the creator is); otherwise the unique referenced
-  // candidate. Two referenced candidates with no self-chain to pick between them IS the fork —
-  // surfaced, never auto-resolved.
+  // ---- S1: genesis, pinned forever once the owner's first introduction has effect. ----
+  // Unpinned: derived from the viewer's own introduction chain as in round 2. Pinned: the pin
+  // IS the genesis — anything else claiming the shape is a different ring whatever id it claims.
   const isGenesisShape = (sd: ScanDelta) => sd.d.parents.length === 0 && sd.d.op === 'join_ack' && eligible.has(sd.digest);
   const referenced = new Set<string>();
   for (const sd of order) for (const a of sd.anc) referenced.add(a);
-  const candidates = order.filter((sd) => isGenesisShape(sd) && referenced.has(sd.digest));
-  const selfIntros = order.filter(
-    (sd) => (sd.d.op === 'invite' || sd.d.op === 'join_ack') && sd.d.subject_fp === ports.selfFp && eligible.has(sd.digest),
-  );
   let chosen: ScanDelta | undefined;
-  if (selfIntros.length > 0) {
-    // the viewer's own chain decides, latest introduction first — anything else claiming genesis
-    // beside it is a fork someone ELSE may see; compareViews surfaces it between members.
-    const latest = selfIntros[selfIntros.length - 1];
-    chosen = order.find((sd) => isGenesisShape(sd) && (latest.anc.has(sd.digest) || sd.digest === latest.digest));
+  if (pinnedGenesis) {
+    const pin = anc.get(pinnedGenesis);
+    if (pin && eligible.has(pin.digest) && isGenesisShape(pin)) chosen = pin;
   }
-  if (!chosen && candidates.length === 1) chosen = candidates[0];
+  if (!chosen && !pinnedGenesis) {
+    const candidates = order.filter((sd) => isGenesisShape(sd) && referenced.has(sd.digest));
+    const selfIntros = order.filter(
+      (sd) => (sd.d.op === 'invite' || sd.d.op === 'join_ack') && sd.d.subject_fp === ports.selfFp && eligible.has(sd.digest),
+    );
+    if (selfIntros.length > 0) {
+      const latest = selfIntros[selfIntros.length - 1];
+      chosen = order.find((sd) => isGenesisShape(sd) && (latest.anc.has(sd.digest) || sd.digest === latest.digest));
+    }
+    if (!chosen && candidates.length === 1) chosen = candidates[0];
+  }
+  const noGenesisAtAll = !order.some(isGenesisShape);
   const base: EffectState = {
     members: new Map(),
     admins: new Set(),
     creator_fp: null,
-    genesis_state: chosen ? 'ok' : candidates.length === 0 && !order.some(isGenesisShape) ? 'pending' : candidates.length === 0 ? 'pending' : 'fork',
+    genesis_digest: chosen ? chosen.digest : null,
+    effective: new Set(),
+    genesis_state: chosen ? 'ok' : noGenesisAtAll ? 'pending' : pinnedGenesis ? 'pending' : 'fork',
     voided: [],
     epoch: order.length === 0 ? 0 : Math.max(...order.map((sd) => sd.d.epoch)),
   };
@@ -286,167 +299,205 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): Ef
   const creator = genesis.d.issuer_fp;
   base.creator_fp = creator;
 
-  // fixed-point void computation: scan with the void set of the previous pass; removals that
-  // effectively land in a pass expand the voids of the next. Converges quickly on honest sets;
-  // the cap is a fail-closed backstop against pathological oscillation.
+  // S1 taint: a valid delta whose ancestry holds ANY parentless join_ack other than the chosen
+  // genesis has no effect — even if it holds the chosen one as well. Validity is untouched:
+  // the foreign chain validates fine; it simply never effects anything in THIS ring's view.
+  const foreignGeneses = new Set(
+    order.filter((sd) => sd.d.parents.length === 0 && sd.d.op === 'join_ack' && sd.digest !== genesis.digest).map((sd) => sd.digest),
+  );
+  const tainted = new Set<string>();
+  for (const sd of order) {
+    if (foreignGeneses.has(sd.digest)) { tainted.add(sd.digest); continue; }
+    for (const a of sd.anc) if (foreignGeneses.has(a)) { tainted.add(sd.digest); break; }
+  }
+
+  // fixed-point void computation. Leaves are NEVER voided (S4: a leave is never undone), which
+  // kills the oscillation class Flint measured; the cap remains a backstop and hitting it is a
+  // bug outcome: members emptied — send to nobody — and the state shown, never a silent answer.
   let voidSet = new Set<string>();
   let finalScan: { members: Map<string, RingMemberState>; admins: Set<string> } | null = null;
+  let settled = true;
 
   const scan = (voids: Set<string>) => {
     const members = new Map<string, RingMemberState>();
-    const admins = new Set<string>([creator]);
-    const liveIntroductions = new Map<string, string[]>(); // fp → effective introduction digests, scan order
-    const removals = new Map<string, string[]>(); // fp → effective removal digests, scan order
-    const effectiveDeltas = new Set<string>(); // every delta that had effect — authority chains check against it
+    const liveIntroductions = new Map<string, string[]>();
+    const removals = new Map<string, string[]>();
+    const demotions = new Map<string, string[]>(); // effective revokes per fp — void-driving too (S2)
+    const effectiveDeltas = new Set<string>();
+    const grantsApplied: string[] = []; // effective grant digests, scan order
+    const revokesApplied: string[] = [];
+
+    const skip = (sd: ScanDelta) => voids.has(sd.digest) || !eligible.has(sd.digest) || tainted.has(sd.digest);
 
     const isLive = (fp: string): boolean => {
       const intros = liveIntroductions.get(fp) ?? [];
       if (intros.length === 0) return false;
       const rems = removals.get(fp) ?? [];
       if (rems.length === 0) return true;
-      // live iff some introduction is not covered by any removal.
       return intros.some((intro) => !rems.some((r) => removalCovers(anc, r, intro)));
     };
 
+    const recordRemoval = (d: RingDeltaV1, digest: string, by: 'leave' | 'kick') => {
+      const existing = members.get(d.subject_fp);
+      removals.set(d.subject_fp, [...(removals.get(d.subject_fp) ?? []), digest]);
+      effectiveDeltas.add(digest);
+      const rec = { by, issuer_fp: d.issuer_fp, digest } as const;
+      if (existing) members.set(d.subject_fp, { ...existing, removed: rec });
+      else members.set(d.subject_fp, { fp: d.subject_fp, admit_edge: d.witness.edge, card_epoch: d.witness.card_epoch, since_digest: digest, removed: rec });
+    };
+
+    const introduce = (d: RingDeltaV1, digest: string) => {
+      members.set(d.subject_fp, {
+        fp: d.subject_fp,
+        admit_edge: d.witness.edge,
+        card_epoch: d.witness.card_epoch,
+        voucher_fp: d.witness.voucher_fp,
+        since_digest: digest,
+      });
+      liveIntroductions.set(d.subject_fp, [...(liveIntroductions.get(d.subject_fp) ?? []), digest]);
+      effectiveDeltas.add(digest);
+    };
+
+    // ---- PASS 1: the creator's changes and people's own leaves settle first (round-3 order). ----
+    for (const sd of order) {
+      const { d, digest } = sd;
+      if (skip(sd)) continue;
+      if (digest === genesis.digest) {
+        members.set(creator, { fp: creator, admit_edge: d.witness.edge, card_epoch: d.witness.card_epoch, since_digest: digest });
+        liveIntroductions.set(creator, [digest]);
+        effectiveDeltas.add(digest);
+        continue;
+      }
+      if (d.op === 'leave' && d.subject_fp === d.issuer_fp) {
+        // self-service, always effective, NEVER voided — a leave is never undone (S4). Even a
+        // non-member's leave is recorded as harmless evidence of intent, as before.
+        recordRemoval(d, digest, 'leave');
+        continue;
+      }
+      if (d.op === 'grant_admin' && d.issuer_fp === creator && isLive(creator)) {
+        // S5: for a grant, "live subject" is judged ONLY against removals the grant names, the
+        // subject's own leaves, and the creator's own kicks — never another admin's kick. And a
+        // tombstone is not a live subject: there must be a live introduction.
+        const grantAnc = sd.anc;
+        const rems = removals.get(d.subject_fp) ?? [];
+        const namedOrOwnOrCreator = rems.filter((r) => {
+          const rd = anc.get(r)?.d;
+          if (!rd) return false;
+          return grantAnc.has(r) || rd.op === 'leave' || rd.issuer_fp === creator;
+        });
+        const intros = liveIntroductions.get(d.subject_fp) ?? [];
+        const liveForGrant = intros.some((intro) => !namedOrOwnOrCreator.some((r) => removalCovers(anc, r, intro)));
+        if (liveForGrant) {
+          grantsApplied.push(digest);
+          effectiveDeltas.add(digest);
+        }
+        continue;
+      }
+      if (d.op === 'revoke_admin' && d.issuer_fp === creator && isLive(creator) && d.subject_fp !== creator) {
+        // S6: the revoke gets the same issuer-live check the grant has.
+        revokesApplied.push(digest);
+        demotions.set(d.subject_fp, [...(demotions.get(d.subject_fp) ?? []), digest]);
+        effectiveDeltas.add(digest);
+        continue;
+      }
+    }
+
+    // ---- PASS 2: who is an admin — asked of the WHOLE SET, never at a sort position (S3). ----
+    // standing = an effective grant not covered by an effective revoke (concurrent revoke wins,
+    // S6) and not covered by an effective removal of the subject (removal ends admin, S5 —
+    // re-entry comes back ordinary). The creator is admin while live.
+    const standing = new Set<string>();
+    for (const gDigest of grantsApplied) {
+      const g = anc.get(gDigest)!;
+      const subject = g.d.subject_fp;
+      const coveredByRevoke = revokesApplied.some((r) => {
+        const rd = anc.get(r)!;
+        if (rd.d.subject_fp !== subject) return false;
+        return removalCovers(anc, r, gDigest); // concurrent-or-later revoke wins
+      });
+      if (coveredByRevoke) continue;
+      const coveredByRemoval = (removals.get(subject) ?? []).some((r) => removalCovers(anc, r, gDigest));
+      if (coveredByRemoval) continue;
+      standing.add(subject);
+    }
+
+    // ---- PASS 3: what the admins did — invites, acks, kicks, metas in topo order. ----
     const applyScan = (sd: ScanDelta) => {
       const { d, digest } = sd;
-      if (voids.has(digest)) return;
-      if (!eligible.has(digest)) return;
+      if (skip(sd)) return;
+      if (digest === genesis.digest) return; // applied in pass 1
+      if (d.op === 'leave' || d.op === 'grant_admin' || d.op === 'revoke_admin') return; // pass 1
       const issuerLive = isLive(d.issuer_fp);
+      const issuerPower = d.issuer_fp === creator || standing.has(d.issuer_fp);
       switch (d.op) {
         case 'join_ack': {
-          if (digest === genesis.digest) {
-            members.set(creator, {
-              fp: creator,
-              admit_edge: d.witness.edge,
-              card_epoch: d.witness.card_epoch,
-              since_digest: digest,
-            });
-            liveIntroductions.set(creator, [digest]);
-            effectiveDeltas.add(digest);
-            return;
-          }
-          // a non-genesis ack introduces only when its issuer is not alive yet (it IS the
-          // introduction — a live member's re-ack is idempotent noise) and the invite it
-          // answers is held in the valid eligible set.
           const inv = d.witness.invite_digest ? anc.get(d.witness.invite_digest) : undefined;
-          // the invite must itself have had EFFECT — an ack cannot resurrect a broken authority
-          // chain (inviter not live, not admin, or the invite voided). parents scan before children,
-          // so effectiveness is already decided here.
           if (!inv || !effectiveDeltas.has(inv.digest)) return;
-          if (isLive(d.subject_fp)) return; // already in — nothing to re-introduce
+          if (isLive(d.subject_fp)) return;
           const rems = removals.get(d.subject_fp) ?? [];
-          if (rems.some((r) => removalCovers(anc, r, digest))) return; // concurrent/earlier removal wins
-          members.set(d.subject_fp, {
-            fp: d.subject_fp,
-            admit_edge: d.witness.edge,
-            card_epoch: d.witness.card_epoch,
-            voucher_fp: d.witness.voucher_fp,
-            since_digest: digest,
-          });
-          liveIntroductions.set(d.subject_fp, [...(liveIntroductions.get(d.subject_fp) ?? []), digest]);
-          effectiveDeltas.add(digest);
+          if (rems.some((r) => removalCovers(anc, r, digest))) return;
+          introduce(d, digest);
           return;
         }
         case 'invite': {
-          // only a live ADMIN introduces (interim rule: who-may-add is open with Peter; admins-only
-          // is the fail-closed reading — re-seam when his answer lands).
-          if (!issuerLive || !admins.has(d.issuer_fp)) return;
-          if (isLive(d.subject_fp)) return; // a live member is already introduced
+          if (!issuerLive || !issuerPower) return;
+          if (isLive(d.subject_fp)) return;
           const rems = removals.get(d.subject_fp) ?? [];
           if (rems.some((r) => removalCovers(anc, r, digest))) return;
-          members.set(d.subject_fp, {
-            fp: d.subject_fp,
-            admit_edge: d.witness.edge,
-            card_epoch: d.witness.card_epoch,
-            voucher_fp: d.witness.voucher_fp,
-            since_digest: digest,
-          });
-          liveIntroductions.set(d.subject_fp, [...(liveIntroductions.get(d.subject_fp) ?? []), digest]);
-          effectiveDeltas.add(digest);
-          return;
-        }
-        case 'leave': {
-          // leaving is self-service: any live member may leave; even a non-live member's leave
-          // is recorded as a tombstone (honest evidence of their intent, harmless).
-          const existing = members.get(d.subject_fp);
-          removals.set(d.subject_fp, [...(removals.get(d.subject_fp) ?? []), digest]);
-          effectiveDeltas.add(digest);
-          if (existing) {
-            members.set(d.subject_fp, { ...existing, removed: { by: 'leave', issuer_fp: d.issuer_fp, digest } });
-          } else {
-            members.set(d.subject_fp, {
-              fp: d.subject_fp,
-              admit_edge: d.witness.edge,
-              card_epoch: d.witness.card_epoch,
-              since_digest: digest,
-              removed: { by: 'leave', issuer_fp: d.issuer_fp, digest },
-            });
-          }
+          introduce(d, digest);
           return;
         }
         case 'kick': {
-          // admins remove members; only the creator removes an admin; nobody removes the creator.
-          if (!issuerLive || !admins.has(d.issuer_fp)) return;
+          if (!issuerLive || !issuerPower) return;
           if (d.subject_fp === creator) return;
-          if (admins.has(d.subject_fp) && !mayRemoveAdmin(d.issuer_fp, d.subject_fp, creator)) return;
-          const existing = members.get(d.subject_fp);
-          removals.set(d.subject_fp, [...(removals.get(d.subject_fp) ?? []), digest]);
-          effectiveDeltas.add(digest);
-          if (existing) {
-            members.set(d.subject_fp, { ...existing, removed: { by: 'kick', issuer_fp: d.issuer_fp, digest } });
-          } else {
-            members.set(d.subject_fp, {
-              fp: d.subject_fp,
-              admit_edge: d.witness.edge,
-              card_epoch: d.witness.card_epoch,
-              since_digest: digest,
-              removed: { by: 'kick', issuer_fp: d.issuer_fp, digest },
-            });
-          }
+          // S3: the subject's standing is the WHOLE-SET standing — a kick that names an older
+          // parent cannot sort before the grant any more; the grant is already settled.
+          if (standing.has(d.subject_fp) && !mayRemoveAdmin(d.issuer_fp, d.subject_fp, creator)) return;
+          recordRemoval(d, digest, 'kick');
           return;
         }
-        case 'grant_admin': {
-          // the creator grants admin (Peter's Signal logic); the grant is a delta like any other —
-          // the void rule can silence it, and only a live creator grants.
-          if (d.issuer_fp !== creator || !issuerLive) return;
-          if (members.has(d.subject_fp)) admins.add(d.subject_fp);
+        case 'meta': {
+          if (issuerLive) effectiveDeltas.add(digest);
           return;
         }
-        case 'revoke_admin': {
-          // creator-only demotion, acyclic by construction; demotion never touches membership.
-          if (d.issuer_fp !== creator) return;
-          if (d.subject_fp !== creator) admins.delete(d.subject_fp);
-          return;
-        }
-        case 'meta':
-          return;
       }
     };
-
     for (const sd of order) applyScan(sd);
-    return { members, admins, liveIntroductions, removals, effectiveDeltas };
+
+    return { members, admins: standing, liveIntroductions, removals, demotions, effectiveDeltas };
   };
 
   const computeVoids = (scanResult: ReturnType<typeof scan>): Set<string> => {
     const out = new Set<string>();
-    // every effective removal R of member M voids every M-signed delta D unless R names it
-    // (D ∈ ancestors(R)) or a re-introduction I2 shields it (R ∈ ancestors(I2) ∧ I2 ∈ ancestors(D)).
-    const effectiveRemovals: Array<{ fp: string; digest: string }> = [];
+    // effective removals AND demotions both void (S2): whatever the removed/demoted person signed
+    // that the removal/demotion doesn't name has no effect. THE TRAP FIX (S4): an act named by
+    // ANY effective removal or demotion of the same issuer stays valid against ALL of them —
+    // otherwise a leave that leaves out an earlier named kick would void it and resurrect the kicked.
+    type Driver = { fp: string; digest: string };
+    const drivers: Driver[] = [];
     for (const [fp, rems] of scanResult.removals) {
-      for (const r of rems) {
-        // only removals that actually had effect void — a kick from a dead authority chain
-        // silences nobody.
-        if (scanResult.effectiveDeltas.has(r)) effectiveRemovals.push({ fp, digest: r });
+      for (const r of rems) if (scanResult.effectiveDeltas.has(r)) drivers.push({ fp, digest: r });
+    }
+    for (const [fp, dems] of scanResult.demotions) {
+      for (const r of dems) if (scanResult.effectiveDeltas.has(r)) drivers.push({ fp, digest: r });
+    }
+    // protection set: acts named by ANY effective driver of the same issuer.
+    const protectedActs = new Set<string>();
+    for (const { fp, digest } of drivers) {
+      const dAnc = anc.get(digest)?.anc ?? new Set<string>();
+      for (const a of dAnc) {
+        const ad = anc.get(a);
+        if (ad && ad.d.issuer_fp === fp) protectedActs.add(a);
       }
     }
-    for (const { fp, digest: rDigest } of effectiveRemovals) {
+    for (const { fp, digest: rDigest } of drivers) {
       const rAnc = anc.get(rDigest)?.anc ?? new Set<string>();
       for (const sd of order) {
         if (sd.d.issuer_fp !== fp) continue;
-        if (sd.digest === rDigest) continue; // the removal itself never voids itself
-        if (rAnc.has(sd.digest)) continue; // named as already seen — effect preserved
-        // shielded by a re-introduction referencing the removal?
+        if (sd.digest === rDigest) continue;
+        if (rAnc.has(sd.digest)) continue; // named as already seen
+        if (protectedActs.has(sd.digest)) continue; // named by SOME effective driver — stays valid
+        if (sd.d.op === 'leave') continue; // a leave is never undone (S4)
         const intros = scanResult.liveIntroductions.get(fp) ?? [];
         const shielded = intros.some((intro) => {
           const iAnc = anc.get(intro)?.anc;
@@ -467,6 +518,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): Ef
     voidSet = newVoids;
     finalScan = scanResult;
     if (!changed) break;
+    if (pass === order.length + 2) settled = false;
   }
 
   // a kick naming ME, not issued by me, never removes me from my own view — membership is always
@@ -478,8 +530,15 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts): Ef
       delete restored.removed;
       finalScan.members.set(ports.selfFp, restored);
     }
-    base.members = finalScan.members;
-    base.admins = finalScan.admins;
+    if (!settled) {
+      // S4: the loop did not settle — a bug, not an outcome. Send to NOBODY and show it.
+      base.members = new Map();
+      base.admins = new Set();
+    } else {
+      base.members = finalScan.members;
+      base.admins = finalScan.admins;
+    }
+    for (const d of finalScan.effectiveDeltas) base.effective.add(d);
   }
 
   base.voided = order
@@ -512,17 +571,54 @@ function recompute(view: RingView, ports: RingReducerPorts): RingView {
     if (!grew) break;
   }
   const validDeltas = [...valid].map((hex) => view.pool.get(hex)!);
-  const effect = computeEffect(validDeltas, ports);
-  // refresh the waiting report: pooled but not valid, with the digests still missing.
+  const effect = computeEffect(validDeltas, ports, view.genesis_digest);
+  // S1: pin the genesis forever the first time the owner's introduction has effect — for the
+  // creator, when they make it. After this nothing moves it; a different genesis is a different ring.
+  let genesis_digest = view.genesis_digest;
+  if (!genesis_digest && effect.genesis_digest) {
+    const selfIntroduced = effect.members.has(ports.selfFp) || effect.creator_fp === ports.selfFp;
+    if (selfIntroduced) genesis_digest = effect.genesis_digest;
+  }
+  // Q4: a pooled delta whose parents are ALL valid yet which still fails (bad epoch, bad binding)
+  // is terminal — it can never validate, so nothing behind it can either; it and its dependents
+  // leave the pool, reported in dropped[], instead of waiting forever.
+  let poolOut = view.pool;
+  const droppedQ4: Array<{ digest: string; op: string; issuer_fp: string }> = [];
+  {
+    const poisoned = new Set<string>();
+    for (;;) {
+      let grew = false;
+      for (const [hex, d] of poolOut) {
+        if (valid.has(hex) || poisoned.has(hex)) continue;
+        const parentsTerminal = d.parents.some((pp) => poisoned.has(pp));
+        const allParentsValid = d.parents.length > 0 && d.parents.every((pp) => valid.has(pp));
+        const terminalHere = allParentsValid && (!epochFollows(d, poolOut) || !ackBindingHolds(d, poolOut));
+        if (parentsTerminal || terminalHere) {
+          poisoned.add(hex);
+          grew = true;
+        }
+      }
+      if (!grew) break;
+    }
+    if (poisoned.size > 0) {
+      poolOut = new Map(poolOut);
+      for (const hex of poisoned) {
+        const d = poolOut.get(hex)!;
+        poolOut.delete(hex);
+        droppedQ4.push({ digest: hex, op: d.op, issuer_fp: d.issuer_fp });
+      }
+    }
+  }
+  // refresh the waiting report. Q1: "missing" means not VALID — a parent held-but-invalid counts
+  // as missing exactly like a parent never delivered, so chains behind one bad parent can't skip caps.
   const waiting = new Map<string, { delta: RingDeltaV1; missing: string[] }>();
-  for (const [hex, d] of view.pool) {
+  for (const [hex, d] of poolOut) {
     if (valid.has(hex)) continue;
     const missing = d.parents.filter((p) => !valid.has(p));
     if (missing.length > 0) waiting.set(hex, { delta: d, missing });
-    // a pooled delta with no missing parents that is still invalid (bad epoch, bad binding)
-    // is malformed in effect — it never enters effect; it does not wait either.
   }
-  return { ...view, valid_digests: valid, waiting, effect };
+  const droppedFinal = droppedQ4.length > 0 ? [...view.dropped, ...droppedQ4] : view.dropped;
+  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, dropped: droppedFinal };
 }
 
 export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingReducerPorts): { view: RingView; outcome: ReduceOutcome } {
@@ -543,10 +639,16 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   // the supply-the-parents clause: missing parents mean WAITING — reported with the digests,
   // never silent. The shelf is bounded; overflow is REPORTED AS DROPPED so the caller refetches,
   // and a waiting REMOVAL is never crowded out by other kinds (review round-2 N4).
-  const missing = delta.parents.filter((p) => !view.pool.has(p));
+  // Q1: missing means not VALID — a pooled-but-invalid parent is missing exactly like an absent one.
+  const missing = delta.parents.filter((p) => !view.valid_digests.has(p));
   if (missing.length > 0) {
     const isRemoval = delta.op === 'kick' || delta.op === 'leave';
-    const perIssuer = [...view.waiting.values()].filter((w) => w.delta.issuer_fp === delta.issuer_fp).length;
+    // Q2: priority belongs only to an ADMITTED issuer's removal — a stranger's flood buys nothing.
+    const prioritized = isRemoval && ports.isAdmitted(delta.issuer_fp);
+    // a removal is refused only when its OWN issuer already fills their share with waiting
+    // removals; non-removals count against the issuer's whole share.
+    const mine = [...view.waiting.values()].filter((w) => w.delta.issuer_fp === delta.issuer_fp);
+    const perIssuer = prioritized ? mine.filter((w) => w.delta.op === 'kick' || w.delta.op === 'leave').length : mine.length;
     if (perIssuer >= WAITING_CAP_PER_ISSUER) {
       const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
       return { view: { ...view, dropped: [...view.dropped, entry] }, outcome: { kind: 'dropped', delta, missing } };
@@ -555,11 +657,17 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
       // N4: a full shelf loses removals only over the review's dead body. A waiting REMOVAL evicts
       // the oldest non-removal tenant; the eviction is reported in dropped[] so the caller can
       // refetch what left. A non-removal arriving at a full shelf is itself dropped-and-reported.
-      if (!isRemoval) {
+      if (!prioritized) {
         const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
         return { view: { ...view, dropped: [...view.dropped, entry] }, outcome: { kind: 'dropped', delta, missing } };
       }
-      const victimEntry = [...view.waiting.entries()].find(([, w]) => w.delta.op !== 'kick' && w.delta.op !== 'leave');
+      // eviction takes from whoever holds the most places, starting with their non-removals —
+      // nobody's flood costs another person's removal.
+      const holderCount = new Map<string, number>();
+      for (const w of view.waiting.values()) holderCount.set(w.delta.issuer_fp, (holderCount.get(w.delta.issuer_fp) ?? 0) + 1);
+      const biggestFp = [...holderCount.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+      const victimEntry = [...view.waiting.entries()].find(([, w]) => w.delta.issuer_fp === biggestFp && w.delta.op !== 'kick' && w.delta.op !== 'leave')
+        ?? [...view.waiting.entries()].find(([, w]) => w.delta.issuer_fp === biggestFp);
       if (victimEntry) {
         const [victimHex, victim] = victimEntry;
         // the victim leaves the POOL entirely — nothing valid can depend on it (validity requires
@@ -585,8 +693,17 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   const next = recompute({ ...view, pool }, ports);
   const applied = next.valid_digests.size > before && next.valid_digests.has(digest);
   if (!applied) {
+    if (!next.pool.has(digest)) {
+      // Q4: terminal-invalid — pruned and reported in dropped[], never held.
+      return { view: next, outcome: { kind: 'rejected', reason: 'malformed' } };
+    }
     const missingNow = next.waiting.get(digest)?.missing ?? missing;
     return { view: next, outcome: { kind: 'waiting', delta, missing: missingNow } };
+  }
+  // Q3: "applied" means something actually changed because of it — a plain member's kick of the
+  // creator validates fine and does nothing, and the answer says so.
+  if (!next.effect.effective.has(digest)) {
+    return { view: next, outcome: { kind: 'valid-no-effect', delta } };
   }
   return { view: next, outcome: { kind: 'applied', delta } };
 }
@@ -604,7 +721,7 @@ export function speakSet(view: RingView): string[] {
 
 /** §3.2/§5.5 guardrail 1 as a pure fact: has this ring witnessed a removal at its current epoch? */
 export function removalAtCurrentEpoch(view: RingView): boolean {
-  return view.effect.voided.length >= 0 && [...view.valid_digests].some((hex) => {
+  return [...view.valid_digests].some((hex) => {
     const d = view.pool.get(hex)!;
     return (d.op === 'leave' || d.op === 'kick') && d.epoch === view.effect.epoch;
   });
