@@ -107,6 +107,12 @@ export const KEY_REFUSAL_LINES = Object.freeze({
     proven: "Your card couldn't be prepared for sharing: something this device stores for this identity doesn't belong to it, so svrnty won't use it. If you have a backup, restore it.",
     unchecked: "Your card couldn't be prepared for sharing: something this device stores for this identity can't be checked, so svrnty won't use it. If you have a backup, restore it.",
   },
+  // The joiner's screen, at the write: the identity IS open, so these never say "unlock". "Nothing was added or sent" is true on both roads (a new person, a giver already known)
+  // because the key read sits before the first write.
+  join: {
+    proven: "Nothing was added or sent: something this device stores for this identity doesn't belong to it, so svrnty won't use it. If you have a backup, restore it.",
+    unchecked: "Nothing was added or sent: something this device stores for this identity can't be checked, so svrnty won't use it. If you have a backup, restore it.",
+  },
 });
 export type KeyRefusalSite = keyof typeof KEY_REFUSAL_LINES;
 
