@@ -6,12 +6,12 @@
  */
 
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { getAllContacts } from '@/lib/identity/client-store';
+import { getAllContacts, isSessionUnlocked } from '@/lib/identity/client-store';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { solarEmber as E, solarGlass } from '@/components/recovery/solar-ember';
 import { decryptMessageFromContact, encryptMessageToContact } from './encrypt-decrypt-actions';
 import { findSenderCard, toEncryptableContacts, type EncryptableContact } from './encrypt-decrypt-contacts';
-import { ENCDEC_BOUNDS, ENCDEC_COPY } from './encrypt-decrypt-copy';
+import { ENCDEC_BOUNDS, ENCDEC_COPY, openFailureLine } from './encrypt-decrypt-copy';
 import { boundDisplayText, formatFingerprintGroups, formatFingerprintShort } from './encrypt-decrypt-text';
 import { loadOwnerMessageKeys } from './load-owner-message-keys';
 
@@ -187,8 +187,8 @@ export function EncryptDecryptTab({ identity }: Props) {
         setVerifiedLine(null);
         setUnverified(true);
       }
-    } catch {
-      setError(ENCDEC_COPY.decryptFailed);
+    } catch (e) {
+      setError(openFailureLine(e, isSessionUnlocked()));
     } finally {
       setBusy(false);
     }

@@ -128,8 +128,8 @@ test('3. a file with a password method this version does not read shows its own 
   expect(shown).not.toMatch(/incorrect/i);
 });
 
-// The copy owner's wording for a key-only restore (ledger row 170). Kept as a literal here so the spec does not read it from the code under test.
-const KEY_ONLY_SENTENCE = 'Your identity key is saved on this device. This file holds only the key, not your profile or contacts. To bring those back, restore a full backup file.';
+// The copy owner's wording for a key-only restore (ledger row 170, r1 in row 393). Kept as a literal here so the spec does not read it from the code under test.
+const KEY_ONLY_SENTENCE = "Your identity key is saved on this device. This file doesn't hold your profile or contacts. To bring those back, restore a full backup file.";
 
 test('4. a KEY-ONLY file restored on a fresh device says what it did and what it did not bring back (silence would be a claim by omission)', async ({ browser }, testInfo) => {
   const b = backup as { identity?: { identity?: { fingerprint?: string } }; keys?: { privateKey?: string; passphrase?: string } };

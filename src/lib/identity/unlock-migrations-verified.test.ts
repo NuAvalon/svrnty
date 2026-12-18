@@ -53,7 +53,10 @@ test('the shared contact heal runs only behind a gate: the unlock migrate (gated
 
 for (const [fn, field] of [['loadKey', 'privateKey'], ['loadPQKeys', 'bundle'], ['loadVault', 'vault'], ['loadShards', 'shards_data']]) {
   test(`${fn}'s lazy heal needs a verified owner`, () => {
-    assert.ok(fnBody(`export async function ${fn}(`).includes(`if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.${field})`));
+    // loadKey / loadPQKeys delegate to the reader that binds before it heals; the heal condition is pinned where the heal is.
+    const healer = fn === 'loadKey' || fn === 'loadPQKeys' ? `async function ${fn}Checked(` : `export async function ${fn}(`;
+    if (healer !== `export async function ${fn}(`) assert.match(fnBody(`export async function ${fn}(`), new RegExp(`return ${fn}Checked\\(fingerprint, 'before-use'\\);`), `${fn} only delegates`);
+    assert.ok(fnBody(healer).includes(`if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.${field})`));
   });
 }
 
@@ -65,8 +68,12 @@ test('verification fails closed and reads only', () => {
   const one = fnBody('async function sessionVerifiesOwner(');
   const list = fnBody('function ownerVerifyChecks(');
   assert.match(one, /ownerVerifyChecks\(/, 'the unlock check walks the shared list');
+  assert.match(list, /opens: async \(\) => ownerRowOpens\(store, owner, await read\(\), key\)/, 'a key-store row opens through the one row opener');
+  const row = fnBody('async function ownerRowOpens(');
+  assert.match(row, /if \(!isOwnerBoundKit\(store, record\)\) return keyRecordOpens\(record, key, ENC_VERSION\);/, 'every other row still opens with keyRecordOpens');
+  assert.match(row, /catch \{ return false; \}/, 'an owner-bound row that does not open verifies nobody');
+  assert.doesNotMatch(row, /txPut|txDelete/);
   assert.doesNotMatch(one, /txPut|txDelete/);
-  assert.match(list, /keyRecordOpens\(/);
   assert.doesNotMatch(list, /txPut|txDelete/);
   assert.match(list, /r\.enc_version && typeof r\.ciphertext === 'string'/,
     'a row without real ciphertext proves nothing: decryptContactIfNeeded would return it unchanged');

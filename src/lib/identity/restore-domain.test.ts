@@ -230,7 +230,7 @@ test('the store helper computes facts without writing and fails closed', () => {
   const loop = fnBody(s, 'async function openEveryHeldRecord(');
   assert.match(every, /return openEveryHeldRecord\(fingerprint, async \(salt\) => \{/, 'the passphrase check opens the SAME held set');
   assert.match(every, /deriveSessionKey\(passphrase, fromBase64\(salt\)\)/, 'with a key derived from the passphrase, per salt');
-  assert.match(set, /open: \(key\) => keyRecordOpens\(record, key, ENC_VERSION\)/, 'a key record opens with keyRecordOpens');
+  assert.match(set, /open: \(key\) => ownerRowOpens\(store, fingerprint, record, key\)/, 'a key record opens through the one row opener: keyRecordOpens, or the owner-bound reader for a recovery kit');
   assert.match(loop, /if \(!\(await rec\.open\(await keyFor\(salt\)\)\)\) return false;/, 'one record that does not open fails the whole check');
   assert.match(loop, /return opened > 0;/, 'at least one encrypted record must exist');
   assert.doesNotMatch(every + loop, /txPut|txDelete|initSessionKey/);

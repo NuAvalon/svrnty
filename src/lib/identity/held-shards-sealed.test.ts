@@ -143,8 +143,8 @@ test('T3c domain: the held domain and the contacts domain never open each other,
   await assert.rejects(dec!(key, id, owner, { ...held, enc_version: 2 }), 'an unknown held version does not open');
 });
 
-test('T3e AAD surface: contact-crypto exports exactly the two domain-fixed builders; the encoder that takes a domain is NOT exported (a caller can never choose a domain)', () => {
-  assert.deepEqual(Object.keys(cc).filter((k) => /aad/i.test(k)).sort(), ['buildContactAAD', 'buildHeldShardAAD']);
+test('T3e AAD surface: contact-crypto exports exactly the three domain-fixed builders (the third is for recovery kits); the encoder that takes a domain is NOT exported (a caller can never choose a domain)', () => {
+  assert.deepEqual(Object.keys(cc).filter((k) => /aad/i.test(k)).sort(), ['buildContactAAD', 'buildHeldShardAAD', 'buildOwnerKitAAD']);
   assert.ok(!('encodeAAD' in cc), 'the domain-taking encoder stays module-private');
 });
 

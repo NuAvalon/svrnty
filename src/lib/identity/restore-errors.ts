@@ -17,6 +17,19 @@ export class RestoreFormatUnrecognized extends Error {
   constructor() { super("This app can't open this file. It isn't a backup it recognizes."); this.name = 'RestoreFormatUnrecognized'; }
 }
 
+/** A key file whose keys don't make the identity it names (or, with no post-quantum keys of its own, don't match this identity's keys already on the device). Thrown before
+ *  any write: nothing from the file is saved. */
+export class KeyFileDoesNotMatch extends Error {
+  readonly code = 'key-file-does-not-match' as const;
+  constructor() { super("This file doesn't match the identity it names."); this.name = 'KeyFileDoesNotMatch'; }
+}
+
+/** The key file matches its identity, but a post-quantum key row this device already holds for that identity doesn't. Thrown before any write; the row is kept as it is. */
+export class KeyFileDeviceRowDoesNotMatch extends Error {
+  readonly code = 'key-file-device-row-does-not-match' as const;
+  constructor() { super("This device already holds keys for this identity that don't match it."); this.name = 'KeyFileDeviceRowDoesNotMatch'; }
+}
+
 /** A restore failed AFTER something was written (read back from the device, never guessed). The same file can be run again. */
 export class RestoreStoppedPartway extends Error {
   readonly code = 'restore-stopped-partway' as const;
@@ -41,6 +54,8 @@ export type RestoreFailureCode =
   | 'needs-device-passphrase'
   | 'unsupported-format'
   | 'unrecognized-format'
+  | 'key-file-does-not-match'
+  | 'key-file-device-row-does-not-match'
   | 'stopped-partway'
   | 'stopped-nothing-saved'
   | 'may-have-saved'
@@ -73,11 +88,14 @@ export const RESTORE_MESSAGES = Object.freeze({
   stoppedPartway: 'The restore stopped partway, and part of it was saved on this device. Run the restore again with the same file to finish it.',
   stoppedNothingSaved: 'The restore stopped before any of your data was saved. Run the restore again with the same file.',
   mayHaveBeenSaved: 'Part of it may have been saved on this device. Run the restore again with the same file.',
-  keyOnlyRestored: 'Your identity key is saved on this device. This file holds only the key, not your profile or contacts. To bring those back, restore a full backup file.',
+  keyOnlyRestored: "Your identity key is saved on this device. This file doesn't hold your profile or contacts. To bring those back, restore a full backup file.",
   // The file restored, but its recovery-pieces record was not a usable set and was left out (copy ledger row 262). Never a suggestion to give new pieces: a new set from the same key does not cancel the old one.
   piecesRecordNotRestored: "Your identity was restored, but this backup's record of your recovery pieces was damaged and wasn't restored. This device doesn't know who holds your pieces. If you have another copy of the backup, restoring it may bring that record back.",
   unsupportedFormat: "This backup uses a format this version of the app can't read.",
   unrecognizedFormat: "This app can't open this file. It isn't a backup it recognizes.",
+  // The key file's checks (copy ledger row 393). Both refusals come before any write.
+  keyFileDoesNotMatch: "This file doesn't match the identity it names, so nothing was saved. If you have another backup, try that one.",
+  keyFileDeviceRowDoesNotMatch: "This device already holds keys for this identity that don't match it, so nothing was saved. On a device that has never held this identity, this file can be restored.",
   // The recovery-code (seed) restore: decided by the thrower's code (coded-error.ts), copy rows 181-183.
   wrongRecoveryCode: "That recovery code doesn't match this backup.",
   malformedRecoveryCode: "That recovery code isn't in the right form. Check it and enter it again.",
@@ -121,6 +139,8 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
   if (codeOf(err) === 'needs-device-passphrase') return { code: 'needs-device-passphrase', message: RESTORE_MESSAGES.needsDevicePassphrase };
   if (codeOf(err) === 'vault-unsupported') return { code: 'unsupported-format', message: RESTORE_MESSAGES.unsupportedFormat };
   if (codeOf(err) === 'restore-format-unrecognized') return { code: 'unrecognized-format', message: RESTORE_MESSAGES.unrecognizedFormat };
+  if (codeOf(err) === 'key-file-does-not-match') return { code: 'key-file-does-not-match', message: RESTORE_MESSAGES.keyFileDoesNotMatch };
+  if (codeOf(err) === 'key-file-device-row-does-not-match') return { code: 'key-file-device-row-does-not-match', message: RESTORE_MESSAGES.keyFileDeviceRowDoesNotMatch };
   const thrown = codeOf(err);
   if (thrown === 'recovery-code-wrong') return { code: 'wrong-recovery-code', message: RESTORE_MESSAGES.wrongRecoveryCode };
   if (thrown === 'recovery-code-malformed') return { code: 'malformed-recovery-code', message: RESTORE_MESSAGES.malformedRecoveryCode };

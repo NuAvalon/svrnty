@@ -46,7 +46,7 @@ test('SF3 THE COMPONENT: no error text is read, the three restore refusals use t
   assert.equal((sf.match(/setRestoreError\(restoreDomainRefusalMessage\(err\)\)/g) ?? []).length, 3, 'the three restore-domain refusal sites show the constants');
   assert.equal((sf.match(/isRestoreDomainRefusal\(err\)/g) ?? []).length >= 4, true, 'the refusal is still recognised BEFORE the failure is classified (the existing guards pin each handler)');
   assert.equal(sf.split("setError(frontendFailureMessage(err, 'createIdentity'))").length - 1, 1);
-  assert.equal(sf.split("message: frontendFailureMessage(e, 'sendUpdate')").length - 1, 1);
+  assert.equal(sf.split("message: frontendFailureMessage(e, 'sendUpdate')").length - 1, 2, 'a failed deposit, and (off today) a failed read of the PQ half: the same sentence, never a retyped one');
   assert.equal(sf.split("setShareError(contactFailureMessage(e, 'share'))").length - 1, 1, 'the share failure is the contact book\'s sentence, not a retyped one');
   assert.equal(sf.split("throw new ContactInputError('share-no-key')").length - 1, 1, 'the locked-key refusal is the contact book\'s typed one');
   assert.ok(!/throw new Error\('Unlock your identity first to share a signed card\.'\)/.test(sf));

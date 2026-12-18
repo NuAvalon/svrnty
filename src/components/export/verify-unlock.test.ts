@@ -8,6 +8,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as store from '@/lib/identity/client-store';
 import * as verify from './verifyUnlock';
+import { mintFixtureOwner, type FixtureOwner } from '@/lib/identity/owner-keys-test-fixture';
+// a stored key row must bind to its owner's canonical id, so the device holds a REAL owner (minted as genesis mints), not a placeholder string.
+let FIXTURE: FixtureOwner | undefined;
+const fixtureOwner = async (): Promise<FixtureOwner> => (FIXTURE ??= await mintFixtureOwner('unlock'));
 
 const PASS = 'verify-unlock-passphrase';
 /** The neutral lock-screen line, byte for byte (it names no identity and does not read as a wrong passphrase). */
@@ -46,8 +50,10 @@ async function deviceWithEncryptedKey(): Promise<string> {
   store.lockSession();
   await deleteRaw('settings', 'key_epoch');
   await store.initSessionKey(PASS);
-  const fp = 'ab'.repeat(32);
-  await store.storeKey(fp, 'private-key-material', 'p');
+  const o = await fixtureOwner();
+  const fp = o.fingerprint;
+  await store.storeIdentity(fp, o.identity);
+  await store.storeKey(fp, o.classical.privateKey, o.classical.passphrase);
   store.lockSession();
   return fp;
 }
@@ -93,7 +99,7 @@ test('X5 pin: the gate shows exportUnlockErrorLine(result) and keeps no sentence
   assert.ok(!/Incorrect unlock passphrase/.test(gate) && !/Could not decrypt keys with that passphrase/.test(gate), 'no literal of its own left in the gate');
   assert.match(gate, /onSessionLocked\?\.\(\);/, 'the session is still reported locked after any refusal');
   const v = code('src/components/export/verifyUnlock.ts');
-  assert.match(v, /catch \(e\) \{\s*lockSession\(\);\s*const cls = await classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(fingerprint\)\);\s*if \(cls === 'epoch-unreadable'\) return 'unreadable';\s*if \(cls === 'unreadable-record'\) return 'unreadable-record';\s*if \(cls === 'nothing-to-check'\) return 'nothing-to-check';\s*if \(cls === 'fault'\) return 'fault';\s*return 'wrong';\s*\}/, 'only the typed epoch refusal is "unreadable", a fault is "fault", and every other class is "wrong" as before');
+  assert.match(v, /catch \(e\) \{\s*lockSession\(\);\s*const cls = await classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(fingerprint\)\);\s*if \(cls === 'epoch-unreadable'\) return 'unreadable';\s*if \(cls === 'does-not-bind' \|\| cls === 'key-not-checkable'\) return cls;\s*if \(cls === 'unreadable-record'\) return 'unreadable-record';\s*if \(cls === 'nothing-to-check'\) return 'nothing-to-check';\s*if \(cls === 'fault'\) return 'fault';\s*return 'wrong';\s*\}/, 'only the typed epoch refusal is "unreadable", the two key refusals keep their own classes, a fault is "fault", and every other class is "wrong" as before');
 });
 
 test('J1 pin: the joiner screen\'s unlock catch classifies the thrown error and keeps its existing sentence for a real wrong passphrase', () => {

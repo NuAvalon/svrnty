@@ -11,6 +11,7 @@ import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { ContactBookTooLarge } from './book-import';
 import { SEALED_BOOK_MESSAGES } from './sealed-book-import';
 import { errorTag } from '@/lib/error-tag';
+import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export type ContactIoFailure = 'export-password-short' | 'private-key-missing' | 'import-password-required';
 
@@ -38,12 +39,16 @@ export { errorTag };
 /** The export dialog's catch: the typed short-password refusal, else the generic sentence. */
 export function exportFailureMessage(err: unknown): string {
   if (err instanceof ContactIoRefused && err.code === 'export-password-short') return CONTACT_IO_MESSAGES.exportPasswordShort(MIN_EXPORT_PASSWORD_LENGTH);
+  const refused = keyRefusalLine(err, 'export'); // refused before any file is made
+  if (refused !== null) return refused;
   return dbUpgradeBlockedMessage(err) ?? CONTACT_IO_MESSAGES.exportUnknown;
 }
 
 /** The private-key export dialog's catch. */
 export function keyExportFailureMessage(err: unknown): string {
   if (err instanceof ContactIoRefused && err.code === 'private-key-missing') return CONTACT_IO_MESSAGES.privateKeyMissing;
+  const refused = keyRefusalLine(err, 'export'); // refused before any file is made
+  if (refused !== null) return refused;
   return dbUpgradeBlockedMessage(err) ?? CONTACT_IO_MESSAGES.keyExportUnknown;
 }
 

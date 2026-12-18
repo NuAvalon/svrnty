@@ -3,13 +3,15 @@
 // engine fault. Here the failure is classified, and only a REAL passphrase failure keeps the screen's existing sentence. Pure: the key-record reader is injected, nothing here imports the
 // store or React.
 
-import { isKeyEpochUnreadable, isKeyRecordWrongPassphrase, KEY_EPOCH_UNREADABLE_COPY, NO_KEY_ON_DEVICE_COPY, UNLOCK_FAULT_COPY, UNLOCK_NOTHING_TO_CHECK_COPY, UNLOCK_UNREADABLE_RECORD_COPY } from './key-epoch-copy';
+import { isKeyEpochUnreadable, isKeyRecordWrongPassphrase, KEY_EPOCH_UNREADABLE_COPY, KEY_REFUSAL_LINES, keyRefusalKind, NO_KEY_ON_DEVICE_COPY, UNLOCK_FAULT_COPY, UNLOCK_NOTHING_TO_CHECK_COPY, UNLOCK_UNREADABLE_RECORD_COPY } from './key-epoch-copy';
 
 /** The form of the stored key row, as the store's label reader reports it. */
 export type KeyRecordFormLabel = 'encrypted' | 'legacy' | 'malformed' | 'missing';
 
 export type UnlockFailureClass =
   | 'epoch-unreadable' // the device's key_epoch row cannot be used (its own neutral line)
+  | 'does-not-bind' // a key row this device holds does not belong to the identity (row 381 (a)); that says nothing about the passphrase, so never the wrong-passphrase class
+  | 'key-not-checkable' // a key row this device holds can't be checked against the identity, so it is refused; it is never said not to belong
   | 'unreadable-record' // a held record svrnty can't read (its own line, 380a): the unlock refused without checking any passphrase, so never the wrong-passphrase class
   | 'nothing-to-check' // the device holds nothing a passphrase could be checked against (its own line): no passphrase was judged, so never the wrong-passphrase class
   | 'wrong-passphrase' // the key record's integrity check rejected the key: the passphrase really failed (the screen's existing sentence)
@@ -56,6 +58,8 @@ function isLegacyDeviceDoesNotOpen(e: unknown): boolean {
  */
 export async function classifyUnlockFailure(e: unknown, readForm: () => Promise<KeyRecordFormLabel>): Promise<UnlockFailureClass> {
   if (isKeyEpochUnreadable(e)) return 'epoch-unreadable';
+  const keyRefusal = keyRefusalKind(e);
+  if (keyRefusal !== null) return keyRefusal === 'proven' ? 'does-not-bind' : 'key-not-checkable';
   if (isLegacyDeviceUnreadableRecord(e)) return 'unreadable-record';
   if (isLegacyDeviceNothingToCheck(e)) return 'nothing-to-check';
   if (TYPED_WRONG_PASSPHRASE_SIGNALS.some((s) => s.matches(e))) return 'wrong-passphrase';
@@ -84,6 +88,8 @@ export async function missingKeyLine(readForm: () => Promise<KeyRecordFormLabel>
 /** The sentence for a class: the epoch line, the unreadable-record line, the nothing-to-check line, the fault line, or (for the other two) the screen's OWN existing sentence, unchanged. */
 export function unlockFailureLineFor(cls: UnlockFailureClass, wrongLine: string): string {
   if (cls === 'epoch-unreadable') return KEY_EPOCH_UNREADABLE_COPY;
+  if (cls === 'does-not-bind') return KEY_REFUSAL_LINES.unlock.proven;
+  if (cls === 'key-not-checkable') return KEY_REFUSAL_LINES.unlock.unchecked;
   if (cls === 'unreadable-record') return UNLOCK_UNREADABLE_RECORD_COPY;
   if (cls === 'nothing-to-check') return UNLOCK_NOTHING_TO_CHECK_COPY;
   if (cls === 'fault') return UNLOCK_FAULT_COPY;

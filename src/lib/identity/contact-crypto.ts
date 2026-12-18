@@ -94,6 +94,16 @@ export function buildHeldShardAAD(schemeVersion: number, id: string, holderFinge
   return encodeAAD(schemeVersion, HELD_SHARD_AAD_DOMAIN, id, holderFingerprint);
 }
 
+/** The owner-bound form of a recovery kit row (vault, own shards). READ by this release, written by a later one: see decryptOwnerKit. */
+export const OWNER_KIT_ENC_VERSION = 2;
+const OWNER_KIT_AAD_DOMAIN = 'svrnty/owner_kit/v1';
+export type OwnerKitStore = 'vaults' | 'shards';
+
+/** A kit row's AAD: (scheme_version, 'svrnty/owner_kit/v1', store, OWNER). A row moved to another identity on this device, or to the other store, doesn't open. */
+export function buildOwnerKitAAD(store: OwnerKitStore, ownerFingerprint: string): Uint8Array {
+  return encodeAAD(OWNER_KIT_ENC_VERSION, OWNER_KIT_AAD_DOMAIN, store, ownerFingerprint);
+}
+
 export interface EncryptedContactPayload {
   enc_version: number;
   iv: string;         // base64, 12-byte AES-GCM nonce
@@ -140,6 +150,12 @@ export async function decryptContactRecord<T = unknown>(
     await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, sessionKey, ct),
   );
   return JSON.parse(new TextDecoder().decode(pt)) as T;
+}
+
+/** Open an owner-bound kit row. Throws when the tag fails: the wrong key, or a row sealed for another owner or store. There is no fallback to the form without an AAD. */
+export async function decryptOwnerKit(sessionKey: CryptoKey, store: OwnerKitStore, ownerFingerprint: string, payload: { iv: string; ciphertext: string }): Promise<string> {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: buildOwnerKitAAD(store, ownerFingerprint) }, sessionKey, fromB64(payload.ciphertext));
+  return new TextDecoder().decode(new Uint8Array(pt));
 }
 
 /** Seal a held piece's contents under the session key, bound to (row id, holder) in the held-piece domain. Same envelope shape as a contact payload. */

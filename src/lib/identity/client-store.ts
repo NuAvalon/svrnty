@@ -2,21 +2,24 @@
 // Client-side IndexedDB storage for sovereign identity
 // Replaces server-side fs operations — all data stays in the user's browser
 
-// C2 / Invariant-1: the ONE crypto import this storage layer takes —
-// a fail-closed fingerprint↔key binding check so no caller can persist a forged contact.
+// C2 / Invariant-1: the crypto this storage layer takes is binding checks only —
+// a fail-closed fingerprint↔key binding check so no caller can persist a forged contact,
+// and the same rule for the owner's OWN key rows: stored key material must bind to the store key it sits under.
 import { fingerprintMatchesKey } from './fingerprint';
+import { ownerIsCanonical, publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, type ClassicalMaterial, type KeyBindRefusal, type PqPublicsB64 } from './key-bind';
 import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
+import { KeyFileDoesNotMatch, KeyFileDeviceRowDoesNotMatch, RestoreFormatUnrecognized } from './restore-errors';
 import { restoreVaultContacts, type VaultContactsReport } from '../contacts/restore-report';
 import { keyRecordOpens, restoreDomainDecision, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
-import { CONTACT_ENC_VERSION, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
-import { KEY_EPOCH_UNREADABLE_COPY } from './key-epoch-copy';
+import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { KEY_EPOCH_UNREADABLE_COPY, keyRefusalReasonProves } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
@@ -365,6 +368,17 @@ let _unlockVerifiedOwners: Set<string> = new Set();
 const OWNER_KEY_STORES = ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox'];
 const MAX_CONTACT_SAMPLES = 3;
 
+/** A recovery kit row (vault, own shards) in the owner-bound form: sealed with its store and its owner in the AAD. Only these two stores have it. Read here, written by a later release. */
+function isOwnerBoundKit(store: string, record: unknown): record is { iv: string; ciphertext: string } {
+  return (store === 'vaults' || store === 'shards') && (record as { enc_version?: unknown } | null | undefined)?.enc_version === OWNER_KIT_ENC_VERSION;
+}
+
+/** Does this key open this owner's row in this key store, in whichever form it is sealed? Reads only; any failure is false. */
+async function ownerRowOpens(store: string, owner: string, record: unknown, key: CryptoKey): Promise<boolean> {
+  if (!isOwnerBoundKit(store, record)) return keyRecordOpens(record, key, ENC_VERSION);
+  try { await decryptOwnerKit(key, store as OwnerKitStore, owner, record); return true; } catch { return false; }
+}
+
 /**
  * The ONE list of what can verify an owner under a passphrase: the owner's row in each key store, and up to MAX_CONTACT_SAMPLES sealed contact rows. Each entry says whether this version
  * can try it at all (a missing row, a legacy unencrypted one, or one in a form this version cannot open is not tryable: "nothing it can check") and whether it opens under `key`.
@@ -379,9 +393,9 @@ function ownerVerifyChecks(owner: string, contactRows: Array<Record<string, unkn
     sources.push({
       tryable: async () => {
         const r = (await read()) as { enc_version?: unknown; iv?: unknown; ciphertext?: unknown } | null | undefined;
-        return !!r && r.enc_version === ENC_VERSION && typeof r.iv === 'string' && typeof r.ciphertext === 'string';
+        return !!r && (r.enc_version === ENC_VERSION || isOwnerBoundKit(store, r)) && typeof r.iv === 'string' && typeof r.ciphertext === 'string';
       },
-      opens: async () => keyRecordOpens(await read(), key, ENC_VERSION),
+      opens: async () => ownerRowOpens(store, owner, await read(), key),
     });
   }
   for (const rec of contactRows.filter((r) => r.enc_version && typeof r.ciphertext === 'string').slice(0, MAX_CONTACT_SAMPLES)) {
@@ -461,6 +475,7 @@ export function lockSession(): void {
   _contactKeys = null;
   _ownerIndexKeys = new Map();
   _unlockVerifiedOwners = new Set();
+  _keyBindChecked = new Map();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
 }
 
@@ -508,6 +523,26 @@ async function decryptKeyData(record: EncryptedKeyRecord): Promise<{ privateKey:
     // It opened but will not parse: a damaged record, not a wrong passphrase. The text is the old one, the typed error is NOT used.
     throw new Error('Decryption failed — wrong passphrase');
   }
+}
+
+/**
+ * Thrown when an owner-bound kit row doesn't open: the session's key is another passphrase's, the row was sealed for another identity or another store, or it is damaged. The row alone can't say
+ * which, so this names no cause. Never read as "no kit", and never called a wrong passphrase.
+ */
+export class OwnerKitDoesNotOpen extends Error {
+  readonly code = 'owner-kit-does-not-open';
+  constructor(readonly store: OwnerKitStore) {
+    super('This device\'s recovery record does not open for this identity.');
+    this.name = 'OwnerKitDoesNotOpen';
+  }
+}
+
+/** The contents of an owner-bound kit row. Nothing is written: the row stays as it is. A row that opens but won't parse is damaged: the parser's own error is never let out, because its text can quote the contents. */
+async function openOwnerKit(store: OwnerKitStore, owner: string, record: { iv: string; ciphertext: string }): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — call initSessionKey() first');
+  let body: string;
+  try { body = await decryptOwnerKit(_sessionKey, store, owner, record); } catch { throw new OwnerKitDoesNotOpen(store); }
+  try { return JSON.parse((JSON.parse(body) as { privateKey: string }).privateKey); } catch { throw new OwnerKitDoesNotOpen(store); }
 }
 
 interface IdentityRecord {
@@ -2709,24 +2744,260 @@ export async function storeKey(fingerprint: string, privateKey: string, passphra
 }
 
 export async function loadKey(fingerprint: string): Promise<{ privateKey: string; passphrase: string } | null> {
+  return loadKeyChecked(fingerprint, 'before-use');
+}
+
+// ── an owner's own key rows must bind to the store key they sit under ──────────
+// A row is used, sealed or healed only after it binds. PUBLIC leg (no decryption, ~6 ms): every read, cached per session on the row's exact bytes.
+// SECRET leg: before the first USE in a session (the exported loadKey / loadPQKeys), and before a plaintext row is sealed; cached the same way.
+// The unlock's own heal reads with 'public-only' (it does not use the key). A refusal is a typed throw (KeyRecordDoesNotBind) and a per-owner flag;
+// the row is never returned and never sealed, and it is KEPT on disk (only the person decides what to do with it).
+// Owners minted before canonical ids (40 hex, before 09-06) have nothing to bind against: read as before (a stated bound).
+
+/** Thrown when an owner's stored key material does not belong to that owner. The screen recognises it by its code (row 381 (a)). */
+export class KeyRecordDoesNotBind extends Error {
+  readonly code = 'key-record-does-not-bind';
+  constructor(readonly store: 'keys' | 'pq_keys', readonly reason: KeyBindRefusal) {
+    super('This device\'s key record does not belong to this identity.');
+    this.name = 'KeyRecordDoesNotBind';
+  }
+}
+
+/**
+ * Thrown when a key row can't be checked YET: the other half's row is sealed and the session is locked, and no readable source completed the id.
+ * Nothing is proven, so it is still refused (never returned, used or sealed) but it is NOT "doesn't belong": no flag, its own code. It is checked at the unlock.
+ */
+export class KeyRecordNotYetCheckable extends Error {
+  readonly code = 'key-record-not-yet-checkable';
+  constructor(readonly store: 'keys' | 'pq_keys') {
+    super('This device\'s key record can\'t be checked while the session is locked.');
+    this.name = 'KeyRecordNotYetCheckable';
+  }
+}
+
+type BindLeg = 'public-only' | 'before-use';
+let _keyBindChecked = new Map<string, true>(); // `${leg}|${store}|${owner}|${sha of the stored row}`: binds already proved this session (refusals are never cached)
+
+async function storedRowDigest(row: unknown): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(row))));
+  return toBase64(d);
+}
+
+function keyIntegritySettingKey(ownerFingerprint: string): string {
+  return `key_integrity:${ownerFingerprint}`;
+}
+
+/** Best effort: a flag nobody can read must never stop the refusal itself. Written only for a refusal whose reason PROVES something: a row that just couldn't be checked leaves no flag and never
+ *  overwrites one. A later genuine bind never clears it (it is evidence that a planted row was here). */
+async function flagKeyRecordRefused(ownerFingerprint: string, store: 'keys' | 'pq_keys', reason: KeyBindRefusal): Promise<void> {
+  if (!keyRefusalReasonProves(reason)) return;
+  try { await txPut('settings', { key: keyIntegritySettingKey(ownerFingerprint), value: { v: 1, store, reason } }, { plain: true }); } catch { /* the throw that follows is the refusal */ }
+}
+
+/** The per-owner key flag the last refusal wrote, or null. A record, never what a screen shows (the screen follows the refusal it got). */
+export async function readKeyIntegrityFlag(ownerFingerprint: string): Promise<{ store: 'keys' | 'pq_keys'; reason: KeyBindRefusal } | null> {
+  const row = await txGet<{ value?: { v?: unknown; store?: unknown; reason?: unknown } }>('settings', keyIntegritySettingKey(ownerFingerprint));
+  const v = row?.value;
+  if (!v || v.v !== 1 || (v.store !== 'keys' && v.store !== 'pq_keys') || typeof v.reason !== 'string') return null;
+  return { store: v.store, reason: v.reason as KeyBindRefusal };
+}
+
+const LOCKED_HALF = Symbol('sealed while the session is locked');
+/** The read itself failed, with what it threw: not "nothing there", the row may exist and complete the owner's id. */
+class ReadFault { constructor(readonly error: unknown) {} }
+
+/** A keys or pq_keys row as it comes off the disk, sealed or legacy plaintext. Nothing about it is proven, so every field is unknown. */
+type StoredKeyRow = { enc_version?: unknown; salt?: unknown; iv?: unknown; ciphertext?: unknown; privateKey?: unknown; passphrase?: unknown; bundle?: unknown };
+/** The identity row's two blocks of publics. */
+type IdentityRowPublics = { post_quantum?: { kem_public_key?: unknown; sig_public_key?: unknown }; identity?: { public_key?: unknown } };
+
+/** The CONTENTS of a stored key row without binding or healing it: plaintext as-is, sealed only when the session opens it (LOCKED_HALF while locked), a ReadFault when the read failed, else null.
+ *  Used only as the OTHER half's source. */
+async function rawKeyRowContents(store: 'keys' | 'pq_keys', fingerprint: string): Promise<unknown> {
+  let rec: StoredKeyRow | null;
+  try { rec = await txGet<StoredKeyRow>(store, fingerprint); } catch (e) { return new ReadFault(e); }
+  if (!rec) return null;
+  if (rec.enc_version === ENC_VERSION) {
+    if (!_sessionKey) return LOCKED_HALF;
+    try {
+      const d = await decryptKeyData(rec as EncryptedKeyRecord);
+      return store === 'keys' ? d : JSON.parse(d.privateKey);
+    } catch { return null; }
+  }
+  return store === 'keys' ? { privateKey: rec.privateKey, passphrase: rec.passphrase } : rec.bundle ?? null;
+}
+
+/** The identity row's data, null when there is none, a ReadFault when the read failed. */
+async function identityRowOf(fingerprint: string): Promise<IdentityRowPublics | ReadFault | null> {
+  try { return (await txGet<{ data?: IdentityRowPublics }>('identities', fingerprint))?.data ?? null; } catch (e) { return new ReadFault(e); }
+}
+
+/** The other half's publics, from every stored source. `locked`: one is sealed and the session is locked. `fault`: one couldn't be read. Either could still complete the owner's id, so a miss proves nothing. */
+type OtherHalf<T> = { sources: T[]; locked: boolean; fault: ReadFault | null };
+
+const firstFault = (...reads: unknown[]): ReadFault | null => reads.find((r): r is ReadFault => r instanceof ReadFault) ?? null;
+
+/** Every stored source of the PQ publics (the pq row, then the identity row). Any one that, with the classical row's publics, mints the owner's id proves the classical row. */
+async function pqPublicSources(fingerprint: string): Promise<OtherHalf<PqPublicsB64 | null>> {
+  const row = await rawKeyRowContents('pq_keys', fingerprint);
+  const identity = await identityRowOf(fingerprint);
+  const fromRow = row === LOCKED_HALF || row instanceof ReadFault ? null : pqPublicsOfBundle(row);
+  const pqBlock = identity instanceof ReadFault ? null : identity?.post_quantum;
+  return {
+    sources: [fromRow, pqBlock ? { kem: pqBlock.kem_public_key, sig: pqBlock.sig_public_key } : null],
+    locked: row === LOCKED_HALF, fault: firstFault(row, identity),
+  };
+}
+
+/** Every stored source of the classical public key (the keys row, then the identity row's armored public key). */
+async function classicalPublicSources(fingerprint: string): Promise<OtherHalf<unknown>> {
+  const row = await rawKeyRowContents('keys', fingerprint);
+  const identity = await identityRowOf(fingerprint);
+  const fromRow = row === LOCKED_HALF || row instanceof ReadFault ? null : (row as { privateKey?: unknown } | null);
+  return {
+    sources: [fromRow?.privateKey, identity instanceof ReadFault ? null : identity?.identity?.public_key],
+    locked: row === LOCKED_HALF, fault: firstFault(row, identity),
+  };
+}
+
+/**
+ * Refuse (typed throw + flag) unless `contents`, the decoded contents of `row` in `store`, binds to `fingerprint`. `leg` 'before-use' adds the secret leg.
+ * A source that couldn't be READ, with nothing else binding, rethrows that read's own error: the caller answers as it does when the key's own row can't be read (a retry can help).
+ * The public leg binds if ANY stored source of the other half's publics completes the owner's id (see key-bind.ts: a source can never make a foreign key bind).
+ */
+async function assertKeyRowBinds(store: 'keys' | 'pq_keys', fingerprint: string, row: unknown, contents: unknown, leg: BindLeg): Promise<void> {
+  if (!ownerIsCanonical(fingerprint)) return; // pre-canonical owner: the stated bound
+  const digest = await storedRowDigest(row);
+  const pubKey = `public-only|${store}|${fingerprint}|${digest}`;
+  if (!_keyBindChecked.has(pubKey)) {
+    let reason: KeyBindRefusal = 'unreadable';
+    let bound = false;
+    let otherHalfLocked = false;
+    let otherHalfFault: ReadFault | null = null;
+    if (store === 'keys') {
+      const other = await pqPublicSources(fingerprint);
+      otherHalfLocked = other.locked;
+      otherHalfFault = other.fault;
+      for (const pqPubs of other.sources) {
+        const r = await publicsBindTo(fingerprint, (contents as ClassicalMaterial | null)?.privateKey, pqPubs);
+        if (r.binds) { bound = true; break; }
+        if (r.reason === 'other-identity') reason = 'other-identity';
+      }
+    } else {
+      const pqPubs = pqPublicsOfBundle(contents);
+      const other = await classicalPublicSources(fingerprint);
+      otherHalfLocked = other.locked;
+      otherHalfFault = other.fault;
+      for (const classical of other.sources) {
+        const r = await publicsBindTo(fingerprint, classical, pqPubs);
+        if (r.binds) { bound = true; break; }
+        if (r.reason === 'other-identity') reason = 'other-identity';
+      }
+    }
+    if (!bound && otherHalfLocked) throw new KeyRecordNotYetCheckable(store); // the sealed half could still complete the id: nothing is proven until the unlock
+    if (!bound && otherHalfFault) throw otherHalfFault.error; // a source couldn't be read, so nothing is proven: refused, no flag, and a plain fault, never a refusal that says to restore a backup
+    if (!bound) { await flagKeyRecordRefused(fingerprint, store, reason); throw new KeyRecordDoesNotBind(store, reason); }
+    _keyBindChecked.set(pubKey, true);
+  }
+  if (leg !== 'before-use') return;
+  const secKey = `before-use|${store}|${fingerprint}|${digest}`;
+  if (_keyBindChecked.has(secKey)) return;
+  const r = store === 'keys' ? await classicalSecretMatches(contents as ClassicalMaterial) : pqSecretsMatch(contents);
+  if (!r.binds) { await flagKeyRecordRefused(fingerprint, store, r.reason); throw new KeyRecordDoesNotBind(store, r.reason); }
+  _keyBindChecked.set(secKey, true);
+}
+
+async function loadKeyChecked(fingerprint: string, leg: BindLeg): Promise<{ privateKey: string; passphrase: string } | null> {
   const record = await txGet<any>('keys', fingerprint);
   if (!record) return null;
 
   // Detect encrypted vs legacy unencrypted records
   if (record.enc_version === ENC_VERSION) {
-    // Encrypted record — decrypt
-    return decryptKeyData(record as EncryptedKeyRecord);
+    // Encrypted record — decrypt, then bind before anything returns it
+    const contents = await decryptKeyData(record as EncryptedKeyRecord);
+    await assertKeyRowBinds('keys', fingerprint, record, contents, leg);
+    return contents;
   }
 
-  // Legacy unencrypted record — return as-is
-  // Auto-migrate: re-encrypt if session key is available
+  // Legacy unencrypted record: bind it first (a row that does not bind is never sealed and never returned).
+  const contents = { privateKey: record.privateKey, passphrase: record.passphrase };
+  await assertKeyRowBinds('keys', fingerprint, record, contents, leg);
+  // Auto-migrate: re-encrypt if session key is available. Sealing is a write of key material: the secret leg runs first, whatever the caller's leg.
   if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.privateKey) {
+    await assertKeyRowBinds('keys', fingerprint, record, contents, 'before-use');
     const snap = sealSnapshot();
     const encrypted = await encryptKeyData({ privateKey: record.privateKey, passphrase: record.passphrase }, snap);
     await txPut('keys', { fingerprint, ...encrypted }, { snap });
   }
 
-  return { privateKey: record.privateKey, passphrase: record.passphrase };
+  return contents;
+}
+
+// ── the key file's restore (svrnty-keys): every check BEFORE initSessionKey or any write ──────────
+// The export has carried pq_keys since March; the restore used to drop them, so a key restored from the file alone had no other half and every use refused it.
+// Nothing here writes, the settings salt included: the device's rows are opened with a key derived from the passphrase and the row's OWN salt, never with the
+// session (which may not exist yet). assertRestoreKeepsOwnerDomain has already refused unless this passphrase opens every sealed row the device holds for the owner.
+
+/** What the key file's restore may write once its checks pass: the key row always; the file's post-quantum row only when the device holds none. */
+export type KeyFileRestorePlan = { storePQ: boolean };
+
+/** A key row's contents under `passphrase`: plaintext as it stands, sealed opened with deriveSessionKey(passphrase, the row's salt), null when there is no row.
+ *  A sealed row this passphrase doesn't open falls back to the open session; if neither opens it, the restore can't check it and refuses (a plain error, never "doesn't match"). Reads only. */
+async function keyRowContentsUnderPassphrase(store: 'keys' | 'pq_keys', fingerprint: string, passphrase: string): Promise<unknown> {
+  const rec = await txGet<StoredKeyRow>(store, fingerprint);
+  if (!rec) return null;
+  if (rec.enc_version !== ENC_VERSION) return store === 'keys' ? { privateKey: rec.privateKey, passphrase: rec.passphrase } : rec.bundle ?? null;
+  if (typeof rec.salt === 'string' && typeof rec.iv === 'string' && typeof rec.ciphertext === 'string') {
+    try {
+      const key = await deriveSessionKey(passphrase, fromBase64(rec.salt));
+      const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(rec.iv) }, key, fromBase64(rec.ciphertext)));
+      const d = JSON.parse(new TextDecoder().decode(plain));
+      return store === 'keys' ? d : JSON.parse(d.privateKey);
+    } catch { /* not under this passphrase: the open session may hold it */ }
+  }
+  const viaSession = await rawKeyRowContents(store, fingerprint);
+  if (viaSession instanceof ReadFault) throw viaSession.error;
+  if (viaSession === LOCKED_HALF || viaSession === null) throw new Error('A key record this device holds for this identity could not be opened to check the file against it; nothing was saved.');
+  return viaSession;
+}
+
+/**
+ * Decide a key file's restore before anything is written. Call after assertRestoreKeepsOwnerDomain and BEFORE initSessionKey.
+ *  - A payload without a private key (our export never writes one) is not a backup this app recognises: RestoreFormatUnrecognized.
+ *  - The file against its own fingerprint: with pq_keys, its classical key + its post-quantum publics must make the owner's id and both secret halves must
+ *    match their publics; without pq_keys, its classical secret must match. Else KeyFileDoesNotMatch (L1).
+ *  - Without pq_keys, if the device holds this owner's post-quantum publics (its pq row or the identity row), the file's key must bind to one of them: L1 again.
+ *    A device with no other half at all: the key is saved and can't be checked until a full backup (point 3, the stated bound).
+ *  - With pq_keys, a post-quantum row already on the device must bind with the file's key; else KeyFileDeviceRowDoesNotMatch (L2). It is never overwritten:
+ *    storePQ is true only when the device holds no pq row.
+ * Owners minted before canonical ids have nothing to bind against: the key is saved as before and the file's pq_keys are not (a stated bound, as assertKeyRowBinds).
+ */
+export async function checkKeyFileRestore(fingerprint: string, file: { privateKey?: unknown; passphrase?: unknown; pq_keys?: unknown }, passphrase: string): Promise<KeyFileRestorePlan> {
+  if (typeof file?.privateKey !== 'string' || file.privateKey.length === 0) throw new RestoreFormatUnrecognized();
+  const filePq = file.pq_keys;
+  if (filePq !== undefined && (filePq === null || typeof filePq !== 'object')) throw new RestoreFormatUnrecognized();
+  if (!ownerIsCanonical(fingerprint)) return { storePQ: false };
+  const classical = { privateKey: file.privateKey, passphrase: typeof file.passphrase === 'string' ? file.passphrase : '' };
+  if (!(await classicalSecretMatches(classical)).binds) throw new KeyFileDoesNotMatch();
+  if (filePq !== undefined) {
+    if (!(await publicsBindTo(fingerprint, file.privateKey, pqPublicsOfBundle(filePq))).binds) throw new KeyFileDoesNotMatch();
+    if (!pqSecretsMatch(filePq).binds) throw new KeyFileDoesNotMatch();
+  }
+  const devicePq = await keyRowContentsUnderPassphrase('pq_keys', fingerprint, passphrase);
+  if (filePq !== undefined) {
+    if (devicePq === null) return { storePQ: true };
+    if (!(await publicsBindTo(fingerprint, file.privateKey, pqPublicsOfBundle(devicePq))).binds) throw new KeyFileDeviceRowDoesNotMatch();
+    return { storePQ: false };
+  }
+  const identity = await identityRowOf(fingerprint);
+  if (identity instanceof ReadFault) throw identity.error;
+  const pqBlock = identity?.post_quantum;
+  const sources = [devicePq === null ? null : pqPublicsOfBundle(devicePq), pqBlock ? { kem: pqBlock.kem_public_key, sig: pqBlock.sig_public_key } : null];
+  if (devicePq === null && !pqBlock) return { storePQ: false };
+  for (const pqPubs of sources) {
+    if (pqPubs && (await publicsBindTo(fingerprint, file.privateKey, pqPubs)).binds) return { storePQ: false };
+  }
+  throw new KeyFileDoesNotMatch();
 }
 
 /**
@@ -2906,8 +3177,8 @@ async function markVerifiedAndHealOwner(fingerprint: string, snap: SessionSnapsh
       console.warn(`[legacy-device] ${what} not finished (tried again at the next unlock)`, (e as { name?: unknown })?.name); // the class name only: never the message
     }
   };
-  await step('key', () => loadKey(fingerprint)); // seals a still-plaintext key row (the mixed path); a no-op on a sealed one
-  await step('pq keys', () => loadPQKeys(fingerprint));
+  await step('key', () => loadKeyChecked(fingerprint, 'public-only')); // seals a still-plaintext key row (the mixed path) once it binds; a no-op on a sealed one
+  await step('pq keys', () => loadPQKeysChecked(fingerprint, 'public-only'));
   await step('vault', () => loadVault(fingerprint));
   await step('shards', () => loadShards(fingerprint));
   await step('contacts', async () => {
@@ -3037,7 +3308,7 @@ export async function proveUnlockFor(fingerprint: string): Promise<'opened' | 'n
   const state = await deviceKeyState(fingerprint);
   if (state === 'legacy-only') { lockSession(); return 'needs-set-step'; }
   if (state === 'mixed') { await openMixedDevice(fingerprint); return 'opened'; }
-  try { await loadKey(fingerprint); } catch (e) { lockSession(); throw e; }
+  try { await loadKeyChecked(fingerprint, 'public-only'); } catch (e) { lockSession(); throw e; } // the unlock proves the passphrase and the binding; the secret leg runs at first use
   return 'opened';
 }
 
@@ -3073,7 +3344,7 @@ const LEGACY_KEY_SHAPE: Record<string, ((r: Record<string, unknown>) => boolean)
 };
 
 function keyRecordForm(store: string, r: Record<string, unknown>): HeldForm {
-  if (r.enc_version === ENC_VERSION) return typeof r.salt === 'string' && typeof r.iv === 'string' && typeof r.ciphertext === 'string' ? 'encrypted' : 'malformed';
+  if (r.enc_version === ENC_VERSION || isOwnerBoundKit(store, r)) return typeof r.salt === 'string' && typeof r.iv === 'string' && typeof r.ciphertext === 'string' ? 'encrypted' : 'malformed';
   if (r.enc_version !== undefined) return 'malformed'; // present, but not the current version
   return LEGACY_KEY_SHAPE[store]?.(r) ? 'legacy' : 'malformed'; // no enc_version: legacy only when the old plaintext shape is positively there
 }
@@ -3104,7 +3375,7 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
   for (const store of OWNER_KEY_STORES) {
     const record = await txGet<{ enc_version?: number; salt?: unknown; iv?: unknown; ciphertext?: unknown }>(store, fingerprint);
     if (!record) continue;
-    held.push({ kind: 'key', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => keyRecordOpens(record, key, ENC_VERSION) });
+    held.push({ kind: 'key', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key) });
   }
   // Contacts and every owner-sealed settings record are under the session key (the settings salt), not under a record's own salt. Key rows under B beside a contact or a
   // sealed record (a blocklist, the receipts default, ...) under A is the two-passphrase state, and a restore that wrote more rows there would read as "stopped partway"
@@ -3258,22 +3529,32 @@ export async function storePQKeys(fingerprint: string, bundle: any): Promise<voi
 }
 
 export async function loadPQKeys(fingerprint: string): Promise<any | null> {
+  return loadPQKeysChecked(fingerprint, 'before-use');
+}
+
+async function loadPQKeysChecked(fingerprint: string, leg: BindLeg): Promise<unknown> {
   const record = await txGet<any>('pq_keys', fingerprint);
   if (!record) return null;
 
   if (record.enc_version === ENC_VERSION) {
     const decrypted = await decryptKeyData(record as EncryptedKeyRecord);
-    return JSON.parse(decrypted.privateKey);
+    const bundle = JSON.parse(decrypted.privateKey);
+    await assertKeyRowBinds('pq_keys', fingerprint, record, bundle, leg);
+    return bundle;
   }
 
-  // Legacy unencrypted — auto-migrate if session key available
+  // Legacy unencrypted: bind first, then auto-migrate if session key available (the secret leg runs before the seal)
+  const bundle = record.bundle ?? null;
+  if (bundle === null) return null;
+  await assertKeyRowBinds('pq_keys', fingerprint, record, bundle, leg);
   if (_sessionKey && _unlockVerifiedOwners.has(fingerprint) && record.bundle) {
+    await assertKeyRowBinds('pq_keys', fingerprint, record, bundle, 'before-use');
     const snap = sealSnapshot();
-    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(record.bundle), passphrase: '' }, snap);
+    const encrypted = await encryptKeyData({ privateKey: JSON.stringify(bundle), passphrase: '' }, snap);
     await txPut('pq_keys', { fingerprint, ...encrypted }, { snap });
   }
 
-  return record.bundle ?? null;
+  return bundle;
 }
 
 // ── Vault operations ─────────────────────────────────────────────
@@ -3291,6 +3572,7 @@ export async function storeVault(fingerprint: string, vault: any): Promise<void>
 export async function loadVault(fingerprint: string): Promise<any | null> {
   const record = await txGet<any>('vaults', fingerprint);
   if (!record) return null;
+  if (isOwnerBoundKit('vaults', record)) return openOwnerKit('vaults', fingerprint, record);
 
   if (record.enc_version === ENC_VERSION) {
     const decrypted = await decryptKeyData(record as EncryptedKeyRecord);
@@ -3484,6 +3766,7 @@ export async function storeShards(fingerprint: string, shardsData: ShardsData): 
 export async function loadShards(fingerprint: string): Promise<ShardsData | null> {
   const record = await txGet<any>('shards', fingerprint);
   if (!record) return null;
+  if (isOwnerBoundKit('shards', record)) return openOwnerKit('shards', fingerprint, record) as Promise<ShardsData | null>;
 
   if (record.enc_version === ENC_VERSION) {
     const decrypted = await decryptKeyData(record as EncryptedKeyRecord);
@@ -4353,8 +4636,8 @@ async function eagerMigrateIdentityStoresOnUnlock(): Promise<void> {
   for (const idRec of identities) {
     const fp = idRec.fingerprint;
     if (!_unlockVerifiedOwners.has(fp)) continue;
-    try { await loadKey(fp); } catch (e) { console.warn('[enc-b] eager key migrate skipped', fp, e); }
-    try { await loadPQKeys(fp); } catch (e) { console.warn('[enc-b] eager pq_keys migrate skipped', fp, e); }
+    try { await loadKeyChecked(fp, 'public-only'); } catch (e) { console.warn('[enc-b] eager key migrate skipped', fp, (e as { name?: unknown })?.name); }
+    try { await loadPQKeysChecked(fp, 'public-only'); } catch (e) { console.warn('[enc-b] eager pq_keys migrate skipped', fp, (e as { name?: unknown })?.name); }
     try { await loadVault(fp); } catch (e) { console.warn('[enc-b] eager vault migrate skipped', fp, e); }
     try { await loadShards(fp); } catch (e) { console.warn('[enc-b] eager shards migrate skipped', fp, e); }
   }
