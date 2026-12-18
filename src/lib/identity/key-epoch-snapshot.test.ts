@@ -433,6 +433,7 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
     'txDelete:settings@readDeliveryDefaultMigrating',     // the delivery-restored flag, cleared
     'txPut:identities@storeIdentity',                     // the identities store
     'txPut:settings@establishOrVerifyContactManifest',    // the contact-integrity flag
+    'txPut:settings@flagKeyRecordRefused',                // the per-owner key flag, written as a key row is refused (the session may be locked then; a failure never stops the refusal)
     'txPut:settings@initSessionKey',                      // the device salt, written before any key exists
     'txPut:settings@markDeliveryRestored',                // the delivery-restored flag
     'txPut:settings@saveGateMap',                         // the grow-gate arrivals counter

@@ -7,16 +7,33 @@
 // the per-identity notes database, a biometric blob). The contact manifest is NOT one of them: it is a MAC that the set step rebuilds over the book as found.
 // Runs the real client-store against fake-indexeddb (a test double). Run: npx tsx --test src/lib/identity/legacy-key-device.test.ts
 import 'fake-indexeddb/auto';
-import { test } from 'node:test';
+import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import * as store from '@/lib/identity/client-store';
+import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
 
 const PASS_A = 'legacy-device-pass-A';
 const PASS_NEW = 'legacy-device-new-pass';
 const PASS_OTHER = 'legacy-device-not-anyones';
 
+// an owner's key rows must bind to its canonical id, so every owner here is a REAL one (minted as genesis mints), drawn from a pool made before the tests.
+const POOL: FixtureOwner[] = [];
+const OWN = new Map<string, FixtureOwner>();
+before(async () => { for (let i = 0; i < 96; i++) POOL.push(await mintFixtureOwner(`legacy${i}`)); });
 let n = 0;
-const fp = (): string => `${(++n % 256).toString(16).padStart(2, '0')}d4`.repeat(16);
+const fp = (): string => {
+  const o = POOL[n++];
+  if (!o) throw new Error('fixture pool exhausted: raise its size');
+  OWN.set(o.fingerprint, o);
+  return o.fingerprint;
+};
+const own = (f: string): FixtureOwner => { const o = OWN.get(f); if (!o) throw new Error('not a fixture owner'); return o; };
+const keyOf = (f: string) => own(f).classical.privateKey;
+const passOf = (f: string) => own(f).classical.passphrase;
+/** One base64 line of the armored private key: survives JSON escaping, so it finds the key inside a sealed payload's plaintext. */
+const keyMarker = (f: string) => keyOf(f).split('\n').filter((l) => /^[A-Za-z0-9+/]{40,}$/.test(l))[0];
+const pqMarker = (f: string) => own(f).pq.signing.secretKey.slice(0, 48);
+const idData = (f: string, name: string) => ({ ...own(f).identity, identity: { ...own(f).identity.identity, name } });
 const ns = store as unknown as Record<string, unknown>;
 
 type KeyState = 'sealed' | 'legacy-only' | 'mixed' | 'none';
@@ -77,7 +94,7 @@ async function unlock(pass: string): Promise<void> {
 }
 
 /** The old plaintext key row, exactly as the pre-sealing code wrote it. */
-const legacyKeyRow = (f: string) => ({ fingerprint: f, privateKey: `pk-${f}`, passphrase: '' });
+const legacyKeyRow = (f: string) => ({ fingerprint: f, privateKey: keyOf(f), passphrase: passOf(f) });
 /** An old plaintext contact row of this owner (contactRowForm's 'legacy' shape). */
 const legacyContactRow = (f: string, i: number) => ({ id: `c${i}-${f}`, owner_fingerprint: f, fingerprint: `${f.slice(0, 8)}peer${i}`.padEnd(64, '0'), name: `n${i}`, email: `e${i}@x`, public_key: `pub${i}` });
 
@@ -86,7 +103,7 @@ async function legacyOnlyOwner(contacts = 0): Promise<string> {
   await ensureSchema();
   store.lockSession();
   const f = fp();
-  await putRaw('identities', { fingerprint: f, data: { identity: { fingerprint: f, name: 'legacy' } }, created_at: '2026-09-01T00:00:00.000Z' });
+  await putRaw('identities', { fingerprint: f, data: idData(f, 'legacy'), created_at: '2026-09-01T00:00:00.000Z' });
   await putRaw('keys', legacyKeyRow(f));
   for (let i = 0; i < contacts; i++) await putRaw('contacts', legacyContactRow(f, i));
   return f;
@@ -95,8 +112,8 @@ async function legacyOnlyOwner(contacts = 0): Promise<string> {
 async function sealedOwner(pass: string): Promise<string> {
   const f = fp();
   await unlock(pass);
-  await store.storeIdentity(f, { identity: { fingerprint: f, name: 'sealed' } });
-  await store.storeKey(f, `pk-${f}`, '');
+  await store.storeIdentity(f, idData(f, 'sealed'));
+  await store.storeKey(f, keyOf(f), passOf(f));
   store.lockSession();
   await store.initSessionKey(pass); // a fresh unlock: f is verified now (its sealed key opens)
   return f;
@@ -257,7 +274,7 @@ test('T2 the set step seals the key and every plaintext contact of that owner un
   const key = await getRaw<Record<string, unknown>>('keys', f);
   assert.ok(key && key.enc_version && typeof key.ciphertext === 'string', 'the key row is sealed');
   assert.equal('privateKey' in (key ?? {}), false, 'no plaintext field left on the row');
-  assert.equal((await dumpEverything()).includes(`pk-${f}`), false, 'the plaintext key is nowhere in the database');
+  assert.equal((await dumpEverything()).includes(keyMarker(f)), false, 'the plaintext key is nowhere in the database');
   const contacts = (await all<Record<string, unknown>>('contacts')).filter((r) => r.owner_fingerprint === f);
   assert.equal(contacts.length, 2);
   assert.ok(contacts.every((c) => c.enc_version && typeof c.ciphertext === 'string'), 'both contacts sealed');
@@ -272,7 +289,7 @@ test('T2b after the set step the device is like any sealed one: the right passph
   await seal(f, PASS_NEW);
   await unlock(PASS_NEW);
   assert.equal(await store.sessionOpensOwner(f), true);
-  assert.deepEqual(await store.loadKey(f), { privateKey: `pk-${f}`, passphrase: '' }, 'the same key, now sealed');
+  assert.deepEqual(await store.loadKey(f), { privateKey: keyOf(f), passphrase: passOf(f) }, 'the same key, now sealed');
   await unlock(PASS_OTHER);
   assert.equal(await store.sessionOpensOwner(f), false);
   await assert.rejects(store.loadKey(f), 'a wrong passphrase cannot open the sealed key');
@@ -281,7 +298,7 @@ test('T2b after the set step the device is like any sealed one: the right passph
 
 test('T2c the set step heals EVERY plaintext row of that owner, not only key + contacts: pq_keys, vaults, shards and a pre-sealing held piece, each opening under the new passphrase', async () => {
   const f = await legacyOnlyOwner(1);
-  await putRaw('pq_keys', { fingerprint: f, bundle: { pq: `pq-${f}` } });
+  await putRaw('pq_keys', { fingerprint: f, bundle: own(f).pq });
   await putRaw('vaults', { fingerprint: f, vault: { v: `vault-${f}` } });
   await putRaw('shards', { fingerprint: f, shards_data: { s: `shards-${f}` } });
   await putRaw('held_shards', { id: `h-${f}`, holder_fingerprint: f, ...piece(), received_at: '2026-09-01T00:00:00.000Z' }); // the pre-sealing plaintext shape
@@ -294,7 +311,7 @@ test('T2c the set step heals EVERY plaintext row of that owner, not only key + c
   const held = (await all<Record<string, unknown>>('held_shards')).filter((r) => r.holder_fingerprint === f);
   assert.ok(held.length === 1 && held[0].enc_version && typeof held[0].ciphertext === 'string', 'the held piece is sealed');
   const dump = await dumpEverything();
-  for (const m of [`pk-${f}`, `pq-${f}`, `vault-${f}`, `shards-${f}`, MARK.data]) assert.equal(dump.includes(m), false, `${m} is nowhere in plaintext`);
+  for (const m of [keyMarker(f), pqMarker(f), `vault-${f}`, `shards-${f}`, MARK.data]) assert.equal(dump.includes(m), false, `${m} is nowhere in plaintext`);
   assert.equal(await store.passphraseOpensEveryHeldKeyRecord(f, PASS_NEW), true, 'every held record opens under the new passphrase');
   await unlock(PASS_NEW);
   const read = await store.readHeldShards(f);
@@ -359,7 +376,7 @@ async function withKeyReadBackFailing(f: string, run: () => Promise<void>): Prom
   const poisoned = new Set<string>();
   subtle.encrypt = async (...a: unknown[]) => {
     const out = await enc.apply(globalThis.crypto.subtle, a);
-    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(`pk-${f}`)) poisoned.add(hex(out)); } catch { /* not text */ }
+    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(keyMarker(f))) poisoned.add(hex(out)); } catch { /* not text */ }
     return out;
   };
   subtle.decrypt = async (...a: unknown[]) => {
@@ -403,9 +420,9 @@ async function withEncryptFailingFor(marker: string, run: () => Promise<void>): 
 
 test('T2d a heal that throws is not swallowed: the set step says "not finished", the key is sealed and opens under the new passphrase, and the next unlock heals the rest', async () => {
   const f = await legacyOnlyOwner(0);
-  await putRaw('pq_keys', { fingerprint: f, bundle: { pq: `pq-${f}` } });
+  await putRaw('pq_keys', { fingerprint: f, bundle: own(f).pq });
   let result: { finished: boolean; open: boolean } | undefined;
-  await withEncryptFailingFor(`pq-${f}`, async () => {
+  await withEncryptFailingFor(pqMarker(f), async () => {
     assert.equal(typeof ns.sealLegacyDevice, 'function', 'sealLegacyDevice exists');
     result = await (ns.sealLegacyDevice as (f: string, p: string) => Promise<{ finished: boolean; open: boolean }>)(f, PASS_NEW);
   });
@@ -673,7 +690,7 @@ async function withLockAfterKeyReadBack(f: string, run: () => Promise<void>): Pr
   let fired = false;
   subtle.encrypt = async (...a: unknown[]) => {
     const out = await enc.apply(globalThis.crypto.subtle, a);
-    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(`pk-${f}`)) keyCt.add(hex(out)); } catch { /* not text */ }
+    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(keyMarker(f))) keyCt.add(hex(out)); } catch { /* not text */ }
     return out;
   };
   subtle.decrypt = async (...a: unknown[]) => {
@@ -714,7 +731,7 @@ test('T9c (copy term T2) a put-back that loses its compare is reported as such (
   const keyCt = new Set<string>();
   subtle.encrypt = async (...a: unknown[]) => {
     const out = await enc.apply(globalThis.crypto.subtle, a);
-    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(`pk-${f}`)) keyCt.add(hex(out)); } catch { /* not text */ }
+    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(keyMarker(f))) keyCt.add(hex(out)); } catch { /* not text */ }
     return out;
   };
   subtle.decrypt = async (...a: unknown[]) => {
@@ -790,8 +807,9 @@ test('T9f (S1) the same with a stray manifest the commit removed: that removal s
 });
 
 test('T14 (A-2) the unlock\'s manifest step runs per owner: one owner whose manifest cannot be signed does not skip the others', async () => {
-  const fa = await sealedOwner(PASS_A);
-  const fb = await sealedOwner(PASS_A);
+  const x = await sealedOwner(PASS_A);
+  const y = await sealedOwner(PASS_A);
+  const [fa, fb] = x < y ? [x, y] : [y, x]; // real fingerprints are random: order the pair so the failing owner sorts first
   assert.ok(`c0-${fa}` < `c0-${fb}`, 'fixture: the failing owner\'s contact is read first, so it is the first owner tried');
   store.lockSession();
   await putRaw('contacts', legacyContactRow(fa, 0));
@@ -891,7 +909,7 @@ test('T9g a lock that lands between a read-back that does not open and the put-b
   let fired = false;
   subtle.encrypt = async (...a: unknown[]) => {
     const out = await enc.apply(globalThis.crypto.subtle, a);
-    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(`pk-${f}`)) keyCt.add(hex(out)); } catch { /* not text */ }
+    try { if (new TextDecoder().decode(a[2] as Uint8Array).includes(keyMarker(f))) keyCt.add(hex(out)); } catch { /* not text */ }
     return out;
   };
   subtle.decrypt = async (...a: unknown[]) => {

@@ -109,6 +109,8 @@ export function BetaMessagingTab({ identity, gateOn }: Props) {
       writeLocalBetaClaimed(fp);
       setClaimed(true);
       setToken('');
+    } catch {
+      setError(BETA_COPY.redeemFailed); // a key the store refuses or any other fault: said here, never an unhandled rejection
     } finally {
       setBusy(false);
     }

@@ -12,7 +12,9 @@ import { openWithPassword, LEGACY_PASSWORD_METHOD_NOTICE } from '@/lib/crypto/pa
 import { restoreWritesOf } from '@/lib/identity/restore-writes';
 import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartway, RestoreStoppedNothingSaved, RestoreMayHaveSaved, RESTORE_MESSAGES, contactsReportLines } from '@/lib/identity/restore-errors';
 import type { SovereignBackup } from '@/lib/identity/client-store';
-import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, purgeGateClaims, loadKey, storeKey, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
+import { offersPqMigration } from '@/lib/identity/pq-migrate-gate';
+import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
 import { frontendFailureMessage } from './soverentity-frontend-copy';
@@ -23,7 +25,7 @@ import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { admitContact } from '@/lib/trust/admit-contact';
 import { buildMethodDelta } from '@/lib/contacts/method-send-delta';
-import { pqSigningSecretForSend } from '@/lib/identity/pq-signing-secret';
+import { CARD_UPDATES_SIGN_PQ, pqSigningSecretForSend } from '@/lib/identity/pq-signing-secret';
 import type { ContactMethodSendFn } from '@/components/identity/contact-method-send';
 import { downloadOwnVCard } from '@/lib/contacts/own-vcard';
 import { EntropyMeter } from '@/components/recovery/EntropyMeter';
@@ -397,7 +399,7 @@ export function SoverentityFrontend({
   useEffect(() => {
     const fp = identity?.identity?.fingerprint;
     if (fp) {
-      loadPQKeys(fp).then(pq => setHasPqKeys(!!pq));
+      loadPQKeys(fp).then(pq => setHasPqKeys(!!pq)).catch(() => setHasPqKeys(false));
     } else {
       setHasPqKeys(false);
     }
@@ -751,14 +753,12 @@ export function SoverentityFrontend({
     if (opts.legacyOpened) parts.push(LEGACY_PASSWORD_METHOD_NOTICE);
     if (parts.length > 0) setPlaintextImportNote(parts.join(' '));
 
-    // PQ migration: check for missing PRIVATE PQ keys (identity may have public PQ keys but backup lacks private)
-    if (!backup.pq_keys) {
-      const fp = backup.identity?.identity?.fingerprint;
-      if (fp) {
-        setPendingPqMigration({ fingerprint: fp, identity: backup.identity });
-        setGateMode('pq-migrate');
-        return true;
-      }
+    // PQ migration: check for missing PRIVATE PQ keys (identity may have public PQ keys but backup lacks private).
+    // only a pre-canonical (40-hex) identity; fresh PQ keys can never belong to a canonical id, which carries on below (the skip road).
+    if (offersPqMigration(backup)) {
+      setPendingPqMigration({ fingerprint: backup.identity.identity.fingerprint, identity: backup.identity });
+      setGateMode('pq-migrate');
+      return true;
     }
 
     setIdentity(backup.identity);
@@ -892,15 +892,17 @@ export function SoverentityFrontend({
           // Store key in IndexedDB
           const fp = keyData.fingerprint || data.fingerprint;
           await assertRestoreKeepsOwnerDomain(fp, vaultPassphrase, 'keeps-open-session');
+          // Every check of the file and of this device's rows, BEFORE the session key is set up or anything is written. A refusal leaves the device as it was.
+          const plan = await checkKeyFileRestore(fp, keyData, vaultPassphrase);
           // 3a-pure (Blocker-C): keys must be encrypted at rest. Establish the session key from the
           // export password the user just entered (unless a session is already open — don't clobber
           // it). storeKey is fail-closed, so this guarantees no plaintext-at-rest window.
           if (!isSessionUnlocked()) {
             await initSessionKey(vaultPassphrase);
           }
-          if (keyData.privateKey) {
-            await storeKey(fp, keyData.privateKey, keyData.passphrase || '');
-          }
+          await storeKey(fp, keyData.privateKey, typeof keyData.passphrase === 'string' ? keyData.passphrase : ''); // the same material checkKeyFileRestore verified
+          // The file's post-quantum keys, checked above: saved only when this device holds none for this identity (a row already here is never overwritten).
+          if (plan.storePQ) await storePQKeys(fp, keyData.pq_keys);
           await markDeliveryRestored(fp); // task #714 R2a: a restore, the Delivery-receipt choice is unknown here
           await setActiveFingerprint(fp);
           const existingIdentity = await loadIdentity(fp);
@@ -1879,7 +1881,15 @@ export function SoverentityFrontend({
       return { ok: false, reason: 'no-recipients', message: 'Pick at least one person who already has your card.' };
 
     // Owner signing material — requires the vault unlocked (same gate as sharing a signed card).
-    const key = await loadKey(fp);
+    // a refused key answers with its own line, before anything is signed or sent; any other failure still rejects to the dialog's catch.
+    // One that can't be checked because the session just locked is this screen's locked answer (row 386).
+    const keyRead = await loadKey(fp).then((key) => ({ key, refused: null }), (e) => {
+      const refused = keyRefusalLine(e, 'send');
+      if (refused === null && !isKeyRecordNotYetCheckable(e)) return Promise.reject(e);
+      return { key: null, refused };
+    });
+    if (keyRead.refused !== null) return { ok: false, reason: 'error', message: keyRead.refused };
+    const key = keyRead.key;
     if (!key)
       return { ok: false, reason: 'locked', message: 'Unlock your identity first to send a signed update.' };
     let pqSigningSecretKey: Uint8Array | undefined;
@@ -1888,8 +1898,14 @@ export function SoverentityFrontend({
       // ⚠ This is undefined for every normal identity TODAY (see pq-signing-secret.ts), so updates go out CLASSICAL and receivers apply them.
       // Do NOT make it read the nested PQ key until receivers map pq_sig_public_key (the receiver-mapping change; verifiers first), or every update is dropped.
       pqSigningSecretKey = pqSigningSecretForSend(pq);
-    } catch {
-      /* classical-only if the PQ half can't be read — never block the send on it */
+    } catch (e) {
+      // a refused row is not an unreadable one: never carry on over it
+      const refused = keyRefusalLine(e, 'send');
+      if (refused !== null) return { ok: false, reason: 'error', message: refused };
+      if (isKeyRecordNotYetCheckable(e)) return { ok: false, reason: 'locked', message: 'Unlock your identity first to send a signed update.' };
+      // a failed read must not turn a hybrid signature into a classical one: the dialog says the send failed, and a retry can help. Returned, not thrown: this sender has no throw of its own (MR6)
+      if (CARD_UPDATES_SIGN_PQ) return { ok: false, reason: 'error', message: frontendFailureMessage(e, 'sendUpdate') };
+      /* classical-only today, whatever the PQ half reads: never block the send on it */
     }
 
     // Monotonic card_version — PERSIST-FIRST (before any deposit). Read the freshly-persisted identity

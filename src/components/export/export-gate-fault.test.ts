@@ -8,6 +8,10 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as store from '@/lib/identity/client-store';
 import * as verify from './verifyUnlock';
+import { mintFixtureOwner, type FixtureOwner } from '@/lib/identity/owner-keys-test-fixture';
+// a stored key row must bind to its owner's canonical id, so the device holds a REAL owner (minted as genesis mints), not a placeholder string.
+let FIXTURE: FixtureOwner | undefined;
+const fixtureOwner = async (): Promise<FixtureOwner> => (FIXTURE ??= await mintFixtureOwner('unlock'));
 
 const PASS = 'export-gate-fault-test';
 const UNLOCK_LINE = "svrnty can't unlock on this device because some of its stored data isn't in a form it can use. This isn't about your passphrase, and nothing was changed.";
@@ -35,8 +39,10 @@ async function deviceWithEncryptedKey(): Promise<string> {
   store.lockSession();
   await deleteRaw('settings', 'key_epoch');
   await store.initSessionKey(PASS);
-  const fp = 'ab'.repeat(32);
-  await store.storeKey(fp, 'private-key-material', 'p');
+  const o = await fixtureOwner();
+  const fp = o.fingerprint;
+  await store.storeIdentity(fp, o.identity);
+  await store.storeKey(fp, o.classical.privateKey, o.classical.passphrase);
   store.lockSession();
   return fp;
 }

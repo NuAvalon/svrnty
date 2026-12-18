@@ -12,6 +12,13 @@
 
 import { base64ToUint8 } from '@/lib/crypto/pq';
 
+/**
+ * Does a card update from a normal identity carry the PQ signature? TODAY: no (see above). It decides what a FAILED READ of the PQ half means: while it is false the update goes out classical,
+ * as every update does; once it is true that would be a silent downgrade, so the send stops instead. A test ties it to what pqSigningSecretForSend really returns for a stored identity: change
+ * the one without the other and it is red.
+ */
+export const CARD_UPDATES_SIGN_PQ: boolean = false;
+
 /** The flat field name of the PrivateKeyBundle shape. Genesis does NOT store this shape in pq_keys. */
 export function pqSigningSecretForSend(stored: unknown): Uint8Array | undefined {
   const flat = (stored as { pq_signing_secret_key?: unknown } | null | undefined)?.pq_signing_secret_key;

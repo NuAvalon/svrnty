@@ -16,7 +16,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from 'react';
-import { getAllContacts } from '@/lib/identity/client-store';
+import { getAllContacts, isSessionUnlocked } from '@/lib/identity/client-store';
 import { normalizeFingerprintHex } from '@/lib/identity/fingerprint';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import {
@@ -43,7 +43,7 @@ import { cantOpenNotices } from './cant-open-notice';
 import { getCantOpenSDismissedAt, listDeadLetters, setCantOpenSDismissedAt } from '@/lib/messaging/dead-letter-store';
 import type { DeadLetterRow } from '@/lib/sync/dead-letter';
 import { toNoteableContacts, type ContactRow } from './notes-contacts';
-import { NOTES_BOUNDS, NOTES_COPY, notSentMessage, ratchetOffMessage } from './notes-copy';
+import { NOTES_BOUNDS, NOTES_COPY, notSentMessage, ratchetOffMessage, senderLoadProblem } from './notes-copy';
 import {
   displayNameFor,
   filterFieldPeople,
@@ -164,6 +164,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   const [deadRows, setDeadRows] = useState<DeadLetterRow[]>([]);
   const [sDismissedAt, setSDismissedAt] = useState<string | null>(null);
   const [sender, setSender] = useState<OwnerNoteSender | null>(null);
+  const [senderProblem, setSenderProblem] = useState<{ send: string; notice: string } | null>(null); // why the keys didn't load (refused, or the session is locked); Send and the notice say it instead of "missing keys"
   const [failedIds, setFailedIds] = useState<Record<string, true>>({});
   const [mobilePane, setMobilePane] = useState<'people' | 'thread'>('people');
   const [query, setQuery] = useState('');
@@ -215,7 +216,13 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     let cancelled = false;
     (async () => {
       if (!fp) return;
-      const owner = await loadOwnerNoteSender(fp, identity);
+      let owner: OwnerNoteSender | null = null;
+      try {
+        owner = await loadOwnerNoteSender(fp, identity);
+        if (!cancelled) setSenderProblem(null);
+      } catch (e) {
+        if (!cancelled) setSenderProblem(senderLoadProblem(e, isSessionUnlocked()));
+      }
       if (cancelled) return;
       setSender(owner);
       if (!owner) return;
@@ -427,6 +434,10 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       setError(rows.length === 0 ? NOTES_COPY.noSendableContacts : NOTES_COPY.noContactSelected);
       return;
     }
+    if (senderProblem) {
+      setError(senderProblem.send);
+      return;
+    }
     if (!sender) {
       setError(NOTES_COPY.identityKeysMissing);
       return;
@@ -503,7 +514,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
 
       {!sender && fp ? (
         <p role="alert" style={{ color: E.danger, fontSize: 13, margin: '0 0 12px' }}>
-          {NOTES_COPY.identityKeysMissing}
+          {senderProblem?.notice ?? NOTES_COPY.identityKeysMissing}
         </p>
       ) : null}
 

@@ -174,7 +174,7 @@ const contactForm = between('function contactRowForm(', '/** A sealed payload');
 const payloadForm = between('function sealedPayloadForm(', '\n}\n');
 
 test('S10 a key record is legacy ONLY when it has no enc_version AND its store\'s old plaintext shape; an enc_version that is not the current one, or a missing field, is malformed (never skipped)', () => {
-  assert.match(keyForm, /if \(r\.enc_version === ENC_VERSION\) return typeof r\.salt === 'string' && typeof r\.iv === 'string' && typeof r\.ciphertext === 'string' \? 'encrypted' : 'malformed';/, 'current version: encrypted, or malformed when a field is missing');
+  assert.match(keyForm, /if \(r\.enc_version === ENC_VERSION \|\| isOwnerBoundKit\(store, r\)\) return typeof r\.salt === 'string' && typeof r\.iv === 'string' && typeof r\.ciphertext === 'string' \? 'encrypted' : 'malformed';/, 'a version this release reads (the current one, or an owner-bound recovery kit): encrypted, or malformed when a field is missing');
   assert.match(keyForm, /if \(r\.enc_version !== undefined\) return 'malformed';/, 'an enc_version that is present but not the current one is malformed');
   assert.match(keyForm, /return LEGACY_KEY_SHAPE\[store\]\?\.\(r\) \? 'legacy' : 'malformed';/, 'no enc_version: legacy only when the old plaintext shape is positively there');
   const shapes = codeOnlyText(store.slice(store.indexOf('const LEGACY_KEY_SHAPE'), store.indexOf('function keyRecordForm(')));

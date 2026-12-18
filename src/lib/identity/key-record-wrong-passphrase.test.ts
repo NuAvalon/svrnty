@@ -9,6 +9,10 @@ import { join } from 'node:path';
 import * as store from './client-store';
 import * as uf from './unlock-failure';
 import * as copy from './key-epoch-copy';
+import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
+// a stored key row must bind to its owner's canonical id, so the device holds a REAL owner (minted as genesis mints), not a placeholder string.
+let FIXTURE: FixtureOwner | undefined;
+const fixtureOwner = async (): Promise<FixtureOwner> => (FIXTURE ??= await mintFixtureOwner('unlock'));
 
 const PASS = 'key-record-wrong-passphrase-test';
 const KEY_TEXT = 'private-key-material';
@@ -36,8 +40,10 @@ async function deviceWithEncryptedKey(): Promise<string> {
   store.lockSession();
   await deleteRaw('settings', 'key_epoch');
   await store.initSessionKey(PASS);
-  const fp = 'cd'.repeat(32);
-  await store.storeKey(fp, KEY_TEXT, 'p');
+  const o = await fixtureOwner();
+  const fp = o.fingerprint;
+  await store.storeIdentity(fp, o.identity);
+  await store.storeKey(fp, o.classical.privateKey, o.classical.passphrase);
   store.lockSession();
   return fp;
 }
@@ -69,7 +75,7 @@ test('B2 CONTROL: the right passphrase loads the key as before', { timeout: 120_
   const fp = await deviceWithEncryptedKey();
   await store.initSessionKey(PASS);
   const k = await store.loadKey(fp);
-  assert.equal(k?.privateKey, KEY_TEXT);
+  assert.equal(k?.privateKey, (await fixtureOwner()).classical.privateKey);
   store.lockSession();
 });
 
@@ -133,9 +139,11 @@ test('B7 readKeyRecordForm returns ONLY a label: encrypted | legacy | malformed 
   await deleteRaw('keys', legacy); await deleteRaw('keys', noSalt); await deleteRaw('keys', oldVersion);
 });
 
-test('B8 the module surface: the exports of client-store that name a key record are EXACTLY these seven (the five that were already there plus the typed class and the label reader), and the private form function is NOT exported', () => {
+test('B8 the module surface: the exports of client-store that name a key record are EXACTLY these nine (the five that were already there plus the typed class and the label reader, plus the typed binding refusal and its typed "not yet checkable"), and the private form function is NOT exported', () => {
   const names = Object.keys(store).filter((k) => /KeyRecord/.test(k)).sort();
   assert.deepEqual(names, [
+    'KeyRecordDoesNotBind', // the typed refusal of a key row that does not belong to its owner (never a passphrase signal)
+    'KeyRecordNotYetCheckable', // the typed refusal of a row that can't be checked while the session is locked (proves nothing, sets no flag)
     'KeyRecordWrongPassphrase', // new: the typed refusal of the key record's integrity check
     'ensureBeaconKeyRecord',
     'getBeaconKeyRecord',

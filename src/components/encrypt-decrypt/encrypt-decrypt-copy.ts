@@ -2,6 +2,8 @@
 // Claim-honesty: this surface does not send. "Verified from" only when
 // decryptFromContact returns senderVerified === true.
 
+import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+
 export const ENCDEC_COPY = {
   tabLabel: 'Encrypt / Decrypt',
   intro:
@@ -36,6 +38,14 @@ export const ENCDEC_COPY = {
   emptyCiphertext: 'Paste a ciphertext block first.',
   noContactSelected: 'Pick a contact first.',
 } as const;
+
+/**
+ * the line for a decrypt that threw. A refused key says so; a session that is locked (a key that can't be checked yet, or a lock under the open tab) says to unlock first;
+ * only then is it the message's own failure. `unlocked` is read when the decrypt failed.
+ */
+export function openFailureLine(e: unknown, unlocked: boolean): string {
+  return keyRefusalLine(e, 'open') ?? (isKeyRecordNotYetCheckable(e) || !unlocked ? ENCDEC_COPY.identityLocked : ENCDEC_COPY.decryptFailed);
+}
 
 export const ENCDEC_BOUNDS = {
   name: 80,

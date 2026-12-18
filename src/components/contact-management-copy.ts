@@ -10,6 +10,7 @@
 import { CONTACT_IO_MESSAGES, errorTag } from '@/lib/contacts/contact-io-errors';
 import { contactRefusalMessage } from '@/lib/contacts/contact-refusal';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
+import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export type ContactInputCode =
   | 'invite-no-key'
@@ -80,6 +81,13 @@ export const CONTACT_FAILURE_MESSAGES: Readonly<Record<ContactFailureSite, strin
 /** The sentence for a failed action: a typed refusal's own sentence (input, or a store refusal by code), else the site's fixed one (the real error is logged by tag only). */
 export function contactFailureMessage(err: unknown, site: ContactFailureSite): string {
   if (err instanceof ContactInputError) return CONTACT_INPUT_MESSAGES[err.code];
+  // preparing an invite or a card reads the identity's key. A refused key has its own line (never "check your connection"); one that can't be checked because the
+  // session just locked shows the site's own locked sentence.
+  if (site === 'invite' || site === 'share') {
+    const refused = keyRefusalLine(err, site);
+    if (refused !== null) return refused;
+    if (isKeyRecordNotYetCheckable(err)) return CONTACT_INPUT_MESSAGES[site === 'invite' ? 'invite-no-key' : 'share-no-key'];
+  }
   const refusal = contactRefusalMessage(err, site === 'import' ? 'import' : site === 'add' ? 'add' : 'other');
   if (refusal !== null) return refusal;
   const blocked = dbUpgradeBlockedMessage(err);   // an expected stop (another tab holds the database), not an unknown failure: not logged

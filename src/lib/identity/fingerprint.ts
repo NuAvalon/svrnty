@@ -96,11 +96,11 @@ export function canonicalClaimMatches(claimedHex: string, derived64: string): bo
   return claimed.length >= 16 && claimed.length <= 64 && derived.startsWith(claimed);
 }
 
-async function encPubFromOpenPgpKey(key: { getEncryptionKey?: () => Promise<any> }): Promise<Uint8Array> {
+async function encPubFromOpenPgpKey(key: { getEncryptionKey?: (keyID?: any, date?: Date) => Promise<any> }, at?: Date): Promise<Uint8Array> {
   if (typeof key.getEncryptionKey !== 'function') {
     throw new Error('canonical fingerprint: no encryption subkey');
   }
-  const encKey = await key.getEncryptionKey();
+  const encKey = await (at ? key.getEncryptionKey(undefined, at) : key.getEncryptionKey());
   const q = encKey?.keyPacket?.publicParams?.Q ?? encKey?.keyPacket?.publicParams?.A;
   return strip0x40(asU8(q, 'enc'));
 }
@@ -130,10 +130,11 @@ export type CanonicalPubs = {
  * same `getEncryptionKey` + 0x40-strip path `canonicalPubsFromArmoredPublicKey` uses — exported for the
  * living-book hybrid sleeve, which seals to the recipient's {x25519 (from armored), ML-KEM (from b64)} and
  * therefore needs the enc leg WITHOUT the kem/sig fingerprint recompute. No new crypto.
+ * `at` = the date the key is looked up at (default: now). The binding check passes a date the key itself carries, so a device clock that is behind never makes a genuine key unreadable.
  */
-export async function encPubFromArmoredPublicKey(armoredPublicKey: string): Promise<Uint8Array> {
+export async function encPubFromArmoredPublicKey(armoredPublicKey: string, at?: Date): Promise<Uint8Array> {
   const key = await readKey({ armoredKey: armoredPublicKey });
-  return encPubFromOpenPgpKey(key);
+  return encPubFromOpenPgpKey(key, at);
 }
 
 export async function canonicalPubsFromArmoredPublicKey(

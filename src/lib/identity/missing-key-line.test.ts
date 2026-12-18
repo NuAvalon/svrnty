@@ -11,6 +11,10 @@ import { join } from 'node:path';
 import * as store from './client-store';
 import * as uf from './unlock-failure';
 import * as copy from './key-epoch-copy';
+import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
+// a stored key row must bind to its owner's canonical id, so the device holds a REAL owner (minted as genesis mints), not a placeholder string.
+let FIXTURE: FixtureOwner | undefined;
+const fixtureOwner = async (): Promise<FixtureOwner> => (FIXTURE ??= await mintFixtureOwner('unlock'));
 
 /** The sentence, byte for byte (ASCII apostrophes). */
 const LINE = "This device doesn't have this identity's key, so svrnty can't unlock it here.";
@@ -52,7 +56,9 @@ async function deviceWithEncryptedKey(fp: string): Promise<void> {
   store.lockSession();
   await deleteRaw('settings', 'key_epoch');
   await store.initSessionKey(PASS);
-  await store.storeKey(fp, KEY_TEXT, 'p');
+  const o = await fixtureOwner();
+  await store.storeIdentity(fp, o.identity);
+  await store.storeKey(fp, o.classical.privateKey, o.classical.passphrase);
   store.lockSession();
 }
 async function caught(p: Promise<unknown>): Promise<{ code?: unknown } & Error> {
@@ -125,7 +131,7 @@ test('N7 REAL STORE: an identity with NO key row: three different passphrases al
 });
 
 test('N8 REAL STORE CONTROL: a sealed key row + a REAL wrong passphrase THROWS the typed error (never null), so the screen takes its failure road and shows its own wrong-passphrase sentence, not this one', { timeout: 120_000 }, async () => {
-  const fp = 'cd'.repeat(32);
+  const fp = (await fixtureOwner()).fingerprint;
   await deviceWithEncryptedKey(fp);
   await store.initSessionKey('not-the-passphrase');
   const e = await caught(store.loadKey(fp));
@@ -139,9 +145,9 @@ test('N8 REAL STORE CONTROL: a sealed key row + a REAL wrong passphrase THROWS t
 });
 
 test('N9 REAL STORE CONTROL: the right passphrase on the sealed row loads the key as before', { timeout: 120_000 }, async () => {
-  const fp = 'cd'.repeat(32);
+  const fp = (await fixtureOwner()).fingerprint;
   await store.initSessionKey(PASS);
-  assert.equal((await store.loadKey(fp))?.privateKey, KEY_TEXT);
+  assert.equal((await store.loadKey(fp))?.privateKey, (await fixtureOwner()).classical.privateKey);
   store.lockSession();
 });
 
@@ -166,7 +172,10 @@ const read = (rel: string) => stripComments(readFileSync(join(ROOT, rel), 'utf8'
 
 test('N11 source pin: loadKey has exactly ONE null return, directly under "no record", so "loadKey answered null" means "there is no key row" and nothing else', () => {
   const s = read('src/lib/identity/client-store.ts');
-  const at = s.indexOf('export async function loadKey(');
+  // loadKey delegates to loadKeyChecked (the same read plus the binding check), and nothing else: the null rule is pinned on the one body that reads the row.
+  const outer = s.slice(s.indexOf('export async function loadKey('), s.indexOf('\n}\n', s.indexOf('export async function loadKey(')));
+  assert.ok(/^export async function loadKey\(fingerprint: string\): Promise<\{ privateKey: string; passphrase: string \} \| null> \{\s*return loadKeyChecked\(fingerprint, 'before-use'\);\s*$/.test(outer), 'loadKey is only the delegation');
+  const at = s.indexOf('async function loadKeyChecked(');
   assert.ok(at > 0);
   const body = s.slice(at, s.indexOf('\nexport ', at + 1));
   assert.equal((body.match(/return null/g) ?? []).length, 1, 'a second null return would make the sentence untrue');

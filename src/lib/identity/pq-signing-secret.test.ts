@@ -19,7 +19,8 @@ import { generatePQKeypairBundle, serializeKeypairBundle, uint8ToBase64 } from '
 import { buildAndSignContactUpdate } from '@/lib/trust/contact-update-sign';
 import { verifyIncomingContactUpdate, ContactUpdateRejected } from '@/lib/trust/contact-update';
 import { recordToKnownContact } from '@/lib/sync/live-book-poll';
-import { pqSigningSecretForSend } from './pq-signing-secret';
+import { CARD_UPDATES_SIGN_PQ, pqSigningSecretForSend } from './pq-signing-secret';
+import { readFileSync } from 'node:fs';
 
 const PASS = 'pw-pin';
 
@@ -91,4 +92,18 @@ test('T5 TRAP PIN: a HYBRID-signed update is REFUSED by a receiver built as toda
   const knownWithPq = { ...known, pqSigningPublicKey: s.pq.signing.publicKey };
   const ok = await verifyIncomingContactUpdate({ ...signed }, knownWithPq);
   assert.equal(ok.fingerprint, s.fp);
+});
+
+test('T7 NO SILENT DOWNGRADE LATER: the day a stored identity yields a PQ signing key, a PQ half that can\'t be read stops the send. The switch and the function move together', async () => {
+  const { pq } = await sender();
+  const signsPq = pqSigningSecretForSend(serializeKeypairBundle(pq)) !== undefined;
+  assert.equal(CARD_UPDATES_SIGN_PQ, signsPq, 'CARD_UPDATES_SIGN_PQ says what the function really does for a stored identity: change both in one patch');
+  // once updates are signed with the PQ key, a missing or garbled one may no longer read as "sign classical"
+  if (CARD_UPDATES_SIGN_PQ) for (const bad of [null, {}, { pq_signing_secret_key: '' }, { pq_signing_secret_key: '%%%' }]) assert.throws(() => pqSigningSecretForSend(bad));
+  const f = readFileSync(new URL('../../components/SoverentityFrontend.tsx', import.meta.url), 'utf8');
+  const at = f.indexOf('pqSigningSecretKey = pqSigningSecretForSend(pq);');
+  const c = f.slice(at, f.indexOf('// Monotonic card_version', at));
+  const stop = c.indexOf("if (CARD_UPDATES_SIGN_PQ) return { ok: false, reason: 'error', message: frontendFailureMessage(e, 'sendUpdate') };");
+  assert.ok(at > 0 && stop > 0, 'the send path stops on a failed read of the PQ half once updates carry the PQ signature');
+  assert.ok(c.indexOf('if (refused !== null)') < stop && c.indexOf('isKeyRecordNotYetCheckable(e)') < stop, 'a refusal and a locked session keep their own answer');
 });
