@@ -46,6 +46,7 @@ import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, c
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged } from '../trust/owner-made-state';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
+import { removeAllOwnerDataPlaintext } from './owner-data-legacy';
 import { blockPatch } from '../contacts/metadata-patches';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
 import { newGatePass } from '../crypto/gate-token';
@@ -795,9 +796,12 @@ async function txGet<T>(storeName: string, key: string): Promise<T | null> {
   });
 }
 
-/** The ONE place a readwrite transaction on the svrnty database is opened. */
-function rwTx(db: IDBDatabase, stores: string | string[]): IDBTransaction {
-  return db.transaction(stores, 'readwrite');
+/**
+ * The ONE place a readwrite transaction on the svrnty database is opened. `onDisk`: ask the browser to report "complete" only once the data is on disk (by default it may say so
+ * earlier). For a write whose only other copy lies in ANOTHER store and is deleted right after: a power cut must not be able to take both. A browser without the setting ignores it.
+ */
+function rwTx(db: IDBDatabase, stores: string | string[], onDisk = false): IDBTransaction {
+  return db.transaction(stores, 'readwrite', onDisk ? { durability: 'strict' } : undefined);
 }
 
 /** A write that opts out of the epoch compare (a deliberate, named exception), or one that carries the snapshot it was sealed under. There is no default. */
@@ -1081,6 +1085,8 @@ export interface SealedRowDeps<T> {
   seal(value: T, snap: SessionSnapshot): Promise<unknown>;
   /** The snapshot this operation seals and commits under. REQUIRED: a caller cannot forget it. It is taken BEFORE the value is sealed, and the same object seals the value and fixes the epoch the commit compares. */
   snapshot(): SessionSnapshot;
+  /** See rwTx: the commit counts only once it is on disk. */
+  onDisk?: boolean;
 }
 
 /**
@@ -1097,7 +1103,7 @@ export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
     commit: async (token, value) => {
       const snap = deps.snapshot(); // ONE snapshot for the whole operation: BEFORE sealing, and the same object seals the value and fixes the epoch the commit compares
       const payload = await deps.seal(value, snap);
-      return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }]);
+      return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }], deps.onDisk);
     },
   });
 }
@@ -2576,6 +2582,114 @@ export async function revokeTrust(ownerFingerprint: string, peer: string): Promi
   throw new Error('the trust grants changed too often while they were being revoked; nothing was written');
 }
 
+// ── The owner's OWN contact data, sealed at rest ─────────────────────────────────────────────────────────────────────
+// Three records that sat in plaintext localStorage before (svrnty.method-history.v1:<fp>, svrnty.owner-card.<hex>, svrnty.local-methods.<hex>): the method history (every value the
+// owner changed, the value before it, and who they told), the owner card (every method plus the lenses: the faces kept apart per audience) and the signal / site drafts.
+// The same pattern as the records above: the `settings` store, a reserved AAD id per record and the owner as authenticated data, so a ciphertext moved onto another of these rows,
+// or onto another owner, does not open (it reads as unreadable, never as the other record). Owner-local, never on the wire, never read by exportAll, and in NO backup: the
+// plaintext they replace was in none either. The in-memory copy, the migration and the save rules live in ./owner-data.ts; every write is one updateSealed over the held row.
+const METHOD_HISTORY_RECORD_ID = 'owner:method-history'; // reserved AAD id
+const OWNER_CARD_RECORD_ID = 'owner:owner-card'; // reserved AAD id
+const LOCAL_METHODS_RECORD_ID = 'owner:local-methods'; // reserved AAD id
+function methodHistorySettingKey(ownerFingerprint: string): string {
+  return `method_history:${ownerFingerprint}`;
+}
+function ownerCardSettingKey(ownerFingerprint: string): string {
+  return `owner_card:${ownerFingerprint}`;
+}
+function localMethodsSettingKey(ownerFingerprint: string): string {
+  return `local_methods:${ownerFingerprint}`;
+}
+
+export type OwnerDataRow = 'method-history' | 'owner-card' | 'local-methods';
+
+// One seal function per record, each with its own direct call (the sealed-record list test reads them). The key is the one of the operation's snapshot, and `stillCurrent` is
+// checked in the same synchronous step the snapshot was taken in, so a write decided under one session never seals under a key that replaced it. A lock or a later unlock
+// after that step revokes the snapshot, and the commit refuses it.
+async function sealMethodHistory(ownerFingerprint: string, value: unknown, snap: SessionSnapshot, stillCurrent: () => boolean): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the method history unencrypted (fail-closed)');
+  if (!stillCurrent()) throw new Error('owner data: the session changed before this write; nothing was written');
+  return encryptContactRecord(snap.key, METHOD_HISTORY_RECORD_ID, ownerFingerprint, value);
+}
+async function sealOwnerCard(ownerFingerprint: string, value: unknown, snap: SessionSnapshot, stillCurrent: () => boolean): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the owner card unencrypted (fail-closed)');
+  if (!stillCurrent()) throw new Error('owner data: the session changed before this write; nothing was written');
+  return encryptContactRecord(snap.key, OWNER_CARD_RECORD_ID, ownerFingerprint, value);
+}
+async function sealLocalMethods(ownerFingerprint: string, value: unknown, snap: SessionSnapshot, stillCurrent: () => boolean): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the method drafts unencrypted (fail-closed)');
+  if (!stillCurrent()) throw new Error('owner data: the session changed before this write; nothing was written');
+  return encryptContactRecord(snap.key, LOCAL_METHODS_RECORD_ID, ownerFingerprint, value);
+}
+
+const OWNER_DATA_ROWS: Record<OwnerDataRow, { recordId: string; settingKey: (ownerFingerprint: string) => string; seal: (ownerFingerprint: string, value: unknown, snap: SessionSnapshot, stillCurrent: () => boolean) => Promise<unknown> }> = {
+  'method-history': { recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey, seal: sealMethodHistory },
+  'owner-card': { recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey, seal: sealOwnerCard },
+  'local-methods': { recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey, seal: sealLocalMethods },
+};
+
+/** Read one of the owner's own records: ok / absent / unreadable (locked, a decrypt or tag failure, or a value `parse` refuses). Unreadable is never absent. */
+/**
+ * The ONE form of the owner used for these three rows (setting key, authenticated data, proof check): lower-case hex, as identity fingerprints are minted. Callers have
+ * passed the fingerprint in different spellings (the old history keys used it raw), so every spelling of one owner must reach one row: never two half-rows that cannot
+ * open as each other. The one rule for a person's id (person-id.ts), plus the 40-hex ids of owners minted before canonical ids: without them those owners could never open
+ * their own card. Anything else is no owner ('': nothing is read or written), never cleaned into one.
+ */
+export function ownerDataOwner(ownerFingerprint: string): string {
+  const id = canonicalPersonId(ownerFingerprint);
+  if (id) return id;
+  const old = (ownerFingerprint || '').replace(/[\s:\-_.]/g, '').toLowerCase();
+  return /^[0-9a-f]{40}$/.test(old) ? old : '';
+}
+
+export function readOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null): Promise<SealedRead<T>> {
+  const r = OWNER_DATA_ROWS[row];
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) return Promise.resolve({ state: 'unreadable' } as SealedRead<T>);
+  return readSealed(owner, r.settingKey(owner), r.recordId, parse);
+}
+
+/** The atomic read-modify-write over one of the owner's own records (updateSealed: a lost comparison decides again on the newer row; an unreadable row is never overwritten). */
+export function updateOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null, stillCurrent: () => boolean, onDisk = false): Update<T> {
+  const r = OWNER_DATA_ROWS[row];
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) throw new Error('owner data: no owner');
+  const settingKey = r.settingKey(owner);
+  // updateSealed's own parts, plus `onDisk` (only the one-time move out of the plaintext keys asks for it).
+  return sealedRowUpdate<T>({
+    settingKey,
+    readRow: () => txGet<SealedRow>('settings', settingKey),
+    openDb: openDB,
+    decode: (row) => decodeSealed(row, owner, r.recordId, parse),
+    seal: (value, snap) => r.seal(owner, value, snap, stillCurrent),
+    snapshot: sealSnapshot,
+    onDisk,
+  });
+}
+
+/**
+ * May the open session write sealed records for this owner? Only when the owner's own SEALED KEY RECORD opens under the session key now. Nothing else counts: a contact row, a
+ * vault or a shard that opens shows that somebody sealed that row under this key, not that the key is the owner's. A key that cannot open the owner's key record must never seal
+ * their data: the owner's own passphrase could not open it later, and the plaintext it replaced would be gone. Reads only; false on any error.
+ */
+export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<boolean> {
+  const owner = ownerDataOwner(ownerFingerprint);
+  const key = _sessionKey;
+  if (!key || !owner) return false;
+  // The same answer for every spelling of one owner: checked under the canonical form, and under the form given when it differs (a key record stored under an older
+  // spelling). Either way it is a record of THIS owner that must open under the session key.
+  const forms = owner === ownerFingerprint ? [owner] : [owner, ownerFingerprint];
+  try {
+    for (const f of forms) {
+      const row = await txGet<unknown>('keys', f);
+      if (row && (await ownerRowOpens('keys', f, row, key))) return _sessionKey === key; // a lock or another unlock during the check makes it a no
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
@@ -2598,6 +2712,8 @@ export async function revokeTrust(ownerFingerprint: string, peer: string): Promi
  *    It is never in a backup file: a restore of the new backup must not come back with the reminder set.
  *  - 'trust-grants': TIGHTENING. The owner's own "I trust this person"; trust also needs a pass from them and a pass issued to them. Losing it means nobody reads as trusted until Trust is given again.
  *    It is in NO export, NO backup and NOT in the vault.
+ *  - 'method-history', 'owner-card', 'local-methods': the owner's own contact data, not a stop. Never in a backup (the plaintext they replaced was in none), so a fresh
+ *    device starts without them, as before.
  */
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
@@ -2614,6 +2730,9 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
   { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
   { name: 'trust-grants', recordId: TRUST_GRANTS_RECORD_ID, settingKey: trustGrantsSettingKey },
+  { name: 'method-history', recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey },
+  { name: 'owner-card', recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey },
+  { name: 'local-methods', recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -4248,11 +4367,11 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
  * auto-commit between the compare and the writes. Resolves false, having written nothing, when any row differs. Takes the database as a
  * parameter so it can be tested against a small in-memory fake.
  */
-export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[], lost?: Expect[]): Promise<boolean> {
+export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[], lost?: Expect[], onDisk = false): Promise<boolean> {
   const stores = [...new Set([...expects.map((e) => e.store), ...ops.map((o) => o.store)])];
   const carried = expects.find(isEpochExpect)?.snap;
   return new Promise((resolve, reject) => {
-    const tx = rwTx(db, stores);
+    const tx = rwTx(db, stores, onDisk);
     let firstError: unknown = null;
     let conflict = false;
     let waiting = expects.length;
@@ -4292,11 +4411,11 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
  * the answer is a typed refusal that retrying cannot fix (KeyEpochMoved), never an ordinary lost race. plainCommit is the deliberate exception: a plaintext counter that
  * holds no sealed data.
  */
-async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[], onDisk = false): Promise<boolean> {
   // The epoch compare rides in the compare set the caller built from its snapshot. None there = no snapshot carried = locked; a revoked one = refused before a transaction opens.
   assertLive(expects.find(isEpochExpect)?.snap);
   const lost: Expect[] = [];
-  if (await commitIfUnchanged(db, expects, ops, lost)) return true;
+  if (await commitIfUnchanged(db, expects, ops, lost, onDisk)) return true;
   // The same transaction says WHICH compares failed: if the epoch row was one of them, this whole context is stale (a typed refusal, not a lost race to retry).
   if (lost.some((e) => e.store === 'settings' && e.key === KEY_EPOCH_KEY)) throw new KeyEpochMoved();
   return false;
@@ -5213,6 +5332,9 @@ export async function clearAll(confirm: 'I understand this deletes all keys'): P
   if (confirm !== 'I understand this deletes all keys') {
     throw new Error('clearAll requires explicit confirmation string');
   }
+  // The owner's own contact data may still lie in its old plaintext keys (never moved: no unlock since). First, and it throws when one stays: then nothing else was deleted and
+  // the owner can try again, instead of reading "deleted" over a phone number that is still there.
+  removeAllOwnerDataPlaintext();
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const storeNames = Array.from(db.objectStoreNames);
