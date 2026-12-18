@@ -113,6 +113,9 @@ export interface RingView {
    *  deltas charged to their namer. Intake uses this, not the issuer field alone, so adoption
    *  really consumes the namer's future share. */
   cost_shares: Map<string, number>;
+  /** stranger deltas held only because an already-held delta names them as a missing parent:
+   *  digest -> the nearest known namer whose share pays for the hold (round-6 F4/K17). */
+  credit: Map<string, string>;
   /** waiting deltas dropped because the shelf was full — reported so the caller can refetch (N4).
    *  Bounded; dropped_count is the total ever reported. */
   dropped: Array<{ digest: string; op: string; issuer_fp: string }>;
@@ -135,6 +138,9 @@ export interface EffectState {
   /** the genesis this effect settled on — the view pins it the first time the owner's
    *  introduction has effect, and nothing ever moves it again (round-3 S1). */
   genesis_digest: string | null;
+  /** whether the ring counts the local viewer as a current member; being kicked remains a local
+   *  view exception, but leaving or never validly joining does not. */
+  self_in: boolean;
   /** digests that actually DID something — intake distinguishes applied from valid-no-effect
    *  honestly (round-3 Q3). */
   effective: Set<string>;
@@ -182,6 +188,7 @@ export function emptyRingView(ringIdLocal: string): RingView {
     waiting: new Map(),
     cap_deferred: new Set(),
     cost_shares: new Map(),
+    credit: new Map(),
     dropped: [],
     dropped_count: 0,
     rejected_count: 0,
@@ -191,6 +198,7 @@ export function emptyRingView(ringIdLocal: string): RingView {
       admins: new Set(),
       creator_fp: null,
       genesis_digest: null,
+      self_in: false,
       effective: new Set(),
       settled: true,
       genesis_state: 'pending',
@@ -402,6 +410,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     admins: new Set(),
     creator_fp: null,
     genesis_digest: chosen ? chosen.digest : null,
+    self_in: false,
     effective: new Set(),
     settled: true,
     genesis_state: chosen ? 'ok' : ownAckConflict || genesisShapes.length > 1 ? 'fork' : 'pending',
@@ -762,8 +771,11 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     if (failClosedVoiding) {
       // STOPGAP, until epochs replace voiding: resolve the proved cycle by union escalation.
       // This is deterministic and terminating, but it is NOT always fail-closed on membership:
-      // keeping a voided REMOVAL void can bring its subject back. That danger is inherent to the
-      // stopgap in a real cycle and must be shown as such, never treated as the epoch design.
+      // keeping a voided REMOVAL void can bring its subject back. No test through round 6 has
+      // produced a real repeated void-state cycle, and the current mayRemoveAdmin=false seam
+      // prevents the dangerous mutual-admin-removal shape; if the future seam admits one, this
+      // code path is the danger. That danger is inherent to the stopgap and must be shown as
+      // such, never treated as the epoch design.
       const union = new Set(voidSet);
       for (const v of newVoids) union.add(v);
       const grew = union.size !== voidSet.size;
@@ -789,6 +801,8 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
     }
     base.settled = settled;
     base.ring_members = settled ? new Map(finalScan.members) : new Map();
+    const selfMember = base.ring_members.get(ports.selfFp);
+    base.self_in = selfMember !== undefined && !selfMember.removed;
     if (!settled) {
       // S4: the loop did not settle — a bug, not an outcome. Send to NOBODY and show it.
       base.members = new Map();
@@ -972,8 +986,11 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
   const cap_deferred = new Set(
     [...view.cap_deferred].filter((hex) => poolOut.has(hex)),
   );
+  const credit = new Map(
+    [...view.credit].filter(([hex]) => poolOut.has(hex)),
+  );
   const dropReport = droppedQ4.length > 0 ? reportDropped(view, droppedQ4) : { dropped: view.dropped, dropped_count: view.dropped_count };
-  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, ...dropReport };
+  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, credit, ...dropReport };
 }
 
 export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingReducerPorts): { view: RingView; outcome: ReduceOutcome } {
@@ -995,13 +1012,29 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   // issuer id is the hash of the member's public keys, so keys may travel with the ring and nobody
   // can forge an existing member — but new ids are free to mint, so a stranger's flood is unbounded
   // unless holding is earned. A change from an issuer who is neither my admitted contact nor myself
-  // is held ONLY if an invite with effect IN THE RING already introduced that id; otherwise it is
-  // reported as not held (the dropped channel), so it can be fetched again once the invite arrives.
+  // is held when an invite with effect IN THE RING already introduced that id, or when an
+  // already-waiting held delta specifically demands it as a missing parent under the credited
+  // share below; otherwise it is reported as not held (the dropped channel), so it can be fetched
+  // again once the demand or invite arrives.
   if (delta.issuer_fp !== ports.selfFp && !ports.isAdmitted(delta.issuer_fp)) {
-    const introduced = view.effect.ring_members.has(delta.issuer_fp);
-    if (!introduced) {
-      const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
-      return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
+    if (!view.effect.ring_members.has(delta.issuer_fp)) {
+      // Round-6 F4: contact knowledge is local subtraction, never a fact about the ring. Hold a
+      // stranger parent specifically demanded by an already-waiting delta, but charge the hold to
+      // the nearest known namer. In a stranger chain the payer is inherited through credit; when
+      // no payer is recorded the waiting namer was introduced when first held and pays for itself.
+      const known = (fp: string) => fp === ports.selfFp || ports.isAdmitted(fp) || view.effect.ring_members.has(fp);
+      const payers = [...view.waiting.entries()]
+        .filter(([, w]) => w.missing.includes(digest))
+        .map(([hex, w]) => known(w.delta.issuer_fp) ? w.delta.issuer_fp : view.credit.get(hex) ?? w.delta.issuer_fp)
+        .sort();
+      const creditedHolds = (fp: string) => [...view.credit]
+        .filter(([hex, who]) => who === fp && view.pool.has(hex)).length;
+      const payer = payers.find((fp) => creditedHolds(fp) < VALID_CAP_PER_ISSUER);
+      if (payer === undefined) {
+        const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
+        return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
+      }
+      view = { ...view, credit: new Map(view.credit).set(digest, payer) };
     }
   }
 
@@ -1129,7 +1162,7 @@ export function observeSet(view: RingView): string[] {
  *  observer is never enough: until the viewer's own signed ack pins the ring there is nobody
  *  they may encrypt to. */
 export function speakSet(view: RingView): string[] {
-  if (view.effect.genesis_binding !== 'own-ack') return [];
+  if (view.effect.genesis_binding !== 'own-ack' || !view.effect.self_in) return [];
   return observeSet(view);
 }
 
