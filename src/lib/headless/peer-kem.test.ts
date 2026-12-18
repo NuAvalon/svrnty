@@ -18,6 +18,7 @@ import { join, resolve } from 'node:path';
 import { mintHeadlessAgent, serializeMintArtifact } from '../identity/headless-mint';
 import { HeadlessStore, type HeadlessContact } from './headless-store';
 import { resolvePeerKemForSend, formatNotSent, formatUnconfirmed, depositFailureLine, errorLine, trackedFetch, sendThrowLine } from './peer-kem';
+import { cliTestEnv } from './cli-test-env';
 
 type Minted = Awaited<ReturnType<typeof mintHeadlessAgent>>;
 const idOf = (a: Minted) => a.introduction.card.identity as unknown as {
@@ -110,7 +111,7 @@ async function withRelay<T>(fn: (relayBase: string, deposits: Deposit[]) => Prom
 
 function runCli(args: string[], env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((done, fail) => {
-    const p = spawn(process.execPath, ['--import', 'tsx', CLI, ...args], { cwd: REPO, env: { ...process.env, ...env } });
+    const p = spawn(process.execPath, ['--import', 'tsx', CLI, ...args], { cwd: REPO, env: cliTestEnv(env) });
     let out = '', err = '';
     p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (err += d));
     const t = setTimeout(() => { p.kill('SIGKILL'); fail(new Error(`CLI timed out: ${args.join(' ')}\n${err}`)); }, 150_000);

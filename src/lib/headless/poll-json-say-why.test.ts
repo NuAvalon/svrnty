@@ -13,6 +13,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { mintHeadlessAgent, serializeMintArtifact } from '../identity/headless-mint';
+import { cliTestEnv } from './cli-test-env';
 
 const REPO = resolve(__dirname, '../../..');
 const CLI = join(REPO, 'scripts', 'devin-comm.ts');
@@ -46,7 +47,7 @@ async function withRelay<T>(
 
 function runCli(args: string[], env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((done, fail) => {
-    const p = spawn(process.execPath, ['--import', 'tsx', CLI, ...args], { cwd: REPO, env: { ...process.env, ...env } });
+    const p = spawn(process.execPath, ['--import', 'tsx', CLI, ...args], { cwd: REPO, env: cliTestEnv(env) });
     let out = '', err = '';
     p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (err += d));
     const t = setTimeout(() => { p.kill('SIGKILL'); fail(new Error(`CLI timed out: ${args.join(' ')}\n${err}`)); }, 150_000);

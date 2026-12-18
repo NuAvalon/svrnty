@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { readdirSync, statSync, symlinkSync, chmodSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
+import { cliTestEnv } from './cli-test-env';
 
 const src = readFileSync(join(__dirname, '../../../scripts/devin-comm.ts'), 'utf8');
 const a = src.indexOf("if (cmd === 'join') {");
@@ -73,7 +74,7 @@ function runAdmit(card: unknown): { status: number | null; out: string; contacts
     const cardPath = join(dir, 'card.json');
     writeFileSync(cardPath, JSON.stringify(card));
     const r = spawnSync('npx', ['--no-install', 'tsx', 'scripts/devin-comm.ts', 'admit', cardPath], {
-      cwd: join(__dirname, '../../..'), env: { ...process.env, SVRNTY_AGENT_DIR: dir }, encoding: 'utf8', timeout: 90_000,
+      cwd: join(__dirname, '../../..'), env: cliTestEnv({ SVRNTY_AGENT_DIR: dir }), encoding: 'utf8', timeout: 90_000,
     });
     const storePath = join(dir, 'store.json');
     const contacts = existsSync(storePath) ? (JSON.parse(readFileSync(storePath, 'utf8')).contacts ?? []) : [];
@@ -157,7 +158,7 @@ async function startStubRelay(): Promise<Stub> {
 function runCliAsync(dir: string, base: string, args: string[]): Promise<{ status: number | null; out: string }> {
   return new Promise((resolve) => {
     const p = spawn('npx', ['--no-install', 'tsx', 'scripts/devin-comm.ts', ...args], {
-      cwd: join(__dirname, '../../..'), env: { ...process.env, SVRNTY_AGENT_DIR: dir, SVRNTY_RELAY: base },
+      cwd: join(__dirname, '../../..'), env: cliTestEnv({ SVRNTY_AGENT_DIR: dir, SVRNTY_RELAY: base }),
     });
     let out = ''; p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
     const timer = setTimeout(() => p.kill('SIGKILL'), 120_000);
