@@ -52,8 +52,9 @@ export interface RelayResult {
 /**
  * Create a relay: encrypt an exchange package and POST the blob.
  * Returns a URL with the decryption key in the fragment (never sent to server).
+ * `keep` asks the relay to hold it on disk, so the link survives a restart. Only for a Grow link, the person's own card. Never for a recovery piece.
  */
-export async function createRelay(exchangePackage: string): Promise<RelayResult> {
+export async function createRelay(exchangePackage: string, { keep = false }: { keep?: boolean } = {}): Promise<RelayResult> {
   // Generate a random 256-bit AES key
   const key = await crypto.subtle.generateKey(
     { name: 'AES-GCM', length: 256 },
@@ -84,7 +85,7 @@ export async function createRelay(exchangePackage: string): Promise<RelayResult>
   const res = await fetch('/api/relay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ encrypted }),
+    body: JSON.stringify(keep ? { encrypted, keep: true } : { encrypted }),
   });
 
   if (!res.ok) {
