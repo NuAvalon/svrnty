@@ -14,6 +14,8 @@ import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 import { pollLiveBookOnce } from './live-book-poll';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
+import { addContact } from '@/lib/identity/client-store';
+import { removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
 import { composeJoinerReplyNotices, expiryTense, formatNoticeDay, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, joinerNoticeForManyLinks, expiredNoticeSentence, expiredOnlyNotice, spentNoticeLinkOpen, spentNoticeLinkPast, expiredSpentNotice } from '@/components/notes/joiner-reply-notice';
 
 let alice: HybridRecipient;
@@ -559,3 +561,45 @@ test('SP5 the expired-unseen line of the spent class: the two sentences by value
   }
   assert.ok(!/\d/.test(ONE_LINE), 'the single form carries no digit');
 });
+
+// ---- REMOVING A CONTACT MUST NOT LOSE AN UNSEEN NOTICE ----
+// The removal commit reads the issued-code record, takes the person off it and writes it back in the same commit as the delete. It does not touch the expired-unseen counts, so if that value had been pruned on the way, a link
+// past its 30 days that still carried an unseen notice would vanish without being counted, and the owner would never hear about it.
+const rmContact = (p: HybridRecipient) => addContact(alice.fingerprint, { fingerprint: p.fingerprint, public_key: p.publicKeyArmored, pq_kem_public_key: p.pqKemPublicKey, pq_sig_public_key: p.pqSigPublicKey, display_name: 'Bob' } as never);
+async function rmOldNotice(kind: 'spent' | 'failed', code: string) {
+  await resetWorld();
+  if (kind === 'spent') {
+    await fullLink(code);
+    await poll(relay('rm-1', await replyFromBob(code)).fetchImpl);
+  } else {
+    await recordIssuedGrowCode(alice.fingerprint, code, 1, 'remote');
+    await poll(relay('rm-1', await failedReply(code)).fetchImpl);
+  }
+}
+const rmCount = (kind: 'spent' | 'failed') => (kind === 'spent' ? countExpiredSpentNotices : countExpiredJoinerNotices)(alice.fingerprint);
+for (const kind of ['spent', 'failed'] as const) {
+  test(`RM1 (${kind}) control: a notice past its 30 days is counted, and an ordinary write to the record keeps the count`, async () => {
+    await rmOldNotice(kind, 'RMaaxx');
+    await atOffset(40, async () => {
+      assert.equal(await rmCount(kind), 1, 'counted before any write');
+      await touch('RMbbxx');
+      assert.equal(await rmCount(kind), 1, 'and still one after the write that drops the row');
+    });
+  });
+  test(`RM2 (${kind}) the first write after the 30 days is the owner removing a contact who joined through ANOTHER link: the unseen notice is still counted`, async () => {
+    await rmOldNotice(kind, 'RMaaxx');
+    let id = '';
+    await atOffset(36, async () => {
+      await recordIssuedGrowCode(alice.fingerprint, 'RMccxx', 1, 'remote');
+      id = (await rmContact(bob)).id;
+      await recordAcceptedJoiner(alice.fingerprint, 'RMccxx', bob.fingerprint);
+      assert.equal(await rmCount(kind), 0, 'day 36: still pending, not expired');
+    });
+    await atOffset(40, async () => {
+      assert.equal(await rmCount(kind), 1, 'before the removal the owner would be told');
+      await removeContactWithLatch(alice.fingerprint, id, bob.fingerprint);
+      assert.equal((await rowOf('RMccxx'))?.consumed, 1, 'the removal did write the record: the place stays used as a count');
+      assert.equal(await rmCount(kind), 1, 'after the removal the owner must still be told');
+    });
+  });
+}

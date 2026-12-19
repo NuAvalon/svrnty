@@ -5817,7 +5817,9 @@ function issuedMapFromStored(raw: string | undefined): IssuedCodeMap {
       parsed = {};
     }
   }
-  return pruneIssuedCodes(parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {}, Date.now());
+  // NOT pruned here: this value is written straight back by the removal commit, which does not touch the expired-unseen counts, so a prune here would drop a row that still carries an unseen notice without counting it.
+  // The next ordinary write (updateIssuedCodeMap) prunes the stored map and counts what it drops; every reader counts the rows already past their date.
+  return parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {};
 }
 
 const ISSUED_NOTICES_EXPIRED_KEY = 'issued_grow_notices_expired';
