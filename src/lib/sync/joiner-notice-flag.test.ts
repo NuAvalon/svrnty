@@ -210,7 +210,7 @@ test('N3b (two links pending at the moment of dismissal) one dismissal covers BO
   assert.deepEqual([(await rowOf('FLGkxx'))?.dismissedAtFailed, (await rowOf('FLGmxx'))?.dismissedAtFailed], [1, 2], 'each row recorded ITS OWN count');
   await poll(relay('t-4', await failedReply('FLGkxx')).fetchImpl);
   assert.deepEqual((await listPendingJoinerNotices(alice.fingerprint)).length, 1, 'only the link that failed again is pending');
-  assert.deepEqual(await lines(), [joinerNoticeForOneLinkAgain('Dec 1')], 'one re-armed link: its own form');
+  assert.deepEqual(await lines(), [joinerNoticeForOneLinkAgain('Dec 1', 'expires')], 'one re-armed link: its own form');
   await poll(relay('t-5', await failedReply('FLGmxx')).fetchImpl);
   assert.deepEqual(await lines(), [joinerNoticeForManyLinks(2)], 'the other one failing too: two links, the count form');
 });
