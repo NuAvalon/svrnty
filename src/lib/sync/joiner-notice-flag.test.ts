@@ -636,15 +636,13 @@ test('SP6 two or more full links with the SAME expiry day and the SAME tense mak
 
 // ---- THE SAME REPLY IS NOT A NEW ONE: told once, dismissed, then listed again by a relay that answers the ack, or refuses it ----
 const ackRelay = (id: string, blob: string, mode: 'ok' | 'refused') => {
-  let held = true; // 'ok': the relay deletes on ack, so later polls find nothing; 'refused': it answers 503 and keeps listing the reply
-  let acks = 0;
+  let acks = 0; // 'ok': the relay answers that it deleted the reply but, having lost the delete, lists it again; 'refused': it answers 503 and keeps listing it
   const fetchImpl = (async (url: string) => {
     const u = String(url);
-    if (u.includes('/queue')) return new Response(JSON.stringify(held ? [{ envelope_id: id, blob }] : []), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (u.includes('/queue')) return new Response(JSON.stringify([{ envelope_id: id, blob }]), { status: 200, headers: { 'content-type': 'application/json' } });
     if (u.includes('/ack')) {
       acks++;
       if (mode === 'refused') return new Response('busy', { status: 503 });
-      held = false;
       return new Response('{"deleted":1}', { status: 200 });
     }
     return new Response('nf', { status: 404 });
@@ -666,7 +664,7 @@ for (const kind of ['failed', 'spent'] as const) {
       await poll(r.fetchImpl);
       assert.equal(await pendingCount(alice.fingerprint), 0, 'the same reply is not a new one: nothing to tell');
       assert.deepEqual(await lines(), [], 'and no line');
-      if (mode === 'refused') assert.ok(r.acks() >= 3, 'control: the relay was asked to delete it again and again');
+      assert.ok(r.acks() >= 3, 'control: the reply was listed again after the first acknowledgement, and the relay was asked to delete it again on each later poll');
     });
   }
 }
