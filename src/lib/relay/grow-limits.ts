@@ -89,6 +89,13 @@ export function noteGrowLink(ip: string, keep: boolean, bytes: number, expiresAt
   }
 }
 
+/** Drop the minutes and the links that are over, for every address and network (forget-expired.ts, once a minute). */
+export function forgetExpiredGrowCounts(now: number): void {
+  const s = state();
+  for (const [k, v] of s.rate) if (now > v.resetAt) s.rate.delete(k);
+  for (const k of [...s.live.keys()]) liveOf(k, now);
+}
+
 /** Tests only. */
 export function growLimitSizes(): { rate: number; live: number } {
   return { rate: state().rate.size, live: state().live.size };

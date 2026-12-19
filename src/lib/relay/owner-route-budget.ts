@@ -55,6 +55,12 @@ export function checkOwnerRouteBudget(ip: string, now: number): boolean {
   return true;
 }
 
+/** Drop every address whose minute is over (forget-expired.ts, once a minute). */
+export function forgetExpiredOwnerRates(now: number): void {
+  const b = buckets();
+  for (const [k, v] of b) if (now > v.resetAt) b.delete(k);
+}
+
 /** Test seam: forget every bucket. */
 export function resetOwnerRouteBudgets(): void {
   globalThis.__ownerRouteRateLimits = new Map();

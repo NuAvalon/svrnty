@@ -53,6 +53,12 @@ export function checkMailboxRateLimit(ip: string, now: number): boolean {
   return true;
 }
 
+/** Drop every address whose minute is over (forget-expired.ts, once a minute). */
+export function forgetExpiredMailboxRates(now: number): void {
+  const b = buckets();
+  for (const [k, v] of b) if (now > v.resetAt) b.delete(k);
+}
+
 /** Test seam: how many addresses are tracked. */
 export function mailboxLimiterSize(): number {
   return buckets().size;
