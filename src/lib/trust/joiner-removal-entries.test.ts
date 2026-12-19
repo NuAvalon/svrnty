@@ -175,6 +175,20 @@ test('E4 the other way round: removing a DAMAGED entry (saved as the full id, in
   assert.equal(await consumedOn('BADbxx'), 0);
 });
 
+test('E6 a DAMAGED saved id is not another person: the removed entry has unreadable keys and a saved text that is Bob\'s 64 hex plus a foreign letter, and Bob\'s good entry stays: only the damaged text is released, Bob stays on the row (a loose cleaner would turn that text into Bob\'s id and keep the damaged text)', async () => {
+  const damagedText = bob.fingerprint + 'Z'; // 65 characters: not an id, though dropping the foreign letter would leave Bob's
+  await book(oldRow('1-good', 'Bob', bob.fingerprint, keysOf(bob)), oldRow('2-dmg', 'Bob damaged', damagedText, damaged(bob)));
+  await recordIssuedGrowCode(O(), 'DMGaxx', 5, 'remote');
+  await recordAcceptedJoiner(O(), 'DMGaxx', bob.fingerprint);
+  await recordAcceptedJoiner(O(), 'DMGaxx', damagedText);
+  assert.deepEqual((await acceptedOn('DMGaxx')).sort(), [bob.fingerprint, damagedText].sort(), 'control: the row holds both texts');
+  await removeContactWithLatch(O(), '2-dmg', damagedText);
+  assert.equal((await getAllContacts(O())).some((c) => c.id === '2-dmg'), false, 'the damaged entry is gone');
+  assert.equal((await getAllContacts(O())).some((c) => c.id === '1-good'), true, 'control: the good entry stays');
+  assert.deepEqual(await acceptedOn('DMGaxx'), [bob.fingerprint], 'the damaged text is released and Bob stays: it did not count as Bob');
+  assert.equal(await consumedOn('DMGaxx'), 1, 'one place stays used for the released text');
+});
+
 test('E5 DECLINE does not read the contact book: with one contact whose sealed row is damaged, declining a stranger at the Gate still goes through and takes them off the row', async () => {
   await book(oldRow('1-bob', 'Bob', bob.fingerprint, keysOf(bob)));
   await recordIssuedGrowCode(O(), 'DECaxx', 1, 'remote');

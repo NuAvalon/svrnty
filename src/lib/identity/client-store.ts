@@ -5,7 +5,7 @@
 // C2 / Invariant-1: the crypto this storage layer takes is binding checks only —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact,
 // and the same rule for the owner's OWN key rows: stored key material must bind to the store key it sits under.
-import { canonicalClaimMatches, derivedIdIfKeyMatches, fingerprintMatchesKey, normalizeFingerprintHex } from './fingerprint';
+import { canonicalClaimMatches, derivedIdIfKeyMatches, fingerprintMatchesKey } from './fingerprint';
 import { ownerIsCanonical, publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, type ClassicalMaterial, type KeyBindRefusal, type PqPublicsB64 } from './key-bind';
 import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
@@ -6009,8 +6009,7 @@ async function idOfEntry(c: ContactRecord): Promise<string | null> {
 /** Is there another entry in the book of the same person as `gone` (the same id from READABLE keys)? Only entries whose saved spelling can name that id are opened. */
 async function anotherEntryOfSamePerson(book: readonly ContactRecord[], gone: ContactRecord): Promise<boolean> {
   // An entry whose keys can't be read still names a person by its saved text when that text is a full id: a readable entry of THAT id staying means the person stays.
-  const spelled = normalizeFingerprintHex(gone.fingerprint || '');
-  const id = (await idOfEntry(gone)) ?? (spelled.length === 64 ? spelled : null);
+  const id = (await idOfEntry(gone)) ?? canonicalPersonId(gone.fingerprint || '');
   if (id === null) return false;
   for (const o of book) {
     if (o.id === gone.id || !o.fingerprint || !canonicalClaimMatches(o.fingerprint, id)) continue;
