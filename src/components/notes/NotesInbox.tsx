@@ -632,8 +632,8 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
               data-testid="notes-joiner-notice"
               style={{ border: `1px solid ${E.muted}`, borderRadius: 10, padding: '10px 12px', fontSize: 13, lineHeight: 1.45, color: E.text }}
             >
-              {joinerNotice.map((line) => (
-                <p key={line} style={{ margin: 0 }}>
+              {joinerNotice.map((line, i) => (
+                <p key={i} style={{ margin: 0 }}>
                   {line}
                 </p>
               ))}
