@@ -28,7 +28,13 @@ export const ENC_PUB_LEN = 32;
 export const KEM_PUB_LEN = 1568;
 export const SIG_PUB_LEN = 2592;
 
-/** Lowercase hex only — strips spaces, colons, 0x, etc. */
+/**
+ * The LOOSE cleaner: lower-case the text and delete every character that is not a hex digit (separators, spaces, stray letters). It never refuses, and the result can be any length: "0x" leaves a
+ * leading 0, because only the x goes. It is used to bind a claimed id to a key, for strings that are part of signed bytes, and by the look-up and Block readers, where finding a person by any
+ * spelling errs toward blocking. Readers that write or release state kept per person use canonicalPersonId (trust/person-id.ts), which removes separators and ignores case, and refuses anything
+ * that is not then a full id; the exceptions are three named places in Block and Unblock where a saved spelling must still reach the same person (the fallback of derivedIdOfStoredRow, the rows an
+ * Unblock clears, and the seeds read by releaseAcceptedJoiner).
+ */
 export function normalizeFingerprintHex(raw: string): string {
   return (raw || '').toLowerCase().replace(/[^0-9a-f]/g, '');
 }
