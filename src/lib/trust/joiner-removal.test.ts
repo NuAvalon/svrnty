@@ -30,6 +30,7 @@ import { buildJoinerResponse, isPendingJoiner, type PendingJoiner } from './join
 import { buildJoinerSeam } from '../sync/live-book-poll';
 import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
 import { base64ToUint8 } from '../crypto/pq';
+import { isMintedInviteCode } from '@/lib/invite/minted-code';
 
 const DAY = 24 * 60 * 60 * 1000;
 const ISSUED_KEY = 'issued_grow_codes';
@@ -72,6 +73,7 @@ const owner = () => ({ fingerprint: alice.fingerprint, publicKeyArmored: alice.p
 
 /** bob's genuine reply to `code`, sealed to alice (classical fixture: the seam opens it with her classical key). */
 async function replyFrom(who: HybridRecipient, code: string): Promise<string> {
+  assert.ok(isMintedInviteCode(code), `test code ${code} is not a code the relay mints (its alphabet has no O, I, l, 0 or 1), so the reply check would refuse it`);
   const signed = await buildJoinerResponse(
     { joinerFp: who.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: who.publicKeyArmored, joinerName: 'Joiner', giverFp: alice.fingerprint, inviteNonce: code, ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: who.pqKemPublicKey, joinerPqSigPublicKey: who.pqSigPublicKey },
     who.privateKeyArmored,
@@ -331,6 +333,7 @@ test('D12 FINGERPRINT FORM end to end: a person admitted through the REAL Gate p
 
 /** A genuine reply from `who` whose claimed id is written as `claimed` (any spelling the key check accepts: capitals, separators, a 16+ hex prefix). */
 async function replyFromAs(who: HybridRecipient, code: string, claimed: string): Promise<string> {
+  assert.ok(isMintedInviteCode(code), `test code ${code} is not a code the relay mints (its alphabet has no O, I, l, 0 or 1), so the reply check would refuse it`);
   const signed = await buildJoinerResponse(
     { joinerFp: claimed, joinerEpoch: 0, joinerPubKeyArmored: who.publicKeyArmored, joinerName: 'Joiner', giverFp: alice.fingerprint, inviteNonce: code, ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: who.pqKemPublicKey, joinerPqSigPublicKey: who.pqSigPublicKey },
     who.privateKeyArmored,
@@ -370,7 +373,7 @@ for (const path of ['decline', 'remove', 'block'] as const) {
 test('D14 the order does not matter, and a FULL link does not turn a redelivery into a "used up" reply: the plain id first, then the same person in capitals, on a link with places free and on a cap-1 link', async () => {
   for (const cap of [5, 1]) {
     await fresh();
-    const code = `ORD${cap}xx`;
+    const code = cap === 5 ? 'QRDaxx' : 'QRDbxx';
     await recordIssuedGrowCode(alice.fingerprint, code, cap, 'remote');
     assert.deepEqual(await pollReply(await replyFromAs(bob, code, bob.fingerprint)), { result: 'new-joiner', arrival: true }, `control (cap ${cap}): the plain id is a new joiner`);
     const again = await pollReply(await replyFromAs(bob, code, bob.fingerprint.toUpperCase()));

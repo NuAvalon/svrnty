@@ -15,6 +15,7 @@ import { pollLiveBookOnce, buildConsumeDeps } from './live-book-poll';
 import { dismissGateArrival } from '@/lib/trust/grow-gate';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
+import { isMintedInviteCode } from '@/lib/invite/minted-code';
 
 let alice: HybridRecipient;
 let bob: HybridRecipient;
@@ -34,6 +35,7 @@ async function resetWorld(): Promise<void> {
 }
 const identity = () => ({ identity: { fingerprint: alice.fingerprint, public_key: alice.publicKeyArmored }, post_quantum: { kem_public_key: alice.pqKemPublicKey, sig_public_key: alice.pqSigPublicKey } });
 async function replyFromBob(code: string): Promise<string> {
+  assert.ok(isMintedInviteCode(code), `test code ${code} is not a code the relay mints (its alphabet has no O, I, l, 0 or 1), so the reply check would refuse it`);
   const signed = await buildJoinerResponse(
     { joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: code, ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey },
     bob.privateKeyArmored,
@@ -301,13 +303,13 @@ test('P12 a pass CUT OFF between the check of a reply and its ack counts NOTHING
 
 test('P13 a chunk with TWO replies to two different links and one ordinary mail, and the save fails once: the ordinary mail is acked, both replies stay on the relay, and the next poll counts each once', async () => {
   await resetWorld();
-  for (const code of ['TWOaxx', 'TWObxx']) {
+  for (const code of ['TWQaxx', 'TWQbxx']) {
     await recordIssuedGrowCode(alice.fingerprint, code, 1, 'remote');
     await recordAcceptedJoiner(alice.fingerprint, code, 'cd'.repeat(32)); // both links are full: a signed reply is a spent one
   }
   const envs = [
-    { envelope_id: 'two-a', blob: await replyFromBob('TWOaxx') },
-    { envelope_id: 'two-b', blob: await replyFromBob('TWObxx') },
+    { envelope_id: 'two-a', blob: await replyFromBob('TWQaxx') },
+    { envelope_id: 'two-b', blob: await replyFromBob('TWQbxx') },
     { envelope_id: 'two-m', blob: 'not an envelope at all' }, // ordinary mail that needs no count: it is acked whatever happens to the save
   ];
   const acks: string[][] = [];
@@ -336,10 +338,10 @@ test('P13 a chunk with TWO replies to two different links and one ordinary mail,
     proto.put = realPut;
   }
   assert.equal(failNext, false, 'control: the save was refused once');
-  assert.deepEqual([(await rowOf('TWOaxx'))?.replaySpent, (await rowOf('TWObxx'))?.replaySpent], [undefined, undefined], 'nothing was counted');
+  assert.deepEqual([(await rowOf('TWQaxx'))?.replaySpent, (await rowOf('TWQbxx'))?.replaySpent], [undefined, undefined], 'nothing was counted');
   assert.deepEqual(acks.flat().sort(), ['two-m'], 'only the ordinary mail was acked; both replies stay on the relay');
   acks.length = 0;
   await poll(fetchImpl);
-  assert.deepEqual([(await rowOf('TWOaxx'))?.replaySpent, (await rowOf('TWObxx'))?.replaySpent], [1, 1], 'the next poll counts each reply once');
+  assert.deepEqual([(await rowOf('TWQaxx'))?.replaySpent, (await rowOf('TWQbxx'))?.replaySpent], [1, 1], 'the next poll counts each reply once');
   assert.deepEqual(acks.flat().sort(), ['two-a', 'two-b', 'two-m'], 'and acks all three');
 });
