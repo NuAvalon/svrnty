@@ -126,10 +126,13 @@ test('Q3 recordJoinerReplays with a prototype key writes nothing and touches no 
   }
 });
 
-test('Q4 the seam\'s per-poll tally is not a plain object keyed by the outside string: takeReplayCounts of a "__proto__" tally cannot plant or leak a count', () => {
-  const src = readFileSync(join(process.cwd(), 'src/lib/sync/live-book-poll.ts'), 'utf8');
-  assert.ok(!/const tally: Record<string, JoinerReplayCounts> = \{\}/.test(src), 'the tally is no {} literal');
-  assert.ok(/const tally = new Map</.test(src) || /Object\.create\(null\)/.test(src), 'the tally is a Map (or a null-prototype object)');
+test('Q4 the consume loop\'s staging and its per-chunk counts are not plain objects keyed by the outside string: a Map for the staged replies and a null-prototype object for the counts, so a "__proto__" code cannot plant or leak a count', () => {
+  const consume = readFileSync(join(process.cwd(), 'src/lib/sync/consume-mailbox.ts'), 'utf8');
+  const poll = readFileSync(join(process.cwd(), 'src/lib/sync/live-book-poll.ts'), 'utf8');
+  assert.ok(/const stagedReplays = new Map</.test(consume), 'the staged replies are kept by envelope id in a Map');
+  assert.ok(/const counts: Record<string, JoinerReplayCounts> = Object\.create\(null\);/.test(consume), 'the counts of a chunk have no prototype');
+  assert.ok(!/const counts: Record<string, JoinerReplayCounts> = \{\}/.test(consume), 'and are no {} literal');
+  assert.ok(!/const tally/.test(poll), 'the seam keeps no tally of its own any more: it counts nothing');
   void buildJoinerSeam;
 });
 
@@ -147,7 +150,7 @@ test('Q5 a "__proto__" nonce is stopped by the SHAPE check before the oracle eve
     const seam = buildJoinerSeam({ fingerprint: alice.fingerprint, publicKeyArmored: alice.publicKeyArmored, privateKeyArmored: alice.privateKeyArmored, passphrase: alice.passphrase } as never, codes);
     assert.equal(await seam.verify(blob), null, 'not the shape of a minted code: not a joiner reply at all');
     assert.deepEqual(polluted(), [], 'no prototype touched');
-    assert.deepEqual(Object.keys(seam.takeReplayCounts!()), [], 'nothing counted');
+    assert.equal('takeReplayCounts' in seam, false, 'the seam holds no tally to leak from: counting is done by the consume loop, after the shape check');
   } finally {
     cleanUp();
   }

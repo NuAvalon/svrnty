@@ -163,6 +163,29 @@ export function buildJoinerOracle(codes: IssuedCodeMap, ownFp: string): JoinerOr
   };
 }
 
+/** How many counted replies a tab remembers (a digest each): a bounded memory, the oldest forgotten first. */
+const COUNTED_DIGEST_CAP = 5000;
+const countedByOwner = new Map<string, Set<string>>();
+/** The tab's memory of the replies already counted for this owner (see buildJoinerSeam). Lives as long as the tab: a reload forgets it, and a reply the relay still refuses to delete can then be counted once more. */
+function tabCountedDigests(ownerFp: string): { has(d: string): boolean; add(d: string): void } {
+  let set = countedByOwner.get(ownerFp);
+  if (!set) {
+    set = new Set<string>();
+    countedByOwner.set(ownerFp, set);
+  }
+  const mine = set;
+  return {
+    has: (d) => mine.has(d),
+    add: (d) => {
+      mine.add(d);
+      if (mine.size > COUNTED_DIGEST_CAP) {
+        const oldest = mine.values().next().value;
+        if (oldest !== undefined) mine.delete(oldest); // insertion order: the first one in is the oldest
+      }
+    },
+  };
+}
+
 /**
  * Build the R1 return-channel seam bound to this owner + a per-poll issued-code snapshot (see
  * consume-mailbox JoinerResponseSeam). Exported for unit tests. The snapshot is loaded ONCE per poll
@@ -175,15 +198,11 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
 
   const acceptNonce = buildJoinerOracle(codes, ownFp); // exported below so the own-key read is testable on its own
 
-  // Replies counted this poll, per code and per CLASS (a spent link replayed, a forged claim on an accepted pair, an outstanding link whose reply failed a check): the poll persists them ONCE per cycle (flushJoinerReplays), never per blob.
-  // No prototype, never a {} literal: the key is the reply's invite_nonce, which a stranger chooses ("__proto__" on a {} is Object.prototype).
-  const tally: Record<string, JoinerReplayCounts> = Object.create(null);
+  // Replies are COUNTED per code and per CLASS (a spent link replayed, a forged claim on an accepted pair, an outstanding link whose reply failed a check) by the consume loop, in ONE write per ack chunk and BEFORE that chunk is
+  // acked (saveReplayCounts below); this seam only says what each reply is. What was already counted is remembered for the life of the tab (a digest of each blob), so a refused ack cannot count a reply twice.
   return {
-    takeReplayCounts: () => {
-      const out = { ...tally };
-      for (const k of Object.keys(tally)) delete tally[k];
-      return out;
-    },
+    saveReplayCounts: (counts: Record<string, JoinerReplayCounts>) => recordJoinerReplays(ownFp, counts),
+    countedDigests: tabCountedDigests(ownFp),
     verify: async (blob: string): Promise<PendingJoiner | JoinerReplay | null> => {
       const r = await verifyJoinerResponse(
         blob,
@@ -193,11 +212,6 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
         acceptNonce,
         { requirePq: false }, // classical-era joiners still accepted — the signature suite is separate from the envelope
       );
-      if (r && 'replay' in r && (r.replay === 'spent' || r.replay === 'forged' || r.replay === 'failed-check')) {
-        const key = r.replay === 'failed-check' ? 'failed' : r.replay;
-        const c = (tally[r.inviteNonce] ??= {});
-        c[key] = (c[key] ?? 0) + 1;
-      }
       return r;
     },
     accept: async (pj: PendingJoiner): Promise<{ ignited: boolean } | null> => {
@@ -871,18 +885,6 @@ export function pollStatusOf(
  * poll can honestly report, so the caller never says "Caught up." for a poll that
  * was refused or never ran. A thrown error (network) still propagates.
  */
-/**
- * Persist this cycle's joiner-replay counts (per code) ONCE, after the consume. FAIL-SOFT: the envelopes are already acked, so a failed write loses a COUNT, never a message, and counting must never fail a cycle.
- */
-async function flushJoinerReplays(ownerFp: string, summary: { joinerReplays?: Record<string, JoinerReplayCounts> }): Promise<void> {
-  if (!summary.joinerReplays) return;
-  try {
-    await recordJoinerReplays(ownerFp, summary.joinerReplays);
-  } catch {
-    /* a count that could not be written: the next cycle counts its own */
-  }
-}
-
 async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps }): Promise<PollOnceStatus> {
   const deps = await (opts.buildDeps ?? buildConsumeDeps)(identity, { fetchImpl: opts.fetchImpl });
   if (!deps) {
@@ -891,7 +893,6 @@ async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; b
   }
   try {
     const summary = await consumeInboundContactUpdates(deps);
-    await flushJoinerReplays(deps.owner.fingerprint, summary);
     const status = pollStatusOf(summary, deps.owner.cycle?.ended);
     reportPollStatus(status, Date.now(), summary.rejected);
     return status;
@@ -1103,7 +1104,6 @@ export function startLiveBookPolling(
       }
       try {
         const summary = await consumeInboundContactUpdates(deps);
-        await flushJoinerReplays(deps.owner.fingerprint, summary);
         const status = pollStatusOf(summary, deps.owner.cycle?.ended);
         if (v2State) v1Report = { status, rejected: summary.rejected };
         else reportPollStatus(status, Date.now(), summary.rejected); // copy v1 §B: 3 refused in a row → Chat notice

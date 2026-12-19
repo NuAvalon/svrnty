@@ -55,7 +55,7 @@ function relay(id: string, blob: string) {
 const poll = (fetchImpl: typeof fetch) => pollLiveBookOnce(identity(), { fetchImpl });
 const rowOf = async (code: string) => (await loadIssuedCodeMap())[alice.fingerprint]?.[code] as { replaySpent?: number; replayForged?: number; replayFailed?: number; consumed?: number; accepted: string[] } | undefined;
 
-test('P1 on the REAL poll: accept a joiner, DECLINE them, redeliver their ORIGINAL reply: 0 dead-letter rows, replays +1 per cycle, acked each time; before the decline a redelivery is a duplicate and counts nothing', async () => {
+test('P1 on the REAL poll: accept a joiner, DECLINE them, redeliver their ORIGINAL reply: 0 dead-letter rows, counted ONCE however often it is redelivered, acked each time; before the decline a redelivery is a duplicate and counts nothing', async () => {
   await resetWorld();
   await recordIssuedGrowCode(alice.fingerprint, 'RPLaxx', 1, 'remote');
   const r = relay('env-1', await replyFromBob('RPLaxx'));
@@ -71,7 +71,7 @@ test('P1 on the REAL poll: accept a joiner, DECLINE them, redeliver their ORIGIN
   assert.equal((await rowOf('RPLaxx'))?.replaySpent, 1, 'counted against the code');
   assert.equal(await getGateArrival(alice.fingerprint, bob.fingerprint), null, 'and no Gate arrival');
   await poll(r.fetchImpl);
-  assert.equal((await rowOf('RPLaxx'))?.replaySpent, 2, 'once per CYCLE: the next poll adds one');
+  assert.equal((await rowOf('RPLaxx'))?.replaySpent, 1, 'the SAME reply redelivered again is not counted again: one envelope counts once');
   assert.ok(r.acks.length >= 4 && r.acks.every((a) => a.length === 1 && a[0] === 'env-1'), 'every poll acked the envelope');
 });
 
@@ -146,7 +146,7 @@ async function wrongKeyReplyClaimingBob(code: string): Promise<string> {
   return encryptJoinerResponseTo(signed, alice.publicKeyArmored, alice.pqKemPublicKey);
 }
 
-test('P6 (slice 4a) a reply to an OUTSTANDING link that fails a check (the failed-check class) is counted as FAILED, acked, no dead-letter row, no arrival; once per cycle', async () => {
+test('P6 (slice 4a) a reply to an OUTSTANDING link that fails a check (the failed-check class) is counted as FAILED, acked, no dead-letter row, no arrival; the same reply redelivered counts once', async () => {
   await resetWorld();
   await recordIssuedGrowCode(alice.fingerprint, 'FAiLax', 3, 'remote');
   const r = relay('env-f', await wrongKeyReplyClaimingBob('FAiLax'));
@@ -160,7 +160,7 @@ test('P6 (slice 4a) a reply to an OUTSTANDING link that fails a check (the faile
   assert.equal(await getGateArrival(alice.fingerprint, bob.fingerprint), null, 'no Gate arrival');
   assert.deepEqual(r.acks[0], ['env-f'], 'acked');
   await poll(r.fetchImpl);
-  assert.equal((await rowOf('FAiLax'))?.replayFailed, 2, 'the next cycle adds one');
+  assert.equal((await rowOf('FAiLax'))?.replayFailed, 1, 'the SAME reply redelivered is not counted again');
 });
 
 test('P7 (slice 4a) the three classes are SEPARATE numbers: a forged claim on an accepted pair, a spent link and a failed check each land in their own field and no other', async () => {
@@ -186,16 +186,90 @@ test('P8 (slice 4a) re-issuing a code keeps all three counts (a person cannot be
   assert.deepEqual([row?.replaySpent, row?.replayForged, row?.replayFailed], [2, 3, 4]);
 });
 
-test('P5 (source pin) EVERY v1 consume call in the poll file is followed by the replay flush, so the scheduled poll counts exactly like the one-shot poll; a planted consume without a flush is found', () => {
-  const sites = (t: string): { consumes: number; flushes: number } => ({
-    consumes: (t.match(/await consumeInboundContactUpdates\(deps\)/g) ?? []).length,
-    flushes: (t.match(/await flushJoinerReplays\(deps\.owner\.fingerprint, summary\)/g) ?? []).length,
-  });
+test('P5 (source pin) EVERY ack-chunk site of the consume loop counts BEFORE it acks, and the poll has no end-of-pass count: counting is not left to a step a lost answer or a closed tab can skip; a planted site without the count is found', () => {
   const noComments = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
-  const src = noComments(readFileSync(join(__dirname, 'live-book-poll.ts'), 'utf8'));
-  const real = sites(src);
-  assert.equal(real.consumes, 2, 'the one-shot poll and the scheduled poll (the v2 cycle consumes with its own deps, which have no joiner seam)');
-  assert.equal(real.flushes, real.consumes, 'each v1 consume is followed by the flush');
-  const planted = sites(src + '\nconst s = await consumeInboundContactUpdates(deps);');
-  assert.notEqual(planted.flushes, planted.consumes, 'control: a third consume without a flush is found');
+  const consume = noComments(readFileSync(join(__dirname, 'consume-mailbox.ts'), 'utf8'));
+  const poll = noComments(readFileSync(join(__dirname, 'live-book-poll.ts'), 'utf8'));
+  const sites = (t: string): { settles: number; counts: number } => ({ settles: (t.match(/await settleChunk\(/g) ?? []).length, counts: (t.match(/await countChunk\(/g) ?? []).length });
+  const real = sites(consume);
+  assert.equal(real.settles, 2, 'two ack-chunk sites: the full chunks and the last partial one');
+  assert.equal(real.counts, real.settles, 'each one is followed by the count');
+  assert.match(consume, /await settleChunk\(chunk\);\s*await countChunk\(chunk\);\s*if \(chunk\.length > 0\) await flushAckChunk\(chunk\);/, 'full chunks: settle, count, then the ack');
+  assert.match(consume, /await settleChunk\(toAck\);\s*await countChunk\(toAck\);/, 'the last chunk: settle, then count, then the ack loop below it');
+  assert.doesNotMatch(poll + consume, /flushJoinerReplays|takeReplayCounts|summary\.joinerReplays/, 'no end-of-pass count is left');
+  const planted = sites(consume.replace('await countChunk(chunk);', ''));
+  assert.notEqual(planted.counts, planted.settles, 'control: a site without the count is found');
+});
+
+// ---- COUNT BEFORE THE ACK: a lost answer, a refused ack or a failed save must not lose the count or double it ----
+/** A relay that lists the SAME envelope on every poll. mode 'refused': /ack answers 503 (nothing deleted). mode 'lost': it deletes, but its answer never arrives (the fetch throws). */
+function relayWithAck(id: string, blob: string, mode: 'refused' | 'lost') {
+  let held = true;
+  let acks = 0;
+  const fetchImpl = (async (url: string) => {
+    const u = String(url);
+    if (u.includes('/queue')) return new Response(JSON.stringify(held ? [{ envelope_id: id, blob }] : []), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (u.includes('/ack')) {
+      acks++;
+      if (mode === 'refused') return new Response('busy', { status: 503 });
+      held = false;
+      throw new TypeError('fetch failed');
+    }
+    return new Response('nf', { status: 404 });
+  }) as unknown as typeof fetch;
+  return { fetchImpl, acksTried: () => acks };
+}
+for (const kind of ['spent', 'failed'] as const) {
+  const make = async (code: string): Promise<string> => {
+    if (kind === 'spent') {
+      await recordIssuedGrowCode(alice.fingerprint, code, 1, 'remote');
+      await recordAcceptedJoiner(alice.fingerprint, code, 'cd'.repeat(32));
+      return replyFromBob(code);
+    }
+    await recordIssuedGrowCode(alice.fingerprint, code, 3, 'remote');
+    return wrongKeyReplyClaimingBob(code);
+  };
+  const field = kind === 'spent' ? 'replaySpent' : 'replayFailed';
+  test(`P9 (${kind}) a REFUSED ack: the relay keeps listing the same reply, and it is counted ONCE, not once per poll`, async () => {
+    await resetWorld();
+    const r = relayWithAck(`rf-${kind}`, await make('RFSaxx'), 'refused');
+    for (let n = 0; n < 3; n++) await poll(r.fetchImpl);
+    assert.ok(r.acksTried() >= 3, 'control: the ack was tried every poll and refused');
+    assert.equal((await rowOf('RFSaxx'))?.[field], 1, 'one reply, one count');
+    assert.deepEqual(await listDeadLetters(), [], 'and no dead-letter row');
+  });
+  test(`P10 (${kind}) the answer to the ack is LOST: the relay deleted the reply, the count was already saved`, async () => {
+    await resetWorld();
+    const r = relayWithAck(`la-${kind}`, await make('LAKaxx'), 'lost');
+    await poll(r.fetchImpl).catch(() => undefined); // the poll may throw: the ack's answer never came
+    await poll(r.fetchImpl); // the next poll: the relay has nothing left
+    assert.equal((await rowOf('LAKaxx'))?.[field], 1, 'counted, before the ack');
+  });
+}
+test('P11 a SAVE that fails once: the replies of that chunk are NOT acked and stay on the relay; the next poll counts them (once) and acks', async () => {
+  await resetWorld();
+  await recordIssuedGrowCode(alice.fingerprint, 'SVFaxx', 1, 'remote');
+  await recordAcceptedJoiner(alice.fingerprint, 'SVFaxx', 'cd'.repeat(32));
+  const r = relay('sv-1', await replyFromBob('SVFaxx'));
+  const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (this: IDBObjectStore, v: unknown, k?: IDBValidKey) => IDBRequest } } }).IDBObjectStore.prototype;
+  const realPut = proto.put;
+  let failNext = true;
+  proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
+    if (failNext && this.name === 'settings' && (v as { key?: string } | null)?.key === 'issued_grow_codes') {
+      failNext = false;
+      throw new Error('disk full');
+    }
+    return realPut.call(this, v, k);
+  };
+  try {
+    await poll(r.fetchImpl);
+  } finally {
+    proto.put = realPut;
+  }
+  assert.equal(failNext, false, 'control: the save was refused once');
+  assert.equal((await rowOf('SVFaxx'))?.replaySpent, undefined, 'nothing was counted');
+  assert.deepEqual(r.acks, [], 'and the envelope was NOT acked: it stays on the relay');
+  await poll(r.fetchImpl);
+  assert.equal((await rowOf('SVFaxx'))?.replaySpent, 1, 'the next poll counts it once');
+  assert.deepEqual(r.acks[0], ['sv-1'], 'and acks it');
 });
