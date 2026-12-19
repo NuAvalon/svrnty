@@ -96,10 +96,10 @@ test('N0 the words are the agreed copy, exactly: every form is pinned by value; 
   assert.equal(joinerNoticeForOneLinkAgain('Dec 1', 'expires'), `Your link that expires Dec 1 got a reply that failed a check again, so no one was added. ${ADVICE_TEXT}`);
   assert.equal(joinerNoticeForOneLinkAgain('Dec 1', 'expired'), `Your link that expired Dec 1 got a reply that failed a check again, so no one was added. ${ADVICE_TEXT}`);
   assert.equal(joinerNoticeForManyLinks(3), `Replies to 3 of your links failed a check, so they weren't added. ${ADVICE_TEXT}`);
-  assert.equal(expiredNoticeSentence(1), 'One older notice like this expired before you saw it.');
-  assert.equal(expiredNoticeSentence(4), '4 older notices like this expired before you saw them.');
-  assert.equal(expiredOnlyNotice(1), `A notice about a failed reply to one of your links expired before you saw it. ${ADVICE_TEXT}`);
-  assert.equal(expiredOnlyNotice(4), `4 notices about failed replies to your links expired before you saw them. ${ADVICE_TEXT}`);
+  assert.equal(expiredNoticeSentence(1), 'One older notice like this expired before you dismissed it.');
+  assert.equal(expiredNoticeSentence(4), '4 older notices like this expired before you dismissed them.');
+  assert.equal(expiredOnlyNotice(1), `A notice about a failed reply to one of your links expired before you dismissed it. ${ADVICE_TEXT}`);
+  assert.equal(expiredOnlyNotice(4), `4 notices about failed replies to your links expired before you dismissed them. ${ADVICE_TEXT}`);
   // the spent class: the link was full or had expired when the reply was read
   assert.equal(spentNoticeLinkOpen('Dec 1'), `Someone replied to your link that expires Dec 1, but the link was already used up, so they weren't added. ${SPENT_ADVICE_TEXT}`);
   assert.equal(spentNoticeLinkPast('Dec 1'), `Someone replied to your link that expired Dec 1, but when their reply was read, the link was used up or had expired, so they weren't added. ${SPENT_ADVICE_TEXT}`);
@@ -539,8 +539,8 @@ test('SP4 a pending spent notice is kept to the ceiling; past it the owner is to
 });
 
 test('SP5 the expired-unseen line of the spent class: the two sentences by value, one and many, no link, no day, no number for one; never folded into the failed-check sentence; placed after the lines it follows', () => {
-  const ONE_LINE = 'A notice about a reply to one of your earlier links expired before you saw it. If you were expecting someone, send them a new link.';
-  const MANY_LINE = (n: number) => `${n} notices about replies to your earlier links expired before you saw them. If you were expecting someone, send them a new link.`;
+  const ONE_LINE = 'A notice about a reply to one of your earlier links expired before you dismissed it. If you were expecting someone, send them a new link.';
+  const MANY_LINE = (n: number) => `${n} notices about replies to your earlier links expired before you dismissed them. If you were expecting someone, send them a new link.`;
   assert.equal(expiredSpentNotice(1), ONE_LINE);
   assert.equal(expiredSpentNotice(2), MANY_LINE(2));
   assert.equal(expiredSpentNotice(40), MANY_LINE(40));
