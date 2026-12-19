@@ -6,7 +6,7 @@
 // (a dead-letter row and a "couldn't be opened" notice). Counting a duplicate from that null would let anyone who can encrypt to us (the key is public) claim a known (nonce, joiner) pair.
 //
 // The oracle is now THREE-way (true | 'already-accepted' | false). On 'already-accepted' the verify CONTINUES through steps 5 and 6 and only an AUTHENTICATED reply is a duplicate; a reply that fails them is
-// a different, counted class. Anything the oracle refuses outright (spent, expired, never issued) is null, as before.
+// a different, counted class. Anything the oracle refuses outright (a code that was never issued) is null, as before. A spent or expired code is the 'spent' class, and only for a reply that passes steps 5 and 6 (R7).
 // Run: npx tsx --test src/lib/trust/joiner-redelivery.test.ts
 
 import { test, before } from 'node:test';
@@ -105,7 +105,7 @@ test('R3 (b) a reply that passes the solicited gate (the code is outstanding) bu
   }
 });
 
-test('R4 an oracle that refuses outright (a spent, expired or never-issued code) is still null: nothing about it is classed, so it keeps the generic path', async () => {
+test('R4 an oracle that refuses outright (a never-issued code) is still null: nothing about it is classed, so it keeps the generic path', async () => {
   assert.equal(await verify(await replyClaimingBob(), () => false), null, 'a genuine reply to a code the oracle refuses');
   assert.equal(await verify(await replyWithWrongKey(), () => false), null, 'and a forged one');
 });
@@ -174,9 +174,10 @@ test('S5 the shipped oracle reads, never writes: after every case above the code
   assert.equal(JSON.stringify(codes), before, 'a duplicate, a forgery and a failed check write nothing to the issued codes');
 });
 
-test('R7 an oracle that says SPENT (the code exists but is used up or past its window) is classed RIGHT AFTER the oracle, naming only the code, for a genuine reply AND a forged one: no fingerprint check and no signature work for a replay of a spent link', async () => {
-  for (const [why, blob] of [['a genuine reply', await replyClaimingBob()], ['a forged one (wrong key)', await replyWithWrongKey()], ['a bad signature', await replyClaimingBob(carol)]] as const) {
-    assert.deepEqual(await verify(blob, () => 'spent' as never), { replay: 'spent', inviteNonce: CODE }, why);
+test('R7 an oracle that says SPENT (the code exists but is used up or past its window) classes a GENUINE reply as spent, naming only the code; a forged one (wrong key) and a bad signature are null: only a signed reply raises the count on a link', async () => {
+  assert.deepEqual(await verify(await replyClaimingBob(), () => 'spent' as never), { replay: 'spent', inviteNonce: CODE }, 'a genuine reply');
+  for (const [why, blob] of [['a forged one (wrong key)', await replyWithWrongKey()], ['a bad signature', await replyClaimingBob(carol)]] as const) {
+    assert.equal(await verify(blob, () => 'spent' as never), null, why);
   }
   assert.equal(await verify(await replyClaimingBob(), () => false), null, 'control: an oracle that says UNKNOWN (false) is still null');
 });
@@ -190,4 +191,6 @@ test('S6 the SHIPPED oracle has FOUR answers over a real codes map: already-acce
   assert.deepEqual(released, { replay: 'spent', inviteNonce: CODE }, 'a place released when the user removed someone counts: the cap-1 link is SPENT');
   assert.equal(isPendingJoiner(await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 2, consumed: 1 } as never)).verify(await replyClaimingBob())), true, 'control: one place left (cap 2, one released) is still OK');
   assert.equal(await seamFor({}).verify(await replyClaimingBob()), null, 'no row at all is UNKNOWN: null, the generic path');
+  assert.equal(await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyWithWrongKey()), null, 'a forged reply to a used-up link is NOT counted: null');
+  assert.equal(await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob(carol)), null, 'a bad signature to an expired link is NOT counted: null');
 });

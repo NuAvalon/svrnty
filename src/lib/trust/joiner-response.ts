@@ -493,20 +493,20 @@ export async function verifyJoinerResponse(
   // 4) Solicited-gate — the invite_nonce must be one of our outstanding codes AND this (claimed) joiner
   //    must not already be accepted on it (multi-use per code, once per joiner). Cheap pre-filter.
   //    The oracle is THREE-way: true (outstanding, under cap, not accepted yet), 'already-accepted' (this claimed joiner was accepted on this code before: a redelivery, or a forgery of one) or false
-  //    (spent, expired, never issued, or anything else). Only 'already-accepted' and true go on; the verdict on 'already-accepted' is made AFTER steps 5 and 6, never from this unauthenticated claim.
+  //    (spent, expired, never issued, or anything else). Only 'already-accepted', 'spent' and true go on; the verdict on 'already-accepted' and on 'spent' is made AFTER steps 5 and 6, never from this unauthenticated claim.
   let gate: boolean | 'already-accepted' | 'spent' = false;
   try {
     gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
   } catch {
     return null; // a throwing oracle is treated as reject (fail-closed)
   }
-  // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent: classed at once, naming only the code. No fingerprint check and no signature work: it is counted and acked whoever sent it (a removed
-  // person's own redelivery, or anyone replaying a spent link), and it must not bring back the generic "couldn't be opened" line.
-  if (gate === 'spent') return { replay: 'spent', inviteNonce: envelope.invite_nonce };
-  if (gate !== true && gate !== 'already-accepted') return null;
+  // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent (used up, or past its window) goes through steps 5 and 6 like any other. It is classed 'spent' (naming only the code) ONLY
+  // once both pass: a reply nobody signed must not raise the count on a link or set off a notice. A reply that fails them is dropped like one for a code that was never issued (null).
+  if (gate !== true && gate !== 'already-accepted' && gate !== 'spent') return null;
   const replayed = gate === 'already-accepted';
-  // From here the reply OPENED, is addressed to us, is joiner-shaped and names a code the oracle did not refuse: a failure below is CLASSED (it names only the code, never a person: nothing about the claimed joiner is authenticated yet).
-  const failed = (): JoinerReplay => (replayed ? { replay: 'forged', inviteNonce: envelope.invite_nonce } : { replay: 'failed-check', inviteNonce: envelope.invite_nonce });
+  const spent = gate === 'spent';
+  // From here the reply OPENED, is addressed to us, is joiner-shaped and names a code the oracle did not refuse: a failure below is CLASSED (it names only the code, never a person: nothing about the claimed joiner is authenticated yet). Only a spent link has no class for a failure: junk there is null.
+  const failed = (): JoinerReplay | null => (spent ? null : replayed ? { replay: 'forged', inviteNonce: envelope.invite_nonce } : { replay: 'failed-check', inviteNonce: envelope.invite_nonce });
 
   // 5) Invariant-1 — the self-asserted fingerprint must actually hash to the presented key. §5: thread
   //    the joiner's PQ pubkeys so a 64-hex CANONICAL id recomputes SHA256(sign‖enc‖kem‖sig) and matches;
@@ -559,7 +559,8 @@ export async function verifyJoinerResponse(
   }
   if (!ok) return failed();
 
-  // Authenticated (steps 5 and 6 passed). On 'already-accepted' this is a genuine REDELIVERY: say so, and hand back nothing to accept again.
+  // Authenticated (steps 5 and 6 passed). On 'spent' the reply is genuine and the link has no room or has expired: counted on the link, nobody is brought to the Gate. On 'already-accepted' this is a genuine REDELIVERY: say so, and hand back nothing to accept again.
+  if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };
   if (replayed) return { replay: 'duplicate', fingerprint: envelope.joiner_fingerprint, inviteNonce: envelope.invite_nonce };
   const authorityPin = canonicalAuthorityPin(envelope.joiner_next_authority_commitment);
   return {

@@ -9,6 +9,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import {
   pruneIssuedCodes,
   isCodeOutstanding,
@@ -23,6 +24,7 @@ import {
 const NOW = 1_000_000_000_000; // fixed "now" in ms
 const future = NOW + 60_000;
 const past = NOW - 60_000;
+const gone = NOW - RELAY_ENVELOPE_HOLD_MS - 60_000; // past the window AND the relay's hold
 const entry = (acceptUntil: number, accepted: string[] = [], cap = 1, channel: 'in_person' | 'remote' = 'remote') => ({
   acceptUntil,
   accepted,
@@ -30,13 +32,13 @@ const entry = (acceptUntil: number, accepted: string[] = [], cap = 1, channel: '
   channel,
 });
 
-test('pruneIssuedCodes keeps in-window entries, drops expired', () => {
-  const map: IssuedCodeMap = { alice: { live: entry(future, ['j1']), dead: entry(past) } };
-  assert.deepEqual(pruneIssuedCodes(map, NOW), { alice: { live: entry(future, ['j1']) } });
+test('pruneIssuedCodes keeps in-window entries, keeps expired ones until the relay hold is over (used or not), then drops them', () => {
+  const map: IssuedCodeMap = { alice: { live: entry(future, ['j1']), expired: entry(past), dead: entry(gone) } };
+  assert.deepEqual(pruneIssuedCodes(map, NOW), { alice: { live: entry(future, ['j1']), expired: entry(past) } });
 });
 
 test('pruneIssuedCodes removes owners left with no live entries', () => {
-  const map: IssuedCodeMap = { alice: { dead: entry(past) }, bob: { live: entry(future) } };
+  const map: IssuedCodeMap = { alice: { dead: entry(gone) }, bob: { live: entry(future) } };
   assert.deepEqual(pruneIssuedCodes(map, NOW), { bob: { live: entry(future) } });
 });
 

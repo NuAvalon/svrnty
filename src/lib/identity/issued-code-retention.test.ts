@@ -82,13 +82,18 @@ test('K1 (a\') on the REAL loader a redelivery AFTER the window still finds the 
   assert.equal(justPast[owner]?.KEEP1, undefined, 'gone a minute after the bound: the retention is bounded, not forever');
 });
 
-test('K2 a row that holds NOBODY is pruned at the window exactly as before (the retention is only for a row with an accepted joiner or a released slot)', async () => {
+test('K2 a row that holds NOBODY is kept past the window too, until acceptUntil + the relay hold, then gone (a reply to a link nobody used must not look like a stranger\'s)', async () => {
   await unlock();
   const owner = fp();
   await recordIssuedGrowCode(owner, 'EMPTY1', 1, 'remote');
   assert.ok((await loadIssuedCodeMap())[owner]?.EMPTY1, 'present in the window');
   const later = await withClock(WINDOW + DAY, () => loadIssuedCodeMap());
-  assert.equal(later[owner]?.EMPTY1, undefined, 'unused and expired: gone');
+  assert.ok(later[owner]?.EMPTY1, 'unused and expired, but the relay may still hold a reply: kept (this was FALSE: the row was pruned at the window)');
+  assert.equal(isCodeOutstanding(later, owner, 'EMPTY1', Date.now() + WINDOW + DAY), false, 'and it is NOT outstanding: nothing new is ever accepted from a kept row');
+  const justInside = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS - 60_000, () => loadIssuedCodeMap());
+  assert.ok(justInside[owner]?.EMPTY1, 'still kept a minute before the bound');
+  const justPast = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS + 60_000, () => loadIssuedCodeMap());
+  assert.equal(justPast[owner]?.EMPTY1, undefined, 'gone a minute after the bound: bounded, as before');
 });
 
 test('K3 the shared hold: the relay\'s own envelope default and the client retention read the SAME constant, and it is the 7 days the relay actually holds today', () => {

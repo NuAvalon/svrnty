@@ -5548,8 +5548,8 @@ export function issuedCodeUsedSlots(e: IssuedCodeEntry | undefined | null): numb
 }
 
 /**
- * Pure: drop entries past their acceptance window. Owners left empty are removed. A row that holds an accepted joiner or a released place is KEPT, non-outstanding (isCodeOutstanding still tests acceptUntil),
- * until acceptUntil + the relay's hold: a redelivery can arrive for as long as the relay still holds the envelope, and without the row it would look like a stranger's reply (the false "couldn't be opened").
+ * Pure: drop entries once they are past acceptUntil + the relay's hold. Owners left empty are removed. EVERY row is KEPT that long, used or not, and is non-outstanding after its window (isCodeOutstanding still tests acceptUntil):
+ * a reply can arrive for as long as the relay still holds the envelope, and without the row it would look like a stranger's reply (the false "couldn't be opened"), also for a link nobody had used.
  */
 /** A row that carries a failed-check notice nobody has dismissed is KEPT this long past its window (then pruned undismissed): the row is the only place the notice lives. */
 export const ISSUED_NOTICE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
@@ -5566,7 +5566,7 @@ export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeM
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
       const heldForNotice = !!entry && isNoticePending(entry) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
-      if (entry && (entry.acceptUntil > nowMs || (issuedCodeUsedSlots(entry) > 0 && entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs) || heldForNotice)) kept[code] = entry;
+      if (entry && (entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs || heldForNotice)) kept[code] = entry;
     }
     if (Object.keys(kept).length > 0) out[fp] = kept;
   }
