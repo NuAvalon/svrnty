@@ -90,6 +90,7 @@ export async function derivedIdOfStoredRow(row: unknown): Promise<string | null>
       /* fall through to the stored id */
     }
   }
+  // The fallback stays loose so that Block, Unblock and the admission check still reach the person's id when the stored keys can't be read.
   const stored = normalizeFingerprintHex(storedIdOf(row));
   return stored.length === 64 ? stored : null;
 }
@@ -114,7 +115,11 @@ export function blockFlagRowIds(rows: ReadonlyArray<{ id: string }>, clicked: { 
   return [clicked.id, ...ids];
 }
 
-/** Whose row an Unblock takes it for: the id its keys give when they fit the id it carries, else the full id it is filed under, else whatever its keys say (null = nothing readable). */
+/**
+ * Whose row an Unblock takes it for: the id its keys give when they fit the id it carries, else the full id it is filed under, else whatever its keys say (null = nothing readable).
+ * The filed text is read loosely, so an Unblock clears the flag on every saved row of the person the owner unblocks (ids compared by the loose cleaner, a prefix of 16 hex or more counts).
+ * A row filed under the person's full id is cleared whatever its keys say; a row filed under a shorter id is left alone when its keys name somebody else.
+ */
 async function whoseRow(row: unknown): Promise<string | null> {
   const fits = row != null && typeof row === 'object' ? await idFromKeys(row) : null;
   const filed = normalizeFingerprintHex(storedIdOf(row));

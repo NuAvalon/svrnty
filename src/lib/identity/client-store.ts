@@ -6018,7 +6018,11 @@ async function anotherEntryOfSamePerson(book: readonly ContactRecord[], gone: Co
   return false;
 }
 
-/** Every entry of the person `given` names: the entries saved under that text or named by it, and the other entries whose keys give the same id. */
+/**
+ * Every entry of the person `given` names: the entries saved under that text or named by it, and the other entries whose keys give the same id. The first set is read by the same loose
+ * spelling rule the look-up uses, so a Block also releases the spelling a link row still holds. It is reached only from a Block (releaseAcceptedJoiner, which block-latch-wiring calls
+ * inside its Block branch), where the clicked row is already flagged.
+ */
 async function entriesOfPerson(book: readonly ContactRecord[], given: string): Promise<ContactRecord[]> {
   const seeds = book.filter((c) => !!c.fingerprint && (c.fingerprint === given || canonicalClaimMatches(c.fingerprint, given)));
   const people = new Set<string>();
