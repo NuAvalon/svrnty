@@ -5,11 +5,16 @@
 // ROUND-2 ARCHITECTURE — validity and effect are SEPARATE, and neither can pull the other down:
 //
 //   VALIDITY is a property of the delta plus its named parents only: form and signature check
-//   out, every parent digest is itself held as a valid delta, and the epoch follows from the
-//   parents (0 parentless, else 1 + max). A parent counts as held once ITS form and signature
-//   check out — even if its issuer is not my contact: ADMISSION DECIDES EFFECT, NEVER VALIDITY.
-//   Because validity never looks at what else the receiver holds, honest concurrent issuance at
-//   one epoch cannot wedge anyone — the round-1 failure the review measured.
+//   out, every parent digest is itself held as a valid delta, the epoch follows from the
+//   parents (0 parentless, else 1 + max), the ack/genesis bindings hold, and — round 7 — the
+//   issuer is causally introduced in the valid history BELOW the delta. Introduction is evidence
+//   carried by the ancestry itself: the creator root introduces the creator, a creator-signed
+//   grant introduces admin power, and an invite by the creator or an admin with causally live
+//   power below that invite introduces its subject. A parent counts as held once ITS form
+//   and signature check out — even if its issuer
+//   is not my contact: ADMISSION DECIDES EFFECT, NEVER VALIDITY. Because validity never looks at
+//   what else the receiver holds, honest concurrent issuance at one epoch cannot wedge anyone —
+//   the round-1 failure the review measured.
 //
 //   EFFECT is a deterministic function of the whole SET of valid deltas (locally admission-
 //   filtered, per §3.3's admitted-edge authorization) — NEVER of arrival order and never of the
@@ -47,9 +52,12 @@ export const WAITING_CAP_PER_ISSUER = 64;
 export const WAITING_CAP_TOTAL = 256;
 /** Cost C first bound: valid deltas per issuer are capped, so one contact cannot push unlimited
  *  recompute cost. Incremental ancestry is the real answer; this holds the phone line until then.
- *  NAMED LIMIT: the order-independence claim is below this resource cap. Exactly at the cap,
- *  which of a flooding issuer's ordinary changes occupy the share can depend on arrival order;
- *  the divergence is bounded to that issuer's own changes and never lets them exceed the cap. */
+ *  NAMED LIMIT: below this cap the ring is order-independent. At the cap the trilemma is explicit:
+ *  monotone no-eviction, a finite per-issuer share, and identical cap occupancy under every arrival
+ *  order cannot all hold. This implementation keeps monotone no-eviction and bounds the divergence
+ *  to the flooding issuer's otherwise-unnamed ordinary changes; a change named by somebody else can
+ *  still be rescued at the namer's cost, so a removal cannot be wedged merely because the target
+ *  flooded their own share first. */
 export const VALID_CAP_PER_ISSUER = 1024;
 /** Inert over-cap retention is bounded separately; validity cost remains capped by attribution. */
 export const CAP_DEFERRED_PER_ISSUER = 64;
@@ -113,9 +121,6 @@ export interface RingView {
    *  deltas charged to their namer. Intake uses this, not the issuer field alone, so adoption
    *  really consumes the namer's future share. */
   cost_shares: Map<string, number>;
-  /** stranger deltas held only because an already-held delta names them as a missing parent:
-   *  digest -> the nearest known namer whose share pays for the hold (round-6 F4/K17). */
-  credit: Map<string, string>;
   /** waiting deltas dropped because the shelf was full — reported so the caller can refetch (N4).
    *  Bounded; dropped_count is the total ever reported. */
   dropped: Array<{ digest: string; op: string; issuer_fp: string }>;
@@ -188,7 +193,6 @@ export function emptyRingView(ringIdLocal: string): RingView {
     waiting: new Map(),
     cap_deferred: new Set(),
     cost_shares: new Map(),
-    credit: new Map(),
     dropped: [],
     dropped_count: 0,
     rejected_count: 0,
@@ -259,6 +263,84 @@ function genesisBindingHolds(delta: RingDeltaV1): boolean {
     !RING_RANDOM_HEX_RE.test(random)
   ) return false;
   return deriveRingIdLocal(label, delta.issuer_fp, random) === delta.ring_id_local;
+}
+
+/** Who the history BELOW a change introduced as evidence: the creator, whoever the
+ * creator validly appointed, and whoever an invitation introduced while that power was causally
+ * live below the invitation. This is deliberately a causal evidence relation, not the whole-set effect relation: a later revoke/removal can erase power
+ * without rewriting what the signer demonstrably knew below this act. */
+
+interface Introduced { people: Set<string> }
+const introducedCache = new WeakMap<RingDeltaV1, Introduced>();
+const ancestryCache = new WeakMap<RingDeltaV1, Set<string>>();
+/** Transitive parent digests of one pooled delta. Parents are immutable digest references, so this
+ *  is cacheable by object identity; validity is asked only after the relevant parents are valid. */
+function ancestryDigests(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Set<string> {
+  const hit = ancestryCache.get(d); if (hit) return hit;
+  const out = new Set<string>();
+  for (const p of d.parents) {
+    out.add(p);
+    const q = pool.get(p);
+    if (q) for (const x of ancestryDigests(q, pool)) out.add(x);
+  }
+  ancestryCache.set(d, out); return out;
+}
+/** Same causal coverage rule as member removal: strictly-later covers, strictly-earlier does not,
+ *  and concurrent fails closed against power. */
+function causalEventCovers(pool: Map<string, RingDeltaV1>, removalHex: string, introHex: string): boolean {
+  const r = pool.get(removalHex), i = pool.get(introHex);
+  if (!r || !i || removalHex === introHex) return false;
+  if (ancestryDigests(r, pool).has(introHex)) return true;
+  if (ancestryDigests(i, pool).has(removalHex)) return false;
+  return true;
+}
+/** Administrative power immediately below one act, judged only inside that act's causal ancestry.
+ *  A grant that is followed by — or concurrent with — its revocation does not introduce power;
+ *  a grant that itself follows the revocation is a fresh grant. Under the present admin-removal
+ *  seam only the admin's own leave can end power causally here; if mayRemoveAdmin ever changes,
+ *  this function must grow the same removal cases before the seam is opened. */
+function causalAdminPowerBelow(fp: string, act: RingDeltaV1, pool: Map<string, RingDeltaV1>): boolean {
+  const anc = ancestryDigests(act, pool);
+  let creator: string | null = null;
+  for (const hex of [...anc].sort()) {
+    const q = pool.get(hex);
+    if (q?.parents.length === 0 && q.op === 'join_ack') { creator = q.issuer_fp; break; }
+  }
+  if (!creator) return false;
+  const selfLeaves: string[] = [];
+  for (const hex of anc) {
+    const q = pool.get(hex);
+    if (q?.op === 'leave' && q.issuer_fp === fp && q.subject_fp === fp) selfLeaves.push(hex);
+  }
+  if (fp === creator) return selfLeaves.length === 0;
+  const grants: string[] = [], revokes: string[] = [];
+  for (const hex of anc) {
+    const q = pool.get(hex);
+    if (!q || q.subject_fp !== fp || q.issuer_fp !== creator) continue;
+    if (q.op === 'grant_admin') grants.push(hex);
+    if (q.op === 'revoke_admin') revokes.push(hex);
+  }
+  return grants.some((g) => ![...revokes, ...selfLeaves].some((r) => causalEventCovers(pool, r, g)));
+}
+function introducedAfter(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Introduced {
+  const hit = introducedCache.get(d); if (hit) return hit;
+  const below = introducedBelow(d, pool); const out: Introduced = { people: new Set(below.people) };
+  if (d.parents.length === 0) out.people.add(d.issuer_fp);
+  if (d.op === 'invite' && causalAdminPowerBelow(d.issuer_fp, d, pool)) out.people.add(d.subject_fp);
+  introducedCache.set(d, out); return out;
+}
+function introducedBelow(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Introduced {
+  const out: Introduced = { people: new Set() };
+  for (const p of d.parents) { const q = pool.get(p); if (!q) continue; const a = introducedAfter(q, pool); for (const f of a.people) out.people.add(f); }
+  return out;
+}
+/** Asked only when every parent is valid, so the answer can never change later. */
+function introducedHolds(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): boolean {
+  // The only parentless introduction is the creator genesis itself. A parentless meta/leave/kick
+  // is not ring-bound evidence: the ring id commits to the creator's join_ack, not to every
+  // zero-parent shape a stranger can mint.
+  if (d.parents.length === 0) return d.op === 'join_ack';
+  return introducedBelow(d, pool).people.has(d.issuer_fp);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -881,14 +963,27 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
   // validity is known, because the reference itself is the cost transfer (the H15 rescue case).
   const costByFp = new Map<string, number>();
   const charge = (fp: string) => costByFp.set(fp, (costByFp.get(fp) ?? 0) + 1);
+  // Index the naming relation once per recompute. The trials around cap adoption otherwise ask
+  // "who names this parent?" once per deferred candidate per pass, which is quadratic in exactly
+  // the flood shape the cap exists to bound. poolEntries is already digest-ordered, so the lists
+  // built here inherit the deterministic namer order the round-4 rule requires.
+  const namersByParent = new Map<string, string[]>();
+  if (view.cap_deferred.size > 0) {
+    for (const [childHex, child] of poolEntries) {
+      // Duplicate parent mentions need no deduplication here: they only repeat the same child in
+      // the namer list, and adoption still chooses that child once because cost is charged once.
+      for (const parentHex of child.parents) {
+        const list = namersByParent.get(parentHex);
+        if (list) list.push(childHex);
+        else namersByParent.set(parentHex, [childHex]);
+      }
+    }
+  }
   const adoptionFor = (hex: string, issuer: string): string | null => {
-    const namers = poolEntries
-      .filter(([, child]) => child.issuer_fp !== issuer && child.parents.includes(hex))
-      .map(([childHex]) => childHex)
-      .sort();
-    for (const childHex of namers) {
-      const fp = view.pool.get(childHex)!.issuer_fp;
-      if ((costByFp.get(fp) ?? 0) < VALID_CAP_PER_ISSUER) return fp;
+    for (const childHex of namersByParent.get(hex) ?? []) {
+      const child = view.pool.get(childHex);
+      if (!child || child.issuer_fp === issuer) continue;
+      if ((costByFp.get(child.issuer_fp) ?? 0) < VALID_CAP_PER_ISSUER) return child.issuer_fp;
     }
     return null;
   };
@@ -917,6 +1012,7 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
       if (!epochFollows(d, view.pool)) continue;
       if (!ackBindingHolds(d, view.pool)) continue;
       if (!genesisBindingHolds(d)) continue;
+      if (!introducedHolds(d, view.pool)) continue;
       valid.add(hex);
       charge(adopter ?? d.issuer_fp);
       grew = true;
@@ -958,7 +1054,7 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
         // validate and must be dropped+reported, not held forever outside every waiting cap.
         // The true genesis shape (epoch 0, no invite_digest) passes both checks, untouched.
         const allParentsValid = d.parents.every((pp) => valid.has(pp));
-        const terminalHere = allParentsValid && (!epochFollows(d, poolOut) || !ackBindingHolds(d, poolOut) || !genesisBindingHolds(d));
+        const terminalHere = allParentsValid && (!epochFollows(d, poolOut) || !ackBindingHolds(d, poolOut) || !genesisBindingHolds(d) || !introducedHolds(d, poolOut));
         if (parentsTerminal || terminalHere) {
           poisoned.add(hex);
           grew = true;
@@ -986,11 +1082,8 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
   const cap_deferred = new Set(
     [...view.cap_deferred].filter((hex) => poolOut.has(hex)),
   );
-  const credit = new Map(
-    [...view.credit].filter(([hex]) => poolOut.has(hex)),
-  );
   const dropReport = droppedQ4.length > 0 ? reportDropped(view, droppedQ4) : { dropped: view.dropped, dropped_count: view.dropped_count };
-  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, credit, ...dropReport };
+  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, ...dropReport };
 }
 
 export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingReducerPorts): { view: RingView; outcome: ReduceOutcome } {
@@ -1008,33 +1101,22 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   const digest = ringDeltaDigestHex(delta);
   if (view.pool.has(digest)) return { view, outcome: { kind: 'duplicate', delta } };
 
-  // KEY SOURCE + stranger-holding (round-3, Flint's SEC answer; round-4 corrected): the 64-hex
-  // issuer id is the hash of the member's public keys, so keys may travel with the ring and nobody
-  // can forge an existing member — but new ids are free to mint, so a stranger's flood is unbounded
-  // unless holding is earned. A change from an issuer who is neither my admitted contact nor myself
-  // is held when an invite with effect IN THE RING already introduced that id, or when an
-  // already-waiting held delta specifically demands it as a missing parent under the credited
-  // share below; otherwise it is reported as not held (the dropped channel), so it can be fetched
-  // again once the demand or invite arrives.
+  // KEY SOURCE + stranger-holding (round-7): the 64-hex issuer id is the hash of the member's
+  // public keys, so keys may travel with the ring and nobody can forge an existing member — but
+  // new ids are free to mint, so a stranger's flood is unbounded unless holding is earned. A
+  // stranger who is not already a ring member is held only when the change can be judged at once:
+  // either it is the ring-bound creator beginning, or every parent is already valid and those
+  // parents causally introduce the issuer. Otherwise the change is reported as not held and must
+  // be fetched again after its parents arrive. Contact knowledge never substitutes for causal
+  // introduction; it only shortens MY local list in effect computation.
   if (delta.issuer_fp !== ports.selfFp && !ports.isAdmitted(delta.issuer_fp)) {
     if (!view.effect.ring_members.has(delta.issuer_fp)) {
-      // Round-6 F4: contact knowledge is local subtraction, never a fact about the ring. Hold a
-      // stranger parent specifically demanded by an already-waiting delta, but charge the hold to
-      // the nearest known namer. In a stranger chain the payer is inherited through credit; when
-      // no payer is recorded the waiting namer was introduced when first held and pays for itself.
-      const known = (fp: string) => fp === ports.selfFp || ports.isAdmitted(fp) || view.effect.ring_members.has(fp);
-      const payers = [...view.waiting.entries()]
-        .filter(([, w]) => w.missing.includes(digest))
-        .map(([hex, w]) => known(w.delta.issuer_fp) ? w.delta.issuer_fp : view.credit.get(hex) ?? w.delta.issuer_fp)
-        .sort();
-      const creditedHolds = (fp: string) => [...view.credit]
-        .filter(([hex, who]) => who === fp && view.pool.has(hex)).length;
-      const payer = payers.find((fp) => creditedHolds(fp) < VALID_CAP_PER_ISSUER);
-      if (payer === undefined) {
+      const beginning = delta.parents.length === 0 && delta.op === 'join_ack' && epochFollows(delta, view.pool) && ackBindingHolds(delta, view.pool) && genesisBindingHolds(delta);
+      const ready = delta.parents.length > 0 && delta.parents.every((q) => view.valid_digests.has(q)) && introducedHolds(delta, view.pool);
+      if (!beginning && !ready) {
         const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
         return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
       }
-      view = { ...view, credit: new Map(view.credit).set(digest, payer) };
     }
   }
 
@@ -1061,7 +1143,9 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
     }
     if (ordinaryFull) {
       const deferredCount = [...view.cap_deferred].filter((hex) => view.pool.get(hex)?.issuer_fp === delta.issuer_fp).length;
-      if (deferredCount >= CAP_DEFERRED_PER_ISSUER) {
+      // a change that somebody ELSE's held change names is kept past this limit, at the namer's cost: otherwise their change waits for ever on the phones that got the flood in another order
+      const namedAndPaid = [...view.pool.values()].some((c) => c.issuer_fp !== delta.issuer_fp && c.parents.includes(digest) && c.parents.filter((q) => view.cap_deferred.has(q)).length < VALID_CAP_PER_ISSUER);
+      if (deferredCount >= CAP_DEFERRED_PER_ISSUER && !namedAndPaid) {
         const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
         return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
       }

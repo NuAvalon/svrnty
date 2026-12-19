@@ -61,12 +61,29 @@ test('R1 whatever my address book and my block list say BEFORE the changes arriv
     const heads = (p: string) => { const k = [...know.get(p)!]; const named = new Set(k.flatMap((d) => d.parents)); return k.filter((d) => !named.has(hex.get(d)!)); };
     const say = (op: RingDeltaOp, i: string, sub: string, ps?: RingDeltaV1[], w?: Record<string, unknown>) => { const d = mk(op, i, sub, ps ?? heads(i), w); const h = ringDeltaDigestHex(d); if (byHex.has(h)) return byHex.get(h)!; byHex.set(h, d); hex.set(d, h); all.push(d); learn(i, d); return d; };
     const answer = (p: string, i: RingDeltaV1) => say('join_ack', p, p, [...new Set([i, ...heads(p)])], { invite_digest: hex.get(i)! });
+    // Round-7 generator discipline: an honest admin must not knowingly use power it has already
+    // lost, because descendants of the resulting powerless invitation cannot validate. Judge only
+    // the issuer's own causal knowledge; a revoke it has not seen is not below the invite.
+    const below = (a: RingDeltaV1, b: RingDeltaV1): boolean => {
+      const seen = new Set<RingDeltaV1>(); const walk = (d: RingDeltaV1): boolean => {
+        if (d === a) return true; if (seen.has(d)) return false; seen.add(d);
+        return d.parents.some((h) => { const q = byHex.get(h); return !!q && walk(q); });
+      }; return walk(b);
+    };
+    const covers = (r: RingDeltaV1, g: RingDeltaV1) => below(g, r) || (!below(r, g) && !below(g, r));
+    const powerKnown = (p: string) => {
+      if (p === A) return true;
+      const ev = [...know.get(p)!].filter((d) => d.subject_fp === p);
+      const grants = ev.filter((d) => d.op === 'grant_admin' && d.issuer_fp === A);
+      const ends = ev.filter((d) => (d.op === 'revoke_admin' && d.issuer_fp === A) || (d.op === 'leave' && d.issuer_fp === p));
+      return grants.some((g) => !ends.some((r) => covers(r, g)));
+    };
     say('join_ack', A, A, []); for (const p of [M, N, C]) { const i = say('invite', A, p); learn(p, i); if (p !== C) { const gr = say('grant_admin', A, p); learn(p, gr); } if (rnd() < 0.5) learn(A, answer(p, i)); }
     const inviter = pick([A, M, N]); for (const d of know.get(A)!) learn(inviter, d); const inv = say('invite', inviter, D); learn(D, inv); const mine = say('join_ack', D, D, [inv], { invite_digest: hex.get(inv)! }); for (const p of [A, M, N, C]) if (rnd() < 0.8) learn(p, mine);
     for (let k = 0; k < 11; k++) {
       const p = pick([A, A, M, M, N, N, C, S, T, X]); if (know.get(p)!.size === 0) continue;
       if (p === A) { const o = pick(['revoke_admin', 'grant_admin', 'kick', 'invite', 'meta'] as RingDeltaOp[]); const sub = o === 'meta' ? A : pick(o === 'invite' ? [S, T, X] : o === 'kick' ? [C, S, T, X] : [M, N]); const d = say(o, A, sub); if (o === 'invite') learn(sub, d); }
-      else if (p === M || p === N) { const o = pick(['invite', 'invite', 'kick', 'meta', 'leave'] as RingDeltaOp[]); const sub = o === 'meta' || o === 'leave' ? p : pick(o === 'invite' ? [S, T, X] : [C, S, T, X]); const d = say(o, p, sub); if (o === 'invite') learn(sub, d); }
+      else if (p === M || p === N) { const chosen = pick(['invite', 'invite', 'kick', 'meta', 'leave'] as RingDeltaOp[]); const o = chosen === 'invite' && !powerKnown(p) ? 'meta' : chosen; const sub = o === 'meta' || o === 'leave' ? p : pick(o === 'invite' ? [S, T, X] : [C, S, T, X]); const d = say(o, p, sub); if (o === 'invite') learn(sub, d); }
       else { const invs = [...know.get(p)!].filter((d) => d.op === 'invite' && d.subject_fp === p); if (invs.length && rnd() < 0.6) answer(p, pick(invs)); else say(rnd() < 0.8 ? 'meta' : 'leave', p, p); }
       for (let q = 0; q < 2; q++) { const from = pick([...know.keys()]), to = pick([A, M, N, C, S, T, X]); if (know.get(to)!.size) for (const d of know.get(from)!) learn(to, d); }
     }

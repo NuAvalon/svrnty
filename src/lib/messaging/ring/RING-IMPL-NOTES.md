@@ -22,11 +22,11 @@ Flint's round-5 probes are disposed as follows:
 - Void-cycle escalation is delayed until a void state repeats, so a single retraction can reach the stable K7 answer. The remaining union escalation is explicitly a stopgap: in a real cycle it can keep a removal void and thereby restore the removed person; epochs must replace it. No probe through round 6 produced a real repeated-state cycle, and under the current `mayRemoveAdmin === false` seam the dangerous mutual-admin-removal shape cannot be constructed; the stopgap remains for the future seam answer, not as a witnessed behavior.
 
 
-## ROUND-6 review addendum (2026-12-18)
+## ROUND-6 review addendum (2026-12-18) — stranger-credit wording superseded by round 7
 
-- Stranger-parent holding is demand-driven and paid for: a delta from an issuer who is neither self, an admitted contact, nor a ring member is normally dropped as before, but if an already-waiting held delta names it as a missing parent it is held under `credit[digest] = payer`. The payer is the nearest known naming issuer; a stranger chain inherits the original payer through the waiting child's credit, and a namer with no credit entry pays for itself because it was introduced when first held. Each payer sponsors at most `VALID_CAP_PER_ISSUER` such stranger holds. This keeps K10/K15 convergence without letting one contact's 1,200-stranger reference flood exceed the 1,024 share (K17).
+- SUPERSEDED: stranger-parent holding is demand-driven and paid for: a delta from an issuer who is neither self, an admitted contact, nor a ring member is normally dropped as before, but if an already-waiting held delta names it as a missing parent it is held under `credit[digest] = payer`. The payer is the nearest known naming issuer; a stranger chain inherits the original payer through the waiting child's credit, and a namer with no credit entry pays for itself because it was introduced when first held. Each payer sponsors at most `VALID_CAP_PER_ISSUER` such stranger holds. This keeps K10/K15 convergence without letting one contact's 1,200-stranger reference flood exceed the 1,024 share (K17).
 - `effect.self_in` records whether the contact-independent ring currently counts the local viewer as a live member. `speakSet` requires both own-ack genesis binding and `self_in`; after my own leave, or after answering an invitation that never had effect, there is nobody to send to. The local-view exception still means somebody else's kick of me does not silence me in my own view.
-- Credit is resource accounting, not ring authority. It can decide which sponsored stranger deltas fit when demand exceeds the bounded share, but it never makes a stranger's act effective by itself; ordinary effect, admission, and void rules still decide what counts.
+- SUPERSEDED: credit no longer exists. Round 7 makes causal introduction, rather than payer sponsorship, the admission-independent evidence test.
 - Flint's two reading-level caveats are now explicit: below the caps effect is order-independent, but exactly at a full issuer cap the choice of that issuer's ordinary changes can be arrival-dependent; and the invite-acceptance path must refuse an invitation whose own ancestry already contains two beginnings, because answering it would permanently self-conflict the viewer.
 
 
@@ -49,13 +49,44 @@ Flint's round-5 probes are disposed as follows:
 
 ## What the tests pin
 
-33/33 green — `npx tsx --test src/lib/messaging/ring/ring.test.ts`. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
+`npx tsx --test src/lib/messaging/ring/ring.test.ts` green. The exact count moves as rounds land; the current count is reported in each round reply rather than frozen here. The review's seven pinning tests (concurrent same-epoch convergence in every order; no-omission re-entry; removed-member invite nullity; 300×6 random concurrent honest traffic convergence; waiting-removal-then-supplied-parents; retaliation voiding; removed-admin post-removal voiding in every order) plus: validity/admission separation, genesis creator-binding, N1 malformed rejection (self-invite, third-party leave), digest-dedup redelivery, wrong-ring rejection, honest compareViews, insertion-order-irrelevance of computeEffect, both directions of re-entry, N4 at the real cap, void-surfacing.
 
 ## Honestly open
 
 - **R2-4's generator is honest but gentle** — invites are mostly creator-issued, actions are meta/leave-heavy. The adversarial concurrent-KICK interleavings are covered by the targeted pinning tests instead; strengthening the random generator toward multi-admin concurrent kicks is the next hardening step if the reviewers want it.
 - Who-may-add and creator-leave semantics (item 4) await Peter.
 - The shelf-eviction policy evicts OLDEST non-removal — a refetch-aware caller can always resurrect; a fancier policy (e.g. prefer evicting tenants whose missing parents are oldest) is possible but not obviously better.
+
+
+---
+
+## Review round 7 — causal introduction / stranger retention (2026-12-19)
+
+Flint's round-7 probe measured three holes left by the round-4–6 resource seam and proposed the rule implemented here. This section supersedes the round-4/5/6 credit-holding wording.
+
+### Rule
+
+A non-genesis change is valid only if its issuer is introduced in the valid history **below** it. Introduction is not the receiver's contact list and not the whole-set effect: it is evidence carried by the change's own ancestry. The creator is introduced by the ring-bound parentless `join_ack`; the creator may introduce admins by `grant_admin`; the creator or an admin with causally live power below the invitation may introduce people by `invite`. The creator-bound genesis is the only parentless introduction. Every later validity verdict is therefore causal evidence already available to the signer when they signed, so it cannot depend on arrival order.
+
+### Consequences
+
+- A stranger's pre-invite change is not retained just because the sync layer happens to hold it. If Eve wants to enter, her post-invite change must name enough already-valid history to show the causal path. This deliberately breaks the old speculative stranger-holding behavior.
+- A ring-flood id cannot launder itself into membership through contact knowledge. Contacts only shorten MY local effect list; they never manufacture introduction.
+- Cap attribution no longer controls membership authority. The 1024-per-person bound is a receiver resource bound only. At a full issuer share, otherwise-unnamed ordinary flood changes need not all be retained; a change named by somebody else can still be rescued at the namer's cost. This is the explicit cap trilemma: monotone no-eviction, finite per-issuer share, and order-independent cap occupancy cannot all hold. The implemented choice keeps monotone no-eviction and bounds any order-dependent residue to cap occupancy rather than to introduction/removal authority.
+- The cap-attribution regression test now contains an invitation below the joined party's early changes. Without that invitation those changes do not validate at all; sharing their cost would be measuring a chain the ring does not recognize.
+
+### Attack found while attacking rule 1
+
+The trial's first literal reading accumulated "was once made admin" forever. That is not strong enough: a creator can grant admin power, revoke it, and the revoked admin can then sign unlimited invitations to freshly minted ids. The invitations themselves remain valid evidence signed by an introduced person, but they must not introduce those ids; otherwise each minted id gets a fresh resource share and the round-7 flood bound collapses. The implementation therefore judges admin power immediately below each invitation. A revocation causally after — or concurrent with — a grant covers it; a grant causally after the revocation is a fresh grant. Under the current `mayRemoveAdmin === false` seam the only removal that can end an admin's causal power here is the admin's own leave; if that seam opens, this validity-local power test must grow the same removal cases before the seam does. `ring.test.ts` pins both the negative and the regrant control.
+
+### Honest cost paid for the rule
+
+A stranger chain must arrive oldest-first. If a child arrives first, the reducer reports the missing parents and does not retain the stranger child. The sync layer must retry after fetching parents; it cannot rely on a stranger-side waiting shelf. That is the cost of making authority causal rather than arrival-temporal.
+
+### A remaining sharp edge found while implementing
+
+A parentless non-ack whose witness carries the correct card epoch is not valid merely because it is parentless. The ring id is bound to the creator's parentless `join_ack`; a zero-parent `meta`/`leave`/`kick` has no comparable ring binding and is terminally invalid. The probes did not cover that shape; `ring.test.ts` now does.
+
 
 ---
 

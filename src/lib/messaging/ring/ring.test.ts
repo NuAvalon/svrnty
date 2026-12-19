@@ -460,6 +460,49 @@ test('malformed: self-invite and third-party leave are rejected outright (N1)', 
   assert.equal(r.outcome.kind, 'rejected');
 });
 
+test('round-7 genesis shape: a correct-epoch parentless non-ack is terminal-invalid', () => {
+  const { g, xb, ab } = ringTraffic();
+  const v0 = reduceAll(emptyRingView(RING), [g, xb, ab], ports(DAVE, EVERYONE));
+  const rootless = buildRingDelta(
+    { v: 1, ring_id_local: RING, op: 'meta', subject_fp: BOB, issuer_fp: BOB, witness: { card_epoch: 9, edge: 'mutual' } },
+    [],
+    sign(BOB),
+  );
+  const r = reduceRingDelta(v0, rootless, ports(DAVE, EVERYONE));
+  assert.equal(r.outcome.kind, 'rejected');
+  assert.ok(!r.view.pool.has(ringDeltaDigestHex(rootless)), 'a parentless meta sits in the pool');
+});
+
+test('round-7 causal admin power: revocation below an invite does not introduce the invitee', () => {
+  const g = issue(ALICE, [], { op: 'join_ack' });
+  const ib = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
+  const ab = issue(BOB, [g, ib], { op: 'join_ack', invite_digest: ringDeltaDigestHex(ib) });
+  const grant = issue(ALICE, [g, ib, ab], { op: 'grant_admin', subject_fp: BOB });
+  const revoke = issue(ALICE, [g, ib, ab, grant], { op: 'revoke_admin', subject_fp: BOB });
+  const beforeRegrant = [g, ib, ab, grant, revoke];
+  const ie = issue(BOB, beforeRegrant, { op: 'invite', subject_fp: EVE });
+  const ae = issue(EVE, [...beforeRegrant, ie], { op: 'join_ack', invite_digest: ringDeltaDigestHex(ie) });
+  const em = issue(EVE, [...beforeRegrant, ie, ae], { op: 'meta' });
+  const feed = (ds: RingDeltaV1[]) => {
+    let v = emptyRingView(RING);
+    for (let pass = 0; pass < 4; pass++) for (const d of ds) v = reduceRingDelta(v, d, ports(DAVE, EVERYONE)).view;
+    return v;
+  };
+  const ds = [...beforeRegrant, ie, ae, em];
+  const vs = [feed(ds), feed([...ds].reverse())];
+  for (const v of vs) {
+    assert.equal(v.valid_digests.has(ringDeltaDigestHex(ie)), true, 'Bob is introduced, so his invite itself can be evidence');
+    assert.equal(v.valid_digests.has(ringDeltaDigestHex(ae)), false, 'the revoked admin’s invite must not introduce Eve');
+    assert.equal(v.valid_digests.has(ringDeltaDigestHex(em)), false);
+    assert.ok(!v.effect.ring_members.has(EVE));
+  }
+  const grant2 = issue(ALICE, beforeRegrant, { op: 'grant_admin', subject_fp: BOB });
+  const ie2 = issue(BOB, [...beforeRegrant, grant2], { op: 'invite', subject_fp: EVE });
+  const ae2 = issue(EVE, [...beforeRegrant, grant2, ie2], { op: 'join_ack', invite_digest: ringDeltaDigestHex(ie2) });
+  const repaired = feed([...beforeRegrant, grant2, ie2, ae2]);
+  assert.equal(repaired.valid_digests.has(ringDeltaDigestHex(ae2)), true, 'a grant causally after the revocation restores power');
+});
+
 test('redelivery is a no-op (digest dedup) and never grows the pool', () => {
   const { g } = ringTraffic();
   let v = reduceAll(emptyRingView(RING), [g], ports(DAVE, EVERYONE));
@@ -580,26 +623,30 @@ test('the void list surfaces an honest last act the remover had not seen', () =>
 // round-3 pins beyond Flint's probe files
 // ---------------------------------------------------------------------------
 
-test('stranger-holding: an unadmitted stranger’s change is not held until an effective invite introduces the id', () => {
+test('stranger-holding: only causally introduced stranger changes are held', () => {
   const { g, xb, ab } = ringTraffic();
   const admitted = new Set([ALICE, BOB, CAROL, DAVE]); // EVE is a stranger
   // eve floods metas — none are held: no effective invite has introduced her.
   let v = reduceAll(emptyRingView(RING), [g, xb, ab], ports(DAVE, admitted));
-  const strangerMeta = buildRingDelta(
+  const preInviteMeta = buildRingDelta(
     { v: 1, ring_id_local: RING, op: 'meta', subject_fp: EVE, issuer_fp: EVE, witness: { card_epoch: 1, edge: 'mutual' } },
     [g],
     sign(EVE),
   );
-  const r1 = reduceRingDelta(v, strangerMeta, ports(DAVE, admitted));
+  const r1 = reduceRingDelta(v, preInviteMeta, ports(DAVE, admitted));
   assert.equal(r1.outcome.kind, 'dropped', 'a stranger’s change was held without an introducing invite');
-  assert.ok(!r1.view.pool.has(ringDeltaDigestHex(strangerMeta)), 'the stranger delta sits in the pool');
-  assert.ok(r1.view.dropped.some((d) => d.digest === ringDeltaDigestHex(strangerMeta)), 'the not-held report is missing');
-  // once an effective-for-me invite introduces her, the SAME delta becomes holdable on redelivery.
+  assert.ok(!r1.view.pool.has(ringDeltaDigestHex(preInviteMeta)), 'the stranger delta sits in the pool');
+  assert.ok(r1.view.dropped.some((d) => d.digest === ringDeltaDigestHex(preInviteMeta)), 'the not-held report is missing');
+  // Round-7: introduction is causal. A change Eve signed BEFORE the invite never becomes valid
+  // later; she must say it again over history that includes the introduction.
   const xe = issue(ALICE, [g, xb, ab], { op: 'invite', subject_fp: EVE });
   v = reduceAll(r1.view, [xe], ports(DAVE, admitted));
   assert.ok(v.effect.members.has(EVE), 'the invite did not introduce eve');
-  const r2 = reduceRingDelta(v, strangerMeta, ports(DAVE, admitted));
-  assert.ok(r2.view.pool.has(ringDeltaDigestHex(strangerMeta)), 'redelivery after introduction is still refused');
+  const r2 = reduceRingDelta(v, preInviteMeta, ports(DAVE, admitted));
+  assert.ok(!r2.view.pool.has(ringDeltaDigestHex(preInviteMeta)), 'the pre-invite change became holdable after the invite');
+  const postInviteMeta = issue(EVE, [g, xb, ab, xe], { op: 'meta' });
+  const r3 = reduceRingDelta(r2.view, postInviteMeta, ports(DAVE, admitted));
+  assert.ok(r3.view.pool.has(ringDeltaDigestHex(postInviteMeta)), 'the post-invite change was not held');
 });
 
 test('a thousand made-up ids from invites-without-effect are never held', () => {
@@ -763,27 +810,30 @@ test('round-4 my-list subtraction: a blocked person is subtracted whoever invite
 test('round-4 cap attribution: an adopted over-cap parent consumes the namer’s future share', () => {
   const g = issue(ALICE, [], { op: 'join_ack' });
   let v = reduceAll(emptyRingView(RING), [g], ports(DAVE, EVERYONE));
-  const fill = (by: string, n: number, tag: number) => {
+  const fill = (by: string, n: number, tag: number, parent: RingDeltaV1) => {
     for (let i = 0; i < n; i++) {
       const d = buildRingDelta(
         { v: 1, ring_id_local: RING, op: 'meta', subject_fp: by, issuer_fp: by, witness: { card_epoch: tag + i, edge: 'mutual' } },
-        [g],
+        [parent],
         sign(by),
       );
       v.pool.set(ringDeltaDigestHex(d), d);
     }
   };
-  // Genesis already costs Alice one. Fill her to cap-2 and Carol to cap; after Carol's deferred
-  // parent plus Alice's naming child, Alice is exactly full.
-  fill(ALICE, VALID_CAP_PER_ISSUER - 3, 1000);
-  fill(CAROL, VALID_CAP_PER_ISSUER, 3000);
+  // Genesis plus Carol's invite already cost Alice two. Fill her to cap-2 and Carol to cap;
+  // after Carol's deferred parent plus Alice's naming child, Alice is exactly full. Carol's
+  // changes parent the invite because round-7 introduction is causal, not retroactive.
+  const xc = issue(ALICE, [g], { op: 'invite', subject_fp: CAROL });
+  v = reduceAll(v, [xc], ports(DAVE, EVERYONE));
+  fill(ALICE, VALID_CAP_PER_ISSUER - 4, 1000, g);
+  fill(CAROL, VALID_CAP_PER_ISSUER, 3000, xc);
   v = promoteEvidence(v, ports(DAVE, EVERYONE));
   assert.equal(v.cost_shares.get(ALICE), VALID_CAP_PER_ISSUER - 2);
   assert.equal(v.cost_shares.get(CAROL), VALID_CAP_PER_ISSUER);
 
   const noisy = buildRingDelta(
     { v: 1, ring_id_local: RING, op: 'meta', subject_fp: CAROL, issuer_fp: CAROL, witness: { card_epoch: 5999, edge: 'mutual' } },
-    [g],
+    [xc],
     sign(CAROL),
   );
   const deferred = reduceRingDelta(v, noisy, ports(DAVE, EVERYONE));
