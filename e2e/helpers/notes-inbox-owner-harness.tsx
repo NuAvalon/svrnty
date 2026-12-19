@@ -25,7 +25,7 @@ const octl = {
   sWrites: [] as { iso: string; store: string | null }[],
   readNotices(owner: string) {
     this.calls.notice.push(owner);
-    const value = () => ({ pending: DAY[owner] ? [{ issuedAt: DAY[owner] }] : [], expired: 0, seen: { owner, failed: new Map<string, number>(), expired: 0 } });
+    const value = () => ({ pending: DAY[owner] ? [{ issuedAt: DAY[owner] }] : [], expired: 0, expiredSpent: 0, seen: { owner, failed: new Map<string, number>(), spent: new Set<string>(), expired: 0, spentExpired: 0 } });
     if (!this.holdNotice.has(owner)) return Promise.resolve(value());
     return new Promise((res, rej) => this.held.push({ kind: 'notice', owner, release: () => res(value()), fail: () => rej(new Error('store locked mid-read')) }));
   },

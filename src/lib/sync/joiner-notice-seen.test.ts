@@ -4,6 +4,7 @@
 //   S1 a NEW failed reply on a link whose line was shown, arriving after the read and before the click: the next read brings the line back (the again form), not silence.
 //   S2 a link that was NOT pending when the screen was read, and becomes pending before the click: its line shows afterwards.
 //   S3 a notice that expires after the read and before the click: the expired line shows with a count of one, not zero.
+//   S8 (below) the expired-unseen SPENT count follows what was seen too, like S3 does for the failed class.
 //   S3b (S7 below) a SPENT notice is dismissed by what was seen too: the one on the screen is cleared, one that landed after the read stays pending, and more spent replies never bring a dismissed one back.
 //   S4 controls: nothing arrives between read and click -> everything shown is dismissed, the expired count shown is cleared; a token from another owner, or no token, changes nothing.
 // Run: npx tsx --test src/lib/sync/joiner-notice-seen.test.ts
@@ -12,8 +13,8 @@ import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
-import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordJoinerReplays, readJoinerNotices, dismissJoinerNotices, loadIssuedCodeMap, countExpiredJoinerNotices, listPendingJoinerNotices } from '@/lib/identity/client-store';
-import { composeJoinerReplyNotices, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice, spentNoticeLinkOpen } from '@/components/notes/joiner-reply-notice';
+import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordJoinerReplays, readJoinerNotices, dismissJoinerNotices, loadIssuedCodeMap, countExpiredJoinerNotices, countExpiredSpentNotices, listPendingJoinerNotices } from '@/lib/identity/client-store';
+import { composeJoinerReplyNotices, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice, expiredSpentNotice, spentNoticeLinkOpen } from '@/components/notes/joiner-reply-notice';
 
 let alice: HybridRecipient;
 const PASS = 'session-pass-seen';
@@ -41,7 +42,7 @@ const owner = () => alice.fingerprint;
 const failed = (code: string, n = 1) => recordJoinerReplays(owner(), { [code]: { failed: n } });
 const issue = (code: string) => recordIssuedGrowCode(owner(), code, 3, 'remote');
 /** What the screen would show for a fresh read (dates pinned so the words compare). */
-const shown = async () => { const r = await readJoinerNotices(owner()); return composeJoinerReplyNotices(r.pending, r.expired, DAY); };
+const shown = async () => { const r = await readJoinerNotices(owner()); return composeJoinerReplyNotices(r.pending, r.expired, DAY, Date.now(), r.expiredSpent); };
 
 test('S0 control: a read returns the same pending links and expired count as the two plain readers, and a token that names no link, no fingerprint and no code text in anything the screen can render', async () => {
   await resetWorld();
@@ -210,4 +211,25 @@ test('S7 a SPENT notice is dismissed by what was seen too: the one on the screen
   assert.deepEqual(await shown(), [SPENT], 'more spent replies on the dismissed link do not bring it back: only the one still pending shows');
   await dismissJoinerNotices(owner(), (await readJoinerNotices(owner())).seen);
   assert.deepEqual(await shown(), [], 'dismiss what is now on the screen: silent');
+});
+
+test('S8 the expired-unseen SPENT count follows what was seen too: the count the screen showed comes off, a spent notice that expires after the read stays counted and shows next', async () => {
+  await resetWorld();
+  await issue('SEEuxx');
+  await recordJoinerReplays(owner(), { SEEuxx: { spent: 1 } }); // a pending spent notice; past its ceiling at day 7 + 30
+  await atOffset(10, async () => { await issue('SEEvxx'); await recordJoinerReplays(owner(), { SEEvxx: { spent: 1 } }); }); // issued on day 10; past its ceiling at day 47
+  const r1 = await atOffset(40, async () => {
+    const r = await readJoinerNotices(owner()); // the read the screen showed, on day 40
+    assert.equal(r.expiredSpent, 1, 'the first spent notice is already gone at day 40');
+    assert.equal(r.expired, 0, 'and it is not counted as a failed-check notice');
+    assert.equal(r.pending.filter((p) => p.kind === 'spent').length, 1, 'the second is still a pending link');
+    return r;
+  });
+  await atOffset(50, async () => {
+    // between the read and the click, the second notice passes its ceiling too
+    assert.equal(await dismissJoinerNotices(owner(), r1.seen), 0, 'the shown link is gone by now: nothing left to dismiss');
+    assert.equal(await countExpiredSpentNotices(owner()), 1, 'ONE spent notice expired unseen since the read: it is still counted (the one the screen showed is cleared)');
+    const r2 = await readJoinerNotices(owner());
+    assert.deepEqual(composeJoinerReplyNotices(r2.pending, r2.expired, DAY, Date.now(), r2.expiredSpent), [expiredSpentNotice(1)], 'and the line says so, in the spent class\'s own words');
+  });
 });

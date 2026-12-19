@@ -9,12 +9,12 @@ import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
-import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, listPendingJoinerNotices, dismissJoinerNotices, readJoinerNotices, countExpiredJoinerNotices, recordJoinerReplays, isNoticePending, isSpentNoticePending, pruneIssuedCodes, ISSUED_NOTICE_KEEP_MS, type IssuedCodeMap } from '@/lib/identity/client-store';
+import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, listPendingJoinerNotices, dismissJoinerNotices, readJoinerNotices, countExpiredJoinerNotices, countExpiredSpentNotices, recordJoinerReplays, isNoticePending, isSpentNoticePending, pruneIssuedCodes, ISSUED_NOTICE_KEEP_MS, type IssuedCodeMap } from '@/lib/identity/client-store';
 import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 import { pollLiveBookOnce } from './live-book-poll';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
-import { composeJoinerReplyNotices, expiryTense, formatNoticeDay, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, joinerNoticeForManyLinks, expiredNoticeSentence, expiredOnlyNotice, spentNoticeLinkOpen, spentNoticeLinkPast } from '@/components/notes/joiner-reply-notice';
+import { composeJoinerReplyNotices, expiryTense, formatNoticeDay, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, joinerNoticeForManyLinks, expiredNoticeSentence, expiredOnlyNotice, spentNoticeLinkOpen, spentNoticeLinkPast, expiredSpentNotice } from '@/components/notes/joiner-reply-notice';
 
 let alice: HybridRecipient;
 let bob: HybridRecipient;
@@ -75,7 +75,7 @@ const rowOf = async (code: string) => (await loadIssuedCodeMap())[alice.fingerpr
 const DAY = () => 'Dec 1';
 const ONE = joinerNoticeForOneLink('Dec 1', 'expires'); // the links in the store tests are fresh: their expiry is ahead
 const AGAIN = joinerNoticeForOneLinkAgain('Dec 1', 'expires');
-const lines = async () => composeJoinerReplyNotices(await listPendingJoinerNotices(alice.fingerprint), await countExpiredJoinerNotices(alice.fingerprint), DAY);
+const lines = async () => composeJoinerReplyNotices(await listPendingJoinerNotices(alice.fingerprint), await countExpiredJoinerNotices(alice.fingerprint), DAY, Date.now(), await countExpiredSpentNotices(alice.fingerprint));
 const pendingCount = async (fp: string) => (await listPendingJoinerNotices(fp)).length;
 /** The user's click on a screen that was read just before it: nothing lands in between (the tests for what does are in joiner-notice-seen.test.ts). */
 const dismissAll = async (fp: string) => dismissJoinerNotices(fp, (await readJoinerNotices(fp)).seen);
@@ -511,7 +511,7 @@ test('SP3 a correct reply read after an UNUSED link expired, within the extra 7 
   assert.equal(await getGateArrival(alice.fingerprint, bob.fingerprint), null, 'nobody lands at the Gate');
 });
 
-test('SP4 a pending spent notice is kept to the ceiling and then dropped WITHOUT being counted (no "expired unseen" sentence exists for this class)', async () => {
+test('SP4 a pending spent notice is kept to the ceiling; past it the owner is told ONCE that it expired unseen, in the spent class\'s own words, and after a dismissal it is silent for good', async () => {
   await resetWorld();
   await fullLink('SPNexx');
   await poll(relay('v-1', await replyFromBob('SPNexx')).fetchImpl);
@@ -519,11 +519,43 @@ test('SP4 a pending spent notice is kept to the ceiling and then dropped WITHOUT
     await touch('SPNfxx');
     assert.equal((await rowOf('SPNexx'))?.noticedSpent, true, 'still there 15 days on');
     assert.equal((await listPendingJoinerNotices(alice.fingerprint)).filter((p) => p.kind === 'spent').length, 1, 'and still pending');
+    assert.equal(await countExpiredSpentNotices(alice.fingerprint), 0, 'nothing has expired unseen yet');
   });
-  await atOffset(31, async () => {
+  await atOffset(40, async () => { // the window is 7 days and the ceiling 30 days past it: day 37
+    assert.equal(await countExpiredSpentNotices(alice.fingerprint), 1, 'past the ceiling the notice counts as expired unseen even before any write has dropped the row');
+    assert.deepEqual(await lines(), [expiredSpentNotice(1)], 'and the owner is told, in the spent class\'s own words');
     await touch('SPNgxx');
-    assert.equal(await rowOf('SPNexx'), undefined, 'gone at the ceiling');
-    assert.equal((await listPendingJoinerNotices(alice.fingerprint)).length, 0);
-    assert.equal(await countExpiredJoinerNotices(alice.fingerprint), 0, 'dropped silently: not counted as an expired notice');
+    assert.equal(await rowOf('SPNexx'), undefined, 'the row is gone at the ceiling');
+    assert.equal((await listPendingJoinerNotices(alice.fingerprint)).length, 0, 'no link is pending');
+    assert.equal(await countExpiredSpentNotices(alice.fingerprint), 1, 'the write that dropped the row kept the count: still one');
+    assert.deepEqual(await lines(), [expiredSpentNotice(1)], 'and the same single line');
+    assert.equal(await countExpiredJoinerNotices(alice.fingerprint), 0, 'the failed-check count is untouched: this class never feeds it');
+    assert.equal(await dismissAll(alice.fingerprint), 0, 'no link to dismiss, but the count the screen showed comes off');
+    assert.equal(await countExpiredSpentNotices(alice.fingerprint), 0);
+    assert.deepEqual(await lines(), [], 'told once: silent after the dismissal');
   });
+});
+
+test('SP5 the expired-unseen line of the spent class: the two sentences by value, one and many, no link, no day, no number for one; never folded into the failed-check sentence; placed after the lines it follows', () => {
+  const ONE_LINE = 'A notice about a reply to one of your earlier links expired before you saw it. If you were expecting someone, send them a new link.';
+  const MANY_LINE = (n: number) => `${n} notices about replies to your earlier links expired before you saw them. If you were expecting someone, send them a new link.`;
+  assert.equal(expiredSpentNotice(1), ONE_LINE);
+  assert.equal(expiredSpentNotice(2), MANY_LINE(2));
+  assert.equal(expiredSpentNotice(40), MANY_LINE(40));
+  assert.deepEqual(composeJoinerReplyNotices([], 0, DAY, NOW, 1), [ONE_LINE], 'by itself');
+  assert.deepEqual(composeJoinerReplyNotices([], 0, DAY, NOW, 3), [MANY_LINE(3)]);
+  assert.deepEqual(composeJoinerReplyNotices([SP(AHEAD)], 0, DAY, NOW, 1), [spentNoticeLinkOpen('Dec 1'), ONE_LINE], 'after the spent line');
+  assert.deepEqual(
+    composeJoinerReplyNotices([F(AHEAD), SP(PAST)], 2, DAY, NOW, 1),
+    [`${joinerNoticeForOneLink('Dec 1', 'expires')} ${expiredNoticeSentence(2)}`, spentNoticeLinkPast('Dec 1'), ONE_LINE],
+    'failed line first (with its own expired sentence, untouched), then the spent line, then the spent class\'s own expired line',
+  );
+  assert.deepEqual(composeJoinerReplyNotices([], 4, DAY, NOW, 1), [expiredOnlyNotice(4), ONE_LINE], 'the two expired classes stay two separate lines');
+  for (const bad of [0, -1, NaN, Infinity, 1.5, undefined as unknown as number, '2' as unknown as number]) assert.deepEqual(composeJoinerReplyNotices([], 0, DAY, NOW, bad), [], `a count that is not a positive whole number is ignored: ${String(bad)}`);
+  for (const text of [ONE_LINE, MANY_LINE(2)]) {
+    assert.ok(!/like this/.test(text), 'never the failed-check "like this" wording');
+    assert.ok(!/check with them another way/.test(text), 'never the failed-check advice');
+    assert.ok(!/Dec|Jan|\b7 days\b|too late|used up|link that/.test(text), 'no day, no window, no "too late", no single link named');
+  }
+  assert.ok(!/\d/.test(ONE_LINE), 'the single form carries no digit');
 });

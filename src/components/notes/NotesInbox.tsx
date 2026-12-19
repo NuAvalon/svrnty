@@ -40,7 +40,7 @@ import { peerIsAgent } from './ratchet-rows-view';
 import { getPollRefusedReport, subscribePollRefused, type PollRefusedReport } from '@/lib/notes/poll-status-events';
 import { pollRefusedNotice } from './poll-refused-notice';
 import { cantOpenNotices } from './cant-open-notice';
-import { composeJoinerReplyNotices } from './joiner-reply-notice';
+import { composeJoinerReplyNotices, formatNoticeDay } from './joiner-reply-notice';
 import { notesStoreOwner } from '@/lib/messaging/store';
 import { readIfStillOwner } from './read-if-still-owner';
 import { getCantOpenSDismissedAt, listDeadLetters, setCantOpenSDismissedAt } from '@/lib/messaging/dead-letter-store';
@@ -289,7 +289,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       const got = await readIfStillOwner(ownerFp, () => readJoinerNotices(ownerFp), notesStoreOwner);
       if (ownerNowRef.current !== ownerFp) return; // the identity on screen changed while this read was out: it is nobody's now
       joinerSeenRef.current = got ? got.seen : null; // what Dismiss will cover: exactly what this read puts on screen
-      setJoinerNotice(got ? composeJoinerReplyNotices(got.pending, got.expired) : []);
+      setJoinerNotice(got ? composeJoinerReplyNotices(got.pending, got.expired, formatNoticeDay, Date.now(), got.expiredSpent) : []);
     } catch {
       if (ownerNowRef.current !== ownerFp) return;
       joinerSeenRef.current = null;

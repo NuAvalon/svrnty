@@ -33,11 +33,18 @@ export const spentNoticeLinkOpen = (day: string): string => `Someone replied to 
 /** The spent class, the expiry passed: full or expired cannot be told apart, and the line says only what is true. */
 export const spentNoticeLinkPast = (day: string): string => `Someone replied to your link that expired ${day}, but when their reply was read, the link was used up or had expired, so they weren't added. ${SPENT_ADVICE}`;
 
+/** The spent class's own line when spent notices expired unseen: its own words (the failed-check sentence's advice would be wrong here), no link, no person, no day. */
+export const expiredSpentNotice = (n: number): string =>
+  n === 1
+    ? `A notice about a reply to one of your earlier links expired before you saw it. ${SPENT_ADVICE}`
+    : `${n} notices about replies to your earlier links expired before you saw them. ${SPENT_ADVICE}`;
+
 /**
  * `pending` = listPendingJoinerNotices, `expired` = countExpiredJoinerNotices, `now` = the time the notice is drawn (it decides the tense). An entry whose date is not a finite number is not shown (a stored row cannot produce one: the
- * window end is validated when the row is read), and an expired count that is not a positive whole number is ignored. The failed class comes first, as one line; then one line per spent link, soonest expiry first.
+ * window end is validated when the row is read), and an expired count that is not a positive whole number is ignored. The failed class comes first, as one line; then one line per spent link, soonest expiry first; then,
+ * when spent notices expired unseen (`expiredSpent` = countExpiredSpentNotices), their own line. It is never folded into the failed-check sentence: the two classes give different advice.
  */
-export function composeJoinerReplyNotices(pending: ReadonlyArray<PendingJoinerNotice>, expired: number = 0, formatDay: (ms: number) => string = formatNoticeDay, now: number = Date.now()): string[] {
+export function composeJoinerReplyNotices(pending: ReadonlyArray<PendingJoinerNotice>, expired: number = 0, formatDay: (ms: number) => string = formatNoticeDay, now: number = Date.now(), expiredSpent: number = 0): string[] {
   const shown = (Array.isArray(pending) ? pending : []).filter((p) => p && Number.isFinite(p.expiresAt));
   const failed = shown.filter((p) => p.kind === 'failed');
   const spent = shown.filter((p) => p.kind === 'spent');
@@ -55,5 +62,7 @@ export function composeJoinerReplyNotices(pending: ReadonlyArray<PendingJoinerNo
     lines.push(n > 0 ? `${head} ${expiredNoticeSentence(n)}` : head);
   }
   for (const p of spent) lines.push(p.expiresAt > now ? spentNoticeLinkOpen(formatDay(p.expiresAt)) : spentNoticeLinkPast(formatDay(p.expiresAt)));
+  const ns = Number.isSafeInteger(expiredSpent) && expiredSpent > 0 ? expiredSpent : 0;
+  if (ns > 0) lines.push(expiredSpentNotice(ns));
   return lines;
 }

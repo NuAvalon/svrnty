@@ -20,7 +20,7 @@ const block = (src: string): string => {
 test('J1 the loader reads ONLY through readJoinerNotices with the owner fingerprint, and builds its lines ONLY through the composer', () => {
   const src = inbox();
   assert.match(src, /readJoinerNotices\(ownerFp\)/);
-  assert.match(src, /composeJoinerReplyNotices\(got\.pending, got\.expired\)/);
+  assert.match(src, /composeJoinerReplyNotices\(got\.pending, got\.expired, formatNoticeDay, Date\.now\(\), got\.expiredSpent\)/);
   assert.doesNotMatch(src, /listPendingJoinerNotices|countExpiredJoinerNotices/, 'the two plain readers are not used: one read gives the lines AND the token for the dismissal');
   assert.match(src, /const ownerFp = identity\?\.identity\?\.fingerprint \?\? ''/, 'the owner is the identity the inbox was given, nothing else');
 });
@@ -66,7 +66,7 @@ test('J6 the screen never opens the token: it is handed from the read to the dis
 test('J7 the failed-check notice is read through the owner guard: a read that lands after the identity switched or the store locked is dropped, and shows nothing', () => {
   const src = inbox();
   assert.match(src, /readIfStillOwner\(ownerFp, \(\) => readJoinerNotices\(ownerFp\), notesStoreOwner\)/, 'one read, for this owner, dropped if the store is no longer open for them');
-  assert.match(src, /setJoinerNotice\(got \? composeJoinerReplyNotices\(got\.pending, got\.expired\) : \[\]\)/, 'a dropped read shows nothing');
+  assert.match(src, /setJoinerNotice\(got \? composeJoinerReplyNotices\(got\.pending, got\.expired, formatNoticeDay, Date\.now\(\), got\.expiredSpent\) : \[\]\)/, 'a dropped read shows nothing');
 });
 
 test('J8 the cant-open rows are read through the same guard, and a locked or switched inbox CLEARS them instead of leaving the old rows on screen (a gap in the cant-open loader since it was written)', () => {
