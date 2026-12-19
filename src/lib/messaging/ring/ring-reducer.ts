@@ -1049,7 +1049,10 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
   // even when the set did not.
   const sameValidSet = valid.size === view.valid_digests.size && [...valid].every((hex) => view.valid_digests.has(hex));
   const effect = !forceEffect && sameValidSet ? view.effect : computeEffect(validDeltas, ports, view.genesis_digest);
-  const payers = effect.ring_members.size > 0 ? effect.ring_members : !forceEffect && sameValidSet ? view.payers : payersBeforeMyAnswer(validDeltas, ports);
+  // Who pays changes only with a change that can make or end a membership. A new message can't: a change is valid only after all its parents, so a new message is never below a change that was valid
+  // already. The work is still done over the WHOLE valid set, because the paths between those changes run through messages.
+  const sameChain = [...view.valid_digests].every((hex) => valid.has(hex)) && [...valid].every((hex) => view.valid_digests.has(hex) || view.pool.get(hex)!.op === 'meta');
+  const payers = effect.ring_members.size > 0 ? effect.ring_members : sameChain ? view.payers : payersBeforeMyAnswer(validDeltas, ports);
   // S1: pin the genesis forever the first time the owner's introduction has effect — for the
   // creator, when they make it. After this nothing moves it; a different genesis is a different ring.
   let genesis_digest = view.genesis_digest;
