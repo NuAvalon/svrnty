@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
 import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, recordJoinerReplays, ISSUED_REPLAYS_CEILING } from '@/lib/identity/client-store';
-import { pollLiveBookOnce } from './live-book-poll';
+import { pollLiveBookOnce, buildConsumeDeps } from './live-book-poll';
 import { dismissGateArrival } from '@/lib/trust/grow-gate';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
@@ -272,4 +272,29 @@ test('P11 a SAVE that fails once: the replies of that chunk are NOT acked and st
   await poll(r.fetchImpl);
   assert.equal((await rowOf('SVFaxx'))?.replaySpent, 1, 'the next poll counts it once');
   assert.deepEqual(r.acks[0], ['sv-1'], 'and acks it');
+});
+
+test('P12 a pass CUT OFF between the check of a reply and its ack counts NOTHING and acks nothing (the reply stays on the relay); the next pass counts it once', async () => {
+  await resetWorld();
+  await recordIssuedGrowCode(alice.fingerprint, 'CUTaxx', 1, 'remote');
+  await recordAcceptedJoiner(alice.fingerprint, 'CUTaxx', 'cd'.repeat(32)); // the link is full: a signed reply is a spent one
+  const r = relay('cut-1', await replyFromBob('CUTaxx'));
+  const cutOff = (async (id: unknown, o: { fetchImpl?: typeof fetch }) => {
+    const d = await buildConsumeDeps(id, o);
+    if (d?.joiner) {
+      const real = d.joiner.verify;
+      d.joiner.verify = async (blob: string) => {
+        const out = await real(blob);
+        d.owner.cycle?.drop(); // the identity is locked right after the check, before the ack
+        return out;
+      };
+    }
+    return d;
+  }) as typeof buildConsumeDeps;
+  await pollLiveBookOnce(identity(), { fetchImpl: r.fetchImpl, buildDeps: cutOff });
+  assert.equal((await rowOf('CUTaxx'))?.replaySpent, undefined, 'the cut-off pass counted nothing');
+  assert.deepEqual(r.acks, [], 'and acked nothing: the reply is still on the relay');
+  await poll(r.fetchImpl);
+  assert.equal((await rowOf('CUTaxx'))?.replaySpent, 1, 'the next pass counts it once');
+  assert.deepEqual(r.acks[0], ['cut-1'], 'and acks it');
 });
