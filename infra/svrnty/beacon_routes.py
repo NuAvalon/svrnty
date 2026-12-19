@@ -153,6 +153,7 @@ def mount(app, data_dir, mode: str, client_ip: Callable[[Request], str], *, make
         app.add_api_route(f"{ROUTE_PREFIX}/{op}", _endpoint(centurion, op, client_ip), methods=["POST"], include_in_schema=False)
     app.add_api_route(HEALTH_PATH, _health(centurion, kind, db_path), methods=["GET"], include_in_schema=False)
     print(f"[beacon] mounted: vkey={kind}", flush=True)
+    threading.Thread(target=bc.forget_loop, args=(centurion,), name="beacon-forget", daemon=True).start()
     _start_retention(centurion)                         # last: only a beacon that fully mounted may ever delete anything
     return Mounted(centurion, kind)
 
