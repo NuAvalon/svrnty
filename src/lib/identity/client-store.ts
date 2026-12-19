@@ -13,7 +13,7 @@ import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
 import { KeyFileDoesNotMatch, KeyFileDeviceRowDoesNotMatch, RestoreFormatUnrecognized } from './restore-errors';
 import { restoreVaultContacts, type VaultContactsReport } from '../contacts/restore-report';
-import { keyRecordOpens, restoreDomainDecision, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
+import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
@@ -68,7 +68,7 @@ import {
   type MailboxKeypair,
 } from '../crypto/mailbox-keys';
 import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from '../crypto/mailbox-envelope';
-import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
+import { mailboxPublicOf, validateMailboxPublic, type DeviceMailboxPublic, type StoredMailbox } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
@@ -604,7 +604,8 @@ export interface ContactRecord {
   // The peer's PUBLIC device-mailbox block (fp + x25519/ml-kem pubkeys, hex). Stored ONLY from a card
   // whose signature VERIFIED (classifyImportedCard branch 4) — a seal-target is as MITM-sensitive as
   // pq_kem, so a no/invalid-signature card drops it (emit under-reveals). Read via peerDeviceMailbox().
-  device_mailbox?: DeviceMailboxPublic;
+  // A block from an app that took it from its sealed row carries `sealed: true`; one without is kept and never sealed to.
+  device_mailbox?: StoredMailbox;
   // ── #787 the contact's authority pin ────────────────────────────────────────────────────────────────────────────────
   // The 64-hex next_authority_commitment the contact's signed card carried at import. Stored ONLY from a card whose signature VERIFIED
   // (classifyImportedCard branch 4), and FIRST WRITE WINS: a later card with a different pin never replaces it (the import raises the loud
@@ -3514,6 +3515,8 @@ type HeldForm = 'encrypted' | 'legacy' | 'malformed';
 /** One record this device holds for an owner, and where the key that opens it comes from. */
 interface HeldRecord {
   kind: 'key' | 'contact' | 'sealed' | 'beacon';
+  /** This is the identity's own key row (the `keys` store), not one of the other key stores. */
+  identityKey?: boolean;
   /** 'record-salt': the key is derived with the salt written in the record itself. 'settings-salt': it is the session key (the device's `key_encryption_salt`). */
   keySource: 'record-salt' | 'settings-salt';
   /** For 'record-salt' records, that salt. */
@@ -3566,7 +3569,7 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
   for (const store of OWNER_KEY_STORES) {
     const record = await txGet<{ enc_version?: number; salt?: unknown; iv?: unknown; ciphertext?: unknown }>(store, fingerprint);
     if (!record) continue;
-    held.push({ kind: 'key', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key), attempt: (key) => tryOwnerRow(store, fingerprint, record, key) });
+    held.push({ kind: 'key', identityKey: store === 'keys', keySource: 'record-salt', salt: typeof record.salt === 'string' ? record.salt : undefined, form: keyRecordForm(store, record as Record<string, unknown>), open: (key) => ownerRowOpens(store, fingerprint, record, key), attempt: (key) => tryOwnerRow(store, fingerprint, record, key) });
   }
   // Contacts and every owner-sealed settings record are under the session key (the settings salt), not under a record's own salt. Key rows under B beside a contact or a
   // sealed record (a blocklist, the receipts default, ...) under A is the two-passphrase state, and a restore that wrote more rows there would read as "stopped partway"
@@ -3648,7 +3651,7 @@ export async function snapshotOwnerRows(fingerprint: string): Promise<OwnerSnaps
 export async function sessionOpensOwner(fingerprint: string): Promise<boolean> {
   const sessionKey = _sessionKey;
   if (!sessionKey) return false;
-  return openEveryHeldRecord(fingerprint, async () => sessionKey);
+  return (await openHeldRecords(fingerprint, async () => sessionKey)).every;
 }
 
 /**
@@ -3658,36 +3661,52 @@ export async function sessionOpensOwner(fingerprint: string): Promise<boolean> {
  * old unencrypted form is under no passphrase, so it is skipped, not failed; a malformed encrypted record fails. At least one encrypted record must exist. Reads only.
  */
 export async function passphraseOpensEveryHeldKeyRecord(fingerprint: string, passphrase: string): Promise<boolean> {
-  const derived = new Map<string, CryptoKey>(); // records written in one session share a salt: derive once per salt
-  return openEveryHeldRecord(fingerprint, async (salt) => {
+  return (await openHeldRecords(fingerprint, keyPerSalt(passphrase))).every;
+}
+
+/** A passphrase's key for a record's salt. Records written in one session share a salt: derive once per salt. */
+function keyPerSalt(passphrase: string): (salt: string) => Promise<CryptoKey> {
+  const derived = new Map<string, CryptoKey>();
+  return async (salt) => {
     let key = derived.get(salt);
     if (!key) { key = await deriveSessionKey(passphrase, fromBase64(salt)); derived.set(salt, key); }
     return key;
-  });
+  };
 }
 
-/** The ONE opening loop over the held set: `keyFor(salt)` is where the key comes from (a passphrase derivation, or the open session). false at the first record that does not open. */
-async function openEveryHeldRecord(fingerprint: string, keyFor: (salt: string) => Promise<CryptoKey>): Promise<boolean> {
+/** What one key opens of what the device holds for an owner. Both answers come from ONE read of the held set and one source of keys, so they describe the same moment. */
+interface HeldOpening {
+  /** Every encrypted record opens, and there is at least one. */
+  every: boolean;
+  /** The identity's own key row (the `keys` store) really decrypts. False when it is missing, in the old unencrypted form, or malformed. */
+  identityKey: boolean;
+}
+const OPENS_NOTHING: HeldOpening = { every: false, identityKey: false };
+
+/** The ONE opening loop over the held set: `keyFor(salt)` is where the key comes from (a passphrase derivation, or the open session). It stops at the first record that does not open; the identity's own key row is then judged by itself, not by its place in the order. */
+async function openHeldRecords(fingerprint: string, keyFor: (salt: string) => Promise<CryptoKey>): Promise<HeldOpening> {
   const held = await readHeldSet(fingerprint);
   let settingsSalt: string | undefined;
-  let opened = 0;
-  for (const rec of held) {
-    if (rec.form === 'legacy') continue;
-    if (rec.form === 'malformed') return false;
+  const opens = async (rec: HeldRecord): Promise<boolean> => {
+    if (rec.form !== 'encrypted') return false;
     let salt = rec.salt;
     if (rec.keySource === 'settings-salt') {
       if (settingsSalt === undefined) settingsSalt = (await txGet<{ key: string; value?: string }>('settings', 'key_encryption_salt'))?.value ?? '';
       salt = settingsSalt;
     }
     if (!salt) return false;
-    try {
-      if (!(await rec.open(await keyFor(salt)))) return false;
-    } catch {
-      return false;
+    try { return await rec.open(await keyFor(salt)); } catch { return false; }
+  };
+  let opened = 0;
+  for (const rec of held) {
+    if (rec.form === 'legacy') continue;
+    if (!(await opens(rec))) {
+      const own = held.find((r) => r.identityKey === true);
+      return { every: false, identityKey: own !== undefined && own !== rec && (await opens(own)) };
     }
     opened++;
   }
-  return opened > 0;
+  return { every: opened > 0, identityKey: opened > 0 && held.some((r) => r.identityKey === true && r.form === 'encrypted') };
 }
 
 /**
@@ -3697,14 +3716,12 @@ async function openEveryHeldRecord(fingerprint: string, keyFor: (salt: string) =
  */
 export async function assertRestoreKeepsOwnerDomain(fingerprint: string, passphrase: string, use: RestoreKeyUse): Promise<void> {
   const held = await deviceHoldsOwner(fingerprint);
-  const unlocked = isSessionUnlocked();
-  const decision = restoreDomainDecision(use, {
-    held,
-    unlocked,
-    sessionOpens: held && unlocked ? await sessionOpensOwner(fingerprint) : false,
-    passphraseOpens: held && passphrase ? await passphraseOpensEveryHeldKeyRecord(fingerprint, passphrase) : false,
-  });
-  if (decision === 'refuse') throw new RestoreDomainRefused(use);
+  const sessionKey = _sessionKey;
+  const unlocked = sessionKey !== null;
+  const bySession = held && sessionKey ? await openHeldRecords(fingerprint, async () => sessionKey) : OPENS_NOTHING;
+  const byPassphrase = held && passphrase ? await openHeldRecords(fingerprint, keyPerSalt(passphrase)) : OPENS_NOTHING;
+  const decision = restoreDomainDecision(use, { held, unlocked, sessionOpens: bySession.every, passphraseOpens: byPassphrase.every });
+  if (decision === 'refuse') throw new RestoreDomainRefused(use, restoreDomainPartial(use, unlocked, { session: bySession.identityKey, passphrase: byPassphrase.identityKey }));
 }
 
 // ── PQ key operations ────────────────────────────────────────────
@@ -3917,8 +3934,8 @@ async function ensureDeviceMailboxesOnUnlock(): Promise<void> {
     try {
       const existing = await loadDeviceMailbox(fp); // null = absent; throw = present-but-unreadable
       if (existing) continue; // already has a readable mailbox — nothing to do
-      // Absent → lazy-init: generate, persist, and cache the public block on the identity wrapper so
-      // the card builder (buildSignedIdentityCard) can carry it without reaching into this store.
+      // Absent → lazy-init: generate, persist, and cache the public block on the identity wrapper.
+      // The card takes its block from the sealed row, never from that copy (own-card.ts).
       const pub = await initDeviceMailboxAtGenesis(fp);
       try {
         const data = await loadIdentity(fp);
@@ -4929,6 +4946,9 @@ export function contactFromPlaintextBackup(
   delete next.grow_mint_channel;
   // A file never says which signed card a beacon key came from: the signer is written only by the intake of a verified card (a key kept from a file stays signerless).
   delete next.beacon_key_signer;
+  // Nor does it say that a mailbox block came from a signed card: a block that matches itself is kept WITHOUT the mark. So nothing is ever sealed to it, and the person's own marked card takes its place.
+  const block = validateMailboxPublic(next.device_mailbox);
+  if (block) next.device_mailbox = block; else delete next.device_mailbox;
   // An untrusted file may only TIGHTEN the delivery-receipt choice for a contact; 'on' (or anything else) is dropped.
   const dr = restrictOnly(next.delivery_receipts);
   if (dr) next.delivery_receipts = dr; else delete next.delivery_receipts;

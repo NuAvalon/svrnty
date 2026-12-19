@@ -71,7 +71,7 @@ test('C1 a card built WITHOUT a beacon key has no beacon fields at all (byte-pre
 });
 
 test('C2 a card built WITH a beacon key carries both fields, verifies, and a receiver stores the key and the generation', async () => {
-  const c = await buildSignedIdentityCard(wrapper(alice), alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: G(1) });
+  const c = await buildSignedIdentityCard(wrapper(alice), alice.privateKey, alice.passphrase, { beacon: { publicKey: KEY_A, keyGeneration: G(1) } });
   assert.equal(c.identity.beacon_public_key, KEY_A);
   assert.equal(c.identity.beacon_key_generation, G(1));
   assert.equal(await verifySignedIdentityCard(c), true);
@@ -161,9 +161,9 @@ test('C9 ANTI-ROLLBACK: a lower generation than the highest seen is refused; the
 
 test('C10 the SENDER refuses to sign a bad key or a bad generation (a self-inconsistent card is uninstantiable)', async () => {
   const w = wrapper(alice);
-  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: 'AAAA', keyGeneration: G(1) }), /beacon/i);
-  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: 0 }), /beacon/i);
-  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: 1.5 }), /beacon/i);
+  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, { beacon: { publicKey: 'AAAA', keyGeneration: G(1) } }), /beacon/i);
+  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, { beacon: { publicKey: KEY_A, keyGeneration: 0 } }), /beacon/i);
+  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, { beacon: { publicKey: KEY_A, keyGeneration: 1.5 } }), /beacon/i);
 });
 
 test('C11 a card from an OLDER client (no beacon fields, any pq state) is untouched by this change: same dispositions as before', async () => {
@@ -202,8 +202,8 @@ test('C12 D3 bounds: below the build floor is dropped as past, beyond now + 1 da
   const ahead = await classifyImportedCard(await signed({ beacon_public_key: KEY_A, beacon_key_generation: now + FUTURE_SLACK_SECONDS + 100 }), { nowSeconds: now + 7 * 86400 });
   assert.ok(ahead.beaconKey);
   const w = wrapper(alice);
-  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: GENERATION_FLOOR - 1 }), /past/);
-  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, undefined, { publicKey: KEY_A, keyGeneration: now + FUTURE_SLACK_SECONDS + 100 }), /future/);
+  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, { beacon: { publicKey: KEY_A, keyGeneration: GENERATION_FLOOR - 1 } }), /past/);
+  await assert.rejects(() => buildSignedIdentityCard(w, alice.privateKey, alice.passphrase, { beacon: { publicKey: KEY_A, keyGeneration: now + FUTURE_SLACK_SECONDS + 100 } }), /future/);
 });
 
 // ---------- G2: the signer of a beacon key ----------

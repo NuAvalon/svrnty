@@ -99,7 +99,7 @@ function mkContact(peer: Id, extra: Partial<ContactRecord> = {}): ContactRecord 
     name: 'peer',
     email: '',
     public_key: '',
-    device_mailbox: peer.mailboxPublic,
+    device_mailbox: { ...peer.mailboxPublic, sealed: true as const }, // a marked block: an unmarked one is never sealed to
     trust_level: 'trusted',
     added_at: '2026-10-05',
     ...extra,

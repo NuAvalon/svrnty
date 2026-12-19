@@ -108,7 +108,7 @@ const fnOf = (head: string) => {
   return codeOnlyText(store.slice(a, Math.min(...ends)));
 };
 const heldSetBody = fnOf('async function readHeldSet(');
-const openLoopBody = fnOf('async function openEveryHeldRecord(');
+const openLoopBody = fnOf('async function openHeldRecords(');
 
 test('S5 the held set has EVERY row of both beacon collections, mapped with the ports\' own AAD; a row that cannot be mapped or parsed is malformed, and a malformed record refuses', () => {
   assert.match(heldSetBody, /for \(const prefix of beaconRowPrefixes\(fingerprint\)\) \{/, 'both collections are enumerated');
@@ -117,8 +117,8 @@ test('S5 the held set has EVERY row of both beacon collections, mapped with the 
   assert.match(heldSetBody, /const form: HeldForm = aad === null \? 'malformed' : sealedPayloadForm\(payload\);/, 'an unmappable row is malformed, and so is one whose payload is not in the current shape');
   assert.match(heldSetBody, /kind: 'beacon', keySource: 'settings-salt', form, open:/, 'a beacon row has no legacy form: it is encrypted or malformed, never skipped');
   assert.match(heldSetBody, /decryptContactRecord\(k, aad!, fingerprint,/, 'each row is opened with its own AAD');
-  assert.match(openLoopBody, /if \(rec\.form === 'malformed'\) return false;/, 'a malformed record refuses the restore');
-  assert.match(openLoopBody, /if \(!\(await rec\.open\(await keyFor\(salt\)\)\)\) return false;/, 'EVERY member is opened (not one per collection)');
+  assert.match(openLoopBody, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy'\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'a malformed record refuses the restore');
+  assert.match(openLoopBody, /for \(const rec of held\) \{[\s\S]*?if \(!\(await opens\(rec\)\)\) \{/, 'EVERY member is opened (not one per collection)');
 });
 
 test('S6 the beacon row AAD has ONE definition, in beacon-ports.ts: client-store builds none of its own', () => {
@@ -142,15 +142,15 @@ test('S7 deviceHoldsOwner is "the held set has a member that is not legacy", the
 });
 
 test('S9 the passphrase check and the open session iterate the SAME held set, so the three questions cannot disagree about what counts', () => {
-  assert.match(fnBody('export async function passphraseOpensEveryHeldKeyRecord'), /return openEveryHeldRecord\(fingerprint, async \(salt\) => \{/, 'the passphrase check');
-  assert.match(fnBody('export async function sessionOpensOwner'), /return openEveryHeldRecord\(fingerprint, async \(\) => sessionKey\);/, 'the open session');
+  assert.match(fnBody('export async function passphraseOpensEveryHeldKeyRecord'), /return \(await openHeldRecords\(fingerprint, keyPerSalt\(passphrase\)\)\)\.every;/, 'the passphrase check');
+  assert.match(fnBody('export async function sessionOpensOwner'), /return \(await openHeldRecords\(fingerprint, async \(\) => sessionKey\)\)\.every;/, 'the open session');
   assert.match(openLoopBody, /const held = await readHeldSet\(fingerprint\);/, 'both read the one held set');
   // Every reader of the held set is named: deviceHoldsOwner, the opening loop, and the legacy-device classifier, outcome check, mixed-unlock guard and passphrase check (deviceKeyState,
   // markVerifiedAndHealOwner, openMixedDevice, checkPassphraseFor), which read the SAME one definition rather than a list of their own.
   const heads = [...store.matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].map((m) => ({ name: m[1], at: m.index as number }));
   const fnAt = (pos: number) => heads.filter((h) => h.at <= pos).at(-1)?.name ?? '?';
   const readers = [...store.matchAll(/await readHeldSet\(fingerprint\)/g)].map((m) => fnAt(m.index as number)).sort();
-  assert.deepEqual(readers, ['checkPassphraseFor', 'deviceHoldsOwner', 'deviceKeyState', 'markVerifiedAndHealOwner', 'openEveryHeldRecord', 'openMixedDevice']);
+  assert.deepEqual(readers, ['checkPassphraseFor', 'deviceHoldsOwner', 'deviceKeyState', 'markVerifiedAndHealOwner', 'openHeldRecords', 'openMixedDevice']);
 });
 
 test('S8 the snapshot has one entry per beacon collection: the count and the digest of the key-sorted key + value rows', () => {
