@@ -326,12 +326,6 @@ function reqTo(path: string, init: { body?: string; stream?: ReadableStream<Uint
 const mint = async (init: Parameters<typeof reqTo>[1]) => (await import('../../../app/api/relay/route')).POST(reqTo('/api/relay', init));
 const ack = async (init: Parameters<typeof reqTo>[1]) => (await import('../../../app/api/relay/ack/route')).POST(reqTo('/api/relay/ack', init));
 const claim = async (init: Parameters<typeof reqTo>[1]) => (await import('../../../app/api/relay/claim/route')).POST(reqTo('/api/relay/claim', init));
-/** A successful mint arms a 7-day timer; this keeps the test process from waiting on it. */
-async function withoutTimers<T>(f: () => Promise<T>): Promise<T> {
-  const real = globalThis.setTimeout;
-  globalThis.setTimeout = (() => ({ unref() {}, ref() {} })) as unknown as typeof setTimeout;
-  try { return await f(); } finally { globalThis.setTimeout = real; }
-}
 
 test('mint: a chunked body over the cap is refused with its 413, and reading stops near the cap', async () => {
   const { stream, stats } = chunked(16 * 1024, OVER);
@@ -344,7 +338,7 @@ test('mint: a chunked body over the cap is refused with its 413, and reading sto
 test('mint: a chunked body under the cap still mints a code', async () => {
   const head = JSON.stringify({ encrypted: 'opaque' });
   const { stream } = chunked(head.length, head.length, head);
-  const res = await withoutTimers(() => mint({ stream }));
+  const res = await mint({ stream });
   assert.equal(res.status, 200);
   assert.match((await res.json()).code, /^[A-Za-z0-9]{6}$/);
 });
@@ -354,7 +348,7 @@ test('mint: a body of exactly the cap is accepted, one byte over is refused', as
   const at = JSON.stringify({ encrypted: 'x'.repeat(CAP - wrap) });
   assert.equal(at.length, CAP);
   const a = chunked(at.length, at.length, at);
-  assert.equal((await withoutTimers(() => mint({ stream: a.stream }))).status, 200);
+  assert.equal((await mint({ stream: a.stream })).status, 200);
   const over = at.slice(0, -2) + 'x"}';
   assert.equal(over.length, CAP + 1);
   const b = chunked(over.length, over.length, over);
@@ -363,7 +357,7 @@ test('mint: a body of exactly the cap is accepted, one byte over is refused', as
 
 test('mint: its per-address limit still runs before any of the body is read', async () => {
   const ip = freshIp();
-  for (let i = 0; i < 10; i++) await withoutTimers(() => mint({ body: JSON.stringify({ encrypted: 'x' }), ip }));
+  for (let i = 0; i < 10; i++) await mint({ body: JSON.stringify({ encrypted: 'x' }), ip });
   const { stream, stats } = chunked(16 * 1024, OVER);
   assert.equal((await mint({ stream, ip })).status, 429);
   assert.equal(stats.pulled, 0);

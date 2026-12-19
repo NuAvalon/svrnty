@@ -89,3 +89,28 @@ export function mailboxConfig(): MailboxConfig {
     globalDepositBytesPerWindow: intEnv('RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW', 0),
   };
 }
+
+/** Share links (grow-store.ts, grow-limits.ts): how many this relay holds, and how many one address may create. How long one lives is NOT a setting. */
+export interface GrowConfig {
+  /** Most links held at once, in the file and in memory each. Past it new ones are refused (429); none is removed. */
+  maxLinks: number;
+  /** Most bytes of encrypted cards in the file. Same refusal. */
+  maxBytes: number;
+  /** Most bytes in memory, for the links that are not kept. Same refusal. */
+  maxMemoryBytes: number;
+  /** Most live links of each kind one address may have created since this process started. */
+  maxLinksPerIp: number;
+  createRateMax: number;
+  createRateWindowMs: number;
+}
+
+export function growConfig(): GrowConfig {
+  return {
+    maxLinks: intEnv('GROW_MAX_LINKS', 20_000),
+    maxBytes: intEnv('GROW_MAX_BYTES', 512 * 1024 * 1024),
+    maxMemoryBytes: intEnv('GROW_MAX_MEMORY_BYTES', 64 * 1024 * 1024),
+    maxLinksPerIp: intEnv('GROW_MAX_LINKS_PER_IP', 50),
+    createRateMax: intEnv('GROW_CREATE_RATE_MAX', 10),
+    createRateWindowMs: intEnv('GROW_CREATE_RATE_WINDOW_MS', 60_000),
+  };
+}

@@ -78,7 +78,7 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
       const fp = identity.identity.fingerprint;
       const signed = await buildOwnCard(identity);
       if (!signed) throw new ContactInputError('invite-no-key');
-      const result = await createRelay(JSON.stringify(signed));
+      const result = await createRelay(JSON.stringify(signed), { keep: true });
       const ch = channelRef.current;
       const cap = ch === 'in_person' ? 1 : usesRef.current;
       setRelay({ url: result.url, code: result.code });
