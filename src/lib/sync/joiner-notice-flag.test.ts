@@ -16,7 +16,7 @@ import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
 import { addContact } from '@/lib/identity/client-store';
 import { removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
-import { composeJoinerReplyNotices, expiryTense, formatNoticeDay, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, joinerNoticeForManyLinks, expiredNoticeSentence, expiredOnlyNotice, spentNoticeLinkOpen, spentNoticeLinkPast, expiredSpentNotice } from '@/components/notes/joiner-reply-notice';
+import { composeJoinerReplyNotices, expiryTense, formatNoticeDay, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, joinerNoticeForManyLinks, expiredNoticeSentence, expiredOnlyNotice, spentNoticeLinkOpen, spentNoticeLinkPast, expiredSpentNotice, spentNoticeLinksOpen, spentNoticeLinksPast } from '@/components/notes/joiner-reply-notice';
 
 let alice: HybridRecipient;
 let bob: HybridRecipient;
@@ -124,7 +124,7 @@ test('N0 the words are the agreed copy, exactly: every form is pinned by value; 
   // the spent class: ONE LINE PER LINK, after the failed line, in the order given (soonest expiry first, as the store lists them)
   assert.deepEqual(composeJoinerReplyNotices([SP(AHEAD)], 0, DAY, NOW), [spentNoticeLinkOpen('Dec 1')], 'a full link, expiry ahead');
   assert.deepEqual(composeJoinerReplyNotices([SP(PAST)], 0, DAY, NOW), [spentNoticeLinkPast('Dec 1')], 'an expired link');
-  assert.deepEqual(composeJoinerReplyNotices([SP(PAST), SP(AHEAD)], 0, DAY, NOW), [spentNoticeLinkPast('Dec 1'), spentNoticeLinkOpen('Dec 1')], 'two spent links: two lines, never merged into a count');
+  assert.deepEqual(composeJoinerReplyNotices([SP(PAST), SP(AHEAD)], 0, DAY, NOW), [spentNoticeLinkPast('Dec 1'), spentNoticeLinkOpen('Dec 1')], 'two spent links in DIFFERENT tenses: two lines (same day and tense would be one line, SP6)');
   assert.deepEqual(composeJoinerReplyNotices([F(AHEAD), SP(PAST), SP(AHEAD)], 2, DAY, NOW), [`${joinerNoticeForOneLink('Dec 1', 'expires')} ${expiredNoticeSentence(2)}`, spentNoticeLinkPast('Dec 1'), spentNoticeLinkOpen('Dec 1')], 'failed line first (with its expired sentence), then one line per spent link');
   assert.deepEqual(composeJoinerReplyNotices([SP(AHEAD)], 1, DAY, NOW), [expiredOnlyNotice(1), spentNoticeLinkOpen('Dec 1')], 'nothing failed pending, one expired: that line, then the spent line');
   for (const line of [joinerNoticeForOneLink('Dec 1', 'expires'), joinerNoticeForOneLinkAgain('Dec 1', 'expired'), joinerNoticeForManyLinks(3), expiredOnlyNotice(1), expiredOnlyNotice(4)]) assert.ok(line.endsWith(ADVICE_TEXT), 'every failed-class form ends with its advice (the expired sentence only ever follows it)');
@@ -603,3 +603,33 @@ for (const kind of ['spent', 'failed'] as const) {
     });
   });
 }
+
+test('SP6 two or more full links with the SAME expiry day and the SAME tense make ONE line in the several-form: the verb is plural, {n} counts links, one link keeps its own form, and the same day in the other tense stays a separate line', () => {
+  const SEND = 'If you were expecting someone, send them a new link.';
+  const label = (ms: number) => new Date(ms).toISOString().slice(5, 10); // a day label that tells days apart (the clock NOW is 12-01 at 12:00 UTC)
+  const A1 = AHEAD; // 12-06 12:00
+  const A2 = AHEAD + 3_600_000; // 12-06 13:00: the same day, still ahead
+  const P1 = PAST; // 11-30 12:00
+  const P2 = PAST + 3_600_000; // 11-30 13:00: the same day, passed
+  const compose = (pending: Parameters<typeof composeJoinerReplyNotices>[0]) => composeJoinerReplyNotices(pending, 0, label, NOW);
+  const OPEN2 = `2 of your links that expire 12-06 got replies, but they were already used up, so no one was added. ${SEND}`;
+  const PAST2 = `2 of your links that expired 11-30 got replies, but when the replies were read, those links were used up or had expired, so no one was added. ${SEND}`;
+  assert.equal(spentNoticeLinksOpen(2, '12-06'), OPEN2, 'the future form, by value');
+  assert.equal(spentNoticeLinksPast(2, '11-30'), PAST2, 'the past form, by value');
+  assert.deepEqual(compose([SP(A1), SP(A2)]), [OPEN2], 'two links, one future day: one line');
+  assert.deepEqual(compose([SP(P1), SP(P2)]), [PAST2], 'two links, one past day: one line');
+  assert.deepEqual(compose([SP(A1), SP(A2), SP(AHEAD + 7_200_000)]), [OPEN2.replace('2 of', '3 of')], 'three links: the number counts links');
+  assert.deepEqual(compose([SP(P1)]), [spentNoticeLinkPast('11-30')], 'one link keeps its own form');
+  assert.deepEqual(compose([SP(P1), SP(A1)]), [spentNoticeLinkPast('11-30'), spentNoticeLinkOpen('12-06')], 'two links on different days: two lines');
+  assert.deepEqual(compose([SP(P1), SP(P2), SP(A1), SP(A2)]), [PAST2, OPEN2], 'two groups: the earlier group first');
+  const SAME_DAY_PAST = Date.UTC(2026, 11, 1, 9); // 12-01 09:00, before NOW
+  const SAME_DAY_AHEAD = Date.UTC(2026, 11, 1, 18); // 12-01 18:00, after NOW
+  assert.deepEqual(compose([SP(SAME_DAY_PAST), SP(SAME_DAY_AHEAD)]), [spentNoticeLinkPast('12-01'), spentNoticeLinkOpen('12-01')], 'one calendar day, two tenses: two lines, never merged');
+  assert.deepEqual(compose([F(AHEAD), SP(P1), SP(P2), SP(A1)]), [`${joinerNoticeForOneLink('12-06', 'expires')}`, PAST2, spentNoticeLinkOpen('12-06')], 'the failed line first, then the groups');
+  for (const text of [OPEN2, PAST2]) {
+    assert.ok(!/like this|check with them another way/.test(text), 'never the failed-check wording or advice');
+    assert.ok(!/links that expires /.test(text), 'the verb is plural');
+    assert.ok(!/7 days|too late|\bone of\b/.test(text), 'no window, no "too late"');
+  }
+  assert.ok(/links that expire /.test(OPEN2) && !/links that expires /.test(OPEN2), 'future: "expire" (plural), not the singular "expires"');
+});

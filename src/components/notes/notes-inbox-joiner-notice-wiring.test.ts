@@ -104,7 +104,7 @@ test('J10 the cant-open Dismiss writes only into this identity\'s notes store, a
   assert.ok(part.indexOf('return;') < part.indexOf('setSDismissedAt('), 'and before the optimistic hide');
 });
 
-test('J11 the notice lines are keyed by their position, not by their text: two full links that expire on the same day give two identical lines, and a text key would repeat', () => {
+test('J11 the notice lines are keyed by their position, not by their text: they are plain text in a fixed order, and a text key could repeat the day the composer ever produced two equal lines', () => {
   const b = block(inbox());
   assert.match(b, /joinerNotice\.map\(\(line, i\) => \(\s*<p key=\{i\}/, 'keyed by position');
   assert.doesNotMatch(b, /key=\{line\}/, 'never by the text of the line');
