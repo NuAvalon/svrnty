@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { sealWithPassword } from '@/lib/crypto/password-envelope';
 import { MAX_FILE_CHARS, contactBookFile, ContactBookTooLarge } from './book-import';
+import { ownFileBook } from './own-file-export';
 import { SEALED_BOOK_MESSAGES, SealedBookRefused, looksSealed, openSealedBook, namesDifferentOwner, splitMissingKeys, splitUnbindable } from './sealed-book-import';
 
 const PW = 'contacts-export-pass-77';
@@ -137,12 +138,8 @@ test('B9 splitUnbindable: a canonical fingerprint with no post-quantum key can n
 });
 
 test('B10 the sealed export writes the post-quantum public keys beside the public key (without them no key-bound contact can be imported back)', () => {
-  const dlg = readFileSync(new URL('../../components/SecureImportExportDialogs.tsx', import.meta.url), 'utf8');
-  const a = dlg.indexOf('if (includePublicKeys && c.public_key) {');
-  assert.ok(a >= 0, 'the public-key block is found');
-  const block = dlg.slice(a, dlg.indexOf('return base;', a));
-  assert.match(block, /base\.public_key = c\.public_key;/);
-  assert.match(block, /if \(c\.pq_kem_public_key\) base\.pq_kem_public_key = c\.pq_kem_public_key;/);
-  assert.match(block, /if \(c\.pq_sig_public_key\) base\.pq_sig_public_key = c\.pq_sig_public_key;/);
+  const { json } = ownFileBook([{ name: 'Ann', fingerprint: 'b'.repeat(64), public_key: 'PUB', pq_kem_public_key: 'KEM', pq_sig_public_key: 'SIG' }], { owner: OWNER, exportedAt: '2026-11-15T00:00:00.000Z', includePublicKeys: true });
+  const [row] = contactBookFile(json).entries as Array<Record<string, unknown>>;
+  assert.deepEqual([row.public_key, row.pq_kem_public_key, row.pq_sig_public_key], ['PUB', 'KEM', 'SIG']);
   assert.match(handler, /splitUnbindable\(file\.entries\)/, 'the screen does not try rows that can never bind');
 });

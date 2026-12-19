@@ -86,7 +86,7 @@ async function importPlain(page: Page, text: string, names: string[]) {
 }
 
 /** The REAL sealed export: identity card menu -> unlock passphrase -> export password. Returns the file's text. */
-async function sealedExport(page: Page, opts: { includeKeys: boolean } = { includeKeys: true }): Promise<string> {
+async function sealedExport(page: Page, opts: { includeKeys: boolean } = { includeKeys: true }, look?: (finished: ReturnType<Page['getByRole']>) => Promise<void>): Promise<string> {
   await page.getByRole('tab', { name: 'Identity' }).click();
   await page.getByTestId('card-actions-toggle').click();
   await page.getByText('Export Contacts', { exact: true }).click();
@@ -104,6 +104,7 @@ async function sealedExport(page: Page, opts: { includeKeys: boolean } = { inclu
   const area = dialog.locator('textarea[readonly]');
   await expect(area).toBeVisible({ timeout: 120_000 });
   const text = await area.inputValue();
+  if (look) await look(dialog);
   await dialog.getByRole('button', { name: /^close$/i }).last().click();
   return text;
 }
@@ -312,5 +313,49 @@ test('9. REMOVING an imported, unverified contact sends nothing: no request of a
   expect(requests.filter((r) => !r.startsWith('GET ')), 'no write of any kind').toEqual([]);
   const routine = new Set(idle);
   expect([...new Set(requests)].filter((r) => /\/api\//.test(r) && !routine.has(r)), 'nothing to the relay or the satellite that the idle page does not already do').toEqual([]);
+  await b.context().close();
+});
+
+/** Block somebody the way a person does: their row, the card's menu, Block, confirm. */
+async function blockViaUI(page: Page, who: string) {
+  await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+  const row = page.locator('[data-testid="contact-row"]').filter({ hasText: who });
+  await row.first().click();
+  const card = page.locator('.contacts-book-pane [data-testid="contact-action-card"]');
+  await expect(card).toBeVisible();
+  const toggle = card.getByTestId('card-actions-toggle');
+  await toggle.scrollIntoViewIfNeeded();
+  await toggle.click({ timeout: 10_000 });
+  await card.getByTestId('card-actions-toggle-menu').getByRole('menuitem', { name: 'Block', exact: true }).click();
+  const confirm = page.getByTestId('trust-action-confirm');
+  await expect(confirm).toHaveAttribute('data-action-kind', 'block');
+  await confirm.getByTestId('trust-action-confirm-btn').click();
+  await expect(confirm).toHaveCount(0);
+  await expect(row).toHaveCount(0); // gone from the main book
+}
+
+test('10. somebody BLOCKED stays blocked through the sealed export: on another identity they come back in the blocked list, not in the book, and both dialogs say how many, without a name', async ({ browser }) => {
+  const [ann, bob] = [await makeContact('ann-837q'), await makeContact('bob-837q')];
+  const a = await freshIdentity(browser, 'Alice 837q');
+  await importPlain(a, book([ann, bob]), [ann.name, bob.name]);
+  await blockViaUI(a, bob.name);
+  let said: string[] = [];
+  const file = await sealedExport(a, { includeKeys: true }, async (finished) => { said = await finished.getByTestId('contacts-export-note').allTextContents(); });
+  await a.context().close();
+
+  const b = await freshIdentity(browser, 'Bea 837q');
+  const dialog = await importSealed(b, file, EXPORT_PW);
+  await expect(dialog.getByText(/1 contact came in blocked\./)).toBeVisible({ timeout: 60_000 });
+  await expect(dialog.getByText(bob.name)).toHaveCount(0);
+  await dialog.getByRole('button', { name: /^cancel$/i }).click();
+  await b.getByRole('tab', { name: 'Contacts', exact: true }).click();
+  const row = (who: string) => b.locator('[data-testid="contact-row"]').filter({ hasText: who });
+  await expect(row(ann.name)).toHaveCount(1);
+  await expect(row(bob.name), 'not an ordinary contact').toHaveCount(0);
+  await b.getByRole('button', { name: 'Book options' }).click();
+  await b.getByRole('menuitem', { name: /view blocked contacts/i }).click();
+  await expect(row(bob.name), 'in the blocked list').toHaveCount(1);
+  expect(Object.values(await storedTrust(b)), 'both are in the store, neither trusted').toEqual([UNTRUSTED, UNTRUSTED]);
+  expect(said).toEqual(['This file holds 2 contacts, 1 of them blocked. Anyone who opens it with its password can see every card in it, blocked ones too.']);
   await b.context().close();
 });

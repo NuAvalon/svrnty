@@ -30,7 +30,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/components/ContactManagement.tsx', 41], // +1, knowingly: the Trust item's gate hands the row's trusted flag (and the blocked flag) to trustItemShown; the flag only keeps "Remove trust" reachable for a row that says trusted; it grants nothing
   ['src/components/ImportContactsDialog.tsx', 15],
   ['src/components/RecoverySheet.tsx', 1],
-  ['src/components/SecureImportExportDialogs.tsx', 4],
+  ['src/components/SecureImportExportDialogs.tsx', 2],
   ['src/components/SignalSender.tsx', 2],
   ['src/components/SoverentityFrontend.tsx', 5],
   ['src/components/TrustMap.tsx', 12], // +2, knowingly: the same call on the Galaxy card (the edge's trusted flag, and the key of the flags object); it only keeps "Remove trust" reachable; it grants nothing

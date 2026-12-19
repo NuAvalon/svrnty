@@ -22,6 +22,7 @@ import {
   loadPQKeys,
 } from '@/lib/identity/client-store';
 import { contactsEncryptedExportFilename } from '@/components/export/contacts-export-name';
+import { ownFileBook, ownFileNote } from '@/lib/contacts/own-file-export';
 import { sealWithPassword, openWithPassword, LEGACY_PASSWORD_METHOD_NOTICE, MIN_EXPORT_PASSWORD_LENGTH } from '@/lib/crypto/password-envelope';
 import { ContactIoRefused, errorTag, exportFailureMessage, importFailureView, keyExportFailureMessage } from '@/lib/contacts/contact-io-errors';
 
@@ -49,6 +50,7 @@ export function SecureExportDialog({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [exportedData, setExportedData] = useState<string | null>(null);
+  const [fileNote, setFileNote] = useState<string | null>(null);
   const [exportComplete, setExportComplete] = useState(false);
 
   const handleExport = async () => {
@@ -57,35 +59,14 @@ export function SecureExportDialog({
     try {
       setLoading(true);
       setError(null);
+      setFileNote(null);
 
-      // Read contacts from IndexedDB
-      const contacts = await getAllContacts(identityFingerprint);
-
-      const exportPayload = contacts.map((c: any) => {
-        const base: any = {
-          id: c.id,
-          fingerprint: c.fingerprint,
-          name: c.name,
-          email: c.email,
-          trust_level: c.trust_level,
-          added_at: c.added_at,
-        };
-        if (includePublicKeys && c.public_key) {
-          base.public_key = c.public_key;
-          // A contact's fingerprint is bound to ALL its public keys, so a file without the post-quantum keys cannot be imported back (the store refuses every
-          // key-bound contact). They are public, and the plain contact-book export writes them too.
-          if (c.pq_kem_public_key) base.pq_kem_public_key = c.pq_kem_public_key;
-          if (c.pq_sig_public_key) base.pq_sig_public_key = c.pq_sig_public_key;
-        }
-        return base;
+      // What is written, and about whom, is decided in ONE place (own-file-export.ts); this dialog seals exactly the text it gets back.
+      const { json, counts } = ownFileBook(await getAllContacts(identityFingerprint), {
+        owner: identityFingerprint,
+        exportedAt: new Date().toISOString(),
+        includePublicKeys,
       });
-
-      const jsonStr = JSON.stringify({
-        version: '1.0',
-        exported_at: new Date().toISOString(),
-        owner_fingerprint: identityFingerprint,
-        contacts: exportPayload,
-      }, null, 2);
 
       let result: string;
       let method: string;
@@ -96,11 +77,12 @@ export function SecureExportDialog({
 
       // Encrypt with AES-256-GCM, the key derived from the password with Argon2id (the one derivation path, kdf.ts). Older exports used a weaker password
       // method; those files are still READ (openWithPassword) and never written.
-      const sealed = await sealWithPassword(new TextEncoder().encode(jsonStr), password);
+      const sealed = await sealWithPassword(new TextEncoder().encode(json), password);
       result = JSON.stringify({ encrypted: true, ...sealed });
       method = 'AES-256-GCM';
 
       setExportedData(result);
+      setFileNote(ownFileNote(counts));
       setExportComplete(true);
 
       if (onExportComplete) {
@@ -138,6 +120,7 @@ export function SecureExportDialog({
 
   const handleClose = () => {
     setExportedData(null);
+    setFileNote(null);
     setExportComplete(false);
     setPassword('');
     setIncludePublicKeys(true);
@@ -206,6 +189,11 @@ export function SecureExportDialog({
                 Your contacts have been exported with password protection.
               </AlertDescription>
             </Alert>
+            {fileNote && (
+              <Alert data-testid="contacts-export-note">
+                <AlertDescription>{fileNote}</AlertDescription>
+              </Alert>
+            )}
 
             <div className="space-y-2">
               <Label>Encrypted Data</Label>
