@@ -435,11 +435,11 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
     'txPut:identities@storeIdentity',                     // the identities store
     'txPut:settings@establishOrVerifyContactManifest',    // the contact-integrity flag
     'txPut:settings@flagKeyRecordRefused',                // the per-owner key flag, written as a key row is refused (the session may be locked then; a failure never stops the refusal)
-    'txPut:settings@initSessionKey',                      // the device salt, written before any key exists
     'txPut:settings@markDeliveryRestored',                // the delivery-restored flag
     'txPut:settings@saveGateMap',                         // the grow-gate arrivals counter
     'txPut:settings@saveIssuedCodeMap',                   // the issued grow codes
     'txPut:settings@setActiveFingerprint',                // the active-identity pointer
+    'txPutIfAbsent:settings@initSessionKey',              // the device salt, written before any key exists and only if there is none (two tabs)
   ], 'a { plain: true } write skips the epoch compare: a new one must be reviewed and added here on purpose');
   // sealLegacyDevice: the put-back of an unopenable seal writes the OLD PLAINTEXT key row (under no session key), so a lock or a switch that landed meanwhile must not
   // stop it; its compare is the row the commit wrote + no manifest.
