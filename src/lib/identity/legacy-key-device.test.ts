@@ -352,6 +352,8 @@ test('T7b a stray contact manifest (left by an older passphrase) does not make t
   const m = await getRaw<{ value: unknown }>('settings', `contact_manifest:${f}`);
   assert.ok(m && typeof m.value === 'string', 'a manifest exists right after the set step (the book is anchored now, not only at the next unlock)');
   assert.notEqual(m?.value, 'a-mac-from-some-older-passphrase', 'the stray manifest was replaced');
+  assert.equal((await store.getAllContacts(f)).length, 2, 'nobody is left out of a book that gets its first passphrase');
+  assert.equal(await store.hasUnprotectedContactRows(f), false, 'and no line says that records are not used');
   await unlock(PASS_NEW); // the unlock verifies the manifest of every verified owner
   assert.equal(await getRaw('settings', `contact_integrity:${f}`), undefined, 'no "corrupt" flag: the rebuilt manifest verifies under the new keys');
   store.lockSession();

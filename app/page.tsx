@@ -911,7 +911,7 @@ export default function Home() {
                   });
                   // TrustMap path: block -> DELETE the allowed_senders row, so a blocked peer cannot keep discovering the owner through a stale row.
                   // Unblock does NOT re-add: trust + open-vis must be re-granted explicitly. The consent is read back from the stored record.
-                  const afterBlock = await getContact(edge.id);
+                  const afterBlock = await getContact(edge.id, identity.identity.fingerprint);
                   void reconcileAllowedOnConsentChange({
                     ownerFp: identity.identity.fingerprint,
                     senderFp: edge.peer_fingerprint,

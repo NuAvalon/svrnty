@@ -2,7 +2,8 @@
 // Bundled by esbuild and injected into TWO pages of one browser context by e2e/contact-cas.spec.ts: the real contact store, plus the real
 // per-contact Web Lock (navigator.locks), so "a poll in another tab defers while a safety write holds the contact" runs on real browser
 // locks and a real shared IndexedDB.
-import { initSessionKey, updateContact, getContact, addContact } from '@/lib/identity/client-store';
+import { initSessionKey, updateContact, addContact } from '@/lib/identity/client-store';
+import { heldContact } from './held-contact';
 import { withSafetyWrite, pollWriteUnlessSafety } from '@/lib/contacts/safety-write';
 
 type Outcome = { ok: true } | { ok: false; name: string; message: string };
@@ -39,6 +40,6 @@ window.__casl = {
     catch (e) { return { error: (e as Error).name + ': ' + (e as Error).message }; }
   },
   safety: (id, t) => settle(withSafetyWrite(id, () => updateContact(id, tagPatch(t)))),
-  tags: async (id) => ((await getContact(id))?.metadata?.tags as string[] | undefined) ?? [],
+  tags: async (id) => ((await heldContact(id))?.metadata?.tags as string[] | undefined) ?? [],
   lockSupported: () => typeof navigator !== 'undefined' && !!navigator.locks,
 };

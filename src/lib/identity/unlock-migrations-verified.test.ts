@@ -37,18 +37,22 @@ for (const fn of ['migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTain
 
 test('the contact heal and the manifest step are each gated', () => {
   const s = fnBody('async function migrateAndVerifyContactsOnUnlock(');
-  assert.equal(s.split(GATE).length - 1, 2);
-  assert.ok(s.indexOf(GATE) >= 0 && s.indexOf(GATE) < s.indexOf('sealLegacyContactRow('), 'gate before the heal write');
+  const gate = 'if (!_unlockVerifiedOwners.has(owner)) continue;'; // one walk per owner: the heal and the manifest step both come after it
+  assert.equal(s.split(gate).length - 1, 1);
+  assert.ok(s.indexOf(gate) >= 0 && s.indexOf(gate) < s.indexOf('healOwnerBook(') && s.indexOf('healOwnerBook(') < s.indexOf('establishOrVerifyContactManifest('), 'gate before the heal and the manifest');
 });
 
-test('the shared contact heal runs only behind a gate: the unlock migrate (gated above) and the legacy-device heal, after its proof mark', () => {
-  const callers = [...src.matchAll(/await sealLegacyContactRow\(/g)].map((m) => {
+test('the shared contact heal carries its own gate, before anything is sealed; its callers are known, and the legacy-device heal marks the owner first', () => {
+  const heal = fnBody('async function healOwnerBook(');
+  const gate = "if (!snap || !(_unlockVerifiedOwners.has(owner) || (await sessionVerifiesOwner(owner, rows)))) return 'lost';"; // the unlock's proof, or the same proof asked now
+  assert.ok(heal.indexOf(gate) >= 0 && heal.indexOf(gate) < heal.indexOf('buildStoredContactNow(') && heal.indexOf(gate) < heal.indexOf('sealedCommit('), 'the gate comes before the first seal');
+  const callers = [...src.matchAll(/healOwnerBook\((?!owner: string)/g)].map((m) => {
     const head = [...src.slice(0, m.index).matchAll(/^(?:export )?(?:async )?function (\w+)/gm)].at(-1);
     return head?.[1];
   }).sort();
-  assert.deepEqual(callers, ['markVerifiedAndHealOwner', 'migrateAndVerifyContactsOnUnlock']);
+  assert.deepEqual(callers, ['healBeforeWrite', 'markVerifiedAndHealOwner', 'migrateAndVerifyContactsOnUnlock', 'removeContact']);
   const mark = fnBody('async function markVerifiedAndHealOwner(');
-  assert.ok(mark.indexOf('_unlockVerifiedOwners.add(fingerprint)') >= 0 && mark.indexOf('_unlockVerifiedOwners.add(fingerprint)') < mark.indexOf('sealLegacyContactRow('), 'the mark comes first');
+  assert.ok(mark.indexOf('_unlockVerifiedOwners.add(fingerprint)') >= 0 && mark.indexOf('_unlockVerifiedOwners.add(fingerprint)') < mark.indexOf('healOwnerBook('), 'the mark comes first');
 });
 
 for (const [fn, field] of [['loadKey', 'privateKey'], ['loadPQKeys', 'bundle'], ['loadVault', 'vault'], ['loadShards', 'shards_data']]) {

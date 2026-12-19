@@ -2,7 +2,8 @@
 // Bundled by esbuild and injected into the page by e2e/contact-cas.spec.ts. It runs the app's REAL contact store (IndexedDB, the encrypted
 // contact rows and the book manifest) from inside the page, so concurrent writes race on a real database. Nothing here is a stand-in for the
 // thing under test: every write goes through updateContact / addContact exactly as the app calls them.
-import { initSessionKey, addContact, removeContact, updateContact, getContact, getAllContacts, getContactBookIntegrity } from '@/lib/identity/client-store';
+import { initSessionKey, addContact, removeContact, updateContact, getAllContacts, getContactBookIntegrity } from '@/lib/identity/client-store';
+import { heldContact } from './held-contact';
 
 type Outcome = { ok: true } | { ok: false; name: string; message: string };
 const settle = async (p: Promise<unknown>): Promise<Outcome> => {
@@ -37,8 +38,8 @@ window.__cas = {
   add: async (owner, name) => (await add(owner, name)).id,
   tag: (id, t) => settle(tag(id, t)),
   bump: (id) => settle(bump(id)),
-  tags: async (id) => ((await getContact(id))?.metadata?.tags as string[] | undefined) ?? [],
-  version: async (id) => (await getContact(id))?.version ?? 0,
+  tags: async (id) => ((await heldContact(id))?.metadata?.tags as string[] | undefined) ?? [],
+  version: async (id) => (await heldContact(id))?.version ?? 0,
   count: async (owner) => (await getAllContacts(owner)).length,
   integrity: (owner) => getContactBookIntegrity(owner),
   together: (ops) => Promise.all(ops.map((o) => settle(o.kind === 'tag' ? tag(o.id!, o.tag!) : o.kind === 'bump' ? bump(o.id!) : o.kind === 'remove' ? removeContact(o.id!) : add(o.owner!, o.name!)))),

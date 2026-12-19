@@ -443,7 +443,9 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
   ], 'a { plain: true } write skips the epoch compare: a new one must be reviewed and added here on purpose');
   // sealLegacyDevice: the put-back of an unopenable seal writes the OLD PLAINTEXT key row (under no session key), so a lock or a switch that landed meanwhile must not
   // stop it; its compare is the row the commit wrote + no manifest.
-  assert.deepEqual(plainCommits, ['plainCommit@sealLegacyDevice', 'plainCommit@bumpIndexStallRow'], 'the set step\'s put-back and the index stall counter are the only plain compare-and-commits');
+  // removeContact: an old book that could not be sealed just now. The Remove deletes one row that is still plaintext and writes nothing, so there is no key to judge it by;
+  // its compare is that row exactly + no manifest.
+  assert.deepEqual(plainCommits, ['plainCommit@sealLegacyDevice', 'plainCommit@removeContact', 'plainCommit@bumpIndexStallRow'], 'the set step\'s put-back, a Remove from an old book and the index stall counter are the only plain compare-and-commits');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {

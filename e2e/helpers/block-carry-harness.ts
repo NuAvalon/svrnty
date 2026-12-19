@@ -3,7 +3,8 @@
 // store (one unlocked session), plus a read of the beacon latch. Nothing here stands in for the thing under test.
 import './block-latch-harness';
 import './suppression-restore-harness';
-import { addContact, getContact, isPeerLatched } from '@/lib/identity/client-store';
+import { addContact, isPeerLatched } from '@/lib/identity/client-store';
+import { heldContact } from './held-contact';
 import { admitContact } from '@/lib/trust/admit-contact';
 
 declare global {
@@ -25,7 +26,7 @@ window.__ck = {
     const id = (JSON.parse(signedCardJson) as { identity: { display_name: string; public_key: string; pq_kem_public_key: string; pq_sig_public_key: string } }).identity;
     return (await addContact(owner, { name: id.display_name, email: '', public_key: id.public_key, fingerprint: fingerprintAsGiven, pq_kem_public_key: id.pq_kem_public_key, pq_sig_public_key: id.pq_sig_public_key, trust_level: 'unverified' } as never)).id;
   },
-  admits: async (id) => admitContact(await getContact(id)),
+  admits: async (id) => admitContact(await heldContact(id)),
   corruptRemoved: (owner) => new Promise<void>((resolve, reject) => {
     const open = indexedDB.open('svrnty');
     open.onerror = () => reject(open.error);

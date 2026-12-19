@@ -299,10 +299,10 @@ test('a contact that is gone, or a store that cannot be read, reconciles as NO c
 test('GUARD: the transition no longer reads blocked / openVisibility / perContactPrivate from its caller', () => {
   const src = readFileSync(new URL('./apply-trust-transition.ts', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, '');
   assert.doesNotMatch(src, /peer\.(blocked|openVisibility|perContactPrivate|metadata|priorTrustHistory)/);
-  assert.match(src, /const stored = await getContact\(peer\.contactId\);\s*if \(stored\) consent = consentFromRecord\(stored\);/);
+  assert.match(src, /const stored = await getContact\(peer\.contactId, owner\.fingerprint\);\s*if \(stored\) consent = consentFromRecord\(stored\);/);
   // the read-back comes AFTER the local write, never before (a read before would see the pre-write record)
   const iWrite = src.indexOf('await withSafetyWrite(peer.contactId');
-  const iRead = src.indexOf('const stored = await getContact(peer.contactId)'); // the read-back; a Trust tap also takes one first look at the held record, before the grant (mutual test M18)
+  const iRead = src.indexOf('const stored = await getContact(peer.contactId, owner.fingerprint)'); // the read-back; a Trust tap also takes one first look at the held record, before the grant (mutual test M18)
   assert.ok(iWrite > 0 && iRead > iWrite, 'the consent is read back after the write');
 });
 

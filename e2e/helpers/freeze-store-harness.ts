@@ -2,7 +2,8 @@
 // and a RAW row reader, so a spec can check both behaviour (which reader returns a held note) and what is at rest (which plaintext keys a held row has).
 import { initNotesStore, sweepHeldAge, deleteHeldNote, releaseHeldNote, listHeldFrom, listHeldSenders, readHeldCount, countHeldFromFast, reconcileHeldCounts, putThread, putNoteReportingCreated, listThreads, listNotesForThread, listThreadsIncludingHeld, listNotesIncludingHeld, countHeldFrom, deleteThread, getNote, listInboundSentAtFrom } from '../../src/lib/messaging/store';
 import type { NoteRecord, NoteThread } from '../../src/lib/messaging/types';
-import { initSessionKey, loadKey, updateContact, ownerVerifyContact, getContact } from '../../src/lib/identity/client-store';
+import { initSessionKey, loadKey, updateContact, ownerVerifyContact } from '../../src/lib/identity/client-store';
+import { heldContact } from './held-contact';
 import { ownerHasVerified } from '../../src/lib/trust/trust-recipe';
 import { contactRecordToEdge } from '../../src/lib/trust/contact-edge';
 import { blockPatch } from '../../src/lib/contacts/metadata-patches';
@@ -105,7 +106,7 @@ window.__fz = {
   },
   promoteWithoutVerify: async (contactId) => { await updateContact(contactId, { trusted: true, trust_level: 'trusted' } as never); },
   contactTrust: async (contactId) => {
-    const c = await getContact(contactId);
+    const c = await heldContact(contactId);
     return c ? { trust_level: c.trust_level ?? null, verified: ownerHasVerified(contactRecordToEdge(c)) } : null;
   },
   putThread: (t) => putThread(t),
