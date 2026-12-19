@@ -298,3 +298,48 @@ test('P12 a pass CUT OFF between the check of a reply and its ack counts NOTHING
   assert.equal((await rowOf('CUTaxx'))?.replaySpent, 1, 'the next pass counts it once');
   assert.deepEqual(r.acks[0], ['cut-1'], 'and acks it');
 });
+
+test('P13 a chunk with TWO replies to two different links and one ordinary mail, and the save fails once: the ordinary mail is acked, both replies stay on the relay, and the next poll counts each once', async () => {
+  await resetWorld();
+  for (const code of ['TWOaxx', 'TWObxx']) {
+    await recordIssuedGrowCode(alice.fingerprint, code, 1, 'remote');
+    await recordAcceptedJoiner(alice.fingerprint, code, 'cd'.repeat(32)); // both links are full: a signed reply is a spent one
+  }
+  const envs = [
+    { envelope_id: 'two-a', blob: await replyFromBob('TWOaxx') },
+    { envelope_id: 'two-b', blob: await replyFromBob('TWObxx') },
+    { envelope_id: 'two-m', blob: 'not an envelope at all' }, // ordinary mail that needs no count: it is acked whatever happens to the save
+  ];
+  const acks: string[][] = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    const u = String(url);
+    if (u.includes('/queue')) return new Response(JSON.stringify(envs), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (u.includes('/ack')) {
+      acks.push(JSON.parse(String(init?.body ?? '{}')).envelope_ids as string[]);
+      return new Response('{"deleted":1}', { status: 200 });
+    }
+    return new Response('nf', { status: 404 });
+  }) as unknown as typeof fetch;
+  const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (this: IDBObjectStore, v: unknown, k?: IDBValidKey) => IDBRequest } } }).IDBObjectStore.prototype;
+  const realPut = proto.put;
+  let failNext = true;
+  proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
+    if (failNext && this.name === 'settings' && (v as { key?: string } | null)?.key === 'issued_grow_codes') {
+      failNext = false;
+      throw new Error('disk full');
+    }
+    return realPut.call(this, v, k);
+  };
+  try {
+    await poll(fetchImpl);
+  } finally {
+    proto.put = realPut;
+  }
+  assert.equal(failNext, false, 'control: the save was refused once');
+  assert.deepEqual([(await rowOf('TWOaxx'))?.replaySpent, (await rowOf('TWObxx'))?.replaySpent], [undefined, undefined], 'nothing was counted');
+  assert.deepEqual(acks.flat().sort(), ['two-m'], 'only the ordinary mail was acked; both replies stay on the relay');
+  acks.length = 0;
+  await poll(fetchImpl);
+  assert.deepEqual([(await rowOf('TWOaxx'))?.replaySpent, (await rowOf('TWObxx'))?.replaySpent], [1, 1], 'the next poll counts each reply once');
+  assert.deepEqual(acks.flat().sort(), ['two-a', 'two-b', 'two-m'], 'and acks all three');
+});
