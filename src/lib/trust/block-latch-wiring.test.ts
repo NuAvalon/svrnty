@@ -103,9 +103,9 @@ test('S1 BOTH screens (the contact book and the trust map) go through the shared
   }
 });
 
-test('S2 importers: block-latch-wiring is imported only by the two screens; block-latch only by the wiring, the identity store (repair) and the export copy (the error class)', () => {
+test('S2 importers: block-latch-wiring is imported only by the two screens and by the import that brings a Block back from the owner\'s own contact file; block-latch only by the wiring, the identity store (repair) and the export copy (the error class)', () => {
   // the module path with its closing quote, in either import style ('@/lib/trust/...' or '../trust/...'); "block-latch'" is therefore distinct from "block-latch-wiring'"
-  assert.deepEqual(importersOf("/trust/block-latch-wiring'"), ['app/page.tsx', 'src/components/ContactManagement.tsx']);
+  assert.deepEqual(importersOf("/trust/block-latch-wiring'"), ['app/page.tsx', 'src/components/ContactManagement.tsx', 'src/lib/contacts/own-file-blocks-wiring.ts']);
   assert.deepEqual(importersOf("/trust/block-latch'"), ['src/components/export/vault-export-copy.ts', 'src/lib/identity/client-store.ts', 'src/lib/trust/block-latch-wiring.ts']);
 });
 

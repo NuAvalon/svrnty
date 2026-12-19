@@ -76,6 +76,8 @@ import { reconcileAllowedOnConsentChange, reconcileAllowedOnRemove, runAllowedRe
 import { toggleTagPatch, renameTagPatch, removeTagPatch, addTagPatch } from '@/lib/contacts/tag-patches';
 import { shareSettingsPatch, consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import { withSafetyWrite, describeSafetyWriteFailure } from '@/lib/contacts/safety-write';
+import { blockedImportNote, countBlocked, joinSummaries, splitBlocked } from '@/lib/contacts/own-file-blocks';
+import { importBlockedInto } from '@/lib/contacts/own-file-blocks-wiring';
 import { editFormPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
 import { removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
@@ -945,13 +947,16 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       let entries: unknown[];
       let unbindable = 0;
       let differentOwner = false;
+      let marked: unknown[] = [];
+      let markedInFile = 0;
       if (importSealed) {
         // Open the sealed file, then hand its plaintext to the same parser and importer a plain paste uses (caps, unverified, the store's own checks).
         try {
           const file = contactBookFile(await openSealedBook(importData, importPassword));
           // Rows exported without their post-quantum keys can never bind to their fingerprint: counted with the keyless rows, not tried.
           const split = splitUnbindable(file.entries);
-          entries = split.attempt;
+          ({ blocked: marked, open: entries } = splitBlocked(split.attempt, file.entries));
+          markedInFile = countBlocked(file.entries);
           unbindable = split.unbindable;
           differentOwner = namesDifferentOwner(file.owner, fingerprint);
         } catch (err) {
@@ -961,12 +966,15 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       } else {
         entries = contactBookEntries(importData);
       }
+      // The contacts a SEALED file marks as blocked come back blocked, and first (own-file-blocks.ts). For a plain paste nothing about blocking is read: `marked` stays empty.
+      const shut = markedInFile > 0 ? await importBlockedInto(fingerprint, marked, markedInFile) : null;
       // A file carries identity only: book-import builds each contact field by field, always 'unverified', and the store still checks every binding.
-      const summary = await importContactBook(entries, async (contact) => {
+      const openSummary = await importContactBook(entries, async (contact) => {
         const before = await getContactByFingerprint(fingerprint, contact.fingerprint);
         await addContact(fingerprint, contact); // checks the binding first, so a mismatch still throws; an existing fingerprint returns the existing record
         return before ? 'existing' : 'added';
       });
+      const summary = shut ? joinSummaries(shut.summary, openSummary) : openSummary;
       await loadContacts();
       // A sealed file's keyless rows get one fixed sentence (a count, no names from the file); its owner, when it is not this identity, one fixed notice.
       const keyless = importSealed ? splitMissingKeys(summary.failed) : { missingKeys: 0, other: summary.failed };
@@ -975,10 +983,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         ? [
             importMessage({ ...summary, failed: keyless.other, total: summary.total - keyless.missingKeys }),
             withoutKeys > 0 ? SEALED_BOOK_MESSAGES.missingKeys(withoutKeys) : null,
+            shut ? blockedImportNote(shut) : null,
             differentOwner ? SEALED_BOOK_MESSAGES.differentOwner : null,
           ].filter(Boolean).join(' ') || null
         : importMessage(summary);
-      if (summary.refused || summary.failed.length > 0 || unbindable > 0) {
+      if (summary.refused || summary.failed.length > 0 || unbindable > 0 || (shut?.unfinished ?? 0) > 0) {
         setImportError(message);
         return;
       }
