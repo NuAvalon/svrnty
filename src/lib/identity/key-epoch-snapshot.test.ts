@@ -425,7 +425,7 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
   for (const m of s.matchAll(/\{ plain: true \}/g)) {
     const before = s.slice(0, m.index);
     if (/type PlainOpt = $/.test(before)) continue; // the type itself
-    const call = [...before.matchAll(/\b(txPut|txDelete|txAdd|txPutIfAbsent|txPutMany)\(\s*'?([A-Za-z_]*)'?/g)].at(-1);
+    const call = [...before.matchAll(/\b(txPut|txDelete|txAdd|txPutIfAbsent|txPutMany|txUpdateSettingPair)\(\s*'?([A-Za-z_]*)'?/g)].at(-1);
     plain.push(`${call?.[1] ?? '?'}:${call?.[2] ?? '?'}@${fnAt(m.index as number)}`);
   }
   const plainCommits = [...s.matchAll(/\bplainCommit\(/g)].filter((m) => !/function $/.test(s.slice(0, m.index))).map((m) => `plainCommit@${fnAt(m.index as number)}`);
@@ -439,12 +439,19 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
     'txPut:settings@saveGateMap',                         // the grow-gate arrivals counter
     'txPut:settings@setActiveFingerprint',                // the active-identity pointer
     'txPutIfAbsent:settings@initSessionKey',              // the device salt, written before any key exists and only if there is none (two tabs)
+    'txUpdateSettingPair:ISSUED_GROW_CODES_KEY@updateIssuedCodeMap', // the issued grow codes and the notice counts beside them: two plaintext rows shared by every identity on the device, read and written in ONE transaction
   ], 'a { plain: true } write skips the epoch compare: a new one must be reviewed and added here on purpose');
   // sealLegacyDevice: the put-back of an unopenable seal writes the OLD PLAINTEXT key row (under no session key), so a lock or a switch that landed meanwhile must not
   // stop it; its compare is the row the commit wrote + no manifest.
   // removeContact: an old book that could not be sealed just now. The Remove deletes one row that is still plaintext and writes nothing, so there is no key to judge it by;
   // its compare is that row exactly + no manifest.
   assert.deepEqual(plainCommits, ['plainCommit@sealLegacyDevice', 'plainCommit@removeContact', 'plainCommit@bumpIndexStallRow'], 'the set step\'s put-back, a Remove from an old book and the index stall counter are the only plain compare-and-commits');
+});
+
+test('P8 pin (one door for write transactions): the text \'readwrite\' stands exactly once in the code of client-store.ts, inside rwTx; a writer that opens its own transaction is a review, not an accident', () => {
+  const s = code(STORE);
+  assert.equal([...s.matchAll(/readwrite/g)].length, 1, 'exactly one readwrite in the code (comments are stripped)');
+  assert.ok((functionsOf(s).get('rwTx') ?? '').includes("'readwrite'"), 'and it is the one inside rwTx');
 });
 
 test('P5 pin (revocation): lockSession revokes the live snapshot, and initSessionKey revokes the one it replaces BEFORE it publishes the new one', () => {

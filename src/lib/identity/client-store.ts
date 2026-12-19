@@ -5799,11 +5799,13 @@ function droppedNoticeCounts(raw: IssuedCodeMap, pruned: IssuedCodeMap): Record<
   return out;
 }
 
-/** Read-modify-write TWO `settings` rows in ONE readwrite transaction (no await between the gets and the puts): `mutate` gets both stored strings and returns the two strings to store (null = leave that row alone). */
-async function txUpdateSettingPair(keyA: string, keyB: string, mutate: (a: string | undefined, b: string | undefined) => [string | null, string | null]): Promise<boolean> {
+/** Read-modify-write TWO `settings` rows in ONE readwrite transaction (no await between the gets and the puts): `mutate` gets both stored strings and returns the two strings to store (null = leave that row alone).
+ *  The rows are plaintext by design (shared by every identity on this device, no sealed data), so, like the single-row write it replaced, this write does not compare the key epoch: the opt-out is explicit (`{ plain: true }`) and is on the closed list pinned in key-epoch-snapshot.test.ts (P7). */
+async function txUpdateSettingPair(keyA: string, keyB: string, mutate: (a: string | undefined, b: string | undefined) => [string | null, string | null], opts: PlainOpt): Promise<boolean> {
+  if (opts.plain !== true) throw new Error('txUpdateSettingPair writes plaintext rows: its caller must say so with the plain option');
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('settings', 'readwrite');
+    const tx = rwTx(db, 'settings');
     const store = tx.objectStore('settings');
     let wrote = false;
     const fail = (e: unknown) => { tx.abort(); reject(e); };
@@ -5845,7 +5847,7 @@ async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts
       if (left > 0) counts[opts.subtractExpired.owner] = left; else delete counts[opts.subtractExpired.owner];
     }
     return [JSON.stringify(map), JSON.stringify(counts)];
-  });
+  }, { plain: true });
 }
 
 async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
