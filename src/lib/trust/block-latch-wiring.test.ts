@@ -51,7 +51,7 @@ test('DARK PROOF: Block, Remove, the restore rebuild and the start-up pass make 
   globalThis.fetch = (async (...args: unknown[]) => { calls.push(args); throw new Error('no network in a dark test'); }) as typeof fetch;
   try {
     const { kv, data } = memKV();
-    const latch = createBeaconLatch(kv, sealer, OWNER);
+    const latch = createBeaconLatch(kv, sealer, OWNER, () => undefined);
     await blockWithLatch({ peerDurableId: P1, pairIdFor, latch, dropOutbound: async () => undefined, writeBlockFlag: async () => undefined, applySuppression: async () => ({ wrote: true, outcome: 'added' as const }) });
     await removeWithLatch({ durableId: P2, pairIdFor, latch, dropOutbound: async () => undefined, recordRemoved: async () => undefined, removeContactRecord: async () => undefined });
     const rebuilt = await rebuildLatchesFromCarry({ bookIds: [], persons: [P3], removed: [], pairIdFor, latch });
@@ -69,7 +69,7 @@ test('DARK PROOF: Block, Remove, the restore rebuild and the start-up pass make 
 
 test('the REAL latch: the start-up pass does not rewrite an id that is already latched (idempotent, no second row, no write)', async () => {
   const { kv } = memKV();
-  const latch = createBeaconLatch(kv, sealer, OWNER);
+  const latch = createBeaconLatch(kv, sealer, OWNER, () => undefined);
   await latch.setLatched(await pairIdFor(P1), 'local');
   const before = [...(await kv.keys('beacon_latch:'))].sort();
   const r = await relatchFromRecord({ readBookIds: async () => [], readPersons: async () => [P1], readRemoved: async () => [], pairIdFor, latch });
@@ -107,12 +107,6 @@ test('S2 importers: block-latch-wiring is imported only by the two screens; bloc
   // the module path with its closing quote, in either import style ('@/lib/trust/...' or '../trust/...'); "block-latch'" is therefore distinct from "block-latch-wiring'"
   assert.deepEqual(importersOf("/trust/block-latch-wiring'"), ['app/page.tsx', 'src/components/ContactManagement.tsx']);
   assert.deepEqual(importersOf("/trust/block-latch'"), ['src/components/export/vault-export-copy.ts', 'src/lib/identity/client-store.ts', 'src/lib/trust/block-latch-wiring.ts']);
-});
-
-test('S3 sample data never reaches the user Remove path: sample-circle calls removeContact directly and names none of the latch modules', () => {
-  const c = codeOnly(read('src/lib/trust/sample-circle.ts'));
-  assert.match(c, /removeContact\(/);
-  for (const forbidden of ['block-latch', 'removeContactWithLatch', 'setContactBlocked', 'ContactManagement', 'recordRemovedContact']) assert.ok(!c.includes(forbidden), `sample-circle must not name ${forbidden}`);
 });
 
 test('S4 Unblock cannot clear a latch: unblockKeepingLatch has no latch port, and nothing in the latch modules names clearLatched', () => {
@@ -176,12 +170,15 @@ test('S8 the frozen refusal sentence is exactly the reviewed text (169 character
   assert.match(codeOnly(store), /return r\.state === 'ok' \? \[\.\.\.r\.value\.persons\] : r\.state === 'absent' \? \[\] : null;/, 'absent is no persons; unreadable is null (the same three-way read as the export look)');
 });
 
-test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and Remove both get it from the same port and no screen or helper builds its own: the port deletes through deleteOutboundGatePass for THIS owner; both helpers spread the ports; the Remove helper hands the result back; the Block helper still reports finished from the result', () => {
+test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and Remove both get it from the same port and no screen or helper builds its own: the port drops the pass AND the sealed grant through dropPersonsPassAndTrust for THIS owner; both helpers spread the ports; the Remove helper hands the result back; the Block helper still reports finished from the result', () => {
   const store = codeOnly(read('src/lib/identity/client-store.ts'));
   const a = store.indexOf('export function blockLatchPortsFor(');
   const ports = store.slice(a, store.indexOf('\n}\n', a));
   assert.match(ports, /dropOutbound: \(durableId: string\) => Promise<void>/, 'the return type names the port');
-  assert.match(ports, /dropOutbound: \(\w+\) => deleteOutboundGatePass\(ownerFingerprint, \w+\)/, 'and it deletes through the store function for THIS owner');
+  assert.match(ports, /dropOutbound: \(\w+\) => dropPersonsPassAndTrust\(ownerFingerprint, \w+\)/, 'and it drops through the one store function for THIS owner');
+  const dropFn = store.slice(store.indexOf('async function dropPersonsPassAndTrust('), store.indexOf('async function dropPersonsPassAndTrust(') + 600);
+  assert.match(dropFn, /deleteOutboundGatePass\(ownerFingerprint, durableId\)/, 'that function deletes the pass through the store function for THIS owner');
+  assert.match(dropFn, /revokeTrust\(ownerFingerprint, durableId\)/, 'and takes the sealed grant of THIS owner away with it');
   const wiring = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
   const rem = wiring.slice(wiring.indexOf('export function removeContactWithLatch('), wiring.indexOf('export async function setContactBlocked('));
   assert.match(rem, /\.\.\.blockLatchPortsFor\(ownerFingerprint\)/, 'Remove takes the ports');

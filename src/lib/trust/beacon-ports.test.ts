@@ -47,7 +47,8 @@ const rec = (pairId: string, version?: number, over: Record<string, unknown> = {
 const make = (owner = 'alice', seed?: number) => {
   const { kv, data, f } = fakeKV(seed);
   const { s, seen } = fakeSealer();
-  return { kv, data, f, s, seen, store: createBeaconStore(kv, s, owner), latch: createBeaconLatch(kv, s, owner) };
+  const changes: string[] = [];
+  return { kv, data, f, s, seen, changes, store: createBeaconStore(kv, s, owner), latch: createBeaconLatch(kv, s, owner, (o) => { changes.push(o); }) };
 };
 
 // ---------- the pair-record store ----------
@@ -261,7 +262,7 @@ test('LT6 latch rows are sealed with an AAD that binds owner, source and pair, a
   const m = make('alice');
   await m.latch.setLatched('p1', 'local');
   assert.deepEqual(m.seen, ['beacon-latch:alice:local:p1']);
-  const bob = createBeaconLatch(m.kv, m.s, 'bob');
+  const bob = createBeaconLatch(m.kv, m.s, 'bob', () => undefined);
   assert.equal(await bob.kindOf('p1'), null, 'bob has no latch on alice\'s pair id');
   for (const raw of m.data.values()) assert.ok(!raw.includes('removed') && !raw.includes('"kind"'), 'no plaintext kind in the stored string');
 });
@@ -280,7 +281,7 @@ function lockableSealer() {
 test('LT7 a Block over a row the latch cannot OPEN never reports success: locked, setLatched over a frozen row THROWS and writes nothing; after unlock the row is still frozen', async () => {
   const { kv, data, f } = fakeKV();
   const { wrap, inner, st } = lockableSealer();
-  const latch = createBeaconLatch(kv, wrap, 'alice');
+  const latch = createBeaconLatch(kv, wrap, 'alice', () => undefined);
   const key = 'beacon_latch:alice:local:p1';
   const frozen = await inner.seal('beacon-latch:alice:local:p1', { v: 1, kind: 'frozen' });
   data.set(key, frozen);
@@ -314,6 +315,76 @@ test('LT8 a row that cannot be understood (garbage, unknown kind, unknown versio
     assert.deepEqual(await s.open(aad, data.get(key)!), { v: 1, kind: 'removed' }, `${label}: the row now OPENS and says removed (not merely "reads as removed because it is garbage")`);
     assert.equal(await latch.kindOf('p1', 'local'), 'removed', label);
   }
+});
+
+// ---------- the change notice: whoever mirrors "who is latched" is told after every SUCCESSFUL write, and only then ----------
+test('PL1 onChange is told the owner once after each latch write that landed (a new row, an upgrade of a frozen row, a replaced garbage row, a clear), and after nothing else', async () => {
+  const m = make('alice');
+  assert.deepEqual(m.changes, []);
+  await m.latch.setLatched('p1', 'local');
+  assert.deepEqual(m.changes, ['alice'], 'a new row');
+  await m.latch.setLatched('p1', 'local');
+  assert.deepEqual(m.changes, ['alice'], 'already removed: nothing was written, nothing is told');
+  await m.latch.clearLatched('p1', 'local');
+  assert.deepEqual(m.changes, ['alice', 'alice'], 'a clear');
+  await m.latch.clearLatched('p1', 'local');
+  assert.deepEqual(m.changes, ['alice', 'alice'], 'nothing to clear: nothing is told');
+  m.data.set('beacon_latch:alice:local:p2', await m.s.seal('beacon-latch:alice:local:p2', { v: 1, kind: 'frozen' }));
+  await m.latch.setLatched('p2', 'local');
+  assert.deepEqual(m.changes, ['alice', 'alice', 'alice'], 'a frozen row upgraded');
+  m.data.set('beacon_latch:alice:local:p3', '%%garbage%%');
+  await m.latch.setLatched('p3', 'local');
+  assert.deepEqual(m.changes, ['alice', 'alice', 'alice', 'alice'], 'a garbage row replaced');
+  await m.latch.setLatched('p4', 'remote');
+  assert.equal(m.changes.length, 5, 'a remote row is a write too');
+});
+
+test('PL2 a write that FAILED tells nobody: a failing swap, and a locked session over a row it cannot open', async () => {
+  const m = make('alice');
+  m.f.swap = true;
+  await assert.rejects(() => m.latch.setLatched('p1', 'local'), /kv swap failed/);
+  assert.deepEqual(m.changes, [], 'a failed set');
+  m.f.swap = false;
+  await m.latch.setLatched('p1', 'local');
+  m.changes.length = 0;
+  m.f.swap = true;
+  await assert.rejects(() => m.latch.clearLatched('p1', 'local'), /kv swap failed/);
+  assert.deepEqual(m.changes, [], 'a failed clear');
+  const { kv, data } = fakeKV();
+  const { wrap, inner, st } = lockableSealer();
+  const told: string[] = [];
+  const latch = createBeaconLatch(kv, wrap, 'alice', (o) => { told.push(o); });
+  data.set('beacon_latch:alice:local:p1', await inner.seal('beacon-latch:alice:local:p1', { v: 1, kind: 'frozen' }));
+  st.locked = true;
+  await assert.rejects(latch.setLatched('p1', 'local'), /locked/);
+  assert.deepEqual(told, [], 'a locked set');
+});
+
+test('PL3 the write is already visible when onChange runs (a reader asked from inside the notice sees the new state), and a throwing onChange cannot fail a write that landed', async () => {
+  const { kv, data } = fakeKV();
+  const { s } = fakeSealer();
+  let seenInside: string | null | undefined;
+  const asked: Promise<void>[] = [];
+  const latch: ReturnType<typeof createBeaconLatch> = createBeaconLatch(kv, s, 'alice', () => { asked.push(latch.kindOf('p1', 'local').then((k) => { seenInside = k; })); });
+  await latch.setLatched('p1', 'local');
+  await Promise.all(asked);
+  assert.equal(seenInside, 'removed', 'set: the reader sees the latch');
+  asked.length = 0;
+  await latch.clearLatched('p1', 'local');
+  await Promise.all(asked);
+  assert.equal(seenInside, null, 'clear: the reader sees it gone');
+  const boom = createBeaconLatch(kv, s, 'alice', () => { throw new Error('a notice must never fail a write'); });
+  await boom.setLatched('p2', 'local');
+  assert.equal(await boom.kindOf('p2', 'local'), 'removed', 'the latch landed and the call resolved');
+  await boom.clearLatched('p2', 'local');
+  assert.equal(await boom.kindOf('p2', 'local'), null);
+  assert.ok(data.size === 0);
+});
+
+test('PL4 onChange is REQUIRED: a missing or non-function notice is refused at construction, so no writer can be built that stays silent', () => {
+  const { kv } = fakeKV();
+  const { s } = fakeSealer();
+  for (const bad of [undefined, null, 'x', 5, {}]) assert.throws(() => (createBeaconLatch as (...a: unknown[]) => unknown)(kv, s, 'alice', bad), /onChange/, String(bad));
 });
 
 // ---------- the row AAD the restore's passphrase check opens with (one definition, shared with the store and the latch) ----------

@@ -20,12 +20,12 @@
 import type { IdentityCard } from '../format/envelope';
 import { DOMAIN_IDENTITY_CARD, identityCardSigningInput } from '../format/envelope';
 import { signWithEnvelope, verifyWithEnvelope, envelopeSignatureOf } from '../crypto/sign-envelope';
-import { fingerprintMatchesKey } from './fingerprint';
+import { canonicalPubsFromArmoredPublicKey, fingerprintMatchesKey } from './fingerprint';
 import { canonicalAuthorityPin } from './authority-pin';
 // piece-2 device-mailbox: validate the seal-target the card carries. extractValidMailboxFromCard is the
 // shape/content-fp gate ON TOP of the card signature (the mailbox fields live under identity.* so the
 // signature already covers them); validateMailboxPublic re-checks the owner's own cached block on send.
-import { extractValidMailboxFromCard, validateMailboxPublic, type DeviceMailboxPublic } from './device-mailbox';
+import { extractValidMailboxFromCard, validateMailboxPublic, type DeviceMailboxPublic, type StoredMailbox } from './device-mailbox';
 // #588 T4 (dark): the beacon key's receiver checks. beacon-key.ts loads its curve library lazily, ONLY when a card actually carries the field.
 import { checkBeaconPublicKey, type BeaconKeyReason } from '../crypto/beacon-key';
 
@@ -144,13 +144,23 @@ export async function verifySignedIdentityCard(
 // v1/no-PQ identity yields '' → the card is signed over the ABSENCE, which the receiver reads as
 // branch-4a (quiet, no pq). Signing needs the classical private key ⇒ the session must be unlocked;
 // the caller loads it via loadKey() and handles the locked case.
+export interface CardOptions {
+  entityType?: 'agent' | 'human' | 'org';
+  beacon?: { publicKey: string; keyGeneration: number };
+  /**
+   * The public half of the mailbox pair from the owner's SEALED row. The only road for a block onto a card: the copy beside the identity is
+   * never read. Screens don't pass this themselves: own-card.ts does.
+   */
+  sealedMailbox?: DeviceMailboxPublic | null;
+}
+
 export async function buildSignedIdentityCard(
   identity: any,
   classicalPrivateKeyArmored: string,
   classicalPassphrase: string,
-  entityType?: 'agent' | 'human' | 'org',
-  beacon?: { publicKey: string; keyGeneration: number },
+  opts: CardOptions = {},
 ): Promise<SignedIdentityCard> {
+  const { entityType, beacon, sealedMailbox } = opts;
   const idData = identity?.identity ?? identity;
   if (!idData?.fingerprint || !idData?.public_key) {
     throw new Error('cannot sign identity card — identity is missing fingerprint or public_key');
@@ -186,15 +196,15 @@ export async function buildSignedIdentityCard(
       throw new Error(`buildSignedIdentityCard: entity_type must be one of {agent, human, org}, got ${String(et)}`);
     card.entity_type = et;
   }
-  // piece-2: carry the PUBLIC device-mailbox (onion seal-target) if the identity has one. Read from the
-  // wrapper like post_quantum/next_authority_commitment; validate (content-fp self-consistency) and OMIT
-  // when absent/invalid so a legacy/pre-feature card canonicalizes identically (byte-preserving; never
-  // null). Signed because it sits under identity.* — a receiver re-verifies it the same as pq_kem.
-  const dmb = validateMailboxPublic(idData?.device_mailbox ?? identity?.device_mailbox);
+  // piece-2: carry the PUBLIC device-mailbox (onion seal-target) from the owner's sealed row, with the mark that says so.
+  // Validate (content-fp self-consistency) and OMIT all four fields when absent/invalid, so a card without a block
+  // canonicalizes as before (never null). Signed because it sits under identity.*, like pq_kem.
+  const dmb = validateMailboxPublic(sealedMailbox);
   if (dmb) {
     card.identity.mailbox_fp = dmb.mailbox_fp;
     card.identity.mailbox_x25519_pk = dmb.mailbox_x25519_pk;
     card.identity.mailbox_mlkem1024_pk = dmb.mailbox_mlkem1024_pk;
+    card.identity.mailbox_sealed = true;
   }
   // #588 T4 (dark): carry the beacon PUBLIC key + its generation under identity.* (signed). OMITTED when no beacon is given, so every
   // existing card canonicalizes byte-for-byte as before. The SENDER refuses to sign a key the receiver rule would drop.
@@ -244,14 +254,20 @@ export interface ImportDisposition {
    * invalid-sig) always drop it (emit to that peer under-reveals, fail-closed). Orthogonal to the pq
    * sub-disposition: a valid signer may carry a mailbox but no pq (and vice-versa).
    */
-  deviceMailbox: DeviceMailboxPublic | null;
+  deviceMailbox: StoredMailbox | null;
   /**
    * #588 T4 (dark): the VALIDATED beacon key + generation to STORE on the contact, or null. Non-null ONLY under a VALID signature (branch 4) and a key
    * that passes checkBeaconPublicKey and the generation / anti-rollback rules. Dropped by construction in branches 1/2/3. A drop never rejects the card.
    */
   beaconKey: { publicKey: string; keyGeneration: number } | null;
+  /**
+   * G2: the FULL id (64 lowercase hex) the verifying card's own keys hash to: the identity whose signature covered `beaconKey`. Non-null EXACTLY when `beaconKey` is
+   * (so only under a valid signature, branch 4). It is derived here from the keys, never copied from the fingerprint string the card carries (a card may paste an
+   * upper-case or prefix spelling), and it is the only place a signer is computed: the intake compares it to the contact row's own derived id and stores it with the key.
+   */
+  beaconKeySigner: string | null;
   /** Why a PRESENT beacon key was dropped under a valid signature (a fixed word, never the input). Undefined when there was no beacon or it was kept. */
-  beaconKeyDropped?: BeaconKeyReason | GenerationProblem | 'rollback' | 'conflict';
+  beaconKeyDropped?: BeaconKeyReason | GenerationProblem | 'rollback' | 'conflict' | 'binding';
   /**
    * #787: the card's authority pin (next_authority_commitment), 64 lowercase hex, to STORE on the contact, or null. Non-null ONLY under a VALID
    * signature (4a/4b/4c) and only when it is canonical (an empty string is a legacy card; anything else malformed is dropped). Branches 1/2/3 always
@@ -293,7 +309,7 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
     typeof id.public_key !== 'string' || id.public_key.length === 0 ||
     typeof id.fingerprint !== 'string' || id.fingerprint.length === 0
   ) {
-    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, beaconKeySigner: null };
   }
   // BRANCH 1: fp↔classical-key binding (Invariant-1). Checked independently of verify — branch 2
   // never calls verify, and this decides classical-import for every branch.
@@ -301,13 +317,13 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
     kem_public_key: id.pq_kem_public_key,
     sig_public_key: id.pq_sig_public_key,
   }))) {
-    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, beaconKeySigner: null };
   }
   // fp↔key OK → the classical contact imports for branches 2/3/4.
   const hasSig = typeof card.signature === 'string' && card.signature.length > 0;
   // BRANCH 2: no signature → classical-only, quiet. Must NOT alarm (benign transition-era peer).
   if (!hasSig) {
-    return { importClassical: true, pq: null, alarm: 'quiet', branch: 2, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: true, pq: null, alarm: 'quiet', branch: 2, deviceMailbox: null, authorityPin: null, beaconKey: null, beaconKeySigner: null };
   }
   // Signature present → verify (re-checks fp↔key internally; keeps verify self-contained).
   // The canonicalizer THROWS on a float / null / NaN anywhere in a signed structure, and a hostile card can carry one. We cannot canonicalize it, so we
@@ -316,11 +332,11 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
   try {
     valid = await verifySignedIdentityCard(card as SignedIdentityCard);
   } catch {
-    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, beaconKeySigner: null };
   }
   // BRANCH 3: present but invalid → classical-only, LOUD. Reserve the tamper alarm for THIS only.
   if (!valid) {
-    return { importClassical: true, pq: null, alarm: 'loud', branch: 3, deviceMailbox: null, authorityPin: null, beaconKey: null };
+    return { importClassical: true, pq: null, alarm: 'loud', branch: 3, deviceMailbox: null, authorityPin: null, beaconKey: null, beaconKeySigner: null };
   }
   // BRANCH 4: valid signature. The seal-target (device-mailbox) is now authenticated under identity.* —
   // extract + content-fp-validate it ONCE here (orthogonal to the pq suite decision below). Absent/invalid
@@ -357,18 +373,24 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
 async function classifyBeaconKey(
   id: any,
   opts: ClassifyOptions,
-): Promise<{ beaconKey: ImportDisposition['beaconKey']; beaconKeyDropped?: ImportDisposition['beaconKeyDropped'] }> {
+): Promise<{ beaconKey: ImportDisposition['beaconKey']; beaconKeySigner: ImportDisposition['beaconKeySigner']; beaconKeyDropped?: ImportDisposition['beaconKeyDropped'] }> {
   const hasKey = id?.beacon_public_key !== undefined, hasGen = id?.beacon_key_generation !== undefined;
-  if (!hasKey && !hasGen) return { beaconKey: null }; // a card from before the field: nothing to say
-  if (!hasKey) return { beaconKey: null, beaconKeyDropped: 'generation' };
+  if (!hasKey && !hasGen) return { beaconKey: null, beaconKeySigner: null }; // a card from before the field: nothing to say
+  if (!hasKey) return { beaconKey: null, beaconKeySigner: null, beaconKeyDropped: 'generation' };
   const gp = generationProblem(id.beacon_key_generation, opts.nowSeconds ?? Math.floor(Date.now() / 1000));
-  if (gp) return { beaconKey: null, beaconKeyDropped: gp };
+  if (gp) return { beaconKey: null, beaconKeySigner: null, beaconKeyDropped: gp };
   const chk = await checkBeaconPublicKey(id.beacon_public_key, opts.ownBeaconPublicKey);
-  if (!chk.ok) return { beaconKey: null, beaconKeyDropped: chk.reason };
+  if (!chk.ok) return { beaconKey: null, beaconKeySigner: null, beaconKeyDropped: chk.reason };
   const k = opts.knownBeacon;
   if (k) {
-    if (id.beacon_key_generation < k.keyGeneration) return { beaconKey: null, beaconKeyDropped: 'rollback' };
-    if (id.beacon_key_generation === k.keyGeneration && id.beacon_public_key !== k.publicKey) return { beaconKey: null, beaconKeyDropped: 'conflict' };
+    if (id.beacon_key_generation < k.keyGeneration) return { beaconKey: null, beaconKeySigner: null, beaconKeyDropped: 'rollback' };
+    if (id.beacon_key_generation === k.keyGeneration && id.beacon_public_key !== k.publicKey) return { beaconKey: null, beaconKeySigner: null, beaconKeyDropped: 'conflict' };
   }
-  return { beaconKey: { publicKey: id.beacon_public_key as string, keyGeneration: id.beacon_key_generation as number } };
+  // The signer: the id the card's OWN keys hash to (the signature verified under exactly these keys). A key we cannot bind to an id is dropped, never stored without one.
+  let signer: string | null = null;
+  try {
+    signer = (await canonicalPubsFromArmoredPublicKey(id.public_key, id.pq_kem_public_key, id.pq_sig_public_key)).fingerprint;
+  } catch { signer = null; }
+  if (typeof signer !== 'string' || !/^[0-9a-f]{64}$/.test(signer)) return { beaconKey: null, beaconKeySigner: null, beaconKeyDropped: 'binding' };
+  return { beaconKey: { publicKey: id.beacon_public_key as string, keyGeneration: id.beacon_key_generation as number }, beaconKeySigner: signer };
 }

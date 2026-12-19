@@ -1,32 +1,10 @@
 // Trust needs a Verify stamp for the contact's current key, on the user path in a real browser (desktop and a 390 px phone):
-//  1. the trusted demo contacts exist after the seed (the store's create gate accepted their stamps),
-//  2. a Trust tap on a contact that is not verified opens Verify and does NOT trust it,
-//  3. Verify works on a keyless demo row (the store drops its real fingerprint field; its stand-in is the key),
-//  4. after Verify, Trust works.
+//  1. a contact who has not added the owner back (a keyed one-way contact) is NOT offered Trust, but Verify is its own entry and works,
+//  2. for a contact who HAS added the owner back (both passes held), a Trust tap on an unverified contact opens Verify with one line saying why, and does NOT trust it; after Verify the Trust goes on
+//     to its confirmation and works,
+//  3. a plain Verify on a mutual contact does not go on to the Trust confirmation.
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy, SAMPLE_TESLA_FP } from './helpers/seed-sample-galaxy';
-
-async function genesis(page: Page, name: string) {
-  await page.goto('/');
-  await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
-  await page.getByPlaceholder('Your name').fill(name);
-  const email = page.getByPlaceholder('your@email.com');
-  if (await email.count()) await email.fill('verify-binds-key@example.test');
-  await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
-  await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
-  await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
-  const welcome = page.getByRole('heading', { name: /welcome back/i });
-  try {
-    await welcome.waitFor({ state: 'visible', timeout: 3_000 });
-    await page.getByPlaceholder('Enter passphrase').fill('e2e-passphrase-1234');
-    await page.getByRole('button', { name: /^UNLOCK$/i }).click();
-  } catch {
-    /* already unlocked */
-  }
-  await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
-}
+import { PASS, BEFORE_TRUST, verifyThroughSheet, openCardMenu, genesis, keyedContactWithPasses } from './helpers/mutual-trust';
 
 const VIEWPORTS: Array<[string, { width: number; height: number } | null]> = [
   ['desktop', null],
@@ -35,55 +13,53 @@ const VIEWPORTS: Array<[string, { width: number; height: number } | null]> = [
 
 for (const [vpName, viewport] of VIEWPORTS) {
   test.describe(`verify binds the key: ${vpName}`, () => {
+    test.use({ bypassCSP: true }); // the harness is injected with addScriptTag, which the page's script policy refuses, as it should
     if (viewport) test.use({ viewport });
 
-    test('the trusted demo contacts exist; a Trust tap on an unverified contact opens Verify and does not trust; Verify then Trust works on a keyless demo row', async ({ page }) => {
-      test.setTimeout(120_000);
-      await genesis(page, 'Verify Binds Key E2E');
-      await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-      await expect(page.getByTestId('trust-map')).toBeVisible();
-      await seedSampleGalaxy(page);
-
-      // 1. the seed created trusted contacts through the store's real create gate
-      const trusted = page.locator('[data-testid="trust-node"][data-bond-state="trust-sent"]');
-      await expect(trusted.first()).toBeVisible({ timeout: 20_000 });
-      expect(await trusted.count(), 'trusted demo contacts were created (their stamps passed the create gate)').toBeGreaterThan(0);
-
-      // 2. a Trust tap on a contact that is not verified opens Verify and trusts nothing
-      const tesla = page.locator(`[data-testid="trust-node"][data-fingerprint="${SAMPLE_TESLA_FP}"]`);
-      await expect(tesla).toHaveAttribute('data-verified', 'false', { timeout: 15_000 });
-      await expect(tesla).not.toHaveAttribute('data-bond-state', 'trust-sent');
-      await tesla.click();
-      await expect(page.getByTestId('trust-node-detail')).toBeVisible();
+    test('NEG: a KEYED contact who has NOT added the owner back (only the owner\'s pass is held): no Trust item; Verify works and reads Verified; nothing is trusted', async ({ page }) => {
+      test.setTimeout(180_000);
+      const { node, owner, fingerprint } = await keyedContactWithPasses(page, 'Oneway Olga', 'mine');
+      await node.click();
       await page.getByTestId('card-actions-toggle').click();
-      await page.getByTestId('galaxy-trust').click();
-      const sheet = page.getByTestId('verify-sheet');
-      await expect(sheet, 'Trust on an unverified contact opens Verify').toBeVisible();
-      await page.keyboard.press('Escape'); // dismissed without confirming (verify-close only exists after a save)
-      await expect(sheet).toHaveCount(0);
-      await expect(tesla, 'closing Verify trusted nothing').not.toHaveAttribute('data-bond-state', 'trust-sent');
-      await expect(tesla).toHaveAttribute('data-verified', 'false');
+      await expect(page.getByTestId('galaxy-verify')).toHaveText('Verify');
+      await expect(page.getByTestId('galaxy-trust'), 'a one-way contact is not offered Trust').toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await verifyThroughSheet(page, node, 'verify');
+      await expect(node).toHaveAttribute('data-verified', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('trust-action-confirm'), 'a plain Verify never goes on to the Trust confirmation').toHaveCount(0);
+      await openCardMenu(page, node);
+      await expect(page.getByTestId('galaxy-verify')).toHaveText('Verified');
+      await expect(page.getByTestId('galaxy-trust'), 'verified does not make a one-way contact offered Trust').toHaveCount(0);
+      await expect(node, 'a contact who never added the owner back is not trusted').toHaveAttribute('data-bond-state', 'known');
+      expect(await page.evaluate((o) => window.__mu.grants(o), owner), 'no grant was written').not.toContain(fingerprint);
+    });
 
-      // 3. Verify works on a keyless demo row
-      await tesla.click();
-      await page.getByTestId('card-actions-toggle').click();
-      await page.getByTestId('galaxy-trust').click();
-      await expect(sheet).toBeVisible();
-      const grouped = (await sheet.getByTestId('verify-fingerprint').innerText()).trim();
-      await sheet.getByTestId('verify-path-other-channel').click();
-      await sheet.getByTestId('verify-paste').fill(grouped);
-      await sheet.getByTestId('verify-code-matches').check();
-      await sheet.getByTestId('verify-confirm').click();
-      await expect(sheet.getByTestId('verify-saved')).toBeVisible({ timeout: 15_000 });
-      await sheet.getByTestId('verify-close').click();
-      await expect(sheet).toHaveCount(0);
-      await expect(tesla, 'the stamp counts for this contact\'s own key').toHaveAttribute('data-verified', 'true', { timeout: 15_000 });
-
-      // 4. after Verify, the Trust the owner asked for goes on to its own confirmation, and confirming it trusts the contact
+    test('POS: a KEYED contact who HAS added the owner back (both passes held): a Trust tap opens Verify with its one line; Verify then Trust works end to end', async ({ page }) => {
+      test.setTimeout(180_000);
+      const { node, owner, fingerprint } = await keyedContactWithPasses(page, 'Mutual Mallory', 'both');
+      await verifyThroughSheet(page, node, 'trust');
+      await expect(node).toHaveAttribute('data-verified', 'true', { timeout: 15_000 });
       await expect(page.getByTestId('trust-action-confirm'), 'Verify then Trust: the confirmation opens').toBeVisible({ timeout: 15_000 });
-      await expect(tesla, 'nothing is trusted before the confirmation').not.toHaveAttribute('data-bond-state', 'trust-sent');
       await page.getByTestId('trust-action-confirm-btn').click();
-      await expect(tesla).toHaveAttribute('data-bond-state', 'trust-sent', { timeout: 15_000 });
+      await expect(node, 'a mutual, verified contact is trusted').toHaveAttribute('data-bond-state', 'trust-sent', { timeout: 15_000 });
+      expect(await page.evaluate((o) => window.__mu.grants(o), owner), 'the Trust tap wrote the owner\'s grant').toContain(fingerprint);
+    });
+
+    test('POS2: a mutual contact: a plain Verify does not go on to Trust; the Trust item then goes straight to its confirmation (no second Verify)', async ({ page }) => {
+      test.setTimeout(180_000);
+      const { node, owner, fingerprint } = await keyedContactWithPasses(page, 'Mutual Mina', 'both');
+      await verifyThroughSheet(page, node, 'verify');
+      await expect(node).toHaveAttribute('data-verified', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('trust-action-confirm'), 'a plain Verify never goes on to the Trust confirmation').toHaveCount(0);
+      await expect(node, 'Verify alone trusts nothing').toHaveAttribute('data-bond-state', 'known');
+      expect(await page.evaluate((o) => window.__mu.grants(o), owner), 'Verify alone wrote no grant').not.toContain(fingerprint);
+      await openCardMenu(page, node);
+      await expect(page.getByTestId('galaxy-verify')).toHaveText('Verified');
+      await page.getByTestId('galaxy-trust').click();
+      await expect(page.getByTestId('verify-sheet'), 'already verified: no second Verify').toHaveCount(0);
+      await expect(page.getByTestId('trust-action-confirm')).toBeVisible({ timeout: 15_000 });
+      await page.getByTestId('trust-action-confirm-btn').click();
+      await expect(node).toHaveAttribute('data-bond-state', 'trust-sent', { timeout: 15_000 });
     });
   });
 }

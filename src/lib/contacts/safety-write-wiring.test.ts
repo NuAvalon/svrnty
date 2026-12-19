@@ -20,7 +20,12 @@ function body(text: string, startMarker: string, endMarker: string): string {
 test('block / unblock takes the contact lock around its write', () => {
   const ui = src('../../components/ContactManagement.tsx');
   const h = body(ui, 'const handleSetBlocked', 'const confirmTarget');
-  assert.match(h, /withSafetyWrite\(contact\.id, \(\) => updateContact\(contact\.id, \(fresh\) => blockPatch\(fresh, blocked\)\)\)/);
+  // Unblock writes every row of the person (blockFlagRowIds), each row under its OWN lock: the lock and the write name the same id.
+  assert.match(h, /for \(const id of ids\) await withSafetyWrite\(id, \(\) => updateContact\(id, \(fresh\) => blockPatch\(fresh, blocked\)\)\)/);
+  assert.match(h, /const ids = blocked \? blockFlagRowIds\(\[\], \{ id: contact\.id \}, true\) : await unblockRowIds\(/);
+  // the durable id handed to the latch/suppression is the one derived from the row's KEYS (a prefix or colon row still names the person).
+  assert.match(h, /const durableId = \(await derivedIdOfStoredRow\(clickedRow\)\) \?\? contact\.fingerprint;/);
+  assert.match(h, /await setContactBlocked\(fingerprint, durableId, blocked, writeBlockFlag\)/);
 });
 
 test('a share-settings change (go-private among them) takes the contact lock around its write', () => {
@@ -96,7 +101,7 @@ test('the trust-map block is an owner-protecting write: under the safety lock, o
   const actions = noComments(src('../../components/trust-actions/trust-actions.ts'));
   assert.match(actions, /const SAFETY_WHAT: Partial<Record<TrustActionKind, string>> = \{ remove: 'Remove', block: 'Block', unblock: 'Unblock' \};/);
   assert.match(actions, /describeSafetyWriteFailure\(err, what\)/);
-  assert.match(h, /const afterBlock = await getContact\(edge\.id\);/);
+  assert.match(h, /const afterBlock = await getContact\(edge\.id, identity\.identity\.fingerprint\);/);
   assert.match(h, /consent: afterBlock \? consentFromRecord\(afterBlock\) : NO_CONSENT,/);
   assert.doesNotMatch(h, /getAllContacts|recMeta/, 'the block no longer reads a snapshot of the book');
   assert.doesNotMatch(page, /consent:\s*\{/, 'no consent object literal in the file');

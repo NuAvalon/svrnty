@@ -53,6 +53,10 @@ MAX_BLOBS_PER_RENDEZVOUS = 64  # Track C: cap blobs per rendezvous tag R (ring-b
 # a real beacon before an async / just-migrated peer polls it (breaks §46 rehydrate). Tunable.
 RENDEZVOUS_TTL_SECONDS = int(os.environ.get("SATELLITE_RENDEZVOUS_TTL", str(15 * 86400)))
 RETENTION_DAYS = int(os.environ.get("SATELLITE_RETENTION_DAYS", "30"))
+# The audit log keeps 30 days. A fixed constant: no environment variable or request can widen it.
+AUDIT_RETENTION_DAYS = 30
+# A handshake that never finishes is kept until this is switched on (an idle-deletion rule that is not decided yet).
+HANDSHAKE_IDLE_DELETE = False
 # Undelivered-mailbox expiry: SINGLE source of truth for how long an UNRETRIEVED
 # message survives before GC — consumed by /msg status (~L2242) and /msg/cleanup
 # DELETE (~L2274), previously two independent hardcoded timedelta(days=30) literals
@@ -134,6 +138,9 @@ def get_db() -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
+    # Every delete zeroes the freed bytes (messages, discovery sessions, finished handshakes, audit lines say who was with
+    # whom). Set here, not left to the SQLite build's default, which differs between builds.
+    db.execute("PRAGMA secure_delete=ON")
     return db
 
 
@@ -733,6 +740,10 @@ def now_iso() -> str:
 
 
 def audit(db: sqlite3.Connection, event: str, fingerprint: str = None, details: str = None):
+    """Append one audit_log row. Rows are kept AUDIT_RETENTION_DAYS (see _purge_audit); `details` must still NEVER name another party (no other fingerprint,
+    not even a prefix) and never carry an id that joins to a row that does (message, handshake, PSI session, group). The
+    owner's own fingerprint goes in `fingerprint`; the event name and the time are the fact; pure counts may go in details.
+    test_audit_no_counterpart.py enforces this on every call site."""
     db.execute(
         "INSERT INTO audit_log (event, fingerprint, details, timestamp) VALUES (?, ?, ?, ?)",
         (event, fingerprint, details, now_iso())
@@ -1874,7 +1885,7 @@ async def add_allowed_sender(owner_fingerprint: str, req: AllowedSenderRequest):
             db.commit()
             return {"status": "already_allowed", "sender_fingerprint": req.sender_fingerprint}
 
-        audit(db, "allowed_added", owner_fingerprint, f"sender={req.sender_fingerprint[:16]}...")
+        audit(db, "allowed_added", owner_fingerprint)   # audit: never who (the audit log is kept forever)
 
         # Check for mutual add — if the other person already added us, notify both
         mutual = db.execute(
@@ -1904,7 +1915,7 @@ async def add_allowed_sender(owner_fingerprint: str, req: AllowedSenderRequest):
                     "INSERT INTO messages (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
                     (recipient, "satellite:system", notification, now)
                 )
-            audit(db, "mutual_contact", owner_fingerprint, f"mutual with {req.sender_fingerprint[:16]}...")
+            audit(db, "mutual_contact", owner_fingerprint)   # audit: never who
 
         db.commit()
         return {
@@ -1948,7 +1959,7 @@ async def remove_allowed_sender(
             db.commit()
             raise HTTPException(status_code=404, detail="Sender not in allowed list")
 
-        audit(db, "allowed_removed", owner_fingerprint, f"sender={sender_fingerprint[:16]}...")
+        audit(db, "allowed_removed", owner_fingerprint)   # audit: a Block or removal must not leave a line naming the person
         db.commit()
         return {"status": "removed", "sender_fingerprint": sender_fingerprint}
     finally:
@@ -2272,7 +2283,7 @@ async def send_message(req: SendMessageRequest):
         # Encryption enforcement — reject plaintext
         plaintext_err = reject_plaintext(req.encrypted_blob)
         if plaintext_err:
-            audit(db, "plaintext_rejected", req.recipient, f"from={req.sender_fingerprint}")
+            audit(db, "plaintext_rejected", req.recipient)   # audit: never the sender
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
@@ -2289,7 +2300,7 @@ async def send_message(req: SendMessageRequest):
             (req.recipient, req.sender_fingerprint, req.encrypted_blob, now_iso())
         )
         msg_id = cursor.lastrowid
-        audit(db, "message_queued", req.recipient, f"from={req.sender_fingerprint}, id={msg_id}")
+        audit(db, "message_queued", req.recipient)   # audit: no sender, no message id (a join key to who sent it)
         db.commit()
 
         return {"status": "queued", "message_id": msg_id, "pending": pending + 1}
@@ -2606,7 +2617,7 @@ async def initiate_handshake(req: HandshakeInitRequest):
             (req.initiator_fingerprint, req.target_fingerprint, messages, now_iso(), now_iso())
         )
         handshake_id = cursor.lastrowid
-        audit(db, "handshake_initiated", req.initiator_fingerprint, f"target={req.target_fingerprint},id={handshake_id}")
+        audit(db, "handshake_initiated", req.initiator_fingerprint)   # audit: no target, no handshake id (handshakes rows are kept)
         db.commit()
         return {"status": "hello_sent", "handshake_id": handshake_id}
     finally:
@@ -2679,11 +2690,15 @@ async def respond_to_handshake(req: HandshakeRespondRequest):
 
         messages.append({"step": step, "from": req.responder_fingerprint, "payload": req.response_message, "at": now_iso()})
 
-        db.execute(
-            "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
-            (next_state, json.dumps(messages), now_iso(), req.handshake_id)
-        )
-        audit(db, f"handshake_{step.lower()}", req.responder_fingerprint, f"id={req.handshake_id}")
+        if next_state == "trust_established":
+            # Done: the row (both fingerprints and every step's payload) is not kept. Nothing reads a finished handshake.
+            db.execute("DELETE FROM handshakes WHERE id = ?", (req.handshake_id,))
+        else:
+            db.execute(
+                "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
+                (next_state, json.dumps(messages), now_iso(), req.handshake_id)
+            )
+        audit(db, f"handshake_{step.lower()}", req.responder_fingerprint)   # audit: no handshake id
         db.commit()
 
         return {"status": next_state, "handshake_id": req.handshake_id, "step": step}
@@ -2753,7 +2768,7 @@ async def block_identity(req: BlockRequest):
         except sqlite3.IntegrityError:
             return {"status": "already_blocked"}
 
-        audit(db, "block", req.blocker_fingerprint, f"blocked={req.blocked_fingerprint[:16]}...")
+        audit(db, "block", req.blocker_fingerprint)   # audit: never who was blocked
         db.commit()
 
         return {"status": "blocked", "message": "Identity blocked. They will not be notified."}
@@ -2777,7 +2792,7 @@ async def unblock_identity(req: BlockRequest):
         if result.rowcount == 0:
             raise HTTPException(status_code=404, detail="No block found")
 
-        audit(db, "unblock", req.blocker_fingerprint, f"unblocked={req.blocked_fingerprint[:16]}...")
+        audit(db, "unblock", req.blocker_fingerprint)   # audit: never who
         db.commit()
 
         return {"status": "unblocked"}
@@ -2959,8 +2974,7 @@ async def store_contact_card(req: ContactCardStoreRequest):
             (req.recipient_fingerprint, "satellite:contact", notification, now)
         )
 
-        audit(db, "contact_card_stored", req.owner_fingerprint,
-              f"recipient={req.recipient_fingerprint[:16]}...")
+        audit(db, "contact_card_stored", req.owner_fingerprint)   # audit: never the recipient
         db.commit()
 
         return {"status": "stored", "updated_at": now}
@@ -3013,8 +3027,7 @@ async def revoke_contact_card(owner_fingerprint: str, recipient_fingerprint: str
         if result.rowcount == 0:
             raise HTTPException(status_code=404, detail="Contact card not found")
 
-        audit(db, "contact_card_revoked", owner_fingerprint,
-              f"recipient={recipient_fingerprint[:16]}...")
+        audit(db, "contact_card_revoked", owner_fingerprint)   # audit: never the recipient
         db.commit()
 
         return {"status": "revoked"}
@@ -3359,7 +3372,7 @@ async def create_group(req: CreateGroupRequest):
                 (group_id, fp, json.dumps(req.encrypted_keys[fp]), now_iso())
             )
 
-        audit(db, "group_created", req.creator_fingerprint, f"group={group_id},members={len(all_members)}")
+        audit(db, "group_created", req.creator_fingerprint, f"members={len(all_members)}")   # audit: a count, no group id
         db.commit()
         return {"status": "created", "group_id": group_id, "members": len(all_members)}
     finally:
@@ -3391,7 +3404,7 @@ async def send_group_message(group_id: str, req: GroupSendRequest):
         # Encryption enforcement
         plaintext_err = reject_plaintext(req.encrypted_blob)
         if plaintext_err:
-            audit(db, "group_plaintext_rejected", req.sender_fingerprint, f"group={group_id}")
+            audit(db, "group_plaintext_rejected", req.sender_fingerprint)   # audit: no group id
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
@@ -3405,7 +3418,7 @@ async def send_group_message(group_id: str, req: GroupSendRequest):
             "INSERT INTO group_messages (group_id, sender, encrypted_blob, thread_id, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (group_id, req.sender_fingerprint, req.encrypted_blob, req.thread_id, next_seq, now_iso())
         )
-        audit(db, "group_message", req.sender_fingerprint, f"group={group_id},seq={next_seq}")
+        audit(db, "group_message", req.sender_fingerprint, f"seq={next_seq}")   # audit: no group id
         db.commit()
         return {"status": "sent", "group_id": group_id, "sequence": next_seq}
     finally:
@@ -3799,7 +3812,7 @@ async def psi_initiate(body: dict):
             (req.responder_fingerprint, "satellite:psi", notification, now_iso())
         )
         audit(db, "psi_initiated", req.initiator_fingerprint,
-              f"session={session_id},responder={req.responder_fingerprint[:16]}...,set_size={len(req.blinded_set)}")
+              f"set_size={len(req.blinded_set)}")   # audit: no responder, no session id
         db.commit()
         return {
             "status": "pending",
@@ -3935,8 +3948,10 @@ async def psi_respond(session_id: str, body: dict):
 
         # Store responder's data. The first answer wins: the write is conditional on the session still being pending and
         # the lookup above is not relied on to have kept it so; an answer that lost is refused like one to a closed session.
+        # OR REPLACE: the table holds one row per (initiator, responder, status). An older run of this pair that was answered
+        # and never fetched makes way for this one, in the same statement, so an answer that comes too late removes nothing.
         stored = db.execute(
-            """UPDATE psi_sessions
+            """UPDATE OR REPLACE psi_sessions
                SET responder_blinded = ?, reblinded_initiator = ?,
                    status = 'responded', completed_at = ?
                WHERE session_id = ? AND status = 'pending'""",
@@ -3959,7 +3974,7 @@ async def psi_respond(session_id: str, body: dict):
         )
 
         audit(db, "psi_responded", req.responder_fingerprint,
-              f"session={session_id},set_size={len(req.blinded_set)}")
+              f"set_size={len(req.blinded_set)}")   # audit: no session id
         db.commit()
 
         return {
@@ -4013,12 +4028,13 @@ async def psi_get_result(
             raise HTTPException(status_code=409, detail="session has no initiator response key (legacy/pre-PQ-wrap session)")
         sealed = _seal_psi_to(result, json.loads(irp))
 
-        # Mark session complete and schedule deletion
+        # Mark session complete. Its row stays: the 24 h cooldown reads it. OR REPLACE: the pair's previous finished run, in
+        # this direction, makes way for this one; without it every run after the first would end in a server error.
         db.execute(
-            "UPDATE psi_sessions SET status = 'complete' WHERE session_id = ?",
+            "UPDATE OR REPLACE psi_sessions SET status = 'complete' WHERE session_id = ?",
             (session_id,)
         )
-        audit(db, "psi_completed", fingerprint, f"session={session_id}")
+        audit(db, "psi_completed", fingerprint)   # audit: no session id
         db.commit()
 
         return sealed
@@ -4052,7 +4068,7 @@ async def psi_cancel(
             (session_id, fingerprint, fingerprint)
         ).rowcount
         if deleted:
-            audit(db, "psi_cancelled", fingerprint, f"session={session_id}")
+            audit(db, "psi_cancelled", fingerprint)   # audit: no session id
         else:
             _psi_sinkhole_touch(db)
         db.commit()
@@ -4075,6 +4091,7 @@ async def cleanup_old_messages(admin_key: str = Header(None, alias="X-Admin-Key"
     try:
         deleted, psi_deleted = _purge_retained(db)
         db.commit()
+        _checkpoint_after_purge(db)
         return {"deleted": deleted, "psi_deleted": psi_deleted, "retention_days": RETENTION_DAYS}
     finally:
         db.close()
@@ -4099,6 +4116,59 @@ def _purge_unacknowledged(db, now: Optional[datetime] = None) -> int:
     return count
 
 
+# Line formats that ever named another person, or carried an id that joins two people, per event, taken from the history of
+# every audit() call site in both copies of this file. Matched exactly (case-sensitive event AND details prefix), so a current
+# line of the same event ("members=3", "seq=9", or no details) and any other event are never touched.
+_AUDIT_NAMING_FORMATS = {
+    "allowed_added": ("sender=",), "allowed_removed": ("sender=",), "mutual_contact": ("mutual with ",),
+    "plaintext_rejected": ("from=",), "message_queued": ("from=",),
+    "handshake_initiated": ("target=",), "handshake_hello_response": ("id=",), "handshake_verify": ("id=",),
+    "handshake_trust_established": ("id=",),
+    "block": ("blocked=",), "unblock": ("unblocked=",),
+    "contact_card_stored": ("recipient=",), "contact_card_revoked": ("recipient=",),
+    "group_created": ("group=",), "group_plaintext_rejected": ("group=",), "group_message": ("group=",),
+    "psi_completed": ("session=",), "psi_cancelled": ("session=",),
+    "psi_initiated": ("session=",), "psi_responded": ("session=",),
+    "trust_committed": ("hash=",), "trust_matched": ("hash=", "mutual with "), "trust_revoked": ("hash=",),
+    "delegation_issued": ("principal=",), "delegation_revoked": ("cert=",),
+}
+
+
+def _checkpoint_after_purge(db) -> None:
+    """Move the purge's pages into the main file and empty the write-ahead log, so deleted lines don't linger there. Never
+    fatal: with a reader open the checkpoint is partial and returns no error; the next run finishes it."""
+    try:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+
+
+def _purge_audit(db, now: Optional[datetime] = None) -> dict:
+    """Delete audit_log rows older than AUDIT_RETENTION_DAYS, old lines that named another person (any age), and finished
+    handshakes. Returns counts only."""
+    from datetime import timedelta
+    now = now or datetime.now(timezone.utc)
+    cutoff_iso = (now - timedelta(days=AUDIT_RETENTION_DAYS)).isoformat()
+    # datetime() normalises "T"/space separators and a "Z" or "+00:00" suffix; a timestamp it can't read is NULL and is kept.
+    aged = db.execute("DELETE FROM audit_log WHERE datetime(timestamp) < datetime(?)", (cutoff_iso,)).rowcount
+    naming = 0
+    for event, prefixes in _AUDIT_NAMING_FORMATS.items():
+        for prefix in prefixes:
+            naming += db.execute(
+                "DELETE FROM audit_log WHERE event = ? AND substr(details, 1, ?) = ?",
+                (event, len(prefix), prefix),
+            ).rowcount
+    try:
+        handshakes = db.execute("DELETE FROM handshakes WHERE state = 'trust_established'").rowcount
+        if HANDSHAKE_IDLE_DELETE:
+            handshakes += db.execute(
+                "DELETE FROM handshakes WHERE state != 'trust_established' AND datetime(updated_at) < datetime(?)", (cutoff_iso,)
+            ).rowcount
+    except sqlite3.OperationalError:
+        handshakes = 0  # table may not exist yet
+    return {"audit": aged, "audit_naming": naming, "handshakes": handshakes}
+
+
 def _purge_retained(db, now: Optional[datetime] = None) -> tuple:
     """Delete collected messages past RETENTION_DAYS and expired PSI sessions. Returns (messages, psi)."""
     now = now or datetime.now(timezone.utc)
@@ -4115,7 +4185,9 @@ def _purge_retained(db, now: Optional[datetime] = None) -> tuple:
         ).rowcount
     except sqlite3.OperationalError:
         psi_deleted = 0  # table may not exist yet
-    audit(db, "cleanup", details=f"messages={deleted},psi_sessions={psi_deleted}")
+    a = _purge_audit(db, now)
+    audit(db, "cleanup", details=f"messages={deleted},psi_sessions={psi_deleted},"
+                                 f"audit={a['audit']},audit_naming={a['audit_naming']},handshakes={a['handshakes']}")
     return deleted, psi_deleted
 
 
@@ -4150,6 +4222,7 @@ def _run_cleanup_db() -> dict:
         unacked = _purge_unacknowledged(db)
         retained, psi = _purge_retained(db)
         db.commit()
+        _checkpoint_after_purge(db)
     finally:
         db.close()
     return {"unacknowledged": unacked, "retained": retained, "psi_sessions": psi}

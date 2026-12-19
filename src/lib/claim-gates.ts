@@ -18,6 +18,8 @@ import { isDevBuild } from './satellite/satellite-base-url';
 // The honest-signal barrel: re-export the biometric gate so every claim gate imports from ONE module.
 // (biometric-seam exports pure, node-safe helpers — no JSX — so this is a plain function re-export.)
 export { isBiometricSeamLive } from '../components/biometric/biometric-seam';
+// Trust lines as the trust map's trust layer: its body lives beside the pure chord code that reads it (see that module).
+export { isTrustLinesLive } from './trust/trust-lines-live';
 
 /**
  * ML-KEM-1024 post-quantum ENCRYPTION (encapsulation) is wired into the send/seal path.

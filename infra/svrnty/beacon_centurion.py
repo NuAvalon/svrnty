@@ -40,6 +40,7 @@ from contextlib import closing
 from pathlib import Path
 
 FLAG_ENV = "BEACON_CENTURION"
+FORGET_EVERY_S = 60        # how often forget_loop drops what the per-address limit no longer needs
 RETENTION_ENV = "BEACON_RETENTION_INTERVAL_S"
 RETENTION_MIN_INTERVAL_S = 60
 RETENTION_MARGIN_S = 3600        # past an epoch's last open window: clock skew, plus a deposit that was verifying as the window closed
@@ -141,6 +142,16 @@ def retention_loop(centurion, interval_s: int, *, sleep=time.sleep, jitter=rando
         except Exception:
             print("[beacon] retention: purge failed", flush=True)
         sleep(interval_s)
+
+
+def forget_loop(centurion, *, sleep=time.sleep) -> None:
+    """Runs on its own daemon thread for as long as the beacon is mounted, whatever the retention toggle says: it touches memory only."""
+    while True:
+        sleep(FORGET_EVERY_S)
+        try:
+            centurion.forget_expired_hits()
+        except Exception:
+            print("[beacon] clean-up of the per-address counts failed, will try again", flush=True)    # no detail: the counts hold addresses
 
 
 def parse_verifier_output(code: int, out: bytes) -> dict:
@@ -288,6 +299,18 @@ class Centurion:
             hits.append(now)
             self._ip_hits[key] = hits
             return True
+
+    def forget_expired_hits(self) -> None:
+        """Drop every call time older than the minute it counts for, and every address with none left. Without this, an address that never
+        comes back would stay in memory, with the exact times of its last calls, until a restart or a full table."""
+        now = self.clock()
+        with self._lock:
+            for k in list(self._ip_hits):
+                hits = [t for t in self._ip_hits[k] if now - t < 60]
+                if hits:
+                    self._ip_hits[k] = hits
+                else:
+                    del self._ip_hits[k]
 
     def _open_count(self, db: sqlite3.Connection, now: float) -> int:
         eps = open_epochs(now)

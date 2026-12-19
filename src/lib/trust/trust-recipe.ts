@@ -82,7 +82,7 @@ export function clampGrowCap(n: unknown): number {
 export type OwnerLocalVerify = {
   /** You confirmed this key is the person you mean. Private to this device. */
   owner_verified_at: string;
-  method: 'in_person' | 'other_channel';
+  method: 'in_person' | 'other_channel' | 'owner_confirmed';
   /**
    * The fingerprint of the key you checked (lowercase). It is written once, from the stored record, when you confirm. A stamp from before this
    * field existed has none: it says nothing about WHICH key was checked, so it does not count for a new Trust grant, and nothing fills it in later.
@@ -106,6 +106,14 @@ export function stampMatchesKey(stamp: OwnerLocalVerify | undefined, currentFing
   const checked = fingerprintKey(stamp?.fingerprint);
   const current = fingerprintKey(currentFingerprint);
   return !!stamp?.owner_verified_at && checked !== '' && current !== '' && checked === current;
+}
+
+/**
+ * Does the owner's Verify stamp on this row name THIS id, in either of the two places it is kept (the top-level field and its copy in the metadata)? Handed the id the row's own keys derive to
+ * (never the row's stored spelling). The pair gate is the only caller outside tests; it names no stamp field itself.
+ */
+export function ownerStampNames(source: { owner_verify?: OwnerLocalVerify; metadata?: Record<string, unknown> }, id: unknown): boolean {
+  return stampMatchesKey(source.owner_verify, id) || stampMatchesKey(source.metadata?.[META_KEY] as OwnerLocalVerify | undefined, id);
 }
 
 /**
@@ -154,6 +162,20 @@ export function canGrantTrust(source: Parameters<typeof ownerHasVerified>[0] & {
   if (source.trusted) return { ok: true };
   if (!ownerHasVerified(source)) return { ok: false, reason: 'need-verify' };
   return { ok: true };
+}
+
+/**
+ * Does somebody who was trusted in the owner's OWN sealed backup stay trusted, although no mark names their current key? Asked only by the proven restore, and only after
+ * the gate above said no. A restore puts back what the owner already had; it is not a new grant, so the mark is read the way it was read before marks named a key: a time
+ * is enough, and so is the oldest form (`verification`, in person or another channel). A mark that DOES name a key and still did not count is for another key: then the
+ * answer is no, even with an old mark beside it. Nothing is written into an old mark, and it still does not count for a new Trust tap.
+ */
+export function oldMarkStandsInOwnBackup(source: Parameters<typeof ownerHasVerified>[0]): boolean {
+  const marks = [source.owner_verify, source.metadata?.[META_KEY] as OwnerLocalVerify | undefined].filter((m): m is OwnerLocalVerify => !!m && typeof m === 'object');
+  if (marks.some((m) => 'fingerprint' in m)) return false;
+  if (marks.some((m) => !!m.owner_verified_at)) return true;
+  const v = source.verification;
+  return !!v?.verified_at && (v.method === 'in_person' || v.method === 'other_channel');
 }
 
 /** Group fingerprint for compare-aloud / QR footer (not a badge). */

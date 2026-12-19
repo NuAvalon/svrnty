@@ -17,6 +17,7 @@ build_patterns() {
   while read -r path _owners || [[ -n "${path:-}" ]]; do
     [[ -z "${path:-}" || "$path" == \#* ]] && continue
     p="${path#/}"                    # strip the leading /
+    [[ "$p" == "*" || "$p" == "**" ]] && continue   # a catch-all says WHO reviews, not WHAT is sensitive
     [[ "$p" == */ ]] && p="${p}*"    # dir/ → dir/*
     PATTERNS+=("$p")
     n=$((n + 1))

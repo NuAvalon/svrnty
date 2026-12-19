@@ -65,7 +65,6 @@ const READERS: Record<string, string> = {
   'src/lib/sync/know-layer-sync.ts': 'counts a bond as mutual only from the stored flag',
   'src/lib/trust/affirm-wire-purge.ts': 'clears the values the removed affirm wire left behind',
   'src/lib/trust/peer-trust-chords.ts': 'draws a chord between two of your own contacts when both checks agree',
-  'src/lib/trust/sample-circle.ts': 'the demo seed passes its own flag through',
   'src/lib/trust/trust-map-browse-layout.ts': 'lays out the browse view',
 };
 

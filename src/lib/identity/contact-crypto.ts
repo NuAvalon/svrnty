@@ -29,6 +29,10 @@
 
 export const CONTACT_ENC_VERSION = 1;
 const CONTACT_AAD_DOMAIN = 'svrnty/contacts/v1';
+// The recovery pieces other people entrust to this device (held_shards): sealed with the same session key, in their OWN domain, so a held ciphertext never opens as a
+// contact and a contact never opens as a held piece (same key, same id, same owner: the domain alone separates them).
+export const HELD_SHARD_ENC_VERSION = 1;
+const HELD_SHARD_AAD_DOMAIN = 'svrnty/held_shard/v1';
 const DEFAULT_PBKDF2_ITERATIONS = 600_000; // matches client-store.ts deriveSessionKey
 
 // HKDF-Expand domain-separation labels — one per subkey. Frozen: changing a label re-derives that
@@ -56,12 +60,13 @@ function fromB64(b64: string): Uint8Array {
  * Each field → [4-byte big-endian length][utf-8 bytes], concatenated in fixed order.
  * Injective (unlike a delimiter-join): distinct field-tuples always produce distinct byte
  * strings, even if a field could contain the delimiter — no boundary-shift 2nd-preimage.
+ * Module-private, and the domain has NO default: a caller reaches it only through a builder below that names its own domain.
  */
-export function buildContactAAD(schemeVersion: number, id: string, ownerFingerprint: string): Uint8Array {
+function encodeAAD(schemeVersion: number, domain: string, id: string, ownerFingerprint: string): Uint8Array {
   const enc = new TextEncoder();
   const fields: Uint8Array[] = [
     enc.encode(String(schemeVersion)),
-    enc.encode(CONTACT_AAD_DOMAIN),
+    enc.encode(domain),
     enc.encode(id),
     enc.encode(ownerFingerprint),
   ];
@@ -77,6 +82,26 @@ export function buildContactAAD(schemeVersion: number, id: string, ownerFingerpr
     off += f.length;
   }
   return out;
+}
+
+/** The contacts AAD: (scheme_version, 'svrnty/contacts/v1', id, owner). Byte-identical to before the encoder was shared (a pinned vector holds it). */
+export function buildContactAAD(schemeVersion: number, id: string, ownerFingerprint: string): Uint8Array {
+  return encodeAAD(schemeVersion, CONTACT_AAD_DOMAIN, id, ownerFingerprint);
+}
+
+/** A held piece's AAD: (scheme_version, 'svrnty/held_shard/v1', row id, HOLDER). Moving the ciphertext to another id, another holder or another store makes it fail to open. */
+export function buildHeldShardAAD(schemeVersion: number, id: string, holderFingerprint: string): Uint8Array {
+  return encodeAAD(schemeVersion, HELD_SHARD_AAD_DOMAIN, id, holderFingerprint);
+}
+
+/** The owner-bound form of a recovery kit row (vault, own shards). READ by this release, written by a later one: see decryptOwnerKit. */
+export const OWNER_KIT_ENC_VERSION = 2;
+const OWNER_KIT_AAD_DOMAIN = 'svrnty/owner_kit/v1';
+export type OwnerKitStore = 'vaults' | 'shards';
+
+/** A kit row's AAD: (scheme_version, 'svrnty/owner_kit/v1', store, OWNER). A row moved to another identity on this device, or to the other store, doesn't open. */
+export function buildOwnerKitAAD(store: OwnerKitStore, ownerFingerprint: string): Uint8Array {
+  return encodeAAD(OWNER_KIT_ENC_VERSION, OWNER_KIT_AAD_DOMAIN, store, ownerFingerprint);
 }
 
 export interface EncryptedContactPayload {
@@ -127,11 +152,50 @@ export async function decryptContactRecord<T = unknown>(
   return JSON.parse(new TextDecoder().decode(pt)) as T;
 }
 
+/** Open an owner-bound kit row. Throws when the tag fails: the wrong key, or a row sealed for another owner or store. There is no fallback to the form without an AAD. */
+export async function decryptOwnerKit(sessionKey: CryptoKey, store: OwnerKitStore, ownerFingerprint: string, payload: { iv: string; ciphertext: string }): Promise<string> {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: buildOwnerKitAAD(store, ownerFingerprint) }, sessionKey, fromB64(payload.ciphertext));
+  return new TextDecoder().decode(new Uint8Array(pt));
+}
+
+/** Seal a held piece's contents under the session key, bound to (row id, holder) in the held-piece domain. Same envelope shape as a contact payload. */
+export async function encryptHeldShardRecord(
+  sessionKey: CryptoKey,
+  id: string,
+  holderFingerprint: string,
+  plaintext: unknown,
+): Promise<EncryptedContactPayload> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const aad = buildHeldShardAAD(HELD_SHARD_ENC_VERSION, id, holderFingerprint);
+  const data = new TextEncoder().encode(JSON.stringify(plaintext));
+  const ct = new Uint8Array(
+    await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, sessionKey, data),
+  );
+  return { enc_version: HELD_SHARD_ENC_VERSION, iv: toB64(iv), ciphertext: toB64(ct) };
+}
+
+/** Open a held piece. Only the one known version opens: any other enc_version throws (never guessed), as does a wrong key, id, holder or domain. */
+export async function decryptHeldShardRecord<T = unknown>(
+  sessionKey: CryptoKey,
+  id: string,
+  holderFingerprint: string,
+  payload: { iv: string; ciphertext: string; enc_version?: number },
+): Promise<T> {
+  if (payload.enc_version !== HELD_SHARD_ENC_VERSION) throw new Error('held piece: unknown enc_version');
+  const aad = buildHeldShardAAD(HELD_SHARD_ENC_VERSION, id, holderFingerprint);
+  const pt = new Uint8Array(
+    await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: aad }, sessionKey, fromB64(payload.ciphertext)),
+  );
+  return JSON.parse(new TextDecoder().decode(pt)) as T;
+}
+
 /**
  * Blinded keyed-PRF index value for a fingerprint: idx = HMAC-SHA256(indexKey, fp).
  * Deterministic → preserves O(1) getContactByFingerprint and the UNIQUE dedup constraint
  * (same fp → same idx) without decrypting, while hiding the raw fingerprint set at rest.
- * `indexKey` = the HKDF index subkey; it is per-identity, so idx values don't correlate across identities.
+ * `indexKey` = an OWNER's index key (deriveOwnerIndexKey): two identities on one device unlocked with the same passphrase get
+ * different keys, so their idx values for one shared contact differ. (The shared ContactCryptoKeys.indexKey is the pre-owner-key key: it is the
+ * same for every identity under one passphrase, and is used only for an owner whose rows have not been migrated yet.)
  */
 export async function blindFingerprint(indexKey: CryptoKey, fingerprint: string): Promise<string> {
   const mac = new Uint8Array(
@@ -216,8 +280,11 @@ export async function verifyManifestMAC(
 export interface ContactCryptoKeys {
   // NO AES record key: contact-record AES reuses client-store's _sessionKey (◆5701). These are the
   // only two subkeys the HKDF-master derives.
-  indexKey: CryptoKey;    // HMAC SHA-256, ['sign']          — blinded fingerprint index
+  indexKey: CryptoKey;    // HMAC SHA-256, ['sign']          — the pre-owner-key SHARED index key (same for every owner under one passphrase)
   manifestKey: CryptoKey; // HMAC SHA-256, ['sign','verify'] — book-integrity manifest
+  /** the HKDF master (non-extractable, deriveKey only) and its salt, kept until lock so an owner's own index key can be derived when first needed. */
+  indexBase: CryptoKey;
+  indexSalt: Uint8Array;
 }
 
 /**
@@ -273,5 +340,28 @@ export async function deriveContactCryptoKeys(
     expand(HKDF_INFO.index, ['sign']),
     expand(HKDF_INFO.manifest, ['sign', 'verify']),
   ]);
-  return { indexKey, manifestKey };
+  return { indexKey, manifestKey, indexBase: master, indexSalt: hmacMasterSalt };
+}
+
+/**
+ * D1: ONE owner's index key: HKDF-Expand(master, info = HKDF_INFO.index || 0x00 || ownerFingerprint). The owner is in the info, so two
+ * identities unlocked with one passphrase get unrelated keys, and neither their blinded contact indexes nor their beacon pair ids correlate
+ * at rest. The 0x00 separates the label from the owner (the label holds no 0x00), so no (label, owner) pair can spell another.
+ * Non-extractable, ['sign'] only, like the shared key it replaces.
+ */
+export async function deriveOwnerIndexKey(keys: Pick<ContactCryptoKeys, 'indexBase' | 'indexSalt'>, ownerFingerprint: string): Promise<CryptoKey> {
+  if (typeof ownerFingerprint !== 'string' || ownerFingerprint.length === 0 || ownerFingerprint.includes('\u0000')) throw new Error('owner index key: a non-empty owner without NUL is required');
+  const label = new TextEncoder().encode(HKDF_INFO.index);
+  const owner = new TextEncoder().encode(ownerFingerprint);
+  const info = new Uint8Array(label.length + 1 + owner.length);
+  info.set(label, 0);
+  info[label.length] = 0;
+  info.set(owner, label.length + 1);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: keys.indexSalt, info },
+    keys.indexBase,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
 }

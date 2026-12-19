@@ -27,7 +27,7 @@ import type { ContactRecord } from '../identity/client-store';
 
 /**
  * The ONLY fields that leave the device in a plaintext .json contact-book export. All are public
- * identity material (keys, fingerprint) or owner-benign (name / email / trust level / add-time).
+ * identity material (keys, fingerprint) or owner-benign (name / email / add-time).
  * This is the same safe set the .vcf book export (vcard.ts) exposes — the two book formats must
  * stay aligned; a field added here is a field that leaves the device.
  */
@@ -38,7 +38,6 @@ export interface SafeExportContact {
   public_key: string;
   pq_sig_public_key?: string;
   pq_kem_public_key?: string;
-  trust_level: string;
   added_at?: string;
 }
 
@@ -55,7 +54,6 @@ export function toSafeExportContact(record: ContactRecord): SafeExportContact {
     email: record.email,
     fingerprint: record.fingerprint,
     public_key: record.public_key,
-    trust_level: record.trust_level,
   };
   // Public post-quantum keys — safe to carry; preserves PQ identity across a book round-trip.
   if (record.pq_sig_public_key) safe.pq_sig_public_key = record.pq_sig_public_key;

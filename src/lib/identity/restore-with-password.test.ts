@@ -56,8 +56,9 @@ test('storeIdentity: writing the same identity again keeps the row\'s created_at
 test('importPlaintextContacts: only a row addContact REFUSED is skipped; a failed write stops the restore (so the same file can be run again)', () => {
   const s = body('export async function importPlaintextContacts(', 'export async function importAll(');
   assert.match(s, /if \(!\(e instanceof ContactRefused\)\) throw e;/);
-  const add = body('export async function addContact(', '\n}\n');
-  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 2, 'the two deliberate refusals are typed, with their messages unchanged');
+  const add = body('async function addContactChecked(', '\n}\n'); // the one add body: addContact and the restore add are thin wrappers over it
+  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 3, 'the three deliberate refusals are typed, the first two with their messages unchanged');
+  assert.match(add, /ContactRefused\('owner-stamp'/);
   assert.match(add, /fingerprint↔key binding failed/);
   assert.match(add, /verify-before-trust/);
 });
@@ -70,17 +71,17 @@ test('keyless contact matching ignores the block flag (a row blocked in the back
 
 test('passphraseOpensEveryHeldKeyRecord: the contact rows are in the check, opened under the settings salt, and a failure refuses', () => {
   const set = body('async function readHeldSet(', '/**\n * Does this device hold this owner, for the passphrase-domain decisions?');
-  const loop = body('async function openEveryHeldRecord(', '/**\n * Call after the owner\'s fingerprint is derived');
+  const loop = body('async function openHeldRecords(', '/**\n * Call after the owner\'s fingerprint is derived');
   const s = set + loop;
   assert.match(s, /txGetByIndex<any>\('contacts', 'owner', fingerprint\)/, 'the owner\'s contact rows are read');
   assert.match(s, /'settings', 'key_encryption_salt'/, 'contacts are opened under the device salt, not a record\'s own salt');
   assert.match(s, /decryptContactRecord\(key, rec\.id, rec\.owner_fingerprint,/, 'every encrypted contact row is decrypted, with its id and owner as AAD');
-  assert.match(s, /decryptContactRecord[\s\S]*?\} catch \{\s*return false;/, 'a record that does not open refuses the restore');
+  assert.match(s, /decryptContactRecord[\s\S]*?try \{ return await rec\.open\(await keyFor\(salt\)\); \} catch \{ return false; \}/, 'a record that does not open refuses the restore');
   assert.match(set, /for \(const sealed of OWNER_SEALED_SETTINGS\) \{/, 'every owner-sealed settings record is read, from the one list (no per-record code)');
   assert.match(set, /kind: 'sealed', keySource: 'settings-salt'/, 'a sealed record is a member of the held set with no condition on contacts: the check runs when ONLY a sealed record is held');
   assert.match(set, /kind: 'beacon', keySource: 'settings-salt'/, 'and so is a beacon row');
   assert.match(set, /decryptContactRecord\(key, sealed\.recordId, fingerprint,/, 'each sealed record is decrypted under the settings salt with its reserved id and the owner as AAD');
   assert.match(set, /kind: 'sealed', keySource: 'settings-salt', form: sealedPayloadForm\(value\)/, 'a sealed record is classified: encrypted, or malformed (no old plaintext form exists for it)...');
-  assert.match(loop, /if \(rec\.form === 'malformed'\) return false;/, '...and a malformed one refuses the restore');
+  assert.match(loop, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy'\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, '...and a malformed one refuses the restore');
   assert.match(loop, /for \(const rec of held\) \{\s*if \(rec\.form === 'legacy'\) continue;/, 'every held record is visited unconditionally (a positively identified old unencrypted one is skipped, not failed)');
 });

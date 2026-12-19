@@ -5,7 +5,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { editFormPatch, ownerVerifyHeldPatch, blockPatch, linkHeldPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from './metadata-patches';
+import { editFormPatch, blockPatch, linkHeldPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from './metadata-patches';
 import type { ContactRecord } from '@/lib/identity/client-store';
 
 const rec = (o: Record<string, unknown> = {}): ContactRecord =>
@@ -36,37 +36,6 @@ test('edit: a blocked flag and share settings on the held record are kept', () =
 
 test('edit: a record with no metadata gets just the note', () => {
   assert.deepEqual(meta(editFormPatch(rec(), { name: 'n', email: '', contact_info: undefined, notes: 'x' })), { notes: 'x' });
-});
-
-// ── ownerVerifyHeldPatch ────────────────────────────────────────────────────────────────────────────────────
-
-test('verify: records the method on top of the held metadata', () => {
-  const held = rec({ metadata: { tags: ['a'], notes: 'keep' } });
-  const p = ownerVerifyHeldPatch(held, 'in_person');
-  assert.deepEqual((meta(p).tags), ['a']);
-  assert.equal(meta(p).notes, 'keep');
-  const ov = (p as unknown as { owner_verify: { method: string; owner_verified_at: string } }).owner_verify;
-  assert.equal(ov.method, 'in_person');
-  assert.match(ov.owner_verified_at, /^\d{4}-\d\d-\d\dT/);
-});
-
-test('verify: the stamp is for the HELD record\'s own key (the store\'s, lowercase), and a record with no key cannot be verified', () => {
-  const fp = 'AB'.repeat(32);
-  const p = ownerVerifyHeldPatch(rec({ fingerprint: fp }), 'in_person');
-  assert.equal((p as unknown as { owner_verify: { fingerprint: string } }).owner_verify.fingerprint, fp.toLowerCase());
-  assert.equal((meta(p).owner_verify as { fingerprint: string }).fingerprint, fp.toLowerCase());
-  assert.throws(() => ownerVerifyHeldPatch(rec({ fingerprint: undefined }), 'in_person'), /fingerprint/);
-});
-
-test('verify: a keyless demo row is stamped with its stand-in fingerprint (the store drops the real field on keyless rows)', () => {
-  const standIn = '7e51a00000000000000000000000000000000008';
-  const p = ownerVerifyHeldPatch(rec({ fingerprint: undefined, metadata: { sample_fingerprint: standIn } }), 'other_channel');
-  assert.equal((p as unknown as { owner_verify: { fingerprint: string } }).owner_verify.fingerprint, standIn);
-});
-
-test('verify: a setting changed since the copy was taken survives', () => {
-  const held = rec({ metadata: { share_settings: { per_contact_private: true } } });
-  assert.deepEqual(meta(ownerVerifyHeldPatch(held, 'other_channel')).share_settings, { per_contact_private: true });
 });
 
 // ── blockPatch ──────────────────────────────────────────────────────────────────────────────────────────────
@@ -196,7 +165,6 @@ test('no helper mutates the record it is given', () => {
   const held = rec({ trust_level: 'trusted', metadata: { tags: ['a'], share_settings: { open_visibility: true } } });
   const before = JSON.stringify(held);
   editFormPatch(held, { name: 'x', email: '', contact_info: undefined, notes: 'n' });
-  ownerVerifyHeldPatch(held, 'in_person');
   blockPatch(held, true);
   linkHeldPatch(held, bound);
   distressWentHeldPatch(held);

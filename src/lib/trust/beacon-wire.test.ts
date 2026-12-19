@@ -13,6 +13,8 @@ import type { BeaconSeeds } from '../identity/beacon-seeds';
 import { isBeaconSeeds } from '../identity/beacon-seeds';
 import { deriveSignals, type Point } from '../crypto/beacon-prover';
 import { generateBeaconSecret, beaconPublicKey, checkBeaconPublicKey } from '../crypto/beacon-key';
+/** a gate that always says yes: these tests are about the record and the generation, not the gate */
+const YES = async () => true;
 
 const EPOCH_MS = 604_800_000;
 const E = 2_900;
@@ -84,8 +86,10 @@ async function rig(over: Partial<BeaconWireDeps> = {}, opts: { live?: () => bool
   const { x, y } = await realKeys();
   const k = countingKV(), seeds = countingSeeds(), f = fakeFetch(), sealer = fakeSealer();
   const spies = { secretX: 0, counterpartY: 0, confirmed: 0, prover: 0 };
+  const latchChanges: string[] = [];
   const deps: BeaconWireDeps = {
     kv: k.kv, sealer, owner: OWNER, seeds: seeds.store,
+    onLatchChange: (o) => { latchChanges.push(o); },
     secretX: async () => { spies.secretX++; return x; },
     counterpartY: async () => { spies.counterpartY++; return y; },
     confirmed: { isConfirmed: async () => { spies.confirmed++; return true; } },
@@ -103,7 +107,7 @@ async function rig(over: Partial<BeaconWireDeps> = {}, opts: { live?: () => bool
   let on = true;
   const live = opts.live ?? (() => on);
   const wire = createBeaconWireWithGate(deps, live);
-  return { wire, k, seeds, f, spies, sealer, setOn: (v: boolean) => { on = v; }, x, y };
+  return { wire, k, seeds, f, spies, sealer, latchChanges, setOn: (v: boolean) => { on = v; }, x, y };
 }
 
 // ---------- W2 the control first: everything on DOES send ----------
@@ -194,7 +198,7 @@ test('W4 counterpartY left out -> nothing can be derived: zero requests, no seed
 // A tap clears a LOCAL 'removed' latch on purpose (client rule L5: the owner's own tap is a re-trust); only a REMOTE latch (the peer's un-trust) blocks a tap.
 test("W5a a pair the PEER removed (remote latch) -> the tap says 'latched': zero requests, no new row, no seed", async () => {
   const r = await rig();
-  await createBeaconLatch(r.k.kv, r.sealer, OWNER).setLatched(PAIR, 'remote');
+  await createBeaconLatch(r.k.kv, r.sealer, OWNER, () => undefined).setLatched(PAIR, 'remote');
   const out = await r.wire.client.trustAtTap(PAIR);
   assert.equal(out.kind, 'latched');
   await r.wire.client.renew(PAIR);
@@ -211,7 +215,7 @@ test('W5b a pair I removed (local latch, a row still standing) -> never a deposi
   await r.wire.client.pollNow(PAIR);
   assert.ok(r.f.calls.length > afterDeposit, 'CONTROL: with a standing row and no latch, a poll goes out');
   const beforeLatch = r.f.calls.length;
-  await createBeaconLatch(r.k.kv, r.sealer, OWNER).setLatched(PAIR, 'local');
+  await createBeaconLatch(r.k.kv, r.sealer, OWNER, () => undefined).setLatched(PAIR, 'local');
   await r.wire.client.pollNow(PAIR);
   assert.equal(r.f.calls.length, beforeLatch, 'latched: a poll sends nothing');
   r.f.queue.push({ status: 200, body: JSON.stringify({ nonce: 'a'.repeat(64) }) }, ok('withdrawn'));
@@ -231,7 +235,7 @@ test('W12 a Remove made while the switch is OFF is not lost: 0 requests, the loc
   r.setOn(false);
   assert.deepEqual(await r.wire.client.removeAtTap(PAIR), { observedMatch: false });
   assert.equal(r.f.calls.length, afterDeposit, 'OFF: the Remove sent nothing');
-  assert.equal(await createBeaconLatch(r.k.kv, r.sealer, OWNER).kindOf(PAIR, 'local'), 'removed', 'but it was recorded');
+  assert.equal(await createBeaconLatch(r.k.kv, r.sealer, OWNER, () => undefined).kindOf(PAIR, 'local'), 'removed', 'but it was recorded');
   r.setOn(true);
   r.f.queue.push({ status: 200, body: JSON.stringify({ nonce: 'a'.repeat(64) }) }, ok('withdrawn'));
   await r.wire.client.drainPendingWithdraws();
@@ -259,7 +263,7 @@ test("W13 a beacon key stored on a CONTACT: the wire reads it through counterpar
   assert.equal((await control.wire.client.trustAtTap(PAIR)).kind, 'deposited', 'CONTROL: a stored key is enough to send once the pair is confirmed and unlatched');
   assert.equal(control.f.calls.length, 1);
   const latched = await rig({ secretX: async () => x, counterpartY: fromContact });
-  await createBeaconLatch(latched.k.kv, latched.sealer, OWNER).setLatched(PAIR, 'remote');
+  await createBeaconLatch(latched.k.kv, latched.sealer, OWNER, () => undefined).setLatched(PAIR, 'remote');
   assert.equal((await latched.wire.client.trustAtTap(PAIR)).kind, 'latched');
   await latched.wire.client.renew(PAIR);
   await latched.wire.client.pollNow(PAIR);
@@ -270,23 +274,23 @@ test("W13 a beacon key stored on a CONTACT: the wire reads it through counterpar
 // ---------- the real confirmed port, and a removed pair ----------
 test("W14 a pair that is MARKED confirmed but latched (the peer removed it) still sends NOTHING; CONTROL: the same confirmed pair, unlatched, DOES send; and an UNCONFIRMED pair sends nothing", async () => {
   const confirmedMap = { [PAIR_ID64]: { generation: 3 } };
-  const port = createConfirmedPort(async () => confirmedMap, async () => 3);   // the held key is at generation 3, as the confirm was
+  const port = createConfirmedPort(async () => confirmedMap, async () => 3, YES);   // the held key is at generation 3, as the confirm was
   // the pair id the client asks about is the id the store used: use the same string for both, 64 hex
   const ok1 = await rig({ confirmed: port });
   assert.equal(await port.isConfirmed(PAIR_ID64), true);
   ok1.f.queue.push(ok('accepted'));
   assert.equal((await ok1.wire.client.trustAtTap(PAIR_ID64)).kind, 'deposited', 'CONTROL: confirmed + unlatched sends');
   const latched = await rig({ confirmed: port });
-  await createBeaconLatch(latched.k.kv, latched.sealer, OWNER).setLatched(PAIR_ID64, 'remote');
+  await createBeaconLatch(latched.k.kv, latched.sealer, OWNER, () => undefined).setLatched(PAIR_ID64, 'remote');
   assert.equal((await latched.wire.client.trustAtTap(PAIR_ID64)).kind, 'latched');
   await latched.wire.client.renew(PAIR_ID64);
   await latched.wire.client.pollNow(PAIR_ID64);
   assert.equal(latched.f.calls.length, 0, 'marked confirmed AND latched: zero requests, the latch decides');
-  const unconfirmed = await rig({ confirmed: createConfirmedPort(async () => ({}), async () => 3) });
+  const unconfirmed = await rig({ confirmed: createConfirmedPort(async () => ({}), async () => 3, YES) });
   assert.equal((await unconfirmed.wire.client.trustAtTap(PAIR_ID64)).kind, 'unconfirmed');
   assert.equal(unconfirmed.f.calls.length, 0);
   // GATE 15: confirmed at 3, but the held key has since been replaced by generation 4: the same wire, the same marked pair, sends NOTHING until a live confirm at 4
-  const replaced = await rig({ confirmed: createConfirmedPort(async () => confirmedMap, async () => 4) });
+  const replaced = await rig({ confirmed: createConfirmedPort(async () => confirmedMap, async () => 4, YES) });
   assert.equal((await replaced.wire.client.trustAtTap(PAIR_ID64)).kind, 'unconfirmed', 'a pair confirmed at 3 is not confirmed for a key held at 4');
   await replaced.wire.client.renew(PAIR_ID64);
   await replaced.wire.client.pollNow(PAIR_ID64);
@@ -358,8 +362,16 @@ test('W11 the public entry takes ONE parameter: the switch cannot be overridden 
   assert.match(codeOnly(wire.text), /export function createBeaconWire\(deps: BeaconWireDeps\): BeaconWire \{\s*return createBeaconWireWithGate\(deps, isBeaconWireLive\);\s*\}/);
 });
 
-test('W-ON1 (source shape) the wire hands onUnexpected to the client it builds, so a bug in the hold or the self-heal reaches the caller\'s reporter', () => {
+test('W-ON1 (source shape) the wire hands onUnexpected to the client it builds, so a bug in the hold, the self-heal or the renew drain reaches the caller\'s reporter', () => {
   const src = readFileSync(join(process.cwd(), 'src/lib/trust/beacon-wire.ts'), 'utf8');
   assert.match(src, /onUnexpected:\s*deps\.onUnexpected/);
-  assert.match(src, /onUnexpected\?:\s*\(where:\s*'hold'\s*\|\s*'self-heal',\s*err:\s*unknown\)\s*=>\s*void/);
+  assert.match(src, /onUnexpected\?:\s*\(where:\s*'hold'\s*\|\s*'self-heal'\s*\|\s*'renew-drain',\s*err:\s*unknown\)\s*=>\s*void/);
+});
+
+test('W12b the wire tells whoever mirrors the latch after a Remove recorded while the switch is OFF, once, with the owner (the latch is a write the trust mirror depends on)', async () => {
+  const r = await rig();
+  r.setOn(false);
+  assert.deepEqual(r.latchChanges, []);
+  await r.wire.client.removeAtTap(PAIR);
+  assert.deepEqual(r.latchChanges, [OWNER], 'the OFF-switch Remove wrote the local latch and told the notice');
 });

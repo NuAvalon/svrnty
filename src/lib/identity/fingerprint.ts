@@ -96,11 +96,11 @@ export function canonicalClaimMatches(claimedHex: string, derived64: string): bo
   return claimed.length >= 16 && claimed.length <= 64 && derived.startsWith(claimed);
 }
 
-async function encPubFromOpenPgpKey(key: { getEncryptionKey?: () => Promise<any> }): Promise<Uint8Array> {
+async function encPubFromOpenPgpKey(key: { getEncryptionKey?: (keyID?: undefined, date?: Date) => Promise<any> }, at?: Date): Promise<Uint8Array> {
   if (typeof key.getEncryptionKey !== 'function') {
     throw new Error('canonical fingerprint: no encryption subkey');
   }
-  const encKey = await key.getEncryptionKey();
+  const encKey = await (at ? key.getEncryptionKey(undefined, at) : key.getEncryptionKey());
   const q = encKey?.keyPacket?.publicParams?.Q ?? encKey?.keyPacket?.publicParams?.A;
   return strip0x40(asU8(q, 'enc'));
 }
@@ -130,10 +130,11 @@ export type CanonicalPubs = {
  * same `getEncryptionKey` + 0x40-strip path `canonicalPubsFromArmoredPublicKey` uses — exported for the
  * living-book hybrid sleeve, which seals to the recipient's {x25519 (from armored), ML-KEM (from b64)} and
  * therefore needs the enc leg WITHOUT the kem/sig fingerprint recompute. No new crypto.
+ * `at` = the date the key is looked up at (default: now). The binding check passes a date the key itself carries, so a device clock that is behind never makes a genuine key unreadable.
  */
-export async function encPubFromArmoredPublicKey(armoredPublicKey: string): Promise<Uint8Array> {
+export async function encPubFromArmoredPublicKey(armoredPublicKey: string, at?: Date): Promise<Uint8Array> {
   const key = await readKey({ armoredKey: armoredPublicKey });
-  return encPubFromOpenPgpKey(key);
+  return encPubFromOpenPgpKey(key, at);
 }
 
 export async function canonicalPubsFromArmoredPublicKey(
@@ -280,9 +281,22 @@ export async function fingerprintMatchesKey(
   publicKey: string,
   pq?: PqPublicOverlay,
 ): Promise<boolean> {
-  if (!claimedFingerprint || !publicKey) return false;
+  return (await derivedIdIfKeyMatches(claimedFingerprint, publicKey, pq)) !== null;
+}
+
+/**
+ * the same binding as fingerprintMatchesKey, but returns the DERIVED 64-hex id (computed from the keys) when the claim matches, else null.
+ * The claim may be any accepted spelling (full id or 16+ hex prefix, case and separators ignored); the derived id is the one name of the person,
+ * so admission keys on it, never on the claimed string. Never throws.
+ */
+export async function derivedIdIfKeyMatches(
+  claimedFingerprint: string,
+  publicKey: string,
+  pq?: PqPublicOverlay,
+): Promise<string | null> {
+  if (!claimedFingerprint || !publicKey) return null;
   const claimed = normalizeFingerprintHex(claimedFingerprint);
-  if (!claimed) return false;
+  if (!claimed) return null;
 
   const kem = b64ToBytes(pq?.kem_public_key || '');
   const sig = b64ToBytes(pq?.sig_public_key || '');
@@ -291,7 +305,7 @@ export async function fingerprintMatchesKey(
   // REMOVED — SHA-1 chosen-prefix collision = mint-time equivocation (one fp, two valid
   // bundles); un-retrofittable once real users mint. Zero real model-A users (Athena #130331).
   if (!(kem && sig && kem.length === KEM_PUB_LEN && sig.length === SIG_PUB_LEN)) {
-    return false;
+    return null;
   }
   try {
     const pubs = await canonicalPubsFromArmoredPublicKey(
@@ -299,9 +313,9 @@ export async function fingerprintMatchesKey(
       pq!.kem_public_key!,
       pq!.sig_public_key!,
     );
-    return canonicalClaimMatches(claimed, pubs.fingerprint);
+    return canonicalClaimMatches(claimed, pubs.fingerprint) ? pubs.fingerprint : null;
   } catch {
-    return false; // unreadable key / length mismatch → binding cannot be established → refuse
+    return null; // unreadable key / length mismatch → binding cannot be established → refuse
   }
 }
 

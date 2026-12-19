@@ -57,6 +57,30 @@ test('names are made safe and capped at five, with the rest counted', async () =
   assert.ok(r.skipped.every((f) => f.label.length <= 61));
 });
 
+test('somebody who came back as known is counted as restored and NAMED, with what to do; one, several, more than five, and beside a refusal', async () => {
+  const known = (who: string[], refuse: Record<string, Error> = {}) => async (c: never, backAsKnown: () => void) => {
+    const { name } = c as { name: string };
+    if (refuse[name]) throw refuse[name];
+    if (who.includes(name)) backAsKnown();
+  };
+  const one = await restoreVaultContacts(vault(['a', 'b']), known(['b']));
+  assert.deepEqual({ restored: one.restored, skipped: one.skipped, backAsKnown: one.backAsKnown }, { restored: 2, skipped: [], backAsKnown: ['b'] });
+  assert.equal(formatVaultRestoreReport(one), "Back as known, not trusted: b. Your backup doesn't show that you verified the key you have for them. To trust them again, tap Verify on their card, check the code with them, then Trust.");
+  const two = await restoreVaultContacts(vault(['a', 'b']), known(['a', 'b']));
+  assert.equal(formatVaultRestoreReport(two), "Back as known, not trusted: a; b. Your backup doesn't show that you verified the keys you have for them. To trust them again, tap Verify on each card, check the code with them, then Trust.");
+  const many = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+  assert.match(formatVaultRestoreReport(await restoreVaultContacts(vault(many), known(many)))!, /^Back as known, not trusted: a; b; c; d; e; and 2 more\. /);
+  const both = await restoreVaultContacts(vault(['a', 'b', 'c']), known(['c'], { b: binding }));
+  assert.equal(formatVaultRestoreReport(both), "2 of 3 contacts from the backup are on this device. Not restored: b (its key does not match its fingerprint). Back as known, not trusted: c. Your backup doesn't show that you verified the key you have for them. To trust them again, tap Verify on their card, check the code with them, then Trust.");
+  const unsafe = await restoreVaultContacts([{ name: 'x\u0007y\n' + 'z'.repeat(100) }], async (_c: never, backAsKnown: () => void) => { backAsKnown(); });
+  assert.ok(!/[\u0000-\u001f]/.test(formatVaultRestoreReport(unsafe)!) && unsafe.backAsKnown[0].length <= 61, 'the same safe label as a refused one');
+});
+
+test('NEG: somebody the store refuses AFTER it said "known" is only listed as refused, never in both lists', async () => {
+  const r = await restoreVaultContacts(vault(['a']), async (_c: never, backAsKnown: () => void) => { backAsKnown(); throw new Error('the write failed'); });
+  assert.deepEqual({ restored: r.restored, backAsKnown: r.backAsKnown, skipped: r.skipped.length }, { restored: 0, backAsKnown: [], skipped: 1 });
+});
+
 test('no contacts, a missing list, a null entry and a non-Error throw are all handled without throwing', async () => {
   for (const v of [undefined, null, 'x', {}, []]) {
     const r = await restoreVaultContacts(v, store().add);
@@ -75,7 +99,8 @@ const mod = strip(readFileSync(new URL('./restore-report.ts', import.meta.url), 
 
 test('PIN: the restore loop hands addContact the vault contact itself, and importVaultContents is only a wrapper that returns the fingerprint', () => {
   const rep = clientStore.slice(clientStore.indexOf('export async function importVaultContentsReport('), clientStore.indexOf('// ── Check if identity exists'));
-  assert.match(rep, /restoreVaultContacts\(contacts, \(contact\) => addContact\(fp, contact\)\)/);
+  assert.match(rep, /restoreVaultContacts\(contacts, \(contact, backAsKnown\) => addContactFromProvenRestore\(fp, contact, backAsKnown\)\)/);
+  assert.doesNotMatch(rep, /=> addContact\(fp, contact\)/, 'the restore never uses the general add (it would refuse a stamp the vault carries)');
   assert.doesNotMatch(rep, /addContact\(fp, \{/);
   assert.match(clientStore, /return \(await importVaultContentsReport\(contents, fingerprint\)\)\.fingerprint;/);
   assert.match(rep, /setActiveFingerprint\(fp\);\s*return \{ fingerprint: fp, contacts: contactsReport, latches, \.\.\.\(outbound \? \{ outbound \} : \{\}\) \};/, 'the return stays directly after setActiveFingerprint; the outbound-passes report rides along only when there is one');
@@ -93,7 +118,7 @@ test('PIN: the restore adapter and the frontend use the report variant, and the 
 test('PIN: the module projects nothing (no spread of the contact) and still logs the skip for the console', () => {
   assert.doesNotMatch(mod, /\.\.\.\s*contact\b/);
   assert.match(mod, /console\.warn\('\[restore\] skipped a contact that failed to persist:'/);
-  assert.match(mod, /await add\(contact as never\);/);
+  assert.match(mod, /await add\(contact as never, \(\) => \{ known = true; \}\);/);
 });
 
 test('PIN: the PAGE holds the note and gives it to BOTH mounts of the component; the tab SHOWS the page note (no copy of its own), the gate keeps its own, and every change is reported up', () => {
@@ -124,7 +149,7 @@ test('PIN: a real-browser spec drives the whole restore and asserts the note on 
   const spec = readFileSync(new URL('../../../e2e/vault-restore-report.spec.ts', import.meta.url), 'utf8');
   assert.match(spec, /getByTestId\('plaintext-import-note'\)/);
   assert.match(spec, /toBeVisible\(\{ timeout: 10_000 \}\)/);
-  assert.match(spec, /1 of 3 contacts from the backup are on this device\./);
+  assert.match(spec, /3 of 4 contacts from the backup are on this device\./);
   assert.match(spec, /after a lock and unlock the note is gone/);
   assert.match(spec, /switching to another identity on the same device shows no note/);
 });

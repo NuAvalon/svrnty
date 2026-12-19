@@ -23,11 +23,15 @@ export const DOMAIN_KEY_RECOVERY = 'svrnty:key-recovery:v1';
 // mailbox-auth, note-auth, or DOMAIN_KEY_ROTATION. Both legs of sig_by_authority bind this domain
 // via sign-envelope LP + suite framing.
 export const DOMAIN_ROTATION = 'svrnty:rotation:v1';
-// R1 mutual-connect (pending-joiner return channel + remote mutual-vouch). The crypto lives in the signing layer; the tag
+// R1 mutual-connect (the pending-joiner return channel). The crypto lives in the signing layer; the tag
 // STRINGS live here as single-source so a signer/verifier drift can't cause domain confusion — a
 // joiner-response signature can never verify as a contact-update / identity-card, and vice-versa.
 export const DOMAIN_JOINER_RESPONSE = 'svrnty:joiner-response:v1';
-export const DOMAIN_MUTUAL_VOUCH = 'svrnty:mutual-vouch:v1';
+/**
+ * Domain tags that were once signed under and are not any more. The STRING stays so the separation tests keep proving that a signature made under it is refused
+ * everywhere else, and so it is never reused for another meaning. Nothing signs or verifies under an entry here.
+ */
+export const RETIRED_DOMAINS = ['svrnty:mutual-vouch:v1'] as const;
 // Introduce (3-party KNOW-layer). An introducer (already in the recipient's KNOW set) brings a
 // newcomer into the recipient's book. TWO domain-separated signatures, never cross-verifiable:
 //   - DOMAIN_INTRODUCTION         = the introducer's signature over the whole introduction envelope.
@@ -38,6 +42,9 @@ export const DOMAIN_MUTUAL_VOUCH = 'svrnty:mutual-vouch:v1';
 // provenance, not a live dependency.
 export const DOMAIN_INTRODUCTION = 'svrnty:introduction:v1';
 export const DOMAIN_INTRODUCTION_CONSENT = 'svrnty:introduction-consent:v1';
+// Roll frame: one signature over the frame's digest (header + every section), never cross-verifiable with a
+// contact update. The signed input is hex(SHA-256(...)), so the attached classical leg embeds 64 hex, not the frame.
+export const DOMAIN_ROLL_FRAME = 'svrnty:roll-frame:v1';
 // T1 DID-Document mutation (add/revoke a device verificationMethod, serviceEndpoint move, key-rotation
 // folded in). Signed by the COLD-SEED rotation-authority key (Flint X5) over canonicalize(DID-Doc w/ seq).
 // DISTINCT from DOMAIN_ROTATION so a DID-Doc-update signature can never verify as a rotation-successor and
@@ -128,22 +135,15 @@ export interface JoinerResponseEnvelope {
   giver_fingerprint: string;          // the giver this response is FOR — binds it so a copied blob can't be replayed to another giver's mailbox
   invite_nonce: string;               // the giver's relay code the joiner used — proves the joiner used THIS giver's invite (anti-unsolicited); single-use, giver-side
   ts: string;                         // ISO-8601 UTC — audit/display only
-}
-
-/**
- * R1 remote mutual-VOUCH envelope (TRUSTED tier). Once a party has VERIFIED a KNOWN contact
- * out-of-band (KNOWN→VERIFIED is the receiver's LOCAL flag, no crypto — the key is already bound),
- * they may VOUCH: sign "I, voucher, have verified vouchee" and deposit it (encrypted) to the vouchee's
- * mailbox. When BOTH sides have vouched, the edge is TRUSTED (VERIFIED + MUTUAL).
- * Unlike the joiner-response this is NOT TOFU — the vouchee already holds the voucher's key (a
- * KNOWN/VERIFIED contact), so the vouch verifies against that HELD key. `vouchee_fingerprint` binds
- * the vouch to its intended recipient (no replay to a third party). In-person mutual QR/NFC grants
- * TRUSTED atomically and needs no wire; this is the REMOTE path.
- */
-export interface MutualVouchEnvelope {
-  voucher_fingerprint: string;   // who is vouching (the sender) — the vouchee already holds this key
-  vouchee_fingerprint: string;   // who is being vouched for (= the recipient's own fp) — binds the recipient
-  ts: string;                    // ISO-8601 UTC — audit/display only
+  // #1105 M1 (pass exchange): the joiner's pass FOR the giver and the pair key, carried only after the joiner's own Admit. ALL FIVE or NONE
+  // (a partial set drops the response); exact widths, lower-case hex; OMITTED when absent (canonical rejects null). Signed with the rest, so an
+  // old receiver that ignores them still verifies, and a relay that strips them breaks the signature. pair_key is the envelope's first SECRET:
+  // the whole blob is hybrid-sealed to the giver, and a receiver accepts these fields only from the hybrid leg.
+  joiner_gate_pass?: string;          // 32 B pass the joiner issued to the giver, 64 lower-case hex (IssuedGatePass.pass)
+  joiner_pass_id?: string;            // its id, 16 B as 32 lower-case hex (the gated frame carries it; the joiner's book is keyed on it)
+  joiner_pass_seq?: number;           // its issue sequence, integer 0..2^32-1 (the giver never lowers a held pass)
+  joiner_mailbox_id?: string;         // the joiner's v2 mailbox id, 'mbx2_' + 64 lower-case hex (where the giver writes, gated by this pass)
+  pair_key?: string;                  // K, 32 random bytes as 64 lower-case hex (Step 2 derives the trust-line MAC key from it)
 }
 
 /**
@@ -235,6 +235,9 @@ export interface IdentityCard {
     mailbox_fp?: string;            // 64 hex — SHA256(x25519_pub ‖ mlkem1024_pub)
     mailbox_x25519_pk?: string;     // 64 hex — 32B X25519 public
     mailbox_mlkem1024_pk?: string;  // 3136 hex — 1568B ML-KEM-1024 encapsulation key
+    // true = the sender's app took this block from its sealed row (own-card.ts). ABSENT on every card made before that, and on a card without a block.
+    // Under the signature like the block. A receiver seals only to a marked block (peerDeviceMailbox) and never replaces a marked one (mailboxToStore).
+    mailbox_sealed?: true;
     // ── #588 T4 mutual-trust beacon key (DARK) ──────────────────────────────────────────────────────
     // The identity's BabyJubJub beacon PUBLIC key (base64 of the pinned 32-byte encoding in crypto/beacon-key.ts) and its monotonic
     // generation. Under identity.* so the card signature covers both (a swap or a strip breaks it). OPTIONAL + byte-preserving: ABSENT on every
@@ -266,11 +269,6 @@ export function slugClaimSigningInput(claim: SlugClaim): string {
 
 /** Canonical bytes for a joiner-response signature (excludes any attached `signature`). */
 export function joinerResponseSigningInput(env: JoinerResponseEnvelope): string {
-  return canonicalize(env, { exclude: ['signature'] });
-}
-
-/** Canonical bytes for a mutual-vouch signature (excludes any attached `signature`). */
-export function mutualVouchSigningInput(env: MutualVouchEnvelope): string {
   return canonicalize(env, { exclude: ['signature'] });
 }
 

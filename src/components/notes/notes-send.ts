@@ -2,6 +2,7 @@
 
 import { sendNoteToPeer, NoteSendError, type NoteSendFailureKind } from '@/lib/messaging/transport';
 import { loadOwnerRatchetIdentity, peerRatchetFromCard } from '@/lib/messaging/ratchet-keys';
+import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 import { NOTES_COPY } from './notes-copy';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import type { OwnerNoteSender } from './notes-keys';
@@ -71,6 +72,9 @@ export async function sendNoteFromInbox(args: {
       deposited: result.deposited,
     };
   } catch (e) {
+    // a key row that does not belong to this identity, or can't be checked, was refused at its first use, before anything was signed, sealed or posted.
+    const refused = keyRefusalLine(e, 'send');
+    if (refused !== null) return { ok: false, kind: 'not-sent', error: refused };
     // sendNoteToPeer names the stage it failed at. Anything else was thrown BEFORE it could post (key loading), so nothing left this device.
     const kind: NoteSendFailureKind = e instanceof NoteSendError ? e.kind : 'not-sent';
     return { ok: false, kind, error: FAILURE_COPY[kind] };

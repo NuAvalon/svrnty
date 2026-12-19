@@ -95,7 +95,7 @@ test('extractValidMailboxFromCard: present-but-tampered fp → null (content-add
 test('peerDeviceMailbox: a stored contact block → seal-target bytes + fp (round-trips the hex)', () => {
   const kp = generateMailboxKeypair();
   const pub = mailboxPublicOf(toPublicKeys(kp));
-  const target = peerDeviceMailbox({ device_mailbox: pub });
+  const target = peerDeviceMailbox({ device_mailbox: { ...pub, sealed: true } });
   assert.ok(target);
   assert.equal(bytesToHex(target.publicKeys.x25519Pub), pub.mailbox_x25519_pk);
   assert.equal(bytesToHex(target.publicKeys.mlkem1024Pub), pub.mailbox_mlkem1024_pk);
@@ -109,5 +109,6 @@ test('peerDeviceMailbox: no/absent/malformed mailbox → null (emit under-reveal
   assert.equal(peerDeviceMailbox(undefined), null);
   assert.equal(peerDeviceMailbox({}), null);
   const pub = freshPublic();
-  assert.equal(peerDeviceMailbox({ device_mailbox: { ...pub, mailbox_fp: '0'.repeat(64) } }), null);
+  assert.equal(peerDeviceMailbox({ device_mailbox: { ...pub, sealed: true, mailbox_fp: '0'.repeat(64) } }), null);
+  assert.equal(peerDeviceMailbox({ device_mailbox: pub }), null, 'a good block without the mark is no seal target');
 });

@@ -453,11 +453,24 @@ test('V4 the v2 transport has THREE shipped importers, the poll builder (live-bo
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const importers = files
-    .filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(SRC))
+    .filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.(test|fixtures)\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(SRC)) // *.fixtures.* = test code, V4b holds that
     .filter((f) => /mailbox-v2-transport/.test(readFileSync(f, 'utf8')))
     .map((f) => f.slice(REPO.length + 1));
   // FLIPPED by 4d-1 (was ONE importer, the builder): the planner is the second, and it is pure and called by nothing yet. FLIPPED AGAIN by 4d-2: the site-facing route helper is the third (it asks isMailboxV2Live and names V2GateConfig)
   assert.deepEqual(importers, ['src/lib/sync/live-book-poll.ts', 'src/lib/sync/v2-send-plan.ts', 'src/lib/sync/v2-send-route.ts'], 'THREE importers: the builder, behind the flag, the pure send planner (4d-1) and the route helper the send sites use (4d-2)');
+});
+
+test('V4b a *.fixtures file is TEST code: no shipped file names one, so the import lists above and in v2-send-route.test.ts may leave it out (a planted import is found: control)', () => {
+  const files: string[] = [];
+  for (const r of ['src', 'app']) walk(join(REPO, r), files);
+  files.push(...rootCodeFiles());
+  const code = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
+  const isTestCode = (f: string): boolean => /\.(test|fixtures)\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f);
+  const names = (t: string): boolean => /['"`][^'"`\n]*\.fixtures(?:\.[cm]?[jt]sx?)?['"`]/.test(noComments(t)); // any string that names one: static, side-effect, lazy import or require
+  assert.ok(code.some((f) => f.endsWith('/roll-frame.fixtures.ts')), 'the scan sees the fixtures file');
+  assert.deepEqual(code.filter((f) => !isTestCode(f) && names(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1)), [], 'a shipped file names a fixtures file');
+  for (const planted of ["import { x } from './a.fixtures';", "import './a.fixtures.ts';", "await import('@/lib/a.fixtures')", 'require("./a.fixtures.js")']) assert.equal(names(planted), true, `control: ${planted}`);
+  assert.equal(names("// from './a.fixtures'"), false, 'control: a comment is not an import');
 });
 
 test('V5 the test hooks of this module (_secretBuffersForTests, _createGateSessionWithClockForTests, _deriveOwnMailboxV2WithForTests) are referenced by TEST files only, and the builder\'s own hook (_buildConsumeDepsV2WithForTests) only inside live-book-poll.ts; the scan can see a hit (planted control)', () => {

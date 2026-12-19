@@ -14,6 +14,19 @@ function rowFingerprint(row: { fingerprint?: unknown; peer_fingerprint?: unknown
   return norm(row.fingerprint || row.peer_fingerprint || row.id);
 }
 
+/**
+ * a blocked row also refuses the person when either id is a 16+ hex PREFIX of the other (a row stored as a prefix, as older builds left some):
+ * the same grouping canonicalClaimMatches uses. Ids under 16 hex are matched exactly, as before. The error is toward refusing.
+ */
+function blockedMatches(blocked: ReadonlySet<string>, fp: string): boolean {
+  if (blocked.has(fp)) return true;
+  if (fp.length < 16) return false;
+  for (const b of blocked) {
+    if (b.length >= 16 && (fp.startsWith(b) || b.startsWith(fp))) return true;
+  }
+  return false;
+}
+
 export function recipientGateFromBook(rows: unknown): RecipientGate {
   const admitted = new Set<string>();
   const refused = new Set<string>();
@@ -24,7 +37,7 @@ export function recipientGateFromBook(rows: unknown): RecipientGate {
   }
   return (fingerprint) => {
     const fp = norm(fingerprint);
-    return admitted.has(fp) && !refused.has(fp);
+    return admitted.has(fp) && !blockedMatches(refused, fp);
   };
 }
 
@@ -40,5 +53,5 @@ export function blockedInBook(rows: unknown): RecipientGate {
     const fp = rowFingerprint(row as { fingerprint?: unknown; peer_fingerprint?: unknown; id?: unknown });
     if (fp) blocked.add(fp);
   }
-  return (fingerprint) => blocked.has(norm(fingerprint));
+  return (fingerprint) => blockedMatches(blocked, norm(fingerprint));
 }

@@ -13,11 +13,10 @@ import { createRelay } from '@/lib/sync/relay';
 import {
   issuedCodeSpent,
   loadIssuedCodeMap,
-  loadKey,
   recordIssuedGrowCode,
   type GrowMintChannel,
 } from '@/lib/identity/client-store';
-import { buildSignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
 import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
@@ -31,6 +30,7 @@ import {
 } from '@/components/identity/owner-card';
 import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 
 type Props = {
   open: boolean;
@@ -76,10 +76,9 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     setCopied(false);
     try {
       const fp = identity.identity.fingerprint;
-      const key = await loadKey(fp);
-      if (!key) throw new ContactInputError('invite-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
-      const result = await createRelay(JSON.stringify(signed));
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('invite-no-key');
+      const result = await createRelay(JSON.stringify(signed), { keep: true });
       const ch = channelRef.current;
       const cap = ch === 'in_person' ? 1 : usesRef.current;
       setRelay({ url: result.url, code: result.code });
@@ -115,6 +114,17 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     }
     void mintRef.current();
   }, [open, channel, mintNonce]);
+
+  // The owner card is sealed and lands after unlock; refresh the faces while the sheet is open (no new mint).
+  const ownerDataV = useOwnerDataVersion();
+  useEffect(() => {
+    const fp = identity?.identity?.fingerprint as string | undefined;
+    if (!open || !fp) return;
+    void ownerDataV;
+    const bag = hydrateOwnerCard(fp, identity?.identity?.email);
+    setLensBag(bag);
+    setLensId((prev) => (prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId));
+  }, [open, identity, ownerDataV]);
 
   useEffect(() => {
     const fp = identity?.identity?.fingerprint;

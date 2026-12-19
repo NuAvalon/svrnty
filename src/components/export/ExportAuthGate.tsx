@@ -2,7 +2,7 @@
 
 // Export-behind-auth prompt (CUR-4 / L4) — Solar Ember glass.
 // Re-enter unlock passphrase before private-key / vault / sensitive export.
-// Crypto: verifyUnlockPassphrase → fleet initSessionKey + loadKey only.
+// Crypto: verifyUnlockPassphrase → the store's checkPassphraseFor + loadKey only; what is typed here never becomes the live key.
 
 import React, { useState } from 'react';
 import {
@@ -19,7 +19,10 @@ import { Label } from '@/components/ui/label';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { Eye, EyeOff, Lock, RefreshCw } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
-import { verifyUnlockPassphrase } from './verifyUnlock';
+import { verifyUnlockPassphrase, exportUnlockErrorLine } from './verifyUnlock';
+import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
+import { LEGACY_DEVICE_COPY } from '@/components/legacy-device-copy';
+import { lockSession } from '@/lib/identity/client-store';
 
 export interface ExportAuthGateProps {
   open: boolean;
@@ -45,12 +48,17 @@ export function ExportAuthGate({
   const [show, setShow] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 377f: the key record is plaintext (legacy-only): no passphrase here can be checked, so the set step comes first. Its two entries are the re-entry this gate asks for.
+  const [needsSetStep, setNeedsSetStep] = useState(false);
+  const [setStepOpen, setSetStepOpen] = useState(false);
 
   const reset = () => {
     setPassphrase('');
     setShow(false);
     setLoading(false);
     setError(null);
+    setNeedsSetStep(false);
+    setSetStepOpen(false);
   };
 
   const handleClose = () => {
@@ -69,14 +77,17 @@ export function ExportAuthGate({
         onAuthenticated();
         return;
       }
-      setError(
-        result === 'no-keys'
-          ? 'Could not decrypt keys with that passphrase.'
-          : 'Incorrect unlock passphrase. Your session was locked for safety — unlock again to continue.',
-      );
+      if (result === 'needs-passphrase') {
+        setPassphrase('');
+        setNeedsSetStep(true);
+        onSessionLocked?.();
+        return;
+      }
+      setError(exportUnlockErrorLine(result));
       onSessionLocked?.();
     } catch {
       setError('Could not verify unlock passphrase.');
+      lockSession();
       onSessionLocked?.();
     } finally {
       setLoading(false);
@@ -118,6 +129,23 @@ export function ExportAuthGate({
           <Alert variant="destructive">
             <AlertDescription>{error}</AlertDescription>
           </Alert>
+        )}
+
+        {needsSetStep && fingerprint && (
+          <div data-testid="export-legacy-gate" className="py-2">
+            {!setStepOpen ? (
+              <>
+                <p className="text-sm" style={{ color: E.text, marginBottom: 8 }}>{LEGACY_DEVICE_COPY.exportNeedsPassphrase}</p>
+                <Button type="button" variant="outline" onClick={() => setSetStepOpen(true)}>{LEGACY_DEVICE_COPY.openSetStep}</Button>
+              </>
+            ) : (
+              <LegacyDeviceSetStep
+                fingerprint={fingerprint}
+                onDone={(r) => { if (r.open) { reset(); onAuthenticated(); } else { setNeedsSetStep(false); setSetStepOpen(false); onSessionLocked?.(); } }}
+                onRecheck={(notice) => { setNeedsSetStep(false); setSetStepOpen(false); if (notice) setError(notice); }}
+              />
+            )}
+          </div>
         )}
 
         <div className="space-y-2 py-2">

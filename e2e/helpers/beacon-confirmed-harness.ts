@@ -9,7 +9,7 @@ declare global {
     __bc: {
       init(pw: string): Promise<void>;
       lock(): Promise<void>;
-      pairId(fp: string): Promise<string>;
+      pairId(owner: string, fp: string): Promise<string>;
       setBeaconKey(contactId: string, key: string, generation: number): Promise<void>;
       addKeyless(owner: string): Promise<void>;
       confirm(owner: string, contactFingerprint: string, generation: number): Promise<void>;
@@ -24,7 +24,7 @@ window.__bc = {
   init: async (pw: string) => { await initSessionKey(pw); },
   lock: async () => { lockSession(); },
   /** The LOCAL pair id of the pair with this contact on this device. */
-  pairId: (fp: string) => beaconPairIdFor(fp),
+  pairId: (owner: string, fp: string) => beaconPairIdFor(owner, fp),
   /** What a later replace would write on the contact: the held beacon key and its generation. */
   setBeaconKey: async (contactId: string, key: string, generation: number) => { await updateContact(contactId, { beacon_public_key: key, beacon_key_generation: generation } as never); },
   /** A contact with no key and so no fingerprint: it has no pair, and the scan for a pair id must step over it. */
@@ -32,7 +32,7 @@ window.__bc = {
   /** The ONLY writer of the confirmed row (a live confirm); monotone upward. It takes the CONTACT's fingerprint and derives the pair id itself. */
   confirm: async (owner: string, contactFingerprint: string, generation: number) => { await markBeaconPairConfirmed(owner, contactFingerprint, generation); },
   /** The production port, as the beacon client asks it. */
-  isConfirmed: (owner: string, pairId: string) => createBeaconConfirmedPort(owner).isConfirmed(pairId),
+  isConfirmed: (owner: string, pairId: string) => createBeaconConfirmedPort(owner, async () => true).isConfirmed(pairId),   // a yes gate: this harness is about the record and the generation, not the pair gate
   /** What the contact book holds for each contact (id, fingerprint as stored, held beacon key and generation): the precondition a spec checks before it asks the port. */
   held: async (owner: string) => (await getAllContacts(owner)).map((c) => ({ id: c.id, fingerprint: c.fingerprint, beacon_public_key: c.beacon_public_key, beacon_key_generation: c.beacon_key_generation })),
 };

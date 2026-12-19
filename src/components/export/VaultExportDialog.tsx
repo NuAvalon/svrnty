@@ -44,6 +44,16 @@ export const SUPPRESSION_LEFT_OUT_NOTICE =
   "This backup doesn't include your list of blocked and removed people, because it couldn't be added to the file. Your contacts are included. "
   + "If you restore from this backup, you'll need to block or remove those people again; until then, the restored device stays private.";
 
+// Shown BEFORE the file is saved, only when the blocks are carried but one or more old entries in the list could not be: an entry that is not a person id AND is not covered by a contact the
+// restore will accept, so nothing on a restored device would block that person. An entry whose contact IS in the backup and WILL restore says nothing (that contact comes back blocked by its own
+// flag). It does not block the export, and it never shows beside the left-out notice: when the whole list is left out that notice is the true one, and the two would contradict each other.
+// The words are the reviewed copy (n = 1 and n >= 2). They give no cause on purpose: the entry may have no contact at all, or a contact that will not restore, and the restore screen names the latter.
+export function refusedBlocksNotice(n: number): string {
+  return (n === 1 ? "One block couldn't be added to this backup. " : `${n} blocks couldn't be added to this backup. `)
+    + (n === 1 ? "If you restore from this backup, that person won't be blocked on the restored device; " : "If you restore from this backup, those people won't be blocked on the restored device; ")
+    + "if they contact you again, you can block them then.";
+}
+
 export interface VaultExportDialogProps {
   open: boolean;
   onClose: () => void;
@@ -73,6 +83,7 @@ export function VaultExportDialog({
   const [beaconUnreadable, setBeaconUnreadable] = useState(false);
   const [outboundUnreadable, setOutboundUnreadable] = useState(false);
   const [suppressionLeftOut, setSuppressionLeftOut] = useState(false);
+  const [refusedBlocks, setRefusedBlocks] = useState(0);
 
   const match = password === confirm;
   const strongEnough = password.length >= MIN_PASSPHRASE_LENGTH;
@@ -88,6 +99,7 @@ export function VaultExportDialog({
     setBeaconUnreadable(false);
     setOutboundUnreadable(false);
     setSuppressionLeftOut(false);
+    setRefusedBlocks(0);
   };
 
   const handleClose = () => {
@@ -123,8 +135,8 @@ export function VaultExportDialog({
     let cancelled = false;
     import('@/lib/identity/client-store')
       // The same repair the export runs, so the notice describes the record the export will actually read. Its outcome does not change the notice (a failed look is doubt).
-      .then(async (m) => { await m.repairSuppressionRecord(fingerprint).catch(() => undefined); return m.readSuppressionCarryStatus(fingerprint); })
-      .then((r) => { if (!cancelled) setSuppressionLeftOut(r === 'left-out'); })
+      .then(async (m) => { await m.repairSuppressionRecord(fingerprint).catch(() => undefined); return Promise.all([m.readSuppressionCarryStatus(fingerprint), m.readRefusedBlockCount(fingerprint)]); })
+      .then(([r, refused]) => { if (!cancelled) { setSuppressionLeftOut(r === 'left-out'); setRefusedBlocks(r === 'carried' ? refused : 0); } })
       .catch(() => { if (!cancelled) setSuppressionLeftOut(true); });
     return () => { cancelled = true; };
   }, [step, fingerprint]);
@@ -281,6 +293,13 @@ export function VaultExportDialog({
               <Alert data-testid="suppression-left-out-notice" style={{ borderColor: E.borderLit }}>
                 <AlertDescription className="text-sm" style={{ color: E.text }}>
                   {SUPPRESSION_LEFT_OUT_NOTICE}
+                </AlertDescription>
+              </Alert>
+            )}
+            {refusedBlocks > 0 && (
+              <Alert data-testid="refused-blocks-notice" style={{ borderColor: E.borderLit }}>
+                <AlertDescription className="text-sm" style={{ color: E.text }}>
+                  {refusedBlocksNotice(refusedBlocks)}
                 </AlertDescription>
               </Alert>
             )}

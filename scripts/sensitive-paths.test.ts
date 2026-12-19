@@ -18,7 +18,8 @@ const EXPECTED_EXTRAS = ['src/lib/headless/*', 'app/api/*', 'middleware.ts', 'pa
 const ownerPaths = readFileSync(join(ROOT, 'CODEOWNERS'), 'utf8').split('\n')
   .map((l) => l.trim().split(/\s+/)[0] ?? '')
   .filter((p) => p && !p.startsWith('#'))
-  .map((p) => p.replace(/^\//, ''));
+  .map((p) => p.replace(/^\//, ''))
+  .filter((p) => p !== '*' && p !== '**'); // a catch-all names WHO reviews, not WHAT is sensitive (the script skips it too)
 
 describe('sensitive-paths patterns = CODEOWNERS + extras (Flint #217)', () => {
   it('every CODEOWNERS path is matched (a dir via a synthetic file under it)', () => {
@@ -53,6 +54,27 @@ describe('sensitive-paths patterns = CODEOWNERS + extras (Flint #217)', () => {
     for (const plain of ['src/components/notes/notes-status.ts', 'src/lib/contacts/other.ts', 'README.md']) {
       assert.equal(isSensitive(plain), false, plain);
     }
+  });
+
+  it('a catch-all owner line marks nothing sensitive; the specific rules still apply', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codeowners-'));
+    const owners = join(dir, 'CODEOWNERS');
+    writeFileSync(owners, '# catch-all first\n*  @owner\n/**  @owner\n/src/lib/relay/  @owner\n');
+    const r = run('patterns', owners);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!r.stdout.split('\n').includes('*') && !r.stdout.split('\n').includes('**'), 'no catch-all pattern emitted');
+    for (const plain of ['src/components/notes/notes-status.ts', 'src/lib/contacts/other.ts', 'README.md']) {
+      assert.equal(isSensitive(plain, owners), false, plain);
+    }
+    assert.ok(isSensitive('src/lib/relay/deep/inner.ts', owners), 'the specific rule still matches');
+  });
+
+  it('fails closed: a CODEOWNERS with only a catch-all exits non-zero', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'codeowners-'));
+    const owners = join(dir, 'CODEOWNERS');
+    writeFileSync(owners, '*  @owner\n/**  @owner\n');
+    assert.notEqual(run('patterns', owners).status, 0);
+    assert.equal(isSensitive('package.json', owners), false, 'nothing is "matched" from a catch-all-only file');
   });
 
   it('qa.yml builds its patterns from this script (one source of truth)', () => {

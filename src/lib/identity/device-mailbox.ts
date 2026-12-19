@@ -30,13 +30,21 @@ const FP_HEX = 64;           // SHA-256, 32 bytes
 
 /**
  * The PUBLIC device-mailbox block. This is what rides on the signed card (card.identity.mailbox_*),
- * is cached on the owner's IdentityData wrapper (so the card builder can read it), and is stored on a
+ * is cached on the owner's IdentityData wrapper (nothing signs that copy: see own-card.ts), and is stored on a
  * peer's ContactRecord.device_mailbox after a verified import. All hex. NO secret material.
  */
 export interface DeviceMailboxPublic {
   mailbox_fp: string;            // 64 hex — content address = SHA256(x25519_pub ‖ mlkem1024_pub)
   mailbox_x25519_pk: string;     // 64 hex — 32B X25519 public
   mailbox_mlkem1024_pk: string;  // 3136 hex — 1568B ML-KEM-1024 encapsulation key
+}
+
+/**
+ * A block as it is kept on a contact. `sealed: true` = the card said, under its signature, that the block came from the sender's sealed row. It is one
+ * object on purpose: a mark kept beside the block could outlive it. A block without the mark is from an older app; it is kept, and never sealed to.
+ */
+export interface StoredMailbox extends DeviceMailboxPublic {
+  sealed?: true;
 }
 
 /** Is `s` a lowercase-hex string of exactly `len` chars? */
@@ -78,18 +86,37 @@ export function validateMailboxPublic(m: unknown): DeviceMailboxPublic | null {
  * signature already covers them; this is the shape/consistency gate on top). Absent fields → null
  * (legacy/pre-feature signer → emit under-reveals, fail-closed).
  */
-export function extractValidMailboxFromCard(cardIdentity: unknown): DeviceMailboxPublic | null {
+export function extractValidMailboxFromCard(cardIdentity: unknown): StoredMailbox | null {
   if (!cardIdentity || typeof cardIdentity !== 'object') return null;
   const id = cardIdentity as Record<string, unknown>;
   // Absent entirely (legacy card) → null, quietly. Only validate when at least one field is present.
   if (id.mailbox_fp === undefined && id.mailbox_x25519_pk === undefined && id.mailbox_mlkem1024_pk === undefined) {
     return null;
   }
-  return validateMailboxPublic({
+  const block = validateMailboxPublic({
     mailbox_fp: id.mailbox_fp,
     mailbox_x25519_pk: id.mailbox_x25519_pk,
     mailbox_mlkem1024_pk: id.mailbox_mlkem1024_pk,
   });
+  if (!block) return null;
+  return id.mailbox_sealed === true ? { ...block, sealed: true } : block; // exactly true: no other value is a mark
+}
+
+function isMarked(m: unknown): boolean {
+  return !!m && typeof m === 'object' && (m as { sealed?: unknown }).sealed === true;
+}
+
+/**
+ * Which block to write on a contact that may already hold one, or null for "leave it as it is".
+ *   nothing held            -> the card's block, marked or not
+ *   an unmarked block held  -> the card's block only if it is marked
+ *   a marked block held     -> never. Somebody with the owner's unlocked phone could write a new pair, send marked cards and take the place of the real
+ *                              block for good. Only a fresh exchange between the two people may do that, and that step doesn't exist yet.
+ */
+export function mailboxToStore(held: unknown, fromCard: StoredMailbox | null): StoredMailbox | null {
+  if (!fromCard) return null;
+  if (held === undefined || held === null) return fromCard;
+  return !isMarked(held) && isMarked(fromCard) ? fromCard : null;
 }
 
 /**
@@ -97,10 +124,12 @@ export function extractValidMailboxFromCard(cardIdentity: unknown): DeviceMailbo
  * (as bytes, ready for sealToMailbox / sealForRoute) + the content fp, or null when the contact carries
  * no (or a malformed) mailbox — in which case emit to that peer under-reveals (fail-closed). Re-validates
  * the stored block (defense in depth; a stored record is trusted but cheap to re-check).
+ * A block WITHOUT the mark is not a seal target either: its sender's app didn't say that it came from the sealed row.
  */
 export function peerDeviceMailbox(
   contact: { device_mailbox?: unknown } | null | undefined,
 ): { publicKeys: MailboxPublicKeys; fp: string } | null {
+  if (!isMarked(contact?.device_mailbox)) return null;
   const m = validateMailboxPublic(contact?.device_mailbox);
   if (!m) return null;
   return {

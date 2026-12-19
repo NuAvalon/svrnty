@@ -1,6 +1,8 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { UNPROTECTED_CONTACT_ROWS_LINE } from '@/lib/contacts/unprotected-rows-copy';
+import { blockFlagRowIds, blockedPersonIndex, derivedIdOfStoredRow, unblockRowIds } from '@/lib/trust/admit-person';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -36,9 +38,12 @@ import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
 import { ContactMethodLink } from '@/components/contacts/ContactMethodLink';
 import { safeEmailLink, safePhoneLink } from '@/lib/contacts/safe-contact-link';
 import { VerifySheet } from '@/components/verify/VerifySheet';
+import { VERIFY_ENTRY_COPY } from '@/components/verify/verify-copy';
+import { trustItemShown } from '@/lib/trust/trust-item';
+import { useTrustMirrorTick } from '@/lib/trust/use-trust-mirror-tick';
 import { isSvrnNetworkContact } from '@/lib/contacts/is-svrn-contact';
 import { contactRecordToEdge, edgeTrusted } from '@/lib/trust/contact-edge';
-import { ownerHasVerified } from '@/lib/trust/trust-recipe';
+import { ownerHasVerified, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { visualForEdge } from '@/components/trust/trust-phase-visual';
 import {
@@ -53,15 +58,16 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, addContact, updateContact,
-  getContact, getContactByFingerprint, loadKey, readBeaconKeyRecord,
+  getAllContacts, hasUnprotectedContactRows, addContact, updateContact, ownerVerifyContact,
+  getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
 } from '@/lib/identity/client-store';
 import { wasRemovedBefore } from '@/lib/trust/readd-removed';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
-import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake, updateLineAfterBackfill } from '@/lib/trust/beacon-contact-key';
+import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
@@ -70,13 +76,16 @@ import { reconcileAllowedOnConsentChange, reconcileAllowedOnRemove, runAllowedRe
 import { toggleTagPatch, renameTagPatch, removeTagPatch, addTagPatch } from '@/lib/contacts/tag-patches';
 import { shareSettingsPatch, consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import { withSafetyWrite, describeSafetyWriteFailure } from '@/lib/contacts/safety-write';
-import { editFormPatch, ownerVerifyHeldPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
+import { editFormPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
 import { removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
-import { buildSignedIdentityCard, classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
+import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedContactMessage } from '@/lib/identity/authority-pin-copy';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import { toVCardFile } from '@/lib/contacts/vcard';
 import { toContactBookJson } from '@/lib/contacts/book-export';
+import { exportable, exportCountLine, vcfEdge } from '@/lib/contacts/exportable';
 import { ContactBookTooLarge, contactBookEntries, contactBookFile, importContactBook, importMessage } from '@/lib/contacts/book-import';
 import { errorTag, plainPasteFailureMessage } from '@/lib/contacts/contact-io-errors';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
@@ -88,7 +97,6 @@ import {
   fieldsToContactInfo,
   type BookField,
 } from '@/components/contacts/ClassicalFieldsEditor';
-import type { TrustEdge } from '@/lib/trust/types';
 import { TrustActionConfirmDialog } from '@/components/trust-actions/TrustActionConfirmDialog';
 import { HeldMessagesView } from '@/components/held/HeldMessagesView';
 import { realHeldPort } from '@/components/held/held-port';
@@ -208,6 +216,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   // Live-beat: contact ids whose latest repaint came from a peer's incoming apply (reason:'live-apply') → data-live="push".
   const [liveIds, setLiveIds] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(false);
+  const [unprotectedRows, setUnprotectedRows] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [bookSort, setBookSort] = useState<BookSort>('name-asc');
@@ -216,6 +225,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [bookActionsOpen, setBookActionsOpen] = useState(false);
   const bookCardRef = useRef<HTMLDivElement>(null);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  // Redraw when the trust mirror changes (the Trust item below reads it): the hook only bumps a counter.
+  useTrustMirrorTick();
   const [trustAfterVerify, setTrustAfterVerify] = useState(false);
   const verifiedForTrust = useRef(false);
 
@@ -281,6 +292,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [importData, setImportData] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const [importNote, setImportNote] = useState<string | null>(null);
+  const [exportNote, setExportNote] = useState<string | null>(null);
   const [importPassword, setImportPassword] = useState('');
   // A pasted password-sealed export (what "Export Contacts" writes) asks for its password; a plain paste does not.
   const importSealed = React.useMemo(() => looksSealed(importData), [importData]);
@@ -298,7 +310,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setLoading(true);
       setError(null);
       const records = await getAllContacts(fingerprint);
-      setContacts(records.map(recordToContact));
+      // a row shows blocked if ANY row of its person is blocked (isBlockedPerson), the same rule inbound admission uses, so a
+      // blocked person's twin row never reads "not blocked" in the book.
+      const blockedOf = blockedPersonIndex(records);
+      setContacts(records.map((r) => ({ ...recordToContact(r), blocked: blockedOf(r) })));
+      setUnprotectedRows(await hasUnprotectedContactRows(fingerprint));
     } catch (err) {
       setError(contactFailureMessage(err, 'load'));
       setContacts([]);
@@ -461,9 +477,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     setInviteError(null);
     setInviteUrl(null);
     try {
-      const key = await loadKey(fingerprint);
-      if (!key) throw new ContactInputError('invite-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('invite-no-key');
       const packed = JSON.stringify(signed);
       const result = await createRelay(packed);
       setInviteUrl(result.url);
@@ -603,7 +618,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
-  const handleOwnerVerify = async (contact: Contact, method: 'in_person' | 'other_channel') => {
+  const handleOwnerVerify = async (contact: Contact, method: OwnerLocalVerify['method']) => {
     if (!fingerprint) return;
     try {
       setLoading(true);
@@ -611,7 +626,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // Owner-local verify (trust prereq): persist owner_verified_at via the REAL recipe patch
       // (in-person / other-channel) — NOT a flag-flip/force-true. This is the missing card leg:
       // once verified, confirmTarget.ownerVerified flips true → card-Trust (PR#149) applies.
-      await updateContact(contact.id, (fresh) => ownerVerifyHeldPatch(fresh, method));
+      await ownerVerifyContact(contact.id, method);
       await loadContacts();
     } catch (err) {
       setError(contactFailureMessage(err, 'verify'));
@@ -630,9 +645,19 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // A write that protects the owner: it takes the book lock (shared) and the contact's lock so a poll-driven write cannot make it lose its comparison.
       // Block sets the beacon latch FIRST (it is the write that stops deposits), then the flag, then the suppression-record write, which is now AWAITED: a record write that did
       // not finish is said out loud (and the repair at the next unlock or export completes it). Unblock undoes the flag and the record entry and leaves the latch (a later Trust tap clears its own).
-      const writeBlockFlag = async () => { await withSafetyWrite(contact.id, () => updateContact(contact.id, (fresh) => blockPatch(fresh, blocked))); };
-      const { finished } = await setContactBlocked(fingerprint, contact.fingerprint, blocked, writeBlockFlag);
-      const afterBlock = await getContact(contact.id);
+      // Unblock clears the flag on EVERY row of the person (a twin row left flagged would keep them refused: an unblock that does not
+      // unblock). One row at a time, each under its own safety lock; a failure part-way leaves the person refused (the safe side) and the error is shown. Block writes the clicked row only:
+      // admission reads every row of the person, so one flag is enough.
+      // the person's durable id comes from the row's KEYS, so a Block clicked on a row stored as a short prefix or in colon form still latches and suppresses
+      // the PERSON (the stored string alone would be 'no-durable-id': flag only). Falls back to the stored string when the keys can't be read.
+      const clickedRow = (await getContact(contact.id, fingerprint)) ?? { id: contact.id, fingerprint: contact.fingerprint };
+      const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
+      const writeBlockFlag = async () => {
+        const ids = blocked ? blockFlagRowIds([], { id: contact.id }, true) : await unblockRowIds(await getAllContacts(fingerprint), { id: contact.id, fingerprint: contact.fingerprint });
+        for (const id of ids) await withSafetyWrite(id, () => updateContact(id, (fresh) => blockPatch(fresh, blocked)));
+      };
+      const { finished } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
+      const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);
       // #572 part 2 (flip-blocker b + #111 satellite-completeness): block → DELETE the allowed_senders
       // row so a blocked adversary's stale row can't keep the mutual-gate open (their client would still
@@ -727,9 +752,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // Build + SIGN the exchange package (carries pq_kem/pq_sig under the signature). Copy/paste is
       // an untrusted carrier — the card MUST be signed so the receiver can re-verify pq wasn't swapped
       // (an unsigned card is the HNDL hole). Signing needs the unlocked private key.
-      const key = await loadKey(fingerprint);
-      if (!key) throw new ContactInputError('share-no-key');
-      const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      const signed = await buildOwnCard(identity);
+      if (!signed) throw new ContactInputError('share-no-key');
       setExchangePackage(JSON.stringify(signed, null, 2));
       setShowShareIdentityDialog(true);
     } catch (err) {
@@ -779,14 +803,21 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // #787: keep the card's authority pin, ONLY under a valid signature (branch 4), and FIRST WRITE WINS (see the back-fill below).
       const pinField = d.authorityPin ? { next_authority_commitment: d.authorityPin } : {};
       // The beacon key: ONE decision shared with the Grow-link path. It writes only on 'add' / 'backfill'; a held key is never replaced here.
-      const beaconIntake = decideBeaconIntake(heldContact ?? undefined, d, ownBeacon);
+      // The id the ROW's own keys hash to (for a contact not stored yet: the keys about to be stored). The decision stores the key only for the identity this row IS.
+      const rowSource = heldContact ?? { public_key: contactIdentity.public_key, ...pqFields };
+      const rowId = await rowDerivedId(rowSource);
+      const rowKeys = rowKeysOf(rowSource); // the keys that id came from: the writes below refuse a row whose keys are not these
+      const beaconIntake = decideBeaconIntake(heldContact ?? undefined, d, ownBeacon, rowId);
 
       const existing = await getContactByFingerprint(fingerprint, contactIdentity.fingerprint);
       if (existing) {
+        // A held key with no signer gets it from a valid card at the same key and generation: its own compare-and-set, which re-checks the row (never the generic update).
+        const backfillSigner = async () => { if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys }); };
         // Upgrade-on-re-exchange (§7#5): a known contact re-sharing a VALID pq card back-fills
         // pq on the existing edge — no duplicate; NEVER silently replaces a different stored pq
         // (that's a deliberate, lineage-tracked rotation, not a re-import side effect).
-        const backfillsKeyMaterial = (d.pq && !existing.pq_kem_public_key) || (d.deviceMailbox && !existing.device_mailbox) || (d.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill';
+        const needsGenericWrite = knownCardBackfill(existing, d) !== null;
+        const backfillsKeyMaterial = needsGenericWrite || beaconIntake.verdict === 'backfill';
         if (d.alarm === 'loud') {
           // Security warnings name the BOOK's contact (existing.name), never the card's display name.
           setExchangeResult({ success: false, message: unverifiedCardMessage(existing.name) });
@@ -799,19 +830,30 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         } else if (backfillsKeyMaterial || beaconIntake.verdict === 'replace') {
           // Back-fill authenticated pq, the device-mailbox and/or the authority pin onto a known edge that lacks them (the pin only if none is held). For a 'replace' verdict
           // `fields` is EMPTY, so this one write can never carry the new beacon key: that goes through the release-first function below, AFTER this write.
-          if (backfillsKeyMaterial) {
-            await updateContact(existing.id, { ...pqFields, ...mailboxField, ...(existing.next_authority_commitment ? {} : pinField), ...beaconIntake.fields });
+          let keyBackfillRefused = false;
+          if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+            // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+            keyBackfillRefused = !(await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys }));
           }
+          if (needsGenericWrite) {
+            // Decided again on the record the write is applied to: another tab may have filled a gap meanwhile.
+            await updateContact(existing.id, (held) => knownCardBackfill(held, d) ?? {});
+          }
+          await backfillSigner();
           if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
             // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature, for the contact whose identity key signed it:
             // `existing` was looked up by that verified fingerprint). The new key goes through the one release-first function, which queues the old key's withdraws
             // before it writes anything. The words name the BOOK's contact (existing.name), never the card's display name: the card may be the impersonator's.
-            const replaced = await replaceContactBeaconKey(fingerprint, { contact: existing, next: beaconIntake.replace });
+            const replaced = await replaceContactBeaconKey(fingerprint, { contact: existing, next: { ...beaconIntake.replace, rowKeys } });
             setExchangeResult({ success: replaced.kind === 'replaced', message: replaceNotice(replaced, existing.name) });
+          } else if (updateLineAfterBackfill(keyBackfillRefused, needsGenericWrite) === 'already-have') {
+            // the key backfill was refused and nothing else was written: the contact is unchanged, so say so (the update line would be false)
+            setExchangeResult({ success: true, message: `You already have "${displayName}".` });
           } else {
             setExchangeResult({ success: true, message: `Updated "${displayName}" — their key material is now stored.` });
           }
         } else {
+          await backfillSigner();
           setExchangeResult({ success: true, message: `You already have "${displayName}".` });
         }
       } else {
@@ -858,7 +900,10 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     try {
       setLoading(true);
       setError(null);
-      const records = await getAllContacts(fingerprint);
+      setExportNote(null);
+      // ONE filter for both formats (exportable.ts): blocked, switched-off and unreadable contacts stay home, notes never go, and the owner is told only HOW MANY were left out.
+      const all = await getAllContacts(fingerprint);
+      const { records, leftOut } = exportable(all);
       if (kind === 'json') {
         // Firewall: project each record through the safe-field allowlist (book-export.ts) so
         // device-local metadata (tags/blocked/notes/last_interaction) never lands in the plaintext
@@ -874,7 +919,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         a.remove();
         URL.revokeObjectURL(url);
       } else {
-        const edges = records.map((r) => contactRecordToEdge(r)) as TrustEdge[];
+        const edges = records.map((r) => vcfEdge(contactRecordToEdge(r)));
         const vcf = toVCardFile(edges);
         const blob = new Blob([vcf], { type: 'text/vcard' });
         const url = URL.createObjectURL(blob);
@@ -886,6 +931,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         a.remove();
         URL.revokeObjectURL(url);
       }
+      setExportNote(exportCountLine(leftOut));
     } catch (err) {
       setError(contactFailureMessage(err, 'export'));
     } finally {
@@ -1012,7 +1058,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     if (!selectedContact || !fingerprint) return;
     // The tag list is recomputed from the record held when the write runs, not from the copy this dialog opened with.
     await updateContact(selectedContact.id, (fresh) => toggleTagPatch(fresh, tag));
-    const after = await getContact(selectedContact.id);
+    const after = await getContact(selectedContact.id, fingerprint);
     if (after) setSelectedContact(recordToContact(after));
     await loadContacts();
     onContactsChange?.();
@@ -1039,7 +1085,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setError(words);
       return;
     }
-    const after = await getContact(selectedContact.id);
+    const after = await getContact(selectedContact.id, fingerprint);
     if (!after) {
       // The contact is gone: its allowed-senders row must not outlive it. An all-false consent removes the row (idempotent).
       void reconcileAllowedOnConsentChange({ ownerFp: fingerprint, senderFp: selectedContact.fingerprint, consent: NO_CONSENT });
@@ -1077,6 +1123,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       }}
     >
       
+      {unprotectedRows && (
+        <p role="status" data-testid="unprotected-contact-rows" style={{ margin: 0, padding: '14px 20px', borderBottom: `1px solid ${E.border}`, color: E.text, fontSize: 13, lineHeight: 1.5 }}>
+          {UNPROTECTED_CONTACT_ROWS_LINE}
+        </p>
+      )}
       <div style={{ borderBottom: `1px solid ${E.border}`, padding: '20px 20px 16px' }}>
         <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-4">
           <div>
@@ -1183,6 +1234,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           <Alert variant="destructive" className="mb-4">
             <AlertTitle>Error</AlertTitle>
             <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        {exportNote && (
+          <Alert className="mb-4">
+            <AlertDescription>{exportNote}</AlertDescription>
           </Alert>
         )}
 
@@ -1890,9 +1946,22 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                     label="Edit"
                     onClick={() => { openEditDialog(focused); closeMenu(); }}
                   />
+                  {/* Verify is its own entry, reachable whatever the trust or block state; the Trust item below still opens the same sheet first when the owner has not verified. */}
+                  {svrn && !pending ? (
+                    <CardMenuItem
+                      testId="galaxy-verify"
+                      label={verified ? VERIFY_ENTRY_COPY.verified : VERIFY_ENTRY_COPY.verify}
+                      onClick={() => {
+                        verifiedForTrust.current = false;
+                        setTrustAfterVerify(false);
+                        setVerifyOpen(true);
+                        closeMenu();
+                      }}
+                    />
+                  ) : null}
                   {/* A blocked contact is not offered "Trust" (a mis-tap would deposit trust for someone the owner is hiding from; Unblock first).
                       Retracting trust that already exists stays available. */}
-                  {svrn && !pending && (trusted || !isContactBlocked(focused)) ? (
+                  {svrn && !pending && trustItemShown(fingerprint, focused.fingerprint, { trusted, blocked: isContactBlocked(focused) }) ? (
                     <CardMenuItem
                       testId={trusted ? 'galaxy-trust-remove' : 'galaxy-trust'}
                       label={trusted ? 'Remove trust' : 'Trust'}
@@ -2138,6 +2207,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           }}
           displayName={selectedContact?.name || ''}
           fingerprint={selectedContact?.fingerprint || ''}
+          beforeTrust={trustAfterVerify}
           onConfirm={async (method) => {
             if (!selectedContact) return;
             if (!isSvrnNetworkContact(selectedContact)) {

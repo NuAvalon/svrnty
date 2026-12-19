@@ -13,7 +13,14 @@
 //    (not replace, loud, none, own-key-unreadable, nor a keep that was counted as rollback or held-malformed).
 // The wire has no write path to this set: an owner re-tap alone never confirms.
 import type { PairConfirmedPort } from '../crypto/beacon-client';
+import { isBugError } from '../crypto/beacon-release-queue';
 import type { BeaconIntakeVerdict, CardBeacon, HeldBeaconKey } from './beacon-contact-key';
+
+/** the pair gate, as the port asks it: true only when the gate says yes; anything else is no */
+export type PairGateFn = (pairId: string) => Promise<boolean>;
+/** told ONCE per error class per port when the gate throws a bug error; the port prints nothing */
+export type GateReporter = (where: 'pair-gate', err: unknown) => void;
+export interface ConfirmedPortWithFaults extends PairConfirmedPort { /** how many times the gate threw a bug error, per error class */ faults(): Record<string, number> }
 
 export interface ConfirmedEntry { generation: number }
 export type BeaconConfirmed = Record<string, ConfirmedEntry>;
@@ -80,7 +87,18 @@ export type HeldGenerationOf = (pairId: string) => Promise<number | undefined>;
  * until a live confirm records the new generation. Any doubt (a read that fails, a row that is not a valid map, no held key, a generation that is not a positive integer, a resolver that
  * throws) answers FALSE: nothing is confirmed on a guess.
  */
-export function createConfirmedPort(read: () => Promise<unknown>, heldGenerationOf: HeldGenerationOf): PairConfirmedPort {
+export function createConfirmedPort(read: () => Promise<unknown>, heldGenerationOf: HeldGenerationOf, gate: PairGateFn, report?: GateReporter): ConfirmedPortWithFaults {
+  // A port is never BUILT without a gate: the type says so, and so does this check (a JS caller or an `as any` cannot get an ungated port).
+  if (typeof gate !== 'function') throw new TypeError('createConfirmedPort: a pair gate is required');
+  const faults = new Map<string, number>();
+  /** a gate that THROWS answers false; a bug in it (the language's own errors) is also REPORTED, once per error class per port, with a count, so one bug is not a flood */
+  const noteFault = (e: unknown): void => {
+    if (!isBugError(e)) return;
+    const cls = (e as Error).constructor?.name ?? 'Error';
+    const n = (faults.get(cls) ?? 0) + 1;
+    faults.set(cls, n);
+    if (n === 1) { try { report?.('pair-gate', e); } catch { /* a reporter that throws changes nothing */ } }
+  };
   return {
     async isConfirmed(pairId: string): Promise<boolean> {
       try {
@@ -89,10 +107,18 @@ export function createConfirmedPort(read: () => Promise<unknown>, heldGeneration
         if (!Object.prototype.hasOwnProperty.call(m, pairId)) return false;
         const held = await heldGenerationOf(pairId);
         if (typeof held !== 'number' || !Number.isSafeInteger(held) || held <= 0) return false;
-        return m[pairId].generation === held;
+        if (m[pairId].generation !== held) return false;
       } catch {
         return false;
       }
+      // the gate is asked LAST: it is the expensive factor, and a record or a generation that says no never reaches it
+      try {
+        return (await gate(pairId)) === true;
+      } catch (e) {
+        noteFault(e);
+        return false;
+      }
     },
+    faults: () => Object.fromEntries(faults),
   };
 }

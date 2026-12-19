@@ -61,11 +61,6 @@ const files = [...sourceFiles(SRC), ...sourceFiles(APP)];
 const rel = (f: string) => (f.startsWith(SRC) ? 'src/' + f.slice(SRC.length) : 'app/' + f.slice(APP.length));
 const found = new Map(files.map(f => [rel(f), violations(readFileSync(f, 'utf8'))]));
 
-// The demo seed passes its own flag through; these are its two lines. It is the ONE exemption, and it is exact: a third line
-// there is a violation, and so is one of the two going away (the exemption would be stale).
-const DEMO_SEED = 'src/lib/trust/sample-circle.ts';
-const DEMO_SEED_LINES = ['they_trust_me: c.reciprocal ?? null,', 'reciprocal: !!c.reciprocal,'];
-
 test('the scanner flags every form of a writer (control: each form alone) and passes the allowed forms', () => {
   const bad = [
     'x.they_trust_me = sig;', 'const o = { they_trust_me };', 'const o = { they_trust_me: !!sig };', 'const o = { they_trust_me: (sig) };',
@@ -95,11 +90,8 @@ test('NEG: no source file defines or calls updateMutualState (a boolean from a s
   assert.deepEqual(files.filter(f => /updateMutualState/.test(readFileSync(f, 'utf8'))).map(rel), []);
 });
 
-test('NEG: no source file other than the demo seed writes they_trust_me or reciprocal as anything but null or false', () => {
-  const all = [...found].filter(([f]) => f !== DEMO_SEED).flatMap(([f, v]) => v.map(x => `${f}:${x.line} ${x.text}`));
+test('NEG: no source file writes they_trust_me or reciprocal as anything but null or false', () => {
+  const all = [...found].flatMap(([f, v]) => v.map(x => `${f}:${x.line} ${x.text}`));
   assert.deepEqual(all, []);
 });
 
-test('the demo seed holds exactly its two known pass-through lines (a third line, or one going away, is a failure)', () => {
-  assert.deepEqual((found.get(DEMO_SEED) ?? []).map(x => x.text).sort(), [...DEMO_SEED_LINES].sort());
-});

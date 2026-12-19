@@ -10,9 +10,11 @@ import type { LatchPort } from '@/lib/crypto/beacon-client';
 import type { BlockSuppressionOutcome, BlockSuppressionResult } from '@/lib/trust/block-suppression';
 import { suppressPerson, type SuppressionRecord } from '@/lib/trust/suppression';
 import type { Update } from '@/lib/trust/suppression-restore';
+import { canonicalPersonId } from '@/lib/trust/person-id';
 
 const DURABLE_ID = /^[0-9a-f]{64}$/; // a canonical fingerprint: 64 lowercase hex (suppression.ts)
-const norm = (id: string | null | undefined): string => (id ?? '').trim().toLowerCase();
+// The ONE rule for who a person is (person-id.ts): the same one the Trust tap and the sweeps use. A value that is not a person id cleans to '' and then fails DURABLE_ID below.
+const norm = (id: string | null | undefined): string => canonicalPersonId(id) ?? '';
 
 /** Thrown by a screen AFTER it has refreshed, when the Block's suppression write did not finish (the latch and the flag are in place). The screen's existing catch words it as a failed Block. */
 export class BlockUnfinishedError extends Error {

@@ -44,3 +44,14 @@ export function budgetKeyOf(ip: string): string {
   if (first4.length < 4 || !first4.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return s;
   return first4.map((g) => parseInt(g, 16).toString(16)).join(':') + '::/64';
 }
+
+/**
+ * The network an address belongs to, for limits that must hold when somebody uses many addresses at once: an IPv4 /24, an IPv6 /48 (what one
+ * customer often gets, with 65,536 /64s in it). Anything else, like 'unknown', is its own network.
+ */
+export function networkKeyOf(ip: string): string {
+  const key = budgetKeyOf(ip);
+  const v4 = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(key);
+  if (v4) return `${v4[1]}.0/24`;
+  return key.endsWith('::/64') ? `${key.slice(0, -'::/64'.length).split(':').slice(0, 3).join(':')}::/48` : key;
+}

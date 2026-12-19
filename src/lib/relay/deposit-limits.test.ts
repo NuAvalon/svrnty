@@ -171,6 +171,59 @@ test('P4 the global budget caps accepted bytes per window, from any address to a
   assert.equal(stored(MB), 1);
 });
 
+test('one network can use half of the mail budget and no more: somebody on another network still gets through in the same minute', async () => {
+  delete process.env.RELAY_RATE_LIMIT_MAX; // the default, 10 a minute for each /64
+  process.env.RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW = String(2 * 1024 * 1024);
+  const blob = 'x'.repeat(60_000);
+  const flood = async () => {
+    let taken = 0;
+    for (let i = 0; i < 40; i++) for (let k = 0; k < 10; k++) if ((await deposit(MB, blob, `2001:db8:1:${i.toString(16)}::1`)).status === 200) taken++;
+    return taken;
+  };
+  assert.equal(await flood(), 17, '17 x 60,000 bytes are the most that fit in half');
+  assert.equal((await deposit(MB2, blob, '2001:db8:2::1')).status, 200, 'the network next to it');
+  assert.deepEqual(lines, ['relay deposit 429 reason=network_budget count=1 since_last=1'], 'the operator can tell it from a budget that is used up, and the line names no network');
+  clock += 60_001;
+  assert.equal(await flood(), 17, 'and again in the next minute');
+});
+
+test('what several networks can still do together: one for the first half, 1/16 for each in the second, so nine use it up', async () => {
+  process.env.RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW = String(1024 * 1024);
+  const blob = 'x'.repeat(32 * 1024);
+  const taken: number[] = [], answers = new Set<string>();
+  for (let n = 1; n <= 10; n++) {
+    let mine = 0;
+    for (let host = 1; host <= 20; host++) {
+      const r = await deposit(MB, blob, `10.0.${n}.${host}`); // an IPv4 /24 is one network
+      if (r.status === 200) mine++; else answers.add(`${r.status} ${JSON.stringify(await r.json())}`);
+    }
+    taken.push(mine);
+  }
+  assert.deepEqual(taken, [16, 2, 2, 2, 2, 2, 2, 2, 2, 0]);
+  assert.deepEqual([...answers], ['429 {"error":"Relay busy."}'], 'one answer, whether the network or the whole budget is the reason');
+  clock += 60_001;
+  for (let i = 0; i < 16; i++) assert.equal((await deposit(MB, blob, '10.0.2.1')).status, 200);
+  assert.equal((await deposit(MB, blob, '10.0.1.1')).status, 200, 'a new minute is a new share, also when somebody else has used the first half of it');
+});
+
+test('with a small budget a network may still hand in one message of the largest size', async () => {
+  process.env.RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW = String(200_000);
+  const blob = 'x'.repeat(60_000);
+  const got: number[] = [];
+  for (const ip of ['10.0.1.1', '10.0.1.2', '10.0.2.1', '10.0.2.2', '10.0.3.1']) got.push((await deposit(MB, blob, ip)).status);
+  assert.deepEqual(got, [200, 429, 200, 429, 200]);
+});
+
+test('which network an address belongs to: an IPv6 /48, an IPv4 /24, and an unknown sender is one of its own', async () => {
+  const { networkKeyOf } = await import('./client-ip');
+  const of = (...ips: string[]) => [...new Set(ips.map(networkKeyOf))];
+  assert.deepEqual(of('2001:db8:1:2::1', '2001:0DB8:0001:ffff:1:2:3:4', '2001:db8:1::'), ['2001:db8:1::/48']);
+  assert.deepEqual(of('2001:db8:2::1'), ['2001:db8:2::/48']);
+  assert.deepEqual(of('198.51.100.7', '198.51.100.250', '::ffff:198.51.100.9'), ['198.51.100.0/24']);
+  assert.deepEqual(of('198.51.101.7'), ['198.51.101.0/24']);
+  assert.deepEqual(of('unknown'), ['unknown']);
+});
+
 test('P4 a refused deposit spends none of the budget', async () => {
   process.env.RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW = '2000';
   process.env.RELAY_MAILBOX_CAP = '1';
@@ -326,12 +379,6 @@ function reqTo(path: string, init: { body?: string; stream?: ReadableStream<Uint
 const mint = async (init: Parameters<typeof reqTo>[1]) => (await import('../../../app/api/relay/route')).POST(reqTo('/api/relay', init));
 const ack = async (init: Parameters<typeof reqTo>[1]) => (await import('../../../app/api/relay/ack/route')).POST(reqTo('/api/relay/ack', init));
 const claim = async (init: Parameters<typeof reqTo>[1]) => (await import('../../../app/api/relay/claim/route')).POST(reqTo('/api/relay/claim', init));
-/** A successful mint arms a 7-day timer; this keeps the test process from waiting on it. */
-async function withoutTimers<T>(f: () => Promise<T>): Promise<T> {
-  const real = globalThis.setTimeout;
-  globalThis.setTimeout = (() => ({ unref() {}, ref() {} })) as unknown as typeof setTimeout;
-  try { return await f(); } finally { globalThis.setTimeout = real; }
-}
 
 test('mint: a chunked body over the cap is refused with its 413, and reading stops near the cap', async () => {
   const { stream, stats } = chunked(16 * 1024, OVER);
@@ -344,7 +391,7 @@ test('mint: a chunked body over the cap is refused with its 413, and reading sto
 test('mint: a chunked body under the cap still mints a code', async () => {
   const head = JSON.stringify({ encrypted: 'opaque' });
   const { stream } = chunked(head.length, head.length, head);
-  const res = await withoutTimers(() => mint({ stream }));
+  const res = await mint({ stream });
   assert.equal(res.status, 200);
   assert.match((await res.json()).code, /^[A-Za-z0-9]{6}$/);
 });
@@ -354,7 +401,7 @@ test('mint: a body of exactly the cap is accepted, one byte over is refused', as
   const at = JSON.stringify({ encrypted: 'x'.repeat(CAP - wrap) });
   assert.equal(at.length, CAP);
   const a = chunked(at.length, at.length, at);
-  assert.equal((await withoutTimers(() => mint({ stream: a.stream }))).status, 200);
+  assert.equal((await mint({ stream: a.stream })).status, 200);
   const over = at.slice(0, -2) + 'x"}';
   assert.equal(over.length, CAP + 1);
   const b = chunked(over.length, over.length, over);
@@ -363,7 +410,7 @@ test('mint: a body of exactly the cap is accepted, one byte over is refused', as
 
 test('mint: its per-address limit still runs before any of the body is read', async () => {
   const ip = freshIp();
-  for (let i = 0; i < 10; i++) await withoutTimers(() => mint({ body: JSON.stringify({ encrypted: 'x' }), ip }));
+  for (let i = 0; i < 10; i++) await mint({ body: JSON.stringify({ encrypted: 'x' }), ip });
   const { stream, stats } = chunked(16 * 1024, OVER);
   assert.equal((await mint({ stream, ip })).status, 429);
   assert.equal(stats.pulled, 0);

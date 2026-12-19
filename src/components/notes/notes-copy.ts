@@ -7,6 +7,8 @@
 // 5xx / timeout / throw keep sendUnconfirmed (compose error) — that mapping is pinned by
 // src/lib/messaging/send-outcomes.test.ts (CODEOWNERS; not retouched here).
 
+import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+
 export const NOTES_COPY = {
   tabLabel: 'Chat',
   heading: 'Chat',
@@ -75,6 +77,16 @@ export function notSentMessage(contact: { name: string; pqKemPublicKey?: string 
   return contact.pqKemPublicKey
     ? NOTES_COPY.notSent
     : NOTES_COPY.notSentNeedsUpgrade.replace('{name}', contact.name);
+}
+
+/**
+ * why the sender's keys didn't load: `send` for a Send, `notice` for the line above the inbox, or null when no cause is known (the inbox then keeps its own line). A refused key says so; a session that is locked
+ * (a key that can't be checked yet, or a lock under the open tab) says to unlock first. `unlocked` is read when the load failed.
+ */
+export function senderLoadProblem(e: unknown, unlocked: boolean): { send: string; notice: string } | null {
+  const send = keyRefusalLine(e, 'send'), notice = keyRefusalLine(e, 'inbox');
+  if (send !== null && notice !== null) return { send, notice };
+  return isKeyRecordNotYetCheckable(e) || !unlocked ? { send: NOTES_COPY.identityLocked, notice: NOTES_COPY.identityLocked } : null;
 }
 
 export function ratchetOffMessage(name: string): string {

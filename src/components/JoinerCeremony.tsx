@@ -1,10 +1,10 @@
 // src/components/JoinerCeremony.tsx
 'use client';
 //
-// The joiner's side of a Grow connection — COLLAPSED (2026-10-10, Peter #170061).
+// The joiner's side of a Grow connection — COLLAPSED (2026-10-10).
 //
-// Peter's directive: "the Grow link needs to tell you to open your .svrnty vault; when
-// scanned from in your vault, it adds the person to the galaxy or the gate. Simple."
+// The design: somebody who opens a Grow link without an open vault is asked to open it first.
+// Scanned with the vault open, the link needs one tap to put its sender at the Gate.
 // Flint's security refinement (#170073): a scanned Grow link is an INBOUND request —
 // it must land in the GATE (pending), never auto-elevate into the Galaxy. Promotion to a
 // Known star stays a deliberate owner tap in GrowGatePanel. The signed-card verify
@@ -12,7 +12,7 @@
 // spoofable into adding someone else.
 //
 // So the old 5-step ceremony rail (handshake → card → edge → lattice → tear) collapses to:
-//   1. No identity  → "Open your SVRNTY vault first" (Peter's literal ask).
+//   1. No identity  → the screen asks them to open their own SVRNTY vault first.
 //   2. Locked        → unlock inline (owner act — your OWN vault, key never leaves the device).
 //   3. Card verified → ONE tap "Add to my Gate" → enqueueGateArrival + the R1 return-channel.
 //   4. Done          → "They're at your Gate. Admit them to your Galaxy when you're ready."
@@ -37,9 +37,15 @@ import {
   updateContact,
   getContactByFingerprint,
   storeHeldShard,
+  HeldShardLocked,
+  HeldShardHolderNotOpen,
   SHARD_CUSTODY_TYPE,
   isSessionUnlocked,
   initSessionKey,
+  readKeyRecordForm,
+  deviceKeyState,
+  pieceRefusalCause,
+  proveUnlockFor,
   lockSession,
   enqueueGateArrival,
   getGateArrival,
@@ -48,21 +54,31 @@ import {
 } from '@/lib/identity/client-store';
 import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
-import { admitContact } from '@/lib/trust/admit-contact';
+import { admitsPersonOfRow } from '@/lib/trust/admit-person';
 import { alreadyKnownCopy } from './joiner-done-copy';
+import { runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
-import { replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
-import type { DeviceMailboxPublic } from '@/lib/identity/device-mailbox';
+import type { StoredMailbox } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
-import { joinerFailureMessage } from './joiner-ceremony-copy';
+import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
+import { pieceRefusalFor } from './joiner-piece-refusal';
+import { keeperHeldLine, preAcceptLines } from './joiner-keeper-copy';
+import { JOIN_RETRY_LABEL, joinStopLine, keyForDeposit, keyGateAtWrite, keyGateBeforePrompt, replyNoteFor, retryKeyRead, stopHasRetry, type DepositOutcome, type JoinStop } from './joiner-key-gate';
+import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
+import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
+import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
+import { LEGACY_DEVICE_COPY } from '@/components/legacy-device-copy';
 
 // Emerald/gold palette — matches the initiator (Ceremony.tsx) so the two devices read as
 // one ceremony.
@@ -86,7 +102,7 @@ interface PeerCard {
   pq: { pq_kem_public_key: string; pq_sig_public_key: string } | null;
   // piece-2: authenticated device-mailbox (onion seal-target), non-null ONLY under a valid signature
   // (classifyImportedCard branch 4). Threaded into the direct persist paths exactly like pq.
-  deviceMailbox: DeviceMailboxPublic | null;
+  deviceMailbox: StoredMailbox | null;
   // #787: the card's authority pin, non-null ONLY under a valid signature (branch 4). Kept on an already-known contact that holds none (first write wins).
   authorityPin: string | null;
   // The parsed card, kept so the beacon key can be checked at PERSIST time: that needs my own key and the key this contact holds, and reading my own key needs
@@ -105,19 +121,25 @@ type Phase = 'loading' | 'card' | 'done';
 // flow never blocks — any failure is a local-only diagnostic, NEVER surfaced to a peer/relay (I-1).
 // The giver's mailbox holds the response for ~7d, so a deposit that lands on a later unlocked open still
 // connects. IDENTITY-ONLY: carries our {fp, epoch, key, name}, never contact methods.
-async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<void> {
+async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<DepositOutcome> {
   try {
-    if (!peer.fingerprint || !peer.publicKey || !code) return; // nothing to bind the response to
-    const key = await loadKey(ownerFp);
-    if (!key) {
-      // Locked session — cannot sign. The gate entry is already stored; the return channel simply doesn't
-      // fire this time (a later unlocked open can re-deposit within the giver's ~7d mailbox window).
-      console.warn('[joiner-response] identity locked — return-channel deposit deferred (gate entry stands locally)');
-      return;
+    if (!peer.fingerprint || !peer.publicKey || !code) return 'skipped'; // nothing to bind the response to
+    const got = await keyForDeposit(ownerFp, { loadKey });
+    if (got.stop === 'no-key') {
+      // No key row was found, so nothing can be signed. The screen stops before this point on a device without the key (joiner-key-gate), so this is only a row that vanished in between; it says
+      // what is known and no more. The gate entry, if one was written, stands locally, and the caller tells the person (replyNoteFor).
+      console.warn('[joiner-response] no key was loaded, so no reply was sent');
+      return 'no-key';
     }
+    if (got.stop === 'not-delivered') {
+      // The key read itself failed: the reason is not known, so this is NOT the "no longer holds the key" case.
+      console.warn('[joiner-response] the key could not be read, so no reply was sent');
+      return 'not-delivered';
+    }
+    const key = got.key;
     const id = await loadIdentity(ownerFp);
     const ownPub: string = id?.identity?.public_key || '';
-    if (!ownPub) return; // no own key to present — cannot build a verifiable response
+    if (!ownPub) return 'skipped'; // no own key to present — cannot build a verifiable response
     const displayName: string = id?.identity?.display_name || id?.identity?.name || '';
     const ownPin = canonicalAuthorityPin(id?.next_authority_commitment ?? id?.identity?.next_authority_commitment);
     // A giver you blocked gets nothing back. Read now, inside this try: if the book can't be read, no deposit goes out (the flow is fail-soft).
@@ -150,9 +172,12 @@ async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: stri
     );
     if (!res.ok) {
       console.warn('[joiner-response] deposit not delivered (gate entry stands locally):', res.status);
+      return 'not-delivered';
     }
+    return 'sent';
   } catch (err) {
     console.warn('[joiner-response] deposit failed (gate entry stands locally):', err);
+    return 'not-delivered';
   }
 }
 
@@ -163,7 +188,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [ownerFp, setOwnerFp] = useState<string | null>(null);
   const [noIdentity, setNoIdentity] = useState(false);
   const [alreadyKnown, setAlreadyKnown] = useState(false);
-  const [giverBlocked, setGiverBlocked] = useState(false);
+  const [giverState, setGiverState] = useState<GiverBlockedState>('unknown');
   // The line shown on THIS device's own done screen when a newer signed card from a known contact replaced what is saved for them (never on a view the other person sees).
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -177,11 +202,23 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [unlockPass, setUnlockPass] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
+  // The open identity's key record is the old plaintext form and nothing of it is under a passphrase: no unlock here proves anything, so the set step comes first (377e).
+  const [legacyOnly, setLegacyOnly] = useState(false);
+  const [setStepOpen, setSetStepOpen] = useState(false);
+  // Why the join stopped for want of this device's key (joiner-key-gate): the screen then shows that line alone, with no button and no passphrase box.
+  const [joinStop, setJoinStop] = useState<JoinStop | null>(null);
+  // Set only when the reply to the giver could not be signed because this device's key was gone by the time of the deposit, AFTER the Gate write (replyNoteFor): the done screen then says so.
+  const [replyNote, setReplyNote] = useState<string | null>(null);
 
   // Shard ("the tear") landing on this device.
-  const [shardFrom, setShardFrom] = useState<string>('Someone');
+  // The lines before Accept, made from the link at mount; until then the wording that claims nothing (no name from the link).
+  const [shardIntro, setShardIntro] = useState(() => preAcceptLines(undefined));
   const [shardState, setShardState] = useState<'idle' | 'accepting' | 'accepted' | 'exists'>('idle');
   const [shardMsg, setShardMsg] = useState<string>('');
+  // The piece is kept sealed under the session key, so keeping it needs the OPEN identity's passphrase. The prompt stays until an unlock keeps it (no dismiss control);
+  // while it is open, the heading with the giver's name is hidden (ledger row 375 v4) and 375b sits under the prompt.
+  const [shardNeedsUnlock, setShardNeedsUnlock] = useState(false);
+  const [shardNoCheck, setShardNoCheck] = useState(false);
 
   const startedRef = useRef(false);
 
@@ -196,12 +233,16 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         const fp = await getActiveFingerprint();
         if (cancelled) return;
         if (!fp) {
-          // Peter's "the Grow link needs to tell you to open your .svrnty vault." No active identity =
+          // Somebody without an open vault is asked to open it first (see the top of this file). No active identity =
           // nothing to add them to. A dedicated screen, not a scary error.
           setNoIdentity(true);
           return;
         }
         setOwnerFp(fp);
+        // Read-only: whether this device can check a passphrase for the open identity at all. Any doubt reads as not legacy-only (the store refuses on its own).
+        void deviceKeyState(fp).then((st) => { if (!cancelled) setLegacyOnly(st === 'legacy-only'); }).catch(() => {});
+        // Read-only: no key row for this identity on this device (or the keys can't be read) = the join stops here, before any button or passphrase box (never rejects: a failed read is an answer).
+        void keyGateBeforePrompt(fp, { readKeyRecordForm }).then((stop) => { if (!cancelled && stop) setJoinStop(stop); });
 
         const decrypted = await resolveRelay(code, keyFragment);
         if (cancelled) return;
@@ -209,7 +250,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         const parsed = JSON.parse(decrypted);
         if (parsed?.type === SHARD_CUSTODY_TYPE) {
           setKind('shard');
-          setShardFrom(parsed?.from?.name || 'Someone');
+          setShardIntro(preAcceptLines(parsed));
           setPeer(null);
           (window as any).__svrnty_shard = parsed;
           return;
@@ -264,6 +305,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     // Adding to the gate + signing the mutual return-channel needs the private key, and the session key is
     // memory-only (does NOT survive the /c/ navigation). Prompt for the passphrase here — unlocking both
     // enables the gate write AND signs the return deposit. If already unlocked (in-app scan), proceed.
+    // No join on a device that holds no key for this identity, or can't read its keys: asked BEFORE the prompt, because on such a device any typed text "unlocks".
+    const early = await keyGateBeforePrompt(ownerFp, { readKeyRecordForm });
+    if (early) {
+      setJoinStop(early);
+      return;
+    }
     if (!isSessionUnlocked()) {
       setNeedsUnlock(true);
       return;
@@ -271,6 +318,13 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     setAdding(true);
     setError(null);
     try {
+      // The Gate entry and the reply to the giver both need this identity's private key. Asked in the open session, BEFORE the first write on either road (a new person, a giver
+      // already known): a key row can be there and still not open. Nothing is written and nothing is sent when it doesn't.
+      const atWrite = await keyGateAtWrite(ownerFp, { loadKey });
+      if (atWrite) {
+        setJoinStop(atWrite);
+        return;
+      }
       // Idempotent: if we already know them (or they already wait at our gate under the same fp),
       // enqueueGateArrival upserts — don't double-report. Back-fill authenticated pq / device-mailbox onto a
       // known edge that lacks them (§7#5 upgrade-on-re-exchange), never silently replacing a different key.
@@ -284,7 +338,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
           knownBeacon: knownBeaconOf(existing),
         });
-        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon);
+        const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
+        const rowKeys = rowKeysOf(existing); // the keys that id came from: the writes below refuse a row whose keys are not these
+        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
         if (beaconIntake.verdict === 'loud') {
           // The same generation with a DIFFERENT beacon key is loud and changes nothing; the sentence carries no key and no generation.
           setError(beaconKeyConflictMessage(existing.name));
@@ -296,26 +352,38 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           setError(authorityPinConflictMessage(existing.name));
           return;
         }
-        if ((peer.pq && !existing.pq_kem_public_key) || (peer.deviceMailbox && !existing.device_mailbox) || (peer.authorityPin && !existing.next_authority_commitment) || beaconIntake.verdict === 'backfill') {
-          await updateContact(existing.id, {
-            ...beaconIntake.fields,
-            ...(peer.pq
-              ? { pq_kem_public_key: peer.pq.pq_kem_public_key, pq_sig_public_key: peer.pq.pq_sig_public_key }
-              : {}),
-            ...(peer.deviceMailbox ? { device_mailbox: peer.deviceMailbox } : {}),
-            ...(peer.authorityPin && !existing.next_authority_commitment ? { next_authority_commitment: peer.authorityPin } : {}),
-          });
+        if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+          // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+          await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
+        }
+        if (knownCardBackfill(existing, peer) !== null) {
+          // The same rule as the Contacts import, decided again on the record the write is applied to.
+          await updateContact(existing.id, (held) => knownCardBackfill(held, peer) ?? {});
+        }
+        if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
+          // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).
+          await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys });
         }
         if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
           // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature; `existing` was looked up by the card's verified
           // fingerprint). The new key is NEVER written by the back-fill above: `fields` is empty for a replace. It goes through the one release-first function.
           // The words name the BOOK's contact (existing.name), never the name the card carries.
-          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: beaconIntake.replace }), existing.name));
+          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: { ...beaconIntake.replace, rowKeys } }), existing.name));
         }
         // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
         // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
         setAlreadyKnown(true);
-        setGiverBlocked(!admitContact(existing)); // read here, from the row just loaded: no need to wait for the deposit to know this
+        // for the PERSON: a Block on any row of theirs (a twin) counts. The book is read here, and the read can FAIL: that is the state 'unknown', which gates like 'blocked' (nothing is deposited)
+        // and still finishes the screen, so a key replace that already happened is told. The deposit decision comes from the value computed in this call, never from the state set below.
+        await runKnownGiverTail({
+          readBook: () => getAllContacts(ownerFp),
+          admits: admitsPersonOfRow,
+          existing,
+          show: setGiverState,
+          deposit: () => void depositJoinerResponse(ownerFp, peer, code),
+          done: () => setPhase('done'),
+        });
+        return;
       } else {
         // The beacon key is NOT threaded through the gate pipeline either (a gated joiner is not a contact record yet): a new contact lands WITHOUT one until a
         // re-share back-fills it. Safe: no key means no request for the pair. Same boundary as the device-mailbox below.
@@ -346,9 +414,9 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         });
         emitContactChange({ ids: [], reason: 'ui-edit' });
       }
-      // R1: fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
+      // R1, for a NEW arrival at the gate (the known-giver road above finishes in its own tail): fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
       // becomes MUTUAL. Done advances regardless of whether the deposit lands (fail-soft).
-      void depositJoinerResponse(ownerFp, peer, code);
+      void depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)));
       setPhase('done');
     } catch (err: any) {
       setError(joinerFailureMessage(err, 'addToGate'));
@@ -358,28 +426,33 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   }, [peer, ownerFp, code, adding]);
 
   // Unlock the identity to sign the mutual connection, then add to the gate + deposit. initSessionKey
-  // derives the key WITHOUT validating, so a wrong passphrase yields a key that can't decrypt — verify by a
-  // loadKey (which throws on a bad passphrase) and lock again on failure so isSessionUnlocked stays honest.
+  // derives the key WITHOUT validating, so the store's proveUnlockFor decides what proves the passphrase (a sealed key
+  // decrypts, or every sealed record of a mixed owner opens; a plaintext key alone proves nothing and sends to the set
+  // step), and the session is locked again on failure so isSessionUnlocked stays honest.
   const submitUnlock = useCallback(async () => {
     if (!ownerFp || !unlockPass || unlockBusy) return;
     setUnlockBusy(true);
     setUnlockError(null);
     try {
       await initSessionKey(unlockPass);
-      await loadKey(ownerFp); // throws on a wrong passphrase (can't decrypt the stored key)
+      // The store's one rule for what proves this passphrase (a plaintext key never does): sealed -> the key decrypts; mixed -> every sealed record opens.
+      if ((await proveUnlockFor(ownerFp)) === 'needs-set-step') { setUnlockPass(''); setLegacyOnly(true); return; }
       setNeedsUnlock(false);
       setUnlockPass('');
       await addToGate(); // now unlocked → adds to the gate + signs & deposits the joiner-response + advances
-    } catch {
+    } catch (e) {
       lockSession(); // clear the bad session key so the gate stays honest
-      setUnlockError('That passphrase didn’t unlock your identity. Please try again.');
+      setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(ownerFp)), 'That passphrase didn’t unlock your identity. Please try again.'));
     } finally {
       setUnlockBusy(false);
     }
   }, [ownerFp, unlockPass, unlockBusy, addToGate]);
 
   // --- Shard ("the tear") accept ---
-  const acceptShard = useCallback(async () => {
+  // The piece is kept SEALED under the session key, for the identity that is OPEN (ownerFp). The store refuses, writing nothing, when the device is locked
+  // (HeldShardLocked) or when the session does not open that identity (HeldShardHolderNotOpen). Both refusals bring the passphrase prompt back; they are never
+  // shown as "couldn't be saved". Only after a TYPED passphrase does a refusal say why: another identity's passphrase (375c) or a wrong one (the peer branch's line).
+  const keepShard = useCallback(async (afterTypedUnlock: boolean): Promise<void> => {
     if (!ownerFp) return;
     const raw = (window as any).__svrnty_shard;
     if (!raw || !raw.shard) {
@@ -395,16 +468,81 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         threshold: raw.threshold || raw.shard.threshold || 0,
         total: raw.total || 0,
       } as any);
-      setShardMsg(
-        `You are now holding a piece of ${raw.from?.name || 'their'} recovery. Keep it safe — any few keepers together can help them restore.`,
-      );
+      setShardNeedsUnlock(false);
+      setShardMsg(keeperHeldLine(raw));
       setShardState('accepted');
       try { delete (window as any).__svrnty_shard; } catch { /* ignore */ }
     } catch (err: any) {
-      setShardMsg(joinerFailureMessage(err, 'keepPiece'));
       setShardState('idle');
+      if (err instanceof HeldShardLocked || err instanceof HeldShardHolderNotOpen) {
+        // Nothing was written. Back to the prompt (375a + 375b). After a typed passphrase, the line comes from ONE function that asks why the piece was refused (while the session is still open),
+        // locks the session on every branch so the screen stays honest, and returns the line (row 391: on a device with nothing to check a passphrase against it is the cannot-check sentence).
+        if (afterTypedUnlock && err instanceof HeldShardHolderNotOpen) {
+          const r = await pieceRefusalFor({ owner: ownerFp, anyOpen: err.anyOpen, deps: { deviceKeyState, pieceRefusalCause, lockSession } });
+          setShardNoCheck(r.cannotCheck);
+          setUnlockError(r.line);
+        }
+        setShardNeedsUnlock(true);
+        return;
+      }
+      // The open identity is unlocked and the store failed: the prompt closes, and the retry is real (375b would be false here: they did unlock).
+      setShardNeedsUnlock(false);
+      setShardMsg(joinerFailureMessage(err, 'keepPiece'));
     }
   }, [ownerFp]);
+
+  const acceptShard = useCallback(async () => {
+    if (!ownerFp) return;
+    if (!isSessionUnlocked()) {
+      // Locked: ask for the passphrase first. Nothing is written until a store succeeds.
+      setShardNeedsUnlock(true);
+      return;
+    }
+    await keepShard(false);
+  }, [ownerFp, keepShard]);
+
+  // The passphrase typed in the shard prompt. initSessionKey checks nothing by itself, so the STORE decides: it keeps the piece only if this session opens the
+  // open identity. KeyEpochUnreadable (the device's epoch row) is refused here, with its own neutral line.
+  const submitShardKeepUnlock = useCallback(async () => {
+    if (!ownerFp || !unlockPass || unlockBusy) return;
+    setUnlockBusy(true);
+    setUnlockError(null);
+    setShardNoCheck(false);
+    try {
+      try {
+        await initSessionKey(unlockPass);
+      } catch (e) {
+        lockSession();
+        // A wrong passphrase never throws here (it reaches the store and comes back as HeldShardHolderNotOpen). What throws is the device's epoch row (its own
+        // neutral line) or a fault, where "couldn't be saved, try again" is true (no piece was written, and the piece is still in the page) and the wrong line would not be.
+        setUnlockError(unlockFailureLine(e, JOINER_FAILURE_MESSAGES.keepPiece));
+        return;
+      }
+      setUnlockPass('');
+      await keepShard(true);
+    } finally {
+      setUnlockBusy(false);
+    }
+  }, [ownerFp, unlockPass, unlockBusy, keepShard]);
+
+  // 377e: on a legacy-only device the passphrase prompt would prove nothing, so it is replaced by the line and the set step. onDone runs with the key sealed and the
+  // session open under the new passphrase, the open identity verified: the action that was waiting (add / keep) then runs as after an unlock.
+  const legacyGate = (onDone: () => void) => (
+    <div style={{ marginTop: 18 }} data-testid="joiner-legacy-gate">
+      {!setStepOpen ? (
+        <>
+          <p style={{ ...subStyle, marginBottom: 12 }}>{LEGACY_DEVICE_COPY.joinerNeedsPassphrase}</p>
+          <button style={primaryBtnStyle} onClick={() => setSetStepOpen(true)}>{LEGACY_DEVICE_COPY.openSetStep}</button>
+        </>
+      ) : (
+        <LegacyDeviceSetStep
+          fingerprint={ownerFp ?? ''}
+          onDone={(r) => { setLegacyOnly(false); setSetStepOpen(false); if (r.open) onDone(); /* else: the session is locked: the passphrase prompt shows (legacyOnly is off) */ }}
+          onRecheck={(notice) => { setLegacyOnly(false); setSetStepOpen(false); if (notice) setUnlockError(notice); }}
+        />
+      )}
+    </div>
+  );
 
   // ============================ NO IDENTITY — open your vault first ============================
   if (noIdentity) {
@@ -426,13 +564,40 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     return (
       <Shell>
         <Badge tone="gold" label="A piece entrusted to you" />
-        {shardState !== 'accepted' ? (
+        {shardState !== 'accepted' && shardNeedsUnlock && legacyOnly && ownerFp ? (
+          legacyGate(() => { setShardNeedsUnlock(false); void keepShard(false); })
+        ) : shardState !== 'accepted' && shardNeedsUnlock ? (
+          // Ledger row 375 v4: while the prompt shows, no heading or sub line (no name on this screen); 375b under the prompt until an unlock keeps the piece.
+          <div style={{ marginTop: 18 }}>
+            <p style={{ ...subStyle, marginBottom: 12 }}>{SHARD_KEEP_COPY.prompt}</p>
+            <input
+              type="password"
+              value={unlockPass}
+              onChange={(e) => setUnlockPass(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') void submitShardKeepUnlock(); }}
+              placeholder="Your passphrase"
+              autoFocus
+              style={unlockInputStyle}
+            />
+            <button
+              style={{ ...primaryBtnStyle, opacity: !unlockPass || unlockBusy ? 0.5 : 1 }}
+              disabled={!unlockPass || unlockBusy}
+              onClick={() => void submitShardKeepUnlock()}
+            >
+              {unlockBusy ? 'Unlocking…' : 'Unlock →'}
+            </button>
+            {unlockError && (
+              <p style={{ color: C.err, fontSize: 12, marginTop: 8 }}>{unlockError}</p>
+            )}
+            {!shardNoCheck && (
+              <p style={{ color: C.faint, fontSize: 12, marginTop: 8 }}>{SHARD_KEEP_COPY.notKeptYet}</p>
+            )}
+          </div>
+        ) : shardState !== 'accepted' ? (
           <>
-            <h2 style={headingStyle}>{shardFrom} tore off a piece</h2>
-            <p style={subStyle}>
-              They entrusted a shard of their recovery to you — a piece of their survivability,
-              held by someone they trust. It was decrypted on your device; the server never saw it.
-            </p>
+            <h2 style={headingStyle}>{shardIntro.heading}</h2>
+            <p style={subStyle}>{shardIntro.from}</p>
+            <p style={subStyle}>{shardIntro.body}</p>
             <button
               style={primaryBtnStyle}
               disabled={shardState === 'accepting'}
@@ -508,7 +673,23 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
             )
           )}
 
-          {!needsUnlock ? (
+          {joinStop ? (
+            <>
+              <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }} data-testid="join-key-stop">
+                {joinStopLine(joinStop)}
+              </p>
+              {/* One button, on a failed read only: it reruns that read and nothing else (no write, no unlock). The next Add runs both gates again. */}
+              {stopHasRetry(joinStop) && ownerFp && (
+                <button
+                  style={primaryBtnStyle}
+                  data-testid="join-key-retry"
+                  onClick={() => void retryKeyRead(joinStop, ownerFp, { readKeyRecordForm }).then(setJoinStop)}
+                >
+                  {JOIN_RETRY_LABEL}
+                </button>
+              )}
+            </>
+          ) : !needsUnlock ? (
             <>
               <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }}>
                 Add them to your Gate. Scanning isn’t trusting — you choose when to welcome them into your
@@ -523,6 +704,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
                 {adding ? 'Adding…' : 'Add to my Gate →'}
               </button>
             </>
+          ) : legacyOnly && ownerFp ? (
+            legacyGate(() => { setNeedsUnlock(false); void addToGate(); })
           ) : (
             <div style={{ marginTop: 18 }}>
               {/* Anti-phishing: the secret is demanded BY and FOR the user's OWN vault (owner act) — never
@@ -561,8 +744,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
           <div style={{ fontSize: 40, marginBottom: 8 }}>🜂</div>
           {alreadyKnown ? (
             <>
-              <h2 style={headingStyle}>{alreadyKnownCopy(peer?.name, giverBlocked).heading}</h2>
-              <p style={subStyle}>{alreadyKnownCopy(peer?.name, giverBlocked).sub}</p>
+              <h2 style={headingStyle}>{alreadyKnownCopy(peer?.name, giverState).heading}</h2>
+              <p style={subStyle}>{alreadyKnownCopy(peer?.name, giverState).sub}</p>
               {keyNotice && <p style={subStyle}>{keyNotice}</p>}
             </>
           ) : (
@@ -574,6 +757,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
               </p>
             </>
           )}
+          {replyNote && <p style={subStyle} data-testid="join-reply-note">{replyNote}</p>}
           <a href="/" style={linkBtnStyle}>Open SVRNTY</a>
         </div>
       )}

@@ -16,6 +16,7 @@ import { ed25519 } from '@noble/curves/ed25519.js';
 import { hexToBytes } from '@noble/hashes/utils.js';
 import { mintHeadlessAgent, serializeMintArtifact } from '../identity/headless-mint';
 import { base64ToUint8 } from '../crypto/pq';
+import { cliTestEnv } from './cli-test-env';
 
 const REPO = resolve(__dirname, '../../..');
 const CLI = join(REPO, 'scripts', 'loom-sign.ts');
@@ -23,9 +24,7 @@ const FIXED = 'mint.json unreadable'; // = MINT_UNREADABLE in scripts/loom-sign.
 
 function run(args: string[], env: Record<string, string | undefined>, stdin = ''): Promise<{ code: number | null; out: string; err: string }> {
   return new Promise((done, fail) => {
-    const e: NodeJS.ProcessEnv = { ...process.env, ...env };
-    for (const k of Object.keys(env)) if (env[k] === undefined) delete e[k];
-    const p = spawn(process.execPath, ['--import', 'tsx', CLI, ...args], { cwd: REPO, env: e });
+    const p = spawn(process.execPath, ['--import', 'tsx', CLI, ...args], { cwd: REPO, env: cliTestEnv(env) });
     let out = '', err = '';
     p.stdout.on('data', (d) => (out += d));
     p.stderr.on('data', (d) => (err += d));

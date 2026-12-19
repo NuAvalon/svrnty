@@ -28,6 +28,7 @@ import type { NoteWireV0 } from '@/lib/messaging/types';
 import { HOP_TRAIL_FILE, readHopTrail, recordHop } from './hop-trail';
 import { spawnSync } from 'node:child_process';
 import { statSync, writeFileSync } from 'node:fs';
+import { cliTestEnv } from './cli-test-env';
 
 const RELAY = 'http://relay.test/api/relay';
 
@@ -1011,7 +1012,7 @@ test('G-RO-9 R-b: pickReceipts terminates (cap == due, cap > due, cap 0, empty, 
     const out = [pickReceipts(s, s.length, rng).length, pickReceipts(s, 50, rng).length, pickReceipts(s, 0, rng).length, pickReceipts([], 3, rng).length, pickReceipts(many, 1000, rng).length,
       pickReceipts(['X', 'X', 'X'], 3, rng).length, pickReceipts(['X', 'X', 'X', 'Y'], 4, rng).length];
     console.log(JSON.stringify(out));`;
-  const r = spawnSync(process.execPath, ['--import', 'tsx', '-e', code], { cwd: join(__dirname, '..', '..', '..'), timeout: 20_000, encoding: 'utf8' });
+  const r = spawnSync(process.execPath, ['--import', 'tsx', '-e', code], { cwd: join(__dirname, '..', '..', '..'), env: cliTestEnv(), timeout: 20_000, encoding: 'utf8' });
   assert.equal(r.signal, null, `pickReceipts did not terminate (killed by ${r.signal})`);
   assert.equal(r.status, 0, r.stderr);
   // the last two pin the bound's QUANTITY (Archie #3277/#3278, Flint #3280): ONE sender with 3 due at k=3 sends all 3, and 3 + 1 at k=4 sends
@@ -1062,7 +1063,7 @@ test('L3-E11 Hypatia #3158: `trail <id>` with no rows never reads as "never happ
   try {
     writeFileSync(join(d, 'mint.json'), JSON.stringify(serializeMintArtifact(await mintHeadlessAgent({ throwaway: true }))), { mode: 0o600 }); // the CLI needs a mint
     const r = spawnSync(process.execPath, ['--import', 'tsx', join(__dirname, '../../../scripts/devin-comm.ts'), 'trail', 'note_pruned'], {
-      env: { ...process.env, SVRNTY_AGENT_DIR: d }, encoding: 'utf8', timeout: 120_000,
+      env: cliTestEnv({ SVRNTY_AGENT_DIR: d }), encoding: 'utf8', timeout: 120_000,
     });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /^no hop rows for that id on this host \(the trail keeps up to 14 days or 5 MB, so older rows may have been pruned\)$/m);

@@ -6,6 +6,7 @@ import { RESTORE_MESSAGES } from '../src/lib/identity/restore-errors';
 import { SEALED_BOOK_MESSAGES } from '../src/lib/contacts/sealed-book-import';
 import { createCipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 
 // The password-protected "Export Contacts" file (identity card menu) has to come back in. Before this change no screen read it: pasted into the contact
 // book's "Import Contacts from JSON" it ended at "No contacts found in that file.", because the file is a sealed envelope and the importer only reads plain JSON.
@@ -38,8 +39,21 @@ async function makeContact(name: string): Promise<FileContact> {
 }
 const book = (contacts: FileContact[]) => JSON.stringify({ contacts, exported_at: '2026-11-15T00:00:00.000Z' }, null, 2);
 
+// What the STORE holds for each contact, read through the app's own store code in a harness bundle. The plain export no longer carries a trust label, so the file cannot be the oracle for
+// "an import never takes trust from a file". The harness is injected with addScriptTag, which the page's script policy refuses, as it should: these contexts bypass it.
+const bundle = (file: string): string =>
+  execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+type StoredTrust = { trust_level: string; trusted: boolean; owner_verify: boolean; verification: boolean; metadata_owner_verify: boolean };
+/** What a contact that no one has verified looks like in the store: not trusted by level, flag or any stamp. */
+const UNTRUSTED: StoredTrust = { trust_level: 'unverified', trusted: false, owner_verify: false, verification: false, metadata_owner_verify: false };
+const HARNESS = bundle('e2e/helpers/restore-harness.ts');
+async function storedTrust(page: Page): Promise<Record<string, StoredTrust>> {
+  await page.addScriptTag({ content: HARNESS });
+  return page.evaluate((pw) => (window as unknown as { __rh: { contactTrust(pw: string): Promise<Record<string, StoredTrust>> } }).__rh.contactTrust(pw), UNLOCK_PW);
+}
+
 async function freshIdentity(browser: Browser, name: string): Promise<Page> {
-  const page = await (await browser.newContext({ acceptDownloads: true })).newPage();
+  const page = await (await browser.newContext({ acceptDownloads: true, bypassCSP: true })).newPage();
   await page.goto('/');
   await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
   await page.getByPlaceholder('Your name').fill(name);
@@ -122,7 +136,7 @@ function legacySealed(plain: string, password: string): string {
   return JSON.stringify({ encrypted: true, algorithm: 'AES-256-GCM', kdf: 'PBKDF2-SHA256-100k', salt: salt.toString('base64'), iv: iv.toString('base64'), data: ct.toString('base64') });
 }
 
-/** The plain "Export Contacts as JSON" (More menu): what the book now holds, with the trust each contact landed at. */
+/** The plain "Export Contacts as JSON" (More menu): what the book now holds. It carries no trust label; the trust a contact landed at is read from the store (storedTrust). */
 async function plainExport(page: Page): Promise<{ contacts: FileContact[] }> {
   await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
   await page.getByRole('button', { name: /^more$/i }).click();
@@ -163,8 +177,8 @@ test('1. the real sealed export, pasted into Import Contacts on ANOTHER identity
   await dialog.getByRole('button', { name: /^cancel$/i }).click();
   await b.getByRole('tab', { name: 'Contacts', exact: true }).click();
   for (const n of names) await expect(b.getByText(n, { exact: true }).first()).toBeVisible();
-  const stored = await plainExport(b);
-  expect(stored.contacts.map((c) => c.trust_level), 'every imported contact is unverified').toEqual(['unverified', 'unverified']);
+  expect(Object.values(await storedTrust(b)), 'every imported contact is unverified').toEqual([UNTRUSTED, UNTRUSTED]);
+  for (const c of (await plainExport(b)).contacts) expect(c, 'the book carries no trust label').not.toHaveProperty('trust_level');
   await b.context().close();
 });
 
@@ -217,7 +231,7 @@ test('5. the SAME identity importing its own sealed export: nothing new, and NO 
 });
 
 test('6. NEG: a sealed file claiming THIS identity as its owner, whose rows claim trusted (with owner-verify stamps), lands every row UNVERIFIED and shows no notice', async ({ browser }) => {
-  const [mallory, eve] = [await makeContact('mallory-837'), await makeContact('eve-837')];
+  const [mallory, eve, trent] = [await makeContact('mallory-837'), await makeContact('eve-837'), await makeContact('trent-837')];
   const page = await freshIdentity(browser, 'Carol 837');
   const mine = (await myFingerprint(page))!;
   const at = '2026-01-01T00:00:00.000Z';
@@ -226,15 +240,16 @@ test('6. NEG: a sealed file claiming THIS identity as its owner, whose rows clai
     contacts: [
       { ...mallory, trust_level: 'trusted', trusted: true, owner_verify: { owner_verified_at: at } },
       { ...eve, trust_level: 'verified', trusted: true, verification: { status: 'verified', method: 'in_person', verified_at: at } },
+      { ...trent, trust_level: 'trusted', trusted: true, metadata: { owner_verify: { owner_verified_at: at } } },
     ],
   });
   const dialog = await importSealed(page, legacySealed(plain, EXPORT_PW), EXPORT_PW);
   await expect(dialog).toBeHidden({ timeout: 60_000 }); // a clean import with no notice closes the dialog
   await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
-  for (const n of [mallory.name, eve.name]) await expect(page.getByText(n, { exact: true }).first()).toBeVisible();
-  const stored = await plainExport(page);
-  expect(stored.contacts).toHaveLength(2);
-  for (const c of stored.contacts) expect(c.trust_level, `${c.name}: the file's trust claim is ignored`).toBe('unverified');
+  for (const n of [mallory.name, eve.name, trent.name]) await expect(page.getByText(n, { exact: true }).first()).toBeVisible();
+  const trust = await storedTrust(page);
+  expect(Object.keys(trust)).toHaveLength(3);
+  for (const [who, state] of Object.entries(trust)) expect(state, `${who}: the file's trust claim is ignored`).toEqual(UNTRUSTED);
   await page.context().close();
 });
 

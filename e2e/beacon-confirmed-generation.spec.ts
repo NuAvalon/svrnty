@@ -40,7 +40,7 @@ test('a pair confirmed at generation N is NOT confirmed once the held key is rep
     confirm: (contactFp: string, g: number) => page.evaluate(([o, f, n]) => window.__bc.confirm(o as string, f as string, n as number), [owner, contactFp, g]),
     ok: (pairId: string): Promise<boolean> => page.evaluate(([o, p]) => window.__bc.isConfirmed(o as string, p as string), [owner, pairId]),
   };
-  const pairId: string = await page.evaluate((fp) => window.__bc.pairId(fp), bobFp);
+  const pairId: string = await page.evaluate(([o, fp]) => window.__bc.pairId(o, fp), [owner, bobFp]);
   expect(pairId).toMatch(/^[0-9a-f]{64}$/);
 
   // the contact holds a key at generation 5
@@ -72,7 +72,7 @@ test('a pair confirmed at generation N is NOT confirmed once the held key is rep
   // a pair that belongs to no contact is not confirmed, even with a confirmed row for it
   const strangerFp = 'ab'.repeat(32);
   await bc.confirm(strangerFp, 6);
-  const strangerPair: string = await page.evaluate((fp) => window.__bc.pairId(fp), strangerFp);
+  const strangerPair: string = await page.evaluate(([o, fp]) => window.__bc.pairId(o, fp), [owner, strangerFp]);
   expect(strangerPair).not.toBe(pairId);
   expect(await bc.ok(strangerPair), 'a confirmed row for a pair no contact has: NOT confirmed').toBe(false);
 

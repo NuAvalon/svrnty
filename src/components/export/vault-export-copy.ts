@@ -6,6 +6,7 @@
 import { errorTag } from '@/lib/error-tag';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { BlocksIncompleteError } from '@/lib/trust/block-latch';
+import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export const VAULT_EXPORT_FAILED = "The vault export didn't finish. Try again.";
 
@@ -26,6 +27,8 @@ export const VAULT_EXPORT_BLOCKS_REFUSED = "We couldn't add your list of blocked
 /** The sentence for a failed vault export: the blocked-upgrade sentence for that coded stop, else the fixed one (the real error is logged by tag only). */
 export function vaultExportFailureMessage(err: unknown): string {
   if (err instanceof BlocksIncompleteError) return VAULT_EXPORT_BLOCKS_REFUSED; // an expected, named refusal: not logged as an unknown failure
+  const refused = keyRefusalLine(err, 'export'); // refused before any file is made
+  if (refused !== null) return refused;
   const blocked = dbUpgradeBlockedMessage(err);
   if (blocked !== null) return blocked;
   console.error('Vault export failed:', errorTag(err));

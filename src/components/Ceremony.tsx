@@ -20,13 +20,13 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRelay } from '@/lib/sync/relay';
-import { loadKey } from '@/lib/identity/client-store';
-import { buildSignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { buildOwnCard } from '@/lib/identity/own-card';
 import { shareUrlShort } from '@/lib/config/domain';
 import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { TrustMap } from '@/components/TrustMap';
 import { useCeremony } from '@/lib/ceremony/useCeremony';
+import { isKeyRecordDoesNotBind, isKeyRecordNotYetCheckable } from '@/lib/identity/key-epoch-copy';
 import { stepLabel, CEREMONY_STEP_ORDER, type CeremonyStepId } from '@/lib/ceremony/machine';
 import type { TrustEdge } from '@/lib/trust/types';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
@@ -65,12 +65,10 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
   // Build + SIGN the identity-exchange card (same shape ContactManagement produces). The signature
   // binds pq_kem/pq_sig to the classical key so a receiver on an untrusted carrier (QR/relay) can
   // re-verify they weren't swapped — an unsigned card is the HNDL hole. Signing needs the private
-  // key ⇒ the session must be unlocked; buildSignedIdentityCard carries pq from identity.post_quantum.
+  // key ⇒ the session must be unlocked; buildOwnCard carries pq from identity.post_quantum.
   const buildCardPackage = useCallback(async () => {
-    const fp = identity.identity.fingerprint;
-    const key = await loadKey(fp);
-    if (!key) throw new Error('Unlock your identity first to share a signed card.');
-    const signed = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+    const signed = await buildOwnCard(identity);
+    if (!signed) throw new Error('Unlock your identity first to share a signed card.');
     return JSON.stringify(signed);
   }, [identity]);
 
@@ -86,7 +84,8 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
       // Advance is manual now (button below), once the other person has scanned/opened it.
     } catch (err: any) {
       relayStartedRef.current = false; // allow retry
-      ceremony.fail(err?.message || 'Could not create the handshake link.');
+      // the store's own sentence for a refused key is internal text and never reaches a screen
+      ceremony.fail((!isKeyRecordDoesNotBind(err) && !isKeyRecordNotYetCheckable(err) && err?.message) || 'Could not create the handshake link.');
     } finally {
       setCreatingRelay(false);
     }

@@ -88,13 +88,19 @@ async function withGlobalFetchSpy<T>(fn: () => Promise<T>): Promise<{ result?: T
 async function toggleViaChokepoint(A: Id, B: Id, nextTrusted: boolean, relay: ReturnType<typeof mockRelay>, held: Record<string, unknown> = {}, peerExtra: Record<string, unknown> = {}, stored: Record<string, unknown> | null | 'throws' = null) {
   const patches: Array<Record<string, unknown>> = [];
   const consents: PeerConsent[] = [];
+  let wrote = false;
+  // The held record names B, as a real contact row does (a Trust tap is refused for a record that names nobody, or someone else: apply-trust-transition-mutual.test.ts N1-N10); `held` adds to it.
+  const heldRec = { fingerprint: B.fp, ...held };
   const deps: TrustTransitionDeps = {
     // `held` stands for the record the store holds when the write runs: a function updater is applied to it, as updateContact does.
-    updateContact: async (_id, patch) => { patches.push(typeof patch === 'function' ? patch(held) : patch); },
-    // `stored` stands for the record the store holds AFTER the write: the satellite consent is read back from it.
-    getContact: async () => { if (stored === 'throws') throw new Error('store unavailable'); return stored; },
+    updateContact: async (_id, patch) => { wrote = true; patches.push(typeof patch === 'function' ? patch(heldRec) : patch); },
+    // Before the write the store holds `held` (the first look at a Trust tap reads it); `stored` stands for the record the store holds AFTER the write: the satellite consent is read back from it.
+    getContact: async () => { if (!wrote) return heldRec as never; if (stored === 'throws') throw new Error('store unavailable'); return stored; },
     reconcile: async (a) => { consents.push(a.consent as PeerConsent); }, // the reveal-set reconcile seam: captured here
     now: () => FIXED_NOW,
+    // The grant is not what these tests are about (apply-trust-transition-mutual.test.ts is): a contact that is mutual, so the rest of the chokepoint is what runs.
+    grantTrust: async () => ({ ok: true, changed: true }),
+    revokeTrust: async () => 'revoked',
   };
   const { urls, error } = await withGlobalFetchSpy(() => applyTrustTransition(
     { fingerprint: A.fp, publicKeyArmored: A.pub, pqKemPublicKey: A.kem, pqSigPublicKey: A.sig },
@@ -204,6 +210,7 @@ test('NEG: a trust toggle on a contact blocked AFTER the caller took its copy re
 
 /** Like toggleViaChokepoint, but returns the outcome instead of throwing, plus every side effect that ran. */
 async function attempt(A: Id, B: Id, nextTrusted: boolean, held: Record<string, unknown>) {
+  const heldRec = { fingerprint: B.fp, ...held }; // names B, as a real contact row does; `held` adds to it
   const relay = mockRelay();
   const patches: Array<Record<string, unknown>> = [];
   const consents: PeerConsent[] = [];
@@ -212,10 +219,12 @@ async function attempt(A: Id, B: Id, nextTrusted: boolean, held: Record<string, 
     { contactId: 'c_' + B.fp.slice(0, 8), fingerprint: B.fp, publicKeyArmored: B.pub },
     nextTrusted,
     {
-      updateContact: async (_id, patch) => { patches.push(typeof patch === 'function' ? patch(held) : patch); },
-      getContact: async () => held as never,
+      updateContact: async (_id, patch) => { patches.push(typeof patch === 'function' ? patch(heldRec) : patch); },
+      getContact: async () => heldRec as never,
       reconcile: async (a) => { consents.push(a.consent as PeerConsent); },
       now: () => FIXED_NOW,
+      grantTrust: async () => ({ ok: true, changed: true }), // see toggleViaChokepoint: mutual here, so the write and the blocked refusal are what is tested
+      revokeTrust: async () => 'revoked',
     },
   ));
   const error = spied.error ?? null;
@@ -290,10 +299,10 @@ test('a contact that is gone, or a store that cannot be read, reconciles as NO c
 test('GUARD: the transition no longer reads blocked / openVisibility / perContactPrivate from its caller', () => {
   const src = readFileSync(new URL('./apply-trust-transition.ts', import.meta.url), 'utf8').replace(/^\s*\/\/.*$/gm, '');
   assert.doesNotMatch(src, /peer\.(blocked|openVisibility|perContactPrivate|metadata|priorTrustHistory)/);
-  assert.match(src, /const stored = await getContact\(peer\.contactId\);\s*if \(stored\) consent = consentFromRecord\(stored\);/);
+  assert.match(src, /const stored = await getContact\(peer\.contactId, owner\.fingerprint\);\s*if \(stored\) consent = consentFromRecord\(stored\);/);
   // the read-back comes AFTER the local write, never before (a read before would see the pre-write record)
   const iWrite = src.indexOf('await withSafetyWrite(peer.contactId');
-  const iRead = src.indexOf('await getContact(peer.contactId)');
+  const iRead = src.indexOf('const stored = await getContact(peer.contactId, owner.fingerprint)'); // the read-back; a Trust tap also takes one first look at the held record, before the grant (mutual test M18)
   assert.ok(iWrite > 0 && iRead > iWrite, 'the consent is read back after the write');
 });
 

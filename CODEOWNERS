@@ -5,9 +5,16 @@
 # main-2: require PR + require code-owner review + 1 approval + no bypass). A change under a
 # fenced path below CANNOT merge without @palberts22 review.
 #
-# PRINCIPLE: the enforced fence == AGENTS.md §HARD BOUNDARY NEVER-TOUCH, but NO broader —
-# never wall pure-render (Cursor/Devin build the render-glass freely).
+# CATCH-ALL: every file needs @palberts22 code-owner review (the `*` rule below). It is the
+# FIRST rule on purpose: the LAST matching rule wins, so each specific entry further down
+# still applies on top of it, and no file is left without an owner.
+#
+# The specific entries mark the AGENTS.md §HARD BOUNDARY NEVER-TOUCH surfaces. They stay
+# listed so that fence still holds if the catch-all is ever narrowed.
 # Rationale + full render-glass boundary: AGENTS.md + .cursor/rules/svrnty-gap-freeze.mdc
+
+# --- Catch-all: every file ---
+*                             @palberts22
 
 # --- Crypto / keys / identity / vault ---
 /src/lib/crypto/          @palberts22

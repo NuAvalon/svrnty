@@ -35,6 +35,19 @@ export function restoreDomainDecision(use: RestoreKeyUse, facts: RestoreDomainFa
   return facts.passphraseOpens ? 'proceed' : 'refuse';
 }
 
+/** Which key was tested when the identity's own key record opened and another held record did not: the passphrase just typed, or the open session's key. */
+export type RestorePartial = 'typed' | 'session';
+
+/**
+ * For a REFUSED restore only: did the key this path would write under open the identity's own key record, although it did not open everything held? Then "a different
+ * passphrase" would be untrue, and "use this device's passphrase" would send the person in a circle. undefined = not shown to be the case, so the older sentence stands.
+ * It never takes part in the decision. The branches are the decision's own: the open session counts only where the path keeps it.
+ */
+export function restoreDomainPartial(use: RestoreKeyUse, unlocked: boolean, keyRowOpens: { session: boolean; passphrase: boolean }): RestorePartial | undefined {
+  if (use === 'keeps-open-session' && unlocked) return keyRowOpens.session ? 'session' : undefined;
+  return keyRowOpens.passphrase ? 'typed' : undefined;
+}
+
 /**
  * Does this AES key decrypt this stored key record? Fail-closed: a missing, legacy-unencrypted or malformed record is false, and so is
  * any decrypt failure (a GCM tag failure is what "the wrong key" looks like). Reads only.
@@ -57,24 +70,39 @@ const WAY_FORWARD: Record<RestoreKeyUse, string> = {
   'always-derives': "Use this device's current passphrase here instead, or restore in a new browser profile. Your current profile is left as it is.",
 };
 
+// The tested key opens the identity's own key record, but not everything held. It says no cause: two passphrases on one device and one damaged record look the same from here.
+const PARTIAL: Record<RestorePartial, string> = {
+  typed: "The passphrase you entered opens this identity's key on this device, but not every other record stored here for it. A restore goes ahead only when one passphrase opens them all, so nothing was changed.",
+  session: "The passphrase this device is unlocked with opens this identity's key, but not every other record stored here for it. A restore goes ahead only when one passphrase opens them all, so nothing was changed.",
+};
+const PARTIAL_WAY = 'To restore now, use a new browser profile. Your current profile is left as it is.';
+
+function refusalSentence(use: unknown, partial: unknown): string {
+  if (use !== 'keeps-open-session' && use !== 'always-derives') return LEAD;
+  if (partial === 'typed' || (partial === 'session' && use === 'keeps-open-session')) return `${PARTIAL[partial]} ${PARTIAL_WAY}`;
+  return `${LEAD} ${WAY_FORWARD[use]}`;
+}
+
 export class RestoreDomainRefused extends Error {
   readonly code = RESTORE_DOMAIN_CODE;
   readonly use: RestoreKeyUse;
+  readonly partial: RestorePartial | undefined;
 
-  constructor(use: RestoreKeyUse) {
-    super(`${LEAD} ${WAY_FORWARD[use]}`);
+  constructor(use: RestoreKeyUse, partial?: RestorePartial) {
+    super(refusalSentence(use, partial));
     this.name = 'RestoreDomainRefused';
     this.use = use;
+    this.partial = partial;
   }
 }
 
 /**
- * The sentence a screen shows for a restore-domain refusal, built from the constants above and the refusal's own `use`: never from the error's text. Read by code and field, not
- * instanceof (the restore paths load through dynamic imports). A refusal with no valid `use` gets the lead sentence alone. Call it only after isRestoreDomainRefusal.
+ * The sentence a screen shows for a restore-domain refusal, built from the constants above and the refusal's own `use` and `partial`: never from the error's text. Read by code and field, not
+ * instanceof (the restore paths load through dynamic imports). A refusal with no valid `use` gets the lead sentence alone, and a missing or unknown `partial` the older sentence. Call it only after isRestoreDomainRefusal.
  */
 export function restoreDomainRefusalMessage(err: unknown): string {
-  const use = typeof err === 'object' && err !== null ? (err as { use?: unknown }).use : undefined;
-  return use === 'keeps-open-session' || use === 'always-derives' ? `${LEAD} ${WAY_FORWARD[use]}` : LEAD;
+  const { use, partial } = typeof err === 'object' && err !== null ? (err as { use?: unknown; partial?: unknown }) : { use: undefined, partial: undefined };
+  return refusalSentence(use, partial);
 }
 
 /** By code, not instanceof: the restore paths load through dynamic imports. */

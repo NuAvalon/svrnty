@@ -2,8 +2,8 @@
 /**
  * PSI wire-seal — ML-KEM-wrap the PSI blinded-set exchanges so they ride the wire PQ-protected.
  *
- * WHY (Peter's deploy gate #155212): "don't deploy PSI if blinders are not pq encapsulated... IF blinders
- * are wrapped in mailbox pq over wire then fine." Today the PSI protocol (mutual-trust-sync.ts) sends
+ * WHY (a condition for shipping PSI at all): the blinded points must not cross the wire without post-quantum protection;
+ * sealing each body to the satellite's PQ mailbox key meets that. Today the PSI protocol (mutual-trust-sync.ts) sends
  * classical X25519-blinded points as PLAIN JSON to /trust/psi/* — harvest-now-decrypt-later exposed. This
  * module wraps each PSI body in the ML-KEM mailbox envelope so a network harvester sees only ciphertext.
  *

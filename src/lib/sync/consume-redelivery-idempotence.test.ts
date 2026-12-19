@@ -110,7 +110,9 @@ async function resetWorld() {
   receiptOutbox.clear();
   await initSessionKey('session-pass');
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
-  await storePQKeys(alice.fingerprint, { pq_kem_secret_key: alice.kemSecretKeyB64 });
+  // a stored pq row must bind to its owner, so it carries the whole bundle (both secrets and both publics), not the KEM secret alone.
+  const { uint8ToBase64 } = await import('@/lib/crypto/pq');
+  await storePQKeys(alice.fingerprint, { pq_kem_secret_key: alice.kemSecretKeyB64, pq_kem_public_key: alice.pqKemPublicKey, pq_signing_secret_key: uint8ToBase64(alice.pqSigSecretKey), pq_signing_public_key: alice.pqSigPublicKey });
 }
 const identity = () => ({ identity: { fingerprint: alice.fingerprint, public_key: alice.publicKeyArmored }, post_quantum: { kem_public_key: alice.pqKemPublicKey, sig_public_key: alice.pqSigPublicKey } });
 async function addBob() {

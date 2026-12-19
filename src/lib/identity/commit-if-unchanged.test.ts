@@ -246,18 +246,18 @@ test('a write that fails first is the error reported, with a later write aborted
 
 test('PIN: addContact still turns a ConstraintError into the existing record (the branch this error name feeds)', () => {
   const src = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('export async function addContact('), src.indexOf('\nexport ', src.indexOf('export async function addContact(') + 1));
+  const head = 'async function addContactChecked(';
+  const body = src.slice(src.indexOf(head), src.indexOf('\nexport ', src.indexOf(head) + 1));
+  assert.ok(body.length > 500, 'sliced the one add body (addContact and the restore add are thin wrappers over it)');
   assert.match(body, /\.name === 'ConstraintError'/);
   assert.match(body, /getContactByFingerprint\(ownerFingerprint, record\.fingerprint\)/);
   // a ConstraintError whose lookup finds nothing, and every other error, still rethrows (fail closed)
   assert.match(body, /if \(existing\) return existing;\s*\}\s*throw e;/);
 });
 
-test('PIN: txPutMany keeps the first error too (it rejects from tx.onerror on the first bubble today; this stops the overwrite form from being copied back)', () => {
+test('PIN: the unconditional multi-store writer (txPutMany) is gone, and commitIfUnchanged keeps the FIRST error (this stops the overwrite form from being copied back)', () => {
   const src = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
-  const body = src.slice(src.indexOf('async function txPutMany('), src.indexOf('\n}\n', src.indexOf('async function txPutMany(')) + 3);
-  assert.match(body, /firstError = firstError \?\? req\.error;/);
-  assert.doesNotMatch(body, /firstError = req\.error;/);
+  assert.doesNotMatch(src, /function txPutMany\(/, 'every multi-store write is a compare-and-commit now (the manifest establish expects no row)');
   const commit = src.slice(src.indexOf('export function commitIfUnchanged('), src.indexOf('\nconst contactCasIO'));
   assert.equal((commit.match(/firstError = firstError \?\? req\.error;/g) ?? []).length, 2, 'both handlers in commitIfUnchanged');
   assert.doesNotMatch(commit, /firstError = req\.error;/);

@@ -610,7 +610,8 @@ test('suppressionToCarry: ALL or nothing: an unreadable removed list, or a recor
   assert.deepEqual(suppressionToCarry(r, { state: 'absent' }), { v: 1, global: true, groups: ['family'], persons: [X], removed: [] });
   assert.equal(suppressionToCarry(r, { state: 'unreadable' }), undefined, 'the record is not carried without the list that goes with it');
   assert.equal(suppressionToCarry(null, { state: 'ok', value: [Y] }), undefined, 'an unreadable or absent record is omitted, so a restore stays dark');
-  assert.equal(suppressionToCarry(rec({ persons: ['NOT-HEX'] }), { state: 'absent' }), undefined, 'a record the strict parser would refuse is omitted, never cleaned');
+  assert.equal(suppressionToCarry(rec({ groups: ['Family'] }), { state: 'absent' }), undefined, 'a record the strict parser would refuse is omitted, never cleaned');
+  assert.deepEqual(suppressionToCarry(rec({ persons: ['NOT-HEX'] }), { state: 'absent' })?.persons, [], 'a persons entry that is not a person id is set aside: the rest is carried (suppression-carry-partly.test.ts)');
   assert.equal(suppressionToCarry(r, { state: 'ok', value: ids(1, CARRY_MAX_ENTRIES + 1) }), undefined, 'an oversize list is omitted, never truncated');
 });
 

@@ -33,7 +33,7 @@ test('P3 client-store.updateContact applies the rule to the merged record before
   const guard = body.indexOf('assertFingerprintUnchanged(existing.fingerprint, next.fingerprint)');
   assert.ok(guard > 0, 'finalizeContactUpdate must call assertFingerprintUnchanged(existing.fingerprint, next.fingerprint)');
   assert.ok(guard < body.indexOf('fingerprintMatchesKey('), 'and before the binding check (which a swapped-in valid pair would pass)');
-  assert.match(src, /finalize:\s*finalizeContactUpdate,/, 'the contact CAS io finalizes with it');
+  assert.match(src, /finalize:\s*\(existing, next\) => finalizeContactUpdate\(existing, next\),/, 'the contact CAS io finalizes with it');
   for (const fn of ['export async function updateContact(', 'export async function updateContactIf(']) {
     const f = src.slice(src.indexOf(fn), src.indexOf('\n}\n', src.indexOf(fn)));
     assert.match(f, /casUpdateWith\(contactCasIO,/, `${fn} writes through the contact CAS io`);

@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { seedSampleGalaxy } from './helpers/seed-sample-galaxy';
+import { importKeyedContacts } from './helpers/real-card';
 
 test('Galaxy zoom, fullscreen, and refresh controls', async ({ page }) => {
   test.setTimeout(90_000);
@@ -30,18 +30,18 @@ test('Galaxy zoom, fullscreen, and refresh controls', async ({ page }) => {
   await expect(page.getByTestId('trust-map-empty')).toHaveCount(1);
   await expect(page.getByTestId('trust-map-grow')).toHaveCount(1);
   await expect(page.getByTestId('trust-map-empty')).toContainText(/Grow your galaxy/i);
-  await expect(page.getByTestId('trust-map-load-sample')).toBeVisible();
+  await expect(page.getByTestId('trust-map-load-sample'), 'no sample circle is offered').toHaveCount(0);
   await expect(page.getByTestId('trust-map-grow')).toBeVisible();
   await page.getByTestId('trust-map-grow').click();
   await expect(page.getByTestId('grow-surface')).toBeVisible();
   await page.getByRole('button', { name: /back to galaxy/i }).click();
   await expect(page.getByTestId('grow-surface')).toHaveCount(0);
-  await seedSampleGalaxy(page);
+  await importKeyedContacts(page, ['Ada Lovelace', 'Alan Turing', 'Grace Hopper']);
+  await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
+  await page.getByTestId('trust-map-refresh').click(); // the Galaxy re-reads the book here
   await expect(page.getByTestId('trust-node').first()).toBeVisible({ timeout: 20_000 });
-  // A TRUST-layer chord joins two people who MUTUALLY trust me. Since #593 nothing in-app can produce a mutual bond (PSI #588 re-grounds it) and the
-  // sample circle is one-way (Hypatia #959), so none may render; the KNOW-layer chords (open visibility, no mutual claim) still do.
+  // A TRUST-layer chord joins two people who MUTUALLY trust me. Nothing in-app can produce a mutual bond (PSI #588 re-grounds it), so none may render.
   await expect(page.locator('[data-testid="trust-peer-chord"][data-layer="trust"]')).toHaveCount(0);
-  await expect(page.locator('[data-testid="trust-peer-chord"][data-layer="know"]').first()).toBeVisible();
   const search = page.getByTestId('trust-map-search');
   await expect(search).toBeVisible();
   await search.fill('ada');

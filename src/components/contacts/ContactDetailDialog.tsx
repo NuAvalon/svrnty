@@ -56,6 +56,7 @@ import { methodKindLabel } from '@/components/identity/owner-card';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { VerifySheet } from '@/components/verify/VerifySheet';
+import type { OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { VERIFY_SHEET_COPY } from '@/components/verify/verify-copy';
 import {
   defaultShareSettings,
@@ -119,7 +120,7 @@ export type ContactDetailDialogProps = {
   /** Owner-local verify state (trust prereq). When false + not trusted, the card offers a Verify action. */
   ownerVerified: boolean;
   /** Record a REAL owner-side verification (in-person / other-channel) → persists owner_verified_at. NOT a flag-flip. */
-  onOwnerVerify?: (method: 'in_person' | 'other_channel') => void;
+  onOwnerVerify?: (method: OwnerLocalVerify['method']) => void;
 };
 
 function SectionLabel({ children }: { children: ReactNode }) {

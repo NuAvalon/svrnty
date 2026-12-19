@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { seedSampleGalaxy } from './helpers/seed-sample-galaxy';
+import { importClassicalContacts } from './helpers/classical-contacts';
 
 /**
  * A blocked contact's book-card menu offers "Unblock", not "Block". The menu item's label was a fixed "Block" while its
@@ -21,12 +21,8 @@ async function genesis(page: Page, name: string) {
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 15_000 });
 }
 
-// The sample "Hypatia" row (classical, no fingerprint), the same row owner-lenses.spec.ts uses.
-const hypatiaRow = (page: Page) =>
-  page
-    .locator('[data-testid="contact-row"]')
-    .filter({ hasText: 'Hypatia' })
-    .filter({ hasNotText: 'Alexandria' });
+// A classical "Hypatia" row (imported from a vCard: no fingerprint, no key).
+const hypatiaRow = (page: Page) => page.locator('[data-testid="contact-row"]').filter({ hasText: 'Hypatia' });
 
 async function openCardMenu(page: Page) {
   const card = page.locator('.contacts-book-pane [data-testid="contact-action-card"]');
@@ -51,9 +47,7 @@ for (const [vpName, viewport] of VIEWPORTS) {
 
     test('NEG: an unblocked card offers Block and no Unblock', async ({ page }) => {
       await genesis(page, 'Block Menu Neg');
-      await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-      await seedSampleGalaxy(page);
-      await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+      await importClassicalContacts(page, ['Hypatia']);
 
       const row = hypatiaRow(page).first();
       await expect(row).toBeVisible({ timeout: 25_000 });
@@ -65,9 +59,7 @@ for (const [vpName, viewport] of VIEWPORTS) {
 
     test('a blocked card offers Unblock and no Block; Unblock returns the contact', async ({ page }) => {
       await genesis(page, 'Block Menu');
-      await page.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-      await seedSampleGalaxy(page);
-      await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+      await importClassicalContacts(page, ['Hypatia']);
 
       // Block Hypatia through the real card menu and confirm.
       const row = hypatiaRow(page).first();

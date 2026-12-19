@@ -8,6 +8,7 @@
 //   · recordAffirmative is monotonic (a replayed older epoch never overwrites).
 // Run: npx tsx --test src/lib/trust/held-affirmatives.test.ts
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import {
   emptyHeld,
@@ -183,6 +184,18 @@ test('(§F3 OUTCOME) witnessedPeerChords(gate(all-sources, null)) === [] through
   const oneAffirmed = held({ [CAROL]: { validUntil: NOW + 100, epoch: 1 } });
   const gatedOne = gateEdgeTransitiveSets(edges, oneAffirmed, NOW) as unknown as TrustEdge[];
   assert.deepEqual(witnessedPeerChords(gatedOne), [], 'one-sided affirmative ⇒ no chord (both ends required)');
+});
+
+// TRIPWIRE, EXCLUDED SOURCE: lit trust lines are NOT a theyTrustSet source and do NOT go through this gate. Their consent
+// is the line itself (both ends derived it for this viewer) plus the trust-line read's allowed-sender filter, and both
+// ends are direct contacts, which this gate never touches. Do not "fix" this by routing lit lines through the gate.
+test('(EXCLUDED) lit trust lines are not a gated source: the gate never reads them, and a lit chord survives a null held store', () => {
+  const gateSrc = readFileSync(new URL('./held-affirmatives.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(gateSrc, /trust-line|LitLine|litLines/, 'held-affirmatives knows nothing of trust lines');
+  const edges = [CAROL, DAVE].map((fp) => ({ peer_fingerprint: fp, trusted: false, mutual: { reciprocal: false }, they_trust: [] as string[] }));
+  const gated = gateEdgeTransitiveSets(edges, null, NOW) as unknown as TrustEdge[];
+  const lit = [{ presenter: CAROL, voucher: DAVE, roll: 1 }];
+  assert.deepEqual(witnessedPeerChords(gated, undefined, { live: true, lit }), [{ a: CAROL, b: DAVE, layer: 'trust' }]);
 });
 
 // ── shape guard + housekeeping ────────────────────────────────────────────────────────────────────────

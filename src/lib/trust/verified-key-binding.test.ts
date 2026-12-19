@@ -66,15 +66,16 @@ test('both store sinks make the ONE decision, from the WHOLE record, and neither
   assert.equal((store.match(/\bownerHasVerified\(/g) ?? []).length, 0, 'the store does not compare stamps itself');
 });
 
-test('a trusted demo contact carries a REAL stamp for its own fingerprint (the store refuses a trusted create without one)', () => {
-  assert.match(code('src/lib/trust/sample-circle.ts'), /ownerVerifyPersistPatch\(\{\}, 'in_person', c\.fingerprint\)\.owner_verify/);
-  assert.match(code('src/components/demo/seed-linked-demo.ts'), /ownerVerifyPersistPatch\(\{\}, 'in_person', peer\.fingerprint\)\.owner_verify/);
-});
-
 test('the Verify confirm takes the key from the held record inside the compare-and-swap, never from a screen', () => {
-  const patches = code('src/lib/contacts/metadata-patches.ts');
-  assert.match(patches, /ownerVerifyPersistPatch\(fresh\.metadata, method, currentFingerprintOf\(fresh\)\)/);
+  const store = code('src/lib/identity/client-store.ts');
+  const a = store.indexOf('export async function ownerVerifyContact(');
+  const entry = store.slice(a, store.indexOf('export async function updateContactIf(', a));
+  assert.ok(entry.length > 200, 'sliced the entry');
+  // the key is the HELD record's own (`fresh`, inside the compare-and-swap), never one handed in
+  assert.match(entry, /ownerVerifyPersistPatch\(fresh\.metadata, method, currentFingerprintOf\(fresh\)\)/);
+  assert.match(entry, /casUpdateWith\(ownerVerifyCasIO, id,/);
   for (const path of ['app/page.tsx', 'src/components/ContactManagement.tsx']) {
-    assert.match(code(path), /ownerVerifyHeldPatch\(fresh, method\)/, `${path} calls the held-record patch from inside updateContact`);
+    assert.match(code(path), /ownerVerifyContact\((edge|contact)\.id, method\)/, `${path} hands the entry only the id and the method`);
+    assert.doesNotMatch(code(path), /ownerVerifyHeldPatch|ownerVerifyPersistPatch/, `${path} builds no stamp itself`);
   }
 });

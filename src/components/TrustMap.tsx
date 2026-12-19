@@ -12,6 +12,7 @@
 "use client";
 
 import React, { useMemo, useState, useCallback, useEffect, useRef } from 'react';
+import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { Maximize2, Minimize2, Search, ZoomIn, ZoomOut, RotateCw } from 'lucide-react';
 import { useGraphViewport } from '@/lib/trust/use-graph-viewport';
 import { boundsOf, hitTestNodes } from '@/lib/trust/graph-camera';
@@ -38,10 +39,14 @@ import { offsetSpokePair } from '@/components/trust/trust-spoke-paint';
 import {
   applyLayoutMemory,
   glassStateSignature,
-  loadLayoutMemory,
-  mutualTopologySignature,
-  saveLayoutMemory,
+  loadIgnited,
+  recallLayout,
+  rememberLayout,
+  saveIgnited,
+  sessionLayoutEpoch,
 } from '@/lib/trust/layout-memory';
+import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
+import '@/lib/trust/layout-memory-lock'; // forget the session layout on lock and identity switch
 import { selectLabels, shortDisplayName, type LabelCandidate } from '@/lib/trust/label-lod';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { CardMenuItem } from '@/components/ui/CardActionMenu';
@@ -64,6 +69,7 @@ import { MethodHistoryPanel } from '@/components/identity/MethodHistoryPanel';
 import {
   ownerHasVerified,
   TRUST_RECIPE_COPY,
+  type OwnerLocalVerify,
 } from '@/lib/trust/trust-recipe';
 import { ownerLocalBadge } from '@/lib/trust/grow-gate';
 import { StarEmber, VivreCaution } from '@/components/VivreBurn';
@@ -75,6 +81,9 @@ import {
   type MethodRevision,
 } from '@/components/identity/method-history';
 import { VerifySheet } from '@/components/verify/VerifySheet';
+import { VERIFY_ENTRY_COPY } from '@/components/verify/verify-copy';
+import { trustItemShown } from '@/lib/trust/trust-item';
+import { useTrustMirrorTick } from '@/lib/trust/use-trust-mirror-tick';
 import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { REFRESH_NOTE, refreshNoteAfter } from '@/components/trust-map-refresh-note';
 import type { PollOnceStatus } from '@/lib/sync/live-book-poll';
@@ -104,8 +113,6 @@ interface TrustMapProps {
   contacts: TrustEdge[];
   /** Empty galaxy CTA — opens Grow (share / in-person). */
   onGrow?: () => void;
-  /** Demo mesh + local notes. No-op when a living book already exists. */
-  onLoadSample?: () => void | Promise<void>;
   /** Assign a local group label (tag) to selected peers */
   onAssignGroup?: (fingerprints: string[], groupName: string) => void | Promise<void>;
   onTrustToggle?: (edge: TrustEdge) => void | Promise<void>;
@@ -118,7 +125,7 @@ interface TrustMapProps {
     patch: { name?: string; email?: string; notes?: string; phones?: string[] }
   ) => void | Promise<void>;
   /** Owner-local verify (trust prereq). Private — not a badge. */
-  onOwnerVerify?: (edge: TrustEdge, method: 'in_person' | 'other_channel') => void | Promise<void>;
+  onOwnerVerify?: (edge: TrustEdge, method: OwnerLocalVerify['method']) => void | Promise<void>;
   /** CUR-1 — open revise/send flow for this peer as notify target */
   onSendMethodUpdate?: (edge: TrustEdge) => void;
   /** CUR-2 — owner method-revision log (local). Parent may refresh after restore. */
@@ -164,28 +171,7 @@ function visualOf(edge: EdgeExtras | null | undefined, verified: boolean): Trust
 function glassLane(edge: EdgeExtras | null | undefined, verified: boolean, decayed: boolean): GlassLane {
   return trustVisualLane(visualOf(edge, verified), decayed);
 }
-const IGNITE_STORE = 'svrnty.galaxy.ignited.v1';
-
-function loadIgnited(owner: string): Set<string> {
-  if (typeof sessionStorage === 'undefined' || !owner) return new Set();
-  try {
-    const raw = sessionStorage.getItem(`${IGNITE_STORE}:${owner}`);
-    const arr = JSON.parse(raw || '[]');
-    return new Set(Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : []);
-  } catch {
-    return new Set();
-  }
-}
-
-function saveIgnited(owner: string, ids: Set<string>) {
-  if (typeof sessionStorage === 'undefined' || !owner) return;
-  try {
-    sessionStorage.setItem(`${IGNITE_STORE}:${owner}`, JSON.stringify([...ids]));
-  } catch {
-    /* quota */
-  }
-}
-
+// Ignited stars live in session memory only (layout-memory.ts, #1080): they are contact fingerprints.
 function forgetIgnited(owner: string, fp: string) {
   const s = loadIgnited(owner);
   if (!s.delete(fp)) return;
@@ -219,7 +205,6 @@ export function TrustMap({
   ownerName,
   contacts,
   onGrow,
-  onLoadSample,
   onAssignGroup,
   onTrustToggle,
   onRemoveContact,
@@ -235,6 +220,7 @@ export function TrustMap({
   onOpenNote,
   focusFingerprint,
 }: TrustMapProps) {
+  useOwnerDataVersion(); // The sealed method history lands after unlock; the history panel reads it in render
   const [fullscreen, setFullscreen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const {
@@ -376,6 +362,7 @@ export function TrustMap({
       .filter(Boolean);
     const fresh = current.filter((id) => !known.has(id));
     if (fresh.length === 0) return;
+    const epoch = sessionLayoutEpoch();
     setIgniteIds((prev) => {
       const next = new Set(prev);
       for (const id of fresh) next.add(id);
@@ -384,7 +371,7 @@ export function TrustMap({
     const t = window.setTimeout(() => {
       const settled = loadIgnited(ownerFingerprint);
       for (const id of current) settled.add(id);
-      saveIgnited(ownerFingerprint, settled);
+      saveIgnited(ownerFingerprint, settled, epoch);
       setIgniteIds(new Set());
     }, IGNITE_MS);
     return () => window.clearTimeout(t);
@@ -410,7 +397,6 @@ export function TrustMap({
       a: c.a,
       b: c.b,
     }));
-    const topo = mutualTopologySignature(mutualBonds);
     const glass = glassStateSignature(
       visibleContacts.map((c) => ({
         id: c.peer_fingerprint,
@@ -418,13 +404,8 @@ export function TrustMap({
         verified: ownerHasVerified(c),
       })),
     );
-    const {
-      nodes: memory,
-      topology: rememberedTopo,
-      glass: rememberedGlass,
-    } = loadLayoutMemory(ownerFingerprint);
-    const topologyChanged = topo !== rememberedTopo;
-    const stateChanged = glass !== rememberedGlass;
+    // Trust lines live: nothing of the layout is written to this device (layout-memory.ts recallLayout).
+    const { memory, topologyChanged, stateChanged } = recallLayout(ownerFingerprint, mutualBonds, glass, isTrustLinesLive());
     const blended = applyLayoutMemory(raw.nodes, memory, 0.55, topologyChanged, stateChanged);
     const n = blended.length;
     const density = Math.sqrt(Math.max(n, 1));
@@ -450,21 +431,24 @@ export function TrustMap({
       repulsion: Math.min(1.25, (rearrange ? 0.88 : 0.75) + density * 0.035),
       margin: 22,
     });
-    return { ...raw, nodes, topology: topo, glass };
+    return { ...raw, nodes, bonds: mutualBonds, glass };
   }, [ownerFingerprint, ownerName, visibleContacts, world]);
 
   useEffect(() => {
     if (!ownerFingerprint || layout.nodes.length === 0) return;
+    const epoch = sessionLayoutEpoch(); // a lock before the timer fires drops this save
     const t = window.setTimeout(() => {
-      saveLayoutMemory(
+      rememberLayout(
         ownerFingerprint,
         layout.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })),
-        layout.topology,
+        layout.bonds,
         layout.glass,
+        isTrustLinesLive(),
+        epoch,
       );
     }, 400);
     return () => window.clearTimeout(t);
-  }, [ownerFingerprint, layout.nodes, layout.topology, layout.glass]);
+  }, [ownerFingerprint, layout.nodes, layout.bonds, layout.glass]);
 
   useEffect(() => {
     fittedOnce.current = false;
@@ -564,9 +548,10 @@ export function TrustMap({
   const [confirmKind, setConfirmKind] = useState<TrustActionKind | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [verifyOpen, setVerifyOpen] = useState(false);
+  // Redraw when the trust mirror changes (the Trust item below reads it): the hook only bumps a counter.
+  useTrustMirrorTick();
   const [trustAfterVerify, setTrustAfterVerify] = useState(false);
   const verifiedForTrust = useRef(false);
-  const [sampleBusy, setSampleBusy] = useState(false);
   const [sheetExpanded, setSheetExpanded] = useState(true);
   const [shardGiveOpen, setShardGiveOpen] = useState(false);
 
@@ -1410,13 +1395,6 @@ export function TrustMap({
                 In person they can become a star you Know. Remote, they wait at the Gate.
                 Make sure it&apos;s them before you trust. Mutual confirmation is coming.
               </p>
-              {onLoadSample ? (
-                <p style={{ margin: '8px 0 0' }}>
-                  Sample people on this device. Classical cards have no key.
-                  River Vale and Sage Quinn are living SVRNTY cards — bound keys
-                  — and extra vaults under Switch identity.
-                </p>
-              ) : null}
             </FirstVisitHint>
           </div>
           <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
@@ -1438,30 +1416,6 @@ export function TrustMap({
                 }}
               >
                 Grow
-              </button>
-            ) : null}
-            {onLoadSample ? (
-              <button
-                type="button"
-                data-testid="trust-map-load-sample"
-                disabled={sampleBusy}
-                onClick={() => {
-                  setSampleBusy(true);
-                  void Promise.resolve(onLoadSample()).finally(() => setSampleBusy(false));
-                }}
-                style={{
-                  fontFamily: E.fontSans,
-                  fontSize: 12,
-                  letterSpacing: '0.08em',
-                  color: T.myEdge,
-                  background: 'transparent',
-                  border: `1px solid ${T.dimStroke}`,
-                  borderRadius: 8,
-                  padding: '8px 14px',
-                  cursor: sampleBusy ? 'wait' : 'pointer',
-                }}
-              >
-                {sampleBusy ? 'Loading…' : 'Load sample circle'}
               </button>
             ) : null}
           </div>
@@ -1556,7 +1510,19 @@ export function TrustMap({
                       closeMenu();
                     }}
                   />
-                  {!isPending(focusEdge) && onTrustToggle && (
+                  {!isPending(focusEdge) && onOwnerVerify && (
+                    <CardMenuItem
+                      testId="galaxy-verify"
+                      label={ownerHasVerified(focusEdge) ? VERIFY_ENTRY_COPY.verified : VERIFY_ENTRY_COPY.verify}
+                      onClick={() => {
+                        verifiedForTrust.current = false;
+                        setTrustAfterVerify(false);
+                        setVerifyOpen(true);
+                        closeMenu();
+                      }}
+                    />
+                  )}
+                  {!isPending(focusEdge) && onTrustToggle && trustItemShown(ownerFingerprint, focusEdge.peer_fingerprint, { trusted: !!focusEdge.trusted, blocked: !!focusEdge.blocked }) && (
                     <CardMenuItem
                       testId={focusEdge.trusted ? 'galaxy-trust-remove' : 'galaxy-trust'}
                       label={focusEdge.trusted ? 'Remove trust' : busy ? '…' : 'Trust'}
@@ -1804,6 +1770,7 @@ export function TrustMap({
         }}
         displayName={focusEdge?.peer_name || focusNode?.name || ''}
         fingerprint={focusEdge?.peer_fingerprint || ''}
+        beforeTrust={trustAfterVerify}
         onConfirm={async (method) => {
           if (!focusEdge || !onOwnerVerify) return;
           await onOwnerVerify(focusEdge, method);

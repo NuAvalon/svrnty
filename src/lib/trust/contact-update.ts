@@ -111,6 +111,56 @@ export const HANDLES_MAX_COUNT = 16;
 export const HANDLE_VALUE_MAX_LEN = 128;
 export const URLS_MAX_COUNT = 8;
 export const URL_VALUE_MAX_LEN = 512; // URLs run longer than handle values
+export const DISPLAY_NAME_MAX_LEN = 128;
+export const NOTE_MAX_LEN = 4096;
+export const EMAILS_MAX_COUNT = 8;
+export const EMAIL_VALUE_MAX_LEN = 254; // RFC 5321 path limit
+export const PHONES_MAX_COUNT = 8;
+export const PHONE_VALUE_MAX_LEN = 64; // a real number with an extension fits; the sender's own check covers the rest
+// Characters no received contact value may carry: C0/C1 controls (incl. CR, LF, NEL), DEL, the Unicode line and
+// paragraph separators, and bidirectional marks/overrides (they can reorder or hide text where the value is shown or
+// exported). A note may keep LF and TAB, so it uses NOTE_FORBIDDEN instead.
+const VALUE_FORBIDDEN = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const NOTE_FORBIDDEN = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+// A display name may also not carry the invisible characters that make a lookalike ("Mo" + ZWSP + "m" next to a real
+// "Mom"): ZWSP U+200B, WORD JOINER U+2060, BOM U+FEFF, SOFT HYPHEN U+00AD. ZWJ U+200D stays allowed (emoji families).
+const NAME_INVISIBLE = /[\u00ad\u200b\u2060\ufeff]/;
+const NAME_INVISIBLE_ALL = new RegExp(NAME_INVISIBLE.source, 'g');
+const VALUE_FORBIDDEN_ALL = new RegExp(VALUE_FORBIDDEN.source, 'g');
+const NOTE_FORBIDDEN_ALL = new RegExp(NOTE_FORBIDDEN.source, 'g');
+
+/** What a single value is checked as. Each allowlisted value has exactly one kind. */
+export type ContactValueKind = 'display_name' | 'note' | 'email' | 'phone' | 'url' | 'handle';
+const VALUE_MAX_LEN: Record<ContactValueKind, number> = {
+  display_name: DISPLAY_NAME_MAX_LEN,
+  note: NOTE_MAX_LEN,
+  email: EMAIL_VALUE_MAX_LEN,
+  phone: PHONE_VALUE_MAX_LEN,
+  url: URL_VALUE_MAX_LEN,
+  handle: HANDLE_VALUE_MAX_LEN,
+};
+
+/**
+ * THE value rule, one source for both ends: verify (5b) refuses any value this flags, and the sender runs the same
+ * check before it signs, so an owner can never sign an update that every recipient would refuse. null = acceptable.
+ */
+export function contactValueProblem(kind: ContactValueKind, v: unknown): 'not-a-string' | 'too-long' | 'forbidden-char' | null {
+  if (typeof v !== 'string') return 'not-a-string';
+  if (v.length > VALUE_MAX_LEN[kind]) return 'too-long';
+  if ((kind === 'note' ? NOTE_FORBIDDEN : VALUE_FORBIDDEN).test(v)) return 'forbidden-char';
+  if (kind === 'display_name' && NAME_INVISIBLE.test(v)) return 'forbidden-char';
+  return null;
+}
+
+/**
+ * SENDER ONLY: remove what a paste brings along (controls, line breaks, bidi and format marks: a number copied from
+ * a phone's address book often arrives wrapped in them), then trim. A note keeps LF and TAB. The receiver never
+ * repairs a value; it refuses it.
+ */
+export function normalizeOutgoingValue(kind: ContactValueKind, v: string): string {
+  const out = v.replace(kind === 'note' ? NOTE_FORBIDDEN_ALL : VALUE_FORBIDDEN_ALL, '');
+  return (kind === 'display_name' ? out.replace(NAME_INVISIBLE_ALL, '') : out).trim();
+}
 
 /** A contact.update as it arrives off the wire: the envelope plus its detached envelope signature. */
 export interface SignedContactUpdate {
@@ -289,7 +339,7 @@ export async function verifyIncomingContactUpdate(
         // Each handle value is a bounded string. Empty string '' = explicit removal (apply deletes the
         // key, per merge-semantics). null is NOT allowed — canonicalize forbids null in the signed form,
         // so a null could never have been legitimately signed; reject it here too.
-        if (typeof hv !== 'string' || hv.length > HANDLE_VALUE_MAX_LEN)
+        if (contactValueProblem('handle', hv) !== null)
           throw new ContactUpdateRejected('field-value-invalid', `handle value: ${k}`);
       }
     } else if (f === 'urls') {
@@ -297,8 +347,21 @@ export async function verifyIncomingContactUpdate(
       if (v.length > URLS_MAX_COUNT)
         throw new ContactUpdateRejected('field-value-invalid', `urls count ${v.length} > ${URLS_MAX_COUNT}`);
       for (const u of v)
-        if (typeof u !== 'string' || u.length > URL_VALUE_MAX_LEN)
+        if (contactValueProblem('url', u) !== null)
           throw new ContactUpdateRejected('field-value-invalid', 'url value');
+    } else if (f === 'display_name') {
+      if (contactValueProblem('display_name', v) !== null)
+        throw new ContactUpdateRejected('field-value-invalid', 'display_name value');
+    } else if (f === 'note') {
+      if (contactValueProblem('note', v) !== null)
+        throw new ContactUpdateRejected('field-value-invalid', 'note value');
+    } else if (f === 'emails' || f === 'phones') {
+      const [maxCount, kind] = f === 'emails' ? [EMAILS_MAX_COUNT, 'email' as const] : [PHONES_MAX_COUNT, 'phone' as const];
+      if (!Array.isArray(v)) throw new ContactUpdateRejected('field-value-invalid', `${f} must be an array`);
+      if (v.length > maxCount) throw new ContactUpdateRejected('field-value-invalid', `${f} count ${v.length} > ${maxCount}`);
+      for (const x of v)
+        if (contactValueProblem(kind, x) !== null)
+          throw new ContactUpdateRejected('field-value-invalid', `${f} value`);
     }
   }
 
