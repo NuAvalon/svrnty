@@ -8,29 +8,30 @@ import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { signWithEnvelope, verifyWithEnvelope } from '../../crypto/sign-envelope';
 import { DOMAIN_CONTACT_UPDATE, DOMAIN_ROLL_FRAME } from '../../format/envelope';
-import { openLivingBookHybrid } from '../../crypto/living-book-sleeve';
+import { openLivingBookHybrid, sealLivingBookHybrid } from '../../crypto/living-book-sleeve';
+import { GATE_FRAME_BYTES, parseGateFrame } from '../../crypto/gate-frame';
 import {
-  ROLL_FRAME_BYTES, PLAINTEXT_BYTES, HEADER_BYTES, CARD_SECTION_BYTES, CARD_DELTA_MAX, TABLE_BYTES, PSI_SECTION_BYTES, KNOW_PSI_BYTES, TRUST_SUBRECORD_BYTES,
+  ROLL_FRAME_BYTES, PLAINTEXT_BYTES, FRAME_BODY_BYTES, HEADER_BYTES, CARD_SECTION_BYTES, CARD_DELTA_MAX, TABLE_BYTES, PSI_SECTION_BYTES, KNOW_PSI_BYTES, TRUST_SUBRECORD_BYTES,
   CLASSICAL_SIG_MAX, PQ_SIG_CHARS, SIG_BUDGET,
   encodeHeader, parseHeader, encodeCardSection, parseCardSection, rollFrameDigest,
-  buildRollFrame, openRollFrame, verifyRollFrame, assemblePlaintext, parsePlaintext, sealPlaintext,
-  type RollFrameHeader, type RollFrameParts,
+  buildRollFrameBody, openRollFrame, verifyRollFrame, assembleFrameBody, parseFrameBody, sealRollFrame,
+  type BuildRollFrameBodyArgs, type RollFrameHeader, type RollFrameParts, type RollFrameRecipient,
 } from './roll-frame';
-import { mintFrameParty, headerFor, signerOf, recipientOf, openerOf, senderKeysOf, type FrameParty } from './roll-frame.fixtures';
+import { mintFrameParty, headerFor, signerOf, recipientOf, openerOf, senderKeysOf, gated, planFor, ungatedOpen, outboundRow, fpOf, type FrameParty } from './roll-frame.fixtures';
 
 // --- KATs: scripts/roll-frame-kat.py ---
 const KAT = {
-  header_hex: '0100004e5d000000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001abd000012c0000010b93333333333333333333333333333333333333333333333333333333333333333000000074444444444444444444444444444444444444444444444444444444444444444',
-  card_section_sha256: '7f14a80087680bdc5266760cadabbf814c5cfff2bac08a5dbe98c440d81bed49',
+  header_hex: '0100004e5d000000001111111111111111111111111111111111111111111111111111111111111111222222222222222222222222222222222222222222222222222222222222222200001a64000012c0000010b9333333333333333333333333333333333333333333333333333333333333333355555555555555555555555555555555000000074444444444444444444444444444444444444444444444444444444444444444',
+  card_section_sha256: '4e9127c9cbdb142fa7548102723752d8fd4ffe1d43894ec9ffbc7469a4f3fb7f',
   card_section_prefix_hex: '000000187b22646973706c61795f6e616d65223a2253616c6c79227d00000000',
-  digest_hex: '9017139698788bad6c6a34acd59dc36605b6a4e6852dbee8314383e4a5927abd',
-  digest_next_roll_hex: '7fd9faada526c4ae2a0a06f4d15ed1d241a9ffc407a14853edb88639949ecf19',
-  digest_pulled_forward_hex: 'ab644dde699f1cd77414ebf09921b2dc3ed50f320c0f7c577afe96434864ceae',
-  digest_empty_card_hex: '1e2ad84a042ab060b5ff6d733185a02606cd1d0b83efb075bbdad583bc2040d1',
+  digest_hex: '84d963a47336488e30f0879f7fb244aff03e15e2c99973c8f6a4b379dd1c35de',
+  digest_next_roll_hex: '8b30c5c3f2254f86c774da3f625369375f6610930667acfe9f1d02fc1dec9882',
+  digest_pulled_forward_hex: '39107166e30ea308e8b077eea4d029d0c031f5959a90b914fc0ec5d728a09097',
+  digest_empty_card_hex: '703c242d1149aae201ca2b5a9e1fbe67a4202b1194fa3d75c1596ab941e22612',
 };
 const katHeader = (roll: number, rollSeq = 0): RollFrameHeader => ({
   version: 1, roll, rollSeq, senderFp: '11'.repeat(32), recipientFp: '22'.repeat(32),
-  pass: new Uint8Array(32).fill(0x33), passSeq: 7, mailboxId: '44'.repeat(32),
+  pass: new Uint8Array(32).fill(0x33), passId: '55'.repeat(16), passSeq: 7, mailboxId: `mbx2_${'44'.repeat(32)}`,
 });
 const katTable = Uint8Array.from({ length: TABLE_BYTES }, (_, i) => (i * 7) & 0xff);
 const katPsi = Uint8Array.from({ length: PSI_SECTION_BYTES }, (_, i) => (i * 13 + 5) & 0xff);
@@ -39,14 +40,17 @@ const katCard = new TextEncoder().encode('{"display_name":"Sally"}');
 test('pin 18: the constants: 32,766 = 2 (mod 4), and the plaintext budget sums exactly', () => {
   assert.equal(ROLL_FRAME_BYTES, 32_766);
   assert.equal(ROLL_FRAME_BYTES % 4, 2);
-  assert.equal(HEADER_BYTES, 153);
+  assert.equal(GATE_FRAME_BYTES, 73);
+  assert.equal(PLAINTEXT_BYTES, 22_811);
+  assert.equal(FRAME_BODY_BYTES, 22_738);
+  assert.equal(HEADER_BYTES, 169);
   assert.equal(TABLE_BYTES, 150 * 32);
   assert.equal(KNOW_PSI_BYTES, 4_153);
   assert.equal(TRUST_SUBRECORD_BYTES, 128);
   assert.equal(PSI_SECTION_BYTES, 4_281);
-  assert.equal(CARD_DELTA_MAX, 6_841);
+  assert.equal(CARD_DELTA_MAX, 6_752);
   assert.equal(SIG_BUDGET, 4 + CLASSICAL_SIG_MAX + 4 + PQ_SIG_CHARS);
-  assert.equal(SIG_BUDGET + HEADER_BYTES + CARD_SECTION_BYTES + TABLE_BYTES + PSI_SECTION_BYTES, PLAINTEXT_BYTES);
+  assert.equal(GATE_FRAME_BYTES + SIG_BUDGET + HEADER_BYTES + CARD_SECTION_BYTES + TABLE_BYTES + PSI_SECTION_BYTES, PLAINTEXT_BYTES);
   assert.equal(CARD_DELTA_MAX, CARD_SECTION_BYTES - 4);
   assert.equal((PLAINTEXT_BYTES + 16) % 3, 0, 'the GCM ciphertext base64-encodes with no "=" padding');
 });
@@ -90,7 +94,14 @@ test('header: encode refuses bad input (sender side fails loud)', () => {
   const h = katHeader(1);
   assert.throws(() => encodeHeader({ ...h, senderFp: 'AB'.repeat(32) }), /senderFp/);
   assert.throws(() => encodeHeader({ ...h, recipientFp: '22'.repeat(31) }), /recipientFp/);
-  assert.throws(() => encodeHeader({ ...h, mailboxId: 'zz'.repeat(32) }), /mailboxId/);
+  // Only a v2 id: not the bare hex of a sealing key's id, not a v1 address, not another case or length.
+  const hex = '44'.repeat(32);
+  for (const mailboxId of ['zz'.repeat(32), hex, `mbx_${hex}`, `mbx2_${hex.slice(2)}`, `mbx2_${hex}44`, `mbx2_${'AB'.repeat(32)}`, undefined]) {
+    assert.throws(() => encodeHeader({ ...h, mailboxId: mailboxId as string }), /mailboxId/, String(mailboxId));
+  }
+  for (const passId of ['55'.repeat(15), '55'.repeat(17), 'AB'.repeat(16), 'zz'.repeat(16), undefined]) {
+    assert.throws(() => encodeHeader({ ...h, passId: passId as string }), /passId/, String(passId));
+  }
   assert.throws(() => encodeHeader({ ...h, pass: new Uint8Array(31) }), /pass/);
   for (const roll of [-1, 1.5, 2 ** 32]) assert.throws(() => encodeHeader({ ...h, roll }), /roll/);
   for (const passSeq of [-1, 0.5, 2 ** 32]) assert.throws(() => encodeHeader({ ...h, passSeq }), /passSeq/);
@@ -114,6 +125,18 @@ let alice: FrameParty, bob: FrameParty, carol: FrameParty;
 before(async () => {
   [alice, bob, carol] = await Promise.all([mintFrameParty(), mintFrameParty(), mintFrameParty()]);
 });
+
+/** What Alice does for Bob: sign the body, let the real send planner put the gate part in front, seal. */
+async function buildRollFrame({ recipient, ...a }: BuildRollFrameBodyArgs & { recipient: RollFrameRecipient }): Promise<string> {
+  return sealRollFrame(await gated(await buildRollFrameBody(a), alice, bob), recipient);
+}
+/** A frame's body as Bob's seal holds it, the gate part cut off. */
+async function bodyOf(blob: string): Promise<Uint8Array> {
+  const pt = await openLivingBookHybrid(blob, bob.hybrid.secrets, bob.hybrid.myFp);
+  assert.ok(pt);
+  assert.equal(pt.length, PLAINTEXT_BYTES);
+  return pt.slice(GATE_FRAME_BYTES);
+}
 
 test('round trip: build -> open -> verify, and the sections come back as given', async () => {
   const table = randomBytes(TABLE_BYTES), psi = randomBytes(PSI_SECTION_BYTES);
@@ -203,10 +226,12 @@ test('pin 10: a frame for Bob, re-sealed to Carol (valid signature), is refused 
   const blob = await buildRollFrame({
     header: headerFor(alice, bob, 9), cardDelta: katCard, table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: signerOf(alice), recipient: recipientOf(bob),
   });
-  const pt = await openLivingBookHybrid(blob, bob.hybrid.secrets, bob.hybrid.myFp);
-  assert.ok(pt);
-  const resealed = await sealPlaintext(pt, recipientOf(carol));
+  // Alice's valid gate part for CAROL in front, so Carol's gate lets it through and only the header can refuse it.
+  const toCarol = await gated(await bodyOf(blob), alice, carol);
+  const resealed = await sealRollFrame(toCarol, recipientOf(carol));
   assert.equal(resealed.length, ROLL_FRAME_BYTES);
+  const opened = await openerOf(carol).open(JSON.parse(resealed));
+  assert.equal(opened?.length, FRAME_BODY_BYTES, 'control: the gate accepts it');
   assert.equal(await openRollFrame(resealed, openerOf(carol)), null, 'header recipient != me');
   assert.equal(await openRollFrame(blob, openerOf(carol)), null, 'and Carol cannot open Bob\'s seal at all');
 });
@@ -217,14 +242,14 @@ async function builtParts(roll = 20061) {
     header: headerFor(alice, bob, roll), cardDelta: katCard, table: randomBytes(TABLE_BYTES), psi: randomBytes(PSI_SECTION_BYTES),
     signer: signerOf(alice), recipient: recipientOf(bob),
   });
-  const pt = (await openLivingBookHybrid(blob, bob.hybrid.secrets, bob.hybrid.myFp))!;
-  const parts = parsePlaintext(pt, bob.fingerprint);
+  const pt = await bodyOf(blob);
+  const parts = parseFrameBody(pt, bob.fingerprint);
   assert.ok(parts);
   return { blob, pt, parts };
 }
 
-async function reopen(pt: Uint8Array) {
-  return openRollFrame(await sealPlaintext(pt, recipientOf(bob)), openerOf(bob));
+async function reopen(body: Uint8Array) {
+  return openRollFrame(await sealRollFrame(await gated(body, alice, bob), recipientOf(bob)), openerOf(bob));
 }
 
 test('pin 9: flip one byte in each signed section, re-sealed by a seal-holder: refused at verify, never accepted', async () => {
@@ -233,20 +258,20 @@ test('pin 9: flip one byte in each signed section, re-sealed by a seal-holder: r
     const p = { ...parts, [which === 'card' ? 'cardSection' : which]: (which === 'card' ? parts.cardSection : parts[which]).slice() };
     const target = which === 'card' ? p.cardSection : p[which];
     target[which === 'card' ? 6 : target.length - 1] ^= 0x01;
-    const f = await reopen(assemblePlaintext(p));
+    const f = await reopen(assembleFrameBody(p));
     assert.ok(f, `${which}: still parses`);
     assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), null, `${which}: refused`);
   }
 });
 
-test('pin 9: a header edit that stays well-formed (roll +1, pass seq, pass, mailbox) fails verify', async () => {
+test('pin 9: a header edit that stays well-formed (roll +1, pass seq, pass, pass id, mailbox) fails verify', async () => {
   const { parts } = await builtParts();
   const edits: Array<Partial<RollFrameHeader>> = [
     { roll: parts.header.roll + 1 }, { rollSeq: parts.header.rollSeq + 1 }, { passSeq: parts.header.passSeq + 1 },
-    { pass: parts.header.pass.map((b, i) => (i === 0 ? b ^ 1 : b)) }, { mailboxId: carol.hybrid.myFp },
+    { pass: parts.header.pass.map((b, i) => (i === 0 ? b ^ 1 : b)) }, { passId: 'ab'.repeat(16) }, { mailboxId: carol.mailboxIdV2 },
   ];
   for (const e of edits) {
-    const f = await reopen(assemblePlaintext({ ...parts, header: { ...parts.header, ...e } }));
+    const f = await reopen(assembleFrameBody({ ...parts, header: { ...parts.header, ...e } }));
     assert.ok(f);
     assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), null, JSON.stringify(Object.keys(e)));
   }
@@ -256,15 +281,15 @@ test('pin 9: a signature byte flipped, the zero pad touched, or the sealed blob 
   const { blob, pt, parts } = await builtParts();
   const cl = parts.signature.classical;
   const flippedCl = cl.slice(0, 200) + (cl[200] === 'A' ? 'B' : 'A') + cl.slice(201);
-  const f1 = await reopen(assemblePlaintext({ ...parts, signature: { ...parts.signature, classical: flippedCl } }));
+  const f1 = await reopen(assembleFrameBody({ ...parts, signature: { ...parts.signature, classical: flippedCl } }));
   assert.ok(!f1 || !(await verifyRollFrame(f1, senderKeysOf(alice))), 'classical leg');
   const pq = parts.signature.pq_signature!;
   const flippedPq = pq.slice(0, 100) + (pq[100] === 'A' ? 'B' : 'A') + pq.slice(101);
-  const f2 = await reopen(assemblePlaintext({ ...parts, signature: { ...parts.signature, pq_signature: flippedPq } }));
+  const f2 = await reopen(assembleFrameBody({ ...parts, signature: { ...parts.signature, pq_signature: flippedPq } }));
   assert.ok(f2);
   assert.equal(await verifyRollFrame(f2, senderKeysOf(alice)), null, 'PQ leg');
   const padTouched = pt.slice();
-  padTouched[PLAINTEXT_BYTES - 1] = 1;
+  padTouched[FRAME_BODY_BYTES - 1] = 1;
   assert.equal(await reopen(padTouched), null, 'pad must be zeros');
   const j = blob.indexOf('"ct":"') + 50;
   const touched = blob.slice(0, j) + (blob[j] === 'A' ? 'B' : 'A') + blob.slice(j + 1);
@@ -310,8 +335,8 @@ test('verify works on copies taken before its first await: changes made while it
   assert.deepEqual(v.psi, want.psi);
 });
 
-test('verify refuses a signed card section over the cap, or with non-zero fill, that came through parsePlaintext', async () => {
-  // parsePlaintext doesn't check the card cap or the fill (openRollFrame does); verify's re-parse is the guard for a
+test('verify refuses a signed card section over the cap, or with non-zero fill, that came through parseFrameBody', async () => {
+  // parseFrameBody doesn't check the card cap or the fill (openRollFrame does); verify's re-parse is the guard for a
   // caller that parses and verifies without open.
   const keys = senderKeysOf(alice);
   const header = headerFor(alice, bob, 20061);
@@ -324,7 +349,7 @@ test('verify refuses a signed card section over the cap, or with non-zero fill, 
   for (const [name, cardSection] of [['over cap', overCap], ['non-zero fill', dirtyFill]] as const) {
     const digest = rollFrameDigest(encodeHeader(header), cardSection, table, psi);
     const signature = await signWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), alice.privateKeyArmored, alice.passphrase, alice.pqSigSecretKey);
-    const parts = parsePlaintext(assemblePlaintext({ signature, header, cardSection, table, psi }), bob.fingerprint);
+    const parts = parseFrameBody(assembleFrameBody({ signature, header, cardSection, table, psi }), bob.fingerprint);
     assert.ok(parts, `${name}: parse accepts it`);
     assert.equal(await verifyRollFrame(parts, keys), null, name);
   }
@@ -332,7 +357,7 @@ test('verify refuses a signed card section over the cap, or with non-zero fill, 
 
 test('signature budget guard: the armored classical leg stays well under CLASSICAL_SIG_MAX, with no armor header lines', async () => {
   // A dependency change that grows the classical leg (an armor Version/Comment header, a new packet) must fail HERE,
-  // in CI, and not at every send in production (assemblePlaintext would throw).
+  // in CI, and not at every send in production (assembleFrameBody would throw).
   let max = 0;
   for (const p of [alice, bob, carol]) {
     for (let i = 0; i < 12; i++) {
@@ -349,11 +374,11 @@ test('pin 15 at open: a card section over the cap, or with a non-zero fill, is r
   const { parts } = await builtParts();
   const over = parts.cardSection.slice();
   new DataView(over.buffer).setUint32(0, CARD_DELTA_MAX + 1);
-  assert.equal(await reopen(assemblePlaintext({ ...parts, cardSection: over })), null, 'over the cap');
+  assert.equal(await reopen(assembleFrameBody({ ...parts, cardSection: over })), null, 'over the cap');
   const dirty = parts.cardSection.slice();
   dirty[CARD_SECTION_BYTES - 1] = 7;
-  assert.equal(await reopen(assemblePlaintext({ ...parts, cardSection: dirty })), null, 'non-zero fill');
-  assert.ok(await reopen(assemblePlaintext(parts)), 'control: the untouched parts re-open');
+  assert.equal(await reopen(assembleFrameBody({ ...parts, cardSection: dirty })), null, 'non-zero fill');
+  assert.ok(await reopen(assembleFrameBody(parts)), 'control: the untouched parts re-open');
 });
 
 test('pin 11: PQ half required: a classical-only signature is refused at parse, and at verify', async () => {
@@ -368,7 +393,7 @@ test('pin 11: PQ half required: a classical-only signature is refused at parse, 
   assert.equal(await verifyWithEnvelope(DOMAIN_ROLL_FRAME,
     bytesToHex(rollFrameDigest(encodeHeader(parts.header), parts.cardSection, parts.table, parts.psi)),
     classicalOnly, alice.publicKeyArmored), true);
-  assert.throws(() => assemblePlaintext({ ...parts, signature: classicalOnly }), /PQ/);
+  assert.throws(() => assembleFrameBody({ ...parts, signature: classicalOnly }), /PQ/);
   assert.equal(await verifyRollFrame({ ...parts, signature: classicalOnly }, senderKeysOf(alice)), null);
   assert.equal(await verifyRollFrame(parts, { ...senderKeysOf(alice), dsaPublic: undefined as unknown as Uint8Array }), null, 'no held PQ key');
 });
@@ -377,7 +402,7 @@ test('pin 12: a valid signature over the PREVIOUS roll\'s digest, with this roll
   const { parts } = await builtParts(20062);
   const prevDigest = rollFrameDigest(encodeHeader({ ...parts.header, roll: 20061 }), parts.cardSection, parts.table, parts.psi);
   const sigPrev = await signWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(prevDigest), alice.privateKeyArmored, alice.passphrase, alice.pqSigSecretKey);
-  const f = await reopen(assemblePlaintext({ ...parts, signature: sigPrev }));
+  const f = await reopen(assembleFrameBody({ ...parts, signature: sigPrev }));
   assert.ok(f);
   assert.equal(await verifyRollFrame(f, senderKeysOf(alice)), null);
 });
@@ -388,21 +413,21 @@ test('pin 13: domain separation: a roll-frame signature never verifies as a cont
   const keys = senderKeysOf(alice);
   assert.equal(await verifyWithEnvelope(DOMAIN_CONTACT_UPDATE, hex, parts.signature, keys.classicalArmoredPub, keys.dsaPublic), false);
   const cu = await signWithEnvelope(DOMAIN_CONTACT_UPDATE, hex, alice.privateKeyArmored, alice.passphrase, alice.pqSigSecretKey);
-  const f = await reopen(assemblePlaintext({ ...parts, signature: cu }));
+  const f = await reopen(assembleFrameBody({ ...parts, signature: cu }));
   assert.ok(f);
   assert.equal(await verifyRollFrame(f, keys), null);
   assert.notEqual(DOMAIN_ROLL_FRAME, DOMAIN_CONTACT_UPDATE);
 });
 
 // A plaintext laid out by hand with the given signature legs and the frame's real header and sections, cut or zero-
-// filled to exactly PLAINTEXT_BYTES. Every field after the legs stays ALIGNED, so the leg's own check is the only
+// filled to exactly FRAME_BODY_BYTES. Every field after the legs stays ALIGNED, so the leg's own check is the only
 // thing that can refuse it.
 function handPlaintext(parts: RollFrameParts, cl: Uint8Array, pq: Uint8Array): Uint8Array {
   const lp = (b: Uint8Array) => { const o = new Uint8Array(4 + b.length); new DataView(o.buffer).setUint32(0, b.length); o.set(b, 4); return o; };
   const body = [lp(cl), lp(pq), encodeHeader(parts.header), parts.cardSection, parts.table, parts.psi];
-  const out = new Uint8Array(PLAINTEXT_BYTES);
+  const out = new Uint8Array(FRAME_BODY_BYTES);
   let at = 0;
-  for (const b of body) { const n = Math.min(b.length, PLAINTEXT_BYTES - at); out.set(b.subarray(0, n), at); at += n; }
+  for (const b of body) { const n = Math.min(b.length, FRAME_BODY_BYTES - at); out.set(b.subarray(0, n), at); at += n; }
   return out;
 }
 
@@ -411,35 +436,112 @@ test('parse: each signature leg\'s size check is load-bearing (aligned hand-made
   const enc = new TextEncoder();
   const cl = enc.encode(parts.signature.classical);
   const pq = enc.encode(parts.signature.pq_signature!);
-  assert.ok(parsePlaintext(handPlaintext(parts, cl, pq), bob.fingerprint), 'control: the real legs parse');
-  assert.equal(parsePlaintext(handPlaintext(parts, cl, pq.subarray(0, PQ_SIG_CHARS - 1)), bob.fingerprint), null, 'PQ leg 1 B short');
-  assert.equal(parsePlaintext(handPlaintext(parts, new Uint8Array(0), pq), bob.fingerprint), null, 'empty classical leg');
+  assert.ok(parseFrameBody(handPlaintext(parts, cl, pq), bob.fingerprint), 'control: the real legs parse');
+  assert.equal(parseFrameBody(handPlaintext(parts, cl, pq.subarray(0, PQ_SIG_CHARS - 1)), bob.fingerprint), null, 'PQ leg 1 B short');
+  assert.equal(parseFrameBody(handPlaintext(parts, new Uint8Array(0), pq), bob.fingerprint), null, 'empty classical leg');
   // One byte over the max: everything still lines up, but the PSI section would come out 1 byte short.
   const long = new Uint8Array(CLASSICAL_SIG_MAX + 1).fill(0x41);
-  assert.equal(parsePlaintext(handPlaintext(parts, long, pq), bob.fingerprint), null, 'classical leg over the max');
+  assert.equal(parseFrameBody(handPlaintext(parts, long, pq), bob.fingerprint), null, 'classical leg over the max');
   const atMax = new Uint8Array(CLASSICAL_SIG_MAX).fill(0x41);
-  const p = parsePlaintext(handPlaintext(parts, atMax, pq), bob.fingerprint);
+  const p = parseFrameBody(handPlaintext(parts, atMax, pq), bob.fingerprint);
   assert.ok(p && p.psi.length === PSI_SECTION_BYTES, 'a classical leg of exactly the max still leaves every section whole');
 });
 
 test('parse: the signature fields are strict (lengths, UTF-8) and the plaintext length is exact', async () => {
   const { pt, parts } = await builtParts();
-  assert.equal(parsePlaintext(pt.subarray(0, PLAINTEXT_BYTES - 1), bob.fingerprint), null);
+  assert.equal(parseFrameBody(pt.subarray(0, FRAME_BODY_BYTES - 1), bob.fingerprint), null);
   const longCl = { ...parts, signature: { ...parts.signature, classical: parts.signature.classical + 'x'.repeat(CLASSICAL_SIG_MAX) } };
-  assert.throws(() => assemblePlaintext(longCl), /classical/);
+  assert.throws(() => assembleFrameBody(longCl), /classical/);
   const shortPq = { ...parts, signature: { ...parts.signature, pq_signature: parts.signature.pq_signature!.slice(0, -1) } };
-  assert.throws(() => assemblePlaintext(shortPq), /PQ signature must be/);
+  assert.throws(() => assembleFrameBody(shortPq), /PQ signature must be/);
   const badLen = pt.slice();
   new DataView(badLen.buffer).setUint32(0, CLASSICAL_SIG_MAX + 1);
-  assert.equal(parsePlaintext(badLen, bob.fingerprint), null, 'classical length over the max');
+  assert.equal(parseFrameBody(badLen, bob.fingerprint), null, 'classical length over the max');
   const zeroLen = pt.slice();
   new DataView(zeroLen.buffer).setUint32(0, 0);
-  assert.equal(parsePlaintext(zeroLen, bob.fingerprint), null, 'empty classical leg');
+  assert.equal(parseFrameBody(zeroLen, bob.fingerprint), null, 'empty classical leg');
   const clLen = new DataView(pt.buffer, pt.byteOffset).getUint32(0);
   const badUtf8 = pt.slice();
   badUtf8[4] = 0xff;
-  assert.equal(parsePlaintext(badUtf8, bob.fingerprint), null, 'invalid UTF-8 in the classical leg');
+  assert.equal(parseFrameBody(badUtf8, bob.fingerprint), null, 'invalid UTF-8 in the classical leg');
   const pqShort = pt.slice();
   new DataView(pqShort.buffer).setUint32(4 + clLen, PQ_SIG_CHARS - 1);
-  assert.equal(parsePlaintext(pqShort, bob.fingerprint), null, 'PQ leg not exactly its size');
+  assert.equal(parseFrameBody(pqShort, bob.fingerprint), null, 'PQ leg not exactly its size');
+});
+
+// --- The v2 mailbox: the gate part, the pass id and the mailbox id (note v8.3) ---
+const bodyArgs = (header: RollFrameHeader, cardDelta: Uint8Array = katCard): BuildRollFrameBodyArgs => ({ header, cardDelta, table: null, psi: randomBytes(PSI_SECTION_BYTES), signer: signerOf(alice) });
+
+test('33: the gate part is inside the seal, in front of the body; a card change of 6,752 fits and 6,753 is refused at send and at receive', async () => {
+  const body = await buildRollFrameBody(bodyArgs(headerFor(alice, bob, 3), new Uint8Array(6_752).fill(0x61)));
+  assert.equal(body.length, 22_738);
+  const plaintext = await gated(body, alice, bob);
+  assert.equal(plaintext.length, 22_811);
+  const g = parseGateFrame(plaintext);
+  assert.ok(g.ok);
+  assert.deepEqual(g.body, body);
+  const blob = await sealRollFrame(plaintext, recipientOf(bob));
+  assert.equal(new TextEncoder().encode(blob).length, 32_766);
+  const f = await openRollFrame(blob, openerOf(bob));
+  assert.equal(f?.cardDelta.length, 6_752);
+  await assert.rejects(buildRollFrameBody(bodyArgs(headerFor(alice, bob, 3), new Uint8Array(6_753))), /card delta 6753/);
+  const { parts } = await builtParts();
+  const over = parts.cardSection.slice();
+  new DataView(over.buffer).setUint32(0, 6_753);
+  assert.equal(await reopen(assembleFrameBody({ ...parts, cardSection: over })), null, 'receive');
+});
+
+test('a frame has no ungated road: the seal refuses a plaintext without a gate part, and open refuses a blob that skipped the gate', async () => {
+  const body = await buildRollFrameBody(bodyArgs(headerFor(alice, bob, 4)));
+  const plaintext = await gated(body, alice, bob);
+  await assert.rejects(sealRollFrame(body, recipientOf(bob)), /plaintext size/, 'the bare body');
+  const noGate = plaintext.slice();
+  noGate[0] = 0;
+  await assert.rejects(sealRollFrame(noGate, recipientOf(bob)), /gate part is required/, 'right length, no gate part');
+  // A sender that doesn't use this codec seals the bare body: too short for a frame, and Bob's gate refuses it too.
+  const bare = await sealLivingBookHybrid(body, bob.publicKeyArmored, bob.pqKemPublicKey);
+  assert.equal(await openRollFrame(bare, openerOf(bob)), null);
+  assert.equal(await openerOf(bob).open(JSON.parse(bare)), null);
+  // A receiver that opens the seal without the gate gets the gate part too: never a frame.
+  const blob = await sealRollFrame(plaintext, recipientOf(bob));
+  assert.ok(await openRollFrame(blob, openerOf(bob)), 'control: through the gate it opens');
+  assert.equal(await openRollFrame(blob, { open: ungatedOpen(bob), myFp: fpOf(bob) }), null, 'gate skipped');
+  assert.equal(await openRollFrame(blob, { open: async () => { throw new Error('x'); }, myFp: fpOf(bob) }), null, 'an opener that throws');
+  // The same gate session sees the same frame a second time under another seal: a replay, refused.
+  const me = openerOf(bob);
+  assert.ok(await openRollFrame(blob, me));
+  assert.equal(await openRollFrame(await sealRollFrame(plaintext, recipientOf(bob)), me), null, 'replayed gate part');
+});
+
+test('30: a header that names the SEALING key of its sender as the mailbox is refused, at send and, signed by a sender that does it anyway, at verify', async () => {
+  const h = headerFor(alice, bob, 6);
+  await assert.rejects(buildRollFrameBody(bodyArgs({ ...h, mailboxId: alice.hybrid.myFp })), /mailboxId/, 'the bare id');
+  const open = async (header: RollFrameHeader) => (await openRollFrame(await buildRollFrame({ ...bodyArgs(header), recipient: recipientOf(bob) }), openerOf(bob)))!;
+  const wrong = await open({ ...h, mailboxId: `mbx2_${alice.hybrid.myFp}` });
+  assert.ok(wrong, 'it opens: only the held keys can tell');
+  assert.equal(await verifyRollFrame(wrong, senderKeysOf(alice)), null, 'dressed up as a v2 id');
+  const good = await open(h);
+  assert.equal((await verifyRollFrame(good, senderKeysOf(alice)))?.header.mailboxId, alice.mailboxIdV2, 'control: the real v2 id');
+  // Without the sender's held KEM key the check can't be made, so nothing is accepted.
+  for (const pqKemPublicKeyB64 of ['', 'AAAA', undefined]) {
+    assert.equal(await verifyRollFrame(good, { ...senderKeysOf(alice), pqKemPublicKeyB64: pqKemPublicKeyB64 as string }), null, `KEM key ${pqKemPublicKeyB64}`);
+  }
+});
+
+test('31 (codec half): what an accepted frame carries is enough to answer: the pass, its id and the mailbox make a v2 send that the other side\'s real gate accepts', async () => {
+  const f = await openRollFrame(await buildRollFrame({ ...bodyArgs(headerFor(alice, bob, 7)), recipient: recipientOf(bob) }), openerOf(bob));
+  const v = f && (await verifyRollFrame(f, senderKeysOf(alice)));
+  assert.ok(v);
+  const row = { peer: v.header.senderFp, passId: v.header.passId, pass: bytesToHex(v.header.pass), peerMailboxId: v.header.mailboxId, seq: v.header.passSeq };
+  assert.deepEqual(row, outboundRow(bob, alice));
+  const body = await buildRollFrameBody({ ...bodyArgs(headerFor(bob, alice, 7)), signer: signerOf(bob) });
+  const send = async (r: typeof row) => {
+    const route = await planFor(body, bob, alice, [r]);
+    assert.ok(route.route === 'v2');
+    assert.equal(route.mailboxId, alice.mailboxIdV2);
+    return openRollFrame(await sealRollFrame(route.plaintext, recipientOf(alice)), openerOf(alice));
+  };
+  const back = await send(row);
+  assert.ok(back && (await verifyRollFrame(back, senderKeysOf(bob))));
+  assert.equal(await send({ ...row, passId: 'ab'.repeat(16) }), null, 'control: another pass id is refused, so the header has to carry the right one');
 });

@@ -173,7 +173,7 @@ function walkAll(dir: string, out: string[]): void {
 test('R10 ONE caller: no shipped file but v2-send-route.ts references planV2Send, and the route helper\'s own test entry is named by tests only (a planted file is found: control)', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walkAll(join(REPO, r), files);
-  const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f) => f.slice(REPO.length + 1));
+  const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.(test|fixtures)\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f) => f.slice(REPO.length + 1)); // *.fixtures.* = test code (mailbox-v2-transport.test.ts V4b)
   const text = (f: string): string => noComments(readFileSync(join(REPO, f), 'utf8'));
   const callers = shipped.filter((f) => !f.endsWith('src/lib/sync/v2-send-plan.ts') && /\bplanV2Send\b/.test(text(f)));
   assert.deepEqual(callers, ['src/lib/sync/v2-send-route.ts'], 'the route helper is the only caller of the planner');
