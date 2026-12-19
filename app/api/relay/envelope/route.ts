@@ -13,7 +13,7 @@ import { dbPath } from '@/lib/relay/mailbox-store';
 import { logDeposit429 } from '@/lib/relay/deposit-429-log';
 import { readBodyCapped } from '@/lib/relay/read-body-capped';
 import { isValidMailboxId } from '@/lib/relay/mailbox-id';
-import { chargeDepositBudget, depositCharge, depositBudgetAllows } from '@/lib/relay/deposit-budget';
+import { chargeDepositBudget, depositBudgetRefusal, depositCharge } from '@/lib/relay/deposit-budget';
 
 // The uniform deposit ack — identical for every mailbox state (I-4). Never varies on R.
 const UNIFORM_ACK = { status: 'queued' as const };
@@ -29,7 +29,8 @@ export async function POST(request: Request) {
     }
 
     // Per-IP rate limit (about the depositor, not R's mailbox — uniform w.r.t. R).
-    if (!checkMailboxRateLimit(getClientIP(request), now)) {
+    const ip = getClientIP(request);
+    if (!checkMailboxRateLimit(ip, now)) {
       logDeposit429('rate_limit', now);
       return NextResponse.json({ error: 'Rate limit exceeded.' }, { status: 429 });
     }
@@ -51,10 +52,12 @@ export async function POST(request: Request) {
     if (!isValidMailboxId(mailboxId)) return NextResponse.json({ error: 'Missing or invalid field.' }, { status: 400 });
 
     // One budget for everyone: refusing for the rest of this window beats filling the disk and refusing until the TTLs expire. Never per-mailbox (I-4).
+    // The same answer when only this sender's network has had its share, so nobody learns what a neighbour does.
     const blobBytes = typeof blob === 'string' ? Buffer.byteLength(blob) : 0;
     const charge = depositCharge(blobBytes);
-    if (!depositBudgetAllows(charge, now)) {
-      logDeposit429('global_budget', now);
+    const spent = depositBudgetRefusal(charge, ip, now);
+    if (spent) {
+      logDeposit429(spent, now);
       return NextResponse.json({ error: 'Relay busy.' }, { status: 429 });
     }
 
@@ -67,7 +70,7 @@ export async function POST(request: Request) {
       if (result.status === 413) return NextResponse.json({ error: 'Payload too large.' }, { status: 413 });
       return NextResponse.json({ error: 'Missing or invalid field.' }, { status: 400 });
     }
-    chargeDepositBudget(charge, now);
+    chargeDepositBudget(charge, ip, now);
     return NextResponse.json(UNIFORM_ACK);
   } catch {
     return NextResponse.json({ error: 'Failed to deposit.' }, { status: 500 });

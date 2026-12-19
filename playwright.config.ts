@@ -30,8 +30,7 @@ export default defineConfig({
         // condition 3). Raised here only, by env; production keeps 10, pinned by mailbox-rate-limit.test.ts.
         // RELAY_DISK_WATERMARK_PCT=95: test servers only, so a nearly full dev machine doesn't refuse e2e deposits (429 disk_full).
         // The product default stays 80 (mailbox-config.ts).
-        // GROW_MAX_LINKS_PER_IP: the same reason, for the links the specs create. The product default stays 50.
-        command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_RATE_LIMIT_MAX=1000 GROW_MAX_LINKS_PER_IP=1000 RELAY_DISK_WATERMARK_PCT=95 npm run dev',
+        command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_RATE_LIMIT_MAX=1000 RELAY_DISK_WATERMARK_PCT=95 npm run dev',
         url: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',
         reuseExistingServer: !process.env.CI,
         timeout: 120_000,
