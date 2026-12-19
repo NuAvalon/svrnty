@@ -116,6 +116,8 @@ export interface RingView {
    *  them as a parent — round-4 cap rule (b): once named, they count against the namer. The mark
    *  remains after activation so the attribution survives later recomputes. */
   cap_deferred: Set<string>;
+  /** Who pays for themselves (shareOf). The ring's members; before my own answer, the members an observer would see. Never shown, never spoken to. */
+  payers: Map<string, RingMemberState>;
   /** deterministic cost attribution for the currently valid set, including adopted deferred
    *  deltas charged to their namer. Intake uses this, not the issuer field alone, so adoption
    *  really consumes the namer's future share. */
@@ -191,6 +193,7 @@ export function emptyRingView(ringIdLocal: string): RingView {
     valid_digests: new Set(),
     waiting: new Map(),
     cap_deferred: new Set(),
+    payers: new Map(),
     cost_shares: new Map(),
     dropped: [],
     dropped_count: 0,
@@ -1037,6 +1040,7 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
   // even when the set did not.
   const sameValidSet = valid.size === view.valid_digests.size && [...valid].every((hex) => view.valid_digests.has(hex));
   const effect = !forceEffect && sameValidSet ? view.effect : computeEffect(validDeltas, ports, view.genesis_digest);
+  const payers = effect.ring_members.size > 0 ? effect.ring_members : !forceEffect && sameValidSet ? view.payers : computeEffect(validDeltas, { ...ports, selfFp: '' }, null).ring_members;
   // S1: pin the genesis forever the first time the owner's introduction has effect — for the
   // creator, when they make it. After this nothing moves it; a different genesis is a different ring.
   let genesis_digest = view.genesis_digest;
@@ -1093,9 +1097,9 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
     [...view.cap_deferred].filter((hex) => poolOut.has(hex)),
   );
   const dropReport = droppedQ4.length > 0 ? reportDropped(view, droppedQ4) : { dropped: view.dropped, dropped_count: view.dropped_count };
-  const next: RingView = { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, ...dropReport };
+  const next: RingView = { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, payers, cost_shares: costByFp, ...dropReport };
   if (cap_deferred.size > 0) {
-    const used = new Map<string, number>(); const keyOf = (hex: string) => shareOf(poolOut.get(hex)!, poolOut, effect.ring_members, ports.selfFp).key;
+    const used = new Map<string, number>(); const keyOf = (hex: string) => shareOf(poolOut.get(hex)!, poolOut, payers, ports.selfFp).key;
     for (const hex of valid) { const k = keyOf(hex); used.set(k, (used.get(k) ?? 0) + 1); }
     const still = new Set(cap_deferred);
     for (const hex of [...cap_deferred].sort()) { if (valid.has(hex)) continue; const k = keyOf(hex), n = Math.max(used.get(k) ?? 0, costByFp.get(k) ?? 0); if (n < VALID_CAP_PER_ISSUER) { still.delete(hex); used.set(k, n + 1); } }
@@ -1142,11 +1146,11 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   // only the signer's own removals fill the removal share. Other over-cap changes are retained
   // INERT and bounded; if somebody else later names one as a parent it validates against the
   // namer's share instead of the issuer's (rule b). Never evict a held valid change (rule c).
-  const incoming = shareOf(delta, view.pool, view.effect.ring_members, ports.selfFp);
+  const incoming = shareOf(delta, view.pool, view.payers, ports.selfFp);
   const incomingRemoval = !incoming.guest && (delta.op === 'kick' || delta.op === 'leave');
   {
     const incomingSponsor = incoming.key;
-    const sponsorOfHeld = (hex: string): string => shareOf(view.pool.get(hex)!, view.pool, view.effect.ring_members, ports.selfFp).key;
+    const sponsorOfHeld = (hex: string): string => shareOf(view.pool.get(hex)!, view.pool, view.payers, ports.selfFp).key;
     let issuerValid = 0;
     let issuerValidRemovals = 0;
     for (const hex of view.valid_digests) {
