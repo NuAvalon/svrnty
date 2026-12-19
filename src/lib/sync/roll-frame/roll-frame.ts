@@ -1,19 +1,25 @@
 // src/lib/sync/roll-frame/roll-frame.ts
 //
 // The ROLL FRAME codec. One typed frame, the same size for every sender, recipient, roll and content, so the
-// relay learns only that a frame was deposited. This file is the codec and its crypto binding: build (sign + seal),
-// open (size, seal, strict parse, recipient == me) and verify. It writes no state and calls no network.
+// relay learns only that a frame was deposited. This file is the codec and its crypto binding: build (sign), seal,
+// open (size, seal + gate, strict parse, recipient == me) and verify. It writes no state and calls no network.
 // The receive pipeline around it (sender in my book and not blocked, my live pass for the sender, the roll window,
 // each section consumer's parse/plan, one commitIfUnchanged) is the receive seam, built on top of this.
 //
 // WIRE (encoded blob, what the relay stores and counts): exactly ROLL_FRAME_BYTES = 32,766 characters of ASCII JSON,
 // the existing living-book hybrid sleeve (X25519 + ML-KEM-1024 -> AES-256-GCM) over a FIXED-length plaintext:
 //
-//   plaintext (PLAINTEXT_BYTES) = LP(sig.classical) || LP(sig.pq_signature) || header || card || table || psi || zeros
+//   plaintext (PLAINTEXT_BYTES) = gate part (GATE_FRAME_BYTES, crypto/gate-frame.ts) || frame body
+//   frame body (FRAME_BODY_BYTES) = LP(sig.classical) || LP(sig.pq_signature) || header || card || table || psi || zeros
+//
+// CARRIER: the recipient's v2 mailbox and nothing else. The send planner (v2-send-plan.ts) puts the gate part in front
+// of the body; a route without one has no plaintext, and sealRollFrame refuses a plaintext without a gate part. The
+// receiver opens with the gate session's opener, which strips it. An opener that skips the gate hands back
+// PLAINTEXT_BYTES instead of FRAME_BODY_BYTES, so its frame is refused.
 //
 //   header  HEADER_BYTES   u8 version(1) || u32be roll || u32be roll seq || sender fp(32) || recipient fp(32)
 //                          || u32be CARD_SECTION_BYTES || u32be TABLE_BYTES || u32be PSI_SECTION_BYTES
-//                          || pass(32) || u32be pass seq || sender's v2 mailbox id(32)
+//                          || pass(32) || pass id(16) || u32be pass seq || sender's v2 mailbox id(32, the hex after 'mbx2_')
 //   card    CARD_SECTION_BYTES   u32be len || card delta || zeros     (len <= CARD_DELTA_MAX, on encode AND parse)
 //   table   TABLE_BYTES = 150 x 32   trust-line slots, or random cover
 //   psi     PSI_SECTION_BYTES = Know part + trust sub-record, each real or cover, supplied by the PSI producer
@@ -31,11 +37,16 @@
 // refuses one itself (at assemble, at parse and at verify).
 
 import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex, concatBytes, randomBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes, randomBytes } from '@noble/hashes/utils.js';
 import { lpBin, lpStr } from '../../crypto/lp-tlv';
 import { signWithEnvelope, verifyWithEnvelope, type EnvelopeSignature } from '../../crypto/sign-envelope';
-import { openLivingBookHybrid, sealLivingBookHybrid } from '../../crypto/living-book-sleeve';
-import type { MailboxSecretKeys } from '../../crypto/mailbox-envelope';
+import { GATE_FRAME_BYTES, GATE_PASS_ID_BYTES, parseGateFrame } from '../../crypto/gate-frame';
+import { sealLivingBookHybrid } from '../../crypto/living-book-sleeve';
+import { deriveMailboxFp } from '../../crypto/mailbox-envelope';
+import { base64ToUint8 } from '../../crypto/pq';
+import { encPubFromArmoredPublicKey } from '../../identity/fingerprint';
+import { isMailboxIdV2, MAILBOX_ID_V2_PREFIX } from '../../relay/mailbox-auth-v2';
+import { asMailboxEnvelopePackage, type EnvelopeOpener } from '../hybrid-dual-read';
 import { DOMAIN_ROLL_FRAME } from '../../format/envelope';
 
 // --- Constants (pin 18) ---
@@ -43,7 +54,9 @@ import { DOMAIN_ROLL_FRAME } from '../../format/envelope';
 export const ROLL_FRAME_BYTES = 32_766;
 /** The plaintext that seals to exactly ROLL_FRAME_BYTES: (n + 16) is a multiple of 3, so the base64 has no '='. */
 export const PLAINTEXT_BYTES = 22_811;
-export const HEADER_BYTES = 153;
+/** The plaintext without the gate part: what buildRollFrameBody returns and what the gate hands back. */
+export const FRAME_BODY_BYTES = PLAINTEXT_BYTES - GATE_FRAME_BYTES;
+export const HEADER_BYTES = 169;
 export const TABLE_SLOT_BYTES = 32;
 export const TABLE_SLOTS = 150;
 export const TABLE_BYTES = TABLE_SLOTS * TABLE_SLOT_BYTES;
@@ -68,14 +81,15 @@ export const CLASSICAL_SIG_MAX = 552;
 export const PQ_SIG_CHARS = 6_172;
 export const SIG_BUDGET = 4 + CLASSICAL_SIG_MAX + 4 + PQ_SIG_CHARS;
 /** Whatever is left: the card section. Derived, so it moves with PSI_SECTION_BYTES and the signature budget. */
-export const CARD_SECTION_BYTES = PLAINTEXT_BYTES - SIG_BUDGET - HEADER_BYTES - TABLE_BYTES - PSI_SECTION_BYTES;
+export const CARD_SECTION_BYTES = FRAME_BODY_BYTES - SIG_BUDGET - HEADER_BYTES - TABLE_BYTES - PSI_SECTION_BYTES;
 /** The largest card delta a frame can carry (the card cap, enforced at encode and at parse). */
 export const CARD_DELTA_MAX = CARD_SECTION_BYTES - 4;
 
 const VERSION = 1;
 const HEX64 = /^[0-9a-f]{64}$/;
+const PASS_ID_HEX = /^[0-9a-f]{32}$/;
 const U32_MAX = 0xffff_ffff;
-const OFF = { version: 0, roll: 1, rollSeq: 5, sender: 9, recipient: 41, card: 73, table: 77, psi: 81, pass: 85, passSeq: 117, mailbox: 121 } as const;
+const OFF = { version: 0, roll: 1, rollSeq: 5, sender: 9, recipient: 41, card: 73, table: 77, psi: 81, pass: 85, passId: 117, passSeq: 133, mailbox: 137 } as const;
 
 // --- Types ---
 export interface RollFrameHeader {
@@ -94,8 +108,13 @@ export interface RollFrameHeader {
   recipientFp: string;
   /** The sender's current pass FOR THIS RECIPIENT (32 B). Opaque to the codec. */
   pass: Uint8Array;
+  /** The sender's label for that pass: 16 bytes as 32 lowercase hex. The recipient presents it with the pass. */
+  passId: string;
   passSeq: number;
-  /** The sender's v2 mailbox id (deriveMailboxFp), 64 lowercase hex. */
+  /**
+   * The sender's v2 mailbox id, 'mbx2_' + 64 lowercase hex (deriveMailboxIdV2). NOT the id of their sealing key
+   * (deriveMailboxFp): nobody polls that one, so a frame naming it would make every answer vanish.
+   */
   mailboxId: string;
 }
 
@@ -112,9 +131,8 @@ export interface RollFrameRecipient {
 }
 
 export interface RollFrameOpener {
-  secrets: MailboxSecretKeys;
-  /** My mailbox fp (what a sender sealed to). */
-  mailboxFp: string;
+  /** The GATE SESSION's opener (GateSession.wrap): opens the seal, applies the gate, returns the body or null. */
+  open: EnvelopeOpener;
   /** My identity fingerprint, 64 lowercase hex: the header's recipient must equal it. */
   myFp: string;
 }
@@ -124,9 +142,11 @@ export interface RollFrameSenderKeys {
   classicalArmoredPub: string;
   /** The sender's HELD ML-DSA-87 public key. */
   dsaPublic: Uint8Array;
+  /** The sender's HELD ML-KEM-1024 public key: with the classical key it gives the sealing-key id a header must not name. */
+  pqKemPublicKeyB64: string;
 }
 
-/** What a plaintext is assembled from. */
+/** What a frame body is assembled from. */
 export interface RollFrameParts {
   signature: EnvelopeSignature;
   header: RollFrameHeader;
@@ -135,7 +155,7 @@ export interface RollFrameParts {
   psi: Uint8Array;
 }
 
-/** A parsed plaintext: every section exactly as carried, including the header's raw bytes (what the digest covers). */
+/** A parsed frame body: every section exactly as carried, including the header's raw bytes (what the digest covers). */
 export interface ParsedRollFrame extends RollFrameParts {
   headerBytes: Uint8Array;
 }
@@ -148,7 +168,7 @@ export interface OpenedRollFrame extends ParsedRollFrame {
 // --- Header ---
 function hexField(name: string, v: string): Uint8Array {
   if (typeof v !== 'string' || !HEX64.test(v)) throw new Error(`roll frame: ${name} must be 64 lowercase hex`);
-  return Uint8Array.from(v.match(/../g)!, (h) => parseInt(h, 16));
+  return hexToBytes(v);
 }
 
 function u32Field(name: string, v: number): number {
@@ -160,6 +180,8 @@ function u32Field(name: string, v: number): number {
 export function encodeHeader(h: RollFrameHeader): Uint8Array {
   if (h.version !== VERSION) throw new Error('roll frame: version must be 1');
   if (!(h.pass instanceof Uint8Array) || h.pass.length !== 32) throw new Error('roll frame: pass must be 32 bytes');
+  if (typeof h.passId !== 'string' || !PASS_ID_HEX.test(h.passId)) throw new Error('roll frame: passId must be 32 lowercase hex');
+  if (!isMailboxIdV2(h.mailboxId)) throw new Error('roll frame: mailboxId must be a v2 mailbox id (mbx2_ + 64 lowercase hex)');
   const out = new Uint8Array(HEADER_BYTES);
   const dv = new DataView(out.buffer);
   out[OFF.version] = VERSION;
@@ -171,8 +193,9 @@ export function encodeHeader(h: RollFrameHeader): Uint8Array {
   dv.setUint32(OFF.table, TABLE_BYTES);
   dv.setUint32(OFF.psi, PSI_SECTION_BYTES);
   out.set(h.pass, OFF.pass);
+  out.set(hexToBytes(h.passId), OFF.passId);
   dv.setUint32(OFF.passSeq, u32Field('passSeq', h.passSeq));
-  out.set(hexField('mailboxId', h.mailboxId), OFF.mailbox);
+  out.set(hexToBytes(h.mailboxId.slice(MAILBOX_ID_V2_PREFIX.length)), OFF.mailbox);
   return out;
 }
 
@@ -190,8 +213,9 @@ export function parseHeader(b: Uint8Array): RollFrameHeader | null {
     senderFp: bytesToHex(b.subarray(OFF.sender, OFF.sender + 32)),
     recipientFp: bytesToHex(b.subarray(OFF.recipient, OFF.recipient + 32)),
     pass: b.slice(OFF.pass, OFF.pass + 32),
+    passId: bytesToHex(b.subarray(OFF.passId, OFF.passId + GATE_PASS_ID_BYTES)),
     passSeq: dv.getUint32(OFF.passSeq),
-    mailboxId: bytesToHex(b.subarray(OFF.mailbox, OFF.mailbox + 32)),
+    mailboxId: MAILBOX_ID_V2_PREFIX + bytesToHex(b.subarray(OFF.mailbox, OFF.mailbox + 32)),
   };
 }
 
@@ -219,12 +243,12 @@ export function rollFrameDigest(header: Uint8Array, cardSection: Uint8Array, tab
   return sha256(concatBytes(lpStr(DOMAIN_ROLL_FRAME), lpBin(header), lpBin(cardSection), lpBin(table), lpBin(psi)));
 }
 
-// --- Plaintext ---
+// --- Frame body ---
 const enc = new TextEncoder();
 const dec = new TextDecoder('utf-8', { fatal: true });
 
-/** The fixed-length plaintext. Throws on a classical-only signature or a leg outside its size (sender side). */
-export function assemblePlaintext(p: RollFrameParts): Uint8Array {
+/** The fixed-length frame body. Throws on a classical-only signature or a leg outside its size (sender side). */
+export function assembleFrameBody(p: RollFrameParts): Uint8Array {
   const pq = p.signature.pq_signature;
   if (typeof pq !== 'string' || pq.length === 0) throw new Error('roll frame: PQ signature half is required');
   const cl = enc.encode(p.signature.classical);
@@ -234,18 +258,18 @@ export function assemblePlaintext(p: RollFrameParts): Uint8Array {
   if (p.cardSection.length !== CARD_SECTION_BYTES) throw new Error('roll frame: card section size');
   if (p.table.length !== TABLE_BYTES) throw new Error('roll frame: table section size');
   if (p.psi.length !== PSI_SECTION_BYTES) throw new Error('roll frame: psi section size');
-  const out = new Uint8Array(PLAINTEXT_BYTES); // the tail stays zero
+  const out = new Uint8Array(FRAME_BODY_BYTES); // the tail stays zero
   out.set(concatBytes(lpBin(cl), lpBin(pqb), encodeHeader(p.header), p.cardSection, p.table, p.psi));
   return out;
 }
 
 /**
- * Strict parse of an opened plaintext, for recipient `myFp`. Null on: a wrong length; a classical leg outside
+ * Strict parse of a frame body (the gate part already stripped), for recipient `myFp`. Null on: a wrong length; a classical leg outside
  * 1..CLASSICAL_SIG_MAX or not UTF-8; a PQ leg not exactly PQ_SIG_CHARS; a bad header; a header recipient that is not
  * me (R1, first half: the sender-in-my-book half is the receive seam's); a non-zero byte after the sections.
  */
-export function parsePlaintext(pt: Uint8Array, myFp: string): ParsedRollFrame | null {
-  if (pt.length !== PLAINTEXT_BYTES) return null;
+export function parseFrameBody(pt: Uint8Array, myFp: string): ParsedRollFrame | null {
+  if (pt.length !== FRAME_BODY_BYTES) return null;
   const dv = new DataView(pt.buffer, pt.byteOffset, pt.length);
   const clLen = dv.getUint32(0);
   if (clLen === 0 || clLen > CLASSICAL_SIG_MAX) return null;
@@ -275,9 +299,13 @@ export function parsePlaintext(pt: Uint8Array, myFp: string): ParsedRollFrame | 
   return { signature: { classical, pq_signature: pq }, header, headerBytes, cardSection, table, psi };
 }
 
-/** Seal a plaintext to a recipient with the living-book sleeve; the blob must come out exactly ROLL_FRAME_BYTES. */
-export async function sealPlaintext(pt: Uint8Array, to: RollFrameRecipient): Promise<string> {
-  if (pt.length !== PLAINTEXT_BYTES) throw new Error('roll frame: plaintext size');
+/**
+ * Seal the planner's plaintext (gate part, then the frame body) to a recipient with the living-book sleeve; the blob
+ * must come out exactly ROLL_FRAME_BYTES. A plaintext without a gate part is refused: a frame has no ungated road.
+ */
+export async function sealRollFrame(pt: Uint8Array, to: RollFrameRecipient): Promise<string> {
+  if (pt.length !== PLAINTEXT_BYTES) throw new Error('roll frame: plaintext size (the gate part, then the frame body)');
+  if (!parseGateFrame(pt).ok) throw new Error('roll frame: the gate part is required');
   const blob = await sealLivingBookHybrid(pt, to.armoredPublicKey, to.pqKemPublicKeyB64);
   if (blob.length !== ROLL_FRAME_BYTES || enc.encode(blob).length !== ROLL_FRAME_BYTES) {
     throw new Error(`roll frame: sealed ${blob.length} B, expected ${ROLL_FRAME_BYTES}`); // never deposit an odd size
@@ -286,7 +314,7 @@ export async function sealPlaintext(pt: Uint8Array, to: RollFrameRecipient): Pro
 }
 
 // --- Build / open / verify ---
-export interface BuildRollFrameArgs {
+export interface BuildRollFrameBodyArgs {
   header: RollFrameHeader;
   /** The canonical card delta (may be empty). Over CARD_DELTA_MAX throws; it is never cut. */
   cardDelta: Uint8Array;
@@ -299,12 +327,11 @@ export interface BuildRollFrameArgs {
    */
   psi: Uint8Array;
   signer: RollFrameSigner;
-  recipient: RollFrameRecipient;
 }
 
-/** Sign once over the digest and seal once to the recipient. The result is exactly ROLL_FRAME_BYTES. */
-export async function buildRollFrame(a: BuildRollFrameArgs): Promise<string> {
-  // Section sizes and the PQ half are enforced once, by assemblePlaintext (a classical-only signer yields no PQ half).
+/** Sign once over the digest. The result is exactly FRAME_BODY_BYTES: the body the send planner puts its gate part in front of. */
+export async function buildRollFrameBody(a: BuildRollFrameBodyArgs): Promise<Uint8Array> {
+  // Section sizes and the PQ half are enforced once, by assembleFrameBody (a classical-only signer yields no PQ half).
   const headerBytes = encodeHeader(a.header);
   const cardSection = encodeCardSection(a.cardDelta);
   const table = a.table ? a.table.slice() : randomBytes(TABLE_BYTES);
@@ -317,24 +344,26 @@ export async function buildRollFrame(a: BuildRollFrameArgs): Promise<string> {
     a.signer.passphrase,
     a.signer.pqSigningSecretKey,
   );
-  return sealPlaintext(assemblePlaintext({ signature, header: a.header, cardSection, table, psi }), a.recipient);
+  return assembleFrameBody({ signature, header: a.header, cardSection, table, psi });
 }
 
 /**
- * Receive steps 1-3 and R1's first half: exact encoded size, open the seal, strict parse, recipient == me.
+ * Receive steps 1-3 and R1's first half: exact encoded size, open the seal through the gate, strict parse, recipient == me.
  * Null on any failure; never throws on hostile input. The signature is NOT checked here: call verifyRollFrame with
  * the sender's HELD keys (looked up by header.senderFp in my book) before trusting anything in the result.
  */
 export async function openRollFrame(blob: string, me: RollFrameOpener): Promise<OpenedRollFrame | null> {
   if (typeof blob !== 'string' || blob.length !== ROLL_FRAME_BYTES || enc.encode(blob).length !== ROLL_FRAME_BYTES) return null;
-  let pt: Uint8Array | null;
+  const pkg = asMailboxEnvelopePackage(blob);
+  if (!pkg) return null;
+  let body: Uint8Array | null;
   try {
-    pt = await openLivingBookHybrid(blob, me.secrets, me.mailboxFp);
+    body = await me.open(pkg);
   } catch {
     return null;
   }
-  if (!pt) return null;
-  const parts = parsePlaintext(pt, me.myFp);
+  if (!body) return null;
+  const parts = parseFrameBody(body, me.myFp);
   if (!parts) return null;
   const cardDelta = parseCardSection(parts.cardSection);
   if (!cardDelta) return null;
@@ -353,8 +382,9 @@ export interface VerifiedRollFrame {
  * Hybrid verify on the RECOMPUTED digest over the bytes exactly as carried (the header's raw bytes, never a
  * re-encoding of the parsed fields), with the PQ half required. On success it returns the header and the card delta
  * RE-PARSED from those signed bytes, so a caller has one source of truth and can't act on a field verify didn't
- * cover. It also refuses (null) a header object that no longer encodes to the carried bytes. Null on any failure;
- * never throws.
+ * cover. It also refuses (null) a header object that no longer encodes to the carried bytes, and a header whose
+ * mailbox id is the id of the sender's own SEALING key (computed here from the keys I hold for them). Null on any
+ * failure; never throws.
  */
 export async function verifyRollFrame(f: ParsedRollFrame, sender: RollFrameSenderKeys): Promise<VerifiedRollFrame | null> {
   try {
@@ -369,13 +399,16 @@ export async function verifyRollFrame(f: ParsedRollFrame, sender: RollFrameSende
     if (typeof signature.pq_signature !== 'string' || signature.pq_signature.length === 0) return null;
     if (!(sender.dsaPublic instanceof Uint8Array) || sender.dsaPublic.length === 0) return null;
     const dsaPublic = sender.dsaPublic.slice();
+    const { classicalArmoredPub, pqKemPublicKeyB64 } = sender;
     const again = encodeHeader(f.header); // throws on a malformed object: caught, null
     if (again.length !== headerBytes.length || again.some((b, i) => b !== headerBytes[i])) return null;
     const digest = rollFrameDigest(headerBytes, cardSection, table, psi);
-    if (!(await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), signature, sender.classicalArmoredPub, dsaPublic))) {
+    if (!(await verifyWithEnvelope(DOMAIN_ROLL_FRAME, bytesToHex(digest), signature, classicalArmoredPub, dsaPublic))) {
       return null;
     }
+    const sealingKeyId = deriveMailboxFp(await encPubFromArmoredPublicKey(classicalArmoredPub), base64ToUint8(pqKemPublicKeyB64));
     const header = parseHeader(headerBytes);
+    if (header?.mailboxId === MAILBOX_ID_V2_PREFIX + sealingKeyId) return null;
     const cardDelta = parseCardSection(cardSection); // the receive-side card cap and zero fill: parse doesn't check them
     if (!header || !cardDelta) return null;
     return { header, cardDelta, table, psi };
