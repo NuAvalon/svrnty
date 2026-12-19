@@ -473,7 +473,7 @@ test('round-7 genesis shape: a correct-epoch parentless non-ack is terminal-inva
   assert.ok(!r.view.pool.has(ringDeltaDigestHex(rootless)), 'a parentless meta sits in the pool');
 });
 
-test('round-7 causal admin power: revocation below an invite does not introduce the invitee', () => {
+test('round-8 introduction validity is deliberately loose; effect decides power', () => {
   const g = issue(ALICE, [], { op: 'join_ack' });
   const ib = issue(ALICE, [g], { op: 'invite', subject_fp: BOB });
   const ab = issue(BOB, [g, ib], { op: 'join_ack', invite_digest: ringDeltaDigestHex(ib) });
@@ -491,17 +491,19 @@ test('round-7 causal admin power: revocation below an invite does not introduce 
   const ds = [...beforeRegrant, ie, ae, em];
   const vs = [feed(ds), feed([...ds].reverse())];
   for (const v of vs) {
-    assert.equal(v.valid_digests.has(ringDeltaDigestHex(ie)), true, 'Bob is introduced, so his invite itself can be evidence');
-    assert.equal(v.valid_digests.has(ringDeltaDigestHex(ae)), false, 'the revoked admin’s invite must not introduce Eve');
-    assert.equal(v.valid_digests.has(ringDeltaDigestHex(em)), false);
-    assert.ok(!v.effect.ring_members.has(EVE));
+    assert.equal(v.valid_digests.has(ringDeltaDigestHex(ie)), true, 'Bob is introduced, so his invite is evidence');
+    assert.equal(v.valid_digests.has(ringDeltaDigestHex(ae)), true, 'validity must not be stricter than effect: the answer can validate');
+    assert.equal(v.valid_digests.has(ringDeltaDigestHex(em)), true);
+    assert.ok(!v.effect.ring_members.has(EVE), 'the powerless invitation still has no membership effect');
+    assert.ok(!v.effect.effective.has(ringDeltaDigestHex(ae)), 'the valid answer is evidence, not effect');
   }
   const grant2 = issue(ALICE, beforeRegrant, { op: 'grant_admin', subject_fp: BOB });
   const ie2 = issue(BOB, [...beforeRegrant, grant2], { op: 'invite', subject_fp: EVE });
   const ae2 = issue(EVE, [...beforeRegrant, grant2, ie2], { op: 'join_ack', invite_digest: ringDeltaDigestHex(ie2) });
   const repaired = feed([...beforeRegrant, grant2, ie2, ae2]);
-  assert.equal(repaired.valid_digests.has(ringDeltaDigestHex(ae2)), true, 'a grant causally after the revocation restores power');
+  assert.equal(repaired.valid_digests.has(ringDeltaDigestHex(ae2)), true, 'a grant causally after the revocation still introduces');
 });
+
 
 test('redelivery is a no-op (digest dedup) and never grows the pool', () => {
   const { g } = ringTraffic();
@@ -825,10 +827,10 @@ test('round-4 cap attribution: an adopted over-cap parent consumes the namer’s
   // changes parent the invite because round-7 introduction is causal, not retroactive.
   const xc = issue(ALICE, [g], { op: 'invite', subject_fp: CAROL });
   v = reduceAll(v, [xc], ports(DAVE, EVERYONE));
-  fill(ALICE, VALID_CAP_PER_ISSUER - 4, 1000, g);
+  fill(ALICE, VALID_CAP_PER_ISSUER - 3, 1000, g);
   fill(CAROL, VALID_CAP_PER_ISSUER, 3000, xc);
   v = promoteEvidence(v, ports(DAVE, EVERYONE));
-  assert.equal(v.cost_shares.get(ALICE), VALID_CAP_PER_ISSUER - 2);
+  assert.equal(v.cost_shares.get(ALICE), VALID_CAP_PER_ISSUER - 1);
   assert.equal(v.cost_shares.get(CAROL), VALID_CAP_PER_ISSUER);
 
   const noisy = buildRingDelta(
@@ -848,6 +850,7 @@ test('round-4 cap attribution: an adopted over-cap parent consumes the namer’s
   const rescued = reduceRingDelta(deferred.view, namer, ports(DAVE, EVERYONE)).view;
   assert.ok(rescued.valid_digests.has(ringDeltaDigestHex(noisy)), 'the named over-cap parent did not activate');
   assert.equal(rescued.cost_shares.get(ALICE), VALID_CAP_PER_ISSUER);
+  assert.equal(rescued.cost_shares.get(`removal:${ALICE}`), 1, "the adopted parent is charged to the removal rescue share");
 
   const oneMore = buildRingDelta(
     { v: 1, ring_id_local: RING, op: 'meta', subject_fp: ALICE, issuer_fp: ALICE, witness: { card_epoch: 9000, edge: 'mutual' } },

@@ -75,9 +75,9 @@ A non-genesis change is valid only if its issuer is introduced in the valid hist
 - Cap attribution no longer controls membership authority. The 1024-per-person bound is a receiver resource bound only. At a full issuer share, otherwise-unnamed ordinary flood changes need not all be retained; a change named by somebody else can still be rescued at the namer's cost. This is the explicit cap trilemma: monotone no-eviction, finite per-issuer share, and order-independent cap occupancy cannot all hold. The implemented choice keeps monotone no-eviction and bounds any order-dependent residue to cap occupancy rather than to introduction/removal authority.
 - The cap-attribution regression test now contains an invitation below the joined party's early changes. Without that invitation those changes do not validate at all; sharing their cost would be measuring a chain the ring does not recognize.
 
-### Attack found while attacking rule 1
+### Attack found while attacking rule 1 — superseded by round 8
 
-The trial's first literal reading accumulated "was once made admin" forever. That is not strong enough: a creator can grant admin power, revoke it, and the revoked admin can then sign unlimited invitations to freshly minted ids. The invitations themselves remain valid evidence signed by an introduced person, but they must not introduce those ids; otherwise each minted id gets a fresh resource share and the round-7 flood bound collapses. The implementation therefore judges admin power immediately below each invitation. A revocation causally after — or concurrent with — a grant covers it; a grant causally after the revocation is a fresh grant. Under the current `mayRemoveAdmin === false` seam the only removal that can end an admin's causal power here is the admin's own leave; if that seam opens, this validity-local power test must grow the same removal cases before the seam does. `ring.test.ts` pins both the negative and the regrant control.
+The first round-7 implementation tried to judge revocation/leave power inside validity. Round 8 showed both why that was necessary to think about and why it cannot live there: a stricter validity rule can strand somebody effect admits, while an attacker can omit the revocation anyway. The text is superseded by the round-8 section below; the local test now pins loose evidence validity plus effect denial instead.
 
 ### Honest cost paid for the rule
 
@@ -86,6 +86,28 @@ A stranger chain must arrive oldest-first. If a child arrives first, the reducer
 ### A remaining sharp edge found while implementing
 
 A parentless non-ack whose witness carries the correct card epoch is not valid merely because it is parentless. The ring id is bound to the creator's parentless `join_ack`; a zero-parent `meta`/`leave`/`kick` has no comparable ring binding and is terminally invalid. The probes did not cover that shape; `ring.test.ts` now does.
+
+
+
+---
+
+## Review round 8 — power alignment and payer shares (2026-12-19)
+
+Flint's round-8 probes forced a correction to the round-7 sharpening. Validity must not decide current administrative power. It only asks whether causal appointment evidence exists below the change. Otherwise effect can admit a person while that person's own answer fails validity (G1). Revocation, leave, removal, and voiding remain effect rules.
+
+Consequences now implemented:
+
+- A revoked or departed admin's powerless invitation can still introduce evidence. That evidence may validate, but it has no membership effect when effect/voiding denies the invitation. The required invariant is one-way only: somebody counted in the ring must be able to validate their own answer.
+- Effect-side causal power now ends when the holder's own leave is causally below the act and covers the grant. A grant causally after the leave is new power. This closes the ex-admin removal case (G2) without retroactively voiding acts signed before the leave.
+- The creator-return question is deliberately not decided here. The probes currently pass because creator invitations count and invitee answers validate, while the displayed admin list and actual power are still a policy question for Peter/Flint.
+- Named-over-cap retention is budgeted per namer across all that namer's changes, not per naming change (G5).
+- Removals rescue named parents from a separate `removal:<issuer>` cost share, so a creator whose ordinary share is full can still remove a flooding member (G6). The removal itself still validates through the removal path; only the rescue cost is separated.
+
+G4 is implemented as sponsor budgeting (Flint's untried idea, built here for the first time). Validity deliberately cannot use omitted revocations: an inviter who leaves a revocation out of the causal ancestry still has appointment evidence below the invite, so tightening validity re-creates G1 and does not stop the flood. Instead the RESOURCE side carries it: somebody the ring does not count as a member has no share of their own — their changes are held against the budget of the member who causally introduced them, transitively (`sponsorRoot`). The chain is read out of each change's own ancestry, making attribution a fixed function of the change itself rather than of arrival order; the walk is iterative and cycle-safe. Result: a minted-id flood lands in the introducing member's one share (G4: 1,049 held of a bound 1,088). Honest edges: (a) membership is read from the view's current effect, so pre-convergence intermediate states can attribute differently — drops are refetchable and final membership is fixed, so converged accounting agrees (order-independence suites stay green); (b) the recompute-side adoption accounting still keys raw issuers while enforcement is at the arrival path — the bound is sound but the two accountings can disagree in edge cases; (c) mutual-invite cycles among non-members terminate at the cycle entry, bounded but arbitrary.
+
+A cache-completeness bug surfaced while landing sponsor budgeting: the cap check runs before the missing-parents clause, so the sponsor walk can meet a partial pool — and the object-keyed ancestry cache then poisoned every later validity/power check for that delta object with a truncated ancestry (order-dependent, showed up as R2-6/R2-7/W4 failures only in some arrival orders). The walk now propagates completeness and only complete ancestries are cached.
+
+One further correction landed with round 8: the effect-side power check covers ALL effectual removals of the grant holder (kicks included), not only their own leave — otherwise a kicked-and-rejoined member would rejoin plain but silently recover the old grant's power. The check stays causal: the removal must sit in the act's own ancestry and cover the grant.
 
 
 ---

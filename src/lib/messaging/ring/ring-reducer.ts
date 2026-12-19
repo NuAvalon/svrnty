@@ -9,10 +9,9 @@
 //   parents (0 parentless, else 1 + max), the ack/genesis bindings hold, and — round 7 — the
 //   issuer is causally introduced in the valid history BELOW the delta. Introduction is evidence
 //   carried by the ancestry itself: the creator root introduces the creator, a creator-signed
-//   grant introduces admin power, and an invite by the creator or an admin with causally live
-//   power below that invite introduces its subject. A parent counts as held once ITS form
-//   and signature check out — even if its issuer
-//   is not my contact: ADMISSION DECIDES EFFECT, NEVER VALIDITY. Because validity never looks at
+//   grant is appointment evidence, and an invite by the creator or somebody with that
+//   appointment evidence below it introduces its subject. Power itself is effect, never validity. A parent counts as held once ITS form and
+//   signature check out — even if its issuer is not my contact: ADMISSION DECIDES EFFECT, NEVER VALIDITY. Because validity never looks at
 //   what else the receiver holds, honest concurrent issuance at one epoch cannot wedge anyone —
 //   the round-1 failure the review measured.
 //
@@ -265,40 +264,43 @@ function genesisBindingHolds(delta: RingDeltaV1): boolean {
   return deriveRingIdLocal(label, delta.issuer_fp, random) === delta.ring_id_local;
 }
 
-/** Who the history BELOW a change introduced as evidence: the creator, whoever the
- * creator validly appointed, and whoever an invitation introduced while that power was causally
- * live below the invitation. This is deliberately a causal evidence relation, not the whole-set effect relation: a later revoke/removal can erase power
- * without rewriting what the signer demonstrably knew below this act. */
+/** Who the history BELOW a change introduced as evidence: the creator, whoever the creator
+ * appointed, and whoever an invitation introduced while that appointment evidence was below the
+ * invitation. This is deliberately a causal evidence relation, not the whole-set effect relation:
+ * validity must never be stricter than effect, or effect can admit somebody whose own answer
+ * cannot validate. Later revocation/removal decides effect and voiding, never this evidence test. */
 
 interface Introduced { people: Set<string> }
 const introducedCache = new WeakMap<RingDeltaV1, Introduced>();
 const ancestryCache = new WeakMap<RingDeltaV1, Set<string>>();
 /** Transitive parent digests of one pooled delta. Parents are immutable digest references, so this
  *  is cacheable by object identity; validity is asked only after the relevant parents are valid. */
-function ancestryDigests(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Set<string> {
-  const hit = ancestryCache.get(d); if (hit) return hit;
+function ancestryWalk(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): { set: Set<string>; complete: boolean } {
+  const hit = ancestryCache.get(d); if (hit) return { set: hit, complete: true };
   const out = new Set<string>();
+  let complete = true;
   for (const p of d.parents) {
     out.add(p);
     const q = pool.get(p);
-    if (q) for (const x of ancestryDigests(q, pool)) out.add(x);
+    if (!q) { complete = false; continue; }
+    const sub = ancestryWalk(q, pool);
+    for (const x of sub.set) out.add(x);
+    if (!sub.complete) complete = false;
   }
-  ancestryCache.set(d, out); return out;
+  // round-8 lesson: the sponsor-budget cap check runs before the missing-parents clause, so
+  // this walk can meet a partial pool. Only a COMPLETE walk may be cached — a cached partial
+  // ancestry poisons every later validity and power check for this delta object.
+  if (complete) ancestryCache.set(d, out);
+  return { set: out, complete };
 }
-/** Same causal coverage rule as member removal: strictly-later covers, strictly-earlier does not,
- *  and concurrent fails closed against power. */
-function causalEventCovers(pool: Map<string, RingDeltaV1>, removalHex: string, introHex: string): boolean {
-  const r = pool.get(removalHex), i = pool.get(introHex);
-  if (!r || !i || removalHex === introHex) return false;
-  if (ancestryDigests(r, pool).has(introHex)) return true;
-  if (ancestryDigests(i, pool).has(removalHex)) return false;
-  return true;
+function ancestryDigests(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Set<string> {
+  return ancestryWalk(d, pool).set;
 }
-/** Administrative power immediately below one act, judged only inside that act's causal ancestry.
- *  A grant that is followed by — or concurrent with — its revocation does not introduce power;
- *  a grant that itself follows the revocation is a fresh grant. Under the present admin-removal
- *  seam only the admin's own leave can end power causally here; if mayRemoveAdmin ever changes,
- *  this function must grow the same removal cases before the seam is opened. */
+/** Appointment evidence below one invitation. This is deliberately NOT current power: validity
+ *  must never be stricter than effect, or effect can admit somebody whose own answer cannot
+ *  validate (round-8 G1). Revocation/leave consequences belong to effect and voiding. An inviter
+ *  who omits the revocation can therefore still introduce evidence; bounding that resource cost is
+ *  the separate open G4 budget question. */
 function causalAdminPowerBelow(fp: string, act: RingDeltaV1, pool: Map<string, RingDeltaV1>): boolean {
   const anc = ancestryDigests(act, pool);
   let creator: string | null = null;
@@ -307,20 +309,41 @@ function causalAdminPowerBelow(fp: string, act: RingDeltaV1, pool: Map<string, R
     if (q?.parents.length === 0 && q.op === 'join_ack') { creator = q.issuer_fp; break; }
   }
   if (!creator) return false;
-  const selfLeaves: string[] = [];
+  if (fp === creator) return true;
   for (const hex of anc) {
     const q = pool.get(hex);
-    if (q?.op === 'leave' && q.issuer_fp === fp && q.subject_fp === fp) selfLeaves.push(hex);
+    if (q?.op === 'grant_admin' && q.subject_fp === fp && q.issuer_fp === creator) return true;
   }
-  if (fp === creator) return selfLeaves.length === 0;
-  const grants: string[] = [], revokes: string[] = [];
-  for (const hex of anc) {
-    const q = pool.get(hex);
-    if (!q || q.subject_fp !== fp || q.issuer_fp !== creator) continue;
-    if (q.op === 'grant_admin') grants.push(hex);
-    if (q.op === 'revoke_admin') revokes.push(hex);
+  return false;
+}
+const payerOf = (c: RingDeltaV1) => (c.op === 'kick' || c.op === 'leave' ? 'removal:' : '') + c.issuer_fp;
+/** Round-8 G4: holding is earned, and somebody the ring does not count as a member has no share
+ * of their own — what they say is held against the budget of the member who causally introduced
+ * them, transitively. The chain is read out of each change's OWN ancestry, so the answer is a
+ * fixed function of the change itself: every phone that holds the same change attributes it to
+ * the same payer, whatever order the traffic arrived in. Membership is read from the view's
+ * current effect; the chain walk is iterative and cycle-safe because minted inviter chains can
+ * loop. When no introducing invite is visible the issuer stands on their own — the stranger
+ * gate then decides whether the change is held at all. */
+function sponsorRoot(fp: string, d: RingDeltaV1, view: { pool: Map<string, RingDeltaV1>; valid_digests: Set<string>; effect: { ring_members: { has(k: string): boolean } } }): string {
+  const seen = new Set<string>();
+  let cur = fp;
+  let evidence = d;
+  for (;;) {
+    if (view.effect.ring_members.has(cur) || seen.has(cur)) return cur;
+    seen.add(cur);
+    const anc = ancestryDigests(evidence, view.pool);
+    let best: string | null = null;
+    for (const hex of anc) {
+      const q = view.pool.get(hex);
+      if (q?.op === 'invite' && q.subject_fp === cur && view.valid_digests.has(hex) && (best === null || hex < best)) best = hex;
+    }
+    if (!best) return cur;
+    const inv = view.pool.get(best)!;
+    if (inv.issuer_fp === cur) return cur;
+    cur = inv.issuer_fp;
+    evidence = inv;
   }
-  return grants.some((g) => ![...revokes, ...selfLeaves].some((r) => causalEventCovers(pool, r, g)));
 }
 function introducedAfter(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Introduced {
   const hit = introducedCache.get(d); if (hit) return hit;
@@ -588,6 +611,16 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
       effectiveDeltas.add(digest);
     };
 
+    /** A holder's own leave ends grant power for acts causally below that leave. A grant that
+     *  itself follows the leave is new power; a concurrent leave fails closed against power. */
+    // A grant ends when an effectual removal of the holder — their own leave OR a kick — is
+    // causally below the act and covers the grant. The removal must itself be effectual (it is
+    // in `removals` only then), and the causal shape keeps this monotone: a grant signed after
+    // the removal is new power, and a removal the act does not name cannot reach back. Round-8
+    // G2/G2b/G3: own leave alone is not enough — a kicked-and-rejoined member rejoins as a plain
+    // member, and the old grant must not come back with them.
+    const coveredByOwnLeave = (fp: string, sd: ScanDelta, grantDigest: string): boolean =>
+      (removals.get(fp) ?? []).some((r) => sd.anc.has(r) && removalCovers(anc, r, grantDigest));
     /** Causal admin power at one act's signing moment, using grants already settled in scan
      *  order. Used when a later grant asks whether a removal it names was itself effectual —
      *  round-4 H6: a plain member's kick is evidence, never a removal that blocks a grant. */
@@ -600,7 +633,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
         return !revokesApplied.some((r) => {
           const rd = anc.get(r)!;
           return rd.d.subject_fp === fp && sd.anc.has(r) && removalCovers(anc, r, gd);
-        });
+        }) && !coveredByOwnLeave(fp, sd, gd);
       });
     };
 
@@ -720,7 +753,7 @@ export function computeEffect(valid: RingDeltaV1[], ports: RingReducerPorts, pin
           return !revokesApplied.some((r) => {
             const rd = anc.get(r)!;
             return rd.d.subject_fp === d.issuer_fp && sd.anc.has(r) && removalCovers(anc, r, gd);
-          });
+          }) && !coveredByOwnLeave(d.issuer_fp, sd, gd);
         });
       switch (d.op) {
         case 'join_ack': {
@@ -983,7 +1016,7 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
     for (const childHex of namersByParent.get(hex) ?? []) {
       const child = view.pool.get(childHex);
       if (!child || child.issuer_fp === issuer) continue;
-      if ((costByFp.get(child.issuer_fp) ?? 0) < VALID_CAP_PER_ISSUER) return child.issuer_fp;
+      const payer = payerOf(child); if ((costByFp.get(payer) ?? 0) < VALID_CAP_PER_ISSUER) return payer;
     }
     return null;
   };
@@ -1126,25 +1159,45 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   // namer's share instead of the issuer's (rule b). Never evict a held valid change (rule c).
   const incomingRemoval = delta.op === 'kick' || delta.op === 'leave';
   {
+    // G4: the budget key is the sponsor root, not the raw issuer. For a member the two are the
+    // same; for a never-admitted stranger the whole minted chain shares the introducing member's
+    // one budget, so the flood is bounded no matter how many fresh ids sign it.
+    const incomingSponsor = sponsorRoot(delta.issuer_fp, delta, view);
+    const payerCache = new Map<string, string>();
+    const sponsorOfHeld = (hex: string): string => {
+      const hit = payerCache.get(hex);
+      if (hit !== undefined) return hit;
+      const h = view.pool.get(hex)!;
+      const r = sponsorRoot(h.issuer_fp, h, view);
+      payerCache.set(hex, r);
+      return r;
+    };
     let issuerValid = 0;
     let issuerValidRemovals = 0;
     for (const hex of view.valid_digests) {
+      if (sponsorOfHeld(hex) !== incomingSponsor) continue;
       const held = view.pool.get(hex)!;
-      if (held.issuer_fp !== delta.issuer_fp) continue;
       issuerValid++;
       if (held.op === 'kick' || held.op === 'leave') issuerValidRemovals++;
     }
     const removalFull = incomingRemoval && issuerValidRemovals >= VALID_CAP_PER_ISSUER;
-    const issuerCostShare = Math.max(issuerValid, view.cost_shares.get(delta.issuer_fp) ?? 0);
+    const issuerCostShare = Math.max(issuerValid, view.cost_shares.get(delta.issuer_fp) ?? 0, view.cost_shares.get(incomingSponsor) ?? 0);
     const ordinaryFull = !incomingRemoval && issuerCostShare >= VALID_CAP_PER_ISSUER;
     if (removalFull) {
       const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
       return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
     }
     if (ordinaryFull) {
-      const deferredCount = [...view.cap_deferred].filter((hex) => view.pool.get(hex)?.issuer_fp === delta.issuer_fp).length;
+      const deferredCount = [...view.cap_deferred].filter((hex) => view.pool.has(hex) && sponsorOfHeld(hex) === incomingSponsor).length;
       // a change that somebody ELSE's held change names is kept past this limit, at the namer's cost: otherwise their change waits for ever on the phones that got the flood in another order
-      const namedAndPaid = [...view.pool.values()].some((c) => c.issuer_fp !== delta.issuer_fp && c.parents.includes(digest) && c.parents.filter((q) => view.cap_deferred.has(q)).length < VALID_CAP_PER_ISSUER);
+      const held = [...view.pool.values()];
+      const payers = new Set(held.filter((c) => c.issuer_fp !== delta.issuer_fp && c.parents.includes(digest)).map(payerOf));
+      const load = (who: string) => new Set(
+        held
+          .filter((c) => payerOf(c) === who)
+          .flatMap((c) => c.parents.filter((q) => view.cap_deferred.has(q) && view.pool.get(q)?.issuer_fp !== c.issuer_fp)),
+      ).size;
+      const namedAndPaid = [...payers].some((who) => load(who) < VALID_CAP_PER_ISSUER);
       if (deferredCount >= CAP_DEFERRED_PER_ISSUER && !namedAndPaid) {
         const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
         return { view: { ...view, ...reportDropped(view, [entry]) }, outcome: { kind: 'dropped', delta, missing: [] } };
