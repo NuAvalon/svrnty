@@ -15,7 +15,7 @@ import { CLIENT_IP_HEADER } from './client-ip';
 const DAY = 24 * 60 * 60 * 1000;
 const WEEK = 7 * DAY;
 const START = 1_800_000_000_000;
-const ENV = ['GROW_DB_PATH', 'RELAY_DB_PATH', 'GROW_MAX_LINKS', 'GROW_MAX_BYTES', 'GROW_MAX_MEMORY_BYTES', 'GROW_MAX_LINKS_PER_IP', 'GROW_CREATE_RATE_MAX', 'RELAY_RATE_LIMIT_IP_CAP', 'RELAY_DISK_WATERMARK_PCT'];
+const ENV = ['GROW_DB_PATH', 'RELAY_DB_PATH', 'GROW_MAX_LINKS', 'GROW_MAX_BYTES', 'GROW_MAX_MEMORY_BYTES', 'GROW_MAX_LINKS_PER_IP', 'GROW_MAX_LINKS_PER_NETWORK', 'GROW_MAX_BYTES_PER_IP', 'GROW_MAX_BYTES_PER_NETWORK', 'GROW_MAX_MEMORY_BYTES_PER_IP', 'GROW_MAX_MEMORY_BYTES_PER_NETWORK', 'GROW_CREATE_RATE_MAX', 'RELAY_RATE_LIMIT_IP_CAP', 'RELAY_DISK_WATERMARK_PCT'];
 const real = { now: Date.now, warn: console.warn, error: console.error };
 let clock = START;
 let dir = '';
@@ -308,7 +308,8 @@ test('while the disk is above the watermark no new link is made, and the old one
   assert.equal((await read(code)).status, 200);
 });
 
-test('one address may have 50 live links; another address is not affected, and an expired one frees its place', async () => {
+test('more than half full: one address may have 50 live links; another address is not affected, and an expired one frees its place', async () => {
+  process.env.GROW_MAX_LINKS = '100';
   const ip = '203.0.113.9';
   await codeOf(await create(undefined, ip));
   clock = START + DAY;
@@ -324,6 +325,7 @@ test('after a restart the number and the bytes in the file still count as used, 
   const ip = '203.0.113.50';
   const restart = async () => { (await store()).__closeGrowDbForTests(); (await limits()).resetGrowLimits(); };
   process.env.GROW_MAX_LINKS_PER_IP = '2';
+  process.env.GROW_MAX_LINKS = '4';
   for (const want of [200, 200, 429]) assert.equal((await create({ encrypted: 'x'.repeat(40) }, ip)).status, want);
   await restart();
   process.env.GROW_MAX_LINKS = '2';
@@ -336,6 +338,7 @@ test('after a restart the number and the bytes in the file still count as used, 
 
 test('a whole IPv6 /64 counts as one address', async () => {
   process.env.GROW_MAX_LINKS_PER_IP = '2';
+  process.env.GROW_MAX_LINKS = '4';
   assert.equal((await create(undefined, '2001:db8:1:2::1')).status, 200);
   assert.equal((await create(undefined, '2001:db8:1:2::2')).status, 200);
   assert.equal((await create(undefined, '2001:db8:1:2:ffff::3')).status, 429);
@@ -344,6 +347,8 @@ test('a whole IPv6 /64 counts as one address', async () => {
 
 test('a refused request does not count as a link', async () => {
   process.env.GROW_MAX_LINKS_PER_IP = '1';
+  process.env.GROW_MAX_LINKS = '4';
+  for (let i = 0; i < 2; i++) assert.equal((await create()).status, 200, 'half of the room is used, so the next one asks for the share');
   const ip = '203.0.113.20';
   assert.equal((await create({ nothing: true }, ip)).status, 400);
   assert.equal((await create(undefined, ip)).status, 200);
@@ -366,8 +371,8 @@ test('a hundred thousand addresses do not grow the memory of either limit past i
   for (let i = 0; i < 100_000; i++) l.growRateAllows(`10.${i >> 16}.${(i >> 8) & 255}.${i & 255}`, START);
   assert.ok(l.growLimitSizes().rate <= 101, `rate ${l.growLimitSizes().rate}`);
   // Links: never more live at once than the file and memory may hold together. 100 a week for 50 weeks, each from a new address.
-  for (let w = 0; w < 50; w++) for (let i = 0; i < 100; i++) l.noteGrowLink(`10.1.${w}.${i}`, i % 2 === 0, START + (w + 1) * WEEK, START + w * WEEK);
-  assert.ok(l.growLimitSizes().live <= 201, `live ${l.growLimitSizes().live}`);
+  for (let w = 0; w < 50; w++) for (let i = 0; i < 100; i++) l.noteGrowLink(`10.1.${w}.${i}`, i % 2 === 0, 1, START + (w + 1) * WEEK, START + w * WEEK);
+  assert.ok(l.growLimitSizes().live <= 401, `live ${l.growLimitSizes().live}`);
 });
 
 test('a code that is taken is never overwritten: another one is tried, and after many tries it is an error', async () => {
@@ -513,6 +518,7 @@ test('neither place may put a temporary file on the disk', async () => {
 
 test('the limit per address counts each kind apart: Grow links do not stop a recovery piece, nor the other way round', async () => {
   process.env.GROW_MAX_LINKS_PER_IP = '2';
+  process.env.GROW_MAX_LINKS = '5';
   for (const [ip, one, other] of [['203.0.113.40', create, inMemory], ['203.0.113.41', inMemory, create]] as const) {
     for (const want of [200, 200, 429]) assert.equal((await one(undefined, ip)).status, want);
     for (const want of [200, 200, 429]) assert.equal((await other(undefined, ip)).status, want);
@@ -585,4 +591,96 @@ test('only the Grow sheet asks for it', () => {
     'components/GrowSheet.tsx: kept',
     'components/ShardGiveDialog.tsx: not kept',
   ]);
+});
+
+// --- The shares, once a place is more than half full ---
+
+const CARD = 'x'.repeat(65_000); // close to the largest upload the route takes
+/** Create until refused, at most `tries` times, and say how many worked. */
+async function upTo(tries: number, make: () => Promise<Response>): Promise<number> {
+  for (let i = 0; i < tries; i++) if ((await make()).status !== 200) return i;
+  return tries;
+}
+
+test('one network gets half of a place at most, however many addresses it uses, and then another network still gets a link there', async () => {
+  process.env.GROW_MAX_LINKS = '1000';
+  for (const make of [create, inMemory]) {
+    let made = 0;
+    for (let i = 0; i < 400; i++) made += await upTo(3, () => make(undefined, `2001:db8:1:${i.toString(16)}::1`));
+    assert.equal(made, 500);
+    assert.equal((await make(undefined, '2001:db8:2::1')).status, 200);
+  }
+});
+
+test('while there is room, 200 people behind one address all get a link', async () => {
+  assert.equal(await upTo(200, () => create(undefined, '203.0.113.60')), 200);
+});
+
+test('in the second half an address gets 50 links and its network 200, with the default settings', async () => {
+  process.env.GROW_MAX_LINKS = '1000';
+  for (let i = 0; i < 500; i++) assert.equal((await create(undefined, `10.${i >> 8}.${i & 255}.1`)).status, 200);
+  const got: number[] = [];
+  for (let host = 1; host <= 5; host++) got.push(await upTo(60, () => create(undefined, `203.0.113.${host}`)));
+  assert.deepEqual(got, [50, 50, 50, 50, 0]);
+  assert.equal((await create(undefined, '203.0.114.1')).status, 200, 'the network next to it');
+});
+
+// 65,000 bytes a card. File: 2 MiB an address = 32 cards, 8 MiB a network = 129. Memory: 512 KiB = 8, 2 MiB = 32.
+for (const [name, make, max, wanted] of [
+  ['the file', (ip: string) => create({ encrypted: CARD }, ip), ['GROW_MAX_BYTES', 32], [32, 32, 32, 32, 1, 0]],
+  ['memory', (ip: string) => inMemory(CARD, ip), ['GROW_MAX_MEMORY_BYTES', 8], [8, 8, 8, 8, 0, 0]],
+] as const) {
+  test(`the same by bytes in ${name}, with the default shares`, async () => {
+    process.env[max[0]] = String(max[1] * 1024 * 1024);
+    const half = Math.ceil((max[1] * 1024 * 1024) / 2 / CARD.length);
+    for (let i = 0; i < half; i++) assert.equal((await make(`10.${i >> 8}.${i & 255}.1`)).status, 200);
+    const got: number[] = [];
+    for (let host = 1; host <= 6; host++) got.push(await upTo(60, () => make(`203.0.113.${host}`)));
+    assert.deepEqual(got, wanted);
+    assert.equal((await make('203.0.114.1')).status, 200, 'the network next to it');
+  });
+}
+
+test('21 addresses with the largest uploads do not fill memory, so a recovery piece from somebody else is still taken', async () => {
+  for (let n = 0; n < 21; n++) await upTo(600, () => inMemory(CARD, `10.0.${n}.1`));
+  assert.equal((await inMemory(CARD, '203.0.113.61')).status, 200);
+});
+
+test('an expired link gives its bytes back to the share', async () => {
+  process.env.GROW_MAX_BYTES = '100';
+  process.env.GROW_MAX_BYTES_PER_IP = '50';
+  const ip = '203.0.113.62';
+  assert.equal((await create({ encrypted: 'x'.repeat(50) }, ip)).status, 200);
+  clock = START + DAY;
+  assert.equal((await create({ encrypted: 'x'.repeat(30) }, '198.51.100.1')).status, 200);
+  assert.equal((await create({ encrypted: 'x'.repeat(10) }, ip)).status, 429);
+  clock = START + WEEK;
+  assert.equal((await create({ encrypted: 'x'.repeat(25) }, ip)).status, 200);
+});
+
+test('the relay counts bytes, not characters, against the share', async () => {
+  process.env.GROW_MAX_BYTES = '100';
+  process.env.GROW_MAX_BYTES_PER_IP = '59';
+  const ip = '203.0.113.65';
+  assert.equal((await create({ encrypted: '\u20ac'.repeat(10) }, ip)).status, 200, '30 bytes');
+  assert.equal((await create({ encrypted: '\u20ac'.repeat(10) }, ip)).status, 429, '60 bytes would be one too many');
+  assert.equal((await create({ encrypted: 'x'.repeat(29) }, ip)).status, 200, '59 are not');
+});
+
+test('the share of an address and the share of its network give the same answer, and the log names no address and no place', async () => {
+  process.env.GROW_MAX_LINKS = '4';
+  const answers: unknown[] = [];
+  for (const make of [create, inMemory]) {
+    for (let i = 0; i < 2; i++) assert.equal((await make(undefined, '203.0.113.63')).status, 200);
+    for (const [perIp, perNetwork, ip] of [['2', '100', '203.0.113.63'], ['100', '2', '203.0.113.64']]) {
+      process.env.GROW_MAX_LINKS_PER_IP = perIp;
+      process.env.GROW_MAX_LINKS_PER_NETWORK = perNetwork;
+      const r = await make(undefined, ip);
+      answers.push([r.status, await r.json()]);
+    }
+  }
+  const one = [429, { error: 'No more links can be made from this network for now. Try again later.' }];
+  assert.deepEqual(answers, [one, one, one, one]);
+  assert.deepEqual(lines.filter((x) => x.includes('reason=')), ['relay grow link 429 reason=grow_ip_links count=1 since_last=1']);
+  for (const x of lines) assert.ok(!x.includes('203.0.113'), x);
 });

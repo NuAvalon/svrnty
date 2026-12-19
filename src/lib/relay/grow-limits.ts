@@ -1,21 +1,24 @@
 // src/lib/relay/grow-limits.ts
-// Who may create how many share links: a rate (per minute) and a number of live links, both per address. In memory only: the link
-// table has no address column and gets none, so after a restart both start from zero. The live links are counted apart for the two kinds (kept in
-// the file or not), so 50 Grow links from a network don't stop somebody there from handing over a recovery piece, nor the other way round.
-// An IPv6 address counts by its /64 (budgetKeyOf), like the mailbox limits. The address is never logged.
+// Who may create how many share links. A rate (per minute) per address, always. And a share, per address and per network, but only once a place
+// (the file or memory) is more than half full: while there is room, nobody is refused because others behind the same address made links too, as in a
+// cafe or at a mobile provider. So one network can take half of a place at most, and the other half takes many networks to fill.
+// In memory only: the link table has no address column and gets none, so after a restart everything here starts from zero. The two places are
+// counted apart, so Grow links from a network don't stop somebody there from handing over a recovery piece, nor the other way round.
+// An IPv6 address counts by its /64 (budgetKeyOf), like the mailbox limits; a network is an IPv4 /24 or an IPv6 /48 (networkKeyOf). Neither is ever logged.
 
 import { growConfig, mailboxConfig } from './mailbox-config';
-import { budgetKeyOf } from './client-ip';
+import { budgetKeyOf, networkKeyOf } from './client-ip';
 
 interface Bucket { count: number; resetAt: number }
 const OVERFLOW = '\u0000overflow';
 const SWEEP_EVERY_MS = 1_000;
 
+interface LiveLink { expiresAt: number; bytes: number }
 interface GrowLimits {
   rate: Map<string, Bucket>;
   rateSweptAt: number;
-  /** kind and address -> when each of these live links expires, oldest first. */
-  live: Map<string, number[]>;
+  /** place and address, and place and network -> the live links created from there. */
+  live: Map<string, LiveLink[]>;
 }
 
 declare global {
@@ -51,28 +54,39 @@ export function growRateAllows(ip: string, now: number): boolean {
   return true;
 }
 
-function liveOf(key: string, now: number): number[] {
+function liveOf(key: string, now: number): LiveLink[] {
   const s = state();
-  const left = (s.live.get(key) ?? []).filter((t) => t > now);
+  const left = (s.live.get(key) ?? []).filter((l) => l.expiresAt > now);
   if (left.length > 0) s.live.set(key, left);
   else s.live.delete(key);
   return left;
 }
 
-const liveKey = (ip: string, keep: boolean) => `${keep ? 'file' : 'memory'} ${budgetKeyOf(ip)}`;
+const place = (keep: boolean) => (keep ? 'file' : 'memory');
+const addressKey = (ip: string, keep: boolean) => `${place(keep)} address ${budgetKeyOf(ip)}`;
+const networkKey = (ip: string, keep: boolean) => `${place(keep)} network ${networkKeyOf(ip)}`;
 
-/** True if this address holds fewer live links of this kind than it may. */
-export function growLinksAllow(ip: string, keep: boolean, now: number): boolean {
-  return liveOf(liveKey(ip, keep), now).length < growConfig().maxLinksPerIp;
+/** For a place that is more than half full: true if this address and its network stay within their shares of it with one more link of this size. */
+export function growShareAllows(ip: string, keep: boolean, bytes: number, now: number): boolean {
+  const c = growConfig();
+  const fits = (key: string, maxLinks: number, maxBytes: number) => {
+    const held = liveOf(key, now);
+    return held.length < maxLinks && held.reduce((sum, l) => sum + l.bytes, bytes) <= maxBytes;
+  };
+  return fits(addressKey(ip, keep), c.maxLinksPerIp, keep ? c.maxBytesPerIp : c.maxMemoryBytesPerIp)
+    && fits(networkKey(ip, keep), c.maxLinksPerNetwork, keep ? c.maxBytesPerNetwork : c.maxMemoryBytesPerNetwork);
 }
 
-/** Count a link that was just created. */
-export function noteGrowLink(ip: string, keep: boolean, expiresAt: number, now: number): void {
+/** Count a link that was just created. Always, also while there is room: the shares are asked about what was created before, too. */
+export function noteGrowLink(ip: string, keep: boolean, bytes: number, expiresAt: number, now: number): void {
   const s = state();
-  const key = liveKey(ip, keep);
-  // Every entry stands for a link in the file or in memory, so after dropping the expired ones the map can't be larger than both may be.
-  if (!s.live.has(key) && s.live.size >= 2 * growConfig().maxLinks) for (const k of [...s.live.keys()]) liveOf(k, now);
-  s.live.set(key, [...liveOf(key, now), expiresAt]);
+  for (const key of [addressKey(ip, keep), networkKey(ip, keep)]) {
+    // Every link in the file or in memory stands under two keys, so after dropping the expired ones the map can't be larger than that.
+    if (!s.live.has(key) && s.live.size >= 4 * growConfig().maxLinks) for (const k of [...s.live.keys()]) liveOf(k, now);
+    const held = liveOf(key, now);
+    held.push({ expiresAt, bytes });
+    s.live.set(key, held);
+  }
 }
 
 /** Tests only. */

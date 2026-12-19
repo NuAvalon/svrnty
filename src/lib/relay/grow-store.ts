@@ -17,6 +17,7 @@
 //  - The same sweep runs when the relay starts (instrumentation.ts) and then on a timer, so an expired card also leaves the disk when nobody
 //    makes or opens a link: whoever gets a copy of the file later and has the old link could still open it.
 //  - Full means no NEW links. A link that was already shared is never removed to make room.
+//  - More than half full: whoever already holds their share of the place gets no new link, everybody else does (grow-limits.ts knows the shares).
 //  - Never in a backup. A copy of this file opens with the links people still have in their chats, also after the 7 days.
 //  - Gone means gone: freed pages are overwritten (secure_delete) and the write-ahead log is emptied after a sweep that removed rows.
 //  - No quiet fallback: if the file can't be opened, creating a link that asks to be kept fails. The others don't need the file.
@@ -140,7 +141,7 @@ function newCode(): string {
   return code;
 }
 
-export type GrowCreate = { ok: true; code: string; expiresAt: number } | { ok: false; reason: 'full' };
+export type GrowCreate = { ok: true; code: string; expiresAt: number } | { ok: false; reason: 'full' | 'share' };
 
 const FIND = 'SELECT encrypted, expires_at FROM grow_drops WHERE code = ?';
 
@@ -155,15 +156,18 @@ function otherPlace(keep: boolean): DatabaseSync | undefined {
   }
 }
 
-/** Hold one encrypted card and return its code: in the file with `keep`, else in memory. `full` = over the number or the bytes this place may hold; nothing is removed to make room. */
-export function createGrowDrop(encrypted: string, keep: boolean, now: number, code: () => string = newCode): GrowCreate {
+/** Hold one encrypted card and return its code: in the file with `keep`, else in memory. `full` = over the number or the bytes this place may hold; nothing is removed to make room.
+ *  `share` = the place would be more than half full, and `shareAllows`, which is asked only then, said no. */
+export function createGrowDrop(encrypted: string, keep: boolean, now: number, code: () => string = newCode, shareAllows: () => boolean = () => true): GrowCreate {
   const cfg = growConfig();
   const d = db(keep ? 'file' : 'memory');
   const other = otherPlace(keep)?.prepare(FIND);
   sweepExpired(d, now);
   // Only live links count: expired ones may still be waiting for the sweep. octet_length reads each length from the record header, not the card itself.
   const held = d.prepare('SELECT COUNT(*) AS n, COALESCE(SUM(octet_length(encrypted)), 0) AS b FROM grow_drops WHERE expires_at > ?').get(now) as { n: number; b: number };
-  if (held.n >= cfg.maxLinks || held.b + Buffer.byteLength(encrypted) > (keep ? cfg.maxBytes : cfg.maxMemoryBytes)) return { ok: false, reason: 'full' };
+  const [links, bytes, maxBytes] = [held.n + 1, held.b + Buffer.byteLength(encrypted), keep ? cfg.maxBytes : cfg.maxMemoryBytes];
+  if (links > cfg.maxLinks || bytes > maxBytes) return { ok: false, reason: 'full' };
+  if ((links * 2 > cfg.maxLinks || bytes * 2 > maxBytes) && !shareAllows()) return { ok: false, reason: 'share' };
   const expiresAt = now + GROW_TTL_MS;
   const insert = d.prepare('INSERT INTO grow_drops (code, encrypted, expires_at) VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING');
   for (let i = 0; i < CODE_TRIES; i++) {

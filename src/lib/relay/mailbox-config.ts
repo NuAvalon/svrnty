@@ -90,7 +90,7 @@ export function mailboxConfig(): MailboxConfig {
   };
 }
 
-/** Share links (grow-store.ts, grow-limits.ts): how many this relay holds, and how many one address may create. How long one lives is NOT a setting. */
+/** Share links (grow-store.ts, grow-limits.ts): how many this relay holds, and what one address or network may hold once a place is more than half full. How long one lives is NOT a setting. */
 export interface GrowConfig {
   /** Most links held at once, in the file and in memory each. Past it new ones are refused (429); none is removed. */
   maxLinks: number;
@@ -98,8 +98,13 @@ export interface GrowConfig {
   maxBytes: number;
   /** Most bytes in memory, for the links that are not kept. Same refusal. */
   maxMemoryBytes: number;
-  /** Most live links of each kind one address may have created since this process started. */
+  /** The shares. They count only while a place is more than half full, and only links created since this process started. A network is an IPv4 /24 or an IPv6 /48. */
   maxLinksPerIp: number;
+  maxLinksPerNetwork: number;
+  maxBytesPerIp: number;
+  maxBytesPerNetwork: number;
+  maxMemoryBytesPerIp: number;
+  maxMemoryBytesPerNetwork: number;
   createRateMax: number;
   createRateWindowMs: number;
 }
@@ -110,6 +115,11 @@ export function growConfig(): GrowConfig {
     maxBytes: intEnv('GROW_MAX_BYTES', 512 * 1024 * 1024),
     maxMemoryBytes: intEnv('GROW_MAX_MEMORY_BYTES', 64 * 1024 * 1024),
     maxLinksPerIp: intEnv('GROW_MAX_LINKS_PER_IP', 50),
+    maxLinksPerNetwork: intEnv('GROW_MAX_LINKS_PER_NETWORK', 200),
+    maxBytesPerIp: intEnv('GROW_MAX_BYTES_PER_IP', 2 * 1024 * 1024),
+    maxBytesPerNetwork: intEnv('GROW_MAX_BYTES_PER_NETWORK', 8 * 1024 * 1024),
+    maxMemoryBytesPerIp: intEnv('GROW_MAX_MEMORY_BYTES_PER_IP', 512 * 1024),
+    maxMemoryBytesPerNetwork: intEnv('GROW_MAX_MEMORY_BYTES_PER_NETWORK', 2 * 1024 * 1024),
     createRateMax: intEnv('GROW_CREATE_RATE_MAX', 10),
     createRateWindowMs: intEnv('GROW_CREATE_RATE_WINDOW_MS', 60_000),
   };

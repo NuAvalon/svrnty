@@ -8,7 +8,7 @@ import { getClientIP } from '@/lib/relay/client-ip'; // #707: only the Caddy-set
 import { readBodyCapped } from '@/lib/relay/read-body-capped';
 import { relayDiskFull } from '@/lib/relay/disk-watermark';
 import { createGrowDrop, growDbPath } from '@/lib/relay/grow-store';
-import { growLinksAllow, growRateAllows, noteGrowLink } from '@/lib/relay/grow-limits';
+import { growRateAllows, growShareAllows, noteGrowLink } from '@/lib/relay/grow-limits';
 import { logDeposit429, type Deposit429Reason } from '@/lib/relay/deposit-429-log';
 
 const MAX_PAYLOAD_BYTES = 64 * 1024; // 64KB
@@ -20,6 +20,7 @@ function tooMany(reason: Deposit429Reason, error: string, now: number) {
   return refused(error, 429);
 }
 const NONE_NOW = 'No new links can be made right now. Try again later.';
+const NONE_FROM_HERE = 'No more links can be made from this network for now. Try again later.';
 
 export async function POST(request: Request) {
   try {
@@ -40,14 +41,14 @@ export async function POST(request: Request) {
 
     if (!encrypted || typeof encrypted !== 'string') return refused('Missing or invalid "encrypted" field.', 400);
 
-    if (!growLinksAllow(ip, keep, now)) return tooMany('grow_ip_links', 'No more links can be made from this network for now. Try again later.', now);
-
     // One reason for "the disk is full", "the file is full" and "memory is full": a log line has a time, and must not say what kind of link was made then.
     if (keep && relayDiskFull(growDbPath(), now)) return tooMany('grow_full', NONE_NOW, now);
 
-    const made = createGrowDrop(encrypted, keep, now);
-    if (!made.ok) return tooMany('grow_full', NONE_NOW, now);
-    noteGrowLink(ip, keep, made.expiresAt, now);
+    const bytes = Buffer.byteLength(encrypted);
+    const made = createGrowDrop(encrypted, keep, now, undefined, () => growShareAllows(ip, keep, bytes, now));
+    // The same answer and the same reason for the address's share and the network's: nobody learns what a neighbour does.
+    if (!made.ok) return made.reason === 'full' ? tooMany('grow_full', NONE_NOW, now) : tooMany('grow_ip_links', NONE_FROM_HERE, now);
+    noteGrowLink(ip, keep, bytes, made.expiresAt, now);
 
     return NextResponse.json({ code: made.code, expiresAt: new Date(made.expiresAt).toISOString() });
   } catch (error) {
