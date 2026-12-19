@@ -277,19 +277,12 @@ const ancestryCache = new WeakMap<RingDeltaV1, Set<string>>();
  *  is cacheable by object identity; validity is asked only after the relevant parents are valid. */
 function ancestryWalk(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): { set: Set<string>; complete: boolean } {
   const hit = ancestryCache.get(d); if (hit) return { set: hit, complete: true };
-  const out = new Set<string>();
-  let complete = true;
-  for (const p of d.parents) {
-    out.add(p);
-    const q = pool.get(p);
-    if (!q) { complete = false; continue; }
-    const sub = ancestryWalk(q, pool);
-    for (const x of sub.set) out.add(x);
-    if (!sub.complete) complete = false;
+  const out = new Set<string>(); let complete = true; const todo = [...d.parents];
+  while (todo.length > 0) {
+    const p = todo.pop()!; if (out.has(p)) continue; out.add(p);
+    const q = pool.get(p); if (!q) { complete = false; continue; }
+    const known = ancestryCache.get(q); if (known) { for (const x of known) out.add(x); } else todo.push(...q.parents);
   }
-  // round-8 lesson: the sponsor-budget cap check runs before the missing-parents clause, so
-  // this walk can meet a partial pool. Only a COMPLETE walk may be cached — a cached partial
-  // ancestry poisons every later validity and power check for this delta object.
   if (complete) ancestryCache.set(d, out);
   return { set: out, complete };
 }
@@ -317,33 +310,17 @@ function causalAdminPowerBelow(fp: string, act: RingDeltaV1, pool: Map<string, R
   return false;
 }
 const payerOf = (c: RingDeltaV1) => (c.op === 'kick' || c.op === 'leave' ? 'removal:' : '') + c.issuer_fp;
-/** Round-8 G4: holding is earned, and somebody the ring does not count as a member has no share
- * of their own — what they say is held against the budget of the member who causally introduced
- * them, transitively. The chain is read out of each change's OWN ancestry, so the answer is a
- * fixed function of the change itself: every phone that holds the same change attributes it to
- * the same payer, whatever order the traffic arrived in. Membership is read from the view's
- * current effect; the chain walk is iterative and cycle-safe because minted inviter chains can
- * loop. When no introducing invite is visible the issuer stands on their own — the stranger
- * gate then decides whether the change is held at all. */
-function sponsorRoot(fp: string, d: RingDeltaV1, view: { pool: Map<string, RingDeltaV1>; valid_digests: Set<string>; effect: { ring_members: { has(k: string): boolean } } }): string {
-  const seen = new Set<string>();
-  let cur = fp;
-  let evidence = d;
-  for (;;) {
-    if (view.effect.ring_members.has(cur) || seen.has(cur)) return cur;
-    seen.add(cur);
-    const anc = ancestryDigests(evidence, view.pool);
-    let best: string | null = null;
-    for (const hex of anc) {
-      const q = view.pool.get(hex);
-      if (q?.op === 'invite' && q.subject_fp === cur && view.valid_digests.has(hex) && (best === null || hex < best)) best = hex;
-    }
-    if (!best) return cur;
-    const inv = view.pool.get(best)!;
-    if (inv.issuer_fp === cur) return cur;
-    cur = inv.issuer_fp;
-    evidence = inv;
-  }
+const introducerCache = new WeakMap<RingDeltaV1, string | null>();
+/** Whose invitation introduced the signer of this change: the creator's or an appointed admin's, the lowest digest among several. One step, so no circle and no chain. */
+function introducerOf(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): string | null {
+  const hit = introducerCache.get(d); if (hit !== undefined) return hit;
+  const walk = ancestryWalk(d, pool); let best: string | null = null;
+  for (const hex of walk.set) { const q = pool.get(hex); if (q?.op === 'invite' && q.subject_fp === d.issuer_fp && (best === null || hex < best) && causalAdminPowerBelow(q.issuer_fp, q, pool)) best = hex; }
+  const who = best === null ? null : pool.get(best)!.issuer_fp; if (walk.complete) introducerCache.set(d, who); return who;
+}
+function shareOf(d: RingDeltaV1, pool: Map<string, RingDeltaV1>, ring: { size: number; has(k: string): boolean }, self: string): { key: string; guest: boolean } {
+  if (ring.size === 0 || d.issuer_fp === self || ring.has(d.issuer_fp)) return { key: d.issuer_fp, guest: false };
+  const who = introducerOf(d, pool); return who === null ? { key: d.issuer_fp, guest: false } : { key: 'guests:' + who, guest: true };
 }
 function introducedAfter(d: RingDeltaV1, pool: Map<string, RingDeltaV1>): Introduced {
   const hit = introducedCache.get(d); if (hit) return hit;
@@ -1116,7 +1093,15 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
     [...view.cap_deferred].filter((hex) => poolOut.has(hex)),
   );
   const dropReport = droppedQ4.length > 0 ? reportDropped(view, droppedQ4) : { dropped: view.dropped, dropped_count: view.dropped_count };
-  return { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, ...dropReport };
+  const next: RingView = { ...view, pool: poolOut, genesis_digest, valid_digests: valid, waiting, effect, cap_deferred, cost_shares: costByFp, ...dropReport };
+  if (cap_deferred.size > 0) {
+    const used = new Map<string, number>(); const keyOf = (hex: string) => shareOf(poolOut.get(hex)!, poolOut, effect.ring_members, ports.selfFp).key;
+    for (const hex of valid) { const k = keyOf(hex); used.set(k, (used.get(k) ?? 0) + 1); }
+    const still = new Set(cap_deferred);
+    for (const hex of [...cap_deferred].sort()) { if (valid.has(hex)) continue; const k = keyOf(hex), n = Math.max(used.get(k) ?? 0, costByFp.get(k) ?? 0); if (n < VALID_CAP_PER_ISSUER) { still.delete(hex); used.set(k, n + 1); } }
+    if (still.size < cap_deferred.size) return recompute({ ...next, cap_deferred: still }, ports, forceEffect);
+  }
+  return next;
 }
 
 export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingReducerPorts): { view: RingView; outcome: ReduceOutcome } {
@@ -1157,21 +1142,11 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
   // only the signer's own removals fill the removal share. Other over-cap changes are retained
   // INERT and bounded; if somebody else later names one as a parent it validates against the
   // namer's share instead of the issuer's (rule b). Never evict a held valid change (rule c).
-  const incomingRemoval = delta.op === 'kick' || delta.op === 'leave';
+  const incoming = shareOf(delta, view.pool, view.effect.ring_members, ports.selfFp);
+  const incomingRemoval = !incoming.guest && (delta.op === 'kick' || delta.op === 'leave');
   {
-    // G4: the budget key is the sponsor root, not the raw issuer. For a member the two are the
-    // same; for a never-admitted stranger the whole minted chain shares the introducing member's
-    // one budget, so the flood is bounded no matter how many fresh ids sign it.
-    const incomingSponsor = sponsorRoot(delta.issuer_fp, delta, view);
-    const payerCache = new Map<string, string>();
-    const sponsorOfHeld = (hex: string): string => {
-      const hit = payerCache.get(hex);
-      if (hit !== undefined) return hit;
-      const h = view.pool.get(hex)!;
-      const r = sponsorRoot(h.issuer_fp, h, view);
-      payerCache.set(hex, r);
-      return r;
-    };
+    const incomingSponsor = incoming.key;
+    const sponsorOfHeld = (hex: string): string => shareOf(view.pool.get(hex)!, view.pool, view.effect.ring_members, ports.selfFp).key;
     let issuerValid = 0;
     let issuerValidRemovals = 0;
     for (const hex of view.valid_digests) {
@@ -1181,7 +1156,7 @@ export function reduceRingDelta(view: RingView, delta: RingDeltaV1, ports: RingR
       if (held.op === 'kick' || held.op === 'leave') issuerValidRemovals++;
     }
     const removalFull = incomingRemoval && issuerValidRemovals >= VALID_CAP_PER_ISSUER;
-    const issuerCostShare = Math.max(issuerValid, view.cost_shares.get(delta.issuer_fp) ?? 0, view.cost_shares.get(incomingSponsor) ?? 0);
+    const issuerCostShare = Math.max(issuerValid, view.cost_shares.get(incomingSponsor) ?? 0);
     const ordinaryFull = !incomingRemoval && issuerCostShare >= VALID_CAP_PER_ISSUER;
     if (removalFull) {
       const entry = { digest, op: delta.op, issuer_fp: delta.issuer_fp };
