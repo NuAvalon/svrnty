@@ -162,11 +162,12 @@ test('NEG: a hostile file row {trusted + stamp + mutual + distress} lands KNOWN,
 
 // ---------- the unlock heal ----------
 test('NEG: the unlock heal seals a plaintext row WITHOUT stamp, trust grant, mutual, distress; the rest is intact', async () => {
+  const OLD_BOOK = 'd1'.repeat(32); // an owner whose contacts were never sealed: the only book in which a plaintext row counts
   const k = await keyset('Stamp Heal');
-  await store.storeKey(OWNER, 'armored-private-key-placeholder', PASS); // makes this owner verifiable at the next unlock
+  await store.storeKey(OLD_BOOK, 'armored-private-key-placeholder', PASS); // makes this owner verifiable at the next unlock
   const id = 'plaintext-heal-row-1';
   const raw = {
-    id, owner_fingerprint: OWNER, added_at: '2026-08-01T00:00:00.000Z', version: 0,
+    id, owner_fingerprint: OLD_BOOK, added_at: '2026-08-01T00:00:00.000Z', version: 0,
     name: 'Heal Me', email: 'heal@x.test', ...k, tags: ['keep-me'],
     trust_level: 'trusted', trusted: true, trusted_since: '2026-08-02T00:00:00Z', owner_verify: STAMP(k.fingerprint), distress_inbound: true,
     mutual: { they_trust_me: true, last_sync: null, reciprocal: true },
@@ -194,7 +195,7 @@ test('NEG: the unlock heal seals a plaintext row WITHOUT stamp, trust grant, mut
   // Counted, not shown. The count is for a test or a log line; no screen reads it.
   // 8 = owner_verify, trusted, trusted_since, mutual, distress_inbound (top level) + the grant (trust_level) + owner_verify, distress_inbound (metadata).
   assert.deepEqual(store.getUnlockHealReport(), { rowsStripped: 1, fieldsStripped: 8 });
-  const r = (await rowOf(id)) as Row;
+  const r = (await store.getAllContacts(OLD_BOOK)).find((c) => c.id === id) as Row;
   assert.ok(r, 'the healed row opens');
   assert.equal(ownerHasVerified(contactRecordToEdge(r)), false, 'no stamp survived');
   assert.equal(r.owner_verify, undefined);

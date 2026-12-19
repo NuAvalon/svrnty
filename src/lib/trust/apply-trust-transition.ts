@@ -65,7 +65,7 @@ export interface TrustTransitionDeps {
   /** A patch, or a SYNCHRONOUS function from the record held when the write runs to a patch (see client-store ContactUpdate). */
   updateContact?: (id: string, patch: Record<string, unknown> | ((existing: Record<string, unknown>) => Record<string, unknown>)) => Promise<unknown>;
   /** injectable for tests; defaults to the real store read. The satellite consent is built from the record read back with this AFTER the write. */
-  getContact?: (id: string) => Promise<Parameters<typeof consentFromRecord>[0] | null>;
+  getContact?: (id: string, ownerFingerprint: string) => Promise<Parameters<typeof consentFromRecord>[0] | null>;
   /** injectable for tests; defaults to reconcileAllowedOnConsentChange. Fire-and-forget (return
    *  ignored) — the arg shape is pinned to the real hook, the result is not. */
   reconcile?: (args: Parameters<typeof reconcileAllowedOnConsentChange>[0]) => unknown;
@@ -115,7 +115,7 @@ export async function applyTrustTransition(
     // A BLOCKED contact is refused before a grant is made, so nothing has to be taken back. This read is only a first look: if it cannot be had, the check inside the write below still
     // decides (and a grant made here is then taken back), so it never stops a tap by itself.
     let heldNow: unknown;
-    try { heldNow = await getContact(peer.contactId); } catch { heldNow = undefined; }
+    try { heldNow = await getContact(peer.contactId, owner.fingerprint); } catch { heldNow = undefined; }
     if (heldNow && !admitContact(heldNow)) throw new TrustRefusedError();
     // the PERSON, not the row: a Block on any row of theirs (a colon-form or prefix twin) refuses the grant. A book that cannot be read refuses it too.
     const getBook = deps.getBook ?? (deps.getContact ? undefined : realGetAllContacts);
@@ -187,7 +187,7 @@ export async function applyTrustTransition(
   // contact is gone, or the read fails, the consent is none (the row is removed): the privacy-safe direction, never an add.
   let consent = NO_CONSENT;
   try {
-    const stored = await getContact(peer.contactId);
+    const stored = await getContact(peer.contactId, owner.fingerprint);
     if (stored) consent = consentFromRecord(stored);
   } catch {
     consent = NO_CONSENT;

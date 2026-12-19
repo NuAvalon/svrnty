@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { UNPROTECTED_CONTACT_ROWS_LINE } from '@/lib/contacts/unprotected-rows-copy';
 import { blockFlagRowIds, blockedPersonIndex, derivedIdOfStoredRow, unblockRowIds } from '@/lib/trust/admit-person';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -57,7 +58,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, addContact, updateContact, ownerVerifyContact,
+  getAllContacts, hasUnprotectedContactRows, addContact, updateContact, ownerVerifyContact,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -215,6 +216,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   // Live-beat: contact ids whose latest repaint came from a peer's incoming apply (reason:'live-apply') → data-live="push".
   const [liveIds, setLiveIds] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(false);
+  const [unprotectedRows, setUnprotectedRows] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [bookSort, setBookSort] = useState<BookSort>('name-asc');
@@ -312,6 +314,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // blocked person's twin row never reads "not blocked" in the book.
       const blockedOf = blockedPersonIndex(records);
       setContacts(records.map((r) => ({ ...recordToContact(r), blocked: blockedOf(r) })));
+      setUnprotectedRows(await hasUnprotectedContactRows(fingerprint));
     } catch (err) {
       setError(contactFailureMessage(err, 'load'));
       setContacts([]);
@@ -647,14 +650,14 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // admission reads every row of the person, so one flag is enough.
       // the person's durable id comes from the row's KEYS, so a Block clicked on a row stored as a short prefix or in colon form still latches and suppresses
       // the PERSON (the stored string alone would be 'no-durable-id': flag only). Falls back to the stored string when the keys can't be read.
-      const clickedRow = (await getContact(contact.id)) ?? { id: contact.id, fingerprint: contact.fingerprint };
+      const clickedRow = (await getContact(contact.id, fingerprint)) ?? { id: contact.id, fingerprint: contact.fingerprint };
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
       const writeBlockFlag = async () => {
         const ids = blocked ? blockFlagRowIds([], { id: contact.id }, true) : await unblockRowIds(await getAllContacts(fingerprint), { id: contact.id, fingerprint: contact.fingerprint });
         for (const id of ids) await withSafetyWrite(id, () => updateContact(id, (fresh) => blockPatch(fresh, blocked)));
       };
       const { finished } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
-      const afterBlock = await getContact(contact.id);
+      const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);
       // #572 part 2 (flip-blocker b + #111 satellite-completeness): block → DELETE the allowed_senders
       // row so a blocked adversary's stale row can't keep the mutual-gate open (their client would still
@@ -1055,7 +1058,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     if (!selectedContact || !fingerprint) return;
     // The tag list is recomputed from the record held when the write runs, not from the copy this dialog opened with.
     await updateContact(selectedContact.id, (fresh) => toggleTagPatch(fresh, tag));
-    const after = await getContact(selectedContact.id);
+    const after = await getContact(selectedContact.id, fingerprint);
     if (after) setSelectedContact(recordToContact(after));
     await loadContacts();
     onContactsChange?.();
@@ -1082,7 +1085,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setError(words);
       return;
     }
-    const after = await getContact(selectedContact.id);
+    const after = await getContact(selectedContact.id, fingerprint);
     if (!after) {
       // The contact is gone: its allowed-senders row must not outlive it. An all-false consent removes the row (idempotent).
       void reconcileAllowedOnConsentChange({ ownerFp: fingerprint, senderFp: selectedContact.fingerprint, consent: NO_CONSENT });
@@ -1120,6 +1123,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       }}
     >
       
+      {unprotectedRows && (
+        <p role="status" data-testid="unprotected-contact-rows" style={{ margin: 0, padding: '14px 20px', borderBottom: `1px solid ${E.border}`, color: E.text, fontSize: 13, lineHeight: 1.5 }}>
+          {UNPROTECTED_CONTACT_ROWS_LINE}
+        </p>
+      )}
       <div style={{ borderBottom: `1px solid ${E.border}`, padding: '20px 20px 16px' }}>
         <div className="flex flex-col sm:flex-row sm:justify-between sm:items-start gap-4">
           <div>

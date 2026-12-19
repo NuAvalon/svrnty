@@ -289,7 +289,7 @@ test('M17 REAL STORE: a mutual contact whose fingerprint is stored with capitals
 test('M18 source pins: the held record is read and checked for a block BEFORE the grant is asked for, and the tap cleans the id with the ONE shared rule, never with a rule of its own', () => {
   const src = strip(readFileSync(join(REPO, 'src/lib/trust/apply-trust-transition.ts'), 'utf8'));
   const body = src.slice(src.indexOf('export async function applyTrustTransition'));
-  const pre = body.indexOf('getContact(peer.contactId)');
+  const pre = body.indexOf('getContact(peer.contactId, owner.fingerprint)');
   const adm = body.indexOf('admitContact(');
   const g = body.indexOf('grantTrust(');
   assert.ok(pre > 0 && adm > pre && g > adm, 'read, then the block check, then the grant');
@@ -550,7 +550,7 @@ test('N10 REAL STORE: a KEYLESS row (no stored fingerprint) and a mutual person\
   await setOutboundGatePass(o, outbound(mutual), async () => false);
   await issueGatePass(o, mutual);
   const row = await addContact(o, { name: 'A phone-book row', public_key: '', fingerprint: '' } as never);
-  assert.equal((await getContact(row.id))?.fingerprint ?? '', '', 'control: the row stores no fingerprint');
+  assert.equal((await getContact(row.id, o))?.fingerprint ?? '', '', 'control: the row stores no fingerprint');
   // the record write is a stub that succeeds (the end state of the old hole); the held record is read from the REAL store
   const deps: TrustTransitionDeps = { updateContact: async () => undefined, reconcile: async () => undefined, now: () => NOW };
   const { out } = await withFetchSpy(() => applyTrustTransition({ fingerprint: o }, { contactId: row.id, fingerprint: mutual }, true, deps));

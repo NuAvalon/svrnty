@@ -101,7 +101,7 @@ test('the trust-map block is an owner-protecting write: under the safety lock, o
   const actions = noComments(src('../../components/trust-actions/trust-actions.ts'));
   assert.match(actions, /const SAFETY_WHAT: Partial<Record<TrustActionKind, string>> = \{ remove: 'Remove', block: 'Block', unblock: 'Unblock' \};/);
   assert.match(actions, /describeSafetyWriteFailure\(err, what\)/);
-  assert.match(h, /const afterBlock = await getContact\(edge\.id\);/);
+  assert.match(h, /const afterBlock = await getContact\(edge\.id, identity\.identity\.fingerprint\);/);
   assert.match(h, /consent: afterBlock \? consentFromRecord\(afterBlock\) : NO_CONSENT,/);
   assert.doesNotMatch(h, /getAllContacts|recMeta/, 'the block no longer reads a snapshot of the book');
   assert.doesNotMatch(page, /consent:\s*\{/, 'no consent object literal in the file');

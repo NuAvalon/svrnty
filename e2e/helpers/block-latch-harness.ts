@@ -3,9 +3,10 @@
 // page. Nothing here stands in for the thing under test: Block / Unblock / Remove go through setContactBlocked / removeContactWithLatch exactly as the two screens call them, and the
 // latch rows are read from the real settings store.
 import {
-  initSessionKey, addContact, updateContact, getContact, getAllContacts, getSuppressionRecord, readRemovedList, updateSuppressionRecord,
+  initSessionKey, addContact, updateContact, getAllContacts, getSuppressionRecord, readRemovedList, updateSuppressionRecord,
   createBeaconPorts, listIdentities, repairSuppressionRecord, repairSuppressionOrRefuse, relatchBlocksForOwner,
 } from '@/lib/identity/client-store';
+import { heldContact } from './held-contact';
 import { setContactBlocked, removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { emptySuppression } from '@/lib/trust/suppression';
@@ -68,8 +69,8 @@ window.__bl = {
   latchRows: async () => (await rawKeys()).filter((k) => k.startsWith('beacon_latch:')).length,
   record: async (owner) => { const r = await getSuppressionRecord(owner); return r ? { persons: [...r.persons], global: r.global } : null; },
   removedList: async (owner) => { const r = await readRemovedList(owner); return r.state === 'ok' ? [...r.value] : r.state; },
-  isBlocked: async (id) => { const c = (await getContact(id)) as { blocked?: unknown; metadata?: { blocked?: unknown } } | null; return !!(c && (c.blocked || c.metadata?.blocked)); },
-  has: async (id) => (await getContact(id)) !== null && (await getContact(id)) !== undefined,
+  isBlocked: async (id) => { const c = (await heldContact(id)) as { blocked?: unknown; metadata?: { blocked?: unknown } } | null; return !!(c && (c.blocked || c.metadata?.blocked)); },
+  has: async (id) => (await heldContact(id)) !== null && (await heldContact(id)) !== undefined,
   repair: (owner) => repairSuppressionRecord(owner),
   gate: async (owner) => { try { await repairSuppressionOrRefuse(owner); return 'ok'; } catch (e) { return (e as { code?: string }).code ?? (e as Error).name; } },
   relatch: (owner) => relatchBlocksForOwner(owner),

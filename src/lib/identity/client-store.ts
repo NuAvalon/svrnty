@@ -413,7 +413,7 @@ function ownerVerifyChecks(owner: string, contactRows: Array<Record<string, unkn
       opens: async () => ownerRowOpens(store, owner, await read(), key),
     });
   }
-  for (const rec of contactRows.filter((r) => r.enc_version && typeof r.ciphertext === 'string').slice(0, MAX_CONTACT_SAMPLES)) {
+  for (const rec of contactRows.filter((r) => r.enc_version && typeof r.ciphertext === 'string' && openedWithKey(r)).slice(0, MAX_CONTACT_SAMPLES)) {
     sources.push({
       tryable: async () => true,
       opens: async () => {
@@ -3326,19 +3326,17 @@ async function markVerifiedAndHealOwner(fingerprint: string, snap: SessionSnapsh
   await step('vault', () => loadVault(fingerprint));
   await step('shards', () => loadShards(fingerprint));
   await step('contacts', async () => {
-    for (const rec of await txGetByIndex<Record<string, unknown>>('contacts', 'owner', fingerprint)) {
-      if (contactRowForm(rec) !== 'legacy') continue;
-      if (!(await sealLegacyContactRow(rec))) throw new Error('a contact changed while it was being sealed');
-    }
+    if ((await healOwnerBook(fingerprint)) === 'lost') throw new Error('a contact changed while it was being sealed');
   });
   await step('held pieces', () => healHeldShardsForHolder(fingerprint));
   await step('contact manifest', async () => {
     const book = await getAllContacts(fingerprint);
-    if (book.length > 0) await establishOrVerifyContactManifest(fingerprint, book); // as the unlock does: an owner with no contacts has no manifest to keep
+    if (book.length > 0 || (await hasUnprotectedContactRows(fingerprint))) await establishOrVerifyContactManifest(fingerprint, book); // as the unlock does: an owner with no contacts has no manifest to keep
   });
   if (!finished) return { finished, open: true };
   try {
-    const leftLegacy = (await readHeldSet(fingerprint)).some((r) => r.form === 'legacy') || (await heldPieceForms(fingerprint)).includes('legacy');
+    const unusedRows = await hasUnprotectedContactRows(fingerprint); // never sealed, so never left over
+    const leftLegacy = (await readHeldSet(fingerprint)).some((r) => r.form === 'legacy' && !(r.kind === 'contact' && unusedRows)) || (await heldPieceForms(fingerprint)).includes('legacy');
     return { finished: !leftLegacy, open: true };
   } catch {
     return { finished: false, open: true }; // the outcome could not be read: never claimed finished
@@ -4287,6 +4285,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // The manifest is built from a read of the whole book, so it is compared at commit time like an update's: it is read BEFORE the book, and the
   // write goes through only if it is still what was read (and the new id is still absent); otherwise the book is read again (up to the cap).
   const manifestKey = contactManifestSettingKey(ownerFingerprint);
+  await healBeforeWrite(ownerFingerprint);
   try {
     await casRetry(record.id, async () => {
       const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC, the row seal and the commit are all judged by this one snapshot
@@ -4296,11 +4295,23 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
-      const stored = await buildStoredContact(record, snap); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
+      // A row that is not used must not stop the person from being added again: one that sits on their index slot or carries their fingerprint is deleted in this commit.
+      // If it says "blocked" under their name, the new contact starts blocked: that can only tighten, and Unblock is the way out.
+      let stored = await buildStoredContact(record, snap); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
+      const held = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint);
+      const plain = held.filter((r) => !openedWithKey(r));
+      const unused = plain.length > 0 && record.fingerprint && (await bookWasEverSealed(ownerFingerprint, held)) ? plain : [];
+      const cleaned = (v: unknown) => (typeof v === 'string' ? v.replace(/[^0-9a-f]/gi, '').toLowerCase() : '');
+      const named = unused.filter((r) => cleaned(r.fingerprint) === cleaned(record.fingerprint));
+      const gone = unused.filter((r) => named.includes(r) || r.fingerprint === stored.row.fingerprint);
+      if (named.some((r) => r.blocked === true || (r.metadata as { blocked?: unknown } | undefined)?.blocked === true)) {
+        record = { ...record, ...blockPatch(record, true) };
+        stored = await buildStoredContact(record, snap);
+      }
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...stored.expects],
-        [{ store: 'contacts', value: stored.row }, addManifestOp],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...stored.expects],
+        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), { store: 'contacts', value: stored.row }, addManifestOp],
       );
     });
   } catch (e) {
@@ -4448,7 +4459,14 @@ function plainCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<b
 }
 
 const contactCasIO: CasIO<ContactRecord> = {
-  readRaw: (id) => txGet<Record<string, unknown>>('contacts', id),
+  readRaw: async (id) => {
+    const raw = await txGet<Record<string, unknown>>('contacts', id);
+    if (!raw || openedWithKey(raw)) return raw;
+    const owner = String(raw.owner_fingerprint);
+    await healBeforeWrite(owner);
+    const now = await txGet<Record<string, unknown>>('contacts', id);
+    return openedWithKey(now) ? now : (undefined as never);
+  },
   manifestKey: contactManifestSettingKey,
   readManifest: (owner) => txGet<Record<string, unknown>>('settings', contactManifestSettingKey(owner)),
   decrypt: (raw) => decryptContactIfNeeded(raw),
@@ -4565,6 +4583,13 @@ export async function removeContact(id: string): Promise<void> {
   }
   const owner = rec.owner_fingerprint ?? '';
   const manifestKey = contactManifestSettingKey(owner);
+  // An old book is sealed whole first (a manifest beside rows that are still plaintext would make them look planted). When that fails, the Remove still happens: the plaintext row goes, and no manifest is written.
+  if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
+    const old = await txGet<Record<string, unknown>>('contacts', id);
+    if (!old) return;
+    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) return;
+    throw new Error('the contacts of this device could not be sealed just now; nothing was changed');
+  }
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
   await casRetry(id, async () => {
     const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
@@ -4588,7 +4613,7 @@ export async function removeContact(id: string): Promise<void> {
  * the decrypted body carries the real fingerprint, which wins on the merge below.
  */
 async function decryptContactIfNeeded(rec: any): Promise<ContactRecord> {
-  if (rec && rec.enc_version && rec.ciphertext) {
+  if (openedWithKey(rec)) {
     if (!_sessionKey) throw new Error('Session locked — cannot decrypt contact');
     const body = await decryptContactRecord<ContactRecord>(
       _sessionKey,
@@ -4601,9 +4626,74 @@ async function decryptContactIfNeeded(rec: any): Promise<ContactRecord> {
   return rec as ContactRecord;
 }
 
-export async function getContact(id: string): Promise<ContactRecord | null> {
+/**
+ * Does this contact row count as sealed? It has to carry the mark AND a ciphertext. This looks only at the row. The key is tried in decryptContactIfNeeded, which asks the same
+ * question first, so a row is never counted as sealed and then handed back as it stands. The mark alone (enc_version) says nothing: anybody can write it into a plaintext row.
+ * A row with both whose ciphertext does not open throws there.
+ */
+function openedWithKey(r: Record<string, unknown> | null | undefined): boolean {
+  return !!r?.enc_version && !!r.ciphertext;
+}
+/**
+ * Was anything of this owner's book ever sealed? Then every plaintext-shape row in it was put there by something that holds no key: this app has not written one since
+ * contacts are sealed, and the heal seals a whole old book in one commit. Such a row is never used and never sealed. Only a book with no sealed row and no manifest is an old one.
+ */
+async function bookWasEverSealed(owner: string, rows: Array<Record<string, unknown>>): Promise<boolean> {
+  return rows.some(openedWithKey) || !!(await txGet<unknown>('settings', contactManifestSettingKey(owner)));
+}
+/** The rows of one owner that count. */
+async function rowsInUse<T extends Record<string, unknown>>(owner: string, rows: T[]): Promise<T[]> {
+  if (rows.every(openedWithKey)) return rows;
+  return (await bookWasEverSealed(owner, rows)) ? rows.filter(openedWithKey) : rows;
+}
+/**
+ * Seal a whole old book and write its first manifest, in ONE commit, only for an owner this session verifies. 'planted': the book was sealed before, its plaintext rows
+ * stay as they are, unused. 'lost': an old book that could not be sealed now (another writer, or the owner is not verified); nothing was written, every row is as it was.
+ */
+async function healOwnerBook(owner: string): Promise<'nothing' | 'sealed' | 'planted' | 'lost'> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rows = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', owner);
+    const unsealed = rows.filter((r) => !openedWithKey(r));
+    if (unsealed.length === 0) return 'nothing';
+    if (await bookWasEverSealed(owner, rows)) return attempt === 0 ? 'planted' : 'lost'; // it was an old book a moment ago: somebody else wrote in between, so this is not finished
+    // The proof of the unlock, or the same proof asked now: a restore may have written the owner's key row since. One session from the proof to the commit.
+    const snap = _sessionKey ? sealSnapshot() : null;
+    if (!snap || !(_unlockVerifiedOwners.has(owner) || (await sessionVerifiesOwner(owner, rows)))) return 'lost';
+    // Everybody is taken along, a contact without a key too. Only a row without a text id is left out (no contact of this app has one). Any failure below stops the whole heal, so nobody is lost to a passing fault.
+    const plain = unsealed.filter((r) => typeof r.id === 'string');
+    if (plain.length === 0) return 'nothing';
+    const expects = new Map<string, Expect>([[`settings|${contactManifestSettingKey(owner)}`, { store: 'settings', key: contactManifestSettingKey(owner), expected: null } as Expect]]);
+    const ops: TxOp[] = [], entries: ManifestEntry[] = []; let strippedRows = 0, strippedFields = 0;
+    for (const rec of plain) {
+      const { clean, stripped } = stripOwnerMadeState(rec);
+      const built = await buildStoredContactNow(clean as unknown as ContactRecord);
+      expects.set(`contacts|${String(rec.id)}`, { store: 'contacts', key: String(rec.id), expected: rec as StoredRow } as Expect);
+      for (const e of built.expects) expects.set(`${(e as { store: string }).store}|${(e as { key: string }).key}`, e);
+      ops.push({ store: 'contacts', value: built.row }); entries.push(toManifestEntry(clean as unknown as ContactRecord));
+      if (stripped > 0) { strippedRows++; strippedFields += stripped; }
+    }
+    ops.push(await buildContactManifestOp(owner, entries));
+    assertLive(snap);
+    if (await sealedCommit(await openDB(), [...expects.values()], ops)) { _healReport.rowsStripped += strippedRows; _healReport.fieldsStripped += strippedFields; return 'sealed'; }
+  }
+  return 'lost';
+}
+/** Does this device hold contact rows of this owner that are not protected by the passphrase and therefore not used? Asked of the rows as they are now, never of a stored flag. */
+export async function hasUnprotectedContactRows(owner: string): Promise<boolean> {
+  const rows = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', owner);
+  return rows.some((r) => !openedWithKey(r)) && (await bookWasEverSealed(owner, rows));
+}
+/** Before any other write to an old book: sealing one row alone would make the rest of it look planted. */
+async function healBeforeWrite(owner: string): Promise<void> {
+  if ((await healOwnerBook(owner)) === 'lost') throw new Error('the contacts of this device could not be sealed just now; nothing was changed');
+}
+
+/** One contact of this owner's book, by its id: the same answer as the list (getAllContacts). A row that carries another owner is nobody here, so a caller always says whose book it means. */
+export async function getContact(id: string, ownerFingerprint: string): Promise<ContactRecord | null> {
   const rec = await txGet<any>('contacts', id);
-  return rec ? decryptContactIfNeeded(rec) : null;
+  if (!rec || rec.owner_fingerprint !== ownerFingerprint) return null;
+  if (!openedWithKey(rec) && (await bookWasEverSealed(rec.owner_fingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', rec.owner_fingerprint)))) return null;
+  return decryptContactIfNeeded(rec);
 }
 
 export async function getContactByFingerprint(ownerFingerprint: string, fingerprint: string): Promise<ContactRecord | null> {
@@ -4616,7 +4706,7 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
     const ik = _contactKeys ? await indexKeyFor(ownerFingerprint) : null;
     const idx = ik ? await blindFingerprint(ik.key, fingerprint) : null;
     if (_lookupBetween) await _lookupBetween(attempt);
-    const recs = await txGetByIndex<any>('contacts', 'owner', ownerFingerprint);
+    const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<any>('contacts', 'owner', ownerFingerprint));
     if (ik && !(await indexMarkerUnchanged(ownerFingerprint, ik.marker))) continue;
     const found = recs.find(c => (idx !== null && c.fingerprint === idx) || c.fingerprint === fingerprint);
     return found ? decryptContactIfNeeded(found) : null;
@@ -4625,7 +4715,7 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
 }
 
 export async function getAllContacts(ownerFingerprint: string): Promise<ContactRecord[]> {
-  const recs = await txGetByIndex<any>('contacts', 'owner', ownerFingerprint);
+  const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<any>('contacts', 'owner', ownerFingerprint));
   return Promise.all(recs.map(decryptContactIfNeeded));
 }
 
@@ -4658,19 +4748,6 @@ export async function getContactBookIntegrity(ownerFingerprint: string): Promise
 let _healReport = { rowsStripped: 0, fieldsStripped: 0 };
 /** What the last unlock heal dropped from plaintext-shape rows before sealing them (counted, not shown on any screen). */
 export function getUnlockHealReport(): { rowsStripped: number; fieldsStripped: number } { return { ..._healReport }; }
-
-/**
- * Seal ONE plaintext contact row in place: the unlock heal and the legacy-device step share it. true = sealed; false = the row (or the owner's index marker) changed
- * meanwhile and nothing was written. A plaintext-shape row may have been written by anything that holds no key; whatever it says about the owner's own marks is dropped
- * BEFORE it is sealed, so sealing never makes an unproven stamp, grant, mutual or distress look like the owner's. Counted, not shown.
- */
-async function sealLegacyContactRow(rec: Record<string, unknown>): Promise<boolean> {
-  const { clean, stripped } = stripOwnerMadeState(rec);
-  if (stripped > 0) { _healReport.rowsStripped++; _healReport.fieldsStripped += stripped; }
-  // S15: compared like every other write: the plaintext row must be unchanged and the owner's marker as read.
-  const sealedRow = await buildStoredContactNow(clean as unknown as ContactRecord);
-  return sealedCommit(await openDB(), [{ store: 'contacts', key: String(rec.id), expected: rec as StoredRow }, ...sealedRow.expects], [{ store: 'contacts', value: sealedRow.row }]);
-}
 
 /**
  * ONE owner's book manifest, over the given (decrypted) book: establish it when the owner has none (first run, after an upgrade, or after the legacy-device step removed a
@@ -4711,41 +4788,18 @@ async function migrateAndVerifyContactsOnUnlock(): Promise<void> {
   }
   if (stored.length === 0) return; // fresh identity / empty book
 
-  // 1. Migrate plaintext-at-rest contacts (no enc_version) → encrypted envelope, in place.
-  for (const rec of stored) {
-    if (rec && rec.enc_version) continue; // already encrypted — idempotent skip
-    if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint))) continue;
+  // 1. An old book is sealed whole, with its first manifest, in one commit. A plaintext row in a book that was sealed before is left where it is and never used.
+  // 2. Then each verified owner's manifest is established or verified over the rows in use. One owner per try: a throw for one does not skip the others.
+  for (const owner of new Set(stored.map((r) => String(r?.owner_fingerprint)))) {
+    if (!_unlockVerifiedOwners.has(owner)) continue;
     try {
-      if (!(await sealLegacyContactRow(rec))) {
-        console.warn('[enc-b] contact migration: a record changed while it was sealed (retries next unlock)');
-      }
+      const healed = await healOwnerBook(owner);
+      if (healed === 'lost') { console.warn('[enc-b] contact migration: the book changed while it was sealed (retries next unlock)'); continue; }
+      const book = await getAllContacts(owner);
+      if (book.length > 0 || healed === 'planted') await establishOrVerifyContactManifest(owner, book);
     } catch (e) {
-      console.warn('[enc-b] contact migration skipped a record (retries next unlock)', e);
+      console.warn('[enc-b] contact heal or manifest skipped for one owner this unlock', (e as { name?: unknown })?.name);
     }
-  }
-
-  // 2. Establish (first run / post-upgrade) or verify the per-owner book manifest over the healed book.
-  try {
-    const healed = await txGetAll<Record<string, unknown>>('contacts');
-    const byOwner = new Map<string, ContactRecord[]>();
-    for (const rec of healed) {
-      if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint))) continue;
-      const c = await decryptContactIfNeeded(rec);
-      const list = byOwner.get(c.owner_fingerprint) ?? [];
-      list.push(c);
-      byOwner.set(c.owner_fingerprint, list);
-    }
-    for (const [owner, contacts] of byOwner) {
-      // No baseline yet (existing user upgrading, or first contact) → establish over current book; else verify.
-      // One owner per try: a throw for one owner does not skip the others; that owner is tried again at the next unlock.
-      try {
-        await establishOrVerifyContactManifest(owner, contacts);
-      } catch (e) {
-        console.warn('[enc-b] contact manifest establish/verify skipped for one owner this unlock', (e as { name?: unknown })?.name);
-      }
-    }
-  } catch (e) {
-    console.warn('[enc-b] contact manifest establish/verify skipped this unlock', e);
   }
 }
 
@@ -4779,7 +4833,7 @@ async function migratePerContactPrivacyOnUnlock(): Promise<void> {
   let stored: Array<Record<string, unknown>>;
   try { stored = await txGetAll<Record<string, unknown>>('contacts'); } catch { return; }
   for (const rec of stored) {
-    if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint))) continue;
+    if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint)) || !openedWithKey(rec)) continue; // still plaintext after the heal: unused, or waiting for the next unlock
     try {
       const c = await decryptContactIfNeeded(rec);
       // ★★ edgeTrusted (shared reveal derivation): explicit c.trusted===false WINS over trust_level (?? semantics).
@@ -4822,7 +4876,7 @@ async function purgeAffirmWireMutualTaintOnUnlock(): Promise<void> {
   try { stored = await txGetAll<Record<string, unknown>>('contacts'); } catch { return; }
   let scrubbed = 0;
   for (const rec of stored) {
-    if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint))) continue;
+    if (!_unlockVerifiedOwners.has(String(rec?.owner_fingerprint)) || !openedWithKey(rec)) continue; // still plaintext after the heal: unused, or waiting for the next unlock
     try {
       const c = await decryptContactIfNeeded(rec);
       const res = scrubAffirmWireMutual(c.mutual);
