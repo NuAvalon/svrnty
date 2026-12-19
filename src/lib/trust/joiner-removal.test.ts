@@ -328,3 +328,53 @@ test('D12 FINGERPRINT FORM end to end: a person admitted through the REAL Gate p
   assert.equal((await rawIssued()).toLowerCase().includes(bob.fingerprint.toLowerCase()), false, 'the persisted row does not name them, in any letter case');
   assert.equal(await consumedOf('FoRMax'), 1, 'and their place stays used as a number');
 });
+
+/** A genuine reply from `who` whose claimed id is written as `claimed` (any spelling the key check accepts: capitals, separators, a 16+ hex prefix). */
+async function replyFromAs(who: HybridRecipient, code: string, claimed: string): Promise<string> {
+  const signed = await buildJoinerResponse(
+    { joinerFp: claimed, joinerEpoch: 0, joinerPubKeyArmored: who.publicKeyArmored, joinerName: 'Joiner', giverFp: alice.fingerprint, inviteNonce: code, ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: who.pqKemPublicKey, joinerPqSigPublicKey: who.pqSigPublicKey },
+    who.privateKeyArmored,
+    who.passphrase,
+  );
+  return encryptJoinerResponseClassicalFixture(signed, alice.publicKeyArmored);
+}
+const spellingsOf = (fp: string): string[] => [fp.toUpperCase(), (fp.match(/.{1,2}/g) || []).join(':'), fp.slice(0, 20), fp];
+for (const path of ['decline', 'remove', 'block'] as const) {
+  test(`D13 (${path}) ONE PERSON, FOUR SPELLINGS of their id on a link with places free: the first reply is one new joiner, the other three are redeliveries (no second arrival, no second place), the row holds ONE id (the one derived from the keys), and a ${path} leaves nothing of them in any spelling`, async () => {
+    await fresh();
+    await recordIssuedGrowCode(alice.fingerprint, 'SPLaxx', 5, 'remote');
+    const spellings = spellingsOf(bob.fingerprint);
+    const first = await pollReply(await replyFromAs(bob, 'SPLaxx', spellings[0]));
+    assert.deepEqual(first, { result: 'new-joiner', arrival: true }, 'control: the first reply (in capitals) is a new joiner');
+    const accepted = (await loadIssuedCodeMap())[alice.fingerprint]?.['SPLaxx']?.accepted;
+    assert.deepEqual(accepted, [bob.fingerprint], 'the row holds the id derived from the keys, not the capitals the sender typed');
+    for (const s of spellings.slice(1)) {
+      assert.deepEqual(await pollReply(await replyFromAs(bob, 'SPLaxx', s)), { result: 'duplicate', arrival: false }, `the same person written as "${s.slice(0, 24)}" is a redelivery`);
+    }
+    assert.deepEqual((await loadIssuedCodeMap())[alice.fingerprint]?.['SPLaxx']?.accepted, [bob.fingerprint], 'still one id on the row: no second spelling, no second place');
+    if (path === 'decline') {
+      await dismissGateArrival(alice.fingerprint, bob.fingerprint);
+    } else {
+      const arrival = await getGateArrival(alice.fingerprint, bob.fingerprint);
+      assert.ok(arrival, 'control: the arrival exists');
+      const contact = await admitGateArrival(alice.fingerprint, arrival!);
+      if (path === 'remove') await removeContactWithLatch(alice.fingerprint, contact.id, bob.fingerprint);
+      else await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
+    }
+    const raw = (await rawIssued()).toLowerCase();
+    for (const s of spellings) assert.equal(raw.includes(s.toLowerCase()), false, `after the ${path}, the stored row does not carry "${s.slice(0, 24)}" in any letter case`);
+    assert.equal(await consumedOf('SPLaxx'), 1, 'and the one place stays used as a number');
+  });
+}
+
+test('D14 the order does not matter, and a FULL link does not turn a redelivery into a "used up" reply: the plain id first, then the same person in capitals, on a link with places free and on a cap-1 link', async () => {
+  for (const cap of [5, 1]) {
+    await fresh();
+    const code = `ORD${cap}xx`;
+    await recordIssuedGrowCode(alice.fingerprint, code, cap, 'remote');
+    assert.deepEqual(await pollReply(await replyFromAs(bob, code, bob.fingerprint)), { result: 'new-joiner', arrival: true }, `control (cap ${cap}): the plain id is a new joiner`);
+    const again = await pollReply(await replyFromAs(bob, code, bob.fingerprint.toUpperCase()));
+    assert.deepEqual(again, { result: 'duplicate', arrival: false }, `cap ${cap}: the same person in capitals is a redelivery, never a second place and never counted as a reply to a full link`);
+    assert.deepEqual((await loadIssuedCodeMap())[alice.fingerprint]?.[code]?.accepted, [bob.fingerprint], `cap ${cap}: one id on the row`);
+  }
+});

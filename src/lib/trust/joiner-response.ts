@@ -65,7 +65,7 @@ import {
 } from '../format/envelope';
 import { signWithEnvelope, verifyWithEnvelope, type EnvelopeSignature } from '../crypto/sign-envelope';
 import { canonicalAuthorityPin } from '../identity/authority-pin';
-import { fingerprintMatchesKey, KEM_PUB_LEN } from '../identity/fingerprint';
+import { derivedIdIfKeyMatches, KEM_PUB_LEN } from '../identity/fingerprint';
 import { base64ToUint8 } from '../crypto/pq';
 import {
   sealLivingBookHybrid,
@@ -503,8 +503,8 @@ export async function verifyJoinerResponse(
   // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent (used up, or past its window) goes through steps 5 and 6 like any other. It is classed 'spent' (naming only the code) ONLY
   // once both pass: a reply nobody signed must not raise the count on a link or set off a notice. A reply that fails them is dropped like one for a code that was never issued (null).
   if (gate !== true && gate !== 'already-accepted' && gate !== 'spent') return null;
-  const replayed = gate === 'already-accepted';
-  const spent = gate === 'spent';
+  let replayed = gate === 'already-accepted';
+  let spent = gate === 'spent';
   // From here the reply OPENED, is addressed to us, is joiner-shaped and names a code the oracle did not refuse: a failure below is CLASSED (it names only the code, never a person: nothing about the claimed joiner is authenticated yet). Only a spent link has no class for a failure: junk there is null.
   const failed = (): JoinerReplay | null => (spent ? null : replayed ? { replay: 'forged', inviteNonce: envelope.invite_nonce } : { replay: 'failed-check', inviteNonce: envelope.invite_nonce });
 
@@ -513,10 +513,12 @@ export async function verifyJoinerResponse(
   //    a classical (40-hex OpenPGP) joiner omits them → fingerprintMatchesKey falls back to the PGP path.
   //    Runs BEFORE the signature (step 6): the PQ pubkeys are SELF-PROTECTED by this fp-match (they must
   //    hash to the claimed fp), so signing them is optional and swapping them fails the canonical recompute.
-  if (!(await fingerprintMatchesKey(envelope.joiner_fingerprint, envelope.joiner_public_key, {
+  //    The claim may be any spelling the fp-match accepts (capitals, separators, a 16+ hex prefix). The person is named by the id derived from the keys, never by the string the sender typed.
+  const derivedId = await derivedIdIfKeyMatches(envelope.joiner_fingerprint, envelope.joiner_public_key, {
     kem_public_key: envelope.joiner_pq_kem_public_key,
     sig_public_key: envelope.joiner_pq_sig_public_key,
-  }))) return failed();
+  });
+  if (derivedId === null) return failed();
 
   // 6) Suite floor + signature (TOFU: verified against the key IN the envelope). requirePq rejects a
   //    classical-only response; otherwise classical-only is accepted (transition-era v1 joiners).
@@ -560,11 +562,22 @@ export async function verifyJoinerResponse(
   if (!ok) return failed();
 
   // Authenticated (steps 5 and 6 passed). On 'spent' the reply is genuine and the link has no room or has expired: counted on the link, nobody is brought to the Gate. On 'already-accepted' this is a genuine REDELIVERY: say so, and hand back nothing to accept again.
+  // The oracle was asked with the claimed spelling. Ask it again with the derived id (only when the two differ): the same person under another spelling is a redelivery, not a second place and not a reply to a full link.
+  if (derivedId !== envelope.joiner_fingerprint) {
+    try {
+      if (acceptNonce(envelope.invite_nonce, derivedId) === 'already-accepted') {
+        replayed = true;
+        spent = false;
+      }
+    } catch {
+      return null; // a throwing oracle is treated as reject (fail-closed)
+    }
+  }
   if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };
-  if (replayed) return { replay: 'duplicate', fingerprint: envelope.joiner_fingerprint, inviteNonce: envelope.invite_nonce };
+  if (replayed) return { replay: 'duplicate', fingerprint: derivedId, inviteNonce: envelope.invite_nonce };
   const authorityPin = canonicalAuthorityPin(envelope.joiner_next_authority_commitment);
   return {
-    fingerprint: envelope.joiner_fingerprint,
+    fingerprint: derivedId,
     epoch: envelope.joiner_epoch,
     publicKeyArmored: envelope.joiner_public_key,
     ...(pqSigningPublicKey ? { pqSigningPublicKey } : {}),
