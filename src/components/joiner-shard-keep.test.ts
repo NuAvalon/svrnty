@@ -66,9 +66,11 @@ test('N3/N4 after a TYPED passphrase, a holder refusal says which: another ident
   assert.doesNotMatch(submit, /loadKey\(/, 'not the peer check: loadKey(open identity) would turn another identity\'s passphrase into the wrong line');
 });
 
-test('N5 before Accept: the heading with the name, as today', () => {
+test('N5 before Accept: the heading and the two lines come from the keeper copy (row 403), and nothing the link claims is typed into the screen', () => {
   const view = between(jc, ") : shardState !== 'accepted' ? (", "{shardState === 'accepting' ? 'Accepting…' : 'Accept the piece'}");
-  assert.ok(view.includes('<h2 style={headingStyle}>{shardFrom} tore off a piece</h2>'));
+  assert.ok(view.includes('<h2 style={headingStyle}>{shardIntro.heading}</h2>'));
+  assert.ok(view.includes('<p style={subStyle}>{shardIntro.from}</p>') && view.includes('<p style={subStyle}>{shardIntro.body}</p>'));
+  assert.doesNotMatch(view, /tore off|entrusted|someone they trust|never saw/i);
 });
 
 test('W1 the cannot-check sentence replaces BOTH false lines on the empty device: the unlock-error slot shows it, and "isn\'t kept yet" is not rendered while it shows; a new submit resets it', () => {

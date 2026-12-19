@@ -175,7 +175,7 @@ test('P3 a device whose only sealed record is an owner-bound recovery kit: a wro
   await page.screenshot({ path: info.outputPath('p3-kit-only-wrong.png') });
   await page.getByPlaceholder('Your passphrase').fill(PASS);
   await page.getByRole('button', { name: /Unlock/ }).click();
-  await expect(page.getByText(/You are now holding a piece/)).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByText(/You've kept the recovery piece from this link/)).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText(CANNOT_CHECK)).toHaveCount(0);
   expect((await rows(page, 'vaults'))[0], 'the kit row is read, never rewritten').toEqual(kit);
 });
