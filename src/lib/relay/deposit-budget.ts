@@ -6,7 +6,8 @@
 // (default settings) the whole budget is one full-size message, and one network can use that up. Several networks acting together can always use it up,
 // and honest deposits are refused for as long as that lasts; the point is that the outage ends when the attack ends, instead of outlasting it by the
 // whole retention.
-// Charged only for bytes actually accepted. Per process, like the limiter. Networks are kept for one window, in memory, and never logged.
+// Charged only for bytes actually accepted. Per process, like the limiter. Networks are kept in memory until the window is over
+// and the next clean-up has run (forget-expired.ts), and never logged.
 //
 // Default: room left before the disk watermark, divided by the windows in one retention, so a flood lasting the whole retention can't reach the
 // watermark on this disk, large or small. Clamped: the ceiling bounds a big disk's exposure, the floor keeps a nearly full one able to take a little mail.
@@ -78,6 +79,12 @@ export function chargeDepositBudget(bytes: number, ip: string, now: number): voi
   const network = networkKeyOf(ip);
   s.used += bytes;
   s.byNetwork.set(network, (s.byNetwork.get(network) ?? 0) + bytes);
+}
+
+/** Drop the window with its networks once it's over (forget-expired.ts, once a minute). The next deposit starts a new one, as it would anyway. */
+export function forgetExpiredDeposits(now: number): void {
+  const s = globalThis.__depositBudget;
+  if (s && now >= s.windowStart + mailboxConfig().rateLimitWindowMs) globalThis.__depositBudget = undefined;
 }
 
 /** Test seam. */
