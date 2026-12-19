@@ -3,8 +3,8 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { blockLatchPortsFor, recordRemovedContact, removeContact } from '@/lib/identity/client-store';
-import { applyBlockSuppression } from '@/lib/trust/block-suppression';
+import { blockLatchPortsFor, recordRemovedContact, releaseAcceptedJoiner, removeContact } from '@/lib/identity/client-store';
+import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
 import { blockWithLatch, removeWithLatch, unblockKeepingLatch, type RemoveLatchResult } from '@/lib/trust/block-latch';
 
 export { BlockUnfinishedError } from '@/lib/trust/block-latch';
@@ -15,7 +15,8 @@ export function removeContactWithLatch(ownerFingerprint: string, contactId: stri
     durableId: durableId ?? '',
     ...blockLatchPortsFor(ownerFingerprint),
     recordRemoved: (id) => recordRemovedContact(ownerFingerprint, id),
-    removeContactRecord: () => removeContact(contactId),
+    // The person also leaves every issued-code row in the SAME commit as the delete: nothing the user removed outlives the removal. A keyless contact has no fingerprint to release.
+    removeContactRecord: () => removeContact(contactId, { releaseJoinerFp: durableId ?? undefined }),
   });
 }
 
@@ -29,7 +30,19 @@ export async function setContactBlocked(
   blocked: boolean,
   writeBlockFlag: () => Promise<void>,
 ): Promise<{ finished: boolean }> {
-  const applySuppression = () => applyBlockSuppression(ownerFingerprint, durableId, blocked);
+  const applySuppression = async (): Promise<BlockSuppressionResult> => {
+    const r = await applyBlockSuppression(ownerFingerprint, durableId, blocked);
+    // Block also takes the person off every issued-code row, idempotently. blockWithLatch needs this step to NEVER throw and to say whether it finished: a release that fails is 'unfinished' (the
+    // screen already shows that and the user retries, the release being safe to repeat), never a thrown error and never silently skipped.
+    if (blocked && durableId) {
+      try {
+        await releaseAcceptedJoiner(ownerFingerprint, durableId);
+      } catch {
+        return { wrote: r.wrote, outcome: 'skipped-error' };
+      }
+    }
+    return r;
+  };
   if (!blocked) {
     await unblockKeepingLatch({ writeBlockFlag, applySuppression });
     return { finished: true };

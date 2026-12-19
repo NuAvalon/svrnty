@@ -57,6 +57,7 @@
 // obtain a PendingJoiner except through the full check, and `acceptNonce` is a REQUIRED argument, so
 // the solicited-gate cannot be skipped by an eager caller.
 
+import { isMintedInviteCode } from '@/lib/invite/minted-code';
 import {
   DOMAIN_JOINER_RESPONSE,
   joinerResponseSigningInput,
@@ -64,7 +65,7 @@ import {
 } from '../format/envelope';
 import { signWithEnvelope, verifyWithEnvelope, type EnvelopeSignature } from '../crypto/sign-envelope';
 import { canonicalAuthorityPin } from '../identity/authority-pin';
-import { fingerprintMatchesKey, KEM_PUB_LEN } from '../identity/fingerprint';
+import { derivedIdIfKeyMatches, KEM_PUB_LEN } from '../identity/fingerprint';
 import { base64ToUint8 } from '../crypto/pq';
 import {
   sealLivingBookHybrid,
@@ -332,7 +333,7 @@ function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
   if (!isNonEmptyString(e.joiner_public_key)) return false;
   if (typeof e.joiner_display_name !== 'string') return false;
   if (!isNonEmptyString(e.giver_fingerprint)) return false;
-  if (!isNonEmptyString(e.invite_nonce)) return false;
+  if (!isNonEmptyString(e.invite_nonce) || !isMintedInviteCode(e.invite_nonce)) return false; // not the shape of a code the relay mints: not a code (never reaches an issued-code lookup)
   if (typeof e.ts !== 'string') return false;
   // Optional PQ key: if present it must be a non-empty string (never null — canonical would reject it).
   if (e.joiner_pq_sig_public_key !== undefined && !isNonEmptyString(e.joiner_pq_sig_public_key)) return false;
@@ -429,6 +430,22 @@ async function decryptJoinerBlob(
   }
 }
 
+/** The giver's solicited-gate oracle, FOUR answers. true = an outstanding code with room and this claimed joiner not yet accepted on it; 'already-accepted' = this claimed joiner was accepted on this code before (asked FIRST by the shipped oracle, independent of expiry and cap); 'spent' = the code EXISTS on this device but is used up (accepted + released places at its cap) or past its window, and this claimed joiner is not on it; false = UNKNOWN (no such code here: the generic path, unchanged). */
+export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'already-accepted' | 'spent';
+
+/**
+ * A reply that was not a new, accepted joiner but is not nothing either. `duplicate`: AUTHENTICATED (fingerprint-to-key binding and signature passed) redelivery of a reply already accepted: names the joiner. `forged`: it claimed an
+ * already-accepted pair but failed step 5 or 6. `failed-check`: the code was outstanding but step 5 or 6 failed. The last two name ONLY the code: nothing about the claimed joiner was authenticated.
+ */
+export type JoinerReplay =
+  | { replay: 'duplicate'; fingerprint: string; inviteNonce: string }
+  | { replay: 'forged'; inviteNonce: string }
+  | { replay: 'failed-check'; inviteNonce: string }
+  | { replay: 'spent'; inviteNonce: string };
+
+/** True for a NEW verified joiner (a PendingJoiner), false for a replay class or null. */
+export const isPendingJoiner = (r: PendingJoiner | JoinerReplay | null | undefined): r is PendingJoiner => !!r && !('replay' in r);
+
 /**
  * CONSUME side: verify an inbound joiner-response and return the KNOWN joiner — or null (silent drop).
  * THIS IS THE ONLY WAY to obtain a {@link PendingJoiner}; every gate must pass. Order is cheap→crypto
@@ -457,9 +474,9 @@ async function decryptJoinerBlob(
 export async function verifyJoinerResponse(
   blob: string,
   giver: { fingerprint: string; privateKeyArmored: string; passphrase: string; hybrid?: HybridSecretsSource; cycle?: UnlockCycle; onOpenLeg?: (leg: 'hybrid' | 'classical') => void },
-  acceptNonce: (nonce: string, joinerFp: string) => boolean,
+  acceptNonce: JoinerOracle,
   opts: { requirePq?: boolean } = {},
-): Promise<PendingJoiner | null> {
+): Promise<PendingJoiner | JoinerReplay | null> {
   const opened = await decryptJoinerBlob(blob, giver.privateKeyArmored, giver.passphrase, giver.hybrid, giver.cycle, giver.onOpenLeg);
   if (!opened) return null;
   const { envelope, signature } = opened.signed;
@@ -475,38 +492,48 @@ export async function verifyJoinerResponse(
 
   // 4) Solicited-gate — the invite_nonce must be one of our outstanding codes AND this (claimed) joiner
   //    must not already be accepted on it (multi-use per code, once per joiner). Cheap pre-filter.
-  let nonceOk = false;
+  //    The oracle is THREE-way: true (outstanding, under cap, not accepted yet), 'already-accepted' (this claimed joiner was accepted on this code before: a redelivery, or a forgery of one) or false
+  //    (spent, expired, never issued, or anything else). Only 'already-accepted', 'spent' and true go on; the verdict on 'already-accepted' and on 'spent' is made AFTER steps 5 and 6, never from this unauthenticated claim.
+  let gate: boolean | 'already-accepted' | 'spent' = false;
   try {
-    nonceOk = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint) === true;
+    gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
   } catch {
     return null; // a throwing oracle is treated as reject (fail-closed)
   }
-  if (!nonceOk) return null;
+  // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent (used up, or past its window) goes through steps 5 and 6 like any other. It is classed 'spent' (naming only the code) ONLY
+  // once both pass: a reply nobody signed must not raise the count on a link or set off a notice. A reply that fails them is dropped like one for a code that was never issued (null).
+  if (gate !== true && gate !== 'already-accepted' && gate !== 'spent') return null;
+  let replayed = gate === 'already-accepted';
+  let spent = gate === 'spent';
+  // From here the reply OPENED, is addressed to us, is joiner-shaped and names a code the oracle did not refuse: a failure below is CLASSED (it names only the code, never a person: nothing about the claimed joiner is authenticated yet). Only a spent link has no class for a failure: junk there is null.
+  const failed = (): JoinerReplay | null => (spent ? null : replayed ? { replay: 'forged', inviteNonce: envelope.invite_nonce } : { replay: 'failed-check', inviteNonce: envelope.invite_nonce });
 
   // 5) Invariant-1 — the self-asserted fingerprint must actually hash to the presented key. §5: thread
   //    the joiner's PQ pubkeys so a 64-hex CANONICAL id recomputes SHA256(sign‖enc‖kem‖sig) and matches;
   //    a classical (40-hex OpenPGP) joiner omits them → fingerprintMatchesKey falls back to the PGP path.
   //    Runs BEFORE the signature (step 6): the PQ pubkeys are SELF-PROTECTED by this fp-match (they must
   //    hash to the claimed fp), so signing them is optional and swapping them fails the canonical recompute.
-  if (!(await fingerprintMatchesKey(envelope.joiner_fingerprint, envelope.joiner_public_key, {
+  //    The claim may be any spelling the fp-match accepts (capitals, separators, a 16+ hex prefix). The person is named by the id derived from the keys, never by the string the sender typed.
+  const derivedId = await derivedIdIfKeyMatches(envelope.joiner_fingerprint, envelope.joiner_public_key, {
     kem_public_key: envelope.joiner_pq_kem_public_key,
     sig_public_key: envelope.joiner_pq_sig_public_key,
-  }))) return null;
+  });
+  if (derivedId === null) return failed();
 
   // 6) Suite floor + signature (TOFU: verified against the key IN the envelope). requirePq rejects a
   //    classical-only response; otherwise classical-only is accepted (transition-era v1 joiners).
-  if (opts.requirePq && !signature.pq_signature) return null;
+  if (opts.requirePq && !signature.pq_signature) return failed();
 
   let pqSigningPublicKey: Uint8Array | undefined;
   if (envelope.joiner_pq_sig_public_key !== undefined) {
     try {
       pqSigningPublicKey = base64ToUint8(envelope.joiner_pq_sig_public_key);
     } catch {
-      return null; // malformed PQ key → cannot verify → drop
+      return failed(); // malformed PQ key → cannot verify → drop
     }
   }
   // A hybrid signature with NO PQ key in the envelope cannot be verified — fail closed.
-  if (signature.pq_signature && !pqSigningPublicKey) return null;
+  if (signature.pq_signature && !pqSigningPublicKey) return failed();
 
   // §5: surface the KEM pubkey too. It's bound into the canonical fingerprint (step 5's
   // fingerprintMatchesKey required it) and the GIVER's Gate-admit re-checks the SAME canonical binding
@@ -516,7 +543,7 @@ export async function verifyJoinerResponse(
     try {
       pqKemPublicKey = base64ToUint8(envelope.joiner_pq_kem_public_key);
     } catch {
-      return null; // malformed KEM → drop (defensive; step 5 already length-gated it)
+      return failed(); // malformed KEM → drop (defensive; step 5 already length-gated it)
     }
   }
 
@@ -530,13 +557,27 @@ export async function verifyJoinerResponse(
       pqSigningPublicKey,
     );
   } catch {
-    return null;
+    return failed();
   }
-  if (!ok) return null;
+  if (!ok) return failed();
 
+  // Authenticated (steps 5 and 6 passed). On 'spent' the reply is genuine and the link has no room or has expired: counted on the link, nobody is brought to the Gate. On 'already-accepted' this is a genuine REDELIVERY: say so, and hand back nothing to accept again.
+  // The oracle was asked with the claimed spelling. Ask it again with the derived id (only when the two differ): the same person under another spelling is a redelivery, not a second place and not a reply to a full link.
+  if (derivedId !== envelope.joiner_fingerprint) {
+    try {
+      if (acceptNonce(envelope.invite_nonce, derivedId) === 'already-accepted') {
+        replayed = true;
+        spent = false;
+      }
+    } catch {
+      return null; // a throwing oracle is treated as reject (fail-closed)
+    }
+  }
+  if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };
+  if (replayed) return { replay: 'duplicate', fingerprint: derivedId, inviteNonce: envelope.invite_nonce };
   const authorityPin = canonicalAuthorityPin(envelope.joiner_next_authority_commitment);
   return {
-    fingerprint: envelope.joiner_fingerprint,
+    fingerprint: derivedId,
     epoch: envelope.joiner_epoch,
     publicKeyArmored: envelope.joiner_public_key,
     ...(pqSigningPublicKey ? { pqSigningPublicKey } : {}),

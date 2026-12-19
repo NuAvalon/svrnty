@@ -16,7 +16,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from 'react';
-import { getAllContacts, isSessionUnlocked } from '@/lib/identity/client-store';
+import { dismissJoinerNotices, getAllContacts, isSessionUnlocked, readJoinerNotices, type JoinerNoticeSeen } from '@/lib/identity/client-store';
 import { normalizeFingerprintHex } from '@/lib/identity/fingerprint';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import {
@@ -40,6 +40,9 @@ import { peerIsAgent } from './ratchet-rows-view';
 import { getPollRefusedReport, subscribePollRefused, type PollRefusedReport } from '@/lib/notes/poll-status-events';
 import { pollRefusedNotice } from './poll-refused-notice';
 import { cantOpenNotices } from './cant-open-notice';
+import { composeJoinerReplyNotices, formatNoticeDay } from './joiner-reply-notice';
+import { notesStoreOwner } from '@/lib/messaging/store';
+import { readIfStillOwner } from './read-if-still-owner';
 import { getCantOpenSDismissedAt, listDeadLetters, setCantOpenSDismissedAt } from '@/lib/messaging/dead-letter-store';
 import type { DeadLetterRow } from '@/lib/sync/dead-letter';
 import { toNoteableContacts, type ContactRow } from './notes-contacts';
@@ -163,6 +166,18 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   // #731: messages that reached this device but couldn't be opened (local metadata-only rows), and when the S line was last dismissed.
   const [deadRows, setDeadRows] = useState<DeadLetterRow[]>([]);
   const [sDismissedAt, setSDismissedAt] = useState<string | null>(null);
+  // The failed-check notice about the owner's links (composed lines; the state lives on the issued-code row, so a dismissal survives a restart).
+  const ownerFp = identity?.identity?.fingerprint ?? '';
+  const [joinerNotice, setJoinerNotice] = useState<string[]>([]);
+  const joinerSeenRef = useRef<JoinerNoticeSeen | null>(null); // what the last read put on screen, for Dismiss; never opened here
+  // The identity on screen. A read started for another one is dropped when it lands, and nothing of the old identity stays on screen while the new one's first read is out (a layout effect: it runs before the next paint).
+  const ownerNowRef = useRef(ownerFp);
+  useLayoutEffect(() => {
+    ownerNowRef.current = ownerFp;
+    setJoinerNotice([]);
+    setDeadRows([]);
+    joinerSeenRef.current = null;
+  }, [ownerFp]);
   const [sender, setSender] = useState<OwnerNoteSender | null>(null);
   const [senderProblem, setSenderProblem] = useState<{ send: string; notice: string } | null>(null); // why the keys didn't load (refused, or the session is locked); Send and the notice say it instead of "missing keys"
   const [failedIds, setFailedIds] = useState<Record<string, true>>({});
@@ -253,29 +268,67 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     void loadThreads();
   }, [storeReady, loadThreads]);
 
+  // A read that lands after the identity switched or the store locked is dropped (readIfStillOwner): the inbox stays mounted across a switch, and nothing of the old identity may reach this screen.
   const loadDeadLetters = useCallback(async () => {
-    if (!isNotesStoreUnlocked()) return;
     try {
-      const [list, dismissed] = await Promise.all([listDeadLetters(), getCantOpenSDismissedAt()]);
-      setDeadRows(list);
-      setSDismissedAt(dismissed);
+      const got = await readIfStillOwner(ownerFp, async () => Promise.all([listDeadLetters(), getCantOpenSDismissedAt()]), notesStoreOwner);
+      if (ownerNowRef.current !== ownerFp) return; // the identity on screen changed while this read was out: it is nobody's now
+      if (got === null) {
+        setDeadRows([]); // locked, switched or no owner: nothing, and nothing left over from before
+        return;
+      }
+      setDeadRows(got[0]);
+      setSDismissedAt(got[1]);
     } catch {
-      setDeadRows([]); // locked mid-read: show nothing rather than a stale count
+      if (ownerNowRef.current === ownerFp) setDeadRows([]); // locked mid-read: show nothing rather than a stale count
     }
-  }, []);
+  }, [ownerFp]);
+
+  const loadJoinerNotice = useCallback(async () => {
+    try {
+      const got = await readIfStillOwner(ownerFp, () => readJoinerNotices(ownerFp), notesStoreOwner);
+      if (ownerNowRef.current !== ownerFp) return; // the identity on screen changed while this read was out: it is nobody's now
+      joinerSeenRef.current = got ? got.seen : null; // what Dismiss will cover: exactly what this read puts on screen
+      setJoinerNotice(got ? composeJoinerReplyNotices(got.pending, got.expired, formatNoticeDay, Date.now(), got.expiredSpent) : []);
+    } catch {
+      if (ownerNowRef.current !== ownerFp) return;
+      joinerSeenRef.current = null;
+      setJoinerNotice([]); // an unreadable store shows nothing rather than a stale line
+    }
+  }, [ownerFp]);
 
   useEffect(() => {
     if (!storeReady) return;
     void loadDeadLetters();
-    const id = window.setInterval(() => void loadDeadLetters(), DEAD_LETTER_REREAD_MS);
-    const unsub = subscribeNoteArrivals(() => void loadDeadLetters());
+    void loadJoinerNotice();
+    const id = window.setInterval(() => {
+      void loadDeadLetters();
+      void loadJoinerNotice();
+    }, DEAD_LETTER_REREAD_MS);
+    const unsub = subscribeNoteArrivals(() => {
+      void loadDeadLetters();
+      void loadJoinerNotice();
+    });
     return () => {
       window.clearInterval(id);
       unsub();
     };
-  }, [storeReady, loadDeadLetters]);
+  }, [storeReady, loadDeadLetters, loadJoinerNotice]);
+
+  const dismissJoinerNoticeLines = async () => {
+    const seen = joinerSeenRef.current;
+    joinerSeenRef.current = null;
+    setJoinerNotice([]);
+    if (!seen) return;
+    try {
+      await dismissJoinerNotices(ownerFp, seen);
+    } catch {
+      /* not saved: the line comes back at the next read, which is the safe direction */
+    }
+  };
 
   const dismissCantOpenS = async () => {
+    if (notesStoreOwner() !== ownerFp || ownerNowRef.current !== ownerFp) return; // the dismissal is written into whatever notes store is open: only this identity's, and only while it is the one on screen
     const now = new Date().toISOString();
     setSDismissedAt(now);
     try {
@@ -570,6 +623,29 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                   {refusedNotice.hint}
                 </p>
               ) : null}
+            </div>
+          ) : null}
+
+          {joinerNotice.length > 0 ? (
+            <div
+              role="status"
+              data-testid="notes-joiner-notice"
+              style={{ border: `1px solid ${E.muted}`, borderRadius: 10, padding: '10px 12px', fontSize: 13, lineHeight: 1.45, color: E.text }}
+            >
+              {joinerNotice.map((line, i) => (
+                <p key={i} style={{ margin: 0 }}>
+                  {line}
+                </p>
+              ))}
+              <button
+                type="button"
+                data-testid="notes-joiner-notice-dismiss"
+                aria-label={NOTES_COPY.dismissJoinerNotice}
+                onClick={() => void dismissJoinerNoticeLines()}
+                style={{ marginTop: 4, background: 'none', border: 'none', padding: 0, color: E.muted, cursor: 'pointer', fontSize: 13 }}
+              >
+                {NOTES_COPY.dismiss}
+              </button>
             </div>
           ) : null}
 

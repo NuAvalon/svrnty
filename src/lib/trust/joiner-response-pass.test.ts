@@ -20,7 +20,9 @@ import {
   verifyJoinerResponse,
   JoinerResponseSignError,
   type BuildJoinerResponseArgs,
+  isPendingJoiner,
   type JoinerCarriedPass,
+  type JoinerReplay,
   type PendingJoiner,
   type SignedJoinerResponse,
 } from './joiner-response';
@@ -38,7 +40,7 @@ async function mint(): Promise<Id> {
   };
 }
 
-const CODE = 'invite-code-m1a';
+const CODE = 'M7aXyz'; // a minted-shape code: the receiver drops any other shape before the signature
 // Stand-in values, never real material. Distinct per field so a swap between two fields is visible.
 const CARRIED: JoinerCarriedPass = {
   pass: 'a1'.repeat(32),
@@ -72,8 +74,13 @@ function args(o: Partial<BuildJoinerResponseArgs> = {}): BuildJoinerResponseArgs
 }
 const sign = (env: JoinerResponseEnvelope): Promise<SignedJoinerResponse> => signJoinerResponse(env, bob.priv, bob.pass, bob.sigSec);
 const sealHybrid = (s: SignedJoinerResponse): Promise<string> => encryptJoinerResponseTo(s, alice.pub, alice.kem);
-const verify = (blob: string): Promise<PendingJoiner | null> =>
+// verifyRaw is the receiver as it answers (a response, a classed reply, or null): the pins that say "dropped" use it, so a wrongly classed reply cannot hide as null. verify is for the controls: a response or null.
+const verifyRaw = (blob: string): Promise<PendingJoiner | JoinerReplay | null> =>
   verifyJoinerResponse(blob, { fingerprint: alice.fp, privateKeyArmored: alice.priv, passphrase: alice.pass, hybrid: aliceHybrid }, (n) => n === CODE, { requirePq: true });
+const verify = async (blob: string): Promise<PendingJoiner | null> => {
+  const r = await verifyRaw(blob);
+  return isPendingJoiner(r) ? r : null;
+};
 const withCarried = (): JoinerResponseEnvelope => buildJoinerResponseEnvelope(args({ carriedPass: { ...CARRIED } }));
 
 // ── Round trip + compatibility ─────────────────────────────────────────────────────────────────────────────────────
@@ -95,14 +102,14 @@ test('P3 the builder OMITS the five keys when no pass is carried (canonical stay
 });
 
 // ── S1 (Flint 607): the signature is the only thing that stops a downgrade ────────────────────────────────────────
-test('P4 S1 strip-all: removing ALL five fields from a signed response fails the signature (-> null)', async () => {
+test('P4 S1 strip-all: removing ALL five fields from a signed response fails the signature (-> a failed-check reply, nothing accepted)', async () => {
   const signed = await sign(withCarried());
   assert.ok(await verify(await sealHybrid(structuredClone(signed))), 'control: unstripped verifies');
   for (const k of FIVE) delete (signed.envelope as unknown as Record<string, unknown>)[k];
-  assert.equal(await verify(await sealHybrid(signed)), null);
+  assert.deepEqual(await verifyRaw(await sealHybrid(signed)), { replay: 'failed-check', inviteNonce: CODE });
 });
 
-test('P5 tamper: changing ANY one of the five fields after signing (to another well-formed value) fails (-> null)', async () => {
+test('P5 tamper: changing ANY one of the five fields after signing (to another well-formed value) fails (-> a failed-check reply, nothing accepted)', async () => {
   const other: Record<keyof JoinerCarriedPass, string | number> = {
     pass: 'e5'.repeat(32), passId: 'f6'.repeat(16), seq: CARRIED.seq + 1, mailboxId: 'mbx2_' + '07'.repeat(32), pairKey: '18'.repeat(32),
   };
@@ -111,7 +118,7 @@ test('P5 tamper: changing ANY one of the five fields after signing (to another w
   for (const f of Object.keys(FIELD_OF) as Array<keyof JoinerCarriedPass>) {
     const signed = await sign(withCarried());
     (signed.envelope as unknown as Record<string, unknown>)[FIELD_OF[f]] = other[f];
-    assert.equal(await verify(await sealHybrid(signed)), null, `tampered ${f} must drop`);
+    assert.deepEqual(await verifyRaw(await sealHybrid(signed)), { replay: 'failed-check', inviteNonce: CODE }, `tampered ${f} must drop`);
   }
 });
 
@@ -120,7 +127,7 @@ test('P6 a PARTIAL set is dropped even when validly signed: each single field mi
   for (const k of FIVE) {
     const env = withCarried();
     delete (env as unknown as Record<string, unknown>)[k];
-    assert.equal(await verify(await sealHybrid(await sign(env))), null, `missing ${k} must drop`);
+    assert.equal(await verifyRaw(await sealHybrid(await sign(env))), null, `missing ${k} must drop`);
   }
 });
 
@@ -128,7 +135,7 @@ test('P7 a SINGLE field alone is dropped (the other four missing), each in turn,
   for (const k of FIVE) {
     const env = buildJoinerResponseEnvelope(args());
     (env as unknown as Record<string, unknown>)[k] = (withCarried() as unknown as Record<string, unknown>)[k];
-    assert.equal(await verify(await sealHybrid(await sign(env))), null, `${k} alone must drop`);
+    assert.equal(await verifyRaw(await sealHybrid(await sign(env))), null, `${k} alone must drop`);
   }
 });
 
@@ -162,7 +169,7 @@ test('P8 strict widths and spellings at VERIFY: each malformed value, validly si
       unsignable.push(`${k} ${why}`); // canonical refuses to sign it: it cannot travel signed at all (covered unsigned by P14)
       continue;
     }
-    assert.equal(await verify(blob), null, `${k} ${why} must drop`);
+    assert.equal(await verifyRaw(blob), null, `${k} ${why} must drop`);
   }
   // Exactly these cannot be signed; every other case above reached verify. A change here means a case silently stopped testing anything.
   assert.deepEqual(unsignable, ['joiner_pass_seq not an integer', 'pair_key null']);
@@ -222,7 +229,7 @@ test('P14 parseJoinerResponseWire (the dual-read chokepoint parser) applies the 
 test('P11 the SAME signed response with the five fields: hybrid-sealed verifies, classical-sealed is dropped (the leg comes from the opener, Flint 611); an old-style classical response still verifies (compat)', async () => {
   const signed = await sign(withCarried());
   assert.deepEqual((await verify(await sealHybrid(signed)))?.carriedPass, CARRIED, 'control: hybrid leg');
-  assert.equal(await verify(await encryptJoinerResponseClassicalFixture(signed, alice.pub)), null);
+  assert.equal(await verifyRaw(await encryptJoinerResponseClassicalFixture(signed, alice.pub)), null);
   const withoutK = await encryptJoinerResponseClassicalFixture(await sign(buildJoinerResponseEnvelope(args())), alice.pub);
   assert.ok(await verify(withoutK), 'control: an old-style classical response is still accepted');
 });

@@ -25,7 +25,7 @@ type RowMap = Record<string, DeadLetterRow>;
 function load(path: string): RowMap {
   const raw = readJsonStrict<Record<string, unknown>>(path, {});
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('dead-letter file is not an object');
-  const out: RowMap = {};
+  const out: RowMap = Object.create(null); // keyed by the envelope id, which the depositor chooses: "__proto__" must be an ordinary key, not the prototype
   for (const [k, v] of Object.entries(raw)) {
     const row = parseDeadLetterRow(v);
     if (row && row.envelope_id === k) out[k] = row; // a malformed or mis-keyed row is dropped on the next write, never trusted
@@ -68,7 +68,7 @@ export function headlessDeadLetterSink(path: string, now: () => number = () => D
   let ops: Op[] = [];
   const commit = (prune: boolean): void => {
     withWriterLock(lockDir, () => {
-      const disk = existsSync(path) ? load(path) : {};
+      const disk: RowMap = existsSync(path) ? load(path) : Object.create(null);
       let changed = false;
       for (const op of ops) {
         if (op.kind === 'record') {

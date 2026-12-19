@@ -5,7 +5,7 @@
 // C2 / Invariant-1: the crypto this storage layer takes is binding checks only —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact,
 // and the same rule for the owner's OWN key rows: stored key material must bind to the store key it sits under.
-import { fingerprintMatchesKey } from './fingerprint';
+import { canonicalClaimMatches, derivedIdIfKeyMatches, fingerprintMatchesKey } from './fingerprint';
 import { ownerIsCanonical, publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, type ClassicalMaterial, type KeyBindRefusal, type PqPublicsB64 } from './key-bind';
 import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
@@ -73,6 +73,7 @@ import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from 
 import { mailboxPublicOf, validateMailboxPublic, type DeviceMailboxPublic, type StoredMailbox } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
 import { SHOWS_ME_KEY } from '../contacts/contact-visibility';
 
@@ -4651,7 +4652,8 @@ export async function unblockPerson(ownerFingerprint: string, id: string): Promi
   });
 }
 
-export async function removeContact(id: string): Promise<void> {
+type RemoveContactOpts = { releaseJoinerFp?: string };
+export async function removeContact(id: string, opts?: RemoveContactOpts): Promise<void> {
   // enc-b B4: delete the record AND rewrite the book manifest over the post-remove set in ONE tx, so a
   // removal can't leave a stale manifest that would false-alarm as corruption on the next unlock.
   const rec = await txGet<{ owner_fingerprint?: string }>('contacts', id);
@@ -4676,13 +4678,25 @@ export async function removeContact(id: string): Promise<void> {
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
     const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
-    const postRemoveEntries = (await getAllContacts(owner)).filter((c) => c.id !== id).map(toManifestEntry);
+    const bookNow = await getAllContacts(owner);
+    const goneContact = bookNow.find((c) => c.id === id);
+    const postRemoveEntries = bookNow.filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
-    return sealedCommit(
-      await openDB(),
-      [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)],
-      [{ store: 'contacts', delete: id }, removeManifestOp],
-    );
+    const expected: Expect[] = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
+    const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
+    // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
+    if (opts?.releaseJoinerFp) {
+      const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
+      // The row names a person by the id their keys give; the caller hands over the spelling the contact was saved under. Both go, so a contact saved in capitals or with colons leaves nothing behind. But while ANOTHER
+      // entry of the same person (the same id from readable keys) stays in the book, nothing is released: they removed an entry, not the person, and their reply again must still be a redelivery. An entry whose keys can't be read is not another entry.
+      const keep = goneContact !== undefined && (await anotherEntryOfSamePerson(bookNow, goneContact));
+      const released = keep ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
+      if (released !== null) {
+        expected.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: issuedBefore });
+        ops.push({ store: 'settings', value: { key: ISSUED_GROW_CODES_KEY, value: released } });
+      }
+    }
+    return sealedCommit(await openDB(), expected, ops);
   });
 }
 
@@ -5634,6 +5648,8 @@ const R1_ACCEPTANCE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Ceiling for a per-link distinct-joiner cap. */
 const ISSUED_CODE_CAP_MAX = 1000;
+/** The most replies one code will count: a fixed ceiling so the number can never grow without bound (an attacker holding a link can send as many as they like). */
+export const ISSUED_REPLAYS_CEILING = 999_999;
 /** Clamp a per-link cap to an integer in [1, ISSUED_CODE_CAP_MAX]; junk → 1 (single-use, the safe default). */
 function clampCodeCap(n: unknown): number {
   const v = Math.floor(Number(n));
@@ -5651,6 +5667,29 @@ export interface IssuedCodeEntry {
   accepted: string[];
   cap: number;
   channel: GrowMintChannel;
+  /** Places on this code released when the user REMOVED someone who had joined through it: a COUNT only, nobody is named. A released place stays USED, so a spent link stays spent. Absent = 0. */
+  consumed?: number;
+  /** Replies counted against this code that were not a new joiner, in THREE separate numbers: SATURATING, written once per cycle per code, nobody named, absent = 0.
+   *  replaySpent: the link was full or past its window (the only class that can be a missed real person). replayForged: it claimed an already-accepted pair and failed the checks.
+   *  replayFailed: the link was outstanding with room but the reply failed a check. */
+  replaySpent?: number;
+  replayForged?: number;
+  replayFailed?: number;
+  /** Set ONCE, by the first counted failed-check reply on this code, and never cleared by traffic (the notice is once per code). */
+  noticedFailed?: true;
+  /** The failed count (replayFailed) the owner's dismissal covered, set by dismissJoinerNotices; survives a restart and a re-issue. The notice is pending again only when replayFailed has grown past it. */
+  dismissedAtFailed?: number;
+  /** Set ONCE, by the first counted spent reply on this code (a signed reply to a link that was full or past its window). ONE notice per link, for good: nothing re-arms it. */
+  noticedSpent?: true;
+  /** Set by dismissJoinerNotices when the owner dismisses the spent notice; survives a restart and a re-issue. Later spent replies raise replaySpent only. */
+  dismissedSpent?: true;
+}
+/** One cycle's replay counts for one code (see IssuedCodeEntry): each class is its own number. */
+export interface JoinerReplayCounts { spent?: number; forged?: number; failed?: number }
+const REPLAY_FIELDS = [['spent', 'replaySpent'], ['forged', 'replayForged'], ['failed', 'replayFailed']] as const;
+/** A stored count read back as a whole number in [0, ceiling]; anything else is 0. */
+function replayCount(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(ISSUED_REPLAYS_CEILING, Math.floor(v))) : 0;
 }
 /** ownerFp -> { shortcode -> entry } */
 export type IssuedCodeMap = Record<string, Record<string, IssuedCodeEntry>>;
@@ -5663,69 +5702,464 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
   // multi-use. A present cap is clamped to [1, MAX].
   const cap = r.cap === undefined ? 1 : clampCodeCap(r.cap);
   const channel: GrowMintChannel = r.channel === 'in_person' ? 'in_person' : 'remote';
+  const replaySpent = replayCount(r.replaySpent);
+  const replayForged = replayCount(r.replayForged);
+  const replayFailed = replayCount(r.replayFailed);
+  const consumedRaw = r.consumed;
+  const consumed = typeof consumedRaw === 'number' && Number.isFinite(consumedRaw) ? Math.max(0, Math.min(ISSUED_CODE_CAP_MAX, Math.floor(consumedRaw))) : 0;
   return {
     acceptUntil: r.acceptUntil as number,
     accepted: Array.isArray(r.accepted) ? (r.accepted as string[]) : [],
     cap,
     channel,
+    ...(consumed > 0 ? { consumed } : {}), // a legacy row stays byte-identical
+    ...(replaySpent > 0 ? { replaySpent } : {}),
+    ...(replayForged > 0 ? { replayForged } : {}),
+    ...(replayFailed > 0 ? { replayFailed } : {}),
+    ...(r.noticedFailed === true ? { noticedFailed: true as const } : {}),
+    ...(r.noticedSpent === true ? { noticedSpent: true as const } : {}),
+    ...(r.dismissedSpent === true ? { dismissedSpent: true as const } : {}),
+    ...(typeof r.dismissedAtFailed === 'number' && Number.isFinite(r.dismissedAtFailed) && r.dismissedAtFailed >= 0 ? { dismissedAtFailed: replayCount(r.dismissedAtFailed) } : {}),
   };
 }
 
-/** Pure: drop entries past their acceptance window. Owners left empty are removed. */
+/**
+ * Pure: how many of this code's places are USED: the joiners accepted on it plus the places released when the user removed one (a count; nobody is named). The ONE answer to "is this code used up?": codeUnderCap and
+ * issuedCodeSpent both read it, and a source pin forbids comparing accepted.length with a cap anywhere else.
+ */
+export function issuedCodeUsedSlots(e: IssuedCodeEntry | undefined | null): number {
+  if (!e) return 0;
+  const accepted = Array.isArray(e.accepted) ? e.accepted.length : 0;
+  const consumed = typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0;
+  return accepted + consumed;
+}
+
+/**
+ * Pure: drop entries once they are past acceptUntil + the relay's hold. Owners left empty are removed. EVERY row is KEPT that long, used or not, and is non-outstanding after its window (isCodeOutstanding still tests acceptUntil):
+ * a reply can arrive for as long as the relay still holds the envelope, and without the row it would look like a stranger's reply (the false "couldn't be opened"), also for a link nobody had used.
+ */
+/** A row that carries a failed-check notice nobody has dismissed is KEPT this long past its window (then pruned undismissed): the row is the only place the notice lives. */
+export const ISSUED_NOTICE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** Pure: does this row carry a failed-check notice the owner has not seen? Flagged, and either never dismissed or failed again since the dismissal (a NEW failed reply; a spent or forged count never re-arms). */
+export function isNoticePending(e: IssuedCodeEntry | undefined | null): boolean {
+  return !!e && e.noticedFailed === true && (e.dismissedAtFailed === undefined || replayCount(e.replayFailed) > e.dismissedAtFailed);
+}
+
+/** Pure: does this row carry a spent notice the owner has not dismissed? Flagged by the first counted spent reply, cleared only by a dismissal, and NEVER re-armed: a later spent reply raises replaySpent and nothing else. */
+export function isSpentNoticePending(e: IssuedCodeEntry | undefined | null): boolean {
+  return !!e && e.noticedSpent === true && e.dismissedSpent !== true;
+}
+
 export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeMap {
   const out: IssuedCodeMap = {};
   for (const [fp, codes] of Object.entries(map || {})) {
     const kept: Record<string, IssuedCodeEntry> = {};
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
-      if (entry && entry.acceptUntil > nowMs) kept[code] = entry;
+      const heldForNotice = !!entry && (isNoticePending(entry) || isSpentNoticePending(entry)) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
+      if (entry && (entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs || heldForNotice)) kept[code] = entry;
     }
     if (Object.keys(kept).length > 0) out[fp] = kept;
   }
   return out;
 }
 
+/**
+ * Pure: the row for a code, read ONLY through OWN keys. A code that arrives from outside (a joiner reply's invite_nonce) is attacker-chosen text: "__proto__" or "constructor" must not find Object.prototype or a built-in and call it a row (a plain `map[fp][code]` does, and a count written onto it lands on every object in the page).
+ */
+export function issuedCodeEntry(map: IssuedCodeMap | null | undefined, ownerFp: string, code: string): IssuedCodeEntry | undefined {
+  if (!map || typeof ownerFp !== 'string' || typeof code !== 'string' || !Object.hasOwn(map, ownerFp)) return undefined;
+  const bag = map[ownerFp];
+  return bag && Object.hasOwn(bag, code) ? bag[code] : undefined;
+}
+
 /** Pure: did this owner issue this code, still within its acceptance window? */
 export function isCodeOutstanding(map: IssuedCodeMap, ownerFp: string, code: string, nowMs: number): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   return !!e && Number.isFinite(e.acceptUntil) && e.acceptUntil > nowMs;
 }
 
 /** Pure: is this code still under its PER-CODE distinct-joiner cap (stored in the entry, issuer-chosen
  *  at generation; default 1 = single-use)? */
 export function codeUnderCap(map: IssuedCodeMap, ownerFp: string, code: string): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return false;
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
-  return (Array.isArray(e.accepted) ? e.accepted.length : 0) < cap;
+  return issuedCodeUsedSlots(e) < cap;
 }
 
 /** Pure: has this exact joiner already been accepted on this code? */
 export function alreadyAccepted(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   return !!e && Array.isArray(e.accepted) && e.accepted.includes(joinerFp);
 }
 
 /** Pure: mint channel for a code. Missing / junk → remote (never upgrade to in-person). */
 export function issuedCodeChannel(map: IssuedCodeMap, ownerFp: string, code: string): GrowMintChannel {
-  return map?.[ownerFp]?.[code]?.channel === 'in_person' ? 'in_person' : 'remote';
+  return issuedCodeEntry(map, ownerFp, code)?.channel === 'in_person' ? 'in_person' : 'remote';
 }
 
 /** Pure: distinct-joiner cap reached (in-person codes should regen after this). */
 export function issuedCodeSpent(map: IssuedCodeMap, ownerFp: string, code: string): boolean {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return false;
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
-  return (Array.isArray(e.accepted) ? e.accepted.length : 0) >= cap;
+  return issuedCodeUsedSlots(e) >= cap;
 }
 
 /** Pure: record a VERIFIED joiner fp as accepted on a code (idempotent). Mutates + returns map. */
 export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string): IssuedCodeMap {
-  const e = map?.[ownerFp]?.[code];
+  const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return map;
   if (!Array.isArray(e.accepted)) e.accepted = [];
   if (!e.accepted.includes(joinerFp)) e.accepted.push(joinerFp);
   return map;
+}
+
+/**
+ * Add this poll's replay counts (per code) to the owner's code rows: SATURATING, one write for the whole cycle, nothing for a code that has no row on this device. Numbers only: nobody is named.
+ */
+export async function recordJoinerReplays(ownerFp: string, counts: Record<string, JoinerReplayCounts>): Promise<void> {
+  const entries = Object.entries(counts || {}).filter(([, c]) => c && REPLAY_FIELDS.some(([k]) => Number.isFinite(c[k]) && (c[k] as number) > 0));
+  if (!ownerFp || entries.length === 0) return;
+  await updateIssuedCodeMap((map) => {
+    let changed = false;
+    for (const [code, c] of entries) {
+      const e = issuedCodeEntry(map, ownerFp, code);
+      if (!e) continue;
+      for (const [k, field] of REPLAY_FIELDS) {
+        const n = c[k];
+        if (!Number.isFinite(n) || (n as number) <= 0) continue;
+        e[field] = Math.min(ISSUED_REPLAYS_CEILING, replayCount(e[field]) + Math.floor(n as number));
+        changed = true;
+        if (k === 'failed' && !e.noticedFailed) e.noticedFailed = true; // the FIRST counted failure flags the code, in the same write; nothing here ever clears it
+        if (k === 'spent' && !e.noticedSpent) e.noticedSpent = true; // the FIRST counted spent reply flags the code, in the same write; only a dismissal clears it, and nothing re-arms it
+      }
+    }
+    return changed;
+  });
+}
+
+/** One pending notice: when its link EXPIRES (the row's window end: a re-issue starts a fresh window, so this is the latest one), which class it is (a reply that failed a check, or a signed reply to a link that was full or had expired), and, for the failed class only, whether it is back after a dismissal (`again`). Nothing about who: no fingerprint, no code text. */
+export interface PendingJoinerNotice { expiresAt: number; kind: 'failed' | 'spent'; again?: true }
+
+/** The (code, row) pairs of this owner's pending failed-check notices: the rows themselves, so a caller inside an update can edit them. */
+function pendingNoticeEntries(map: IssuedCodeMap, ownerFp: string): Array<[string, IssuedCodeEntry]> {
+  const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+  return Object.entries(bag ?? {}).filter(([, e]) => isNoticePending(e));
+}
+function asPendingNotice(e: IssuedCodeEntry): PendingJoinerNotice {
+  return { expiresAt: e.acceptUntil, kind: 'failed', ...(e.dismissedAtFailed !== undefined ? { again: true as const } : {}) };
+}
+/** The (code, row) pairs of this owner's pending spent notices. */
+function pendingSpentEntries(map: IssuedCodeMap, ownerFp: string): Array<[string, IssuedCodeEntry]> {
+  const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+  return Object.entries(bag ?? {}).filter(([, e]) => isSpentNoticePending(e));
+}
+function asPendingSpentNotice(e: IssuedCodeEntry): PendingJoinerNotice {
+  return { expiresAt: e.acceptUntil, kind: 'spent' };
+}
+/** Every pending notice of this owner, both classes, soonest expiry first. */
+function allPendingNotices(map: IssuedCodeMap, ownerFp: string): PendingJoinerNotice[] {
+  return [...pendingNoticeEntries(map, ownerFp).map(([, e]) => asPendingNotice(e)), ...pendingSpentEntries(map, ownerFp).map(([, e]) => asPendingSpentNotice(e))].sort((a, b) => a.expiresAt - b.expiresAt);
+}
+
+/** This owner's notices nobody has seen (both classes), soonest expiry first. A row past its window is kept while it carries one, up to ISSUED_NOTICE_KEEP_MS past expiry (pruneIssuedCodes); after that it is dropped and counted (countExpiredJoinerNotices). */
+export async function listPendingJoinerNotices(ownerFp: string): Promise<PendingJoinerNotice[]> {
+  if (!ownerFp) return [];
+  return allPendingNotices(await loadIssuedCodeMap(), ownerFp);
+}
+
+/**
+ * What one read of the owner's notices SHOWED: the failed count of each link it listed and the expired count it reported. The screen keeps it and hands it back to dismissJoinerNotices, so a dismissal covers what was shown and not
+ * what landed since. OPAQUE: it holds link keys, so a screen never opens it, prints it or sends it anywhere; only these two functions look inside.
+ */
+export interface JoinerNoticeSeen { readonly owner: string; readonly failed: ReadonlyMap<string, number>; readonly spent: ReadonlySet<string>; readonly expired: number; readonly spentExpired: number }
+export interface JoinerNoticeRead { pending: PendingJoinerNotice[]; expired: number; expiredSpent: number; seen: JoinerNoticeSeen }
+
+/** One read for the screen: the pending links (oldest first), the expired count, and the token to dismiss exactly that. Same answers as listPendingJoinerNotices and countExpiredJoinerNotices. */
+export async function readJoinerNotices(ownerFp: string): Promise<JoinerNoticeRead> {
+  if (!ownerFp) return { pending: [], expired: 0, expiredSpent: 0, seen: { owner: '', failed: new Map(), spent: new Set(), expired: 0, spentExpired: 0 } };
+  const map = await loadIssuedCodeMap();
+  const rows = pendingNoticeEntries(map, ownerFp);
+  const spentRows = pendingSpentEntries(map, ownerFp);
+  const expired = await countExpiredJoinerNotices(ownerFp);
+  const expiredSpent = await countExpiredSpentNotices(ownerFp);
+  return {
+    pending: allPendingNotices(map, ownerFp),
+    expired,
+    expiredSpent,
+    seen: { owner: ownerFp, failed: new Map(rows.map(([code, e]) => [code, replayCount(e.replayFailed)] as [string, number])), spent: new Set(spentRows.map(([code]) => code)), expired, spentExpired: expiredSpent },
+  };
+}
+
+/**
+ * The user's dismissal of what a read showed, in ONE atomic write: each link THAT READ LISTED records the failed count the read saw (never the count now), and the expired count the read reported is taken off this owner's count
+ * (never zeroed). A failure, a link or an expiry that landed after the read is not covered: it shows on the next read. A token from another owner, or none, dismisses nothing. Returns how many links were dismissed.
+ */
+export async function dismissJoinerNotices(ownerFp: string, seen: JoinerNoticeSeen): Promise<number> {
+  if (!ownerFp || !seen || seen.owner !== ownerFp || !(seen.failed instanceof Map)) return 0;
+  const seenExpired = Number.isSafeInteger(seen.expired) && seen.expired > 0 ? seen.expired : 0;
+  const seenSpent: ReadonlySet<string> = seen.spent instanceof Set ? seen.spent : new Set<string>();
+  const seenSpentExpired = Number.isSafeInteger(seen.spentExpired) && seen.spentExpired > 0 ? seen.spentExpired : 0;
+  let dismissed = 0;
+  await updateIssuedCodeMap((map) => {
+    for (const [code, e] of pendingNoticeEntries(map, ownerFp)) {
+      const covered = seen.failed.get(code);
+      if (covered === undefined) continue; // not on the screen the user read
+      e.dismissedAtFailed = Math.min(replayCount(covered), replayCount(e.replayFailed));
+      dismissed++;
+    }
+    for (const [code, e] of pendingSpentEntries(map, ownerFp)) {
+      if (!seenSpent.has(code)) continue; // not on the screen the user read: a spent notice that landed since stays pending
+      e.dismissedSpent = true;
+      dismissed++;
+    }
+    return true; // always written: the expired count the screen showed comes off even when no link is pending
+  }, { subtractExpired: { owner: ownerFp, n: seenExpired }, subtractSpentExpired: { owner: ownerFp, n: seenSpentExpired } });
+  return dismissed;
+}
+
+/** How many of this owner's notices expired unseen: rows dropped at the ceiling while still pending. Numbers only (no dates, no links). Counts the rows already dropped (stored) and the ones already past the ceiling that no write has dropped yet, so the answer does not wait for a write. The count a dismissal covers is the one its read showed (dismissJoinerNotices). */
+export async function countExpiredJoinerNotices(ownerFp: string): Promise<number> {
+  if (!ownerFp) return 0;
+  const stored = parseExpiredCounts((await txGet<{ key: string; value: string }>('settings', ISSUED_NOTICES_EXPIRED_KEY))?.value);
+  const raw = await loadRawIssuedCodeMap();
+  const unpersisted = droppedNoticeCounts(raw, pruneIssuedCodes(raw, Date.now()));
+  const n = (Object.hasOwn(stored, ownerFp) ? stored[ownerFp] : 0) + (Object.hasOwn(unpersisted, ownerFp) ? unpersisted[ownerFp] : 0);
+  return Math.min(ISSUED_REPLAYS_CEILING, n);
+}
+
+/**
+ * The spent class's own count of notices that expired unseen: spent notices dropped at the ceiling while still pending. A separate number from the failed-check one (its advice differs), kept in the SAME stored object under the
+ * owner's fingerprint behind SPENT_EXPIRED_PREFIX, so both counts move in the one write. Counts the rows already dropped (stored) and the ones already past the ceiling that no write has dropped yet.
+ */
+export async function countExpiredSpentNotices(ownerFp: string): Promise<number> {
+  if (!ownerFp) return 0;
+  const stored = parseExpiredCounts((await txGet<{ key: string; value: string }>('settings', ISSUED_NOTICES_EXPIRED_KEY))?.value);
+  const raw = await loadRawIssuedCodeMap();
+  const unpersisted = droppedNoticeCounts(raw, pruneIssuedCodes(raw, Date.now()), isSpentNoticePending);
+  const key = SPENT_EXPIRED_PREFIX + ownerFp;
+  const n = (Object.hasOwn(stored, key) ? stored[key] : 0) + (Object.hasOwn(unpersisted, ownerFp) ? unpersisted[ownerFp] : 0);
+  return Math.min(ISSUED_REPLAYS_CEILING, n);
+}
+
+/**
+ * Pure: take this person off EVERY code of ONE owner (the identity that removed them) and keep each place USED as a count (`consumed`). Returns how many places were released. Another identity on the same device is
+ * never touched: removing someone is one identity's act, and stripping them from another identity's rows would be a side effect the user never chose and would stop that identity recognising a redelivery. Idempotent:
+ * a person already off the owner's codes releases nothing, so consumed is never bumped twice. Nothing in the owner's rows names the person afterwards.
+ */
+export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joinerFp: string): number {
+  if (!ownerFp || !joinerFp) return 0;
+  let released = 0;
+  for (const e of Object.values(map?.[ownerFp] || {})) {
+    if (!e || !Array.isArray(e.accepted)) continue;
+    const kept = e.accepted.filter((f) => f !== joinerFp);
+    const n = e.accepted.length - kept.length;
+    if (n === 0) continue;
+    e.accepted = kept;
+    e.consumed = Math.min(ISSUED_CODE_CAP_MAX, (typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0) + n);
+    released += n;
+  }
+  return released;
+}
+
+/**
+ * Decline's release: exactly the id the Gate entry carries (the link's row holds the same id, as both come from the reply's keys), with NO read of the contact book. A declined stranger is not in the book, and one
+ * damaged contact must never stop the owner from declining them. One write, and none at all when they are on no code. Block uses releaseAcceptedJoiner below, which also finds the person's saved entries.
+ */
+export async function releaseAcceptedId(ownerFp: string, joinerFp: string): Promise<number> {
+  if (!ownerFp || !joinerFp) return 0;
+  let released = 0;
+  await updateIssuedCodeMap((map) => {
+    released = releaseAcceptedInMap(map, ownerFp, joinerFp);
+    return released > 0;
+  });
+  return released;
+}
+
+/**
+ * Persist the release for one person: they leave every code row on this device and their places stay used. One write, and none at all when they are on no code. A Block calls this in
+ * the SAME step, so nothing the user removed outlives the removal.
+ */
+export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): Promise<number> {
+  if (!ownerFp || !joinerFp) return 0;
+  // The book is read WITHOUT a catch: if it can't be read, an id may stay behind, so this must fail and Block says unfinished (the retry finishes).
+  const entries = await entriesOfPerson(await getAllContacts(ownerFp), joinerFp);
+  const ids = await joinerIdsToRelease(joinerFp, entries);
+  let released = 0;
+  await updateIssuedCodeMap((map) => {
+    released = ids.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0);
+    return released > 0;
+  });
+  return released;
+}
+
+/** The full id a contact's own keys give, when they fit the spelling it was saved under; null when they don't or can't be read. Never throws. */
+async function idOfEntry(c: ContactRecord): Promise<string | null> {
+  if (!c.fingerprint || !c.public_key) return null;
+  try {
+    return await derivedIdIfKeyMatches(c.fingerprint, c.public_key, { kem_public_key: c.pq_kem_public_key, sig_public_key: c.pq_sig_public_key });
+  } catch {
+    return null;
+  }
+}
+
+/** Is there another entry in the book of the same person as `gone` (the same id from READABLE keys)? Only entries whose saved spelling can name that id are opened. */
+async function anotherEntryOfSamePerson(book: readonly ContactRecord[], gone: ContactRecord): Promise<boolean> {
+  // An entry whose keys can't be read still names a person by its saved text when that text is a full id: a readable entry of THAT id staying means the person stays.
+  const id = (await idOfEntry(gone)) ?? canonicalPersonId(gone.fingerprint || '');
+  if (id === null) return false;
+  for (const o of book) {
+    if (o.id === gone.id || !o.fingerprint || !canonicalClaimMatches(o.fingerprint, id)) continue;
+    if ((await idOfEntry(o)) === id) return true;
+  }
+  return false;
+}
+
+/** Every entry of the person `given` names: the entries saved under that text or named by it, and the other entries whose keys give the same id. */
+async function entriesOfPerson(book: readonly ContactRecord[], given: string): Promise<ContactRecord[]> {
+  const seeds = book.filter((c) => !!c.fingerprint && (c.fingerprint === given || canonicalClaimMatches(c.fingerprint, given)));
+  const people = new Set<string>();
+  for (const c of seeds) {
+    const id = await idOfEntry(c);
+    if (id !== null) people.add(id);
+  }
+  const out = [...seeds];
+  for (const c of book) {
+    if (out.includes(c) || !c.fingerprint) continue;
+    for (const id of people) {
+      if (canonicalClaimMatches(c.fingerprint, id) && (await idOfEntry(c)) === id) { out.push(c); break; }
+    }
+  }
+  return out;
+}
+
+/**
+ * Every id that names this person on a code row: the spelling the caller has, the full id their OWN keys give (when the keys fit), and every spelling their entries were saved under. The row holds the derived
+ * id (a reply is named by the id derived from its keys), an old row may hold a saved spelling, and a release by plain text alone would leave one behind. A saved spelling that gives no id is released as it is.
+ */
+async function joinerIdsToRelease(spelling: string, entries: readonly ContactRecord[]): Promise<string[]> {
+  const ids = [spelling];
+  const add = (v: string | null | undefined) => { if (v && !ids.includes(v)) ids.push(v); };
+  for (const c of entries) {
+    add(c.fingerprint);
+    add(await idOfEntry(c));
+  }
+  return ids;
+}
+
+/**
+ * Pure: the issued-code row's new stored string after `joinerFp` is released, or null when they are on no code (nothing to write). removeContact puts this into the SAME commit as the contact's delete, so the
+ * release and the delete land together or not at all.
+ */
+function releasedIssuedValue(current: string | undefined, ownerFp: string, joinerIds: readonly string[]): string | null {
+  const map = issuedMapFromStored(current);
+  return joinerIds.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0) > 0 ? JSON.stringify(map) : null;
+}
+
+function issuedMapFromStored(raw: string | undefined): IssuedCodeMap {
+  let parsed: unknown = {};
+  if (raw) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      parsed = {};
+    }
+  }
+  // NOT pruned here: this value is written straight back by the removal commit, which does not touch the expired-unseen counts, so a prune here would drop a row that still carries an unseen notice without counting it.
+  // The next ordinary write (updateIssuedCodeMap) prunes the stored map and counts what it drops; every reader counts the rows already past their date.
+  return parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {};
+}
+
+const ISSUED_NOTICES_EXPIRED_KEY = 'issued_grow_notices_expired';
+/** The spent class's expired-unseen count sits in the same stored object as the failed-check one, under the owner's fingerprint with this prefix (a fingerprint is hex, so the two never collide). */
+const SPENT_EXPIRED_PREFIX = 'spent:';
+
+/** The per-owner expired-notice counts as stored: ownerFp -> a whole number. Built without a prototype (the key is an owner fingerprint), numbers only, anything else dropped. */
+function parseExpiredCounts(raw: string | undefined): Record<string, number> {
+  const out: Record<string, number> = Object.create(null);
+  if (!raw) return out;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) if (replayCount(v) > 0) out[k] = replayCount(v);
+  } catch {
+    /* an unreadable counter is no counter */
+  }
+  return out;
+}
+
+/** Per owner, how many rows of `raw` are missing from `pruned` while carrying a pending notice. A pending row is kept until the ceiling, so a missing one was dropped AT it. */
+function droppedNoticeCounts(raw: IssuedCodeMap, pruned: IssuedCodeMap, isPending: (e: IssuedCodeEntry) => boolean = isNoticePending): Record<string, number> {
+  const out: Record<string, number> = Object.create(null);
+  for (const [fp, codes] of Object.entries(raw || {})) {
+    for (const [code, rawEntry] of Object.entries(codes || {})) {
+      const entry = normalizeEntry(rawEntry);
+      if (!entry || !isPending(entry)) continue;
+      if (Object.hasOwn(pruned, fp) && Object.hasOwn(pruned[fp], code)) continue;
+      out[fp] = (out[fp] ?? 0) + 1;
+    }
+  }
+  return out;
+}
+
+/** Read-modify-write TWO `settings` rows in ONE readwrite transaction (no await between the gets and the puts): `mutate` gets both stored strings and returns the two strings to store (null = leave that row alone).
+ *  The rows are plaintext by design (shared by every identity on this device, no sealed data), so, like the single-row write it replaced, this write does not compare the key epoch: the opt-out is explicit (`{ plain: true }`) and is on the closed list pinned in key-epoch-snapshot.test.ts (P7). */
+async function txUpdateSettingPair(keyA: string, keyB: string, mutate: (a: string | undefined, b: string | undefined) => [string | null, string | null], opts: PlainOpt): Promise<boolean> {
+  if (opts.plain !== true) throw new Error('txUpdateSettingPair writes plaintext rows: its caller must say so with the plain option');
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = rwTx(db, 'settings');
+    const store = tx.objectStore('settings');
+    let wrote = false;
+    const fail = (e: unknown) => { tx.abort(); reject(e); };
+    const ga = store.get(keyA);
+    ga.onsuccess = () => {
+      const gb = store.get(keyB);
+      gb.onsuccess = () => {
+        try {
+          const ca = ga.result as { value?: unknown } | undefined;
+          const cb = gb.result as { value?: unknown } | undefined;
+          const [na, nb] = mutate(typeof ca?.value === 'string' ? ca.value : undefined, typeof cb?.value === 'string' ? cb.value : undefined);
+          if (na !== null) { store.put({ key: keyA, value: na }); wrote = true; }
+          if (nb !== null) { store.put({ key: keyB, value: nb }); wrote = true; }
+        } catch (e) { fail(e); }
+      };
+    };
+    tx.oncomplete = () => { db.close(); resolve(wrote); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('issued-code transaction aborted')); };
+  });
+}
+
+/**
+ * Read-modify-write the issued-code row in ONE readwrite transaction (no await between the get and the put). Every writer of this row (issue, accept, release) goes through here: two of them can never read the same
+ * old bytes and let the later write undo the earlier (a release undone by an accept for someone else would silently put a removed person back). `mutate` edits the pruned map in place and says whether to write.
+ */
+async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts: { subtractExpired?: { owner: string; n: number }; subtractSpentExpired?: { owner: string; n: number } } = {}): Promise<boolean> {
+  return txUpdateSettingPair(ISSUED_GROW_CODES_KEY, ISSUED_NOTICES_EXPIRED_KEY, (rawMap, rawCounts) => {
+    let parsed: unknown = {};
+    if (rawMap) { try { parsed = JSON.parse(rawMap); } catch { parsed = {}; } }
+    const raw = (parsed && typeof parsed === 'object' ? parsed : {}) as IssuedCodeMap;
+    const map = pruneIssuedCodes(raw, Date.now());
+    const dropped = droppedNoticeCounts(raw, map); // the rows this write drops while they still carry a pending notice
+    const droppedSpent = droppedNoticeCounts(raw, map, isSpentNoticePending); // the same, for the spent class
+    if (!mutate(map)) return [null, null];
+    const counts = parseExpiredCounts(rawCounts);
+    for (const [fp, n] of Object.entries(dropped)) counts[fp] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, fp) ? counts[fp] : 0) + n);
+    for (const [fp, n] of Object.entries(droppedSpent)) { const key = SPENT_EXPIRED_PREFIX + fp; counts[key] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, key) ? counts[key] : 0) + n); }
+    if (opts.subtractSpentExpired && Object.hasOwn(counts, SPENT_EXPIRED_PREFIX + opts.subtractSpentExpired.owner)) {
+      const key = SPENT_EXPIRED_PREFIX + opts.subtractSpentExpired.owner;
+      const left = counts[key] - opts.subtractSpentExpired.n; // what the screen SHOWED goes; a spent notice that expired since the read stays counted
+      if (left > 0) counts[key] = left; else delete counts[key];
+    }
+    if (opts.subtractExpired && Object.hasOwn(counts, opts.subtractExpired.owner)) {
+      const left = counts[opts.subtractExpired.owner] - opts.subtractExpired.n; // what the screen SHOWED goes; a notice that expired since the read stays counted
+      if (left > 0) counts[opts.subtractExpired.owner] = left; else delete counts[opts.subtractExpired.owner];
+    }
+    return [JSON.stringify(map), JSON.stringify(counts)];
+  }, { plain: true });
 }
 
 async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
@@ -5737,10 +6171,6 @@ async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
   } catch {
     return {};
   }
-}
-
-async function saveIssuedCodeMap(map: IssuedCodeMap): Promise<void> {
-  await txPut('settings', { key: ISSUED_GROW_CODES_KEY, value: JSON.stringify(map) }, { plain: true });
 }
 
 /**
@@ -5761,24 +6191,33 @@ export async function recordIssuedGrowCode(
   channel?: GrowMintChannel,
 ): Promise<void> {
   if (!ownerFp || !code) return;
-  const map = pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
-  if (!map[ownerFp]) map[ownerFp] = {};
-  const prior = map[ownerFp][code];
-  const nextChannel: GrowMintChannel =
-    channel === 'in_person' || channel === 'remote'
-      ? channel
-      : prior?.channel === 'in_person'
-        ? 'in_person'
-        : 'remote';
-  // Fresh window on (re)issue; preserve any joiners already accepted on this code. In-person is
-  // always single-use; remote cap is the issuer's choice, clamped to [1, 1000].
-  map[ownerFp][code] = {
-    acceptUntil: Date.now() + R1_ACCEPTANCE_WINDOW_MS,
-    accepted: prior?.accepted ?? [],
-    cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
-    channel: nextChannel,
-  };
-  await saveIssuedCodeMap(map);
+  await updateIssuedCodeMap((map) => {
+    if (!map[ownerFp]) map[ownerFp] = {};
+    const prior = map[ownerFp][code];
+    const nextChannel: GrowMintChannel =
+      channel === 'in_person' || channel === 'remote'
+        ? channel
+        : prior?.channel === 'in_person'
+          ? 'in_person'
+          : 'remote';
+    // Fresh window on (re)issue; preserve any joiners already accepted on this code. In-person is
+    // always single-use; remote cap is the issuer's choice, clamped to [1, 1000].
+    map[ownerFp][code] = {
+      acceptUntil: Date.now() + R1_ACCEPTANCE_WINDOW_MS,
+      accepted: prior?.accepted ?? [],
+      cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
+      channel: nextChannel,
+      ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
+      ...(prior?.replaySpent ? { replaySpent: prior.replaySpent } : {}),
+      ...(prior?.replayForged ? { replayForged: prior.replayForged } : {}),
+      ...(prior?.replayFailed ? { replayFailed: prior.replayFailed } : {}),
+      ...(prior?.noticedFailed ? { noticedFailed: true as const } : {}), // a notice cannot be un-noticed, and a dismissal cannot be undone, by issuing the link again
+      ...(typeof prior?.dismissedAtFailed === 'number' ? { dismissedAtFailed: prior.dismissedAtFailed } : {}),
+      ...(prior?.noticedSpent ? { noticedSpent: true as const } : {}), // the same for the spent notice: not un-noticed, and a dismissal not undone, by issuing the link again
+      ...(prior?.dismissedSpent ? { dismissedSpent: true as const } : {}),
+    };
+    return true;
+  });
 }
 
 /**
@@ -5787,9 +6226,10 @@ export async function recordIssuedGrowCode(
  */
 export async function recordAcceptedJoiner(ownerFp: string, code: string, verifiedJoinerFp: string): Promise<void> {
   if (!ownerFp || !code || !verifiedJoinerFp) return;
-  const map = pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
-  markAcceptedInMap(map, ownerFp, code, verifiedJoinerFp);
-  await saveIssuedCodeMap(map);
+  await updateIssuedCodeMap((map) => {
+    markAcceptedInMap(map, ownerFp, code, verifiedJoinerFp);
+    return true;
+  });
 }
 
 /**
@@ -5872,10 +6312,11 @@ async function saveGateMap(map: GateArrivalMap): Promise<void> {
   await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) }, { plain: true });
 }
 
+// The map is keyed by fingerprints, and a fingerprint is text from outside (a scanned card, a reply). Both levels are null-prototype objects, so "__proto__" is an ordinary key that stringifies and parses back as itself, and every read goes through the OWN-key helpers below.
 function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
-  const out: GateArrivalMap = {};
+  const out: GateArrivalMap = Object.create(null);
   for (const [fp, bag] of Object.entries(map || {})) {
-    const kept: Record<string, GateArrival> = {};
+    const kept: Record<string, GateArrival> = Object.create(null);
     for (const [peer, raw] of Object.entries(bag || {})) {
       const arrival = normalizeArrival(raw);
       if (arrival) kept[arrival.fingerprint || peer] = arrival;
@@ -5885,18 +6326,26 @@ function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
   return out;
 }
 
+function ownGateBag(map: GateArrivalMap, ownerFp: string): Record<string, GateArrival> | undefined {
+  return Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+}
+function ownGateArrival(map: GateArrivalMap, ownerFp: string, peerFp: string): GateArrival | null {
+  const bag = ownGateBag(map, ownerFp);
+  return bag && Object.hasOwn(bag, peerFp) ? bag[peerFp] : null;
+}
+
 /** Load Gate arrivals for one owner (not contacts — not on Galaxy). */
 export async function loadGateArrivals(ownerFp: string): Promise<GateArrival[]> {
   if (!ownerFp) return [];
   const map = normalizeGateMap(await loadRawGateMap());
-  const bag = map[ownerFp] || {};
+  const bag = ownGateBag(map, ownerFp) || {};
   return Object.values(bag).sort((a, b) => (a.arrivedAt < b.arrivedAt ? 1 : -1));
 }
 
 export async function getGateArrival(ownerFp: string, peerFp: string): Promise<GateArrival | null> {
   if (!ownerFp || !peerFp) return null;
   const map = normalizeGateMap(await loadRawGateMap());
-  return map[ownerFp]?.[peerFp] ?? null;
+  return ownGateArrival(map, ownerFp, peerFp);
 }
 
 /** Idempotent by fingerprint: a retry overwrites the same arrival. */
@@ -5905,7 +6354,7 @@ export async function enqueueGateArrival(ownerFp: string, arrival: GateArrival):
   const normalized = normalizeArrival(arrival);
   if (!normalized) return;
   const map = normalizeGateMap(await loadRawGateMap());
-  if (!map[ownerFp]) map[ownerFp] = {};
+  if (!ownGateBag(map, ownerFp)) map[ownerFp] = Object.create(null);
   map[ownerFp][normalized.fingerprint] = normalized;
   await saveGateMap(map);
 }
@@ -5913,7 +6362,7 @@ export async function enqueueGateArrival(ownerFp: string, arrival: GateArrival):
 export async function removeGateArrival(ownerFp: string, peerFp: string): Promise<void> {
   if (!ownerFp || !peerFp) return;
   const map = normalizeGateMap(await loadRawGateMap());
-  if (!map[ownerFp]?.[peerFp]) return;
+  if (!ownGateArrival(map, ownerFp, peerFp)) return;
   delete map[ownerFp][peerFp];
   if (Object.keys(map[ownerFp]).length === 0) delete map[ownerFp];
   await saveGateMap(map);

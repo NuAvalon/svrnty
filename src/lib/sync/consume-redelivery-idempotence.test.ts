@@ -229,24 +229,26 @@ test('R7-3 receipt', async () => {
 
 test('R7-4 joiner response (cap 1)', async () => {
   const r = await scenario('4 JOINER RESPONSE (bob answers alice\'s issued Grow code; bob not in book)', async () => {
-    await recordIssuedGrowCode(alice.fingerprint, 'CODE-J1', 1, 'remote');
-    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CODE-J1', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
+    await recordIssuedGrowCode(alice.fingerprint, 'CoDEJa', 1, 'remote');
+    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CoDEJa', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
     return { envs: [{ envelope_id: 'env-join-1', blob: await encryptJoinerResponseTo(signed, alice.publicKeyArmored, alice.pqKemPublicKey) }] };
   });
   sameState(r);
   assert.equal(r.p2.summary.applied, 0);
-  assert.equal(r.p2.summary.lost['decrypt-failed'], 1, 'RESIDUE: a FALSE failure, shown to the user as "1 message couldn\'t be opened"');
+  assert.deepEqual(r.p2.summary.lost, {}, 'FIXED: the redelivery is an authenticated duplicate, NOT a loss (it was a false "1 message couldn\'t be opened")');
+  assert.equal(r.p2.summary.deadLettered, 0, 'and it writes no dead-letter row');
 });
 
 test('R7-4b joiner response (cap 5)', async () => {
   const r = await scenario('4b JOINER RESPONSE with a cap-5 code', async () => {
-    await recordIssuedGrowCode(alice.fingerprint, 'CODE-J5', 5, 'remote');
-    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CODE-J5', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
+    await recordIssuedGrowCode(alice.fingerprint, 'CoDEJ5', 5, 'remote');
+    const signed = await buildJoinerResponse({ joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: 'CoDEJ5', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey } as never, bob.privateKeyArmored, bob.passphrase);
     return { envs: [{ envelope_id: 'env-join-5', blob: await encryptJoinerResponseTo(signed, alice.publicKeyArmored, alice.pqKemPublicKey) }] };
   });
   sameState(r);
   assert.equal(r.p2.summary.applied, 0);
-  assert.equal(r.p2.summary.lost['decrypt-failed'], 1, 'RESIDUE: the same false failure');
+  assert.deepEqual(r.p2.summary.lost, {}, 'FIXED: the same, for a multi-use code');
+  assert.equal(r.p2.summary.deadLettered, 0, 'and no dead-letter row');
 });
 
 test('R7-5 control: a blob nothing can open', async () => {

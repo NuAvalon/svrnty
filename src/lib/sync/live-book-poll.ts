@@ -44,10 +44,13 @@ import {
   getAllContacts,
   updateContactIf,
   loadIssuedCodeMap,
+  recordJoinerReplays,
+  type JoinerReplayCounts,
   listLiveGatePasses,
   isCodeOutstanding,
   codeUnderCap,
   alreadyAccepted,
+  issuedCodeEntry,
   type ContactRecord,
   type IssuedCodeMap,
   getGateClaimStore,
@@ -73,7 +76,7 @@ import { admitPerson, admitsPersonOfRow, isFrozenPerson } from '@/lib/trust/admi
 import { verifiedNoteSenderId } from '@/lib/messaging/note-auth';
 import { isHeldNote } from '@/lib/messaging/held-note';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
-import { verifyJoinerResponse, type PendingJoiner } from '@/lib/trust/joiner-response';
+import { verifyJoinerResponse, type PendingJoiner, type JoinerReplay, type JoinerOracle } from '@/lib/trust/joiner-response';
 import { acceptJoinerAtGate } from '@/lib/trust/grow-gate';
 import type { ConsumeSummary, JoinerResponseSeam, NoteResponseSeam, ReceiptResponseSeam } from './consume-mailbox';
 import { acceptInboundNote } from '@/lib/messaging/transport';
@@ -143,6 +146,46 @@ export function buildContactStore(ownerFingerprint: string): ContactStore {
   };
 }
 
+// The solicited-gate oracle (acceptNonce): accept iff `nonce` is one of OUR outstanding,
+// unexpired, under-cap Grow codes AND this (claimed) joiner has not already been accepted on it.
+// Receives the CLAIMED joiner fp (pre-signature) — a false claim only hurts the claimant, since the
+// crypto (Invariant-1 + signature) then requires a self-consistent, validly-signed identity.
+// THREE-way. 'already-accepted' is asked FIRST, independent of expiry and cap: after the real joiner is accepted the code is AT its cap (default 1) and may have expired, so asking
+// outstanding and under-cap first would send a genuine redelivery to the same null as a forged or spent one. The verdict on 'already-accepted' is made by verifyJoinerResponse AFTER the
+// fingerprint-to-key check and the signature; a claimed pair alone is never a duplicate.
+// FOUR answers: already-accepted | ok | spent | unknown. 'spent' = the row EXISTS but is used up (accepted + released places at the cap) or past its window; no row at all is UNKNOWN (false).
+export function buildJoinerOracle(codes: IssuedCodeMap, ownFp: string): JoinerOracle {
+  return (nonce: string, joinerFp: string) => {
+    if (alreadyAccepted(codes, ownFp, nonce, joinerFp)) return 'already-accepted';
+    if (!issuedCodeEntry(codes, ownFp, nonce)) return false;
+    // per-code cap (issuer-chosen at generation; default 1)
+    return isCodeOutstanding(codes, ownFp, nonce, Date.now()) && codeUnderCap(codes, ownFp, nonce) ? true : 'spent';
+  };
+}
+
+/** How many counted replies a tab remembers (a digest each): a bounded memory, the oldest forgotten first. */
+const COUNTED_DIGEST_CAP = 5000;
+const countedByOwner = new Map<string, Set<string>>();
+/** The tab's memory of the replies already counted for this owner (see buildJoinerSeam). Lives as long as the tab: a reload forgets it, and a reply the relay still refuses to delete can then be counted once more. */
+function tabCountedDigests(ownerFp: string): { has(d: string): boolean; add(d: string): void } {
+  let set = countedByOwner.get(ownerFp);
+  if (!set) {
+    set = new Set<string>();
+    countedByOwner.set(ownerFp, set);
+  }
+  const mine = set;
+  return {
+    has: (d) => mine.has(d),
+    add: (d) => {
+      mine.add(d);
+      if (mine.size > COUNTED_DIGEST_CAP) {
+        const oldest = mine.values().next().value;
+        if (oldest !== undefined) mine.delete(oldest); // insertion order: the first one in is the oldest
+      }
+    },
+  };
+}
+
 /**
  * Build the R1 return-channel seam bound to this owner + a per-poll issued-code snapshot (see
  * consume-mailbox JoinerResponseSeam). Exported for unit tests. The snapshot is loaded ONCE per poll
@@ -153,25 +196,24 @@ export function buildContactStore(ownerFingerprint: string): ContactStore {
 export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybrid?: HybridSecretsSource, legs?: OpenLegCounter): JoinerResponseSeam {
   const ownFp = owner.fingerprint;
 
-  // The solicited-gate oracle (acceptNonce): accept iff `nonce` is one of OUR outstanding,
-  // unexpired, under-cap Grow codes AND this (claimed) joiner has not already been accepted on it.
-  // Receives the CLAIMED joiner fp (pre-signature) — a false claim only hurts the claimant, since the
-  // crypto (Invariant-1 + signature) then requires a self-consistent, validly-signed identity.
-  const acceptNonce = (nonce: string, joinerFp: string): boolean =>
-    isCodeOutstanding(codes, ownFp, nonce, Date.now())
-    && codeUnderCap(codes, ownFp, nonce) // per-code cap (issuer-chosen at generation; default 1)
-    && !alreadyAccepted(codes, ownFp, nonce, joinerFp);
+  const acceptNonce = buildJoinerOracle(codes, ownFp); // exported below so the own-key read is testable on its own
 
+  // Replies are COUNTED per code and per CLASS (a spent link replayed, a forged claim on an accepted pair, an outstanding link whose reply failed a check) by the consume loop, in ONE write per ack chunk and BEFORE that chunk is
+  // acked (saveReplayCounts below); this seam only says what each reply is. What was already counted is remembered for the life of the tab (a digest of each blob), so a refused ack cannot count a reply twice.
   return {
-    verify: (blob: string): Promise<PendingJoiner | null> =>
-      verifyJoinerResponse(
+    saveReplayCounts: (counts: Record<string, JoinerReplayCounts>) => recordJoinerReplays(ownFp, counts),
+    countedDigests: tabCountedDigests(ownFp),
+    verify: async (blob: string): Promise<PendingJoiner | JoinerReplay | null> => {
+      const r = await verifyJoinerResponse(
         blob,
         // DUAL-READ: hybrid secrets (when present) let verify open a PQ-hybrid joiner-response FIRST, else
         // it falls through to the classical OpenPGP decrypt — same giver identity either way.
         { fingerprint: ownFp, privateKeyArmored: owner.privateKeyArmored, passphrase: owner.passphrase, hybrid, cycle: owner.cycle, onOpenLeg: legs ? (leg) => legs.bump(leg) : undefined },
         acceptNonce,
         { requirePq: false }, // classical-era joiners still accepted — the signature suite is separate from the envelope
-      ),
+      );
+      return r;
+    },
     accept: async (pj: PendingJoiner): Promise<{ ignited: boolean } | null> => {
       // Gate, not Known: consume the return-channel and the issued-code slot, but do not addContact
       // until the owner admits them. Methods / Galaxy / PSI stay closed until Admit.

@@ -33,7 +33,8 @@ import {
   ContactUpdateApplyRejected,
   type StoredContact,
 } from '@/lib/contacts/apply-contact-update';
-import type { PendingJoiner } from '@/lib/trust/joiner-response';
+import type { PendingJoiner, JoinerReplay } from '@/lib/trust/joiner-response';
+import type { JoinerReplayCounts } from '@/lib/identity/client-store';
 import type { NoteWireV0 } from '@/lib/messaging/types';
 import { asMailboxEnvelopePackage } from './hybrid-dual-read';
 import type { ReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
@@ -124,9 +125,20 @@ export interface LiveApplyEvent {
  *     that still acks/records). Kept crypto/IndexedDB-free here — the caller (live-book-poll) wires it.
  * Optional: a caller with no return channel (unit tests, legacy) omits it and behaves exactly as before.
  */
+/** The tab's bounded memory of counted replies: a digest in, a yes or no out. */
+export interface ReplayDigestMemory {
+  has(digest: string): boolean;
+  add(digest: string): void;
+}
+
 export interface JoinerResponseSeam {
-  verify: (blob: string) => Promise<PendingJoiner | null>;
+  /** A PendingJoiner (a new, verified joiner), a JoinerReplay (the reply opened and was joiner-shaped but is not a new joiner: an AUTHENTICATED duplicate, or a classed failure) or null (anything else). */
+  verify: (blob: string) => Promise<PendingJoiner | JoinerReplay | null>;
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
+  /** Persist the replies of ONE ack chunk, per code (nonce) and class, in one write. Called BEFORE that chunk is acked; if it throws, the chunk's counted replies are not acked and come back at the next poll. Omit it and nothing is counted. */
+  saveReplayCounts?: (counts: Record<string, JoinerReplayCounts>) => Promise<void>;
+  /** What this tab has already counted (a digest of each reply's blob, never the relay's id, which the relay chooses), bounded. A reply is marked only AFTER its save succeeded, so a refused ack cannot count it twice. */
+  countedDigests?: ReplayDigestMemory;
 }
 
 /**
@@ -435,7 +447,7 @@ type Outcome =
   | { kind: 'applied'; event: LiveApplyEvent }
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
-  | { kind: 'terminal'; cls: TerminalClass } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
+  | { kind: 'terminal'; cls: TerminalClass; replay?: { code: string; key: 'spent' | 'forged' | 'failed' } } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
   | { kind: 'retryable'; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
@@ -542,6 +554,9 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // recorded AND acked: queued when the row is staged, told only after ITS envelope's ack chunk returns 2xx (after the flush, so the row is
   // durable). A failed store save / flush / ack leaves the envelope on the relay and writes no 'dropped'. 'held' is told after settle().
   const pendingDrop = new Map<string, DeadLetterReason>();
+  // Joiner replies waiting for the save that must come before their ack: per envelope id, the code and class and a digest of the blob. A Map: the code is chosen by whoever sent the reply.
+  const stagedReplays = new Map<string, Array<{ code: string; key: 'spent' | 'forged' | 'failed'; digest: string }>>();
+  const countedHere = new Set<string>(); // the fallback memory for a seam that brings none: this pass only
   const flushAckChunk = async (chunk: string[]) => {
     if (chunk.length === 0 || deps.owner.cycle?.ended) return;
     const staging = deps.deadLetter?.flush;
@@ -694,9 +709,42 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       }
     }
   };
+  // COUNT BEFORE THE ACK: the replies of this chunk are saved in ONE write before the chunk is acked. The count IS the owner's notice about a real person, so a lost answer to the ack, a refused ack or a closed tab must not lose it.
+  // Same idiom as settleChunk: an id whose count could not be saved is removed from the chunk (it stays on the relay, retried at the next poll); the rest is acked. One envelope counts ONCE: what was counted is remembered by a
+  // digest of its blob, marked only after the save succeeded. Nothing is counted for an envelope this pass will not ack (a cycle that ended is skipped).
+  const countChunk = async (ids: string[]): Promise<void> => {
+    const save = deps.joiner?.saveReplayCounts;
+    if (!save || ids.length === 0 || deps.owner.cycle?.ended) return;
+    const memory: ReplayDigestMemory = deps.joiner?.countedDigests ?? { has: (d) => countedHere.has(d), add: (d) => void countedHere.add(d) };
+    const counts: Record<string, JoinerReplayCounts> = Object.create(null);
+    const marks: string[] = [];
+    const touched = new Set<string>();
+    for (const id of ids) {
+      for (const st of stagedReplays.get(id) ?? []) {
+        if (memory.has(st.digest) || marks.includes(st.digest)) continue;
+        const c = (counts[st.code] ??= {});
+        c[st.key] = (c[st.key] ?? 0) + 1;
+        marks.push(st.digest);
+        touched.add(id);
+      }
+    }
+    if (marks.length === 0) return;
+    try {
+      await save(counts);
+      for (const m of marks) memory.add(m);
+    } catch (err) {
+      for (const id of touched) {
+        const i = ids.indexOf(id);
+        if (i !== -1) ids.splice(i, 1);
+      }
+      summary.unrecorded += touched.size;
+      console.error('[return-channel] could not count joiner replies (left on the relay):', err instanceof Error ? err.message : 'error');
+    }
+  };
   const commitThenAck = async (chunk: string[]) => {
     if (await commitChunk(chunk)) {
       await settleChunk(chunk);
+      await countChunk(chunk);
       if (chunk.length > 0) await flushAckChunk(chunk);
     }
   };
@@ -841,6 +889,12 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       summary.dropped++;
       // A benign terminal is consumed with no record; anything else is a LOSS and needs its record first.
       await door({ id: env.envelope_id, blob: env.blob, need: 'benign' in outcome.cls ? 'none' : outcome.cls });
+      // A counted joiner reply is STAGED here, not counted: it is saved by countChunk with the chunk it is acked in, before that ack (only an envelope that reached the door and is about to be acked counts).
+      if (outcome.replay) {
+        const staged = stagedReplays.get(env.envelope_id) ?? [];
+        staged.push({ ...outcome.replay, digest: bytesToHex(sha256(utf8ToBytes(env.blob))) });
+        stagedReplays.set(env.envelope_id, staged);
+      }
     } else if (outcome.kind === 'held') {
       heldNow.push({ id: env.envelope_id, blob: env.blob, expiresAt: env.expires_at, reason: outcome.reason ?? 'missing-key', fp: outcome.fp, cause: outcome.cause });
       summary.dropped++; // unchanged accounting: a held blob has always counted as not-consumed this poll
@@ -981,6 +1035,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     }
   }
   await settleChunk(toAck); // v2 persisted claim: settled before any of these is acked (empty when the commit above failed)
+  await countChunk(toAck); // joiner replies: counted before the ack, like the chunks above (an id whose count could not be saved leaves toAck)
   while (toAck.length > 0 && !deps.owner.cycle?.ended) {
     const batch = toAck.splice(0, ACK_CHUNK);
     await flushAckChunk(batch);
@@ -1131,13 +1186,25 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
   // trying joiner-verify first can never eat a contact-update.
   if (deps.joiner && !deps.v2) {
     // (v2: the joiner seam is skipped, whatever deps carries; it verifies through its own open, outside the gate, until first contact 2(e))
-    let pj: PendingJoiner | null;
+    let pj: PendingJoiner | JoinerReplay | null;
     try {
       pj = await deps.joiner.verify(blob);
     } catch {
       pj = null; // a throwing joiner-verify is treated as not-a-joiner → fall through (fail-safe)
     }
-    if (pj) {
+    // A REDELIVERY of a reply already accepted: AUTHENTICATED by the verify itself (fingerprint-to-key binding and signature), so it is a benign terminal: acked, no row, no notice, and accept is NEVER asked
+    // (it could re-queue a Gate arrival for a joiner who was already admitted or removed). The other replay classes ('spent', 'forged', 'failed-check') are not authenticated and are counted below.
+    if (pj && 'replay' in pj && pj.replay === 'duplicate') {
+      if (dead()) return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
+    }
+    // A reply that OPENED, is joiner-shaped and names a code that exists but is SPENT, claims an already-accepted pair and fails the checks, or names an OUTSTANDING code and fails step 5 or 6: COUNTED per code and per
+    // class by the seam and acked here with no row and no loss. Only a code with no row at all (UNKNOWN) keeps the old path.
+    if (pj && 'replay' in pj && (pj.replay === 'spent' || pj.replay === 'forged' || pj.replay === 'failed-check')) {
+      if (dead()) return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: pj.replay === 'failed-check' ? 'failed' : pj.replay } };
+    }
+    if (pj && !('replay' in pj)) {
       if (dead()) return { kind: 'retryable' };
       try {
         const res = await deps.joiner.accept(pj);
