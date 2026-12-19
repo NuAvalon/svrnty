@@ -241,6 +241,29 @@ async function decryptJson<T>(blob: EncryptedBlob): Promise<T> {
   return JSON.parse(new TextDecoder().decode(decrypted)) as T;
 }
 
+/**
+ * The salt of this notes database, made on first use. Read and write are ONE readwrite transaction, and the answer is what the row holds afterwards: the chat screen, the mail poll
+ * and another tab may all open a new database at once, and they must all work with the one salt that is stored.
+ */
+async function notesSaltOrNew(): Promise<string> {
+  const db = await openDb();
+  const fresh = toBase64(crypto.getRandomValues(new Uint8Array(32)));
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('settings', 'readwrite');
+    const settings = tx.objectStore('settings');
+    let value = fresh;
+    const got = settings.get('notes_encryption_salt');
+    got.onsuccess = () => {
+      const held = (got.result as { value?: string } | undefined)?.value;
+      if (held) value = held;
+      else settings.put({ key: 'notes_encryption_salt', value: fresh });
+    };
+    tx.oncomplete = () => resolve(value);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
 /** Unlock the notes DB with the same unlock passphrase the vault uses (separate salt). */
 export async function initNotesStore(passphrase: string, ownerFingerprint: string, opts?: { reconcile?: boolean }): Promise<void> {
   if (!ownerFingerprint) {
@@ -249,15 +272,7 @@ export async function initNotesStore(passphrase: string, ownerFingerprint: strin
   const gen = _notesGeneration; // capture at start; a lock/switch mid-init bumps this → refuse the stale key below
   _notesDbName = `${DB_NAME}-${ownerFingerprint}`; // per-identity DB (owner-scope) — set BEFORE openDb
   await openDb();
-  const setting = await txGet<{ key: string; value: string }>('settings', 'notes_encryption_salt');
-  let salt: Uint8Array;
-  if (setting?.value) {
-    salt = fromBase64(setting.value);
-  } else {
-    salt = new Uint8Array(32);
-    crypto.getRandomValues(salt);
-    await txPut('settings', { key: 'notes_encryption_salt', value: toBase64(salt) });
-  }
+  const salt = fromBase64(await notesSaltOrNew());
   const key = await deriveNotesKey(passphrase, salt);
   // P1 async-init race: if a lock/identity-switch happened while we were awaiting IndexedDB + key
   // derivation, DO NOT restore the key. No await between this check and the assignment → the clear

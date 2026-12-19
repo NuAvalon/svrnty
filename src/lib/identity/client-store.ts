@@ -312,14 +312,20 @@ export async function initSessionKey(passphrase: string): Promise<void> {
     console.error('[key-epoch] the device key_epoch row is not usable; the unlock was refused and nothing was changed');
     throw e;
   }
-  let salt: Uint8Array;
-  if (setting?.value) {
-    salt = fromBase64(setting.value);
-  } else {
-    salt = new Uint8Array(32);
-    crypto.getRandomValues(salt);
-    await txPut('settings', { key: 'key_encryption_salt', value: toBase64(salt) }, { plain: true });
+  let saltValue = setting?.value;
+  if (!saltValue) {
+    // First unlock on this device. Another tab can be here at the same moment, so the salt is written only if there is none, and the one used is the one the row holds afterwards:
+    // every tab derives its key from the same salt.
+    const fresh = toBase64(crypto.getRandomValues(new Uint8Array(32)));
+    await txPutIfAbsent('settings', 'key_encryption_salt', { key: 'key_encryption_salt', value: fresh }, { plain: true });
+    saltValue = (await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt'))?.value;
   }
+  if (!saltValue) {
+    // Never derive a key from an empty salt.
+    lockSession();
+    throw new Error('The device salt could not be read back; the unlock was refused.');
+  }
+  const salt = fromBase64(saltValue);
   const derived = await deriveSessionKey(passphrase, salt);
   // One synchronous step: the snapshot this unlock replaces is revoked BEFORE the new one is published, and a context never holds keys without the epoch they were derived under.
   revokeSnapshot('lock');
