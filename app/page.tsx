@@ -49,6 +49,7 @@ import {
   listIdentities,
   setActiveFingerprint,
   updateContact,
+  unblockPerson,
   ownerVerifyContact,
   storeIdentity,
   loadGateArrivals,
@@ -907,7 +908,7 @@ export default function Home() {
                   // Block sets the beacon latch FIRST, then this flag, then the AWAITED suppression write (see setContactBlocked); Unblock leaves the latch.
                   const { setContactBlocked, BlockUnfinishedError } = await import('@/lib/trust/block-latch-wiring');
                   const { finished } = await setContactBlocked(identity.identity.fingerprint, edge.peer_fingerprint, blocked, async () => {
-                    await withSafetyWrite(edge.id, () => updateContact(edge.id, (fresh) => blockPatch(fresh, blocked)));
+                    await withSafetyWrite(edge.id, () => (blocked ? updateContact(edge.id, (fresh) => blockPatch(fresh, true)) : unblockPerson(identity.identity.fingerprint, edge.id)));
                   });
                   // TrustMap path: block -> DELETE the allowed_senders row, so a blocked peer cannot keep discovering the owner through a stale row.
                   // Unblock does NOT re-add: trust + open-vis must be re-granted explicitly. The consent is read back from the stored record.

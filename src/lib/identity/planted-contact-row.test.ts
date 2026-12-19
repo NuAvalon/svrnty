@@ -164,6 +164,8 @@ test('who reads contact rows directly is a closed list: a new reader must ask wh
   assert.deepEqual([...found].sort(), [
     'addContactChecked', 'contactCasIO', 'removeContact', 'healOwnerBook', // the writes: an unused row is never sealed and never written back
     'getContact', 'getContactByFingerprint', 'getAllContacts', 'hasUnprotectedContactRows', // the readers: they ask bookWasEverSealed
+    'unblockPerson', // asks rowsInUse first: an unused row is neither counted nor written
+    'freeIndexFor', // asks who holds an index value; of this owner's rows it changes only those in use, and only their index
     'migrateAndVerifyContactsOnUnlock', 'migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTaintOnUnlock', 'planIndexMigration', // sealed rows only
     'ownersVerifiedBySession', 'pieceRefusalCause', 'finishAfterSeal', 'readHeldSet', 'snapshotOwnerRows', // ask what the device holds and whose it is; no contact leaves them
   ].sort());
@@ -186,6 +188,7 @@ test('every look-up by id says whose book it means, and never takes the owner fr
     'app/page.tsx: edge.id, identity.identity.fingerprint', // the open identity
     'src/components/ContactManagement.tsx: contact.id, fingerprint', 'src/components/ContactManagement.tsx: contact.id, fingerprint', // the screen's own identity
     'src/components/ContactManagement.tsx: selectedContact.id, fingerprint', 'src/components/ContactManagement.tsx: selectedContact.id, fingerprint',
+    'src/lib/identity/client-store.ts: here.id, ownerFingerprint', 'src/lib/identity/client-store.ts: here.id, ownerFingerprint', // withBlockOfBackup: the owner whose backup is being restored
     'src/lib/sync/receipt-allowed.ts: ownerFingerprint, senderFingerprint', // its own port of this name: a look-up by fingerprint, the owner comes first
     'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', 'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', // the owner who taps Trust
   ].sort());

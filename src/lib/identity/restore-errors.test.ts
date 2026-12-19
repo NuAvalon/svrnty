@@ -95,11 +95,15 @@ test('R5 contact report lines: a line only when its count is above zero, "kept a
   assert.deepEqual(contactsReportLines({ alreadyPresent: 3 }), ['3 contacts were already on this device and were kept as they are.']);
   assert.deepEqual(contactsReportLines({ blockTightened: 2 }), ['2 contacts blocked in your backup are now blocked on this device too.']);
   assert.deepEqual(contactsReportLines({ alreadyPresent: 3, blockTightened: 1 }), [
+    '3 contacts were already on this device and were kept as they are.',
+    '1 contact blocked in your backup is now blocked on this device too.',
+  ], 'the block landed on somebody who was not here before: nobody who was here is said to have changed');
+  assert.deepEqual(contactsReportLines({ alreadyPresent: 3, blockTightened: 1, blockTightenedHere: 1 }), [
     '3 contacts were already on this device and were kept as they are, apart from the blocks below.',
     '1 contact blocked in your backup is now blocked on this device too.',
   ]);
   assert.deepEqual(contactsReportLines({ alreadyPresent: 1 }), ['1 contact was already on this device and was kept as it is.']);
-  const all = [contactsReportLines({ alreadyPresent: 5, blockTightened: 4 }), contactsReportLines({ alreadyPresent: 1 })].flat().join(' ');
+  const all = [contactsReportLines({ alreadyPresent: 5, blockTightened: 4, blockTightenedHere: 4 }), contactsReportLines({ alreadyPresent: 1 })].flat().join(' ');
   assert.doesNotMatch(all, /merged|updated|synced|removed|unblock|lifted|cleared/i);
 });
 

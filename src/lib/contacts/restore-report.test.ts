@@ -76,6 +76,22 @@ test('somebody who came back as known is counted as restored and NAMED, with wha
   assert.ok(!/[\u0000-\u001f]/.test(formatVaultRestoreReport(unsafe)!) && unsafe.backAsKnown[0].length <= 61, 'the same safe label as a refused one');
 });
 
+test('a Block the backup brought to somebody who was here is counted and said, in the sentence the plain import uses; never for a refusal', async () => {
+  const blocks = (who: string[], refuse: string[] = []) => async (c: never, _known: () => void, blockTightened: () => void) => {
+    const name = (c as { name: string }).name;
+    if (who.includes(name)) blockTightened();
+    if (refuse.includes(name)) throw new Error('refused');
+  };
+  const none = await restoreVaultContacts(vault(['a', 'b']), blocks([]));
+  assert.equal(none.blockTightened, 0); assert.equal(formatVaultRestoreReport(none), null, 'CONTROL: nothing to say');
+  const one = await restoreVaultContacts(vault(['a', 'b']), blocks(['b']));
+  assert.deepEqual([one.restored, one.blockTightened], [2, 1]);
+  assert.equal(formatVaultRestoreReport(one), '1 contact blocked in your backup is now blocked on this device too.');
+  const two = await restoreVaultContacts(vault(['a', 'b', 'c']), blocks(['a', 'b', 'c'], ['c']));
+  assert.deepEqual([two.restored, two.blockTightened], [2, 2]);
+  assert.match(formatVaultRestoreReport(two)!, / 2 contacts blocked in your backup are now blocked on this device too\.$/);
+});
+
 test('NEG: somebody the store refuses AFTER it said "known" is only listed as refused, never in both lists', async () => {
   const r = await restoreVaultContacts(vault(['a']), async (_c: never, backAsKnown: () => void) => { backAsKnown(); throw new Error('the write failed'); });
   assert.deepEqual({ restored: r.restored, backAsKnown: r.backAsKnown, skipped: r.skipped.length }, { restored: 0, backAsKnown: [], skipped: 1 });
@@ -99,7 +115,7 @@ const mod = strip(readFileSync(new URL('./restore-report.ts', import.meta.url), 
 
 test('PIN: the restore loop hands addContact the vault contact itself, and importVaultContents is only a wrapper that returns the fingerprint', () => {
   const rep = clientStore.slice(clientStore.indexOf('export async function importVaultContentsReport('), clientStore.indexOf('// ── Check if identity exists'));
-  assert.match(rep, /restoreVaultContacts\(contacts, \(contact, backAsKnown\) => addContactFromProvenRestore\(fp, contact, backAsKnown\)\)/);
+  assert.match(rep, /restoreVaultContacts\(contacts, \(contact, backAsKnown, blockTightened\) => addContactFromProvenRestore\(fp, contact, backAsKnown, blockTightened\)\)/);
   assert.doesNotMatch(rep, /=> addContact\(fp, contact\)/, 'the restore never uses the general add (it would refuse a stamp the vault carries)');
   assert.doesNotMatch(rep, /addContact\(fp, \{/);
   assert.match(clientStore, /return \(await importVaultContentsReport\(contents, fingerprint\)\)\.fingerprint;/);
@@ -118,7 +134,7 @@ test('PIN: the restore adapter and the frontend use the report variant, and the 
 test('PIN: the module projects nothing (no spread of the contact) and still logs the skip for the console', () => {
   assert.doesNotMatch(mod, /\.\.\.\s*contact\b/);
   assert.match(mod, /console\.warn\('\[restore\] skipped a contact that failed to persist:'/);
-  assert.match(mod, /await add\(contact as never, \(\) => \{ known = true; \}\);/);
+  assert.match(mod, /await add\(contact as never, \(\) => \{ known = true; \}, \(\) => \{ tightened = true; \}\);/);
 });
 
 test('PIN: the PAGE holds the note and gives it to BOTH mounts of the component; the tab SHOWS the page note (no copy of its own), the gate keeps its own, and every change is reported up', () => {
