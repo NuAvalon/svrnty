@@ -40,7 +40,7 @@ test('addContactFromProvenRestore has exactly one caller, inside the vault resto
   const store = FILES.find((f) => f.path === 'src/lib/identity/client-store.ts')!;
   const calls = hits(/\baddContactFromProvenRestore\(/g);
   assert.deepEqual(calls, [{ path: 'src/lib/identity/client-store.ts', n: 2 }], 'its definition and its one call');
-  const at = store.code.indexOf('restoreVaultContacts(contacts, (contact, backAsKnown) => addContactFromProvenRestore(');
+  const at = store.code.indexOf('restoreVaultContacts(contacts, (contact, backAsKnown, blockTightened) => addContactFromProvenRestore(');
   assert.ok(at > 0, 'the one call is the vault restore\'s contact loop');
 });
 
@@ -94,7 +94,7 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
     return store.slice(store.indexOf('{', store.indexOf(')', a + head.length)), store.indexOf('\n}\n', a) + 3).replace(/\s+/g, ' ').trim();
   };
   assert.match(wrapper('export async function addContact('), /^\{ return addContactChecked\(ownerFingerprint, contact, false\); \}$/);
-  assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true, backAsKnown\); \}$/);
+  assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true, backAsKnown, blockTightened\); \}$/);
   assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 3, 'its definition and the two wrappers, no other caller');
 });
 

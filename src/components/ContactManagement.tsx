@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { UNPROTECTED_CONTACT_ROWS_LINE } from '@/lib/contacts/unprotected-rows-copy';
-import { blockFlagRowIds, blockedPersonIndex, derivedIdOfStoredRow, unblockRowIds } from '@/lib/trust/admit-person';
+import { blockedPersonIndex, derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -58,7 +58,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, hasUnprotectedContactRows, addContact, updateContact, ownerVerifyContact,
+  getAllContacts, hasUnprotectedContactRows, addContact, updateContact, unblockPerson, ownerVerifyContact,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -645,17 +645,13 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // A write that protects the owner: it takes the book lock (shared) and the contact's lock so a poll-driven write cannot make it lose its comparison.
       // Block sets the beacon latch FIRST (it is the write that stops deposits), then the flag, then the suppression-record write, which is now AWAITED: a record write that did
       // not finish is said out loud (and the repair at the next unlock or export completes it). Unblock undoes the flag and the record entry and leaves the latch (a later Trust tap clears its own).
-      // Unblock clears the flag on EVERY row of the person (a twin row left flagged would keep them refused: an unblock that does not
-      // unblock). One row at a time, each under its own safety lock; a failure part-way leaves the person refused (the safe side) and the error is shown. Block writes the clicked row only:
-      // admission reads every row of the person, so one flag is enough.
+      // Unblock clears the flag on EVERY row of the person (a twin row left flagged would keep them refused: an unblock that does not unblock), all in one commit or none (unblockPerson).
+      // Block writes the clicked row only: admission reads every row of the person, so one flag is enough.
       // the person's durable id comes from the row's KEYS, so a Block clicked on a row stored as a short prefix or in colon form still latches and suppresses
       // the PERSON (the stored string alone would be 'no-durable-id': flag only). Falls back to the stored string when the keys can't be read.
       const clickedRow = (await getContact(contact.id, fingerprint)) ?? { id: contact.id, fingerprint: contact.fingerprint };
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
-      const writeBlockFlag = async () => {
-        const ids = blocked ? blockFlagRowIds([], { id: contact.id }, true) : await unblockRowIds(await getAllContacts(fingerprint), { id: contact.id, fingerprint: contact.fingerprint });
-        for (const id of ids) await withSafetyWrite(id, () => updateContact(id, (fresh) => blockPatch(fresh, blocked)));
-      };
+      const writeBlockFlag = () => withSafetyWrite(contact.id, () => (blocked ? updateContact(contact.id, (fresh) => blockPatch(fresh, true)) : unblockPerson(fingerprint, contact.id)));
       const { finished } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
       const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);
