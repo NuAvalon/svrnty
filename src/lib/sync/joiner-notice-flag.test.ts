@@ -633,3 +633,40 @@ test('SP6 two or more full links with the SAME expiry day and the SAME tense mak
   }
   assert.ok(/links that expire /.test(OPEN2) && !/links that expires /.test(OPEN2), 'future: "expire" (plural), not the singular "expires"');
 });
+
+// ---- THE SAME REPLY IS NOT A NEW ONE: told once, dismissed, then listed again by a relay that answers the ack, or refuses it ----
+const ackRelay = (id: string, blob: string, mode: 'ok' | 'refused') => {
+  let held = true; // 'ok': the relay deletes on ack, so later polls find nothing; 'refused': it answers 503 and keeps listing the reply
+  let acks = 0;
+  const fetchImpl = (async (url: string) => {
+    const u = String(url);
+    if (u.includes('/queue')) return new Response(JSON.stringify(held ? [{ envelope_id: id, blob }] : []), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (u.includes('/ack')) {
+      acks++;
+      if (mode === 'refused') return new Response('busy', { status: 503 });
+      held = false;
+      return new Response('{"deleted":1}', { status: 200 });
+    }
+    return new Response('nf', { status: 404 });
+  }) as unknown as typeof fetch;
+  return { fetchImpl, acks: () => acks };
+};
+for (const kind of ['failed', 'spent'] as const) {
+  for (const mode of ['ok', 'refused'] as const) {
+    test(`AK (${kind}, ack ${mode}) told once, dismissed, then the same reply is listed again: the dismissed notice stays dismissed`, async () => {
+      await resetWorld();
+      if (kind === 'spent') await fullLink('AKaaxx');
+      else await recordIssuedGrowCode(alice.fingerprint, 'AKaaxx', 1, 'remote');
+      const r = ackRelay('ak-1', kind === 'spent' ? await replyFromBob('AKaaxx') : await failedReply('AKaaxx'), mode);
+      await poll(r.fetchImpl);
+      assert.equal(await pendingCount(alice.fingerprint), 1, 'the owner is told once');
+      await dismissAll(alice.fingerprint);
+      assert.equal(await pendingCount(alice.fingerprint), 0, 'dismissed');
+      await poll(r.fetchImpl);
+      await poll(r.fetchImpl);
+      assert.equal(await pendingCount(alice.fingerprint), 0, 'the same reply is not a new one: nothing to tell');
+      assert.deepEqual(await lines(), [], 'and no line');
+      if (mode === 'refused') assert.ok(r.acks() >= 3, 'control: the relay was asked to delete it again and again');
+    });
+  }
+}
