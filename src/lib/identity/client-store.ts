@@ -5499,6 +5499,10 @@ export interface IssuedCodeEntry {
   noticedFailed?: true;
   /** The failed count (replayFailed) the owner's dismissal covered, set by dismissJoinerNotices; survives a restart and a re-issue. The notice is pending again only when replayFailed has grown past it. */
   dismissedAtFailed?: number;
+  /** Set ONCE, by the first counted spent reply on this code (a signed reply to a link that was full or past its window). ONE notice per link, for good: nothing re-arms it. */
+  noticedSpent?: true;
+  /** Set by dismissJoinerNotices when the owner dismisses the spent notice; survives a restart and a re-issue. Later spent replies raise replaySpent only. */
+  dismissedSpent?: true;
 }
 /** One cycle's replay counts for one code (see IssuedCodeEntry): each class is its own number. */
 export interface JoinerReplayCounts { spent?: number; forged?: number; failed?: number }
@@ -5533,6 +5537,8 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
     ...(replayForged > 0 ? { replayForged } : {}),
     ...(replayFailed > 0 ? { replayFailed } : {}),
     ...(r.noticedFailed === true ? { noticedFailed: true as const } : {}),
+    ...(r.noticedSpent === true ? { noticedSpent: true as const } : {}),
+    ...(r.dismissedSpent === true ? { dismissedSpent: true as const } : {}),
     ...(typeof r.dismissedAtFailed === 'number' && Number.isFinite(r.dismissedAtFailed) && r.dismissedAtFailed >= 0 ? { dismissedAtFailed: replayCount(r.dismissedAtFailed) } : {}),
   };
 }
@@ -5560,13 +5566,18 @@ export function isNoticePending(e: IssuedCodeEntry | undefined | null): boolean 
   return !!e && e.noticedFailed === true && (e.dismissedAtFailed === undefined || replayCount(e.replayFailed) > e.dismissedAtFailed);
 }
 
+/** Pure: does this row carry a spent notice the owner has not dismissed? Flagged by the first counted spent reply, cleared only by a dismissal, and NEVER re-armed: a later spent reply raises replaySpent and nothing else. */
+export function isSpentNoticePending(e: IssuedCodeEntry | undefined | null): boolean {
+  return !!e && e.noticedSpent === true && e.dismissedSpent !== true;
+}
+
 export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeMap {
   const out: IssuedCodeMap = {};
   for (const [fp, codes] of Object.entries(map || {})) {
     const kept: Record<string, IssuedCodeEntry> = {};
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
-      const heldForNotice = !!entry && isNoticePending(entry) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
+      const heldForNotice = !!entry && (isNoticePending(entry) || isSpentNoticePending(entry)) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
       if (entry && (entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs || heldForNotice)) kept[code] = entry;
     }
     if (Object.keys(kept).length > 0) out[fp] = kept;
@@ -5643,14 +5654,15 @@ export async function recordJoinerReplays(ownerFp: string, counts: Record<string
         e[field] = Math.min(ISSUED_REPLAYS_CEILING, replayCount(e[field]) + Math.floor(n as number));
         changed = true;
         if (k === 'failed' && !e.noticedFailed) e.noticedFailed = true; // the FIRST counted failure flags the code, in the same write; nothing here ever clears it
+        if (k === 'spent' && !e.noticedSpent) e.noticedSpent = true; // the FIRST counted spent reply flags the code, in the same write; only a dismissal clears it, and nothing re-arms it
       }
     }
     return changed;
   });
 }
 
-/** One pending failed-check notice: when its link was issued (the row's window end minus the window; a re-issue starts a fresh window, so this is the latest issue), and whether it is back after a dismissal (`again`). Nothing about who: no fingerprint, no code text. */
-export interface PendingJoinerNotice { issuedAt: number; again?: true }
+/** One pending notice: when its link EXPIRES (the row's window end: a re-issue starts a fresh window, so this is the latest one), which class it is (a reply that failed a check, or a signed reply to a link that was full or had expired), and, for the failed class only, whether it is back after a dismissal (`again`). Nothing about who: no fingerprint, no code text. */
+export interface PendingJoinerNotice { expiresAt: number; kind: 'failed' | 'spent'; again?: true }
 
 /** The (code, row) pairs of this owner's pending failed-check notices: the rows themselves, so a caller inside an update can edit them. */
 function pendingNoticeEntries(map: IssuedCodeMap, ownerFp: string): Array<[string, IssuedCodeEntry]> {
@@ -5658,31 +5670,45 @@ function pendingNoticeEntries(map: IssuedCodeMap, ownerFp: string): Array<[strin
   return Object.entries(bag ?? {}).filter(([, e]) => isNoticePending(e));
 }
 function asPendingNotice(e: IssuedCodeEntry): PendingJoinerNotice {
-  return { issuedAt: e.acceptUntil - R1_ACCEPTANCE_WINDOW_MS, ...(e.dismissedAtFailed !== undefined ? { again: true as const } : {}) };
+  return { expiresAt: e.acceptUntil, kind: 'failed', ...(e.dismissedAtFailed !== undefined ? { again: true as const } : {}) };
+}
+/** The (code, row) pairs of this owner's pending spent notices. */
+function pendingSpentEntries(map: IssuedCodeMap, ownerFp: string): Array<[string, IssuedCodeEntry]> {
+  const bag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+  return Object.entries(bag ?? {}).filter(([, e]) => isSpentNoticePending(e));
+}
+function asPendingSpentNotice(e: IssuedCodeEntry): PendingJoinerNotice {
+  return { expiresAt: e.acceptUntil, kind: 'spent' };
+}
+/** Every pending notice of this owner, both classes, soonest expiry first. */
+function allPendingNotices(map: IssuedCodeMap, ownerFp: string): PendingJoinerNotice[] {
+  return [...pendingNoticeEntries(map, ownerFp).map(([, e]) => asPendingNotice(e)), ...pendingSpentEntries(map, ownerFp).map(([, e]) => asPendingSpentNotice(e))].sort((a, b) => a.expiresAt - b.expiresAt);
 }
 
-/** This owner's failed-check notices nobody has seen, oldest first. A row past its window is kept while it carries one, up to ISSUED_NOTICE_KEEP_MS past expiry (pruneIssuedCodes); after that it is dropped and counted (countExpiredJoinerNotices). */
+/** This owner's notices nobody has seen (both classes), soonest expiry first. A row past its window is kept while it carries one, up to ISSUED_NOTICE_KEEP_MS past expiry (pruneIssuedCodes); after that it is dropped and counted (countExpiredJoinerNotices). */
 export async function listPendingJoinerNotices(ownerFp: string): Promise<PendingJoinerNotice[]> {
   if (!ownerFp) return [];
-  return pendingNoticeEntries(await loadIssuedCodeMap(), ownerFp).map(([, e]) => asPendingNotice(e)).sort((a, b) => a.issuedAt - b.issuedAt);
+  return allPendingNotices(await loadIssuedCodeMap(), ownerFp);
 }
 
 /**
  * What one read of the owner's notices SHOWED: the failed count of each link it listed and the expired count it reported. The screen keeps it and hands it back to dismissJoinerNotices, so a dismissal covers what was shown and not
  * what landed since. OPAQUE: it holds link keys, so a screen never opens it, prints it or sends it anywhere; only these two functions look inside.
  */
-export interface JoinerNoticeSeen { readonly owner: string; readonly failed: ReadonlyMap<string, number>; readonly expired: number }
+export interface JoinerNoticeSeen { readonly owner: string; readonly failed: ReadonlyMap<string, number>; readonly spent: ReadonlySet<string>; readonly expired: number }
 export interface JoinerNoticeRead { pending: PendingJoinerNotice[]; expired: number; seen: JoinerNoticeSeen }
 
 /** One read for the screen: the pending links (oldest first), the expired count, and the token to dismiss exactly that. Same answers as listPendingJoinerNotices and countExpiredJoinerNotices. */
 export async function readJoinerNotices(ownerFp: string): Promise<JoinerNoticeRead> {
-  if (!ownerFp) return { pending: [], expired: 0, seen: { owner: '', failed: new Map(), expired: 0 } };
-  const rows = pendingNoticeEntries(await loadIssuedCodeMap(), ownerFp);
+  if (!ownerFp) return { pending: [], expired: 0, seen: { owner: '', failed: new Map(), spent: new Set(), expired: 0 } };
+  const map = await loadIssuedCodeMap();
+  const rows = pendingNoticeEntries(map, ownerFp);
+  const spentRows = pendingSpentEntries(map, ownerFp);
   const expired = await countExpiredJoinerNotices(ownerFp);
   return {
-    pending: rows.map(([, e]) => asPendingNotice(e)).sort((a, b) => a.issuedAt - b.issuedAt),
+    pending: allPendingNotices(map, ownerFp),
     expired,
-    seen: { owner: ownerFp, failed: new Map(rows.map(([code, e]) => [code, replayCount(e.replayFailed)] as [string, number])), expired },
+    seen: { owner: ownerFp, failed: new Map(rows.map(([code, e]) => [code, replayCount(e.replayFailed)] as [string, number])), spent: new Set(spentRows.map(([code]) => code)), expired },
   };
 }
 
@@ -5693,12 +5719,18 @@ export async function readJoinerNotices(ownerFp: string): Promise<JoinerNoticeRe
 export async function dismissJoinerNotices(ownerFp: string, seen: JoinerNoticeSeen): Promise<number> {
   if (!ownerFp || !seen || seen.owner !== ownerFp || !(seen.failed instanceof Map)) return 0;
   const seenExpired = Number.isSafeInteger(seen.expired) && seen.expired > 0 ? seen.expired : 0;
+  const seenSpent: ReadonlySet<string> = seen.spent instanceof Set ? seen.spent : new Set<string>();
   let dismissed = 0;
   await updateIssuedCodeMap((map) => {
     for (const [code, e] of pendingNoticeEntries(map, ownerFp)) {
       const covered = seen.failed.get(code);
       if (covered === undefined) continue; // not on the screen the user read
       e.dismissedAtFailed = Math.min(replayCount(covered), replayCount(e.replayFailed));
+      dismissed++;
+    }
+    for (const [code, e] of pendingSpentEntries(map, ownerFp)) {
+      if (!seenSpent.has(code)) continue; // not on the screen the user read: a spent notice that landed since stays pending
+      e.dismissedSpent = true;
       dismissed++;
     }
     return true; // always written: the expired count the screen showed comes off even when no link is pending
@@ -5902,6 +5934,8 @@ export async function recordIssuedGrowCode(
       ...(prior?.replayFailed ? { replayFailed: prior.replayFailed } : {}),
       ...(prior?.noticedFailed ? { noticedFailed: true as const } : {}), // a notice cannot be un-noticed, and a dismissal cannot be undone, by issuing the link again
       ...(typeof prior?.dismissedAtFailed === 'number' ? { dismissedAtFailed: prior.dismissedAtFailed } : {}),
+      ...(prior?.noticedSpent ? { noticedSpent: true as const } : {}), // the same for the spent notice: not un-noticed, and a dismissal not undone, by issuing the link again
+      ...(prior?.dismissedSpent ? { dismissedSpent: true as const } : {}),
     };
     return true;
   });
