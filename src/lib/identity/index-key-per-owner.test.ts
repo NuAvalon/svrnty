@@ -425,21 +425,23 @@ test('T9d a single-shot pair-record CAS that loses to the migration says IndexKe
   try { await assert.rejects(stale.store.cas(pid, 0, rec as never), store.IndexKeyMoved); } finally { store.setBeaconSwapHookForTests(null); }
 });
 
-test('T15 a contact lookup that a migration crosses runs again under the new key; if the marker moved again (an S21 violation, simulated) it THROWS, never answers "not a contact"', { timeout: 60_000 }, async () => {
+test('T15 a contact lookup that a migration crosses finds the contact, also when the marker moves back (an S21 violation, simulated): it goes by the person, so it never answers "not a contact"', { timeout: 60_000 }, async () => {
   await fresh();
   const A = owner();
   const C = await keyset('t15');
   await add(A, C);
-  store.setLookupBetweenForTests(async (attempt) => { if (attempt === 0) assert.equal((await migrate(A)).outcome, 'migrated'); });
-  try { assert.ok(await store.getContactByFingerprint(A, C.fingerprint), 'found under the new key after the retry'); } finally { store.setLookupBetweenForTests(null); }
+  let crossed = 0;
+  store.setLookupBetweenForTests(async () => { crossed++; assert.equal((await migrate(A)).outcome, 'migrated'); });
+  try { assert.ok(await store.getContactByFingerprint(A, C.fingerprint), 'found although the index moved in between'); } finally { store.setLookupBetweenForTests(null); }
 
   const B = owner();
   await add(B, C);
-  store.setLookupBetweenForTests(async (attempt) => {
-    if (attempt === 0) assert.equal((await migrate(B)).outcome, 'migrated');
-    else { const d = await db(); await new Promise<void>((res, rej) => { const tx = d.transaction('settings', 'readwrite'); tx.objectStore('settings').delete(store.indexV2MarkerKey(B)); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); d.close(); }
+  store.setLookupBetweenForTests(async () => {
+    crossed++; assert.equal((await migrate(B)).outcome, 'migrated');
+    { const d = await db(); await new Promise<void>((res, rej) => { const tx = d.transaction('settings', 'readwrite'); tx.objectStore('settings').delete(store.indexV2MarkerKey(B)); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); d.close(); }
   });
-  try { await assert.rejects(store.getContactByFingerprint(B, C.fingerprint), store.IndexKeyMoved); } finally { store.setLookupBetweenForTests(null); }
+  try { assert.ok(await store.getContactByFingerprint(B, C.fingerprint), 'found although the marker is gone'); } finally { store.setLookupBetweenForTests(null); }
+  assert.equal(crossed, 2, 'CONTROL: both migrations landed inside a look-up');
 });
 
 test('T16 an index marker row that is not the one this file writes: every key choice THROWS, an add refuses, nothing is written under either key', { timeout: 60_000 }, async () => {

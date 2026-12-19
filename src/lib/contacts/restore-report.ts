@@ -9,6 +9,7 @@
 // Run: npx tsx --test src/lib/contacts/restore-report.test.ts
 
 import { MAX_NAMED, safeContactLabel, storeRefusalReason, type ImportFailure } from './book-import';
+import { contactsReportLines } from '../identity/restore-errors';
 
 export interface VaultContactsReport {
   total: number;
@@ -16,18 +17,22 @@ export interface VaultContactsReport {
   skipped: ImportFailure[];
   /** Names of the people this restore brought back as known although the backup called them trusted. They are part of `restored`. */
   backAsKnown: string[];
+  /** How many entries that were here and open are blocked now, because the backup says so. They are part of `restored`. */
+  blockTightened: number;
 }
 
 /** Persist each vault contact through `add` exactly as given. One that the store refuses is counted and named; the rest still restore. */
-export async function restoreVaultContacts(contacts: unknown, add: (contact: never, backAsKnown: () => void) => Promise<unknown>): Promise<VaultContactsReport> {
+export async function restoreVaultContacts(contacts: unknown, add: (contact: never, backAsKnown: () => void, blockTightened: () => void) => Promise<unknown>): Promise<VaultContactsReport> {
   const list = Array.isArray(contacts) ? contacts : [];
-  const report: VaultContactsReport = { total: list.length, restored: 0, skipped: [], backAsKnown: [] };
+  const report: VaultContactsReport = { total: list.length, restored: 0, skipped: [], backAsKnown: [], blockTightened: 0 };
   for (const contact of list) {
     const c = (contact ?? {}) as { name?: unknown; display_name?: unknown };
     try {
       let known = false;
-      await add(contact as never, () => { known = true; });
+      let tightened = false;
+      await add(contact as never, () => { known = true; }, () => { tightened = true; });
       report.restored++;
+      if (tightened) report.blockTightened++;
       if (known) report.backAsKnown.push(safeContactLabel(c.name ?? c.display_name));
     } catch (e) {
       console.warn('[restore] skipped a contact that failed to persist:', (e as Error)?.message);
@@ -54,6 +59,6 @@ function backAsKnownLine(r: VaultContactsReport): string | null {
 
 /** What the owner reads after a restore, or null when everybody came back as they were. */
 export function formatVaultRestoreReport(r: VaultContactsReport): string | null {
-  const lines = [notRestoredLine(r), backAsKnownLine(r)].filter((l): l is string => l !== null);
+  const lines = [notRestoredLine(r), backAsKnownLine(r), ...contactsReportLines({ blockTightened: r.blockTightened })].filter((l): l is string => l !== null);
   return lines.length > 0 ? lines.join(' ') : null;
 }

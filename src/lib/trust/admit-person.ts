@@ -11,6 +11,7 @@
 // No new state: the flag stays on the rows, and the blocked-ness of one row is still decided only by admitContact (both places a block can live).
 // Pure: callers pass the owner's rows; the grouping is here so every store (browser, headless) groups the same way.
 import { admitContact } from './admit-contact';
+import { idFromKeys } from '@/lib/contacts/person-lookup';
 import { canonicalClaimMatches, canonicalPubsFromArmoredPublicKey, normalizeFingerprintHex } from '@/lib/identity/fingerprint';
 
 const storedIdOf = (row: unknown): string => {
@@ -113,19 +114,27 @@ export function blockFlagRowIds(rows: ReadonlyArray<{ id: string }>, clicked: { 
   return [clicked.id, ...ids];
 }
 
+/** Whose row an Unblock takes it for: the id its keys give when they fit the id it carries, else the full id it is filed under, else whatever its keys say (null = nothing readable). */
+async function whoseRow(row: unknown): Promise<string | null> {
+  const fits = row != null && typeof row === 'object' ? await idFromKeys(row) : null;
+  const filed = normalizeFingerprintHex(storedIdOf(row));
+  return fits ?? (filed.length === 64 ? filed : derivedIdOfStoredRow(row));
+}
+
 /**
  * The rows an Unblock click clears: every row of the person by the display rule (blockFlagRowIds), but a row whose KEYS name a
  * different person than the clicked row's keys is left alone, so a legacy short row that only shares a prefix can never have its Block lifted by
- * someone else's Unblock. A row without readable keys stays in (it can't authenticate anything; the clicked row always stays first).
+ * someone else's Unblock. A row filed under a person's FULL id whose keys don't fit that id (unreadable, or somebody else's) is that person's: it keeps them blocked, and it can't
+ * authenticate anything. A row without readable keys stays in for the same reason. The clicked row always stays first.
  */
 export async function unblockRowIds(rows: ReadonlyArray<{ id: string }>, clicked: { id: string; fingerprint?: string }): Promise<string[]> {
   const ids = blockFlagRowIds(rows, clicked, false);
   const byId = new Map(rows.map((r) => [r.id, r] as const));
-  const mine = await derivedIdOfStoredRow(byId.get(clicked.id) ?? clicked);
+  const mine = await whoseRow(byId.get(clicked.id) ?? clicked);
   const out: string[] = [];
   for (const id of ids) {
     if (id === clicked.id || mine === null) { out.push(id); continue; }
-    const theirs = await derivedIdOfStoredRow(byId.get(id));
+    const theirs = await whoseRow(byId.get(id));
     if (theirs === null || theirs === mine) out.push(id);
   }
   return out;

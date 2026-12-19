@@ -40,8 +40,11 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
   assert.match(s, /byFingerprint\.get\(/, 'a keyed row is matched by fingerprint');
   assert.match(s, /keylessSignature\(/, 'keyless rows are matched through the pinned-field signature');
   assert.match(src, /const KEYLESS_MATCH_FIELDS = \['name', 'email', 'metadata'\] as const;/, 'the matched fields are named, not fuzzy');
-  // both block fields, on a matched row (updateContactIf) and on a new row
-  assert.match(s, /updateContactIf\(match\.id/);
+  // both block fields, on a matched row and on an entry the add gave back (blockHere, one updateContactIf), and on a new row
+  assert.match(s, /const blockHere = async \(id: string\) => \{\s*const tightened = await updateContactIf\(id, /);
+  assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 1, 'the only update in the import is the one that blocks');
+  assert.match(s, /if \(match\) \{\s*if \(backupBlocked && [^\n]*\) \{\s*await blockHere\(match\.id\);/);
+  assert.match(s, /if \(backupBlocked && admitContact\(stored\)\) await blockHere\(stored\.id\);/);
   assert.match(s, /blocked: true, metadata: \{ \.\.\.\(\(ex\.metadata as object\) \|\| \{\}\), blocked: true \}/);
   assert.match(s, /next\.blocked = true; next\.metadata = \{ \.\.\.\(\(next\.metadata as object\) \|\| \{\}\), blocked: true \}/);
   assert.doesNotMatch(s, /blocked: false|delete (next|match)\.blocked|\.blocked = false/, 'a backup never clears a block');

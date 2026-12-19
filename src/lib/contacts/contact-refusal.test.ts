@@ -153,7 +153,12 @@ test('E4 an update refusal inside the plaintext restore loop still STOPS the res
   const loop = store.slice(start, store.indexOf('export async function importAll(', start));
   assert.ok(loop.length > 800, 'sliced the loop');
   const tryBody = loop.slice(loop.indexOf('try {'), loop.indexOf('} catch (e) {'));
-  assert.match(tryBody, /updateContactIf\(/, 'the same try also runs an update, which can refuse');
+  // The update sits in one helper, blockHere, which both roads of the loop call: for somebody who is here already, and for an entry the add gave back.
+  const helper = loop.slice(loop.indexOf('const blockHere = async'), loop.indexOf('const byFingerprint'));
+  assert.match(helper, /await updateContactIf\(id, /, 'the helper runs an update, which can refuse');
+  assert.doesNotMatch(helper, /\bcatch\b/, 'and swallows nothing');
+  assert.deepEqual(loop.match(/blockHere\(\w+\.id\)/g), ['blockHere(match.id)', 'blockHere(stored.id)'], 'two calls in the whole function');
+  assert.deepEqual(tryBody.match(/await blockHere\(\w+\.id\)/g), ['await blockHere(match.id)', 'await blockHere(stored.id)'], 'both are awaited inside the same try');
   assert.match(tryBody, /addContact\(/);
   assert.match(loop, /\} catch \(e\) \{[\s\S]*?if \(!\(e instanceof ContactRefused\)\) throw e;\s*skipped\+\+;/, 'only an add refusal is skipped and counted');
   const skips = (e: unknown) => e instanceof ContactRefused;

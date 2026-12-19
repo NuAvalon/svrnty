@@ -156,15 +156,15 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
 
 /**
  * The two contact lines after a restore (copy row 173). Counts come from the importer's return value, never from the screen. A line appears only when its count
- * is above zero. A tightened block IS a change, so when both apply the first line says so. Nothing here says merged, updated, synced or removed, names a blocked
- * contact, or implies a block was lifted.
+ * is above zero. A block set on somebody who was already here IS a change to them, so then the first line says so. One set on somebody this same restore brought
+ * is not. Nothing here says merged, updated, synced or removed, names a blocked contact, or implies a block was lifted.
  */
-export function contactsReportLines(report: { alreadyPresent?: number; blockTightened?: number }): string[] {
+export function contactsReportLines(report: { alreadyPresent?: number; blockTightened?: number; blockTightenedHere?: number }): string[] {
   const present = report.alreadyPresent ?? 0;
   const tightened = report.blockTightened ?? 0;
   const lines: string[] = [];
   if (present > 0) {
-    const tail = tightened > 0 ? ', apart from the blocks below' : '';
+    const tail = (report.blockTightenedHere ?? 0) > 0 ? ', apart from the blocks below' : '';
     lines.push(present === 1
       ? `1 contact was already on this device and was kept as it is${tail}.`
       : `${present} contacts were already on this device and were kept as they are${tail}.`);

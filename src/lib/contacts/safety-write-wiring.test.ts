@@ -20,9 +20,8 @@ function body(text: string, startMarker: string, endMarker: string): string {
 test('block / unblock takes the contact lock around its write', () => {
   const ui = src('../../components/ContactManagement.tsx');
   const h = body(ui, 'const handleSetBlocked', 'const confirmTarget');
-  // Unblock writes every row of the person (blockFlagRowIds), each row under its OWN lock: the lock and the write name the same id.
-  assert.match(h, /for \(const id of ids\) await withSafetyWrite\(id, \(\) => updateContact\(id, \(fresh\) => blockPatch\(fresh, blocked\)\)\)/);
-  assert.match(h, /const ids = blocked \? blockFlagRowIds\(\[\], \{ id: contact\.id \}, true\) : await unblockRowIds\(/);
+  // Block writes the clicked row, Unblock every row of the person in one commit (unblockPerson): both under the one lock of the clicked row.
+  assert.match(h, /const writeBlockFlag = \(\) => withSafetyWrite\(contact\.id, \(\) => \(blocked \? updateContact\(contact\.id, \(fresh\) => blockPatch\(fresh, true\)\) : unblockPerson\(fingerprint, contact\.id\)\)\);/);
   // the durable id handed to the latch/suppression is the one derived from the row's KEYS (a prefix or colon row still names the person).
   assert.match(h, /const durableId = \(await derivedIdOfStoredRow\(clickedRow\)\) \?\? contact\.fingerprint;/);
   assert.match(h, /await setContactBlocked\(fingerprint, durableId, blocked, writeBlockFlag\)/);
@@ -94,7 +93,7 @@ test('the trust-map block is an owner-protecting write: under the safety lock, o
   const b = page.indexOf('onAcceptIntro={async');
   assert.ok(a > 0 && b > a, 'the block handler was found');
   const h = page.slice(a, b);
-  assert.match(h, /await withSafetyWrite\(edge\.id, \(\) => updateContact\(edge\.id, \(fresh\) => blockPatch\(fresh, blocked\)\)\);/);
+  assert.match(h, /await withSafetyWrite\(edge\.id, \(\) => \(blocked \? updateContact\(edge\.id, \(fresh\) => blockPatch\(fresh, true\)\) : unblockPerson\(identity\.identity\.fingerprint, edge\.id\)\)\);/);
   assert.doesNotMatch(h, /throw words \? new Error\(words\) : err;/);
   assert.doesNotMatch(h, /\bcatch\b/, 'a failed block or remove must PROPAGATE: no catch (and no .catch) in the handler, so applyTrustAction words the failure and the map does not clear focus as if it had worked');
   // the plain words for a failed protecting write are made where the failure is worded, BY CLASS (copy ledger row 257), so the page rethrows the original error and does not wrap it
