@@ -74,6 +74,7 @@ import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { pieceRefusalFor } from './joiner-piece-refusal';
 import { keeperHeldLine, preAcceptLines } from './joiner-keeper-copy';
+import { JOIN_RETRY_LABEL, joinStopLine, keyForDeposit, keyGateAtWrite, keyGateBeforePrompt, replyNoteFor, retryKeyRead, stopHasRetry, type DepositOutcome, type JoinStop } from './joiner-key-gate';
 import { unlockFailureLine } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
 import { LegacyDeviceSetStep } from '@/components/LegacyDeviceSetStep';
@@ -120,19 +121,25 @@ type Phase = 'loading' | 'card' | 'done';
 // flow never blocks — any failure is a local-only diagnostic, NEVER surfaced to a peer/relay (I-1).
 // The giver's mailbox holds the response for ~7d, so a deposit that lands on a later unlocked open still
 // connects. IDENTITY-ONLY: carries our {fp, epoch, key, name}, never contact methods.
-async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<void> {
+async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<DepositOutcome> {
   try {
-    if (!peer.fingerprint || !peer.publicKey || !code) return; // nothing to bind the response to
-    const key = await loadKey(ownerFp);
-    if (!key) {
-      // Locked session — cannot sign. The gate entry is already stored; the return channel simply doesn't
-      // fire this time (a later unlocked open can re-deposit within the giver's ~7d mailbox window).
-      console.warn('[joiner-response] identity locked — return-channel deposit deferred (gate entry stands locally)');
-      return;
+    if (!peer.fingerprint || !peer.publicKey || !code) return 'skipped'; // nothing to bind the response to
+    const got = await keyForDeposit(ownerFp, { loadKey });
+    if (got.stop === 'no-key') {
+      // No key row was found, so nothing can be signed. The screen stops before this point on a device without the key (joiner-key-gate), so this is only a row that vanished in between; it says
+      // what is known and no more. The gate entry, if one was written, stands locally, and the caller tells the person (replyNoteFor).
+      console.warn('[joiner-response] no key was loaded, so no reply was sent');
+      return 'no-key';
     }
+    if (got.stop === 'not-delivered') {
+      // The key read itself failed: the reason is not known, so this is NOT the "no longer holds the key" case.
+      console.warn('[joiner-response] the key could not be read, so no reply was sent');
+      return 'not-delivered';
+    }
+    const key = got.key;
     const id = await loadIdentity(ownerFp);
     const ownPub: string = id?.identity?.public_key || '';
-    if (!ownPub) return; // no own key to present — cannot build a verifiable response
+    if (!ownPub) return 'skipped'; // no own key to present — cannot build a verifiable response
     const displayName: string = id?.identity?.display_name || id?.identity?.name || '';
     const ownPin = canonicalAuthorityPin(id?.next_authority_commitment ?? id?.identity?.next_authority_commitment);
     // A giver you blocked gets nothing back. Read now, inside this try: if the book can't be read, no deposit goes out (the flow is fail-soft).
@@ -165,9 +172,12 @@ async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: stri
     );
     if (!res.ok) {
       console.warn('[joiner-response] deposit not delivered (gate entry stands locally):', res.status);
+      return 'not-delivered';
     }
+    return 'sent';
   } catch (err) {
     console.warn('[joiner-response] deposit failed (gate entry stands locally):', err);
+    return 'not-delivered';
   }
 }
 
@@ -195,6 +205,10 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   // The open identity's key record is the old plaintext form and nothing of it is under a passphrase: no unlock here proves anything, so the set step comes first (377e).
   const [legacyOnly, setLegacyOnly] = useState(false);
   const [setStepOpen, setSetStepOpen] = useState(false);
+  // Why the join stopped for want of this device's key (joiner-key-gate): the screen then shows that line alone, with no button and no passphrase box.
+  const [joinStop, setJoinStop] = useState<JoinStop | null>(null);
+  // Set only when the reply to the giver could not be signed because this device's key was gone by the time of the deposit, AFTER the Gate write (replyNoteFor): the done screen then says so.
+  const [replyNote, setReplyNote] = useState<string | null>(null);
 
   // Shard ("the tear") landing on this device.
   // The lines before Accept, made from the link at mount; until then the wording that claims nothing (no name from the link).
@@ -227,6 +241,8 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
         setOwnerFp(fp);
         // Read-only: whether this device can check a passphrase for the open identity at all. Any doubt reads as not legacy-only (the store refuses on its own).
         void deviceKeyState(fp).then((st) => { if (!cancelled) setLegacyOnly(st === 'legacy-only'); }).catch(() => {});
+        // Read-only: no key row for this identity on this device (or the keys can't be read) = the join stops here, before any button or passphrase box (never rejects: a failed read is an answer).
+        void keyGateBeforePrompt(fp, { readKeyRecordForm }).then((stop) => { if (!cancelled && stop) setJoinStop(stop); });
 
         const decrypted = await resolveRelay(code, keyFragment);
         if (cancelled) return;
@@ -289,6 +305,12 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     // Adding to the gate + signing the mutual return-channel needs the private key, and the session key is
     // memory-only (does NOT survive the /c/ navigation). Prompt for the passphrase here — unlocking both
     // enables the gate write AND signs the return deposit. If already unlocked (in-app scan), proceed.
+    // No join on a device that holds no key for this identity, or can't read its keys: asked BEFORE the prompt, because on such a device any typed text "unlocks".
+    const early = await keyGateBeforePrompt(ownerFp, { readKeyRecordForm });
+    if (early) {
+      setJoinStop(early);
+      return;
+    }
     if (!isSessionUnlocked()) {
       setNeedsUnlock(true);
       return;
@@ -296,6 +318,13 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     setAdding(true);
     setError(null);
     try {
+      // The Gate entry and the reply to the giver both need this identity's private key. Asked in the open session, BEFORE the first write on either road (a new person, a giver
+      // already known): a key row can be there and still not open. Nothing is written and nothing is sent when it doesn't.
+      const atWrite = await keyGateAtWrite(ownerFp, { loadKey });
+      if (atWrite) {
+        setJoinStop(atWrite);
+        return;
+      }
       // Idempotent: if we already know them (or they already wait at our gate under the same fp),
       // enqueueGateArrival upserts — don't double-report. Back-fill authenticated pq / device-mailbox onto a
       // known edge that lacks them (§7#5 upgrade-on-re-exchange), never silently replacing a different key.
@@ -387,7 +416,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
       }
       // R1, for a NEW arrival at the gate (the known-giver road above finishes in its own tail): fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
       // becomes MUTUAL. Done advances regardless of whether the deposit lands (fail-soft).
-      void depositJoinerResponse(ownerFp, peer, code);
+      void depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)));
       setPhase('done');
     } catch (err: any) {
       setError(joinerFailureMessage(err, 'addToGate'));
@@ -644,7 +673,23 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
             )
           )}
 
-          {!needsUnlock ? (
+          {joinStop ? (
+            <>
+              <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }} data-testid="join-key-stop">
+                {joinStopLine(joinStop)}
+              </p>
+              {/* One button, on a failed read only: it reruns that read and nothing else (no write, no unlock). The next Add runs both gates again. */}
+              {stopHasRetry(joinStop) && ownerFp && (
+                <button
+                  style={primaryBtnStyle}
+                  data-testid="join-key-retry"
+                  onClick={() => void retryKeyRead(joinStop, ownerFp, { readKeyRecordForm }).then(setJoinStop)}
+                >
+                  {JOIN_RETRY_LABEL}
+                </button>
+              )}
+            </>
+          ) : !needsUnlock ? (
             <>
               <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }}>
                 Add them to your Gate. Scanning isn’t trusting — you choose when to welcome them into your
@@ -712,6 +757,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
               </p>
             </>
           )}
+          {replyNote && <p style={subStyle} data-testid="join-reply-note">{replyNote}</p>}
           <a href="/" style={linkBtnStyle}>Open SVRNTY</a>
         </div>
       )}

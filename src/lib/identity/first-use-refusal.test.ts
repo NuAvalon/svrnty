@@ -169,6 +169,7 @@ test('every row 381 + 386 line is its frozen bytes; no unchecked line says "does
   const want = {
     unlock: [[206, '75e7813ed2a4'], [202, 'ceaf5e8bba3b']], send: [[144, '48cb60ca3911'], [140, '7d62e202b326']], open: [[158, '2ad490d79197'], [154, '2ba7ad2b9843']],
     export: [[148, '7a4be9c34e90'], [144, '608bbb14618e']], inbox: [[150, '261a06b3829a'], [146, 'e4a2e0e987e0']], invite: [[159, '48104b50de57'], [155, 'bc892a88920e']], share: [[170, 'ad7d91b0ebbb'], [166, 'b299389d8355']],
+    join: [[153, '2a104ee47e5f'], [149, '85666d48fe08']],
   };
   assert.deepEqual(Object.fromEntries(Object.entries(copy.KEY_REFUSAL_LINES).map(([k, v]) => [k, [pin(v.proven), pin(v.unchecked)]])), want);
   for (const v of Object.values(copy.KEY_REFUSAL_LINES)) {
