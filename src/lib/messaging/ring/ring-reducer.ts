@@ -396,6 +396,15 @@ function ancestorMap(valid: RingDeltaV1[]): Map<string, ScanDelta> {
   return out;
 }
 
+/** Who pays for themselves before my own answer: whoever is a member under ANY founding I hold, each founding judged on its own. A second founding
+ *  can only be signed by the founder, and it must not switch the limit off. At most four foundings, lowest digests first, so it stays cheap. */
+function payersBeforeMyAnswer(valid: RingDeltaV1[], ports: RingReducerPorts): Map<string, RingMemberState> {
+  const out = new Map<string, RingMemberState>();
+  const foundings = valid.filter((d) => d.parents.length === 0 && d.op === 'join_ack').map(ringDeltaDigestHex).sort().slice(0, 4);
+  for (const f of foundings) for (const [who, m] of computeEffect(valid, { ...ports, selfFp: '' }, f).ring_members) if (!out.has(who)) out.set(who, m);
+  return out;
+}
+
 /** Is `maybeRemoval` a removal of `fp` concurrent-with-or-after `introDigest`? Concurrent means
  *  neither references the other — and a concurrent removal WINS (the review's rule). */
 function removalCovers(anc: Map<string, ScanDelta>, removalDigest: string, introDigest: string): boolean {
@@ -1040,7 +1049,7 @@ function recompute(view: RingView, ports: RingReducerPorts, forceEffect = false)
   // even when the set did not.
   const sameValidSet = valid.size === view.valid_digests.size && [...valid].every((hex) => view.valid_digests.has(hex));
   const effect = !forceEffect && sameValidSet ? view.effect : computeEffect(validDeltas, ports, view.genesis_digest);
-  const payers = effect.ring_members.size > 0 ? effect.ring_members : !forceEffect && sameValidSet ? view.payers : computeEffect(validDeltas, { ...ports, selfFp: '' }, null).ring_members;
+  const payers = effect.ring_members.size > 0 ? effect.ring_members : !forceEffect && sameValidSet ? view.payers : payersBeforeMyAnswer(validDeltas, ports);
   // S1: pin the genesis forever the first time the owner's introduction has effect — for the
   // creator, when they make it. After this nothing moves it; a different genesis is a different ring.
   let genesis_digest = view.genesis_digest;
