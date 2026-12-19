@@ -1,6 +1,6 @@
 // e2e/helpers/notes-inbox-owner-harness.tsx
 // Mounts the REAL NotesInbox in a bare page so a test can switch the identity, lock the notes store and hold reads open, and look at what is on screen on EVERY frame. The notes store is the real one (real IndexedDB, real owner);
-// the three reads are controlled by globalThis.__octl (see bundle-notes-owner-harness.mjs). Each owner has its own marker: a notice dated Jan 5 (A) or Jan 9 (B), and 2 (A) or 5 (B) messages that could not be opened.
+// the three reads are controlled by globalThis.__octl (see bundle-notes-owner-harness.mjs). Each owner has its own marker: a notice about a link whose expiry day is Jan 5 (A) or Jan 9 (B), and 2 (A) or 5 (B) messages that could not be opened.
 import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { NotesInbox } from '@/components/notes/NotesInbox';
@@ -9,6 +9,7 @@ import { setCantOpenSDismissedAt as realSetCantOpenSDismissedAt } from '../../sr
 import { emitNoteArrival } from '@/lib/notes/note-events';
 import { formatNoticeDay } from '@/components/notes/joiner-reply-notice';
 import { CANT_OPEN_S } from '@/components/notes/cant-open-notice';
+import type { JoinerNoticeRead } from '@/lib/identity/client-store';
 
 const A = 'aa'.repeat(20);
 const B = 'bb'.repeat(20);
@@ -25,7 +26,8 @@ const octl = {
   sWrites: [] as { iso: string; store: string | null }[],
   readNotices(owner: string) {
     this.calls.notice.push(owner);
-    const value = () => ({ pending: DAY[owner] ? [{ issuedAt: DAY[owner] }] : [], expired: 0, expiredSpent: 0, seen: { owner, failed: new Map<string, number>(), spent: new Set<string>(), expired: 0, spentExpired: 0 } });
+    // typed as the app's own read result, so a change of its shape fails the type check here instead of showing as a notice that is silently dropped
+    const value = (): JoinerNoticeRead => ({ pending: DAY[owner] ? [{ expiresAt: DAY[owner], kind: 'failed' }] : [], expired: 0, expiredSpent: 0, seen: { owner, failed: new Map<string, number>(), spent: new Set<string>(), expired: 0, spentExpired: 0 } });
     if (!this.holdNotice.has(owner)) return Promise.resolve(value());
     return new Promise((res, rej) => this.held.push({ kind: 'notice', owner, release: () => res(value()), fail: () => rej(new Error('store locked mid-read')) }));
   },
