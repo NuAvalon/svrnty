@@ -378,3 +378,121 @@ test('D14 the order does not matter, and a FULL link does not turn a redelivery 
     assert.deepEqual((await loadIssuedCodeMap())[alice.fingerprint]?.[code]?.accepted, [bob.fingerprint], `cap ${cap}: one id on the row`);
   }
 });
+
+const addContactSavedAs = (who: HybridRecipient, saved: string) => addContact(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: saved, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', epoch: 0, version: 0 } as never);
+/** Bob's id written the way an old or imported contact may carry it. Called inside a test, after `before` has minted him. */
+function bobSpelling(kind: 'upper' | 'colons' | 'short'): () => string {
+  return () => (kind === 'upper' ? bob.fingerprint.toUpperCase() : kind === 'colons' ? (bob.fingerprint.match(/.{1,2}/g) || []).join(':') : bob.fingerprint.slice(0, 20));
+}
+const SPELLED = [['capitals', bobSpelling('upper')], ['colons', bobSpelling('colons')], ['shortened', bobSpelling('short')]] as const;
+const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap())[alice.fingerprint]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
+async function rowHoldsNoSpellingOfBob(after: string): Promise<void> {
+  const raw = (await rawIssued()).toLowerCase();
+  for (const s of spellingsOf(bob.fingerprint)) assert.equal(raw.includes(s.toLowerCase()), false, `${after}: the row does not carry "${s.slice(0, 24)}" in any letter case`);
+}
+
+// REMOVE hands over the spelling the contact was saved under, on both screens.
+for (const [label, saved] of SPELLED) {
+  test(`D15 (remove, contact saved ${label}) the row names the person by the id their keys give: removing their only entry leaves nothing of them on the row in any spelling, in the same step`, async () => {
+    await fresh();
+    const spelled = saved();
+    await recordIssuedGrowCode(alice.fingerprint, 'SVDaxx', 5, 'remote');
+    await recordAcceptedJoiner(alice.fingerprint, 'SVDaxx', bob.fingerprint); // what a reply leaves on the row (D13): the id derived from the keys
+    const contact = await addContactSavedAs(bob, spelled);
+    assert.equal(contact.fingerprint, spelled, 'control: the contact is stored under the other spelling');
+    assert.notEqual(spelled, bob.fingerprint, 'control: it is not the plain id');
+    assert.equal((await rawIssued()).includes(bob.fingerprint), true, 'control: the row names him by the plain id');
+    await removeContactWithLatch(alice.fingerprint, contact.id, spelled);
+    assert.equal((await getAllContacts(alice.fingerprint)).some((c) => c.id === contact.id), false, 'the contact is gone');
+    await rowHoldsNoSpellingOfBob('after the remove');
+    assert.equal(await consumedOf('SVDaxx'), 1, 'and the one place stays used as a number');
+  });
+}
+
+// BLOCK: the Contacts screen hands over the id DERIVED from the keys, the map hands over the saved spelling.
+for (const [label, saved] of SPELLED) {
+  test(`D15 (block from the Contacts screen, given the derived id, contact saved ${label}) nothing of the person stays on the row in any spelling`, async () => {
+    await fresh();
+    await recordIssuedGrowCode(alice.fingerprint, 'SVBaxx', 5, 'remote');
+    await recordAcceptedJoiner(alice.fingerprint, 'SVBaxx', bob.fingerprint);
+    await addContactSavedAs(bob, saved());
+    const r = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
+    assert.equal(r.finished, true, 'the block finished');
+    await rowHoldsNoSpellingOfBob('after the block');
+    assert.equal(await consumedOf('SVBaxx'), 1);
+  });
+}
+for (const [label, saved] of SPELLED.slice(0, 2)) {
+  test(`D15 (block from the map, given the saved spelling, contact saved ${label}) nothing of the person stays on the row in any spelling`, async () => {
+    await fresh();
+    const spelled = saved();
+    await recordIssuedGrowCode(alice.fingerprint, 'SVMaxx', 5, 'remote');
+    await recordAcceptedJoiner(alice.fingerprint, 'SVMaxx', bob.fingerprint);
+    await addContactSavedAs(bob, spelled);
+    const r = await setContactBlocked(alice.fingerprint, spelled, true, async () => {});
+    assert.equal(r.finished, true, 'the block finished');
+    await rowHoldsNoSpellingOfBob('after the block');
+    assert.equal(await consumedOf('SVMaxx'), 1);
+  });
+}
+
+test('D16 an OLD row that holds the saved spelling as well as the plain id: Block (derived id given) and Remove (saved spelling given) both take BOTH off, and each is one place used', async () => {
+  for (const path of ['block', 'remove'] as const) {
+    await fresh();
+    const spelled = bob.fingerprint.toUpperCase();
+    await recordIssuedGrowCode(alice.fingerprint, 'OLDaxx', 5, 'remote');
+    await recordAcceptedJoiner(alice.fingerprint, 'OLDaxx', bob.fingerprint);
+    await recordAcceptedJoiner(alice.fingerprint, 'OLDaxx', spelled);
+    const contact = await addContactSavedAs(bob, spelled);
+    assert.deepEqual((await acceptedOn('OLDaxx')).sort(), [bob.fingerprint, spelled].sort(), `control (${path}): the row holds both`);
+    if (path === 'block') await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
+    else await removeContactWithLatch(alice.fingerprint, contact.id, spelled);
+    assert.deepEqual(await acceptedOn('OLDaxx'), [], `${path}: neither is left`);
+    assert.equal(await consumedOf('OLDaxx'), 2, `${path}: both places stay used as a number`);
+  }
+});
+
+/** Runs `f` while every read of the contact book fails. The fault is lifted afterwards, whatever happens. */
+async function withUnreadableBook<T>(f: () => Promise<T>, onlyFirst = false): Promise<{ result?: T; error?: unknown; hits: number }> {
+  const proto = (globalThis as unknown as { IDBIndex: { prototype: { getAll: (this: IDBIndex, ...a: unknown[]) => IDBRequest } } }).IDBIndex.prototype;
+  const realGetAll = proto.getAll;
+  let hits = 0;
+  proto.getAll = function (this: IDBIndex, ...a: unknown[]) {
+    if (this.objectStore.name === 'contacts' && !(onlyFirst && hits > 0)) { hits++; throw new Error('read failed (test)'); }
+    return realGetAll.apply(this, a);
+  };
+  try {
+    return { result: await f(), hits };
+  } catch (error) {
+    return { error, hits };
+  } finally {
+    proto.getAll = realGetAll;
+  }
+}
+
+test('D17a the release of a BLOCK reads the contact book WITHOUT a catch: when the read fails, the release rejects and the row is untouched; the retry releases', async () => {
+  await fresh();
+  await recordIssuedGrowCode(alice.fingerprint, 'RDFaxx', 5, 'remote');
+  await recordAcceptedJoiner(alice.fingerprint, 'RDFaxx', bob.fingerprint);
+  await addContactSavedAs(bob, bob.fingerprint.toUpperCase());
+  const failed = await withUnreadableBook(() => releaseAcceptedJoiner(alice.fingerprint, bob.fingerprint), true);
+  assert.ok(failed.hits >= 1, 'control: the fault was hit');
+  assert.match(String((failed.error as Error)?.message), /read failed/, 'the release does not swallow a failed read');
+  assert.deepEqual(await acceptedOn('RDFaxx'), [bob.fingerprint], 'the row is untouched');
+  assert.equal(await releaseAcceptedJoiner(alice.fingerprint, bob.fingerprint) > 0, true, 'the retry releases');
+  await rowHoldsNoSpellingOfBob('after the retry');
+});
+
+test('D17b a BLOCK while the contact book cannot be read is never reported as finished, and leaves the id on the row; the retry finishes and takes it off (D9: a release that fails is unfinished, never skipped)', async () => {
+  await fresh();
+  await recordIssuedGrowCode(alice.fingerprint, 'RDBaxx', 5, 'remote');
+  await recordAcceptedJoiner(alice.fingerprint, 'RDBaxx', bob.fingerprint);
+  await addContactSavedAs(bob, bob.fingerprint.toUpperCase());
+  const during = await withUnreadableBook(() => setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {}));
+  assert.ok(during.hits >= 1, 'control: the fault was hit');
+  const finished = during.error === undefined ? (during.result as { finished: boolean }).finished : false; // a Block that throws is not finished either
+  assert.equal(finished, false, 'not finished while the book cannot be read');
+  assert.deepEqual(await acceptedOn('RDBaxx'), [bob.fingerprint], 'the id is still on the row');
+  assert.equal((await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {})).finished, true, 'the retry finishes');
+  await rowHoldsNoSpellingOfBob('after the retry');
+});

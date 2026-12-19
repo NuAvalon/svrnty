@@ -5,7 +5,7 @@
 // C2 / Invariant-1: the crypto this storage layer takes is binding checks only —
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact,
 // and the same rule for the owner's OWN key rows: stored key material must bind to the store key it sits under.
-import { fingerprintMatchesKey } from './fingerprint';
+import { canonicalClaimMatches, derivedIdIfKeyMatches, fingerprintMatchesKey, normalizeFingerprintHex } from './fingerprint';
 import { ownerIsCanonical, publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, type ClassicalMaterial, type KeyBindRefusal, type PqPublicsB64 } from './key-bind';
 import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
@@ -4598,14 +4598,19 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
     const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
-    const postRemoveEntries = (await getAllContacts(owner)).filter((c) => c.id !== id).map(toManifestEntry);
+    const bookNow = await getAllContacts(owner);
+    const goneContact = bookNow.find((c) => c.id === id);
+    const postRemoveEntries = bookNow.filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
     const expected: Expect[] = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
     const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
     // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
     if (opts?.releaseJoinerFp) {
       const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
-      const released = releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, opts.releaseJoinerFp);
+      // The row names a person by the id their keys give; the caller hands over the spelling the contact was saved under. Both go, so a contact saved in capitals or with colons leaves nothing behind. But while ANOTHER
+      // entry of the same person (the same id from readable keys) stays in the book, nothing is released: they removed an entry, not the person, and their reply again must still be a redelivery. An entry whose keys can't be read is not another entry.
+      const keep = goneContact !== undefined && (await anotherEntryOfSamePerson(bookNow, goneContact));
+      const released = keep ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
       if (released !== null) {
         expected.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: issuedBefore });
         ops.push({ store: 'settings', value: { key: ISSUED_GROW_CODES_KEY, value: released } });
@@ -5786,10 +5791,10 @@ export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joiner
 }
 
 /**
- * Persist the release for one person: they leave every code row on this device and their places stay used. One write, and none at all when they are on no code. The user's removal, decline or block calls this in
- * the SAME step, so nothing the user removed outlives the removal.
+ * Decline's release: exactly the id the Gate entry carries (the link's row holds the same id, as both come from the reply's keys), with NO read of the contact book. A declined stranger is not in the book, and one
+ * damaged contact must never stop the owner from declining them. One write, and none at all when they are on no code. Block uses releaseAcceptedJoiner below, which also finds the person's saved entries.
  */
-export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): Promise<number> {
+export async function releaseAcceptedId(ownerFp: string, joinerFp: string): Promise<number> {
   if (!ownerFp || !joinerFp) return 0;
   let released = 0;
   await updateIssuedCodeMap((map) => {
@@ -5800,12 +5805,84 @@ export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): 
 }
 
 /**
+ * Persist the release for one person: they leave every code row on this device and their places stay used. One write, and none at all when they are on no code. A Block calls this in
+ * the SAME step, so nothing the user removed outlives the removal.
+ */
+export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): Promise<number> {
+  if (!ownerFp || !joinerFp) return 0;
+  // The book is read WITHOUT a catch: if it can't be read, an id may stay behind, so this must fail and Block says unfinished (the retry finishes).
+  const entries = await entriesOfPerson(await getAllContacts(ownerFp), joinerFp);
+  const ids = await joinerIdsToRelease(joinerFp, entries);
+  let released = 0;
+  await updateIssuedCodeMap((map) => {
+    released = ids.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0);
+    return released > 0;
+  });
+  return released;
+}
+
+/** The full id a contact's own keys give, when they fit the spelling it was saved under; null when they don't or can't be read. Never throws. */
+async function idOfEntry(c: ContactRecord): Promise<string | null> {
+  if (!c.fingerprint || !c.public_key) return null;
+  try {
+    return await derivedIdIfKeyMatches(c.fingerprint, c.public_key, { kem_public_key: c.pq_kem_public_key, sig_public_key: c.pq_sig_public_key });
+  } catch {
+    return null;
+  }
+}
+
+/** Is there another entry in the book of the same person as `gone` (the same id from READABLE keys)? Only entries whose saved spelling can name that id are opened. */
+async function anotherEntryOfSamePerson(book: readonly ContactRecord[], gone: ContactRecord): Promise<boolean> {
+  // An entry whose keys can't be read still names a person by its saved text when that text is a full id: a readable entry of THAT id staying means the person stays.
+  const spelled = normalizeFingerprintHex(gone.fingerprint || '');
+  const id = (await idOfEntry(gone)) ?? (spelled.length === 64 ? spelled : null);
+  if (id === null) return false;
+  for (const o of book) {
+    if (o.id === gone.id || !o.fingerprint || !canonicalClaimMatches(o.fingerprint, id)) continue;
+    if ((await idOfEntry(o)) === id) return true;
+  }
+  return false;
+}
+
+/** Every entry of the person `given` names: the entries saved under that text or named by it, and the other entries whose keys give the same id. */
+async function entriesOfPerson(book: readonly ContactRecord[], given: string): Promise<ContactRecord[]> {
+  const seeds = book.filter((c) => !!c.fingerprint && (c.fingerprint === given || canonicalClaimMatches(c.fingerprint, given)));
+  const people = new Set<string>();
+  for (const c of seeds) {
+    const id = await idOfEntry(c);
+    if (id !== null) people.add(id);
+  }
+  const out = [...seeds];
+  for (const c of book) {
+    if (out.includes(c) || !c.fingerprint) continue;
+    for (const id of people) {
+      if (canonicalClaimMatches(c.fingerprint, id) && (await idOfEntry(c)) === id) { out.push(c); break; }
+    }
+  }
+  return out;
+}
+
+/**
+ * Every id that names this person on a code row: the spelling the caller has, the full id their OWN keys give (when the keys fit), and every spelling their entries were saved under. The row holds the derived
+ * id (a reply is named by the id derived from its keys), an old row may hold a saved spelling, and a release by plain text alone would leave one behind. A saved spelling that gives no id is released as it is.
+ */
+async function joinerIdsToRelease(spelling: string, entries: readonly ContactRecord[]): Promise<string[]> {
+  const ids = [spelling];
+  const add = (v: string | null | undefined) => { if (v && !ids.includes(v)) ids.push(v); };
+  for (const c of entries) {
+    add(c.fingerprint);
+    add(await idOfEntry(c));
+  }
+  return ids;
+}
+
+/**
  * Pure: the issued-code row's new stored string after `joinerFp` is released, or null when they are on no code (nothing to write). removeContact puts this into the SAME commit as the contact's delete, so the
  * release and the delete land together or not at all.
  */
-function releasedIssuedValue(current: string | undefined, ownerFp: string, joinerFp: string): string | null {
+function releasedIssuedValue(current: string | undefined, ownerFp: string, joinerIds: readonly string[]): string | null {
   const map = issuedMapFromStored(current);
-  return releaseAcceptedInMap(map, ownerFp, joinerFp) > 0 ? JSON.stringify(map) : null;
+  return joinerIds.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0) > 0 ? JSON.stringify(map) : null;
 }
 
 function issuedMapFromStored(raw: string | undefined): IssuedCodeMap {
