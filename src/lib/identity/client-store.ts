@@ -4572,7 +4572,8 @@ export async function getKeyEnvelopeFingerprint(fingerprint: string): Promise<st
   return toBase64(digest);
 }
 
-export async function removeContact(id: string, opts: { releaseJoinerFp?: string } = {}): Promise<void> {
+type RemoveContactOpts = { releaseJoinerFp?: string };
+export async function removeContact(id: string, opts?: RemoveContactOpts): Promise<void> {
   // enc-b B4: delete the record AND rewrite the book manifest over the post-remove set in ONE tx, so a
   // removal can't leave a stale manifest that would false-alarm as corruption on the next unlock.
   const rec = await txGet<{ owner_fingerprint?: string }>('contacts', id);
@@ -4602,7 +4603,7 @@ export async function removeContact(id: string, opts: { releaseJoinerFp?: string
     const expected: Expect[] = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
     const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
     // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
-    if (opts.releaseJoinerFp) {
+    if (opts?.releaseJoinerFp) {
       const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
       const released = releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, opts.releaseJoinerFp);
       if (released !== null) {

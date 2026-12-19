@@ -183,8 +183,8 @@ test('nonce is BOUND: swapping invite_nonce to another (also-accepted) code fail
   const cid = await canon();
   assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, false)), aliceGiver(), () => true), 'control');
   const signed = await canonSigned(cid, false);
-  signed.envelope.invite_nonce = 'B8L0RY'; // a different code the oracle would also accept…
-  assert.deepEqual(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), () => true), failedCheck('B8L0RY')); // …still rejected: nonce was signed
+  signed.envelope.invite_nonce = 'B8LoRY'; // a different code the oracle would also accept…
+  assert.deepEqual(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), () => true), failedCheck('B8LoRY')); // …still rejected: nonce was signed
 });
 
 test('tamper: swapping the joiner public key (keep fp) fails (fp-binding or signature) (→ null)', async () => {

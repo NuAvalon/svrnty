@@ -38,6 +38,11 @@ export async function mintHybridRecipient(): Promise<HybridRecipient> {
   };
 }
 
+/** The post-quantum bundle a device stores for this recipient: both secrets AND both publics. A stored pq row must bind to its owner (the key-record check refuses the KEM secret alone). */
+export function pqBundleOf(r: HybridRecipient): { pq_kem_secret_key: string; pq_kem_public_key: string; pq_signing_secret_key: string; pq_signing_public_key: string } {
+  return { pq_kem_secret_key: r.kemSecretKeyB64, pq_kem_public_key: r.pqKemPublicKey, pq_signing_secret_key: uint8ToBase64(r.pqSigSecretKey), pq_signing_public_key: r.pqSigPublicKey };
+}
+
 /** The consume-side opener for one deposit type: hybrid first (my secrets), classical fallback. */
 export function openerFor<T>(
   r: HybridRecipient,

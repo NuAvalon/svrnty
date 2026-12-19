@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { MINTED_CODE_ALPHABET, MINTED_CODE_LENGTH, isMintedInviteCode } from './minted-code';
 
-const relaySource = readFileSync(join(process.cwd(), 'app/api/relay/route.ts'), 'utf8');
+const relaySource = readFileSync(join(process.cwd(), 'src/lib/relay/grow-store.ts'), 'utf8');
 
 test('M1 the alphabet and the length are the relay\'s own constants, read from its source', () => {
   const alphabet = /const ALPHABET = '([^']+)'/.exec(relaySource)?.[1];

@@ -8,7 +8,7 @@
 import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
+import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
 import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, listPendingJoinerNotices, dismissJoinerNotices, readJoinerNotices, countExpiredJoinerNotices, recordJoinerReplays, isNoticePending, pruneIssuedCodes, ISSUED_NOTICE_KEEP_MS, type IssuedCodeMap } from '@/lib/identity/client-store';
 import { pollLiveBookOnce } from './live-book-poll';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
@@ -28,7 +28,7 @@ before(async () => {
 async function unlock(): Promise<void> {
   await initSessionKey(PASS);
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
-  await storePQKeys(alice.fingerprint, { pq_kem_secret_key: alice.kemSecretKeyB64 });
+  await storePQKeys(alice.fingerprint, pqBundleOf(alice));
 }
 async function resetWorld(): Promise<void> {
   lockSession();

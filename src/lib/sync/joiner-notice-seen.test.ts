@@ -10,7 +10,7 @@
 import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
+import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
 import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordJoinerReplays, readJoinerNotices, dismissJoinerNotices, loadIssuedCodeMap, countExpiredJoinerNotices, listPendingJoinerNotices } from '@/lib/identity/client-store';
 import { composeJoinerReplyNotices, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice } from '@/components/notes/joiner-reply-notice';
 
@@ -24,7 +24,7 @@ async function resetWorld(): Promise<void> {
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey(PASS);
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
-  await storePQKeys(alice.fingerprint, { pq_kem_secret_key: alice.kemSecretKeyB64 });
+  await storePQKeys(alice.fingerprint, pqBundleOf(alice));
 }
 const DAY_MS = 24 * 60 * 60 * 1000;
 async function atOffset<T>(days: number, run: () => Promise<T>): Promise<T> {

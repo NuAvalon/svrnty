@@ -9,7 +9,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
+import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
 import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, recordJoinerReplays, ISSUED_REPLAYS_CEILING } from '@/lib/identity/client-store';
 import { pollLiveBookOnce } from './live-book-poll';
 import { dismissGateArrival } from '@/lib/trust/grow-gate';
@@ -30,7 +30,7 @@ async function resetWorld(): Promise<void> {
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('session-pass-replay');
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
-  await storePQKeys(alice.fingerprint, { pq_kem_secret_key: alice.kemSecretKeyB64 });
+  await storePQKeys(alice.fingerprint, pqBundleOf(alice));
 }
 const identity = () => ({ identity: { fingerprint: alice.fingerprint, public_key: alice.publicKeyArmored }, post_quantum: { kem_public_key: alice.pqKemPublicKey, sig_public_key: alice.pqSigPublicKey } });
 async function replyFromBob(code: string): Promise<string> {
