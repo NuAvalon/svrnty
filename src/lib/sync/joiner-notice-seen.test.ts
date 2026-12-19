@@ -5,6 +5,7 @@
 //   S2 a link that was NOT pending when the screen was read, and becomes pending before the click: its line shows afterwards.
 //   S3 a notice that expires after the read and before the click: the expired line shows with a count of one, not zero.
 //   S8 (below) the expired-unseen SPENT count follows what was seen too, like S3 does for the failed class.
+//   S9 (below) the two expired counts share one stored object and never a key: every key is a hex fingerprint or the prefix plus one, so a fingerprint format that is not hex fails here first.
 //   S3b (S7 below) a SPENT notice is dismissed by what was seen too: the one on the screen is cleared, one that landed after the read stays pending, and more spent replies never bring a dismissed one back.
 //   S4 controls: nothing arrives between read and click -> everything shown is dismissed, the expired count shown is cleared; a token from another owner, or no token, changes nothing.
 // Run: npx tsx --test src/lib/sync/joiner-notice-seen.test.ts
@@ -232,4 +233,21 @@ test('S8 the expired-unseen SPENT count follows what was seen too: the count the
     const r2 = await readJoinerNotices(owner());
     assert.deepEqual(composeJoinerReplyNotices(r2.pending, r2.expired, DAY, Date.now(), r2.expiredSpent), [expiredSpentNotice(1)], 'and the line says so, in the spent class\'s own words');
   });
+});
+
+test('S9 the two expired counts share one stored object and never a key: every key is a hex fingerprint or "spent:" plus one, so a fingerprint format that is not hex fails here first', async () => {
+  await resetWorld();
+  await issue('SEEfxx');
+  await failed('SEEfxx', 1); // a pending failed-check notice
+  await issue('SEEgxx');
+  await recordJoinerReplays(owner(), { SEEgxx: { spent: 1 } }); // and a pending spent notice
+  await atOffset(60, async () => { await issue('SEEhxx'); }); // a write 60 days on: both rows are past their ceiling, are dropped, and each lands in its own count
+  const stored = JSON.parse((await rawExpiredCounter()) ?? '{}') as Record<string, number>;
+  const keys = Object.keys(stored).sort();
+  assert.deepEqual(keys, [owner(), `spent:${owner()}`].sort(), 'one key per class and nothing else');
+  assert.ok(keys.every((k) => /^(spent:)?[0-9a-f]+$/i.test(k)), `every key is a hex fingerprint, with the prefix or without: ${keys.join(' | ')}`);
+  assert.ok(!/^[0-9a-f]*$/i.test('spent:'), 'the prefix is not hex-shaped, so no hex fingerprint can equal a prefixed key');
+  assert.deepEqual([stored[owner()], stored[`spent:${owner()}`]], [1, 1], 'each class counted its own notice once');
+  assert.equal(await countExpiredJoinerNotices(owner()), 1);
+  assert.equal(await countExpiredSpentNotices(owner()), 1);
 });
