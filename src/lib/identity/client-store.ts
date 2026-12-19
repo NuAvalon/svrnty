@@ -68,7 +68,7 @@ import {
   type MailboxKeypair,
 } from '../crypto/mailbox-keys';
 import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from '../crypto/mailbox-envelope';
-import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
+import { mailboxPublicOf, validateMailboxPublic, type DeviceMailboxPublic, type StoredMailbox } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
@@ -604,7 +604,8 @@ export interface ContactRecord {
   // The peer's PUBLIC device-mailbox block (fp + x25519/ml-kem pubkeys, hex). Stored ONLY from a card
   // whose signature VERIFIED (classifyImportedCard branch 4) — a seal-target is as MITM-sensitive as
   // pq_kem, so a no/invalid-signature card drops it (emit under-reveals). Read via peerDeviceMailbox().
-  device_mailbox?: DeviceMailboxPublic;
+  // A block from an app that took it from its sealed row carries `sealed: true`; one without is kept and never sealed to.
+  device_mailbox?: StoredMailbox;
   // ── #787 the contact's authority pin ────────────────────────────────────────────────────────────────────────────────
   // The 64-hex next_authority_commitment the contact's signed card carried at import. Stored ONLY from a card whose signature VERIFIED
   // (classifyImportedCard branch 4), and FIRST WRITE WINS: a later card with a different pin never replaces it (the import raises the loud
@@ -3933,8 +3934,8 @@ async function ensureDeviceMailboxesOnUnlock(): Promise<void> {
     try {
       const existing = await loadDeviceMailbox(fp); // null = absent; throw = present-but-unreadable
       if (existing) continue; // already has a readable mailbox — nothing to do
-      // Absent → lazy-init: generate, persist, and cache the public block on the identity wrapper so
-      // the card builder (buildSignedIdentityCard) can carry it without reaching into this store.
+      // Absent → lazy-init: generate, persist, and cache the public block on the identity wrapper.
+      // The card takes its block from the sealed row, never from that copy (own-card.ts).
       const pub = await initDeviceMailboxAtGenesis(fp);
       try {
         const data = await loadIdentity(fp);
@@ -4945,6 +4946,9 @@ export function contactFromPlaintextBackup(
   delete next.grow_mint_channel;
   // A file never says which signed card a beacon key came from: the signer is written only by the intake of a verified card (a key kept from a file stays signerless).
   delete next.beacon_key_signer;
+  // Nor does it say that a mailbox block came from a signed card: a block that matches itself is kept WITHOUT the mark. So nothing is ever sealed to it, and the person's own marked card takes its place.
+  const block = validateMailboxPublic(next.device_mailbox);
+  if (block) next.device_mailbox = block; else delete next.device_mailbox;
   // An untrusted file may only TIGHTEN the delivery-receipt choice for a contact; 'on' (or anything else) is dropped.
   const dr = restrictOnly(next.delivery_receipts);
   if (dr) next.delivery_receipts = dr; else delete next.delivery_receipts;

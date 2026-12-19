@@ -130,7 +130,7 @@ export async function mintHeadlessAgent(
     },
     encPrivateKey.armor(),
     kpass,
-    AGENT_SUBJECT_TYPE,
+    { entityType: AGENT_SUBJECT_TYPE },
   );
 
   return {

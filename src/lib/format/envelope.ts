@@ -235,6 +235,9 @@ export interface IdentityCard {
     mailbox_fp?: string;            // 64 hex — SHA256(x25519_pub ‖ mlkem1024_pub)
     mailbox_x25519_pk?: string;     // 64 hex — 32B X25519 public
     mailbox_mlkem1024_pk?: string;  // 3136 hex — 1568B ML-KEM-1024 encapsulation key
+    // true = the sender's app took this block from its sealed row (own-card.ts). ABSENT on every card made before that, and on a card without a block.
+    // Under the signature like the block. A receiver seals only to a marked block (peerDeviceMailbox) and never replaces a marked one (mailboxToStore).
+    mailbox_sealed?: true;
     // ── #588 T4 mutual-trust beacon key (DARK) ──────────────────────────────────────────────────────
     // The identity's BabyJubJub beacon PUBLIC key (base64 of the pinned 32-byte encoding in crypto/beacon-key.ts) and its monotonic
     // generation. Under identity.* so the card signature covers both (a swap or a strip breaks it). OPTIONAL + byte-preserving: ABSENT on every
