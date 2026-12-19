@@ -9,7 +9,7 @@ import {
   buildJoinerResponseEnvelope,
   buildJoinerResponse,
   signJoinerResponse,
-  verifyJoinerResponse,
+  verifyJoinerResponse, isPendingJoiner,
   JoinerResponseSignError,
   type BuildJoinerResponseArgs,
 } from './joiner-response';
@@ -25,6 +25,8 @@ import { mintCanonicalFingerprint } from '../identity/fingerprint';
 
 const pass = 'test-passphrase-r1';
 const CODE = 'A7K9QX'; // stand-in relay code = invite_nonce
+/** A reply refused AFTER the solicited gate (the fingerprint check or the signature, steps 5-6): classes it (it names only the code) instead of returning null. */
+const failedCheck = (code: string) => ({ replay: 'failed-check', inviteNonce: code });
 
 // Two identities: Alice = GIVER (receives + decrypts), Bob = JOINER (signs the response). Carol =
 // unrelated third party (cross-giver / confidentiality). Keygen is expensive → once in before().
@@ -116,7 +118,7 @@ test('CANONICAL-ONLY GATE (res1): a classical 40-hex joiner does NOT verify — 
   // Inverts the pre-res1 "classical binds" assertion; the authenticating handshake is now canonical (below).
   const signed = await buildJoinerResponse(bobArgs(), bobPriv, pass);
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), (n) => n === CODE), null);
+  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), (n) => n === CODE), failedCheck(CODE));
 });
 
 // ── Hybrid PQ round-trip + anti-downgrade ────────────────────────────────────────
@@ -130,7 +132,7 @@ test('round-trip (hybrid): a CANONICAL joiner PQ-signs → verifies under requir
   assert.ok(signed.signature.pq_signature, 'hybrid signature must carry a pq half');
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
   const joiner = await verifyJoinerResponse(blob, aliceGiver(), yes, { requirePq: true });
-  assert.ok(joiner, 'hybrid canonical response must verify');
+  assert.ok(isPendingJoiner(joiner), 'hybrid canonical response must verify');
   assert.deepEqual(joiner!.pqSigningPublicKey, cid.sigPublicKey, 'returned pq key must round-trip exactly');
   // REGRESSION (Peter first-contact 2026-09-30): the KEM leg MUST round-trip too. It is bound into the
   // canonical fingerprint, and the GIVER's Gate-admit re-check (addContact → fingerprintMatchesKey, which
@@ -158,14 +160,14 @@ test('anti-downgrade: stripping the pq half of a hybrid response fails verificat
   assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, true)), aliceGiver(), yes), 'control: the hybrid response verifies');
   const signed = await canonSigned(cid, true);
   delete signed.signature.pq_signature; // suite flips to classical → signedBytes differ → classical half fails
-  assert.equal(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), yes), null);
+  assert.deepEqual(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), yes), failedCheck(CODE));
 });
 
 test('suite floor: requirePq rejects a classical-only response (→ null)', async () => {
   const cid = await canon();
   const blob = await sealToAlice(await canonSigned(cid, false)); // classical only
   assert.ok(await verifyJoinerResponse(blob, aliceGiver(), yes), 'control: accepted without the floor');
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), yes, { requirePq: true }), null);
+  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), yes, { requirePq: true }), failedCheck(CODE));
 });
 
 // ── Tamper-evidence: the signature binds every envelope field ────────────────────
@@ -174,22 +176,22 @@ test('tamper: mutating the display name after signing fails (→ null)', async (
   assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, false)), aliceGiver(), yes), 'control');
   const signed = await canonSigned(cid, false);
   signed.envelope.joiner_display_name = 'Mallory';
-  assert.equal(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), yes), null);
+  assert.deepEqual(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), yes), failedCheck(CODE));
 });
 
 test('nonce is BOUND: swapping invite_nonce to another (also-accepted) code fails the signature (→ null)', async () => {
   const cid = await canon();
   assert.ok(await verifyJoinerResponse(await sealToAlice(await canonSigned(cid, false)), aliceGiver(), () => true), 'control');
   const signed = await canonSigned(cid, false);
-  signed.envelope.invite_nonce = 'B8L0RY'; // a different code the oracle would also accept…
-  assert.equal(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), () => true), null); // …still rejected: nonce was signed
+  signed.envelope.invite_nonce = 'B8LoRY'; // a different code the oracle would also accept…
+  assert.deepEqual(await verifyJoinerResponse(await sealToAlice(signed), aliceGiver(), () => true), failedCheck('B8LoRY')); // …still rejected: nonce was signed
 });
 
 test('tamper: swapping the joiner public key (keep fp) fails (fp-binding or signature) (→ null)', async () => {
   const signed = await buildJoinerResponse(bobArgs(), bobPriv, pass);
   signed.envelope.joiner_public_key = carolPub; // now fp≠H(key) AND the signature was over bobPub
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), yes), null);
+  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), yes), failedCheck(CODE));
 });
 
 // ── Cross-giver replay: a response for Alice cannot be surfaced by another giver ──
@@ -237,14 +239,14 @@ test('multi-use + per-(code,joinerFp) dedup: two distinct joiners on ONE code bo
   // Joiner #1 on CODE.
   const j1Blob = await encryptJoinerResponseClassicalFixture(await buildJoinerResponse(canonJoinerArgs(j1), j1.privateKey, j1.passphrase), alicePub);
   const first = await verifyJoinerResponse(j1Blob, aliceGiver(), oracle);
-  assert.ok(first, 'joiner #1 accepted');
+  assert.ok(isPendingJoiner(first), 'joiner #1 accepted');
   assert.equal(first!.fingerprint, j1.fingerprint);
   accepted.add(key(first!.inviteNonce, first!.fingerprint));
 
   // Joiner #2 on the SAME code (multi-use Grow link) — must ALSO connect.
   const j2Blob = await encryptJoinerResponseClassicalFixture(await buildJoinerResponse(canonJoinerArgs(j2), j2.privateKey, j2.passphrase), alicePub);
   const second = await verifyJoinerResponse(j2Blob, aliceGiver(), oracle);
-  assert.ok(second, 'joiner #2 on the same code also accepted (multi-use preserved)');
+  assert.ok(isPendingJoiner(second), 'joiner #2 on the same code also accepted (multi-use preserved)');
   assert.equal(second!.fingerprint, j2.fingerprint);
   accepted.add(key(second!.inviteNonce, second!.fingerprint));
 
@@ -258,7 +260,7 @@ test('Invariant-1: joiner_fingerprint that does not hash to joiner_public_key is
   // signature is internally valid, but fp≠H(key) — the exact spoof fingerprintMatchesKey exists to stop.
   const signed = await buildJoinerResponse(bobArgs({ joinerFp: carolFp }), bobPriv, pass);
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), yes), null);
+  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), yes), failedCheck(CODE));
 });
 
 // ── Confidentiality (E2E): only the addressed giver can open the blob ─────────────
@@ -324,7 +326,7 @@ test('CANONICAL round-trip: a 64-hex canonical joiner verifies WHEN the PQ pubke
   const signed = await buildJoinerResponse(canonJoinerArgs(cid), cid.privateKey, cid.passphrase);
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
   const joiner = await verifyJoinerResponse(blob, aliceGiver(), (n) => n === CODE);
-  assert.ok(joiner, 'a canonical joiner with threaded PQ pubkeys must verify');
+  assert.ok(isPendingJoiner(joiner), 'a canonical joiner with threaded PQ pubkeys must verify');
   assert.equal(joiner!.fingerprint, cid.fingerprint);
   assert.equal(joiner!.publicKeyArmored, cid.publicKey);
 });
@@ -338,7 +340,7 @@ test('CANONICAL joiner WITHOUT threaded PQ pubkeys → fail-closed (the pre-fix 
     cid.privateKey, cid.passphrase,
   );
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
-  assert.equal(await verifyJoinerResponse(blob, aliceGiver(), (n) => n === CODE), null);
+  assert.deepEqual(await verifyJoinerResponse(blob, aliceGiver(), (n) => n === CODE), failedCheck(CODE));
 });
 
 test('CANONICAL joiner with a WRONG-LENGTH kem → rejected at the structural boundary (§5 defense-in-depth, isWellFormed)', async () => {
@@ -361,7 +363,7 @@ test('PIN-1 round trip: a joiner_next_authority_commitment in the response surfa
   assert.equal((signed.envelope as any).joiner_next_authority_commitment, PIN, 'control: the field is in the signed envelope');
   const blob = await encryptJoinerResponseClassicalFixture(signed, alicePub);
   const joiner = await verifyJoinerResponse(blob, aliceGiver(), yes, { requirePq: true });
-  assert.ok(joiner, 'a response carrying the pin must verify');
+  assert.ok(isPendingJoiner(joiner), 'a response carrying the pin must verify');
   assert.equal((joiner as any).authorityPin, PIN);
 });
 test('PIN-2 omitted when absent: no key in the envelope, and no authorityPin on the PendingJoiner', async () => {
@@ -389,5 +391,5 @@ test('PIN-5 the pin is COVERED by the signature: changing it after signing drops
   const cid = await makeCanonicalIdentity('canon-pin5');
   const signed: any = await buildJoinerResponse(canonJoinerArgs(cid, { joinerNextAuthorityCommitment: PIN }), cid.privateKey, cid.passphrase, cid.sigSecretKey);
   signed.envelope.joiner_next_authority_commitment = 'b2'.repeat(32);
-  assert.equal(await verifyJoinerResponse(await encryptJoinerResponseClassicalFixture(signed, alicePub), aliceGiver(), yes, { requirePq: true }), null);
+  assert.deepEqual(await verifyJoinerResponse(await encryptJoinerResponseClassicalFixture(signed, alicePub), aliceGiver(), yes, { requirePq: true }), failedCheck(CODE));
 });

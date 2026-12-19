@@ -31,6 +31,7 @@ import { blockedInBook, recipientGateFromBook } from '../src/lib/sync/contact-up
 import { canonicalAuthorityPin } from '../src/lib/identity/authority-pin';
 import { resolvePeerKemForSend, formatNotSent, formatUnconfirmed, depositFailureLine, trackedFetch, sendThrowLine } from '../src/lib/headless/peer-kem';
 import { consumeInboundContactUpdates, type ConsumeSummary, type JoinerResponseSeam } from '../src/lib/sync/consume-mailbox';
+import { ownValue, setOwn } from '../src/lib/util/own-key';
 import { verifyJoinerResponse } from '../src/lib/trust/joiner-response';
 import { deriveOwnerHybridSecrets } from '../src/lib/crypto/living-book-receive';
 import type { LivingBookHybridSecrets } from '../src/lib/crypto/living-book-sleeve';
@@ -152,12 +153,13 @@ function buildLocalJoinerSeam(owner: HeadlessOwner, store: HeadlessStore): Joine
     accept: (pj) =>
       acceptJoinerAtGate(ownFp, pj, codes, {
         getContactByFingerprint: async (_o: string, fp: string) => store.getContactByFingerprint(fp) as any,
-        getGateArrival: async (o: string, fp: string) => (loadGate()[o]?.[fp] ?? null) as any,
+        getGateArrival: async (o: string, fp: string) => (ownValue(ownValue(loadGate(), o), fp) ?? null) as any,
         enqueueGateArrival: async (o: string, arrival: GateArrival) =>
           withWriterLock(DIR, () => {
             const g = loadGate();
-            if (!g[o]) g[o] = {};
-            g[o][arrival.fingerprint] = arrival;
+            let bag = ownValue(g, o);
+            if (!bag) { bag = {}; setOwn(g, o, bag); }
+            setOwn(bag, arrival.fingerprint, arrival);
             saveGate(g);
           }),
         // `codes` is this poll's snapshot, already marked in place by markAcceptedInMap. Saving it whole would
@@ -272,7 +274,7 @@ async function trOpen(a: SerializedMintArtifact, contact: HeadlessContact, body:
 }
 
 function printNewArrivals(ownerFp: string, seen: Set<string>): void {
-  const g = loadGate()[ownerFp] ?? {};
+  const g = ownValue(loadGate(), ownerFp) ?? {};
   for (const a of Object.values(g)) {
     if (seen.has(a.fingerprint)) continue;
     seen.add(a.fingerprint);
@@ -447,7 +449,7 @@ async function main() {
   }
 
   if (cmd === 'gate') {
-    const g = loadGate()[owner.fingerprint] ?? {};
+    const g = ownValue(loadGate(), owner.fingerprint) ?? {};
     const arrivals = Object.values(g);
     if (!arrivals.length) {
       console.log('no one waiting at the Gate');
@@ -463,7 +465,7 @@ async function main() {
     const fp = rest[0];
     const arrival = withWriterLock(DIR, () => {
       const g = loadGate();
-      const arrival = g[owner.fingerprint]?.[fp];
+      const arrival = ownValue(ownValue(g, owner.fingerprint), fp);
       if (!arrival) throw new Error(`no gate arrival ${fp}`);
       const rec = buildAdmitRecord(arrival, {});
       // First write wins: a pin the row already holds is kept. upsertContact merges the arrival over the row (#724), so the pin is chosen here, explicitly, rather than left to field order.
@@ -781,7 +783,7 @@ async function main() {
 
   if (cmd === 'loop') {
     const seen = new Set(store.listNotes().map((n) => n.note_id));
-    const gateSeen = new Set(Object.keys(loadGate()[owner.fingerprint] ?? {}));
+    const gateSeen = new Set(Object.keys(ownValue(loadGate(), owner.fingerprint) ?? {}));
     const intervalMs = rest[0] ? Number(rest[0]) : 10_000;
     let inFlight = false;
     const tick = async () => {

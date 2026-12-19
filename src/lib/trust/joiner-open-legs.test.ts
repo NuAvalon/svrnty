@@ -16,7 +16,7 @@ async function mint(): Promise<Id> {
   const id = a.introduction.card.identity as unknown as { fingerprint: string; public_key: string; pq_kem_public_key: string; pq_sig_public_key: string };
   return { fp: id.fingerprint, pub: id.public_key, priv: a.secret_material.classicalPrivateKey, pass: a.secret_material.classicalKpass, kem: id.pq_kem_public_key, kemSec: uint8ToBase64(a.secret_material.mlkem1024Sec), sig: id.pq_sig_public_key };
 }
-const CODE = 'invite-code-1';
+const CODE = 'invdea';
 
 async function signedFrom(bob: Id, alice: Id) {
   return buildJoinerResponse(

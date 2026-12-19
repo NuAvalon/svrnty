@@ -6,7 +6,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { buildJoinerResponseDeposit, sendJoinerResponse } from './send-joiner-response';
-import { verifyJoinerResponse } from '../trust/joiner-response';
+import { verifyJoinerResponse, isPendingJoiner } from '../trust/joiner-response';
 import { deriveMailboxId } from '../relay/mailbox-auth';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
@@ -14,7 +14,7 @@ import { deriveOwnerHybridSecrets } from '../crypto/living-book-receive';
 import type { LivingBookHybridSecrets } from '../crypto/living-book-sleeve';
 
 const pass = 'test-passphrase-sjr';
-const CODE = 'GROW42';
+const CODE = 'GRoW42';
 
 let alicePriv: string, alicePub: string, aliceFp: string; // GIVER (mailbox owner / recipient)
 let aliceKemPub: string; // the giver's verified ML-KEM-1024 pubkey: S14 seals the response PQ-hybrid to it
@@ -77,7 +77,7 @@ test('buildJoinerResponseDeposit: addresses the giver mailbox and round-trips th
     { fingerprint: aliceFp, privateKeyArmored: alicePriv, passphrase: pass, hybrid: aliceHybrid },
     (n) => n === CODE,
   );
-  assert.ok(joiner, 'the deposited blob must verify to a PendingJoiner at the giver');
+  assert.ok(isPendingJoiner(joiner), 'the deposited blob must verify to a PendingJoiner at the giver');
   assert.equal(joiner!.fingerprint, bob.fingerprint);
   assert.equal(joiner!.epoch, 0, 'epoch 0 — the giver’s future contact.update replay floor');
   assert.equal(joiner!.inviteNonce, CODE);
@@ -175,7 +175,7 @@ test('buildJoinerResponseDeposit: a CANONICAL sender threads its PQ pubkeys → 
     { fingerprint: aliceFp, privateKeyArmored: alicePriv, passphrase: pass, hybrid: aliceHybrid },
     (n) => n === CODE,
   );
-  assert.ok(joiner, 'the giver must recover the canonical joiner (proves the send-side threaded kem+sig)');
+  assert.ok(isPendingJoiner(joiner), 'the giver must recover the canonical joiner (proves the send-side threaded kem+sig)');
   assert.equal(joiner!.fingerprint, canon.fingerprint);
 });
 
@@ -193,7 +193,8 @@ test('buildJoinerResponseDeposit: a CANONICAL sender WITHOUT its PQ pubkeys → 
     { fingerprint: aliceFp, privateKeyArmored: alicePriv, passphrase: pass, hybrid: aliceHybrid },
     (n) => n === CODE,
   );
-  assert.equal(joiner, null, 'a canonical joiner deposited without threaded PQ pubkeys must not verify');
+  assert.equal(isPendingJoiner(joiner), false, 'a canonical joiner deposited without threaded PQ pubkeys must not verify');
+  assert.deepEqual(joiner, { replay: 'failed-check', inviteNonce: CODE }, 'it is refused at the fingerprint check AFTER the solicited gate, so it is the classed failure naming only the code');
 });
 
 function countingFetch() {
