@@ -3,7 +3,7 @@
 // in the REAL browser's IndexedDB, and reads it back through the real readers. The poll itself is covered on the real poll in node (joiner-notice-flag.test.ts); what this proves is the SCREEN: the line, its exact words, its dismissal, and that a dismissal
 // is stored and not in React state. The only test-only help is a clock shift around ONE write, to age a row past its window the way real time would.
 import { initSessionKey, listIdentities, recordIssuedGrowCode, recordJoinerReplays, loadIssuedCodeMap, listPendingJoinerNotices, countExpiredJoinerNotices } from '@/lib/identity/client-store';
-import { joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice, formatNoticeDay } from '@/components/notes/joiner-reply-notice';
+import { expiryTense, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice, formatNoticeDay } from '@/components/notes/joiner-reply-notice';
 
 declare global {
   interface Window {
@@ -40,8 +40,8 @@ window.__jn = {
     try { await recordIssuedGrowCode(owner, code, 1, 'remote'); } finally { Date.now = real; }
   },
   row: async (owner, code) => ((await loadIssuedCodeMap())[owner]?.[code] as unknown as Record<string, unknown> | undefined) ?? null,
-  expectedOne: async (owner) => joinerNoticeForOneLink(formatNoticeDay((await listPendingJoinerNotices(owner))[0].issuedAt)),
-  expectedAgain: async (owner) => joinerNoticeForOneLinkAgain(formatNoticeDay((await listPendingJoinerNotices(owner))[0].issuedAt)),
+  expectedOne: async (owner) => { const n = (await listPendingJoinerNotices(owner))[0]; return joinerNoticeForOneLink(formatNoticeDay(n.expiresAt), expiryTense(n.expiresAt, Date.now())); },
+  expectedAgain: async (owner) => { const n = (await listPendingJoinerNotices(owner))[0]; return joinerNoticeForOneLinkAgain(formatNoticeDay(n.expiresAt), expiryTense(n.expiresAt, Date.now())); },
   expectedExpiredOnly: (n) => expiredOnlyNotice(n),
   expiredCount: (owner) => countExpiredJoinerNotices(owner),
 };

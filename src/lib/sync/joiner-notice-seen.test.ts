@@ -4,6 +4,7 @@
 //   S1 a NEW failed reply on a link whose line was shown, arriving after the read and before the click: the next read brings the line back (the again form), not silence.
 //   S2 a link that was NOT pending when the screen was read, and becomes pending before the click: its line shows afterwards.
 //   S3 a notice that expires after the read and before the click: the expired line shows with a count of one, not zero.
+//   S3b (S7 below) a SPENT notice is dismissed by what was seen too: the one on the screen is cleared, one that landed after the read stays pending, and more spent replies never bring a dismissed one back.
 //   S4 controls: nothing arrives between read and click -> everything shown is dismissed, the expired count shown is cleared; a token from another owner, or no token, changes nothing.
 // Run: npx tsx --test src/lib/sync/joiner-notice-seen.test.ts
 
@@ -12,7 +13,7 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
 import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordJoinerReplays, readJoinerNotices, dismissJoinerNotices, loadIssuedCodeMap, countExpiredJoinerNotices, listPendingJoinerNotices } from '@/lib/identity/client-store';
-import { composeJoinerReplyNotices, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice } from '@/components/notes/joiner-reply-notice';
+import { composeJoinerReplyNotices, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, expiredOnlyNotice, spentNoticeLinkOpen } from '@/components/notes/joiner-reply-notice';
 
 let alice: HybridRecipient;
 const PASS = 'session-pass-seen';
@@ -33,8 +34,9 @@ async function atOffset<T>(days: number, run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { Date.now = real; }
 }
 const DAY = () => 'Dec 1';
-const ONE = joinerNoticeForOneLink('Dec 1');
-const AGAIN = joinerNoticeForOneLinkAgain('Dec 1');
+const ONE = joinerNoticeForOneLink('Dec 1', 'expires');
+const AGAIN = joinerNoticeForOneLinkAgain('Dec 1', 'expires');
+const SPENT = spentNoticeLinkOpen('Dec 1');
 const owner = () => alice.fingerprint;
 const failed = (code: string, n = 1) => recordJoinerReplays(owner(), { [code]: { failed: n } });
 const issue = (code: string) => recordIssuedGrowCode(owner(), code, 3, 'remote');
@@ -179,7 +181,7 @@ test('S6 a made-up token cannot hide a later failure or move the expired count t
   await resetWorld();
   await issue('SEEqxx');
   await failed('SEEqxx', 2);
-  const forged = { owner: owner(), failed: new Map([['SEEqxx', 999_999_999]]), expired: -5 } as never;
+  const forged = { owner: owner(), failed: new Map([['SEEqxx', 999_999_999]]), spent: new Set<string>(), expired: -5 } as never;
   assert.equal(await dismissJoinerNotices(owner(), forged), 1, 'the listed link is dismissed');
   const row = (await loadIssuedCodeMap())[owner()]?.SEEqxx as { dismissedAtFailed?: number };
   assert.equal(row.dismissedAtFailed, 2, 'the dismissal covers the count stored now, never a larger number a token claims');
@@ -189,7 +191,23 @@ test('S6 a made-up token cannot hide a later failure or move the expired count t
   await failed('SEErxx', 1);
   await atOffset(40, async () => {
     assert.equal(await countExpiredJoinerNotices(owner()), 2, 'control: both links carry a notice (the re-armed one and the new one) and both have expired');
-    await dismissJoinerNotices(owner(), { owner: owner(), failed: new Map(), expired: -5 } as never);
+    await dismissJoinerNotices(owner(), { owner: owner(), failed: new Map(), spent: new Set<string>(), expired: -5 } as never);
     assert.equal(await countExpiredJoinerNotices(owner()), 2, 'a negative expired count takes nothing off, and adds nothing');
   });
+});
+
+test('S7 a SPENT notice is dismissed by what was seen too: the one on the screen is cleared, one that landed after the read stays pending, and more spent replies never bring a dismissed one back', async () => {
+  await resetWorld();
+  await issue('SEEsxx');
+  await issue('SEEtxx');
+  await recordJoinerReplays(owner(), { SEEsxx: { spent: 1 } });
+  const read = await readJoinerNotices(owner());
+  assert.deepEqual(composeJoinerReplyNotices(read.pending, read.expired, DAY), [SPENT], 'control: the read shows the one spent line');
+  await recordJoinerReplays(owner(), { SEEtxx: { spent: 1 } }); // lands after the read, before the click
+  assert.equal(await dismissJoinerNotices(owner(), read.seen), 1, 'only the link the screen listed is dismissed');
+  assert.deepEqual(await shown(), [SPENT], 'the spent notice that landed after the read is still pending: its line shows');
+  await recordJoinerReplays(owner(), { SEEsxx: { spent: 3 } });
+  assert.deepEqual(await shown(), [SPENT], 'more spent replies on the dismissed link do not bring it back: only the one still pending shows');
+  await dismissJoinerNotices(owner(), (await readJoinerNotices(owner())).seen);
+  assert.deepEqual(await shown(), [], 'dismiss what is now on the screen: silent');
 });
