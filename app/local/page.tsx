@@ -23,6 +23,14 @@ import {
   type NearbyPeerMatch,
 } from '@/lib/android/ble-relay-router';
 import {
+  DEFAULT_LOCAL_RADIO_PREFS,
+  LOCAL_RADIO_PREFS_EVENT,
+  epochConfigForLocalRadioPrefs,
+  loadLocalRadioPrefs,
+  saveLocalRadioPrefs,
+  type LocalRadioPrefs,
+} from '@/lib/android/local-radio-prefs';
+import {
   buildContactRecordFromVerifiedBleCard,
   buildSignedIdentityCard,
   packSignedCardForBle,
@@ -105,6 +113,7 @@ export default function LocalPage() {
   const [meshDirectory, setMeshDirectory] = useState<MeshDirectoryState | null>(null);
   const [selectedContactFp, setSelectedContactFp] = useState('');
   const [meshOnly, setMeshOnly] = useState(false);
+  const [radioPrefs, setRadioPrefs] = useState<LocalRadioPrefs>(DEFAULT_LOCAL_RADIO_PREFS);
   const [relayUrl, setRelayUrl] = useState('/api/relay');
   const [nearbyContacts, setNearbyContacts] = useState<Record<string, NearbyPeerMatch>>({});
   const [cardPeerId, setCardPeerId] = useState('');
@@ -138,6 +147,21 @@ export default function LocalPage() {
     const id = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    const refresh = () => setRadioPrefs(loadLocalRadioPrefs());
+    refresh();
+    window.addEventListener(LOCAL_RADIO_PREFS_EVENT, refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener(LOCAL_RADIO_PREFS_EVENT, refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
+  useEffect(() => {
+    setMeshOnly(radioPrefs.transportMode === 'mesh-only');
+  }, [radioPrefs.transportMode]);
 
   useEffect(() => {
     const storageKey = 'svrnty_exp_lw2_coldstart_v1';
@@ -246,17 +270,19 @@ export default function LocalPage() {
   }
 
   async function ensureHarness(): Promise<HarnessState> {
-    const key = `${passphrase}\n${deviceLabel}\n${coldStart}`;
+    const key = `${passphrase}\n${deviceLabel}\n${coldStart}\n${radioPrefs.loraProfile}`;
     if (harnessRef.current?.key === key) return harnessRef.current;
     const peerSeed = coldStart ? undefined : peerSeedForQuickRole();
-    const harness = await createDemoLw2Harness(passphrase, memberFp, peerSeed);
+    const epochConfig = epochConfigForLocalRadioPrefs(radioPrefs);
+    const harness = await createDemoLw2Harness(passphrase, memberFp, peerSeed, epochConfig);
     const epochFrame = harness.bindResult?.kind === 'card-bound' ? harness.bindResult.maybeEpoch : null;
     const state = { key, harness, epochFrame };
     harnessRef.current = state;
     setHarnessLine(
       `LW2 harness ready · card fp ${bytesToHex(harness.card.fromFp).slice(0, 16)}… · ` +
       `${peerSeed ? 'deterministic peer card bound' : 'no deterministic peer card'} · ` +
-      `${epochFrame ? `epoch minted (${epochFrame.length}B)` : 'no epoch minted locally'}`,
+      `${epochFrame ? `epoch minted (${epochFrame.length}B)` : 'no epoch minted locally'} · ` +
+      `${radioPrefs.loraProfile} profile ΔT ${Math.round((epochConfig.deltaTms ?? 0) / 3_600_000)}h`,
     );
     return state;
   }
@@ -777,7 +803,7 @@ export default function LocalPage() {
           if (!response.ok) throw new Error(`relay HTTP ${response.status}`);
           return { status: response.status };
         },
-      }, { allowRelayFallback: !meshOnly });
+      }, { allowRelayFallback: !meshOnly, meshOnly });
 
       if (result.delivered && result.channel === 'ble') {
         say(`AUTO-ROUTE BLE delivered ${result.bleBytes ?? payload.length}B to ${contact.displayName} · LW2 PoC frame ${encoded.wireBytes}B`);
@@ -890,7 +916,14 @@ export default function LocalPage() {
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           <label style={{ fontSize: 11, color: 'rgba(255,255,255,0.58)', display: 'flex', gap: 6, alignItems: 'center' }}>
-            <input type="checkbox" checked={meshOnly} onChange={(e) => setMeshOnly(e.target.checked)} />
+            <input
+              type="checkbox"
+              checked={meshOnly}
+              onChange={(e) => saveLocalRadioPrefs({
+                ...radioPrefs,
+                transportMode: e.target.checked ? 'mesh-only' : 'auto',
+              })}
+            />
             Mesh-Only (no relay fallback)
           </label>
           <button style={btn} onClick={onAutoRouteSend}>Send (Auto BLE → Relay)</button>

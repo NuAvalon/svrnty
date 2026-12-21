@@ -2,6 +2,8 @@
 // These preferences are never serialized into cards, relay traffic, PSI payloads,
 // exports, or contact records. They configure only this device's opt-in radio PoC.
 
+import { LW2_TRANSPORT_PROFILES, type Lw2EpochCfg } from '@/lib/messaging/lw2-experimental/lw2-session';
+
 export type LocalRadioPosture = 'off' | 'contacts' | 'event';
 export type LocalRadioTransportMode = 'auto' | 'mesh-only';
 export type LoraEpochProfile = 'ble' | 'lora' | 'loraSparse';
@@ -61,7 +63,7 @@ export function saveLocalRadioPrefs(next: LocalRadioPrefs): void {
   window.dispatchEvent(new CustomEvent(LOCAL_RADIO_PREFS_EVENT, { detail: value }));
 }
 
-function normalizeFingerprint(fingerprint: string): string {
+export function normalizeLocalRadioFingerprint(fingerprint: string): string {
   return fingerprint.replace(/[\s:]/g, '').toLowerCase();
 }
 
@@ -72,11 +74,11 @@ export function filterNearbyVisibleContactIds(
   rows: Array<{ id: string; fingerprint?: string; blocked?: boolean }>,
 ): Set<string> {
   const recognized = new Set<string>();
-  for (const fp of recognizedFingerprints) recognized.add(normalizeFingerprint(fp));
+  for (const fp of recognizedFingerprints) recognized.add(normalizeLocalRadioFingerprint(fp));
   const out = new Set<string>();
   for (const row of rows) {
     if (row.blocked === true || !row.fingerprint) continue;
-    if (recognized.has(normalizeFingerprint(row.fingerprint))) out.add(row.id);
+    if (recognized.has(normalizeLocalRadioFingerprint(row.fingerprint))) out.add(row.id);
   }
   return out;
 }
@@ -93,6 +95,50 @@ function safeEmailTarget(input: string): string | null {
   const email = input.trim();
   if (/[\x00-\x20<>()"\\]/.test(email)) return null;
   return /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(email) ? email : null;
+}
+
+/** Stops local radio hosting whenever the effective posture is off. The stop
+ *  operation is best-effort because Android may already have torn down the GATT
+ *  server; failure to stop must never leave the settings UI crashed. */
+export async function applyLocalRadioStopIfOff(
+  prefs: LocalRadioPrefs,
+  stopFn: () => Promise<unknown>,
+): Promise<boolean> {
+  if (prefs.enabled && prefs.posture !== 'off') return false;
+  try {
+    await stopFn();
+  } catch {
+    // best-effort radio cleanup only
+  }
+  return true;
+}
+
+/** Maps the device-local radio preference onto the experimental LW2 epoch
+ *  transport profile actually passed into Lw2Session. */
+export function epochConfigForLocalRadioPrefs(prefs: LocalRadioPrefs): Partial<Lw2EpochCfg> {
+  return { ...LW2_TRANSPORT_PROFILES[prefs.loraProfile] };
+}
+
+export const NEARBY_BLE_TTL_MS = 60_000;
+
+/** Projects only fresh, still-present, non-blocked contacts into Nearby·BLE
+ *  badge ids. `seenAtByFingerprint` is keyed by normalized fingerprint. */
+export function projectActiveNearbyContactIds(
+  seenAtByFingerprint: ReadonlyMap<string, number>,
+  rows: Array<{ id: string; fingerprint?: string; blocked?: boolean }>,
+  nowMs: number,
+  ttlMs = NEARBY_BLE_TTL_MS,
+): Set<string> {
+  const out = new Set<string>();
+  for (const row of rows) {
+    if (row.blocked === true || !row.fingerprint) continue;
+    const fp = normalizeLocalRadioFingerprint(row.fingerprint);
+    const seenAt = seenAtByFingerprint.get(fp);
+    if (!Number.isFinite(seenAt) || seenAt === undefined) continue;
+    if (nowMs - seenAt > ttlMs) continue;
+    out.add(row.id);
+  }
+  return out;
 }
 
 /** Builds only scheme-allowlisted invite actions. Phonebook input is targeting

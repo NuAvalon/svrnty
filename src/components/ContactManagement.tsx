@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { UNPROTECTED_CONTACT_ROWS_LINE } from '@/lib/contacts/unprotected-rows-copy';
 import { blockedPersonIndex, derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { Button } from '@/components/ui/button';
@@ -65,6 +65,9 @@ import {
   LOCAL_RADIO_PREFS_EVENT,
   filterNearbyVisibleContactIds,
   loadLocalRadioPrefs,
+  NEARBY_BLE_TTL_MS,
+  normalizeLocalRadioFingerprint,
+  projectActiveNearbyContactIds,
   type LocalRadioPrefs,
 } from '@/lib/android/local-radio-prefs';
 import {
@@ -278,9 +281,15 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [inviteLoading, setInviteLoading] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [radioPrefs, setRadioPrefs] = useState<LocalRadioPrefs>(DEFAULT_LOCAL_RADIO_PREFS);
-  const [nearbyBleIds, setNearbyBleIds] = useState<Set<string>>(() => new Set());
+  const [nearbyBleSeenAt, setNearbyBleSeenAt] = useState<Map<string, number>>(() => new Map());
+  const [nearbyTick, setNearbyTick] = useState(0);
+  const scanTokenRef = useRef(0);
   const [bleScanning, setBleScanning] = useState(false);
   const [bleScanSummary, setBleScanSummary] = useState<string | null>(null);
+  const nearbyBleIds = useMemo(
+    () => projectActiveNearbyContactIds(nearbyBleSeenAt, contacts, Date.now()),
+    [nearbyBleSeenAt, contacts, nearbyTick],
+  );
 
 
   // Form state
@@ -402,13 +411,37 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
   useEffect(() => {
     if (!radioPrefs.enabled || radioPrefs.posture !== 'contacts') {
-      setNearbyBleIds(new Set());
+      scanTokenRef.current += 1;
+      setNearbyBleSeenAt(new Map());
+      setNearbyTick(0);
       setBleScanSummary(null);
     }
   }, [radioPrefs.enabled, radioPrefs.posture]);
 
+  useEffect(() => {
+    if (!radioPrefs.enabled || radioPrefs.posture !== 'contacts' || nearbyBleSeenAt.size === 0) return;
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setNearbyBleSeenAt((current) => {
+        let changed = false;
+        const next = new Map(current);
+        for (const [fp, seenAt] of next) {
+          if (!Number.isFinite(seenAt) || now - seenAt > NEARBY_BLE_TTL_MS) {
+            next.delete(fp);
+            changed = true;
+          }
+        }
+        return changed ? next : current;
+      });
+      setNearbyTick((tick) => tick + 1);
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [radioPrefs.enabled, radioPrefs.posture, nearbyBleSeenAt.size]);
+
   const scanNearbyBle = useCallback(async () => {
     if (!radioPrefs.enabled || radioPrefs.posture !== 'contacts' || !hasNativeBle() || bleScanning) return;
+    scanTokenRef.current += 1;
+    const scanToken = scanTokenRef.current;
     setBleScanning(true);
     setBleScanSummary('Scanning nearby Bluetooth…');
     try {
@@ -429,13 +462,21 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         else unknownCount += 1;
       }
       const currentPrefs = loadLocalRadioPrefs();
+      if (scanToken !== scanTokenRef.current) return;
       if (!currentPrefs.enabled || currentPrefs.posture !== 'contacts') return;
+      const seenAt = Date.now();
+      setNearbyBleSeenAt((current) => {
+        const next = new Map(current);
+        for (const fp of recognized) next.set(normalizeLocalRadioFingerprint(fp), seenAt);
+        return next;
+      });
       const visible = filterNearbyVisibleContactIds(recognized, contacts);
-      setNearbyBleIds(visible);
       setBleScanSummary(`${visible.size} contact(s) detected nearby · ${unknownCount} opaque`);
     } catch {
-      setNearbyBleIds(new Set());
-      setBleScanSummary('Nearby Bluetooth scan unavailable');
+      if (scanToken === scanTokenRef.current) {
+        setNearbyBleSeenAt(new Map());
+        setBleScanSummary('Nearby Bluetooth scan unavailable');
+      }
     } finally {
       setBleScanning(false);
     }

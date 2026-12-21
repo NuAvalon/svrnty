@@ -2,11 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_LOCAL_RADIO_PREFS,
   LOCAL_RADIO_PREFS_KEY,
+  NEARBY_BLE_TTL_MS,
+  applyLocalRadioStopIfOff,
   buildInviteDeepLinks,
+  epochConfigForLocalRadioPrefs,
   filterNearbyVisibleContactIds,
   loadLocalRadioPrefs,
+  projectActiveNearbyContactIds,
   saveLocalRadioPrefs,
+  type LocalRadioPrefs,
 } from './local-radio-prefs';
+import { createDemoLw2Harness, demoFingerprint } from './local-mesh-session';
 
 function installStorage() {
   const data = new Map<string, string>();
@@ -122,5 +128,111 @@ describe('buildInviteDeepLinks', () => {
   it('keeps only digits and one leading plus in phone targets', () => {
     const links = buildInviteDeepLinks({ name: 'x', phones: [' +44 (0)20-1234 '], emails: [] }, inviteUrl);
     expect(links[0].href.startsWith('sms:+440201234?body=')).toBe(true);
+  });
+});
+
+
+describe('radio-off operational enforcement', () => {
+  function prefs(patch: Partial<LocalRadioPrefs>): LocalRadioPrefs {
+    return { ...DEFAULT_LOCAL_RADIO_PREFS, ...patch };
+  }
+
+  it('invokes stopHosting when radio is disabled', async () => {
+    let stops = 0;
+    const stopped = await applyLocalRadioStopIfOff(prefs({ enabled: false, posture: 'contacts' }), async () => { stops += 1; });
+    expect(stopped).toBe(true);
+    expect(stops).toBe(1);
+  });
+
+  it('invokes stopHosting when posture is off even if master enabled remains true', async () => {
+    let stops = 0;
+    const stopped = await applyLocalRadioStopIfOff(prefs({ enabled: true, posture: 'off' }), async () => { stops += 1; });
+    expect(stopped).toBe(true);
+    expect(stops).toBe(1);
+  });
+
+  it('does not stop hosting while contacts posture is enabled', async () => {
+    let stops = 0;
+    const stopped = await applyLocalRadioStopIfOff(prefs({ enabled: true, posture: 'contacts' }), async () => { stops += 1; });
+    expect(stopped).toBe(false);
+    expect(stops).toBe(0);
+  });
+
+  it('swallows non-fatal platform stop failures but still reports cleanup was required', async () => {
+    await expect(applyLocalRadioStopIfOff(prefs({ enabled: false }), async () => { throw new Error('already stopped'); })).resolves.toBe(true);
+  });
+});
+
+describe('epoch profile wiring', () => {
+  function prefsFor(loraProfile: LocalRadioPrefs['loraProfile']): LocalRadioPrefs {
+    return { ...DEFAULT_LOCAL_RADIO_PREFS, enabled: true, posture: 'event', loraProfile };
+  }
+
+  async function harnessFor(loraProfile: LocalRadioPrefs['loraProfile']) {
+    return createDemoLw2Harness(
+      'epoch-profile-test',
+      demoFingerprint('Phone A'),
+      demoFingerprint('Phone B'),
+      epochConfigForLocalRadioPrefs(prefsFor(loraProfile)),
+    );
+  }
+
+  async function epochSince(harness: Awaited<ReturnType<typeof harnessFor>>): Promise<number> {
+    const snapshot = harness.session.exportState();
+    expect(snapshot.epoch).not.toBeNull();
+    return snapshot.epoch!.since;
+  }
+
+  it('maps each preference to the exact LW2 transport profile', () => {
+    expect(epochConfigForLocalRadioPrefs(prefsFor('ble'))).toMatchObject({ deltaTms: 3_600_000, maxMsgs: 50, dualEpoch: true });
+    expect(epochConfigForLocalRadioPrefs(prefsFor('lora'))).toMatchObject({ deltaTms: 86_400_000, maxMsgs: 50, dualEpoch: true });
+    expect(epochConfigForLocalRadioPrefs(prefsFor('loraSparse'))).toMatchObject({ deltaTms: 7 * 86_400_000, maxMsgs: 50, dualEpoch: true });
+  });
+
+  it('ble profile refreshes at two hours', async () => {
+    const harness = await harnessFor('ble');
+    const t0 = await epochSince(harness);
+    await expect(harness.session.tick(t0 + 2 * 3_600_000)).resolves.toBeInstanceOf(Uint8Array);
+  });
+
+  it('lora profile does not refresh at two hours but does at 24 hours', async () => {
+    const harness = await harnessFor('lora');
+    const t0 = await epochSince(harness);
+    await expect(harness.session.tick(t0 + 2 * 3_600_000)).resolves.toBeNull();
+    await expect(harness.session.tick(t0 + 24 * 3_600_000)).resolves.toBeInstanceOf(Uint8Array);
+  });
+
+  it('loraSparse profile does not refresh at two or 24 hours but does at seven days', async () => {
+    const harness = await harnessFor('loraSparse');
+    const t0 = await epochSince(harness);
+    await expect(harness.session.tick(t0 + 2 * 3_600_000)).resolves.toBeNull();
+    await expect(harness.session.tick(t0 + 24 * 3_600_000)).resolves.toBeNull();
+    await expect(harness.session.tick(t0 + 7 * 24 * 3_600_000)).resolves.toBeInstanceOf(Uint8Array);
+  });
+});
+
+describe('active nearby projection TTL and removal semantics', () => {
+  const row = { id: 'contact-row', fingerprint: 'AA:BB ccdd', blocked: false };
+  const fp = 'aabbccdd';
+  const t0 = 1_000_000;
+
+  it('shows a fresh non-blocked contact', () => {
+    expect([...projectActiveNearbyContactIds(new Map([[fp, t0]]), [row], t0)]).toEqual(['contact-row']);
+  });
+
+  it('drops the badge immediately when the contact becomes blocked', () => {
+    const seen = new Map([[fp, t0]]);
+    expect(projectActiveNearbyContactIds(seen, [{ ...row, blocked: true }], t0).size).toBe(0);
+  });
+
+  it('drops the badge immediately when the contact row is removed', () => {
+    const seen = new Map([[fp, t0]]);
+    expect(projectActiveNearbyContactIds(seen, [], t0).size).toBe(0);
+  });
+
+  it('expires an unrefreshed badge after the TTL', () => {
+    const seen = new Map([[fp, t0]]);
+    expect(projectActiveNearbyContactIds(seen, [row], t0 + NEARBY_BLE_TTL_MS).has('contact-row')).toBe(true);
+    expect(projectActiveNearbyContactIds(seen, [row], t0 + NEARBY_BLE_TTL_MS + 1).has('contact-row')).toBe(false);
   });
 });

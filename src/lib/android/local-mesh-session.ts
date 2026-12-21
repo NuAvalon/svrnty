@@ -11,6 +11,7 @@ import {
   type Ingress,
   type Lw2Card,
   type Lw2Crypto,
+  type Lw2EpochCfg,
 } from '@/lib/messaging/lw2-experimental/lw2-session';
 import {
   encodeFrame,
@@ -290,10 +291,11 @@ export async function createDemoLw2Harness(
   passphrase: string,
   seed32: Uint8Array,
   peerSeed32?: Uint8Array,
+  epochCfg: Partial<Lw2EpochCfg> = {},
 ): Promise<DemoLw2Harness> {
   const card = makeDemoCard(seed32);
   const cardFrame = encodeDemoCard(card);
-  const session = new Lw2Session(card.fromFp, demoPocCrypto(deriveEventSessionSecret(passphrase)), {}, card);
+  const session = new Lw2Session(card.fromFp, demoPocCrypto(deriveEventSessionSecret(passphrase)), epochCfg, card);
   const harness: DemoLw2Harness = { session, card, cardFrame };
   if (peerSeed32) {
     harness.peerCard = makeDemoCard(peerSeed32);

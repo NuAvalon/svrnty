@@ -213,3 +213,58 @@ test('routeMessageSend reports both BLE and relay failure reasons', async () => 
   assert.equal(result.fallbackReason, 'ble write failed');
   assert.equal(result.error, 'relay 503');
 });
+
+test('ContactsMeshMatcher recognizes aliases across contiguous and slept-forward windows but rejects expired ones', () => {
+  const owner = fp('owner');
+  const alice = contact('alice');
+  const boot = 1999;
+  const w = boot + 2;
+  const matcher = new ContactsMeshMatcher(owner, [alice], boot);
+  const root = derivePairwiseMeshRoot(owner, alice.fp32);
+
+  for (const win of [w, w + 1, w + 5]) {
+    const alias = aliasAt(root, boot, alice.fp32, win);
+    const recognized = matcher.recognize(alias, win);
+    assert.ok(recognized, `window ${win}`);
+    assert.equal(recognized.contact.fingerprint, alice.fingerprint);
+    assert.equal(recognized.window, win);
+  }
+
+  const expired = aliasAt(root, boot, alice.fp32, w - 2);
+  assert.equal(matcher.recognize(expired, w + 5), null);
+});
+
+test('mesh-only hard-enforces no relay with HTTP 200 relay available and BLE unavailable', async () => {
+  const bleAvailable = false;
+  const meshOnly = true;
+  let fetchCalls = 0;
+  const fetchImpl = async (): Promise<{ ok: boolean; status: number }> => {
+    fetchCalls += 1;
+    return { ok: true, status: 200 };
+  };
+  const { ports, calls } = portsHarness({
+    findNearbyPeer: () => {
+      calls.nearby += 1;
+      return bleAvailable ? nearby : null;
+    },
+    sendViaRelay: async () => {
+      const response = await fetchImpl();
+      return { status: response.status };
+    },
+  });
+
+  const result = await routeMessageSend(target, payload, ports, { meshOnly });
+  assert.equal(result.delivered, false);
+  assert.equal(result.error, 'no nearby BLE peer and relay fallback disabled');
+  assert.equal(fetchCalls, 0);
+  assert.equal(calls.relay, 0);
+});
+
+test('mesh-only also refuses an explicit relay-preferred route before invoking relay', async () => {
+  const { ports, calls } = portsHarness();
+  const result = await routeMessageSend(target, payload, ports, { prefer: 'relay', meshOnly: true });
+  assert.equal(result.delivered, false);
+  assert.equal(result.error, 'mesh-only: relay disabled');
+  assert.equal(calls.relay, 0);
+  assert.equal(calls.nearby, 0);
+});

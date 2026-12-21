@@ -2,9 +2,12 @@
 
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
+import { hasNativeBle, stopHosting } from '@/lib/android/ble';
 import {
   DEFAULT_LOCAL_RADIO_PREFS,
   loadLocalRadioPrefs,
+  applyLocalRadioStopIfOff,
+  epochConfigForLocalRadioPrefs,
   saveLocalRadioPrefs,
   type LocalRadioPrefs,
   type LocalRadioPosture,
@@ -79,6 +82,7 @@ export function LocalRadioSettings() {
     const next = { ...prefs, ...patch };
     setPrefs(next);
     saveLocalRadioPrefs(next);
+    void applyLocalRadioStopIfOff(next, () => (hasNativeBle() ? stopHosting() : Promise.resolve()));
   };
 
   const toggleEnabled = () => {
@@ -139,6 +143,16 @@ export function LocalRadioSettings() {
       >
         {prefs.enabled ? 'Local radio: On' : 'Local radio: Off'}
       </button>
+
+      {(() => {
+        const epoch = epochConfigForLocalRadioPrefs(prefs);
+        return (
+          <p data-testid="local-radio-operational-config" style={{ margin: '10px 0 0', fontSize: 11, lineHeight: 1.45, color: E.dim }}>
+            Operational in the /local experimental harness: {prefs.transportMode} · {prefs.loraProfile} epoch · ΔT{' '}
+            {Math.round((epoch.deltaTms ?? 0) / 3_600_000)} h · K {epoch.maxMsgs} · dual-epoch {String(epoch.dualEpoch === true)}
+          </p>
+        );
+      })()}
 
       {prefs.enabled ? (
         <>

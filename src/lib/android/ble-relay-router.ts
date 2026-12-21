@@ -12,7 +12,7 @@ export type NearbyPeerMatch = {
   window: number;
   matchedBy: 'contacts' | 'event';
 };
-export type RouteSendOptions = { prefer?: DeliveryChannel; allowRelayFallback?: boolean };
+export type RouteSendOptions = { prefer?: DeliveryChannel; allowRelayFallback?: boolean; meshOnly?: boolean };
 export type RouteSendResult = {
   channel: DeliveryChannel;
   delivered: boolean;
@@ -49,6 +49,11 @@ export async function routeMessageSend(
     return { channel: 'ble', delivered: false, error: 'blocked: recipient refused' };
   }
 
+  const relayAllowed = opts?.meshOnly === true ? false : opts?.allowRelayFallback !== false;
+  if (opts?.meshOnly === true && opts.prefer === 'relay') {
+    return { channel: 'relay', delivered: false, error: 'mesh-only: relay disabled' };
+  }
+
   let fallbackReason: string | undefined;
   if (opts?.prefer !== 'relay') {
     const match = ports.findNearbyPeer(contact.fingerprint);
@@ -58,11 +63,11 @@ export async function routeMessageSend(
         return { channel: 'ble', delivered: true, bleBytes: res.bytes };
       } catch (e) {
         fallbackReason = errMsg(e);
-        if (opts?.allowRelayFallback === false) {
+        if (!relayAllowed) {
           return { channel: 'ble', delivered: false, error: fallbackReason };
         }
       }
-    } else if (opts?.allowRelayFallback === false) {
+    } else if (!relayAllowed) {
       return { channel: 'ble', delivered: false, error: 'no nearby BLE peer and relay fallback disabled' };
     }
   }
