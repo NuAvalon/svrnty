@@ -85,7 +85,10 @@ export interface Lw2EpochCfg {
   cardServeBudget: number;   // C3: full-card serves per cooldown window — default 2
   cardServeCooldownMs: number; // C3: budget refill window — default ΔT_init
   nackCooldownMs: number;    // C3: min interval between same-want NACK emissions — default 1s
+  dualEpoch?: boolean;       // experimental: hold one unacknowledged successor beside the active epoch
 }
+
+export type Lw2Config = Lw2EpochCfg;
 
 export const DEFAULT_EPOCH_CFG: Lw2EpochCfg = {
   deltaTms: 3600_000,
@@ -96,7 +99,14 @@ export const DEFAULT_EPOCH_CFG: Lw2EpochCfg = {
   cardServeBudget: 2,
   cardServeCooldownMs: 300_000,
   nackCooldownMs: 1_000,
+  dualEpoch: false,
 };
+
+export const LW2_TRANSPORT_PROFILES = {
+  ble: { deltaTms: 3_600_000, maxMsgs: 50, dualEpoch: true },
+  lora: { deltaTms: 86_400_000, maxMsgs: 50, dualEpoch: true },
+  loraSparse: { deltaTms: 7 * 86_400_000, maxMsgs: 50, dualEpoch: true },
+} as const;
 
 export class Lw2Session {
   readonly myFp: Uint8Array;
@@ -111,6 +121,11 @@ export class Lw2Session {
   // field 14); peerEpochCtr is the highest counter accepted from the peer.
   // R8: lastEpochFrameBytes keeps the original wire bytes for verbatim resend.
   private epoch: {
+    id: Uint8Array; since: number; msgs: number;
+    recvN: Set<number>; lastN: number; sendN: number;
+    byMe: boolean; ctr: number;
+  } | null = null;
+  private pendingEpoch: {
     id: Uint8Array; since: number; msgs: number;
     recvN: Set<number>; lastN: number; sendN: number;
     byMe: boolean; ctr: number;
@@ -159,6 +174,14 @@ export class Lw2Session {
   // §8.5.2: lower canonical fp initiates.
   iInitiate(peerFp: Uint8Array): boolean {
     return Lw2Session.fpCompare(this.myFp, peerFp) < 0;
+  }
+
+  activeEpochId(): Uint8Array | null {
+    return this.epoch ? this.epoch.id.slice() : null;
+  }
+
+  pendingEpochId(): Uint8Array | null {
+    return this.pendingEpoch ? this.pendingEpoch.id.slice() : null;
   }
 
   kick(): void {
@@ -233,7 +256,9 @@ export class Lw2Session {
     const key = this.crypto.messageKey(eid, 0, 'ctrl');
     const aad = concatBytes(new Uint8Array([Lw2Type.CTRL_EPOCH]), eid);
     const ct = await this.crypto.seal(key, nonce, inner, aad);
-    this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, sendN: -1, byMe: true, ctr };
+    const minted = { id: eid, since: now, msgs: 0, recvN: new Set<number>(), lastN: -1, sendN: -1, byMe: true, ctr };
+    if (this.cfg.dualEpoch && this.epoch) this.pendingEpoch = minted;
+    else this.epoch = minted;
     this.attachLeft = this.cfg.kResend;
     this.kicked = false;
     const frame = encodeFrame({
@@ -247,6 +272,7 @@ export class Lw2Session {
 
   // §4 trigger: ΔT ‖ K ‖ kick → emit CTRL-EPOCH (else null). Local-only; never key input.
   async tick(now: number): Promise<Uint8Array | null> {
+    if (this.cfg.dualEpoch && this.pendingEpoch) return null;
     if (!this.peerCard || !this.epoch) {
       // deadlock detector (§8.5.4): bound card, no epoch, ΔT_init elapsed, lower fp → emit
       if (
@@ -368,13 +394,15 @@ export class Lw2Session {
     return encodeFrame({ v: LW2_VERSION, t: Lw2Type.CTRL_SEC, fields: { 10: eid, 20: nonce, 21: ct } });
   }
 
-  // Open a CTRL_SEC envelope. Returns the verified inner frame or null.
-  private async openSecCtrl(f: Lw2Frame): Promise<Lw2Frame | null> {
+  // Open a CTRL_SEC envelope against the active epoch or the one in-flight successor.
+  private async openSecCtrl(f: Lw2Frame): Promise<{ inner: Lw2Frame; matchedPending: boolean } | null> {
     const eid = f.fields[10] as Uint8Array;
     const nonce = f.fields[20] as Uint8Array;
     const ct = f.fields[21] as Uint8Array;
     if (!(eid instanceof Uint8Array) || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array)) return null;
-    if (!this.epoch || !bytesEqual(eid, this.epoch.id)) return null;
+    const matchesActive = !!this.epoch && bytesEqual(eid, this.epoch.id);
+    const matchesPending = !!this.pendingEpoch && bytesEqual(eid, this.pendingEpoch.id);
+    if (!matchesActive && !matchesPending) return null;
     // inner type is not known before opening — trial AAD over the securable types
     for (const t of [Lw2Type.CTRL_ACK, Lw2Type.CTRL_NACK]) {
       const aad = concatBytes(new Uint8Array([t]), eid);
@@ -382,7 +410,7 @@ export class Lw2Session {
       if (pt === null) continue;
       try {
         const inner = decodeFrame(pt);
-        if (inner.t === t) return inner;
+        if (inner.t === t) return { inner, matchedPending: matchesPending };
       } catch { /* try next */ }
     }
     return null;
@@ -392,9 +420,14 @@ export class Lw2Session {
   // inside the envelope is dropped. A verified ACK zeroes the resend budget —
   // the state change now requires possession of the epoch's control key.
   private async handleSecCtrl(f: Lw2Frame, now: number): Promise<Ingress> {
-    const inner = await this.openSecCtrl(f);
-    if (!inner) return { kind: 'drop', reason: 'sec-ctrl-auth-fail' };
+    const opened = await this.openSecCtrl(f);
+    if (!opened) return { kind: 'drop', reason: 'sec-ctrl-auth-fail' };
+    const inner = opened.inner;
     if (inner.t === Lw2Type.CTRL_ACK) {
+      if (opened.matchedPending && this.pendingEpoch) {
+        this.epoch = this.pendingEpoch;
+        this.pendingEpoch = null;
+      }
       this.attachLeft = 0; // peer holds epoch state — now authenticated
       return { kind: 'ack' };
     }
@@ -502,10 +535,12 @@ export class Lw2Session {
     // side refuses the incoming epoch only while its own self-created epoch is
     // still fresh (< ΔT — beyond that it would have rotated anyway, so the
     // peer's rotation is legitimate progress, not glare).
-    if (this.epoch && this.epoch.byMe && this.pinnedPeerFp &&
+    const ownRotation = this.pendingEpoch ?? (this.epoch?.byMe ? this.epoch : null);
+    if (ownRotation && this.pinnedPeerFp &&
         Lw2Session.fpCompare(this.myFp, this.pinnedPeerFp) < 0 &&
-        now - this.epoch.since < this.cfg.deltaTms)
+        now - ownRotation.since < this.cfg.deltaTms)
       return { kind: 'drop', reason: 'glare-mine-wins' };
+    if (this.pendingEpoch) this.pendingEpoch = null;
     this.peerEpochCtr = ctr;
     this.seenEpochIds.push(eidKey);
     if (this.seenEpochIds.length > 16) this.seenEpochIds.shift();
@@ -528,8 +563,30 @@ export class Lw2Session {
     // C7: match the on-air airtag, never a raw epoch_id. A mismatch is
     // indistinguishable from garbage or a stale epoch — NACK(epoch), no state.
     const expected = airTag(e.id, dir);
-    if (!bytesEqual(f.tag, expected))
+    if (!bytesEqual(f.tag, expected)) {
+      if (this.cfg.dualEpoch && this.pendingEpoch) {
+        const pending = this.pendingEpoch;
+        const pendingDir = pending.byMe ? 'resp' : 'init';
+        const pendingExpected = airTag(pending.id, pendingDir);
+        if (bytesEqual(f.tag, pendingExpected)) {
+          if (pending.recvN.has(f.n)) return { kind: 'drop', reason: 'dup' };
+          if (f.n > pending.lastN + this.cfg.maxSkip) return { kind: 'drop', reason: 'skip-cap' };
+          const pendingPt = await this.crypto.open(
+            this.crypto.messageKey(pending.id, f.n, pendingDir),
+            f.nonce,
+            f.ct,
+            concatBytes(pending.id, f.tag),
+          );
+          if (pendingPt === null) return { kind: 'drop', reason: 'aead-fail' };
+          this.epoch = pending;
+          this.pendingEpoch = null;
+          pending.recvN.add(f.n);
+          pending.lastN = Math.max(pending.lastN, f.n);
+          return { kind: 'data', plaintext: pendingPt, epoch_id: pending.id, n: f.n };
+        }
+      }
       return this.emitNack(2, now, f.tag);
+    }
     // V5: skip cap — refusal is state-free (C6 vector V13).
     if (f.n > e.lastN + this.cfg.maxSkip) {
       // R7-durable: resync requests are secured so the peer can trust them.
