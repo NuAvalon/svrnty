@@ -56,6 +56,15 @@ export function projectContactForMesh(record: ContactRecord): MeshContactEntry {
   };
 }
 
+export async function loadContactsMeshDirectory(): Promise<{
+  ownerFp: string | null;
+  ownerFp32: Uint8Array | null;
+  ownerName: string | null;
+  contacts: MeshContactEntry[];
+}> {
+  return loadRealMeshDirectory();
+}
+
 export async function loadRealMeshDirectory(): Promise<{
   ownerFp: string | null;
   ownerFp32: Uint8Array | null;

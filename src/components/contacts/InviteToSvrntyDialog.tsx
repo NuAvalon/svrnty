@@ -22,6 +22,8 @@ import {
 } from '@/components/ui/dialog';
 import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
+import { hasNativeContacts, pickContact, type PickedContact } from '@/lib/android/contacts';
+import { buildInviteDeepLinks } from '@/lib/android/local-radio-prefs';
 
 export type InviteSendChannel = 'link' | 'qr';
 
@@ -57,15 +59,33 @@ export function InviteToSvrntyDialog({
 }: InviteToSvrntyDialogProps) {
   const [channel, setChannel] = useState<InviteSendChannel | null>(null);
   const [copied, setCopied] = useState(false);
+  const [pickedPhonebook, setPickedPhonebook] = useState<PickedContact | null>(null);
+  const [phonebookBusy, setPhonebookBusy] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setChannel(null);
       setCopied(false);
+      setPickedPhonebook(null);
+      setPhonebookBusy(false);
       return;
     }
     void onPrepare?.();
   }, [open, onPrepare]);
+
+  const pickPhonebook = async () => {
+    setPhonebookBusy(true);
+    try {
+      const picked = await pickContact();
+      if (picked && !picked.cancelled) setPickedPhonebook(picked);
+    } finally {
+      setPhonebookBusy(false);
+    }
+  };
+
+  const inviteDeepLinks = pickedPhonebook && inviteUrl
+    ? buildInviteDeepLinks(pickedPhonebook, inviteUrl)
+    : [];
 
   const copyLink = async () => {
     if (!inviteUrl) return;
@@ -93,6 +113,68 @@ export function InviteToSvrntyDialog({
             the glass yet. Once you have their fingerprint and public key, use Link to SVRNTY.
           </DialogDescription>
         </DialogHeader>
+
+        {hasNativeContacts() ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+            <button
+              type="button"
+              data-testid="invite-pick-phonebook"
+              style={btn}
+              disabled={phonebookBusy}
+              onClick={() => void pickPhonebook()}
+            >
+              {phonebookBusy ? 'Opening phonebook…' : 'Pick from phonebook'}
+            </button>
+            {pickedPhonebook ? (
+              <div
+                data-testid="invite-phonebook-target"
+                style={{
+                  padding: 10,
+                  borderRadius: 10,
+                  border: `1px solid ${E.border}`,
+                  background: E.surface,
+                }}
+              >
+                <p style={{ margin: '0 0 8px', fontSize: 12, color: E.text }}>
+                  Invite target: {pickedPhonebook.name || 'Unnamed phonebook contact'}
+                </p>
+                {inviteDeepLinks.length > 0 ? (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+                    {inviteDeepLinks.map((link) => (
+                      <a
+                        key={`${link.kind}:${link.href}`}
+                        data-testid={`invite-phonebook-${link.kind}`}
+                        href={link.href}
+                        style={{
+                          fontSize: 12,
+                          color: E.accent,
+                          textDecoration: 'none',
+                          border: `1px solid ${E.borderLit}`,
+                          borderRadius: 8,
+                          padding: '5px 8px',
+                        }}
+                      >
+                        {link.label}
+                      </a>
+                    ))}
+                  </div>
+                ) : inviteUrl ? (
+                  <p style={{ margin: '0 0 8px', fontSize: 12, color: E.dim }}>
+                    No safe SMS or email target found in this phonebook entry.
+                  </p>
+                ) : (
+                  <p style={{ margin: '0 0 8px', fontSize: 12, color: E.dim }}>
+                    Invite links appear once the signed invite URL is ready.
+                  </p>
+                )}
+                <p style={{ margin: 0, fontSize: 11, lineHeight: 1.45, color: E.muted }}>
+                  Phonebook data is used for invite targeting only — it never creates a SVRNTY
+                  contact without their verified fingerprint and public key.
+                </p>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         {!channel ? (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '8px 0' }}>

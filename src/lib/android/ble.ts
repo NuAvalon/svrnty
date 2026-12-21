@@ -28,6 +28,10 @@ export function bleAvailable(): boolean {
   return Capacitor.isNativePlatform();
 }
 
+export function hasNativeBle(): boolean {
+  return bleAvailable();
+}
+
 export function bytesToB64(bytes: Uint8Array): string {
   let bin = '';
   for (const b of bytes) bin += String.fromCharCode(b);

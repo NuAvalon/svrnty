@@ -44,6 +44,7 @@ export type MasterAddressBookListProps = {
   onToggleSelect: (id: string) => void;
   onOpen: (id: string) => void;
   liveIds?: Set<string>;
+  nearbyBleIds?: Set<string>;
   /** Row whose shared card is open — list highlight only, not multi-select. */
   openId?: string;
 };
@@ -96,6 +97,7 @@ export function MasterAddressBookList({
   onToggleSelect,
   onOpen,
   liveIds,
+  nearbyBleIds,
   openId,
 }: MasterAddressBookListProps) {
   if (rows.length === 0) return null;
@@ -284,6 +286,24 @@ export function MasterAddressBookList({
                 >
                   {chip}
                 </span>
+                {!row.blocked && nearbyBleIds?.has(row.id) ? (
+                  <span
+                    data-testid="nearby-ble-badge"
+                    style={{
+                      fontSize: 9,
+                      letterSpacing: '0.06em',
+                      textTransform: 'uppercase',
+                      color: E.accent,
+                      border: `1px solid ${E.borderLit}`,
+                      borderRadius: 999,
+                      padding: '2px 6px',
+                      background: 'color-mix(in srgb, var(--se-accent) 10%, transparent)',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    Nearby · BLE
+                  </span>
+                ) : null}
                 {row.blocked ? (
                   <span style={{ fontSize: 10, color: E.danger }}>Blocked</span>
                 ) : null}

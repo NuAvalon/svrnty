@@ -53,6 +53,7 @@ import { BiometricSettingsPanel } from '@/components/biometric/BiometricSettings
 import { MailNotificationsSettingsPanel } from '@/components/notes/MailNotificationsSettingsPanel';
 import { AppLockSettingsPanel } from '@/components/app-lock/AppLockSettingsPanel';
 import { RelaySettings } from '@/components/settings/RelaySettings';
+import { LocalRadioSettings } from '@/components/settings/LocalRadioSettings';
 import { DeliverySettings } from '@/components/settings/DeliverySettings';
 import { TrustMapSettings } from '@/components/settings/TrustMapSettings';
 import { HeldMessagesMount } from '@/components/held/HeldMessagesMount';
@@ -2168,6 +2169,7 @@ export function SoverentityFrontend({
 
         {identity?.identity?.fingerprint ? <DeliverySettings ownerFingerprint={identity.identity.fingerprint} /> : null}
         {identity ? <RelaySettings /> : null}
+        {identity ? <LocalRadioSettings /> : null}
 
         {/* Passphrase Dialog */}
         {showPassphraseDialog && (

@@ -57,6 +57,16 @@ import { createRelay } from '@/lib/sync/relay';
 import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
+import { hasNativeBle, scanPeers } from '@/lib/android/ble';
+import { ContactsMeshMatcher, loadContactsMeshDirectory } from '@/lib/android/contacts-mesh-directory';
+import { currentWindow, eventBootWindow } from '@/lib/android/local-mesh-session';
+import {
+  DEFAULT_LOCAL_RADIO_PREFS,
+  LOCAL_RADIO_PREFS_EVENT,
+  filterNearbyVisibleContactIds,
+  loadLocalRadioPrefs,
+  type LocalRadioPrefs,
+} from '@/lib/android/local-radio-prefs';
 import {
   getAllContacts, hasUnprotectedContactRows, addContact, updateContact, unblockPerson, ownerVerifyContact,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
@@ -267,6 +277,10 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [inviteUrl, setInviteUrl] = useState<string | null>(null);
   const [inviteLoading, setInviteLoading] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const [radioPrefs, setRadioPrefs] = useState<LocalRadioPrefs>(DEFAULT_LOCAL_RADIO_PREFS);
+  const [nearbyBleIds, setNearbyBleIds] = useState<Set<string>>(() => new Set());
+  const [bleScanning, setBleScanning] = useState(false);
+  const [bleScanSummary, setBleScanSummary] = useState<string | null>(null);
 
 
   // Form state
@@ -374,6 +388,58 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       }
     });
   }, [loadContacts]);
+
+  useEffect(() => {
+    const refresh = () => setRadioPrefs(loadLocalRadioPrefs());
+    refresh();
+    window.addEventListener(LOCAL_RADIO_PREFS_EVENT, refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener(LOCAL_RADIO_PREFS_EVENT, refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!radioPrefs.enabled || radioPrefs.posture !== 'contacts') {
+      setNearbyBleIds(new Set());
+      setBleScanSummary(null);
+    }
+  }, [radioPrefs.enabled, radioPrefs.posture]);
+
+  const scanNearbyBle = useCallback(async () => {
+    if (!radioPrefs.enabled || radioPrefs.posture !== 'contacts' || !hasNativeBle() || bleScanning) return;
+    setBleScanning(true);
+    setBleScanSummary('Scanning nearby Bluetooth…');
+    try {
+      const dir = await loadContactsMeshDirectory();
+      if (!dir.ownerFp32) throw new Error('owner fingerprint unavailable');
+      const matcher = new ContactsMeshMatcher(dir.ownerFp32, dir.contacts, eventBootWindow());
+      const peers = await scanPeers(3000);
+      const nowWindow = currentWindow();
+      const recognized = new Set<string>();
+      let unknownCount = 0;
+      for (const peer of peers) {
+        if (!peer.advAlias) {
+          unknownCount += 1;
+          continue;
+        }
+        const hit = matcher.recognize(peer.advAlias, nowWindow);
+        if (hit) recognized.add(hit.contact.fingerprint);
+        else unknownCount += 1;
+      }
+      const currentPrefs = loadLocalRadioPrefs();
+      if (!currentPrefs.enabled || currentPrefs.posture !== 'contacts') return;
+      const visible = filterNearbyVisibleContactIds(recognized, contacts);
+      setNearbyBleIds(visible);
+      setBleScanSummary(`${visible.size} contact(s) detected nearby · ${unknownCount} opaque`);
+    } catch {
+      setNearbyBleIds(new Set());
+      setBleScanSummary('Nearby Bluetooth scan unavailable');
+    } finally {
+      setBleScanning(false);
+    }
+  }, [radioPrefs.enabled, radioPrefs.posture, bleScanning, contacts]);
 
   // Living book poll lives on the app shell (page.tsx) so Galaxy / Grow catch
   // joiners without this tab being mounted. Rows still ignite via subscribeContactChanges.
@@ -1865,8 +1931,50 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                 aria-label="Contacts"
                 tabIndex={0}
               >
+                {radioPrefs.enabled && radioPrefs.posture === 'contacts' && hasNativeBle() ? (
+                  <div
+                    data-testid="contacts-ble-nearby-bar"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      marginBottom: 10,
+                      padding: '9px 11px',
+                      borderRadius: 10,
+                      border: `1px solid ${E.border}`,
+                      background: E.surface,
+                      fontFamily: E.fontSans,
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: E.muted, minWidth: 0 }}>
+                      Nearby Bluetooth: {bleScanSummary ?? '0 contacts detected'}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid="contacts-ble-scan-btn"
+                      disabled={bleScanning}
+                      onClick={() => { void scanNearbyBle(); }}
+                      style={{
+                        flexShrink: 0,
+                        fontFamily: E.fontSans,
+                        fontSize: 12,
+                        padding: '6px 10px',
+                        borderRadius: 8,
+                        cursor: bleScanning ? 'default' : 'pointer',
+                        border: `1px solid ${E.borderLit}`,
+                        background: 'transparent',
+                        color: E.accent,
+                        opacity: bleScanning ? 0.55 : 1,
+                      }}
+                    >
+                      {bleScanning ? 'Scanning…' : 'Scan nearby'}
+                    </button>
+                  </div>
+                ) : null}
                 <MasterAddressBookList
                   rows={masterRows}
+                  nearbyBleIds={nearbyBleIds}
                   selectedIds={selectedIds}
                   selectionMode={selectionMode}
                   liveIds={liveIds}
