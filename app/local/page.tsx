@@ -54,6 +54,7 @@ export default function LocalPage() {
   const [passphrase, setPassphrase] = useState('svrnty-demo-event');
   const [deviceLabel, setDeviceLabel] = useState('Phone A');
   const [message, setMessage] = useState('hello over lw2');
+  const [coldStart, setColdStart] = useState(false);
   const [nowTick, setNowTick] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const [harnessLine, setHarnessLine] = useState('LW2 harness not initialized');
@@ -94,15 +95,16 @@ export default function LocalPage() {
   }
 
   async function ensureHarness(): Promise<HarnessState> {
-    const key = `${passphrase}\n${deviceLabel}`;
+    const key = `${passphrase}\n${deviceLabel}\n${coldStart}`;
     if (harnessRef.current?.key === key) return harnessRef.current;
-    const harness = await createDemoLw2Harness(passphrase, memberFp, peerSeedForQuickRole());
+    const peerSeed = coldStart ? undefined : peerSeedForQuickRole();
+    const harness = await createDemoLw2Harness(passphrase, memberFp, peerSeed);
     const epochFrame = harness.bindResult?.kind === 'card-bound' ? harness.bindResult.maybeEpoch : null;
     const state = { key, harness, epochFrame };
     harnessRef.current = state;
     setHarnessLine(
       `LW2 harness ready · card fp ${bytesToHex(harness.card.fromFp).slice(0, 16)}… · ` +
-      `${peerSeedForQuickRole() ? 'deterministic peer card bound' : 'no deterministic peer card'} · ` +
+      `${peerSeed ? 'deterministic peer card bound' : 'no deterministic peer card'} · ` +
       `${epochFrame ? `epoch minted (${epochFrame.length}B)` : 'no epoch minted locally'}`,
     );
     return state;
@@ -173,7 +175,7 @@ export default function LocalPage() {
       `mesh ingress ${source}: ${shape} · alias ${bytesToHex(unpacked.alias8)} ` +
       `recognized w${recognized.window} · mac ${bytesToHex(mac)} · result ${result.kind}`,
     );
-    const target = deviceId ?? source;
+    const target = deviceId;
     if (result.kind === 'data') {
       say(`LW2 DATA decrypted (${result.plaintext.length}B plaintext): "${dec.decode(result.plaintext)}"`);
     } else if (result.kind === 'epoch-accepted') {
@@ -184,6 +186,7 @@ export default function LocalPage() {
       if (result.maybeEpoch) {
         state.epochFrame = result.maybeEpoch;
         if (target) await pushLw2Frame(target, result.maybeEpoch, 'LW2 epoch');
+        else say(`LW2 card bound & epoch minted (${result.maybeEpoch.length}B) — ready to host`);
       } else {
         say('LW2 card bound; this side is not the lower-fp epoch initiator');
       }
@@ -263,6 +266,16 @@ export default function LocalPage() {
       await hostLw2Frame(state.harness.cardFrame, 'LW2 CARD');
     } catch (e) {
       say(`LW2 host card failed: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  async function onLw2PushCard(deviceId: string) {
+    if (!requireEventPosture()) return;
+    try {
+      const state = await ensureHarness();
+      await pushLw2Frame(deviceId, state.harness.cardFrame, 'LW2 CARD');
+    } catch (e) {
+      say(`LW2 push card failed: ${e instanceof Error ? e.message : e}`);
     }
   }
 
@@ -383,6 +396,7 @@ export default function LocalPage() {
               <button style={btn} onClick={() => onPush(p.deviceId)}>push</button>
               <button style={btn} onClick={() => onLw2Pull(p.deviceId)}>LW2 pull</button>
               <button style={btn} onClick={() => onLw2Push(p.deviceId)}>LW2 push</button>
+              <button style={btn} onClick={() => onLw2PushCard(p.deviceId)}>LW2 push card</button>
             </div>
           ))}
         </div>
@@ -421,9 +435,13 @@ export default function LocalPage() {
             <input style={input} value={message} onChange={(e) => setMessage(e.target.value)} />
           </label>
         </div>
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12, alignItems: 'center' }}>
           <button style={deviceLabel === 'Phone A' ? activeBtn : btn} onClick={() => setDeviceLabel('Phone A')}>Phone A</button>
           <button style={deviceLabel === 'Phone B' ? activeBtn : btn} onClick={() => setDeviceLabel('Phone B')}>Phone B</button>
+          <label style={{ fontSize: 11, color: 'rgba(255,255,255,0.58)', display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={coldStart} onChange={(e) => setColdStart(e.target.checked)} />
+            Cold start (unbound)
+          </label>
         </div>
 
         <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.62)', marginBottom: 12 }}>
