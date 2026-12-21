@@ -198,10 +198,11 @@ async function runCoreScenario(opts: {
   duplicateRate?: number;
   reorderWindow?: number;
   restartAtTurn?: number;
+  restartMode?: 'drip-only' | 'full' | 'corrupted';
   rng: () => number;
   mtu?: number;
 }): Promise<RunResult> {
-  const { alice, bob, initialEpochId } = await createBoundWarmPair(opts.mode);
+  let { alice, bob, initialEpochId } = await createBoundWarmPair(opts.mode);
   const mtu = opts.mtu ?? LORA_APP_MTU;
   const dupRate = opts.duplicateRate ?? 0;
   const reorderWin = opts.reorderWindow ?? 0;
@@ -275,8 +276,24 @@ async function runCoreScenario(opts: {
     // S7: simulated app restart mid-refresh
     if (opts.restartAtTurn !== undefined && turn === opts.restartAtTurn) {
       if (opts.mode === 'dual-drip') {
+        const restartKind = opts.restartMode ?? 'drip-only';
         const sSnap = JSON.stringify(dripSender.exportState());
         const rSnap = JSON.stringify(dripReceiver.exportState());
+        if (restartKind !== 'drip-only') {
+          const secret = sha256(utf8ToBytes('lw2-bench-shared-secret'));
+          const aSnap = JSON.stringify(alice.exportState());
+          const bSnap = JSON.stringify(bob.exportState());
+          if (restartKind === 'corrupted') {
+            const bad = Lw2Session.tryRestore(aSnap.slice(0, Math.floor(aSnap.length / 2)), pocCrypto(secret));
+            if (bad.ok) throw new Error('corrupted session snapshot restored unsafely');
+          } else {
+            const ra = Lw2Session.tryRestore(JSON.parse(aSnap), pocCrypto(secret));
+            const rb = Lw2Session.tryRestore(JSON.parse(bSnap), pocCrypto(secret));
+            if (!ra.ok || !rb.ok) throw new Error(`full session restore failed: ${ra.ok ? rb.reason : ra.reason}`);
+            alice = ra.session;
+            bob = rb.session;
+          }
+        }
         dripSender = EpochDripSender.fromState(JSON.parse(sSnap));
         dripReceiver = EpochDripReceiver.fromState(JSON.parse(rSnap));
       } else {
@@ -850,20 +867,19 @@ export async function runFullBenchmarkMatrix(): Promise<ScenarioMetrics[]> {
     }
     out.push(aggregate('S6: Dup 15% + Reorder + 5% loss', mode, s6));
 
-    // S7: App restart mid-refresh (turn 30) with 10% loss
-    const s7: RunResult[] = [];
-    for (const seed of SEEDS) {
-      const rng = mulberry32(seed + 13000);
-      s7.push(await runCoreScenario({
-        mode,
-        totalTurns: 80,
-        refreshAtTurn: 5,
-        restartAtTurn: 30,
-        dropFn: uniformDrop(0.10, rng),
-        rng,
-      }));
+    // S7a/b/c: restart-state separation mid-refresh (turn 30) with 10% loss
+    for (const [label, restartMode, seedBase] of [
+      ['S7a: Drip-state-only restart (20x)', 'drip-only', 13000],
+      ['S7b: Full session+drip cold restart (20x)', 'full', 23000],
+      ['S7c: Corrupted snapshot fail-closed (20x)', 'corrupted', 33000],
+    ] as const) {
+      const runs: RunResult[] = [];
+      for (const seed of SEEDS) {
+        const rng = mulberry32(seed + seedBase);
+        runs.push(await runCoreScenario({ mode, totalTurns: 80, refreshAtTurn: 5, restartAtTurn: 30, restartMode, dropFn: uniformDrop(0.10, rng), rng }));
+      }
+      out.push(aggregate(label, mode, runs));
     }
-    out.push(aggregate('S7: App restart mid-refresh (20x)', mode, s7));
 
     // S8: Simultaneous refresh (glare) & reconnect after 25h partition
     out.push(aggregate('S8: Partition + simultaneous glare', mode, [

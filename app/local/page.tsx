@@ -31,10 +31,25 @@ import {
   verifyBleReceivedCard,
   type BleCardVerifyResult,
 } from '@/lib/android/ble-signed-card-exchange';
+import {
+  Lw2Session,
+  pocCrypto,
+  type Lw2SessionSnapshot,
+} from '@/lib/messaging/lw2-experimental/lw2-session';
+import {
+  EpochDripSender,
+  EpochDripReceiver,
+  encodeDripPayload,
+  decodeDripPayload,
+  DEFAULT_SLICE_BYTES,
+} from '@/lib/messaging/lw2-experimental/epoch-drip';
 import type { SignedIdentityCard } from '@/lib/identity/identity-card-sign';
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import {
   createDemoLw2Harness,
+  makeDemoCard,
+  encodeDemoCard,
+  deriveEventSessionSecret,
   createChunkReassembler,
   chunkLw2Frame,
   currentWindow,
@@ -49,6 +64,7 @@ import {
   unpackMeshBlePacket,
   utf8,
   bytesToHex,
+  hexToBytes,
   bytesEqual,
   MeshAliasRatchet,
   type ChunkReassembler,
@@ -121,6 +137,66 @@ export default function LocalPage() {
     setHydrated(true);
     const id = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    const storageKey = 'svrnty_exp_lw2_coldstart_v1';
+    const api = {
+      Lw2Session,
+      pocCrypto,
+      EpochDripSender,
+      EpochDripReceiver,
+      encodeDripPayload,
+      decodeDripPayload,
+      DEFAULT_SLICE_BYTES,
+      SvrntyBle: { hostBlob, hostBlobs, stopHosting, drainInbox, scanPeers, pullBlob, pullBlobSeries, pushBlob },
+      createDemoCard: makeDemoCard,
+      cardFrameOf: encodeDemoCard,
+      deriveEventSessionSecret,
+      bytesToHex,
+      hexToBytes,
+      storageKey,
+      saveColdStartState(value: { session: Lw2SessionSnapshot; dripSender?: unknown; dripReceiver?: unknown }) {
+        localStorage.setItem(storageKey, JSON.stringify(value));
+      },
+      loadColdStartRaw(): string | null {
+        return localStorage.getItem(storageKey);
+      },
+      clearColdStartState() {
+        localStorage.removeItem(storageKey);
+      },
+      restoreFromStorage(secretHex: string): { ok: true; session: Lw2Session; dripSender: EpochDripSender | null; dripReceiver: EpochDripReceiver | null; raw: unknown } | { ok: false; reason: string; cleared: boolean } {
+        const text = localStorage.getItem(storageKey);
+        if (!text) return { ok: false, reason: 'no persisted cold-start state', cleared: false };
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text);
+        } catch (err) {
+          localStorage.removeItem(storageKey);
+          return { ok: false, reason: err instanceof Error ? err.message : String(err), cleared: true };
+        }
+        try {
+          const root = parsed as { session?: unknown; dripSender?: unknown; dripReceiver?: unknown };
+          if (!root || typeof root !== 'object' || !root.session) return { ok: false, reason: 'missing session snapshot', cleared: false };
+          const restored = Lw2Session.tryRestore(root.session, pocCrypto(hexToBytes(secretHex)));
+          if (!restored.ok) return { ok: false, reason: restored.reason, cleared: false };
+          return {
+            ok: true,
+            session: restored.session,
+            dripSender: root.dripSender ? EpochDripSender.fromState(root.dripSender as never) : null,
+            dripReceiver: root.dripReceiver ? EpochDripReceiver.fromState(root.dripReceiver as never) : null,
+            raw: root,
+          };
+        } catch (err) {
+          return { ok: false, reason: err instanceof Error ? err.message : String(err), cleared: false };
+        }
+      },
+    };
+    (window as unknown as { __svrntyExpLw2Hw?: unknown }).__svrntyExpLw2Hw = api;
+    return () => {
+      const w = window as unknown as { __svrntyExpLw2Hw?: unknown };
+      if (w.__svrntyExpLw2Hw === api) delete w.__svrntyExpLw2Hw;
+    };
   }, []);
 
   useEffect(() => {

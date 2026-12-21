@@ -108,6 +108,43 @@ export const LW2_TRANSPORT_PROFILES = {
   loraSparse: { deltaTms: 7 * 86_400_000, maxMsgs: 50, dualEpoch: true },
 } as const;
 
+export interface Lw2EpochSlotSnapshot { idHex: string; since: number; msgs: number; recvN: number[]; lastN: number; sendN: number; byMe: boolean; ctr: number; }
+export interface Lw2CardSnapshot { fromFpHex: string; signPkHex: string; encPkHex: string; kemPkHex: string; sigPkHex: string; cardSig: { ed25519Hex: string; mldsaHex: string }; prekeyCtHex?: string }
+export interface Lw2SessionSnapshot { v: 1; experimental: true; myFpHex: string; cfg: Lw2EpochCfg; peerCard: Lw2CardSnapshot | null; peerCanonical: boolean; pinnedPeerFpHex: string | null; epoch: Lw2EpochSlotSnapshot | null; pendingEpoch: Lw2EpochSlotSnapshot | null; previousEpoch: Lw2EpochSlotSnapshot | null; lastAcceptedAckFrameHex: string | null; epochCtr: number; peerEpochCtr: number; seenEpochIds: string[]; lastEpochFrameBytesHex: string | null; kicked: boolean; boundAt: number | null; attachLeft: number; cardServesLeft: number; cardServeWindowStart: number; nackLastEmittedAt: Record<number, number>; nackEpochMintsLeft: number; nackEpochMintWindowStart: number; }
+
+function snapHex(b: Uint8Array): string { return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''); }
+function badSnap(reason: string): never { throw new Error(`lw2: invalid session snapshot: ${reason}`); }
+function snapBytes(v: unknown, name: string, len?: number): Uint8Array {
+  if (typeof v !== 'string' || v.length % 2 || !/^[0-9a-f]*$/.test(v)) badSnap(`${name} hex`);
+  const out = new Uint8Array(v.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(v.slice(i * 2, i * 2 + 2), 16);
+  if (len !== undefined && out.length !== len) badSnap(`${name} length`);
+  return out;
+}
+function snapNum(v: unknown, name: string, min = 0): number {
+  if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < min) badSnap(name);
+  return v;
+}
+function cardToSnap(c: Lw2Card): Lw2CardSnapshot {
+  return { fromFpHex: snapHex(c.fromFp), signPkHex: snapHex(c.signPk), encPkHex: snapHex(c.encPk), kemPkHex: snapHex(c.kemPk), sigPkHex: snapHex(c.sigPk), cardSig: { ed25519Hex: snapHex(c.cardSig.ed25519), mldsaHex: snapHex(c.cardSig.mldsa) }, ...(c.prekeyCt ? { prekeyCtHex: snapHex(c.prekeyCt) } : {}) };
+}
+function cardFromSnap(c: Lw2CardSnapshot): Lw2Card {
+  if (!c || typeof c !== 'object' || !c.cardSig) badSnap('peerCard');
+  return { fromFp: snapBytes(c.fromFpHex, 'peerCard.fromFp', 32), signPk: snapBytes(c.signPkHex, 'peerCard.signPk'), encPk: snapBytes(c.encPkHex, 'peerCard.encPk'), kemPk: snapBytes(c.kemPkHex, 'peerCard.kemPk'), sigPk: snapBytes(c.sigPkHex, 'peerCard.sigPk'), cardSig: { ed25519: snapBytes(c.cardSig.ed25519Hex, 'peerCard.ed25519'), mldsa: snapBytes(c.cardSig.mldsaHex, 'peerCard.mldsa') }, ...(c.prekeyCtHex !== undefined ? { prekeyCt: snapBytes(c.prekeyCtHex, 'peerCard.prekeyCt') } : {}) };
+}
+function epochToSnap(e: NonNullable<Lw2Session['epoch']>): Lw2EpochSlotSnapshot {
+  return { idHex: snapHex(e.id), since: e.since, msgs: e.msgs, recvN: Array.from(e.recvN).sort((a, b) => a - b), lastN: e.lastN, sendN: e.sendN, byMe: e.byMe, ctr: e.ctr };
+}
+function epochFromSnap(e: Lw2EpochSlotSnapshot | null, name: string): Lw2Session['epoch'] {
+  if (e === null) return null;
+  if (!e || typeof e !== 'object') badSnap(name);
+  if (!Array.isArray(e.recvN)) badSnap(`${name}.recvN`);
+  const recvN = new Set<number>();
+  for (const n of e.recvN) { snapNum(n, `${name}.recvN[]`); recvN.add(n); }
+  if (typeof e.byMe !== 'boolean') badSnap(`${name}.byMe`);
+  return { id: snapBytes(e.idHex, `${name}.id`, 8), since: snapNum(e.since, `${name}.since`), msgs: snapNum(e.msgs, `${name}.msgs`), recvN, lastN: snapNum(e.lastN, `${name}.lastN`, -1), sendN: snapNum(e.sendN, `${name}.sendN`, -1), byMe: e.byMe, ctr: snapNum(e.ctr, `${name}.ctr`) };
+}
+
 export class Lw2Session {
   readonly myFp: Uint8Array;
   private crypto: Lw2Crypto;
@@ -643,5 +680,50 @@ export class Lw2Session {
     e.recvN.add(f.n);
     e.lastN = Math.max(e.lastN, f.n);
     return { kind: 'data', plaintext: pt, epoch_id: e.id, n: f.n };
+  }
+
+  exportState(): Lw2SessionSnapshot {
+    return {
+      v: 1, experimental: true, myFpHex: snapHex(this.myFp), cfg: { ...this.cfg }, peerCard: this.peerCard ? cardToSnap(this.peerCard) : null,
+      peerCanonical: this.peerCanonical, pinnedPeerFpHex: this.pinnedPeerFp ? snapHex(this.pinnedPeerFp) : null,
+      epoch: this.epoch ? epochToSnap(this.epoch) : null, pendingEpoch: this.pendingEpoch ? epochToSnap(this.pendingEpoch) : null, previousEpoch: this.previousEpoch ? epochToSnap(this.previousEpoch) : null,
+      lastAcceptedAckFrameHex: this.lastAcceptedAckFrame ? snapHex(this.lastAcceptedAckFrame) : null,
+      epochCtr: this.epochCtr, peerEpochCtr: this.peerEpochCtr, seenEpochIds: this.seenEpochIds.slice(), lastEpochFrameBytesHex: this.lastEpochFrameBytes ? snapHex(this.lastEpochFrameBytes) : null,
+      kicked: this.kicked, boundAt: this.boundAt, attachLeft: this.attachLeft, cardServesLeft: this.cardServesLeft, cardServeWindowStart: this.cardServeWindowStart,
+      nackLastEmittedAt: { ...this.nackLastEmittedAt }, nackEpochMintsLeft: this.nackEpochMintsLeft, nackEpochMintWindowStart: this.nackEpochMintWindowStart,
+    };
+  }
+
+  static fromState(raw: unknown, crypto: Lw2Crypto, myCard: Lw2Card | null = null): Lw2Session {
+    if (typeof raw === 'string') {
+      try { raw = JSON.parse(raw); } catch { badSnap('json parse'); }
+    }
+    const st = raw as Lw2SessionSnapshot;
+    if (!st || typeof st !== 'object' || Array.isArray(st)) badSnap('root object');
+    if (st.v !== 1) badSnap('version');
+    if (st.experimental !== true) badSnap('experimental');
+    if (!st.cfg || typeof st.cfg !== 'object') badSnap('cfg');
+    if (typeof st.peerCanonical !== 'boolean' || typeof st.kicked !== 'boolean') badSnap('boolean flags');
+    if (!Array.isArray(st.seenEpochIds) || st.seenEpochIds.some((x) => typeof x !== 'string')) badSnap('seenEpochIds');
+    if (!st.nackLastEmittedAt || typeof st.nackLastEmittedAt !== 'object') badSnap('nackLastEmittedAt');
+    const out = new Lw2Session(snapBytes(st.myFpHex, 'myFp', 32), crypto, st.cfg, myCard, st.pinnedPeerFpHex === null ? null : snapBytes(st.pinnedPeerFpHex, 'pinnedPeerFp', 32));
+    out.peerCard = st.peerCard === null ? null : cardFromSnap(st.peerCard);
+    out.peerCanonical = st.peerCanonical;
+    out.epoch = epochFromSnap(st.epoch, 'epoch') as never;
+    out.pendingEpoch = epochFromSnap(st.pendingEpoch, 'pendingEpoch') as never;
+    out.previousEpoch = epochFromSnap(st.previousEpoch, 'previousEpoch') as never;
+    out.lastAcceptedAckFrame = st.lastAcceptedAckFrameHex === null ? null : snapBytes(st.lastAcceptedAckFrameHex, 'lastAcceptedAckFrame');
+    out.epochCtr = snapNum(st.epochCtr, 'epochCtr'); out.peerEpochCtr = snapNum(st.peerEpochCtr, 'peerEpochCtr', -1);
+    out.seenEpochIds = st.seenEpochIds.slice(); out.lastEpochFrameBytes = st.lastEpochFrameBytesHex === null ? null : snapBytes(st.lastEpochFrameBytesHex, 'lastEpochFrameBytes');
+    out.kicked = st.kicked; out.boundAt = st.boundAt === null ? null : snapNum(st.boundAt, 'boundAt');
+    out.attachLeft = snapNum(st.attachLeft, 'attachLeft'); out.cardServesLeft = snapNum(st.cardServesLeft, 'cardServesLeft'); out.cardServeWindowStart = snapNum(st.cardServeWindowStart, 'cardServeWindowStart');
+    out.nackLastEmittedAt = {}; for (const [k, v] of Object.entries(st.nackLastEmittedAt)) out.nackLastEmittedAt[Number(k)] = snapNum(v, 'nackLastEmittedAt[]');
+    out.nackEpochMintsLeft = snapNum(st.nackEpochMintsLeft, 'nackEpochMintsLeft'); out.nackEpochMintWindowStart = snapNum(st.nackEpochMintWindowStart, 'nackEpochMintWindowStart');
+    return out;
+  }
+
+  static tryRestore(raw: unknown, crypto: Lw2Crypto, myCard: Lw2Card | null = null): { ok: true; session: Lw2Session } | { ok: false; reason: string } {
+    try { return { ok: true, session: Lw2Session.fromState(raw, crypto, myCard) }; }
+    catch (err) { return { ok: false, reason: err instanceof Error ? err.message : String(err) }; }
   }
 }

@@ -556,6 +556,91 @@ test('mid-refresh export/import restores sender and receiver drip state and comp
   assert.throws(() => EpochDripReceiver.fromState({ version: 1, buffers: [{ epochId: 'zz', total: 1, highestSeenSeq: -1, chunks: [] }], completed: [] } as never), /malformed/);
 });
 
+test('full Lw2Session plus drip cold-start restore completes refresh and promotion', async () => {
+  const p = await liveDualEpoch({ ...LW2_TRANSPORT_PROFILES.ble });
+  const alice = p.init.s;
+  const bob = p.resp.s;
+  alice.kick();
+  const epochFrame = await alice.tick(T0 + 10_000);
+  assert.ok(epochFrame);
+  const pendingId = alice.pendingEpochId()!;
+  const tx = new EpochDripSender();
+  const rx = new EpochDripReceiver();
+  tx.startEpoch(pendingId, epochFrame, DEFAULT_SLICE_BYTES);
+  for (let i = 0; i < 25; i++) {
+    const slice = tx.nextSlice()!;
+    if (i !== 4 && i !== 9) rx.ingestSlice(slice);
+  }
+
+  // Cold-start both sessions and both drip engines through JSON, mid-refresh.
+  const restoreA = Lw2Session.tryRestore(JSON.stringify(alice.exportState()), pocCrypto(SECRET));
+  const restoreB = Lw2Session.tryRestore(JSON.stringify(bob.exportState()), pocCrypto(SECRET));
+  assert.equal(restoreA.ok, true);
+  assert.equal(restoreB.ok, true);
+  if (!restoreA.ok || !restoreB.ok) return;
+  const a2 = restoreA.session;
+  const b2 = restoreB.session;
+  const tx2 = EpochDripSender.fromState(JSON.parse(JSON.stringify(tx.exportState())));
+  const rx2 = EpochDripReceiver.fromState(JSON.parse(JSON.stringify(rx.exportState())));
+  assert.deepEqual(bytesOf(a2.pendingEpochId()!), bytesOf(pendingId));
+
+  let assembled: Uint8Array | null = null;
+  for (let round = 0; round < 90 && !assembled; round++) {
+    const slice = tx2.nextSlice();
+    if (slice) {
+      const carrier = encodeDripPayload({ userData: userMsg(2000 + round), slice });
+      const frame = await a2.encodeData(carrier, T0 + 20_000 + round);
+      const ing = asData(await b2.ingress(frame, T0 + 20_000 + round));
+      const decoded = decodeDripPayload(ing.plaintext);
+      rx2.ingestSlice(decoded.slice!);
+      assembled = rx2.tryAssemble(pendingId);
+    }
+    const nack = rx2.buildNack(pendingId);
+    if (nack) tx2.applyNack(nack);
+  }
+  assert.ok(assembled);
+  assert.deepEqual(bytesOf(assembled!), bytesOf(epochFrame));
+
+  const acc = await b2.ingress(assembled!, T0 + 30_000);
+  assert.equal(acc.kind, 'epoch-accepted');
+  assert.ok(b2.previousEpochId());
+  assert.ok(b2.pendingAcceptedAck());
+
+  // Snapshot/restore the receiver side again while previousEpoch + retained ACK are live.
+  const restoreB2 = Lw2Session.tryRestore(JSON.parse(JSON.stringify(b2.exportState())), pocCrypto(SECRET));
+  assert.equal(restoreB2.ok, true);
+  if (!restoreB2.ok) return;
+  const b3 = restoreB2.session;
+  assert.ok(b3.previousEpochId());
+  assert.deepEqual(bytesOf(b3.pendingAcceptedAck()!), bytesOf((acc as { ack: Uint8Array }).ack));
+  const ackR = await a2.ingress(b3.pendingAcceptedAck()!, T0 + 31_000);
+  assert.equal(ackR.kind, 'ack');
+  assert.deepEqual(bytesOf(a2.activeEpochId()!), bytesOf(pendingId));
+  const post = await a2.encodeData(userMsg(2100), T0 + 32_000);
+  const opened = asData(await b3.ingress(post, T0 + 32_000));
+  assert.deepEqual(bytesOf(opened.plaintext), bytesOf(userMsg(2100)));
+  assert.equal(b3.previousEpochId(), null);
+});
+
+test('Lw2Session snapshot restore is fail-closed for corruption and malformed shapes', async () => {
+  const p = await liveDualEpoch();
+  const good = p.init.s.exportState();
+  const cases: unknown[] = [
+    JSON.stringify(good).slice(0, 20),
+    { ...good, v: 2 },
+    { ...good, epoch: { ...good.epoch!, idHex: 'zz' } },
+    { ...good, epoch: { ...good.epoch!, sendN: -2 } },
+    { ...good, myFpHex: 'aa' },
+    42,
+  ];
+  for (const c of cases) {
+    const r = Lw2Session.tryRestore(c, pocCrypto(SECRET));
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.match(r.reason, /invalid session snapshot|json parse/);
+    assert.throws(() => Lw2Session.fromState(c, pocCrypto(SECRET)), /invalid session snapshot/);
+  }
+});
+
 test('drip codec round-trips compound payloads and fail-closed malformed/truncated input', () => {
   const epochId = nobleRand(8);
   const payload: DripPayload = {
