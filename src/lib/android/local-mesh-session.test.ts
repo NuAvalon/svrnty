@@ -18,7 +18,10 @@ import {
   recognizeAlias,
   unpackMeshBlePacket,
   utf8,
+  hexToBytes,
+  MeshAliasRatchet,
 } from './local-mesh-session';
+import { chainBoot, chainTo, deriveMeshAlias } from '@/lib/messaging/mesh-alias-poc/mesh-alias-web';
 
 test('paired demo LW2 sessions bind epoch and round-trip flat DATA with wire counts', async () => {
   const pass = 'parity-test-event';
@@ -85,4 +88,31 @@ test('epoch-sized LW2 chunks fit the Android 512-byte BLE read cap as SM packets
   let whole: Uint8Array | null = null;
   for (const part of parts) whole = reassembler.feed(part);
   assert.deepEqual(Array.from(whole!), Array.from(frame));
+});
+
+test('MeshAliasRatchet matches chainBoot→chainTo spec-r5 derivations byte-for-byte', () => {
+  const root = hexToBytes('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff');
+  const fp = hexToBytes('ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100');
+  const bootWindow = 1000;
+  const ratchet = new MeshAliasRatchet(root, bootWindow);
+  ratchet.advanceTo(bootWindow + 5);
+  const spec = chainTo(chainBoot(root, bootWindow), bootWindow + 5);
+  assert.equal(
+    bytesToHex(ratchet.aliasFor(fp, bootWindow + 5)),
+    bytesToHex(deriveMeshAlias(spec.key, fp, bootWindow + 5)),
+  );
+  assert.equal(ratchet.currentWindow, bootWindow + 5);
+});
+
+test('MeshAliasRatchet erases windows older than w-1 and cannot step backward', () => {
+  const root = hexToBytes('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff');
+  const fp = hexToBytes('ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100');
+  const w = 1000;
+  const oldAlias = deriveMeshAlias(chainBoot(root, w).key, fp, w);
+  const ratchet = new MeshAliasRatchet(root, w);
+  ratchet.advanceTo(w + 3);
+  assert.deepEqual(ratchet.retainedWindows(), [w + 2, w + 3, w + 4]);
+  assert.equal(ratchet.recognize([fp], oldAlias, w + 3), null);
+  assert.throws(() => ratchet.advanceTo(w + 2), /cannot step backward/);
+  assert.throws(() => ratchet.aliasFor(fp, w), /outside retained accept span/);
 });

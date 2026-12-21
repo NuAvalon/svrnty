@@ -21,16 +21,16 @@ import {
   demoFingerprint,
   demoFingerprintFromInput,
   deriveEventRoot,
-  deriveWindowAlias,
   encodeFlatData,
+  eventBootWindow,
   ingressLw2Frame,
   isLw2ChunkFrame,
-  meshFrameMac,
   packMeshBlePacket,
-  recognizeAlias,
   unpackMeshBlePacket,
   utf8,
   bytesToHex,
+  bytesEqual,
+  MeshAliasRatchet,
   type ChunkReassembler,
   type DemoLw2Harness,
   type PresencePosture,
@@ -58,6 +58,7 @@ export default function LocalPage() {
   const [nowTick, setNowTick] = useState(0);
   const [hydrated, setHydrated] = useState(false);
   const [harnessLine, setHarnessLine] = useState('LW2 harness not initialized');
+  const [peerAdvLines, setPeerAdvLines] = useState<Record<string, string>>({});
   const harnessRef = useRef<HarnessState | null>(null);
   const chunkReassemblerRef = useRef<ChunkReassembler | null>(null);
   const say = (s: string) => setLog((l) => [`${new Date().toISOString().slice(11, 19)} ${s}`, ...l].slice(0, 80));
@@ -72,9 +73,17 @@ export default function LocalPage() {
   }, []);
 
   const memberFp = useMemo(() => demoFingerprintFromInput(deviceLabel || 'Phone A'), [deviceLabel]);
-  const eventRoot = useMemo(() => deriveEventRoot(passphrase), [passphrase]);
-  const win = currentWindow(nowTick);
-  const alias = useMemo(() => deriveWindowAlias(eventRoot, memberFp, win), [eventRoot, memberFp, win]);
+  const aliasRatchet = useMemo(() => {
+    const root = deriveEventRoot(passphrase);
+    const ratchet = new MeshAliasRatchet(root, eventBootWindow());
+    root.fill(0);
+    return ratchet;
+  }, [passphrase]);
+  const win = currentWindow(nowTick || Date.now());
+  const alias = useMemo(() => {
+    aliasRatchet.advanceTo(Math.max(win, aliasRatchet.currentWindow));
+    return aliasRatchet.aliasFor(memberFp, Math.max(win, aliasRatchet.currentWindow));
+  }, [aliasRatchet, memberFp, win]);
   const candidateFps = useMemo(() => {
     const all = [memberFp, demoFingerprint('Phone A'), demoFingerprint('Phone B')];
     return all.filter((fp, i) => all.findIndex((x) => bytesToHex(x) === bytesToHex(fp)) === i);
@@ -120,13 +129,22 @@ export default function LocalPage() {
 
   function packForWire(lw2Bytes: Uint8Array): { packet: Uint8Array; alias8: Uint8Array; mac8: Uint8Array; win: number } {
     const w = currentWindow();
-    const alias8 = deriveWindowAlias(eventRoot, memberFp, w);
+    aliasRatchet.advanceTo(w);
+    const alias8 = aliasRatchet.aliasFor(memberFp, w);
     return {
       packet: packMeshBlePacket(alias8, lw2Bytes),
       alias8,
-      mac8: meshFrameMac(eventRoot, w, lw2Bytes),
+      mac8: aliasRatchet.macFor(w, lw2Bytes),
       win: w,
     };
+  }
+
+  function fpDescription(fp: Uint8Array): string {
+    const hex = bytesToHex(fp);
+    const role = bytesEqual(fp, demoFingerprint('Phone A')) ? 'Phone A'
+      : bytesEqual(fp, demoFingerprint('Phone B')) ? 'Phone B'
+      : 'unknown role';
+    return `${role} · fp ${hex.slice(0, 16)}…`;
   }
 
   async function pushLw2Frame(deviceId: string, frame: Uint8Array, why: string) {
@@ -141,7 +159,7 @@ export default function LocalPage() {
       say(`mesh ingress: ${blob.length}B from ${source} is not an SM packet`);
       return 'not-sm';
     }
-    const recognized = recognizeAlias(eventRoot, candidateFps, unpacked.alias8, Date.now());
+    const recognized = aliasRatchet.recognize(candidateFps, unpacked.alias8, currentWindow());
     if (!recognized) {
       say(`mesh ingress: unrecognized alias ${bytesToHex(unpacked.alias8)} across {w-1,w,w+1}; dropped ${blob.length}B`);
       return 'alias-drop';
@@ -167,7 +185,7 @@ export default function LocalPage() {
 
     const state = await ensureHarness();
     const { result, wireBytes } = await ingressLw2Frame(state.harness.session, lw2Bytes, Date.now());
-    const mac = meshFrameMac(eventRoot, recognized.window, lw2Bytes);
+    const mac = aliasRatchet.macFor(recognized.window, lw2Bytes);
     const shape = isChunk
       ? `final chunk wire ${blob.length}B · reassembled LW2 ${wireBytes}B`
       : `wire ${blob.length}B (SM 10B + LW2 ${wireBytes}B)`;
@@ -213,6 +231,20 @@ export default function LocalPage() {
     const p = await scanPeers(8000);
     setPeers(p);
     say(`scan done: ${p.length} svrnty peer(s)`);
+    const lines: Record<string, string> = {};
+    const scanWindow = currentWindow();
+    for (const peer of p) {
+      let line = 'no adv alias';
+      if (peer.advAlias) {
+        const rec = aliasRatchet.recognize(candidateFps, peer.advAlias, scanWindow);
+        line = rec
+          ? `adv alias ${bytesToHex(peer.advAlias)} · RECOGNIZED (${fpDescription(rec.memberFp32)} · w#${rec.window})`
+          : `adv alias ${bytesToHex(peer.advAlias)} · UNKNOWN (opaque noise)`;
+      }
+      lines[peer.deviceId] = line;
+      say(`scan-only ${peer.deviceId}: ${line}`);
+    }
+    setPeerAdvLines(lines);
   }
 
   async function onPull(deviceId: string) {
@@ -243,7 +275,7 @@ export default function LocalPage() {
   async function hostLw2Frame(frame: Uint8Array, label: string) {
     const packed = packForWire(frame);
     if (packed.packet.length <= BLE_READ_VALUE_CAP) {
-      await hostBlob(packed.packet);
+      await hostBlob(packed.packet, packed.alias8);
       say(`hosting ${label}: wire ${packed.packet.length}B (SM 10B + LW2 ${frame.length}B) · w${packed.win} · alias ${bytesToHex(packed.alias8)} · mac ${bytesToHex(packed.mac8)}`);
       return;
     }
@@ -251,7 +283,7 @@ export default function LocalPage() {
     const packets = chunks.map((chunk) => packMeshBlePacket(packed.alias8, chunk));
     const oversize = packets.find((packet) => packet.length > BLE_READ_VALUE_CAP);
     if (oversize) throw new Error(`chunked BLE wire ${oversize.length}B exceeds ${BLE_READ_VALUE_CAP}B read cap`);
-    await hostBlobs(packets);
+    await hostBlobs(packets, packed.alias8);
     const lens = packets.map((packet) => packet.length);
     say(
       `hosting ${label}: chunked LW2 ${frame.length}B into ${chunks.length} · BLE wires ${lens.join('+')}B ` +
@@ -392,6 +424,7 @@ export default function LocalPage() {
           {peers.map((p) => (
             <div key={p.deviceId} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 6, fontSize: 13 }}>
               <code>{p.deviceId}</code> {p.name ?? ''}
+              <span style={{ fontSize: 10, color: 'rgba(255,255,255,0.5)', flexBasis: '100%' }}>{peerAdvLines[p.deviceId] ?? 'no adv alias'}</span>
               <button style={btn} onClick={() => onPull(p.deviceId)}>pull</button>
               <button style={btn} onClick={() => onPush(p.deviceId)}>push</button>
               <button style={btn} onClick={() => onLw2Pull(p.deviceId)}>LW2 pull</button>

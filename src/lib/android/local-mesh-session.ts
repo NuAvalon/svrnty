@@ -22,6 +22,7 @@ import {
 } from '@/lib/messaging/lw2-experimental/lw2-frame';
 import {
   chainBoot,
+  chainStep,
   deriveMeshAlias,
   frameMac,
   bytesToHex,
@@ -64,6 +65,86 @@ export function deriveWindowAlias(root32: Uint8Array, memberFp32: Uint8Array, wi
 export interface AliasRecognition {
   memberFp32: Uint8Array;
   window: number;
+}
+
+/** UTC-day boot window for Event PSK demos. Both phones independently boot at
+ *  the same window-epoch boundary and catch up forward through the one-way
+ *  chain; at 5-minute windows this is at most 288 HKDF steps per day. */
+export function eventBootWindow(nowMs = Date.now(), windowMs = 300_000): number {
+  const dayMs = 86_400_000;
+  const dayStartMs = Math.floor(nowMs / dayMs) * dayMs;
+  return Math.floor(dayStartMs / windowMs);
+}
+
+/** Forward-only rotating-alias ratchet. The root is used only during
+ *  construction and is not retained. Chain positions older than the accept
+ *  span {w-1, w, w+1} are zeroed and erased as the ratchet advances. */
+export class MeshAliasRatchet {
+  private readonly chain = new Map<number, Uint8Array>();
+  private current: number;
+
+  constructor(root32: Uint8Array, bootWindow: number) {
+    if (!Number.isSafeInteger(bootWindow) || bootWindow < 0) throw new Error('invalid boot window');
+    const boot = chainBoot(root32, bootWindow);
+    this.current = bootWindow;
+    this.chain.set(boot.window, boot.key);
+    const next = chainStep(boot);
+    this.chain.set(next.window, next.key);
+  }
+
+  get currentWindow(): number {
+    return this.current;
+  }
+
+  advanceTo(targetWindow: number): void {
+    if (targetWindow < this.current) throw new Error('cannot step backward');
+    let highest = Math.max(...this.chain.keys());
+    let cursor = { key: this.chain.get(highest)!, window: highest };
+    while (cursor.window < targetWindow + 1) {
+      cursor = chainStep(cursor);
+      this.chain.set(cursor.window, cursor.key);
+    }
+    this.current = targetWindow;
+    for (const [win, key] of [...this.chain.entries()]) {
+      if (win < targetWindow - 1) {
+        key.fill(0);
+        this.chain.delete(win);
+      }
+    }
+  }
+
+  private keyFor(win: number): Uint8Array {
+    if (win < this.current - 1 || win > this.current + 1) throw new Error('window outside retained accept span');
+    const key = this.chain.get(win);
+    if (!key) throw new Error('window key is not retained');
+    return key;
+  }
+
+  aliasFor(memberFp32: Uint8Array, win: number): Uint8Array {
+    return deriveMeshAlias(this.keyFor(win), memberFp32, win);
+  }
+
+  macFor(win: number, invariantBytes: Uint8Array): Uint8Array {
+    return frameMac(this.keyFor(win), invariantBytes);
+  }
+
+  recognize(candidateFp32s: Uint8Array[], alias8: Uint8Array, nowWindow: number): AliasRecognition | null {
+    if (alias8.length !== 8) return null;
+    this.advanceTo(nowWindow);
+    for (const win of [nowWindow - 1, nowWindow, nowWindow + 1]) {
+      if (win < 0) continue;
+      const key = this.chain.get(win);
+      if (!key) continue;
+      for (const fp of candidateFp32s) {
+        if (bytesEqual(deriveMeshAlias(key, fp, win), alias8)) return { memberFp32: fp, window: win };
+      }
+    }
+    return null;
+  }
+
+  retainedWindows(): number[] {
+    return [...this.chain.keys()].sort((a, b) => a - b);
+  }
 }
 
 /** Recognize an alias in the spec §2/§3 accept span {w-1, w, w+1}. */

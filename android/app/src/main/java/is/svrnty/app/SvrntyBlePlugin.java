@@ -76,6 +76,7 @@ public class SvrntyBlePlugin extends Plugin {
 
     private BluetoothGattServer gattServer;
     private BluetoothLeAdvertiser advertiser;
+    private boolean advertising = false;
     private byte[] hostedPayload = new byte[0];
     private List<byte[]> hostedChunks = null;
     private final Map<String, Integer> outboxChunkPositions = new HashMap<>();
@@ -117,12 +118,22 @@ public class SvrntyBlePlugin extends Plugin {
         doStartHostingChunks(call);
     }
 
+    private byte[] decodeAlias(PluginCall call) throws IllegalArgumentException {
+        String encoded = call.getString("aliasB64");
+        if (encoded == null || encoded.length() == 0) return null;
+        byte[] alias = Base64.decode(encoded, Base64.DEFAULT);
+        if (alias.length != 8) throw new IllegalArgumentException("alias must decode to exactly 8 bytes");
+        return alias;
+    }
+
     private void doStartHosting(PluginCall call) {
         byte[] payload;
+        byte[] aliasBytes;
         try {
             payload = Base64.decode(call.getString("payloadB64", ""), Base64.DEFAULT);
+            aliasBytes = decodeAlias(call);
         } catch (IllegalArgumentException e) {
-            call.reject("payloadB64 is not valid base64");
+            call.reject("payloadB64/aliasB64 is invalid: " + e.getMessage());
             return;
         }
         synchronized (hostingLock) {
@@ -130,7 +141,7 @@ public class SvrntyBlePlugin extends Plugin {
             hostedChunks = null;
             outboxChunkPositions.clear();
         }
-        startHostingTransport(call, payload.length);
+        startHostingTransport(call, payload.length, aliasBytes);
     }
 
     private void doStartHostingChunks(PluginCall call) {
@@ -141,6 +152,13 @@ public class SvrntyBlePlugin extends Plugin {
         }
         ArrayList<byte[]> chunks = new ArrayList<>();
         int total = 0;
+        byte[] aliasBytes;
+        try {
+            aliasBytes = decodeAlias(call);
+        } catch (IllegalArgumentException e) {
+            call.reject("aliasB64 is invalid: " + e.getMessage());
+            return;
+        }
         try {
             for (int i = 0; i < encoded.length(); i++) {
                 byte[] chunk = Base64.decode(encoded.getString(i), Base64.DEFAULT);
@@ -160,10 +178,10 @@ public class SvrntyBlePlugin extends Plugin {
             hostedChunks = chunks;
             outboxChunkPositions.clear();
         }
-        startHostingTransport(call, total);
+        startHostingTransport(call, total, aliasBytes);
     }
 
-    private void startHostingTransport(PluginCall call, int hostedBytes) {
+    private void startHostingTransport(PluginCall call, int hostedBytes, byte[] aliasBytes) {
         BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
             call.reject("bluetooth unavailable or off");
@@ -208,8 +226,24 @@ public class SvrntyBlePlugin extends Plugin {
             .setIncludeDeviceName(false)
             .build();
 
+        AdvertiseData scanResponse = null;
+        if (aliasBytes != null) {
+            scanResponse = new AdvertiseData.Builder()
+                .setIncludeDeviceName(false)
+                .addServiceData(new ParcelUuid(SERVICE_UUID), aliasBytes)
+                .build();
+        }
+
         try {
-            advertiser.startAdvertising(settings, data, advertiseCallback);
+            if (advertising) {
+                advertiser.stopAdvertising(advertiseCallback);
+                advertising = false;
+            }
+            if (scanResponse != null) {
+                advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback);
+            } else {
+                advertiser.startAdvertising(settings, data, advertiseCallback);
+            }
         } catch (SecurityException e) {
             call.reject("advertise permission denied", e);
             return;
@@ -221,6 +255,7 @@ public class SvrntyBlePlugin extends Plugin {
     public void stopHosting(PluginCall call) {
         try {
             if (advertiser != null) advertiser.stopAdvertising(advertiseCallback);
+            advertising = false;
         } catch (SecurityException ignored) {}
         synchronized (hostingLock) {
             hostedPayload = new byte[0];
@@ -250,7 +285,13 @@ public class SvrntyBlePlugin extends Plugin {
 
     private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
         @Override
+        public void onStartSuccess(AdvertiseSettings settingsInEffect) {
+            advertising = true;
+        }
+
+        @Override
         public void onStartFailure(int errorCode) {
+            advertising = false;
             Log.w(TAG, "advertise failed: " + errorCode);
         }
     };
