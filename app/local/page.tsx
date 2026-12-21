@@ -10,9 +10,19 @@ import { Capacitor } from '@capacitor/core';
 import { pickContact, hasNativeContacts } from '@/lib/android/contacts';
 import {
   bleAvailable, hostBlob, hostBlobs, stopHosting, drainInbox,
-  scanPeers, pullBlob, pullBlobSeries, pushBlob,
+  scanPeers, pullBlob, pullBlobSeries, pushBlob, bytesToB64,
   type BlePeer,
 } from '@/lib/android/ble';
+import {
+  ContactsMeshMatcher,
+  loadRealMeshDirectory,
+  type MeshContactEntry,
+} from '@/lib/android/contacts-mesh-directory';
+import {
+  routeMessageSend,
+  type NearbyPeerMatch,
+} from '@/lib/android/ble-relay-router';
+import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import {
   createDemoLw2Harness,
   createChunkReassembler,
@@ -47,6 +57,13 @@ interface HarnessState {
   epochFrame: Uint8Array | null;
 }
 
+interface MeshDirectoryState {
+  ownerFp: string | null;
+  ownerFp32: Uint8Array | null;
+  ownerName: string | null;
+  contacts: MeshContactEntry[];
+}
+
 export default function LocalPage() {
   const [log, setLog] = useState<string[]>([]);
   const [peers, setPeers] = useState<BlePeer[]>([]);
@@ -59,9 +76,31 @@ export default function LocalPage() {
   const [hydrated, setHydrated] = useState(false);
   const [harnessLine, setHarnessLine] = useState('LW2 harness not initialized');
   const [peerAdvLines, setPeerAdvLines] = useState<Record<string, string>>({});
+  const [meshDirectory, setMeshDirectory] = useState<MeshDirectoryState | null>(null);
+  const [selectedContactFp, setSelectedContactFp] = useState('');
+  const [meshOnly, setMeshOnly] = useState(false);
+  const [relayUrl, setRelayUrl] = useState('/api/relay');
+  const [nearbyContacts, setNearbyContacts] = useState<Record<string, NearbyPeerMatch>>({});
+  const nearbyContactsRef = useRef<Record<string, NearbyPeerMatch>>({});
   const harnessRef = useRef<HarnessState | null>(null);
   const chunkReassemblerRef = useRef<ChunkReassembler | null>(null);
   const say = (s: string) => setLog((l) => [`${new Date().toISOString().slice(11, 19)} ${s}`, ...l].slice(0, 80));
+
+  async function reloadMeshDirectory() {
+    const directory = await loadRealMeshDirectory();
+    setMeshDirectory(directory);
+    const openContacts = directory.contacts.filter((c) => !c.blocked);
+    setSelectedContactFp((prior) => (
+      prior && openContacts.some((c) => c.fingerprint === prior)
+        ? prior
+        : openContacts[0]?.fingerprint ?? ''
+    ));
+    say(
+      directory.ownerFp
+        ? `mesh directory: owner ${directory.ownerFp.slice(0, 16)}… · ${openContacts.length} open contact(s) · ${directory.contacts.length - openContacts.length} blocked excluded`
+        : 'mesh directory: no local svrnty identity/contact book available; Event PSK demo identity remains active',
+    );
+  }
 
   const native = Capacitor.isNativePlatform();
 
@@ -70,6 +109,12 @@ export default function LocalPage() {
     setHydrated(true);
     const id = setInterval(() => setNowTick(Date.now()), 1000);
     return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    void reloadMeshDirectory();
+    // The directory loader is intentionally mount-only; Reload contacts is the explicit refresh path.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const memberFp = useMemo(() => demoFingerprintFromInput(deviceLabel || 'Phone A'), [deviceLabel]);
@@ -88,6 +133,15 @@ export default function LocalPage() {
     const all = [memberFp, demoFingerprint('Phone A'), demoFingerprint('Phone B')];
     return all.filter((fp, i) => all.findIndex((x) => bytesToHex(x) === bytesToHex(fp)) === i);
   }, [memberFp]);
+  const contactsMatcher = useMemo(() => {
+    if (!meshDirectory?.ownerFp32) return null;
+    return new ContactsMeshMatcher(meshDirectory.ownerFp32, meshDirectory.contacts, eventBootWindow());
+  }, [meshDirectory]);
+  const openMeshContacts = useMemo(
+    () => (meshDirectory?.contacts ?? []).filter((contact) => !contact.blocked),
+    [meshDirectory],
+  );
+  const blockedMeshContactCount = (meshDirectory?.contacts.length ?? 0) - openMeshContacts.length;
 
   if (!hydrated) {
     return (
@@ -119,16 +173,38 @@ export default function LocalPage() {
     return state;
   }
 
-  function requireEventPosture(): boolean {
+  function requireMeshPosture(): boolean {
     if (posture === 'event') return true;
-    say(posture === 'contacts'
-      ? 'contacts posture selected, but contact-ring membership is not wired in this PoC'
-      : 'presence posture is off — select Event (PSK) for the demo wire');
+    if (posture === 'contacts') {
+      if (contactsMatcher && openMeshContacts.some((contact) => contact.fingerprint === selectedContactFp)) return true;
+      say('contacts posture selected — load the contact book and select a non-blocked contact first');
+      return false;
+    }
+    say('presence posture is off — select Event (PSK) or Contacts for the demo wire');
     return false;
+  }
+
+  function requireEventPosture(): boolean {
+    return requireMeshPosture();
   }
 
   function packForWire(lw2Bytes: Uint8Array): { packet: Uint8Array; alias8: Uint8Array; mac8: Uint8Array; win: number } {
     const w = currentWindow();
+    if (posture === 'contacts' && contactsMatcher && selectedContactFp) {
+      const contactAlias = contactsMatcher.aliasForContact(selectedContactFp, w);
+      const contactMac = contactAlias
+        ? contactsMatcher.macForContact(selectedContactFp, w, lw2Bytes)
+        : null;
+      if (contactAlias && contactMac) {
+        return {
+          packet: packMeshBlePacket(contactAlias, lw2Bytes),
+          alias8: contactAlias,
+          mac8: contactMac,
+          win: w,
+        };
+      }
+      throw new Error('pairwise contact alias unavailable for selected contact');
+    }
     aliasRatchet.advanceTo(w);
     const alias8 = aliasRatchet.aliasFor(memberFp, w);
     return {
@@ -159,7 +235,13 @@ export default function LocalPage() {
       say(`mesh ingress: ${blob.length}B from ${source} is not an SM packet`);
       return 'not-sm';
     }
-    const recognized = aliasRatchet.recognize(candidateFps, unpacked.alias8, currentWindow());
+    const ingressWindow = currentWindow();
+    let recognized = aliasRatchet.recognize(candidateFps, unpacked.alias8, ingressWindow);
+    let contactRecognized: { contact: MeshContactEntry; window: number } | null = null;
+    if (!recognized && posture === 'contacts' && contactsMatcher) {
+      contactRecognized = contactsMatcher.recognize(unpacked.alias8, ingressWindow);
+      if (contactRecognized) recognized = { memberFp32: contactRecognized.contact.fp32, window: contactRecognized.window };
+    }
     if (!recognized) {
       say(`mesh ingress: unrecognized alias ${bytesToHex(unpacked.alias8)} across {w-1,w,w+1}; dropped ${blob.length}B`);
       return 'alias-drop';
@@ -185,7 +267,10 @@ export default function LocalPage() {
 
     const state = await ensureHarness();
     const { result, wireBytes } = await ingressLw2Frame(state.harness.session, lw2Bytes, Date.now());
-    const mac = aliasRatchet.macFor(recognized.window, lw2Bytes);
+    const contactMac = contactRecognized && contactsMatcher
+      ? contactsMatcher.macForContact(contactRecognized.contact.fingerprint, recognized.window, lw2Bytes)
+      : null;
+    const mac = contactMac ?? aliasRatchet.macFor(recognized.window, lw2Bytes);
     const shape = isChunk
       ? `final chunk wire ${blob.length}B · reassembled LW2 ${wireBytes}B`
       : `wire ${blob.length}B (SM 10B + LW2 ${wireBytes}B)`;
@@ -232,18 +317,36 @@ export default function LocalPage() {
     setPeers(p);
     say(`scan done: ${p.length} svrnty peer(s)`);
     const lines: Record<string, string> = {};
+    const nearby: Record<string, NearbyPeerMatch> = {};
     const scanWindow = currentWindow();
     for (const peer of p) {
       let line = 'no adv alias';
       if (peer.advAlias) {
-        const rec = aliasRatchet.recognize(candidateFps, peer.advAlias, scanWindow);
-        line = rec
-          ? `adv alias ${bytesToHex(peer.advAlias)} · RECOGNIZED (${fpDescription(rec.memberFp32)} · w#${rec.window})`
-          : `adv alias ${bytesToHex(peer.advAlias)} · UNKNOWN (opaque noise)`;
+        if (posture === 'contacts') {
+          const rec = contactsMatcher?.recognize(peer.advAlias, scanWindow) ?? null;
+          if (rec) {
+            line = `adv alias ${bytesToHex(peer.advAlias)} · RECOGNIZED (${rec.contact.displayName} · fp ${rec.contact.fingerprint.slice(0, 16)}… · w#${rec.window})`;
+            nearby[rec.contact.fingerprint] = {
+              contact: rec.contact,
+              bleAddress: peer.deviceId,
+              window: rec.window,
+              matchedBy: 'contacts',
+            };
+          } else {
+            line = `adv alias ${bytesToHex(peer.advAlias)} · UNKNOWN (opaque noise)`;
+          }
+        } else {
+          const rec = aliasRatchet.recognize(candidateFps, peer.advAlias, scanWindow);
+          line = rec
+            ? `adv alias ${bytesToHex(peer.advAlias)} · RECOGNIZED (${fpDescription(rec.memberFp32)} · w#${rec.window})`
+            : `adv alias ${bytesToHex(peer.advAlias)} · UNKNOWN (opaque noise)`;
+        }
       }
       lines[peer.deviceId] = line;
       say(`scan-only ${peer.deviceId}: ${line}`);
     }
+    nearbyContactsRef.current = nearby;
+    setNearbyContacts(nearby);
     setPeerAdvLines(lines);
   }
 
@@ -389,6 +492,64 @@ export default function LocalPage() {
     }
   }
 
+  async function onAutoRouteSend() {
+    const contact = openMeshContacts.find((c) => c.fingerprint === selectedContactFp);
+    if (!contact) {
+      say('AUTO-ROUTE Failed/Blocked: no non-blocked contact selected');
+      return;
+    }
+    try {
+      const state = await ensureHarness();
+      const encoded = await encodeFlatData(state.harness.session, utf8(message));
+      const routeWindow = currentWindow();
+      let alias8: Uint8Array | null = null;
+      if (contactsMatcher) {
+        alias8 = contactsMatcher.aliasForContact(contact.fingerprint, routeWindow);
+      }
+      if (!alias8) throw new Error('pairwise contact alias unavailable for selected contact');
+      const payload = packMeshBlePacket(alias8, encoded.frame);
+      const result = await routeMessageSend(contact, payload, {
+        isBlocked: (fingerprint) => {
+          const current = meshDirectory?.contacts.find((c) => c.fingerprint === fingerprint.trim().toLowerCase());
+          return !current || current.blocked;
+        },
+        findNearbyPeer: (fingerprint) => nearbyContactsRef.current[fingerprint.trim().toLowerCase()] ?? null,
+        sendViaBle: async (match, bytes) => {
+          await pushBlob(match.bleAddress, bytes);
+          return { bytes: bytes.length };
+        },
+        sendViaRelay: async (target, bytes) => {
+          const base = relayUrl.replace(/\/+$/, '');
+          const endpoint = base.endsWith('/envelope') ? base : `${base}/envelope`;
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mailbox_id: deriveMailboxId(target.fingerprint),
+              blob: bytesToB64(bytes),
+            }),
+          });
+          if (!response.ok) throw new Error(`relay HTTP ${response.status}`);
+          return { status: response.status };
+        },
+      }, { allowRelayFallback: !meshOnly });
+
+      if (result.delivered && result.channel === 'ble') {
+        say(`AUTO-ROUTE BLE delivered ${result.bleBytes ?? payload.length}B to ${contact.displayName} · LW2 PoC frame ${encoded.wireBytes}B`);
+      } else if (result.delivered && result.fallbackFrom === 'ble') {
+        say(`AUTO-ROUTE BLE→Relay fallback delivered to ${contact.displayName} · BLE failed: ${result.fallbackReason} · relay HTTP ${result.relayStatus}`);
+      } else if (result.delivered) {
+        say(`AUTO-ROUTE Relay delivered to ${contact.displayName} · relay HTTP ${result.relayStatus} · opaque LW2 PoC payload ${payload.length}B`);
+      } else {
+        const why = result.error ?? 'unknown route failure';
+        const fallback = result.fallbackReason ? ` · BLE first failed: ${result.fallbackReason}` : '';
+        say(`AUTO-ROUTE Failed/Blocked for ${contact.displayName}: ${why}${fallback}`);
+      }
+    } catch (e) {
+      say(`AUTO-ROUTE Failed/Blocked: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
   const btn: React.CSSProperties = {
     border: '1px solid rgba(255,255,255,0.18)', borderRadius: 8,
     padding: '12px 18px', color: '#e8e4d9', fontSize: 13,
@@ -435,6 +596,62 @@ export default function LocalPage() {
         </div>
       )}
 
+      <section style={{ maxWidth: 720, border: '1px solid rgba(125,211,252,0.24)', borderRadius: 12, padding: 16, margin: '18px 0', background: 'rgba(125,211,252,0.04)' }}>
+        <h2 style={{ fontSize: 17, fontWeight: 400, letterSpacing: 1, marginTop: 0 }}>Contacts & Auto BLE ↔ Relay</h2>
+        <p style={{ fontSize: 11, color: 'rgba(255,255,255,0.48)' }}>
+          Experimental presence/router seam. Payloads handed to the router are opaque LW2 PoC frames; this card does not implement production messaging or production contact-ring key agreement.
+        </p>
+        <div style={{ fontSize: 12, color: 'rgba(255,255,255,0.62)', marginBottom: 10 }}>
+          {meshDirectory?.ownerFp ? (
+            <>owner <code>{meshDirectory.ownerFp.slice(0, 20)}…</code>{meshDirectory.ownerName ? ` · ${meshDirectory.ownerName}` : ''}</>
+          ) : (
+            'No local svrnty identity yet — using Event PSK demo identity'
+          )}
+          <br />{openMeshContacts.length} non-blocked contact(s) · {blockedMeshContactCount} blocked excluded
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
+          <button style={btn} onClick={reloadMeshDirectory}>Reload contacts</button>
+        </div>
+        {openMeshContacts.length > 0 ? (
+          <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
+            {openMeshContacts.map((contact) => (
+              <div key={contact.fingerprint} style={{ fontSize: 12, color: 'rgba(255,255,255,0.62)' }}>
+                <code>{contact.fingerprint.slice(0, 14)}…</code> {contact.displayName}
+                <span style={{ marginLeft: 8, color: '#fbead2' }}>{contact.trustLevel}</span>
+                {contact.hasPqKem ? <span style={{ marginLeft: 8, color: 'rgba(255,255,255,0.44)' }}>pq-kem</span> : null}
+                {nearbyContacts[contact.fingerprint] ? (
+                  <span style={{ marginLeft: 8, color: '#7dd3fc' }}>Nearby BLE {nearbyContacts[contact.fingerprint].bleAddress}</span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p style={{ fontSize: 12, color: 'rgba(255,255,255,0.45)' }}>No non-blocked real contacts available on this device.</p>
+        )}
+        <div style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', marginBottom: 12 }}>
+          <label style={{ fontSize: 11, color: 'rgba(255,255,255,0.52)' }}>
+            Contact
+            <select style={input} value={selectedContactFp} onChange={(e) => setSelectedContactFp(e.target.value)}>
+              <option value=''>Select contact</option>
+              {openMeshContacts.map((contact) => (
+                <option key={contact.fingerprint} value={contact.fingerprint}>{contact.displayName} · {contact.fingerprint.slice(0, 12)}…</option>
+              ))}
+            </select>
+          </label>
+          <label style={{ fontSize: 11, color: 'rgba(255,255,255,0.52)' }}>
+            Relay URL
+            <input style={input} value={relayUrl} onChange={(e) => setRelayUrl(e.target.value)} />
+          </label>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <label style={{ fontSize: 11, color: 'rgba(255,255,255,0.58)', display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input type="checkbox" checked={meshOnly} onChange={(e) => setMeshOnly(e.target.checked)} />
+            Mesh-Only (no relay fallback)
+          </label>
+          <button style={btn} onClick={onAutoRouteSend}>Send (Auto BLE → Relay)</button>
+        </div>
+      </section>
+
       <section style={{ maxWidth: 720, border: '1px solid rgba(249,168,37,0.24)', borderRadius: 12, padding: 16, margin: '18px 0', background: 'rgba(249,168,37,0.04)' }}>
         <h2 style={{ fontSize: 17, fontWeight: 400, letterSpacing: 1, marginTop: 0 }}>LW2 + Rotating-Alias Mesh</h2>
         <p style={{ fontSize: 12, color: '#fbead2', margin: '4px 0 12px' }}>
@@ -450,7 +667,7 @@ export default function LocalPage() {
         </div>
         {posture === 'contacts' && (
           <p style={{ fontSize: 11, color: 'rgba(255,255,255,0.48)' }}>
-            Contacts posture is selectable here, but contact-ring root/membership integration is not wired in this branch-local PoC.
+            Contacts posture scan recognition uses the local contact book projection above. Hosting advertises the selected contact's pairwise alias (one pairwise alias at a time); LW2 encryption remains the Event PSK demo harness.
           </p>
         )}
 
