@@ -18,6 +18,7 @@ import android.content.pm.PackageManager;
 import android.os.ParcelUuid;
 import android.util.Base64;
 import android.util.Log;
+import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -26,7 +27,9 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -36,9 +39,10 @@ import java.util.UUID;
  * The relay model is a dumb mailbox for opaque sealed blobs — this plugin
  * reproduces exactly that shape over BLE, nothing more:
  *
- *   READ characteristic  -> the host's outbox blob. Standard long-read
- *                           (offset reads) transfers payloads > MTU; the
- *                           Android stack handles fragmentation.
+ *   READ characteristic  -> the host's outbox blob. Android central reads
+ *                           cap at one 512-byte value, so larger frames are
+ *                           hosted as a sequence of small blobs; each read
+ *                           serves the next blob for that remote device.
  *   WRITE characteristic -> deposits INTO the host's inbox. Framing:
  *                           [u32be total_len][payload chunks]; completion
  *                           raises `envelopeReceived` with base64 payload.
@@ -73,6 +77,9 @@ public class SvrntyBlePlugin extends Plugin {
     private BluetoothGattServer gattServer;
     private BluetoothLeAdvertiser advertiser;
     private byte[] hostedPayload = new byte[0];
+    private List<byte[]> hostedChunks = null;
+    private final Map<String, Integer> outboxChunkPositions = new HashMap<>();
+    private final Object hostingLock = new Object();
 
     /** Per-remote-device deposit assembly (framed writes). */
     private final Map<String, ByteArrayOutputStream> inboxBuffers = new HashMap<>();
@@ -94,6 +101,22 @@ public class SvrntyBlePlugin extends Plugin {
         doStartHosting(call);
     }
 
+    @PluginMethod
+    public void startHostingChunks(PluginCall call) {
+        if (getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestAllPermissions(call, "startHostingChunksPermitted");
+            call.setKeepAlive(true);
+            return;
+        }
+        doStartHostingChunks(call);
+    }
+
+    @PermissionCallback
+    private void startHostingChunksPermitted(PluginCall call) {
+        doStartHostingChunks(call);
+    }
+
     private void doStartHosting(PluginCall call) {
         byte[] payload;
         try {
@@ -102,8 +125,45 @@ public class SvrntyBlePlugin extends Plugin {
             call.reject("payloadB64 is not valid base64");
             return;
         }
-        hostedPayload = payload;
+        synchronized (hostingLock) {
+            hostedPayload = payload;
+            hostedChunks = null;
+            outboxChunkPositions.clear();
+        }
+        startHostingTransport(call, payload.length);
+    }
 
+    private void doStartHostingChunks(PluginCall call) {
+        JSArray encoded = call.getArray("payloadsB64");
+        if (encoded == null || encoded.length() == 0) {
+            call.reject("payloadsB64 must be a non-empty array");
+            return;
+        }
+        ArrayList<byte[]> chunks = new ArrayList<>();
+        int total = 0;
+        try {
+            for (int i = 0; i < encoded.length(); i++) {
+                byte[] chunk = Base64.decode(encoded.getString(i), Base64.DEFAULT);
+                if (chunk.length == 0 || chunk.length > 512) {
+                    call.reject("each hosted chunk must be 1..512 bytes");
+                    return;
+                }
+                chunks.add(chunk);
+                total += chunk.length;
+            }
+        } catch (Exception e) {
+            call.reject("payloadsB64 contains invalid base64");
+            return;
+        }
+        synchronized (hostingLock) {
+            hostedPayload = new byte[0];
+            hostedChunks = chunks;
+            outboxChunkPositions.clear();
+        }
+        startHostingTransport(call, total);
+    }
+
+    private void startHostingTransport(PluginCall call, int hostedBytes) {
         BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
             call.reject("bluetooth unavailable or off");
@@ -154,7 +214,7 @@ public class SvrntyBlePlugin extends Plugin {
             call.reject("advertise permission denied", e);
             return;
         }
-        call.resolve(new JSObject().put("hosting", true).put("bytes", payload.length));
+        call.resolve(new JSObject().put("hosting", true).put("bytes", hostedBytes));
     }
 
     @PluginMethod
@@ -162,6 +222,11 @@ public class SvrntyBlePlugin extends Plugin {
         try {
             if (advertiser != null) advertiser.stopAdvertising(advertiseCallback);
         } catch (SecurityException ignored) {}
+        synchronized (hostingLock) {
+            hostedPayload = new byte[0];
+            hostedChunks = null;
+            outboxChunkPositions.clear();
+        }
         call.resolve();
     }
 
@@ -195,7 +260,20 @@ public class SvrntyBlePlugin extends Plugin {
         public void onCharacteristicReadRequest(BluetoothDevice device, int requestId, int offset,
                                                 BluetoothGattCharacteristic characteristic) {
             try {
-                byte[] value = hostedPayload;
+                byte[] value;
+                int chunkIndex = -1;
+                int chunkCount = 0;
+                String key = device.getAddress();
+                synchronized (hostingLock) {
+                    if (hostedChunks != null) {
+                        chunkCount = hostedChunks.size();
+                        Integer pos = outboxChunkPositions.get(key);
+                        chunkIndex = pos == null || pos >= chunkCount ? 0 : pos;
+                        value = hostedChunks.get(chunkIndex);
+                    } else {
+                        value = hostedPayload;
+                    }
+                }
                 if (offset >= value.length) {
                     gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, new byte[0]);
                     return;
@@ -203,7 +281,12 @@ public class SvrntyBlePlugin extends Plugin {
                 int len = Math.min(value.length - offset, 512);
                 byte[] slice = new byte[len];
                 System.arraycopy(value, offset, slice, 0, len);
-                gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice);
+                boolean sent = gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice);
+                if (sent && chunkIndex >= 0 && offset + len >= value.length) {
+                    synchronized (hostingLock) {
+                        outboxChunkPositions.put(key, chunkIndex + 1 >= chunkCount ? 0 : chunkIndex + 1);
+                    }
+                }
             } catch (SecurityException e) {
                 Log.w(TAG, "read response denied: " + e.getMessage());
             }

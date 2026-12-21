@@ -17,6 +17,7 @@ const CHAR_INBOX_UUID = '5a7a0003-4f66-4e61-8f4d-8b7f3a1c2e55';
 
 interface SvrntyBlePlugin {
   startHosting(opts: { payloadB64: string }): Promise<{ hosting: boolean; bytes: number }>;
+  startHostingChunks(opts: { payloadsB64: string[] }): Promise<{ hosting: boolean; bytes: number }>;
   stopHosting(): Promise<void>;
   drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string }>;
 }
@@ -49,6 +50,13 @@ export async function stopHosting(): Promise<void> {
   await native.stopHosting();
 }
 
+/** Peripheral: advertise + serve a sequence of small blobs. Each remote read
+ *  receives the next blob for that reader; Android central reads cannot pull
+ *  more than one 512-byte characteristic value. */
+export async function hostBlobs(payloads: Uint8Array[]): Promise<void> {
+  await native.startHostingChunks({ payloadsB64: payloads.map(bytesToB64) });
+}
+
 /** Peripheral: pull the next deposited blob a remote peer wrote to us. */
 export async function drainInbox(): Promise<{ payload: Uint8Array; fromDevice: string } | null> {
   const r = await native.drainInbox();
@@ -74,9 +82,17 @@ export async function scanPeers(timeoutMs = 8000): Promise<BlePeer[]> {
   return [...found.values()];
 }
 
-/** Central: read a host's outbox blob (long read handled by the stack). */
-export async function pullBlob(deviceId: string): Promise<Uint8Array> {
+async function connectWithFreshServices(deviceId: string): Promise<void> {
   await BleClient.connect(deviceId);
+  // Android can otherwise complete connect() with a stale/empty service cache
+  // on rapid reconnects, after which every custom characteristic is missing.
+  await BleClient.discoverServices(deviceId);
+}
+
+/** Central: read a host's outbox blob. Android caps one characteristic read
+ *  at 512 bytes; larger logical frames must use pullBlobSeries below. */
+export async function pullBlob(deviceId: string): Promise<Uint8Array> {
+  await connectWithFreshServices(deviceId);
   try {
     const view = await BleClient.read(deviceId, SERVICE_UUID, CHAR_OUTBOX_UUID);
     return new Uint8Array(dataViewToNumbers(view));
@@ -85,9 +101,32 @@ export async function pullBlob(deviceId: string): Promise<Uint8Array> {
   }
 }
 
+/** Central: read successive small outbox blobs over one connection. The
+ *  peripheral advances its sequence after each complete read. `shouldContinue`
+ *  is awaited after every blob; returning false ends the series. */
+export async function pullBlobSeries(
+  deviceId: string,
+  shouldContinue: (blob: Uint8Array, index: number) => boolean | Promise<boolean>,
+  maxBlobs = 64,
+): Promise<Uint8Array[]> {
+  await connectWithFreshServices(deviceId);
+  const out: Uint8Array[] = [];
+  try {
+    for (let i = 0; i < maxBlobs; i++) {
+      const view = await BleClient.read(deviceId, SERVICE_UUID, CHAR_OUTBOX_UUID);
+      const blob = new Uint8Array(dataViewToNumbers(view));
+      out.push(blob);
+      if (!(await shouldContinue(blob, i))) break;
+    }
+    return out;
+  } finally {
+    await BleClient.disconnect(deviceId).catch(() => {});
+  }
+}
+
 /** Central: deposit a framed blob into a host's inbox characteristic. */
 export async function pushBlob(deviceId: string, payload: Uint8Array): Promise<void> {
-  await BleClient.connect(deviceId);
+  await connectWithFreshServices(deviceId);
   try {
     const framed = new Uint8Array(4 + payload.length);
     new DataView(framed.buffer).setUint32(0, payload.length, false);

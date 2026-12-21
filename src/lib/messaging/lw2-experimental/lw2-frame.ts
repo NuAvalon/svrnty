@@ -106,24 +106,29 @@ export const CHUNK_BUF_MAX = 64 * 1024;
 // Split an encoded frame into LW2-CHUNK parts. msg_id = 8B of SHA-256(frame).
 export function chunkFrame(frameBytes: Uint8Array, mtu: number): Uint8Array[] {
   const msgId = sha256(frameBytes).slice(0, 8);
-  // worst-case chunk header ≈ 18B; payload target mtu-18, floor at 1
-  const payloadCap = Math.max(1, mtu - 18);
+  // Worst-case definite-length CBOR CHUNK header: 24B while part lengths stay
+  // below 256B, 25B once a part needs a two-byte length and i/nParts need
+  // two-byte uints. At mtu >= 280 the 25B budget is reachable; below it the
+  // payload cap keeps part lengths inside the shorter byte-string length forms.
+  const overhead = mtu >= 280 ? 25 : 24;
+  if (mtu <= overhead) throw new Error('lw2: mtu too small');
+  const payloadCap = mtu - overhead;
   const nParts = Math.ceil(frameBytes.length / payloadCap);
   if (nParts > CHUNK_MAX_PARTS) throw new Error('lw2: frame exceeds chunk bound');
   const out: Uint8Array[] = [];
   for (let i = 0; i < nParts; i++) {
-    out.push(
-      encodeFrame({
-        v: LW2_VERSION,
-        t: Lw2Type.CHUNK,
-        fields: {
-          10: msgId,
-          11: i,
-          12: nParts,
-          13: frameBytes.slice(i * payloadCap, (i + 1) * payloadCap),
-        },
-      }),
-    );
+    const encoded = encodeFrame({
+      v: LW2_VERSION,
+      t: Lw2Type.CHUNK,
+      fields: {
+        10: msgId,
+        11: i,
+        12: nParts,
+        13: frameBytes.slice(i * payloadCap, (i + 1) * payloadCap),
+      },
+    });
+    if (encoded.length > mtu) throw new Error(`lw2: chunk ${encoded.length}B exceeds mtu ${mtu}B`);
+    out.push(encoded);
   }
   return out;
 }

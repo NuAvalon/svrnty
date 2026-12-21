@@ -19,9 +19,11 @@ PR-only; never merge to `dev`/`main` without Flint/Archie/Athena/Peter review.
 
 ## Conformance
 
-`lw2-experimental.test.ts` runs all 10 fail-closed vectors V1–V10
-(`npx tsx --test src/lib/messaging/lw2-experimental/lw2-experimental.test.ts`) —
-**10/10 pass**.
+`lw2-experimental.test.ts` currently runs **25 executable tests** — V1–V24
+plus the chunk-budget regression — with
+`npx vitest run src/lib/messaging/lw2-experimental/lw2-experimental.test.ts`.
+Current conformance on this branch: **25/25 pass** (details in the final
+section below).
 
 ## Bench (`npx tsx src/lib/messaging/lw2-experimental/lw2-bench.ts`)
 
@@ -83,3 +85,32 @@ Seconds-precision fixed it; the harness proving its worth on the very pass
 that extended it.
 
 Conformance: **21/21** (V1–V10 amended, V11–V15 C-series, V16–V21 R-series).
+
+## Chunk-budget fix + current conformance (2026-12-20 experiment branch)
+
+`chunkFrame` now budgets the actual worst-case definite-length CBOR CHUNK
+header instead of the earlier approximate 18B header: **24B** below MTU 280
+(where payload lengths remain below 256 bytes) and **25B** at MTU
+280 and above (covering multi-byte payload lengths and multi-digit `i`/`nParts`
+uints). Every encoded chunk is explicitly asserted against the requested MTU,
+and too-small budgets throw `lw2: mtu too small` instead of silently floor-ing
+to a one-byte payload.
+
+Current executable conformance on this branch: **25/25 tests pass** —
+V1–V24 plus the chunk-budget regression covering MTUs **182, 244, and 512**
+with enough payload to force `nParts >= 24` (two-byte CBOR uint indices), each
+reassembled byte-for-byte by `ChunkReassembler`.
+
+## Scope & figure reconciliations
+
+- **Legacy size figure (14–16 KB vs 21,962 B):** in `lw2-bench.ts`, the inner
+  single-base64 JSON packet (`8,915B` card incl. `4,627B` ML-DSA-87 sig +
+  `3,168B` repeated KEM header + metadata) is ~16.45 KB (matching the 14–16 KB
+  source audit where classical-only cards ran smaller); the outer `armored`
+  double-base64 POST wrapper expands that JSON by ~4/3 to **21,962 bytes**.
+- **Framing vs ratcheting (PQXDH / SPQR):** LW2 is strictly a wire-framing
+  codec behind the `Lw2Crypto` seam. **PQXDH** (asynchronous prekey-server
+  session establishment) and **SPQR** (sparse ongoing PQ ratcheting over an
+  established session, no prekey server) are distinct layers; established
+  ratcheting alternatives remain under independent evaluation and require
+  external assurance + Flint/Athena review before any production crypto claims.

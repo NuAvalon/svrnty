@@ -1,9 +1,8 @@
 // src/lib/messaging/lw2-experimental/lw2-experimental.test.ts
-// The 10 fail-closed conformance vectors from
-// docs/light-wire-v2-conformance-2026-12-08.md, as executable tests.
-// Run: npx tsx --test src/lib/messaging/lw2-experimental/lw2-experimental.test.ts
+// Fail-closed conformance vectors V1-V24 plus amendment regressions, as executable tests.
+// Run: npx vitest run src/lib/messaging/lw2-experimental/lw2-experimental.test.ts
 
-import { test } from 'node:test';
+import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 // node<19 lacks globalThis.crypto — noble randomBytes + kdf.ts WebCrypto need it.
@@ -83,6 +82,22 @@ test('V1 elision-without-bind → NACK(card)', async () => {
   const nack = parseEmit(r as never);
   assert.equal(nack.t, Lw2Type.CTRL_NACK);
   assert.equal(nack.fields[10], 1); // want=card
+});
+
+
+// ---- chunk-budget regression: encoded CHUNK frames never exceed the bearer mtu ----
+test('chunkFrame respects exact mtu budgets and reassembles byte-for-byte', () => {
+  for (const [mtu, payloadLen] of [[182, 4_000], [244, 5_500], [512, 13_000]] as const) {
+    const frameBytes = nobleRand(payloadLen);
+    const parts = chunkFrame(frameBytes, mtu);
+    assert.ok(parts.length >= 24, `mtu ${mtu}: expected multi-digit chunk indices, got ${parts.length}`);
+    for (const part of parts) assert.ok(part.length <= mtu, `mtu ${mtu}: chunk is ${part.length}B`);
+    const reassembler = new ChunkReassembler();
+    let whole: Uint8Array | null = null;
+    for (const part of parts) whole = reassembler.feed(part);
+    assert.deepEqual(Array.from(whole!), Array.from(frameBytes));
+  }
+  assert.throws(() => chunkFrame(nobleRand(32), 24), /mtu too small/);
 });
 
 // ---- V2: classical-only card → reject ----

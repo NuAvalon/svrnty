@@ -10,6 +10,14 @@ import { concatBytes } from '@noble/hashes/utils.js';
 import { aesGcmEncrypt, aesGcmDecrypt, randomBytes } from '@/lib/crypto/kdf';
 import { encodeFrame, decodeFrame, epochId, airTag, encodeDataFrameFlat, decodeDataFrameFlat, LW2_VERSION, Lw2Type, type Lw2Frame } from './lw2-frame';
 
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
 // ---- crypto seam (fleet-owned real impl lands separately) ----
 export interface Lw2Crypto {
   seal(key: Uint8Array, nonce: Uint8Array, pt: Uint8Array, aad: Uint8Array): Promise<Uint8Array>;
@@ -189,13 +197,13 @@ export class Lw2Session {
       return { kind: 'drop', reason: 'reject:downgrade' };
     // fp recompute: from_fp MUST equal SHA-256(sign‖enc‖kem‖sig)
     const recomputed = sha256(concatBytes(card.signPk, card.encPk, card.kemPk, card.sigPk));
-    if (Buffer.from(recomputed).equals(Buffer.from(card.fromFp)) === false)
+    if (!bytesEqual(recomputed, card.fromFp))
       return { kind: 'drop', reason: 'reject:fp-mismatch' };
     const legs = await this.crypto.verifyCardSig(card);
     if (!legs.ed25519 || !legs.mldsa) return { kind: 'drop', reason: 'reject:sig-leg' };
     // R11: rebind resistance — a card naming a different fp than the pinned
     // peer is dropped even when every sig leg verifies. First valid bind pins.
-    if (this.pinnedPeerFp && !Buffer.from(card.fromFp).equals(Buffer.from(this.pinnedPeerFp)))
+    if (this.pinnedPeerFp && !bytesEqual(card.fromFp, this.pinnedPeerFp))
       return { kind: 'drop', reason: 'reject:rebind-fp' };
     if (!this.pinnedPeerFp) this.pinnedPeerFp = card.fromFp.slice();
     this.peerCard = card;
@@ -366,7 +374,7 @@ export class Lw2Session {
     const nonce = f.fields[20] as Uint8Array;
     const ct = f.fields[21] as Uint8Array;
     if (!(eid instanceof Uint8Array) || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array)) return null;
-    if (!this.epoch || !Buffer.from(eid).equals(Buffer.from(this.epoch.id))) return null;
+    if (!this.epoch || !bytesEqual(eid, this.epoch.id)) return null;
     // inner type is not known before opening — trial AAD over the securable types
     for (const t of [Lw2Type.CTRL_ACK, Lw2Type.CTRL_NACK]) {
       const aad = concatBytes(new Uint8Array([t]), eid);
@@ -478,7 +486,7 @@ export class Lw2Session {
     // epoch_id MUST name the material: recompute (§4) — a forged id that opens
     // but doesn't match derivation is still rejected.
     if (!(kemPk instanceof Uint8Array) || !(kemCt instanceof Uint8Array) ||
-        !Buffer.from(epochId(kemCt, kemPk)).equals(Buffer.from(eid)))
+        !bytesEqual(epochId(kemCt, kemPk), eid))
       return { kind: 'drop', reason: 'epoch-id-mismatch' };
     // V4/R2: replay resistance — the current id AND every seen id is a dup.
     const eidKey = Array.from(eid).join(',');
@@ -520,7 +528,7 @@ export class Lw2Session {
     // C7: match the on-air airtag, never a raw epoch_id. A mismatch is
     // indistinguishable from garbage or a stale epoch — NACK(epoch), no state.
     const expected = airTag(e.id, dir);
-    if (!Buffer.from(f.tag).equals(Buffer.from(expected)))
+    if (!bytesEqual(f.tag, expected))
       return this.emitNack(2, now, f.tag);
     // V5: skip cap — refusal is state-free (C6 vector V13).
     if (f.n > e.lastN + this.cfg.maxSkip) {
