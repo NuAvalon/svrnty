@@ -130,6 +130,12 @@ export class Lw2Session {
     recvN: Set<number>; lastN: number; sendN: number;
     byMe: boolean; ctr: number;
   } | null = null;
+  private previousEpoch: {
+    id: Uint8Array; since: number; msgs: number;
+    recvN: Set<number>; lastN: number; sendN: number;
+    byMe: boolean; ctr: number;
+  } | null = null;
+  private lastAcceptedAckFrame: Uint8Array | null = null;
   private epochCtr = 0;           // my monotone creation counter
   private peerEpochCtr = -1;      // highest peer counter accepted (R2 monotone rule)
   private seenEpochIds: string[] = []; // bounded replay memory (R2)
@@ -182,6 +188,14 @@ export class Lw2Session {
 
   pendingEpochId(): Uint8Array | null {
     return this.pendingEpoch ? this.pendingEpoch.id.slice() : null;
+  }
+
+  previousEpochId(): Uint8Array | null {
+    return this.previousEpoch ? this.previousEpoch.id.slice() : null;
+  }
+
+  pendingAcceptedAck(): Uint8Array | null {
+    return this.previousEpoch && this.lastAcceptedAckFrame ? this.lastAcceptedAckFrame.slice() : null;
   }
 
   kick(): void {
@@ -402,7 +416,8 @@ export class Lw2Session {
     if (!(eid instanceof Uint8Array) || !(nonce instanceof Uint8Array) || !(ct instanceof Uint8Array)) return null;
     const matchesActive = !!this.epoch && bytesEqual(eid, this.epoch.id);
     const matchesPending = !!this.pendingEpoch && bytesEqual(eid, this.pendingEpoch.id);
-    if (!matchesActive && !matchesPending) return null;
+    const matchesPrevious = !!this.cfg.dualEpoch && !!this.previousEpoch && bytesEqual(eid, this.previousEpoch.id);
+    if (!matchesActive && !matchesPending && !matchesPrevious) return null;
     // inner type is not known before opening — trial AAD over the securable types
     for (const t of [Lw2Type.CTRL_ACK, Lw2Type.CTRL_NACK]) {
       const aad = concatBytes(new Uint8Array([t]), eid);
@@ -454,6 +469,7 @@ export class Lw2Session {
       // R9: recovery is about MY CURRENT epoch, whatever the receiver is on —
       // the pre-amendment staleness comparison (against the receiver's epoch
       // id, itself the wrong value per R9) made NACK(2) dead. Verbatim resend.
+      if (!this.lastEpochFrameBytes) return { kind: 'drop', reason: 'no-epoch-to-resend' };
       return { kind: 'emit', frame: await this.makeEpochFrameResend() };
     }
     if (want === 3) {
@@ -544,8 +560,10 @@ export class Lw2Session {
     this.peerEpochCtr = ctr;
     this.seenEpochIds.push(eidKey);
     if (this.seenEpochIds.length > 16) this.seenEpochIds.shift();
+    if (this.cfg.dualEpoch && this.epoch) this.previousEpoch = this.epoch;
     this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, sendN: -1, byMe: false, ctr };
     const ack = await this.secCtrlFrame(Lw2Type.CTRL_ACK, { 10: eid });
+    if (this.cfg.dualEpoch) this.lastAcceptedAckFrame = ack.slice();
     return { kind: 'epoch-accepted', epoch_id: eid, ack };
   }
 
@@ -585,6 +603,25 @@ export class Lw2Session {
           return { kind: 'data', plaintext: pendingPt, epoch_id: pending.id, n: f.n };
         }
       }
+      if (this.cfg.dualEpoch && this.previousEpoch) {
+        const prev = this.previousEpoch;
+        const prevDir = prev.byMe ? 'resp' : 'init';
+        const prevExpected = airTag(prev.id, prevDir);
+        if (bytesEqual(f.tag, prevExpected)) {
+          if (prev.recvN.has(f.n)) return { kind: 'drop', reason: 'dup' };
+          if (f.n > prev.lastN + this.cfg.maxSkip) return { kind: 'drop', reason: 'skip-cap' };
+          const prevPt = await this.crypto.open(
+            this.crypto.messageKey(prev.id, f.n, prevDir),
+            f.nonce,
+            f.ct,
+            concatBytes(prev.id, f.tag),
+          );
+          if (prevPt === null) return { kind: 'drop', reason: 'aead-fail' };
+          prev.recvN.add(f.n);
+          prev.lastN = Math.max(prev.lastN, f.n);
+          return { kind: 'data', plaintext: prevPt, epoch_id: prev.id, n: f.n };
+        }
+      }
       return this.emitNack(2, now, f.tag);
     }
     // V5: skip cap — refusal is state-free (C6 vector V13).
@@ -599,6 +636,10 @@ export class Lw2Session {
     if (e.recvN.has(f.n)) return { kind: 'drop', reason: 'dup' };
     const pt = await this.crypto.open(this.crypto.messageKey(e.id, f.n, dir), f.nonce, f.ct, concatBytes(e.id, f.tag));
     if (pt === null) return { kind: 'drop', reason: 'aead-fail' }; // V3/V9 analog
+    if (this.cfg.dualEpoch && this.previousEpoch) {
+      this.previousEpoch = null;
+      this.lastAcceptedAckFrame = null;
+    }
     e.recvN.add(f.n);
     e.lastN = Math.max(e.lastN, f.n);
     return { kind: 'data', plaintext: pt, epoch_id: e.id, n: f.n };

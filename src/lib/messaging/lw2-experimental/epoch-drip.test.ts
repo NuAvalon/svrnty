@@ -176,6 +176,8 @@ interface DripRunResult {
   oldActiveId: Uint8Array;
   initialTransmitted: number;
   decryptedSliceUsers: number;
+  droppedUserIndexes: number[];
+  deliveredUserIndexes: number[];
 }
 
 async function runDripExchange(opts: { lossEvery?: number; firstOneWayMessages?: number } = {}): Promise<DripRunResult> {
@@ -206,6 +208,8 @@ async function runDripExchange(opts: { lossEvery?: number; firstOneWayMessages?:
   let repeatedOnlyDropped = true;
   let decryptedSliceUsers = 0;
   let userIndex = 0;
+  const droppedUserIndexes: number[] = [];
+  const deliveredUserIndexes: number[] = [];
   const droppedSeqs = new Set<number>();
   const transmittedSeqs = new Set<number>();
 
@@ -235,6 +239,7 @@ async function runDripExchange(opts: { lossEvery?: number; firstOneWayMessages?:
       if (transmittedSeqs.size <= 51 && !droppedSeqs.has(slice.seq)) initialTransmitted++;
     }
     outboundPackets++;
+    const currentUserIndex = userIndex;
     const user = userMsg(userIndex++);
     const payload = encodeDripPayload({ userData: user, ...(slice ? { slice } : {}) });
     const frame = await sender.encodeData(payload, now++);
@@ -245,6 +250,7 @@ async function runDripExchange(opts: { lossEvery?: number; firstOneWayMessages?:
     const dropped = opts.lossEvery !== undefined && outboundPackets % opts.lossEvery === 0;
     if (dropped) {
       if (slice) droppedSeqs.add(slice.seq);
+      droppedUserIndexes.push(currentUserIndex);
       return false;
     }
     const opened = asData(await receiver.ingress(frame, now));
@@ -253,6 +259,7 @@ async function runDripExchange(opts: { lossEvery?: number; firstOneWayMessages?:
     }
     const decoded = decodeDripPayload(opened.plaintext);
     assert.deepEqual(bytesOf(decoded.userData), bytesOf(user));
+    deliveredUserIndexes.push(currentUserIndex);
     if (decoded.slice) {
       decryptedSliceUsers++;
       const ing = dripReceiver.ingestSlice(decoded.slice);
@@ -280,6 +287,7 @@ async function runDripExchange(opts: { lossEvery?: number; firstOneWayMessages?:
   return {
     epochFrame, pendingId, assembled, maxDripFrameBytes, maxAnyFrameBytes, transmittedSlices,
     sawGap, nacksApplied, repeatedOnlyDropped, sender, receiver, dripSender, oldActiveId, initialTransmitted, decryptedSliceUsers,
+    droppedUserIndexes, deliveredUserIndexes,
   };
 }
 
@@ -400,6 +408,154 @@ test('one-way traffic decrypts on active epoch and later selective NACK complete
   assert.deepEqual(bytesOf(assembled!), bytesOf(epochFrame));
 });
 
+test('lost final CTRL_ACK still admits delayed previous-epoch DATA and retires it after successor DATA', async () => {
+  const p = await liveDualEpoch({ ...LW2_TRANSPORT_PROFILES.ble });
+  const sender = p.init.s;
+  const receiver = p.resp.s;
+  const epochN = sender.activeEpochId()!;
+  sender.kick();
+  const epochFrameN1 = await sender.tick(T0 + 10_000);
+  assert.ok(epochFrameN1);
+  const epochN1 = sender.pendingEpochId()!;
+
+  const acc = await receiver.ingress(epochFrameN1, T0 + 20_000);
+  assert.equal(acc.kind, 'epoch-accepted');
+  assert.deepEqual(bytesOf(receiver.previousEpochId()!), bytesOf(epochN));
+  const lostAck = (acc as { ack: Uint8Array }).ack;
+  assert.equal(receiver.pendingAcceptedAck() !== null, true);
+  assert.deepEqual(bytesOf(receiver.pendingAcceptedAck()!), bytesOf(lostAck));
+  // Delivery of lostAck is deliberately omitted.
+
+  const delayedFrames: Uint8Array[] = [];
+  for (let i = 0; i < 3; i++) {
+    const frame = await sender.encodeData(userMsg(1_000 + i), T0 + 21_000 + i);
+    delayedFrames.push(frame);
+    const opened = asData(await receiver.ingress(frame, T0 + 21_000 + i));
+    assert.deepEqual(bytesOf(opened.plaintext), bytesOf(userMsg(1_000 + i)));
+    assert.deepEqual(bytesOf(opened.epoch_id), bytesOf(epochN), `delayed message ${i} did not open under previous epoch`);
+  }
+
+  const replay = await receiver.ingress(delayedFrames[0], T0 + 24_000);
+  assert.equal(replay.kind, 'drop');
+  assert.equal((replay as { reason: string }).reason, 'dup');
+
+  const prevState = receiver as unknown as { previousEpoch: { recvN: Set<number>; lastN: number } | null };
+  const recvSizeBefore = prevState.previousEpoch!.recvN.size;
+  const lastNBefore = prevState.previousEpoch!.lastN;
+  const freshPreviousFrame = await sender.encodeData(userMsg(1_003), T0 + 24_500);
+  const tampered = freshPreviousFrame.slice();
+  tampered[tampered.length - 1] ^= 1;
+  const tamperResult = await receiver.ingress(tampered, T0 + 25_000);
+  assert.equal(tamperResult.kind, 'drop');
+  assert.equal((tamperResult as { reason: string }).reason, 'aead-fail');
+  assert.equal(prevState.previousEpoch!.recvN.size, recvSizeBefore, 'tampered previous-epoch DATA mutated recvN');
+  assert.equal(prevState.previousEpoch!.lastN, lastNBefore, 'tampered previous-epoch DATA mutated lastN');
+
+  // The receiver can re-attach the exact authenticated ACK it retains while the
+  // successor transition is unacknowledged. Feed it directly here so this test
+  // isolates the CTRL_ACK promotion path rather than incidental new-epoch DATA.
+  const reattachedAck = receiver.pendingAcceptedAck();
+  assert.ok(reattachedAck);
+  const ackResult = await sender.ingress(reattachedAck, T0 + 26_000);
+  assert.equal(ackResult.kind, 'ack');
+  assert.deepEqual(bytesOf(sender.activeEpochId()!), bytesOf(epochN1));
+  assert.equal(sender.pendingEpochId(), null);
+
+  const successorPlain = userMsg(1_100);
+  const successorFrame = await sender.encodeData(successorPlain, T0 + 27_000);
+  const openedSuccessor = asData(await receiver.ingress(successorFrame, T0 + 27_000));
+  assert.deepEqual(bytesOf(openedSuccessor.plaintext), bytesOf(successorPlain));
+  assert.deepEqual(bytesOf(openedSuccessor.epoch_id), bytesOf(epochN1));
+  assert.equal(receiver.previousEpochId(), null, 'previous epoch was not retired after successor DATA');
+  assert.equal(receiver.pendingAcceptedAck(), null);
+
+  const stale = await receiver.ingress(delayedFrames[2], T0 + 28_000);
+  assert.notEqual(stale.kind, 'data', 'stale previous-epoch DATA accepted after retirement');
+
+  // Separately exercise the realistic application carrier shape: the retained ACK
+  // is piggybacked inside the receiver's next encrypted reply and survives the
+  // encode/decrypt/decode round trip byte-for-byte.
+  const q = await liveDualEpoch({ ...LW2_TRANSPORT_PROFILES.ble });
+  q.init.s.kick();
+  const qEpochFrame = await q.init.s.tick(T0 + 30_000);
+  assert.ok(qEpochFrame);
+  const qPending = q.init.s.pendingEpochId()!;
+  const qAcc = await q.resp.s.ingress(qEpochFrame, T0 + 31_000);
+  assert.equal(qAcc.kind, 'epoch-accepted');
+  const qAck = q.resp.s.pendingAcceptedAck();
+  assert.ok(qAck);
+  const qUser = userMsg(1_200);
+  const qCarrier = await q.resp.s.encodeData(encodeDripPayload({ userData: qUser, epochAck: qAck }), T0 + 32_000);
+  const qOpened = asData(await q.init.s.ingress(qCarrier, T0 + 32_000));
+  const qDecoded = decodeDripPayload(qOpened.plaintext);
+  assert.deepEqual(bytesOf(qDecoded.userData), bytesOf(qUser));
+  assert.deepEqual(bytesOf(qDecoded.epochAck!), bytesOf(qAck));
+  const qAckResult = await q.init.s.ingress(qDecoded.epochAck!, T0 + 33_000);
+  assert.equal(qAckResult.kind, 'ack');
+  assert.deepEqual(bytesOf(q.init.s.activeEpochId()!), bytesOf(qPending));
+});
+
+test('10% DATA loss reconstructs epoch control while dropped application payloads stay undelivered', async () => {
+  const r = await runDripExchange({ lossEvery: 10 });
+  assert.deepEqual(bytesOf(r.assembled), bytesOf(r.epochFrame), 'epoch control plane did not reconstruct completely');
+  assert.ok(r.droppedUserIndexes.length >= 5, `expected deterministic application loss, got ${r.droppedUserIndexes.length}`);
+  const delivered = new Set(r.deliveredUserIndexes);
+  for (const dropped of r.droppedUserIndexes) {
+    assert.equal(delivered.has(dropped), false, `dropped application payload ${dropped} was delivered`);
+  }
+  console.log(`EPOCH_DRIP_RELIABILITY_MEASURE droppedApplicationPayloads=${r.droppedUserIndexes.length} epochReconstructed=100pct`);
+});
+
+test('mid-refresh export/import restores sender and receiver drip state and completes exact epoch', async () => {
+  const p = await liveDualEpoch({ ...LW2_TRANSPORT_PROFILES.ble });
+  p.init.s.kick();
+  const epochFrame = await p.init.s.tick(T0 + 10_000);
+  assert.ok(epochFrame);
+  const pendingId = p.init.s.pendingEpochId()!;
+  const sender = new EpochDripSender();
+  const receiver = new EpochDripReceiver();
+  sender.startEpoch(pendingId, epochFrame, DEFAULT_SLICE_BYTES);
+
+  const dropped = new Set([4, 9, 14]);
+  let receivedBeforeRestart = 0;
+  for (let i = 0; i < 25; i++) {
+    const slice = sender.nextSlice();
+    assert.ok(slice);
+    assert.equal(slice.seq, i);
+    if (dropped.has(i)) continue;
+    assert.equal(receiver.ingestSlice(slice).accepted, true);
+    receivedBeforeRestart++;
+  }
+  assert.equal(receivedBeforeRestart, 22);
+
+  const senderJson = JSON.stringify(sender.exportState());
+  const receiverJson = JSON.stringify(receiver.exportState());
+  const restoredSender = EpochDripSender.fromState(JSON.parse(senderJson));
+  const restoredReceiver = EpochDripReceiver.fromState(JSON.parse(receiverJson));
+  assert.equal(restoredSender.totalSlices(), 51);
+  assert.equal(restoredSender.remainingInQueue(), 26, 'remaining original slices were not preserved');
+  assert.equal(restoredReceiver.missingSeqs(pendingId).length, 51 - receivedBeforeRestart);
+
+  let assembled = restoredReceiver.tryAssemble(pendingId);
+  for (let round = 0; round < 120 && !assembled; round++) {
+    const slice = restoredSender.nextSlice();
+    if (slice) {
+      const ing = restoredReceiver.ingestSlice(slice);
+      assert.equal(ing.accepted, true);
+      assembled = restoredReceiver.tryAssemble(pendingId);
+    }
+    if (!assembled) {
+      const nack = restoredReceiver.buildNack(pendingId);
+      if (nack) restoredSender.applyNack(nack);
+    }
+  }
+  assert.ok(assembled, 'restored drip did not complete');
+  assert.deepEqual(bytesOf(assembled!), bytesOf(epochFrame));
+
+  assert.throws(() => EpochDripSender.fromState({ version: 2, epochId: null, slices: [], normalQueue: [], missingQueue: [] } as never), /malformed/);
+  assert.throws(() => EpochDripReceiver.fromState({ version: 1, buffers: [{ epochId: 'zz', total: 1, highestSeenSeq: -1, chunks: [] }], completed: [] } as never), /malformed/);
+});
+
 test('drip codec round-trips compound payloads and fail-closed malformed/truncated input', () => {
   const epochId = nobleRand(8);
   const payload: DripPayload = {
@@ -456,4 +612,13 @@ test('drip receiver fail-closed bounds, inconsistency, oversize, and duplicate i
   assert.equal(tx.onEpochAck(nobleRand(8)), false);
   assert.equal(tx.onEpochAck(epochId), true);
   assert.equal(tx.isActive(), false);
+
+  const completeId = nobleRand(8);
+  const completeRx = new EpochDripReceiver();
+  const part0 = nobleRand(3);
+  const part1 = nobleRand(3);
+  completeRx.ingestSlice({ epochId: completeId, seq: 0, total: 2, data: part0 });
+  completeRx.ingestSlice({ epochId: completeId, seq: 1, total: 2, data: part1 });
+  const restoredComplete = EpochDripReceiver.fromState(JSON.parse(JSON.stringify(completeRx.exportState())));
+  assert.deepEqual(bytesOf(restoredComplete.tryAssemble(completeId)!), bytesOf(concatBytes(part0, part1)), 'complete but unassembled receiver snapshot did not restore');
 });

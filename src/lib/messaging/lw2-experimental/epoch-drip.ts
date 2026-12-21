@@ -41,6 +41,41 @@ function keyOf(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function hexOf(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function bytesFromHex(hex: unknown, name: string): Uint8Array {
+  if (typeof hex !== 'string' || hex.length % 2 !== 0 || !/^[0-9a-f]*$/.test(hex)) throw new Error(`malformed ${name}`);
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function validSeqArray(value: unknown, max: number, name: string): number[] {
+  if (!Array.isArray(value)) throw new Error(`malformed ${name}`);
+  const out: number[] = [];
+  for (const seq of value) {
+    if (!Number.isInteger(seq) || seq < 0 || seq >= max || out.includes(seq)) throw new Error(`malformed ${name}`);
+    out.push(seq);
+  }
+  return out;
+}
+
+export interface EpochDripSenderState {
+  version: 1;
+  epochId: string | null;
+  slices: string[];
+  normalQueue: number[];
+  missingQueue: number[];
+}
+
+export interface EpochDripReceiverState {
+  version: 1;
+  buffers: { epochId: string; total: number; highestSeenSeq: number; chunks: [number, string][] }[];
+  completed: string[];
+}
+
 function assertU16(n: number, name: string): void {
   if (!Number.isInteger(n) || n < 0 || n > 0xffff) throw new Error(`${name} out of u16 range`);
 }
@@ -251,6 +286,49 @@ export class EpochDripSender {
     this.missingQueue = [];
     return true;
   }
+
+  exportState(): EpochDripSenderState {
+    return {
+      version: 1,
+      epochId: this.epochId ? hexOf(this.epochId) : null,
+      slices: this.slices.map(hexOf),
+      normalQueue: this.normalQueue.slice(),
+      missingQueue: this.missingQueue.slice(),
+    };
+  }
+
+  importState(state: EpochDripSenderState): void {
+    const restored = EpochDripSender.fromState(state);
+    this.epochId = restored.epochId;
+    this.slices = restored.slices;
+    this.normalQueue = restored.normalQueue;
+    this.missingQueue = restored.missingQueue;
+  }
+
+  static fromState(state: EpochDripSenderState): EpochDripSender {
+    if (!state || state.version !== 1) throw new Error('malformed sender snapshot');
+    const out = new EpochDripSender();
+    if (state.epochId === null) {
+      if (!Array.isArray(state.slices) || state.slices.length !== 0 || !Array.isArray(state.normalQueue) || state.normalQueue.length !== 0 || !Array.isArray(state.missingQueue) || state.missingQueue.length !== 0)
+        throw new Error('malformed sender snapshot');
+      return out;
+    }
+    const epochId = bytesFromHex(state.epochId, 'sender epochId');
+    validateEpochId(epochId);
+    if (!Array.isArray(state.slices) || state.slices.length === 0 || state.slices.length > MAX_DRIP_EPOCH_BYTES) throw new Error('malformed sender slices');
+    const slices = state.slices.map((hex, i) => {
+      const part = bytesFromHex(hex, `sender slice ${i}`);
+      if (part.length === 0) throw new Error('malformed sender slice');
+      return part;
+    });
+    if (slices.reduce((n, part) => n + part.length, 0) > MAX_DRIP_EPOCH_BYTES) throw new Error('sender snapshot exceeds drip cap');
+    out.epochId = epochId;
+    out.slices = slices;
+    out.normalQueue = validSeqArray(state.normalQueue, slices.length, 'sender normalQueue');
+    out.missingQueue = validSeqArray(state.missingQueue, slices.length, 'sender missingQueue');
+    if (out.missingQueue.some((seq) => out.normalQueue.includes(seq))) throw new Error('sender snapshot queues overlap');
+    return out;
+  }
 }
 
 interface ReceiverBuffer {
@@ -343,6 +421,64 @@ export class EpochDripReceiver {
     }
     this.buffers.delete(key);
     this.completed.add(key);
+    return out;
+  }
+
+  exportState(): EpochDripReceiverState {
+    const buffers = Array.from(this.buffers.values()).sort((a, b) => hexOf(a.epochId).localeCompare(hexOf(b.epochId))).map((buf) => ({
+      epochId: hexOf(buf.epochId),
+      total: buf.total,
+      highestSeenSeq: buf.highestSeenSeq,
+      chunks: Array.from(buf.chunks.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([seq, data]): [number, string] => [seq, hexOf(data)]),
+    }));
+    return { version: 1, buffers, completed: Array.from(this.completed).sort() };
+  }
+
+  importState(state: EpochDripReceiverState): void {
+    const restored = EpochDripReceiver.fromState(state);
+    this.buffers = restored.buffers;
+    this.completed = restored.completed;
+  }
+
+  static fromState(state: EpochDripReceiverState): EpochDripReceiver {
+    if (!state || state.version !== 1 || !Array.isArray(state.buffers) || !Array.isArray(state.completed)) throw new Error('malformed receiver snapshot');
+    const out = new EpochDripReceiver();
+    const seen = new Set<string>();
+    for (const snap of state.buffers) {
+      const epochId = bytesFromHex(snap.epochId, 'receiver epochId');
+      validateEpochId(epochId);
+      if (!Number.isInteger(snap.total) || snap.total < 1 || snap.total > MAX_DRIP_EPOCH_BYTES) throw new Error('malformed receiver total');
+      if (!Number.isInteger(snap.highestSeenSeq) || snap.highestSeenSeq < -1 || snap.highestSeenSeq >= snap.total) throw new Error('malformed receiver high-water mark');
+      if (!Array.isArray(snap.chunks)) throw new Error('malformed receiver chunks');
+      const key = keyOf(epochId);
+      if (seen.has(key)) throw new Error('duplicate receiver snapshot buffer');
+      seen.add(key);
+      const chunks = new Map<number, Uint8Array>();
+      let bytes = 0;
+      let highest = -1;
+      for (const entry of snap.chunks) {
+        if (!Array.isArray(entry) || entry.length !== 2) throw new Error('malformed receiver chunk entry');
+        const [seq, hex] = entry;
+        if (!Number.isInteger(seq) || seq < 0 || seq >= snap.total || chunks.has(seq)) throw new Error('malformed receiver chunk seq');
+        const data = bytesFromHex(hex, 'receiver chunk data');
+        if (data.length === 0) throw new Error('malformed receiver chunk data');
+        bytes += data.length;
+        if (bytes > MAX_DRIP_EPOCH_BYTES) throw new Error('receiver snapshot exceeds drip cap');
+        chunks.set(seq, data);
+        highest = Math.max(highest, seq);
+      }
+      if (highest !== snap.highestSeenSeq) throw new Error('receiver snapshot high-water mismatch');
+      out.buffers.set(key, { epochId, total: snap.total, chunks, bytes, highestSeenSeq: snap.highestSeenSeq });
+    }
+    for (const hex of state.completed) {
+      const epochId = bytesFromHex(hex, 'completed epochId');
+      validateEpochId(epochId);
+      const key = keyOf(epochId);
+      if (out.buffers.has(key)) throw new Error('receiver buffer also marked complete');
+      out.completed.add(key);
+    }
     return out;
   }
 }
