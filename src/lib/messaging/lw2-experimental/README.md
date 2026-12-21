@@ -114,3 +114,79 @@ reassembled byte-for-byte by `ChunkReassembler`.
   established session, no prekey server) are distinct layers; established
   ratcheting alternatives remain under independent evaluation and require
   external assurance + Flint/Athena review before any production crypto claims.
+
+## Meshtastic / LoRa Total-Airtime Comparison (LW2 vs Signal/SPQR Model)
+
+**Provenance & labels:**
+- **Build SHA:** `1a95968b` (`exp/android-ble-lw2-mesh`), using **`pocCrypto`**
+  (labeled PoC stand-in — NOT production `TripleRatchet` or production SPQR).
+- **Exact encoded LW2 sizes (measured at `1a95968b`):** `DATA` (`40B` pt) =
+  **82 B** (`42 B` overhead, 1 pkt); `CTRL_SEC` ACK = **63 B** (1 pkt);
+  `CTRL_EPOCH` = **3,241 B** → **19 chunks** at `200 B` app MTU (`max 198 B`,
+  `last 95 B`); `CTRL_CARD` = **8,990 B** (`8,787 B` PQ keys + ML-DSA-87 sig =
+  97.7%) → **52 chunks** at `200 B` MTU (`max 200 B`, `last 37 B`).
+- **Signal/SPQR comparator:** rough serialization estimate (**137 B** per DATA
+  with a 32 B SPQR chunk) — **modeled estimate, never a measured radio run**.
+- **Radio model (modeled LoRa — NOT hardware LoRa):** Semtech SX126x Time-on-Air
+  (explicit header, CRC on, preamble 16, `+28 B` Meshtastic OTA + Data protobuf
+  header, `200 B` conservative app MTU) under **LongFast** (`SF11 / 250 kHz /
+  CR 4/5`, `LDRO off`) and **ShortFast** (`SF7 / 250 kHz / CR 4/5`). Hardware
+  measurements exist only for **BLE** (`BENCH_RESULT=PASS` on dual Pixels:
+  `14.8 s` cold-start radio time for mutual `CTRL_CARD` + `CTRL_EPOCH` + ACK +
+  DATA; `1,156 ms` mean steady-state DATA).
+- **Relay multiplier:** on a Meshtastic flood mesh with `R` relaying nodes,
+  multiply every channel airtime figure below by **`(1 + R)`** (e.g. `3×` for
+  2 relays).
+
+### `tick()` & epoch-renewal audit (`lw2-session.ts`)
+- **`tick(now)` has no internal timer** — it is purely caller-driven. Calling it
+  on an idle timer with `DEFAULT_EPOCH_CFG.deltaTms = 3,600,000 ms` (1 h) would
+  emit a 19-chunk `CTRL_EPOCH` every hour with zero traffic.
+- Even when called **only before sending pending traffic**, the `1 h` default
+  triggers a full 19-chunk `CTRL_EPOCH` on every check-in spaced >1 h apart.
+- **Incomplete renewals & loss:** `makeEpochFrame()` immediately overwrites
+  `this.epoch` before `CTRL_ACK`, and `NACK(2)` resends the **entire 19-chunk
+  epoch verbatim** (no per-chunk selective NACK). Under `10%` per-packet LoRa
+  loss, first-try epoch survival is `0.9^19 = 13.5%` (~7.4 full resends expected
+  without selective NACK or FEC), and first-try `CTRL_CARD` survival is
+  `0.9^52 = 0.42%`.
+
+### Scenario comparison (modeled LoRa, 0-hop, 0% loss; multiply by `1 + R` for `R` relays)
+
+| Scenario (40 B plaintext) | LW2 (`1a95968b`, `pocCrypto`) | LongFast ToA | ShortFast ToA | SPQR est (`137 B` modeled) | LongFast ToA | ShortFast ToA |
+|---|---|---:|---:|---|---:|---:|
+| **A1. 4 check-ins (0/6/12/18 h), bidir, `ΔT=1h` default** | 4 epochs + 4 ACK + 4 DATA = **84 pkts** | **153.13 s** | 14.35 s | 4 DATA = **4 pkts** | **5.84 s** | 0.55 s |
+| **A2. 4 check-ins (0/6/12/18 h), 1-way, `ΔT=1h` default** | 4 epochs + 4 DATA = **80 pkts** (all un-ACKed) | **149.42 s** | 14.02 s | 4 DATA = **4 pkts** (PQ PCS stalls until reply) | **5.84 s** | 0.55 s |
+| **A3. 4 check-ins (0/6/12/18 h), `ΔT=24h` warm epoch** | 4 DATA = **4 pkts** (0 PQ refresh in window) | **4.20 s** | 0.39 s | 4 DATA = **4 pkts** (128 B PQ progress) | **5.84 s** | 0.55 s |
+| **A4. 4 check-ins, `ΔT=24h` w/ 1 epoch renewal** | 1 epoch + 1 ACK + 4 DATA = **24 pkts** | **41.44 s** | 3.88 s | 4 DATA = **4 pkts** | **5.84 s** | 0.55 s |
+| **B1. 50-msg burst, bidir (`K=50`, 1 epoch)** | 50 DATA + 1 epoch + 1 ACK = **70 pkts** | **89.76 s** | 8.31 s | 50 DATA = **50 pkts** (~1,600 B PQ chunks ≈ half ML-KEM-1024 RT) | **73.01 s** | 6.87 s |
+| **B2. 50-msg burst, 1-way (`K=50`, 1 epoch)** | 50 DATA + 1 epoch = **69 pkts** | **88.84 s** | 8.23 s | 50 DATA = **50 pkts** (PQ PCS stalls until reply) | **73.01 s** | 6.87 s |
+| **C. Reconnect after 24 h offline (time to 1st msg)** | 1 epoch + 1 ACK + 1 DATA = **21 pkts** | **38.28 s** | 3.59 s | 1 DATA = **1 pkt** (delivers immediately on chain) | **1.46 s** | 0.14 s |
+| **D. Cold first-contact over LoRa (mutual cards + epoch)** | 2 cards (104) + 1 epoch (19) + 1 ACK + 1 DATA = **125 pkts** | **238.81 s** | 22.43 s | Prekey/setup outside 137 B DATA model | — | — |
+
+**Apples-to-apples PQ-progress note:** 50 SPQR packets at 32 B/chunk carry
+`1,600 B` of sparse PQ material (roughly half of an ML-KEM-1024 EK+CT round-trip
+of `3,136 B` before erasure-coding overhead), whereas one LW2 `CTRL_EPOCH`
+completes a full ML-KEM-1024 exchange in one burst. Conversely, in a **strictly
+one-way** stream, SPQR delivers every message in 1 packet while PQ PCS waits for
+a reply; LW2's current single-slot `this.epoch` overwrite stalls subsequent
+one-way DATA if any epoch chunk drops.
+
+### ADR recommendation (when full card or epoch should travel over LoRa)
+1. **Never send a full `CTRL_CARD` (8,990 B / 52 chunks) over LoRa.** Exchange
+   and verify cards out-of-band over **BLE** (hardware-measured `14.8 s` total
+   cold-start on dual Pixels) or **internet**, then operate warm over LoRa using
+   the locally pinned verified card.
+2. **Missing or stale credentials after key rotation — fail closed.**
+   `bindCardFrame()` enforces `fromFp === SHA-256(sign‖enc‖kem‖sig)`, requires
+   both Ed25519 + ML-DSA-87 legs, and pins `pinnedPeerFp` (`reject:rebind-fp`).
+   If a peer's card is missing or rotated out-of-band, reject unverified frames
+   and prompt for an explicit BLE/QR/internet re-bind rather than silently
+   relaxing verification or serving 52-chunk cards over LoRa.
+3. **Do not send monolithic 19-chunk `CTRL_EPOCH` bursts over lossy LoRa at
+   short `ΔT`.** Only call `tick()` on pending traffic (never idle), use a
+   LoRa-appropriate `ΔT` (`>= 24 h` / message-gated), retain the previous active
+   epoch until `CTRL_ACK`, and for LoRa either add **per-chunk selective NACK /
+   FEC** or evaluate an **SPQR-class sparse PQ ratchet** behind `Lw2Crypto`.
+   Codec framing (`LW2`) and ratchet selection remain strictly separate
+   decisions.
