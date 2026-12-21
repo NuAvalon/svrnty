@@ -22,6 +22,16 @@ import {
   routeMessageSend,
   type NearbyPeerMatch,
 } from '@/lib/android/ble-relay-router';
+import {
+  buildContactRecordFromVerifiedBleCard,
+  buildSignedIdentityCard,
+  packSignedCardForBle,
+  readBleCardChunkHeader,
+  unpackSignedCardFromBle,
+  verifyBleReceivedCard,
+  type BleCardVerifyResult,
+} from '@/lib/android/ble-signed-card-exchange';
+import type { SignedIdentityCard } from '@/lib/identity/identity-card-sign';
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import {
   createDemoLw2Harness,
@@ -81,6 +91,8 @@ export default function LocalPage() {
   const [meshOnly, setMeshOnly] = useState(false);
   const [relayUrl, setRelayUrl] = useState('/api/relay');
   const [nearbyContacts, setNearbyContacts] = useState<Record<string, NearbyPeerMatch>>({});
+  const [cardPeerId, setCardPeerId] = useState('');
+  const [bleCardVerify, setBleCardVerify] = useState<BleCardVerifyResult | null>(null);
   const nearbyContactsRef = useRef<Record<string, NearbyPeerMatch>>({});
   const harnessRef = useRef<HarnessState | null>(null);
   const chunkReassemblerRef = useRef<ChunkReassembler | null>(null);
@@ -315,6 +327,7 @@ export default function LocalPage() {
     say('scanning 8s…');
     const p = await scanPeers(8000);
     setPeers(p);
+    setCardPeerId((prior) => (prior && p.some((peer) => peer.deviceId === prior) ? prior : p[0]?.deviceId ?? ''));
     say(`scan done: ${p.length} svrnty peer(s)`);
     const lines: Record<string, string> = {};
     const nearby: Record<string, NearbyPeerMatch> = {};
@@ -492,6 +505,162 @@ export default function LocalPage() {
     }
   }
 
+  async function hostSignedCardOverBle(card: SignedIdentityCard, label: string) {
+    const started = performance.now();
+    const chunks = packSignedCardForBle(card);
+    const wireBytes = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const payloadBytes = chunks.reduce((sum, chunk) => sum + Math.max(0, chunk.length - 8), 0);
+    await hostBlobs(chunks);
+    const elapsed = Math.round(performance.now() - started);
+    setBleCardVerify(null);
+    say(
+      `SIGNED-CARD HOST ${label}: SC01 ${chunks.length} chunk(s) · payload ${payloadBytes}B · wire ${wireBytes}B · ` +
+      `elapsed ${elapsed}ms · fp ${card.identity.fingerprint} · name ${card.identity.display_name || '(unnamed)'}`,
+    );
+  }
+
+  async function onHostMySignedCard() {
+    try {
+      say('SIGNED-CARD local identity: loading active identity and unlocked key…');
+      const store = await import('@/lib/identity/client-store');
+      const activeFp = await store.getActiveFingerprint();
+      const identities = await store.listIdentities();
+      const record = identities.find((identity) => identity.fingerprint === activeFp) ?? identities[0];
+      if (!record) {
+        say('SIGNED-CARD HOST failed: no local svrnty identity on this device; use the clearly labeled ephemeral test-card button');
+        return;
+      }
+      const identity = await store.loadIdentity(record.fingerprint);
+      if (!identity) throw new Error('active identity record is unreadable');
+      const key = await store.loadKey(record.fingerprint);
+      if (!key) throw new Error('identity key unavailable or session locked');
+      const card = await buildSignedIdentityCard(identity, key.privateKey, key.passphrase);
+      await hostSignedCardOverBle(card, 'local identity');
+    } catch (e) {
+      say(`SIGNED-CARD HOST local identity failed: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  async function buildEphemeralSignedTestCard(): Promise<SignedIdentityCard> {
+    const openpgp = await import('openpgp');
+    const { generatePQKeypairBundle, uint8ToBase64 } = await import('@/lib/crypto/pq');
+    const { mintCanonicalFingerprint } = await import('@/lib/identity/fingerprint');
+    const label = `${deviceLabel || 'Phone'} ephemeral BLE test`;
+    const passphrase = `ephemeral-${Date.now()}`;
+    const { privateKey, publicKey } = await openpgp.generateKey({
+      type: 'ecc',
+      // @ts-expect-error openpgp v6 curve-type wart: ed25519 is valid at runtime.
+      curve: 'ed25519',
+      userIDs: [{ name: label, email: 'ephemeral-ble-test@example.invalid' }],
+      passphrase,
+      format: 'armored',
+    });
+    const pq = generatePQKeypairBundle();
+    const locked = await openpgp.readPrivateKey({ armoredKey: privateKey });
+    const unlocked = locked.isDecrypted() ? locked : await openpgp.decryptKey({ privateKey: locked, passphrase });
+    const { fingerprint } = await mintCanonicalFingerprint({
+      decryptedIdentityKey: unlocked,
+      kemPublicKey: pq.kem.publicKey,
+      sigPublicKey: pq.signing.publicKey,
+    });
+    return buildSignedIdentityCard({
+      identity: {
+        fingerprint,
+        public_key: publicKey,
+        display_name: label,
+        email: 'ephemeral-ble-test@example.invalid',
+      },
+      post_quantum: {
+        kem_public_key: uint8ToBase64(pq.kem.publicKey),
+        sig_public_key: uint8ToBase64(pq.signing.publicKey),
+      },
+      next_authority_commitment: '',
+    }, privateKey, passphrase);
+  }
+
+  async function onHostEphemeralSignedTestCard() {
+    try {
+      const started = performance.now();
+      say('SIGNED-CARD ephemeral: generating real OpenPGP + PQ test keys and signing a throwaway card…');
+      const card = await buildEphemeralSignedTestCard();
+      const elapsed = Math.round(performance.now() - started);
+      say(`SIGNED-CARD ephemeral generated: fp ${card.identity.fingerprint} · keygen+sign ${elapsed}ms`);
+      await hostSignedCardOverBle(card, 'ephemeral test identity');
+    } catch (e) {
+      say(`SIGNED-CARD HOST ephemeral failed: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  async function onPullVerifyPeerCard() {
+    const peer = peers.find((candidate) => candidate.deviceId === cardPeerId) ?? peers[0];
+    if (!peer) {
+      say('SIGNED-CARD PULL failed: scan peers first');
+      return;
+    }
+    try {
+      const started = performance.now();
+      const seen = new Set<number>();
+      const blobs = await pullBlobSeries(peer.deviceId, (blob) => {
+        try {
+          const header = readBleCardChunkHeader(blob);
+          seen.add(header.seq);
+          return seen.size < header.total;
+        } catch {
+          return false;
+        }
+      }, 160);
+      const pullElapsed = Math.round(performance.now() - started);
+      const wireBytes = blobs.reduce((sum, blob) => sum + blob.length, 0);
+      const payloadBytes = blobs.reduce((sum, blob) => sum + Math.max(0, blob.length - 8), 0);
+      say(`SIGNED-CARD PULL ${peer.deviceId}: SC01 ${blobs.length} chunk read(s) · payload ${payloadBytes}B · wire ${wireBytes}B · pull ${pullElapsed}ms`);
+      const card = unpackSignedCardFromBle(blobs);
+      const cardFp = card.identity.fingerprint.trim().toLowerCase();
+      const existing = meshDirectory?.contacts.find((contact) => contact.fingerprint === cardFp);
+      const verifyStarted = performance.now();
+      const result = await verifyBleReceivedCard(card, {
+        ...(meshDirectory?.ownerFp ? { ownFingerprint: meshDirectory.ownerFp } : {}),
+        ...(existing?.blocked ? { existingBlocked: true } : {}),
+      });
+      const verifyElapsed = Math.round(performance.now() - verifyStarted);
+      setBleCardVerify(result);
+      const suite = result.disposition.suite ? ` · suite ${result.disposition.suite}` : '';
+      if (result.ok) {
+        say(
+          `SIGNED-CARD VERIFIED branch ${result.disposition.branch}${suite} · fp ${card.identity.fingerprint} · ` +
+          `name ${card.identity.display_name || '(unnamed)'} · verify ${verifyElapsed}ms · total ${Math.round(performance.now() - started)}ms`,
+        );
+      } else if (result.tamperAlarm) {
+        say(`SIGNED-CARD LOUD TAMPER ALARM: ${result.reason} · fp ${card.identity.fingerprint} · verify ${verifyElapsed}ms`);
+      } else {
+        say(`SIGNED-CARD REFUSED: ${result.reason} · fp ${card.identity.fingerprint} · verify ${verifyElapsed}ms`);
+      }
+    } catch (e) {
+      setBleCardVerify(null);
+      say(`SIGNED-CARD PULL/VERIFY failed: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
+  async function onAcceptVerifiedBleCard() {
+    if (!bleCardVerify?.ok) {
+      say('SIGNED-CARD SAVE refused: no verified card is waiting for explicit consent');
+      return;
+    }
+    const ownerFp = meshDirectory?.ownerFp;
+    if (!ownerFp) {
+      say('SIGNED-CARD SAVE refused: no local owner identity/contact book is unlocked on this device');
+      return;
+    }
+    try {
+      const store = await import('@/lib/identity/client-store');
+      const payload = buildContactRecordFromVerifiedBleCard(bleCardVerify);
+      const saved = await store.addContact(ownerFp, payload);
+      say(`SIGNED-CARD SAVED as known contact: ${saved.name || '(unnamed)'} · fp ${saved.fingerprint} · trust_level ${saved.trust_level}`);
+      await reloadMeshDirectory();
+    } catch (e) {
+      say(`SIGNED-CARD SAVE failed: ${e instanceof Error ? e.message : e}`);
+    }
+  }
+
   async function onAutoRouteSend() {
     const contact = openMeshContacts.find((c) => c.fingerprint === selectedContactFp);
     if (!contact) {
@@ -650,6 +819,50 @@ export default function LocalPage() {
           </label>
           <button style={btn} onClick={onAutoRouteSend}>Send (Auto BLE → Relay)</button>
         </div>
+      </section>
+
+      <section style={{ maxWidth: 720, border: '1px solid rgba(74,222,128,0.24)', borderRadius: 12, padding: 16, margin: '18px 0', background: 'rgba(74,222,128,0.04)' }}>
+        <h2 style={{ fontSize: 17, fontWeight: 400, letterSpacing: 1, marginTop: 0 }}>Signed Contact Card Exchange (BLE)</h2>
+        <p style={{ fontSize: 11, color: 'rgba(255,255,255,0.48)' }}>
+          Experimental SC01 carrier for fleet-owned signed identity cards. Ephemeral test identities are throwaway, but their OpenPGP signatures and verification are real.
+        </p>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          <button style={btn} onClick={onHostMySignedCard}>Host My Signed Card (BLE)</button>
+          <button style={btn} onClick={onHostEphemeralSignedTestCard}>Host Ephemeral Signed Test Card (BLE)</button>
+        </div>
+        <div style={{ display: 'grid', gap: 10, gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', marginBottom: 12 }}>
+          <label style={{ fontSize: 11, color: 'rgba(255,255,255,0.52)' }}>
+            BLE card peer
+            <select style={input} value={cardPeerId} onChange={(e) => setCardPeerId(e.target.value)}>
+              <option value=''>Scan peers first</option>
+              {peers.map((peer) => (
+                <option key={peer.deviceId} value={peer.deviceId}>{peer.deviceId}{peer.name ? ` · ${peer.name}` : ''}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 12 }}>
+          <button style={btn} disabled={!cardPeerId} onClick={onPullVerifyPeerCard}>Pull & Verify Peer Card (BLE)</button>
+          <button style={btn} disabled={!bleCardVerify?.ok || !meshDirectory?.ownerFp} onClick={onAcceptVerifiedBleCard}>Accept & Save as Known Contact</button>
+        </div>
+        {bleCardVerify ? (
+          <div style={{
+            border: `1px solid ${bleCardVerify.tamperAlarm ? 'rgba(248,113,113,0.7)' : bleCardVerify.ok ? 'rgba(74,222,128,0.45)' : 'rgba(249,168,37,0.45)'}`,
+            borderRadius: 8,
+            padding: 10,
+            fontSize: 12,
+            color: bleCardVerify.tamperAlarm ? '#fecaca' : 'rgba(255,255,255,0.68)',
+            overflowWrap: 'anywhere',
+          }}>
+            <strong>{bleCardVerify.tamperAlarm ? 'LOUD TAMPER ALARM' : bleCardVerify.ok ? 'Verified signed card' : 'Card refused'}</strong>
+            <br />{bleCardVerify.reason}
+            <br />fingerprint <code>{bleCardVerify.card.identity.fingerprint}</code>
+            <br />name {bleCardVerify.card.identity.display_name || '(unnamed)'} · branch {String(bleCardVerify.disposition.branch)}{bleCardVerify.disposition.suite ? ` · ${bleCardVerify.disposition.suite}` : ''}
+            {!meshDirectory?.ownerFp && bleCardVerify.ok ? <><br />Save disabled: no local owner identity/contact book is unlocked.</> : null}
+          </div>
+        ) : (
+          <p style={{ fontSize: 12, color: 'rgba(255,255,255,0.45)', marginBottom: 0 }}>No peer card verified yet.</p>
+        )}
       </section>
 
       <section style={{ maxWidth: 720, border: '1px solid rgba(249,168,37,0.24)', borderRadius: 12, padding: 16, margin: '18px 0', background: 'rgba(249,168,37,0.04)' }}>
