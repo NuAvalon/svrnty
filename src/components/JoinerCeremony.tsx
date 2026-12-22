@@ -51,6 +51,7 @@ import {
   getGateArrival,
   getAllContacts,
   readBeaconKeyRecord,
+  assertKeysUnchanged,
 } from '@/lib/identity/client-store';
 import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
@@ -375,6 +376,9 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       },
       write: async ({ on, save, expected }) => {
         if (save) await recordPendingVisibility(peer, on, expected);
+        // An untouched tap saves nothing, and that save's commit is what compares the device key epoch. So it asks the same question on its own: keys another tab replaced
+        // since this unlock end here as a stale tab (it starts again below), before anything is written or sent on either road.
+        else await assertKeysUnchanged();
       },
     });
     if (end.step !== 'done') {

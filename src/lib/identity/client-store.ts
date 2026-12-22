@@ -159,6 +159,17 @@ function assertLive(snap: SessionSnapshot | undefined): asserts snap is SessionS
   if (snap.revoked) throw new Error('Session locked — the session this write was sealed in has ended; nothing was written');
 }
 
+/**
+ * The epoch question a sealed commit asks, asked on its own and writing nothing: for a road that signs or sends before (or without) a sealed write. Locked or ended = refused
+ * as locked; the epoch row on disk is no longer the one this session unlocked under (another tab re-keyed) = KeyEpochMoved.
+ */
+export async function assertKeysUnchanged(): Promise<void> {
+  assertLive(_snapshot ?? undefined);
+  const snap = sealSnapshot();
+  const row = (await txGet<Record<string, unknown>>('settings', KEY_EPOCH_KEY)) ?? null;
+  if (!sameStoredRow(row as StoredRow, snap.epochRow)) throw new KeyEpochMoved();
+}
+
 /** The compare-set entry for a snapshot's epoch. It carries the snapshot, so a commit that is handed only its compare set can still refuse a revoked one. */
 export type EpochExpect = Expect & { readonly snap: SessionSnapshot };
 function epochExpectOf(snap: SessionSnapshot): EpochExpect {

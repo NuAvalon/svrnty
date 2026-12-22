@@ -380,14 +380,17 @@ test('P2 pin (carried epoch): guarded compares the epoch the write CARRIES, and 
   assert.deepEqual(touching, ['initSessionKey', 'lockSession', 'sealSnapshot'], 'the context\'s epoch row is read in ONE place (the snapshot) and set/cleared with the session key');
 });
 
-test('P3 pin (the epoch is never fresh from the database): the key_epoch row is read from the database in exactly three places, the strict read at unlock, the compare inside a write transaction, and the passphrase check, which keeps nothing of it', () => {
+test('P3 pin (the epoch is never fresh from the database): the key_epoch row is read from the database in exactly four places, the strict read at unlock, the compare inside a write transaction, the passphrase check and the keys-unchanged check, the last two keeping nothing of it', () => {
   const s = code(STORE);
-  assert.equal((s.match(/\btxGet\b[^;\n]*KEY_EPOCH_KEY/g) ?? []).length, 2, 'two standalone reads, in initSessionKey and checkPassphraseFor');
+  assert.equal((s.match(/\btxGet\b[^;\n]*KEY_EPOCH_KEY/g) ?? []).length, 3, 'three standalone reads, in initSessionKey, checkPassphraseFor and assertKeysUnchanged');
   assert.equal((s.match(/\.get\(KEY_EPOCH_KEY\)/g) ?? []).length, 1, 'one compare read, inside the write transaction (guarded)');
   const fns = functionsOf(s);
   assert.ok(/KEY_EPOCH_KEY/.test(fns.get('initSessionKey') ?? ''), 'the standalone read that is kept is in initSessionKey');
   assert.match(fns.get('checkPassphraseFor') ?? '', /try \{ parseKeyEpochRow\(await txGet<[^(]*>\('settings', KEY_EPOCH_KEY\)\); \} catch/, 'the check only asks whether the row is usable: what it read is assigned to nothing');
   assert.ok(/\.get\(KEY_EPOCH_KEY\)/.test(fns.get('guarded') ?? ''), 'the compare read is in guarded');
+  const unchanged = fns.get('assertKeysUnchanged') ?? '';
+  assert.match(unchanged, /if \(!sameStoredRow\(row as StoredRow, snap\.epochRow\)\) throw new KeyEpochMoved\(\);/, 'the keys-unchanged check only compares what it read with the snapshot');
+  assert.doesNotMatch(unchanged, /_keyEpochRow\s*=|_snapshot\s*=|\.epochRow\s*=/, 'and keeps nothing of it');
 });
 
 test('P4 pin (one snapshot per operation, and no seal with the raw session key): every seal goes through a snapshot; no function takes a second one; the sites take their snapshot FIRST', () => {
@@ -438,6 +441,7 @@ test('P7 pin (the opt-outs are a closed list): the exact set of { plain: true } 
     'txPut:settings@markDeliveryRestored',                // the delivery-restored flag
     'txPut:settings@saveGateMap',                         // the grow-gate arrivals counter
     'txPut:settings@setActiveFingerprint',                // the active-identity pointer
+    'txPut:settings@writeAskOnceNotNow',                  // the ask-once question's "Not now": one plain row holding the time of the last tap, about nobody
     'txPutIfAbsent:settings@initSessionKey',              // the device salt, written before any key exists and only if there is none (two tabs)
     'txUpdateSettingPair:ISSUED_GROW_CODES_KEY@updateIssuedCodeMap', // the issued grow codes and the notice counts beside them: two plaintext rows shared by every identity on the device, read and written in ONE transaction
   ], 'a { plain: true } write skips the epoch compare: a new one must be reviewed and added here on purpose');

@@ -19,8 +19,11 @@ export interface OwnerKeys {
 
 const bytes = (b64: string): Uint8Array => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
 
-/** Stores one identity under its own passphrase and leaves the session locked. */
-async function addOwner(o: OwnerKeys, passphrase: string): Promise<void> {
+/**
+ * Stores one identity under its own passphrase and leaves the session locked. Like a new identity made on this device, it gets the default "on"
+ * (browser-identity's mint writes it); `noDefault` leaves it out, as for an identity brought in from elsewhere, which never gets one written.
+ */
+async function addOwner(o: OwnerKeys, passphrase: string, noDefault = false): Promise<void> {
   await store.initSessionKey(passphrase);
   await store.storeIdentity(o.fingerprint, {
     identity: { fingerprint: o.fingerprint, display_name: o.name, public_key: o.publicKey },
@@ -31,6 +34,7 @@ async function addOwner(o: OwnerKeys, passphrase: string): Promise<void> {
     signing: { publicKey: bytes(o.pq.sigPublic), secretKey: bytes(o.pq.sigSecret) },
   });
   await store.storeKey(o.fingerprint, o.privateKey, o.keyPass);
+  if (!noDefault) await store.writeVisibilityDefaultIfAbsent(o.fingerprint, { v: 1, value: 'on' });
   store.lockSession();
 }
 

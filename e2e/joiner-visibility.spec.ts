@@ -194,7 +194,7 @@ test('J1 locked: the switch is off and unavailable; after the unlock it shows th
   await add(page).click();
   await expect(atYourGate(page, 'Cleo')).toBeVisible();
   expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
-  expect(await saved(page, cleo)).toBe('on');
+  expect(await saved(page, cleo)).toBe('none'); // untouched: no answer is written; the owner's default decides at Admit
   await expect.poll(() => sent.filter((s) => s.startsWith('POST ')).length).toBe(1);
 });
 
@@ -337,7 +337,7 @@ test('J10 the book is already open: the value is on the screen before the first 
   await expect(checkLine(page)).toHaveCount(0);
   await add(page).click();
   await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await saved(page, cleo)).toBe('on');
+  expect(await saved(page, cleo)).toBe('none'); // untouched: no answer is written; the owner's default decides at Admit
 });
 
 for (const during of ['contacts', 'choices'] as const) {
@@ -425,6 +425,15 @@ for (const setHere of [true, false]) {
     await expect.poll(() => [...allowed], { timeout: 15_000 }).toEqual([cleo.fingerprint]);
     expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('visible');
     await add(page).click();
+    if (!setHere) {
+      // Nobody tapped: what the screen showed is no longer what is stored, so nothing is written and the screen says so with what is stored now.
+      await expect(changedLine(page)).toBeVisible();
+      await expect(theSwitch(page)).toBeChecked();
+      expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('visible');
+      expect([...allowed]).toEqual([cleo.fingerprint]);
+      expect(sent.filter((s) => s.startsWith('DELETE '))).toEqual([]);
+      return;
+    }
     await expect(alreadyConnected(page)).toBeVisible();
     expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
     await expect.poll(() => [...allowed], { timeout: 15_000 }).toEqual([]);
@@ -434,6 +443,8 @@ for (const setHere of [true, false]) {
 
 test('J14 a save fails and "private" is stored from another tab before the next tap: that tap reads first, shows it, and writes nothing over it', async ({ page, context }) => {
   const { sent } = await waitingForTheTap(page);
+  await theSwitch(page).click();
+  await theSwitch(page).click(); // moved and back: the tap is the owner's answer, so it saves (an untouched tap saves nothing)
   await breakIt(page, { saves: true });
   await add(page).click();
   await expect(notSaved(page)).toBeVisible();
@@ -493,15 +504,15 @@ const changedCard = (page: Page) => page.getByText(/^This card could not be veri
 const arrival = (page: Page, name: string) => page.getByTestId('grow-gate-arrival').filter({ hasText: name });
 
 /** Ann's book is open, and these people wait at her Gate. `before` runs while nothing is on the screen yet. */
-async function annsGate(page: Page, waiting: Identity[], before: () => Promise<unknown> = async () => undefined) {
+async function annsGate(page: Page, waiting: Identity[], before: () => Promise<unknown> = async () => undefined, noDefault = false) {
   const tab = await openTab(page);
-  await page.evaluate(async ([o, p, people]) => {
+  await page.evaluate(async ([o, p, people, none]) => {
     const h = (window as unknown as W).__join;
-    await h.addOwner(o, p);
+    await h.addOwner(o, p, none);
     await h.openAs(o.fingerprint);
     await h.unlock(p);
     for (const who of people) await h.arrive(o.fingerprint, who);
-  }, [ann, PASS_A, waiting] as const);
+  }, [ann, PASS_A, waiting, noDefault] as const);
   await before();
   await page.evaluate((o) => (window as unknown as W).__join.openGate(o), ann.fingerprint);
   await expect(arrival(page, waiting[0].name)).toBeVisible();
@@ -521,6 +532,17 @@ test('G1 CONTROL: the sheet shows the value, and one tap admits that person with
   expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
   expect(await saved(page, cleo)).toBe('none');
   await expect(admit(page)).toHaveCount(0);
+});
+
+test('G1b CONTROL: no default was ever written: the sheet does not start at ON, nobody is admitted before a tap, and an untouched Admit admits them not as shown', async ({ page }) => {
+  await annsGate(page, [cleo], async () => undefined, true);
+  await arrival(page, 'Cleo').click();
+  await expect(theSwitch(page)).not.toBeChecked();
+  expect(await admitted(page)).toEqual([]);
+  // The untouched tap: v16 admits them, and not as shown (fail-closed: no default, no showing).
+  await admit(page).click();
+  await expect.poll(() => admitted(page)).toEqual([cleo.fingerprint]);
+  expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).not.toBe('visible');
 });
 
 test('G2 the first read fails, and "shown" is stored: the tap puts it on the sheet and admits nobody; the next tap does', async ({ page }) => {
@@ -708,16 +730,23 @@ test('G12 "private" is saved in another tab between the read and the write of on
   expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
 });
 
-test('J18 the same on the joiner\'s screen: nothing is sent or written over it, and the line says the choice changed', async ({ page }) => {
+test('J18 the same on the joiner\'s screen: an untouched tap writes nothing, so the saved "private" stands, and at the Admit they are not shown', async ({ page }) => {
   const { sent } = await waitingForTheTap(page);
   await save(page, cleo, false);
   await saveRightAfterNextRead(page, ann);
   await add(page).click();
-  await expect(changedLine(page)).toBeVisible();
-  await expect(theSwitch(page)).not.toBeChecked();
-  await expect(notSaved(page)).toHaveCount(0);
-  await nothingHappened(page, sent);
+  // Nobody tapped the switch: no answer is written from the screen, so nothing is compared, and they are added to the Gate.
+  await expect(atYourGate(page, 'Cleo')).toBeVisible();
+  await expect.poll(() => sent.filter((s) => s.startsWith('POST ')).length).toBe(1);
+  // (a) the "private" saved meanwhile is untouched.
   expect(await saved(page, cleo)).toBe('off');
+  // (c) the owner's Admit, untouched: the saved "private" decides, and they are not shown.
+  await page.evaluate((o) => (window as unknown as W).__join.openGate(o), ann.fingerprint);
+  await arrival(page, 'Cleo').click();
+  await expect(theSwitch(page)).not.toBeChecked();
+  await admit(page).click();
+  await expect.poll(() => admitted(page)).toEqual([cleo.fingerprint]);
+  expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
 });
 
 for (const shown of [false, true]) {

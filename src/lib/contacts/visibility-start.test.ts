@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { KeyEpochMoved } from '../identity/client-store';
 import { PendingVisibilityUnreadable, VisibilityChoiceChanged } from './pending-visibility';
 import {
@@ -311,4 +313,39 @@ test('R8 the option for a screen whose tap lets people see somebody is passed on
 test('R9 a tab whose keys are out of date is told by the code alone', () => {
   assert.equal(isStaleTab(new KeyEpochMoved()), true);
   for (const e of [new VisibilityChoiceChanged(), new Error('key-epoch-moved'), null, undefined, 'key-epoch-moved']) assert.equal(isStaleTab(e), false);
+});
+
+// ---- every tap that ends 'done' wrote exactly once ----
+// The joiner asks the device key check inside write() when nothing is saved (a step that saves nothing must fail as the save's commit would). So no road may end 'done'
+// without calling write: an early 'done' would skip the check and let the tap go on to its writes and its send under keys another tab replaced.
+
+test('R10 every road that ends "done" called write exactly once, as its last step: saved or not, touched or not, new person, contact, private contact, any default', async () => {
+  const starts: VisibilityStart[] = [
+    NEW, st(false, false), st(true, true), STORED_OFF, DAMAGED, PRIVATE_CONTACT,
+    { ...st(false, true), onlyOnCard: 'no-switch', held: 'no-choice' },
+    { visible: false, stored: false, expected: 'none', defaultState: 'off' },
+    { visible: false, stored: false, expected: 'none', defaultState: 'not-set' },
+    { visible: false, stored: false, expected: 'none', defaultState: 'unreadable' },
+  ];
+  const seen = { saved: 0, unsaved: 0 };
+  for (const start of starts) {
+    for (const was of [shownFrom(start), tapped(start), { ...shownFrom(start), touched: true }]) {
+      const t = tap({ reads: [start] });
+      const end = await settleVisibility(was, t.steps);
+      const writes = t.log.filter((l) => l.startsWith('write'));
+      if (end.step !== 'done') { assert.equal(writes.length, 0, `nothing written when the tap ends '${end.step}'`); continue; }
+      assert.equal(writes.length, 1, `exactly one write before 'done': ${JSON.stringify(start)} ${JSON.stringify(was)}`);
+      assert.ok(t.log[t.log.length - 1].startsWith('write'), 'the write is the last step before done');
+      seen[writes[0].includes('nothing to save') ? 'unsaved' : 'saved'] += 1;
+    }
+  }
+  assert.ok(seen.saved > 0 && seen.unsaved > 0, `CONTROL: the matrix reaches 'done' both with a save and with nothing to save (${JSON.stringify(seen)})`);
+});
+
+test('R11 (source) settleVisibility has ONE "done", and it comes straight after the write', () => {
+  const src = readFileSync(join(__dirname, 'visibility-start.ts'), 'utf8');
+  const start = src.indexOf('export async function settleVisibility(');
+  const body = src.slice(start, src.indexOf('\n}\n', start));
+  assert.equal((body.match(/step: 'done'/g) ?? []).length, 1, "one 'done' in settleVisibility");
+  assert.match(body, /await steps\.write\(next\);\s*return \{ step: 'done' \};/, "the 'done' follows the write");
 });
