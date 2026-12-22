@@ -95,7 +95,9 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
   };
   assert.match(wrapper('export async function addContact('), /^\{ return addContactChecked\(ownerFingerprint, contact, false\); \}$/);
   assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true, backAsKnown, blockTightened\); \}$/);
-  assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 3, 'its definition and the two wrappers, no other caller');
+  const within = store.slice(store.indexOf('export async function addContactWithin('), store.indexOf('\n}\n', store.indexOf('export async function addContactWithin(')));
+  assert.match(within, /await addContactChecked\(ownerFingerprint, contact, false, undefined, undefined, \(r\) => \{ newId = r\.id; return extra\(r\); \}\);/, 'the add with extra rows never keeps a stamp either');
+  assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 4, 'its definition and the three wrappers, no other caller');
 });
 
 test('the stamp-change refusal and the create refusal are still in the store, and the entry is the only user of the allow flag', () => {

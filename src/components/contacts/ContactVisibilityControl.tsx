@@ -1,0 +1,86 @@
+// src/components/contacts/ContactVisibilityControl.tsx
+// The visibility switch for somebody who already is a contact: it reads what is stored, saves on the tap, and then shows what is stored again.
+//   - It shows nothing until a read has resolved, and only ever the STORED value, never the tapped one.
+//   - When the stored value can't be read the switch is off and unchangeable, with no sentence about what is set: unknown is not "private".
+//   - "Couldn't save" appears only when nothing was saved.
+import { useEffect, useRef, useState } from 'react';
+import { emitContactChange, subscribeContactChanges } from '@/lib/contacts/contact-events';
+import type { Visibility } from '@/lib/contacts/contact-visibility';
+import { setContactVisibility, storedContactVisibility } from '@/lib/contacts/set-contact-visibility';
+import { VisibilitySwitch } from './VisibilitySwitch';
+
+export interface ContactVisibilityControlProps {
+  ownerFp: string;
+  contactFp: string;
+  /** The contact's name as the book holds it, blank included: the sentences have their own word for a blank name. */
+  name: string;
+}
+
+type State = { read: 'pending' | 'ready' | 'error'; on: boolean; saveError: boolean; saving: boolean };
+const PENDING: State = { read: 'pending', on: false, saveError: false, saving: false };
+const stateOf = (stored: Visibility, saveError: boolean): State => ({
+  read: stored === 'unreadable' ? 'error' : 'ready',
+  on: stored === 'visible',
+  saveError,
+  saving: false,
+});
+
+// The save accepts only this form of a contact's id. For any other form the switch could never save, so it isn't offered.
+const SAVABLE_ID = /^[0-9a-f]{64}$/;
+
+/** One mount belongs to one person (the key), so nothing read or tapped for the last person can be on the screen for the next one. */
+export function ContactVisibilityControl(props: ContactVisibilityControlProps) {
+  if (!SAVABLE_ID.test(props.contactFp)) return null;
+  return <OnePerson key={`${props.ownerFp}:${props.contactFp}`} {...props} />;
+}
+
+function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) {
+  const [vis, setVis] = useState<State>(PENDING);
+  // The newest read or save wins: an older answer that arrives late is dropped.
+  const turn = useRef(0);
+  const saving = useRef(false);
+
+  useEffect(() => {
+    const load = async () => {
+      const mine = ++turn.current;
+      const stored = await storedContactVisibility(ownerFp, contactFp);
+      if (turn.current === mine) setVis((v) => stateOf(stored, v.saveError));
+    };
+    void load();
+    // Changed somewhere else (another tab, an import): read again. A save that is running reads back by itself.
+    const stop = subscribeContactChanges(() => { if (!saving.current) void load(); });
+    return () => { turn.current++; stop(); };
+  }, [ownerFp, contactFp]);
+
+  const onToggle = async (next: boolean) => {
+    if (vis.read !== 'ready' || saving.current) return;
+    saving.current = true;
+    const mine = ++turn.current;
+    setVis((v) => ({ ...v, saving: true, saveError: false }));
+    let after: State;
+    let saved = false;
+    try {
+      after = stateOf(await setContactVisibility(ownerFp, contactFp, next), false);
+      saved = true;
+    } catch {
+      // Not saved, and only then does the screen say so. What is stored is read again, not assumed.
+      after = stateOf(await storedContactVisibility(ownerFp, contactFp), true);
+    }
+    if (turn.current === mine) setVis(after);
+    // The rest of the app holds its own copies of the book: tell it, before this control listens again.
+    if (saved) emitContactChange({ ids: [], reason: 'ui-edit' });
+    saving.current = false;
+  };
+
+  if (vis.read === 'pending') return null;
+  return (
+    <VisibilitySwitch
+      name={name}
+      checked={vis.read === 'ready' && vis.on}
+      disabled={vis.read === 'error' || vis.saving}
+      showOffState={vis.read === 'ready'}
+      saveError={vis.saveError}
+      onToggle={(next) => void onToggle(next)}
+    />
+  );
+}

@@ -2724,7 +2724,10 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
  *    It is in NO export, NO backup and NOT in the vault.
  *  - 'method-history', 'owner-card', 'local-methods': the owner's own contact data, not a stop. Never in a backup (the plaintext they replaced was in none), so a fresh
  *    device starts without them, as before.
+ *  - 'pending-visibility': TIGHTENING. The joiner's on/off choice for people not yet in the book; losing an 'off' means that arrival starts ON. Entries expire after 30 days.
+ *    It is in NO export, NO backup and NOT in the vault.
  */
+const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
   { name: 'held-affirms', recordId: HELD_AFFIRMS_RECORD_ID, settingKey: heldAffirmsSettingKey },
@@ -2743,6 +2746,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'method-history', recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey },
   { name: 'owner-card', recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey },
   { name: 'local-methods', recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey },
+  { name: 'pending-visibility', recordId: PENDING_VISIBILITY_RECORD_ID, settingKey: pendingVisibilitySettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -4243,7 +4247,25 @@ async function withBlockOfBackup(ownerFingerprint: string, here: ContactRecord, 
   return getContact(here.id, ownerFingerprint);
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void): Promise<ContactRecord> {
+/** Rows a caller writes in the SAME transaction as a contact write: each `expects` row must still be what the caller read, or nothing at all is written. */
+export type ContactWriteExtra = { expects: Expect[]; ops: TxOp[] };
+
+/**
+ * addContact, plus `extra` rows committed in the same transaction as the new contact and its manifest. `extra` runs once per attempt, after every gate on the record has
+ * passed, and is handed the record as it will be stored (its fingerprint is the key-bound one). `created` is false when a concurrent add of the same person won: that
+ * record is returned and `extra` was NOT written.
+ */
+export async function addContactWithin(
+  ownerFingerprint: string,
+  contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>,
+  extra: (record: ContactRecord) => Promise<ContactWriteExtra>,
+): Promise<{ record: ContactRecord; created: boolean }> {
+  let newId: string | null = null;
+  const record = await addContactChecked(ownerFingerprint, contact, false, undefined, undefined, (r) => { newId = r.id; return extra(r); });
+  return { record, created: record.id === newId };
+}
+
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -4343,10 +4365,11 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         stored = await buildStoredContact(record, snap);
       }
       const index = await freeIndexFor(ownerFingerprint, stored.row, record, new Set(gone.map((r) => String(r.id))));
+      const x = extra ? await extra(record) : { expects: [], ops: [] };
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects],
-        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects],
+        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops],
       );
     });
   } catch (e) {
@@ -4574,6 +4597,35 @@ export async function updateContactIf(
     return patch === null ? null : mergeContactUpdate(existing, patch);
   });
   return { applied: r.applied };
+}
+
+/**
+ * updateContactIf, plus `extra` rows committed in the same transaction as the contact write. `extra` runs once per attempt, just before the commit. When `decide` returns
+ * null nothing is written, `extra` included: the caller commits its own rows then.
+ */
+export async function updateContactIfWithin(
+  id: string,
+  decide: (existing: ContactRecord) => Partial<ContactRecord> | null,
+  extra: () => Promise<ContactWriteExtra>,
+): Promise<{ applied: boolean }> {
+  assertUnlockedForContactWrite('updateContactIfWithin');
+  const io: CasIO<ContactRecord> = {
+    ...contactCasIO,
+    // The contact's own compare set comes first: it carries the snapshot the row was sealed under, and that one judges the whole commit.
+    commit: async (expects, ops) => { const x = await extra(); return sealedCommit(await openDB(), [...expects, ...x.expects], [...ops, ...x.ops]); },
+  };
+  const r = await casUpdateWith(io, id, (existing) => {
+    const patch = decide(existing);
+    return patch === null ? null : mergeContactUpdate(existing, patch);
+  });
+  return { applied: r.applied };
+}
+
+/** Commit an extra on its own, judged by the session that is open now. False = a row changed meanwhile and nothing was written. */
+export async function commitExtra(build: () => Promise<ContactWriteExtra>): Promise<boolean> {
+  const snap = sealSnapshot(); // FIRST: what is read and sealed below may land only in this session
+  const x = await build();
+  return sealedCommit(await openDB(), [epochExpectOf(snap), ...x.expects], x.ops);
 }
 
 /**
@@ -6370,6 +6422,114 @@ export async function removeGateArrival(ownerFp: string, peerFp: string): Promis
   delete map[ownerFp][peerFp];
   if (Object.keys(map[ownerFp]).length === 0) delete map[ownerFp];
   await saveGateMap(map);
+}
+
+/**
+ * The rows that leave with an admitted arrival, for addContactWithin / updateContactIfWithin / commitExtra:
+ * the gate-map row without this arrival, and the pending-visibility record without this fingerprint's entry (expired entries
+ * dropped too). Each row is expected to be exactly what was read here. A pending record that will not open is left as it is
+ * (expected unchanged, not rewritten): admitting never needs it, and rewriting it would drop every other entry.
+ */
+export async function admitCleanupRows(ownerFp: string, peerFp: string, now: number = Date.now(), judge?: (pending: PendingVisibilityRecordRead) => void): Promise<ContactWriteExtra> {
+  const expects: Expect[] = [];
+  const ops: TxOp[] = [];
+  const gateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
+  expects.push({ store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: gateRow });
+  if (peerFp && typeof gateRow?.value === 'string') {
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(gateRow.value); } catch { parsed = null; }
+    const map = normalizeGateMap(parsed && typeof parsed === 'object' ? (parsed as GateArrivalMap) : {});
+    if (map[ownerFp]?.[peerFp]) {
+      delete map[ownerFp][peerFp];
+      if (Object.keys(map[ownerFp]).length === 0) delete map[ownerFp];
+      ops.push({ store: 'settings', value: { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) } });
+    }
+  }
+  const pending = await readPendingVisibilityRecord(ownerFp);
+  judge?.(pending); // the caller's comparison sees THE read whose row is pinned just below: one read, one pin
+  expects.push({ store: 'settings', key: pendingVisibilitySettingKey(ownerFp), expected: pending.row });
+  if (pending.state === 'ok') {
+    const kept = prunePendingVisibility(pending.map, now);
+    const changed = peerFp in kept || Object.keys(kept).length !== Object.keys(pending.map).length;
+    delete kept[peerFp];
+    if (changed) ops.push(await pendingVisibilityPutOp(ownerFp, kept, pending.lostAt));
+  }
+  return { expects, ops };
+}
+
+// ── The joiner's pending visibility choice, ONE sealed per-owner record ───────────────────────────────────────────────────────────
+// Same pattern as the delivery-receipt record: the `settings` store, encryptContactRecord under a reserved AAD id, so the blob cannot be
+// moved onto a contact row or another owner. ONE record per owner holding a map {peerFp: {v, at}}, NOT one row per peer: a row key naming
+// the peer would show who the joiner met to anyone reading device storage. Entries older than 30 days read as absent and are dropped by
+// the next write; a read never writes.
+// PENDING_VISIBILITY_RECORD_ID is declared above OWNER_SEALED_SETTINGS (the list is built at module load).
+export const PENDING_VISIBILITY_TTL_MS = 30 * 24 * 3600 * 1000;
+const PENDING_VIS_FP = /^[0-9a-f]{64}$/;
+export type PendingVisibilityEntry = { v: 'on' | 'off'; at: number };
+export type PendingVisibilityMap = Record<string, PendingVisibilityEntry>;
+export type PendingVisibilityRecordRead =
+  | { state: 'absent'; row: null }
+  | { state: 'ok'; row: StoredRow; map: PendingVisibilityMap; lostAt: number | null }
+  | { state: 'unreadable'; row: StoredRow };
+
+export function pendingVisibilitySettingKey(ownerFingerprint: string): string {
+  return `pending_visibility:${ownerFingerprint}`;
+}
+
+/** Strict: ANY malformed part makes the whole record unreadable (never a partial map). Null-prototype map: keys come from storage. */
+export function parsePendingVisibilityRecord(x: unknown): { map: PendingVisibilityMap; lostAt: number | null } | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const r = x as { v?: unknown; entries?: unknown; lost_at?: unknown };
+  if (r.lost_at !== undefined && (typeof r.lost_at !== 'number' || !Number.isFinite(r.lost_at))) return null;
+  if (r.v !== 1 || !r.entries || typeof r.entries !== 'object' || Array.isArray(r.entries)) return null;
+  const out: PendingVisibilityMap = Object.create(null);
+  for (const [fp, e] of Object.entries(r.entries as Record<string, unknown>)) {
+    if (!PENDING_VIS_FP.test(fp) || !e || typeof e !== 'object') return null;
+    const { v, at } = e as { v?: unknown; at?: unknown };
+    if ((v !== 'on' && v !== 'off') || typeof at !== 'number' || !Number.isFinite(at)) return null;
+    out[fp] = { v, at };
+  }
+  return { map: out, lostAt: (r.lost_at as number | undefined) ?? null };
+}
+
+/** Earlier choices were lost, and one of them could still have been live: until then "no entry" must not be taken for "no choice". A date in the future counts as now. */
+export function pendingChoicesLost(lostAt: number | null, now: number): boolean {
+  return lostAt !== null && now - Math.min(lostAt, now) <= PENDING_VISIBILITY_TTL_MS;
+}
+
+/** Entries not older than the TTL (a copy; the input is untouched). An entry dated in the future counts as now. */
+export function prunePendingVisibility(map: PendingVisibilityMap, now: number): PendingVisibilityMap {
+  const out: PendingVisibilityMap = Object.create(null);
+  for (const [fp, e] of Object.entries(map)) if (now - Math.min(e.at, now) <= PENDING_VISIBILITY_TTL_MS) out[fp] = e;
+  return out;
+}
+
+/** Read the record. Throws when locked (callers fail closed). A row that will not open or parse is 'unreadable', never 'absent'. */
+export async function readPendingVisibilityRecord(ownerFingerprint: string): Promise<PendingVisibilityRecordRead> {
+  const snap = sealSnapshot(); // throws when locked
+  const row = (await txGet<Record<string, unknown>>('settings', pendingVisibilitySettingKey(ownerFingerprint))) ?? null;
+  if (!row) return { state: 'absent', row: null };
+  try {
+    const sealed = row.value as { iv: string; ciphertext: string; enc_version?: number };
+    const parsed = parsePendingVisibilityRecord(await decryptContactRecord<unknown>(snap.key, PENDING_VISIBILITY_RECORD_ID, ownerFingerprint, sealed));
+    return parsed ? { state: 'ok', row, ...parsed } : { state: 'unreadable', row };
+  } catch {
+    return { state: 'unreadable', row };
+  }
+}
+
+/** The put op for the whole record (sealed). Throws when locked: never stored unencrypted. */
+export async function pendingVisibilityPutOp(ownerFingerprint: string, map: PendingVisibilityMap, lostAt: number | null): Promise<TxOp> {
+  const snap = sealSnapshot(); // throws when locked: never stored unencrypted
+  const entries: Record<string, PendingVisibilityEntry> = {};
+  for (const [fp, e] of Object.entries(map)) entries[fp] = { v: e.v, at: e.at };
+  const payload = await encryptContactRecord(snap.key, PENDING_VISIBILITY_RECORD_ID, ownerFingerprint, { v: 1, entries, ...(lostAt === null ? {} : { lost_at: lostAt }) });
+  return { store: 'settings', value: { key: pendingVisibilitySettingKey(ownerFingerprint), value: payload } };
+}
+
+/** Where a record that will not open is kept when a new one takes its place: its stored value, unchanged. One per owner; a later one replaces it. */
+export function pendingVisibilityDamagedKey(ownerFingerprint: string): string {
+  return `pending_visibility_damaged:${ownerFingerprint}`;
 }
 
 // ── #822 (a) S1b: the IndexedDB glue under the beacon ports (DARK; nothing calls createBeaconPorts yet) ───────────────────────────────────────────

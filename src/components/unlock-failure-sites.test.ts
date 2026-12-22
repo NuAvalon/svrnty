@@ -50,7 +50,7 @@ test('D3 joiner peer unlock: classifies, keeps its existing sentence, still lock
 });
 
 test('D4 NEG (joiner): a fault INSIDE addToGate after a good unlock shows the joiner\'s own failure line; addToGate never classifies and never shows the unlock-fault sentence', () => {
-  const body = between(code('src/components/JoinerCeremony.tsx'), 'const addToGate = useCallback', '[peer, ownerFp, code, adding]');
+  const body = between(code('src/components/JoinerCeremony.tsx'), 'const addToGate = useCallback', '[peer, ownerFp, code, adding');
   assert.ok(body.includes("joinerFailureMessage(err, 'addToGate')"), 'its own catch keeps its own line');
   assert.ok(!/classifyUnlockFailure|unlockFailureLineFor|UNLOCK_FAULT_COPY/.test(body), 'no classification inside addToGate');
 });

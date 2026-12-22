@@ -27,6 +27,7 @@ import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { MasterAddressBookList } from '@/components/contacts/MasterAddressBookList';
 import { BOOK_SORTS, sortBookContacts, type BookSort } from '@/components/contacts/sort-book';
 import { ContactActionCard } from '@/components/contacts/ContactActionCard';
+import { ContactVisibilityControl } from '@/components/contacts/ContactVisibilityControl';
 import { VivreCaution } from '@/components/VivreBurn';
 import { contactHasDistress } from '@/lib/trust/distress';
 import { InviteToSvrntyDialog } from '@/components/contacts/InviteToSvrntyDialog';
@@ -2085,6 +2086,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                       })}
                     </div>
                   ) : null}
+                  {svrn && fingerprint ? (
+                    <div data-testid="contact-visibility-block" style={{ marginTop: 10 }}>
+                      <ContactVisibilityControl ownerFp={fingerprint} contactFp={focused.fingerprint} name={focused.name} />
+                    </div>
+                  ) : null}
                   {svrn ? (
                     <div data-testid="contact-share-settings" style={{ marginTop: 10 }}>
                       {([
@@ -2106,7 +2112,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                           <input
                             type="checkbox"
                             checked={!!share[key]}
-                            disabled={key === 'open_visibility' && !edgeTrusted(focused)}
+                            disabled={key === 'open_visibility' && (!edgeTrusted(focused) || !!share.per_contact_private)}
                             onChange={(e) => {
                               void handleShareSettingsChange({ ...defaultShareSettings(), ...share, [key]: e.target.checked });
                             }}

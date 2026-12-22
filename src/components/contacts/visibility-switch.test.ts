@@ -1,0 +1,275 @@
+// The visibility switch: what a check of the source text can hold. The exact strings, which calls each screen may make and in which order, that the old
+// label is gone, and that the stored flag isn't read upside down. What the screens SHOW is tested by rendering them, not here.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { SWITCH_NAME_FALLBACK, VISIBILITY_SWITCH_COPY, visibilitySwitchFill } from './visibility-switch-copy';
+import { readVisibility } from '@/lib/contacts/contact-visibility';
+
+const SRC = join(__dirname, '..', '..');
+
+const read = (rel: string): string => readFileSync(join(SRC, rel), 'utf8');
+
+// ---- T5: the exact strings, byte for byte -----------------------------------------------
+
+test('T5: SWITCH_LABEL is byte-exact', () => {
+  assert.equal(VISIBILITY_SWITCH_COPY.SWITCH_LABEL, 'Show {name} as someone I know');
+});
+
+test('T5: SWITCH_HELP is byte-exact', () => {
+  assert.equal(
+    VISIBILITY_SWITCH_COPY.SWITCH_HELP,
+    'People you both know can see that you know each other, and {name} can introduce you. ' +
+      'Only if {name} allows it too. You still choose who to accept.',
+  );
+});
+
+test('T5: OFF_STATE is byte-exact', () => {
+  assert.equal(VISIBILITY_SWITCH_COPY.OFF_STATE, "Private: {name} can't show or introduce you.");
+});
+
+test('T5: GATE_LINE is byte-exact', () => {
+  assert.equal(VISIBILITY_SWITCH_COPY.GATE_LINE, 'Before you connect: you can keep {name} private.');
+});
+
+test('T5: SAVE_ERROR is byte-exact', () => {
+  assert.equal(VISIBILITY_SWITCH_COPY.SAVE_ERROR, "Couldn't save. Try again.");
+});
+
+test('T5: the strings live in ONE source file — the screens never restate them', () => {
+  for (const rel of ['components/contacts/ContactVisibilityControl.tsx', 'components/ContactManagement.tsx', 'components/GrowGatePanel.tsx', 'components/JoinerCeremony.tsx']) {
+    const body = read(rel);
+    for (const line of Object.values(VISIBILITY_SWITCH_COPY)) {
+      // A screen that restates a string verbatim (instead of filling it through the copy file) is a second source.
+      assert.ok(
+        !body.includes(`'${line}'`) && !body.includes(`"${line}"`),
+        `${rel} restates a switch string — the copy file is the one source`,
+      );
+    }
+  }
+});
+
+// ---- T4: no identifiers — the fill never falls back to a fingerprint, id or email --------
+
+test('T4: the fill fallback is never a fingerprint, hex id or email', () => {
+  for (const template of Object.values(VISIBILITY_SWITCH_COPY)) {
+    for (const blank of ['', '   ']) {
+      const filled = visibilitySwitchFill(template, blank);
+      // A blank name becomes a word, never a hex string, an id or an email shape.
+      assert.ok(!/[0-9a-f]{16,}/i.test(filled), 'the fallback reads as a hex id');
+      assert.ok(!filled.includes('@'), 'the fallback reads as an email');
+      assert.ok(!filled.includes('{name}'), 'an unfilled template leaks through');
+      const count = (text: string, part: string) => text.split(part).length - 1;
+      assert.equal(count(filled, SWITCH_NAME_FALLBACK), count(template, SWITCH_NAME_FALLBACK) + count(template, '{name}'));
+    }
+    const bounded = visibilitySwitchFill(template, 'x'.repeat(500));
+    // {name} can appear twice in a template; each insertion is at most 80 characters and its two quotes.
+    assert.ok(bounded.length - template.length <= 2 * 82, 'the fill is unbounded');
+  }
+});
+
+test('T4: the fill strips control characters and bounds length', () => {
+  const nastyName = ('a\u0007b' + 'c'.repeat(200)).repeat(2);
+  const filled = visibilitySwitchFill(VISIBILITY_SWITCH_COPY.SWITCH_LABEL, nastyName);
+  // eslint-disable-next-line no-control-regex
+  assert.ok(!/[\u0000-\u001f\u007f]/.test(filled), 'control characters survive the fill');
+  assert.ok(filled.length <= VISIBILITY_SWITCH_COPY.SWITCH_LABEL.length + 82, 'the fill is unbounded');
+});
+
+// ---- T13: the old label is gone, and the migration mapping is not inverted ---------------
+
+const sourcesUnder = (dir: string): string[] => {
+  const out: string[] = [];
+  for (const ent of readdirSync(join(SRC, dir), { withFileTypes: true })) {
+    const rel = `${dir}/${ent.name}`;
+    if (ent.isDirectory()) out.push(...sourcesUnder(rel));
+    else if (/\.(ts|tsx)$/.test(ent.name) && !/\.test\.tsx?$/.test(ent.name)) out.push(rel);
+  }
+  return out;
+};
+
+// The one file that still holds the old label is a dialog nothing draws. Both halves are checked: if somebody draws it again, there would be two controls for one setting.
+const UNUSED_DIALOG = 'components/contacts/ContactDetailDialog.tsx';
+
+test('T13: no screen carries the old label "Keep this contact out of your network"', () => {
+  for (const rel of sourcesUnder('components')) {
+    if (rel !== UNUSED_DIALOG) assert.ok(!read(rel).includes('Keep this contact out of your network'), `${rel} still carries the old toggle label`);
+  }
+});
+
+test('T13: nothing draws the old contact dialog', () => {
+  const files = [...sourcesUnder('components'), ...sourcesUnder('lib'), ...sourcesUnder('../app')];
+  assert.ok(files.length > 300, `only ${files.length} files were searched`);
+  const using = (name: string) => files.filter((rel) => !rel.endsWith(`/${name}.tsx`) && new RegExp(`/${name}['"]|<${name}\\b`).test(read(rel)));
+  assert.ok(using('ContactVisibilityControl').length > 0, 'this search cannot find a component that IS used');
+  assert.deepEqual(using('ContactDetailDialog'), []);
+});
+
+test('T13 migration: a contact already "kept out" renders OFF; never-toggled renders ON', () => {
+  // The mapping at the storage layer: per_contact_private inverted IS the switch. An inverted mapping must fail.
+  assert.equal(readVisibility({ share_settings: { per_contact_private: true } }), 'hidden');
+  assert.equal(readVisibility({ share_settings: { per_contact_private: false } }), 'visible');
+  assert.equal(readVisibility({ share_settings: {} }), 'visible');
+  assert.equal(readVisibility(undefined), 'visible');
+  assert.equal(readVisibility(null), 'visible');
+});
+
+// ---- T8: the boundary --------------------------------------------------------------------
+
+test('T8: the switch and its words import nothing from grow-gate / trust modules and never name AdmitOptions', () => {
+  for (const rel of [
+    'components/contacts/VisibilitySwitch.tsx',
+    'components/contacts/visibility-switch-copy.ts',
+  ]) {
+    // Comments may NAME the forbidden module (the rule text lives in the header); imports may not.
+    const body = read(rel)
+      .replace(/\/\*\*[\s\S]*?\*\//g, ' ')
+      .replace(/\/\/[^\n]*/g, ' ');
+    assert.ok(!body.includes('grow-gate'), `${rel} reaches for grow-gate`);
+    assert.ok(!body.includes('AdmitOptions'), `${rel} names AdmitOptions`);
+    assert.ok(!body.includes("@/lib/trust/"), `${rel} imports a trust module`);
+  }
+});
+
+const SCREENS = {
+  'components/contacts/ContactVisibilityControl.tsx': ['setContactVisibility(', 'storedContactVisibility('],
+  'components/GrowGatePanel.tsx': ['visibilityStart(', 'settleVisibility(', 'admitWithVisibility('],
+  'components/JoinerCeremony.tsx': ['visibilityStart(', 'settleVisibility(', 'recordPendingVisibility('],
+};
+
+test('T8: each screen makes its own calls, and none writes the switch directly', () => {
+  for (const [rel, calls] of Object.entries(SCREENS)) {
+    const body = read(rel);
+    for (const call of calls) assert.ok(body.includes(call), `${rel} never calls ${call}`);
+    // A direct write would skip the lock and leave somebody on the server's allowed list.
+    assert.ok(!body.includes('.setVisible('), `${rel} writes the switch directly`);
+    // getVisible answers "hidden" for a contact it couldn't read: right for a gate, false on a screen.
+    assert.ok(!body.includes('contactVisibilityFor('), `${rel} shows an answer that can't tell hidden from unreadable`);
+    assert.ok(!body.includes('AdmitOptions'), `${rel} names AdmitOptions`);
+  }
+});
+
+test('T8/T9: screen 2 never sequences Admit and setVisible — the one call is admitWithVisibility', () => {
+  const body = read('components/GrowGatePanel.tsx');
+  assert.ok(body.includes('admitWithVisibility('), 'screen 2 does not call admitWithVisibility');
+  assert.ok(!body.includes('admitGateArrival('), 'screen 2 still calls Admit directly');
+  assert.ok(body.includes("if (!focus || busy !== 'no' || !visAnswered) return;"), 'Admit can run before the switch is on the screen');
+  assert.ok(body.includes("disabled={busy !== 'no' || !visAnswered}"), 'the Admit button works before the switch is on the screen');
+});
+
+test('screen 2: the decision names the value that is admitted, and a tab that has to start again locks first and stays busy', () => {
+  const whole = read('components/GrowGatePanel.tsx');
+  const from = whole.indexOf('const onAdmit = async');
+  assert.ok(from !== -1, 'the Admit function moved: look at this test again');
+  const body = whole.slice(from, whole.indexOf('const onDismiss = async', from));
+  const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
+  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected }) =>'), at('return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected);')];
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  assert.ok(!body.includes('vis.on'), 'the value on the screen is admitted instead of the one the decision named');
+  // Lock first; then busy again, because the lock itself frees the sheet; then the reload.
+  const leaving = [at('lockSession();'), at("setBusy('writing'); // after the lock"), at('window.location.reload();')];
+  assert.deepEqual(leaving, [...leaving].sort((a, b) => a - b));
+});
+
+test('screen 2: the sentence under the switch is the one for this sheet, between the switch and the button', () => {
+  const body = read('components/GrowGatePanel.tsx');
+  assert.ok(body.includes('{LINES[checkSwitch]}</p>}'));
+  const at = (s: string) => { const i = body.indexOf(s); assert.ok(i > 0, `missing: ${s}`); return i; };
+  assert.ok(at('<VisibilitySwitch') < at('{checkSwitch && ') && at('{checkSwitch && ') < at('data-testid="grow-gate-admit-confirm"'), 'the line says "the switch above"');
+  for (const wrong of [/SWITCH_COPY\.UNLOCKED_CHECK\b/, /SWITCH_COPY\.CHOICE_CHANGED\b/]) assert.doesNotMatch(body, wrong, `it names the other screen's button: ${wrong}`);
+});
+
+test('screen 3: unlock, then save the choice, then everything else', () => {
+  const whole = read('components/JoinerCeremony.tsx');
+  const from = whole.indexOf('const addToGate = useCallback');
+  assert.ok(from !== -1, 'the Confirm function moved: look at this test again');
+  const body = whole.slice(from);
+  const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
+  const order = [at('if (!isSessionUnlocked())'), at('await settleVisibility(vis, {'), at('(await getActiveFingerprint()) === ownerFp'), at('if (save) await recordPendingVisibility(peer, on, expected);'), at("if (end.step !== 'done') {"), at('await getContactByFingerprint('), at('enqueueGateArrival(')];
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  const leaving = [at('lockSession();'), at('onStartOver();')];
+  assert.ok(leaving[0] < leaving[1], 'it starts over with the old key still open');
+});
+
+test('screen 3: until a read has answered, the switch is off and unchangeable, with no sentence about what is set', () => {
+  const body = read('components/JoinerCeremony.tsx');
+  assert.ok(body.includes('useState<ShownVisibility>(VISIBILITY_UNKNOWN)'));
+  assert.ok(body.includes('checked={vis.known && vis.on}'));
+  assert.ok(body.includes('disabled={!canMove(vis) || adding}'));
+  assert.ok(!body.includes('showOffState'));
+});
+
+test('screen 3: every end but "done" returns before anybody is added, and a tap counts as the owner\'s choice', () => {
+  const body = read('components/JoinerCeremony.tsx');
+  assert.match(body, /if \(end\.step === 'show'\) \{[^}]*setVis\(shownFrom\(end\.start\)\);\s*setCheckSwitch\(end\.line\);\s*setAdding\(false\);\s*return;\s*\}\s*if \(isStaleTab\(end\.error\)\) return startAgain\(\);/);
+  assert.match(body, /setVisSaveError\(own === null\);\s*setAdding\(false\);\s*return;\s*\}\s*try \{/);
+  assert.ok(body.includes('setVis((v) => ({ ...v, on: next, touched: true }));'));
+  assert.ok(body.includes('setVis((v) => (v.known ? v : '), 'a late first read can undo a tap');
+  const at = (s: string) => { const i = body.indexOf(s); assert.ok(i > 0, `missing: ${s}`); return i; };
+  assert.ok(at('<VisibilitySwitch') < at('{checkSwitch && ') && at('{checkSwitch && ') < at('data-testid="join-add-to-gate"'), 'the line says "the switch above"');
+  assert.ok(body.includes('<OneJoin key={JSON.stringify([round, code, keyFragment])} '), 'a changed link can keep the person before it on the screen');
+});
+
+test('screen 3: the sentence under the switch is the one the decision named', () => {
+  const body = read('components/JoinerCeremony.tsx');
+  assert.ok(body.includes('{VISIBILITY_SWITCH_COPY[checkSwitch]}</p>}'));
+  assert.equal((body.match(/setCheckSwitch\(/g) ?? []).length, 3); // cleared by a lock, cleared by a tap, set by the decision
+});
+
+test('screen 1: the live contact card holds the switch, for the open owner and the contact on the card, with the name as it is', () => {
+  const body = read('components/ContactManagement.tsx');
+  assert.ok(body.includes('<ContactVisibilityControl ownerFp={fingerprint} contactFp={focused.fingerprint} name={focused.name} />'));
+});
+
+test('screen 1: the switch is a block of its own, above the share boxes', () => {
+  const body = read('components/ContactManagement.tsx');
+  const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); assert.equal(body.indexOf(text, i + 1), -1, `twice: ${text}`); return i; };
+  const block = at('data-testid="contact-visibility-block"');
+  const control = at('<ContactVisibilityControl ');
+  const boxes = at('data-testid="contact-share-settings"');
+  assert.ok(block < control && control < boxes);
+  assert.ok(body.slice(control, boxes).includes('</div>'), 'the block is closed before the boxes begin');
+});
+
+test('screen 1: "Open visibility" cannot be changed while the contact is private (it does nothing then), and its stored tick stays visible', () => {
+  const body = read('components/ContactManagement.tsx');
+  assert.ok(body.includes("disabled={key === 'open_visibility' && (!edgeTrusted(focused) || !!share.per_contact_private)}"));
+  assert.ok(body.includes('checked={!!share[key]}'));
+});
+
+test('screen 1: one mount belongs to one person', () => {
+  assert.ok(read('components/contacts/ContactVisibilityControl.tsx').includes('<OnePerson key={`${props.ownerFp}:${props.contactFp}`} {...props} />'));
+});
+
+test('screen 1: the tapped value goes into the save and nowhere else, and a late answer is dropped', () => {
+  const whole = read('components/contacts/ContactVisibilityControl.tsx');
+  const from = whole.indexOf('const onToggle');
+  assert.ok(from !== -1, 'the toggle moved: look at this test again');
+  const body = whole.slice(from, whole.indexOf('\n  };\n', from));
+  assert.equal((body.match(/\bnext\b/g) ?? []).length, 2); // the parameter, and the one call that saves it
+  assert.ok(body.includes('setContactVisibility(ownerFp, contactFp, next)'));
+  assert.ok(body.includes('if (turn.current === mine) setVis(after);'));
+});
+
+test('screen 1: the "Private" sentence needs a successful read', () => {
+  assert.match(read('components/contacts/ContactVisibilityControl.tsx'), /showOffState=\{vis\.read === 'ready'\}/);
+});
+
+test('screens 2 and 3: a private contact cannot be moved there, and the sentence about the value stands between the switch and the button', () => {
+  for (const [rel, button] of [['components/GrowGatePanel.tsx', 'data-testid="grow-gate-admit-confirm"'], ['components/JoinerCeremony.tsx', 'data-testid="join-add-to-gate"']]) {
+    const body = read(rel);
+    const at = (s: string) => { const i = body.indexOf(s); assert.ok(i > 0, `${rel}, missing: ${s}`); return i; };
+    assert.ok(body.includes('disabled={!canMove(vis) || '), `${rel} lets it move`);
+    assert.ok(at('<VisibilitySwitch') < at('{VISIBILITY_SWITCH_COPY[standing]}') && at('{VISIBILITY_SWITCH_COPY[standing]}') < at(button), rel);
+  }
+});
+
+test('screens 2 and 3: a stop shows its own sentence or "couldn\'t save", never both, and only a failed read takes the value off the screen', () => {
+  for (const rel of ['components/GrowGatePanel.tsx', 'components/JoinerCeremony.tsx']) {
+    const body = read(rel);
+    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
+    assert.equal((body.match(/setVisSaveError\(true\)/g) ?? []).length, 0, rel);
+  }
+});
