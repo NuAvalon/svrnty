@@ -92,7 +92,7 @@ test('assertPlaintextBackupIdentityBinds refuses a forged fingerprint before any
   );
 });
 
-test('importAll binds identity, persists via addContact, reports skips, never raw-puts contacts', () => {
+test('importAll binds identity, persists via addContactFromFile (the checked add, starting the person pending), reports skips, never raw-puts contacts', () => {
   const src = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
   const importFn = src.slice(
     src.indexOf('export async function assertPlaintextBackupIdentityBinds'),
@@ -101,7 +101,7 @@ test('importAll binds identity, persists via addContact, reports skips, never ra
   assert.match(importFn, /fingerprintMatchesKey/);
   assert.match(importFn, /assertPlaintextBackupIdentityBinds/);
   assert.match(importFn, /importPlaintextContacts/);
-  assert.match(importFn, /addContact\(/);
+  assert.match(importFn, /addContactFromFile\(/);
   assert.match(importFn, /contactFromPlaintextBackup/);
   assert.match(importFn, /kept/);
   assert.match(importFn, /skipped/);
