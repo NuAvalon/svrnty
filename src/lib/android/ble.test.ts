@@ -12,6 +12,7 @@ const nativeBle = vi.hoisted(() => ({
   stopHosting: vi.fn(async () => {}),
   getHostingStatus: vi.fn(),
   drainInbox: vi.fn(),
+  getAdapterState: vi.fn(),
   addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
 }));
 
@@ -88,5 +89,35 @@ describe('BLE hosting native contract', () => {
     const listener = vi.fn();
     await onHostingStoppedFromNotification(listener);
     expect(nativeBle.addListener).toHaveBeenCalledWith('stopFromNotification', listener);
+  });
+});
+
+describe('BLE adapter auto-detection', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns the native adapter state with all false defaults for missing fields', async () => {
+    nativeBle.getAdapterState.mockResolvedValueOnce({ supported: true, enabled: true });
+    const { getBleAdapterState } = await import('./ble');
+    await expect(getBleAdapterState()).resolves.toEqual({
+      supported: true,
+      enabled: true,
+      advertisingSupported: false,
+      hosting: false,
+      serviceRunning: false,
+    });
+  });
+
+  it('fails closed to BLE unavailable when the native query rejects', async () => {
+    nativeBle.getAdapterState.mockRejectedValueOnce(new Error('adapter unavailable'));
+    const { getBleAdapterState } = await import('./ble');
+    await expect(getBleAdapterState()).resolves.toEqual({
+      supported: false,
+      enabled: false,
+      advertisingSupported: false,
+      hosting: false,
+      serviceRunning: false,
+    });
   });
 });

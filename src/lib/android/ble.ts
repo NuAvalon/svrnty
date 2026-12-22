@@ -18,6 +18,14 @@ const CHAR_INBOX_UUID = '5a7a0003-4f66-4e61-8f4d-8b7f3a1c2e55';
 export type BleAliasScheduleEntry = { startAtMs: number; aliasB64: string };
 export const BLE_ALIAS_WINDOW_DURATION_MS = 300_000;
 
+export type BleAdapterState = {
+  supported: boolean;
+  enabled: boolean;
+  advertisingSupported: boolean;
+  hosting: boolean;
+  serviceRunning: boolean;
+};
+
 export type BleHostingStatus = {
   hosting: boolean;
   advertising: boolean;
@@ -36,6 +44,7 @@ interface SvrntyBlePlugin {
   stopHosting(): Promise<void>;
   getHostingStatus(): Promise<BleHostingStatus>;
   drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string }>;
+  getAdapterState(): Promise<BleAdapterState>;
   addListener(eventName: 'stopFromNotification', listenerFunc: (event: { atMs: number }) => void): Promise<PluginListenerHandle>;
 }
 
@@ -47,6 +56,24 @@ export function bleAvailable(): boolean {
 
 export function hasNativeBle(): boolean {
   return bleAvailable();
+}
+
+export const BLE_ADAPTER_UNAVAILABLE: BleAdapterState = {
+  supported: false,
+  enabled: false,
+  advertisingSupported: false,
+  hosting: false,
+  serviceRunning: false,
+};
+
+export async function getBleAdapterState(): Promise<BleAdapterState> {
+  if (!bleAvailable()) return { ...BLE_ADAPTER_UNAVAILABLE };
+  try {
+    const state = await native.getAdapterState();
+    return { ...BLE_ADAPTER_UNAVAILABLE, ...state };
+  } catch {
+    return { ...BLE_ADAPTER_UNAVAILABLE };
+  }
 }
 
 export function bytesToB64(bytes: Uint8Array): string {

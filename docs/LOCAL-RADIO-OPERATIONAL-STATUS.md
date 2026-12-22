@@ -7,8 +7,8 @@ This document is the claim-honesty map for the Android local-radio experiment. I
 
 ## Summary
 
-- Nearby Bluetooth scanning and the `Nearby · BLE` badge are operational in the main Contacts UI on native Android.
-- Local-radio hosting, LW2 messaging, signed-card BLE exchange, transport routing, epoch profiles, and alias rotation are operational only in the `/local` experimental harness.
+- Nearby Bluetooth scanning, Bluetooth adapter auto-detection, the `Nearby · BLE` badge, and experimental SC01 signed-card exchange are operational in the main Contacts UI on native Android.
+- Local-radio hosting, LW2 messaging, transport routing, epoch profiles, and alias rotation are operational only in the `/local` experimental harness.
 - Main-app messaging does not consume local-radio transport preferences yet.
 - The pairwise contact alias derivation is an explicit proof-of-concept stand-in. It is not production key agreement and has not been fleet-reviewed as an anonymity design.
 - Relay acceptance is not recipient delivery and is not a read confirmation.
@@ -24,6 +24,7 @@ This document is the claim-honesty map for the Android local-radio experiment. I
 | Settings → Transport mode `auto` / `mesh-only` | **Operational in `/local` experimental harness only** | `/local` syncs the checkbox and `routeMessageSend` enforces fail-closed mesh-only routing. Main-app messaging does not consume this preference. |
 | Settings → LoRa epoch profile `ble` / `lora` / `loraSparse` | **Operational in `/local` experimental harness only** | The preference maps to the experimental LW2 transport profile used when the harness creates `Lw2Session`: 1 h, 24 h, or 168 h. Main-app messaging does not consume it. |
 | Contacts → `Scan nearby` bar | **Operational in main app** | Visible on native Android when local radio is enabled and posture is `contacts`, including when the visible book is empty. Scanning is manual, not continuous. |
+| Bluetooth adapter auto-detection | **Operational in main app** | The native adapter state query reports supported/enabled/advertising capability plus active hosting/service state. Settings and Contacts render one honest compact pill: `Hosting Active`, `BLE Ready`, `Bluetooth Off`, or `BLE Unavailable`. |
 | Contacts → `Nearby · BLE` badge | **Operational in main app** | A recognized non-blocked contact receives the badge. The badge expires after 60 seconds without a fresh recognition. |
 | Contacts → Block | **Operational in main app** | Blocked contacts are excluded from mesh recognition and badge projection. Blocking purges nearby-presence state and closes stale contact-card state. |
 | Contacts → Unblock | **Operational in main app** | Unblock no longer leaves a stale pre-block card open; nearby presence is not resurrected until a fresh scan recognizes the contact. |
@@ -39,7 +40,7 @@ This document is the claim-honesty map for the Android local-radio experiment. I
 | Contacts → Invite phonebook picker | **Operational native bridge, partial flow** | The native Android contact-picker activity launches and returns name/phones/emails for invite targeting only. It does not mint or bind a SVRNTY contact. |
 | Contacts → Invite URL creation | **Operational relay-client flow, with lifecycle guards** | The dialog prepares once per open transition, close cancels stale results, reopen starts fresh, and failure exposes explicit Retry. On Android the client uses the configured explicit deployment origin rather than the static `https://localhost` shell, crossing through the narrowly scoped native relay POST bridge rather than weakening WebView CSP. |
 | Invite acceptance → bind joiner to existing contact row | **Preference/product scaffolding — not wired** | The bind is fleet-owned pending joiner/invite-correlation wire work. The UI honestly says it is not on the glass yet. |
-| `/local` signed-card SC01 BLE exchange | **Operational in `/local` experimental harness only** | Real signed identity cards can be chunked, pulled, verified, and saved in the harness. This is not yet integrated into the main Contacts add/invite UI. |
+| Contacts → signed-card SC01 BLE exchange | **Operational in main Contacts UI (experimental BLE carrier)** | Real signed identity cards can be chunked, hosted, pulled, verified fail-closed, previewed, and saved from the experimental BLE exchange dialog. Tamper alarms never render a save action. This is still an experimental BLE carrier around fleet-owned cards, not a production contact-add or invite flow. |
 | Continuous main-app presence advertising | **Not implemented** | Main-app settings do not launch a background host or foreground service. Force-stopping the app stops advertising; relaunch does not automatically resume it. |
 | Continuous main-app nearby scanning | **Not implemented** | Main Contacts scanning is manual. No background scanner exists. |
 
@@ -105,14 +106,20 @@ The fixed debug APK with SHA-256 `c78d89232e369d7dd084deacf132ecd938c5f6790cce90
 - at `16:33:36.888Z`, hosting/advertising/service were all false, `exhausted` was true, and `scheduledRemaining` was `0`;
 - Bluetooth controller history showed the first advertising set stop after 997 ten-ms units and the second after exactly 1000 ten-ms units; `dumpsys activity services` then showed no running `SvrntyBleForegroundService`.
 
+### Deep Doze unplugged verification — 2026-12-22
+
+A separate 60-minute hardware run on Phone 1 covered `2026-12-22T17:42:25Z` through `2026-12-22T18:41:20Z` while the device was truly unplugged. Battery remained `98% → 98%` (0% battery drain over the measured hour), Device Idle reported `mState=IDLE` with `mLightState=OVERRIDE`, and logcat contained zero freezes of the main app process.
+
+All twelve scheduled rotations fired during the run, followed by schedule-exhaustion cleanup at `2026-12-22T18:41:20.228Z`. The run exposed approximately seven seconds per window of `ScheduledExecutorService` `nanoTime` suspend drift while the phone was asleep; because every advertisement also carried a hardware `AdvertisingSet` timeout, the Bluetooth controller still cut each alias off at the exact wall-clock window boundary. This confirms both the expected Android deep-Doze scheduler behavior and the hardware cutoff mitigation: stale aliases did not remain on air even when process-time wakeups drifted.
+
 The Android relay POST path is intentionally separate from the WebView network surface. `SvrntyRelayHttp` accepts only JSON POSTs for exact `/api/relay` (`invite`) or `/api/relay/envelope` (`envelope`) on the default `https://svrnty.is` origin or an explicitly configured valid non-localhost HTTPS relay origin. It rejects loopback, userinfo, query strings, fragments, all other paths, redirects, non-JSON responses, and responses over 16,384 bytes. It uses platform `HttpsURLConnection` TLS validation and runs network I/O off the UI thread. This is not global `CapacitorHttp` patching and does not loosen `connect-src 'self'` inside the WebView.
 
 ## Remaining work before any production merge
 
 1. Fleet cryptographic review and replacement of the pairwise presence-root stand-in with the production contact-ring/pseudonym seam.
 2. Production messaging transport wiring: main-app messages must explicitly consume a reviewed transport abstraction rather than only the `/local` router harness.
-3. Long-duration power verification: at least one 1h+ unplugged battery/Doze run, plus force-stop/restart and any future background-scanning lifecycle review.
+3. Additional power/lifecycle verification beyond the completed 60-minute unplugged Deep Doze run: longer multi-hour battery measurement, force-stop/restart, and any future background-scanning lifecycle review.
 4. Physical lockscreen verification of the notification Stop action on a secure-keyguard device. The callback path is verified; the physical/system-delivered tap is not.
-5. Integration of SC01 signed-card BLE exchange into the main Contacts UI after fleet review.
+5. Fleet review of the now-wired main Contacts SC01 signed-card BLE exchange before any production merge or broader rollout.
 6. Fleet-owned invite acceptance correlation so joining from an invite can bind to the inviter's existing classical contact row.
 7. Deployment-environment decision for the relay base URL on Android, including self-hosted deployments.

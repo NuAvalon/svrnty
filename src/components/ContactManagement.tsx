@@ -30,6 +30,9 @@ import { ContactActionCard } from '@/components/contacts/ContactActionCard';
 import { VivreCaution } from '@/components/VivreBurn';
 import { contactHasDistress } from '@/lib/trust/distress';
 import { InviteToSvrntyDialog } from '@/components/contacts/InviteToSvrntyDialog';
+import { BleCardExchangeDialog } from '@/components/contacts/BleCardExchangeDialog';
+import { BleAdapterStatusPill } from '@/components/ble/BleAdapterStatusPill';
+import { buildContactRecordFromVerifiedBleCard, type BleCardVerifyResult } from '@/lib/android/ble-signed-card-exchange';
 import { runSignedInvitePrepare } from '@/components/contacts/invite-prepare';
 import { ContactDeliveryDialog } from '@/components/settings/ContactDeliveryDialog';
 import { contactDeliveryPatch, type ContactDeliveryChoice } from '@/components/settings/delivery-actions';
@@ -279,6 +282,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [editGroupTagName, setEditGroupTagName] = useState('');
   const [groupFilterTag, setGroupFilterTag] = useState<string | null>(null);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [bleCardExchangeOpen, setBleCardExchangeOpen] = useState(false);
   const [inviteUrl, setInviteUrl] = useState<string | null>(null);
   const [inviteLoading, setInviteLoading] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
@@ -484,6 +488,45 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setBleScanning(false);
     }
   }, [radioPrefs.enabled, radioPrefs.posture, bleScanning, contacts]);
+
+  const isBlockedBleFingerprint = useCallback((candidateFingerprint: string) => {
+    const candidate = normalizeLocalRadioFingerprint(candidateFingerprint);
+    return contacts.some((contact) =>
+      contact.fingerprint
+      && normalizeLocalRadioFingerprint(contact.fingerprint) === candidate
+      && isContactBlocked(contact)
+    );
+  }, [contacts]);
+
+  const saveVerifiedBleCard = useCallback(async (result: BleCardVerifyResult) => {
+    if (!fingerprint) throw new Error('Unlock or select an identity before saving a verified BLE card.');
+    const record = buildContactRecordFromVerifiedBleCard(result);
+    const existing = await getContactByFingerprint(fingerprint, record.fingerprint || '');
+    if (existing) {
+      const patch: Partial<ContactRecord> = {};
+      if (record.name) patch.name = record.name;
+      if (record.email) patch.email = record.email;
+      if (record.public_key) patch.public_key = record.public_key;
+      if (record.pq_kem_public_key) patch.pq_kem_public_key = record.pq_kem_public_key;
+      if (record.pq_sig_public_key) patch.pq_sig_public_key = record.pq_sig_public_key;
+      if (record.device_mailbox) patch.device_mailbox = record.device_mailbox;
+      if (
+        existing.next_authority_commitment
+        && record.next_authority_commitment
+        && existing.next_authority_commitment !== record.next_authority_commitment
+      ) {
+        throw new Error('Authority commitment conflict — verified card was not saved.');
+      }
+      if (!existing.next_authority_commitment && record.next_authority_commitment) {
+        patch.next_authority_commitment = record.next_authority_commitment;
+      }
+      await updateContact(existing.id, patch);
+    } else {
+      await addContact(fingerprint, record);
+    }
+    await loadContacts();
+    onContactsChange?.();
+  }, [fingerprint, loadContacts, onContactsChange]);
 
   // Living book poll lives on the app shell (page.tsx) so Galaxy / Grow catch
   // joiners without this tab being mounted. Rows still ignite via subscribeContactChanges.
@@ -1952,6 +1995,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           className="w-full contacts-book-pane"
           data-card-open={selectedContact && !selectionMode ? '1' : '0'}
         >
+            {hasNativeBle() ? (
+              <div style={{ marginBottom: 8 }}>
+                <BleAdapterStatusPill />
+              </div>
+            ) : null}
             {radioPrefs.enabled && radioPrefs.posture === 'contacts' && hasNativeBle() ? (
               <div
                 data-testid="contacts-ble-nearby-bar"
@@ -1990,6 +2038,24 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                   }}
                 >
                   {bleScanning ? 'Scanning…' : 'Scan nearby'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="contacts-ble-card-exchange-btn"
+                  onClick={() => setBleCardExchangeOpen(true)}
+                  style={{
+                    flexShrink: 0,
+                    fontFamily: E.fontSans,
+                    fontSize: 12,
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    cursor: 'pointer',
+                    border: `1px solid ${E.accent}`,
+                    background: 'color-mix(in srgb, var(--se-accent) 10%, transparent)',
+                    color: E.accent,
+                  }}
+                >
+                  Exchange card via BLE
                 </button>
               </div>
             ) : null}
@@ -2475,6 +2541,14 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           error={deliveryError}
           onClose={() => setDeliveryOpen(false)}
           onChoose={(choice) => { void handleSetDelivery(choice); }}
+        />
+
+        <BleCardExchangeDialog
+          open={bleCardExchangeOpen}
+          onOpenChange={setBleCardExchangeOpen}
+          ownFingerprint={fingerprint}
+          isBlockedFingerprint={isBlockedBleFingerprint}
+          onSaveVerifiedCard={saveVerifiedBleCard}
         />
 
         <InviteToSvrntyDialog

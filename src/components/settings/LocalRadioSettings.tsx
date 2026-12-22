@@ -2,6 +2,7 @@
 
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
+import { BleAdapterStatusPill } from '@/components/ble/BleAdapterStatusPill';
 import { hasNativeBle, stopAllLocalRadio } from '@/lib/android/ble';
 import {
   DEFAULT_LOCAL_RADIO_PREFS,
@@ -124,6 +125,8 @@ export function LocalRadioSettings() {
       <p style={{ margin: '0 0 12px', fontSize: 13, color: E.text }}>
         Experimental nearby transport. Off by default and stored only on this device.
       </p>
+
+      <BleAdapterStatusPill />
 
       <button
         type="button"

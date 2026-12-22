@@ -581,6 +581,36 @@ public class SvrntyBlePlugin extends Plugin {
     }
 
     @PluginMethod
+    public void getAdapterState(PluginCall call) {
+        JSObject out = new JSObject();
+        BluetoothAdapter adapter = null;
+        boolean supported = false;
+        boolean enabled = false;
+        boolean advertisingSupported = false;
+        try {
+            BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
+            adapter = bm == null ? null : bm.getAdapter();
+            supported = adapter != null;
+            enabled = adapter != null && adapter.isEnabled();
+            advertisingSupported = enabled && adapter.getBluetoothLeAdvertiser() != null;
+        } catch (RuntimeException ignored) {
+            supported = false;
+            enabled = false;
+            advertisingSupported = false;
+        }
+        boolean hostingNow;
+        synchronized (hostingLock) {
+            hostingNow = hostActive;
+        }
+        out.put("supported", supported);
+        out.put("enabled", enabled);
+        out.put("advertisingSupported", advertisingSupported);
+        out.put("hosting", hostingNow);
+        out.put("serviceRunning", SvrntyBleForegroundService.isRunning());
+        call.resolve(out);
+    }
+
+    @PluginMethod
     public void getHostingStatus(PluginCall call) {
         JSObject out = new JSObject();
         synchronized (hostingLock) {
