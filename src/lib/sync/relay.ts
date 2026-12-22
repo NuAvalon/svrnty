@@ -7,7 +7,7 @@
 
 import { Capacitor } from '@capacitor/core';
 import { SVRNTY_BASE_URL, shareUrl } from '@/lib/config/domain';
-import { validateRelayJsonResponse } from '@/lib/android/relay-validation';
+import { postRelayJson } from '@/lib/android/native-relay-http';
 
 /**
  * Base64url encode (URL-safe, no padding)
@@ -86,13 +86,12 @@ export async function createRelay(exchangePackage: string, { keep = false }: { k
   // POST to relay. On Capacitor, a relative URL hits the static exported app
   // shell, so use the deployment's explicit HTTPS origin instead.
   const relayEndpoint = Capacitor.isNativePlatform() ? `${SVRNTY_BASE_URL}/api/relay` : '/api/relay';
-  const res = await fetch(relayEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+  const validated = await postRelayJson({
+    url: relayEndpoint,
     body: JSON.stringify(keep ? { encrypted, keep: true } : { encrypted }),
+    kind: 'invite',
+    allowedOrigin: SVRNTY_BASE_URL,
   });
-
-  const validated = await validateRelayJsonResponse(res, 'invite');
   if (!validated.ok) throw new Error(`Relay POST failed: ${validated.error}`);
   const { code, expiresAt } = validated.data as { code: string; expiresAt: string };
 

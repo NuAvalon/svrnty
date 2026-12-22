@@ -8,7 +8,7 @@
 // (Seam note for fleet review: relay.ts speaks HTTP to /api/relay; this
 // module is the same shape over BLE — a Transport abstraction both could
 // implement is the clean merge point.)
-import { Capacitor, registerPlugin } from '@capacitor/core';
+import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { BleClient, numbersToDataView, dataViewToNumbers } from '@capacitor-community/bluetooth-le';
 
 const SERVICE_UUID = '5a7a0001-4f66-4e61-8f4d-8b7f3a1c2e55';
@@ -16,21 +16,27 @@ const CHAR_OUTBOX_UUID = '5a7a0002-4f66-4e61-8f4d-8b7f3a1c2e55';
 const CHAR_INBOX_UUID = '5a7a0003-4f66-4e61-8f4d-8b7f3a1c2e55';
 
 export type BleAliasScheduleEntry = { startAtMs: number; aliasB64: string };
+export const BLE_ALIAS_WINDOW_DURATION_MS = 300_000;
 
 export type BleHostingStatus = {
   hosting: boolean;
   advertising: boolean;
+  serviceRunning: boolean;
+  exhausted: boolean;
   currentAliasHex?: string;
+  currentWindowEndMs?: number;
+  lastNotificationStopAtMs?: number;
   rotationCount: number;
   scheduledRemaining: number;
 };
 
 interface SvrntyBlePlugin {
-  startHosting(opts: { payloadB64: string; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[] }): Promise<{ hosting: boolean; bytes: number }>;
-  startHostingChunks(opts: { payloadsB64: string[]; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[] }): Promise<{ hosting: boolean; bytes: number }>;
+  startHosting(opts: { payloadB64: string; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[]; windowDurationMs: number }): Promise<{ hosting: boolean; bytes: number }>;
+  startHostingChunks(opts: { payloadsB64: string[]; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[]; windowDurationMs: number }): Promise<{ hosting: boolean; bytes: number }>;
   stopHosting(): Promise<void>;
   getHostingStatus(): Promise<BleHostingStatus>;
   drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string }>;
+  addListener(eventName: 'stopFromNotification', listenerFunc: (event: { atMs: number }) => void): Promise<PluginListenerHandle>;
 }
 
 const native = registerPlugin<SvrntyBlePlugin>('SvrntyBle');
@@ -64,6 +70,7 @@ export async function hostBlob(
 ): Promise<void> {
   await native.startHosting({
     payloadB64: bytesToB64(payload),
+    windowDurationMs: BLE_ALIAS_WINDOW_DURATION_MS,
     ...(alias8 ? { aliasB64: bytesToB64(alias8) } : {}),
     ...(aliasSchedule ? { aliasSchedule } : {}),
   });
@@ -83,6 +90,7 @@ export async function hostBlobs(
 ): Promise<void> {
   await native.startHostingChunks({
     payloadsB64: payloads.map(bytesToB64),
+    windowDurationMs: BLE_ALIAS_WINDOW_DURATION_MS,
     ...(alias8 ? { aliasB64: bytesToB64(alias8) } : {}),
     ...(aliasSchedule ? { aliasSchedule } : {}),
   });
@@ -90,6 +98,13 @@ export async function hostBlobs(
 
 export async function getHostingStatus(): Promise<BleHostingStatus> {
   return native.getHostingStatus();
+}
+
+/** Subscribe to the foreground-service notification Stop action. */
+export function onHostingStoppedFromNotification(
+  listener: (event: { atMs: number }) => void,
+): Promise<PluginListenerHandle> {
+  return native.addListener('stopFromNotification', listener);
 }
 
 /** Peripheral: pull the next deposited blob a remote peer wrote to us. */
@@ -162,6 +177,15 @@ export async function scanPeers(timeoutMs = 8000): Promise<BlePeer[]> {
 /** Stop every local radio leg owned by this module. */
 export async function stopAllLocalRadio(): Promise<void> {
   await Promise.allSettled([stopScanning(), stopHosting()]);
+}
+
+// The notification Stop action is process-level radio-off behavior, not a
+// /local-page-only behavior. Keep one module-lifetime listener so an active
+// central scan is cancelled even when the visible UI is Contacts or Settings.
+if (Capacitor.isNativePlatform()) {
+  void native.addListener('stopFromNotification', () => {
+    void stopScanning();
+  });
 }
 
 async function connectWithFreshServices(deviceId: string): Promise<void> {

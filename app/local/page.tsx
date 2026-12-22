@@ -12,7 +12,9 @@ import {
   bleAvailable, hostBlob, hostBlobs, stopHosting, drainInbox,
   scanPeers, pullBlob, pullBlobSeries, pushBlob, bytesToB64,
   getHostingStatus,
+  onHostingStoppedFromNotification,
   stopAllLocalRadio,
+  stopScanning,
   type BleAliasScheduleEntry,
   type BlePeer,
 } from '@/lib/android/ble';
@@ -25,7 +27,8 @@ import {
   routeMessageSend,
   type NearbyPeerMatch,
 } from '@/lib/android/ble-relay-router';
-import { validateRelayJsonResponse, validateRelayOrigin } from '@/lib/android/relay-validation';
+import { validateRelayOrigin } from '@/lib/android/relay-validation';
+import { postRelayJson } from '@/lib/android/native-relay-http';
 import {
   DEFAULT_LOCAL_RADIO_PREFS,
   LOCAL_RADIO_PREFS_EVENT,
@@ -167,6 +170,26 @@ export default function LocalPage() {
   useEffect(() => {
     setMeshOnly(radioPrefs.transportMode === 'mesh-only');
   }, [radioPrefs.transportMode]);
+
+  useEffect(() => {
+    if (!native) return;
+    let disposed = false;
+    let handle: { remove: () => Promise<void> } | null = null;
+    void onHostingStoppedFromNotification(() => {
+      void stopScanning().then(() => {
+        if (!disposed) say('Local Radio stopped from notification — hosting and scanning stopped');
+      });
+    }).then((registration) => {
+      if (disposed) void registration.remove();
+      else handle = registration;
+    });
+    return () => {
+      disposed = true;
+      if (handle) void handle.remove();
+    };
+    // The listener is process-lifetime UI plumbing; say/native do not change independently.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const radioActiveRef = useRef<boolean | null>(null);
   useEffect(() => {
@@ -827,26 +850,27 @@ export default function LocalPage() {
         sendViaRelay: async (target, bytes) => {
           const validated = validateRelayOrigin(relayUrl, Capacitor.isNativePlatform());
           if (!validated.ok) throw new Error(validated.error);
-          const response = await fetch(validated.endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+          const accepted = await postRelayJson({
+            url: validated.endpoint,
             body: JSON.stringify({
               mailbox_id: deriveMailboxId(target.fingerprint),
               blob: bytesToB64(bytes),
             }),
+            kind: 'envelope',
+            meshOnly,
+            allowedOrigin: validated.origin,
           });
-          const accepted = await validateRelayJsonResponse(response, 'envelope');
           if (!accepted.ok) throw new Error(accepted.error);
-          return { status: response.status };
+          return { status: accepted.status };
         },
       }, { allowRelayFallback: !meshOnly, meshOnly });
 
       if (result.delivered && result.channel === 'ble') {
-        say(`AUTO-ROUTE BLE write accepted by peer GATT inbox (${result.bleBytes ?? payload.length}B) for ${contact.displayName} — NOT read confirmation · LW2 PoC frame ${encoded.wireBytes}B`);
+        say(`AUTO-ROUTE BLE write accepted by peer GATT inbox (${result.bleBytes ?? payload.length}B) for ${contact.displayName} — local GATT acceptance only, NOT recipient read confirmation · LW2 PoC frame ${encoded.wireBytes}B`);
       } else if (result.delivered && result.fallbackFrom === 'ble') {
-        say(`AUTO-ROUTE BLE→Relay fallback accepted (status=queued, HTTP ${result.relayStatus}) for ${contact.displayName} — NOT recipient delivery or read confirmation · BLE failed: ${result.fallbackReason}`);
+        say(`AUTO-ROUTE BLE→Relay fallback accepted by remote mailbox API (status=queued, HTTP ${result.relayStatus}) for ${contact.displayName} — not just local queueing; NOT recipient delivery or read confirmation · BLE failed: ${result.fallbackReason}`);
       } else if (result.delivered) {
-        say(`AUTO-ROUTE Relay accepted (status=queued, HTTP ${result.relayStatus}) for ${contact.displayName} — NOT recipient delivery or read confirmation · opaque LW2 PoC payload ${payload.length}B`);
+        say(`AUTO-ROUTE Relay accepted by remote mailbox API (status=queued, HTTP ${result.relayStatus}) for ${contact.displayName} — not just local queueing; NOT recipient delivery or read confirmation · opaque LW2 PoC payload ${payload.length}B`);
       } else {
         const why = result.error ?? 'unknown route failure';
         const fallback = result.fallbackReason ? ` · BLE first failed: ${result.fallbackReason}` : '';

@@ -16,6 +16,10 @@ export type RouteSendOptions = { prefer?: DeliveryChannel; allowRelayFallback?: 
 export type RouteSendResult = {
   channel: DeliveryChannel;
   delivered: boolean;
+  /** `ble-written` is only peer GATT-write acceptance; `relay-accepted` is
+   *  only the remote relay API's validated queued acknowledgement. Neither is
+   *  recipient-confirmed delivery or read confirmation, and local queueing is
+   *  a separate unsent state that never sets `delivered`. */
   deliveryState?: 'ble-written' | 'relay-accepted' | 'failed';
   fallbackFrom?: 'ble';
   fallbackReason?: string;

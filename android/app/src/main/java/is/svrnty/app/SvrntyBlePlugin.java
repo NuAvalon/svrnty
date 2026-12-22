@@ -9,15 +9,19 @@ import android.bluetooth.BluetoothGattServer;
 import android.bluetooth.BluetoothGattServerCallback;
 import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothManager;
-import android.bluetooth.le.AdvertiseCallback;
 import android.bluetooth.le.AdvertiseData;
-import android.bluetooth.le.AdvertiseSettings;
+import android.bluetooth.le.AdvertisingSet;
+import android.bluetooth.le.AdvertisingSetCallback;
+import android.bluetooth.le.AdvertisingSetParameters;
 import android.bluetooth.le.BluetoothLeAdvertiser;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.ParcelUuid;
 import android.util.Base64;
 import android.util.Log;
+import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -39,34 +43,26 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * ANDROID-PORT: BLE peripheral leg of the local (relay-less) transport.
- *
- * The relay model is a dumb mailbox for opaque sealed blobs — this plugin
- * reproduces exactly that shape over BLE, nothing more:
- *
- *   READ characteristic  -> the host's outbox blob. Android central reads
- *                           cap at one 512-byte value, so larger frames are
- *                           hosted as a sequence of small blobs; each read
- *                           serves the next blob for that remote device.
- *   WRITE characteristic -> deposits INTO the host's inbox. Framing:
- *                           [u32be total_len][payload chunks]; completion
- *                           raises `envelopeReceived` with base64 payload.
- *
- * NO crypto happens here — bytes move, sealed, exactly as they would to a
- * relay. The sealed-envelope format is untouched; this is a byte pipe.
- *
- * Service/characteristic UUIDs are the app's own (see BleIds below) —
- * a device discovers svrnty peers by scanning for SERVICE_UUID in
- * advertisements.
+ * Bytes move sealed; no crypto happens here. Presence rotation is user-started,
+ * foreground-service backed, and each advertised alias also carries a hardware
+ * advertising-set timeout so a frozen process cannot leave a stale alias on air.
  */
 @CapacitorPlugin(
     name = "SvrntyBle",
     permissions = {
         @Permission(strings = {Manifest.permission.BLUETOOTH_ADVERTISE}, alias = "advertise"),
         @Permission(strings = {Manifest.permission.BLUETOOTH_CONNECT}, alias = "connect"),
+        @Permission(strings = {Manifest.permission.POST_NOTIFICATIONS}, alias = "notifications"),
     }
 )
 public class SvrntyBlePlugin extends Plugin {
     private static final String TAG = "SvrntyBle";
+    private static final long DEFAULT_WINDOW_DURATION_MS = 300_000L;
+    interface HostingStopCallback {
+        void stopHostingFromNotification();
+    }
+
+    private static volatile HostingStopCallback hostingStopCallback = null;
 
     /** svrnty local-transport service. */
     public static final UUID SERVICE_UUID =
@@ -86,47 +82,98 @@ public class SvrntyBlePlugin extends Plugin {
     private final Map<String, Integer> outboxChunkPositions = new HashMap<>();
     private final Object hostingLock = new Object();
     private boolean hostActive = false;
+    private boolean exhausted = false;
     private byte[] currentAliasBytes = null;
+    private long currentWindowEndMs = 0;
     private int rotationCount = 0;
     private long hostGeneration = 0;
-    private AdvertiseSettings activeAdvertiseSettings = null;
     private AdvertiseData activeAdvertiseData = null;
+    private AdvertisingSetCallback activeSetCallback = null;
     private ScheduledExecutorService rotationExecutor = null;
     private final List<ScheduledFuture<?>> rotationFutures = new ArrayList<>();
+    private ScheduledFuture<?> exhaustionFuture = null;
+    private volatile long lastNotificationStopAtMs = 0;
 
     /** Per-remote-device deposit assembly (framed writes). */
     private final Map<String, ByteArrayOutputStream> inboxBuffers = new HashMap<>();
     private final Map<String, Integer> inboxExpected = new HashMap<>();
 
+    @Override
+    public void load() {
+        hostingStopCallback = this::handleNotificationStop;
+    }
+
+    static void stopHostingFromNotification() {
+        HostingStopCallback callback = hostingStopCallback;
+        if (callback != null) callback.stopHostingFromNotification();
+    }
+
+    private void handleNotificationStop() {
+        lastNotificationStopAtMs = System.currentTimeMillis();
+        stopHostingTransport();
+        notifyListeners(
+            "stopFromNotification",
+            new JSObject().put("atMs", lastNotificationStopAtMs),
+            true
+        );
+    }
+
+    private boolean missingBleHostPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false;
+        return getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
+                != PackageManager.PERMISSION_GRANTED
+            || getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean missingNotificationPermission() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && getContext().checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean requestHostingPermissionsIfNeeded(PluginCall call, String callbackName) {
+        if (!missingBleHostPermissions() && !missingNotificationPermission()) return false;
+        requestAllPermissions(call, callbackName);
+        call.setKeepAlive(true);
+        return true;
+    }
+
     @PluginMethod
     public void startHosting(PluginCall call) {
-        if (getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestAllPermissions(call, "startHostingPermitted");
-            call.setKeepAlive(true);
-            return;
-        }
+        if (requestHostingPermissionsIfNeeded(call, "startHostingPermitted")) return;
         doStartHosting(call);
     }
 
     @PermissionCallback
     private void startHostingPermitted(PluginCall call) {
+        if (missingBleHostPermissions()) {
+            call.reject("nearby devices permission is required for BLE hosting");
+            return;
+        }
+        if (missingNotificationPermission()) {
+            call.reject("notification permission is required for the local radio Stop control");
+            return;
+        }
         doStartHosting(call);
     }
 
     @PluginMethod
     public void startHostingChunks(PluginCall call) {
-        if (getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_ADVERTISE)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestAllPermissions(call, "startHostingChunksPermitted");
-            call.setKeepAlive(true);
-            return;
-        }
+        if (requestHostingPermissionsIfNeeded(call, "startHostingChunksPermitted")) return;
         doStartHostingChunks(call);
     }
 
     @PermissionCallback
     private void startHostingChunksPermitted(PluginCall call) {
+        if (missingBleHostPermissions()) {
+            call.reject("nearby devices permission is required for BLE hosting");
+            return;
+        }
+        if (missingNotificationPermission()) {
+            call.reject("notification permission is required for the local radio Stop control");
+            return;
+        }
         doStartHostingChunks(call);
     }
 
@@ -168,16 +215,24 @@ public class SvrntyBlePlugin extends Plugin {
         return out;
     }
 
+    private long decodeWindowDuration(PluginCall call) throws IllegalArgumentException {
+        long value = call.getLong("windowDurationMs", DEFAULT_WINDOW_DURATION_MS);
+        if (value <= 0) throw new IllegalArgumentException("windowDurationMs must be positive");
+        return value;
+    }
+
     private void doStartHosting(PluginCall call) {
         byte[] payload;
         byte[] aliasBytes;
         List<AliasRotation> aliasSchedule;
+        long windowDurationMs;
         try {
             payload = Base64.decode(call.getString("payloadB64", ""), Base64.DEFAULT);
             aliasBytes = decodeAlias(call);
             aliasSchedule = decodeAliasSchedule(call);
+            windowDurationMs = decodeWindowDuration(call);
         } catch (IllegalArgumentException e) {
-            call.reject("payloadB64/aliasB64/aliasSchedule is invalid: " + e.getMessage());
+            call.reject("payloadB64/aliasB64/aliasSchedule/windowDurationMs is invalid: " + e.getMessage());
             return;
         }
         synchronized (hostingLock) {
@@ -185,7 +240,7 @@ public class SvrntyBlePlugin extends Plugin {
             hostedChunks = null;
             outboxChunkPositions.clear();
         }
-        startHostingTransport(call, payload.length, aliasBytes, aliasSchedule);
+        startHostingTransport(call, payload.length, aliasBytes, aliasSchedule, windowDurationMs);
     }
 
     private void doStartHostingChunks(PluginCall call) {
@@ -198,11 +253,13 @@ public class SvrntyBlePlugin extends Plugin {
         int total = 0;
         byte[] aliasBytes;
         List<AliasRotation> aliasSchedule;
+        long windowDurationMs;
         try {
             aliasBytes = decodeAlias(call);
             aliasSchedule = decodeAliasSchedule(call);
+            windowDurationMs = decodeWindowDuration(call);
         } catch (IllegalArgumentException e) {
-            call.reject("aliasB64/aliasSchedule is invalid: " + e.getMessage());
+            call.reject("aliasB64/aliasSchedule/windowDurationMs is invalid: " + e.getMessage());
             return;
         }
         try {
@@ -224,12 +281,14 @@ public class SvrntyBlePlugin extends Plugin {
             hostedChunks = chunks;
             outboxChunkPositions.clear();
         }
-        startHostingTransport(call, total, aliasBytes, aliasSchedule);
+        startHostingTransport(call, total, aliasBytes, aliasSchedule, windowDurationMs);
     }
 
     private void cancelRotationFuturesLocked() {
         for (ScheduledFuture<?> future : rotationFutures) future.cancel(false);
         rotationFutures.clear();
+        if (exhaustionFuture != null) exhaustionFuture.cancel(false);
+        exhaustionFuture = null;
     }
 
     private ScheduledExecutorService rotationExecutorLocked() {
@@ -251,31 +310,138 @@ public class SvrntyBlePlugin extends Plugin {
             .build();
     }
 
-    private void startAdvertisingLocked(byte[] aliasBytes) {
-        AdvertiseData scanResponse = scanResponseForAlias(aliasBytes);
-        if (scanResponse != null) {
-            advertiser.startAdvertising(activeAdvertiseSettings, activeAdvertiseData, scanResponse, advertiseCallback);
-        } else {
-            advertiser.startAdvertising(activeAdvertiseSettings, activeAdvertiseData, advertiseCallback);
+    private int hardwareDurationUnits(long windowEndMs) {
+        long remainingMs = Math.max(1L, windowEndMs - System.currentTimeMillis());
+        long units = (remainingMs + 9L) / 10L;
+        return (int) Math.max(1L, Math.min(65535L, units));
+    }
+
+    private void stopAdvertisingSetLocked() {
+        AdvertisingSetCallback callback = activeSetCallback;
+        activeSetCallback = null;
+        advertising = false;
+        if (advertiser != null && callback != null) {
+            try {
+                advertiser.stopAdvertisingSet(callback);
+            } catch (RuntimeException ignored) {}
         }
     }
 
-    private void rotateAlias(long generation, byte[] nextAliasBytes) {
+    private void startAdvertisingLocked(byte[] aliasBytes, long windowEndMs) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            throw new UnsupportedOperationException("hardware advertising-set timeout requires Android 8.0 (API 26)");
+        }
+        stopAdvertisingSetLocked();
+        AdvertiseData scanResponse = scanResponseForAlias(aliasBytes);
+        AdvertisingSetParameters parameters = new AdvertisingSetParameters.Builder()
+            .setLegacyMode(true)
+            .setConnectable(true)
+            .setScannable(true)
+            .setInterval(AdvertisingSetParameters.INTERVAL_MEDIUM)
+            .setTxPowerLevel(AdvertisingSetParameters.TX_POWER_MEDIUM)
+            .build();
+        AdvertisingSetCallback callback = new AdvertisingSetCallback() {
+            @Override
+            public void onAdvertisingSetStarted(AdvertisingSet advertisingSet, int txPower, int status) {
+                synchronized (hostingLock) {
+                    if (activeSetCallback != this) return;
+                    if (status == AdvertisingSetCallback.ADVERTISE_SUCCESS && hostActive) {
+                        advertising = true;
+                    } else {
+                        advertising = false;
+                        Log.w(TAG, "advertising set start failed: " + status);
+                    }
+                }
+            }
+
+            @Override
+            public void onAdvertisingSetStopped(AdvertisingSet advertisingSet) {
+                synchronized (hostingLock) {
+                    if (activeSetCallback == this) {
+                        advertising = false;
+                        activeSetCallback = null;
+                    }
+                }
+            }
+        };
+        activeSetCallback = callback;
+        currentWindowEndMs = windowEndMs;
+        advertiser.startAdvertisingSet(
+            parameters,
+            activeAdvertiseData,
+            scanResponse,
+            null,
+            null,
+            hardwareDurationUnits(windowEndMs),
+            0,
+            callback
+        );
+    }
+
+    private void rotateAlias(long generation, byte[] nextAliasBytes, long windowEndMs) {
         synchronized (hostingLock) {
-            if (generation != hostGeneration || !hostActive || !advertising || advertiser == null) return;
+            if (generation != hostGeneration || !hostActive || advertiser == null) return;
             try {
-                advertiser.stopAdvertising(advertiseCallback);
-                advertising = false;
                 currentAliasBytes = nextAliasBytes.clone();
-                startAdvertisingLocked(currentAliasBytes);
+                startAdvertisingLocked(currentAliasBytes, windowEndMs);
                 rotationCount += 1;
-            } catch (SecurityException e) {
-                Log.w(TAG, "alias rotation denied: " + e.getMessage());
+            } catch (RuntimeException e) {
+                Log.w(TAG, "alias rotation failed: " + e.getMessage());
             }
         }
     }
 
-    private void startHostingTransport(PluginCall call, int hostedBytes, byte[] aliasBytes, List<AliasRotation> aliasSchedule) {
+    private long initialWindowEndMs(long now, List<AliasRotation> aliasSchedule, long windowDurationMs) {
+        long windowStart = (now / windowDurationMs) * windowDurationMs;
+        for (AliasRotation rotation : aliasSchedule) {
+            if (rotation.startAtMs <= now) windowStart = rotation.startAtMs;
+        }
+        return windowStart + windowDurationMs;
+    }
+
+    private void onScheduleExhausted(long generation) {
+        synchronized (hostingLock) {
+            if (generation != hostGeneration || !hostActive) return;
+            stopAdvertisingSetLocked();
+            hostActive = false;
+            exhausted = true;
+            hostedPayload = new byte[0];
+            hostedChunks = null;
+            outboxChunkPositions.clear();
+            currentAliasBytes = null;
+            currentWindowEndMs = 0;
+            activeAdvertiseData = null;
+            cancelRotationFuturesLocked();
+        }
+        stopHostingService();
+    }
+
+    private boolean startHostingService() {
+        try {
+            ContextCompat.startForegroundService(
+                getContext(),
+                new Intent(getContext(), SvrntyBleForegroundService.class)
+            );
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "could not start local radio foreground service: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private void stopHostingService() {
+        try {
+            getContext().stopService(new Intent(getContext(), SvrntyBleForegroundService.class));
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void startHostingTransport(
+        PluginCall call,
+        int hostedBytes,
+        byte[] aliasBytes,
+        List<AliasRotation> aliasSchedule,
+        long windowDurationMs
+    ) {
         BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
             call.reject("bluetooth unavailable or off");
@@ -316,13 +482,9 @@ public class SvrntyBlePlugin extends Plugin {
             final long generation = hostGeneration;
             cancelRotationFuturesLocked();
             hostActive = true;
+            exhausted = false;
             rotationCount = 0;
 
-            activeAdvertiseSettings = new AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-                .setConnectable(true)
-                .setTimeout(0)
-                .build();
             activeAdvertiseData = new AdvertiseData.Builder()
                 .addServiceUuid(new ParcelUuid(SERVICE_UUID))
                 .setIncludeDeviceName(false)
@@ -334,16 +496,13 @@ public class SvrntyBlePlugin extends Plugin {
                 if (rotation.startAtMs <= now) initialAlias = rotation.aliasBytes;
             }
             currentAliasBytes = initialAlias == null ? null : initialAlias.clone();
+            long initialWindowEndMs = initialWindowEndMs(now, aliasSchedule, windowDurationMs);
 
             try {
-                if (advertising) {
-                    advertiser.stopAdvertising(advertiseCallback);
-                    advertising = false;
-                }
-                startAdvertisingLocked(currentAliasBytes);
-            } catch (SecurityException e) {
+                startAdvertisingLocked(currentAliasBytes, initialWindowEndMs);
+            } catch (RuntimeException e) {
                 hostActive = false;
-                call.reject("advertise permission denied", e);
+                call.reject("advertise permission denied or advertising-set unsupported", e);
                 return;
             }
 
@@ -351,12 +510,30 @@ public class SvrntyBlePlugin extends Plugin {
                 if (rotation.startAtMs <= now) continue;
                 long delayMs = Math.max(0, rotation.startAtMs - System.currentTimeMillis());
                 final byte[] rotatedAlias = rotation.aliasBytes.clone();
+                final long rotationWindowEndMs = rotation.startAtMs + windowDurationMs;
                 rotationFutures.add(rotationExecutorLocked().schedule(
-                    () -> rotateAlias(generation, rotatedAlias),
+                    () -> rotateAlias(generation, rotatedAlias, rotationWindowEndMs),
                     delayMs,
                     TimeUnit.MILLISECONDS
                 ));
             }
+
+            if (!aliasSchedule.isEmpty()) {
+                AliasRotation last = aliasSchedule.get(aliasSchedule.size() - 1);
+                long exhaustionAtMs = last.startAtMs + windowDurationMs;
+                long exhaustionDelayMs = Math.max(0, exhaustionAtMs - System.currentTimeMillis());
+                exhaustionFuture = rotationExecutorLocked().schedule(
+                    () -> onScheduleExhausted(generation),
+                    exhaustionDelayMs,
+                    TimeUnit.MILLISECONDS
+                );
+            }
+        }
+
+        if (!startHostingService()) {
+            stopHostingTransport();
+            call.reject("local radio foreground service could not start");
+            return;
         }
         call.resolve(new JSObject().put("hosting", true).put("bytes", hostedBytes));
     }
@@ -366,21 +543,20 @@ public class SvrntyBlePlugin extends Plugin {
             hostGeneration += 1;
             cancelRotationFuturesLocked();
             hostActive = false;
-            try {
-                if (advertiser != null) advertiser.stopAdvertising(advertiseCallback);
-            } catch (SecurityException ignored) {}
-            advertising = false;
+            stopAdvertisingSetLocked();
             hostedPayload = new byte[0];
             hostedChunks = null;
             outboxChunkPositions.clear();
             currentAliasBytes = null;
-            activeAdvertiseSettings = null;
+            currentWindowEndMs = 0;
             activeAdvertiseData = null;
         }
+        stopHostingService();
     }
 
     @Override
     protected void handleOnDestroy() {
+        hostingStopCallback = null;
         stopHostingTransport();
         synchronized (hostingLock) {
             if (rotationExecutor != null) rotationExecutor.shutdownNow();
@@ -403,11 +579,15 @@ public class SvrntyBlePlugin extends Plugin {
             }
             out.put("hosting", hostActive);
             out.put("advertising", advertising);
+            out.put("serviceRunning", SvrntyBleForegroundService.isRunning());
+            out.put("exhausted", exhausted);
             if (currentAliasBytes != null) {
                 StringBuilder hex = new StringBuilder();
                 for (byte b : currentAliasBytes) hex.append(String.format("%02x", b & 0xff));
                 out.put("currentAliasHex", hex.toString());
             }
+            if (currentWindowEndMs > 0) out.put("currentWindowEndMs", currentWindowEndMs);
+            if (lastNotificationStopAtMs > 0) out.put("lastNotificationStopAtMs", lastNotificationStopAtMs);
             out.put("rotationCount", rotationCount);
             out.put("scheduledRemaining", scheduledRemaining);
         }
@@ -431,23 +611,6 @@ public class SvrntyBlePlugin extends Plugin {
 
     private byte[] pendingPayload;
     private String pendingFrom;
-
-    private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
-        @Override
-        public void onStartSuccess(AdvertiseSettings settingsInEffect) {
-            synchronized (hostingLock) {
-                if (hostActive) advertising = true;
-            }
-        }
-
-        @Override
-        public void onStartFailure(int errorCode) {
-            synchronized (hostingLock) {
-                advertising = false;
-            }
-            Log.w(TAG, "advertise failed: " + errorCode);
-        }
-    };
 
     private final BluetoothGattServerCallback serverCallback = new BluetoothGattServerCallback() {
         @Override

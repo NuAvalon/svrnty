@@ -6,15 +6,18 @@ const bleClient = vi.hoisted(() => ({
   stopLEScan: vi.fn(async () => {}),
 }));
 
+const nativeBle = vi.hoisted(() => ({
+  startHosting: vi.fn(async () => ({ hosting: true, bytes: 1 })),
+  startHostingChunks: vi.fn(async () => ({ hosting: true, bytes: 1 })),
+  stopHosting: vi.fn(async () => {}),
+  getHostingStatus: vi.fn(),
+  drainInbox: vi.fn(),
+  addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+}));
+
 vi.mock('@capacitor/core', () => ({
   Capacitor: { isNativePlatform: () => true },
-  registerPlugin: () => ({
-    startHosting: vi.fn(),
-    startHostingChunks: vi.fn(),
-    stopHosting: vi.fn(),
-    getHostingStatus: vi.fn(),
-    drainInbox: vi.fn(),
-  }),
+  registerPlugin: () => nativeBle,
 }));
 
 vi.mock('@capacitor-community/bluetooth-le', () => ({
@@ -53,5 +56,37 @@ describe('BLE scan cancellation', () => {
     bleClient.stopLEScan.mockRejectedValueOnce(new Error('not scanning'));
     const { stopScanning } = await import('./ble');
     await expect(stopScanning()).resolves.toBeUndefined();
+  });
+});
+
+describe('BLE hosting native contract', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('hostBlob passes the exact 5-minute window duration and alias schedule', async () => {
+    const { hostBlob, BLE_ALIAS_WINDOW_DURATION_MS } = await import('./ble');
+    const aliasSchedule = [{ startAtMs: 300_000, aliasB64: 'AAAAAAAAAAA=' }];
+    await hostBlob(new Uint8Array([1, 2, 3]), new Uint8Array(8), aliasSchedule);
+    expect(nativeBle.startHosting).toHaveBeenCalledWith(expect.objectContaining({
+      windowDurationMs: BLE_ALIAS_WINDOW_DURATION_MS,
+      aliasSchedule,
+    }));
+    expect(BLE_ALIAS_WINDOW_DURATION_MS).toBe(300_000);
+  });
+
+  it('hostBlobs passes the exact 5-minute window duration', async () => {
+    const { hostBlobs, BLE_ALIAS_WINDOW_DURATION_MS } = await import('./ble');
+    await hostBlobs([new Uint8Array([1])]);
+    expect(nativeBle.startHostingChunks).toHaveBeenCalledWith(expect.objectContaining({
+      windowDurationMs: BLE_ALIAS_WINDOW_DURATION_MS,
+    }));
+  });
+
+  it('exposes the foreground-service notification Stop event', async () => {
+    const { onHostingStoppedFromNotification } = await import('./ble');
+    const listener = vi.fn();
+    await onHostingStoppedFromNotification(listener);
+    expect(nativeBle.addListener).toHaveBeenCalledWith('stopFromNotification', listener);
   });
 });

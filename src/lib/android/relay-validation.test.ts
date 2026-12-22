@@ -43,12 +43,12 @@ describe('validateRelayOrigin', () => {
     }
   });
 
-  it('permits explicit non-default loopback HTTP only for native local development', () => {
-    expect(validateRelayOrigin('http://127.0.0.1:8787/api/relay', true)).toEqual({
-      ok: true,
-      origin: 'http://127.0.0.1:8787',
-      endpoint: 'http://127.0.0.1:8787/api/relay/envelope',
-    });
+  it('rejects every loopback relay origin on native, including development ports and IPv6', () => {
+    for (const value of ['http://127.0.0.1:8787/api/relay', 'https://127.0.0.1:8787/api/relay', 'https://[::1]:8787/api/relay']) {
+      const result = validateRelayOrigin(value, true);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toContain('loopback relay origins are not allowed');
+    }
   });
 
   it('requires explicit https origins on native', () => {

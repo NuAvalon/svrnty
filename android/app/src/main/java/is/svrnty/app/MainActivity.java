@@ -30,6 +30,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(SvrntyContactsPlugin.class);
         registerPlugin(SvrntyBlePlugin.class);
+        registerPlugin(SvrntyRelayHttpPlugin.class);
         super.onCreate(savedInstanceState);
     }
 
