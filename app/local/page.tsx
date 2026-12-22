@@ -11,6 +11,9 @@ import { pickContact, hasNativeContacts } from '@/lib/android/contacts';
 import {
   bleAvailable, hostBlob, hostBlobs, stopHosting, drainInbox,
   scanPeers, pullBlob, pullBlobSeries, pushBlob, bytesToB64,
+  getHostingStatus,
+  stopAllLocalRadio,
+  type BleAliasScheduleEntry,
   type BlePeer,
 } from '@/lib/android/ble';
 import {
@@ -22,6 +25,7 @@ import {
   routeMessageSend,
   type NearbyPeerMatch,
 } from '@/lib/android/ble-relay-router';
+import { validateRelayJsonResponse, validateRelayOrigin } from '@/lib/android/relay-validation';
 import {
   DEFAULT_LOCAL_RADIO_PREFS,
   LOCAL_RADIO_PREFS_EVENT,
@@ -52,6 +56,7 @@ import {
   DEFAULT_SLICE_BYTES,
 } from '@/lib/messaging/lw2-experimental/epoch-drip';
 import type { SignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { SVRNTY_BASE_URL } from '@/lib/config/domain';
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import {
   createDemoLw2Harness,
@@ -114,7 +119,7 @@ export default function LocalPage() {
   const [selectedContactFp, setSelectedContactFp] = useState('');
   const [meshOnly, setMeshOnly] = useState(false);
   const [radioPrefs, setRadioPrefs] = useState<LocalRadioPrefs>(DEFAULT_LOCAL_RADIO_PREFS);
-  const [relayUrl, setRelayUrl] = useState('/api/relay');
+  const [relayUrl, setRelayUrl] = useState(() => (Capacitor.isNativePlatform() ? `${SVRNTY_BASE_URL}/api/relay` : '/api/relay'));
   const [nearbyContacts, setNearbyContacts] = useState<Record<string, NearbyPeerMatch>>({});
   const [cardPeerId, setCardPeerId] = useState('');
   const [bleCardVerify, setBleCardVerify] = useState<BleCardVerifyResult | null>(null);
@@ -163,6 +168,19 @@ export default function LocalPage() {
     setMeshOnly(radioPrefs.transportMode === 'mesh-only');
   }, [radioPrefs.transportMode]);
 
+  const radioActiveRef = useRef<boolean | null>(null);
+  useEffect(() => {
+    const active = radioPrefs.enabled && radioPrefs.posture !== 'off';
+    const wasActive = radioActiveRef.current;
+    radioActiveRef.current = active;
+    if (active) return;
+    let cancelled = false;
+    void stopAllLocalRadio().then(() => {
+      if (!cancelled && wasActive === true) say('Local Radio Off — stopped BLE hosting and scanning');
+    });
+    return () => { cancelled = true; };
+  }, [radioPrefs.enabled, radioPrefs.posture]);
+
   useEffect(() => {
     const storageKey = 'svrnty_exp_lw2_coldstart_v1';
     const api = {
@@ -173,7 +191,7 @@ export default function LocalPage() {
       encodeDripPayload,
       decodeDripPayload,
       DEFAULT_SLICE_BYTES,
-      SvrntyBle: { hostBlob, hostBlobs, stopHosting, drainInbox, scanPeers, pullBlob, pullBlobSeries, pushBlob },
+      SvrntyBle: { hostBlob, hostBlobs, stopHosting, getHostingStatus, stopAllLocalRadio, drainInbox, scanPeers, pullBlob, pullBlobSeries, pushBlob },
       createDemoCard: makeDemoCard,
       cardFrameOf: encodeDemoCard,
       deriveEventSessionSecret,
@@ -288,6 +306,10 @@ export default function LocalPage() {
   }
 
   function requireMeshPosture(): boolean {
+    if (!radioPrefs.enabled) {
+      say('Local radio is Off in Settings — enable Local radio first');
+      return false;
+    }
     if (posture === 'event') return true;
     if (posture === 'contacts') {
       if (contactsMatcher && openMeshContacts.some((contact) => contact.fingerprint === selectedContactFp)) return true;
@@ -490,10 +512,23 @@ export default function LocalPage() {
     say(`inbox: ${r.payload.length}B from ${r.fromDevice}: "${dec.decode(r.payload).slice(0, 80)}"`);
   }
 
+  function presenceAliasSchedule(): BleAliasScheduleEntry[] {
+    const firstWindow = currentWindow();
+    const aliases = posture === 'contacts' && contactsMatcher && selectedContactFp
+      ? contactsMatcher.futureAliasesForContact(selectedContactFp, firstWindow, 12)
+      : aliasRatchet.futureAliases(memberFp, firstWindow, 12);
+    if (!aliases) throw new Error('future presence alias schedule unavailable');
+    return aliases.map((alias8, index) => ({
+      startAtMs: (firstWindow + index) * 300_000,
+      aliasB64: bytesToB64(alias8),
+    }));
+  }
+
   async function hostLw2Frame(frame: Uint8Array, label: string) {
     const packed = packForWire(frame);
+    const aliasSchedule = presenceAliasSchedule();
     if (packed.packet.length <= BLE_READ_VALUE_CAP) {
-      await hostBlob(packed.packet, packed.alias8);
+      await hostBlob(packed.packet, packed.alias8, aliasSchedule);
       say(`hosting ${label}: wire ${packed.packet.length}B (SM 10B + LW2 ${frame.length}B) · w${packed.win} · alias ${bytesToHex(packed.alias8)} · mac ${bytesToHex(packed.mac8)}`);
       return;
     }
@@ -501,7 +536,7 @@ export default function LocalPage() {
     const packets = chunks.map((chunk) => packMeshBlePacket(packed.alias8, chunk));
     const oversize = packets.find((packet) => packet.length > BLE_READ_VALUE_CAP);
     if (oversize) throw new Error(`chunked BLE wire ${oversize.length}B exceeds ${BLE_READ_VALUE_CAP}B read cap`);
-    await hostBlobs(packets, packed.alias8);
+    await hostBlobs(packets, packed.alias8, aliasSchedule);
     const lens = packets.map((packet) => packet.length);
     say(
       `hosting ${label}: chunked LW2 ${frame.length}B into ${chunks.length} · BLE wires ${lens.join('+')}B ` +
@@ -790,9 +825,9 @@ export default function LocalPage() {
           return { bytes: bytes.length };
         },
         sendViaRelay: async (target, bytes) => {
-          const base = relayUrl.replace(/\/+$/, '');
-          const endpoint = base.endsWith('/envelope') ? base : `${base}/envelope`;
-          const response = await fetch(endpoint, {
+          const validated = validateRelayOrigin(relayUrl, Capacitor.isNativePlatform());
+          if (!validated.ok) throw new Error(validated.error);
+          const response = await fetch(validated.endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -800,17 +835,18 @@ export default function LocalPage() {
               blob: bytesToB64(bytes),
             }),
           });
-          if (!response.ok) throw new Error(`relay HTTP ${response.status}`);
+          const accepted = await validateRelayJsonResponse(response, 'envelope');
+          if (!accepted.ok) throw new Error(accepted.error);
           return { status: response.status };
         },
       }, { allowRelayFallback: !meshOnly, meshOnly });
 
       if (result.delivered && result.channel === 'ble') {
-        say(`AUTO-ROUTE BLE delivered ${result.bleBytes ?? payload.length}B to ${contact.displayName} · LW2 PoC frame ${encoded.wireBytes}B`);
+        say(`AUTO-ROUTE BLE write accepted by peer GATT inbox (${result.bleBytes ?? payload.length}B) for ${contact.displayName} — NOT read confirmation · LW2 PoC frame ${encoded.wireBytes}B`);
       } else if (result.delivered && result.fallbackFrom === 'ble') {
-        say(`AUTO-ROUTE BLE→Relay fallback delivered to ${contact.displayName} · BLE failed: ${result.fallbackReason} · relay HTTP ${result.relayStatus}`);
+        say(`AUTO-ROUTE BLE→Relay fallback accepted (status=queued, HTTP ${result.relayStatus}) for ${contact.displayName} — NOT recipient delivery or read confirmation · BLE failed: ${result.fallbackReason}`);
       } else if (result.delivered) {
-        say(`AUTO-ROUTE Relay delivered to ${contact.displayName} · relay HTTP ${result.relayStatus} · opaque LW2 PoC payload ${payload.length}B`);
+        say(`AUTO-ROUTE Relay accepted (status=queued, HTTP ${result.relayStatus}) for ${contact.displayName} — NOT recipient delivery or read confirmation · opaque LW2 PoC payload ${payload.length}B`);
       } else {
         const why = result.error ?? 'unknown route failure';
         const fallback = result.fallbackReason ? ` · BLE first failed: ${result.fallbackReason}` : '';

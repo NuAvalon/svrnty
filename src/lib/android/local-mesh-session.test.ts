@@ -116,3 +116,25 @@ test('MeshAliasRatchet erases windows older than w-1 and cannot step backward', 
   assert.throws(() => ratchet.advanceTo(w + 2), /cannot step backward/);
   assert.throws(() => ratchet.aliasFor(fp, w), /outside retained accept span/);
 });
+
+test('MeshAliasRatchet futureAliases derives a 12-window schedule without advancing or erasing live state', () => {
+  const root = hexToBytes('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff');
+  const fp = hexToBytes('ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100');
+  const w = 2000;
+  const ratchet = new MeshAliasRatchet(root, w);
+  ratchet.advanceTo(w + 1);
+  const retainedBefore = ratchet.retainedWindows();
+  const currentBefore = ratchet.currentWindow;
+
+  const aliases = ratchet.futureAliases(fp, w + 1, 12);
+  assert.equal(aliases.length, 12);
+  for (let i = 0; i < aliases.length; i++) {
+    const win = w + 1 + i;
+    const spec = chainTo(chainBoot(root, w), win);
+    assert.equal(bytesToHex(aliases[i]), bytesToHex(deriveMeshAlias(spec.key, fp, win)), `window ${win}`);
+  }
+  assert.equal(new Set(aliases.map(bytesToHex)).size, 12);
+  assert.deepEqual(ratchet.retainedWindows(), retainedBefore);
+  assert.equal(ratchet.currentWindow, currentBefore);
+  assert.doesNotThrow(() => ratchet.aliasFor(fp, w + 1));
+});

@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
-import { hasNativeBle, stopHosting } from '@/lib/android/ble';
+import { hasNativeBle, stopAllLocalRadio } from '@/lib/android/ble';
 import {
   DEFAULT_LOCAL_RADIO_PREFS,
   loadLocalRadioPrefs,
@@ -82,7 +82,7 @@ export function LocalRadioSettings() {
     const next = { ...prefs, ...patch };
     setPrefs(next);
     saveLocalRadioPrefs(next);
-    void applyLocalRadioStopIfOff(next, () => (hasNativeBle() ? stopHosting() : Promise.resolve()));
+    void applyLocalRadioStopIfOff(next, () => (hasNativeBle() ? stopAllLocalRadio() : Promise.resolve()));
   };
 
   const toggleEnabled = () => {
@@ -163,12 +163,12 @@ export function LocalRadioSettings() {
             options={[
               { value: 'off', label: 'Off' },
               { value: 'contacts', label: 'Contacts only' },
-              { value: 'event', label: 'Event PSK' },
+              { value: 'event', label: 'Event PSK (harness only)' },
             ]}
             onChoose={(posture) => update({ posture })}
           />
 
-          <span style={rowLabel}>Transport mode</span>
+          <span style={rowLabel}>Transport mode — /local experimental harness only</span>
           <Segments<LocalRadioTransportMode>
             testid="local-radio-transport-mode"
             value={prefs.transportMode}
@@ -179,7 +179,7 @@ export function LocalRadioSettings() {
             onChoose={(transportMode) => update({ transportMode })}
           />
 
-          <span style={rowLabel}>LoRa epoch profile</span>
+          <span style={rowLabel}>LoRa epoch profile — /local experimental harness only</span>
           <Segments<LoraEpochProfile>
             testid="local-radio-lora-profile"
             value={prefs.loraProfile}
@@ -191,13 +191,18 @@ export function LocalRadioSettings() {
             onChoose={(loraProfile) => update({ loraProfile })}
           />
 
+          <p style={{ margin: '12px 0 0', fontSize: 11, lineHeight: 1.45, color: E.dim }}>
+            Transport mode and epoch profile are /local experimental harness controls only — they are
+            not enforced by main app messaging yet.
+          </p>
+
           <p
             data-testid="local-radio-helper"
             style={{ margin: '12px 0 0', fontSize: 12, lineHeight: 1.45, color: E.muted }}
           >
-            Experimental local radio PoC (not production cryptography). When Contacts posture is on,
-            rotates an 8-byte anonymous BLE alias every 5 min. Unknown devices see opaque noise;
-            blocked contacts are never indexed.
+            Experimental local radio PoC (not production cryptography). When hosting in the /local
+            harness with Contacts posture, rotates an 8-byte experimental BLE alias every 5 min
+            (stand-in derivation; not yet fleet-reviewed for anonymity). Blocked contacts are excluded.
           </p>
 
           <a

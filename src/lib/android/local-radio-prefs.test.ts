@@ -10,6 +10,7 @@ import {
   loadLocalRadioPrefs,
   projectActiveNearbyContactIds,
   saveLocalRadioPrefs,
+  withoutNearbyFingerprint,
   type LocalRadioPrefs,
 } from './local-radio-prefs';
 import { createDemoLw2Harness, demoFingerprint } from './local-mesh-session';
@@ -234,5 +235,44 @@ describe('active nearby projection TTL and removal semantics', () => {
     const seen = new Map([[fp, t0]]);
     expect(projectActiveNearbyContactIds(seen, [row], t0 + NEARBY_BLE_TTL_MS).has('contact-row')).toBe(true);
     expect(projectActiveNearbyContactIds(seen, [row], t0 + NEARBY_BLE_TTL_MS + 1).has('contact-row')).toBe(false);
+  });
+});
+
+
+describe('relationship-state nearby presence cleanup primitive', () => {
+  const fp = 'AA:BB ccdd';
+  const normalized = 'aabbccdd';
+
+  it('purge removes a blocked contact fingerprint immediately', () => {
+    const seen = new Map([[normalized, 1000], ['9999', 1000]]);
+    const next = withoutNearbyFingerprint(seen, fp);
+    expect(next.has(normalized)).toBe(false);
+    expect(next.get('9999')).toBe(1000);
+    expect(seen.has(normalized)).toBe(true);
+  });
+
+  it('supports block → unblock → remove → re-add without residual presence', () => {
+    let seen = new Map([[normalized, 1000]]);
+
+    // Block.
+    seen = withoutNearbyFingerprint(seen, fp);
+    expect(projectActiveNearbyContactIds(seen, [{ id: 'row', fingerprint: fp, blocked: true }], 1000).size).toBe(0);
+
+    // Unblock cannot resurrect presence because the state was purged.
+    expect(projectActiveNearbyContactIds(seen, [{ id: 'row', fingerprint: fp, blocked: false }], 1000).size).toBe(0);
+
+    // Remove purges the same person again and the row disappears.
+    seen = withoutNearbyFingerprint(seen, fp);
+    expect(projectActiveNearbyContactIds(seen, [], 1000).size).toBe(0);
+
+    // Re-add starts clean: no badge appears until a fresh scan writes a new timestamp.
+    expect(projectActiveNearbyContactIds(seen, [{ id: 'row-new', fingerprint: fp, blocked: false }], 1000).size).toBe(0);
+    seen = new Map(seen).set(normalized, 2000);
+    expect([...projectActiveNearbyContactIds(seen, [{ id: 'row-new', fingerprint: fp, blocked: false }], 2000)]).toEqual(['row-new']);
+  });
+
+  it('normalizes colon and whitespace forms before purging', () => {
+    const seen = new Map([[normalized, 1000]]);
+    expect(withoutNearbyFingerprint(seen, 'aa bb:CCDD').size).toBe(0);
   });
 });

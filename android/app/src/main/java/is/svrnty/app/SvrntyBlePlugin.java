@@ -32,6 +32,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * ANDROID-PORT: BLE peripheral leg of the local (relay-less) transport.
@@ -81,6 +85,14 @@ public class SvrntyBlePlugin extends Plugin {
     private List<byte[]> hostedChunks = null;
     private final Map<String, Integer> outboxChunkPositions = new HashMap<>();
     private final Object hostingLock = new Object();
+    private boolean hostActive = false;
+    private byte[] currentAliasBytes = null;
+    private int rotationCount = 0;
+    private long hostGeneration = 0;
+    private AdvertiseSettings activeAdvertiseSettings = null;
+    private AdvertiseData activeAdvertiseData = null;
+    private ScheduledExecutorService rotationExecutor = null;
+    private final List<ScheduledFuture<?>> rotationFutures = new ArrayList<>();
 
     /** Per-remote-device deposit assembly (framed writes). */
     private final Map<String, ByteArrayOutputStream> inboxBuffers = new HashMap<>();
@@ -126,14 +138,46 @@ public class SvrntyBlePlugin extends Plugin {
         return alias;
     }
 
+    private static final class AliasRotation {
+        final long startAtMs;
+        final byte[] aliasBytes;
+
+        AliasRotation(long startAtMs, byte[] aliasBytes) {
+            this.startAtMs = startAtMs;
+            this.aliasBytes = aliasBytes;
+        }
+    }
+
+    private List<AliasRotation> decodeAliasSchedule(PluginCall call) throws IllegalArgumentException {
+        ArrayList<AliasRotation> out = new ArrayList<>();
+        JSArray encoded = call.getArray("aliasSchedule");
+        if (encoded == null) return out;
+        try {
+            for (int i = 0; i < encoded.length(); i++) {
+                org.json.JSONObject entry = encoded.getJSONObject(i);
+                long startAtMs = entry.getLong("startAtMs");
+                String aliasB64 = entry.getString("aliasB64");
+                byte[] alias = Base64.decode(aliasB64, Base64.DEFAULT);
+                if (alias.length != 8) throw new IllegalArgumentException("aliasSchedule entries must decode to exactly 8 bytes");
+                out.add(new AliasRotation(startAtMs, alias));
+            }
+        } catch (org.json.JSONException e) {
+            throw new IllegalArgumentException("aliasSchedule entries require startAtMs and aliasB64");
+        }
+        out.sort((a, b) -> Long.compare(a.startAtMs, b.startAtMs));
+        return out;
+    }
+
     private void doStartHosting(PluginCall call) {
         byte[] payload;
         byte[] aliasBytes;
+        List<AliasRotation> aliasSchedule;
         try {
             payload = Base64.decode(call.getString("payloadB64", ""), Base64.DEFAULT);
             aliasBytes = decodeAlias(call);
+            aliasSchedule = decodeAliasSchedule(call);
         } catch (IllegalArgumentException e) {
-            call.reject("payloadB64/aliasB64 is invalid: " + e.getMessage());
+            call.reject("payloadB64/aliasB64/aliasSchedule is invalid: " + e.getMessage());
             return;
         }
         synchronized (hostingLock) {
@@ -141,7 +185,7 @@ public class SvrntyBlePlugin extends Plugin {
             hostedChunks = null;
             outboxChunkPositions.clear();
         }
-        startHostingTransport(call, payload.length, aliasBytes);
+        startHostingTransport(call, payload.length, aliasBytes, aliasSchedule);
     }
 
     private void doStartHostingChunks(PluginCall call) {
@@ -153,10 +197,12 @@ public class SvrntyBlePlugin extends Plugin {
         ArrayList<byte[]> chunks = new ArrayList<>();
         int total = 0;
         byte[] aliasBytes;
+        List<AliasRotation> aliasSchedule;
         try {
             aliasBytes = decodeAlias(call);
+            aliasSchedule = decodeAliasSchedule(call);
         } catch (IllegalArgumentException e) {
-            call.reject("aliasB64 is invalid: " + e.getMessage());
+            call.reject("aliasB64/aliasSchedule is invalid: " + e.getMessage());
             return;
         }
         try {
@@ -178,18 +224,66 @@ public class SvrntyBlePlugin extends Plugin {
             hostedChunks = chunks;
             outboxChunkPositions.clear();
         }
-        startHostingTransport(call, total, aliasBytes);
+        startHostingTransport(call, total, aliasBytes, aliasSchedule);
     }
 
-    private void startHostingTransport(PluginCall call, int hostedBytes, byte[] aliasBytes) {
+    private void cancelRotationFuturesLocked() {
+        for (ScheduledFuture<?> future : rotationFutures) future.cancel(false);
+        rotationFutures.clear();
+    }
+
+    private ScheduledExecutorService rotationExecutorLocked() {
+        if (rotationExecutor == null || rotationExecutor.isShutdown()) {
+            rotationExecutor = Executors.newSingleThreadScheduledExecutor((runnable) -> {
+                Thread thread = new Thread(runnable, "svrnty-ble-alias-rotation");
+                thread.setDaemon(true);
+                return thread;
+            });
+        }
+        return rotationExecutor;
+    }
+
+    private AdvertiseData scanResponseForAlias(byte[] aliasBytes) {
+        if (aliasBytes == null) return null;
+        return new AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addServiceData(new ParcelUuid(SERVICE_UUID), aliasBytes)
+            .build();
+    }
+
+    private void startAdvertisingLocked(byte[] aliasBytes) {
+        AdvertiseData scanResponse = scanResponseForAlias(aliasBytes);
+        if (scanResponse != null) {
+            advertiser.startAdvertising(activeAdvertiseSettings, activeAdvertiseData, scanResponse, advertiseCallback);
+        } else {
+            advertiser.startAdvertising(activeAdvertiseSettings, activeAdvertiseData, advertiseCallback);
+        }
+    }
+
+    private void rotateAlias(long generation, byte[] nextAliasBytes) {
+        synchronized (hostingLock) {
+            if (generation != hostGeneration || !hostActive || !advertising || advertiser == null) return;
+            try {
+                advertiser.stopAdvertising(advertiseCallback);
+                advertising = false;
+                currentAliasBytes = nextAliasBytes.clone();
+                startAdvertisingLocked(currentAliasBytes);
+                rotationCount += 1;
+            } catch (SecurityException e) {
+                Log.w(TAG, "alias rotation denied: " + e.getMessage());
+            }
+        }
+    }
+
+    private void startHostingTransport(PluginCall call, int hostedBytes, byte[] aliasBytes, List<AliasRotation> aliasSchedule) {
         BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
         if (bm == null || bm.getAdapter() == null || !bm.getAdapter().isEnabled()) {
             call.reject("bluetooth unavailable or off");
             return;
         }
         BluetoothAdapter adapter = bm.getAdapter();
-        advertiser = adapter.getBluetoothLeAdvertiser();
-        if (advertiser == null) {
+        BluetoothLeAdvertiser nextAdvertiser = adapter.getBluetoothLeAdvertiser();
+        if (nextAdvertiser == null) {
             call.reject("device does not support BLE advertising");
             return;
         }
@@ -216,53 +310,108 @@ public class SvrntyBlePlugin extends Plugin {
             }
         }
 
-        AdvertiseSettings settings = new AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-            .setConnectable(true)
-            .setTimeout(0)
-            .build();
-        AdvertiseData data = new AdvertiseData.Builder()
-            .addServiceUuid(new ParcelUuid(SERVICE_UUID))
-            .setIncludeDeviceName(false)
-            .build();
+        synchronized (hostingLock) {
+            advertiser = nextAdvertiser;
+            hostGeneration += 1;
+            final long generation = hostGeneration;
+            cancelRotationFuturesLocked();
+            hostActive = true;
+            rotationCount = 0;
 
-        AdvertiseData scanResponse = null;
-        if (aliasBytes != null) {
-            scanResponse = new AdvertiseData.Builder()
-                .setIncludeDeviceName(false)
-                .addServiceData(new ParcelUuid(SERVICE_UUID), aliasBytes)
+            activeAdvertiseSettings = new AdvertiseSettings.Builder()
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                .setConnectable(true)
+                .setTimeout(0)
                 .build();
-        }
+            activeAdvertiseData = new AdvertiseData.Builder()
+                .addServiceUuid(new ParcelUuid(SERVICE_UUID))
+                .setIncludeDeviceName(false)
+                .build();
 
-        try {
-            if (advertising) {
-                advertiser.stopAdvertising(advertiseCallback);
-                advertising = false;
+            long now = System.currentTimeMillis();
+            byte[] initialAlias = aliasBytes;
+            for (AliasRotation rotation : aliasSchedule) {
+                if (rotation.startAtMs <= now) initialAlias = rotation.aliasBytes;
             }
-            if (scanResponse != null) {
-                advertiser.startAdvertising(settings, data, scanResponse, advertiseCallback);
-            } else {
-                advertiser.startAdvertising(settings, data, advertiseCallback);
+            currentAliasBytes = initialAlias == null ? null : initialAlias.clone();
+
+            try {
+                if (advertising) {
+                    advertiser.stopAdvertising(advertiseCallback);
+                    advertising = false;
+                }
+                startAdvertisingLocked(currentAliasBytes);
+            } catch (SecurityException e) {
+                hostActive = false;
+                call.reject("advertise permission denied", e);
+                return;
             }
-        } catch (SecurityException e) {
-            call.reject("advertise permission denied", e);
-            return;
+
+            for (AliasRotation rotation : aliasSchedule) {
+                if (rotation.startAtMs <= now) continue;
+                long delayMs = Math.max(0, rotation.startAtMs - System.currentTimeMillis());
+                final byte[] rotatedAlias = rotation.aliasBytes.clone();
+                rotationFutures.add(rotationExecutorLocked().schedule(
+                    () -> rotateAlias(generation, rotatedAlias),
+                    delayMs,
+                    TimeUnit.MILLISECONDS
+                ));
+            }
         }
         call.resolve(new JSObject().put("hosting", true).put("bytes", hostedBytes));
     }
 
-    @PluginMethod
-    public void stopHosting(PluginCall call) {
-        try {
-            if (advertiser != null) advertiser.stopAdvertising(advertiseCallback);
-            advertising = false;
-        } catch (SecurityException ignored) {}
+    private void stopHostingTransport() {
         synchronized (hostingLock) {
+            hostGeneration += 1;
+            cancelRotationFuturesLocked();
+            hostActive = false;
+            try {
+                if (advertiser != null) advertiser.stopAdvertising(advertiseCallback);
+            } catch (SecurityException ignored) {}
+            advertising = false;
             hostedPayload = new byte[0];
             hostedChunks = null;
             outboxChunkPositions.clear();
+            currentAliasBytes = null;
+            activeAdvertiseSettings = null;
+            activeAdvertiseData = null;
         }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        stopHostingTransport();
+        synchronized (hostingLock) {
+            if (rotationExecutor != null) rotationExecutor.shutdownNow();
+        }
+    }
+
+    @PluginMethod
+    public void stopHosting(PluginCall call) {
+        stopHostingTransport();
         call.resolve();
+    }
+
+    @PluginMethod
+    public void getHostingStatus(PluginCall call) {
+        JSObject out = new JSObject();
+        synchronized (hostingLock) {
+            int scheduledRemaining = 0;
+            for (ScheduledFuture<?> future : rotationFutures) {
+                if (!future.isDone() && !future.isCancelled()) scheduledRemaining += 1;
+            }
+            out.put("hosting", hostActive);
+            out.put("advertising", advertising);
+            if (currentAliasBytes != null) {
+                StringBuilder hex = new StringBuilder();
+                for (byte b : currentAliasBytes) hex.append(String.format("%02x", b & 0xff));
+                out.put("currentAliasHex", hex.toString());
+            }
+            out.put("rotationCount", rotationCount);
+            out.put("scheduledRemaining", scheduledRemaining);
+        }
+        call.resolve(out);
     }
 
     @PluginMethod
@@ -286,12 +435,16 @@ public class SvrntyBlePlugin extends Plugin {
     private final AdvertiseCallback advertiseCallback = new AdvertiseCallback() {
         @Override
         public void onStartSuccess(AdvertiseSettings settingsInEffect) {
-            advertising = true;
+            synchronized (hostingLock) {
+                if (hostActive) advertising = true;
+            }
         }
 
         @Override
         public void onStartFailure(int errorCode) {
-            advertising = false;
+            synchronized (hostingLock) {
+                advertising = false;
+            }
             Log.w(TAG, "advertise failed: " + errorCode);
         }
     };

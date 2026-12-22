@@ -30,6 +30,7 @@ import { ContactActionCard } from '@/components/contacts/ContactActionCard';
 import { VivreCaution } from '@/components/VivreBurn';
 import { contactHasDistress } from '@/lib/trust/distress';
 import { InviteToSvrntyDialog } from '@/components/contacts/InviteToSvrntyDialog';
+import { runSignedInvitePrepare } from '@/components/contacts/invite-prepare';
 import { ContactDeliveryDialog } from '@/components/settings/ContactDeliveryDialog';
 import { contactDeliveryPatch, type ContactDeliveryChoice } from '@/components/settings/delivery-actions';
 import { DELIVERY_COPY } from '@/components/settings/delivery-copy';
@@ -68,6 +69,7 @@ import {
   NEARBY_BLE_TTL_MS,
   normalizeLocalRadioFingerprint,
   projectActiveNearbyContactIds,
+  withoutNearbyFingerprint,
   type LocalRadioPrefs,
 } from '@/lib/android/local-radio-prefs';
 import {
@@ -280,6 +282,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [inviteUrl, setInviteUrl] = useState<string | null>(null);
   const [inviteLoading, setInviteLoading] = useState(false);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  const inviteReqIdRef = useRef(0);
   const [radioPrefs, setRadioPrefs] = useState<LocalRadioPrefs>(DEFAULT_LOCAL_RADIO_PREFS);
   const [nearbyBleSeenAt, setNearbyBleSeenAt] = useState<Map<string, number>>(() => new Map());
   const [nearbyTick, setNearbyTick] = useState(0);
@@ -580,23 +583,33 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     });
   };
 
-  const prepareInvite = async () => {
+  const prepareInvite = useCallback(async () => {
     if (!fingerprint || !identity) return;
-    setInviteLoading(true);
-    setInviteError(null);
+    const reqId = ++inviteReqIdRef.current;
+    await runSignedInvitePrepare({
+      isCurrent: () => inviteReqIdRef.current === reqId,
+      buildSignedCard: () => buildOwnCard(identity),
+      createRelay: (packed) => createRelay(packed),
+      missingCardError: () => new ContactInputError('invite-no-key'),
+      errorMessage: (error) => contactFailureMessage(error, 'invite'),
+      onStart: () => {
+        setInviteLoading(true);
+        setInviteError(null);
+        setInviteUrl(null);
+      },
+      onSuccess: (url) => setInviteUrl(url),
+      onError: (message) => setInviteError(message),
+      onSettle: () => setInviteLoading(false),
+    });
+  }, [fingerprint, identity]);
+
+  const closeInvite = useCallback(() => {
+    inviteReqIdRef.current += 1;
+    setInviteOpen(false);
     setInviteUrl(null);
-    try {
-      const signed = await buildOwnCard(identity);
-      if (!signed) throw new ContactInputError('invite-no-key');
-      const packed = JSON.stringify(signed);
-      const result = await createRelay(packed);
-      setInviteUrl(result.url);
-    } catch (e) {
-      setInviteError(contactFailureMessage(e, 'invite'));
-    } finally {
-      setInviteLoading(false);
-    }
-  };
+    setInviteError(null);
+    setInviteLoading(false);
+  }, []);
 
 
   // --- Handlers ---
@@ -619,6 +632,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         public_key: newContactForm.public_key,
         trust_level: 'unverified',
       });
+      setNearbyBleSeenAt((current) => withoutNearbyFingerprint(current, newContactForm.fingerprint));
       setNewContactForm({ name: '', email: '', fingerprint: '', public_key: '' });
       setShowAddDialog(false);
       await loadContacts();
@@ -675,7 +689,12 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // does not go out is still owed at the next change or tick. No consent is read here: the set, not a read made before the removal, says whether a row may exist.
       await withSafetyWrite(contactId, () => removeContactWithLatch(fingerprint, contactId, removedFp));
       if (removedFp) {
+        setNearbyBleSeenAt((current) => withoutNearbyFingerprint(current, removedFp));
         void reconcileAllowedOnRemove({ ownerFp: fingerprint, senderFp: removedFp });
+      }
+      if (selectedContact?.id === contactId) {
+        setSelectedContact(null);
+        setBookActionsOpen(false);
       }
       setShowDetailDialog(false);
       setShowEditDialog(false);
@@ -762,6 +781,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
       const writeBlockFlag = () => withSafetyWrite(contact.id, () => (blocked ? updateContact(contact.id, (fresh) => blockPatch(fresh, true)) : unblockPerson(fingerprint, contact.id)));
       const { finished } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
+      setNearbyBleSeenAt((current) => withoutNearbyFingerprint(current, contact.fingerprint));
+      setSelectedContact(null);
+      setBookActionsOpen(false);
       const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);
       // #572 part 2 (flip-blocker b + #111 satellite-completeness): block → DELETE the allowed_senders
@@ -1930,6 +1952,47 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           className="w-full contacts-book-pane"
           data-card-open={selectedContact && !selectionMode ? '1' : '0'}
         >
+            {radioPrefs.enabled && radioPrefs.posture === 'contacts' && hasNativeBle() ? (
+              <div
+                data-testid="contacts-ble-nearby-bar"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  marginBottom: 10,
+                  padding: '9px 11px',
+                  borderRadius: 10,
+                  border: `1px solid ${E.border}`,
+                  background: E.surface,
+                  fontFamily: E.fontSans,
+                }}
+              >
+                <span style={{ fontSize: 12, color: E.muted, minWidth: 0 }}>
+                  Nearby Bluetooth: {bleScanSummary ?? '0 contacts detected'}
+                </span>
+                <button
+                  type="button"
+                  data-testid="contacts-ble-scan-btn"
+                  disabled={bleScanning}
+                  onClick={() => { void scanNearbyBle(); }}
+                  style={{
+                    flexShrink: 0,
+                    fontFamily: E.fontSans,
+                    fontSize: 12,
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    cursor: bleScanning ? 'default' : 'pointer',
+                    border: `1px solid ${E.borderLit}`,
+                    background: 'transparent',
+                    color: E.accent,
+                    opacity: bleScanning ? 0.55 : 1,
+                  }}
+                >
+                  {bleScanning ? 'Scanning…' : 'Scan nearby'}
+                </button>
+              </div>
+            ) : null}
             {loading ? (
               <div className="flex justify-center p-8">
                 <RefreshCw className="h-8 w-8 animate-spin" style={{ color: E.dim }} />
@@ -1972,47 +2035,6 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                 aria-label="Contacts"
                 tabIndex={0}
               >
-                {radioPrefs.enabled && radioPrefs.posture === 'contacts' && hasNativeBle() ? (
-                  <div
-                    data-testid="contacts-ble-nearby-bar"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      marginBottom: 10,
-                      padding: '9px 11px',
-                      borderRadius: 10,
-                      border: `1px solid ${E.border}`,
-                      background: E.surface,
-                      fontFamily: E.fontSans,
-                    }}
-                  >
-                    <span style={{ fontSize: 12, color: E.muted, minWidth: 0 }}>
-                      Nearby Bluetooth: {bleScanSummary ?? '0 contacts detected'}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid="contacts-ble-scan-btn"
-                      disabled={bleScanning}
-                      onClick={() => { void scanNearbyBle(); }}
-                      style={{
-                        flexShrink: 0,
-                        fontFamily: E.fontSans,
-                        fontSize: 12,
-                        padding: '6px 10px',
-                        borderRadius: 8,
-                        cursor: bleScanning ? 'default' : 'pointer',
-                        border: `1px solid ${E.borderLit}`,
-                        background: 'transparent',
-                        color: E.accent,
-                        opacity: bleScanning ? 0.55 : 1,
-                      }}
-                    >
-                      {bleScanning ? 'Scanning…' : 'Scan nearby'}
-                    </button>
-                  </div>
-                ) : null}
                 <MasterAddressBookList
                   rows={masterRows}
                   nearbyBleIds={nearbyBleIds}
@@ -2461,7 +2483,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           inviteUrl={inviteUrl}
           loading={inviteLoading}
           error={inviteError}
-          onClose={() => setInviteOpen(false)}
+          onClose={closeInvite}
           onPrepare={prepareInvite}
         />
 

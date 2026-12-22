@@ -150,6 +150,12 @@ export class ContactsMeshMatcher {
     return ratchet.aliasFor(this.ownerFp32, nowWindow);
   }
 
+  futureAliasesForContact(peerFp: string, firstWindow: number, count: number): Uint8Array[] | null {
+    const ratchet = this.ratchets.get(peerFp.trim().toLowerCase());
+    if (!ratchet) return null;
+    return ratchet.futureAliases(this.ownerFp32, firstWindow, count);
+  }
+
   macForContact(peerFp: string, win: number, invariantBytes: Uint8Array): Uint8Array | null {
     const ratchet = this.ratchets.get(peerFp.trim().toLowerCase());
     if (!ratchet) return null;

@@ -163,7 +163,7 @@ test('routeMessageSend refuses blocked contacts before invoking BLE or relay', a
 test('routeMessageSend delivers nearby peers via BLE without relay', async () => {
   const { ports, calls } = portsHarness({ findNearbyPeer: () => nearby });
   const result = await routeMessageSend(target, payload, ports);
-  assert.deepEqual(result, { channel: 'ble', delivered: true, bleBytes: 7 });
+  assert.deepEqual(result, { channel: 'ble', delivered: true, deliveryState: 'ble-written', bleBytes: 7 });
   assert.equal(calls.ble, 1);
   assert.equal(calls.relay, 0);
 });
@@ -186,7 +186,7 @@ test('routeMessageSend falls back to relay after a nearby BLE error', async () =
 test('routeMessageSend uses relay when no nearby peer exists', async () => {
   const { ports, calls } = portsHarness();
   const result = await routeMessageSend(target, payload, ports);
-  assert.deepEqual(result, { channel: 'relay', delivered: true, relayStatus: 202 });
+  assert.deepEqual(result, { channel: 'relay', delivered: true, deliveryState: 'relay-accepted', relayStatus: 202 });
   assert.equal(calls.ble, 0);
   assert.equal(calls.relay, 1);
 });

@@ -121,6 +121,17 @@ export function epochConfigForLocalRadioPrefs(prefs: LocalRadioPrefs): Partial<L
 
 export const NEARBY_BLE_TTL_MS = 60_000;
 
+/** Removes one person's normalized fingerprint from nearby-presence state. A
+ *  relationship-state transition must never leave a residual badge behind. */
+export function withoutNearbyFingerprint(
+  seenAtByFingerprint: ReadonlyMap<string, number>,
+  fingerprint: string,
+): Map<string, number> {
+  const next = new Map(seenAtByFingerprint);
+  next.delete(normalizeLocalRadioFingerprint(fingerprint));
+  return next;
+}
+
 /** Projects only fresh, still-present, non-blocked contacts into Nearby·BLE
  *  badge ids. `seenAtByFingerprint` is keyed by normalized fingerprint. */
 export function projectActiveNearbyContactIds(

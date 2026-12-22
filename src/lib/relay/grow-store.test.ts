@@ -590,6 +590,7 @@ test('only the Grow sheet asks for it', () => {
     'components/ContactShareDialog.tsx: not kept',
     'components/GrowSheet.tsx: kept',
     'components/ShardGiveDialog.tsx: not kept',
+    'components/contacts/invite-prepare.ts: not kept',
   ]);
 });
 

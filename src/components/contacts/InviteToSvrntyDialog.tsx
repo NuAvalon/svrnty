@@ -11,7 +11,7 @@
  * once you have their fingerprint + public key.
  */
 
-import { useEffect, useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   Dialog,
   DialogContent,
@@ -24,6 +24,7 @@ import { SimpleQRCode } from '@/components/SimpleQRCode';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { hasNativeContacts, pickContact, type PickedContact } from '@/lib/android/contacts';
 import { buildInviteDeepLinks } from '@/lib/android/local-radio-prefs';
+import { shouldPrepareInviteOnOpenTransition } from './invite-prepare';
 
 export type InviteSendChannel = 'link' | 'qr';
 
@@ -62,7 +63,10 @@ export function InviteToSvrntyDialog({
   const [pickedPhonebook, setPickedPhonebook] = useState<PickedContact | null>(null);
   const [phonebookBusy, setPhonebookBusy] = useState(false);
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
+    const prepare = shouldPrepareInviteOnOpenTransition(prevOpenRef.current, open);
+    prevOpenRef.current = open;
     if (!open) {
       setChannel(null);
       setCopied(false);
@@ -70,7 +74,7 @@ export function InviteToSvrntyDialog({
       setPhonebookBusy(false);
       return;
     }
-    void onPrepare?.();
+    if (prepare) void onPrepare?.();
   }, [open, onPrepare]);
 
   const pickPhonebook = async () => {
@@ -177,6 +181,22 @@ export function InviteToSvrntyDialog({
         ) : null}
 
         {!channel ? (
+          loading ? (
+            <p style={{ color: E.muted, fontSize: 13 }}>Preparing invite…</p>
+          ) : error ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <p style={{ color: E.danger, fontSize: 13, margin: 0 }}>{error}</p>
+              <button
+                type="button"
+                data-testid="invite-retry"
+                style={{ ...btn, color: E.accent, borderColor: E.borderLit }}
+                disabled={loading}
+                onClick={() => void onPrepare?.()}
+              >
+                Retry
+              </button>
+            </div>
+          ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '8px 0' }}>
             <button
               type="button"
@@ -189,10 +209,22 @@ export function InviteToSvrntyDialog({
               Show QR code
             </button>
           </div>
+          )
         ) : loading ? (
           <p style={{ color: E.muted, fontSize: 13 }}>Preparing invite…</p>
         ) : error ? (
-          <p style={{ color: E.danger, fontSize: 13 }}>{error}</p>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <p style={{ color: E.danger, fontSize: 13, margin: 0 }}>{error}</p>
+            <button
+              type="button"
+              data-testid="invite-retry"
+              style={{ ...btn, color: E.accent, borderColor: E.borderLit }}
+              disabled={loading}
+              onClick={() => void onPrepare?.()}
+            >
+              Retry
+            </button>
+          </div>
         ) : !inviteUrl ? (
           <p style={{ color: E.muted, fontSize: 13 }}>No invite URL yet.</p>
         ) : channel === 'qr' ? (

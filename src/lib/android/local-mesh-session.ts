@@ -129,6 +129,34 @@ export class MeshAliasRatchet {
     return frameMac(this.keyFor(win), invariantBytes);
   }
 
+  /** Derive aliases for a contiguous future window span without advancing or
+   *  erasing this live ratchet's retained accept span. Used only to hand a
+   *  bounded schedule to the native advertiser. */
+  futureAliases(memberFp32: Uint8Array, firstWindow: number, count: number): Uint8Array[] {
+    if (!Number.isSafeInteger(firstWindow) || firstWindow < 0 || !Number.isSafeInteger(count) || count < 1) {
+      throw new Error('invalid future alias span');
+    }
+    const retained = [...this.chain.keys()].sort((a, b) => a - b);
+    let baseWindow = retained.filter((win) => win <= firstWindow).pop();
+    if (baseWindow === undefined) baseWindow = retained[0];
+    if (baseWindow === undefined) throw new Error('ratchet has no chain state');
+    let cursor: { key: Uint8Array; window: number } = { key: new Uint8Array(this.chain.get(baseWindow)!), window: baseWindow };
+    while (cursor.window < firstWindow) {
+      const prior = cursor.key;
+      cursor = chainStep(cursor);
+      prior.fill(0);
+    }
+    const out: Uint8Array[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push(deriveMeshAlias(cursor.key, memberFp32, cursor.window));
+      const prior = cursor.key;
+      cursor = chainStep(cursor);
+      prior.fill(0);
+    }
+    cursor.key.fill(0);
+    return out;
+  }
+
   recognize(candidateFp32s: Uint8Array[], alias8: Uint8Array, nowWindow: number): AliasRecognition | null {
     if (alias8.length !== 8) return null;
     this.advanceTo(nowWindow);

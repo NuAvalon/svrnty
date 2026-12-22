@@ -5,7 +5,9 @@
 // Domain is parameterized via src/lib/config/domain (NEXT_PUBLIC_SVRNTY_DOMAIN, default
 // svrnty.is) so a self-hoster's share links point at THEIR domain — no code fork.
 
-import { shareUrl } from '@/lib/config/domain';
+import { Capacitor } from '@capacitor/core';
+import { SVRNTY_BASE_URL, shareUrl } from '@/lib/config/domain';
+import { validateRelayJsonResponse } from '@/lib/android/relay-validation';
 
 /**
  * Base64url encode (URL-safe, no padding)
@@ -81,19 +83,18 @@ export async function createRelay(exchangePackage: string, { keep = false }: { k
   // Base64-encode the encrypted blob for JSON transport
   const encrypted = toBase64url(packed.buffer);
 
-  // POST to relay
-  const res = await fetch('/api/relay', {
+  // POST to relay. On Capacitor, a relative URL hits the static exported app
+  // shell, so use the deployment's explicit HTTPS origin instead.
+  const relayEndpoint = Capacitor.isNativePlatform() ? `${SVRNTY_BASE_URL}/api/relay` : '/api/relay';
+  const res = await fetch(relayEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(keep ? { encrypted, keep: true } : { encrypted }),
   });
 
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: 'Relay request failed' }));
-    throw new Error(err.error || `Relay POST failed: ${res.status}`);
-  }
-
-  const { code, expiresAt } = await res.json();
+  const validated = await validateRelayJsonResponse(res, 'invite');
+  if (!validated.ok) throw new Error(`Relay POST failed: ${validated.error}`);
+  const { code, expiresAt } = validated.data as { code: string; expiresAt: string };
 
   // Export the raw key bytes and encode as base64url for the fragment
   const rawKey = await crypto.subtle.exportKey('raw', key);

@@ -15,10 +15,21 @@ const SERVICE_UUID = '5a7a0001-4f66-4e61-8f4d-8b7f3a1c2e55';
 const CHAR_OUTBOX_UUID = '5a7a0002-4f66-4e61-8f4d-8b7f3a1c2e55';
 const CHAR_INBOX_UUID = '5a7a0003-4f66-4e61-8f4d-8b7f3a1c2e55';
 
+export type BleAliasScheduleEntry = { startAtMs: number; aliasB64: string };
+
+export type BleHostingStatus = {
+  hosting: boolean;
+  advertising: boolean;
+  currentAliasHex?: string;
+  rotationCount: number;
+  scheduledRemaining: number;
+};
+
 interface SvrntyBlePlugin {
-  startHosting(opts: { payloadB64: string; aliasB64?: string }): Promise<{ hosting: boolean; bytes: number }>;
-  startHostingChunks(opts: { payloadsB64: string[]; aliasB64?: string }): Promise<{ hosting: boolean; bytes: number }>;
+  startHosting(opts: { payloadB64: string; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[] }): Promise<{ hosting: boolean; bytes: number }>;
+  startHostingChunks(opts: { payloadsB64: string[]; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[] }): Promise<{ hosting: boolean; bytes: number }>;
   stopHosting(): Promise<void>;
+  getHostingStatus(): Promise<BleHostingStatus>;
   drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string }>;
 }
 
@@ -46,8 +57,16 @@ export function b64ToBytes(b64: string): Uint8Array {
 }
 
 /** Peripheral: advertise + serve `payload` on the outbox characteristic. */
-export async function hostBlob(payload: Uint8Array, alias8?: Uint8Array): Promise<void> {
-  await native.startHosting({ payloadB64: bytesToB64(payload), ...(alias8 ? { aliasB64: bytesToB64(alias8) } : {}) });
+export async function hostBlob(
+  payload: Uint8Array,
+  alias8?: Uint8Array,
+  aliasSchedule?: BleAliasScheduleEntry[],
+): Promise<void> {
+  await native.startHosting({
+    payloadB64: bytesToB64(payload),
+    ...(alias8 ? { aliasB64: bytesToB64(alias8) } : {}),
+    ...(aliasSchedule ? { aliasSchedule } : {}),
+  });
 }
 
 export async function stopHosting(): Promise<void> {
@@ -57,11 +76,20 @@ export async function stopHosting(): Promise<void> {
 /** Peripheral: advertise + serve a sequence of small blobs. Each remote read
  *  receives the next blob for that reader; Android central reads cannot pull
  *  more than one 512-byte characteristic value. */
-export async function hostBlobs(payloads: Uint8Array[], alias8?: Uint8Array): Promise<void> {
+export async function hostBlobs(
+  payloads: Uint8Array[],
+  alias8?: Uint8Array,
+  aliasSchedule?: BleAliasScheduleEntry[],
+): Promise<void> {
   await native.startHostingChunks({
     payloadsB64: payloads.map(bytesToB64),
     ...(alias8 ? { aliasB64: bytesToB64(alias8) } : {}),
+    ...(aliasSchedule ? { aliasSchedule } : {}),
   });
+}
+
+export async function getHostingStatus(): Promise<BleHostingStatus> {
+  return native.getHostingStatus();
 }
 
 /** Peripheral: pull the next deposited blob a remote peer wrote to us. */
@@ -87,8 +115,19 @@ function advertisedAlias(serviceData?: { [key: string]: DataView }): Uint8Array 
   return undefined;
 }
 
+let activeScanCancel: (() => void) | null = null;
+
+/** Stop any in-flight svrnty scan immediately. Safe when no scan is active. */
+export async function stopScanning(): Promise<void> {
+  const cancel = activeScanCancel;
+  activeScanCancel = null;
+  cancel?.();
+  await BleClient.stopLEScan().catch(() => {});
+}
+
 /** Central: scan for svrnty hosts (SERVICE_UUID in the advertisement). */
 export async function scanPeers(timeoutMs = 8000): Promise<BlePeer[]> {
+  if (activeScanCancel) await stopScanning();
   const found = new Map<string, BlePeer>();
   await BleClient.initialize();
   await BleClient.requestLEScan(
@@ -103,9 +142,26 @@ export async function scanPeers(timeoutMs = 8000): Promise<BlePeer[]> {
       });
     },
   );
-  await new Promise((res) => setTimeout(res, timeoutMs));
-  await BleClient.stopLEScan();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  await new Promise<void>((resolve) => {
+    activeScanCancel = () => {
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(() => {
+      activeScanCancel = null;
+      resolve();
+    }, timeoutMs);
+  });
+  activeScanCancel = null;
+  if (timer) clearTimeout(timer);
+  await BleClient.stopLEScan().catch(() => {});
   return [...found.values()];
+}
+
+/** Stop every local radio leg owned by this module. */
+export async function stopAllLocalRadio(): Promise<void> {
+  await Promise.allSettled([stopScanning(), stopHosting()]);
 }
 
 async function connectWithFreshServices(deviceId: string): Promise<void> {
