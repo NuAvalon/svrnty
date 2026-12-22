@@ -215,10 +215,21 @@ public class SvrntyBlePlugin extends Plugin {
         return out;
     }
 
+    static long decodeWindowDurationValue(Object raw) throws IllegalArgumentException {
+        if (raw == null || raw == org.json.JSONObject.NULL) return DEFAULT_WINDOW_DURATION_MS;
+        if (!(raw instanceof Number)) {
+            throw new IllegalArgumentException("windowDurationMs must be a number");
+        }
+        double d = ((Number) raw).doubleValue();
+        if (!Double.isFinite(d) || d <= 0 || Math.floor(d) != d) {
+            throw new IllegalArgumentException("windowDurationMs must be a positive integer");
+        }
+        return ((Number) raw).longValue();
+    }
+
     private long decodeWindowDuration(PluginCall call) throws IllegalArgumentException {
-        long value = call.getLong("windowDurationMs", DEFAULT_WINDOW_DURATION_MS);
-        if (value <= 0) throw new IllegalArgumentException("windowDurationMs must be positive");
-        return value;
+        JSObject data = call.getData();
+        return decodeWindowDurationValue(data == null ? null : data.opt("windowDurationMs"));
     }
 
     private void doStartHosting(PluginCall call) {

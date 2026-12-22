@@ -78,11 +78,32 @@ The Android `SvrntyBle` plugin accepts an optional bounded schedule of `{ startA
 - schedules future entries on a single daemon-thread `ScheduledExecutorService` and restarts each advertising set with the new scan-response alias while preserving the same GATT-hosted payload/chunks;
 - does not gate catch-up rotation on the transient asynchronous `advertising` flag, so overdue rotations cannot skip one another merely because the prior start callback has not landed;
 - schedules exhaustion at the end of the final supplied window, then stops advertising, clears hosted buffers/alias state, marks `exhausted`, stops the foreground service, and requires a fresh explicit hosting action for more presence;
+- decodes `windowDurationMs` from the raw JSON numeric value rather than Capacitor `PluginCall.getLong`, so ordinary JSON integers such as `10000` are honored instead of falling back silently to the 300,000 ms default;
 - cancels every pending rotation/exhaustion callback, stops the active advertising set, clears buffers, and stops the foreground service on `stopHosting()` and plugin destruction.
 
 `getHostingStatus()` reports `hosting`, `advertising`, `serviceRunning`, `exhausted`, `currentAliasHex`, `currentWindowEndMs`, `rotationCount`, and `scheduledRemaining`. The notification Stop action also emits `stopFromNotification` and is reflected in status as `lastNotificationStopAtMs`; the BLE client module observes that event process-wide and cancels any in-flight central scan, while `/local` also surfaces the stop in its harness log.
 
-The schedule is currently twelve 5-minute windows (60 minutes). Exhaustion is intentional fail-closed behavior: the harness must explicitly restart hosting with a fresh schedule if continued presence is desired. Hardware verification of the new foreground-service/advertising-set implementation is still required before stronger screen-off claims are made.
+The schedule is currently twelve 5-minute windows (60 minutes). Exhaustion is intentional fail-closed behavior: the harness must explicitly restart hosting with a fresh schedule if continued presence is desired.
+
+### Hardware verification status — 2026-12-22
+
+Dual-Pixel hardware verification of the installed `0d1bc048` APK established the following:
+
+- The `/local` WebView document still carried `connect-src 'self'`; a direct WebView fetch to the deployment origin was blocked. In Auto mode the narrow native `SvrntyRelayHttp` bridge nevertheless reached `https://svrnty.is/api/relay/envelope` and received HTTP 200 with `application/json` and exact `{"status":"queued"}` at `2026-12-22T04:11:16.812Z`. Mesh-Only failed closed with zero native relay calls and zero WebView relay requests.
+- The invite dialog made exactly one native `SvrntyRelayHttp` POST to `https://svrnty.is/api/relay` per dialog open, received HTTP 200 JSON containing valid `code`/`expiresAt`, rendered a live invite URL and QR control, and created a fresh invite after close/reopen. Fragment keys are not recorded here.
+- Explicit Contacts-posture hosting produced `hosting`, `advertising`, and `serviceRunning` true with eleven scheduled rotations; `dumpsys` showed `SvrntyBleForegroundService` and an ongoing foreground-service notification titled `SVRNTY Local Radio active` with an explicit `Stop` service PendingIntent. The Stop callback path stopped hosting, scanning, rotations, advertising, and the service. Because the test phone had a secure PIN keyguard and the service is intentionally non-exported, that callback was invoked internally during verification; a physical lockscreen tap remains unverified.
+- Settings Radio Off stopped hosting, advertising, the foreground service, and all scheduled rotations; subsequent scans saw zero svrnty advertisements.
+- Across three consecutive 5-minute boundaries while Phone 1 remained screen-off in `Dozing`, the advertised aliases rotated at `2026-12-22T05:15:00Z`, `05:20:00Z`, and `05:25:00Z` from `ea3481c18c2fa376` to `f71ec5f0a3206f9f`, then `221b5b734378574e`, then `088688d4363fa49a`. Later scans contained only the current alias. Post-test status had `rotationCount: 3`, `serviceRunning: true`, and current alias `088688d4363fa49a`; logcat contained zero freezes of the main app process. Bluetooth controller advertise history showed the first partial window ending at the boundary and subsequent advertising sets stopping at each 5-minute boundary with 10-ms-unit durations matching the configured window ends.
+- Phone 2 was behind a secure keyguard and its svrnty WebView scan events did not complete in that state, so OTA scan evidence used a temporary foreground-service scanner on the same Phone 2 Bluetooth radio. Exact aliases were independently checked with the repo's `ContactsMeshMatcher`; this verifies the over-the-air rotation and recognition mathematics but is not a full verification of the locked-WebView scan-event pipeline.
+
+The same `0d1bc048` run exposed one defect: a requested custom `windowDurationMs: 10000` was silently replaced by the 300,000 ms default because Capacitor represented small JSON integers as Java `Integer` while `PluginCall.getLong` accepted only `Long`. The initial 10-second exhaustion probe therefore did **not** exhaust. The numeric decoding fix is covered by JVM regression tests for `Integer`, `Long`, integral `Double`, defaults, and invalid values.
+
+The fixed debug APK with SHA-256 `c78d89232e369d7dd084deacf132ecd938c5f6790cce909966be5f40bff109a2` was installed on Phone 1 and passed the live two-window 10-second exhaustion test at `2026-12-22T16:33:13.238Z`:
+
+- at `16:33:14.888Z`, `currentWindowEndMs - startAtMs` was exactly `10000`, with `hosting`, `advertising`, and `serviceRunning` true, `exhausted` false, and alias `0102030405060708`;
+- at `16:33:25.889Z`, `rotationCount` was `1`, alias was `1112131415161718`, `scheduledRemaining` was `0`, and hosting/advertising/service were still active;
+- at `16:33:36.888Z`, hosting/advertising/service were all false, `exhausted` was true, and `scheduledRemaining` was `0`;
+- Bluetooth controller history showed the first advertising set stop after 997 ten-ms units and the second after exactly 1000 ten-ms units; `dumpsys activity services` then showed no running `SvrntyBleForegroundService`.
 
 The Android relay POST path is intentionally separate from the WebView network surface. `SvrntyRelayHttp` accepts only JSON POSTs for exact `/api/relay` (`invite`) or `/api/relay/envelope` (`envelope`) on the default `https://svrnty.is` origin or an explicitly configured valid non-localhost HTTPS relay origin. It rejects loopback, userinfo, query strings, fragments, all other paths, redirects, non-JSON responses, and responses over 16,384 bytes. It uses platform `HttpsURLConnection` TLS validation and runs network I/O off the UI thread. This is not global `CapacitorHttp` patching and does not loosen `connect-src 'self'` inside the WebView.
 
@@ -90,8 +111,8 @@ The Android relay POST path is intentionally separate from the WebView network s
 
 1. Fleet cryptographic review and replacement of the pairwise presence-root stand-in with the production contact-ring/pseudonym seam.
 2. Production messaging transport wiring: main-app messages must explicitly consume a reviewed transport abstraction rather than only the `/local` router harness.
-3. Hardware verification and fleet review of the new explicit foreground-service hosting lifecycle, hardware advertising-set timeout behavior, exhaustion behavior, notification Stop action, and any future background scanning lifecycle.
-4. Integration of SC01 signed-card BLE exchange into the main Contacts UI after fleet review.
-5. Fleet-owned invite acceptance correlation so joining from an invite can bind to the inviter's existing classical contact row.
-6. Deployment-environment decision for the relay base URL on Android, including self-hosted deployments.
-7. Hardware verification across real alias-window boundaries, screen-off/process-freeze intervals, app backgrounding, force-stop/restart, schedule exhaustion, notification Stop, and both transport modes.
+3. Long-duration power verification: at least one 1h+ unplugged battery/Doze run, plus force-stop/restart and any future background-scanning lifecycle review.
+4. Physical lockscreen verification of the notification Stop action on a secure-keyguard device. The callback path is verified; the physical/system-delivered tap is not.
+5. Integration of SC01 signed-card BLE exchange into the main Contacts UI after fleet review.
+6. Fleet-owned invite acceptance correlation so joining from an invite can bind to the inviter's existing classical contact row.
+7. Deployment-environment decision for the relay base URL on Android, including self-hosted deployments.
