@@ -169,12 +169,13 @@ test('PIN: the import handler goes through importContactBook, hands addContact o
   assert.ok(start > 0);
   const body = ui.slice(start, ui.indexOf('const openEditDialog', start));
   assert.match(body, /importContactBook\(entries, async \(contact\) => \{/);
-  assert.match(body, /await addContact\(fingerprint, contact\);/);
+  assert.match(body, /await addContactFromFile\(fingerprint, contact\);/);
   assert.match(body, /getContactByFingerprint\(fingerprint, contact\.fingerprint\)/);
   assert.match(body, /return before \? 'existing' : 'added';/);
   assert.doesNotMatch(body, /\bc\.(trust_level|metadata)\b/);
   assert.doesNotMatch(body, /JSON\.parse/);
-  assert.doesNotMatch(body, /addContact\(fingerprint, \{/);
+  assert.doesNotMatch(body, /addContact(?:FromFile)?\(fingerprint, \{/);
+  assert.doesNotMatch(body, /await addContact\(/, 'a file is never added by the plain add: it comes in as pending, from the file road');
 });
 
 // ── R1: a respelled fingerprint must not mint a second record for someone already in the book ───────────────────────────────────────────────────────

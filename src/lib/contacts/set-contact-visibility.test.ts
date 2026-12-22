@@ -27,7 +27,8 @@ function world(start: Row | null, over: Record<string, unknown> = {}) {
   return { deps, log, sent, state };
 }
 const settle = () => new Promise((r) => setImmediate(r));
-const open = (): Row => ({ id: 'row-1', metadata: { share_settings: { open_visibility: true, per_contact_private: false } } });
+// A contact the owner chose to show: the answer 'shown' (a stored per_contact_private:false alone means nothing).
+const open = (): Row => ({ id: 'row-1', metadata: { share_settings: { open_visibility: true, per_contact_private: false, know_choice: 'shown' } } });
 const readFailsAfterTheWrite = () => {
   let reads = 0;
   return async () => { if (++reads === 2) throw new Error('read failed'); return open(); };

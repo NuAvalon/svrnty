@@ -59,7 +59,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, hasUnprotectedContactRows, addContact, updateContact, unblockPerson, ownerVerifyContact,
+  getAllContacts, hasUnprotectedContactRows, addContact, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -902,7 +902,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setExportNote(null);
       // ONE filter for both formats (exportable.ts): blocked, switched-off and unreadable contacts stay home, notes never go, and the owner is told only HOW MANY were left out.
       const all = await getAllContacts(fingerprint);
-      const { records, leftOut } = exportable(all);
+      const { records, leftOut } = exportable(all, kind === 'json' ? 'book' : 'vcf');
       if (kind === 'json') {
         // Firewall: project each record through the safe-field allowlist (book-export.ts) so
         // device-local metadata (tags/blocked/notes/last_interaction) never lands in the plaintext
@@ -972,7 +972,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // A file carries identity only: book-import builds each contact field by field, always 'unverified', and the store still checks every binding.
       const openSummary = await importContactBook(entries, async (contact) => {
         const before = await getContactByFingerprint(fingerprint, contact.fingerprint);
-        await addContact(fingerprint, contact); // checks the binding first, so a mismatch still throws; an existing fingerprint returns the existing record
+        await addContactFromFile(fingerprint, contact); // a file: saved pending, never from the default; checks the binding first, so a mismatch still throws; an existing fingerprint returns the existing record
         return before ? 'existing' : 'added';
       });
       const summary = shut ? joinSummaries(shut.summary, openSummary) : openSummary;

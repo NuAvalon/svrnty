@@ -130,7 +130,7 @@ test('verifying keeps every other metadata key the held record carries', async (
   const c = await plainAdd(k, { metadata: { connection_method: 'manual', share_settings: { per_contact_private: true }, tags: ['t1'] } });
   await S.ownerVerifyContact(c.id, 'in_person');
   const r = (await rowOf(c.id)) as Row;
-  assert.deepEqual(r.metadata?.share_settings, { per_contact_private: true });
+  assert.deepEqual(r.metadata?.share_settings, { per_contact_private: true, know_choice: 'pending', know_origin: 'owner' }, 'the held flag is kept; the start rule adds the choice and the road');
   assert.deepEqual(r.metadata?.tags, ['t1']);
   assert.equal(r.metadata?.connection_method, 'manual');
   assert.ok(r.metadata?.owner_verify, 'and the stamp is in the metadata too');

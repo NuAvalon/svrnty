@@ -12,29 +12,39 @@ const person = { fingerprint: 'b'.repeat(64) };
 const deps = (contact: Awaited<ReturnType<VisibilityStartDeps['contact']>>, saved: unknown = 'none'): VisibilityStartDeps => ({
   contact: async () => contact,
   saved: async () => saved as 'none',
+  defaultState: async () => 'on', // the owner's default: ON, so "nothing stored" starts shown as it always did here; visibility-start-default.test.ts has every other default
 });
 const holds = (per_contact_private: unknown) => ({ metadata: { share_settings: { per_contact_private } } });
+/** A contact the owner chose to show. A contact with no know_choice was never asked and reads HIDDEN (only an answered 'shown' is visible). */
+const shownContact = { metadata: { share_settings: { per_contact_private: false, know_choice: 'shown' } } };
 
 /** An answer as the store gives it: nothing stored and private is the one after a loss. */
-const st = (visible: boolean, stored: boolean): VisibilityStart => ({ visible, stored, expected: stored ? (visible ? 'on' : 'off') : visible ? 'none' : 'off-default' });
+const st = (visible: boolean, stored: boolean): VisibilityStart => ({
+  visible, stored, expected: stored ? (visible ? 'on' : 'off') : visible ? 'none' : 'off-default', ...(!stored && visible ? { defaultState: 'on' as const } : {}),
+});
 
-test('S1 somebody new: the saved choice counts as stored; with none it is ON and nothing is stored yet', async () => {
+test('S1 somebody new: the saved choice counts as stored; with none it follows the default (here ON) and nothing is stored yet', async () => {
   assert.deepEqual(await visibilityStart(OWNER, person, deps(null, 'off')), st(false, true));
   assert.deepEqual(await visibilityStart(OWNER, person, deps(null, 'on')), st(true, true));
   assert.deepEqual(await visibilityStart(OWNER, person, deps(null, 'none')), st(true, false));
 });
 
-test('S2 already a contact: what is stored wins over any choice saved earlier', async () => {
-  assert.deepEqual(await visibilityStart(OWNER, person, deps(holds(true), 'on')), { ...st(false, true), onlyOnCard: 'no-switch' });
-  assert.deepEqual(await visibilityStart(OWNER, person, deps(holds(false), 'off')), st(true, true));
-  assert.deepEqual(await visibilityStart(OWNER, person, deps({}, 'off')), st(true, true));
+test('S2 already a contact: what is stored wins over any choice saved earlier; a contact never asked is HIDDEN, not shown', async () => {
+  assert.deepEqual(await visibilityStart(OWNER, person, deps(holds(true), 'on')), { ...st(false, true), onlyOnCard: 'no-switch', held: 'private' });
+  assert.deepEqual(await visibilityStart(OWNER, person, deps(shownContact, 'off')), st(true, true));
+  // Turned round: no know_choice = never asked = hidden. These screens only ever make somebody more private, so the owner is sent to the card, as for any private contact.
+  // A saved No is the owner's own choice for this person: the kind stays no-choice (what the contact is), and the start says a No is saved so the line can say "kept private". A saved On changes nothing.
+  assert.deepEqual(await visibilityStart(OWNER, person, deps(holds(false), 'off')), { ...st(false, true), onlyOnCard: 'no-switch', held: 'no-choice', savedNo: true });
+  assert.deepEqual(await visibilityStart(OWNER, person, deps({}, 'off')), { ...st(false, true), onlyOnCard: 'no-switch', held: 'no-choice', savedNo: true });
+  assert.deepEqual(await visibilityStart(OWNER, person, deps(holds(false), 'on')), { ...st(false, true), onlyOnCard: 'no-switch', held: 'no-choice' });
+  assert.deepEqual(await visibilityStart(OWNER, person, deps({}, 'on')), { ...st(false, true), onlyOnCard: 'no-switch', held: 'no-choice' });
 });
 
 test('S3 a value that cannot be read, or is unknown, rejects: it is never ON', async () => {
   await assert.rejects(visibilityStart(OWNER, person, deps(holds('yes'))));
   await assert.rejects(visibilityStart(OWNER, person, deps(null, 'maybe')));
-  await assert.rejects(visibilityStart(OWNER, person, { contact: async () => { throw new Error('locked'); }, saved: async () => 'on' }), /locked/);
-  await assert.rejects(visibilityStart(OWNER, person, { contact: async () => null, saved: async () => { throw new Error('locked'); } }), /locked/);
+  await assert.rejects(visibilityStart(OWNER, person, { contact: async () => { throw new Error('locked'); }, saved: async () => 'on', defaultState: async () => 'on' }), /locked/);
+  await assert.rejects(visibilityStart(OWNER, person, { contact: async () => null, saved: async () => { throw new Error('locked'); }, defaultState: async () => 'on' }), /locked/);
 });
 
 const reads = (visible: boolean, stored: boolean) => async (): Promise<VisibilityStart> => (st(visible, stored));
@@ -48,15 +58,15 @@ test('C1 nothing stored and nothing shown yet: the value is shown first, and not
   assert.deepEqual(await confirmVisibility(VISIBILITY_UNKNOWN, reads(false, false)), { step: 'show', start: st(false, false), line: 'UNLOCKED_CHECK' });
 });
 
-test('C2 the value that was on the screen is the one that is saved', async () => {
-  assert.deepEqual(await confirmVisibility(shown(true), reads(true, false)), { step: 'go', on: true, save: true, expected: 'none' });
-  assert.deepEqual(await confirmVisibility(shown(false), reads(false, false)), { step: 'go', on: false, save: true, expected: 'off-default' });
+test('C2 the value on the screen is saved only when the owner answered: an untouched new person takes the default and NOTHING is saved from the screen', async () => {
+  assert.deepEqual(await confirmVisibility(shown(true), reads(true, false)), { step: 'go', answered: false, on: true, save: false, expected: 'none', defaultState: 'on' });
+  assert.deepEqual(await confirmVisibility(shown(false), reads(false, false)), { step: 'go', answered: true, on: false, save: true, expected: 'off-default' });
 });
 
 test('C3 a stored choice the owner did not touch stands: no write', async () => {
   for (const visible of [true, false]) {
     for (const was of [VISIBILITY_UNKNOWN, shown(visible), shown(visible, true)]) {
-      assert.deepEqual(await confirmVisibility(was, reads(visible, true)), { step: 'go', on: visible, save: false, expected: visible ? 'on' : 'off' });
+      assert.deepEqual(await confirmVisibility(was, reads(visible, true)), { step: 'go', answered: true, on: visible, save: false, expected: visible ? 'on' : 'off' });
     }
   }
 });
@@ -64,7 +74,7 @@ test('C3 a stored choice the owner did not touch stands: no write', async () => 
 test('C4 the owner moved the switch: their choice is saved, over nothing or over the stored choice it was made against', async () => {
   for (const visible of [true, false]) {
     for (const stored of [true, false]) {
-      assert.deepEqual(await confirmVisibility(tapped(st(visible, stored)), reads(visible, stored)), { step: 'go', on: !visible, save: true, expected: st(visible, stored).expected });
+      assert.deepEqual(await confirmVisibility(tapped(st(visible, stored)), reads(visible, stored)), { step: 'go', answered: true, on: !visible, save: true, expected: st(visible, stored).expected });
     }
   }
 });
@@ -86,27 +96,27 @@ test('C6 the screen says shown and private is stored by now: it is shown first, 
 });
 
 test('C7 a tap that ends on what is stored by now has nothing to write', async () => {
-  assert.deepEqual(await confirmVisibility(tapped(st(true, false)), reads(false, true)), { step: 'go', on: false, save: false, expected: 'off' });
+  assert.deepEqual(await confirmVisibility(tapped(st(true, false)), reads(false, true)), { step: 'go', answered: true, on: false, save: false, expected: 'off' });
 });
 
 test('C8 after a value was shown, the next tap settles it: shown again only if it changed again', async () => {
   const first = await confirmVisibility(tapped(st(false, false)), reads(false, true));
   assert.equal(first.step, 'show');
-  if (first.step === 'show') assert.deepEqual(await confirmVisibility(shownFrom(first.start), reads(false, true)), { step: 'go', on: false, save: false, expected: 'off' });
+  if (first.step === 'show') assert.deepEqual(await confirmVisibility(shownFrom(first.start), reads(false, true)), { step: 'go', answered: true, on: false, save: false, expected: 'off' });
 });
 
 test('C9 the screen says private by the owner\'s own choice, set here or stored earlier: private is saved in one tap, whatever is stored by now', async () => {
   const screens = [
     tapped(st(true, false)), tapped(st(true, true)), { ...tapped(st(false, true)), on: false },
-    shown(false, true), shown(false),
+    shown(false, true),
   ];
   for (const was of screens) {
-    for (const stored of [true, false]) assert.deepEqual(await confirmVisibility(was, reads(true, stored)), { step: 'go', on: false, save: true, expected: stored ? 'on' : 'none' });
+    for (const stored of [true, false]) assert.deepEqual(await confirmVisibility(was, reads(true, stored)), { step: 'go', answered: true, on: false, save: true, expected: stored ? 'on' : 'none' });
   }
 });
 
 test('C10 off because nothing could be read is not a choice: a stored "shown" is left alone, and with nothing stored the owner is asked', async () => {
-  assert.deepEqual(await confirmVisibility(VISIBILITY_UNKNOWN, reads(true, true)), { step: 'go', on: true, save: false, expected: 'on' });
+  assert.deepEqual(await confirmVisibility(VISIBILITY_UNKNOWN, reads(true, true)), { step: 'go', answered: true, on: true, save: false, expected: 'on' });
   assert.equal((await confirmVisibility(VISIBILITY_UNKNOWN, reads(true, false))).step, 'show');
 });
 
@@ -117,7 +127,7 @@ test('C11 the words "a different choice was saved" need one that was saved', asy
 test('C12 where the tap itself lets people see somebody, a stored "shown" that was not on the screen is shown first; a stored "private" goes on', async () => {
   const atOnce = { visibleAtOnce: true };
   assert.deepEqual(await confirmVisibility(VISIBILITY_UNKNOWN, reads(true, true), atOnce), { step: 'show', start: st(true, true), line: 'UNLOCKED_CHECK' });
-  assert.deepEqual(await confirmVisibility(VISIBILITY_UNKNOWN, reads(false, true), atOnce), { step: 'go', on: false, save: false, expected: 'off' });
+  assert.deepEqual(await confirmVisibility(VISIBILITY_UNKNOWN, reads(false, true), atOnce), { step: 'go', answered: true, on: false, save: false, expected: 'off' });
   for (const visible of [true, false]) assert.equal((await confirmVisibility(VISIBILITY_UNKNOWN, reads(visible, false), atOnce)).step, 'show');
   // Once it has been on the screen, the option changes nothing.
   for (const visible of [true, false]) for (const stored of [true, false]) for (const was of [shown(true), shown(false, true), tapped(st(true, false))]) {
@@ -132,9 +142,9 @@ test('S4 the real reader refuses a locked book instead of answering "not a conta
 test('S5 a private contact is the one case the owner sees and cannot move; going on leaves it as it is', async () => {
   const start = await visibilityStart(OWNER, person, deps(holds(true), 'on'));
   assert.equal(canMove(shownFrom(start)), false);
-  for (const opts of [{}, { visibleAtOnce: true }]) assert.deepEqual(await confirmVisibility(shownFrom(start), async () => start, opts), { step: 'go', on: false, save: false, expected: 'off' });
+  for (const opts of [{}, { visibleAtOnce: true }]) assert.deepEqual(await confirmVisibility(shownFrom(start), async () => start, opts), { step: 'go', answered: true, on: false, save: false, expected: 'off', kind: 'private' });
   // Everybody else can: somebody new, with or without a saved choice, and a contact who is shown.
-  for (const d of [deps(null, 'off'), deps(null, 'on'), deps(null), deps(holds(false))]) assert.equal(canMove(shownFrom(await visibilityStart(OWNER, person, d))), true);
+  for (const d of [deps(null, 'off'), deps(null, 'on'), deps(null), deps(shownContact)]) assert.equal(canMove(shownFrom(await visibilityStart(OWNER, person, d))), true);
   assert.equal(canMove(VISIBILITY_UNKNOWN), false);
 });
 
@@ -144,7 +154,7 @@ test('S6 a private contact: whether their card has the switch is read off the sa
   for (const over of [{ public_key: '' }, { public_key: undefined }, { fingerprint: 'abcd' }]) assert.equal((await visibilityStart(OWNER, person, row(over))).onlyOnCard, 'no-switch');
 });
 
-const failing = (error: unknown): VisibilityStartDeps => ({ contact: async () => null, saved: async () => { throw error; } });
+const failing = (error: unknown): VisibilityStartDeps => ({ contact: async () => null, saved: async () => { throw error; }, defaultState: async () => 'on' });
 
 test('S7 saved choices that will not open: private, movable and not a stored choice; every other failed read still rejects', async () => {
   const start = await visibilityStart(OWNER, person, failing(new PendingVisibilityUnreadable()));
@@ -153,22 +163,33 @@ test('S7 saved choices that will not open: private, movable and not a stored cho
   const lookAlikes = [new Error('pending-unreadable'), new Error(new PendingVisibilityUnreadable().message), Object.assign(new Error('x'), { code: 'contact-refused', reason: 'binding' }), 'pending-unreadable', undefined];
   for (const error of lookAlikes) await assert.rejects(async () => visibilityStart(OWNER, person, failing(error)), (e) => e === error);
   // For a contact it is the book that counts, so broken saved choices change nothing.
-  assert.deepEqual(await visibilityStart(OWNER, person, { ...failing(new PendingVisibilityUnreadable()), contact: async () => holds(false) }), st(true, true));
+  assert.deepEqual(await visibilityStart(OWNER, person, { ...failing(new PendingVisibilityUnreadable()), contact: async () => shownContact }), st(true, true));
 });
 
 const DAMAGED: VisibilityStart = { visible: false, stored: false, expected: 'damaged' };
 const PRIVATE_CONTACT: VisibilityStart = { ...st(false, true), onlyOnCard: 'has-switch' };
 
 test('C13 damaged choices that were on the screen: the tap goes on with what it says, and the write is told what the owner was looking at', async () => {
-  assert.deepEqual(await confirmVisibility(shownFrom(DAMAGED), async () => DAMAGED), { step: 'go', on: false, save: true, expected: 'damaged' });
-  assert.deepEqual(await confirmVisibility(tapped(DAMAGED), async () => DAMAGED), { step: 'go', on: true, save: true, expected: 'damaged' });
+  assert.deepEqual(await confirmVisibility(shownFrom(DAMAGED), async () => DAMAGED), { step: 'go', answered: true, on: false, save: true, expected: 'damaged' });
+  assert.deepEqual(await confirmVisibility(tapped(DAMAGED), async () => DAMAGED), { step: 'go', answered: true, on: true, save: true, expected: 'damaged' });
 });
 
 test('C14 damaged choices the owner has not been told about: "shown" is stopped, tapped or not, and no second sentence is named; private goes on', async () => {
   const ask = { step: 'show', start: DAMAGED, line: null };
   const onScreens = [VISIBILITY_UNKNOWN, shown(true), shown(true, true), tapped(st(false, false)), tapped(st(false, true))];
   for (const was of onScreens) for (const opts of [{}, { visibleAtOnce: true }]) assert.deepEqual(await confirmVisibility(was, async () => DAMAGED, opts), ask);
-  for (const was of [shown(false, true), tapped(st(true, false))]) assert.deepEqual(await confirmVisibility(was, async () => DAMAGED), { step: 'go', on: false, save: true, expected: 'damaged' });
+  // F6: nobody was told and nobody tapped: an untouched screen that held no answer ("not set", or choices lost earlier) is drawn again with the unreadable line, nothing is saved
+  const NOT_SET: VisibilityStart = { visible: false, stored: false, expected: 'none', defaultState: 'not-set' };
+  for (const was of [shownFrom(NOT_SET), shown(false, false)]) for (const opts of [{}, { visibleAtOnce: true }]) assert.deepEqual(await confirmVisibility(was, async () => DAMAGED, opts), ask, 'F6');
+  assert.deepEqual(await confirmVisibility(tapped(NOT_SET), async () => DAMAGED), ask, 'tapped ON over damaged choices is stopped too');
+  for (const was of [shown(false, true), tapped(st(true, false))]) assert.deepEqual(await confirmVisibility(was, async () => DAMAGED), { step: 'go', answered: true, on: false, save: true, expected: 'damaged' });
+});
+
+test('C9b off because nothing was ever answered (earlier choices lost), and not tapped: that is not a No. Nothing stored: the owner is asked as before; an answer saved meanwhile is never overwritten, the screen is drawn again', async () => {
+  const was = shown(false);
+  assert.deepEqual(await confirmVisibility(was, reads(true, false)), { step: 'go', answered: true, on: false, save: true, expected: 'none' });
+  const start = await reads(true, true)();
+  assert.deepEqual(await confirmVisibility(was, async () => start), { step: 'show', start, line: 'CHOICE_CHANGED' });
 });
 
 test('C15 somebody has become a private contact: "shown" never goes on, also when the owner moved it over a stored private, and only the sentence about the contact is named', async () => {
@@ -182,8 +203,8 @@ test('C16 private only because earlier choices were lost: the tap saves it as a 
   assert.deepEqual(start, { visible: false, stored: false, expected: 'off-default' });
   assert.equal(canMove(shownFrom(start)), true);
   assert.equal(standingLine(shownFrom(start)), null);
-  assert.deepEqual(await confirmVisibility(shownFrom(start), async () => start), { step: 'go', on: false, save: true, expected: 'off-default' });
-  assert.deepEqual(await confirmVisibility(tapped(start), async () => start), { step: 'go', on: true, save: true, expected: 'off-default' });
+  assert.deepEqual(await confirmVisibility(shownFrom(start), async () => start), { step: 'go', answered: true, on: false, save: true, expected: 'off-default' });
+  assert.deepEqual(await confirmVisibility(tapped(start), async () => start), { step: 'go', answered: true, on: true, save: true, expected: 'off-default' });
   const others = [shown(true), { ...shown(true), touched: true }, tapped(DAMAGED), tapped(st(false, true))];
   for (const was of others) assert.deepEqual(await confirmVisibility(was, async () => start), { step: 'show', start, line: null });
 });
@@ -223,13 +244,13 @@ const STORED_OFF: VisibilityStart = st(false, true);
 test('R1 read, then still the same screen and owner, then one write that names what was stored', async () => {
   const t = tap({ reads: [NEW] });
   assert.deepEqual(await settleVisibility(shown(true), t.steps), { step: 'done' });
-  assert.deepEqual(t.log, ['read', 'still', 'write on over none']);
+  assert.deepEqual(t.log, ['read', 'still', 'write on over none, nothing to save'], 'untouched: the default is taken, and the write is told there is nothing to save');
 });
 
 test('R2 the write says the choice changed: it is read again and shown, and nothing is written over it', async () => {
   const t = tap({ reads: [NEW, STORED_OFF], writes: [new VisibilityChoiceChanged()] });
   assert.deepEqual(await settleVisibility(shown(true), t.steps), { step: 'show', start: STORED_OFF, line: 'CHOICE_CHANGED' });
-  assert.deepEqual(t.log, ['read', 'still', 'write on over none', 'read', 'still']);
+  assert.deepEqual(t.log, ['read', 'still', 'write on over none, nothing to save', 'read', 'still']);
 });
 
 test('R3 a choice that changed to what is on the screen: the second write goes through', async () => {

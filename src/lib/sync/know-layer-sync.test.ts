@@ -29,6 +29,14 @@ import {
 
 const OWNER = 'owner-fp';
 
+function shownIfOpen(partial: Partial<ContactRecord>): { metadata?: Record<string, unknown> } {
+  const md = (partial.metadata ?? {}) as Record<string, unknown>;
+  const ss = (md.share_settings ?? {}) as Record<string, unknown>;
+  const open = partial.open_visibility === true || ss.open_visibility === true || (partial as { trust_visibility?: boolean }).trust_visibility === true;
+  if (!open || ss.know_choice !== undefined) return {};
+  return { metadata: { ...md, share_settings: { ...ss, know_choice: 'shown' } } };
+}
+
 // A minimal ContactRecord with sane defaults; override per test.
 function rec(partial: Partial<ContactRecord>): ContactRecord {
   return {
@@ -40,6 +48,9 @@ function rec(partial: Partial<ContactRecord>): ContactRecord {
     trust_level: partial.trust_level ?? 'known',
     added_at: partial.added_at ?? new Date().toISOString(),
     ...partial,
+    // The box ticked is not an answer: a person the owner never answered for is held back. These fixtures are
+    // people the owner HAS shown, so an open (or trust-visible) record that carries no answer of its own gets 'shown'.
+    ...shownIfOpen(partial),
   } as ContactRecord;
 }
 

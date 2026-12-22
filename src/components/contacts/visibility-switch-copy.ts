@@ -18,11 +18,18 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   PRIVATE_CONTACT: 'This person is already in your contacts, kept private. To change that, open them in Contacts.',
   /** The same, for a contact whose card has no switch: no sentence sends the owner to a control that isn't there. */
   PRIVATE_CONTACT_SHORT: 'This person is already in your contacts, kept private.',
+  /** Same place, for somebody already in the contacts whom the owner never answered for (no answer, or pending): "kept" would say somebody chose. */
+  NO_CHOICE_CONTACT: "This person is already in your contacts. You haven't chosen yet, so they're private for now. To choose, open them in Contacts.",
+  /** The same, for a contact whose card has no switch. */
+  NO_CHOICE_CONTACT_SHORT: "Already in your contacts, private for now: you haven't chosen yet.",
   /** Same place, when the saved choices won't open: the switch starts at private, and can be moved. */
   CHOICES_UNREADABLE: "Choices saved on this device for people not yet in your contacts can't be read, so the switch above starts at private. Check it before you go on.",
   /** The same two moments as UNLOCKED_CHECK and CHOICE_CHANGED, on the Gate's Admit sheet, where nothing was unlocked and the button has another name. */
   ADMIT_CHECK: "This person hasn't been admitted yet. Check the switch above, then tap Admit as Known.",
   CHOICE_CHANGED_ADMIT: 'Meanwhile, a different choice for this person was saved. Check the switch above, then tap Admit as Known.',
+  /** Same place, when the screen was about somebody who already was a contact and they are gone by the tap. Nothing was saved, so never the line about a saved choice. It names no one who removed them. */
+  CONTACT_REMOVED: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Add to my Gate.',
+  CONTACT_REMOVED_ADMIT: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Admit as Known.',
 });
 
 /** Stands in for a name that would show nothing. A subject in most of the sentences above, so not "them". Never in quotes: it is our word, not theirs. */

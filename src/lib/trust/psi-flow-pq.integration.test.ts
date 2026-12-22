@@ -447,6 +447,7 @@ function seat(owner: string, others: string[], consented: string[], satelliteKey
   const recs: ContactRecord[] = others.map((fp) => ({
     id: 'c-' + fp, fingerprint: fp, name: fp, public_key: 'PUB', trust_level: 'verified', added_at: '2026-01-01T00:00:00.000Z',
     open_visibility: consented.includes(fp),
+    ...(consented.includes(fp) ? { metadata: { share_settings: { know_choice: 'shown' } } } : {}), // shown by the owner: a ticked box alone is not an answer
   } as unknown as ContactRecord));
   const store: KnowOverlayStore = {
     getAllContacts: async () => recs,

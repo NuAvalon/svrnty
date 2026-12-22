@@ -97,7 +97,8 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
   assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true, backAsKnown, blockTightened\); \}$/);
   const within = store.slice(store.indexOf('export async function addContactWithin('), store.indexOf('\n}\n', store.indexOf('export async function addContactWithin(')));
   assert.match(within, /await addContactChecked\(ownerFingerprint, contact, false, undefined, undefined, \(r\) => \{ newId = r\.id; return extra\(r\); \}\);/, 'the add with extra rows never keeps a stamp either');
-  assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 4, 'its definition and the three wrappers, no other caller');
+  assert.match(wrapper('export async function addContactFromFile('), /^\{ return addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withKnowOrigin\(withStartChoice\(contact\.metadata, 'pending'\), 'file'\) as ContactRecord\['metadata'\] \}, false\); \}$/, 'the file road is the plain add with the pending start and the file road marked, no stamp kept');
+  assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 5, 'its definition and the four wrappers, no other caller');
 });
 
 test('the stamp-change refusal and the create refusal are still in the store, and the entry is the only user of the allow flag', () => {

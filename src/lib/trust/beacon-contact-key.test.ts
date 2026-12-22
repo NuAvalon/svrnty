@@ -505,14 +505,16 @@ test('K20 a restore KEEPS the contact\'s beacon key and generation (the encrypte
   assert.equal('id' in out, false);
 });
 
-test('K21 the plaintext-backup contact restore writes ONLY through addContact (idempotent by fingerprint: a duplicate returns the held record and writes nothing), never an update: so a vault key cannot overwrite a held one', () => {
+test('K21 the plaintext-backup contact restore writes ONLY through an add (addContactFromFile, a thin wrapper over the one add body; idempotent by fingerprint: a duplicate returns the held record and writes nothing), never an update: so a vault key cannot overwrite a held one', () => {
   const store = SRC.find((f) => rel(f.path) === 'lib/identity/client-store.ts')!;
   const code = codeOnly(store.text);
   const a = code.indexOf('export async function importPlaintextContacts(');
   const body = code.slice(a, code.indexOf('export async function importAll('));
   assert.ok(body.length > 100, 'found the function');
-  assert.match(body, /\baddContact\(/);
+  assert.match(body, /\baddContact(?:FromFile)?\(/);
   assert.doesNotMatch(body, /\bupdateContact\(|\bmergeContactUpdate\(|\bputContact\(/);
+  // the file road is an add too: it hands the record to the same add body, so a duplicate still returns the held record
+  assert.match(code, /export async function addContactFromFile\([^)]*\)[^{]*\{\s*return addContactChecked\(/);
   const add = code.slice(code.indexOf('export async function addContact('), code.indexOf('An update to a contact'));
   assert.match(code, /ConstraintError[\s\S]{0,400}if \(existing\) return existing;/, 'a duplicate fingerprint returns the held record');
   assert.ok(add.length > 0);

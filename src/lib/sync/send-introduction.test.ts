@@ -28,10 +28,12 @@ async function card(over: { recipientFp?: string; introducerFp?: string; display
 }
 const introducer = () => ({ fingerprint: ivan.fingerprint, privateKeyArmored: ivan.privateKeyArmored, passphrase: ivan.passphrase });
 const target = (over: Partial<{ pqKemPublicKey: string | undefined }> = {}) => ({ fingerprint: rachel.fingerprint, publicKeyArmored: rachel.publicKeyArmored, pqKemPublicKey: rachel.pqKemPublicKey, ...over });
+// the introducer's own entries: both people are shown, so the switch check lets these through (the switch itself is pinned in send-introduction-switches.test.ts)
+const SHOWN = { newcomer: { metadata: { share_settings: { know_choice: 'shown' } } }, recipient: { metadata: { share_settings: { know_choice: 'shown' } } } };
 const knowsIvan = (fp: string) => (fp === ivan.fingerprint ? { publicKeyArmored: ivan.publicKeyArmored } : null);
 
 test('D1 the deposit is a HYBRID package addressed to the recipient mailbox, and the relay-visible blob contains no name or fingerprint', async () => {
-  const dep = await buildIntroductionDeposit(introducer(), await card(), target(), 'met at the conference');
+  const dep = await buildIntroductionDeposit(introducer(), await card(), target(), 'met at the conference', SHOWN);
   assert.ok(dep);
   assert.equal(dep.mailbox_id, deriveMailboxId(rachel.fingerprint));
   assert.ok(asMailboxEnvelopePackage(dep.blob), 'a MailboxEnvelopePackage, not armored OpenPGP');
@@ -39,7 +41,7 @@ test('D1 the deposit is a HYBRID package addressed to the recipient mailbox, and
 });
 
 test('D2 ROUND TRIP: Rachel opens it with her mailbox secrets and verifyIntroduction surfaces Newt as KNOWN, introduced by Ivan', async () => {
-  const dep = await buildIntroductionDeposit(introducer(), await card(), target(), 'met at the conference');
+  const dep = await buildIntroductionDeposit(introducer(), await card(), target(), 'met at the conference', SHOWN);
   const p = await verifyIntroduction(dep!.blob, { fingerprint: rachel.fingerprint, hybrid: rachel.hybrid }, knowsIvan, { nowMs: Date.parse('2026-11-01T00:00:00Z') }); // the fixture consent is dated 2026-10-31
   assert.ok(p);
   assert.equal(p.fingerprint, newt.fingerprint);
@@ -51,23 +53,23 @@ test('D2 ROUND TRIP: Rachel opens it with her mailbox secrets and verifyIntroduc
 test('D3 NEG (HNDL): a recipient with NO ML-KEM key gets no deposit, no request is made, and the result says encrypt-failed', async () => {
   const calls: string[] = [];
   const fetchImpl = (async (u: unknown) => { calls.push(String(u)); return new Response('{}', { status: 200 }); }) as typeof fetch;
-  assert.equal(await buildIntroductionDeposit(introducer(), await card(), target({ pqKemPublicKey: undefined }), 'x'), null);
-  assert.equal(await buildIntroductionDeposit(introducer(), await card(), target({ pqKemPublicKey: '' }), 'x'), null);
-  const r = await sendIntroduction(introducer(), await card(), target({ pqKemPublicKey: undefined }), 'x', { fetchImpl });
+  assert.equal(await buildIntroductionDeposit(introducer(), await card(), target({ pqKemPublicKey: undefined }), 'x', SHOWN), null);
+  assert.equal(await buildIntroductionDeposit(introducer(), await card(), target({ pqKemPublicKey: '' }), 'x', SHOWN), null);
+  const r = await sendIntroduction(introducer(), await card(), target({ pqKemPublicKey: undefined }), 'x', SHOWN, { fetchImpl });
   assert.deepEqual(r, { ok: false, status: 'encrypt-failed' });
   assert.deepEqual(calls, []);
 });
 
 test('D4 NEG (survivor-safety S1): a consent harvested for ANOTHER recipient, or ANOTHER introducer, or signed under a DIFFERENT name, produces no deposit', async () => {
-  assert.equal(await buildIntroductionDeposit(introducer(), await card({ recipientFp: ivan.fingerprint }), target(), 'x'), null, 'consent names a different recipient');
-  assert.equal(await buildIntroductionDeposit(introducer(), await card({ introducerFp: rachel.fingerprint }), target(), 'x'), null, 'consent names a different introducer');
-  assert.equal(await buildIntroductionDeposit(introducer(), await card({ displayName: 'Deadname', consentName: 'Newt' }), target(), 'x'), null, 'introducer renames Newt to a name they did not consent to');
+  assert.equal(await buildIntroductionDeposit(introducer(), await card({ recipientFp: ivan.fingerprint }), target(), 'x', SHOWN), null, 'consent names a different recipient');
+  assert.equal(await buildIntroductionDeposit(introducer(), await card({ introducerFp: rachel.fingerprint }), target(), 'x', SHOWN), null, 'consent names a different introducer');
+  assert.equal(await buildIntroductionDeposit(introducer(), await card({ displayName: 'Deadname', consentName: 'Newt' }), target(), 'x', SHOWN), null, 'introducer renames Newt to a name they did not consent to');
 });
 
 test('D5 NEG: a recipient with no fingerprint or no key yields no deposit (never throws to the UI)', async () => {
-  assert.equal(await buildIntroductionDeposit(introducer(), await card(), { fingerprint: '', publicKeyArmored: rachel.publicKeyArmored, pqKemPublicKey: rachel.pqKemPublicKey }, 'x'), null);
-  assert.equal(await buildIntroductionDeposit(introducer(), await card(), { fingerprint: rachel.fingerprint, publicKeyArmored: '', pqKemPublicKey: rachel.pqKemPublicKey }, 'x'), null);
-  assert.equal(await buildIntroductionDeposit(introducer(), await card(), { fingerprint: rachel.fingerprint, publicKeyArmored: 'not a key', pqKemPublicKey: rachel.pqKemPublicKey }, 'x'), null);
+  assert.equal(await buildIntroductionDeposit(introducer(), await card(), { fingerprint: '', publicKeyArmored: rachel.publicKeyArmored, pqKemPublicKey: rachel.pqKemPublicKey }, 'x', SHOWN), null);
+  assert.equal(await buildIntroductionDeposit(introducer(), await card(), { fingerprint: rachel.fingerprint, publicKeyArmored: '', pqKemPublicKey: rachel.pqKemPublicKey }, 'x', SHOWN), null);
+  assert.equal(await buildIntroductionDeposit(introducer(), await card(), { fingerprint: rachel.fingerprint, publicKeyArmored: 'not a key', pqKemPublicKey: rachel.pqKemPublicKey }, 'x', SHOWN), null);
 });
 
 test('S1 sendIntroduction POSTs {mailbox_id, blob} to <relay>/envelope once and reports the status; a refusal and a network failure are results, not throws', async () => {
@@ -77,13 +79,13 @@ test('S1 sendIntroduction POSTs {mailbox_id, blob} to <relay>/envelope once and 
     if (status === 'throw') throw new TypeError('fetch failed');
     return new Response('{}', { status });
   }) as typeof fetch;
-  const ok = await sendIntroduction(introducer(), await card(), target(), 'x', { fetchImpl: mk(200), relayBase: 'http://relay.test/api/relay' });
+  const ok = await sendIntroduction(introducer(), await card(), target(), 'x', SHOWN, { fetchImpl: mk(200), relayBase: 'http://relay.test/api/relay' });
   assert.deepEqual(ok, { ok: true, status: 200 });
   assert.equal(seen[0].url, 'http://relay.test/api/relay/envelope');
   const sent = JSON.parse(seen[0].body) as { mailbox_id: string; blob: string };
   assert.equal(sent.mailbox_id, deriveMailboxId(rachel.fingerprint));
-  assert.deepEqual((await sendIntroduction(introducer(), await card(), target(), 'x', { fetchImpl: mk(429) })), { ok: false, status: 429 });
-  assert.deepEqual((await sendIntroduction(introducer(), await card(), target(), 'x', { fetchImpl: mk('throw') })), { ok: false, status: 'network-error' });
+  assert.deepEqual((await sendIntroduction(introducer(), await card(), target(), 'x', SHOWN, { fetchImpl: mk(429) })), { ok: false, status: 429 });
+  assert.deepEqual((await sendIntroduction(introducer(), await card(), target(), 'x', SHOWN, { fetchImpl: mk('throw') })), { ok: false, status: 'network-error' });
   assert.equal(seen.length, 3);
 });
 
@@ -92,8 +94,8 @@ test('D6 NEG: a newcomer card without BOTH PQ keys yields no deposit and no requ
   const fetchImpl = (async (u: unknown) => { calls.push(String(u)); return new Response('{}', { status: 200 }); }) as typeof fetch;
   for (const drop of [{ pqKemPublicKeyB64: undefined }, { pqSigPublicKeyB64: undefined }, { pqKemPublicKeyB64: undefined, pqSigPublicKeyB64: undefined }]) {
     const c = { ...(await card()), ...drop };
-    assert.equal(await buildIntroductionDeposit(introducer(), c, target(), 'x'), null, JSON.stringify(Object.keys(drop)));
-    assert.deepEqual(await sendIntroduction(introducer(), c, target(), 'x', { fetchImpl }), { ok: false, status: 'encrypt-failed' });
+    assert.equal(await buildIntroductionDeposit(introducer(), c, target(), 'x', SHOWN), null, JSON.stringify(Object.keys(drop)));
+    assert.deepEqual(await sendIntroduction(introducer(), c, target(), 'x', SHOWN, { fetchImpl }), { ok: false, status: 'encrypt-failed' });
   }
   assert.deepEqual(calls, [], 'nothing was sent');
 });
@@ -102,15 +104,15 @@ test('D7 NEG: a recipient or introducer fingerprint that is not exactly canonica
   const upperR = rachel.fingerprint.toUpperCase();
   assert.notEqual(upperR, rachel.fingerprint);
   assert.equal(
-    await buildIntroductionDeposit(introducer(), await card({ recipientFp: upperR }), { ...target(), fingerprint: upperR }, 'x'),
+    await buildIntroductionDeposit(introducer(), await card({ recipientFp: upperR }), { ...target(), fingerprint: upperR }, 'x', SHOWN),
     null,
     'recipient in upper case: envelope, consent and target all agree, so only the canonical-form check can refuse it',
   );
   const upperI = ivan.fingerprint.toUpperCase();
   assert.equal(
-    await buildIntroductionDeposit({ ...introducer(), fingerprint: upperI }, await card({ introducerFp: upperI }), target(), 'x'),
+    await buildIntroductionDeposit({ ...introducer(), fingerprint: upperI }, await card({ introducerFp: upperI }), target(), 'x', SHOWN),
     null,
     'introducer in upper case, same reasoning',
   );
-  assert.ok(await buildIntroductionDeposit(introducer(), await card(), target(), 'x'), 'control: the canonical form still deposits');
+  assert.ok(await buildIntroductionDeposit(introducer(), await card(), target(), 'x', SHOWN), 'control: the canonical form still deposits');
 });

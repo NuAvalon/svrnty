@@ -25,6 +25,7 @@ import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
 import type { Decision } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
+import { parseVisibilityDefault, startKnowChoice, startKnowChoiceWithSaved, type KnowChoice, type VisibilityDefault, type VisibilityDefaultRead } from '../contacts/visibility-default';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
@@ -75,7 +76,7 @@ import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
-import { SHOWS_ME_KEY } from '../contacts/contact-visibility';
+import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
@@ -1477,6 +1478,73 @@ export async function markDeliveryDefaultUnknown(ownerFingerprint: string): Prom
   await writeDeliveryDefaultIfAbsent(ownerFingerprint, { v: 1, value: 'unknown' });
 }
 
+// ── Visibility default: the GLOBAL default a person added from now on starts with, a sealed per-owner record ───────────────────
+// Same pattern as the delivery-receipt default above: the `settings` store, encryptContactRecord under a reserved AAD id. It only ever feeds the Gate start rule
+// (startKnowChoice), which copies it into the new contact's own know_choice in the SAME write that creates the contact; changing it never rewrites a contact that exists.
+// In NO export and NO backup, and NO restore or import writes it: ABSENT reads as private, so a restored device needs no mark and nothing migrates absent to 'on'. Its only
+// writers are the owner's own tap and (when a new identity is meant to start 'on') generateIdentity, through the if-absent write.
+const VISIBILITY_DEFAULT_RECORD_ID = 'piece2:visibility-default'; // reserved AAD id (contacts use random UUIDs, never this)
+function visibilityDefaultSettingKey(ownerFingerprint: string): string {
+  return `visibility_default:${ownerFingerprint}`;
+}
+
+/** Read the record. ★ FAIL-CLOSED: locked, a decrypt/tag failure or a malformed shape is 'unreadable'; no row is 'absent'. Absent and unreadable both start a new person private. A read never writes. */
+export async function readVisibilityDefault(ownerFingerprint: string): Promise<VisibilityDefaultRead> {
+  try {
+    return (await readVisibilityDefaultWithRow(ownerFingerprint)).read;
+  } catch {
+    return { state: 'unreadable' };
+  }
+}
+
+/** The read AND the stored row it was made from (null = no row), so a write can be committed only while the row is still that one. A row that cannot be fetched is thrown, not reported as absent. */
+async function readVisibilityDefaultWithRow(ownerFingerprint: string): Promise<{ read: VisibilityDefaultRead; row: StoredRow | null }> {
+  if (!_sessionKey) return { read: { state: 'unreadable' }, row: null };
+  const row = await txGet<{ key: string; value: { iv: string; ciphertext: string; enc_version?: number } }>('settings', visibilityDefaultSettingKey(ownerFingerprint));
+  try {
+    if (!row) return { read: { state: 'absent' }, row: null };
+    if (!row.value) return { read: { state: 'unreadable' }, row: row as unknown as StoredRow }; // a row is there, so the commit must expect THAT row, not "none"
+    return { read: parseVisibilityDefault(await decryptContactRecord<unknown>(_sessionKey, VISIBILITY_DEFAULT_RECORD_ID, ownerFingerprint, row.value)), row: row as unknown as StoredRow };
+  } catch {
+    return { read: { state: 'unreadable' }, row: row as unknown as StoredRow };
+  }
+}
+
+/** Replace the record (the owner's own choice). Throws when locked: never stored unencrypted. */
+export async function writeVisibilityDefault(ownerFingerprint: string, rec: VisibilityDefault): Promise<void> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the visibility default unencrypted (fail-closed)');
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, VISIBILITY_DEFAULT_RECORD_ID, ownerFingerprint, rec);
+  await txPut('settings', { key: visibilityDefaultSettingKey(ownerFingerprint), value: payload }, { snap });
+}
+
+/** Write `rec` only if NO record exists yet (a new identity's starting value), so it can never overwrite the owner's answer. Returns whether it wrote. */
+export async function writeVisibilityDefaultIfAbsent(ownerFingerprint: string, rec: VisibilityDefault): Promise<boolean> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the visibility default unencrypted (fail-closed)');
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, VISIBILITY_DEFAULT_RECORD_ID, ownerFingerprint, rec);
+  return txPutIfAbsent('settings', visibilityDefaultSettingKey(ownerFingerprint), { key: visibilityDefaultSettingKey(ownerFingerprint), value: payload }, { snap });
+}
+
+// The ask-once question's "Not now": ONE plain settings row holding the time (ms) of the last tap. It says nothing about any person, so it is not sealed; it is the only thing "Not now" writes.
+function askOnceNotNowSettingKey(ownerFingerprint: string): string {
+  return `ask_once_not_now:${ownerFingerprint}`;
+}
+/** null = never tapped; 'unreadable' = a row is there that is not a time (or the store did not answer): the question is asked at the next start (askOnceDue). Never rejects. */
+export async function readAskOnceNotNow(ownerFingerprint: string): Promise<number | null | 'unreadable'> {
+  try {
+    const row = await txGet<{ key: string; value?: unknown }>('settings', askOnceNotNowSettingKey(ownerFingerprint));
+    if (!row) return null;
+    return typeof row.value === 'number' && Number.isFinite(row.value) ? row.value : 'unreadable';
+  } catch {
+    return 'unreadable';
+  }
+}
+export async function writeAskOnceNotNow(ownerFingerprint: string, at: number): Promise<void> {
+  if (!Number.isFinite(at)) throw new Error('ask-once: "Not now" needs a time');
+  await txPut('settings', { key: askOnceNotNowSettingKey(ownerFingerprint), value: at }, { plain: true });
+}
+
 // ── Lenses v1.3: the SEALED recipient→lens grant book (contract review-1 item 6) ────────────────
 // The grant book is the owner's contact fingerprints + which face each person gets + what each was
 // sent — a ranking of their relationships. It must be sealed at rest: the same AAD-bound
@@ -2726,6 +2794,8 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
  *    device starts without them, as before.
  *  - 'pending-visibility': TIGHTENING. The joiner's on/off choice for people not yet in the book; losing an 'off' means that arrival starts ON. Entries expire after 30 days.
  *    It is in NO export, NO backup and NOT in the vault.
+ *  - 'visibility-default': TIGHTENING. Whether a person added from now on starts shown or private (only 'on' starts shown). Losing it reads as absent, which is private, so no restore
+ *    marks it. It is in NO export, NO backup and NOT in the vault.
  */
 const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
@@ -2747,6 +2817,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'owner-card', recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey },
   { name: 'local-methods', recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey },
   { name: 'pending-visibility', recordId: PENDING_VISIBILITY_RECORD_ID, settingKey: pendingVisibilitySettingKey },
+  { name: 'visibility-default', recordId: VISIBILITY_DEFAULT_RECORD_ID, settingKey: visibilityDefaultSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -4220,6 +4291,15 @@ export async function addContact(ownerFingerprint: string, contact: Omit<Contact
 }
 
 /**
+ * The add for somebody who arrives in a FILE (a contacts file, a book import, a phone book, a plaintext restore). A file never supplies the owner's answer and is never started from the default:
+ * whatever it carries for know_choice is replaced by 'pending' (private everywhere, not an answer, and not "from before the setting"), even when the default is ON. Every other key, including a
+ * legacy private mark the file carries, is kept. (a file-borne contact is never SHOWN and never saved without a value; whether it should follow the default later is the owner's to be asked.)
+ */
+export async function addContactFromFile(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
+  return addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'file') as ContactRecord['metadata'] }, false);
+}
+
+/**
  * The ONE add that keeps a stamp the record carries: the owner's own sealed-vault restore, after it proved the identity's secret keys. A stamp
  * rides a vault by design. Every other caller of addContact that hands a stamp is refused (a stamp is written only by the owner's Verify tap).
  * The ratchet test counts the callers of this name: exactly one, inside restoreFromVault.
@@ -4247,7 +4327,11 @@ async function withBlockOfBackup(ownerFingerprint: string, here: ContactRecord, 
   return getContact(here.id, ownerFingerprint);
 }
 
-/** Rows a caller writes in the SAME transaction as a contact write: each `expects` row must still be what the caller read, or nothing at all is written. */
+/**
+ * Rows a caller writes in the SAME transaction as a contact write: each `expects` row must still be what the caller read, or nothing at all is written.
+ * `ops` must NOT write to the 'contacts' store: addContactChecked reads any ConstraintError as "a concurrent add of the same person won" (the unique fingerprint index), so a
+ * contacts write here could be mistaken for that race and dropped. Today the one caller writes 'settings' only.
+ */
 export type ContactWriteExtra = { expects: Expect[]; ops: TxOp[] };
 
 /**
@@ -4291,6 +4375,10 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // The person these keys belong to: what the add asks the book for, whatever spelling it came with.
   const person = pk ? await idFromKeys(contact) : null;
   let already: ContactRecord | null = null;
+  // START RULE: a NEW contact is never saved without a know_choice. Only a record that carries none and does not come from the owner's own restore is stamped; the value is copied from the sealed
+  // global default READ INSIDE each commit attempt and compared there, so a default picked in between makes the attempt run again. A person who is here already (`already`) is never touched.
+  const stampStart = !keepStamp && readKnowChoice(contact.metadata) === 'unasked';
+  let startChoice: KnowChoice = 'private';
   let tightened = false; // the backup's Block reached an entry that was open
   const id = crypto.randomUUID();
   let record: ContactRecord = {
@@ -4312,6 +4400,13 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // app's own Block means (no trust, not open to them). Trust whose mark is from before marks named a key comes back with that mark untouched; trust with no mark, or with
   // one for another key, comes back as known, and the caller is told.
   let weakened = false;
+  // The road is written in the same commit as the contact: 'owner' for every add the app makes itself, 'file' for the file road (marked before it gets here). The owner's own restore passes what it holds through.
+  const sealed = (r: ContactRecord): ContactRecord => {
+    let metadata: unknown = r.metadata;
+    if (stampStart) metadata = withStartChoice(metadata, startChoice);
+    if (!keepStamp) metadata = withAddOrigin(metadata);
+    return metadata === r.metadata ? r : { ...r, metadata: metadata as ContactRecord['metadata'] };
+  };
   {
     const carriedBlock = record as { blocked?: unknown; metadata?: { blocked?: unknown } };
     if (keepStamp && (carriedBlock.blocked === true || carriedBlock.metadata?.blocked === true)) record = { ...record, ...blockPatch(record, true) };
@@ -4345,6 +4440,21 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         if (found) { already = keepStamp ? await withBlockOfBackup(ownerFingerprint, found, record) : found; tightened = already !== null && already !== found; return already !== null; } // null: gone in between, look again
         if (here.blocked) record = { ...record, ...blockPatch(record, true) };
       }
+      const startExpects: Expect[] = [];
+      if (stampStart) {
+        const d = await readVisibilityDefaultWithRow(ownerFingerprint);
+        startExpects.push({ store: 'settings', key: visibilityDefaultSettingKey(ownerFingerprint), expected: d.row });
+        // The owner's saved choices are read in THIS attempt and pinned too: a No saved for this person starts them private, and one saved in between makes the attempt run again.
+        const saved = await readPendingVisibilityRecord(ownerFingerprint);
+        const now = Date.now();
+        const entries = saved.state === 'ok' ? prunePendingVisibility(saved.map, now) : null;
+        // A saved choice is kept under the full 64-hex id (pending-visibility only takes that spelling), and `person` is the id these keys give, whatever spelling the card carried
+        // (a 16+ hex prefix, any case or separators); that lookup is the one that finds it (S6). The card's own spelling can only hit when it already is that id.
+        const own = [person, contact.fingerprint].map((k) => (k && entries ? entries[k]?.v : undefined));
+        startChoice = startKnowChoiceWithSaved(d.read,
+          own.includes('off') ? 'off' : saved.state === 'unreadable' ? 'unreadable' : own.includes('on') ? 'on' : saved.state === 'ok' && pendingChoicesLost(saved.lostAt, now) ? 'lost' : 'none');
+        startExpects.push({ store: 'settings', key: pendingVisibilitySettingKey(ownerFingerprint), expected: saved.row });
+      }
       const postAddEntries = [
         ...(await getAllContacts(ownerFingerprint)).map(toManifestEntry),
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
@@ -4352,7 +4462,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
       // A row that is not used must not stop the person from being added again: one that sits on their index slot or carries their fingerprint is deleted in this commit.
       // If it says "blocked" under their name, the new contact starts blocked: that can only tighten, and Unblock is the way out.
-      let stored = await buildStoredContact(record, snap); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
+      let stored = await buildStoredContact(sealed(record), snap); // per attempt: the index follows the owner's marker as read for THIS attempt (S15)
       const held = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint);
       const plain = held.filter((r) => !openedWithKey(r));
       const unused = plain.length > 0 && record.fingerprint && (await bookWasEverSealed(ownerFingerprint, held)) ? plain : [];
@@ -4362,13 +4472,13 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const gone = unused.filter((r) => named.includes(r) || r.fingerprint === stored.row.fingerprint);
       if (named.some((r) => r.blocked === true || (r.metadata as { blocked?: unknown } | undefined)?.blocked === true)) {
         record = { ...record, ...blockPatch(record, true) };
-        stored = await buildStoredContact(record, snap);
+        stored = await buildStoredContact(sealed(record), snap);
       }
       const index = await freeIndexFor(ownerFingerprint, stored.row, record, new Set(gone.map((r) => String(r.id))));
-      const x = extra ? await extra(record) : { expects: [], ops: [] };
+      const x = extra ? await extra(sealed(record)) : { expects: [], ops: [] };
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects],
         [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops],
       );
     });
@@ -4389,7 +4499,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   }
   if (already) { if (tightened) blockTightened?.(); return already; }
   if (weakened) backAsKnown?.(); // only here: the row written above is this restore's own, not one the device already held
-  return record;
+  return sealed(record);
 }
 
 /**
@@ -4701,6 +4811,71 @@ export async function unblockPerson(ownerFingerprint: string, id: string): Promi
     if (ops.length === 0) return true; // nobody to open
     ops.push(await buildContactManifestOp(ownerFingerprint, book.map(toManifestEntry)));
     return sealedCommit(await openDB(), expects, ops);
+  });
+}
+
+/** What one attempt of updateContactsWithin read, all of it in that attempt: the owner's rows (decrypted, book order), and which of them have a "private" saved at the Gate. */
+export interface BulkRead {
+  readonly rows: ContactRecord[];
+  /** True when a "private" is saved for the person this row belongs to (by the id the row's keys give, and by the spelling it carries). */
+  savedNo(row: { id: string }): boolean; // answered by the row's id (the rows of THIS attempt), so any shape that carries one can ask
+  /** The saved choices could not be opened, or lost entries within the window: no person has a No here, and the caller must not take that for "none". */
+  readonly savedUnreadable: boolean;
+}
+
+/**
+ * ONE commit for many rows of the owner's book, or none. `decide` gets the rows and the saved choices as they are in THIS attempt and returns row id -> the whole new metadata; it may run once
+ * per attempt, so it must be pure apart from what it returns. What differs from updateContact's compare-and-swap: the rows are decrypted, decided and sealed OUTSIDE the write transaction,
+ * as there; but every row read is compared at commit (not only the patched ones), so a block or an answer another tab wrote after the read makes the attempt run again, and so is the saved-choices
+ * row and the book manifest. A row goes through finalizeContactUpdate like any update. The book lock is taken SHARED once around the whole call, never nested. Five lost attempts =
+ * ContactConflictError with nothing written; another identity open, or a locked session, = nothing written. The ratchet test counts the callers (one).
+ */
+export async function updateContactsWithin(
+  ownerFingerprint: string,
+  decide: (read: BulkRead) => Map<string, unknown> | Promise<Map<string, unknown>>,
+): Promise<{ written: string[]; attempts: number }> {
+  assertUnlockedForContactWrite('updateContactsWithin');
+  return withSafetyWrite('ask-once', async () => {
+    await healBeforeWrite(ownerFingerprint);
+    const manifestKey = contactManifestSettingKey(ownerFingerprint);
+    let written: string[] = [];
+    const attempts = await casRetry('ask-once', async () => {
+      const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC, the row seals and the commit are judged by one snapshot
+      const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
+      const raws = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
+      const book = await Promise.all(raws.map(decryptContactIfNeeded));
+      const saved = await readPendingVisibilityRecord(ownerFingerprint);
+      // A saved No never runs out here: it is read WITHOUT the 30 day window (the window may stay for a Yes). An old No still keeps the person out of the draw and out of a Yes.
+      const off = new Set(saved.state === 'ok' ? Object.entries(saved.map).filter(([, e]) => e.v === 'off').map(([k]) => k) : []);
+      const noRows = new Set<string>();
+      if (off.size > 0) for (const r of book) {
+        const person = (r.public_key || '').trim() ? await idFromKeys(r) : null;
+        if ((r.fingerprint && off.has(r.fingerprint)) || (person && off.has(person))) noRows.add(r.id);
+      }
+      const patches = await decide({ rows: book, savedNo: (row) => noRows.has(row.id), savedUnreadable: saved.state === 'unreadable' || (saved.state === 'ok' && pendingChoicesLost(saved.lostAt, Date.now())) });
+      for (const id of patches.keys()) if (!book.some((r) => r.id === id)) throw new Error('updateContactsWithin: a patch for a row that is not in the book; nothing was written');
+      if (patches.size === 0) { written = []; return true; }
+      // Last look before the writes: another identity opened since the read means these rows are not the ones this call was started for.
+      if ((await getActiveFingerprint()) !== ownerFingerprint) throw new Error('updateContactsWithin: another identity is open now; nothing was written');
+      const expects: Expect[] = [{ store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap), { store: 'settings', key: pendingVisibilitySettingKey(ownerFingerprint), expected: saved.row }];
+      const ops: TxOp[] = [];
+      const ids: string[] = [];
+      for (const [i, held] of book.entries()) {
+        expects.push({ store: 'contacts', key: held.id, expected: raws[i] as StoredRow }); // every row the decision read: a change to any of them loses the attempt
+        if (!patches.has(held.id)) continue;
+        const next = await finalizeContactUpdate(held, mergeContactUpdate(held, { metadata: patches.get(held.id) } as Partial<ContactRecord>));
+        const { row, expects: more } = await buildStoredContact(next, snap);
+        const index = await freeIndexFor(ownerFingerprint, row, next);
+        expects.push(...index.expects, ...more);
+        ops.push(...index.ops, { store: 'contacts', value: row });
+        ids.push(held.id);
+      }
+      ops.push(await buildContactManifestOp(ownerFingerprint, book.map(toManifestEntry))); // versions stay: a metadata patch does not bump them
+      const ok = await sealedCommit(await openDB(), expects, ops);
+      if (ok) written = ids;
+      return ok;
+    });
+    return { written, attempts };
   });
 }
 
@@ -5251,6 +5426,14 @@ export function contactFromPlaintextBackup(
     delete meta.grow_mint_channel;
     // What other people's frames say about me is learned only from a verified frame, never from a file.
     delete meta[SHOWS_ME_KEY];
+    // The owner's ANSWER about showing this person is never taken from a file: somebody who comes in this way is private until the owner is asked. The legacy flag may
+    // still tighten (per_contact_private: true is kept).
+    if (meta.share_settings && typeof meta.share_settings === 'object' && !Array.isArray(meta.share_settings)) {
+      const kept: Record<string, unknown> = { ...(meta.share_settings as Record<string, unknown>) };
+      delete kept[KNOW_CHOICE_KEY];
+      delete kept[KNOW_ORIGIN_KEY]; // a file's claim about who added them is dropped too
+      meta.share_settings = kept;
+    }
     next.metadata = meta;
   }
   return next as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>;
@@ -5405,7 +5588,7 @@ export async function importPlaintextContacts(
         continue;
       }
       if (backupBlocked) { next.blocked = true; next.metadata = { ...((next.metadata as object) || {}), blocked: true }; }
-      const stored = await addContact(ownerFingerprint, next as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>);
+      const stored = await addContactFromFile(ownerFingerprint, next as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>);
       if (backupBlocked && admitContact(stored)) await blockHere(stored.id); // they were here already, under another spelling or added by another tab just now: the add gave that entry back, and a general add never blocks
       (hereBefore.has(stored.id) ? present : brought).add(stored.id);
     } catch (e) {

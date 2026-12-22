@@ -107,13 +107,15 @@ test('T13: nothing draws the old contact dialog', () => {
   assert.deepEqual(using('ContactDetailDialog'), []);
 });
 
-test('T13 migration: a contact already "kept out" renders OFF; never-toggled renders ON', () => {
-  // The mapping at the storage layer: per_contact_private inverted IS the switch. An inverted mapping must fail.
+test('T13 migration: a contact already "kept out" renders OFF; one nobody asked renders OFF too; only an answered "shown" renders ON', () => {
+  // The mapping at the storage layer: the owner's answer is what shows a person. An inverted mapping must fail.
   assert.equal(readVisibility({ share_settings: { per_contact_private: true } }), 'hidden');
-  assert.equal(readVisibility({ share_settings: { per_contact_private: false } }), 'visible');
-  assert.equal(readVisibility({ share_settings: {} }), 'visible');
-  assert.equal(readVisibility(undefined), 'visible');
-  assert.equal(readVisibility(null), 'visible');
+  assert.equal(readVisibility({ share_settings: { per_contact_private: false } }), 'hidden', 'a stored false means nothing');
+  assert.equal(readVisibility({ share_settings: { know_choice: 'shown', per_contact_private: false } }), 'visible');
+  assert.equal(readVisibility({ share_settings: { know_choice: 'shown', per_contact_private: true } }), 'hidden', 'the flag always wins');
+  assert.equal(readVisibility({ share_settings: {} }), 'hidden');
+  assert.equal(readVisibility(undefined), 'hidden');
+  assert.equal(readVisibility(null), 'hidden');
 });
 
 // ---- T8: the boundary --------------------------------------------------------------------
@@ -165,9 +167,10 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
   assert.ok(from !== -1, 'the Admit function moved: look at this test again');
   const body = whole.slice(from, whole.indexOf('const onDismiss = async', from));
   const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
-  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected }) =>'), at('return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected);')];
+  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo });')];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.ok(!body.includes('vis.on'), 'the value on the screen is admitted instead of the one the decision named');
+  assert.ok(!body.includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
   // Lock first; then busy again, because the lock itself frees the sheet; then the reload.
   const leaving = [at('lockSession();'), at("setBusy('writing'); // after the lock"), at('window.location.reload();')];
   assert.deepEqual(leaving, [...leaving].sort((a, b) => a - b));
@@ -176,9 +179,11 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
 test('screen 2: the sentence under the switch is the one for this sheet, between the switch and the button', () => {
   const body = read('components/GrowGatePanel.tsx');
   assert.ok(body.includes('{LINES[checkSwitch]}</p>}'));
+  const lines = body.slice(body.indexOf('const LINES'), body.indexOf('};', body.indexOf('const LINES')));
+  for (const k of ['UNLOCKED_CHECK: VISIBILITY_SWITCH_COPY.ADMIT_CHECK', 'CHOICE_CHANGED: VISIBILITY_SWITCH_COPY.CHOICE_CHANGED_ADMIT', 'CONTACT_REMOVED: VISIBILITY_SWITCH_COPY.CONTACT_REMOVED_ADMIT']) assert.ok(lines.includes(k), `the Admit sheet says its own words for ${k}`);
   const at = (s: string) => { const i = body.indexOf(s); assert.ok(i > 0, `missing: ${s}`); return i; };
   assert.ok(at('<VisibilitySwitch') < at('{checkSwitch && ') && at('{checkSwitch && ') < at('data-testid="grow-gate-admit-confirm"'), 'the line says "the switch above"');
-  for (const wrong of [/SWITCH_COPY\.UNLOCKED_CHECK\b/, /SWITCH_COPY\.CHOICE_CHANGED\b/]) assert.doesNotMatch(body, wrong, `it names the other screen's button: ${wrong}`);
+  for (const wrong of [/SWITCH_COPY\.UNLOCKED_CHECK\b/, /SWITCH_COPY\.CHOICE_CHANGED\b/, /SWITCH_COPY\.CONTACT_REMOVED\b/]) assert.doesNotMatch(body, wrong, `it names the other screen's button: ${wrong}`);
 });
 
 test('screen 3: unlock, then save the choice, then everything else', () => {

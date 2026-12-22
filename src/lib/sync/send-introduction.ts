@@ -40,6 +40,7 @@ import {
 } from '../trust/introduction';
 import type { IntroductionConsent } from '../format/envelope';
 import type { EnvelopeSignature } from '../crypto/sign-envelope';
+import { mayLeave } from '../contacts/exportable';
 
 /** The introducer's signing identity (from the unlocked vault) — who vouches/forwards. Classical for launch. */
 export interface IntroducerIdentity {
@@ -81,6 +82,18 @@ export interface IntroductionTarget {
   pqKemPublicKey?: string;
 }
 
+/**
+ * The introducer's OWN contact entries for the two people an introduction names to each other. Both are REQUIRED input of the build, so a
+ * caller cannot forget the check: the introduction goes only if the introducer's "show as someone I know" switch allows BOTH (mayLeave on each).
+ * Only the introducer's switches are read here. The other person's own switch does not gate an introduction yet.
+ */
+export interface IntroductionSwitches {
+  /** the introducer's entry for the person being introduced */
+  newcomer: unknown;
+  /** the introducer's entry for the person introduced TO */
+  recipient: unknown;
+}
+
 /** Outcome of the single deposit — best-effort accounting; the caller (Introduce UI) is fail-soft. */
 export interface IntroductionSendResult {
   ok: boolean;
@@ -101,8 +114,11 @@ export async function buildIntroductionDeposit(
   newcomer: NewcomerCard,
   recipient: IntroductionTarget,
   context: string,
+  switches: IntroductionSwitches,
   ts?: string,
 ): Promise<{ mailbox_id: string; blob: string } | null> {
+  // The introducer's switches come first and answer like every other refusal here: no deposit, nothing said about why.
+  if (!switches || typeof switches !== 'object' || !mayLeave(switches.newcomer) || !mayLeave(switches.recipient)) return null;
   if (
     typeof recipient.fingerprint !== 'string' || recipient.fingerprint.length === 0 ||
     typeof recipient.publicKeyArmored !== 'string' || recipient.publicKeyArmored.length === 0
@@ -154,12 +170,13 @@ export async function sendIntroduction(
   newcomer: NewcomerCard,
   recipient: IntroductionTarget,
   context: string,
+  switches: IntroductionSwitches,
   opts: { fetchImpl?: typeof fetch; relayBase?: string; ts?: string } = {},
 ): Promise<IntroductionSendResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const relayBase = opts.relayBase ?? '/api/relay';
 
-  const deposit = await buildIntroductionDeposit(introducer, newcomer, recipient, context, opts.ts);
+  const deposit = await buildIntroductionDeposit(introducer, newcomer, recipient, context, switches, opts.ts);
   if (!deposit) return { ok: false, status: 'encrypt-failed' };
 
   try {

@@ -78,7 +78,7 @@ test('consent: blocked from either the record flag or the metadata flag', () => 
 test('consent: a record with no settings reads as nothing open', () => {
   const c = consentFromRecord(rec({ trust_level: 'trusted' }));
   assert.equal(c.openVisibility, false);
-  assert.equal(c.perContactPrivate, false);
+  assert.equal(c.perContactPrivate, true, 'no answer at all is held back (never asked), whatever the box says');
 });
 
 test('consent: the value written is the value reconciled (clamped record -> openVisibility false)', () => {

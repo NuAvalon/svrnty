@@ -1,6 +1,6 @@
 // The per-person visibility switch ("Show {name} as someone I know") and the one-bit "do they show me" read.
 // Governing: the trust-lines design: one switch per person, default ON, and the "tell me" bit.
-// The switch IS the existing contact flag metadata.share_settings.per_contact_private, read inverted: visible = NOT per_contact_private.
+// The switch is the owner's ANSWER metadata.share_settings.know_choice ('shown' | 'private'), kept in step with the legacy flag per_contact_private: a person nobody asked reads HIDDEN.
 // Everything here runs against an in-memory fake of the two store calls the module takes (no IndexedDB); the fake keeps the
 // compare-and-swap contract of updateContactIf: decide runs on the record held NOW, may run again on a conflict, and must be pure.
 // NEGATIVES FIRST: every refusal and every fail-closed read is pinned before the happy path.
@@ -8,7 +8,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  DEFAULT_VISIBLE,
   SHOWS_ME_KEY,
   applyVisibility,
   contactVisibility,
@@ -158,19 +157,21 @@ test('N12 setVisible: if the row now belongs to another person the write is refu
   assert.equal((book.get('id-1')?.metadata as { share_settings?: unknown } | undefined)?.share_settings, undefined);
 });
 
-test('N13 setVisible changes exactly one key: other share settings, other metadata and the shows-me row survive byte for byte', async () => {
+test('N13 setVisible changes exactly two keys (the answer and the flag): other share settings, other metadata and the shows-me row survive byte for byte', async () => {
   const meta = { share_settings: { share_card: false, share_trusted_circle: true, share_groups: true, open_visibility: true, per_contact_private: false }, notes: 'n', [SHOWS_ME_KEY]: { shown: true, roll: 9, seq: 2 } };
   const { deps, book } = fakeStore([rec(FP_A, structuredClone(meta))]);
   await contactVisibility(OWNER, deps).setVisible(FP_A, false);
   const after = book.get('id-1')!.metadata as typeof meta;
   assert.equal(after.share_settings.per_contact_private, true);
-  assert.deepEqual({ ...after, share_settings: { ...after.share_settings, per_contact_private: false } }, meta);
+  const { know_choice: answer, ...restOfShare } = after.share_settings as typeof after.share_settings & { know_choice?: string };
+  assert.equal(answer, 'private', 'the answer is written with the flag');
+  assert.deepEqual({ ...after, share_settings: { ...restOfShare, per_contact_private: false } }, meta, 'every other key survives byte for byte');
 });
 
 test('N14 canSignIntroduction is shownByMe and nothing else: the introducer\'s own setting toward me is not an input', async () => {
   for (const mine of [true, false]) {
     for (const theirs of [true, false]) {
-      const { deps } = fakeStore([rec(FP_A, { share_settings: { per_contact_private: !mine }, [SHOWS_ME_KEY]: { shown: theirs, roll: 1, seq: 0 } })]);
+      const { deps } = fakeStore([rec(FP_A, { share_settings: { per_contact_private: !mine, know_choice: mine ? 'shown' : 'private' }, [SHOWS_ME_KEY]: { shown: theirs, roll: 1, seq: 0 } })]);
       const cv = contactVisibility(OWNER, deps);
       assert.equal(await cv.canSignIntroduction(FP_A), mine);
       assert.equal(await cv.shownByMe(FP_A), mine);
@@ -186,16 +187,15 @@ test('N15 the module imports no token module and no client-store (keeps the unit
 
 // ── POSITIVES ────────────────────────────────────────────────────────────────
 
-test('P1 the default is ONE constant and it is true: a contact with no stored setting is shown', async () => {
-  assert.equal(DEFAULT_VISIBLE, true);
-  for (const md of [undefined, {}, { share_settings: {} }, { share_settings: { open_visibility: false } }]) {
+test('P1 a contact nobody asked about is HIDDEN: no stored setting is never read as shown, and the reader does not read a default constant', async () => {
+  for (const md of [undefined, {}, { share_settings: {} }, { share_settings: { open_visibility: false } }, { share_settings: { per_contact_private: false } }]) {
     const { deps } = fakeStore([rec(FP_A, md)]);
-    assert.equal(await contactVisibility(OWNER, deps).getVisible(FP_A), true, JSON.stringify(md));
+    assert.equal(await contactVisibility(OWNER, deps).getVisible(FP_A), false, JSON.stringify(md));
   }
   const src = readFileSync(new URL('./contact-visibility.ts', import.meta.url), 'utf8');
-  assert.equal(src.split('DEFAULT_VISIBLE').length - 1 >= 2, true);
-  assert.equal(/DEFAULT_VISIBLE\s*=/.test(src), true);
-  assert.equal((src.match(/DEFAULT_VISIBLE\s*=/g) || []).length, 1, 'the default is defined in exactly one place');
+  const readers = src.slice(src.indexOf('export function readKnowChoice('), src.indexOf('export function readShowsMe('));
+  assert.ok(readers.length > 200, 'the reader source was found');
+  assert.doesNotMatch(readers, /DEFAULT_VISIBLE/, 'the reader decides from the stored answer only');
 });
 
 test('P2 round trip: hide, read hidden, show again, read shown; each change is one write', async () => {
@@ -209,10 +209,10 @@ test('P2 round trip: hide, read hidden, show again, read shown; each change is o
 });
 
 test('P3 setting the value it already has writes nothing', async () => {
-  const { deps, log } = fakeStore([rec(FP_A), rec(FP_B, { share_settings: { per_contact_private: true } })]);
+  const { deps, log } = fakeStore([rec(FP_A, { share_settings: { know_choice: 'shown', per_contact_private: false } }), rec(FP_B, { share_settings: { know_choice: 'private', per_contact_private: true } })]);
   const cv = contactVisibility(OWNER, deps);
-  await cv.setVisible(FP_A, true); // default and requested agree: no write, no new key
-  await cv.setVisible(FP_B, false); // already hidden
+  await cv.setVisible(FP_A, true); // the answer and the flag already say shown: no write
+  await cv.setVisible(FP_B, false); // already private
   assert.equal(log.writes, 0);
 });
 
@@ -234,7 +234,7 @@ test('P5 xShowsMe: shown is true, hidden is false, and a stored value is read as
   assert.deepEqual([readShowsMe(undefined), readShowsMe({}), readShowsMe({ [SHOWS_ME_KEY]: { shown: true, roll: 0, seq: 0 } }), readShowsMe({ [SHOWS_ME_KEY]: 'x' })], ['unknown', 'unknown', 'shown', 'unreadable']);
 });
 
-test('P6 applyVisibility is pure, sets only per_contact_private and keeps everything else (the gate builds a NEW record with it)', () => {
+test('P6 applyVisibility is pure, sets only the answer and the flag and keeps everything else (the gate builds a NEW record with it)', () => {
   const md = { share_settings: { share_card: true, per_contact_private: false }, notes: 'n' };
   const frozen = JSON.stringify(md);
   const hidden = applyVisibility(md, false) as typeof md;
@@ -242,7 +242,8 @@ test('P6 applyVisibility is pure, sets only per_contact_private and keeps everyt
   assert.equal(hidden.share_settings.per_contact_private, true);
   assert.equal(hidden.notes, 'n');
   assert.equal(hidden.share_settings.share_card, true);
-  assert.deepEqual(applyVisibility(undefined, true), { share_settings: { per_contact_private: false } });
+  assert.equal((hidden.share_settings as { know_choice?: string }).know_choice, 'private');
+  assert.deepEqual(applyVisibility(undefined, true), { share_settings: { per_contact_private: false, know_choice: 'shown' } });
   assert.deepEqual(readVisibility(applyVisibility(undefined, false)), 'hidden');
 });
 
@@ -282,7 +283,8 @@ test('NK1 xShowsMeKnown: false ONLY when nothing was ever applied; every stored 
 
 test('NK2 the introduce offer for N is open on "never heard" and shut on every other state, built from the three reads', async () => {
   const offer = async (md: unknown, mine: boolean) => {
-    const { deps } = fakeStore([rec(FP_A, md === undefined ? { share_settings: { per_contact_private: !mine } } : { share_settings: { per_contact_private: !mine }, ...(md as object) })]);
+    const share = { per_contact_private: !mine, know_choice: mine ? 'shown' : 'private' };
+    const { deps } = fakeStore([rec(FP_A, md === undefined ? { share_settings: share } : { share_settings: share, ...(md as object) })]);
     const cv = contactVisibility(OWNER, deps);
     return (await cv.getVisible(FP_A)) && ((await cv.xShowsMe(FP_A)) || !(await cv.xShowsMeKnown(FP_A)));
   };
@@ -312,16 +314,19 @@ test('NP1 a pass is a channel credential, never a permission to reveal: the answ
 
 test('TS4 a stored value is read from OWN keys only: an inherited or copied-in prototype supplies nothing', () => {
   const bit = { shown: true, roll: 1, seq: 0 };
-  const inherited = Object.create({ [SHOWS_ME_KEY]: bit, share_settings: { per_contact_private: true } });
+  // An inherited ANSWER must supply nothing: if the reader followed the prototype these would read 'visible', and an unasked person reads 'hidden'.
+  const inherited = Object.create({ [SHOWS_ME_KEY]: bit, share_settings: { know_choice: 'shown' } });
   assert.equal(readShowsMe(inherited), 'unknown');
-  assert.equal(readVisibility(inherited), 'visible');
-  const polluted = JSON.parse('{"__proto__":{"know_shows_me":{"shown":true,"roll":1,"seq":0},"share_settings":{"per_contact_private":true}}}');
+  assert.equal(readVisibility(inherited), 'hidden');
+  const polluted = JSON.parse('{"__proto__":{"know_shows_me":{"shown":true,"roll":1,"seq":0},"share_settings":{"know_choice":"shown"}}}');
   const copy = Object.assign({}, polluted);
   assert.equal(readShowsMe(copy), 'unknown');
-  assert.equal(readVisibility(copy), 'visible');
-  // the flag itself inherited while its container is the file's own: still not a stored value
-  assert.equal(readVisibility({ share_settings: Object.create({ per_contact_private: true }) }), 'visible');
-  assert.equal(readVisibility({ share_settings: Object.create({ per_contact_private: 'x' }) }), 'visible');
+  assert.equal(readVisibility(copy), 'hidden');
+  // the answer is the file's own and the flag only inherited: the flag supplies nothing (an inherited true would hide, an inherited 'x' would be unreadable)
+  const own = (flag: unknown) => ({ share_settings: Object.assign(Object.create({ per_contact_private: flag }), { know_choice: 'shown' }) });
+  assert.equal(readVisibility(own(true)), 'visible');
+  assert.equal(readVisibility(own('x')), 'visible');
+  assert.equal(readVisibility({ share_settings: Object.create({ know_choice: 'shown' }) }), 'hidden');
   // the stored bit itself: three OWN keys of other names with the three real names only on a planted prototype (an Object.assign copy of a file with an own
   // __proto__ key makes one), and each real name in turn only inherited with the other two own: none of these is a stored bit
   const planted = Object.assign({}, JSON.parse('{"__proto__":{"shown":true,"roll":1,"seq":1},"a":1,"b":2,"c":3}'));
@@ -334,5 +339,5 @@ test('TS4 a stored value is read from OWN keys only: an inherited or copied-in p
     assert.equal(readShowsMe({ [SHOWS_ME_KEY]: v }), 'unreadable', `${name} only inherited`);
   }
   assert.equal(readShowsMe({ [SHOWS_ME_KEY]: { shown: true, roll: 1, seq: 1 } }), 'shown', 'the real shape still reads');
-  assert.deepEqual(applyVisibility(Object.create({ share_settings: { open_visibility: true } }), false), { share_settings: { per_contact_private: true } });
+  assert.deepEqual(applyVisibility(Object.create({ share_settings: { open_visibility: true } }), false), { share_settings: { per_contact_private: true, know_choice: 'private' } });
 });

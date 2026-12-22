@@ -12,6 +12,7 @@
 // carries either shape so a record OR an already-edge-shaped object both project correctly.
 
 import type { TrustEdge } from './types';
+import { readVisibility } from '@/lib/contacts/contact-visibility';
 
 /**
  * The ONE "is this edge trusted?" predicate (piece-1 ★★ TRUSTED-DEFINITION CONSISTENCY, Athena #158853).
@@ -82,9 +83,14 @@ export function contactRecordToEdge(c: any): TrustEdge {
       c.open_visibility ?? c.metadata?.share_settings?.open_visibility
     ),
     // piece-1: per-contact-private (owner-local, mirrors open_visibility's storage in share_settings).
-    per_contact_private: !!(
-      c.per_contact_private ?? c.metadata?.share_settings?.per_contact_private
-    ),
+    // ONE projected bit: held back = the old flag, OR the owner's switch does not read VISIBLE (switched off, or
+    // never asked). An edge already projected carries its bit and no share_settings, so it is taken as it is.
+    // An edge is recognised positively: peer_fingerprint is a string AND fingerprint is not. Every stored
+    // ContactRecord has fingerprint, so a stray peer_fingerprint on a record never skips readVisibility.
+    per_contact_private:
+      !!(c.per_contact_private ?? c.metadata?.share_settings?.per_contact_private) ||
+      (!(typeof c.peer_fingerprint === 'string' && typeof c.fingerprint !== 'string') &&
+        readVisibility(c.metadata) !== 'visible'),
     // piece-2 trust tier: owner-local trust-PSI opt-in (mirrors open_visibility's share_settings storage).
     // Default false = fail-closed (trusting ≠ consenting to disclose that trust).
     trust_visibility: !!(

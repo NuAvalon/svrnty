@@ -13,7 +13,7 @@ import {
   commitExtra, pendingVisibilityDamagedKey, PENDING_VISIBILITY_TTL_MS, addContactWithin, updateContactIfWithin, admitCleanupRows, type GateArrival,
 } from '@/lib/identity/client-store';
 import { admitWithVisibility, recordPendingVisibility, pendingVisibilityFor, verifiedFingerprintOf, PendingVisibilityUnreadable, VisibilityChoiceChanged } from './pending-visibility';
-import { readVisibility, applyVisibility } from './contact-visibility';
+import { readVisibility, applyVisibility, readKnowChoice, withStartChoice } from './contact-visibility';
 import { contactRefusalMessage } from './contact-refusal';
 
 let alice: HybridRecipient; // the owner
@@ -92,7 +92,7 @@ test('locked session rejects every call', async () => {
   lockSession();
   await assert.rejects(pendingVisibilityFor(arrivalOf(bob)));
   await assert.rejects(recordPendingVisibility(cardOf(bob), false, 'none'));
-  await assert.rejects(admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none'));
+  await assert.rejects(admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none', { answered: true }));
 });
 
 test('expiry: an entry older than 30 days reads none; the next write drops it; a read never writes', async () => {
@@ -136,7 +136,7 @@ test('admit NEW, OFF: one readwrite transaction writes the contact (private, wit
   await recordPendingVisibility(cardOf(bob), false, 'none');
   await recordPendingVisibility(cardOf(carol), true, 'none');
   RW = 0;
-  await admitWithVisibility(arrivalOf(bob), false, { name: 'Bobby', tags: ['work'], notes: 'met at the fair' }, 'off');
+  await admitWithVisibility(arrivalOf(bob), false, { name: 'Bobby', tags: ['work'], notes: 'met at the fair' }, 'off', { answered: true });
   assert.equal(RW, 1, 'admit must be ONE readwrite transaction');
   const c = await getContactByFingerprint(alice.fingerprint, bob.fingerprint);
   assert.ok(c);
@@ -150,7 +150,7 @@ test('admit NEW, OFF: one readwrite transaction writes the contact (private, wit
 
 test('admit NEW, ON: visible', async () => {
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none');
+  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none', { answered: true });
   assert.equal(await vis(bob), 'visible');
 });
 
@@ -158,7 +158,7 @@ test('the contacts put fails -> nothing stored, the arrival and the pending choi
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   await recordPendingVisibility(cardOf(bob), false, 'none');
   FAIL_PUT_STORE = 'contacts';
-  await assert.rejects(admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none'));
+  await assert.rejects(admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none', { answered: true }));
   FAIL_PUT_STORE = null;
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
   assert.equal((await getAllContacts(alice.fingerprint)).length, 0);
@@ -171,7 +171,7 @@ test('the settings put fails -> no contact either (same transaction)', async () 
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   await recordPendingVisibility(cardOf(bob), false, 'none');
   FAIL_PUT_STORE = 'settings';
-  await assert.rejects(admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none'));
+  await assert.rejects(admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none', { answered: true }));
   FAIL_PUT_STORE = null;
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
   assert.deepEqual(await gateFps(), [bob.fingerprint]);
@@ -182,7 +182,7 @@ test('a refused admit (arrival fingerprint not bound to its keys) deletes nothin
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   await recordPendingVisibility(cardOf(bob), false, 'none');
   RW = 0;
-  await assert.rejects(admitWithVisibility(arrivalOf(carol, { fingerprint: bob.fingerprint }), true, FIELDS, 'none'), /does not match/);
+  await assert.rejects(admitWithVisibility(arrivalOf(carol, { fingerprint: bob.fingerprint }), true, FIELDS, 'none', { answered: true }), /does not match/);
   assert.equal(RW, 0);
   assert.deepEqual(await gateFps(), [bob.fingerprint]);
   assert.equal(await pendingVisibilityFor(arrivalOf(bob)), 'off');
@@ -195,7 +195,7 @@ for (const expected of ['none', 'on', 'off', 'damaged'] as const) {
     await addAsContact(bob, false);
     await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
     RW = 0;
-    await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, expected), changed);
+    await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, expected, { answered: true }), changed);
     await assert.rejects(recordPendingVisibility(cardOf(bob), true, expected), changed);
     assert.equal(await vis(bob), 'hidden');
     assert.deepEqual(await gateFps(), [bob.fingerprint]);
@@ -207,7 +207,7 @@ test('existing stored ON + admit OFF -> private, in ONE transaction with the arr
   await addAsContact(bob, true);
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   RW = 0;
-  await admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none');
+  await admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none', { answered: true });
   assert.equal(RW, 1);
   assert.equal(await vis(bob), 'hidden');
   assert.deepEqual(await gateFps(), []);
@@ -220,10 +220,39 @@ test('screen 3 OFF for an existing contact applies at once and writes no pending
   assert.equal(await pendingMap(), 'absent');
 });
 
+// F1: "private" for somebody the owner never answered must be WRITTEN as an answer. Pending and unasked both READ hidden, so a
+// "nothing changes" test on the read alone loses the owner's No. The answer and the flag must both already say private before nothing is written.
+for (const [label, md] of [
+  ['pending', () => withStartChoice({}, 'pending')],
+  ['unasked (no know_choice)', () => ({})],
+  ['pending with the old flag false', () => ({ share_settings: { know_choice: 'pending', per_contact_private: false } })],
+] as const) {
+  for (const road of ['joiner screen', 'admit sheet'] as const) {
+    test(`F1 ${label} + "private" on the ${road}: the owner's No is stored as an answer (know_choice private + flag), not dropped`, async () => {
+      await addContact(alice.fingerprint, { ...(contactOf(bob, true) as object), metadata: md() } as never);
+      assert.equal(await vis(bob), 'hidden', 'control: reads hidden before');
+      if (road === 'joiner screen') await recordPendingVisibility(cardOf(bob), false, 'none');
+      else { await enqueueGateArrival(alice.fingerprint, arrivalOf(bob)); await admitWithVisibility(arrivalOf(bob), false, FIELDS, 'none', { answered: true }); }
+      const m = (await getContactByFingerprint(alice.fingerprint, bob.fingerprint))?.metadata;
+      assert.equal(readKnowChoice(m), 'private', 'the answer is written');
+      assert.equal((m as { share_settings: { per_contact_private: unknown } }).share_settings.per_contact_private, true, 'and the flag with it');
+    });
+  }
+}
+
+test('F1 control: shown + "private" still works, and private + "private" writes nothing (answer and flag already say it)', async () => {
+  await addAsContact(bob, true);
+  await recordPendingVisibility(cardOf(bob), false, 'none');
+  assert.equal(readKnowChoice((await getContactByFingerprint(alice.fingerprint, bob.fingerprint))?.metadata), 'private');
+  const row = await getContactByFingerprint(alice.fingerprint, bob.fingerprint);
+  await recordPendingVisibility(cardOf(bob), false, 'none');
+  assert.equal((await getContactByFingerprint(alice.fingerprint, bob.fingerprint))?.version, row?.version, 'no second write');
+});
+
 test('a contact who is already shown, and "show": nothing to change on the contact, and the arrival still leaves', async () => {
   await addAsContact(bob, true);
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'on');
+  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'on', { answered: true });
   assert.equal(await vis(bob), 'visible');
   assert.deepEqual(await gateFps(), []);
 });
@@ -232,7 +261,7 @@ test('a forged arrival naming an EXISTING contact (other keys) is refused: no pr
   await addAsContact(bob, true);
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   RW = 0;
-  await assert.rejects(admitWithVisibility(arrivalOf(carol, { fingerprint: bob.fingerprint }), false, FIELDS, 'none'), /does not match/);
+  await assert.rejects(admitWithVisibility(arrivalOf(carol, { fingerprint: bob.fingerprint }), false, FIELDS, 'none', { answered: true }), /does not match/);
   assert.equal(RW, 0);
   assert.equal(await vis(bob), 'visible');
   assert.deepEqual(await gateFps(), [bob.fingerprint]);
@@ -241,7 +270,7 @@ test('a forged arrival naming an EXISTING contact (other keys) is refused: no pr
 for (const order of [[true, false], [false, true]] as const) {
   test(`race: two admits of the same arrival (${order.join(' then ')}) -> one contact, OFF wins, arrival gone`, async () => {
     await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-    await Promise.allSettled(order.map((v) => admitWithVisibility(arrivalOf(bob), v, FIELDS, 'none')));
+    await Promise.allSettled(order.map((v) => admitWithVisibility(arrivalOf(bob), v, FIELDS, 'none', { answered: true })));
     assert.equal((await getAllContacts(alice.fingerprint)).length, 1);
     assert.equal(await vis(bob), 'hidden');
     assert.deepEqual(await gateFps(), []);
@@ -295,7 +324,7 @@ for (const [stored, expected] of [[false, 'none'], [false, 'on'], [null, 'off'],
     if (stored !== null) await recordPendingVisibility(cardOf(bob), stored, 'none');
     const before = await pendingMap();
     await assert.rejects(recordPendingVisibility(cardOf(bob), true, expected), changed);
-    await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, expected), changed);
+    await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, expected, { answered: true }), changed);
     assert.deepEqual(await pendingMap(), before);
     assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
     assert.deepEqual(await gateFps(), [bob.fingerprint]);
@@ -308,7 +337,7 @@ for (const expected of ['none', 'on', 'off', 'damaged'] as const) {
     assert.equal(await pendingVisibilityFor(arrivalOf(bob)), 'off');
     await recordPendingVisibility(cardOf(carol), true, 'none');
     await enqueueGateArrival(alice.fingerprint, arrivalOf(carol));
-    await admitWithVisibility(arrivalOf(carol), false, FIELDS, expected);
+    await admitWithVisibility(arrivalOf(carol), false, FIELDS, expected, { answered: true });
     assert.equal(await vis(carol), 'hidden');
   });
 }
@@ -326,7 +355,7 @@ test('the comparison holds AT the commit: "private" stored after the admit read 
     }
     return orig.call(this, s, m);
   };
-  try { await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none'), changed); } finally { proto.transaction = orig; }
+  try { await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none', { answered: true }), changed); } finally { proto.transaction = orig; }
   assert.equal(hits, 1, 'CONTROL: the other write did land in between, and the second attempt stopped before writing');
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
   assert.equal(await pendingVisibilityFor(arrivalOf(bob)), 'off');
@@ -388,14 +417,14 @@ test('after a loss, admitting somebody keeps the memory of it', async () => {
   await putRawPendingRow(DAMAGED);
   await recordPendingVisibility(cardOf(bob), false, 'damaged');
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-  await admitWithVisibility(arrivalOf(bob), false, FIELDS, 'off');
+  await admitWithVisibility(arrivalOf(bob), false, FIELDS, 'off', { answered: true });
   assert.equal(await pendingVisibilityFor(arrivalOf(carol)), 'off-default');
 });
 test('admitting over damaged choices needs an owner who was told, and leaves the damaged record where it is', async () => {
   await putRawPendingRow(DAMAGED);
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-  await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none'), changed);
-  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'damaged');
+  await assert.rejects(admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none', { answered: true }), changed);
+  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'damaged', { answered: true });
   assert.equal(await vis(bob), 'visible');
   assert.equal(await pendingMap(), 'unreadable');
 });
@@ -433,7 +462,7 @@ test('a card whose id does not match its keys is a refusal by all three calls, w
   await assert.rejects(pendingVisibilityFor(forged), mismatch);
   for (const visible of [true, false]) {
     await assert.rejects(recordPendingVisibility(forged, visible, 'none'), mismatch);
-    await assert.rejects(admitWithVisibility(forged, visible, FIELDS, 'none'), mismatch);
+    await assert.rejects(admitWithVisibility(forged, visible, FIELDS, 'none', { answered: true }), mismatch);
   }
   assert.equal(RW, 0);
 });
@@ -456,7 +485,7 @@ async function rowsOf(): Promise<Record<string, Map<string, Row>>> {
 /** The exact rows the other tab's admit writes: it really runs, then the device is put back as it was. */
 async function otherTabAdmitsShown(): Promise<(t: IDBTransaction) => void> {
   const before = await rowsOf();
-  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none');
+  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none', { answered: true });
   const after = await rowsOf();
   const apply = (from: typeof before, to: typeof before) => (t: IDBTransaction) => {
     for (const s of ['contacts', 'settings']) {
@@ -491,7 +520,7 @@ test('two tabs, control: no other tab. "private" is saved for somebody who is no
 });
 test('two tabs, control: the other tab admitted BEFORE the tap. "private" is applied to the contact', async () => {
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none');
+  await admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none', { answered: true });
   await recordPendingVisibility(cardOf(bob), false, 'none');
   assert.equal(await vis(bob), 'hidden');
 });
@@ -515,7 +544,7 @@ async function otherTabSavesPrivate(): Promise<(t: IDBTransaction) => void> {
 // Reads of the choices in an admit: 1 = the first look, 2 = the one that is compared and pinned, then the commit's own compare. A write after that comes after the admit: see the other test.
 for (const nth of [1, 2]) test(`two tabs: "private" saved by the other tab right after read ${nth} of the choices: a stale "show" is refused and nothing is written`, async () => {
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
-  const outcome = await plantAfterPendingGet(nth, await otherTabSavesPrivate(), () => admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none'));
+  const outcome = await plantAfterPendingGet(nth, await otherTabSavesPrivate(), () => admitWithVisibility(arrivalOf(bob), true, FIELDS, 'none', { answered: true }));
   assert.equal(outcome, 'rejected:choice-changed');
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null, 'no contact');
   assert.equal(((await pendingMap()) as Record<string, { v: string }>)[bob.fingerprint]?.v, 'off', '"private" is kept');

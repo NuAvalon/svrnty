@@ -20,6 +20,8 @@ import type { HeadlessStore, HeadlessContact } from './headless-store';
 import type { SerializedMintArtifact } from '@/lib/identity/headless-mint';
 import type { ContactRecord } from '@/lib/identity/client-store';
 import type { PSISyncOptions } from '@/lib/trust/mutual-trust-sync';
+import { contactRecordToEdge } from '@/lib/trust/contact-edge';
+import { inKnowRevealSet } from '@/lib/trust/know-reveal-set';
 import { PINNED_SATELLITE_MAILBOX_FP_DEV, verifySatelliteKey } from '@/lib/crypto/psi-wire-seal';
 import {
   buildPsiSyncOptions,
@@ -166,7 +168,7 @@ export function summarizeKnowState(store: HeadlessStore): KnowRunRow[] {
       const disclosed = Array.isArray(c.disclosed_circle) ? (c.disclosed_circle as unknown[]).filter((x): x is string => typeof x === 'string') : [];
       return {
         peer: p8(c.fingerprint),
-        consented: c.open_visibility === true,
+        consented: inKnowRevealSet(contactRecordToEdge(c)), // the same one answer the round and the completion pass use
         sessionInFlight: typeof c.psi_session_id === 'string' && c.psi_session_id.length > 0,
         disclosed: disclosed.length,
         disclosedPeers: disclosed.map(p8).sort(),

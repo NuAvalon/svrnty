@@ -209,6 +209,8 @@ function book(opts: { consented: string[]; others: string[] }): HeadlessStore {
     store.upsertContact({
       id: 'c-' + fp.slice(0, 8), fingerprint: fp, name: fp.slice(0, 8), public_key: 'PUB', trust_level: 'verified',
       open_visibility: opts.consented.includes(fp),
+      // the owner has SHOWN these people (a ticked box alone is never an answer)
+      ...(opts.consented.includes(fp) ? { metadata: { share_settings: { know_choice: 'shown' } } } : {}),
     });
   }
   return store;

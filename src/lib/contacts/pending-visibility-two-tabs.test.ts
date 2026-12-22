@@ -36,7 +36,7 @@ const arrival = (): GateArrival => ({
 const card = () => ({
   fingerprint: person.fingerprint, publicKey: person.publicKeyArmored, pq: { pq_kem_public_key: person.pqKemPublicKey, pq_sig_public_key: person.pqSigPublicKey },
 });
-const admitAsShown = () => admitWithVisibility(arrival(), true, { name: 'Arrival', tags: [], notes: '' }, 'none');
+const admitAsShown = () => admitWithVisibility(arrival(), true, { name: 'Arrival', tags: [], notes: '' }, 'none', { answered: true });
 const savePrivate = () => recordPendingVisibility(card(), false, 'none');
 
 const outcome = (p: Promise<unknown>): Promise<string> => p.then(() => 'returned', (e: unknown) => String((e as { code?: string }).code ?? e));

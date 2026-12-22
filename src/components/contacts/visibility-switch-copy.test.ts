@@ -18,6 +18,11 @@ test('W1 the templates and the stand-in are the frozen bytes', () => {
   assert.equal(pin(C.CHOICE_CHANGED), '105 5072bcfc0bca');
   assert.equal(pin(C.ADMIT_CHECK), '86 ac767faaa2a1');
   assert.equal(pin(C.CHOICE_CHANGED_ADMIT), '105 5201b2de7566');
+  assert.equal(pin(C.CONTACT_REMOVED), '103 142a636d4912');
+  assert.equal(pin(C.CONTACT_REMOVED_ADMIT), '103 ce885c6810be');
+  // The two redraw lines are never swapped: "removed" is not said of somebody who is shown now, and "a different choice" is not said of somebody who is gone.
+  for (const line of [C.CONTACT_REMOVED, C.CONTACT_REMOVED_ADMIT]) assert.ok(/removed/.test(line) && !/different choice/.test(line));
+  for (const line of [C.CHOICE_CHANGED, C.CHOICE_CHANGED_ADMIT]) assert.ok(/different choice/.test(line) && !/removed/.test(line));
   assert.equal(pin(C.PRIVATE_CONTACT), '93 b4335fc51e46');
   assert.equal(pin(C.PRIVATE_CONTACT_SHORT), '54 0f27b321e69e');
   assert.equal(pin(C.CHOICES_UNREADABLE), '145 a2aa4ffdcf07');

@@ -71,6 +71,7 @@ const btnStyle = (primary?: boolean): CSSProperties => ({
 const LINES: Record<VisibilityLine, string> = {
   UNLOCKED_CHECK: VISIBILITY_SWITCH_COPY.ADMIT_CHECK,
   CHOICE_CHANGED: VISIBILITY_SWITCH_COPY.CHOICE_CHANGED_ADMIT,
+  CONTACT_REMOVED: VISIBILITY_SWITCH_COPY.CONTACT_REMOVED_ADMIT,
 };
 
 /** Another owner is another Gate: nothing opened or chosen by one is carried over to the next. */
@@ -199,9 +200,9 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
         return sameOwner;
       },
       // ONE call: the contact with the sheet's fields AND the switch, the arrival's removal and the saved choice's removal land together or not at all.
-      write: ({ on, expected }) => {
+      write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
         setBusy('writing');
-        return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected);
+        return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo });
       },
     });
     if (end.step !== 'done') {

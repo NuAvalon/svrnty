@@ -5,7 +5,7 @@
 //   - a contact whose "show as someone I know" switch is OFF is left out (the same readVisibility the visibility module uses);
 //   - a contact whose switch CANNOT be read is left out (fail closed: a doubt never opens a door);
 //   - an entry that is not a record at all is left out and counted, never thrown on;
-//   - the owner's private NOTES never leave (device-local): they are removed from every record this returns, at the top level and in metadata;
+//   - the owner's private NOTES never leave (device-local): they are removed from every record this returns, at the top level and in metadata, and so is the record of who added them (know_origin);
 //   - the .vcf is written from vcfEdge(), a field-by-field projection (nothing spread from the edge): name, emails, phones, urls, org, title, nickname, birthday and address, and nothing else.
 //     In particular no X- line: the card's custom fields (extras) and its handles stay out of the phone-book file at launch (a reviewed change to this list, with its pin, would be needed to add them).
 // A removed contact needs no rule here: Remove deletes the stored row, so it is not in the list the export reads.
@@ -16,7 +16,7 @@
 import type { ContactRecord } from '../identity/client-store';
 import type { TrustEdge } from '@/lib/trust/types';
 import { isContactBlocked } from '@/components/trust-actions/trust-actions';
-import { readVisibility } from './contact-visibility';
+import { KNOW_ORIGIN_KEY, readKnowChoice, readsLegacyPrivate, readVisibility } from './contact-visibility';
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 
@@ -34,6 +34,25 @@ export function mayLeave(entry: unknown): boolean {
   }
 }
 
+/**
+ * The .json BOOK file's check: the BASE meaning, one named exception to "pending reads private". Blocked, the old private mark, an explicit 'private' answer and anything
+ * unreadable stay home; a person nobody has asked yet ('unasked', or 'pending') stays in, as at base, so the owner's own book file does not lose them. Its ONE caller is exportable(..., 'book') below
+ * (pinned); the .vcf, send and introduce all use the strict mayLeave. Never throws.
+ */
+export function mayLeaveBook(entry: unknown): boolean {
+  if (!isObject(entry)) return false;
+  try {
+    if (isContactBlocked(entry as { blocked?: boolean; metadata?: { blocked?: boolean } })) return false;
+    const v = readVisibility(entry.metadata);
+    if (v === 'visible') return true;
+    if (v === 'unreadable' || readsLegacyPrivate(entry.metadata)) return false;
+    const answer = readKnowChoice(entry.metadata);
+    return answer === 'unasked' || answer === 'pending';
+  } catch {
+    return false;
+  }
+}
+
 /** A copy without the owner's private notes (top level and metadata). The input is not touched. */
 function withoutNotes<T>(record: T): T {
   const out: Record<string, unknown> = { ...(record as Record<string, unknown>) };
@@ -41,6 +60,12 @@ function withoutNotes<T>(record: T): T {
   if (isObject(out.metadata)) {
     const metadata: Record<string, unknown> = { ...out.metadata };
     delete metadata.notes;
+    // Who added them is a record of this device's road, not something to hand on.
+    if (isObject(metadata.share_settings)) {
+      const settings: Record<string, unknown> = { ...metadata.share_settings };
+      delete settings[KNOW_ORIGIN_KEY];
+      metadata.share_settings = settings;
+    }
     out.metadata = metadata;
   }
   return out as T;
@@ -53,11 +78,13 @@ export interface Exportable<T> {
   leftOut: number;
 }
 
-export function exportable<T = ContactRecord>(entries: readonly unknown[]): Exportable<T> {
+/** `kind` is required, so no caller gets a filter by default: 'vcf' = the strict mayLeave, 'book' = mayLeaveBook (the .json file). */
+export function exportable<T = ContactRecord>(entries: readonly unknown[], kind: 'book' | 'vcf'): Exportable<T> {
+  const may = kind === 'book' ? mayLeaveBook : mayLeave;
   const records: T[] = [];
   let leftOut = 0;
   for (const entry of entries) {
-    if (mayLeave(entry)) records.push(withoutNotes(entry as T));
+    if (may(entry)) records.push(withoutNotes(entry as T));
     else leftOut += 1;
   }
   return { records, leftOut };

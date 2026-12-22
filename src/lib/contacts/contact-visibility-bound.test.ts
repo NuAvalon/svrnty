@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { contactFromPlaintextBackup, mergeContactUpdate, type ContactRecord } from '../identity/client-store';
-import { contactVisibility, readShowsMe, readVisibility, SHOWS_ME_KEY } from './contact-visibility';
+import { contactVisibility, readKnowChoice, readShowsMe, readVisibility, SHOWS_ME_KEY } from './contact-visibility';
 import { contactBookDeps, contactVisibilityFor } from './contact-visibility-bound';
 
 const OWNER = 'a'.repeat(64);
@@ -50,7 +50,9 @@ test('M1 the module\'s patch through the REAL mergeContactUpdate keeps every oth
   const { metadata: hm, ...heldRest } = held as unknown as Record<string, unknown> & { metadata: Record<string, unknown> };
   assert.deepEqual(rest, heldRest, 'every field outside metadata is untouched');
   assert.equal((mm.share_settings as { per_contact_private: boolean }).per_contact_private, true);
-  assert.deepEqual({ ...mm, share_settings: { ...(mm.share_settings as object), per_contact_private: false } }, hm, 'every other metadata key and setting is untouched');
+  const { know_choice: answer, ...shareRest } = mm.share_settings as Record<string, unknown>;
+  assert.equal(answer, 'private', 'the answer is written with the flag');
+  assert.deepEqual({ ...mm, share_settings: { ...shareRest, per_contact_private: false } }, hm, 'every other metadata key and setting is untouched');
   assert.equal((merged as { id: string }).id, 'row-1');
 });
 
@@ -66,12 +68,17 @@ test('M2 a patch is a plain synchronous object: mergeContactUpdate accepts it (a
   assert.doesNotThrow(() => mergeContactUpdate(held, patch as Partial<ContactRecord>));
 });
 
-test('R1 a plaintext restore keeps the switch: a contact that was hidden is still hidden afterwards, and a shown one is still shown', () => {
+test('R1 a plaintext restore never carries the ANSWER: a shown contact comes back unasked (hidden), a hidden one stays hidden, and a stored flag may only tighten', () => {
   const base = { id: 'row', fingerprint: FP, name: 'N', email: 'e', public_key: 'pk', trust_level: 'trusted', added_at: 't' };
-  for (const [flag, want] of [[true, 'hidden'], [false, 'visible']] as const) {
-    const restored = contactFromPlaintextBackup({ ...base, metadata: { share_settings: { per_contact_private: flag, open_visibility: true } } } as unknown as ContactRecord);
-    assert.equal(readVisibility((restored as { metadata?: unknown }).metadata), want);
+  const restore = (share: Record<string, unknown>) => contactFromPlaintextBackup({ ...base, metadata: { share_settings: share } } as unknown as ContactRecord) as { metadata?: { share_settings?: Record<string, unknown> } };
+  for (const answer of ['shown', 'private', 'junk']) {
+    const r = restore({ know_choice: answer, per_contact_private: false, open_visibility: true });
+    assert.equal(readKnowChoice(r.metadata), 'unasked', `answer ${answer} is dropped`);
+    assert.equal(readVisibility(r.metadata), 'hidden', `answer ${answer} cannot show anybody`);
+    assert.equal(r.metadata?.share_settings?.open_visibility, true, 'the other settings stay');
   }
+  assert.equal(readVisibility(restore({ know_choice: 'shown', per_contact_private: true }).metadata), 'hidden', 'the flag still tightens');
+  assert.equal(readVisibility(restore({ per_contact_private: false }).metadata), 'hidden', 'a stored false never shows anybody');
 });
 
 test('R2 a plaintext file can never plant "they show me": the stored bit is dropped on restore, so it reads as never heard', () => {
@@ -87,7 +94,10 @@ test('R3 the drop is wired in the real function (it names the module\'s own cons
   const store = readFileSync(new URL('../identity/client-store.ts', import.meta.url), 'utf8');
   const fn = store.slice(store.indexOf('export function contactFromPlaintextBackup('), store.indexOf('export type PlaintextImportReport'));
   assert.match(fn, /delete meta\[SHOWS_ME_KEY\]/);
-  assert.match(store, /import \{ SHOWS_ME_KEY \} from '\.\.\/contacts\/contact-visibility'/);
+  const names = /import \{([^}]*)\} from '\.\.\/contacts\/contact-visibility'/.exec(store)?.[1] ?? '';
+  for (const n of ['KNOW_CHOICE_KEY', 'KNOW_ORIGIN_KEY', 'SHOWS_ME_KEY']) assert.match(names, new RegExp('\\b' + n + '\\b'), n + ' is imported from the module itself, not copied as a string');
+  assert.match(fn, /delete kept\[KNOW_CHOICE_KEY\]/, 'the answer is dropped by the module own constant');
+  assert.match(fn, /delete kept\[KNOW_ORIGIN_KEY\]/, 'and so is the road');
 });
 
 test('R11 a file with an OWN __proto__ key (JSON.parse makes one) carries nothing through: an Object.assign copy reads "never heard"', () => {
@@ -96,6 +106,6 @@ test('R11 a file with an OWN __proto__ key (JSON.parse makes one) carries nothin
   const restored = contactFromPlaintextBackup(file as ContactRecord) as unknown as { metadata: Record<string, unknown> } & Record<string, unknown>;
   const copy = Object.assign({}, restored.metadata);
   assert.equal(readShowsMe(copy), 'unknown');
-  assert.equal(readVisibility(copy), 'visible');
+  assert.equal(readVisibility(copy), 'hidden', 'nothing was carried: an unasked person reads hidden');
   assert.equal(restored.metadata.notes, 'keep');
 });

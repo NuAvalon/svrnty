@@ -159,7 +159,7 @@ test('E4 an update refusal inside the plaintext restore loop still STOPS the res
   assert.doesNotMatch(helper, /\bcatch\b/, 'and swallows nothing');
   assert.deepEqual(loop.match(/blockHere\(\w+\.id\)/g), ['blockHere(match.id)', 'blockHere(stored.id)'], 'two calls in the whole function');
   assert.deepEqual(tryBody.match(/await blockHere\(\w+\.id\)/g), ['await blockHere(match.id)', 'await blockHere(stored.id)'], 'both are awaited inside the same try');
-  assert.match(tryBody, /addContact\(/);
+  assert.match(tryBody, /addContact(?:FromFile)?\(/);
   assert.match(loop, /\} catch \(e\) \{[\s\S]*?if \(!\(e instanceof ContactRefused\)\) throw e;\s*skipped\+\+;/, 'only an add refusal is skipped and counted');
   const skips = (e: unknown) => e instanceof ContactRefused;
   assert.equal(skips(new ContactRefused('binding', 'x')), true);
