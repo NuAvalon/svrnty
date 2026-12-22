@@ -367,12 +367,12 @@ for (const [road, restore] of roads) {
 test('the unprotected import counts a person it already holds as present, under any spelling, and the Block it took over', T, async () => {
   const [ann, bob] = await keys; await fresh(); await store.addContact(O, card('Ann', ann));
   const r = await plainImport([inBackup('Ann typed', { ...ann, fingerprint: typed(ann.fingerprint) }, true), inBackup('Bob', bob, false)]);
-  assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 1, blockTightened: 1, blockTightenedHere: 1 });
+  assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 1, blockTightened: 1, blockTightenedHere: 1, hiddenAgain: 0 });
 });
 for (const [blocked, inFile] of [[false, false], [true, false], [false, true]] as const) test(`the unprotected import brings working keys back for somebody whose entry here has unreadable ones, under another spelling${blocked ? '; blocked like that entry' : inFile ? '; blocked as the file says' : ''}`, T, async () => {
   const [ann, bob] = await keys; await book({ ...oldRow('0-old', 'old Ann', unreadable(ann)), blocked }, oldRow('1', 'Bob', bob));
   const r = await plainImport([inBackup('Ann', { ...ann, fingerprint: typed(ann.fingerprint) }, inFile)]);
-  assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 0, blockTightened: 0, blockTightenedHere: 0 });
+  assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 0, blockTightened: 0, blockTightenedHere: 0, hiddenAgain: 0 });
   const got = await store.getContactByFingerprint(O, ann.fingerprint);
   assert.notEqual(got?.id, '0-old'); assert.equal(got?.pq_kem_public_key, ann.pq_kem_public_key, 'their working keys are here'); assert.equal((await raws()).length, 3);
   assert.equal((await ask(ann.fingerprint))?.blocked, blocked || inFile); assert.equal(admitPerson(await store.getAllContacts(O), ann.fingerprint), !(blocked || inFile));
@@ -380,7 +380,7 @@ for (const [blocked, inFile] of [[false, false], [true, false], [false, true]] a
 test('the unprotected import: a Block on somebody the file itself brought is not said to have changed somebody who was here', T, async () => {
   const [ann, bob] = await keys; await fresh(); await store.addContact(O, card('Ann', ann));
   const r = await plainImport([inBackup('Ann', ann, false), inBackup('Bob', bob, false), inBackup('Bob again', { ...bob, fingerprint: typed(bob.fingerprint) }, true)]);
-  assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 1, blockTightened: 1, blockTightenedHere: 0 });
+  assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 1, blockTightened: 1, blockTightenedHere: 0, hiddenAgain: 0 });
   assert.deepEqual(contactsReportLines(r as never), ['1 contact was already on this device and was kept as it is.', '1 contact blocked in your backup is now blocked on this device too.']);
   await refusedAndShown(bob.fingerprint, 'Bob, twice in the file', 2); assert.equal((await ask(ann.fingerprint))?.blocked, false, 'Ann is as she was');
 });
@@ -391,7 +391,7 @@ test('the unprotected import counts one person once, however often the file hold
     const here = await plainImport([inBackup('Ann', ann, true), inBackup('Ann again', second, true)]);
     assert.deepEqual([here.alreadyPresent, here.blockTightened, here.blockTightenedHere], [1, 1, 1], 'two rows of the file, one person, one new Block');
     await fresh(); const r = await plainImport([inBackup('Ann', ann, false), inBackup('Ann again', second, true)]);
-    assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 0, blockTightened: 1, blockTightenedHere: 0 }, 'a new device: one person came back, nobody was here before');
+    assert.deepEqual(r, { kept: 1, skipped: 0, alreadyPresent: 0, blockTightened: 1, blockTightenedHere: 0, hiddenAgain: 0 }, 'a new device: one person came back, nobody was here before');
     await refusedAndShown(ann.fingerprint, 'new device');
   }
 });

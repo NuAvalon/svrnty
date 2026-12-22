@@ -3,7 +3,8 @@
 // THE SWITCH ("Show {name} as someone I know") is the owner's ANSWER, stored on the contact as metadata.share_settings.know_choice ('shown' | 'private' | 'pending'), beside the legacy
 // flag metadata.share_settings.per_contact_private. The ONE reader (readVisibility) says VISIBLE only for an answered 'shown'. Nobody asked, or 'private', reads HIDDEN: a person
 // is never shown by default. per_contact_private === true ALWAYS wins; a stored per_contact_private:false means NOTHING (applyShareSettingsChange writes it as a side effect).
-// know_choice is written ONLY by the switch, the ask-once answer and the Gate start rule: nothing from a file or from the other person's update sets it.
+// know_choice is written ONLY by the switch, the ask-once answer and the Gate start rule: nothing from a file or from the other person's update sets it. (The owner's restore may
+// TIGHTEN somebody shown here to private when the backup holds them private, through applyVisibility; it never copies the file's value and never loosens.)
 //
 // "DO THEY SHOW ME" (the "tell me" rule) is the one bit the other person's Know region carried to me, stored by the apply slice as
 // metadata.know_shows_me = { shown, roll, seq } ({roll, seq} order the frames: an older frame may never undo a newer one). This module only READS it.

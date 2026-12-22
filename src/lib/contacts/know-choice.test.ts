@@ -191,7 +191,7 @@ test('K14 (axis) the answer is named in exactly the files that read, write, carr
     'lib/contacts/contact-lane.ts', // carries the HELD answer through the share-settings save (never from the screen)
     'lib/contacts/contact-visibility.ts', // the reader, the writer (applyVisibility) and the key
     'lib/contacts/visibility-default.ts', // the type of the start value (comment + KnowChoice)
-    'lib/identity/client-store.ts', // strips it from a file (contactFromPlaintextBackup); the default record's comments
+    'lib/identity/client-store.ts', // strips it from a file (contactFromPlaintextBackup); leaves it out of the keyless match; the default record's comments
   ]);
 });
 

@@ -76,7 +76,7 @@ import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
-import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
+import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, readVisibility, readsLegacyPrivate, applyVisibility, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
@@ -5532,8 +5532,34 @@ function withoutBlockFlag(metadata: unknown): unknown {
   return Object.keys(rest).length > 0 ? rest : null;
 }
 
+/** Nor is what the owner holds ABOUT them: the answer about showing them (share_settings.know_choice, and the old mark share_settings.per_contact_private that applyVisibility writes
+ *  in step with it), who added them (share_settings.know_origin) and what their frames said about me (metadata.know_shows_me) are dropped at exactly those paths, so every other
+ *  key still has to match. A share_settings left empty by that counts as none. */
+function withoutOwnerState(metadata: unknown): unknown {
+  const rest = withoutBlockFlag(metadata);
+  if (!rest || typeof rest !== 'object' || Array.isArray(rest)) return rest;
+  const m = { ...(rest as Record<string, unknown>) };
+  delete m[SHOWS_ME_KEY];
+  const ss = m.share_settings;
+  if (ss && typeof ss === 'object' && !Array.isArray(ss)) {
+    const kept = { ...(ss as Record<string, unknown>) };
+    delete kept[KNOW_CHOICE_KEY];
+    delete kept[KNOW_ORIGIN_KEY];
+    delete kept.per_contact_private;
+    if (Object.keys(kept).length > 0) m.share_settings = kept; else delete m.share_settings;
+  }
+  return Object.keys(m).length > 0 ? m : null;
+}
+
 function keylessSignature(c: Record<string, unknown>): string {
-  return stableStringify(KEYLESS_MATCH_FIELDS.map((f) => (f === 'metadata' ? withoutBlockFlag(c[f]) : c[f] ?? null)));
+  return stableStringify(KEYLESS_MATCH_FIELDS.map((f) => (f === 'metadata' ? withoutOwnerState(c[f]) : c[f] ?? null)));
+}
+
+/** The backup may only TIGHTEN the answer about showing somebody, as with a block: it lets a row stay shown only when it says shown or holds no answer at all. A private or pending
+ *  answer, the old private mark, or anything unreadable there hides them. */
+function backupHides(metadata: unknown): boolean {
+  const answer = readKnowChoice(metadata);
+  return readVisibility(metadata) === 'unreadable' || readsLegacyPrivate(metadata) || (answer !== 'shown' && answer !== 'unasked');
 }
 
 /** A block is kept in two places (c.blocked and c.metadata.blocked); a reader may check either. */
@@ -5548,15 +5574,17 @@ function isBlockedEither(c: Record<string, unknown>): boolean {
  * Safe to run again with the same file (a restore that stopped half way): a row the device already holds is counted `alreadyPresent`, not added a second time
  * and never overwritten. A KEYED row is already present when an existing row has its fingerprint, or belongs to the same person. A KEYLESS row is matched as a MULTISET: each incoming row
  * consumes ONE identical existing row (exact equality on KEYLESS_MATCH_FIELDS), so two identical rows in the file come out as exactly two on the device.
- * A backup can only TIGHTEN a contact: when it says blocked and the existing row is not, both block fields are set; it never clears one.
+ * A backup can only TIGHTEN a contact: when it says blocked and the existing row is not, both block fields are set; it never clears one. When it hides somebody shown here
+ * (backupHides), the row is written private through applyVisibility; the file's own value is never copied. Who added them and what their frames said about me stay as the device holds them.
  */
 export async function importPlaintextContacts(
   ownerFingerprint: string,
   contacts: ContactRecord[] | undefined,
-): Promise<{ kept: number; skipped: number; alreadyPresent: number; blockTightened: number; blockTightenedHere: number }> {
+): Promise<{ kept: number; skipped: number; alreadyPresent: number; blockTightened: number; blockTightenedHere: number; hiddenAgain: number }> {
   let skipped = 0;
   let blockTightened = 0;
   let blockTightenedHere = 0; // of those, the ones who were on this device before the import
+  let hiddenAgain = 0; // people shown here whom the backup had private, so they are private again
   // Entries on this device, not rows of the file: a file can hold one person more than once.
   const present = new Set<string>();
   const brought = new Set<string>();
@@ -5568,6 +5596,10 @@ export async function importPlaintextContacts(
     if (!tightened.applied) return;
     blockTightened++;
     if (hereBefore.has(id)) blockTightenedHere++;
+  };
+  const hideHere = async (id: string) => {
+    const hidden = await updateContactIf(id, (ex) => (readVisibility(ex.metadata) === 'visible' ? { metadata: applyVisibility(ex.metadata, false) as ContactRecord['metadata'] } : null));
+    if (hidden.applied) hiddenAgain++;
   };
   const byFingerprint = new Map<string, ContactRecord>();
   const keylessPool = new Map<string, ContactRecord[]>();
@@ -5595,6 +5627,7 @@ export async function importPlaintextContacts(
         if (backupBlocked && !(match.blocked && (match.metadata as Record<string, unknown> | undefined)?.blocked)) {
           await blockHere(match.id);
         }
+        if (backupHides((contact as { metadata?: unknown }).metadata)) await hideHere(match.id);
         (hereBefore.has(match.id) ? present : brought).add(match.id);
         continue;
       }
@@ -5608,7 +5641,7 @@ export async function importPlaintextContacts(
       skipped++;
     }
   }
-  return { kept: brought.size, skipped, alreadyPresent: present.size, blockTightened, blockTightenedHere };
+  return { kept: brought.size, skipped, alreadyPresent: present.size, blockTightened, blockTightenedHere, hiddenAgain };
 }
 
 export async function importAll(backup: SovereignBackup): Promise<PlaintextImportReport> {
