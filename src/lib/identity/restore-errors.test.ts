@@ -103,8 +103,33 @@ test('R5 contact report lines: a line only when its count is above zero, "kept a
     '1 contact blocked in your backup is now blocked on this device too.',
   ]);
   assert.deepEqual(contactsReportLines({ alreadyPresent: 1 }), ['1 contact was already on this device and was kept as it is.']);
-  const all = [contactsReportLines({ alreadyPresent: 5, blockTightened: 4, blockTightenedHere: 4 }), contactsReportLines({ alreadyPresent: 1 })].flat().join(' ');
+  const all = [contactsReportLines({ alreadyPresent: 5, blockTightened: 4, blockTightenedHere: 4 }), contactsReportLines({ alreadyPresent: 1 }),
+    contactsReportLines({ alreadyPresent: 3, hiddenAgainHere: 1 }), contactsReportLines({ alreadyPresent: 3, hiddenAgainHere: 2 })].flat().join(' ');
   assert.doesNotMatch(all, /merged|updated|synced|removed|unblock|lifted|cleared/i);
+  assert.doesNotMatch(all, /shown again|visible|public|private again/i, 'a backup never shows anybody, and the device may never have had them private');
+});
+
+test('R5b a re-hide: a line only when somebody who was here was made private, and the "already here" tail then says "changes" (blocks alone keep "blocks")', () => {
+  assert.deepEqual(contactsReportLines({ alreadyPresent: 3, hiddenAgainHere: 1 }), [
+    '3 contacts were already on this device and were kept as they are, apart from the changes below.',
+    "1 contact shown on this device wasn't shown in your backup, so they're private now.",
+  ]);
+  assert.deepEqual(contactsReportLines({ alreadyPresent: 3, blockTightened: 1, blockTightenedHere: 1, hiddenAgainHere: 2 }), [
+    '3 contacts were already on this device and were kept as they are, apart from the changes below.',
+    '1 contact blocked in your backup is now blocked on this device too.',
+    "2 contacts shown on this device weren't shown in your backup, so they're private now.",
+  ]);
+  assert.deepEqual(contactsReportLines({ alreadyPresent: 1, hiddenAgainHere: 1 }), [
+    '1 contact was already on this device and was kept as it is, apart from the changes below.',
+    "1 contact shown on this device wasn't shown in your backup, so they're private now.",
+  ]);
+  for (const h of [0, undefined]) {
+    assert.deepEqual(contactsReportLines({ alreadyPresent: 3, blockTightened: 1, blockTightenedHere: 1, hiddenAgainHere: h }), [
+      '3 contacts were already on this device and were kept as they are, apart from the blocks below.',
+      '1 contact blocked in your backup is now blocked on this device too.',
+    ], `hiddenAgainHere ${h}: today's lines exactly`);
+    assert.deepEqual(contactsReportLines({ alreadyPresent: 3, hiddenAgainHere: h }), ['3 contacts were already on this device and were kept as they are.']);
+  }
 });
 
 test('R6 RULE: the screen never gets an error\'s own text. Every failure maps to one of the RESTORE_MESSAGES constants, whatever the error says', () => {

@@ -11,7 +11,8 @@ import { initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact
 import { applyVisibility, readKnowChoice, readKnowOrigin, readVisibility } from '../contacts/contact-visibility';
 
 let alice: HybridRecipient;
-before(async () => { alice = await mintHybridRecipient(); });
+let bob: HybridRecipient;
+before(async () => { [alice, bob] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]); });
 beforeEach(async () => {
   lockSession();
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
@@ -97,7 +98,7 @@ test('C4 the backup only tightens the answer: shown here stays shown only when t
     assert.equal(readKnowChoice(rows[0].metadata), want, name);
     assert.equal(readVisibility(rows[0].metadata), want === 'shown' ? 'visible' : 'hidden', name);
     assert.equal((rows[0].metadata as { share_settings: Record<string, unknown> }).share_settings.per_contact_private, want === 'private', `${name}: the old mark is kept in step with the answer`);
-    assert.equal(r.hiddenAgain, want === 'private' ? 1 : 0, `${name}: counted only when it tightened`);
+    assert.equal(r.hiddenAgainHere, want === 'private' ? 1 : 0, `${name}: counted only when it tightened`);
   }
 });
 
@@ -105,7 +106,7 @@ test('C4 the backup never loosens: private here stays private under a backup tha
   await onDevice((m) => applyVisibility(m, false));
   let r = await importPlaintextContacts(A(), [keyless('Kay Less', 'kay@example.test', md({ know_choice: 'shown', per_contact_private: false }))] as never);
   assert.equal(readKnowChoice((await all())[0].metadata), 'private');
-  assert.equal(r.hiddenAgain, 0);
+  assert.equal(r.hiddenAgainHere, 0);
   lockSession();
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('session-pass');
@@ -116,5 +117,28 @@ test('C4 the backup never loosens: private here stays private under a backup tha
   assert.notEqual(before, 'shown');
   r = await importPlaintextContacts(A(), [keyless('Kay Less', 'kay@example.test', md({ know_choice: 'private', per_contact_private: true }))] as never);
   assert.equal(readKnowChoice((await all())[0].metadata), before, 'a row that is not shown here is left as it is');
-  assert.equal(r.hiddenAgain, 0);
+  assert.equal(r.hiddenAgainHere, 0);
+});
+
+test('H1 the count names only people who were here before: a file holding one person twice (shown, then private) with nobody here counts nobody', async () => {
+  const r = await importPlaintextContacts(A(), [
+    keyless('Kay Less', 'kay@example.test', md({ know_choice: 'shown', per_contact_private: false })),
+    keyless('Kay Less', 'kay@example.test', md({ know_choice: 'private', per_contact_private: true })),
+  ] as never);
+  assert.equal(r.hiddenAgainHere, 0);
+  assert.equal(r.alreadyPresent, 0);
+});
+
+test('H2 the keyed match tightens too: shown here, private in the backup, the same person by fingerprint -> private, counted once', async () => {
+  const keyed = (metadata?: Record<string, unknown>) => ({
+    name: 'Bob', email: '', fingerprint: bob.fingerprint, public_key: bob.publicKeyArmored, pq_kem_public_key: bob.pqKemPublicKey,
+    pq_sig_public_key: bob.pqSigPublicKey, trust_level: 'known', ...(metadata ? { metadata } : {}),
+  }) as never;
+  const c = await addContact(A(), keyed());
+  await updateContactIf(c.id, (ex) => ({ metadata: shownHere({ ...((ex.metadata as Record<string, unknown>) || {}) }) as ContactRecord['metadata'] }));
+  const r = await importPlaintextContacts(A(), [keyed(md({ know_choice: 'private', per_contact_private: true }))] as never);
+  const rows = await all();
+  assert.equal(rows.length, 1);
+  assert.equal(readKnowChoice(rows[0].metadata), 'private');
+  assert.deepEqual([r.alreadyPresent, r.hiddenAgainHere], [1, 1]);
 });

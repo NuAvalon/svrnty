@@ -5460,6 +5460,8 @@ export type PlaintextImportReport = {
   blockTightened: number;
   /** How many of those were on this device before the restore. Only they were "already here" AND changed. */
   blockTightenedHere: number;
+  /** Rows that were on this device before the restore, shown here, that the backup didn't show: now private. A backup never shows anybody. */
+  hiddenAgainHere: number;
   /** The file's recovery-pieces record was not a usable set, so it was left out and the rest was restored, AND this device holds no record of its own after the import. The screen says so; this device does not know who holds the pieces. */
   shardsDropped?: true;
 };
@@ -5575,16 +5577,16 @@ function isBlockedEither(c: Record<string, unknown>): boolean {
  * and never overwritten. A KEYED row is already present when an existing row has its fingerprint, or belongs to the same person. A KEYLESS row is matched as a MULTISET: each incoming row
  * consumes ONE identical existing row (exact equality on KEYLESS_MATCH_FIELDS), so two identical rows in the file come out as exactly two on the device.
  * A backup can only TIGHTEN a contact: when it says blocked and the existing row is not, both block fields are set; it never clears one. When it hides somebody shown here
- * (backupHides), the row is written private through applyVisibility; the file's own value is never copied. Who added them and what their frames said about me stay as the device holds them.
+ * (backupHides), the row is written private through applyVisibility (counted in hiddenAgainHere); the file's own value is never copied. Who added them and what their frames said about me stay as the device holds them.
  */
 export async function importPlaintextContacts(
   ownerFingerprint: string,
   contacts: ContactRecord[] | undefined,
-): Promise<{ kept: number; skipped: number; alreadyPresent: number; blockTightened: number; blockTightenedHere: number; hiddenAgain: number }> {
+): Promise<{ kept: number; skipped: number; alreadyPresent: number; blockTightened: number; blockTightenedHere: number; hiddenAgainHere: number }> {
   let skipped = 0;
   let blockTightened = 0;
   let blockTightenedHere = 0; // of those, the ones who were on this device before the import
-  let hiddenAgain = 0; // people shown here whom the backup had private, so they are private again
+  let hiddenAgainHere = 0; // people who were on this device before, shown here, whom the backup didn't show: now private
   // Entries on this device, not rows of the file: a file can hold one person more than once.
   const present = new Set<string>();
   const brought = new Set<string>();
@@ -5599,7 +5601,7 @@ export async function importPlaintextContacts(
   };
   const hideHere = async (id: string) => {
     const hidden = await updateContactIf(id, (ex) => (readVisibility(ex.metadata) === 'visible' ? { metadata: applyVisibility(ex.metadata, false) as ContactRecord['metadata'] } : null));
-    if (hidden.applied) hiddenAgain++;
+    if (hidden.applied && hereBefore.has(id)) hiddenAgainHere++;
   };
   const byFingerprint = new Map<string, ContactRecord>();
   const keylessPool = new Map<string, ContactRecord[]>();
@@ -5641,7 +5643,7 @@ export async function importPlaintextContacts(
       skipped++;
     }
   }
-  return { kept: brought.size, skipped, alreadyPresent: present.size, blockTightened, blockTightenedHere, hiddenAgain };
+  return { kept: brought.size, skipped, alreadyPresent: present.size, blockTightened, blockTightenedHere, hiddenAgainHere };
 }
 
 export async function importAll(backup: SovereignBackup): Promise<PlaintextImportReport> {
@@ -5692,7 +5694,7 @@ export async function importAll(backup: SovereignBackup): Promise<PlaintextImpor
 
   // Same persistence gate as importVaultContents: never raw-put a contact from
   // an untrusted file. Unbindable rows skip; the identity import still completes.
-  const { kept, skipped, alreadyPresent, blockTightened, blockTightenedHere } = await importPlaintextContacts(fingerprint, backup.contacts);
+  const { kept, skipped, alreadyPresent, blockTightened, blockTightenedHere, hiddenAgainHere } = await importPlaintextContacts(fingerprint, backup.contacts);
 
   await setActiveFingerprint(fingerprint);
   // A record left out matters only if the device ends up with NO record of its own. Restoring onto a device that already holds a good one (the import is safe to run again) keeps it, and nothing was lost from this
@@ -5701,7 +5703,7 @@ export async function importAll(backup: SovereignBackup): Promise<PlaintextImpor
   if (backup.shards && !shardsUsable) {
     try { shardsDropped = (await loadShards(fingerprint)) === null; } catch { shardsDropped = true; }
   }
-  return { fingerprint, kept, skipped, alreadyPresent, blockTightened, blockTightenedHere, ...(shardsDropped ? { shardsDropped: true as const } : {}) };
+  return { fingerprint, kept, skipped, alreadyPresent, blockTightened, blockTightenedHere, hiddenAgainHere, ...(shardsDropped ? { shardsDropped: true as const } : {}) };
 }
 
 export type DeviceUnlock = 'already-open' | 'file-password' | 'new-password';
