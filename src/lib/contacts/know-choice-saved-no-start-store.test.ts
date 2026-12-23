@@ -1,10 +1,12 @@
-// START RULE x the owner's saved choices. A "private" is saved at the Gate for somebody who waits there; the same person is then added BY HAND (addContact, no setting).
-// The start rule copies the owner's default into the new contact, so with the default ON the person ended up SHOWN beside their own saved No. What must hold:
-//   S1  a saved No for the person, added by hand => the contact starts as a CHOSEN 'private' (reads hidden, "kept private" is true), whatever the default was
-//   S2  no saved choice => the default decides as before (on shown, off private, not set pending)
-//   S3  saved choices that cannot be read, or were lost lately => no answer: 'pending' (hidden), never 'shown'
-//   S4  a No saved between the read and the commit => the attempt runs again and ends private, never shown beside the No
-//   S5  a file (addContactFromFile) is always pending: the default and the saved choices do not touch it
+// START RULE x the owner's saved Gate switches. A "private" is saved at the Gate for somebody who waits there; the same person is then added BY HAND (addContact, no setting), or from a file.
+// Only the Gate's own Admit reads that switch. Every other road starts the person at the owner's DEFAULT and removes their entry in the SAME commit (A2); this file used to pin the old rule
+// (a saved No won over the default) and now pins its inverse. What must hold:
+//   S1  a saved No for the person, added by hand => the default decides (on shown, off private, not set pending), and the entry is gone
+//   S2  no saved choice => the default decides as before
+//   S3  saved choices that cannot be read, or were lost lately => not read by this road: the default decides; an unreadable record is left as it is
+//   S4  a No saved between the read and the commit => the attempt runs again; the contact starts at the default and no entry is left beside it
+//   S5  a file (addContactFromFile) is always pending: the default does not touch it; the entry is gone
+//   S6  the card's own spelling of the id (a prefix, upper case, colon-grouped) changes nothing: the entry under the full id goes
 import 'fake-indexeddb/auto';
 import { test, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -67,11 +69,12 @@ type Def = 'unset' | 'off' | 'on';
 const setDefault = async (def: Def) => { if (def !== 'unset') await writeVisibilityDefault(A(), { v: 1, value: def }); };
 
 for (const def of ['unset', 'off', 'on'] as const) {
-  test(`S1 default ${def}: a saved No, then added by hand => a CHOSEN private, hidden`, async () => {
+  test(`S1 default ${def}: a saved No, then added by hand => the DEFAULT decides (the Gate's switch is not read by this road), and the entry is gone`, async () => {
     await setDefault(def); await saveNo();
     await byHand();
-    assert.equal(await seen(), 'hidden', 'a saved private ended up SHOWN');
-    assert.equal(await choice(), 'private', "the owner said No: 'private' (kept private), not 'pending' (you haven't chosen yet)");
+    const want = { on: ['shown', 'visible'], off: ['private', 'hidden'], unset: ['pending', 'hidden'] }[def];
+    assert.equal(await choice(), want[0]); assert.equal(await seen(), want[1]);
+    assert.equal(await pendingVisibilityFor(arrival()), 'none', 'the saved No left in the same commit as the contact');
   });
 }
 
@@ -83,12 +86,12 @@ const spellings: Array<[string, (fp: string) => string]> = [
   ['colon-grouped upper case prefix', (fp) => (fp.slice(0, 32).toUpperCase().match(/.{2}/g) as string[]).join(':')],
 ];
 for (const [label, spell] of spellings) {
-  test(`S6 default on, a saved No, added by hand with the card's id as ${label} => still a CHOSEN private, hidden`, async () => {
+  test(`S6 default on, a saved No, added by hand with the card's id as ${label} => the default decides (shown) and the entry under the id the keys give is gone`, async () => {
     await setDefault('on'); await saveNo();
     await addContact(A(), { name: 'Bob', email: '', fingerprint: spell(bob.fingerprint), public_key: bob.publicKeyArmored, pq_kem_public_key: bob.pqKemPublicKey, pq_sig_public_key: bob.pqSigPublicKey, trust_level: 'unverified', metadata: { connection_method: 'manual' } } as never);
     assert.notEqual(spell(bob.fingerprint), bob.fingerprint, 'PRECONDITION: the card carries another spelling');
-    assert.equal(await seen(), 'hidden', "a saved private ended up SHOWN: the card's own spelling was looked up, not the person's id");
-    assert.equal(await choice(), 'private');
+    assert.equal(await seen(), 'visible'); assert.equal(await choice(), 'shown');
+    assert.equal(await pendingVisibilityFor(arrival()), 'none', "the entry is kept under the full id, and the add removes it whatever spelling the card came with");
   });
 }
 
@@ -120,22 +123,24 @@ test('S2c default on, a saved No for SOMEBODY ELSE, added by hand => shown (only
   assert.equal(await choice(), 'shown');
 });
 
-test('S3a default on, the saved choices cannot be read, added by hand => pending, hidden (no answer is not a Yes)', async () => {
+test('S3a default on, the saved choices cannot be read, added by hand => the default decides (shown); the record is left exactly as it is', async () => {
   await setDefault('on');
-  await rawRow('put', pendingVisibilitySettingKey(A()), { key: pendingVisibilitySettingKey(A()), value: { iv: 'x', ciphertext: 'y' } });
+  const bad = { key: pendingVisibilitySettingKey(A()), value: { iv: 'x', ciphertext: 'y' } };
+  await rawRow('put', pendingVisibilitySettingKey(A()), bad);
   await byHand();
-  assert.equal(await seen(), 'hidden', 'an unreadable record must never start somebody shown');
-  assert.equal(await choice(), 'pending');
+  assert.equal(await seen(), 'visible', 'this road no longer reads the saved choices: the default decides');
+  assert.equal(await choice(), 'shown');
+  assert.deepEqual(await rawRow('take', pendingVisibilitySettingKey(A())), bad, 'an unreadable record is never rewritten');
 });
 
-test('S3b default on, choices were LOST lately and there is no entry for them, added by hand => pending, hidden', async () => {
+test('S3b default on, choices were LOST lately and there is no entry for them, added by hand => the default decides (shown)', async () => {
   await setDefault('on');
   await rawRow('put', pendingVisibilitySettingKey(A()), { key: pendingVisibilitySettingKey(A()), value: { iv: 'x', ciphertext: 'y' } });
   await recordPendingVisibility(arrivalOf(carol), false, 'damaged'); // moves the broken record aside and remembers that choices were lost
   assert.equal(await pendingVisibilityFor(arrival()), 'off-default', 'PRECONDITION: a lost choice could have been theirs');
   await byHand();
-  assert.equal(await seen(), 'hidden', 'a lost No could have been theirs: not shown');
-  assert.equal(await choice(), 'pending');
+  assert.equal(await seen(), 'visible', 'the Gate screen alone reads the loss; this road starts at the default');
+  assert.equal(await choice(), 'shown');
 });
 
 test('S3c default on, choices were LOST lately, then THEY saved a Yes, added by hand => shown (their own Yes counts; the loss only matters when there is no entry for them)', async () => {
@@ -149,14 +154,14 @@ test('S3c default on, choices were LOST lately, then THEY saved a Yes, added by 
   assert.equal(await choice(), 'shown'); assert.equal(await seen(), 'visible');
 });
 
-test('S5 default on, a saved No, then a FILE adds them => pending, as every file does (the No stays saved)', async () => {
+test('S5 default on, a saved No, then a FILE adds them => pending, as every file does (and the saved No is gone)', async () => {
   await setDefault('on'); await saveNo();
   await file();
   assert.equal(await choice(), 'pending'); assert.equal(await seen(), 'hidden');
-  assert.equal(await pendingVisibilityFor(arrival()), 'off', 'the file does not take the saved No');
+  assert.equal(await pendingVisibilityFor(arrival()), 'none', 'the file road forgets the entry too');
 });
 
-test('S4 default on: the owner saves a No in another tab after ANY read of the settings store the add makes => never shown beside that No', async () => {
+test('S4 default on: the owner saves a No in another tab after ANY read of the settings store the add makes => the contact starts at the default and NO entry is left beside it (the add pinned the record and ran again)', async () => {
   const key = pendingVisibilitySettingKey(A());
   let moments = 0; let hits = 0;
   for (let nth = 1; nth <= 14; nth++) {
@@ -169,11 +174,12 @@ test('S4 default on: the owner saves a No in another tab after ANY read of the s
     moments++; assert.equal(r.other, 'done', `moment ${nth}: ${r.other}`);
     const c = await getContactByFingerprint(A(), bob.fingerprint);
     assert.ok(c, `moment ${nth}: the add returned ${r.end} and no contact exists`);
-    if (readVisibility(c?.metadata) === 'visible') assert.fail(`moment ${nth}: SHOWN beside a saved No (add ${r.end})`);
-    if (readKnowChoice(c?.metadata) === 'private') hits++;
+    assert.equal(readKnowChoice(c?.metadata), 'shown', `moment ${nth}: the default decides (add ${r.end})`);
+    if (await pendingVisibilityFor(arrival()) !== 'none') assert.fail(`moment ${nth}: a saved No is left beside the contact (add ${r.end})`);
+    if (nth > 1) hits++;
   }
   assert.ok(moments >= 3, `only ${moments} moments swept`);
-  assert.ok(hits >= 1, 'no moment ended as a chosen private: the sweep never reached the saved-choices read');
+  assert.ok(hits >= 1, 'the sweep never reached a later read');
 });
 
 async function beforeEachReset(): Promise<void> {

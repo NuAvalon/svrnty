@@ -54,10 +54,10 @@ test('S1b the cache list holds ONLY the trust-line tables, shares nothing with t
     assert.equal(listed.some((l) => l.name === c.name || l.recordId === c.recordId || l.settingKey === c.settingKey), false, `${c.name} is not also an owner record`);
   }
   const held = store.slice(store.indexOf('async function readHeldSet('), store.indexOf('\n}\n', store.indexOf('async function readHeldSet(')));
-  assert.doesNotMatch(held, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE/, 'the held set never enumerates a cache: a leftover row can never refuse a restore');
+  assert.doesNotMatch(held, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|know_session|KnowSession|knowSession/, 'the held set never enumerates a cache: a leftover row can never refuse a restore');
   const ex = store.slice(store.indexOf('export async function exportAll('), store.indexOf('\n}\n', store.indexOf('export async function exportAll(')));
   assert.ok(ex.length > 0, 'exportAll exists');
-  assert.doesNotMatch(ex, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|TrustLine/, 'exportAll never names the tables');
+  assert.doesNotMatch(ex, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|TrustLine|know_session|KnowSession|knowSession/, 'exportAll never names the tables or the Know session rows');
 });
 
 test('S2 the list has no duplicate name, id or key, and its ids are the reserved ones (never a contact id)', () => {
@@ -68,12 +68,20 @@ test('S2 the list has no duplicate name, id or key, and its ids are the reserved
   for (const l of listed) assert.match(store, new RegExp(`const ${l.recordId} = '[a-z0-9]+:[a-z-]+';`), `${l.recordId} is a reserved id constant`);
 });
 
-test('S3 the sealed writes that are NOT a listed record are exactly three: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
+test('S3 the sealed writes that are NOT a listed record are exactly four: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows), the Know session sealer (the AAD is from the ROW KEY) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
   const m = [...store.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].map((x) => x[1]);
-  assert.deepEqual(m, ['id', 'aad', 'recordId'], 'the contact row, the beacon sealer, then the replay store\'s sealer: a fourth lowercase-id site must be classified and covered by the restore check before it is added here');
+  assert.deepEqual(m, ['id', 'aad', 'knowAad', 'recordId'], 'the contact row, the beacon sealer, the Know session sealer, then the replay store\'s sealer: a fifth lowercase-id site must be classified and covered by the restore check before it is added here');
   const a = store.indexOf('function beaconSessionSealer(');
   assert.ok(a >= 0, 'the sealer exists');
   assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
+  // The Know session site, classified: its rows are a CACHE of open exchanges (know-session-store.ts), not owner records, so like the replay store's rows they are
+  // DELIBERATELY not members of the held set. Across a re-key both the seal key and the row-id key change with the passphrase, so an old row fails to open and is
+  // deleted by resetUnreadable, never kept and never read as absent (know-session-store.test.ts A6, A6c, A11).
+  const k = store.indexOf('function knowSessionSealer(');
+  assert.ok(k >= 0, 'the Know session sealer exists');
+  assert.match(store.slice(k, store.indexOf('\n}\n', k)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*knowAad\s*,/, 'the knowAad site is the Know session sealer');
+  const heldK = store.indexOf('async function readHeldSet(');
+  assert.doesNotMatch(store.slice(heldK, store.indexOf('\n}\n', heldK)), /know_session|KnowSession|knowSession/, 'and the held set does not enumerate it: the exemption is stated, not an oversight');
   // The third site, classified: the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
   // held set that the restore's passphrase check opens (a restore must not read as "stopped partway" because of them). Their safety across a re-key lives elsewhere and is pinned there:
   // a restore that changes the key is refused by the domain guard whenever held records exist, the passphrase change purges them BEFORE it re-keys (gate-claim-glue.test.ts G18), and a

@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
 import {
-  initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, addContactFromProvenRestore, addContactFromFile, addContactWithin, importPlaintextContacts,
+  initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, addContactByHand, addContactFromProvenRestore, addContactFromFile, addContactWithin, importPlaintextContacts,
   getContactByFingerprint, writeVisibilityDefault, updateContact, contactFromPlaintextBackup,
 } from '@/lib/identity/client-store';
 import { KNOW_ORIGIN_KEY, readKnowOrigin, withKnowOrigin, applyVisibility, readKnowChoice } from './contact-visibility';
@@ -42,9 +42,11 @@ const origin = async (p: HybridRecipient) => readKnowOrigin(await stored(p));
 const rawOrigin = async (p: HybridRecipient) => ((await stored(p)) as { share_settings?: Record<string, unknown> } | undefined)?.share_settings?.[KNOW_ORIGIN_KEY];
 const md = (share_settings: unknown, rest: Record<string, unknown> = {}) => ({ ...rest, share_settings });
 
-test('O1 the reader: only the exact strings "owner" and "file" are read; absent, damaged, unknown, inherited and every malformed container read as "file"', () => {
+test('O1 the reader: only the exact strings "owner", "hand" and "file" are read; absent, damaged, unknown, inherited and every malformed container read as "file"', () => {
   assert.equal(readKnowOrigin(md({ know_origin: 'owner' })), 'owner');
   assert.equal(readKnowOrigin(md({ know_origin: 'file' })), 'file');
+  assert.equal(readKnowOrigin(md({ know_origin: 'hand' })), 'hand', 'the hand road reads as itself');
+  for (const bad of ['Hand', 'HAND', 'hand ', ' hand']) assert.equal(readKnowOrigin(md({ know_origin: bad })), 'file', JSON.stringify(bad));
   for (const bad of [undefined, null, 'Owner', 'OWNER', 'owner ', '', 5, true, {}, [], ['owner']]) assert.equal(readKnowOrigin(md({ know_origin: bad })), 'file', JSON.stringify(bad));
   for (const m of [undefined, null, 'x', 5, [], {}, md(undefined), md(null), md('owner'), md([]), md({})]) assert.equal(readKnowOrigin(m), 'file', JSON.stringify(m));
   const inherited = Object.create({ know_origin: 'owner' }) as Record<string, unknown>;
@@ -70,7 +72,7 @@ test('O3 each road writes its own value, in the same commit as the add, with the
     await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
     await setActiveFingerprint(alice.fingerprint);
     if (def) await writeVisibilityDefault(A(), { v: 1, value: def });
-    await addContact(A(), rec(bob)); // hand-typed, card exchange
+    await addContact(A(), rec(bob)); // the card exchange (hand-typed goes through addContactByHand: O5b)
     await addContactWithin(A(), rec(carol), async () => ({ expects: [], ops: [] })); // the Gate
     await addContactFromFile(A(), rec(dave)); // a file
     assert.deepEqual([await rawOrigin(bob), await rawOrigin(carol), await rawOrigin(dave)], ['owner', 'owner', 'file'], `default ${def}`);
@@ -98,6 +100,15 @@ test('O5 a plain add that carries a claim of its own is still written by the roa
   assert.equal(await rawOrigin(bob), 'owner');
   await addContactFromFile(A(), rec(carol, md({ know_origin: 'owner' })));
   assert.equal(await rawOrigin(carol), 'file');
+});
+
+test('O5b the hand road: hand-add writes "hand" over any carried claim; a plain add that carries "hand" keeps it (it can only hold a person back); the file road still writes "file"', async () => {
+  await addContactByHand(A(), rec(bob, md({ know_origin: 'owner' })));
+  assert.equal(await rawOrigin(bob), 'hand');
+  await addContact(A(), rec(carol, md({ know_origin: 'hand' })));
+  assert.equal(await rawOrigin(carol), 'hand');
+  await addContactFromFile(A(), rec(dave, md({ know_origin: 'hand' })));
+  assert.equal(await rawOrigin(dave), 'file');
 });
 
 test('O6 the owner\'s own sealed restore passes the stored value through, and stamps nothing: owner stays owner, file stays file, absent stays absent (reads file)', async () => {

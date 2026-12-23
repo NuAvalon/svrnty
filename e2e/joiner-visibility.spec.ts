@@ -538,6 +538,9 @@ test('G1b CONTROL: no default was ever written: the sheet does not start at ON, 
   await annsGate(page, [cleo], async () => undefined, true);
   await arrival(page, 'Cleo').click();
   await expect(theSwitch(page)).not.toBeChecked();
+  // A pending start says so, and never "Private:" (nobody chose private).
+  await expect(page.getByText('You haven\'t chosen yet, so "Cleo" can\'t show or introduce you until you do.')).toBeVisible();
+  await expect(page.getByText('Private:', { exact: false })).toHaveCount(0);
   expect(await admitted(page)).toEqual([]);
   // The untouched tap: v16 admits them, and not as shown (fail-closed: no default, no showing).
   await admit(page).click();
@@ -835,6 +838,20 @@ test('G16 the keys on this device changed in another tab: the tap admits nobody,
   await unlock(page, PASS_A);
   expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('unreadable'); // no such contact
   expect(await saveCode(page, dov, false)).toBeNull();
+});
+
+test('J21 an untouched tap whose key check fails for another reason (the epoch row cannot be read): the Add\'s own line, never "Couldn\'t save" under a switch nobody touched; the next tap adds', async ({ page }) => {
+  const { sent } = await waitingForTheTap(page);
+  await breakIt(page, { epochReads: true });
+  await add(page).click();
+  await expect(page.getByText("Adding them to your Gate didn't finish. Check your Gate before you try again.")).toBeVisible();
+  await expect(notSaved(page)).toHaveCount(0);
+  await expect(theSwitch(page)).toBeEnabled();
+  await nothingHappened(page, sent);
+  expect(await page.evaluate(() => (window as unknown as W).__join.isUnlocked())).toBe(true);
+  await breakIt(page, { epochReads: false });
+  await add(page).click();
+  await expect(atYourGate(page, 'Cleo')).toBeVisible();
 });
 
 test('J20 the same on the joiner\'s screen: it locks and starts over, with nothing saved and nothing sent', async ({ page, context }) => {

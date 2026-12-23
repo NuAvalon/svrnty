@@ -26,7 +26,7 @@ const HYBRID = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/AES-2
 const FP40 = 'ab'.repeat(20);
 const FP64 = 'cd'.repeat(32);
 const T0 = '2026-10-30T12:00:00.000Z';
-const ALL_REASONS: DeadLetterReason[] = ['unknown-format', 'decrypt-failed', 'missing-key', 'verify-failed', 'unverified-frame', 'not-in-book', 'ratchet-unopenable', 'ratchet-local', 'ratchet-desync', 'session-reset', 'expired'];
+const ALL_REASONS: DeadLetterReason[] = ['unknown-format', 'decrypt-failed', 'missing-key', 'verify-failed', 'unverified-frame', 'not-in-book', 'ratchet-unopenable', 'ratchet-local', 'ratchet-desync', 'session-reset', 'expired', 'future-type'];
 
 test('D1 envelope ids: a UUID passes; anything outside the plain charset, empty, too long, or not a string is refused', () => {
   assert.equal(safeEnvelopeId('3f2b8c1e-5a4d-4e8b-9c1a-0d2e3f4a5b6c'), '3f2b8c1e-5a4d-4e8b-9c1a-0d2e3f4a5b6c');

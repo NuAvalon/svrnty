@@ -58,7 +58,7 @@ test('K4 (source) the joiner tap asks it when its visibility step saves nothing,
   assert.ok(start > 0 && end > start, 'PRECONDITION: addToGate found');
   const body = src.slice(start, end);
   // The save's own commit compares the epoch; a step that saves nothing asks the same question instead, so the step fails as the save would have.
-  assert.match(body, /write: async \(\{ on, save, expected \}\) => \{\s*if \(save\) await recordPendingVisibility\(peer, on, expected\);\s*else await assertKeysUnchanged\(\);\s*\}/, 'the step that saves nothing asks assertKeysUnchanged');
+  assert.match(body, /write: async \(\{ on, save, expected \}\) => \{\s*saving = save;\s*if \(save\) await recordPendingVisibility\(peer, on, expected\);\s*else await assertKeysUnchanged\(\);\s*\}/, 'the step that saves nothing asks assertKeysUnchanged');
   const settle = body.indexOf('settleVisibility(');
   const stale = body.indexOf('if (isStaleTab(end.error)) return startAgain();');
   assert.ok(settle > 0 && stale > settle, 'a moved epoch from the step starts the tab again');
