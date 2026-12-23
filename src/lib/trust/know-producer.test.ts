@@ -41,12 +41,14 @@ interface World {
   calls: string[];
   setView(v: KnowSessionView): void;
   setPending(p: PendingInitiate | null): void;
+  setIssued(v: boolean | null): void;
 }
 
 function world(over: { latched?: boolean | null | 'throw'; issued?: boolean | null; outbound?: boolean | null; store?: Map<string, BuiltRegion>; getThrows?: boolean; putThrows?: boolean } = {}): World {
   const store = over.store ?? new Map<string, BuiltRegion>();
   let view: KnowSessionView = { kind: 'none' };
   let pending: PendingInitiate | null = null;
+  let issued: boolean | null = over.issued === undefined ? true : over.issued;
   const calls: string[] = [];
   const ports: KnowProducerPorts = {
     isLatched: async () => {
@@ -54,7 +56,7 @@ function world(over: { latched?: boolean | null | 'throw'; issued?: boolean | nu
       if (over.latched === 'throw') throw new Error('latch unreadable');
       return over.latched === undefined ? false : over.latched;
     },
-    hasIssuedPass: async () => { calls.push('issued'); return over.issued === undefined ? true : over.issued; },
+    hasIssuedPass: async () => { calls.push('issued'); return issued; },
     hasOutboundRow: async () => { calls.push('outbound'); return over.outbound === undefined ? true : over.outbound; },
     session: {
       view: async () => { calls.push('view'); return view; },
@@ -72,7 +74,7 @@ function world(over: { latched?: boolean | null | 'throw'; issued?: boolean | nu
     },
     rng: randomBytes,
   };
-  return { ports, store, calls, setView: (v) => { view = v; }, setPending: (p) => { pending = p; } };
+  return { ports, store, calls, setView: (v) => { view = v; }, setPending: (p) => { pending = p; }, setIssued: (v) => { issued = v; } };
 }
 
 const input = (over: Partial<KnowBuildInput> = {}): KnowBuildInput => ({
@@ -379,4 +381,41 @@ test('B16 cross-side: A initiates, B answers in a later roll, and A finds exactl
   const mine = new Set(dR.reblinded.map(hex)); // A's points, re-blinded by B
   const matches = dR.own.map((p) => hex(x25519.getSharedSecret(aScalar, p))).filter((h) => mine.has(h));
   assert.equal(matches.length, shared.length, 'exactly the shared candidates match');
+});
+
+// ---- follow-up: respond age bound, revocation mid-roll, candidates stored ----
+
+test('B9b the age bound is S1b\'s own: an initiate 50 rolls old is NOT answered even if the port says it expires later', async () => {
+  const w = world();
+  w.setPending(pendingFrom(ROLL - 50, ROLL + 5));
+  assert.equal(kindOf(await region(w, { due: false })), 'cover');
+  const edge = world();
+  edge.setPending(pendingFrom(ROLL - EXPIRY_MAX_AHEAD_ROLLS, ROLL + 5));
+  assert.equal(kindOf(await region(edge, { due: false })), 'respond', 'exactly EXPIRY_MAX_AHEAD_ROLLS old is still answered');
+  const over = world();
+  over.setPending(pendingFrom(ROLL - EXPIRY_MAX_AHEAD_ROLLS - 1, ROLL + 5));
+  assert.equal(kindOf(await region(over, { due: false })), 'cover', 'one roll older is not');
+});
+
+test('B10b revocation in the SAME roll: an initiate was built, then my issued pass is gone: the next build in that roll is cover, never the cached bytes', async () => {
+  const w = world();
+  const first = await region(w);
+  assert.equal(kindOf(first), 'initiate');
+  w.setView({ kind: 'open', sessionId: w.store.get(`${PEER}|${ROLL}`)!.sessionId, openedRoll: ROLL });
+  w.setIssued(false);
+  const after = await region(w);
+  assert.equal(kindOf(after), 'cover');
+  assert.notDeepEqual(after, first);
+});
+
+test('B17 the build stores the deduped candidate list it blinded (initiate and respond), so completion never reads the current reveal set', async () => {
+  const w = world();
+  await region(w, { candidates: [fp(1), fp(2), fp(1), fp(3)] });
+  assert.deepEqual(w.store.get(`${PEER}|${ROLL}`)!.candidates, [fp(1), fp(2), fp(3)]);
+  const r = world();
+  r.setPending(pendingFrom(ROLL - 1));
+  await region(r, { due: false, candidates: [fp(4), fp(4), fp(5)] });
+  const rec = r.store.get(`${PEER}|${ROLL}`)!;
+  assert.equal(rec.kind, 'respond');
+  assert.deepEqual(rec.candidates, [fp(4), fp(5)]);
 });

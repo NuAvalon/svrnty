@@ -72,6 +72,8 @@ export interface BuiltRegion {
   roll: number;
   scalar: Uint8Array;
   region: Uint8Array;
+  /** The deduped candidate fingerprints this build blinded, in the order blinded. Completion maps a match back through THIS list, never the current reveal set. */
+  candidates: string[];
 }
 
 export interface KnowSessionPort {
@@ -155,7 +157,9 @@ async function choose(a: KnowBuildInput, p: KnowProducerPorts): Promise<Plan> {
     const view = await p.session.view(a.peer);
     if (view.kind === 'cooling') return COVER;
     const pending = await p.session.pendingInitiate(a.peer);
-    if (pending && pending.roll < a.roll && a.roll <= pending.expiryRoll) return { kind: 'respond', pending };
+    // The age bound is checked HERE, not left to the port's expiryRoll: an initiate older than EXPIRY_MAX_AHEAD_ROLLS is never answered.
+    const pendingAge = pending ? a.roll - pending.roll : -1;
+    if (pending && pendingAge > 0 && pendingAge <= EXPIRY_MAX_AHEAD_ROLLS && a.roll <= pending.expiryRoll) return { kind: 'respond', pending };
     if (view.kind === 'open') {
       const age = a.roll - view.openedRoll;
       return age >= 0 && age <= EXPIRY_MAX_AHEAD_ROLLS ? { kind: 'initiate', sessionId: view.sessionId } : COVER;
@@ -190,13 +194,13 @@ async function realRegion(a: KnowBuildInput, p: KnowProducerPorts, plan: Exclude
         return blind(scalar, pt);
       });
       const region = encodeRespond({ sessionId: pending.sessionId, expiryRoll, shareField, own, reblinded });
-      rec = { kind: 'respond', sessionId: pending.sessionId.slice(), roll: a.roll, scalar: scalar.slice(), region };
+      rec = { kind: 'respond', sessionId: pending.sessionId.slice(), roll: a.roll, scalar: scalar.slice(), region, candidates: [...candidates] };
     } else {
       const own = padToN(candidates.map((x) => blind(scalar, knowElement(a.owner, a.peer, a.roll, x))), p.rng);
       const filler = Array.from({ length: PSI_N }, () => dummyPoint(p.rng));
       const sessionId = plan.sessionId ?? p.rng(SESSION_ID_BYTES);
       const region = encodeInitiate({ sessionId, expiryRoll, shareField, own, filler });
-      rec = { kind: 'initiate', sessionId: sessionId.slice(), roll: a.roll, scalar: scalar.slice(), region };
+      rec = { kind: 'initiate', sessionId: sessionId.slice(), roll: a.roll, scalar: scalar.slice(), region, candidates: [...candidates] };
     }
     await p.session.putBuilt(a.peer, rec);
     return rec.region.slice();
