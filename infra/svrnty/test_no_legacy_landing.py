@@ -7,7 +7,6 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
 os.environ["SATELLITE_DATA"] = tempfile.mkdtemp(prefix="satellite-landing-test-")
@@ -22,15 +21,6 @@ HERE = Path(__file__).resolve().parent
 
 def test_export_kit_omits_legacy_landing_and_keeps_kit_files(monkeypatch):
     monkeypatch.setattr(satellite, "verify_request_signature", lambda *a, **k: True)
-    real_read_text = Path.read_text
-    missing_compose = HERE / "self-host" / "docker-compose.yml"
-
-    def read_text_with_export_fixture(path, *args, **kwargs):
-        if path == missing_compose and not path.exists():
-            return real_read_text(HERE.parent.parent / "docker-compose.yml")
-        return real_read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", read_text_with_export_fixture)
     satellite.init_db()
     fingerprint = "a" * 64
     db = sqlite3.connect(str(satellite.DB_PATH))
