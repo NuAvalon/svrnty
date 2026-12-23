@@ -93,6 +93,8 @@ test('glare replay of losing epoch remains duplicate after rotation interval', a
 
   const accepted = await p.resp.s.ingress(winningFrame, rotateAt + 1);
   assert.equal(accepted.kind, 'epoch-accepted');
+  assert.equal(p.resp.s.exportState().pendingEpoch, null);
+  assert.equal(p.resp.s.exportState().lastEpochFrameBytesHex, hexOf(winningFrame));
   const glare = await p.init.s.ingress(losingFrame, rotateAt + 1);
   assert.equal(glare.kind, 'drop');
   assert.equal((glare as { reason: string }).reason, 'glare-mine-wins');
