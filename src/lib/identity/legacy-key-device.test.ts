@@ -573,6 +573,7 @@ test('P2 every sealed settings family is accounted for: the owner records and th
     if (id === 'id') return READ + ': the contact row';
     if (id === 'aad') return READ + ': the beacon pair and latch rows';
     if (id === 'recordId') return 'NOT counted: the gate-claim replay rows, switched off (live-book-poll opts.v2.state.persisted)';
+    if (id === 'knowAad') return 'NOT counted: the Know session rows, a cache, reset when unreadable (know-session-store.ts)';
     const name = listed.get(id);
     if (name && settingsNames.has(name)) return READ;
     if (name && cacheNames.has(name)) return 'NOT counted: a cache, reset when unreadable';
@@ -581,6 +582,14 @@ test('P2 every sealed settings family is accounted for: the owner records and th
   const bad = [...ids].filter((id) => decision(id) === 'UNACCOUNTED');
   assert.deepEqual(bad, [], 'a new sealed family must be put in OWNER_SEALED_SETTINGS, OWNER_SEALED_CACHES, or decided here');
   assert.ok(ids.size >= 17, 'the scan sees the real call sites');
+});
+
+test('P2b the Know session seal site is named knowAad, so P2 accounts it as a cache and never counts it under the beacon rows\' \'aad\' rule', () => {
+  const body = code(SRC).slice(code(SRC).indexOf('function knowSessionSealer('), code(SRC).indexOf('export function createKnowSessionPorts('));
+  assert.ok(body.length > 0, 'the Know sealer exists');
+  assert.match(body, /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*knowAad\s*,/, 'seals under its own identifier');
+  assert.match(body, /decryptContactRecord<unknown>\(\s*_sessionKey\s*,\s*knowAad\s*,/, 'opens under the same one');
+  assert.doesNotMatch(body, /\baad\b/, 'a bare aad would be counted as a beacon row (held set) by P2');
 });
 
 test('P3 every IndexedDB database the app opens is accounted for: the app database, the notes databases and the biometric one (an extra each)', () => {
