@@ -12,7 +12,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { x25519 } from '@noble/curves/ed25519.js';
-import { decodeKnowRegion, EXPIRY_MAX_AHEAD_ROLLS, PSI_N } from './psi-section';
+import { decodeKnowRegion, EXPIRY_MAX_AHEAD_ROLLS, PSI_N, SESSION_ID_BYTES } from './psi-section';
 import { buildKnowRegion, knowElement, type BuiltRegion, type KnowProducerPorts, type PendingInitiate } from './know-producer';
 import { beaconRowAad } from './beacon-ports';
 import { encryptContactRecord, decryptContactRecord } from '../identity/contact-crypto';
@@ -317,6 +317,30 @@ test('A6d LOCKED: every row reads unreadable, so resetUnreadable refuses and del
   s.locked.v = true;
   assert.equal(await s.store.resetUnreadable(), 'locked');
   assert.equal(kv.map.size, 1);
+});
+
+test('A6e a lock landing MID-reset (after the first row was read) stops the reset: \'locked\', and no row is deleted', async () => {
+  const kv = memKV();
+  const s = side(OWNER, kv);
+  await s.store.putBuilt(PEER, await capture(OWNER, PEER, ROLL));
+  await s.store.putBuilt(PEER2, await capture(OWNER, PEER2, ROLL));
+  const get = kv.get.bind(kv);
+  let reads = 0;
+  kv.get = async (k) => { const v = await get(k); if (++reads === 1) s.locked.v = true; return v; };
+  assert.equal(await s.store.resetUnreadable(), 'locked');
+  assert.equal(kv.map.size, 2, 'every open session kept');
+});
+
+test('A4c a late build for an OLDER roll than the newest stored is refused (cover) and the newer entry, exponent included, is kept', async () => {
+  const s = side();
+  const sid = randomBytes(SESSION_ID_BYTES);
+  await s.store.putBuilt(PEER, await capture(OWNER, PEER, ROLL + 1, { sessionId: sid }));
+  await assert.rejects(s.store.putBuilt(PEER, await capture(OWNER, PEER, ROLL, { sessionId: sid })));
+  await assert.rejects(s.store.putBuilt(PEER, await capture(OWNER, PEER, ROLL)), 'another session, older roll: refused too');
+  const r = await s.store._readRowForTests(PEER);
+  if (r.state !== 'ok') return assert.fail('ok');
+  assert.deepEqual(Object.keys(r.value.byRoll), [String(ROLL + 1)]);
+  assert.ok(r.value.byRoll[String(ROLL + 1)]!.region, 'the newest entry keeps its region');
 });
 
 // ── A10 keys never name the peer ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

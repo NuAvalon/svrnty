@@ -260,6 +260,8 @@ export function createKnowSessionStore(deps: KnowSessionStoreDeps): KnowSessionS
       const sid = bytesToHex(rec.sessionId);
       await update(peer, (row) => {
         const next = row ?? emptyRow();
+        // Builds only move forward: a late build for an older roll (two tabs across a roll boundary, a clock step-back) would prune the NEWER entry.
+        if (Object.keys(next.byRoll).some((k) => Number(k) > rec.roll)) throw new Error('know session store: a build older than the newest stored roll');
         if (rec.kind === 'initiate') {
           if (next.session?.id !== sid) {
             // A new session of mine: the entries of the old one can never be answered under this id.
