@@ -14,11 +14,19 @@ import android.bluetooth.le.AdvertisingSet;
 import android.bluetooth.le.AdvertisingSetCallback;
 import android.bluetooth.le.AdvertisingSetParameters;
 import android.bluetooth.le.BluetoothLeAdvertiser;
+import android.bluetooth.le.BluetoothLeScanner;
+import android.bluetooth.le.ScanCallback;
+import android.bluetooth.le.ScanFilter;
+import android.bluetooth.le.ScanResult;
+import android.bluetooth.le.ScanSettings;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.ParcelUuid;
+import android.os.SystemClock;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.util.Base64;
 import android.util.Log;
 import androidx.core.content.ContextCompat;
@@ -31,15 +39,13 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
  * ANDROID-PORT: BLE peripheral leg of the local (relay-less) transport.
@@ -52,17 +58,14 @@ import java.util.concurrent.TimeUnit;
     permissions = {
         @Permission(strings = {Manifest.permission.BLUETOOTH_ADVERTISE}, alias = "advertise"),
         @Permission(strings = {Manifest.permission.BLUETOOTH_CONNECT}, alias = "connect"),
+        @Permission(strings = {Manifest.permission.BLUETOOTH_SCAN}, alias = "scan"),
         @Permission(strings = {Manifest.permission.POST_NOTIFICATIONS}, alias = "notifications"),
     }
 )
 public class SvrntyBlePlugin extends Plugin {
     private static final String TAG = "SvrntyBle";
     private static final long DEFAULT_WINDOW_DURATION_MS = 300_000L;
-    interface HostingStopCallback {
-        void stopHostingFromNotification();
-    }
-
-    private static volatile HostingStopCallback hostingStopCallback = null;
+    private static final CopyOnWriteArraySet<SvrntyBlePlugin> pluginInstances = new CopyOnWriteArraySet<>();
 
     /** svrnty local-transport service. */
     public static final UUID SERVICE_UUID =
@@ -89,10 +92,16 @@ public class SvrntyBlePlugin extends Plugin {
     private long hostGeneration = 0;
     private AdvertiseData activeAdvertiseData = null;
     private AdvertisingSetCallback activeSetCallback = null;
-    private ScheduledExecutorService rotationExecutor = null;
-    private final List<ScheduledFuture<?>> rotationFutures = new ArrayList<>();
-    private ScheduledFuture<?> exhaustionFuture = null;
+    private List<AliasRotation> activeAliasSchedule = new ArrayList<>();
+    private long activeWindowDurationMs = DEFAULT_WINDOW_DURATION_MS;
+    private int activeScheduleIndex = -1;
     private volatile long lastNotificationStopAtMs = 0;
+    private final InboxQueue inboxQueue = new InboxQueue();
+    private final SightingStore sightingStore = new SightingStore();
+    private BluetoothLeScanner passiveScanner = null;
+    private ScanCallback passiveScanCallback = null;
+    private boolean passiveScanActive = false;
+    private boolean foregroundServiceWanted = false;
 
     /** Per-remote-device deposit assembly (framed writes). */
     private final Map<String, ByteArrayOutputStream> inboxBuffers = new HashMap<>();
@@ -100,16 +109,23 @@ public class SvrntyBlePlugin extends Plugin {
 
     @Override
     public void load() {
-        hostingStopCallback = this::handleNotificationStop;
+        pluginInstances.add(this);
     }
 
     static void stopHostingFromNotification() {
-        HostingStopCallback callback = hostingStopCallback;
-        if (callback != null) callback.stopHostingFromNotification();
+        for (SvrntyBlePlugin plugin : pluginInstances) plugin.handleNotificationStop();
+    }
+
+    static void onRotationTickFromService(long generation) {
+        for (SvrntyBlePlugin plugin : pluginInstances) plugin.handleRotationTick(generation);
     }
 
     private void handleNotificationStop() {
         lastNotificationStopAtMs = System.currentTimeMillis();
+        stopPassiveScanInternal(true);
+        sightingStore.clear();
+        inboxBuffers.clear();
+        inboxExpected.clear();
         stopHostingTransport();
         notifyListeners(
             "stopFromNotification",
@@ -185,7 +201,7 @@ public class SvrntyBlePlugin extends Plugin {
         return alias;
     }
 
-    private static final class AliasRotation {
+    static final class AliasRotation {
         final long startAtMs;
         final byte[] aliasBytes;
 
@@ -193,6 +209,151 @@ public class SvrntyBlePlugin extends Plugin {
             this.startAtMs = startAtMs;
             this.aliasBytes = aliasBytes;
         }
+    }
+
+    static final class ReceivedEnvelope {
+        final byte[] payload;
+        final String fromDevice;
+        final long receivedAtMs;
+
+        ReceivedEnvelope(byte[] payload, String fromDevice, long receivedAtMs) {
+            this.payload = payload;
+            this.fromDevice = fromDevice;
+            this.receivedAtMs = receivedAtMs;
+        }
+    }
+
+    static final class InboxQueue {
+        static final int MAX_ENVELOPES = 32;
+        static final int MAX_PAYLOAD_BYTES = 65_536;
+        private final ArrayDeque<ReceivedEnvelope> envelopes = new ArrayDeque<>();
+        private int droppedCount = 0;
+
+        synchronized boolean enqueue(byte[] payload, String fromDevice, long receivedAtMs) {
+            if (payload == null || payload.length > MAX_PAYLOAD_BYTES) {
+                droppedCount += 1;
+                return false;
+            }
+            while (envelopes.size() >= MAX_ENVELOPES) {
+                envelopes.pollFirst();
+                droppedCount += 1;
+            }
+            envelopes.addLast(new ReceivedEnvelope(payload, fromDevice, receivedAtMs));
+            return true;
+        }
+
+        synchronized ReceivedEnvelope poll() {
+            return envelopes.pollFirst();
+        }
+
+        synchronized ArrayList<ReceivedEnvelope> drain() {
+            ArrayList<ReceivedEnvelope> out = new ArrayList<>(envelopes);
+            envelopes.clear();
+            return out;
+        }
+
+        synchronized int size() {
+            return envelopes.size();
+        }
+
+        synchronized int droppedCount() {
+            return droppedCount;
+        }
+
+        synchronized void reject() {
+            droppedCount += 1;
+        }
+    }
+
+    static final class Sighting {
+        final byte[] aliasBytes;
+        final int rssi;
+        final long seenAtMs;
+
+        Sighting(byte[] aliasBytes, int rssi, long seenAtMs) {
+            this.aliasBytes = aliasBytes;
+            this.rssi = rssi;
+            this.seenAtMs = seenAtMs;
+        }
+    }
+
+    static final class SightingStore {
+        static final int MAX_ENTRIES = 64;
+        static final long TTL_MS = 60_000L;
+        private final java.util.LinkedHashMap<String, Sighting> entries = new java.util.LinkedHashMap<>();
+
+        private static String key(byte[] aliasBytes) {
+            StringBuilder hex = new StringBuilder();
+            for (byte b : aliasBytes) hex.append(String.format("%02x", b & 0xff));
+            return hex.toString();
+        }
+
+        private void prune(long nowMs) {
+            java.util.Iterator<java.util.Map.Entry<String, Sighting>> it = entries.entrySet().iterator();
+            while (it.hasNext()) {
+                if (nowMs - it.next().getValue().seenAtMs > TTL_MS) it.remove();
+            }
+        }
+
+        synchronized void insert(byte[] aliasBytes, int rssi, long nowMs) {
+            if (aliasBytes == null || aliasBytes.length != 8) return;
+            prune(nowMs);
+            String key = key(aliasBytes);
+            entries.remove(key);
+            entries.put(key, new Sighting(aliasBytes.clone(), rssi, nowMs));
+            while (entries.size() > MAX_ENTRIES) {
+                String first = entries.keySet().iterator().next();
+                entries.remove(first);
+            }
+        }
+
+        synchronized ArrayList<Sighting> snapshot(long nowMs) {
+            prune(nowMs);
+            ArrayList<Sighting> out = new ArrayList<>();
+            for (Sighting sighting : entries.values()) out.add(sighting);
+            return out;
+        }
+
+        synchronized void clear() {
+            entries.clear();
+        }
+    }
+
+    static final class ScheduleStep {
+        final boolean exhausted;
+        final int dueIndex;
+        final long nextAtMs;
+        final long dueWindowEndMs;
+
+        ScheduleStep(boolean exhausted, int dueIndex, long nextAtMs, long dueWindowEndMs) {
+            this.exhausted = exhausted;
+            this.dueIndex = dueIndex;
+            this.nextAtMs = nextAtMs;
+            this.dueWindowEndMs = dueWindowEndMs;
+        }
+    }
+
+    static ScheduleStep selectNextScheduleStep(long nowMs, List<AliasRotation> schedule, long windowDurationMs) {
+        if (schedule == null || schedule.isEmpty()) return new ScheduleStep(false, -1, 0, 0);
+        AliasRotation last = schedule.get(schedule.size() - 1);
+        long exhaustionAtMs = last.startAtMs + windowDurationMs;
+        if (nowMs >= exhaustionAtMs) return new ScheduleStep(true, -1, 0, 0);
+
+        int dueIndex = -1;
+        long dueWindowEndMs = 0;
+        for (int i = 0; i < schedule.size(); i++) {
+            AliasRotation rotation = schedule.get(i);
+            if (rotation.startAtMs <= nowMs && rotation.startAtMs + windowDurationMs > nowMs) {
+                dueIndex = i;
+                dueWindowEndMs = rotation.startAtMs + windowDurationMs;
+            }
+        }
+
+        long nextAtMs = exhaustionAtMs;
+        for (AliasRotation rotation : schedule) {
+            if (rotation.startAtMs > nowMs) nextAtMs = Math.min(nextAtMs, rotation.startAtMs);
+        }
+        return new ScheduleStep(false, dueIndex, nextAtMs, dueWindowEndMs);
     }
 
     private List<AliasRotation> decodeAliasSchedule(PluginCall call) throws IllegalArgumentException {
@@ -295,22 +456,33 @@ public class SvrntyBlePlugin extends Plugin {
         startHostingTransport(call, total, aliasBytes, aliasSchedule, windowDurationMs);
     }
 
-    private void cancelRotationFuturesLocked() {
-        for (ScheduledFuture<?> future : rotationFutures) future.cancel(false);
-        rotationFutures.clear();
-        if (exhaustionFuture != null) exhaustionFuture.cancel(false);
-        exhaustionFuture = null;
+    private PendingIntent rotationPendingIntent(long generation) {
+        Intent intent = new Intent(getContext(), SvrntyBleForegroundService.class);
+        intent.setAction(SvrntyBleForegroundService.ACTION_ROTATE_TICK);
+        intent.putExtra(SvrntyBleForegroundService.EXTRA_GENERATION, generation);
+        return PendingIntent.getService(
+            getContext(),
+            4702,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+        );
     }
 
-    private ScheduledExecutorService rotationExecutorLocked() {
-        if (rotationExecutor == null || rotationExecutor.isShutdown()) {
-            rotationExecutor = Executors.newSingleThreadScheduledExecutor((runnable) -> {
-                Thread thread = new Thread(runnable, "svrnty-ble-alias-rotation");
-                thread.setDaemon(true);
-                return thread;
-            });
-        }
-        return rotationExecutor;
+    private void cancelRotationAlarmLocked() {
+        AlarmManager alarmManager = (AlarmManager) getContext().getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager != null) alarmManager.cancel(rotationPendingIntent(hostGeneration));
+    }
+
+    private void scheduleRotationAlarmLocked(long generation, long wallClockAtMs) {
+        if (wallClockAtMs <= 0) return;
+        AlarmManager alarmManager = (AlarmManager) getContext().getSystemService(Context.ALARM_SERVICE);
+        if (alarmManager == null) return;
+        long delayMs = Math.max(0L, wallClockAtMs - System.currentTimeMillis());
+        alarmManager.setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + delayMs,
+            rotationPendingIntent(generation)
+        );
     }
 
     private AdvertiseData scanResponseForAlias(byte[] aliasBytes) {
@@ -389,19 +561,6 @@ public class SvrntyBlePlugin extends Plugin {
         );
     }
 
-    private void rotateAlias(long generation, byte[] nextAliasBytes, long windowEndMs) {
-        synchronized (hostingLock) {
-            if (generation != hostGeneration || !hostActive || advertiser == null) return;
-            try {
-                currentAliasBytes = nextAliasBytes.clone();
-                startAdvertisingLocked(currentAliasBytes, windowEndMs);
-                rotationCount += 1;
-            } catch (RuntimeException e) {
-                Log.w(TAG, "alias rotation failed: " + e.getMessage());
-            }
-        }
-    }
-
     private long initialWindowEndMs(long now, List<AliasRotation> aliasSchedule, long windowDurationMs) {
         long windowStart = (now / windowDurationMs) * windowDurationMs;
         for (AliasRotation rotation : aliasSchedule) {
@@ -422,9 +581,44 @@ public class SvrntyBlePlugin extends Plugin {
             currentAliasBytes = null;
             currentWindowEndMs = 0;
             activeAdvertiseData = null;
-            cancelRotationFuturesLocked();
+            activeAliasSchedule = new ArrayList<>();
+            activeScheduleIndex = -1;
+            cancelRotationAlarmLocked();
         }
-        stopHostingService();
+        syncForegroundServiceState();
+    }
+
+    private void handleRotationTick(long generation) {
+        long nextAtMs = 0;
+        boolean shouldExhaust = false;
+        synchronized (hostingLock) {
+            if (generation != hostGeneration || !hostActive) return;
+            long now = System.currentTimeMillis();
+            ScheduleStep step = selectNextScheduleStep(now, activeAliasSchedule, activeWindowDurationMs);
+            if (step.exhausted) {
+                shouldExhaust = true;
+            } else {
+                if (step.dueIndex >= 0 && step.dueIndex != activeScheduleIndex) {
+                    AliasRotation due = activeAliasSchedule.get(step.dueIndex);
+                    try {
+                        currentAliasBytes = due.aliasBytes.clone();
+                        startAdvertisingLocked(currentAliasBytes, step.dueWindowEndMs);
+                        activeScheduleIndex = step.dueIndex;
+                        rotationCount += 1;
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "alias rotation failed: " + e.getMessage());
+                    }
+                }
+                nextAtMs = step.nextAtMs;
+            }
+        }
+        if (shouldExhaust) {
+            onScheduleExhausted(generation);
+            return;
+        }
+        synchronized (hostingLock) {
+            if (generation == hostGeneration && hostActive) scheduleRotationAlarmLocked(generation, nextAtMs);
+        }
     }
 
     private boolean startHostingService() {
@@ -433,6 +627,7 @@ public class SvrntyBlePlugin extends Plugin {
                 getContext(),
                 new Intent(getContext(), SvrntyBleForegroundService.class)
             );
+            foregroundServiceWanted = true;
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "could not start local radio foreground service: " + e.getMessage());
@@ -441,9 +636,23 @@ public class SvrntyBlePlugin extends Plugin {
     }
 
     private void stopHostingService() {
+        foregroundServiceWanted = false;
         try {
             getContext().stopService(new Intent(getContext(), SvrntyBleForegroundService.class));
         } catch (RuntimeException ignored) {}
+    }
+
+    private void syncForegroundServiceState() {
+        boolean wanted;
+        synchronized (hostingLock) {
+            wanted = hostActive || passiveScanActive;
+        }
+        if (wanted == foregroundServiceWanted) return;
+        if (wanted) {
+            startHostingService();
+        } else {
+            stopHostingService();
+        }
     }
 
     private void startHostingTransport(
@@ -491,7 +700,7 @@ public class SvrntyBlePlugin extends Plugin {
             advertiser = nextAdvertiser;
             hostGeneration += 1;
             final long generation = hostGeneration;
-            cancelRotationFuturesLocked();
+            cancelRotationAlarmLocked();
             hostActive = true;
             exhausted = false;
             rotationCount = 0;
@@ -502,12 +711,19 @@ public class SvrntyBlePlugin extends Plugin {
                 .build();
 
             long now = System.currentTimeMillis();
+            activeAliasSchedule = new ArrayList<>(aliasSchedule);
+            activeWindowDurationMs = windowDurationMs;
+            activeScheduleIndex = -1;
+            ScheduleStep initialStep = selectNextScheduleStep(now, activeAliasSchedule, activeWindowDurationMs);
             byte[] initialAlias = aliasBytes;
-            for (AliasRotation rotation : aliasSchedule) {
-                if (rotation.startAtMs <= now) initialAlias = rotation.aliasBytes;
+            long initialWindowEndMs = initialWindowEndMs(now, aliasSchedule, windowDurationMs);
+            if (initialStep.dueIndex >= 0) {
+                AliasRotation due = activeAliasSchedule.get(initialStep.dueIndex);
+                initialAlias = due.aliasBytes;
+                initialWindowEndMs = initialStep.dueWindowEndMs;
+                activeScheduleIndex = initialStep.dueIndex;
             }
             currentAliasBytes = initialAlias == null ? null : initialAlias.clone();
-            long initialWindowEndMs = initialWindowEndMs(now, aliasSchedule, windowDurationMs);
 
             try {
                 startAdvertisingLocked(currentAliasBytes, initialWindowEndMs);
@@ -517,28 +733,7 @@ public class SvrntyBlePlugin extends Plugin {
                 return;
             }
 
-            for (AliasRotation rotation : aliasSchedule) {
-                if (rotation.startAtMs <= now) continue;
-                long delayMs = Math.max(0, rotation.startAtMs - System.currentTimeMillis());
-                final byte[] rotatedAlias = rotation.aliasBytes.clone();
-                final long rotationWindowEndMs = rotation.startAtMs + windowDurationMs;
-                rotationFutures.add(rotationExecutorLocked().schedule(
-                    () -> rotateAlias(generation, rotatedAlias, rotationWindowEndMs),
-                    delayMs,
-                    TimeUnit.MILLISECONDS
-                ));
-            }
-
-            if (!aliasSchedule.isEmpty()) {
-                AliasRotation last = aliasSchedule.get(aliasSchedule.size() - 1);
-                long exhaustionAtMs = last.startAtMs + windowDurationMs;
-                long exhaustionDelayMs = Math.max(0, exhaustionAtMs - System.currentTimeMillis());
-                exhaustionFuture = rotationExecutorLocked().schedule(
-                    () -> onScheduleExhausted(generation),
-                    exhaustionDelayMs,
-                    TimeUnit.MILLISECONDS
-                );
-            }
+            scheduleRotationAlarmLocked(generation, initialStep.nextAtMs);
         }
 
         if (!startHostingService()) {
@@ -552,7 +747,7 @@ public class SvrntyBlePlugin extends Plugin {
     private void stopHostingTransport() {
         synchronized (hostingLock) {
             hostGeneration += 1;
-            cancelRotationFuturesLocked();
+            cancelRotationAlarmLocked();
             hostActive = false;
             stopAdvertisingSetLocked();
             hostedPayload = new byte[0];
@@ -561,23 +756,165 @@ public class SvrntyBlePlugin extends Plugin {
             currentAliasBytes = null;
             currentWindowEndMs = 0;
             activeAdvertiseData = null;
+            activeAliasSchedule = new ArrayList<>();
+            activeScheduleIndex = -1;
         }
-        stopHostingService();
+        syncForegroundServiceState();
     }
 
     @Override
     protected void handleOnDestroy() {
-        hostingStopCallback = null;
+        pluginInstances.remove(this);
+        stopPassiveScanInternal(false);
         stopHostingTransport();
-        synchronized (hostingLock) {
-            if (rotationExecutor != null) rotationExecutor.shutdownNow();
-        }
     }
 
     @PluginMethod
     public void stopHosting(PluginCall call) {
         stopHostingTransport();
         call.resolve();
+    }
+
+    private boolean missingBleScanPermission() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            && getContext().checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                != PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean requestPassiveScanPermissionsIfNeeded(PluginCall call, String callbackName) {
+        boolean needsScan = missingBleScanPermission();
+        boolean needsNotifications = missingNotificationPermission();
+        if (!needsScan && !needsNotifications) return false;
+        if (needsScan && needsNotifications) {
+            requestPermissionForAliases(new String[] {"scan", "notifications"}, call, callbackName);
+        } else {
+            requestPermissionForAlias(needsScan ? "scan" : "notifications", call, callbackName);
+        }
+        call.setKeepAlive(true);
+        return true;
+    }
+
+    @PluginMethod
+    public void startPassiveScan(PluginCall call) {
+        if (requestPassiveScanPermissionsIfNeeded(call, "startPassiveScanPermitted")) return;
+        doStartPassiveScan(call);
+    }
+
+    @PermissionCallback
+    private void startPassiveScanPermitted(PluginCall call) {
+        if (missingBleScanPermission()) {
+            call.reject("nearby devices permission is required for passive BLE scan");
+            return;
+        }
+        if (missingNotificationPermission()) {
+            call.reject("notification permission is required for the local radio Stop control");
+            return;
+        }
+        doStartPassiveScan(call);
+    }
+
+    private void doStartPassiveScan(PluginCall call) {
+        BluetoothManager bm = (BluetoothManager) getContext().getSystemService(Context.BLUETOOTH_SERVICE);
+        BluetoothAdapter adapter = bm == null ? null : bm.getAdapter();
+        if (adapter == null || !adapter.isEnabled()) {
+            call.reject("bluetooth unavailable or off");
+            return;
+        }
+        BluetoothLeScanner scanner = adapter.getBluetoothLeScanner();
+        if (scanner == null) {
+            call.reject("BLE scanner unavailable");
+            return;
+        }
+        synchronized (hostingLock) {
+            if (passiveScanActive) {
+                call.resolve(new JSObject().put("scanning", true));
+                return;
+            }
+            passiveScanner = scanner;
+            passiveScanCallback = new ScanCallback() {
+                @Override
+                public void onScanResult(int callbackType, ScanResult result) {
+                    if (result == null || result.getScanRecord() == null) return;
+                    byte[] alias = result.getScanRecord().getServiceData(new ParcelUuid(SERVICE_UUID));
+                    if (alias == null || alias.length != 8) return;
+                    long seenAtMs = System.currentTimeMillis();
+                    sightingStore.insert(alias, result.getRssi(), seenAtMs);
+                    notifyListeners(
+                        "peerSighted",
+                        new JSObject()
+                            .put("aliasB64", Base64.encodeToString(alias, Base64.NO_WRAP))
+                            .put("rssi", result.getRssi())
+                            .put("seenAtMs", seenAtMs)
+                    );
+                }
+
+                @Override
+                public void onScanFailed(int errorCode) {
+                    Log.w(TAG, "passive scan failed: " + errorCode);
+                    stopPassiveScanInternal(true);
+                }
+            };
+            ScanFilter filter = new ScanFilter.Builder()
+                .setServiceUuid(new ParcelUuid(SERVICE_UUID))
+                .build();
+            ScanSettings settings = new ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+                .build();
+            try {
+                scanner.startScan(java.util.Collections.singletonList(filter), settings, passiveScanCallback);
+                passiveScanActive = true;
+            } catch (RuntimeException e) {
+                passiveScanCallback = null;
+                passiveScanner = null;
+                passiveScanActive = false;
+                call.reject("passive BLE scan could not start", e);
+                return;
+            }
+        }
+        syncForegroundServiceState();
+        call.resolve(new JSObject().put("scanning", true));
+    }
+
+    private void stopPassiveScanInternal(boolean syncService) {
+        BluetoothLeScanner scanner;
+        ScanCallback callback;
+        synchronized (hostingLock) {
+            scanner = passiveScanner;
+            callback = passiveScanCallback;
+            passiveScanner = null;
+            passiveScanCallback = null;
+            passiveScanActive = false;
+        }
+        if (scanner != null && callback != null) {
+            try {
+                scanner.stopScan(callback);
+            } catch (RuntimeException ignored) {}
+        }
+        if (syncService) syncForegroundServiceState();
+    }
+
+    @PluginMethod
+    public void stopPassiveScan(PluginCall call) {
+        stopPassiveScanInternal(true);
+        call.resolve(new JSObject().put("scanning", false));
+    }
+
+    @PluginMethod
+    public void getPassiveSightings(PluginCall call) {
+        JSArray sightings = new JSArray();
+        long now = System.currentTimeMillis();
+        for (Sighting sighting : sightingStore.snapshot(now)) {
+            sightings.put(new JSObject()
+                .put("aliasB64", Base64.encodeToString(sighting.aliasBytes, Base64.NO_WRAP))
+                .put("rssi", sighting.rssi)
+                .put("seenAtMs", sighting.seenAtMs));
+        }
+        JSObject out = new JSObject();
+        synchronized (hostingLock) {
+            out.put("scanning", passiveScanActive);
+        }
+        out.put("sightings", sightings);
+        call.resolve(out);
     }
 
     @PluginMethod
@@ -607,6 +944,10 @@ public class SvrntyBlePlugin extends Plugin {
         out.put("advertisingSupported", advertisingSupported);
         out.put("hosting", hostingNow);
         out.put("serviceRunning", SvrntyBleForegroundService.isRunning());
+        out.put("pendingInboxCount", inboxQueue.size());
+        synchronized (hostingLock) {
+            out.put("passiveScanning", passiveScanActive);
+        }
         call.resolve(out);
     }
 
@@ -615,8 +956,11 @@ public class SvrntyBlePlugin extends Plugin {
         JSObject out = new JSObject();
         synchronized (hostingLock) {
             int scheduledRemaining = 0;
-            for (ScheduledFuture<?> future : rotationFutures) {
-                if (!future.isDone() && !future.isCancelled()) scheduledRemaining += 1;
+            long now = System.currentTimeMillis();
+            if (hostActive) {
+                for (AliasRotation rotation : activeAliasSchedule) {
+                    if (rotation.startAtMs > now) scheduledRemaining += 1;
+                }
             }
             out.put("hosting", hostActive);
             out.put("advertising", advertising);
@@ -631,27 +975,72 @@ public class SvrntyBlePlugin extends Plugin {
             if (lastNotificationStopAtMs > 0) out.put("lastNotificationStopAtMs", lastNotificationStopAtMs);
             out.put("rotationCount", rotationCount);
             out.put("scheduledRemaining", scheduledRemaining);
+            out.put("pendingInboxCount", inboxQueue.size());
+            out.put("passiveScanning", passiveScanActive);
         }
         call.resolve(out);
+    }
+
+    private void updateInboxNotification() {
+        if (!SvrntyBleForegroundService.isRunning()) return;
+        Intent intent = new Intent(getContext(), SvrntyBleForegroundService.class);
+        intent.setAction(SvrntyBleForegroundService.ACTION_UPDATE_INBOX_COUNT);
+        intent.putExtra(SvrntyBleForegroundService.EXTRA_INBOX_COUNT, inboxQueue.size());
+        try {
+            getContext().startService(intent);
+        } catch (RuntimeException ignored) {}
+    }
+
+    private JSObject envelopeJson(ReceivedEnvelope envelope) {
+        return new JSObject()
+            .put("payloadB64", Base64.encodeToString(envelope.payload, Base64.NO_WRAP))
+            .put("fromDevice", envelope.fromDevice)
+            .put("receivedAtMs", envelope.receivedAtMs);
     }
 
     @PluginMethod
     public void drainInbox(PluginCall call) {
-        // JS polls pending deposits when it wants them — keeps the plugin
-        // push-free for payloads (events carry only a size hint).
+        // Backward-compatible single-envelope drain used by the original TS bridge.
+        ReceivedEnvelope envelope = inboxQueue.poll();
         JSObject out = new JSObject();
-        out.put("pending", pendingPayload != null);
-        if (pendingPayload != null) {
-            out.put("payloadB64", Base64.encodeToString(pendingPayload, Base64.NO_WRAP));
-            out.put("fromDevice", pendingFrom);
-            pendingPayload = null;
-            pendingFrom = null;
+        out.put("pending", envelope != null);
+        if (envelope != null) {
+            out.put("payloadB64", Base64.encodeToString(envelope.payload, Base64.NO_WRAP));
+            out.put("fromDevice", envelope.fromDevice);
+            out.put("receivedAtMs", envelope.receivedAtMs);
         }
         call.resolve(out);
+        updateInboxNotification();
     }
 
-    private byte[] pendingPayload;
-    private String pendingFrom;
+    @PluginMethod
+    public void takePendingEnvelope(PluginCall call) {
+        ReceivedEnvelope envelope = inboxQueue.poll();
+        JSObject out = new JSObject();
+        if (envelope == null) {
+            out.put("payloadB64", org.json.JSONObject.NULL);
+            out.put("remaining", 0);
+        } else {
+            out.put("payloadB64", Base64.encodeToString(envelope.payload, Base64.NO_WRAP));
+            out.put("fromDevice", envelope.fromDevice);
+            out.put("receivedAtMs", envelope.receivedAtMs);
+            out.put("remaining", inboxQueue.size());
+        }
+        call.resolve(out);
+        updateInboxNotification();
+    }
+
+    @PluginMethod
+    public void drainPendingEnvelopes(PluginCall call) {
+        ArrayList<ReceivedEnvelope> drained = inboxQueue.drain();
+        JSArray envelopes = new JSArray();
+        for (ReceivedEnvelope envelope : drained) envelopes.put(envelopeJson(envelope));
+        JSObject out = new JSObject();
+        out.put("envelopes", envelopes);
+        out.put("droppedCount", inboxQueue.droppedCount());
+        call.resolve(out);
+        updateInboxNotification();
+    }
 
     private final BluetoothGattServerCallback serverCallback = new BluetoothGattServerCallback() {
         @Override
@@ -701,7 +1090,25 @@ public class SvrntyBlePlugin extends Plugin {
                 if (offset == 0 && buf.size() == 0 && value.length >= 4) {
                     int total = ((value[0] & 0xff) << 24) | ((value[1] & 0xff) << 16)
                               | ((value[2] & 0xff) << 8) | (value[3] & 0xff);
+                    if (total < 0 || total > InboxQueue.MAX_PAYLOAD_BYTES) {
+                        buf.reset();
+                        inboxExpected.remove(key);
+                        inboxQueue.reject();
+                        if (responseNeeded) {
+                            gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+                        }
+                        return;
+                    }
                     inboxExpected.put(key, total + 4);
+                }
+                if (buf.size() + value.length > InboxQueue.MAX_PAYLOAD_BYTES + 4) {
+                    buf.reset();
+                    inboxExpected.remove(key);
+                    inboxQueue.reject();
+                    if (responseNeeded) {
+                        gattServer.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value);
+                    }
+                    return;
                 }
                 buf.write(value, 0, value.length);
                 if (responseNeeded) {
@@ -710,12 +1117,13 @@ public class SvrntyBlePlugin extends Plugin {
                 Integer expected = inboxExpected.get(key);
                 if (expected != null && buf.size() >= expected) {
                     byte[] full = buf.toByteArray();
-                    pendingPayload = java.util.Arrays.copyOfRange(full, 4, full.length);
-                    pendingFrom = key;
+                    byte[] payload = java.util.Arrays.copyOfRange(full, 4, full.length);
                     buf.reset();
                     inboxExpected.remove(key);
+                    inboxQueue.enqueue(payload, key, System.currentTimeMillis());
                     notifyListeners("envelopeReceived",
-                        new JSObject().put("bytes", pendingPayload.length).put("fromDevice", key));
+                        new JSObject().put("bytes", payload.length).put("fromDevice", key));
+                    updateInboxNotification();
                 }
             } catch (SecurityException e) {
                 Log.w(TAG, "write response denied: " + e.getMessage());

@@ -24,6 +24,8 @@ export type BleAdapterState = {
   advertisingSupported: boolean;
   hosting: boolean;
   serviceRunning: boolean;
+  pendingInboxCount?: number;
+  passiveScanning?: boolean;
 };
 
 export type BleHostingStatus = {
@@ -36,6 +38,20 @@ export type BleHostingStatus = {
   lastNotificationStopAtMs?: number;
   rotationCount: number;
   scheduledRemaining: number;
+  pendingInboxCount?: number;
+  passiveScanning?: boolean;
+};
+
+export type BleReceivedEnvelope = {
+  payload: Uint8Array;
+  fromDevice: string;
+  receivedAtMs: number;
+};
+
+export type BlePassiveSighting = {
+  alias: Uint8Array;
+  rssi: number;
+  seenAtMs: number;
 };
 
 interface SvrntyBlePlugin {
@@ -43,9 +59,15 @@ interface SvrntyBlePlugin {
   startHostingChunks(opts: { payloadsB64: string[]; aliasB64?: string; aliasSchedule?: BleAliasScheduleEntry[]; windowDurationMs: number }): Promise<{ hosting: boolean; bytes: number }>;
   stopHosting(): Promise<void>;
   getHostingStatus(): Promise<BleHostingStatus>;
-  drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string }>;
+  drainInbox(): Promise<{ pending: boolean; payloadB64?: string; fromDevice?: string; receivedAtMs?: number }>;
+  takePendingEnvelope(): Promise<{ payloadB64: string | null; fromDevice?: string; receivedAtMs?: number; remaining: number }>;
+  drainPendingEnvelopes(): Promise<{ envelopes: Array<{ payloadB64: string; fromDevice: string; receivedAtMs: number }>; droppedCount: number }>;
+  startPassiveScan(): Promise<{ scanning: boolean }>;
+  stopPassiveScan(): Promise<{ scanning: boolean }>;
+  getPassiveSightings(): Promise<{ scanning: boolean; sightings: Array<{ aliasB64: string; rssi: number; seenAtMs: number }> }>;
   getAdapterState(): Promise<BleAdapterState>;
   addListener(eventName: 'stopFromNotification', listenerFunc: (event: { atMs: number }) => void): Promise<PluginListenerHandle>;
+  addListener(eventName: 'peerSighted', listenerFunc: (event: { aliasB64: string; rssi: number; seenAtMs: number }) => void): Promise<PluginListenerHandle>;
 }
 
 const native = registerPlugin<SvrntyBlePlugin>('SvrntyBle');
@@ -64,13 +86,20 @@ export const BLE_ADAPTER_UNAVAILABLE: BleAdapterState = {
   advertisingSupported: false,
   hosting: false,
   serviceRunning: false,
+  pendingInboxCount: 0,
+  passiveScanning: false,
 };
 
 export async function getBleAdapterState(): Promise<BleAdapterState> {
   if (!bleAvailable()) return { ...BLE_ADAPTER_UNAVAILABLE };
   try {
     const state = await native.getAdapterState();
-    return { ...BLE_ADAPTER_UNAVAILABLE, ...state };
+    return {
+      ...BLE_ADAPTER_UNAVAILABLE,
+      ...state,
+      pendingInboxCount: state.pendingInboxCount ?? 0,
+      passiveScanning: state.passiveScanning ?? false,
+    };
   } catch {
     return { ...BLE_ADAPTER_UNAVAILABLE };
   }
@@ -124,7 +153,12 @@ export async function hostBlobs(
 }
 
 export async function getHostingStatus(): Promise<BleHostingStatus> {
-  return native.getHostingStatus();
+  const status = await native.getHostingStatus();
+  return {
+    ...status,
+    pendingInboxCount: status.pendingInboxCount ?? 0,
+    passiveScanning: status.passiveScanning ?? false,
+  };
 }
 
 /** Subscribe to the foreground-service notification Stop action. */
@@ -139,6 +173,80 @@ export async function drainInbox(): Promise<{ payload: Uint8Array; fromDevice: s
   const r = await native.drainInbox();
   if (!r.pending || !r.payloadB64) return null;
   return { payload: b64ToBytes(r.payloadB64), fromDevice: r.fromDevice ?? '' };
+}
+
+/** Peripheral: dequeue one deposited envelope with queue metadata. */
+export async function takePendingEnvelope(): Promise<{ envelope: BleReceivedEnvelope | null; remaining: number }> {
+  if (!bleAvailable()) return { envelope: null, remaining: 0 };
+  try {
+    const r = await native.takePendingEnvelope();
+    if (!r.payloadB64) return { envelope: null, remaining: r.remaining ?? 0 };
+    return {
+      envelope: {
+        payload: b64ToBytes(r.payloadB64),
+        fromDevice: r.fromDevice ?? '',
+        receivedAtMs: r.receivedAtMs ?? 0,
+      },
+      remaining: r.remaining ?? 0,
+    };
+  } catch {
+    return { envelope: null, remaining: 0 };
+  }
+}
+
+/** Peripheral: drain all queued deposits and report native drops. */
+export async function drainPendingEnvelopes(): Promise<{ envelopes: BleReceivedEnvelope[]; droppedCount: number }> {
+  if (!bleAvailable()) return { envelopes: [], droppedCount: 0 };
+  try {
+    const r = await native.drainPendingEnvelopes();
+    return {
+      envelopes: (r.envelopes ?? []).map((envelope) => ({
+        payload: b64ToBytes(envelope.payloadB64),
+        fromDevice: envelope.fromDevice ?? '',
+        receivedAtMs: envelope.receivedAtMs ?? 0,
+      })),
+      droppedCount: r.droppedCount ?? 0,
+    };
+  } catch {
+    return { envelopes: [], droppedCount: 0 };
+  }
+}
+
+/** Start the foreground-service-backed low-power passive scan. */
+export async function startPassiveScan(): Promise<boolean> {
+  if (!bleAvailable()) return false;
+  try {
+    return (await native.startPassiveScan()).scanning === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function stopPassiveScan(): Promise<boolean> {
+  if (!bleAvailable()) return false;
+  try {
+    await native.stopPassiveScan();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function getPassiveSightings(): Promise<{ scanning: boolean; sightings: BlePassiveSighting[] }> {
+  if (!bleAvailable()) return { scanning: false, sightings: [] };
+  try {
+    const r = await native.getPassiveSightings();
+    return {
+      scanning: r.scanning === true,
+      sightings: (r.sightings ?? []).map((sighting) => ({
+        alias: b64ToBytes(sighting.aliasB64),
+        rssi: sighting.rssi ?? 0,
+        seenAtMs: sighting.seenAtMs ?? 0,
+      })),
+    };
+  } catch {
+    return { scanning: false, sightings: [] };
+  }
 }
 
 export interface BlePeer {

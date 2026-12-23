@@ -12,6 +12,11 @@ const nativeBle = vi.hoisted(() => ({
   stopHosting: vi.fn(async () => {}),
   getHostingStatus: vi.fn(),
   drainInbox: vi.fn(),
+  takePendingEnvelope: vi.fn(),
+  drainPendingEnvelopes: vi.fn(),
+  startPassiveScan: vi.fn(),
+  stopPassiveScan: vi.fn(),
+  getPassiveSightings: vi.fn(),
   getAdapterState: vi.fn(),
   addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
 }));
@@ -106,6 +111,8 @@ describe('BLE adapter auto-detection', () => {
       advertisingSupported: false,
       hosting: false,
       serviceRunning: false,
+      pendingInboxCount: 0,
+      passiveScanning: false,
     });
   });
 
@@ -118,6 +125,93 @@ describe('BLE adapter auto-detection', () => {
       advertisingSupported: false,
       hosting: false,
       serviceRunning: false,
+      pendingInboxCount: 0,
+      passiveScanning: false,
     });
+  });
+});
+
+describe('BLE background inbox bridge', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('takePendingEnvelope decodes one envelope and remaining count', async () => {
+    nativeBle.takePendingEnvelope.mockResolvedValueOnce({
+      payloadB64: 'AQID',
+      fromDevice: 'peer-device',
+      receivedAtMs: 1234,
+      remaining: 2,
+    });
+    const { takePendingEnvelope } = await import('./ble');
+    const result = await takePendingEnvelope();
+    expect(result.remaining).toBe(2);
+    expect(result.envelope?.fromDevice).toBe('peer-device');
+    expect(result.envelope?.receivedAtMs).toBe(1234);
+    expect(Array.from(result.envelope?.payload ?? [])).toEqual([1, 2, 3]);
+  });
+
+  it('takePendingEnvelope handles an empty queue and native failure safely', async () => {
+    nativeBle.takePendingEnvelope.mockResolvedValueOnce({ payloadB64: null, remaining: 0 });
+    const { takePendingEnvelope } = await import('./ble');
+    await expect(takePendingEnvelope()).resolves.toEqual({ envelope: null, remaining: 0 });
+    nativeBle.takePendingEnvelope.mockRejectedValueOnce(new Error('native down'));
+    await expect(takePendingEnvelope()).resolves.toEqual({ envelope: null, remaining: 0 });
+  });
+
+  it('drainPendingEnvelopes decodes all envelopes and preserves droppedCount', async () => {
+    nativeBle.drainPendingEnvelopes.mockResolvedValueOnce({
+      envelopes: [
+        { payloadB64: 'AQ==', fromDevice: 'a', receivedAtMs: 10 },
+        { payloadB64: 'AgM=', fromDevice: 'b', receivedAtMs: 20 },
+      ],
+      droppedCount: 3,
+    });
+    const { drainPendingEnvelopes } = await import('./ble');
+    const result = await drainPendingEnvelopes();
+    expect(result.droppedCount).toBe(3);
+    expect(result.envelopes).toHaveLength(2);
+    expect(Array.from(result.envelopes[0].payload)).toEqual([1]);
+    expect(Array.from(result.envelopes[1].payload)).toEqual([2, 3]);
+  });
+});
+
+describe('BLE passive scan bridge', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('starts and stops passive scanning through the native plugin', async () => {
+    nativeBle.startPassiveScan.mockResolvedValueOnce({ scanning: true });
+    nativeBle.stopPassiveScan.mockResolvedValueOnce({ scanning: false });
+    const { startPassiveScan, stopPassiveScan } = await import('./ble');
+    await expect(startPassiveScan()).resolves.toBe(true);
+    await expect(stopPassiveScan()).resolves.toBe(true);
+    expect(nativeBle.startPassiveScan).toHaveBeenCalledTimes(1);
+    expect(nativeBle.stopPassiveScan).toHaveBeenCalledTimes(1);
+  });
+
+  it('decodes sightings without exposing device identifiers', async () => {
+    nativeBle.getPassiveSightings.mockResolvedValueOnce({
+      scanning: true,
+      sightings: [{ aliasB64: 'AAECAwQFBgc=', rssi: -61, seenAtMs: 4444 }],
+    });
+    const { getPassiveSightings } = await import('./ble');
+    const result = await getPassiveSightings();
+    expect(result.scanning).toBe(true);
+    expect(result.sightings).toHaveLength(1);
+    expect(Array.from(result.sightings[0].alias)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(result.sightings[0].rssi).toBe(-61);
+    expect(result.sightings[0]).not.toHaveProperty('deviceId');
+  });
+
+  it('passive scan helpers fail closed when native calls reject', async () => {
+    nativeBle.startPassiveScan.mockRejectedValueOnce(new Error('denied'));
+    nativeBle.stopPassiveScan.mockRejectedValueOnce(new Error('denied'));
+    nativeBle.getPassiveSightings.mockRejectedValueOnce(new Error('denied'));
+    const { startPassiveScan, stopPassiveScan, getPassiveSightings } = await import('./ble');
+    await expect(startPassiveScan()).resolves.toBe(false);
+    await expect(stopPassiveScan()).resolves.toBe(false);
+    await expect(getPassiveSightings()).resolves.toEqual({ scanning: false, sightings: [] });
   });
 });
