@@ -316,8 +316,8 @@ test('J8 the contacts cannot be read at Accept: nothing written or sent, the lin
   await defaults(page).click();
   await expect(failed(page)).toBeVisible();
   await expect(defaults(page)).toBeVisible(); // every Accept reads again, and redraws on any difference
+  await breakIt(page, { contactReads: false }); // before the check: the check reads the contacts too
   await nothingHappened(page, sent);
-  await breakIt(page, { contactReads: false });
   await defaults(page).click();
   await expect(doneLine(page)).toBeVisible();
   expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(true);

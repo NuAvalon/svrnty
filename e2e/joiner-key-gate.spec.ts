@@ -18,14 +18,14 @@ import { joinStopLine, JOIN_RETRY_LABEL } from '../src/components/joiner-key-gat
  * T3 CONTROL with the key, and with the read wrapper installed but never triggered: the join goes through (the contact is written, the reply to the giver is deposited). This is what
  *    makes the "nothing written, nothing sent" lines of the other tests mean something, and what shows the wrapper does not change what it watches.
  * T4 the key row is gone AT THE WRITE (the early read passes, the write-time read finds nothing): the "no key" line, nothing written, nothing sent.
- * T5 the write-time read fails (the row cannot be read): the "read failed" line with its one button; with the row still bad the button returns to the sheet and the next Accept runs BOTH
- *    checks again and stops the same way, writing nothing; with the row back the same Accept joins.
+ * T5 the write-time read fails (the row cannot be read): the "read failed" line with its one button; the button draws the sheet again, which runs the early
+ *    check again; with the row bad again the next Accept's write-time check stops the same way, writing nothing; with the row back the same Accept joins.
  * T6 on a locked device (the link opened as a page) the key row goes while the passphrase prompt waits: the "no key" line replaces the prompt before the typed text is used.
  * HONEST LIMIT: the rows are planted, and in T4 and T5 the failure is injected into the browser's read of the keys store for one read. That a real failure can happen between the two
  * reads is not shown here, only that the screen behaves right if one does. The injection goes into the first read made by the write-time gate itself (found from the call stack), not into
  * "the nth read of the row", so reads made by other code at the same moment cannot take it; T4 and T5 also check that it happened. The reads of the keys store made for this owner after
  * the Accept tap, labelled by the code that made them, as logged by a run of T3:
- *   LOGGED-READS: early-gate, write-gate, join-other (T3 pins exactly these three, in this order: the two checks, then the key read for the reply). The log can also hold reads labelled 'other', made
+ *   LOGGED-READS: write-gate, join-other (T3 pins exactly these two, in this order: the write-time check, then the key read for the reply; the early check ran when the sheet was drawn, before the tap). The log can also hold reads labelled 'other', made
  *   by background work: in the measured run the first read after arm() was the note poll's (live-book-poll). Counting reads by number put that read in front of the checks, which is why the
  *   injection no longer counts.
  */
@@ -272,7 +272,7 @@ test('T4 the key row is gone AT THE WRITE: the "no key" line, nothing written, n
   expect(writes, 'nothing but reads left the page').toEqual([]);
 });
 
-test('T5 the write-time read fails: "read failed" with its one button; still bad, the next Accept runs both checks again and stops the same way; the row back, the same Accept joins', async ({ page }) => {
+test('T5 the write-time read fails: "read failed" with its one button; the retry runs the early check again; bad again, the next Accept stops the same way; the row back, the same Accept joins', async ({ page }) => {
   test.setTimeout(300_000);
   const { owner, link } = await setup(page);
   await openJoiner(page, link);
@@ -291,6 +291,8 @@ test('T5 the write-time read fails: "read failed" with its one button; still bad
   await page.getByTestId('join-key-retry').click();
   await expect(page.getByTestId('join-key-stop'), 'the read before the prompt passes: back to the flow').toHaveCount(0, { timeout: 30_000 });
   await expect(page.getByTestId('join-sheet-defaults')).toBeVisible();
+  // The early check runs when the sheet is drawn, so the retry (which draws it again) is where it reads the key row again; the next Accept runs the write-time check.
+  expect((await readState(page)).log, 'the retry ran the early check again before the sheet came back').toContain('early-gate');
   expect(await snapshot(page), 'the retry wrote nothing').toBe(before);
   expect(writes, 'the retry sent nothing').toEqual([]);
 
@@ -304,7 +306,7 @@ test('T5 the write-time read fails: "read failed" with its one button; still bad
   await expect(page.getByTestId('join-key-stop'), 'the write-time check ran again and stopped the same way').toHaveText(joinStopLine('read-failed'), { timeout: 30_000 });
   const again = await readState(page);
   expect(again.injected, 'the failure was injected into the write-time gate\'s own read, the second time').toBe(1);
-  expect(again.log, 'both checks read the key row again after the retry').toEqual(expect.arrayContaining(['early-gate', 'write-gate']));
+  expect(again.log, 'the write-time check read the key row again at the next Accept').toContain('write-gate');
   expect(await snapshot(page), 'still nothing written').toBe(before);
   expect(writes, 'still nothing sent').toEqual([]);
 
