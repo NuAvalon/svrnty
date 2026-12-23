@@ -33,7 +33,7 @@ const text = (f: string): string => readFileSync(join(REPO, f), 'utf8');
  *  class, exported or not)? A method counts only with its body (`name(...) {` or `name(...): T {`), so a bare call doesn't. */
 function definesHere(src: string, name: string): boolean {
   return new RegExp(`\\b(?:async\\s+)?function\\s+${name}\\b|\\b(?:const|let)\\s+${name}\\b`).test(src)
-    || new RegExp(`^\\s*(?:async\\s+)?${name}\\s*\\([^)]*\\)\\s*(?::[^{;]*)?\\{`, 'm').test(src);
+    || new RegExp(`^\\s*(?:async\\s+)?${name}\\s*\\([^)]*\\)[ \\t]*(?::[^{;]*)?\\{`, 'm').test(src);
 }
 
 test('P1 no non-test file imports a _...ForTests helper', () => {
@@ -64,4 +64,9 @@ test('P4 a method with its body counts as a definition; a bare call or a type me
   assert.ok(definesHere('class C {\n  _bForTests(x: number): number {\n    return x;\n  }\n}', '_bForTests'));
   assert.ok(!definesHere('function run() {\n  _cForTests(1);\n}', '_cForTests'), 'a bare call is not a definition');
   assert.ok(!definesHere('interface P {\n  _dForTests: (peer: string) => Promise<void>;\n}', '_dForTests'), 'a type member is not');
+  // ")" and "{" (or ":") on ONE line: a call with no semicolon and a block on the next line is a call (ASI), not a
+  // definition; a multi-line parameter list still counts.
+  assert.ok(!definesHere('function run() {\n  _eForTests(peer)\n  {\n    return 1;\n  }\n}', '_eForTests'),
+    'a call without its semicolon, its block on the next line, is not a definition');
+  assert.ok(definesHere('class C {\n  _fForTests(\n    a: string,\n    b: number,\n  ): void {\n  }\n}', '_fForTests'));
 });
