@@ -30,6 +30,14 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   /** Same place, when the screen was about somebody who already was a contact and they are gone by the tap. Nothing was saved, so never the line about a saved choice. It names no one who removed them. */
   CONTACT_REMOVED: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Add to my Gate.',
   CONTACT_REMOVED_ADMIT: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Admit as Known.',
+  /** In place of OFF_STATE (the hand-add dialog and the Gate's Admit sheet) when the person would start pending: the owner has no default saved and has not tapped. Never "Private:". */
+  PENDING_START: "You haven't chosen yet, so {name} can't show or introduce you until you do.",
+  /** Above the switch in the hand-add dialog. */
+  HAND_ADD_LINE: 'Before you add them: you can keep {name} private.',
+  /** Under the switch in the hand-add dialog, when the default read at the add was not the one the switch showed: nobody was added, and the switch now shows the new one. */
+  HAND_ADD_DEFAULT_CHANGED: 'Meanwhile, your setting for new contacts changed. Check the switch above, then tap Add as Known.',
+  /** Under the switch in the hand-add dialog, when the default can't be read: the switch and Add are disabled, and the switch never reads on. */
+  HAND_ADD_DEFAULT_UNREADABLE: "Your setting for new contacts can't be read, so nobody can be added right now. Close this and try again.",
 });
 
 /** Stands in for a name that would show nothing. A subject in most of the sentences above, so not "them". Never in quotes: it is our word, not theirs. */

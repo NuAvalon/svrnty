@@ -76,3 +76,11 @@ test('W9 the characters that show nothing are the ones a received name may not c
   assert.equal(ours, list('../../lib/trust/contact-update.ts'));
   assert.equal(isBlankName('\u200d'), false);
 });
+
+test('T5 the hand-add dialog and the pending start: byte for byte', () => {
+  assert.equal(C.PENDING_START, "You haven't chosen yet, so {name} can't show or introduce you until you do.");
+  assert.equal(C.HAND_ADD_LINE, 'Before you add them: you can keep {name} private.');
+  assert.equal(C.HAND_ADD_DEFAULT_CHANGED, 'Meanwhile, your setting for new contacts changed. Check the switch above, then tap Add as Known.');
+  assert.equal(C.HAND_ADD_DEFAULT_UNREADABLE, "Your setting for new contacts can't be read, so nobody can be added right now. Close this and try again.");
+  assert.ok(!C.PENDING_START.includes('Private:'), 'a pending start never says "Private:"');
+});

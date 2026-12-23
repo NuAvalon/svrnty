@@ -367,6 +367,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     };
     // After the unlock, because a locked book can't say whether this person already is a contact. Before everything else, because nobody is added with a choice that
     // wasn't saved. If what is stored can't be read, this stops: guessing could turn "private" back on.
+    let saving = false; // whether the step's last write was a save (false: nothing to save, so it asked the key check alone)
     const end = await settleVisibility(vis, {
       read: () => visibilityStart(ownerFp, peer),
       still: async () => {
@@ -375,6 +376,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         return sameOwner;
       },
       write: async ({ on, save, expected }) => {
+        saving = save;
         if (save) await recordPendingVisibility(peer, on, expected);
         // An untouched tap saves nothing, and that save's commit is what compares the device key epoch. So it asks the same question on its own: keys another tab replaced
         // since this unlock end here as a stale tab (it starts again below), before anything is written or sent on either road.
@@ -391,6 +393,13 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         return;
       }
       if (isStaleTab(end.error)) return startAgain();
+      // A step that saved nothing failed on its key check: that is the Add stopping, not the switch's save. The Add's own line, and the switch says nothing.
+      if (end.step === 'unsaved' && !saving) {
+        setError(joinerFailureMessage(end.error, 'addToGate'));
+        setVisSaveError(false);
+        setAdding(false);
+        return;
+      }
       // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays, and the next tap tries to save it again.
       if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
       const own = visibilityStopMessage(end.error);

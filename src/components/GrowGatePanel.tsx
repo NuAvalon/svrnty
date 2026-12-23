@@ -24,6 +24,7 @@ import {
   settleVisibility,
   shownFrom,
   standingLine,
+  isPendingStart,
   visibilityStart,
   VISIBILITY_UNKNOWN,
   type ShownVisibility,
@@ -326,6 +327,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           checked={vis.known && vis.on}
           disabled={!canMove(vis) || busy !== 'no'}
           gateLine
+          pending={isPendingStart(vis)}
           saveError={visSaveError}
           onToggle={(next) => {
             setVis((v) => ({ ...v, on: next, touched: true }));

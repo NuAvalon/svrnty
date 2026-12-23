@@ -9,6 +9,7 @@
 //   H7  the owner's own restore (addContactFromProvenRestore) leaves the entry alone
 //   H8  a person who is here already is not touched: no write, the entry stays
 //   H9  ADMIT AFTER PRUNE: the screen carried 'off'; a later write for somebody else dropped that entry at 30 days; the Admit is refused (choice-changed) and nothing is written
+//   H12 somebody with NO entry is added by hand: the saved-choices row is left byte for byte as it was (the forget writes only when it removes something)
 //   H11 (source) addContactWithin (the one road that skips the forget, because its caller cleans up its own rows) has exactly ONE non-test caller, and that caller calls admitCleanupRows
 //   H10 (source) the forget runs inside addContactChecked's commit attempt (read, pinned, written in the same sealedCommit), not as a step after it
 // Run: node --import tsx --test src/lib/contacts/add-forgets-gate-entry-store.test.ts
@@ -153,6 +154,15 @@ test('H9 ADMIT AFTER PRUNE: the screen carried "off"; a later write for somebody
   await assert.rejects(() => admitWithVisibility(arrivalOf(bob), true, { name: 'Arrival', tags: [], notes: '' }, carried, { answered: true }), VisibilityChoiceChanged);
   assert.equal(await getContactByFingerprint(A(), bob.fingerprint), null, 'nobody was added');
   assert.ok((await loadGateArrivals(A())).some((a) => a.fingerprint === bob.fingerprint), 'the arrival is still waiting: the screen draws again with the default');
+});
+
+test('H12 an add of somebody with NO entry leaves the saved-choices row byte for byte unchanged: no re-seal, no write, so another tab pinning that row has nothing to retry', async () => {
+  await setDefault('on'); await saveNo(carol);
+  const before = JSON.stringify(await rawGet('settings', pendingVisibilitySettingKey(A())));
+  assert.ok(before.length > 20, 'PRECONDITION: a saved-choices row is there (it holds carol)');
+  await byHand(bob);
+  assert.equal(await choiceOf(bob), 'shown', 'CONTROL: the add went through');
+  assert.equal(JSON.stringify(await rawGet('settings', pendingVisibilitySettingKey(A()))), before);
 });
 
 test('H10 (source) the forget is read, pinned and written INSIDE the commit attempt of addContactChecked, and the start rule no longer reads the saved choices', () => {
