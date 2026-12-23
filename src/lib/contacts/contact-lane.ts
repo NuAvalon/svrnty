@@ -9,6 +9,7 @@
  */
 
 import { isSvrnNetworkContact } from '@/lib/contacts/is-svrn-contact';
+import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY } from '@/lib/contacts/contact-visibility';
 
 export type ContactLane = 'classical' | 'svrnty';
 
@@ -94,7 +95,16 @@ export function applyShareSettingsChange(
 ): ContactShareSettings {
   const out = defaultShareSettings(held);
   for (const k of SHARE_SETTING_KEYS) if (next[k] !== seen[k]) out[k] = next[k];
-  return trusted ? out : { ...out, open_visibility: false };
+  const settings = trusted ? out : { ...out, open_visibility: false };
+  // The owner's ANSWER about showing this person (know_choice) is not one of these settings and the screen cannot set it: it is carried from the record held NOW, exactly as
+  // stored, or left absent. Rebuilding from the five keys alone would erase it, and a person the owner chose to show would read as never asked.
+  // The road they came by (know_origin) is carried the same way, for the same reason.
+  const carried: Record<string, unknown> = {};
+  for (const k of [KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY]) {
+    const v = held && Object.prototype.hasOwnProperty.call(held, k) ? (held as Record<string, unknown>)[k] : undefined;
+    if (v !== undefined) carried[k] = v;
+  }
+  return Object.keys(carried).length === 0 ? settings : ({ ...settings, ...carried } as unknown as ContactShareSettings);
 }
 
 export function readShareSettings(c: {

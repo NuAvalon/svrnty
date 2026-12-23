@@ -701,6 +701,29 @@ test('i. contacts the device already holds are kept, never copied; a block in th
   await ctx.close();
 });
 
+test('i2. somebody shown on this device whom the backup did not show is made private, never copied, and the note says so', async ({ browser }, testInfo) => {
+  const { ctx, page } = await newPage(browser);
+  await rh(page, 'seed', fp, backup.keys, UNLOCK_PW);
+  // the device already holds "Blocked Keyless", unblocked and SHOWN; the backup's twin is PRIVATE there (a backup with no answer for them would leave them shown)
+  await rh(page, 'addContacts', fp, UNLOCK_PW, [
+    { name: 'Blocked Keyless', email: 'blocked@example.test', public_key: '', fingerprint: '', trust_level: 'known', metadata: { share_settings: { per_contact_private: false, know_choice: 'shown' } } },
+  ]);
+  await page.reload(); await page.addScriptTag({ content: HARNESS });
+  const b = noVault();
+  b.contacts = (b.contacts as any[]).map((c) => (c.name !== 'Blocked Keyless' ? c
+    : { ...c, metadata: { ...(c.metadata || {}), share_settings: { ...(c.metadata?.share_settings || {}), know_choice: 'private', per_contact_private: true } } }));
+  const file = writeFull(testInfo, 'full-i2.json', b, UNLOCK_PW);
+  expect(await restoreWith(page, file, UNLOCK_PW)).toBe('restored');
+  const note = page.getByTestId('plaintext-import-note');
+  await expect(note).toContainText('1 contact was already on this device and was kept as it is, apart from the changes below.');
+  await expect(note).toContainText('1 contact blocked in your backup is now blocked on this device too.');
+  await expect(note).toContainText("1 contact shown on this device wasn't shown in your backup, so they're private now.");
+  await page.reload(); await page.addScriptTag({ content: HARNESS });
+  const snap = clean(await rh(page, 'snapshot', fp, UNLOCK_PW));
+  expect(snap.contacts.filter((c: any) => c.name === 'Blocked Keyless'), 'matched, not copied').toHaveLength(1);
+  await ctx.close();
+});
+
 test('f. a restore that stops after ANY write, run again with the same file, ends where a clean restore ends', async ({ browser }, testInfo) => {
   const file = writeFull(testInfo, 'full-f.json', noVault(), FILE_PW);
   // the clean run: how many writes there are, and the state to match

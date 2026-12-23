@@ -42,7 +42,12 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
   assert.match(src, /const KEYLESS_MATCH_FIELDS = \['name', 'email', 'metadata'\] as const;/, 'the matched fields are named, not fuzzy');
   // both block fields, on a matched row and on an entry the add gave back (blockHere, one updateContactIf), and on a new row
   assert.match(s, /const blockHere = async \(id: string\) => \{\s*const tightened = await updateContactIf\(id, /);
-  assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 1, 'the only update in the import is the one that blocks');
+  assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 2, 'the only updates in the import are the one that blocks and the one that hides');
+  // the answer about showing somebody only TIGHTENS: a row shown here is written private through applyVisibility, never given the file's value, never loosened
+  assert.match(s, /const hideHere = async \(id: string\) => \{\s*const hidden = await updateContactIf\(id, \(ex\) => \(readVisibility\(ex\.metadata\) === 'visible' \? \{ metadata: applyVisibility\(ex\.metadata, false\)/);
+  assert.match(s, /if \(hidden\.applied && hereBefore\.has\(id\)\) hiddenAgainHere\+\+;/, 'only somebody who was here before is counted as made private');
+  assert.match(s, /const fileMeta = \(contact as \{ metadata\?: unknown \}\)\.metadata;[^\n]*\n\s*if \(backupHides\(fileMeta\)\) await hideHere\(match\.id\);/, 'the hide reads the file\'s own row, not the sanitized one');
+  assert.doesNotMatch(s, /applyVisibility\([^)]*, true\)/, 'a backup never shows anybody');
   assert.match(s, /if \(match\) \{\s*if \(backupBlocked && [^\n]*\) \{\s*await blockHere\(match\.id\);/);
   assert.match(s, /if \(backupBlocked && admitContact\(stored\)\) await blockHere\(stored\.id\);/);
   assert.match(s, /blocked: true, metadata: \{ \.\.\.\(\(ex\.metadata as object\) \|\| \{\}\), blocked: true \}/);
@@ -69,7 +74,15 @@ test('importPlaintextContacts: only a row addContact REFUSED is skipped; a faile
 test('keyless contact matching ignores the block flag (a row blocked in the backup and the same row unblocked here are one contact, so the restore tightens it instead of adding a copy)', () => {
   assert.match(src, /function withoutBlockFlag\(/);
   assert.match(src, /delete rest\.blocked;/);
-  assert.match(src, /f === 'metadata' \? withoutBlockFlag\(c\[f\]\)/);
+  assert.match(src, /f === 'metadata' \? withoutOwnerState\(c\[f\]\)/);
+  assert.match(src, /function withoutOwnerState\(metadata: unknown\): unknown \{\s*const rest = withoutBlockFlag\(metadata\);/, 'the owner-state drop starts from the block-flag drop');
+});
+
+test('keyless contact matching ignores what the owner holds about the person (the answer, the old mark kept in step with it, who added them, what their frames said about me), at exactly those paths', () => {
+  const s = body('function withoutOwnerState(', 'function keylessSignature(');
+  assert.match(s, /delete m\[SHOWS_ME_KEY\];/);
+  assert.match(s, /delete kept\[KNOW_CHOICE_KEY\];\s*delete kept\[KNOW_ORIGIN_KEY\];\s*delete kept\.per_contact_private;/);
+  assert.equal((s.match(/delete /g) ?? []).length, 5, 'four keys and an emptied share_settings, nothing else');
 });
 
 test('passphraseOpensEveryHeldKeyRecord: the contact rows are in the check, opened under the settings salt, and a failure refuses', () => {

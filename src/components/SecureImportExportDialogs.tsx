@@ -17,7 +17,7 @@ import { RefreshCw, Lock, Download, Upload, Copy, Eye, EyeOff, Key, ShieldCheck 
 import { Textarea } from '@/components/ui/textarea';
 import {
   getAllContacts,
-  addContact,
+  addContactFromFile,
   loadKey,
   loadPQKeys,
 } from '@/lib/identity/client-store';
@@ -516,7 +516,7 @@ export function SecureImportDialog({
       // Import contacts into IndexedDB
       let count = 0;
       for (const contact of contacts) {
-        await addContact(identityFingerprint, {
+        await addContactFromFile(identityFingerprint, {
           fingerprint: contact.fingerprint || contact.peer_fingerprint || '',
           name: contact.name || contact.peer_name || '',
           email: contact.email || contact.peer_email || '',

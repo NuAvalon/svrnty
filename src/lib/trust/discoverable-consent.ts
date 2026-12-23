@@ -142,10 +142,14 @@ export interface DiscoverableConsentContact {
   metadata?: Record<string, unknown> | null;
 }
 
-/** Minimal store the apply needs. The real client-store satisfies this (getContactByFingerprint/updateContact). */
+/** Minimal store the apply needs. The real client-store satisfies this (getContactByFingerprint/updateContactIf). The write is the UPDATER form: `decide` runs on the record as it is
+ *  when the write is made, and returns null to write nothing. */
 export interface DiscoverableConsentStore {
   getContactByFingerprint(fingerprint: string): Promise<DiscoverableConsentContact | null>;
-  updateContact(id: string, updates: { metadata?: Record<string, unknown> }): Promise<void>;
+  updateContactIf(
+    id: string,
+    decide: (existing: { metadata?: Record<string, unknown> | null }) => { metadata?: Record<string, unknown> } | null,
+  ): Promise<{ applied: boolean }>;
 }
 
 export type ApplyConsentResult =
@@ -183,18 +187,18 @@ export async function applyDiscoverableConsent(
   const ok = await verifyDiscoverableConsent(signed, contact.public_key, pqPub);
   if (!ok) return 'rejected-sig'; // fail-closed — NO write
 
-  // Monotonic epoch (supersede): strictly-greater wins; <= is stale/replayed → drop (no write).
-  const md = contact.metadata ?? {};
-  const storedEpoch =
-    typeof md[DISCOVERABLE_EPOCH_KEY] === 'number' ? (md[DISCOVERABLE_EPOCH_KEY] as number) : -1;
-  if (signed.epoch <= storedEpoch) return 'rejected-stale';
-
-  await store.updateContact(contact.id, {
-    metadata: {
-      ...md,
-      [DISCOVERABLE_FLAG_KEY]: signed.discoverable,
-      [DISCOVERABLE_EPOCH_KEY]: signed.epoch,
-    },
+  // Monotonic epoch (supersede): strictly-greater wins; <= is stale/replayed → drop (no write). The epoch is judged AGAIN on the record as it is when the write is made, and the two keys are
+  // added to THAT record's metadata: anything the owner or another consent changed since the read above (the answer about this person, a newer epoch) is never written back over.
+  let stale = false;
+  const { applied } = await store.updateContactIf(contact.id, (fresh) => {
+    const md = fresh.metadata ?? {};
+    const storedEpoch = typeof md[DISCOVERABLE_EPOCH_KEY] === 'number' ? (md[DISCOVERABLE_EPOCH_KEY] as number) : -1;
+    if (signed.epoch <= storedEpoch) {
+      stale = true;
+      return null;
+    }
+    return { metadata: { ...md, [DISCOVERABLE_FLAG_KEY]: signed.discoverable, [DISCOVERABLE_EPOCH_KEY]: signed.epoch } };
   });
+  if (!applied) return stale ? 'rejected-stale' : 'rejected-no-contact';
   return 'applied';
 }

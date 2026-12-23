@@ -10,13 +10,28 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   GATE_COPY,
-  admitGateArrival,
   dismissGateArrival,
   matchGateQuery,
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { loadGateArrivals, type GateArrival } from '@/lib/identity/client-store';
+import { getActiveFingerprint, loadGateArrivals, lockSession, type GateArrival } from '@/lib/identity/client-store';
+import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
+import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
+import {
+  canMove,
+  isStaleTab,
+  settleVisibility,
+  shownFrom,
+  standingLine,
+  visibilityStart,
+  VISIBILITY_UNKNOWN,
+  type ShownVisibility,
+  type VisibilityLine,
+} from '@/lib/contacts/visibility-start';
+import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
+import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
+import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { growGateFailureMessage } from './grow-gate-copy';
 
@@ -53,7 +68,18 @@ const btnStyle = (primary?: boolean): CSSProperties => ({
   fontSize: 13,
 });
 
-export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
+const LINES: Record<VisibilityLine, string> = {
+  UNLOCKED_CHECK: VISIBILITY_SWITCH_COPY.ADMIT_CHECK,
+  CHOICE_CHANGED: VISIBILITY_SWITCH_COPY.CHOICE_CHANGED_ADMIT,
+  CONTACT_REMOVED: VISIBILITY_SWITCH_COPY.CONTACT_REMOVED_ADMIT,
+};
+
+/** Another owner is another Gate: nothing opened or chosen by one is carried over to the next. */
+export function GrowGatePanel(props: Props) {
+  return <OneGate key={props.ownerFp} {...props} />;
+}
+
+function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   const [arrivals, setArrivals] = useState<GateArrival[]>([]);
   const [entering, setEntering] = useState<Set<string>>(() => new Set());
   const seenRef = useRef<Set<string>>(new Set());
@@ -63,8 +89,32 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
   const [name, setName] = useState('');
   const [tags, setTags] = useState('');
   const [notes, setNotes] = useState('');
-  const [busy, setBusy] = useState(false);
+  // Reading can be left with Back. Writing can't: by then somebody is being admitted or dismissed.
+  const [busy, setBusy] = useState<'no' | 'reading' | 'writing'>('no');
   const [error, setError] = useState<string | null>(null);
+  // The visibility switch: absent until its first read has answered. Somebody who already is a contact shows the STORED value; otherwise the saved choice, or ON when
+  // there is none. A failed read shows it OFF and unchangeable.
+  const [vis, setVis] = useState<ShownVisibility>(VISIBILITY_UNKNOWN);
+  const [visAnswered, setVisAnswered] = useState(false);
+  const [visSaveError, setVisSaveError] = useState(false);
+  const [checkSwitch, setCheckSwitch] = useState<VisibilityLine | null>(null);
+  // Raised when a sheet is opened or left, and by a lock. An answer that was asked for under an older number admits nobody and changes nothing on the screen.
+  const turn = useRef(0);
+
+  // A locked book says nothing about anybody: the switch goes back to unavailable, also when its first read was still under way.
+  useEffect(() => {
+    const stop = subscribeSessionLock(() => {
+      turn.current += 1;
+      setVis(VISIBILITY_UNKNOWN);
+      setVisAnswered(true);
+      setCheckSwitch(null);
+      setBusy('no');
+    });
+    return () => {
+      turn.current += 1;
+      stop();
+    };
+  }, []);
 
   const refresh = async () => {
     try {
@@ -97,48 +147,103 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
     [arrivals, query],
   );
 
+  const closeSheet = () => {
+    turn.current += 1;
+    setBusy('no');
+    setFocus(null);
+  };
+
   const openAdmit = (a: GateArrival) => {
+    const mine = (turn.current += 1);
+    setBusy('no');
     setFocus(a);
     setName(a.displayName);
     setTags('');
     setNotes('');
     setError(null);
+    setVisSaveError(false);
+    setCheckSwitch(null);
+    setVis(VISIBILITY_UNKNOWN);
+    setVisAnswered(false);
+    const answered = (shown: ShownVisibility) => {
+      if (turn.current !== mine) return;
+      setVis(shown);
+      setVisAnswered(true);
+    };
+    visibilityStart(ownerFp, a).then((start) => answered(shownFrom(start)), () => answered(VISIBILITY_UNKNOWN));
   };
 
   const onAdmit = async () => {
-    if (!focus || busy) return;
-    setBusy(true);
+    // Not before the switch is on the screen: admitting earlier would save a choice the owner never saw.
+    if (!focus || busy !== 'no' || !visAnswered) return;
+    const mine = turn.current;
+    const person = focus;
     setError(null);
-    try {
-      const fp = focus.fingerprint;
-      await admitGateArrival(ownerFp, focus, {
-        name,
-        tags: parseTagList(tags),
-        notes,
-      });
-      setFocus(null);
-      await refresh();
-      onAdmitted?.(fp);
-      onClose?.();
-    } catch (e: any) {
-      setError(growGateFailureMessage(e, 'admit'));
-    } finally {
-      setBusy(false);
+    setVisSaveError(false);
+    setCheckSwitch(null);
+    // This tab holds a key that no longer fits what is open on this device, so it locks and starts again at the lock screen. Nobody was admitted.
+    const startAgain = () => {
+      lockSession();
+      setBusy('writing'); // after the lock, which frees the sheet: a reload isn't instant, and a second tap must not start another admit
+      window.location.reload();
+    };
+    const end = await settleVisibility(vis, {
+      visibleAtOnce: true,
+      read: () => {
+        if (turn.current === mine) setBusy('reading'); // not after a lock: it has freed the sheet, and nothing would free it again
+        return visibilityStart(ownerFp, person);
+      },
+      still: async () => {
+        const sameOwner = (await getActiveFingerprint()) === ownerFp;
+        if (turn.current !== mine) return false;
+        if (!sameOwner) startAgain(); // another tab opened another identity
+        return sameOwner;
+      },
+      // ONE call: the contact with the sheet's fields AND the switch, the arrival's removal and the saved choice's removal land together or not at all.
+      write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
+        setBusy('writing');
+        return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo });
+      },
+    });
+    if (end.step !== 'done') {
+      if (end.step === 'stopped' || turn.current !== mine) return;
+      if (end.step === 'show') {
+        setVis(shownFrom(end.start));
+        setCheckSwitch(end.line);
+        setBusy('no');
+        return;
+      }
+      if (isStaleTab(end.error)) return startAgain();
+      // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays. Nobody was admitted either way.
+      if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
+      const own = visibilityStopMessage(end.error);
+      setError(own);
+      setVisSaveError(own === null);
+      setBusy('no');
+      return;
     }
+    // They are admitted, so the list and the star follow. The sheet and the overlay close only if this is still the sheet that asked.
+    const stillHere = turn.current === mine;
+    if (stillHere) closeSheet();
+    await refresh();
+    onAdmitted?.(person.fingerprint);
+    if (stillHere) onClose?.();
   };
 
   const onDismiss = async () => {
-    if (!focus || busy) return;
-    setBusy(true);
+    if (!focus || busy !== 'no') return;
+    const mine = turn.current;
+    setBusy('writing');
     try {
       await dismissGateArrival(ownerFp, focus.fingerprint);
-      setFocus(null);
-      await refresh();
-    } catch (e: any) {
+    } catch (e) {
+      if (turn.current !== mine) return;
       setError(growGateFailureMessage(e, 'dismiss'));
-    } finally {
-      setBusy(false);
+      setBusy('no');
+      return;
     }
+    if (turn.current === mine) closeSheet();
+    await refresh();
   };
 
   const shellStyle: CSSProperties =
@@ -160,6 +265,7 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
           borderBottom: `1px solid ${E.border}`,
         };
 
+  const standing = visAnswered ? standingLine(vis) : null;
   const body = focus ? (
     <>
       <p style={{ margin: 0, fontSize: 11, letterSpacing: '0.2em', textTransform: 'uppercase', color: E.accent }}>
@@ -214,20 +320,36 @@ export function GrowGatePanel({ ownerFp, variant = 'grow', onClose, onAdmitted }
 
       {error && <p style={{ color: E.danger, fontSize: 13, marginTop: 12 }}>{error}</p>}
 
+      {visAnswered ? (
+        <VisibilitySwitch
+          name={focus.displayName}
+          checked={vis.known && vis.on}
+          disabled={!canMove(vis) || busy !== 'no'}
+          gateLine
+          saveError={visSaveError}
+          onToggle={(next) => {
+            setVis((v) => ({ ...v, on: next, touched: true }));
+            setVisSaveError(false);
+          }}
+        />
+      ) : null}
+      {standing && <p style={{ margin: '12px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY[standing]}</p>}
+      {checkSwitch && <p role="status" style={{ margin: '12px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{LINES[checkSwitch]}</p>}
+
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16 }}>
         <button
           type="button"
           data-testid="grow-gate-admit-confirm"
-          disabled={busy}
+          disabled={busy !== 'no' || !visAnswered}
           onClick={() => void onAdmit()}
           style={btnStyle(true)}
         >
-          {busy ? '…' : GATE_COPY.admit}
+          {busy !== 'no' ? '…' : GATE_COPY.admit}
         </button>
-        <button type="button" data-testid="grow-gate-dismiss" disabled={busy} onClick={() => void onDismiss()} style={btnStyle()}>
+        <button type="button" data-testid="grow-gate-dismiss" disabled={busy !== 'no'} onClick={() => void onDismiss()} style={btnStyle()}>
           {GATE_COPY.dismiss}
         </button>
-        <button type="button" onClick={() => setFocus(null)} style={{ ...btnStyle(), border: 'none' }}>
+        <button type="button" disabled={busy === 'writing'} onClick={closeSheet} style={{ ...btnStyle(), border: 'none' }}>
           Back
         </button>
       </div>

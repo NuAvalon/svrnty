@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
+import { readKnowChoice } from '@/lib/contacts/contact-visibility';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 
 const PASS = 'planted-row-passphrase';
@@ -94,6 +95,14 @@ test('an old book written while unlocked: the first other write keeps everybody'
   assert.deepEqual((await store.getAllContacts(O)).map((c) => c.name).sort(), ['Alice', 'Bob', 'Mia']); assert.ok((await raw()).every((r) => r.enc_version));
 });
 const slotOf = async (id: string) => String((await raw()).find((r) => r.id === id)?.fingerprint);
+test('a person added over a planted block row starts BLOCKED and is still saved with a know_choice (nothing chosen yet = pending), never without one', { timeout: 120_000 }, async () => {
+  const [alice, mallory, bob] = await keys; await fresh(); const a = await store.addContact(O, card('Alice', alice)) as { id: string }; await store.addContact(O, card('Bob', bob)); const slot = await slotOf(a.id); store.lockSession();
+  await rawPut('contacts', { ...planted(a.id, 'Alice', mallory), fingerprint: slot }); await rawPut('contacts', { ...planted('22222222-2222-4222-8222-222222222222', 'A', alice), blocked: true }); await relock();
+  const again = await store.addContact(O, card('Alice', alice)) as { id: string; blocked?: boolean; metadata?: unknown };
+  const now = await store.getContact(again.id, O); assert.equal(now?.blocked === true, true, 'the planted block was kept');
+  assert.equal(readKnowChoice(now?.metadata), 'pending', 'the stored row has a know_choice'); assert.equal(readKnowChoice(again.metadata), 'pending', 'the returned record is the stored one');
+  { const all = await store.getAllContacts(O); const rows = all.filter((c) => c.fingerprint === alice.fingerprint); assert.equal(rows.length, 1); assert.equal((rows[0].metadata as { share_settings?: { know_origin?: string } }).share_settings?.know_origin, 'owner', 'the road was lost on the second seal'); }
+});
 for (const blocked of [false, true]) test(`a planted row on somebody's place does not stop them from being added again${blocked ? ', and its block under their name is kept' : ''}`, { timeout: 120_000 }, async () => {
   const [alice, mallory, bob] = await keys; await fresh(); const a = await store.addContact(O, card('Alice', alice)) as { id: string }; await store.addContact(O, card('Bob', bob)); const slot = await slotOf(a.id); store.lockSession();
   await rawPut('contacts', { ...planted(a.id, 'Alice', mallory), fingerprint: slot }); if (blocked) await rawPut('contacts', { ...planted('22222222-2222-4222-8222-222222222222', 'A', alice), blocked: true }); await relock();
@@ -164,7 +173,7 @@ test('who reads contact rows directly is a closed list: a new reader must ask wh
   assert.deepEqual([...found].sort(), [
     'addContactChecked', 'contactCasIO', 'removeContact', 'healOwnerBook', // the writes: an unused row is never sealed and never written back
     'getContact', 'getContactByFingerprint', 'getAllContacts', 'hasUnprotectedContactRows', // the readers: they ask bookWasEverSealed
-    'unblockPerson', // asks rowsInUse first: an unused row is neither counted nor written
+    'unblockPerson', 'updateContactsWithin', // both ask rowsInUse first: an unused row is neither counted nor written
     'freeIndexFor', // asks who holds an index value; of this owner's rows it changes only those in use, and only their index
     'migrateAndVerifyContactsOnUnlock', 'migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTaintOnUnlock', 'planIndexMigration', // sealed rows only
     'ownersVerifiedBySession', 'pieceRefusalCause', 'finishAfterSeal', 'readHeldSet', 'snapshotOwnerRows', // ask what the device holds and whose it is; no contact leaves them

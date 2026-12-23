@@ -5,24 +5,17 @@
 // because these sentences render as plain text. Where no book entry exists (the Gate, a first-contact add) the sentence has NO name,
 // and its function takes NO parameter, so passing the card's name is a type error, not just a failing test. Words by the copy review.
 
-/** Longest book name a warning will show, in code points (the Gate's arrival-name clamp is the same 80). */
-export const WARNING_NAME_MAX = 80;
+import { FRAME_SAFE_NAME_MAX, frameSafeName } from './frame-safe-name';
+
+/** Longest book name a warning will show, in code points. */
+export const WARNING_NAME_MAX = FRAME_SAFE_NAME_MAX;
 
 const FSI = '⁨';
 const PDI = '⁩';
-// Bidi embedding/override/isolate controls and the directional marks: removed, then the whole name is isolated once.
-const BIDI_CONTROLS = /[؜‎‏‪-‮⁦-⁩]/gu;
 
 /** The book's name, safe to place inside a quoted security sentence. Not for card-supplied text: that never goes in a warning. */
 export function warningName(raw: unknown): string {
-  if (typeof raw !== 'string') return FSI + PDI;
-  const cleaned = raw
-    .replace(/\p{Cc}/gu, ' ') // C0 + C1 controls, newlines included: nothing can break the sentence onto its own line
-    .replace(BIDI_CONTROLS, '')
-    .replace(/["“”]/gu, "'") // a quote in the name can't close the sentence's own quotes
-    .replace(/\s+/gu, ' ')
-    .trim();
-  return FSI + Array.from(cleaned).slice(0, WARNING_NAME_MAX).join('') + PDI;
+  return FSI + frameSafeName(raw) + PDI;
 }
 
 /** A valid card for a contact already in your book carries a DIFFERENT authority pin. First write wins, so it isn't applied. */

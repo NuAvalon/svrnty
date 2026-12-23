@@ -12,6 +12,7 @@
 import type { ContactRecord } from '@/lib/identity/client-store';
 import { applyShareSettingsChange, readShareSettings, type ContactShareSettings } from '@/lib/contacts/contact-lane';
 import { edgeTrusted } from '@/lib/trust/contact-edge';
+import { readVisibility } from '@/lib/contacts/contact-visibility';
 import { isContactBlocked } from '@/components/trust-actions/trust-actions';
 
 /** The patch that stores the owner's share-settings change on top of what the held record carries. */
@@ -50,7 +51,8 @@ export function consentFromRecord(rec: {
     trusted: edgeTrusted(rec),
     openVisibility: share.open_visibility === true,
     blocked: isContactBlocked(rec as { blocked?: boolean; metadata?: { blocked?: boolean } }),
-    perContactPrivate: share.per_contact_private === true,
+    // the same ONE bit the edge carries: the old flag, or a switch that does not read visible (off or never asked); derived here, never stored
+    perContactPrivate: share.per_contact_private === true || readVisibility(rec.metadata) !== 'visible',
   };
 }
 

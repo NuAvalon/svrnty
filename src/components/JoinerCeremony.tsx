@@ -51,6 +51,7 @@ import {
   getGateArrival,
   getAllContacts,
   readBeaconKeyRecord,
+  assertKeysUnchanged,
 } from '@/lib/identity/client-store';
 import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
@@ -72,6 +73,12 @@ import type { StoredMailbox } from '@/lib/identity/device-mailbox';
 import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
+import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
+import { recordPendingVisibility } from '@/lib/contacts/pending-visibility';
+import { canMove, isStaleTab, settleVisibility, shownFrom, standingLine, visibilityStart, VISIBILITY_UNKNOWN, type ShownVisibility, type VisibilityLine } from '@/lib/contacts/visibility-start';
+import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
+import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
+import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
 import { pieceRefusalFor } from './joiner-piece-refusal';
 import { keeperHeldLine, preAcceptLines } from './joiner-keeper-copy';
 import { JOIN_RETRY_LABEL, joinStopLine, keyForDeposit, keyGateAtWrite, keyGateBeforePrompt, replyNoteFor, retryKeyRead, stopHasRetry, type DepositOutcome, type JoinStop } from './joiner-key-gate';
@@ -181,7 +188,17 @@ async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: stri
   }
 }
 
+/**
+ * One join per link. A changed link, or another identity opened in another tab while this one waited, starts the whole screen again: nothing shown or chosen for one
+ * person, or by one owner, is carried over to the next.
+ */
 export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragment: string }) {
+  const [round, setRound] = useState(0);
+  const startOver = useCallback(() => setRound((r) => r + 1), []);
+  return <OneJoin key={JSON.stringify([round, code, keyFragment])} code={code} keyFragment={keyFragment} onStartOver={startOver} />;
+}
+
+function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment: string; onStartOver: () => void }) {
   const [phase, setPhase] = useState<Phase>('loading');
   const [kind, setKind] = useState<'card' | 'shard' | null>(null);
   const [peer, setPeer] = useState<PeerCard | null>(null);
@@ -191,6 +208,11 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
   const [giverState, setGiverState] = useState<GiverBlockedState>('unknown');
   // The line shown on THIS device's own done screen when a newer signed card from a known contact replaced what is saved for them (never on a view the other person sees).
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
+  // The visibility switch on the joiner's side. The choice is saved after the unlock and before anything else in Confirm; if it can't be saved, nothing else happens.
+  const [vis, setVis] = useState<ShownVisibility>(VISIBILITY_UNKNOWN);
+  const [visSaveError, setVisSaveError] = useState(false);
+  const [checkSwitch, setCheckSwitch] = useState<VisibilityLine | null>(null);
+  const standing = standingLine(vis);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -297,6 +319,25 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     };
   }, [code, keyFragment]);
 
+  // A locked book says nothing about anybody: the switch goes back to unavailable, and the line that points at it goes too.
+  useEffect(() => {
+    return subscribeSessionLock(() => { setVis(VISIBILITY_UNKNOWN); setCheckSwitch(null); });
+  }, []);
+
+  // Start the switch from what is saved for this person. Locked: nothing can be read yet, so Confirm reads it after the unlock.
+  useEffect(() => {
+    setVis(VISIBILITY_UNKNOWN);
+    setVisSaveError(false);
+    if (!peer || !ownerFp || !isSessionUnlocked()) return;
+    let cancelled = false;
+    visibilityStart(ownerFp, peer).then(
+      // Only the first answer fills the switch: Confirm may have read it already, and the owner may have moved it since. Not if the book was locked meanwhile.
+      (start) => { if (!cancelled && isSessionUnlocked()) setVis((v) => (v.known ? v : shownFrom(start))); },
+      () => undefined, // unreadable: the switch stays unavailable; Confirm reads it again and stops if it still can't
+    );
+    return () => { cancelled = true; };
+  }, [peer, ownerFp]);
+
   // --- The single action: add the giver to MY Gate (pending) + fire the mutual return-channel. ---
   // Scan → GATE, never auto-Galaxy (Flint #170073). Promotion to a Known star is the explicit
   // GrowGatePanel admit tap — scanning is not trusting.
@@ -317,6 +358,47 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     }
     setAdding(true);
     setError(null);
+    setVisSaveError(false);
+    setCheckSwitch(null);
+    // This tab holds a key that no longer fits what is open on this device: it locks and begins again. Nobody was added.
+    const startAgain = () => {
+      lockSession();
+      onStartOver();
+    };
+    // After the unlock, because a locked book can't say whether this person already is a contact. Before everything else, because nobody is added with a choice that
+    // wasn't saved. If what is stored can't be read, this stops: guessing could turn "private" back on.
+    const end = await settleVisibility(vis, {
+      read: () => visibilityStart(ownerFp, peer),
+      still: async () => {
+        const sameOwner = (await getActiveFingerprint()) === ownerFp;
+        if (!sameOwner) startAgain(); // another tab opened another identity while this one waited
+        return sameOwner;
+      },
+      write: async ({ on, save, expected }) => {
+        if (save) await recordPendingVisibility(peer, on, expected);
+        // An untouched tap saves nothing, and that save's commit is what compares the device key epoch. So it asks the same question on its own: keys another tab replaced
+        // since this unlock end here as a stale tab (it starts again below), before anything is written or sent on either road.
+        else await assertKeysUnchanged();
+      },
+    });
+    if (end.step !== 'done') {
+      if (end.step === 'stopped') return;
+      if (end.step === 'show') {
+        // This value wasn't on the screen (the book was locked, or it was stored elsewhere meanwhile): show it and wait for their tap.
+        setVis(shownFrom(end.start));
+        setCheckSwitch(end.line);
+        setAdding(false);
+        return;
+      }
+      if (isStaleTab(end.error)) return startAgain();
+      // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays, and the next tap tries to save it again.
+      if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
+      const own = visibilityStopMessage(end.error);
+      setError(own);
+      setVisSaveError(own === null);
+      setAdding(false);
+      return;
+    }
     try {
       // The Gate entry and the reply to the giver both need this identity's private key. Asked in the open session, BEFORE the first write on either road (a new person, a giver
       // already known): a key row can be there and still not open. Nothing is written and nothing is sent when it doesn't.
@@ -423,7 +505,7 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
     } finally {
       setAdding(false);
     }
-  }, [peer, ownerFp, code, adding]);
+  }, [peer, ownerFp, code, adding, vis, onStartOver]);
 
   // Unlock the identity to sign the mutual connection, then add to the gate + deposit. initSessionKey
   // derives the key WITHOUT validating, so the store's proveUnlockFor decides what proves the passphrase (a sealed key
@@ -695,6 +777,19 @@ export function JoinerCeremony({ code, keyFragment }: { code: string; keyFragmen
                 Add them to your Gate. Scanning isn’t trusting — you choose when to welcome them into your
                 Galaxy.
               </p>
+              <VisibilitySwitch
+                name={peer.name}
+                checked={vis.known && vis.on}
+                disabled={!canMove(vis) || adding}
+                gateLine
+                saveError={visSaveError}
+                onToggle={(next) => {
+                  setVis((v) => ({ ...v, on: next, touched: true }));
+                  setVisSaveError(false);
+                }}
+              />
+              {standing && <p style={{ ...subStyle, marginTop: 12, fontSize: 13 }}>{VISIBILITY_SWITCH_COPY[standing]}</p>}
+              {checkSwitch && <p role="status" style={{ ...subStyle, marginTop: 12, fontSize: 13 }}>{VISIBILITY_SWITCH_COPY[checkSwitch]}</p>}
               <button
                 style={{ ...primaryBtnStyle, opacity: adding ? 0.6 : 1 }}
                 disabled={adding}

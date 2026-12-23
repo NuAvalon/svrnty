@@ -22,7 +22,7 @@ test('S1 a removed contact is gone from the list the export reads; a blocked one
   await removeContact(removed.id);
   const all = await getAllContacts(OWNER);
   assert.deepEqual(all.map((c) => c.name).sort(), ['Store1', 'Store2'], 'the removed contact is not in the store list; the blocked one is');
-  const r = exportable(all);
+  const r = exportable(all, 'book');
   assert.deepEqual(r.records.map((c) => c.name), ['Store1']);
   assert.equal(r.leftOut, 1, 'only the blocked one is counted: the removed one is simply absent');
   assert.equal(r.records[0].id, keep.id);

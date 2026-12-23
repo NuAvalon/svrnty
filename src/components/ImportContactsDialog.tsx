@@ -21,7 +21,7 @@ import { fromVCard } from '@/lib/contacts/vcard';
 import { dedupeContacts, type DedupPlan } from '@/lib/contacts/import-dedup';
 import { applyImportPlan } from '@/lib/contacts/import-apply';
 import { mergeProvenance, type ChannelChange } from '@/lib/contacts/import-diff';
-import { getAllContacts, addContact, updateContact } from '@/lib/identity/client-store';
+import { getAllContacts, addContactFromFile, updateContact } from '@/lib/identity/client-store';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage } from './import-contacts-copy';
 
@@ -122,7 +122,7 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
     try {
       const ops = applyImportPlan(plan);
       for (const add of ops.adds) {
-        await addContact(ownerFingerprint, edgeToRecordFields(add) as any);
+        await addContactFromFile(ownerFingerprint, edgeToRecordFields(add) as any);
       }
       for (const up of ops.updates) {
         // #572 (B) trust-integrity: an import merges CONTACT-INFO only — never the trust decision.

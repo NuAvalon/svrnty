@@ -41,6 +41,15 @@ const VCF = path.join(__dirname, 'fixtures', 'contacts.vcf'); // 3 grays: Grace 
 
 // Beat 2 — genesis, as a reusable helper (mirrors identity.spec.ts / import.spec.ts). Each call runs
 // in a fresh context ⇒ empty IndexedDB, a real on-device identity built from scratch.
+/** Whether this page's database holds the Gate's arrivals row at all (a new identity has none until somebody is put at its Gate). */
+const gateRowPresent = (page: Page) =>
+  page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((ok, no) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+    try {
+      return await new Promise<boolean>((ok, no) => { const q = db.transaction('settings', 'readonly').objectStore('settings').get('grow_gate_arrivals'); q.onsuccess = () => ok(q.result !== undefined); q.onerror = () => no(q.error); });
+    } finally { db.close(); }
+  });
+
 async function genesis(page: Page, name: string, email: string) {
   await page.goto('/');
   await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
@@ -102,10 +111,25 @@ test.describe('svrnty 9/10 demo arc (§9.7)', () => {
     await bob.goto(joinPath);
     await bob.getByTestId('join-add-to-gate').click();
     // Joiner /c/ navigation drops the in-memory session key — the add prompts to unlock so the gate write +
-    // the R1 return-channel deposit can be signed. Then the "at your Gate" done screen.
+    // the R1 return-channel deposit can be signed. The unlock adds nobody: the screen now shows the visibility
+    // switch with its real value and waits, and the second tap on Add is the one that adds. Then the "at your Gate" done screen.
     await bob.getByPlaceholder('Your passphrase').fill('e2e-passphrase-1234');
+    // Every write or send that leaves Bob's page from the unlock until the second tap. The dev overlay's own requests are not the app's.
+    const leftAfterUnlock: string[] = [];
+    const onRequest = (r: { method(): string; url(): string }) => { if (r.method() !== 'GET' && !new URL(r.url()).pathname.startsWith('/__nextjs')) leftAfterUnlock.push(`${r.method()} ${new URL(r.url()).pathname}`); };
+    bob.on('request', onRequest);
     await bob.getByRole('button', { name: /^unlock/i }).click();
+    await expect(bob.getByText('Unlocked. Nothing has been added yet. Check the switch above, then tap Add to my Gate.')).toBeVisible();
+    // Bob sees the value before he is asked to tap again: a new identity starts with the default "on", so the switch reads on.
+    await expect(bob.getByRole('switch', { name: 'Show "Alice E2E" as someone I know' })).toBeChecked();
+    // "Nothing has been added yet" is true: Bob's Gate holds nobody before the second tap.
+    expect(await gateRowPresent(bob), 'no Gate entry before the second tap').toBe(false);
+    await bob.waitForTimeout(2_000); // a write the unlock started would have left by now
+    bob.off('request', onRequest);
+    expect(leftAfterUnlock, 'nothing was written or sent between the unlock and the second tap').toEqual([]);
+    await bob.getByTestId('join-add-to-gate').click();
     await expect(bob.getByText(/at your Gate/i)).toBeVisible();
+    expect(await gateRowPresent(bob), 'the second tap put Alice at the Gate').toBe(true);
 
     // Alice now WAITS at Bob's Gate — not a star yet. The bloom is the deliberate admit: go home, unlock,
     // open Galaxy → tap the Gate → admit Alice as Known. Only then does she appear in his constellation.

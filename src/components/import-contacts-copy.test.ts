@@ -94,8 +94,8 @@ test('IC6 THE PREMISES: neither read step writes (so "nothing was imported" is t
   const c = dialog();
   const reads = c.slice(c.indexOf('const handleFile = async'), c.indexOf('const handleConfirm = async'));
   const imp = c.slice(c.indexOf('const handleConfirm = async'));
-  assert.ok(!/\b(?:addContact|updateContact|applyImportPlan)\(/.test(reads), 'the read steps write nothing');
-  assert.ok(/await addContact\(/.test(imp) && /await updateContact\(/.test(imp), 'the import step holds the writes');
+  assert.ok(!/\b(?:addContact|addContactFromFile|updateContact|applyImportPlan)\(/.test(reads), 'the read steps write nothing');
+  assert.ok(/await addContactFromFile\(/.test(imp) && /await updateContact\(/.test(imp), 'the import step holds the writes');
   assert.equal((imp.match(/\btry \{/g) ?? []).length, 1);
   assert.ok(!/public_?key/i.test(vcard()), 'the vCard parser does not read a public key');
   assert.ok(!c.includes('ContactRefused'), 'the dialog maps no refusal today, because none can reach it');

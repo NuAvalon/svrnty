@@ -36,6 +36,7 @@ function device(n: number, opts: { refuse?: Set<string>; answer?: Set<string> } 
   const contacts: ContactRecord[] = Array.from({ length: n }, (_, i) => ({
     id: `c${i + 1}`, fingerprint: fpN(i + 1), name: `Peer ${i + 1}`, email: '', public_key: 'pk', trust_level: 'trusted',
     added_at: new Date().toISOString(), trusted: true, open_visibility: true,
+    metadata: { share_settings: { know_choice: 'shown' } }, // the owner has shown them: a ticked box alone is not an answer
   }) as ContactRecord);
   const store: KnowOverlayStore = {
     getAllContacts: async () => contacts,

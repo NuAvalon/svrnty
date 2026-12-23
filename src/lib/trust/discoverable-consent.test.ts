@@ -77,14 +77,23 @@ test('tampering any signed field fails verification (injective preimage)', async
 });
 
 // ── edge-store apply: verify-before-set, monotonic-supersede, fail-closed ────────────────────────
-function fakeStore(initial: DiscoverableConsentContact[]) {
+function fakeStore(initial: DiscoverableConsentContact[], between?: (byFp: Map<string, DiscoverableConsentContact>) => void) {
   const byFp = new Map(initial.map((c) => [c.fingerprint, { ...c }]));
   const writes: Array<{ id: string; metadata: Record<string, unknown> | undefined }> = [];
   const store: DiscoverableConsentStore = {
-    getContactByFingerprint: async (fp) => byFp.get(fp) ?? null,
-    updateContact: async (id, updates) => {
-      writes.push({ id, metadata: updates.metadata });
-      for (const c of byFp.values()) if (c.id === id) c.metadata = updates.metadata;
+    getContactByFingerprint: async (fp) => { const c = byFp.get(fp); return c ? { ...c, metadata: c.metadata ? { ...c.metadata } : undefined } : null; }, // a COPY: what was read stays as it was read
+    // The updater form: the decision runs on the record as it is NOW (after anything that happened since the read above), like the real updateContactIf.
+    updateContactIf: async (id, decide) => {
+      between?.(byFp);
+      for (const c of byFp.values()) {
+        if (c.id !== id) continue;
+        const patch = decide(c);
+        if (patch === null) return { applied: false };
+        writes.push({ id, metadata: patch.metadata });
+        if (patch.metadata) c.metadata = patch.metadata;
+        return { applied: true };
+      }
+      return { applied: false };
     },
   };
   return { store, writes, byFp };
@@ -124,4 +133,37 @@ test('apply fail-closed: forged sig / non-contact / unsupported-scope all refuse
   // NOTHING written on any fail-closed path
   assert.equal(writes.length, 0);
   assert.equal(byFp.get(carol.fp)!.metadata ?? undefined, undefined);
+});
+
+// ── the write runs on the FRESH record, not on the copy read before the signature check ─────────────────────────────
+test('D1 a key the OWNER changed between the read and the write survives: the consent adds its two keys to the fresh metadata, never writes the old copy back', async () => {
+  const carol = await signer();
+  const { store, byFp, writes } = fakeStore([{ id: 'c1', fingerprint: carol.fp, public_key: carol.pub, metadata: { share_settings: { know_choice: 'private' } } }], (m) => {
+    m.get(carol.fp)!.metadata = { share_settings: { know_choice: 'shown' }, note: 'added meanwhile' };
+  });
+  assert.equal(await applyDiscoverableConsent(await signDiscoverableConsent(consent(carol.fp, 1, true), carol.priv, carol.kpass), store), 'applied');
+  const md = byFp.get(carol.fp)!.metadata!;
+  assert.deepEqual(md.share_settings, { know_choice: 'shown' }, 'the owner answer made in between stands');
+  assert.equal(md.note, 'added meanwhile');
+  assert.equal(md[DISCOVERABLE_FLAG_KEY], true);
+  assert.equal(md[DISCOVERABLE_EPOCH_KEY], 1);
+  assert.equal(writes.length, 1);
+});
+
+test('D2 a NEWER consent that lands between the read and the write wins: the epoch is compared again on the fresh record, the older one writes nothing', async () => {
+  const carol = await signer();
+  const { store, byFp, writes } = fakeStore([{ id: 'c1', fingerprint: carol.fp, public_key: carol.pub, metadata: {} }], (m) => {
+    m.get(carol.fp)!.metadata = { [DISCOVERABLE_FLAG_KEY]: false, [DISCOVERABLE_EPOCH_KEY]: 5 };
+  });
+  assert.equal(await applyDiscoverableConsent(await signDiscoverableConsent(consent(carol.fp, 3, true), carol.priv, carol.kpass), store), 'rejected-stale');
+  assert.equal(writes.length, 0);
+  assert.equal(byFp.get(carol.fp)!.metadata![DISCOVERABLE_FLAG_KEY], false);
+  assert.equal(byFp.get(carol.fp)!.metadata![DISCOVERABLE_EPOCH_KEY], 5);
+});
+
+test('D3 a contact removed between the read and the write: no-contact, nothing written', async () => {
+  const carol = await signer();
+  const { store, writes } = fakeStore([{ id: 'c1', fingerprint: carol.fp, public_key: carol.pub }], (m) => { m.clear(); });
+  assert.equal(await applyDiscoverableConsent(await signDiscoverableConsent(consent(carol.fp, 1, true), carol.priv, carol.kpass), store), 'rejected-no-contact');
+  assert.equal(writes.length, 0);
 });

@@ -45,6 +45,7 @@ import {
   initSessionKey,
   isSessionUnlocked,
   lockSession,
+  writeVisibilityDefaultIfAbsent,
   type SovereignBackup,
 } from './client-store';
 // piece-2: run-once-at-mint hook registry. generateIdentity fires registered genesis hooks (e.g. the
@@ -253,6 +254,10 @@ export class BrowserIdentity {
     // flag read). The spine hangs its empty-suppression-record init here; on `main` this is a no-op. Must
     // run AFTER the identity is persisted so a hook keyed to the fingerprint sees a committed identity.
     await runGenesisHooks(fingerprint);
+
+    // a NEW identity has nobody to protect yet and the default is ON. Only if absent, so it never undoes an answer, and a failed write is not a failed mint:
+    // an ABSENT default reads as private, which is the safe side. Nothing that brings an identity IN (importIdentity, importAll, a vault or seed restore) writes it.
+    await writeVisibilityDefaultIfAbsent(fingerprint, { v: 1, value: 'on' }).catch(() => false);
 
     return { identity, fingerprint, seedPhrase, shards, vault };
   }

@@ -159,12 +159,14 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
  * is above zero. A block set on somebody who was already here IS a change to them, so then the first line says so. One set on somebody this same restore brought
  * is not. Nothing here says merged, updated, synced or removed, names a blocked contact, or implies a block was lifted.
  */
-export function contactsReportLines(report: { alreadyPresent?: number; blockTightened?: number; blockTightenedHere?: number }): string[] {
+export function contactsReportLines(report: { alreadyPresent?: number; blockTightened?: number; blockTightenedHere?: number; hiddenAgainHere?: number }): string[] {
   const present = report.alreadyPresent ?? 0;
   const tightened = report.blockTightened ?? 0;
+  const hidden = report.hiddenAgainHere ?? 0;
   const lines: string[] = [];
   if (present > 0) {
-    const tail = (report.blockTightenedHere ?? 0) > 0 ? ', apart from the blocks below' : '';
+    // A re-hide is a change to somebody who was here, as a block is: the tail names them together when there is one.
+    const tail = hidden > 0 ? ', apart from the changes below' : (report.blockTightenedHere ?? 0) > 0 ? ', apart from the blocks below' : '';
     lines.push(present === 1
       ? `1 contact was already on this device and was kept as it is${tail}.`
       : `${present} contacts were already on this device and were kept as they are${tail}.`);
@@ -173,6 +175,12 @@ export function contactsReportLines(report: { alreadyPresent?: number; blockTigh
     lines.push(tightened === 1
       ? '1 contact blocked in your backup is now blocked on this device too.'
       : `${tightened} contacts blocked in your backup are now blocked on this device too.`);
+  }
+  // "wasn't shown", not "private in your backup": a pending, unreadable or old-mark answer hides them too. No instruction: some cards have no switch.
+  if (hidden > 0) {
+    lines.push(hidden === 1
+      ? "1 contact shown on this device wasn't shown in your backup, so they're private now."
+      : `${hidden} contacts shown on this device weren't shown in your backup, so they're private now.`);
   }
   return lines;
 }

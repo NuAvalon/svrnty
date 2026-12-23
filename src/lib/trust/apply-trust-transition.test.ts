@@ -276,14 +276,14 @@ test('NEG: retracting trust on a blocked contact still works (the safe direction
 
 test('an untrust reconciles from the stored, cleared open_visibility, whatever the caller carried', async () => {
   const [A, B] = [await mint(), await mint()];
-  const stored = { trust_level: 'unverified', trusted: false, metadata: { share_settings: { open_visibility: false } } };
+  const stored = { trust_level: 'unverified', trusted: false, metadata: { share_settings: { open_visibility: false, know_choice: 'shown' } } };
   const { consents } = await toggleViaChokepoint(A, B, false, mockRelay(), {}, { openVisibility: true }, stored);
   assert.deepEqual(consents[0], { trusted: false, openVisibility: false, blocked: false, perContactPrivate: false });
 });
 
 test('a promotion reads the stored open_visibility and per-contact-private setting', async () => {
   const [A, B] = [await mint(), await mint()];
-  const stored = { trust_level: 'trusted', metadata: { share_settings: { open_visibility: true, per_contact_private: false } } };
+  const stored = { trust_level: 'trusted', metadata: { share_settings: { open_visibility: true, per_contact_private: false, know_choice: 'shown' } } };
   const { consents } = await toggleViaChokepoint(A, B, true, mockRelay(), {}, {}, stored);
   assert.deepEqual(consents[0], { trusted: true, openVisibility: true, blocked: false, perContactPrivate: false });
   assert.equal(allowedRowShouldExist(consents[0]), true);

@@ -41,7 +41,7 @@ test('O1 a blocked contact goes in MARKED, whichever of the two places holds the
 
 test('O2 a contact whose "show as someone I know" switch is off goes in like any other, while the shared rule of the other export leaves the same contact out', () => {
   const off = rec(2, SWITCHED_OFF);
-  assert.equal(exportable([off]).leftOut, 1, 'control: this record really is switched off for the other export');
+  assert.equal(exportable([off], 'vcf').leftOut, 1, 'control: this record really is switched off for the other export');
   const r = ownFileBook([rec(1), off], ON);
   assert.deepEqual(names(r.json), ['Person1', 'Person2']);
   assert.equal('blocked' in rows(r.json)[1], false, 'switched off is not blocked');

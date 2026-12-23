@@ -37,6 +37,7 @@ import {
 } from '@/lib/identity/client-store';
 import { extractRawSign, signBind, signPsiAuthWrapped } from '@/lib/identity/raw-sign';
 import { contactRecordToEdge } from '@/lib/trust/contact-edge';
+import { inKnowRevealSet } from '@/lib/trust/know-reveal-set';
 import { runAllowedRevokeTick } from './reconcile-allowed-hook';
 import { isDecayed, type TrustEdge } from '@/lib/trust/types';
 import {
@@ -133,8 +134,9 @@ export function buildKnowOverlayDeps(
       // EXITS that still drop a peer: go-private (open_vis→false), block (ownerEdges), per_contact_private
       // (new, piece-1), remove. `!e.per_contact_private` is TRUTHY-exclusion = fail-closed (a malformed/
       // truthy pcp EXCLUDES; undefined = not-private = included). Empty ⇒ fail-closed (reveals nothing).
+      // The reveal set is the ONE shared answer (inKnowRevealSet), also read by runPsiCompletionPass and the headless report.
       return edges
-        .filter((e) => e.open_visibility === true && !e.per_contact_private)
+        .filter(inKnowRevealSet)
         .map((e) => ({ fingerprint: e.peer_fingerprint, lastSync: lastSyncOf(e) }));
     },
 
@@ -349,7 +351,7 @@ export async function runPsiCompletionPass(
 ): Promise<void> {
   const contacts = await store.getAllContacts(ownerFingerprint);
   for (const c of contacts) {
-    const consented = contactRecordToEdge(c).open_visibility === true;
+    const consented = inKnowRevealSet(contactRecordToEdge(c));
     const hasSession = typeof c.psi_session_id === 'string' && c.psi_session_id.length > 0;
     const hasDisclosed = Array.isArray(c.disclosed_circle) && c.disclosed_circle.length > 0;
     try {
