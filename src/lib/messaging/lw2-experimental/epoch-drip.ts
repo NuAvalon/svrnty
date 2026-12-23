@@ -8,6 +8,8 @@
 export const DEFAULT_SLICE_BYTES = 64;
 export const MAX_DRIP_EPOCH_BYTES = 16_384;
 export const MAX_NACK_MISSING = 16;
+export const MAX_CONCURRENT_RECEIVE_BUFFERS = 8;
+export const MAX_COMPLETED_DRIPS = 32;
 
 export interface EpochSlice {
   epochId: Uint8Array;
@@ -373,6 +375,10 @@ export class EpochDripReceiver {
     if (!buf) {
       buf = { epochId: slice.epochId.slice(), total: slice.total, chunks: new Map(), bytes: 0, highestSeenSeq: -1 };
       this.buffers.set(key, buf);
+      if (this.buffers.size > MAX_CONCURRENT_RECEIVE_BUFFERS) {
+        const oldest = this.buffers.keys().next().value;
+        if (oldest !== undefined) this.buffers.delete(oldest);
+      }
     }
     if (buf.chunks.has(slice.seq)) return this.result(buf, slice.epochId, true, slice.total);
     if (buf.bytes + slice.data.length > MAX_DRIP_EPOCH_BYTES) return this.result(buf, slice.epochId, false, slice.total);
@@ -421,6 +427,10 @@ export class EpochDripReceiver {
     }
     this.buffers.delete(key);
     this.completed.add(key);
+    if (this.completed.size > MAX_COMPLETED_DRIPS) {
+      const oldest = this.completed.values().next().value;
+      if (oldest !== undefined) this.completed.delete(oldest);
+    }
     return out;
   }
 
@@ -433,7 +443,7 @@ export class EpochDripReceiver {
         .sort((a, b) => a[0] - b[0])
         .map(([seq, data]): [number, string] => [seq, hexOf(data)]),
     }));
-    return { version: 1, buffers, completed: Array.from(this.completed).sort() };
+    return { version: 1, buffers, completed: Array.from(this.completed) };
   }
 
   importState(state: EpochDripReceiverState): void {
@@ -444,6 +454,7 @@ export class EpochDripReceiver {
 
   static fromState(state: EpochDripReceiverState): EpochDripReceiver {
     if (!state || state.version !== 1 || !Array.isArray(state.buffers) || !Array.isArray(state.completed)) throw new Error('malformed receiver snapshot');
+    if (state.buffers.length > MAX_CONCURRENT_RECEIVE_BUFFERS || state.completed.length > MAX_COMPLETED_DRIPS) throw new Error('receiver snapshot exceeds state caps');
     const out = new EpochDripReceiver();
     const seen = new Set<string>();
     for (const snap of state.buffers) {

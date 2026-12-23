@@ -102,6 +102,11 @@ export const DEFAULT_EPOCH_CFG: Lw2EpochCfg = {
   dualEpoch: false,
 };
 
+export const MAX_PREV_GRACE_MS = 60 * 60 * 1000;
+
+const MAX_SEEN_EPOCH_IDS = 16;
+const MAX_NACK_EPOCH_MINTS = 2;
+
 export const LW2_TRANSPORT_PROFILES = {
   ble: { deltaTms: 3_600_000, maxMsgs: 50, dualEpoch: true },
   lora: { deltaTms: 86_400_000, maxMsgs: 50, dualEpoch: true },
@@ -110,7 +115,7 @@ export const LW2_TRANSPORT_PROFILES = {
 
 export interface Lw2EpochSlotSnapshot { idHex: string; since: number; msgs: number; recvN: number[]; lastN: number; sendN: number; byMe: boolean; ctr: number; }
 export interface Lw2CardSnapshot { fromFpHex: string; signPkHex: string; encPkHex: string; kemPkHex: string; sigPkHex: string; cardSig: { ed25519Hex: string; mldsaHex: string }; prekeyCtHex?: string }
-export interface Lw2SessionSnapshot { v: 1; experimental: true; myFpHex: string; cfg: Lw2EpochCfg; peerCard: Lw2CardSnapshot | null; peerCanonical: boolean; pinnedPeerFpHex: string | null; epoch: Lw2EpochSlotSnapshot | null; pendingEpoch: Lw2EpochSlotSnapshot | null; previousEpoch: Lw2EpochSlotSnapshot | null; lastAcceptedAckFrameHex: string | null; epochCtr: number; peerEpochCtr: number; seenEpochIds: string[]; lastEpochFrameBytesHex: string | null; kicked: boolean; boundAt: number | null; attachLeft: number; cardServesLeft: number; cardServeWindowStart: number; nackLastEmittedAt: Record<number, number>; nackEpochMintsLeft: number; nackEpochMintWindowStart: number; }
+export interface Lw2SessionSnapshot { v: 1; experimental: true; myFpHex: string; cfg: Lw2EpochCfg; peerCard: Lw2CardSnapshot | null; peerCanonical: boolean; pinnedPeerFpHex: string | null; epoch: Lw2EpochSlotSnapshot | null; pendingEpoch: Lw2EpochSlotSnapshot | null; previousEpoch: Lw2EpochSlotSnapshot | null; previousEpochInstalledAt: number | null; lastAcceptedAckFrameHex: string | null; epochCtr: number; peerEpochCtr: number; seenEpochIds: string[]; lastEpochFrameBytesHex: string | null; kicked: boolean; boundAt: number | null; attachLeft: number; cardServesLeft: number; cardServeWindowStart: number; nackLastEmittedAt: Record<number, number>; nackEpochMintsLeft: number; nackEpochMintWindowStart: number; }
 
 function snapHex(b: Uint8Array): string { return Array.from(b, (x) => x.toString(16).padStart(2, '0')).join(''); }
 function badSnap(reason: string): never { throw new Error(`lw2: invalid session snapshot: ${reason}`); }
@@ -135,14 +140,44 @@ function cardFromSnap(c: Lw2CardSnapshot): Lw2Card {
 function epochToSnap(e: NonNullable<Lw2Session['epoch']>): Lw2EpochSlotSnapshot {
   return { idHex: snapHex(e.id), since: e.since, msgs: e.msgs, recvN: Array.from(e.recvN).sort((a, b) => a - b), lastN: e.lastN, sendN: e.sendN, byMe: e.byMe, ctr: e.ctr };
 }
-function epochFromSnap(e: Lw2EpochSlotSnapshot | null, name: string): Lw2Session['epoch'] {
+function cardFingerprint(card: Lw2Card): Uint8Array {
+  return sha256(concatBytes(card.signPk, card.encPk, card.kemPk, card.sigPk));
+}
+
+function snapBoundedNum(v: unknown, name: string, min: number, max: number): number {
+  const n = snapNum(v, name, min);
+  if (n > max) badSnap(name);
+  return n;
+}
+
+function cfgSnapshotValue(obj: Lw2EpochCfg, key: keyof Omit<Lw2EpochCfg, 'dualEpoch'>, min: number, max: number): number {
+  return snapBoundedNum(obj[key], `cfg.${String(key)}`, min, max);
+}
+
+function validatedSnapshotCfg(raw: Lw2EpochCfg): Lw2EpochCfg {
+  if (typeof raw.dualEpoch !== 'boolean') badSnap('cfg.dualEpoch');
+  return {
+    deltaTms: cfgSnapshotValue(raw, 'deltaTms', 1, 7 * 86_400_000),
+    maxMsgs: cfgSnapshotValue(raw, 'maxMsgs', 1, 1_024),
+    maxSkip: cfgSnapshotValue(raw, 'maxSkip', 1, 256),
+    deltaTInitMs: cfgSnapshotValue(raw, 'deltaTInitMs', 1, 86_400_000),
+    kResend: cfgSnapshotValue(raw, 'kResend', 0, 16),
+    cardServeBudget: cfgSnapshotValue(raw, 'cardServeBudget', 0, 16),
+    cardServeCooldownMs: cfgSnapshotValue(raw, 'cardServeCooldownMs', 1, 86_400_000),
+    nackCooldownMs: cfgSnapshotValue(raw, 'nackCooldownMs', 0, 60_000),
+    dualEpoch: raw.dualEpoch,
+  };
+}
+
+function epochFromSnap(e: Lw2EpochSlotSnapshot | null, name: string, maxMsgs: number): Lw2Session['epoch'] {
   if (e === null) return null;
   if (!e || typeof e !== 'object') badSnap(name);
   if (!Array.isArray(e.recvN)) badSnap(`${name}.recvN`);
   const recvN = new Set<number>();
   for (const n of e.recvN) { snapNum(n, `${name}.recvN[]`); recvN.add(n); }
   if (typeof e.byMe !== 'boolean') badSnap(`${name}.byMe`);
-  return { id: snapBytes(e.idHex, `${name}.id`, 8), since: snapNum(e.since, `${name}.since`), msgs: snapNum(e.msgs, `${name}.msgs`), recvN, lastN: snapNum(e.lastN, `${name}.lastN`, -1), sendN: snapNum(e.sendN, `${name}.sendN`, -1), byMe: e.byMe, ctr: snapNum(e.ctr, `${name}.ctr`) };
+  const msgs = snapBoundedNum(e.msgs, `${name}.msgs`, 0, maxMsgs);
+  return { id: snapBytes(e.idHex, `${name}.id`, 8), since: snapNum(e.since, `${name}.since`), msgs, recvN, lastN: snapNum(e.lastN, `${name}.lastN`, -1), sendN: snapNum(e.sendN, `${name}.sendN`, -1), byMe: e.byMe, ctr: snapNum(e.ctr, `${name}.ctr`) };
 }
 
 export class Lw2Session {
@@ -172,6 +207,7 @@ export class Lw2Session {
     recvN: Set<number>; lastN: number; sendN: number;
     byMe: boolean; ctr: number;
   } | null = null;
+  private previousEpochInstalledAt: number | null = null;
   private lastAcceptedAckFrame: Uint8Array | null = null;
   private epochCtr = 0;           // my monotone creation counter
   private peerEpochCtr = -1;      // highest peer counter accepted (R2 monotone rule)
@@ -239,6 +275,23 @@ export class Lw2Session {
     this.kicked = true; // forced epoch bump within same session (V6)
   }
 
+  private rememberEpochId(eid: Uint8Array): void {
+    const key = snapHex(eid);
+    if (!this.seenEpochIds.includes(key)) this.seenEpochIds.push(key);
+    if (this.seenEpochIds.length > MAX_SEEN_EPOCH_IDS) this.seenEpochIds.shift();
+  }
+
+  private expirePreviousEpoch(now: number): Lw2Session['previousEpoch'] {
+    if (!this.previousEpoch || this.previousEpochInstalledAt === null) return null;
+    const graceMs = Math.min(this.cfg.deltaTms, MAX_PREV_GRACE_MS);
+    if (now <= this.previousEpochInstalledAt + graceMs) return null;
+    const expired = this.previousEpoch;
+    this.previousEpoch = null;
+    this.previousEpochInstalledAt = null;
+    this.lastAcceptedAckFrame = null;
+    return expired;
+  }
+
   // ---- card bind: fail closed, both legs, fp recompute, canonical-once ----
   async bindCardFrame(bytes: Uint8Array): Promise<Ingress> {
     let f: Lw2Frame;
@@ -270,7 +323,7 @@ export class Lw2Session {
     if (this.peerCanonical && (card.kemPk.length === 0 || card.sigPk.length === 0))
       return { kind: 'drop', reason: 'reject:downgrade' };
     // fp recompute: from_fp MUST equal SHA-256(sign‖enc‖kem‖sig)
-    const recomputed = sha256(concatBytes(card.signPk, card.encPk, card.kemPk, card.sigPk));
+    const recomputed = cardFingerprint(card);
     if (!bytesEqual(recomputed, card.fromFp))
       return { kind: 'drop', reason: 'reject:fp-mismatch' };
     const legs = await this.crypto.verifyCardSig(card);
@@ -323,6 +376,7 @@ export class Lw2Session {
 
   // §4 trigger: ΔT ‖ K ‖ kick → emit CTRL-EPOCH (else null). Local-only; never key input.
   async tick(now: number): Promise<Uint8Array | null> {
+    this.expirePreviousEpoch(now);
     if (this.cfg.dualEpoch && this.pendingEpoch) return null;
     if (!this.peerCard || !this.epoch) {
       // deadlock detector (§8.5.4): bound card, no epoch, ΔT_init elapsed, lower fp → emit
@@ -357,12 +411,13 @@ export class Lw2Session {
 
   // ---- ingress ----
   async ingress(bytes: Uint8Array, now: number): Promise<Ingress> {
+    const expiredPrevious = this.expirePreviousEpoch(now);
     // C5: the DATA hot path is flat, never CBOR — dispatch on the fixed
     // two-byte prefix before any CBOR parse happens. CBOR-encoded DATA frames
     // (pre-amendment shape) fall through to decodeFrame and are dropped as
     // 'type' — the codec no longer admits them on the hot path.
     const flat = decodeDataFrameFlat(bytes);
-    if (flat) return this.handleDataFlat(flat, now);
+    if (flat) return this.handleDataFlat(flat, now, expiredPrevious);
     let f: Lw2Frame;
     try {
       f = decodeFrame(bytes);
@@ -385,7 +440,7 @@ export class Lw2Session {
       case Lw2Type.CTRL_SEC:
         return this.handleSecCtrl(f, now);
       case Lw2Type.CTRL_EPOCH:
-        return this.handleEpoch(f, now);
+        return this.handleEpoch(f, now, bytes);
       case Lw2Type.DATA:
         // C5: CBOR-shaped DATA is a pre-amendment artifact — never admitted.
         return { kind: 'drop', reason: 'data-must-be-flat' };
@@ -546,7 +601,7 @@ export class Lw2Session {
     });
   }
 
-  private async handleEpoch(f: Lw2Frame, now: number): Promise<Ingress> {
+  private async handleEpoch(f: Lw2Frame, now: number, wireBytes: Uint8Array): Promise<Ingress> {
     const unbound = this.requireBound(now);
     if (unbound) return unbound;
     const eid = f.fields[10] as Uint8Array;
@@ -575,7 +630,7 @@ export class Lw2Session {
         !bytesEqual(epochId(kemCt, kemPk), eid))
       return { kind: 'drop', reason: 'epoch-id-mismatch' };
     // V4/R2: replay resistance — the current id AND every seen id is a dup.
-    const eidKey = Array.from(eid).join(',');
+    const eidKey = snapHex(eid);
     if (this.seenEpochIds.includes(eidKey)) return { kind: 'drop', reason: 'dup-epoch' };
     // R2: monotone rule — a counter at-or-below the highest accepted is a
     // rollback attempt; drop before any state moves.
@@ -591,16 +646,24 @@ export class Lw2Session {
     const ownRotation = this.pendingEpoch ?? (this.epoch?.byMe ? this.epoch : null);
     if (ownRotation && this.pinnedPeerFp &&
         Lw2Session.fpCompare(this.myFp, this.pinnedPeerFp) < 0 &&
-        now - ownRotation.since < this.cfg.deltaTms)
+        now - ownRotation.since < this.cfg.deltaTms) {
+      this.rememberEpochId(eid);
       return { kind: 'drop', reason: 'glare-mine-wins' };
-    if (this.pendingEpoch) this.pendingEpoch = null;
+    }
+    if (this.pendingEpoch) {
+      this.pendingEpoch = null;
+      this.lastEpochFrameBytes = null;
+    }
     this.peerEpochCtr = ctr;
-    this.seenEpochIds.push(eidKey);
-    if (this.seenEpochIds.length > 16) this.seenEpochIds.shift();
-    if (this.cfg.dualEpoch && this.epoch) this.previousEpoch = this.epoch;
+    this.rememberEpochId(eid);
+    if (this.cfg.dualEpoch && this.epoch) {
+      this.previousEpoch = this.epoch;
+      this.previousEpochInstalledAt = now;
+    }
     this.epoch = { id: eid, since: now, msgs: 0, recvN: new Set(), lastN: -1, sendN: -1, byMe: false, ctr };
     const ack = await this.secCtrlFrame(Lw2Type.CTRL_ACK, { 10: eid });
     if (this.cfg.dualEpoch) this.lastAcceptedAckFrame = ack.slice();
+    this.lastEpochFrameBytes = wireBytes.slice();
     return { kind: 'epoch-accepted', epoch_id: eid, ack };
   }
 
@@ -609,7 +672,7 @@ export class Lw2Session {
   // C6 amendment: n is u32-decoded by the flat codec (integer, non-negative by
   // construction); the skip-beyond-cap path mutates NO state — no recvN write,
   // no lastN write, no epoch write — before refusal.
-  private async handleDataFlat(f: { tag: Uint8Array; n: number; nonce: Uint8Array; ct: Uint8Array }, now: number): Promise<Ingress> {
+  private async handleDataFlat(f: { tag: Uint8Array; n: number; nonce: Uint8Array; ct: Uint8Array }, now: number, expiredPrevious: Lw2Session['previousEpoch']): Promise<Ingress> {
     const unbound = this.requireBound(now);
     if (unbound) return unbound; // V1
     if (!this.epoch) return this.emitNack(2, now);
@@ -659,6 +722,12 @@ export class Lw2Session {
           return { kind: 'data', plaintext: prevPt, epoch_id: prev.id, n: f.n };
         }
       }
+      if (expiredPrevious) {
+        const expiredDir = expiredPrevious.byMe ? 'resp' : 'init';
+        if (bytesEqual(f.tag, airTag(expiredPrevious.id, expiredDir))) {
+          return { kind: 'drop', reason: 'previous-epoch-expired' };
+        }
+      }
       return this.emitNack(2, now, f.tag);
     }
     // V5: skip cap — refusal is state-free (C6 vector V13).
@@ -675,6 +744,7 @@ export class Lw2Session {
     if (pt === null) return { kind: 'drop', reason: 'aead-fail' }; // V3/V9 analog
     if (this.cfg.dualEpoch && this.previousEpoch) {
       this.previousEpoch = null;
+      this.previousEpochInstalledAt = null;
       this.lastAcceptedAckFrame = null;
     }
     e.recvN.add(f.n);
@@ -687,7 +757,7 @@ export class Lw2Session {
       v: 1, experimental: true, myFpHex: snapHex(this.myFp), cfg: { ...this.cfg }, peerCard: this.peerCard ? cardToSnap(this.peerCard) : null,
       peerCanonical: this.peerCanonical, pinnedPeerFpHex: this.pinnedPeerFp ? snapHex(this.pinnedPeerFp) : null,
       epoch: this.epoch ? epochToSnap(this.epoch) : null, pendingEpoch: this.pendingEpoch ? epochToSnap(this.pendingEpoch) : null, previousEpoch: this.previousEpoch ? epochToSnap(this.previousEpoch) : null,
-      lastAcceptedAckFrameHex: this.lastAcceptedAckFrame ? snapHex(this.lastAcceptedAckFrame) : null,
+      previousEpochInstalledAt: this.previousEpochInstalledAt, lastAcceptedAckFrameHex: this.lastAcceptedAckFrame ? snapHex(this.lastAcceptedAckFrame) : null,
       epochCtr: this.epochCtr, peerEpochCtr: this.peerEpochCtr, seenEpochIds: this.seenEpochIds.slice(), lastEpochFrameBytesHex: this.lastEpochFrameBytes ? snapHex(this.lastEpochFrameBytes) : null,
       kicked: this.kicked, boundAt: this.boundAt, attachLeft: this.attachLeft, cardServesLeft: this.cardServesLeft, cardServeWindowStart: this.cardServeWindowStart,
       nackLastEmittedAt: { ...this.nackLastEmittedAt }, nackEpochMintsLeft: this.nackEpochMintsLeft, nackEpochMintWindowStart: this.nackEpochMintWindowStart,
@@ -704,21 +774,36 @@ export class Lw2Session {
     if (st.experimental !== true) badSnap('experimental');
     if (!st.cfg || typeof st.cfg !== 'object') badSnap('cfg');
     if (typeof st.peerCanonical !== 'boolean' || typeof st.kicked !== 'boolean') badSnap('boolean flags');
-    if (!Array.isArray(st.seenEpochIds) || st.seenEpochIds.some((x) => typeof x !== 'string')) badSnap('seenEpochIds');
+    if (!Array.isArray(st.seenEpochIds) || st.seenEpochIds.length > MAX_SEEN_EPOCH_IDS) badSnap('seenEpochIds');
+    if (st.seenEpochIds.some((x) => typeof x !== 'string' || !/^[0-9a-f]{16}$/.test(x))) badSnap('seenEpochIds');
+    if (new Set(st.seenEpochIds).size !== st.seenEpochIds.length) badSnap('seenEpochIds');
     if (!st.nackLastEmittedAt || typeof st.nackLastEmittedAt !== 'object') badSnap('nackLastEmittedAt');
-    const out = new Lw2Session(snapBytes(st.myFpHex, 'myFp', 32), crypto, st.cfg, myCard, st.pinnedPeerFpHex === null ? null : snapBytes(st.pinnedPeerFpHex, 'pinnedPeerFp', 32));
-    out.peerCard = st.peerCard === null ? null : cardFromSnap(st.peerCard);
+    const cfg = validatedSnapshotCfg(st.cfg);
+    const pinnedPeerFp = st.pinnedPeerFpHex === null ? null : snapBytes(st.pinnedPeerFpHex, 'pinnedPeerFp', 32);
+    const restoredPeerCard = st.peerCard === null ? null : cardFromSnap(st.peerCard);
+    if (restoredPeerCard) {
+      if (!bytesEqual(cardFingerprint(restoredPeerCard), restoredPeerCard.fromFp)) badSnap('peerCard fingerprint');
+      if (!pinnedPeerFp || !bytesEqual(restoredPeerCard.fromFp, pinnedPeerFp)) badSnap('peerCard pinned fingerprint');
+    }
+    if (!cfg.dualEpoch && (st.pendingEpoch !== null || st.previousEpoch !== null)) badSnap('dual epoch slots');
+    const out = new Lw2Session(snapBytes(st.myFpHex, 'myFp', 32), crypto, cfg, myCard, pinnedPeerFp);
+    out.peerCard = restoredPeerCard;
     out.peerCanonical = st.peerCanonical;
-    out.epoch = epochFromSnap(st.epoch, 'epoch') as never;
-    out.pendingEpoch = epochFromSnap(st.pendingEpoch, 'pendingEpoch') as never;
-    out.previousEpoch = epochFromSnap(st.previousEpoch, 'previousEpoch') as never;
+    out.epoch = epochFromSnap(st.epoch, 'epoch', cfg.maxMsgs) as never;
+    out.pendingEpoch = epochFromSnap(st.pendingEpoch, 'pendingEpoch', cfg.maxMsgs) as never;
+    out.previousEpoch = epochFromSnap(st.previousEpoch, 'previousEpoch', cfg.maxMsgs) as never;
     out.lastAcceptedAckFrame = st.lastAcceptedAckFrameHex === null ? null : snapBytes(st.lastAcceptedAckFrameHex, 'lastAcceptedAckFrame');
     out.epochCtr = snapNum(st.epochCtr, 'epochCtr'); out.peerEpochCtr = snapNum(st.peerEpochCtr, 'peerEpochCtr', -1);
     out.seenEpochIds = st.seenEpochIds.slice(); out.lastEpochFrameBytes = st.lastEpochFrameBytesHex === null ? null : snapBytes(st.lastEpochFrameBytesHex, 'lastEpochFrameBytes');
     out.kicked = st.kicked; out.boundAt = st.boundAt === null ? null : snapNum(st.boundAt, 'boundAt');
-    out.attachLeft = snapNum(st.attachLeft, 'attachLeft'); out.cardServesLeft = snapNum(st.cardServesLeft, 'cardServesLeft'); out.cardServeWindowStart = snapNum(st.cardServeWindowStart, 'cardServeWindowStart');
+    out.attachLeft = snapBoundedNum(st.attachLeft, 'attachLeft', 0, cfg.kResend);
+    out.cardServesLeft = snapBoundedNum(st.cardServesLeft, 'cardServesLeft', 0, cfg.cardServeBudget);
+    out.cardServeWindowStart = snapNum(st.cardServeWindowStart, 'cardServeWindowStart');
     out.nackLastEmittedAt = {}; for (const [k, v] of Object.entries(st.nackLastEmittedAt)) out.nackLastEmittedAt[Number(k)] = snapNum(v, 'nackLastEmittedAt[]');
-    out.nackEpochMintsLeft = snapNum(st.nackEpochMintsLeft, 'nackEpochMintsLeft'); out.nackEpochMintWindowStart = snapNum(st.nackEpochMintWindowStart, 'nackEpochMintWindowStart');
+    out.nackEpochMintsLeft = snapBoundedNum(st.nackEpochMintsLeft, 'nackEpochMintsLeft', 0, MAX_NACK_EPOCH_MINTS);
+    out.nackEpochMintWindowStart = snapNum(st.nackEpochMintWindowStart, 'nackEpochMintWindowStart');
+    out.previousEpochInstalledAt = st.previousEpochInstalledAt === null ? null : snapNum(st.previousEpochInstalledAt, 'previousEpochInstalledAt');
+    if ((out.previousEpoch === null) !== (out.previousEpochInstalledAt === null)) badSnap('previousEpochInstalledAt');
     return out;
   }
 

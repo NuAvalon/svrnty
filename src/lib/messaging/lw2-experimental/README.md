@@ -28,7 +28,7 @@ section below).
 ## Bench (`npx tsx src/lib/messaging/lw2-experimental/lw2-bench.ts`)
 
 Measured on this branch: `CTRL-CARD` ≈9.0KB · `CTRL-EPOCH` ≈3.2KB ·
-`DATA` = pt + **50B** · LoRa-safe text **~150B** @200B margin · steady-state
+`DATA` = pt + **42B** (`26B` flat header + `16B` AES-GCM tag) · LoRa-safe text **~158B** @200B margin · steady-state
 ~**244×** smaller than the faithful legacy v0 note shape (~22KB measured).
 CPU: `encodeData` ≈1.5ms (AEAD-bound), frame encode 0.07ms.
 
@@ -38,6 +38,15 @@ Crypto logic is composed, never authored: AES-GCM via `@/lib/crypto/kdf`,
 HKDF/SHA-256 via `@noble/hashes`. The ratchet *design* (chain keys, KEM
 schedule, real card verification) remains fleet-owned — this module proves the
 framing/session rules fail closed, nothing more.
+
+## Snapshot handling and rollback boundary
+
+With real chain keys, the session snapshot is **key material**: it must be
+sealed at rest under a device key and never logged. A restored older snapshot
+must not deliver a message twice. Production restore therefore requires both a
+snapshot sealed at rest under a device key and an external monotone counter
+kept outside the snapshot. The current experimental snapshot does not enforce
+rollback protection on its own.
 
 ## Athena-review amendment pass (2026-12-13, C3/C5/C6/C7)
 
