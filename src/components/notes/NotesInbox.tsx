@@ -63,7 +63,7 @@ import { sendNoteFromInbox } from './notes-send';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { outboundStatus, statusLabel, peerSendsReceipts, showAwaitingHint, showRatchetOffLine, type NoteBubbleStatus } from './notes-status';
 import { boundDisplayText, formatFingerprintShort } from './notes-text';
-import { NOTE_BODY_MAX_BYTES, noteBodyBytes, noteFits } from '@/lib/messaging/note-size';
+import { noteBodyCap, noteBodyBytes, noteFits } from '@/lib/messaging/note-size';
 
 type Props = {
   identity: {
@@ -564,9 +564,11 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     return outboundStatus(true, note.delivered === true);
   };
 
-  const composeSizeLine = !noteFits(draft) ? NOTES_COPY.sizeOver(noteBodyBytes(draft) - NOTE_BODY_MAX_BYTES)
-    : noteBodyBytes(draft) >= NOTE_BODY_MAX_BYTES * 0.8
-      ? NOTES_COPY.sizeLeft(NOTE_BODY_MAX_BYTES - noteBodyBytes(draft))
+  const cap = noteBodyCap();
+  const draftBytes = noteBodyBytes(draft);
+  const composeSizeLine = !noteFits(draft) ? NOTES_COPY.sizeOver(draftBytes - cap)
+    : draftBytes >= cap * 0.8
+      ? NOTES_COPY.sizeLeft(cap - draftBytes)
       : null;
   const sendDisabled = busy || !sender?.canonical || rows.length === 0 || !selected || !noteFits(draft);
   // Has THIS conversation's peer already sent us a verified receipt? Gates the "Awaiting delivery confirmation" promise (Hypatia #745).

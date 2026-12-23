@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mintHeadlessAgent } from '../identity/headless-mint';
 import { memIO } from './ratchet-test-io';
 import { NoteSendError, sendNoteToPeer } from './transport';
+import { noteBodyCap } from './note-size';
 import type { NoteRecord } from './types';
 
 type Minted = Awaited<ReturnType<typeof mintHeadlessAgent>>;
@@ -77,5 +78,40 @@ test('T3 a 5xx response still throws as unconfirmed', async () => {
     assert.equal(error.kind, 'unconfirmed');
     return true;
   });
+  assert.equal(stored.length, 0);
+});
+
+test('T3 an over-cap body is refused before any relay fetch', async () => {
+  let fetchCalls = 0;
+  const stored: NoteRecord[] = [];
+  const result = sendNoteToPeer({
+    admit: () => true,
+    sender: { fingerprint: senderIdentity.fingerprint, participant_kind: 'human' },
+    senderPublicKeyArmored: senderIdentity.public_key,
+    senderPrivateKeyArmored: sender.secret_material.classicalPrivateKey,
+    passphrase: sender.secret_material.classicalKpass,
+    senderPqKemPublicKey: senderIdentity.pq_kem_public_key,
+    senderPqSigPublicKey: senderIdentity.pq_sig_public_key,
+    peerFingerprint: peerIdentity.fingerprint,
+    peerPublicKeyArmored: peerIdentity.public_key,
+    peerPqKemPublicKey: peerIdentity.pq_kem_public_key,
+    body: 'a'.repeat(noteBodyCap() + 1),
+    fetchImpl: (async () => {
+      fetchCalls += 1;
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch,
+    io: {
+      ratchet: memIO().io,
+      putNote: async (note: NoteRecord) => { stored.push(note); },
+      listThreads: async () => [],
+      putThread: async () => {},
+    },
+  });
+  await assert.rejects(result, (error) => {
+    assert.ok(error instanceof NoteSendError);
+    assert.equal(error.kind, 'not-sent');
+    return true;
+  });
+  assert.equal(fetchCalls, 0);
   assert.equal(stored.length, 0);
 });

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mintHeadlessAgent } from '../identity/headless-mint';
 import { memIO } from './ratchet-test-io';
 import { sendNoteToPeer } from './transport';
-import { NOTE_BODY_MAX_BYTES, noteBodyBytes, noteDepositEstimate, noteFits } from './note-size';
+import { NOTE_BODY_MAX_BYTES, noteBodyCap, noteBodyBytes, noteDepositEstimate, noteFits } from './note-size';
 
 function utf8BodyOfBytes(byteLength: number): string {
   let out = '';
@@ -18,7 +18,14 @@ function utf8BodyOfBytes(byteLength: number): string {
   return out;
 }
 
+test('T1 noteBodyCap exposes the exported byte cap', () => {
+  assert.equal(noteBodyCap(), NOTE_BODY_MAX_BYTES);
+  assert.ok(Number.isSafeInteger(noteBodyCap()));
+  assert.ok(noteBodyCap() > 0);
+});
+
 test('T1 noteBodyBytes counts UTF-8 bytes and noteFits uses the byte cap exactly', () => {
+  const cap = noteBodyCap();
   assert.equal(noteBodyBytes(''), 0);
   assert.equal(noteBodyBytes('ascii'), 5);
   assert.equal(noteBodyBytes('é'), 2);
@@ -26,15 +33,16 @@ test('T1 noteBodyBytes counts UTF-8 bytes and noteFits uses the byte cap exactly
   assert.equal(noteBodyBytes('😀'), 4);
   assert.equal(noteBodyBytes('a€😀'), 8);
 
-  assert.equal(noteFits('a'.repeat(NOTE_BODY_MAX_BYTES - 1)), true);
-  assert.equal(noteFits('a'.repeat(NOTE_BODY_MAX_BYTES)), true);
-  assert.equal(noteFits('a'.repeat(NOTE_BODY_MAX_BYTES + 1)), false);
+  assert.equal(noteFits('a'.repeat(cap - 1)), true);
+  assert.equal(noteFits('a'.repeat(cap)), true);
+  assert.equal(noteFits('a'.repeat(cap + 1)), false);
 
-  assert.equal(noteFits('a'.repeat(NOTE_BODY_MAX_BYTES - 3) + '€'), true, 'a multi-byte character ending exactly at the cap fits');
-  assert.equal(noteFits('a'.repeat(NOTE_BODY_MAX_BYTES - 2) + '€'), false, 'a multi-byte character straddling the cap does not fit');
+  assert.equal(noteFits('a'.repeat(cap - 3) + '€'), true, 'a multi-byte character ending exactly at the cap fits');
+  assert.equal(noteFits('a'.repeat(cap - 2) + '€'), false, 'a multi-byte character straddling the cap does not fit');
 });
 
 test('T2 noteDepositEstimate covers real deposit bodies and stays inside the relay cap', async () => {
+  const cap = noteBodyCap();
   const [sender, peer] = await Promise.all([
     mintHeadlessAgent({ throwaway: true }),
     mintHeadlessAgent({ throwaway: true }),
@@ -52,7 +60,7 @@ test('T2 noteDepositEstimate covers real deposit bodies and stays inside the rel
   };
   const encoder = new TextEncoder();
 
-  for (const byteLength of [0, 1024, 4096, NOTE_BODY_MAX_BYTES]) {
+  for (const byteLength of [0, 1024, 4096, cap]) {
     for (const kind of ['ascii', 'utf8'] as const) {
       const body = kind === 'ascii' ? 'a'.repeat(byteLength) : utf8BodyOfBytes(byteLength);
       assert.equal(noteBodyBytes(body), byteLength);
@@ -92,5 +100,5 @@ test('T2 noteDepositEstimate covers real deposit bodies and stays inside the rel
     }
   }
 
-  assert.ok(noteDepositEstimate(NOTE_BODY_MAX_BYTES) <= 65_536);
+  assert.ok(noteDepositEstimate(cap) <= 65_536);
 });

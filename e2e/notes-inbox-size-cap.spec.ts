@@ -1,6 +1,6 @@
 import { test, expect, type Page } from '@playwright/test';
 import { seedAliceWithBob } from './fixtures/deposit-note';
-import { NOTE_BODY_MAX_BYTES } from '../src/lib/messaging/note-size';
+import { noteBodyCap } from '../src/lib/messaging/note-size';
 import { NOTES_COPY } from '../src/components/notes/notes-copy';
 
 async function genesis(page: Page, name: string) {
@@ -31,7 +31,7 @@ test('T5 an over-cap draft cannot send, and a 413 keeps the accepted-size draft 
   await expect(panel).toBeVisible();
   await panel.getByTestId('notes-contact-picker').selectOption(bob.fingerprint);
 
-  const overCapBody = 'x'.repeat(NOTE_BODY_MAX_BYTES + 1);
+  const overCapBody = 'x'.repeat(noteBodyCap() + 1);
   await panel.getByTestId('notes-compose').fill(overCapBody);
   await expect(panel.getByTestId('notes-send-btn')).toBeDisabled();
   await expect(panel.getByTestId('notes-size-status')).toHaveText(NOTES_COPY.sizeOver(1));

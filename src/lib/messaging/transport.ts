@@ -17,6 +17,7 @@ import { isTripleRatchetBody, chooseWireBody, ownerBoundRatchetIO, type OpenFail
 import type { RatchetIdentity, RatchetPeer } from '@/lib/crypto/message-ratchet';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import { routeV2Send, sameRouteClass, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
+import { noteBodyCap, noteFits } from './note-size';
 
 export interface NoteSenderIdentity {
   fingerprint: string;
@@ -121,6 +122,9 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   if (typeof args.admit !== 'function') throw new Error('recipient check is required');
   if (!args.admit(args.peerFingerprint)) {
     throw new NoteSendError('blocked', new Error('recipient is blocked or not in the address book'), { note_id: '', thread_id: args.threadId ?? '' });
+  }
+  if (!noteFits(args.body)) {
+    throw new NoteSendError('not-sent', new Error(`note body exceeds ${noteBodyCap()} byte cap`), { note_id: '', thread_id: args.threadId ?? '' });
   }
   const fetchImpl = args.fetchImpl ?? fetch;
   const relayBase = args.relayBase ?? '/api/relay';

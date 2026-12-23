@@ -75,14 +75,15 @@ export const NOTES_COPY = {
 } as const;
 
 export function sizeLeft(remainingBytes: number): string {
-  return remainingBytes >= 1_000
+  if (remainingBytes >= 1_000) return 'Getting close to the limit.';
+  return remainingBytes >= 200
     ? 'Almost at the limit — about a paragraph left.'
-    : 'Almost at the limit — a few lines left.';
+    : 'Almost at the limit — a line or two left.';
 }
 
 export function sizeOver(overBytes: number): string {
   return overBytes >= 2_000
-    ? 'Too long to send: shorten it by a few paragraphs.'
+    ? 'Too long to send: shorten it by at least a few paragraphs.'
     : 'Too long to send: shorten it.';
 }
 
