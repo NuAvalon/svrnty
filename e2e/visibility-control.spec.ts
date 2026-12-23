@@ -91,7 +91,7 @@ test('V3 going private stores it, keeps every other setting, and tells the serve
   await theSwitch(page).click();
   await expect(page.getByText(PRIVATE_ADA)).toBeVisible();
   const s = await state(page, ADA);
-  expect(s.metadata).toEqual({ notes: 'kept', share_settings: { share_card: true, open_visibility: true, per_contact_private: true } });
+  expect(s.metadata).toEqual({ notes: 'kept', share_settings: { share_card: true, open_visibility: true, per_contact_private: true, know_choice: 'private' } });
   expect(s.writes).toBe(1);
   expect(s.server).toEqual([{ senderFp: ADA, consent: { trusted: true, openVisibility: true, blocked: false, perContactPrivate: true } }]);
 });

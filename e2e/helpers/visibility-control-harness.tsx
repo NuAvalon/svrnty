@@ -7,10 +7,11 @@ import { book, releaseHeldReads, type FakeRow } from './visibility-fake-book';
 const OWNER = '0'.repeat(64);
 let root: Root | null = null;
 
+// The default row is somebody the owner SHOWS: an answered 'shown' (nobody is shown without an answer). A test that means private passes per_contact_private: true, which always wins.
 function put(fingerprint: string, name: string, share: Record<string, unknown>): void {
   const row: FakeRow = {
     id: `id-${fingerprint.slice(0, 4)}`, owner: OWNER, fingerprint, name, trust_level: 'trusted', trusted: true, blocked: false,
-    metadata: { notes: 'kept', share_settings: { share_card: true, open_visibility: true, per_contact_private: false, ...share } },
+    metadata: { notes: 'kept', share_settings: { share_card: true, open_visibility: true, per_contact_private: false, know_choice: 'shown', ...share } },
   };
   book.rows = [...book.rows.filter((r) => r.fingerprint !== fingerprint), row];
 }
