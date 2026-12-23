@@ -119,6 +119,12 @@ export interface ShownVisibility {
 }
 export const VISIBILITY_UNKNOWN: ShownVisibility = Object.freeze({ known: false, on: false, touched: false, from: null });
 export const shownFrom = (start: VisibilityStart): ShownVisibility => ({ known: true, on: start.visible, touched: false, from: start });
+/**
+ * Whether the person on the screen would start PENDING if the owner adds them without a tap: nobody has an answer for them, and the owner's default is not set (or can't be read), so the
+ * start rule saves 'pending'. The switch then says so instead of "Private:". A tap is the owner's answer, so a touched switch is never pending.
+ */
+export const isPendingStart = (shown: ShownVisibility): boolean =>
+  shown.known && !shown.touched && shown.from?.expected === 'none' && (shown.from.defaultState === 'not-set' || shown.from.defaultState === 'unreadable');
 /** Whether the owner can move the switch: not while nothing could be read, and not for a private contact. */
 export const canMove = (shown: ShownVisibility): boolean => shown.known && !shown.from?.onlyOnCard;
 

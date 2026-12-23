@@ -50,10 +50,12 @@ const legacy = async (people: HybridRecipient[]) => {
 beforeEach(async () => {
   lockSession(); (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('session-pass'); await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase); await setActiveFingerprint(alice.fingerprint);
-  await enqueueGateArrival(A(), arrivalOf(frank) as never); await recordPendingVisibility(arrivalOf(frank), false, 'none');
+  await enqueueGateArrival(A(), arrivalOf(frank) as never);
   for (const p of [bob, carol, dave, erin]) await byHand(p);
   await fromFile(frank);
   await legacy([bob, carol, dave, frank]);
+  // The No is written after the add on purpose: an add forgets the person's saved Gate switch in its own commit, so a contact that has one beside it is the state a device holds from before.
+  await putSaved({ [frank.fingerprint]: { v: 'off', at: Date.now() } }, null);
 });
 
 const rawDb = () => new Promise<IDBDatabase>((ok, no) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });

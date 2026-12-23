@@ -134,8 +134,8 @@ test('U7 a locked session is refused', async () => {
   await assert.rejects(() => updateContactsWithin(A(), () => new Map()), /locked/i);
 });
 
-test('U8a a No saved for somebody is reported for THAT person only', async () => {
-  await saveNoForFrank(); await byHand(frank);
+test('U8a a No saved for somebody is reported for THAT person only (the entry is written after the add: an add forgets the person\'s entry, so this is the state a device holds from before)', async () => {
+  await byHand(frank); await putSavedChoices({ [frank.fingerprint]: { v: 'off', at: Date.now() } }, null);
   let flags: Array<[string, boolean]> = []; let unreadable: boolean | undefined;
   await updateContactsWithin(A(), (read) => { flags = read.rows.map((r) => [r.fingerprint, read.savedNo(r)]); unreadable = read.savedUnreadable; return new Map(); });
   assert.equal(flags.length, 5);
@@ -172,8 +172,8 @@ const putSavedChoices = async (map: Record<string, { v: 'on' | 'off'; at: number
   rawPut('settings', ((await pendingVisibilityPutOp(A(), map, lostAt)) as { value: unknown }).value);
 
 test('U8d a saved No never runs out here: one of 31 days and one of 400 days are still reported, for those people only', async () => {
+  await byHand(frank); // an add forgets that person's entry, so the entries are written after it (the state a device holds from before)
   await putSavedChoices({ [frank.fingerprint]: { v: 'off', at: Date.now() - 31 * DAY }, [erin.fingerprint]: { v: 'off', at: Date.now() - 400 * DAY } }, null);
-  await byHand(frank);
   let flagged: string[] = [];
   await updateContactsWithin(A(), (read) => { flagged = read.rows.filter((r) => read.savedNo(r)).map((r) => r.fingerprint); return new Map(); });
   assert.deepEqual([...flagged].sort(), [erin.fingerprint, frank.fingerprint].sort());

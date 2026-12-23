@@ -59,7 +59,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, hasUnprotectedContactRows, addContact, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact,
+  getAllContacts, hasUnprotectedContactRows, addContact, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -111,6 +111,8 @@ import {
   type TrustActionKind,
   type TrustActionTarget,
 } from '@/components/trust-actions/trust-actions';
+import { VISIBILITY_SWITCH_COPY, handAddAlreadyLine, visibilitySwitchFill } from '@/components/contacts/visibility-switch-copy';
+
 
 // --- Types ---
 // Binary trust: known or trusted. No tiers.
@@ -274,6 +276,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [newContactForm, setNewContactForm] = useState({
     name: '', email: '', fingerprint: '', public_key: '',
   });
+  // The hand-add dialog shows no switch: a person added by hand starts private and unanswered. `handAddAlready`: the last Add found the person already a contact and changed nothing (the
+  // dialog stays open and says so); it holds the line handAddAlreadyLine chose for the row found.
+  const [handAddAlready, setHandAddAlready] = useState<false | string>(false);
   const [editContactForm, setEditContactForm] = useState({
     id: '', name: '', email: '', fingerprint: '', public_key: '',
     notes: '',
@@ -495,6 +500,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
   // --- Handlers ---
 
+  // Each opening of the dialog starts without the already-a-contact line.
+  useEffect(() => { setHandAddAlready(false); }, [showAddDialog]);
+
     const handleAddContact = async () => {
     if (!fingerprint) return;
     try {
@@ -506,7 +514,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (newContactForm.fingerprint === fingerprint) {
         throw new ContactInputError('add-self');
       }
-      await addContact(fingerprint, {
+      await addContactByHand(fingerprint, {
         name: newContactForm.name,
         email: newContactForm.email,
         fingerprint: newContactForm.fingerprint,
@@ -518,6 +526,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       await loadContacts();
       onContactsChange?.();
     } catch (err) {
+      // The person is already a contact: nothing was added and their row was not touched, so the dialog stays open and says so (never closes as if it had added them).
+      if (err instanceof ContactAlreadyHere) { setHandAddAlready(handAddAlreadyLine(err.existing)); return; }
       setError(contactFailureMessage(err, 'add'));
     } finally {
       setLoading(false);
@@ -2154,11 +2164,17 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="fp" className="text-sm font-medium">Fingerprint</label>
-                <Input id="fp" value={newContactForm.fingerprint} onChange={e => setNewContactForm(p => ({ ...p, fingerprint: e.target.value }))} placeholder="PGP fingerprint" />
+                <Input id="fp" value={newContactForm.fingerprint} onChange={e => { setNewContactForm(p => ({ ...p, fingerprint: e.target.value })); setHandAddAlready(false); }} placeholder="PGP fingerprint" />
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="pubkey" className="text-sm font-medium">Public Key</label>
                 <Textarea id="pubkey" value={newContactForm.public_key} onChange={e => setNewContactForm(p => ({ ...p, public_key: e.target.value }))} placeholder="Paste PGP public key" className="font-mono text-xs" rows={5} />
+              </div>
+              <div data-testid="hand-add-visibility">
+                <p style={{ margin: 0, fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{visibilitySwitchFill(VISIBILITY_SWITCH_COPY.HAND_ADD_STARTS_PRIVATE, newContactForm.name)}</p>
+                {handAddAlready ? (
+                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{handAddAlready}</p>
+                ) : null}
               </div>
             </div>
             <DialogFooter>

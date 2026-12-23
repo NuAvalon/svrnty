@@ -46,13 +46,15 @@ test('JC2 any error shows the site\'s fixed sentence and none of the thrower\'s 
   } finally { console.error = real; }
 });
 
-test('JC3 THE COMPONENT: no error text is read, the three catches use the site map, and the old fallbacks are gone', () => {
+test('JC3 THE COMPONENT: no error text is read, the three catches and the key check of a step that saved nothing use the site map, and the old fallbacks are gone', () => {
   const jc = code('JoinerCeremony.tsx');
   assert.ok(!/\.message\b/.test(jc), 'no .message left in the link-landing screen');
   assert.equal(jc.split("setError(joinerFailureMessage(err, 'openLink'))").length - 1, 1);
   assert.equal(jc.split("setError(joinerFailureMessage(err, 'addToGate'))").length - 1, 1);
   assert.equal(jc.split("setShardMsg(joinerFailureMessage(err, 'keepPiece'))").length - 1, 1);
-  assert.equal((jc.match(/joinerFailureMessage\(/g) ?? []).length, 3);
+  // The fourth: the visibility step saved nothing and its key check failed (not a stale tab). That is the Add stopping, so the Add's own line, never the switch's "Couldn't save".
+  assert.equal(jc.split("setError(joinerFailureMessage(end.error, 'addToGate'))").length - 1, 1);
+  assert.equal((jc.match(/joinerFailureMessage\(/g) ?? []).length, 4);
   assert.ok(!/Could not add them to your Gate\./.test(jc) && !/Could not accept the piece\./.test(jc), 'the old fallbacks are gone');
   assert.ok(!jc.includes("This link isn't available."), 'the link-unavailable sentence lives only in the constants file');
 });

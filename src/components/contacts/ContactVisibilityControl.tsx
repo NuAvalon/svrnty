@@ -8,6 +8,7 @@ import { emitContactChange, subscribeContactChanges } from '@/lib/contacts/conta
 import type { Visibility } from '@/lib/contacts/contact-visibility';
 import { setContactVisibility, storedContactVisibility } from '@/lib/contacts/set-contact-visibility';
 import { VisibilitySwitch } from './VisibilitySwitch';
+import { SAVABLE_CONTACT_ID } from '@/lib/contacts/is-svrn-contact';
 
 export interface ContactVisibilityControlProps {
   ownerFp: string;
@@ -25,12 +26,11 @@ const stateOf = (stored: Visibility, saveError: boolean): State => ({
   saving: false,
 });
 
-// The save accepts only this form of a contact's id. For any other form the switch could never save, so it isn't offered.
-const SAVABLE_ID = /^[0-9a-f]{64}$/;
+// The save accepts only one form of a contact's id (SAVABLE_CONTACT_ID). For any other form the switch could never save, so it isn't offered.
 
 /** One mount belongs to one person (the key), so nothing read or tapped for the last person can be on the screen for the next one. */
 export function ContactVisibilityControl(props: ContactVisibilityControlProps) {
-  if (!SAVABLE_ID.test(props.contactFp)) return null;
+  if (!SAVABLE_CONTACT_ID.test(props.contactFp)) return null;
   return <OnePerson key={`${props.ownerFp}:${props.contactFp}`} {...props} />;
 }
 

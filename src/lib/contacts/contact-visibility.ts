@@ -85,7 +85,7 @@ export function holdsAnswer(metadata: unknown, visible: boolean): boolean {
   return readKnowChoice(metadata) === (visible ? 'shown' : 'private') && storedPrivateFlag(metadata) === !visible;
 }
 
-export type KnowOrigin = 'owner' | 'file';
+export type KnowOrigin = 'owner' | 'file' | 'hand';
 
 /** The stored value as it is, own keys only, or undefined. */
 function storedOrigin(metadata: unknown): unknown {
@@ -94,9 +94,10 @@ function storedOrigin(metadata: unknown): unknown {
   return isObject(ss) ? own(ss, KNOW_ORIGIN_KEY) : undefined;
 }
 
-/** The road this person came by. Only the exact string 'owner' reads as owner; absent, damaged, unknown, inherited or a malformed container read as 'file' (the cautious side). */
+/** The road this person came by. Only the exact strings 'owner' and 'hand' read as themselves; absent, damaged, unknown, inherited or a malformed container read as 'file' (the cautious side). */
 export function readKnowOrigin(metadata: unknown): KnowOrigin {
-  return storedOrigin(metadata) === 'owner' ? 'owner' : 'file';
+  const o = storedOrigin(metadata);
+  return o === 'owner' || o === 'hand' ? o : 'file';
 }
 
 /** PURE: the metadata with the road written, every other key kept. Writes the road only; it answers nothing. */
@@ -107,9 +108,11 @@ export function withKnowOrigin(metadata: unknown, origin: KnowOrigin): Record<st
   return { ...md, share_settings: { ...ss, [KNOW_ORIGIN_KEY]: origin } };
 }
 
-/** PURE: the road for a NEW contact the app adds itself. A record the file road already marked 'file' stays 'file'; anything else a caller carries is replaced by 'owner' (the owner roads write it, a claim does not). */
+/** PURE: the road for a NEW contact the app adds itself. A record the file road marked 'file' or the hand road marked 'hand' keeps it; anything else a caller carries is replaced by 'owner' (the owner roads write it, a claim does not).
+ *  A caller that carries 'hand' on another road keeps it: that can only hold a person back, never show them. */
 export function withAddOrigin(metadata: unknown): Record<string, unknown> {
-  return withKnowOrigin(metadata, storedOrigin(metadata) === 'file' ? 'file' : 'owner');
+  const o = storedOrigin(metadata);
+  return withKnowOrigin(metadata, o === 'file' || o === 'hand' ? o : 'owner');
 }
 
 export type HeldKind = 'private' | 'no-choice';

@@ -253,6 +253,9 @@ test('PIN: addContact still turns a ConstraintError into the existing record (th
   assert.match(body, /getContactByFingerprint\(ownerFingerprint, record\.fingerprint\)/);
   // a ConstraintError whose lookup finds nothing, and every other error, still rethrows (fail closed)
   assert.match(body, /if \(existing\) return existing;\s*\}\s*throw e;/);
+  // SOURCE PIN (no store test reaches this branch for the hand add: a concurrent add is caught by the manifest compare first): the add that won is somebody else's, so the
+  // caller is told (the hand-add then refuses as already-here instead of closing as if its switch was applied).
+  assert.match(body, /if \(existing\) foundHere\?\.\(\);[^\n]*\n\s*if \(existing\) return existing;/);
 });
 
 test('PIN: the unconditional multi-store writer (txPutMany) is gone, and commitIfUnchanged keeps the FIRST error (this stops the overwrite form from being copied back)', () => {

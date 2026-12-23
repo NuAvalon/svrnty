@@ -15,6 +15,8 @@
 
 import {
   addContact,
+  admitCleanupRows,
+  commitExtra,
   enqueueGateArrival,
   getContactByFingerprint,
   getGateArrival,
@@ -29,6 +31,7 @@ import {
   type IssuedCodeMap,
 } from '@/lib/identity/client-store';
 import { emitContactChange } from '@/lib/contacts/contact-events';
+import { casRetry } from '@/lib/identity/contact-cas';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
 import type { JoinerCarriedPass, PendingJoiner } from '@/lib/trust/joiner-response';
 import { holdCarried, holdEpoch, noteGateReport, type GateReport } from '@/lib/trust/carried-pass-hold';
@@ -195,7 +198,8 @@ export async function dismissGateArrival(ownerFp: string, peerFp: string): Promi
   // The user's DECLINE: the person also leaves every issued-code row on the device, their place staying used as a count. FIRST, so a release that fails throws before the decline and the user retries; the
   // other order could leave a declined person's fingerprint on the device with nothing left to retry. (admitGateArrival does NOT release: an admitted person is in the book and the row is how a redelivery is recognised.)
   await releaseAcceptedId(ownerFp, peerFp);
-  await removeGateArrival(ownerFp, peerFp);
+  // A No keeps nothing: the arrival AND the person's saved Gate switch leave in ONE commit (the same rows an Admit cleans up), so no entry outlives the decline for any other road to read.
+  await casRetry('dismiss-gate-arrival', () => commitExtra(() => admitCleanupRows(ownerFp, peerFp)));
   emitContactChange({ ids: [], reason: 'ui-edit' });
 }
 

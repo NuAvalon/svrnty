@@ -20,6 +20,8 @@ export interface VisibilitySwitchProps {
   gateLine?: boolean;
   /** A failed write: the switch keeps the stored value and this line shows. */
   saveError?: boolean;
+  /** The person would start pending (no default saved or it can't be read, and no tap): off shows PENDING_START, never OFF_STATE. */
+  pending?: boolean;
 }
 
 export function VisibilitySwitch({
@@ -30,6 +32,7 @@ export function VisibilitySwitch({
   showOffState = false,
   gateLine = false,
   saveError = false,
+  pending = false,
 }: VisibilitySwitchProps) {
   const helpId = useId();
   const label = visibilitySwitchFill(VISIBILITY_SWITCH_COPY.SWITCH_LABEL, name);
@@ -80,7 +83,11 @@ export function VisibilitySwitch({
       <p id={helpId} style={{ margin: '6px 0 0', fontSize: 11, color: E.muted, lineHeight: 1.5 }}>
         {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.SWITCH_HELP, name)}
       </p>
-      {showOffState && !checked ? (
+      {pending && !checked ? (
+        <p data-testid="visibility-pending-start" style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
+          {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.PENDING_START, name)}
+        </p>
+      ) : showOffState && !checked ? (
         <p style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
           {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.OFF_STATE, name)}
         </p>

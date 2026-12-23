@@ -1,5 +1,5 @@
 // know_choice on the real store: fake-indexeddb, real sealing.
-//   G1  a saved "private" for a person, then the same person ADDED BY HAND with no setting: hidden (turned round from the probe that showed them)
+//   G1  a saved "private" for a person, then the same person ADDED BY HAND with no setting (default not set): hidden as PENDING (the default decides), and the saved entry is gone
 //   A1  a file import that meets a person already HERE keeps the held answer, 'shown' and 'private'
 // Run: npx tsx --test src/lib/contacts/know-choice-store.test.ts
 import 'fake-indexeddb/auto';
@@ -10,7 +10,7 @@ import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, addContactFromFile, writeVisibilityDefault, getContactByFingerprint, getAllContacts, enqueueGateArrival, contactFromPlaintextBackup,
   type ContactRecord, type GateArrival,
 } from '@/lib/identity/client-store';
-import { recordPendingVisibility } from './pending-visibility';
+import { recordPendingVisibility, pendingVisibilityFor } from './pending-visibility';
 import { applyVisibility, readKnowChoice, readVisibility } from './contact-visibility';
 
 let alice: HybridRecipient;
@@ -37,12 +37,13 @@ const person = (p: HybridRecipient, metadata?: unknown) => ({
 }) as never;
 const stored = async (p: HybridRecipient) => (await getContactByFingerprint(A(), p.fingerprint))?.metadata;
 
-test('G1 "private" saved at the Gate, then the same person added by hand with no setting: HIDDEN and a CHOSEN private (they said No), not shown, not pending', async () => {
+test('G1 "private" saved at the Gate, then the same person added by hand with no setting and no default: HIDDEN as pending (the default decides, the Gate switch is not read), and the saved entry is gone', async () => {
   await enqueueGateArrival(A(), arrivalOf(bob));
   await recordPendingVisibility(cardOf(bob), false, 'none');
   await addContact(A(), person(bob));
   assert.equal(readVisibility(await stored(bob)), 'hidden');
-  assert.equal(readKnowChoice(await stored(bob)), 'private', "the owner said No: the start rule keeps it as a chosen private ('pending' would say they had not chosen); know-choice-saved-no-start-store.test.ts has every default");
+  assert.equal(readKnowChoice(await stored(bob)), 'pending', "nobody chose for the contact: pending, from the default; know-choice-saved-no-start-store.test.ts has every default");
+  assert.equal(await pendingVisibilityFor(cardOf(bob)), 'none', 'the entry left in the same commit');
 });
 
 test('G2 control: the same hand-add with NO saved choice at all is hidden too (no setting never means shown)', async () => {

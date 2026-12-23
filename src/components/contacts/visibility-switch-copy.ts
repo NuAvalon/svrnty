@@ -1,6 +1,7 @@
 // The words of the per-contact visibility switch: the one source file its tests pin byte for byte. {name} is the contact's display name as shown elsewhere
 // on that screen. It is never a fingerprint, an id or an email.
 import { frameSafeName, isBlankName } from '@/lib/identity/frame-safe-name';
+import { cardOffersVisibilitySwitch } from '@/lib/contacts/is-svrn-contact';
 
 export const VISIBILITY_SWITCH_COPY = Object.freeze({
   SWITCH_LABEL: 'Show {name} as someone I know',
@@ -30,6 +31,15 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   /** Same place, when the screen was about somebody who already was a contact and they are gone by the tap. Nothing was saved, so never the line about a saved choice. It names no one who removed them. */
   CONTACT_REMOVED: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Add to my Gate.',
   CONTACT_REMOVED_ADMIT: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Admit as Known.',
+  /** In place of OFF_STATE (the Gate's Admit sheet) when the person would start pending: the owner has no default saved, or it can't be read, and has not tapped. Never "Private:". */
+  PENDING_START: "You haven't chosen yet, so {name} can't show or introduce you until you do.",
+  /** In the hand-add dialog, which has no switch: a person added by hand starts private and unanswered, whatever the default. Never "visible" on add, and nothing points to a control that could show them before they're connected. */
+  HAND_ADD_STARTS_PRIVATE: "{name} starts private: not shown to anyone, and not introduced through you.",
+  /** In the hand-add dialog, when the person is already a contact: nothing was added and nothing about them changed; the add never reaches their row. "This person", never
+   *  the typed name (the match is by keys, so their saved name may differ). Shown only when the row found has a card with the switch (cardOffersVisibilitySwitch), so the pointer is true. */
+  HAND_ADD_ALREADY: "This person is already in your contacts, so nothing was added or changed. To change whether they're shown as someone you know, open them in Contacts.",
+  /** The same, when the row found has a card WITHOUT the switch: no pointer to a control that isn't there. */
+  HAND_ADD_ALREADY_SHORT: 'This person is already in your contacts, so nothing was added or changed.',
 });
 
 /** Stands in for a name that would show nothing. A subject in most of the sentences above, so not "them". Never in quotes: it is our word, not theirs. */
@@ -42,4 +52,9 @@ export const SWITCH_NAME_FALLBACK = 'this person';
 export function visibilitySwitchFill(template: string, name: unknown): string {
   const shown = isBlankName(name) ? SWITCH_NAME_FALLBACK : `"${frameSafeName(name)}"`;
   return template.replace(/\{name\}/g, () => shown);
+}
+
+/** The hand-add dialog's line when the person is already a contact: it points to their card only when that card shows the switch (the row FOUND decides, not what was typed). */
+export function handAddAlreadyLine(existing: { fingerprint?: string | null; public_key?: string | null }): string {
+  return cardOffersVisibilitySwitch(existing) ? VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY : VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY_SHORT;
 }
