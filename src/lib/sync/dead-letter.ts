@@ -10,7 +10,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { asMailboxEnvelopePackage } from './hybrid-dual-read';
 
 /** Why a blob did not become a message (F6: "can't open" and "failed to verify" are different classes). */
-export const DEAD_LETTER_REASONS = ['unknown-format', 'decrypt-failed', 'missing-key', 'verify-failed', 'unverified-frame', 'not-in-book', 'ratchet-unopenable', 'ratchet-local', 'ratchet-desync', 'session-reset', 'expired', 'lens-method-cap', 'lens-shared-slot'] as const;
+export const DEAD_LETTER_REASONS = ['unknown-format', 'decrypt-failed', 'missing-key', 'verify-failed', 'unverified-frame', 'not-in-book', 'ratchet-unopenable', 'ratchet-local', 'ratchet-desync', 'session-reset', 'expired', 'lens-method-cap', 'lens-shared-slot', 'future-type'] as const;
 export type DeadLetterReason =
   | 'unknown-format' // not a shape this build can open
   | 'decrypt-failed' // right shape, would not open
@@ -24,7 +24,8 @@ export type DeadLetterReason =
   | 'session-reset' // a held ratchet frame released because the session with that contact was replaced: by the USER's own reset (T3, Flint reset semantics R2) or by adopting THEIR new session (R5, live-book-poll.ts), where the user did nothing
   | 'expired' // arrived after its time limit
   | 'lens-method-cap' // a MAC-VERIFIED lens payload refused whole: it would grow the contact's lens_methods past the cap (lenses R8a — never 'unverified-frame', the MAC verified)
-  | 'lens-shared-slot'; // a MAC-VERIFIED lens payload refused whole: two values in one kind+label slot (lenses R8a — never 'unverified-frame', the MAC verified)
+  | 'lens-shared-slot' // a MAC-VERIFIED lens payload refused whole: two values in one kind+label slot (lenses R8a — never 'unverified-frame', the MAC verified)
+  | 'future-type'; // OPENED, and names a wire type this build does not have (a newer client's frame, future-type.ts): not a message, never counted; the type is not kept
 
 /**
  * Only these reasons come AFTER the sender was authenticated, so only they may carry a fingerprint (F3: the sender fields of an
@@ -43,7 +44,7 @@ export type BenignTerminal = (typeof BENIGN_TERMINALS)[number];
  * Reasons whose rows are NOT about a message (Flint ruling a, Hypatia #2001): a stranger's contact-update, joiner or receipt frame.
  * A row of one of these may exist, but it must never feed any "N messages ..." count in the UI.
  */
-export const NON_MESSAGE_REASONS: ReadonlySet<DeadLetterReason> = new Set<DeadLetterReason>(['unverified-frame', 'lens-method-cap', 'lens-shared-slot']);
+export const NON_MESSAGE_REASONS: ReadonlySet<DeadLetterReason> = new Set<DeadLetterReason>(['unverified-frame', 'lens-method-cap', 'lens-shared-slot', 'future-type']);
 export function isMessageReason(reason: DeadLetterReason): boolean {
   return !NON_MESSAGE_REASONS.has(reason);
 }

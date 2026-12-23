@@ -11,7 +11,7 @@
 //   U  sender unknown unknown-format, decrypt-failed, missing-key, verify-failed, AND any authenticated-reason row with NO fp: count only.
 //   X  too late       expired: count only.
 //   S  not a contact  not-in-book: ONE presence line, no number/fp/name/time; after a dismissal it returns only for a row first seen later.
-// unverified-frame is not a message (dead-letter.ts NON_MESSAGE_REASONS) and never counts.
+// unverified-frame, the lens refusals and future-type are not messages (dead-letter.ts NON_MESSAGE_REASONS) and never count.
 
 import { normalizeFingerprintHex } from '@/lib/identity/fingerprint';
 import { isMessageReason, type DeadLetterReason, type DeadLetterRow } from '@/lib/sync/dead-letter';
@@ -35,6 +35,7 @@ const GROUP: Record<DeadLetterReason, CantOpenGroup | null> = {
   expired: 'X',
   'lens-method-cap': null, // a lens refusal — not a message (NON_MESSAGE_REASONS), never counts
   'lens-shared-slot': null, // same class
+  'future-type': null, // a newer client's frame this build cannot read — not a message (NON_MESSAGE_REASONS), never counts
 };
 
 export function groupFor(reason: DeadLetterReason): CantOpenGroup | null {
