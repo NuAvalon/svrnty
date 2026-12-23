@@ -6,9 +6,10 @@ import { test, expect, type Page } from '@playwright/test';
  * with one that won't open (unreadable). The person added has no key, so the add takes the start rule and the compare, and nothing else.
  *   HV1 default on: the line above the switch, the switch on, no "Private:", and the add goes through
  *   HV2 not set: the switch off with the pending line, never "Private:"
- *   HV3 can't be read: the switch and Add disabled, the line saying why, and the switch never on
+ *   HV3 can't be read: the switch off with the pending line (never on, never "Private:"), Add enabled, and the person added starts pending
  *   HV4 untouched, and the default goes away after the dialog opened: nobody added, the changed line, the switch moves to the new state; the next tap adds
  *   HV5 touched to private, and the default goes away meanwhile: the owner's choice is added, never compared
+ *   HV6 untouched, and the default stops being readable after the dialog opened: nobody added, the changed line, the switch moves to the pending start; the next tap adds
  */
 async function genesis(page: Page, name: string) {
   await page.goto('/');
@@ -81,15 +82,19 @@ test.describe('Add Contact: the visibility switch', () => {
     await expect(addBtn(page)).toBeEnabled();
   });
 
-  test('HV3 the default can\'t be read: the switch and Add disabled, the reason shown, the switch never on', async ({ page }) => {
+  test('HV3 the default can\'t be read: the switch off with the pending line, never on, and Add works', async ({ page }) => {
     await genesis(page, 'Hand Three');
     await defaultRow(page, 'damage');
     await openDialog(page);
     await fill(page, 'Fay');
-    await expect(dialog(page).getByText("Your setting for new contacts can't be read, so nobody can be added right now. Close this and try again.")).toBeVisible();
-    await expect(theSwitch(page)).toBeDisabled();
+    await expect(dialog(page).getByText(PENDING('Fay'))).toBeVisible();
+    await expect(dialog(page).getByText("can't be read", { exact: false })).toHaveCount(0);
+    await expect(dialog(page).getByText('Private:', { exact: false })).toHaveCount(0);
+    await expect(theSwitch(page)).toBeEnabled();
     await expect(theSwitch(page)).not.toBeChecked();
-    await expect(addBtn(page)).toBeDisabled();
+    await expect(addBtn(page)).toBeEnabled();
+    await addBtn(page).click();
+    await expect(row(page, 'Fay')).toBeVisible({ timeout: 15_000 });
   });
 
   test('HV4 untouched, the default goes away after the dialog opened: nobody added, the changed line with the switch at the new state; the next tap adds', async ({ page }) => {
@@ -99,7 +104,7 @@ test.describe('Add Contact: the visibility switch', () => {
     await expect(theSwitch(page)).toBeChecked();
     await defaultRow(page, 'remove');
     await addBtn(page).click();
-    await expect(dialog(page).getByText('Meanwhile, your setting for new contacts changed. Check the switch above, then tap Add as Known.')).toBeVisible();
+    await expect(dialog(page).getByText("Meanwhile, the starting choice for new contacts changed, so they weren't added yet. Check the switch above, then tap Add as Known.")).toBeVisible();
     await expect(theSwitch(page)).not.toBeChecked();
     await expect(dialog(page).getByText(PENDING('Gus'))).toBeVisible();
     await expect(row(page, 'Gus')).toHaveCount(0);
@@ -117,5 +122,20 @@ test.describe('Add Contact: the visibility switch', () => {
     await defaultRow(page, 'remove');
     await addBtn(page).click();
     await expect(row(page, 'Hal')).toBeVisible({ timeout: 15_000 });
+  });
+
+  test('HV6 untouched, the default stops being readable after the dialog opened: nobody added, the changed line with the pending start; the next tap adds', async ({ page }) => {
+    await genesis(page, 'Hand Six');
+    await openDialog(page);
+    await fill(page, 'Ivy');
+    await expect(theSwitch(page)).toBeChecked();
+    await defaultRow(page, 'damage');
+    await addBtn(page).click();
+    await expect(dialog(page).getByText("Meanwhile, the starting choice for new contacts changed, so they weren't added yet. Check the switch above, then tap Add as Known.")).toBeVisible();
+    await expect(theSwitch(page)).not.toBeChecked();
+    await expect(dialog(page).getByText(PENDING('Ivy'))).toBeVisible();
+    await expect(row(page, 'Ivy')).toHaveCount(0);
+    await addBtn(page).click();
+    await expect(row(page, 'Ivy')).toBeVisible({ timeout: 15_000 });
   });
 });

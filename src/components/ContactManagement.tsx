@@ -531,7 +531,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         throw new ContactInputError('add-self');
       }
       const { carried, on, touched } = handAdd;
-      if (carried === null || carried === 'unreadable') return; // Add is disabled then; nothing is added at a value the owner was not shown
+      if (carried === null) return; // the default has not answered yet: Add is disabled then, and nothing is added at a value the owner was not shown
       await addContactByHand(fingerprint, {
         name: newContactForm.name,
         email: newContactForm.email,
@@ -545,7 +545,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       onContactsChange?.();
     } catch (err) {
       // The default changed after the dialog opened: nobody was added. The switch moves to the new default and the line says so, so "Check the switch above" is true.
-      if (err instanceof VisibilityDefaultChanged) { setHandAdd(handAddFrom(err.now, err.now !== 'unreadable')); return; }
+      if (err instanceof VisibilityDefaultChanged) { setHandAdd(handAddFrom(err.now, true)); return; }
       setError(contactFailureMessage(err, 'add'));
     } finally {
       setLoading(false);
@@ -2193,21 +2193,19 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                 <VisibilitySwitch
                   name={newContactForm.name}
                   checked={handAdd.on}
-                  disabled={handAdd.carried === null || handAdd.carried === 'unreadable' || loading}
-                  showOffState={handAdd.carried !== null && handAdd.carried !== 'unreadable'}
-                  pending={handAdd.carried === 'not-set' && !handAdd.touched}
+                  disabled={handAdd.carried === null || loading}
+                  showOffState={handAdd.carried !== null}
+                  pending={(handAdd.carried === 'not-set' || handAdd.carried === 'unreadable') && !handAdd.touched}
                   onToggle={(next) => setHandAdd((h) => ({ ...h, on: next, touched: true, changed: false }))}
                 />
-                {handAdd.carried === 'unreadable' ? (
-                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.danger, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_DEFAULT_UNREADABLE}</p>
-                ) : handAdd.changed ? (
+                {handAdd.changed ? (
                   <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_DEFAULT_CHANGED}</p>
                 ) : null}
               </div>
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setShowAddDialog(false)}>Cancel</Button>
-              <Button onClick={handleAddContact} disabled={loading || !newContactForm.name || !newContactForm.fingerprint || handAdd.carried === null || handAdd.carried === 'unreadable'}>
+              <Button onClick={handleAddContact} disabled={loading || !newContactForm.name || !newContactForm.fingerprint || handAdd.carried === null}>
                 {loading ? <><RefreshCw className="h-4 w-4 mr-2 animate-spin" />Adding...</> : <><UserPlus className="h-4 w-4 mr-2" />Add as Known</>}
               </Button>
             </DialogFooter>

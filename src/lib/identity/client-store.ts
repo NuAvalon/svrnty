@@ -4311,7 +4311,7 @@ export async function addContactByHand(ownerFingerprint: string, contact: Omit<C
     return addContactChecked(ownerFingerprint, { ...contact, metadata: withStartChoice(contact.metadata, start) as ContactRecord['metadata'] }, false);
   }
   const carried: string = choice.carried;
-  if (carried !== 'on' && carried !== 'off' && carried !== 'not-set') throw new Error(`hand-add: a dialog with an unreadable default cannot add (carried ${carried})`);
+  if (carried !== 'on' && carried !== 'off' && carried !== 'not-set' && carried !== 'unreadable') throw new Error(`hand-add: not a default label (carried ${carried})`);
   return addContactChecked(ownerFingerprint, contact, false, undefined, undefined, undefined, choice.carried);
 }
 

@@ -3,7 +3,8 @@
 //   HA2  untouched, and the default changed after the dialog opened: refused as default-changed, naming the new state; nothing is written (no contact, the saved Gate switch stays)
 //   HA3  touched: the owner's own choice is saved, even when the default changed meanwhile (an explicit choice beats the default, so it is never compared)
 //   HA4  untouched, and the default in the commit can't be read: refused as default-changed ('unreadable'); nothing is written, and nobody is shown
-//   HA5  a dialog that carried an unreadable default can't add (it shows Add disabled; the store refuses too), and writes nothing
+//   HA5  a dialog that carried an unreadable default still adds (its switch shows the pending start): the commit reads the same, and the person starts pending (private everywhere, not an answer)
+//   HA5b a dialog that carried an unreadable default, and the default reads by the commit: refused as default-changed, naming the state it now reads; nothing is written
 //   HA6  the add removes the person's saved Gate switch in the same commit, as every road but the Gate's Admit does
 //   HA7  touched, with no default at all: still the owner's choice
 // Run: node --import tsx --test src/lib/contacts/hand-add-store.test.ts
@@ -81,11 +82,23 @@ test('HA4 untouched, carried "on", and the default row will not open at the comm
   assert.equal(await rowOf(bob), null);
 });
 
-test('HA5 a dialog that carried "unreadable" cannot add: refused before anything is read or written', async () => {
+test('HA5 a dialog that carried "unreadable", and the row still will not open at the commit: added, and the person starts pending, never shown', async () => {
   await setDefault('on');
-  await assert.rejects(addContactByHand(A(), body(bob), { touched: false, carried: 'unreadable' as never }), /unreadable/);
-  assert.equal(await rowOf(bob), null);
+  await rawPut('settings', { key: `visibility_default:${A()}`, value: { iv: 'AAAA', ciphertext: 'AAAA' } });
+  await addContactByHand(A(), body(bob), { touched: false, carried: 'unreadable' });
+  assert.equal(await choiceOf(bob), 'pending');
+  assert.equal(await seenOf(bob), 'hidden');
 });
+
+for (const def of ['on', 'off', 'unset'] as const) {
+  test(`HA5b a dialog that carried "unreadable", and the default reads "${LABEL[def]}" by the commit: refused as default-changed, nothing written`, async () => {
+    await setDefault(def);
+    await recordPendingVisibility(arrivalOf(bob), false, 'none');
+    await assert.rejects(addContactByHand(A(), body(bob), { touched: false, carried: 'unreadable' }), refusedAs(LABEL[def]));
+    assert.equal(await rowOf(bob), null, 'no contact');
+    assert.equal(await pendingVisibilityFor(arrivalOf(bob)), 'off', 'the saved Gate switch stays: nothing of the add was written');
+  });
+}
 
 test('HA6 the add removes the saved Gate switch for that person in the same commit (untouched and touched)', async () => {
   await setDefault('on');

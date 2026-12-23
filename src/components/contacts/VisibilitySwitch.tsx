@@ -20,7 +20,7 @@ export interface VisibilitySwitchProps {
   gateLine?: boolean;
   /** A failed write: the switch keeps the stored value and this line shows. */
   saveError?: boolean;
-  /** The person would start pending (no default saved, no tap): off shows PENDING_START, never OFF_STATE. */
+  /** The person would start pending (no default saved or it can't be read, and no tap): off shows PENDING_START, never OFF_STATE. */
   pending?: boolean;
 }
 

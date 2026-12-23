@@ -74,6 +74,7 @@ export class VisibilityDefaultChanged extends Error {
 
 /**
  * What the hand-add dialog hands the add. Untouched: the default the dialog read when it opened and showed the switch at; the commit compares it. Touched: the owner's own answer, saved as
- * it is and never compared with the default. A dialog that could not read the default has no untouched road (its Add is disabled).
+ * it is and never compared with the default. A dialog that could not read the default carries 'unreadable': its switch shows the pending start, and an untouched add starts the person
+ * pending (the start rule's answer for a fault), so a default with no screen to re-set it never blocks the add.
  */
-export type HandAddChoice = { touched: false; carried: Exclude<VisibilityDefaultLabel, 'unreadable'> } | { touched: true; on: boolean };
+export type HandAddChoice = { touched: false; carried: VisibilityDefaultLabel } | { touched: true; on: boolean };
