@@ -25,7 +25,7 @@ import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
 import type { Decision } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
-import { parseVisibilityDefault, startKnowChoice, startKnowChoiceWithSaved, type KnowChoice, type VisibilityDefault, type VisibilityDefaultRead } from '../contacts/visibility-default';
+import { parseVisibilityDefault, startKnowChoice, type KnowChoice, type VisibilityDefault, type VisibilityDefaultRead } from '../contacts/visibility-default';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
@@ -4360,6 +4360,21 @@ export async function addContactWithin(
   return { record, created: record.id === newId };
 }
 
+/**
+ * The saved Gate switch of one person, by every spelling the add knows (the id the keys give and the card's own), as the rows that remove it. The record is read here and pinned, so a write to it between
+ * the read and the commit makes the attempt run again. A record that will not open is left exactly as it is; nobody else's entry (old or not) and the loss mark are touched.
+ */
+async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | null | undefined>): Promise<ContactWriteExtra> {
+  const ids = keys.filter((k): k is string => typeof k === 'string' && k !== '');
+  if (ids.length === 0) return { expects: [], ops: [] };
+  const rec = await readPendingVisibilityRecord(ownerFp);
+  const expects: Expect[] = [{ store: 'settings', key: pendingVisibilitySettingKey(ownerFp), expected: rec.row }];
+  if (rec.state !== 'ok' || !ids.some((k) => k in rec.map)) return { expects, ops: [] };
+  const kept: PendingVisibilityMap = Object.assign(Object.create(null) as PendingVisibilityMap, rec.map);
+  for (const k of ids) delete kept[k];
+  return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt)] };
+}
+
 async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
@@ -4455,17 +4470,11 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       if (stampStart) {
         const d = await readVisibilityDefaultWithRow(ownerFingerprint);
         startExpects.push({ store: 'settings', key: visibilityDefaultSettingKey(ownerFingerprint), expected: d.row });
-        // The owner's saved choices are read in THIS attempt and pinned too: a No saved for this person starts them private, and one saved in between makes the attempt run again.
-        const saved = await readPendingVisibilityRecord(ownerFingerprint);
-        const now = Date.now();
-        const entries = saved.state === 'ok' ? prunePendingVisibility(saved.map, now) : null;
-        // A saved choice is kept under the full 64-hex id (pending-visibility only takes that spelling), and `person` is the id these keys give, whatever spelling the card carried
-        // (a 16+ hex prefix, any case or separators); that lookup is the one that finds it (S6). The card's own spelling can only hit when it already is that id.
-        const own = [person, contact.fingerprint].map((k) => (k && entries ? entries[k]?.v : undefined));
-        startChoice = startKnowChoiceWithSaved(d.read,
-          own.includes('off') ? 'off' : saved.state === 'unreadable' ? 'unreadable' : own.includes('on') ? 'on' : saved.state === 'ok' && pendingChoicesLost(saved.lostAt, now) ? 'lost' : 'none');
-        startExpects.push({ store: 'settings', key: pendingVisibilitySettingKey(ownerFingerprint), expected: saved.row });
+        // The default alone decides. The saved Gate switches are the Gate screen's own state and are NOT read here: a person who is added by any other road starts at the default.
+        startChoice = startKnowChoice(d.read);
       }
+      // Whoever is added by any road but the owner's own restore (and but the Gate's Admit, which cleans up its own rows through `extra`) leaves no saved Gate switch behind: it is read, pinned and removed in THIS attempt's commit.
+      const forgotten: ContactWriteExtra = !keepStamp && !extra ? await forgetGateEntry(ownerFingerprint, [person, contact.fingerprint]) : { expects: [], ops: [] };
       const postAddEntries = [
         ...(await getAllContacts(ownerFingerprint)).map(toManifestEntry),
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
@@ -4489,8 +4498,8 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const x = extra ? await extra(sealed(record)) : { expects: [], ops: [] };
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects],
-        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
+        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops, ...forgotten.ops],
       );
     });
   } catch (e) {
@@ -4856,7 +4865,7 @@ export async function updateContactsWithin(
       const raws = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
       const book = await Promise.all(raws.map(decryptContactIfNeeded));
       const saved = await readPendingVisibilityRecord(ownerFingerprint);
-      // A saved No never runs out here: it is read WITHOUT the 30 day window (the window may stay for a Yes). An old No still keeps the person out of the draw and out of a Yes.
+      // A saved No is read here WITHOUT the 30 day window, but only per read: any later write to the saved choices drops entries older than 30 days. An entry only exists for somebody still waiting at the Gate (every add and every decline removes it), so it is the Gate's own state; one that is there keeps the person out of the draw and out of a Yes.
       const off = new Set(saved.state === 'ok' ? Object.entries(saved.map).filter(([, e]) => e.v === 'off').map(([k]) => k) : []);
       const noRows = new Set<string>();
       if (off.size > 0) for (const r of book) {

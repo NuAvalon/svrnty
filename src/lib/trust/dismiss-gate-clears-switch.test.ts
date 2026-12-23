@@ -68,6 +68,14 @@ test('G3 somebody else\'s waiting arrival and switch are untouched, and the reco
   assert.ok(await getGateArrival(A(), carol.fingerprint), 'carol is still waiting');
 });
 
+test('G8 a decline also drops OTHER waiting people\'s entries older than 30 days: carol keeps waiting, her switch reads as the default (stated as the behaviour it is)', async () => {
+  await enqueueGateArrival(A(), arrivalOf(bob) as never); await enqueueGateArrival(A(), arrivalOf(carol) as never);
+  await putSaved({ [bob.fingerprint]: { v: 'off', at: Date.now() }, [carol.fingerprint]: { v: 'off', at: Date.now() - 31 * DAY } }, null);
+  await dismissGateArrival(A(), bob.fingerprint);
+  assert.ok(await getGateArrival(A(), carol.fingerprint), 'carol is still waiting');
+  assert.equal(carol.fingerprint in (await savedMap()), false, 'her 31-day entry went with the same cleanup the Admit uses: the Gate shows her at the default');
+});
+
 test('G4 a person who never had a switch entry: the decline writes no saved-choices row at all', async () => {
   await enqueueGateArrival(A(), arrivalOf(dave) as never);
   const before = await readPendingVisibilityRecord(A());
