@@ -4297,10 +4297,10 @@ export class ContactRefused extends Error {
   constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp', message: string) { super(message); this.name = 'ContactRefused'; }
 }
 
-/** The hand-add found the person already in the book: nothing was added and nothing about them was changed (the dialog's switch never reaches an existing row). */
+/** The hand-add found the person already in the book: nothing was added and nothing about them was changed (the dialog's switch never reaches an existing row). `existing` is the row found. */
 export class ContactAlreadyHere extends Error {
   readonly code = 'already-here' as const;
-  constructor() { super('hand-add: the person is already a contact; nothing was added or changed'); this.name = 'ContactAlreadyHere'; }
+  constructor(public readonly existing: ContactRecord) { super('hand-add: the person is already a contact; nothing was added or changed'); this.name = 'ContactAlreadyHere'; }
 }
 
 export async function addContact(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
@@ -4324,7 +4324,7 @@ export async function addContactByHand(ownerFingerprint: string, contact: Omit<C
     if (carried !== 'on' && carried !== 'off' && carried !== 'not-set' && carried !== 'unreadable') throw new Error(`hand-add: not a default label (carried ${carried})`);
     record = await addContactChecked(ownerFingerprint, contact, false, undefined, undefined, undefined, choice.carried, found);
   }
-  if (here) throw new ContactAlreadyHere();
+  if (here) throw new ContactAlreadyHere(record);
   return record;
 }
 

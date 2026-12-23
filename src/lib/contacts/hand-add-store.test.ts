@@ -119,7 +119,7 @@ test('HA7 touched with no default ever written: the owner\'s choice, either way'
   assert.equal(await choiceOf(bob), 'shown');
 });
 
-const alreadyHere = (e: unknown) => e instanceof ContactAlreadyHere && e.code === 'already-here';
+const alreadyHere = (e: unknown) => e instanceof ContactAlreadyHere && e.code === 'already-here' && e.existing.fingerprint === bob.fingerprint;
 
 test('HA8 already a contact (shown), the switch tapped to private: refused as already-here, nothing changed', async () => {
   await setDefault('on');

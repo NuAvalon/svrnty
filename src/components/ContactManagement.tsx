@@ -112,14 +112,14 @@ import {
   type TrustActionTarget,
 } from '@/components/trust-actions/trust-actions';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
-import { VISIBILITY_SWITCH_COPY, visibilitySwitchFill } from '@/components/contacts/visibility-switch-copy';
+import { VISIBILITY_SWITCH_COPY, handAddAlreadyLine, visibilitySwitchFill } from '@/components/contacts/visibility-switch-copy';
 import { describeVisibilityDefault, VisibilityDefaultChanged, type VisibilityDefaultLabel } from '@/lib/contacts/visibility-default';
 
 /**
  * The hand-add dialog's switch. `carried` is the owner's default as read when the dialog opened (null while that read is out: no state is shown and Add waits). Untouched, the person is added
- * at `carried`, compared again in the add's commit; touched, at the owner's own answer. `already`: the last Add found the person already a contact and changed nothing (the dialog stays open and says so).
+ * at `carried`, compared again in the add's commit; touched, at the owner's own answer. `already`: the last Add found the person already a contact and changed nothing (the dialog stays open and says so); it holds the line handAddAlreadyLine chose for the row found.
  */
-interface HandAddSwitch { carried: VisibilityDefaultLabel | null; on: boolean; touched: boolean; changed: boolean; already: boolean }
+interface HandAddSwitch { carried: VisibilityDefaultLabel | null; on: boolean; touched: boolean; changed: boolean; already: false | string }
 const HAND_ADD_UNREAD: HandAddSwitch = { carried: null, on: false, touched: false, changed: false, already: false };
 const handAddFrom = (carried: VisibilityDefaultLabel, changed = false): HandAddSwitch => ({ carried, on: carried === 'on', touched: false, changed, already: false });
 
@@ -547,7 +547,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // The default changed after the dialog opened: nobody was added. The switch moves to the new default and the line says so, so "Check the switch above" is true.
       if (err instanceof VisibilityDefaultChanged) { setHandAdd(handAddFrom(err.now, true)); return; }
       // The person is already a contact: nothing was added and their row was not touched, so the dialog stays open and says so (never closes as if the switch was applied).
-      if (err instanceof ContactAlreadyHere) { setHandAdd((h) => ({ ...h, changed: false, already: true })); return; }
+      if (err instanceof ContactAlreadyHere) { const already = handAddAlreadyLine(err.existing); setHandAdd((h) => ({ ...h, changed: false, already })); return; }
       setError(contactFailureMessage(err, 'add'));
     } finally {
       setLoading(false);
@@ -2201,7 +2201,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                   onToggle={(next) => setHandAdd((h) => ({ ...h, on: next, touched: true, changed: false, already: false }))}
                 />
                 {handAdd.already ? (
-                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY}</p>
+                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{handAdd.already}</p>
                 ) : handAdd.changed ? (
                   <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_DEFAULT_CHANGED}</p>
                 ) : null}
