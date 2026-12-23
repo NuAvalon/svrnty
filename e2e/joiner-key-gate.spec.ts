@@ -6,23 +6,25 @@ import type { IdentityCard } from '../src/lib/format/envelope';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../src/lib/crypto/pq';
 import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 import { mintFixtureOwner } from '../src/lib/identity/owner-keys-test-fixture';
-import { joinStopLine, JOIN_RETRY_LABEL } from '../src/components/joiner-key-gate';
+import { joinStopLine, JOIN_RETRY_LABEL } from '../src/components/joiner-key-gate';import { tapAccept } from './helpers/joiner-sheet';
+
 
 /**
  * Joining needs this device's private key for the open identity. Real Chromium, the real app, a real identity made through the UI, the real join screen for a link from a person who is not
  * yet in the book. The key row is changed straight in the browser's database, or (T4, T5) the browser's read of it is changed for ONE read.
  * T1 no key row: the screen shows the "no key" line alone, no button; nothing is written and nothing but reads leaves the page.
- * T2 a key row of ANOTHER identity under this one: the add is refused with its own line, and nothing is written except, at most, the store's integrity flag for this identity (the app writes
+ * T2 a key row of ANOTHER identity under this one: the Accept is refused with its own line, and nothing is written except, at most, the store's integrity flag for this identity (the app writes
  *    it only when the refusal proves the row belongs to another identity, and other code reading the row can write it first, so a run may show it or not; the test accepts both).
- * T3 CONTROL with the key, and with the read wrapper installed but never triggered: the join goes through (the Gate entry is written, the reply to the giver is deposited). This is what
+ * T3 CONTROL with the key, and with the read wrapper installed but never triggered: the join goes through (the contact is written, the reply to the giver is deposited). This is what
  *    makes the "nothing written, nothing sent" lines of the other tests mean something, and what shows the wrapper does not change what it watches.
  * T4 the key row is gone AT THE WRITE (the early read passes, the write-time read finds nothing): the "no key" line, nothing written, nothing sent.
- * T5 the write-time read fails (the row cannot be read): the "read failed" line with its one button; with the row still bad the button returns to the flow and the next Add runs BOTH
- *    checks again and stops the same way, writing nothing; with the row back the same Add joins.
+ * T5 the write-time read fails (the row cannot be read): the "read failed" line with its one button; with the row still bad the button returns to the sheet and the next Accept runs BOTH
+ *    checks again and stops the same way, writing nothing; with the row back the same Accept joins.
+ * T6 on a locked device (the link opened as a page) the key row goes while the passphrase prompt waits: the "no key" line replaces the prompt before the typed text is used.
  * HONEST LIMIT: the rows are planted, and in T4 and T5 the failure is injected into the browser's read of the keys store for one read. That a real failure can happen between the two
  * reads is not shown here, only that the screen behaves right if one does. The injection goes into the first read made by the write-time gate itself (found from the call stack), not into
  * "the nth read of the row", so reads made by other code at the same moment cannot take it; T4 and T5 also check that it happened. The reads of the keys store made for this owner after
- * the Add tap, labelled by the code that made them, as logged by a run of T3:
+ * the Accept tap, labelled by the code that made them, as logged by a run of T3:
  *   LOGGED-READS: early-gate, write-gate, join-other (T3 pins exactly these three, in this order: the two checks, then the key read for the reply). The log can also hold reads labelled 'other', made
  *   by background work: in the measured run the first read after arm() was the note poll's (live-book-poll). Counting reads by number put that read in front of the checks, which is why the
  *   injection no longer counts.
@@ -79,14 +81,14 @@ async function openGrow(page: Page): Promise<void> {
   await page.getByTestId('nav-grow-menu').click();
 }
 
-/** Paste the link and open the joiner screen; it shows either the add button or, when this device holds no key, the stop line. */
+/** Paste the link and open the joiner's sheet; it shows either the sheet's first button or, when this device holds no key, the stop line. */
 async function openJoiner(page: Page, link: string): Promise<void> {
   await openGrow(page);
   const dialog = page.getByTestId('grow-surface');
   await dialog.getByRole('tab', { name: 'Scan / paste' }).click();
   await dialog.getByLabel(/paste your invite link/i).fill(link);
   await dialog.getByRole('button', { name: /^join$/i }).click();
-  await expect(page.getByTestId('join-add-to-gate').or(page.getByTestId('join-key-stop'))).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId('join-sheet-defaults').or(page.getByTestId('join-key-stop'))).toBeVisible({ timeout: 60_000 });
 }
 
 type Row = Record<string, unknown>;
@@ -208,7 +210,7 @@ test('T1 no key row for this identity: the "no key" line alone, no button, nothi
   const writes = watchWrites(page);
   await openJoiner(page, link);
   await expect(page.getByTestId('join-key-stop')).toHaveText(joinStopLine('no-key'));
-  await expect(page.getByTestId('join-add-to-gate'), 'no add button on this stop').toHaveCount(0);
+  await expect(page.getByTestId('join-sheet-defaults'), 'no sheet button on this stop').toHaveCount(0);
   await expect(page.getByTestId('join-key-retry'), 'no retry on this stop').toHaveCount(0);
   expect(await snapshot(page), 'nothing written').toBe(before);
   expect(writes, 'nothing but reads left the page').toEqual([]);
@@ -218,14 +220,14 @@ test('T2 another identity\'s key row under this one: refused with its own line; 
   test.setTimeout(240_000);
   const { owner, link } = await setup(page);
   await openJoiner(page, link);
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible();
+  await expect(page.getByTestId('join-sheet-defaults')).toBeVisible();
   // Planted AFTER the screen is up: a plaintext row at mount would put the screen in its set-a-passphrase state, which is not what this test is about.
   const other = await mintFixtureOwner();
   await edit(page, [{ store: 'keys', put: { fingerprint: owner, privateKey: other.classical.privateKey, passphrase: other.classical.passphrase } }]);
   const before = await snapshot(page, true);
   const flagsBefore = (await rows(page, 'settings')).filter((r) => String(r.key ?? '').startsWith('key_integrity:'));
   const writes = watchWrites(page);
-  await page.getByTestId('join-add-to-gate').click();
+  await tapAccept(page);
   await expect(page.getByTestId('join-key-stop')).toHaveText(joinStopLine('refused-proven'), { timeout: 30_000 });
   await expect(page.getByTestId('join-key-retry'), 'a refusal has no retry').toHaveCount(0);
   expect(await snapshot(page, true), 'nothing written but a flag').toBe(before);
@@ -239,29 +241,30 @@ test('T3 CONTROL, the wrapper installed and never triggered: with the key the jo
   test.setTimeout(240_000);
   const { owner, link } = await setup(page);
   await openJoiner(page, link);
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible();
+  await expect(page.getByTestId('join-sheet-defaults')).toBeVisible();
   const before = await snapshot(page);
   const writes = watchWrites(page);
   await arm(page, owner, 'none');
-  await page.getByTestId('join-add-to-gate').click();
-  await expect(page.getByTestId('join-add-to-gate')).toHaveCount(0, { timeout: 60_000 });
+  await tapAccept(page);
+  await expect(page.getByTestId('join-done-line').first()).toBeVisible({ timeout: 60_000 });
   await expect(page.getByTestId('join-key-stop')).toHaveCount(0);
-  expect(await snapshot(page), 'the Gate entry was written').not.toBe(before);
+  expect(await snapshot(page), 'the contact was written').not.toBe(before);
   await expect.poll(() => writes.some((w) => w.startsWith('POST ')), { timeout: 30_000, message: 'the reply to the giver was deposited' }).toBeTruthy();
   const state = await readState(page);
   test.info().annotations.push({ type: 'keys-reads-for-this-owner-after-the-tap', description: JSON.stringify(state.log) });
-  expect(state.log.filter((k) => k !== 'other'), 'the join\'s own reads of this owner\'s key row after the tap: the early gate, the write-time gate, then the key for the reply (reads by other code, such as the background poll, are not counted)').toEqual(['early-gate', 'write-gate', 'join-other']);
+  // The early gate runs when the sheet is drawn (before the tap) and before a typed passphrase; the tap itself asks the write-time gate, then the key for the reply.
+  expect(state.log.filter((k) => k !== 'other'), 'the join\'s own reads of this owner\'s key row after the tap: the write-time gate, then the key for the reply (reads by other code, such as the background poll, are not counted)').toEqual(['write-gate', 'join-other']);
 });
 
 test('T4 the key row is gone AT THE WRITE: the "no key" line, nothing written, nothing sent', async ({ page }) => {
   test.setTimeout(240_000);
   const { owner, link } = await setup(page);
   await openJoiner(page, link);
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible();
+  await expect(page.getByTestId('join-sheet-defaults')).toBeVisible();
   const before = await snapshot(page);
   const writes = watchWrites(page);
   await arm(page, owner, 'missing');
-  await page.getByTestId('join-add-to-gate').click();
+  await tapAccept(page);
   await expect(page.getByTestId('join-key-stop')).toHaveText(joinStopLine('no-key'), { timeout: 30_000 });
   expect((await readState(page)).injected, 'the failure was injected into the write-time gate\'s own read').toBe(1);
   await expect(page.getByTestId('join-reply-note')).toHaveCount(0);
@@ -269,15 +272,15 @@ test('T4 the key row is gone AT THE WRITE: the "no key" line, nothing written, n
   expect(writes, 'nothing but reads left the page').toEqual([]);
 });
 
-test('T5 the write-time read fails: "read failed" with its one button; still bad, the next Add runs both checks again and stops the same way; the row back, the same Add joins', async ({ page }) => {
+test('T5 the write-time read fails: "read failed" with its one button; still bad, the next Accept runs both checks again and stops the same way; the row back, the same Accept joins', async ({ page }) => {
   test.setTimeout(300_000);
   const { owner, link } = await setup(page);
   await openJoiner(page, link);
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible();
+  await expect(page.getByTestId('join-sheet-defaults')).toBeVisible();
   const before = await snapshot(page);
   const writes = watchWrites(page);
   await arm(page, owner, 'garbled');
-  await page.getByTestId('join-add-to-gate').click();
+  await tapAccept(page);
   await expect(page.getByTestId('join-key-stop')).toHaveText(joinStopLine('read-failed'), { timeout: 30_000 });
   expect((await readState(page)).injected, 'the failure was injected into the write-time gate\'s own read').toBe(1);
   await expect(page.getByTestId('join-key-retry')).toHaveText(JOIN_RETRY_LABEL);
@@ -287,15 +290,15 @@ test('T5 the write-time read fails: "read failed" with its one button; still bad
   await arm(page, owner, 'none');
   await page.getByTestId('join-key-retry').click();
   await expect(page.getByTestId('join-key-stop'), 'the read before the prompt passes: back to the flow').toHaveCount(0, { timeout: 30_000 });
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible();
+  await expect(page.getByTestId('join-sheet-defaults')).toBeVisible();
   expect(await snapshot(page), 'the retry wrote nothing').toBe(before);
   expect(writes, 'the retry sent nothing').toEqual([]);
 
   await arm(page, owner, 'garbled');
-  await page.getByTestId('join-add-to-gate').click();
+  await tapAccept(page);
   const stopShown = await page.getByTestId('join-key-stop').waitFor({ timeout: 30_000 }).then(() => true, () => false);
   if (!stopShown) {
-    const joined = await page.getByText(/are at your Gate/i).count();
+    const joined = await page.getByTestId('join-done-line').count();
     throw new Error(`no stop line after the retry (the join went through: ${joined > 0}); state after the second arm: ${JSON.stringify(await readState(page))}`);
   }
   await expect(page.getByTestId('join-key-stop'), 'the write-time check ran again and stopped the same way').toHaveText(joinStopLine('read-failed'), { timeout: 30_000 });
@@ -307,26 +310,28 @@ test('T5 the write-time read fails: "read failed" with its one button; still bad
 
   await arm(page, owner, 'none');
   await page.getByTestId('join-key-retry').click();
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible({ timeout: 30_000 });
-  await page.getByTestId('join-add-to-gate').click();
-  await expect(page.getByTestId('join-add-to-gate')).toHaveCount(0, { timeout: 60_000 });
-  expect(await snapshot(page), 'with the row readable the same Add joins: the Gate entry is written').not.toBe(before);
+  await expect(page.getByTestId('join-sheet-defaults')).toBeVisible({ timeout: 30_000 });
+  await tapAccept(page);
+  await expect(page.getByTestId('join-done-line').first()).toBeVisible({ timeout: 60_000 });
+  expect(await snapshot(page), 'with the row readable the same Accept joins: the contact is written').not.toBe(before);
   await expect.poll(() => writes.some((w) => w.startsWith('POST ')), { timeout: 30_000 }).toBeTruthy();
 });
 
-// T6 pins the early gate AT THE TAP, which the in-app paste road of T1-T5 cannot: there the session is already open, so the write-time gate behind it stops the same way and removing the early gate changes nothing visible.
-// Loading the link as a page locks the session (the session key lives in memory only), which is the road the early gate exists for: without it a device with no key would ask for a passphrase first, and any typed text would "unlock".
-test('T6 the early gate at the tap, on a locked device: the key row is gone after the screen is up; the "no key" line comes before any passphrase prompt, nothing written, nothing sent', async ({ page }) => {
+// T6 pins the early gate BEFORE A TYPED PASSPHRASE IS USED, which the in-app paste road of T1-T5 cannot: there the session is already open. Loading the link as a page locks the session (the
+// session key lives in memory only), so the sheet asks for the passphrase first. Without the gate in the submit, a device whose key row went while the prompt waited would take any typed text.
+test('T6 the early gate at the passphrase, on a locked device: the key row is gone after the prompt is up; the "no key" line replaces the prompt, nothing written, nothing sent', async ({ page }) => {
   test.setTimeout(240_000);
   const { link } = await setup(page);
   await page.goto(link);
-  await expect(page.getByTestId('join-add-to-gate'), 'the screen is up for a link opened as a page (the key row is still there)').toBeVisible({ timeout: 60_000 });
+  await expect(page.getByPlaceholder('Your passphrase'), 'the prompt is up for a link opened as a page (the key row is still there)').toBeVisible({ timeout: 60_000 });
   await edit(page, [{ store: 'keys', clear: true }]);
   const before = await snapshot(page);
   const writes = watchWrites(page);
-  await page.getByTestId('join-add-to-gate').click();
+  await page.getByPlaceholder('Your passphrase').fill('any text at all');
+  await page.getByPlaceholder('Your passphrase').press('Enter');
   await expect(page.getByTestId('join-key-stop')).toHaveText(joinStopLine('no-key'), { timeout: 30_000 });
-  await expect(page.getByPlaceholder('Your passphrase'), 'no passphrase prompt on a device with no key').toHaveCount(0);
+  await expect(page.getByPlaceholder('Your passphrase'), 'the prompt is gone on a device with no key').toHaveCount(0);
+  await expect(page.getByTestId('join-sheet-defaults'), 'no sheet was drawn').toHaveCount(0);
   await expect(page.getByTestId('join-key-retry'), 'no retry on this stop').toHaveCount(0);
   expect(await snapshot(page), 'nothing written').toBe(before);
   expect(writes, 'nothing but reads left the page').toEqual([]);

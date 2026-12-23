@@ -94,7 +94,7 @@ test('S3 the joiner proves through proveUnlockFor, not loadKey, and shows 377e +
   const submit = c.slice(c.indexOf('const submitUnlock = useCallback'), c.indexOf('const keepShard = useCallback'));
   assert.doesNotMatch(submit, /loadKey\(/, 'loadKey not throwing is no proof on a plaintext key');
   assert.match(submit, /initSessionKey\(unlockPass\);\s*if \(\(await proveUnlockFor\(ownerFp\)\) === 'needs-set-step'\)/);
-  assert.match(c, /legacyOnly && ownerFp \? \(\s*legacyGate\(\(\) => \{ setNeedsUnlock\(false\); void addToGate\(\); \}\)/, 'peer branch');
+  assert.match(c, /\) : legacyOnly && ownerFp \? \(\s*legacyGate\(\(\) => void drawSheet\(\)\)/, 'peer branch: the set step, then the sheet is drawn as after an unlock');
   assert.match(c, /shardNeedsUnlock && legacyOnly && ownerFp \? \(\s*legacyGate\(\(\) => \{ setShardNeedsUnlock\(false\); void keepShard\(false\); \}\)/, 'shard branch');
   assert.match(c, /LEGACY_DEVICE_COPY\.joinerNeedsPassphrase/);
 });

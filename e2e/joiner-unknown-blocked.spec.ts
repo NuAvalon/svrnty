@@ -8,10 +8,10 @@ import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 
 /**
  * The joiner's last step for a giver who is ALREADY in the book. Real Chromium, the real Grow ceremony, a real relay blob, two contacts imported through the app.
- * T9: ONE sealed contact row (someone else's) is made unreadable AFTER the joiner screen is up; the person taps "add to gate" for a contact who needs no write (nothing to back-fill, no key
- * replace). The screen must finish, say it could not check the blocked state (not "already connected", not the Gate error), and keep what it knows.
+ * T9: ONE sealed contact row (someone else's) is made unreadable AFTER the joiner's sheet is drawn; the person taps "Keep as it is" for a contact who needs no write (nothing to back-fill,
+ * no key replace). The screen must finish, say it could not check the blocked state (not the sheet's "was already in your contacts", not the failure line), and keep what it knows.
  * T10: between the tap and the done screen NOTHING leaves the page except reads (no POST, no deposit): the sentence says "nothing was sent to them".
- * CONTROL: with the book readable the same join ends in "already connected" as today.
+ * CONTROL: with the book readable the same join ends on the sheet's done line.
  * HONEST LIMIT: the unreadable row is planted in IndexedDB while the app is open; a read that fails AFTER a write that succeeded needs a transient fault and is covered by the unit harness, not here.
  */
 const PW = 'e2e-passphrase-1234';
@@ -76,14 +76,14 @@ async function openGrow(page: Page) {
   await page.getByTestId('nav-grow-menu').click();
 }
 
-/** Open the joiner screen for this link and stop BEFORE the tap. */
+/** Open the joiner's sheet for this link (somebody already in the book) and stop BEFORE the tap. */
 async function openJoiner(page: Page, link: string) {
   await openGrow(page);
   const dialog = page.getByTestId('grow-surface');
   await dialog.getByRole('tab', { name: 'Scan / paste' }).click();
   await dialog.getByLabel(/paste your invite link/i).fill(link);
   await dialog.getByRole('button', { name: /^join$/i }).click();
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId('join-sheet-keep')).toBeVisible({ timeout: 60_000 });
 }
 
 async function contactRowIds(page: Page): Promise<string[]> {
@@ -123,7 +123,7 @@ async function breakRow(page: Page, id: string): Promise<void> {
 const DONE_UNKNOWN = /Zedcontact is already in your contacts/;
 const SUB_UNKNOWN = /couldn’t check whether you’ve blocked them, so nothing was sent to them\./;
 
-test('T9/T10: one unreadable contact row elsewhere in the book: the join for a contact who needs no write finishes with the "could not check" screen, nothing leaves the page, and the readable book still ends in "already connected"', async ({ browser }) => {
+test('T9/T10: one unreadable contact row elsewhere in the book: the join for a contact who needs no write finishes with the "could not check" screen, nothing leaves the page, and the readable book still ends on the sheet\'s done line', async ({ browser }) => {
   test.setTimeout(300_000);
   const ctx = await browser.newContext(); const A = await ctx.newPage();
   await genesis(A, 'Joiner Unknown');
@@ -136,25 +136,25 @@ test('T9/T10: one unreadable contact row elsewhere in the book: the join for a c
   const otherId = afterOther.filter((id) => !beforeOther.includes(id));
   expect(otherId, 'premise: importing the second contact added exactly one contact row').toHaveLength(1);
 
-  // CONTROL: the book is readable: the same join ends in "already connected" (today's screen) and the unknown screen is NOT shown.
+  // CONTROL: the book is readable: the same join ends on the sheet's done line and the unknown screen is NOT shown.
   await openJoiner(A, await craftLink(A, await zed.signed()));
-  await A.getByTestId('join-add-to-gate').click();
-  await expect(A.getByText(/already connected/i).first()).toBeVisible({ timeout: 60_000 });
+  await A.getByTestId('join-sheet-keep').click();
+  await expect(A.getByTestId('join-done-line').first()).toBeVisible({ timeout: 60_000 });
   await expect(A.getByText(DONE_UNKNOWN)).toHaveCount(0);
   await A.goto('/');
   await A.getByPlaceholder('Enter passphrase').fill(PW);
   await A.getByPlaceholder('Enter passphrase').press('Enter');
   await expect(A.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 60_000 });
 
-  // T9: the joiner screen is up for the same contact; THEN one other row is made unreadable; the tap runs with a book that cannot be read.
+  // T9: the sheet is drawn for the same contact; THEN one other row is made unreadable; the tap runs with a book that cannot be read.
   await openJoiner(A, await craftLink(A, await zed.signed()));
   await breakRow(A, otherId[0]);
   const sent: string[] = [];
   A.on('request', (r) => { if (r.method() !== 'GET' && r.method() !== 'HEAD') sent.push(`${r.method()} ${new URL(r.url()).pathname}`); });
-  await A.getByTestId('join-add-to-gate').click();
+  await A.getByTestId('join-sheet-keep').click();
   await expect(A.getByText(DONE_UNKNOWN)).toBeVisible({ timeout: 60_000 });
   await expect(A.getByText(SUB_UNKNOWN)).toBeVisible();
-  await expect(A.getByText(/already connected/i)).toHaveCount(0);
+  await expect(A.getByTestId('join-done-line')).toHaveCount(0);
   await expect(A.getByText(/didn't finish/i)).toHaveCount(0);
   // T10: nothing but reads left the page between the tap and the screen.
   expect(sent, 'no POST or other write left the page after the tap').toEqual([]);

@@ -101,7 +101,10 @@ test('BR7 [static] getBeaconKeyRecord returns null on any doubt; ensureBeaconKey
 
 test('BR8 [static] importBeaconKeyRecord (the restore path) validates strictly, creates ONLY if absent (never overwrites a held record), and the vault restore calls it best-effort after the PQ keys', () => {
   const s = store();
-  const imp = s.slice(s.indexOf('export async function importBeaconKeyRecord'), s.indexOf('export async function listIdentities'));
+  // The function body alone: other writers live between it and listIdentities (the gate-pass book, the joiner's second sets), and their writes are not this one's.
+  const from = s.indexOf('export async function importBeaconKeyRecord');
+  const imp = s.slice(from, s.indexOf('\n}\n', from) + 3);
+  assert.ok(imp.length > 0 && imp.length < 4000, 'the body of importBeaconKeyRecord was found');
   assert.match(imp, /isBeaconKeyRecord\(/);
   assert.match(imp, /txAdd\('settings'/);
   assert.ok(!/txPut\('settings'/.test(imp));

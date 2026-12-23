@@ -116,10 +116,24 @@ function normalize(fp: unknown): string {
  */
 export async function loadLensGrants(ownerFingerprint: string, storage?: LensGrantStorage | null): Promise<LensGrantBook> {
   const store = storage === undefined ? sealedBookStorage(ownerFingerprint) : storage;
-  const empty: LensGrantBook = { v: 1, grants: {}, inSeq: {} };
-  if (!store) return empty;
+  if (!store) return { v: 1, grants: {}, inSeq: {} };
+  let raw: string | null;
   try {
-    const raw = await store.getItem(lensGrantKey(ownerFingerprint));
+    raw = await store.getItem(lensGrantKey(ownerFingerprint));
+  } catch {
+    return { v: 1, grants: {}, inSeq: {}, unreadable: true };
+  }
+  return parseLensGrantBook(raw);
+}
+
+/**
+ * The serialized book (as stored) -> a book, by the rules loadLensGrants states above: null (ABSENT) = an empty book; anything present that does not read as a
+ * v1 book = `unreadable` (read-only). Pure, never throws. The joiner's Accept reads the stored book inside its own commit through this, so the
+ * same rules apply there.
+ */
+export function parseLensGrantBook(raw: string | null): LensGrantBook {
+  const empty: LensGrantBook = { v: 1, grants: {}, inSeq: {} };
+  try {
     if (raw == null) return empty;                                    // only an ABSENT record is empty —
     // '' is present-but-unreadable: it parses-throws into the catch below, never a readable empty
     const parsed = JSON.parse(raw) as LensGrantBook;
@@ -177,7 +191,12 @@ export async function saveLensGrants(ownerFingerprint: string, book: LensGrantBo
   if (book.unreadable === true) return;
   const store = storage === undefined ? sealedBookStorage(ownerFingerprint) : storage;
   if (!store) return;
-  await store.setItem(lensGrantKey(ownerFingerprint), JSON.stringify({ v: 1, grants: book.grants, inSeq: book.inSeq ?? {} }));
+  await store.setItem(lensGrantKey(ownerFingerprint), serializeLensGrantBook(book));
+}
+
+/** The stored form of a book (what saveLensGrants writes). Pure. */
+export function serializeLensGrantBook(book: LensGrantBook): string {
+  return JSON.stringify({ v: 1, grants: book.grants, inSeq: book.inSeq ?? {} });
 }
 
 /** The lens id a recipient holds, or null when they have no record (R2 ⇒ zero methods go; the update holds). */

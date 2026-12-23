@@ -132,23 +132,29 @@ const unreadable = (page: Page) => page.getByText("Choices saved on this device 
 const privateContact = (page: Page) => page.getByText('This person is already in your contacts, kept private. To change that, open them in Contacts.');
 const atTheGate = (page: Page, owner: string, fp: string) => page.evaluate(([o, f]) => (window as unknown as W).__join.atTheGate(o, f), [owner, fp] as const);
 const unlock = (page: Page, pass: string) => page.evaluate((p) => (window as unknown as W).__join.unlock(p), pass);
-const add = (page: Page) => page.getByTestId('join-add-to-gate');
-const theSwitch = (page: Page) => page.getByRole('switch');
-const checkLine = (page: Page) => page.getByText('Unlocked. Nothing has been added yet. Check the switch above, then tap Add to my Gate.');
-const changedLine = (page: Page) => page.getByText('Meanwhile, a different choice for this person was saved. Check the switch above, then tap Add to my Gate.');
-const alreadyConnected = (page: Page) => page.getByRole('heading', { name: 'You’re already connected' });
 const contactIs = (page: Page, owner: string, fp: string) => page.evaluate(([o, f]) => (window as unknown as W).__join.contactIs(o, f), [owner, fp] as const);
 const notSaved = (page: Page) => page.getByText("Couldn't save. Try again.");
 const breakIt = (page: Page, what: Partial<JoinerHarness['broken']>) => page.evaluate((w) => { Object.assign((window as unknown as W).__join.broken, w); }, what);
+
+// ---- the joiner's sheet: it IS the joiner's Admit. Accept makes the giver a contact in ONE commit; nothing waits at the joiner's Gate, and no switch entry is saved for later.
+const defaults = (page: Page) => page.getByTestId('join-sheet-defaults');
+const change = (page: Page) => page.getByTestId('join-sheet-change');
+const accept = (page: Page) => page.getByTestId('join-sheet-accept');
+const keep = (page: Page) => page.getByTestId('join-sheet-keep');
+const notNow = (page: Page) => page.getByTestId('join-sheet-not-now');
+const lead = (page: Page) => page.getByTestId('join-sheet-lead');
+const doneLine = (page: Page) => page.getByTestId('join-done-line').first();
+const theSwitch = (page: Page) => page.getByRole('switch');
+const failed = (page: Page) => page.getByText("Accepting didn't finish. Check your contacts before you try again.");
+const isContact = (page: Page, owner: string, fp: string) => page.evaluate(([o, f]) => (window as unknown as W).__join.isContact(o, f), [owner, fp] as const);
 const passphrase = (page: Page) => page.getByPlaceholder('Your passphrase');
-const atYourGate = (page: Page, name: string) => page.getByRole('heading', { name: `${name} are at your Gate` });
 
 async function unlockOnScreen(page: Page, pass: string) {
   await passphrase(page).fill(pass);
   await page.getByRole('button', { name: 'Unlock →' }).click();
 }
 
-/** Ann's device: her identity is there, her book is locked, and Cleo's link is open on the screen. */
+/** Ann's device: her identity is there, her book is locked, and Cleo's link is open: the sheet asks for the passphrase first (a locked book can't say who Cleo is to her). */
 async function annOpensCleosLink(page: Page) {
   const tab = await openTab(page);
   await page.evaluate(async ([o, p]) => {
@@ -157,163 +163,119 @@ async function annOpensCleosLink(page: Page) {
     await h.openAs(o.fingerprint);
   }, [ann, PASS_A] as const);
   await open(page, toCleo);
-  await expect(add(page)).toBeVisible();
+  await expect(passphrase(page)).toBeVisible();
   return tab;
 }
 
-/** ...and she has tapped Add and unlocked, so the screen now waits for her second tap. */
-async function waitingForTheTap(page: Page) {
+/** ...and she has unlocked on the screen, so the sheet is drawn and waits for her tap. */
+async function sheetIsUp(page: Page) {
   const tab = await annOpensCleosLink(page);
-  await add(page).click();
   await unlockOnScreen(page, PASS_A);
-  await expect(theSwitch(page)).toBeEnabled({ timeout: 20_000 });
+  await expect(defaults(page)).toBeVisible({ timeout: 20_000 });
   return tab;
 }
 
+/** Nothing written, nothing sent: only the link was fetched, Cleo is no contact, nobody waits at the Gate, and no switch entry exists. */
 async function nothingHappened(page: Page, sent: string[]) {
   expect(sent, 'only the link itself was fetched').toEqual(['GET /api/relay/code-cleo']);
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
   expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
 }
 
 test.describe.configure({ timeout: 120_000 });
 
-test('J1 locked: the switch is off and unavailable; after the unlock it shows the value and waits, and nothing is stored or sent before the tap', async ({ page }) => {
+test('J1 locked: only the passphrase box; after the unlock the sheet shows the default and waits, nothing stored or sent; Accept makes Cleo a contact and sends the answer once', async ({ page }) => {
   const { sent } = await annOpensCleosLink(page);
-  await expect(theSwitch(page)).not.toBeChecked();
-  await expect(theSwitch(page)).toBeDisabled();
-  await expect(checkLine(page)).toHaveCount(0);
-  await add(page).click();
+  await expect(theSwitch(page)).toHaveCount(0);
+  await expect(defaults(page)).toHaveCount(0);
   await unlockOnScreen(page, PASS_A);
-  await expect(theSwitch(page)).toBeEnabled({ timeout: 20_000 });
-  await expect(theSwitch(page)).toBeChecked();
-  await expect(checkLine(page)).toBeVisible();
-  await expect(add(page)).toBeEnabled();
+  await expect(lead(page)).toHaveText('Cleo has invited you to join them. Accepting lets Cleo in at your side too.', { timeout: 20_000 });
+  await expect(theSwitch(page)).toBeChecked(); // a new identity's default is "on"
+  await expect(theSwitch(page)).toBeDisabled(); // it moves only after "Change what they see"
   await nothingHappened(page, sent);
-  expect(await saved(page, cleo)).toBe('none');
-  // CONTROL: the tap does store and send, and this count sees it.
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
-  expect(await saved(page, cleo)).toBe('none'); // untouched: no answer is written; the owner's default decides at Admit
+  expect(await anythingSaved(page, ann)).toBe(false);
+  // CONTROL: the tap does write and send, and these counts see it.
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
+  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
+  expect(await anythingSaved(page, ann)).toBe(false);
   await expect.poll(() => sent.filter((s) => s.startsWith('POST ')).length).toBe(1);
 });
 
-for (const stored of [false, true]) {
-  test(`J2 the switch is off because the book is locked, and "${stored ? 'shown' : 'private'}" is stored from another tab: no second tap, and it stays as it is`, async ({ page, context }) => {
-    await annOpensCleosLink(page);
-    const other = (await openTab(await context.newPage())).page;
-    await unlock(other, PASS_A);
-    await save(other, cleo, stored);
-    await add(page).click();
-    await page.evaluate((line) => {
-      const seen = window as unknown as { __sawLine: boolean };
-      seen.__sawLine = false;
-      new MutationObserver(() => { if (document.body.innerText.includes(line)) seen.__sawLine = true; }).observe(document.body, { childList: true, subtree: true });
-    }, 'Nothing has been added yet');
-    await unlockOnScreen(page, PASS_A);
-    await expect(atYourGate(page, 'Cleo')).toBeVisible({ timeout: 20_000 });
-    expect(await saved(page, cleo)).toBe(stored ? 'on' : 'off');
-    expect(await page.evaluate(() => (window as unknown as { __sawLine: boolean }).__sawLine), 'the line was never on the screen').toBe(false);
-  });
-}
-
-test('J3 the book locks during the wait: the switch and the line go at once, the tap asks for the passphrase again, and nothing is stored or sent', async ({ page }) => {
-  const { sent } = await waitingForTheTap(page);
+test('J3 the book locks while the sheet waits: the sheet goes at once and the passphrase is asked again; nothing stored or sent', async ({ page }) => {
+  const { sent } = await sheetIsUp(page);
   await page.evaluate(() => (window as unknown as W).__join.lock());
-  await expect(theSwitch(page)).toBeDisabled();
-  await expect(theSwitch(page)).not.toBeChecked();
-  await expect(checkLine(page)).toHaveCount(0);
-  await add(page).click();
+  await expect(defaults(page)).toHaveCount(0);
+  await expect(theSwitch(page)).toHaveCount(0);
   await expect(passphrase(page)).toBeVisible();
   await nothingHappened(page, sent);
-  expect(await anythingSaved(page, ann)).toBe(false);
   await unlockOnScreen(page, PASS_A);
-  await expect(checkLine(page)).toBeVisible({ timeout: 20_000 });
+  await expect(defaults(page)).toBeVisible({ timeout: 20_000 });
   await nothingHappened(page, sent);
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
 });
 
-test('J4 another identity is opened in another tab during the wait: the tap stores and sends nothing for either, locks, and starts over for the one that is open', async ({ page, context }) => {
-  const { sent } = await waitingForTheTap(page);
+test('J4 another identity is opened in another tab while the sheet waits: Accept writes and sends nothing for either, locks, and starts over for the one that is open', async ({ page, context }) => {
+  const { sent } = await sheetIsUp(page);
   const other = (await openTab(await context.newPage())).page;
   await other.evaluate(async ([o, p]) => {
     const h = (window as unknown as W).__join;
     await h.addOwner(o, p);
     await h.openAs(o.fingerprint);
   }, [ben, PASS_B] as const);
-  await theSwitch(page).click();
-  await add(page).click();
+  await defaults(page).click();
   // The link is fetched again: that is the start over, and the only thing sent.
   await expect.poll(() => sent).toEqual(['GET /api/relay/code-cleo', 'GET /api/relay/code-cleo']);
-  await expect(add(page)).toBeVisible();
-  await expect(theSwitch(page)).toBeDisabled();
+  await expect(passphrase(page)).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as W).__join.isUnlocked())).toBe(false);
-  for (const owner of [ann, ben]) expect(await atTheGate(page, owner.fingerprint, cleo.fingerprint)).toBe(false);
+  for (const owner of [ann, ben]) expect(await isContact(page, owner.fingerprint, cleo.fingerprint)).toBe(false);
   for (const owner of [ann, ben]) expect(await anythingSaved(page, owner)).toBe(false);
-  // Ann's passphrase no longer opens this screen; Ben's does, and Cleo lands at Ben's Gate only.
-  await add(page).click();
+  // Ann's passphrase no longer opens this screen; Ben's does, and Cleo becomes Ben's contact only.
   await unlockOnScreen(page, PASS_A);
   await expect(page.getByText(/didn.t unlock|doesn.t|try again/i).first()).toBeVisible({ timeout: 20_000 });
   await unlockOnScreen(page, PASS_B);
-  await expect(theSwitch(page)).toBeEnabled({ timeout: 20_000 });
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await atTheGate(page, ben.fingerprint, cleo.fingerprint)).toBe(true);
-  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
+  await expect(defaults(page)).toBeVisible({ timeout: 20_000 });
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await isContact(page, ben.fingerprint, cleo.fingerprint)).toBe(true);
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
 });
 
-for (const touched of [false, true]) {
-  test(`J5 "private" is stored from another tab during the wait (switch ${touched ? 'moved' : 'not moved'} here): the tap shows it and writes nothing over it`, async ({ page, context }) => {
-    const { sent } = await waitingForTheTap(page);
-    if (touched) { await theSwitch(page).click(); await theSwitch(page).click(); }
-    await expect(theSwitch(page)).toBeChecked();
-    const other = (await openTab(await context.newPage())).page;
-    await unlock(other, PASS_A);
-    await save(other, cleo, false);
-    await add(page).click();
-    await expect(theSwitch(page)).not.toBeChecked();
-    await expect(theSwitch(page)).toBeEnabled();
-    await expect(changedLine(page)).toBeVisible();
-    await expect(checkLine(page)).toHaveCount(0);
-    await nothingHappened(page, sent);
-    expect(await saved(page, cleo)).toBe('off');
-    await add(page).click();
-    await expect(atYourGate(page, 'Cleo')).toBeVisible();
-    expect(await saved(page, cleo)).toBe('off');
-  });
-}
-
-test('J6 the link changes in place: the person before it is gone at once, and the choice made for them is not carried over', async ({ page }) => {
-  const { hold } = await waitingForTheTap(page);
+test('J6 the link changes in place: the person before it is gone at once, and what was chosen for them is not carried over', async ({ page }) => {
+  const { hold } = await sheetIsUp(page);
+  await change(page).click();
   await theSwitch(page).click();
   await expect(theSwitch(page)).not.toBeChecked();
   let release = () => {};
   hold.set(toDov.code, new Promise<void>((go) => { release = go; }));
   await open(page, toDov);
   await expect(page.getByText('Cleo')).toHaveCount(0);
-  await expect(add(page)).toHaveCount(0);
+  await expect(accept(page)).toHaveCount(0);
   release();
   await expect(page.getByText('Dov').first()).toBeVisible();
-  await expect(theSwitch(page)).toBeChecked();
-  await add(page).click();
-  await expect(atYourGate(page, 'Dov')).toBeVisible();
-  expect(await atTheGate(page, ann.fingerprint, dov.fingerprint)).toBe(true);
-  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
-  expect(await saved(page, cleo)).toBe('none');
+  await expect(defaults(page)).toBeVisible({ timeout: 20_000 }); // the book is still open: Dov's sheet is drawn at once
+  await expect(theSwitch(page)).toBeChecked(); // Dov starts at the default, not at Cleo's "off"
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await isContact(page, ann.fingerprint, dov.fingerprint)).toBe(true);
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
 });
 
-test('J7 the owner moves the switch to private during the wait: that is what is stored', async ({ page }) => {
-  await waitingForTheTap(page);
+test('J7 "Change what they see", the switch to private, Accept: Cleo is a private contact', async ({ page }) => {
+  await sheetIsUp(page);
+  await change(page).click();
+  await expect(theSwitch(page)).toBeEnabled();
   await theSwitch(page).click();
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await saved(page, cleo)).toBe('off');
+  await accept(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
 });
 
-interface Before { broken?: Partial<JoinerHarness['broken']>; allowed?: Set<string>; saved?: boolean; contact?: boolean }
+interface Before { broken?: Partial<JoinerHarness['broken']>; allowed?: Set<string>; contact?: boolean }
 
-/** Ann is inside the app with her book open, and opens the link there. Before that, a choice for Cleo can be saved, or Cleo can be in her book. */
+/** Ann is inside the app with her book open, and opens the link there. Before that, Cleo can be in her book. */
 async function annIsUnlocked(page: Page, before: Before = {}) {
   const tab = await openTab(page, before.allowed);
   await page.evaluate(async ([o, p]) => {
@@ -322,176 +284,68 @@ async function annIsUnlocked(page: Page, before: Before = {}) {
     await h.openAs(o.fingerprint);
     await h.unlock(p);
   }, [ann, PASS_A] as const);
-  if (before.saved !== undefined) await save(page, cleo, before.saved);
   if (before.contact !== undefined) await page.evaluate(([o, p, v]) => (window as unknown as W).__join.addContact(o, p, v), [ann.fingerprint, cleo, before.contact] as const);
   await breakIt(page, before.broken ?? {});
   await open(page, toCleo);
-  await expect(add(page)).toBeVisible();
   return tab;
 }
 
-test('J10 the book is already open: the value is on the screen before the first tap, and that tap adds them', async ({ page }) => {
+test('J10 the book is already open: the sheet is drawn at once with the default, and Accept adds Cleo', async ({ page }) => {
   await annIsUnlocked(page);
-  await expect(theSwitch(page)).toBeEnabled();
+  await expect(defaults(page)).toBeVisible({ timeout: 20_000 });
   await expect(theSwitch(page)).toBeChecked();
-  await expect(checkLine(page)).toHaveCount(0);
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await saved(page, cleo)).toBe('none'); // untouched: no answer is written; the owner's default decides at Admit
+  await expect(passphrase(page)).toHaveCount(0);
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
 });
 
-for (const during of ['contacts', 'choices'] as const) {
-  test(`J11 the book locks while the first read of the ${during === 'contacts' ? 'contacts' : 'saved choices'} is under way: the late answer does not make the switch available`, async ({ page }) => {
-    const { sent } = await annIsUnlocked(page, { broken: { lockDuringNextRead: during } });
-    await expect.poll(() => page.evaluate(() => (window as unknown as W).__join.broken.lockDuringNextRead)).toBe('');
-    await page.waitForTimeout(500);
-    await expect(theSwitch(page)).toBeDisabled();
-    await expect(theSwitch(page)).not.toBeChecked();
-    await add(page).click();
-    await expect(passphrase(page)).toBeVisible();
-    await nothingHappened(page, sent);
-  });
-}
+test('J11 the book locks while the sheet\'s first read of the contacts is under way: the late answer does not draw the sheet', async ({ page }) => {
+  const { sent } = await annIsUnlocked(page, { broken: { lockDuringNextRead: 'contacts' } });
+  await expect.poll(() => page.evaluate(() => (window as unknown as W).__join.broken.lockDuringNextRead)).toBe('');
+  await page.waitForTimeout(500);
+  await expect(defaults(page)).toHaveCount(0);
+  await expect(theSwitch(page)).toHaveCount(0);
+  await expect(passphrase(page)).toBeVisible();
+  await nothingHappened(page, sent);
+});
 
-test('J8 what is stored cannot be read at the second tap: nothing is stored or sent, and the screen stops showing a value it cannot vouch for', async ({ page }) => {
-  const { sent } = await waitingForTheTap(page);
-  await expect(theSwitch(page)).toBeChecked();
+test('J8 the contacts cannot be read at Accept: nothing written or sent, the line says so, the sheet stays; the fault passes and the next Accept adds Cleo', async ({ page }) => {
+  const { sent } = await sheetIsUp(page);
   await breakIt(page, { contactReads: true });
-  await add(page).click();
-  await expect(notSaved(page)).toBeVisible();
-  await expect(theSwitch(page)).toBeDisabled();
-  await expect(theSwitch(page)).not.toBeChecked();
-  await expect(checkLine(page)).toHaveCount(0);
+  await defaults(page).click();
+  await expect(failed(page)).toBeVisible();
+  await expect(defaults(page)).toBeVisible(); // every Accept reads again, and redraws on any difference
   await nothingHappened(page, sent);
-  expect(await saved(page, cleo)).toBe('none');
-  // The fault passes: the next tap shows the value first, and only the one after it adds her.
   await breakIt(page, { contactReads: false });
-  await add(page).click();
-  await expect(checkLine(page)).toBeVisible();
-  await expect(notSaved(page)).toHaveCount(0);
-  await nothingHappened(page, sent);
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
 });
 
-test('J9 the choice cannot be saved: nobody is added, the choice stays on the screen, and the next tap saves that one', async ({ page }) => {
-  const { sent } = await waitingForTheTap(page);
-  await theSwitch(page).click();
-  await breakIt(page, { saves: true });
-  await add(page).click();
-  await expect(notSaved(page)).toBeVisible();
-  await expect(theSwitch(page)).toBeEnabled();
-  await expect(theSwitch(page)).not.toBeChecked();
-  await nothingHappened(page, sent);
-  await breakIt(page, { saves: false });
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await saved(page, cleo)).toBe('off');
-});
-
-for (const setHere of [true, false]) {
-  test(`J12 private is on the screen (${setHere ? 'set here' : 'stored earlier'}) and "shown" is stored from another tab: one tap, and private is what is stored`, async ({ page, context }) => {
-    if (setHere) {
-      await waitingForTheTap(page);
-      await theSwitch(page).click();
-    } else {
-      await annIsUnlocked(page, { saved: false });
-      await expect(theSwitch(page)).toBeEnabled();
-    }
-    await expect(theSwitch(page)).not.toBeChecked();
-    const other = (await openTab(await context.newPage())).page;
-    await unlock(other, PASS_A);
-    await save(other, cleo, true);
-    expect(await saved(page, cleo)).toBe('on');
-    await add(page).click();
-    await expect(atYourGate(page, 'Cleo')).toBeVisible();
-    expect(await saved(page, cleo)).toBe('off');
-  });
-
-  test(`J13 somebody already in the book, private here (${setHere ? 'set here' : 'stored earlier, then "shown" is stored from another tab'}): private is stored, and the server's list no longer holds them`, async ({ page, context }) => {
-    const allowed = new Set<string>(setHere ? [cleo.fingerprint] : []);
-    const { sent } = await annIsUnlocked(page, { allowed, contact: setHere });
-    if (setHere) {
-      await expect(theSwitch(page)).toBeChecked();
-      await theSwitch(page).click();
-    } else {
-      await expect(privateContact(page)).toBeVisible();
-      const other = (await openTab(await context.newPage(), allowed)).page;
-      await unlock(other, PASS_A);
-      await other.evaluate(([o, f]) => (window as unknown as W).__join.setContact(o, f, true), [ann.fingerprint, cleo.fingerprint] as const);
-    }
-    await expect(theSwitch(page)).not.toBeChecked();
-    // CONTROL: she is on the list, so "not on it" below means something.
-    await expect.poll(() => [...allowed], { timeout: 15_000 }).toEqual([cleo.fingerprint]);
-    expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('visible');
-    await add(page).click();
-    if (!setHere) {
-      // Nobody tapped: what the screen showed is no longer what is stored, so nothing is written and the screen says so with what is stored now.
-      await expect(changedLine(page)).toBeVisible();
-      await expect(theSwitch(page)).toBeChecked();
-      expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('visible');
-      expect([...allowed]).toEqual([cleo.fingerprint]);
-      expect(sent.filter((s) => s.startsWith('DELETE '))).toEqual([]);
-      return;
-    }
-    await expect(alreadyConnected(page)).toBeVisible();
-    expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
-    await expect.poll(() => [...allowed], { timeout: 15_000 }).toEqual([]);
-    expect(sent.filter((s) => s.startsWith('DELETE '))).toEqual([`DELETE /api/satellite/allowed/${ann.fingerprint}/${cleo.fingerprint}`]);
-  });
-}
-
-test('J14 a save fails and "private" is stored from another tab before the next tap: that tap reads first, shows it, and writes nothing over it', async ({ page, context }) => {
-  const { sent } = await waitingForTheTap(page);
-  await theSwitch(page).click();
-  await theSwitch(page).click(); // moved and back: the tap is the owner's answer, so it saves (an untouched tap saves nothing)
-  await breakIt(page, { saves: true });
-  await add(page).click();
-  await expect(notSaved(page)).toBeVisible();
-  await expect(theSwitch(page)).toBeChecked();
-  await breakIt(page, { saves: false });
-  const other = (await openTab(await context.newPage())).page;
-  await unlock(other, PASS_A);
-  await save(other, cleo, false);
-  await add(page).click();
-  await expect(changedLine(page)).toBeVisible();
-  await expect(notSaved(page)).toHaveCount(0);
-  await expect(theSwitch(page)).not.toBeChecked();
-  await nothingHappened(page, sent);
-  expect(await saved(page, cleo)).toBe('off');
-});
-
-test('J15 the contact cannot be written: nothing of the save lands, the choice stays on the screen, and the next tap saves it', async ({ page }) => {
-  const allowed = new Set<string>([cleo.fingerprint]);
-  await annIsUnlocked(page, { allowed, contact: true });
-  await expect(theSwitch(page)).toBeChecked();
+test('J9 the contact cannot be written: nobody is added, nothing is sent, the choice stays on the sheet, and the next Accept writes that one', async ({ page }) => {
+  const { sent } = await sheetIsUp(page);
+  await change(page).click();
   await theSwitch(page).click();
   await breakIt(page, { contactWrites: true });
-  await add(page).click();
-  await expect(notSaved(page)).toBeVisible();
+  await accept(page).click();
+  await expect(failed(page)).toBeVisible();
+  await expect(theSwitch(page)).toBeEnabled();
   await expect(theSwitch(page)).not.toBeChecked();
-  expect(await anythingSaved(page, ann)).toBe(false);
-  expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('visible');
-  expect([...allowed]).toEqual([cleo.fingerprint]);
+  await nothingHappened(page, sent);
   await breakIt(page, { contactWrites: false });
-  await add(page).click();
-  await expect(alreadyConnected(page)).toBeVisible();
+  await accept(page).click();
+  await expect(doneLine(page)).toBeVisible();
   expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
-  await expect.poll(() => [...allowed], { timeout: 15_000 }).toEqual([]);
 });
 
-test('J16 off because the read failed, and "shown" is stored from another tab: the tap says it could not save, sends nothing, and "shown" is not overwritten', async ({ page, context }) => {
-  const { sent } = await annIsUnlocked(page, { broken: { contactReads: true } });
-  await expect(theSwitch(page)).toBeDisabled();
-  await expect(theSwitch(page)).not.toBeChecked();
-  const other = (await openTab(await context.newPage())).page;
-  await unlock(other, PASS_A);
-  await save(other, cleo, true);
-  await add(page).click();
-  await expect(notSaved(page)).toBeVisible();
-  await expect(theSwitch(page)).toBeDisabled();
+test('J21 Not now: nothing is written, nothing is sent, and the done screen claims nothing', async ({ page }) => {
+  const { sent } = await sheetIsUp(page);
+  await notNow(page).click();
+  await expect(defaults(page)).toHaveCount(0);
+  await expect(page.getByTestId('join-done-line')).toHaveCount(0);
   await nothingHappened(page, sent);
-  expect(await saved(page, cleo)).toBe('on');
+  expect(await anythingSaved(page, ann)).toBe(false);
 });
 
 // ---- the Gate's Admit sheet: the same switch, but here the tap itself lets people see somebody --------------------------------------------------------------
@@ -700,20 +554,14 @@ test('G11 somebody who already is a private contact: the sheet shows OFF, it can
   await expect(privateContact(page)).toHaveCount(0);
 });
 
-test('J17 the same on the joiner\'s screen: a private contact shows OFF and cannot be moved there', async ({ page }) => {
-  await annOpensCleosLink(page);
-  await unlock(page, PASS_A);
-  await page.evaluate(([o, p]) => (window as unknown as W).__join.addContact(o, p, false), [ann.fingerprint, cleo] as const);
-  await add(page).click(); // the book was locked when the screen opened, so this tap reads first; what is stored is private, so it goes on
-  await expect(alreadyConnected(page)).toBeVisible();
+test('J17 somebody already in the book, private: the sheet draws NO switch (it moves the lens only), says they are in the contacts, and Keep leaves them private', async ({ page }) => {
+  await annIsUnlocked(page, { contact: false });
+  await expect(keep(page)).toBeVisible({ timeout: 20_000 });
+  await expect(lead(page)).toContainText('Cleo is already in your contacts.');
+  await expect(theSwitch(page)).toHaveCount(0);
+  await keep(page).click();
+  await expect(doneLine(page)).toBeVisible();
   expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
-  const again = await page.context().newPage();
-  await openTab(again);
-  await unlock(again, PASS_A);
-  await open(again, toCleo);
-  await expect(privateContact(again)).toBeVisible();
-  await expect(theSwitch(again)).not.toBeChecked();
-  await expect(theSwitch(again)).toBeDisabled();
 });
 
 test('G12 "private" is saved in another tab between the read and the write of one tap: nobody is admitted as shown, and the sheet says the choice changed', async ({ page }) => {
@@ -728,25 +576,6 @@ test('G12 "private" is saved in another tab between the read and the write of on
   await expect(notSaved(page)).toHaveCount(0);
   expect(await admitted(page)).toEqual([]);
   expect(await page.evaluate(() => (window as unknown as W).__join.broken.saveAfterNextRead), 'it was saved during the tap').toBeNull();
-  await admit(page).click();
-  await expect.poll(() => admitted(page)).toEqual([cleo.fingerprint]);
-  expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
-});
-
-test('J18 the same on the joiner\'s screen: an untouched tap writes nothing, so the saved "private" stands, and at the Admit they are not shown', async ({ page }) => {
-  const { sent } = await waitingForTheTap(page);
-  await save(page, cleo, false);
-  await saveRightAfterNextRead(page, ann);
-  await add(page).click();
-  // Nobody tapped the switch: no answer is written from the screen, so nothing is compared, and they are added to the Gate.
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  await expect.poll(() => sent.filter((s) => s.startsWith('POST ')).length).toBe(1);
-  // (a) the "private" saved meanwhile is untouched.
-  expect(await saved(page, cleo)).toBe('off');
-  // (c) the owner's Admit, untouched: the saved "private" decides, and they are not shown.
-  await page.evaluate((o) => (window as unknown as W).__join.openGate(o), ann.fingerprint);
-  await arrival(page, 'Cleo').click();
-  await expect(theSwitch(page)).not.toBeChecked();
   await admit(page).click();
   await expect.poll(() => admitted(page)).toEqual([cleo.fingerprint]);
   expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
@@ -780,28 +609,17 @@ test('G14 the saved choices stop opening while the sheet shows ON: that is said 
   expect(await admitted(page)).toEqual([]);
 });
 
-test('J19 the saved choices will not open on the joiner\'s screen: private, with the reason, the tap saves private afresh, and the next person starts at private too', async ({ page }) => {
+test('J19 the saved choices will not open: the joiner\'s sheet never reads them, so it shows the default with no line about them, and Accept still adds Cleo (the damaged record stays as it is)', async ({ page }) => {
   await annOpensCleosLink(page);
   await damageChoices(page, ann);
-  await add(page).click();
   await unlockOnScreen(page, PASS_A);
-  await expect(unreadable(page)).toBeVisible({ timeout: 20_000 });
-  await expect(theSwitch(page)).toBeEnabled();
-  await expect(theSwitch(page)).not.toBeChecked();
-  await expect(checkLine(page)).toHaveCount(0);
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
-  expect(await saved(page, cleo)).toBe('off');
-  // Earlier choices are gone, so nobody can tell whether Dov had one: private, without a sentence, and the tap makes it a choice.
-  await open(page, toDov);
-  await expect(page.getByText('Dov').first()).toBeVisible();
-  await expect(theSwitch(page)).toBeEnabled();
-  await expect(theSwitch(page)).not.toBeChecked();
+  await expect(defaults(page)).toBeVisible({ timeout: 20_000 });
+  await expect(theSwitch(page)).toBeChecked();
   await expect(unreadable(page)).toHaveCount(0);
-  expect(await saved(page, dov)).toBe('off-default');
-  await add(page).click();
-  await expect(atYourGate(page, 'Dov')).toBeVisible();
-  expect(await saved(page, dov)).toBe('off');
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
+  expect(await anythingSaved(page, ann), 'the damaged record is not written over').toBe(true);
 });
 
 test('G15 a card whose keys are not its own: the refusal stands alone, the switch stays unavailable, and nobody is admitted', async ({ page }) => {
@@ -840,29 +658,29 @@ test('G16 the keys on this device changed in another tab: the tap admits nobody,
   expect(await saveCode(page, dov, false)).toBeNull();
 });
 
-test('J21 an untouched tap whose key check fails for another reason (the epoch row cannot be read): the Add\'s own line, never "Couldn\'t save" under a switch nobody touched; the next tap adds', async ({ page }) => {
-  const { sent } = await waitingForTheTap(page);
+test('J22 Accept whose key check fails for another reason (the epoch row cannot be read): the Accept\'s own line, never "Couldn\'t save" under the switch; nothing written or sent; the next Accept adds', async ({ page }) => {
+  const { sent } = await sheetIsUp(page);
   await breakIt(page, { epochReads: true });
-  await add(page).click();
-  await expect(page.getByText("Adding them to your Gate didn't finish. Check your Gate before you try again.")).toBeVisible();
+  await defaults(page).click();
+  await expect(failed(page)).toBeVisible();
   await expect(notSaved(page)).toHaveCount(0);
-  await expect(theSwitch(page)).toBeEnabled();
+  await expect(defaults(page)).toBeVisible();
   await nothingHappened(page, sent);
   expect(await page.evaluate(() => (window as unknown as W).__join.isUnlocked())).toBe(true);
   await breakIt(page, { epochReads: false });
-  await add(page).click();
-  await expect(atYourGate(page, 'Cleo')).toBeVisible();
+  await defaults(page).click();
+  await expect(doneLine(page)).toBeVisible();
 });
 
-test('J20 the same on the joiner\'s screen: it locks and starts over, with nothing saved and nothing sent', async ({ page, context }) => {
-  const { sent } = await waitingForTheTap(page);
+test('J20 the keys on this device changed in another tab: Accept locks and starts over, with nothing written and nothing sent', async ({ page, context }) => {
+  const { sent } = await sheetIsUp(page);
   const other = (await openTab(await context.newPage())).page;
   await moveKeyEpoch(other);
   expect(await saveCode(page, dov, false)).toBe('key-epoch-moved');
-  await add(page).click();
+  await defaults(page).click();
   await expect.poll(() => sent).toEqual(['GET /api/relay/code-cleo', 'GET /api/relay/code-cleo']);
-  await expect(theSwitch(page)).toBeDisabled();
+  await expect(passphrase(page)).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as W).__join.isUnlocked())).toBe(false);
-  expect(await anythingSaved(page, ann)).toBe(false);
+  expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
   expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
 });
