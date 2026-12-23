@@ -70,7 +70,10 @@ def test_registration_root_returns_404():
 
 
 def test_about_page_has_no_root_links():
-    assert 'href="/"' not in (HERE / "about.html").read_text()
+    about = (HERE / "about.html").read_text()
+    assert 'href="/"' not in about
+    assert 'href="https://svrnty.is' not in about
+    assert 'href="http://svrnty.is' not in about
 
 
 def test_legacy_landing_file_absent():
