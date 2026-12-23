@@ -44,6 +44,7 @@ import type { HoldBackoff } from './hold-backoff';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { classifyBlob, makeDeadLetterRow, planBound, recordKeyFor, type BenignTerminal, type DeadLetterReason, type DeadLetterRow } from './dead-letter';
+import { isFutureWireType } from './future-type';
 import type { AttributionBook } from './attribution-book';
 import { admitContact } from '@/lib/trust/admit-contact';
 
@@ -1367,6 +1368,10 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
     if (ungated) return ungated;
   }
   if (!signed || typeof signed.envelope?.fingerprint !== 'string') {
+    // FORWARD COMPAT: it opened and names a wire type this build does not have (a newer client's frame). Recorded under its own NON-MESSAGE
+    // reason, so it never raises a "couldn't be opened" count; nothing it claims (sender, type) is read further or kept. Every seam above was
+    // asked first, a type this build handles keeps the counted reason below, and so does a later version of a message family (future-type.ts).
+    if (signed && isFutureWireType(signed)) return { kind: 'terminal', cls: { reason: 'future-type' } };
     return { kind: 'terminal', cls: { reason: classifyBlob(blob) === 'other' ? 'unknown-format' : 'decrypt-failed' } };
   }
 
