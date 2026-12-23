@@ -31,13 +31,11 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   /** Same place, when the screen was about somebody who already was a contact and they are gone by the tap. Nothing was saved, so never the line about a saved choice. It names no one who removed them. */
   CONTACT_REMOVED: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Add to my Gate.',
   CONTACT_REMOVED_ADMIT: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Admit as Known.',
-  /** In place of OFF_STATE (the hand-add dialog and the Gate's Admit sheet) when the person would start pending: the owner has no default saved, or it can't be read, and has not tapped. Never "Private:". */
+  /** In place of OFF_STATE (the Gate's Admit sheet) when the person would start pending: the owner has no default saved, or it can't be read, and has not tapped. Never "Private:". */
   PENDING_START: "You haven't chosen yet, so {name} can't show or introduce you until you do.",
-  /** Above the switch in the hand-add dialog. */
-  HAND_ADD_LINE: 'Before you add them: you can keep {name} private.',
-  /** Under the switch in the hand-add dialog, when the default read at the add was not the one the switch showed: nobody was added, and the switch now shows the new one. */
-  HAND_ADD_DEFAULT_CHANGED: "Meanwhile, the starting choice for new contacts changed, so they weren't added yet. Check the switch above, then tap Add as Known.",
-  /** Under the switch in the hand-add dialog, when the person is already a contact: nothing was added and nothing about them changed; the switch never reaches their row. "This person", never
+  /** In the hand-add dialog, which has no switch: a person added by hand starts private and unanswered, whatever the default. Never "visible" on add, and nothing points to a control that could show them before they're connected. */
+  HAND_ADD_STARTS_PRIVATE: "{name} starts private: not shown to anyone, and not introduced through you.",
+  /** In the hand-add dialog, when the person is already a contact: nothing was added and nothing about them changed; the add never reaches their row. "This person", never
    *  the typed name (the match is by keys, so their saved name may differ). Shown only when the row found has a card with the switch (cardOffersVisibilitySwitch), so the pointer is true. */
   HAND_ADD_ALREADY: "This person is already in your contacts, so nothing was added or changed. To change whether they're shown as someone you know, open them in Contacts.",
   /** The same, when the row found has a card WITHOUT the switch: no pointer to a control that isn't there. */

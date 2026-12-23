@@ -65,16 +65,3 @@ export function describeVisibilityDefault(global: VisibilityDefaultRead): Visibi
   if (global?.state === 'ok') return global.rec.value === 'on' ? 'on' : global.rec.value === 'off' ? 'off' : 'not-set';
   return global?.state === 'absent' ? 'not-set' : 'unreadable';
 }
-
-/** The default read inside a hand-add's commit is not the one the dialog showed. Nothing was written. `now` is what was read, so the dialog can show it. */
-export class VisibilityDefaultChanged extends Error {
-  readonly code = 'default-changed' as const;
-  constructor(public readonly now: VisibilityDefaultLabel) { super('visibility-default: the default changed after it was shown; nothing was written'); this.name = 'VisibilityDefaultChanged'; }
-}
-
-/**
- * What the hand-add dialog hands the add. Untouched: the default the dialog read when it opened and showed the switch at; the commit compares it. Touched: the owner's own answer, saved as
- * it is and never compared with the default. A dialog that could not read the default carries 'unreadable': its switch shows the pending start, and an untouched add starts the person
- * pending (the start rule's answer for a fault), so a default with no screen to re-set it never blocks the add.
- */
-export type HandAddChoice = { touched: false; carried: VisibilityDefaultLabel } | { touched: true; on: boolean };

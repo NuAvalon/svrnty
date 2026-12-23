@@ -60,7 +60,7 @@ import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   getAllContacts, hasUnprotectedContactRows, addContact, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
-  getContact, getContactByFingerprint, readBeaconKeyRecord, readVisibilityDefault,
+  getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
 } from '@/lib/identity/client-store';
@@ -111,17 +111,8 @@ import {
   type TrustActionKind,
   type TrustActionTarget,
 } from '@/components/trust-actions/trust-actions';
-import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 import { VISIBILITY_SWITCH_COPY, handAddAlreadyLine, visibilitySwitchFill } from '@/components/contacts/visibility-switch-copy';
-import { describeVisibilityDefault, VisibilityDefaultChanged, type VisibilityDefaultLabel } from '@/lib/contacts/visibility-default';
 
-/**
- * The hand-add dialog's switch. `carried` is the owner's default as read when the dialog opened (null while that read is out: no state is shown and Add waits). Untouched, the person is added
- * at `carried`, compared again in the add's commit; touched, at the owner's own answer. `already`: the last Add found the person already a contact and changed nothing (the dialog stays open and says so); it holds the line handAddAlreadyLine chose for the row found.
- */
-interface HandAddSwitch { carried: VisibilityDefaultLabel | null; on: boolean; touched: boolean; changed: boolean; already: false | string }
-const HAND_ADD_UNREAD: HandAddSwitch = { carried: null, on: false, touched: false, changed: false, already: false };
-const handAddFrom = (carried: VisibilityDefaultLabel, changed = false): HandAddSwitch => ({ carried, on: carried === 'on', touched: false, changed, already: false });
 
 // --- Types ---
 // Binary trust: known or trusted. No tiers.
@@ -285,8 +276,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [newContactForm, setNewContactForm] = useState({
     name: '', email: '', fingerprint: '', public_key: '',
   });
-  const [handAdd, setHandAdd] = useState<HandAddSwitch>(HAND_ADD_UNREAD);
-  const handAddRead = useRef(0); // each opening of the dialog: a late read from an earlier opening is dropped
+  // The hand-add dialog shows no switch: a person added by hand starts private and unanswered. `handAddAlready`: the last Add found the person already a contact and changed nothing (the
+  // dialog stays open and says so); it holds the line handAddAlreadyLine chose for the row found.
+  const [handAddAlready, setHandAddAlready] = useState<false | string>(false);
   const [editContactForm, setEditContactForm] = useState({
     id: '', name: '', email: '', fingerprint: '', public_key: '',
     notes: '',
@@ -508,16 +500,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
   // --- Handlers ---
 
-    // The dialog reads the owner's default ONCE when it opens, and the switch starts at it. Until the read answers, Add stays disabled and no state line shows.
-  useEffect(() => {
-    const n = ++handAddRead.current;
-    setHandAdd(HAND_ADD_UNREAD);
-    if (!showAddDialog || !fingerprint) return;
-    readVisibilityDefault(fingerprint).then(
-      (read) => { if (handAddRead.current === n) setHandAdd(handAddFrom(describeVisibilityDefault(read))); },
-      () => { if (handAddRead.current === n) setHandAdd(handAddFrom('unreadable')); },
-    );
-  }, [showAddDialog, fingerprint]);
+  // Each opening of the dialog starts without the already-a-contact line.
+  useEffect(() => { setHandAddAlready(false); }, [showAddDialog]);
 
     const handleAddContact = async () => {
     if (!fingerprint) return;
@@ -530,24 +514,20 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (newContactForm.fingerprint === fingerprint) {
         throw new ContactInputError('add-self');
       }
-      const { carried, on, touched } = handAdd;
-      if (carried === null) return; // the default has not answered yet: Add is disabled then, and nothing is added at a value the owner was not shown
       await addContactByHand(fingerprint, {
         name: newContactForm.name,
         email: newContactForm.email,
         fingerprint: newContactForm.fingerprint,
         public_key: newContactForm.public_key,
         trust_level: 'unverified',
-      }, touched ? { touched: true, on } : { touched: false, carried });
+      });
       setNewContactForm({ name: '', email: '', fingerprint: '', public_key: '' });
       setShowAddDialog(false);
       await loadContacts();
       onContactsChange?.();
     } catch (err) {
-      // The default changed after the dialog opened: nobody was added. The switch moves to the new default and the line says so, so "Check the switch above" is true.
-      if (err instanceof VisibilityDefaultChanged) { setHandAdd(handAddFrom(err.now, true)); return; }
-      // The person is already a contact: nothing was added and their row was not touched, so the dialog stays open and says so (never closes as if the switch was applied).
-      if (err instanceof ContactAlreadyHere) { const already = handAddAlreadyLine(err.existing); setHandAdd((h) => ({ ...h, changed: false, already })); return; }
+      // The person is already a contact: nothing was added and their row was not touched, so the dialog stays open and says so (never closes as if it had added them).
+      if (err instanceof ContactAlreadyHere) { setHandAddAlready(handAddAlreadyLine(err.existing)); return; }
       setError(contactFailureMessage(err, 'add'));
     } finally {
       setLoading(false);
@@ -2184,32 +2164,22 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="fp" className="text-sm font-medium">Fingerprint</label>
-                <Input id="fp" value={newContactForm.fingerprint} onChange={e => { setNewContactForm(p => ({ ...p, fingerprint: e.target.value })); setHandAdd((h) => (h.already ? { ...h, already: false } : h)); }} placeholder="PGP fingerprint" />
+                <Input id="fp" value={newContactForm.fingerprint} onChange={e => { setNewContactForm(p => ({ ...p, fingerprint: e.target.value })); setHandAddAlready(false); }} placeholder="PGP fingerprint" />
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="pubkey" className="text-sm font-medium">Public Key</label>
                 <Textarea id="pubkey" value={newContactForm.public_key} onChange={e => setNewContactForm(p => ({ ...p, public_key: e.target.value }))} placeholder="Paste PGP public key" className="font-mono text-xs" rows={5} />
               </div>
               <div data-testid="hand-add-visibility">
-                <p style={{ margin: 0, fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{visibilitySwitchFill(VISIBILITY_SWITCH_COPY.HAND_ADD_LINE, newContactForm.name)}</p>
-                <VisibilitySwitch
-                  name={newContactForm.name}
-                  checked={handAdd.on}
-                  disabled={handAdd.carried === null || loading}
-                  showOffState={handAdd.carried !== null}
-                  pending={(handAdd.carried === 'not-set' || handAdd.carried === 'unreadable') && !handAdd.touched}
-                  onToggle={(next) => setHandAdd((h) => ({ ...h, on: next, touched: true, changed: false, already: false }))}
-                />
-                {handAdd.already ? (
-                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{handAdd.already}</p>
-                ) : handAdd.changed ? (
-                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_DEFAULT_CHANGED}</p>
+                <p style={{ margin: 0, fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{visibilitySwitchFill(VISIBILITY_SWITCH_COPY.HAND_ADD_STARTS_PRIVATE, newContactForm.name)}</p>
+                {handAddAlready ? (
+                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{handAddAlready}</p>
                 ) : null}
               </div>
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setShowAddDialog(false)}>Cancel</Button>
-              <Button onClick={handleAddContact} disabled={loading || !newContactForm.name || !newContactForm.fingerprint || handAdd.carried === null}>
+              <Button onClick={handleAddContact} disabled={loading || !newContactForm.name || !newContactForm.fingerprint}>
                 {loading ? <><RefreshCw className="h-4 w-4 mr-2 animate-spin" />Adding...</> : <><UserPlus className="h-4 w-4 mr-2" />Add as Known</>}
               </Button>
             </DialogFooter>

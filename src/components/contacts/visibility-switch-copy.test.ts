@@ -79,8 +79,9 @@ test('W9 the characters that show nothing are the ones a received name may not c
 
 test('T5 the hand-add dialog and the pending start: byte for byte', () => {
   assert.equal(C.PENDING_START, "You haven't chosen yet, so {name} can't show or introduce you until you do.");
-  assert.equal(C.HAND_ADD_LINE, 'Before you add them: you can keep {name} private.');
-  assert.equal(C.HAND_ADD_DEFAULT_CHANGED, "Meanwhile, the starting choice for new contacts changed, so they weren't added yet. Check the switch above, then tap Add as Known.");
+  assert.equal(C.HAND_ADD_STARTS_PRIVATE, "{name} starts private: not shown to anyone, and not introduced through you.");
+  assert.ok(!('HAND_ADD_LINE' in C) && !('HAND_ADD_DEFAULT_CHANGED' in C), 'the hand-add dialog has no switch, so no line about one');
+  assert.ok(!/\b(visible|shown to (others|your contacts))\b/i.test(C.HAND_ADD_STARTS_PRIVATE.replace('not shown to anyone', '')), 'a hand-added person is never described as visible on add');
   assert.equal(C.HAND_ADD_ALREADY, "This person is already in your contacts, so nothing was added or changed. To change whether they're shown as someone you know, open them in Contacts.");
   assert.equal(C.HAND_ADD_ALREADY_SHORT, 'This person is already in your contacts, so nothing was added or changed.');
   assert.ok(!('HAND_ADD_DEFAULT_UNREADABLE' in C), 'an unreadable default shows the pending start, never a line about a setting the owner has no screen for');

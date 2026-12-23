@@ -25,7 +25,7 @@ import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
 import type { Decision } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
-import { describeVisibilityDefault, parseVisibilityDefault, startKnowChoice, VisibilityDefaultChanged, type HandAddChoice, type KnowChoice, type VisibilityDefault, type VisibilityDefaultLabel, type VisibilityDefaultRead } from '../contacts/visibility-default';
+import { parseVisibilityDefault, startKnowChoice, type KnowChoice, type VisibilityDefault, type VisibilityDefaultRead } from '../contacts/visibility-default';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
@@ -4314,22 +4314,13 @@ export async function addContact(ownerFingerprint: string, contact: Omit<Contact
 }
 
 /**
- * The hand-add dialog's add. Touched: the owner's answer is the person's start, as it is. Untouched: the person starts at the default, and the default read INSIDE the commit must be the one the
- * dialog showed; another one refuses as VisibilityDefaultChanged with nothing written, so nobody is saved at a value the owner did not see. A person who is already a contact (found
- * at the commit, including one another tab added first) refuses as ContactAlreadyHere: the add leaves their row exactly as it is, so the dialog must not close as if its switch was applied.
+ * The hand-add dialog's add. A person added by hand starts PRIVATE and unanswered ('pending'), whatever the owner's default says, exactly as a file's contacts do: the dialog shows no
+ * switch and hands nothing, so the start rule never runs for them and no default is read. The road is marked 'hand'. A person who is already a contact (found at the commit, including
+ * one another tab added first, and a blocked one) refuses as ContactAlreadyHere: the add leaves their row exactly as it is.
  */
-export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, choice: HandAddChoice): Promise<ContactRecord> {
+export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
   let here = false;
-  const found = () => { here = true; };
-  let record: ContactRecord;
-  if (choice.touched) {
-    const start = choice.on ? 'shown' : 'private';
-    record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withStartChoice(contact.metadata, start) as ContactRecord['metadata'] }, false, undefined, undefined, undefined, undefined, found);
-  } else {
-    const carried: string = choice.carried;
-    if (carried !== 'on' && carried !== 'off' && carried !== 'not-set' && carried !== 'unreadable') throw new Error(`hand-add: not a default label (carried ${carried})`);
-    record = await addContactChecked(ownerFingerprint, contact, false, undefined, undefined, undefined, choice.carried, found);
-  }
+  const record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'hand') as ContactRecord['metadata'] }, false, undefined, undefined, undefined, () => { here = true; });
   if (here) throw new ContactAlreadyHere(record);
   return record;
 }
@@ -4408,7 +4399,7 @@ async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | nul
   return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt)] };
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>, shownDefault?: VisibilityDefaultLabel, foundHere?: () => void): Promise<ContactRecord> {
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>, foundHere?: () => void): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -4503,8 +4494,6 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       if (stampStart) {
         const d = await readVisibilityDefaultWithRow(ownerFingerprint);
         startExpects.push({ store: 'settings', key: visibilityDefaultSettingKey(ownerFingerprint), expected: d.row });
-        // A screen that showed the owner the default (the hand-add dialog) gets exactly that one or nothing: another state, or one that won't open, refuses before anything is written.
-        if (shownDefault !== undefined && describeVisibilityDefault(d.read) !== shownDefault) throw new VisibilityDefaultChanged(describeVisibilityDefault(d.read));
         // The default alone decides. The saved Gate switches are the Gate screen's own state and are NOT read here: a person who is added by any other road starts at the default.
         startChoice = startKnowChoice(d.read);
       }
