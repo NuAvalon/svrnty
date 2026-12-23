@@ -365,3 +365,28 @@ export async function deriveOwnerIndexKey(keys: Pick<ContactCryptoKeys, 'indexBa
     ['sign'],
   );
 }
+
+/** The label of the Know session row-id key. Its own label, so the key can never equal an index key or a sealing key. */
+export const KNOW_ROW_ID_INFO = 'svrnty:know-session-rowid:v1';
+
+/**
+ * ONE owner's Know session row-id key: HKDF-Expand(master, info = KNOW_ROW_ID_INFO || 0x00 || ownerFingerprint), built like deriveOwnerIndexKey.
+ * A row's key is hex(HMAC-SHA256(this key, peer)), so no stored key names the peer, and two identities under one passphrase get unrelated row ids.
+ * Non-extractable, ['sign'] only.
+ */
+export async function deriveKnowRowIdKey(keys: Pick<ContactCryptoKeys, 'indexBase' | 'indexSalt'>, ownerFingerprint: string): Promise<CryptoKey> {
+  if (typeof ownerFingerprint !== 'string' || ownerFingerprint.length === 0 || ownerFingerprint.includes('\u0000')) throw new Error('know row-id key: a non-empty owner without NUL is required');
+  const label = new TextEncoder().encode(KNOW_ROW_ID_INFO);
+  const owner = new TextEncoder().encode(ownerFingerprint);
+  const info = new Uint8Array(label.length + 1 + owner.length);
+  info.set(label, 0);
+  info[label.length] = 0;
+  info.set(owner, label.length + 1);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: keys.indexSalt, info },
+    keys.indexBase,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+}
