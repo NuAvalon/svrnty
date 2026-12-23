@@ -102,7 +102,7 @@ export type SendNoteToPeerArgs = {
   io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send };
 };
 
-type SendNoteToPeerResult = { note_id: string; thread_id: string; deposited: boolean };
+type SendNoteToPeerResult = { note_id: string; thread_id: string; deposited: boolean; refusedStatus?: number };
 
 /** Send one note. Resolves {deposited:true} when the relay accepted it and the local copy is saved; {deposited:false} when the relay refused
  *  it (or there is no verified kem) and the local copy is kept as "not sent". Anything else THROWS a {@link NoteSendError} naming the kind. */
@@ -201,6 +201,7 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     if (real.kind === 'v2') plan = real;
   }
   let deposited = false;
+  let refusedStatus: number | undefined;
   if (canDeposit) {
     const blob = await sealNoteTo(wire, args.peerPublicKeyArmored, args.peerPqKemPublicKey!, plan ? frameFromPlan(plan, plannedBody!) : undefined);
     const mailbox_id = plan ? plan.mailboxId : deriveMailboxId(args.peerFingerprint);
@@ -229,6 +230,9 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
       clearTimeout(timer);
     }
     deposited = res.ok;
+    if (!res.ok && res.status >= 400 && res.status < 500) {
+      refusedStatus = res.status;
+    }
     // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx is a DEFINITE refusal (400/413/429-at-cap: the
     // relay looked at it and stored nothing), and it is its own stage ('refused'): the sealed message did reach the relay, so it is not
     // "nothing left this device". Anything else without a 2xx (a 5xx, and especially a 502/504 from the gateway in front of the relay) can
@@ -281,7 +285,7 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   }
   await (args.io?.putThread ?? putThread)(thread);
 
-  return { note_id, thread_id, deposited };
+  return { note_id, thread_id, deposited, refusedStatus };
 }
 
 /**

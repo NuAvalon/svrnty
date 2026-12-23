@@ -63,6 +63,7 @@ import { sendNoteFromInbox } from './notes-send';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { outboundStatus, statusLabel, peerSendsReceipts, showAwaitingHint, showRatchetOffLine, type NoteBubbleStatus } from './notes-status';
 import { boundDisplayText, formatFingerprintShort } from './notes-text';
+import { NOTE_BODY_MAX_BYTES, noteBodyBytes, noteFits } from '@/lib/messaging/note-size';
 
 type Props = {
   identity: {
@@ -483,6 +484,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       setError(NOTES_COPY.emptyBody);
       return;
     }
+    if (!noteFits(body)) return;
     if (!selected) {
       setError(rows.length === 0 ? NOTES_COPY.noSendableContacts : NOTES_COPY.noContactSelected);
       return;
@@ -526,15 +528,20 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
         setError(result.error);
         return;
       }
-      setDraft('');
-      setActiveThreadId(result.thread_id);
       if (!result.deposited) {
         setFailedIds((prev) => ({ ...prev, [result.note_id]: true }));
         // deposited:false = the relay refused it (a 4xx) or the recipient was skipped (S14, no verified PQ KEM key). Either way it is not sent.
-        setStatus(notSentMessage(selected));
+        if (result.refusedStatus === 413) {
+          setStatus(NOTES_COPY.notSentTooLong);
+        } else {
+          setStatus(notSentMessage(selected));
+          setDraft('');
+        }
       } else {
+        setDraft('');
         setStatus(NOTES_COPY.sentToRelay);
       }
+      setActiveThreadId(result.thread_id);
       emitNoteArrival({ note_id: result.note_id, thread_id: result.thread_id });
       await loadThreads();
       await loadNotes(result.thread_id);
@@ -557,7 +564,11 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     return outboundStatus(true, note.delivered === true);
   };
 
-  const sendDisabled = busy || !sender?.canonical || rows.length === 0 || !selected;
+  const composeSizeLine = !noteFits(draft) ? NOTES_COPY.sizeOver(noteBodyBytes(draft) - NOTE_BODY_MAX_BYTES)
+    : noteBodyBytes(draft) >= NOTE_BODY_MAX_BYTES * 0.8
+      ? NOTES_COPY.sizeLeft(NOTE_BODY_MAX_BYTES - noteBodyBytes(draft))
+      : null;
+  const sendDisabled = busy || !sender?.canonical || rows.length === 0 || !selected || !noteFits(draft);
   // Has THIS conversation's peer already sent us a verified receipt? Gates the "Awaiting delivery confirmation" promise (Hypatia #745).
   const peerReceipts = peerSendsReceipts(notes);
 
@@ -953,6 +964,15 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 style={{ ...areaStyle, marginTop: 8 }}
               />
             </label>
+            {composeSizeLine ? (
+              <p
+                data-testid="notes-size-status"
+                role={!noteFits(draft) ? 'alert' : undefined}
+                style={{ color: !noteFits(draft) ? E.danger : E.muted, fontSize: 12, margin: '6px 0 0' }}
+              >
+                {composeSizeLine}
+              </p>
+            ) : null}
             <div style={{ margin: '6px 0 8px' }}>
               <FirstVisitHint id="chat-compose" label="Send keys">
                 {NOTES_COPY.composeHint}

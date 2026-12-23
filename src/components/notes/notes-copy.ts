@@ -16,6 +16,9 @@ export const NOTES_COPY = {
   // this case too, which was wrong: a 2xx means the relay accepted it.
   sentToRelay: 'Sent to the relay',
   notSent: 'Not sent. Saved on this device.',
+  notSentTooLong: "Not sent: too long for the relay. It's still in the box: shorten it, then send.",
+  sizeLeft,
+  sizeOver,
   // Rendered ONLY for a verified-receipt 'delivered' status (recipient DEVICE received+decrypted the
   // note — not relay-only, not "Read"). Plain "Delivered" per Hypatia #172212 (honest-by-construction
   // via statusIsHonest; no qualifier).
@@ -70,6 +73,18 @@ export const NOTES_COPY = {
   searchPlaceholder: 'Search conversations…',
   searchEmpty: 'No conversations match.',
 } as const;
+
+export function sizeLeft(remainingBytes: number): string {
+  return remainingBytes >= 1_000
+    ? 'Almost at the limit — about a paragraph left.'
+    : 'Almost at the limit — a few lines left.';
+}
+
+export function sizeOver(overBytes: number): string {
+  return overBytes >= 2_000
+    ? 'Too long to send: shorten it by a few paragraphs.'
+    : 'Too long to send: shorten it.';
+}
 
 /** The status line for a note that was NOT deposited: a recipient with no verified PQ KEM key was skipped (S14), which is
  *  not a network failure and must not read like one. */
