@@ -5629,7 +5629,8 @@ export async function importPlaintextContacts(
         if (backupBlocked && !(match.blocked && (match.metadata as Record<string, unknown> | undefined)?.blocked)) {
           await blockHere(match.id);
         }
-        if (backupHides((contact as { metadata?: unknown }).metadata)) await hideHere(match.id);
+        const fileMeta = (contact as { metadata?: unknown }).metadata; // the file's own row, not the sanitized one
+        if (backupHides(fileMeta)) await hideHere(match.id);
         (hereBefore.has(match.id) ? present : brought).add(match.id);
         continue;
       }

@@ -46,7 +46,7 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
   // the answer about showing somebody only TIGHTENS: a row shown here is written private through applyVisibility, never given the file's value, never loosened
   assert.match(s, /const hideHere = async \(id: string\) => \{\s*const hidden = await updateContactIf\(id, \(ex\) => \(readVisibility\(ex\.metadata\) === 'visible' \? \{ metadata: applyVisibility\(ex\.metadata, false\)/);
   assert.match(s, /if \(hidden\.applied && hereBefore\.has\(id\)\) hiddenAgainHere\+\+;/, 'only somebody who was here before is counted as made private');
-  assert.match(s, /if \(backupHides\(\(contact as \{ metadata\?: unknown \}\)\.metadata\)\) await hideHere\(match\.id\);/);
+  assert.match(s, /const fileMeta = \(contact as \{ metadata\?: unknown \}\)\.metadata;[^\n]*\n\s*if \(backupHides\(fileMeta\)\) await hideHere\(match\.id\);/, 'the hide reads the file\'s own row, not the sanitized one');
   assert.doesNotMatch(s, /applyVisibility\([^)]*, true\)/, 'a backup never shows anybody');
   assert.match(s, /if \(match\) \{\s*if \(backupBlocked && [^\n]*\) \{\s*await blockHere\(match\.id\);/);
   assert.match(s, /if \(backupBlocked && admitContact\(stored\)\) await blockHere\(stored\.id\);/);
