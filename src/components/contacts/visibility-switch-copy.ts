@@ -36,6 +36,9 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   HAND_ADD_LINE: 'Before you add them: you can keep {name} private.',
   /** Under the switch in the hand-add dialog, when the default read at the add was not the one the switch showed: nobody was added, and the switch now shows the new one. */
   HAND_ADD_DEFAULT_CHANGED: "Meanwhile, the starting choice for new contacts changed, so they weren't added yet. Check the switch above, then tap Add as Known.",
+  /** Under the switch in the hand-add dialog, when the person is already a contact: nothing was added and nothing about them changed; the switch never reaches their row. "This person", never
+   *  the typed name (the match is by keys, so their saved name may differ). Only a keyed add can find somebody already here, and a keyed contact's card carries the switch, so the pointer is true. */
+  HAND_ADD_ALREADY: "This person is already in your contacts, so nothing was added or changed. To change whether they're shown as someone you know, open them in Contacts.",
 });
 
 /** Stands in for a name that would show nothing. A subject in most of the sentences above, so not "them". Never in quotes: it is our word, not theirs. */

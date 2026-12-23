@@ -59,7 +59,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, hasUnprotectedContactRows, addContact, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact,
+  getAllContacts, hasUnprotectedContactRows, addContact, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
   getContact, getContactByFingerprint, readBeaconKeyRecord, readVisibilityDefault,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -117,11 +117,11 @@ import { describeVisibilityDefault, VisibilityDefaultChanged, type VisibilityDef
 
 /**
  * The hand-add dialog's switch. `carried` is the owner's default as read when the dialog opened (null while that read is out: no state is shown and Add waits). Untouched, the person is added
- * at `carried`, compared again in the add's commit; touched, at the owner's own answer.
+ * at `carried`, compared again in the add's commit; touched, at the owner's own answer. `already`: the last Add found the person already a contact and changed nothing (the dialog stays open and says so).
  */
-interface HandAddSwitch { carried: VisibilityDefaultLabel | null; on: boolean; touched: boolean; changed: boolean }
-const HAND_ADD_UNREAD: HandAddSwitch = { carried: null, on: false, touched: false, changed: false };
-const handAddFrom = (carried: VisibilityDefaultLabel, changed = false): HandAddSwitch => ({ carried, on: carried === 'on', touched: false, changed });
+interface HandAddSwitch { carried: VisibilityDefaultLabel | null; on: boolean; touched: boolean; changed: boolean; already: boolean }
+const HAND_ADD_UNREAD: HandAddSwitch = { carried: null, on: false, touched: false, changed: false, already: false };
+const handAddFrom = (carried: VisibilityDefaultLabel, changed = false): HandAddSwitch => ({ carried, on: carried === 'on', touched: false, changed, already: false });
 
 // --- Types ---
 // Binary trust: known or trusted. No tiers.
@@ -546,6 +546,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     } catch (err) {
       // The default changed after the dialog opened: nobody was added. The switch moves to the new default and the line says so, so "Check the switch above" is true.
       if (err instanceof VisibilityDefaultChanged) { setHandAdd(handAddFrom(err.now, true)); return; }
+      // The person is already a contact: nothing was added and their row was not touched, so the dialog stays open and says so (never closes as if the switch was applied).
+      if (err instanceof ContactAlreadyHere) { setHandAdd((h) => ({ ...h, changed: false, already: true })); return; }
       setError(contactFailureMessage(err, 'add'));
     } finally {
       setLoading(false);
@@ -2182,7 +2184,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="fp" className="text-sm font-medium">Fingerprint</label>
-                <Input id="fp" value={newContactForm.fingerprint} onChange={e => setNewContactForm(p => ({ ...p, fingerprint: e.target.value }))} placeholder="PGP fingerprint" />
+                <Input id="fp" value={newContactForm.fingerprint} onChange={e => { setNewContactForm(p => ({ ...p, fingerprint: e.target.value })); setHandAdd((h) => (h.already ? { ...h, already: false } : h)); }} placeholder="PGP fingerprint" />
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="pubkey" className="text-sm font-medium">Public Key</label>
@@ -2196,9 +2198,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                   disabled={handAdd.carried === null || loading}
                   showOffState={handAdd.carried !== null}
                   pending={(handAdd.carried === 'not-set' || handAdd.carried === 'unreadable') && !handAdd.touched}
-                  onToggle={(next) => setHandAdd((h) => ({ ...h, on: next, touched: true, changed: false }))}
+                  onToggle={(next) => setHandAdd((h) => ({ ...h, on: next, touched: true, changed: false, already: false }))}
                 />
-                {handAdd.changed ? (
+                {handAdd.already ? (
+                  <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY}</p>
+                ) : handAdd.changed ? (
                   <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{VISIBILITY_SWITCH_COPY.HAND_ADD_DEFAULT_CHANGED}</p>
                 ) : null}
               </div>

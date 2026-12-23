@@ -4297,22 +4297,35 @@ export class ContactRefused extends Error {
   constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp', message: string) { super(message); this.name = 'ContactRefused'; }
 }
 
+/** The hand-add found the person already in the book: nothing was added and nothing about them was changed (the dialog's switch never reaches an existing row). */
+export class ContactAlreadyHere extends Error {
+  readonly code = 'already-here' as const;
+  constructor() { super('hand-add: the person is already a contact; nothing was added or changed'); this.name = 'ContactAlreadyHere'; }
+}
+
 export async function addContact(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
   return addContactChecked(ownerFingerprint, contact, false);
 }
 
 /**
  * The hand-add dialog's add. Touched: the owner's answer is the person's start, as it is. Untouched: the person starts at the default, and the default read INSIDE the commit must be the one the
- * dialog showed; another one refuses as VisibilityDefaultChanged with nothing written, so nobody is saved at a value the owner did not see.
+ * dialog showed; another one refuses as VisibilityDefaultChanged with nothing written, so nobody is saved at a value the owner did not see. A person who is already a contact (found
+ * at the commit, including one another tab added first) refuses as ContactAlreadyHere: the add leaves their row exactly as it is, so the dialog must not close as if its switch was applied.
  */
 export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, choice: HandAddChoice): Promise<ContactRecord> {
+  let here = false;
+  const found = () => { here = true; };
+  let record: ContactRecord;
   if (choice.touched) {
     const start = choice.on ? 'shown' : 'private';
-    return addContactChecked(ownerFingerprint, { ...contact, metadata: withStartChoice(contact.metadata, start) as ContactRecord['metadata'] }, false);
+    record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withStartChoice(contact.metadata, start) as ContactRecord['metadata'] }, false, undefined, undefined, undefined, undefined, found);
+  } else {
+    const carried: string = choice.carried;
+    if (carried !== 'on' && carried !== 'off' && carried !== 'not-set' && carried !== 'unreadable') throw new Error(`hand-add: not a default label (carried ${carried})`);
+    record = await addContactChecked(ownerFingerprint, contact, false, undefined, undefined, undefined, choice.carried, found);
   }
-  const carried: string = choice.carried;
-  if (carried !== 'on' && carried !== 'off' && carried !== 'not-set' && carried !== 'unreadable') throw new Error(`hand-add: not a default label (carried ${carried})`);
-  return addContactChecked(ownerFingerprint, contact, false, undefined, undefined, undefined, choice.carried);
+  if (here) throw new ContactAlreadyHere();
+  return record;
 }
 
 /**
@@ -4389,7 +4402,7 @@ async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | nul
   return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt)] };
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>, shownDefault?: VisibilityDefaultLabel): Promise<ContactRecord> {
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>, shownDefault?: VisibilityDefaultLabel, foundHere?: () => void): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -4529,11 +4542,12 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         if (kept && kept !== existing) blockTightened?.();
         existing = kept;
       }
+      if (existing) foundHere?.(); // the add that won is somebody else's: this one wrote nothing
       if (existing) return existing;
     }
     throw e; // any other failure (or missing existing) → preserve the fail-closed contract
   }
-  if (already) { if (tightened) blockTightened?.(); return already; }
+  if (already) { if (tightened) blockTightened?.(); foundHere?.(); return already; }
   if (weakened) backAsKnown?.(); // only here: the row written above is this restore's own, not one the device already held
   return sealed(record);
 }
@@ -4881,7 +4895,7 @@ export async function updateContactsWithin(
       const raws = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
       const book = await Promise.all(raws.map(decryptContactIfNeeded));
       const saved = await readPendingVisibilityRecord(ownerFingerprint);
-      // A saved No is read here WITHOUT the 30 day window, but only per read: any later write to the saved choices drops entries older than 30 days. An entry only exists for somebody still waiting at the Gate (every add and every decline removes it), so it is the Gate's own state; one that is there keeps the person out of the draw and out of a Yes.
+      // A saved No is read here WITHOUT the 30 day window, but only per read: any later write to the saved choices drops entries older than 30 days. An entry is removed by the Gate's Admit and No, by the hand add and by every file add; the owner's sealed-vault restore and a hand add of somebody already a contact leave it (an entry left that way can only keep somebody OUT of a bulk Yes); one that is there keeps the person out of the draw and out of a Yes.
       const off = new Set(saved.state === 'ok' ? Object.entries(saved.map).filter(([, e]) => e.v === 'off').map(([k]) => k) : []);
       const noRows = new Set<string>();
       if (off.size > 0) for (const r of book) {

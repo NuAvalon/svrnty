@@ -101,8 +101,9 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
   // The hand-add dialog's entry: its two calls never keep a stamp (false), the touched one carries only the owner's answer, the untouched one only the default the dialog showed.
   const byHand = wrapper('export async function addContactByHand(');
   assert.match(byHand, /const start = choice\.on \? 'shown' : 'private';/);
-  assert.match(byHand, /return addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withStartChoice\(contact\.metadata, start\) as ContactRecord\['metadata'\] \}, false\);/);
-  assert.match(byHand, /return addContactChecked\(ownerFingerprint, contact, false, undefined, undefined, undefined, choice\.carried\);/);
+  assert.match(byHand, /record = await addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withStartChoice\(contact\.metadata, start\) as ContactRecord\['metadata'\] \}, false, undefined, undefined, undefined, undefined, found\);/);
+  assert.match(byHand, /record = await addContactChecked\(ownerFingerprint, contact, false, undefined, undefined, undefined, choice\.carried, found\);/);
+  assert.match(byHand, /if \(here\) throw new ContactAlreadyHere\(\);/, 'a person already a contact is refused, never returned as if the switch was applied');
   assert.equal((byHand.match(/\baddContactChecked\(/g) || []).length, 2);
   assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 7, 'its definition, the four wrappers and the hand-add\'s two calls, no other caller');
 });
