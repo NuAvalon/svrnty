@@ -9,7 +9,7 @@ import { createLinePublisher, type LinePublisherArgs } from './publisher';
 import { createLineViewer } from './viewer';
 import { decodeLineCell, encodeFillerCell, encodeLineCell, encodeLineCells, LINE_CELL_BYTES, type LineCellPayload } from './wire';
 import { DELETE_GROUP_NOTICE_COPY, KEY_ONLY_STATUS_COPY, KNOW_COMPARING_COPY, KNOW_HIDE_EFFECT_COPY, NEUTRAL_UNSHARED_COPY, excludeToggleNotice, formatLastSeen, knowRunStateCopy, linkStatusCopy, notLinkedNotice, viewerLineScreen } from './copy';
-import type { Bonds, Carrier, CarrierIncoming, CarrierOutgoing, ContactRelation, IsLinked, KnowEngine, LitBond, LineSlotItem } from './types';
+import type { Bonds, Carrier, CarrierIncoming, CarrierOutgoing, ContactRelation, IsLinked, KnowEngine, KnowRunState, LitBond, LineSlotItem } from './types';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -100,13 +100,17 @@ class FakeKnow implements KnowEngine {
   handler?: (peer: string, overlap: string[], kind?: 'full' | 'delta' | 'withdrawn') => Promise<void>;
   reruns: string[] = [];
   nudges: string[] = [];
-  states = new Map<string, 'none' | 'queued' | 'running'>();
+  states = new Map<string, KnowRunState>();
+  runStateCalls: Array<{ peer: string; queued: boolean }> = [];
   result: 'started' | 'budget-spent' | 'not-mutual' = 'started';
   nudgeResult: 'sent' | 'not-eligible' = 'sent';
   async rerun(peer: string) { this.reruns.push(peer); return this.result; }
   onOverlap(handler: (peer: string, overlap: string[], kind?: 'full' | 'delta' | 'withdrawn') => Promise<void>): void { this.handler = handler; }
   async nudge(peer: string): Promise<'sent' | 'not-eligible'> { this.nudges.push(peer); return this.nudgeResult; }
-  runState(peer: string): 'none' | 'queued' | 'running' { return this.states.get(peer) ?? 'none'; }
+  async runState(peer: string, queued: boolean): Promise<KnowRunState> {
+    this.runStateCalls.push({ peer, queued });
+    return this.states.get(peer) ?? 'none';
+  }
   async emit(peer: string, overlap: string[], kind?: 'full' | 'delta' | 'withdrawn'): Promise<void> { await this.handler?.(peer, overlap, kind); }
 }
 
@@ -1522,6 +1526,80 @@ test('Know wiring: withdrawn overlaps drop with no notice, nudges coalesce per p
   // Run-state copy: only a running comparison shows words.
   assert.strictEqual(knowRunStateCopy('none'), null);
   assert.strictEqual(knowRunStateCopy('queued'), null);
-  assert.strictEqual(knowRunStateCopy('running'), 'Comparing contacts...');
-  assert.strictEqual(KNOW_COMPARING_COPY, 'Comparing contacts...');
+  assert.strictEqual(knowRunStateCopy('running'), 'Comparing contacts\u2026');
+  assert.strictEqual(knowRunStateCopy('done'), null, 'a finished comparison shows no words');
+  assert.strictEqual(KNOW_COMPARING_COPY, 'Comparing contacts\u2026', 'the ellipsis is U+2026, never three dots');
+  assert.strictEqual(KNOW_COMPARING_COPY.includes('...'), false);
+});
+
+test('W-c: onRemoveOrBlock persists the cut — a restarted publisher over the same store still sends filler', async () => {
+  const store = new MemoryStateStore();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(X)];
+  const settings = createVisibilitySettings();
+  const c1 = new FakeCarrier();
+  const first = makePublisher({ myFp: A, carrier: c1, bonds, getContacts: () => contacts, settings, stateStore: store });
+  await first.publisher.publish();
+  await first.publisher.onRemoveOrBlock(X);
+  assert.deepStrictEqual(store.saved?.cutPeers, [X], 'the removal is sealed before the restart');
+
+  // Restart: a fresh publisher over the SAME store must re-admit nothing — X gets filler, never a class set.
+  const c2 = new FakeCarrier();
+  const second = makePublisher({ myFp: A, carrier: c2, bonds, getContacts: () => contacts, settings, stateStore: store });
+  await second.publisher.publish();
+  const batch = c2.batches.at(-1) ?? [];
+  assert.ok(batch.length > 0);
+  const xPayloads = payloadsFor(batch, X);
+  assert.ok(xPayloads.length > 0);
+  assert.ok(xPayloads.every((cell) => cell.kind === 'filler'), 'a peer removed before the restart only ever receives filler');
+});
+
+test('W-d: formatLastSeen uses the local date under a non-UTC timezone', () => {
+  const previous = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles';
+  try {
+    // 2026-12-24T01:30:00Z is still December 23 in Los Angeles — UTC formatting would wrongly say the 24th.
+    const instant = new Date('2026-12-24T01:30:00Z');
+    assert.strictEqual(instant.getDate(), 23, 'the probe instant really is the 23rd in this timezone');
+    assert.strictEqual(formatLastSeen(instant), 'last seen 2026-12-23', 'local date, never toISOString');
+    // And the UTC date of the same instant is the 24th, so a UTC implementation FAILS this pin.
+    assert.strictEqual(instant.getUTCDate(), 24);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+});
+
+test('screenRunState: copy only while running, and the queued flag reflects the coalesced nudge queue', async () => {
+  const carrier = new FakeCarrier();
+  const know = new FakeKnow();
+  const viewer = createLineViewer({
+    myFp: V,
+    carrier,
+    getContacts: () => [rel(A)],
+    settings: createVisibilitySettings(),
+    knowEngine: know,
+    verifyLitStamp: (s) => verifyStamp(s),
+    nowMs: () => NOW,
+    isLinked: async () => true,
+  });
+  know.states.set(A, 'none');
+  assert.strictEqual(await viewer.screenRunState(A), null, 'none shows no words');
+  know.states.set(A, 'queued');
+  assert.strictEqual(await viewer.screenRunState(A), null, 'queued shows no words');
+  know.states.set(A, 'running');
+  assert.strictEqual(await viewer.screenRunState(A), 'Comparing contacts\u2026', 'only a running comparison shows words');
+  know.states.set(A, 'done');
+  assert.strictEqual(await viewer.screenRunState(A), null, 'done shows no words');
+
+  // The queued boolean passed to the engine is true exactly while the peer sits in the coalesced nudge queue.
+  know.runStateCalls.length = 0;
+  assert.strictEqual(await viewer.screenRunState(A), null);
+  assert.deepStrictEqual(know.runStateCalls.at(-1), { peer: A, queued: false });
+  viewer.scheduleKnowNudge([A]);
+  await viewer.screenRunState(A);
+  assert.deepStrictEqual(know.runStateCalls.at(-1), { peer: A, queued: true }, 'a pending nudge reads as queued');
+  await viewer.flushKnowNudges();
+  await viewer.screenRunState(A);
+  assert.deepStrictEqual(know.runStateCalls.at(-1), { peer: A, queued: false }, 'flushing clears the queued flag');
 });

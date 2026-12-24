@@ -66,30 +66,36 @@ export function createLinePublisher(args: LinePublisherArgs) {
   // One-time lazy hydration of the sealed control facts. previousSlots, firstContactDone, and wireClassIds are
   // deliberately NOT persisted: after a restart the next publish sends a fresh full set under a fresh random classId,
   // while cut peers stay cut, trust-trust confirmations survive, and adopted e values stay monotonic.
+  let hydrated = false;
   let hydration: Promise<void> | null = null;
   function ensureHydrated(): Promise<void> {
+    if (hydrated) return Promise.resolve();
     if (!hydration) {
       hydration = (async () => {
-        if (!args.stateStore) return;
-        let state = null;
-        try {
-          state = await args.stateStore.load();
-        } catch {
-          return; // an unreadable store fails closed: control facts simply start empty
+        if (!args.stateStore) {
+          hydrated = true;
+          return;
         }
-        if (!state) return;
-        for (const fp of state.cutPeers ?? []) cutPeers.add(fp);
-        for (const fp of state.peerConfirmedTrustTrust ?? []) peerConfirmedTrustTrust.add(fp);
-        for (const [peer, e] of Object.entries(state.adoptedE ?? {})) {
-          adoptedE.set(peer, Math.max(adoptedE.get(peer) ?? 0, e));
+        // Fail closed: an unreadable store rejects the whole operation rather than re-admitting a cut peer.
+        const state = await args.stateStore.load();
+        if (state) {
+          for (const fp of state.cutPeers ?? []) cutPeers.add(fp);
+          for (const fp of state.peerConfirmedTrustTrust ?? []) peerConfirmedTrustTrust.add(fp);
+          for (const [peer, e] of Object.entries(state.adoptedE ?? {})) {
+            adoptedE.set(peer, Math.max(adoptedE.get(peer) ?? 0, e));
+          }
         }
-      })();
+        hydrated = true; // only after load() resolves cleanly; a failed load is never memoized
+      })().finally(() => {
+        hydration = null; // success is memoized via `hydrated`; failure means the next call retries load()
+      });
     }
     return hydration;
   }
 
   async function persistState(): Promise<void> {
     if (!args.stateStore) return;
+    if (!hydrated) throw new Error('Cannot persist publisher state before initial load succeeds');
     await args.stateStore.save({
       cutPeers: [...cutPeers].sort(),
       peerConfirmedTrustTrust: [...peerConfirmedTrustTrust].sort(),

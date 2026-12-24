@@ -82,7 +82,7 @@ export function createDarkKnowEngineStub(deps?: {
     async rerun() { return 'not-mutual'; },
     onOverlap() { /* dark: no engine, no overlaps */ },
     async nudge() { return 'not-eligible'; },
-    runState() { return 'none'; },
+    async runState(_peer: string, _queued: boolean) { void _peer; void _queued; return 'none' as const; },
   };
 }
 
@@ -94,7 +94,7 @@ export function wireLineVisibility(args: {
   getBookContacts: () => BookContactInput[] | Promise<BookContactInput[]>;
   isLinked?: IsLinked;
   isLatched?: (owner: string, peer: string) => Promise<boolean>;
-  stateStore?: PublisherStateStore;
+  stateStore: PublisherStateStore;
   settings?: OwnerVisibilitySettings;
   knowEngine?: KnowEngine;
   bonds?: Bonds;
@@ -120,7 +120,7 @@ export function wireLineVisibility(args: {
     verifyLitStamp: args.verifyLitStamp ?? createDarkLitStampVerifier(),
     nowMs,
     isLinked,
-    ...(args.stateStore ? { stateStore: args.stateStore } : {}),
+    stateStore: args.stateStore,
     ...(args.consentRecordedFor ? { consentRecordedFor: args.consentRecordedFor } : {}),
   });
   const viewer = createLineViewer({

@@ -1,6 +1,6 @@
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { lineHolds, voucherKeyFor, TRUST_LINE_BIND_BYTES } from '../trust-line-slot';
-import { formatLastSeen } from './copy';
+import { formatLastSeen, knowRunStateCopy } from './copy';
 import { decodeLineCell, encodeLineCell, LINE_CELL_BYTES, type LineCellPayload } from './wire';
 import type { OwnerVisibilitySettings } from './settings';
 import type {
@@ -74,6 +74,7 @@ export function createLineViewer(args: {
   scheduleKnowNudge(peers: Iterable<string>): void;
   flushKnowNudges(): Promise<Map<string, 'sent' | 'not-eligible'>>;
   nudgeKnowFor(peers: Iterable<string>): Promise<Map<string, 'sent' | 'not-eligible'>>;
+  screenRunState(peer: string): Promise<string | null>;
 } {
   const trialInstantReleaseEnabled = args.trialInstantReleaseEnabled ?? false;
   const states = new Map<string, SenderState>();
@@ -285,7 +286,7 @@ export function createLineViewer(args: {
       nudgeQueue.clear();
       const out = new Map<string, 'sent' | 'not-eligible'>();
       for (const peer of pending) {
-        out.set(peer, (await args.knowEngine.nudge?.(peer)) ?? 'not-eligible'); // no reason is ever passed
+        out.set(peer, await args.knowEngine.nudge(peer)); // no reason is ever passed
       }
       return out;
     },
@@ -295,9 +296,13 @@ export function createLineViewer(args: {
       nudgeQueue.clear();
       const out = new Map<string, 'sent' | 'not-eligible'>();
       for (const peer of pending) {
-        out.set(peer, (await args.knowEngine.nudge?.(peer)) ?? 'not-eligible');
+        out.set(peer, await args.knowEngine.nudge(peer));
       }
       return out;
+    },
+    async screenRunState(peer) {
+      const state = await args.knowEngine.runState(peer, nudgeQueue.has(peer));
+      return knowRunStateCopy(state);
     },
     dropContact(fp) {
       states.delete(fp);

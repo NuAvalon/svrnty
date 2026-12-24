@@ -35,7 +35,7 @@ export function linkStatusCopy(state: 'linked' | 'key-only'): string {
 
 export const DELETE_GROUP_NOTICE_COPY = 'The people in this group will still not see what you hid from it.';
 
-export const KNOW_COMPARING_COPY = 'Comparing contacts...';
+export const KNOW_COMPARING_COPY = 'Comparing contacts\u2026';
 
 export function knowRunStateCopy(state: KnowRunState): string | null {
   return state === 'running' ? KNOW_COMPARING_COPY : null;

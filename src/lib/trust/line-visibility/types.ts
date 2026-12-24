@@ -57,13 +57,13 @@ export interface KnowInputProvider {
   knowInputFor(peer: string): Promise<{ kind: 'real'; contacts: string[] } | { kind: 'filler' }>;
 }
 
-export type KnowRunState = 'none' | 'queued' | 'running';
+export type KnowRunState = 'none' | 'queued' | 'running' | 'done';
 
 export interface KnowEngine {
   rerun(peer: string): Promise<'started' | 'budget-spent' | 'not-mutual'>;
   onOverlap(handler: (peer: string, overlap: string[], kind?: 'full' | 'delta' | 'withdrawn') => Promise<void>): void;
-  nudge?(peer: string): Promise<'sent' | 'not-eligible'>;
-  runState?(peer: string): KnowRunState;
+  nudge(peer: string): Promise<'sent' | 'not-eligible'>;
+  runState(peer: string, queued: boolean): Promise<KnowRunState>;
 }
 
 /** Store read over the sealed pass lists: true only while a live pass issued by owner exists, the peer's outbound

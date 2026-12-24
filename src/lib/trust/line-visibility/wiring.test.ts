@@ -51,6 +51,14 @@ class FakeUpdateCarrier implements UpdateCarrier {
   async endSet(): Promise<void> {}
 }
 
+class MemoryStateStore {
+  saved: import('./types').PublisherPersistedState | null = null;
+  async load() { return this.saved; }
+  async save(state: import('./types').PublisherPersistedState) {
+    this.saved = { cutPeers: [...state.cutPeers], peerConfirmedTrustTrust: [...state.peerConfirmedTrustTrust], adoptedE: { ...state.adoptedE } };
+  }
+}
+
 test('the wiring module imports cleanly in Node (no browser-only code pulled in at import time)', async () => {
   const mod = await import('./wiring');
   assert.strictEqual(typeof mod.wireLineVisibility, 'function');
@@ -112,6 +120,7 @@ test('W1 end-to-end: blocked/removed/latched/unlinked contacts get filler only a
     getBookContacts: () => book,
     isLinked,
     isLatched,
+    stateStore: new MemoryStateStore(),
   });
   await publisher.publish();
   const batch = carrier.batches.at(-1) ?? [];
@@ -143,7 +152,7 @@ test('carrier seam: breakKind marks remove/block/hide/break publishes; Trust lin
   const isLinked = async () => true;
   const carrier = new FakeUpdateCarrier();
   const book = [{ fingerprint: ALICE, mutualTrust: true }, { fingerprint: HANA }];
-  const { publisher, viewer } = wireLineVisibility({ myFp: OWNER, carrier, getBookContacts: () => book, isLinked });
+  const { publisher, viewer } = wireLineVisibility({ myFp: OWNER, carrier, getBookContacts: () => book, isLinked, stateStore: new MemoryStateStore() });
   await publisher.publish();
   const ordinary = carrier.batches.at(-1) ?? [];
   assert.ok(ordinary.every((out) => out.breakKind !== true), 'an ordinary publish is not break-kind');
@@ -168,8 +177,9 @@ test('carrier seam: breakKind marks remove/block/hide/break publishes; Trust lin
   assert.strictEqual(createDarkLitStampVerifier()(new Uint8Array(9), OWNER).valid, false);
   const knowStub = createDarkKnowEngineStub();
   assert.strictEqual(await knowStub.rerun(ALICE), 'not-mutual');
-  assert.strictEqual(await knowStub.nudge?.(ALICE), 'not-eligible');
-  assert.strictEqual(knowStub.runState?.(ALICE), 'none');
+  assert.strictEqual(await knowStub.nudge(ALICE), 'not-eligible');
+  assert.strictEqual(await knowStub.runState(ALICE, false), 'none');
+  assert.strictEqual(await knowStub.runState(ALICE, true), 'none', 'the dark stub reads none even while queued');
 });
 
 test('copy contract: single source for the not-linked words, capitalised Linked, local-date last seen', () => {
