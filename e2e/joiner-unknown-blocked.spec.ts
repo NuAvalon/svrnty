@@ -120,6 +120,9 @@ async function breakRow(page: Page, id: string): Promise<void> {
   }, id);
 }
 
+// Next's dev overlay POSTs the stack of any error the page logs to the local dev server (never in a production build): not an app write.
+// Existing guards log on these fault paths (a key row that doesn't bind, an unreadable contact row) when background readers reach them.
+const DEV_OVERLAY = '/__nextjs_original-stack-frames';
 const DONE_UNKNOWN = /Zedcontact is already in your contacts/;
 const SUB_UNKNOWN = /couldn’t check whether you’ve blocked them, so nothing was sent to them\./;
 
@@ -150,7 +153,10 @@ test('T9/T10: one unreadable contact row elsewhere in the book: the join for a c
   await openJoiner(A, await craftLink(A, await zed.signed()));
   await breakRow(A, otherId[0]);
   const sent: string[] = [];
-  A.on('request', (r) => { if (r.method() !== 'GET' && r.method() !== 'HEAD') sent.push(`${r.method()} ${new URL(r.url()).pathname}`); });
+  A.on('request', (r) => {
+    const path = new URL(r.url()).pathname;
+    if (r.method() !== 'GET' && r.method() !== 'HEAD' && path !== DEV_OVERLAY) sent.push(`${r.method()} ${path}`);
+  });
   await A.getByTestId('join-sheet-keep').click();
   await expect(A.getByText(DONE_UNKNOWN)).toBeVisible({ timeout: 60_000 });
   await expect(A.getByText(SUB_UNKNOWN)).toBeVisible();

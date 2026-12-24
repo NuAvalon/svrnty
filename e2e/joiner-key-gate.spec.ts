@@ -124,9 +124,15 @@ async function snapshot(page: Page, withoutFlag = false): Promise<string> {
 }
 
 /** Everything that leaves the page except reads. */
+// Next's dev overlay POSTs the stack of any error the page logs to the local dev server (never in a production build): not an app write.
+// Existing guards log on these fault paths (a key row that doesn't bind, an unreadable contact row) when background readers reach them.
+const DEV_OVERLAY = '/__nextjs_original-stack-frames';
 function watchWrites(page: Page): string[] {
   const out: string[] = [];
-  page.on('request', (r) => { if (!['GET', 'HEAD', 'OPTIONS'].includes(r.method())) out.push(`${r.method()} ${new URL(r.url()).pathname}`); });
+  page.on('request', (r) => {
+    const path = new URL(r.url()).pathname;
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(r.method()) && path !== DEV_OVERLAY) out.push(`${r.method()} ${path}`);
+  });
   return out;
 }
 
