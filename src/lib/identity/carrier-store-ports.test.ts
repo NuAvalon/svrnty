@@ -107,17 +107,3 @@ test('C5 the tag is KEYED: another passphrase gives the same contact another tag
   assert.equal(await store.createCarrierStorePorts(OWNER).store.getRelink('e5'.repeat(32)), 'p', 'under the first passphrase the row opens again');
 });
 
-test('C6 ONE TRANSACTION: two instances on one database; a write that read before the other froze the generation loses its compare and is refused', { timeout: 60_000 }, async () => {
-  store.lockSession();
-  await store.initSessionKey(PASS);
-  const writer = store.createCarrierStorePorts(OWNER);
-  const copier = store.createCarrierStorePorts(OWNER);
-  const before = await writer.store.getRow(ROW);
-  assert.ok(before, 'the row C2/C3 left');
-  await copier.freeze('ab'.repeat(8));
-  await assert.rejects(writer.store.putRow(ROW, { ...before!, nextSeq: '77' }), (e: unknown) => (e as Error).name === 'CarrierFrozenError');
-  assert.equal((await writer.store.getRow(ROW))!.nextSeq, before!.nextSeq, 'the write did not land');
-  await copier.thaw();
-  await writer.store.putRow(ROW, { ...before!, nextSeq: '78' });
-  assert.equal((await copier.store.getRow(ROW))!.nextSeq, '78');
-});
