@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { unpackVault } from '../src/lib/sync/vault';
+import { acceptDefaults } from './helpers/joiner-sheet';
 
 /**
  * #787 (gate path): a giver's card scanned through an invite link waits at the Gate, and Admit turns it into a contact. The pin the signed card
@@ -62,24 +63,13 @@ async function joinFromLink(page: Page, link: string) {
   await dialog.getByRole('tab', { name: 'Scan / paste' }).click();
   await dialog.getByLabel(/paste your invite link/i).fill(link);
   await dialog.getByRole('button', { name: /^join$/i }).click();
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible({ timeout: 60_000 });
-  await page.getByTestId('join-add-to-gate').click();
-  await expect(page.getByText(/at your gate/i).first()).toBeVisible({ timeout: 60_000 });
+  await acceptDefaults(page); // the joiner's sheet is its Admit: the giver becomes a contact here, nothing waits at the joiner's Gate
 }
 async function unlock(page: Page) {
   await page.goto('/');
   await page.getByPlaceholder('Enter passphrase').fill(PW);
   await page.getByPlaceholder('Enter passphrase').press('Enter');
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 60_000 });
-}
-async function admitFromGate(page: Page) {
-  await page.getByRole('tab', { name: /^Galaxy\b/ }).click(); // the tab's name gains ", new activity" while an arrival is unseen
-  const gate = page.getByTestId('galaxy-gate');
-  await expect(gate).toHaveAttribute('data-count', '1', { timeout: 30_000 });
-  await gate.click();
-  await page.getByTestId('grow-gate-arrival').first().click();
-  await page.getByTestId('grow-gate-admit-confirm').click();
-  await expect(page.getByTestId('grow-gate-arrival')).toHaveCount(0, { timeout: 30_000 });
 }
 async function exportVault(page: Page, dest: string) {
   await page.getByRole('tab', { name: 'Identity' }).click();
@@ -110,7 +100,6 @@ for (const [label, vp] of [['desktop', { width: 1280, height: 800 }], ['phone', 
     const link = await giverInviteLink(gp);
     await joinFromLink(ap, link);
     await unlock(ap); // a later session: the join overlay is gone
-    await admitFromGate(ap);
     const dest = testInfo.outputPath('alice.svrnty');
     await exportVault(ap, dest);
     const { contents } = await unpackVault(readFileSync(dest).buffer.slice(0) as ArrayBuffer, EXPORT_PW);
@@ -118,7 +107,7 @@ for (const [label, vp] of [['desktop', { width: 1280, height: 800 }], ['phone', 
     const gabe = contacts.find((c) => /gabe gate/i.test(String(c.name)));
     expect(gabe, 'control: the admitted giver is in the export').toBeTruthy();
     console.log(`GATE ${label}: contact keys = ${Object.keys(gabe ?? {}).sort().join(',')} | stored pin = ${gabe?.next_authority_commitment ?? '(absent)'} | card pin = ${pin}`);
-    expect(gabe!.next_authority_commitment, 'the contact admitted from the Gate retains the pin the card carried').toBe(pin);
+    expect(gabe!.next_authority_commitment, 'the contact the joiner\'s Accept made retains the pin the card carried').toBe(pin);
     await g.close();
     await a.close();
   });

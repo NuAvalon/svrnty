@@ -11,10 +11,6 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   OFF_STATE: "Private: {name} can't show or introduce you.",
   GATE_LINE: 'Before you connect: you can keep {name} private.',
   SAVE_ERROR: "Couldn't save. Try again.",
-  /** Under the switch on the joiner's screen, only while it waits for the tap after an unlock: the switch was off and unavailable before, and may read on now. */
-  UNLOCKED_CHECK: 'Unlocked. Nothing has been added yet. Check the switch above, then tap Add to my Gate.',
-  /** Same place, when the switch just moved to off because "private" was stored elsewhere while this screen waited. Never together with the line above. */
-  CHOICE_CHANGED: 'Meanwhile, a different choice for this person was saved. Check the switch above, then tap Add to my Gate.',
   /** Under the switch on the joiner's screen and the Admit sheet, when this person already is a contact and private: the switch can't be moved there. It can on their card. */
   PRIVATE_CONTACT: 'This person is already in your contacts, kept private. To change that, open them in Contacts.',
   /** The same, for a contact whose card has no switch: no sentence sends the owner to a control that isn't there. */
@@ -25,11 +21,10 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   NO_CHOICE_CONTACT_SHORT: "Already in your contacts, private for now: you haven't chosen yet.",
   /** Same place, when the saved choices won't open: the switch starts at private, and can be moved. */
   CHOICES_UNREADABLE: "Choices saved on this device for people not yet in your contacts can't be read, so the switch above starts at private. Check it before you go on.",
-  /** The same two moments as UNLOCKED_CHECK and CHOICE_CHANGED, on the Gate's Admit sheet, where nothing was unlocked and the button has another name. */
+  /** Under the switch on the Gate's Admit sheet, while it waits for the tap after a read (the decision's UNLOCKED_CHECK), and when "private" was stored elsewhere meanwhile (CHOICE_CHANGED). The joiner's own lines are gone: its sheet says joiner-sheet.ts sheetChanged. */
   ADMIT_CHECK: "This person hasn't been admitted yet. Check the switch above, then tap Admit as Known.",
   CHOICE_CHANGED_ADMIT: 'Meanwhile, a different choice for this person was saved. Check the switch above, then tap Admit as Known.',
   /** Same place, when the screen was about somebody who already was a contact and they are gone by the tap. Nothing was saved, so never the line about a saved choice. It names no one who removed them. */
-  CONTACT_REMOVED: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Add to my Gate.',
   CONTACT_REMOVED_ADMIT: 'Meanwhile, this person was removed from your contacts. Check the switch above, then tap Admit as Known.',
   /** In place of OFF_STATE (the Gate's Admit sheet) when the person would start pending: the owner has no default saved, or it can't be read, and has not tapped. Never "Private:". */
   PENDING_START: "You haven't chosen yet, so {name} can't show or introduce you until you do.",

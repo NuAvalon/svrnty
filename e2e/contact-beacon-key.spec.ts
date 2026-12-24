@@ -9,6 +9,7 @@ import { generatePQKeypairBundle, uint8ToBase64 } from '../src/lib/crypto/pq';
 import { mintCanonicalFingerprint } from '../src/lib/identity/fingerprint';
 import { beaconPublicKey } from '../src/lib/crypto/beacon-key';
 import { GENERATION_FLOOR } from '../src/lib/crypto/beacon-generation';
+import { keepAsItIs } from './helpers/joiner-sheet';
 
 /**
  * A contact's beacon key (mutual-trust wire, dark): a signed card that carries one is stored on the contact, first-write-wins, and the sentences the person
@@ -161,9 +162,7 @@ async function joinExisting(page: Page, link: string) {
   await dialog.getByRole('tab', { name: 'Scan / paste' }).click();
   await dialog.getByLabel(/paste your invite link/i).fill(link);
   await dialog.getByRole('button', { name: /^join$/i }).click();
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible({ timeout: 60_000 });
-  await page.getByTestId('join-add-to-gate').click();
-  await expect(page.getByText(/already connected/i).first()).toBeVisible({ timeout: 60_000 });
+  await keepAsItIs(page); // already in the book: "Keep as it is" ends on "was already in your contacts"
   // the done screen's only way out reloads the app, which locks the session: unlock again (the same step the gate spec takes), so the next helper can reach the tabs
   await page.goto('/');
   await page.getByPlaceholder('Enter passphrase').fill(PW);

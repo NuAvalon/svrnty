@@ -334,12 +334,17 @@ function walk(dir: string, out: string[]): void {
     else out.push(full);
   }
 }
-test('H10 dark: nothing outside the store calls the WRITERS of the pass book, the ONE outside reader is the v2 poll builder (it reads the live passes for the gate; the flag is a constant false), and the unlock, import and restore paths never create a pass', () => {
+test('H10 dark: outside the store the pass book is READ by the v2 poll builder (behind its constant-false flag) and WRITTEN only by the joiner\'s Accept (joiner-accept-real.ts, behind the constant-false isPassExchangeLive); the unlock, import and restore paths never create a pass', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS));
-  const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
-  assert.deepEqual(callers, ['src/lib/sync/live-book-poll.ts'], 'the only shipped file outside client-store.ts that uses the pass book is the v2 poll builder');
+  const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses|joinerSetRows|joinerSetIsStored)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
+  // CHANGED by M1j (was: the poll builder only): the joiner's Accept is the first shipped WRITER, and only through the constant-false gate.
+  assert.deepEqual(callers, ['src/lib/sync/live-book-poll.ts', 'src/lib/trust/joiner-accept-real.ts'], 'the shipped files outside client-store.ts that use the pass book: the v2 poll builder and the joiner\'s Accept');
+  const real = readFileSync(join(REPO, 'src/lib/trust/joiner-accept-real.ts'), 'utf8');
+  assert.match(real, /live: isPassExchangeLive,/, 'the joiner\'s Accept writes only behind the pass exchange gate');
+  assert.match(readFileSync(join(REPO, 'src/lib/claim-gates.ts'), 'utf8'), /export function isPassExchangeLive\(\): boolean \{\s*return false;\s*\}/, 'and the gate is a constant false');
+  assert.doesNotMatch(real, /\b(issueGatePass|replaceAllGatePasses|removeGatePassesOfPeer)\b/, 'it never calls the other writers');
   assert.doesNotMatch(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'), /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|readIssuedGatePasses)\b/, 'and it only READS the live passes (listLiveGatePasses): it never writes the book'); 
   const code = noComments(clientStore());
   const insideStore = (code.match(/(?<!function )\b(issueGatePass|replaceAllGatePasses)\(/g) ?? []).length;

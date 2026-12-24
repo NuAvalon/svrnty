@@ -194,3 +194,14 @@ test('S6 the SHIPPED oracle has FOUR answers over a real codes map: already-acce
   assert.equal(await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyWithWrongKey()), null, 'a forged reply to a used-up link is NOT counted: null');
   assert.equal(await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob(carol)), null, 'a bad signature to an expired link is NOT counted: null');
 });
+
+// M2, the used-answer refusal: on a RESTORED device the Gate's intake is the layer that stops an old answer from reaching the giver's Admit (road d needs a held
+// arrival). Both intake outcomes, named: no issued code on this device (a restore carries none: consumed-answers-export.test.ts) -> null, nothing held; the code still
+// held with this joiner accepted -> an authenticated duplicate, never a PendingJoiner. Neither becomes a GateArrival.
+test('S-RESTORE an old answer on a restored device never becomes an arrival: absent code -> null; accepted code -> duplicate', async () => {
+  const blob = await replyClaimingBob();
+  assert.equal(await seamFor({}).verify(blob), null, 'fresh store (no issued codes): dropped');
+  const r = await seamFor(codesWith({ acceptUntil: future(), accepted: [bob.fingerprint], cap: 1 })).verify(blob);
+  assert.equal(isPendingJoiner(r as never), false, 'accepted code: not an arrival');
+  assert.deepEqual(r, { replay: 'duplicate', fingerprint: bob.fingerprint, inviteNonce: CODE });
+});

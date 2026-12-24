@@ -2558,20 +2558,6 @@ async def get_audit_log(
 
 # ── Trust Handshake Relay ────────────────────────────────
 
-class HandshakeInitRequest(BaseModel):
-    initiator_fingerprint: str = Field(..., min_length=8, max_length=128)
-    target_fingerprint: str = Field(..., min_length=8, max_length=128)
-    hello_message: str  # JSON-encoded HELLO message
-    signature: str  # Ed25519(sk, initiator_fingerprint:timestamp_minute)
-
-
-class HandshakeRespondRequest(BaseModel):
-    handshake_id: int
-    responder_fingerprint: str = Field(..., min_length=8, max_length=128)
-    response_message: str  # JSON-encoded HELLO_RESPONSE or VERIFY
-    signature: str  # Ed25519(sk, responder_fingerprint:timestamp_minute)
-
-
 def init_handshake_table():
     db = get_db()
     try:
@@ -2595,114 +2581,9 @@ def init_handshake_table():
         db.close()
 
 
-@app.post("/handshake/initiate")
-async def initiate_handshake(req: HandshakeInitRequest):
-    """Step 1: Initiator sends HELLO via satellite to target."""
-    init_handshake_table()
-    db = get_db()
-    try:
-        # Verify initiator holds the private key
-        if not verify_request_signature(req.initiator_fingerprint, req.signature, db):
-            raise HTTPException(status_code=403, detail="Invalid signature — prove you hold the initiator's private key")
-
-        # Verify both identities exist
-        for fp in (req.initiator_fingerprint, req.target_fingerprint):
-            if not db.execute("SELECT 1 FROM identities WHERE fingerprint = ?", (fp,)).fetchone():
-                raise HTTPException(status_code=404, detail=f"Identity {fp} not registered")
-
-        messages = json.dumps([{"step": "HELLO", "from": req.initiator_fingerprint, "payload": req.hello_message, "at": now_iso()}])
-        cursor = db.execute(
-            "INSERT INTO handshakes (initiator, target, state, messages, created_at, updated_at) VALUES (?, ?, 'hello_sent', ?, ?, ?)",
-            (req.initiator_fingerprint, req.target_fingerprint, messages, now_iso(), now_iso())
-        )
-        handshake_id = cursor.lastrowid
-        audit(db, "handshake_initiated", req.initiator_fingerprint)   # audit: no target, no handshake id (handshakes rows are kept)
-        db.commit()
-        return {"status": "hello_sent", "handshake_id": handshake_id}
-    finally:
-        db.close()
-
-
-@app.get("/handshake/pending/{fingerprint}")
-async def get_pending_handshakes(
-    fingerprint: str,
-    x_signature: Optional[str] = Header(None, alias="X-Signature"),
-):
-    """Check for pending handshake requests (as target or initiator)."""
-    init_handshake_table()
-    db = get_db()
-    try:
-        if not verify_request_signature(fingerprint, x_signature, db):
-            raise HTTPException(status_code=403, detail="Invalid or missing X-Signature header")
-        # Handshakes where I'm the target and need to respond
-        incoming = db.execute(
-            "SELECT id, initiator, state, messages, created_at FROM handshakes WHERE target = ? AND state IN ('hello_sent', 'verify_sent') ORDER BY created_at DESC",
-            (fingerprint,)
-        ).fetchall()
-
-        # Handshakes where I'm the initiator and waiting for response
-        outgoing = db.execute(
-            "SELECT id, target, state, messages, created_at FROM handshakes WHERE initiator = ? AND state IN ('hello_response_sent', 'hello_sent') ORDER BY created_at DESC",
-            (fingerprint,)
-        ).fetchall()
-
-        return {
-            "fingerprint": fingerprint,
-            "incoming": [{"id": h["id"], "from": h["initiator"], "state": h["state"], "messages": json.loads(h["messages"]), "created_at": h["created_at"]} for h in incoming],
-            "outgoing": [{"id": h["id"], "to": h["target"], "state": h["state"], "messages": json.loads(h["messages"]), "created_at": h["created_at"]} for h in outgoing],
-        }
-    finally:
-        db.close()
-
-
-@app.post("/handshake/respond")
-async def respond_to_handshake(req: HandshakeRespondRequest):
-    """Steps 2-4: Respond to a handshake (HELLO_RESPONSE, VERIFY, or TRUST_ESTABLISHED)."""
-    init_handshake_table()
-    db = get_db()
-    try:
-        # Verify responder holds the private key
-        if not verify_request_signature(req.responder_fingerprint, req.signature, db):
-            raise HTTPException(status_code=403, detail="Invalid signature — prove you hold the responder's private key")
-
-        handshake = db.execute(
-            "SELECT * FROM handshakes WHERE id = ?", (req.handshake_id,)
-        ).fetchone()
-        if not handshake:
-            raise HTTPException(status_code=404, detail="Handshake not found")
-
-        state = handshake["state"]
-        messages = json.loads(handshake["messages"])
-
-        # Determine next state based on current state and responder
-        if state == "hello_sent" and req.responder_fingerprint == handshake["target"]:
-            next_state = "hello_response_sent"
-            step = "HELLO_RESPONSE"
-        elif state == "hello_response_sent" and req.responder_fingerprint == handshake["initiator"]:
-            next_state = "verify_sent"
-            step = "VERIFY"
-        elif state == "verify_sent" and req.responder_fingerprint == handshake["target"]:
-            next_state = "trust_established"
-            step = "TRUST_ESTABLISHED"
-        else:
-            raise HTTPException(status_code=400, detail=f"Invalid handshake state transition: {state} by {req.responder_fingerprint}")
-
-        messages.append({"step": step, "from": req.responder_fingerprint, "payload": req.response_message, "at": now_iso()})
-
-        if next_state == "trust_established":
-            # Done: the row (both fingerprints and every step's payload) is not kept. Nothing reads a finished handshake.
-            db.execute("DELETE FROM handshakes WHERE id = ?", (req.handshake_id,))
-        else:
-            db.execute(
-                "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
-                (next_state, json.dumps(messages), now_iso(), req.handshake_id)
-            )
-        audit(db, f"handshake_{step.lower()}", req.responder_fingerprint)   # audit: no handshake id
-        db.commit()
-
-        return {"status": next_state, "handshake_id": req.handshake_id, "step": step}
-    finally:
-        db.close()
+# The handshake routes (/handshake/initiate, /handshake/pending/{fp}, /handshake/respond) are removed: initiate
+# checked neither the target's blocks nor their allow-list, and no client calls them (trust grows through the Gate and the pass
+# exchange). The table and its sweep in _purge_audit stay, so rows from before are still purged.
 
 
 # ── Block ────────────────────────────────────────────────

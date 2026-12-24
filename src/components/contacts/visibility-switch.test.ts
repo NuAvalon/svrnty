@@ -138,7 +138,8 @@ test('T8: the switch and its words import nothing from grow-gate / trust modules
 const SCREENS = {
   'components/contacts/ContactVisibilityControl.tsx': ['setContactVisibility(', 'storedContactVisibility('],
   'components/GrowGatePanel.tsx': ['visibilityStart(', 'settleVisibility(', 'admitWithVisibility('],
-  'components/JoinerCeremony.tsx': ['visibilityStart(', 'settleVisibility(', 'recordPendingVisibility('],
+  // The joiner's sheet is its Admit: it reads its start without the saved switch entry, and its one commit is admitWithVisibility (through acceptSheet).
+  'components/JoinerCeremony.tsx': ['joinerVisibilityStart(', 'acceptSheet(', 'admitWithVisibility'],
 };
 
 test('T8: each screen makes its own calls, and none writes the switch directly', () => {
@@ -151,6 +152,10 @@ test('T8: each screen makes its own calls, and none writes the switch directly',
     assert.ok(!body.includes('contactVisibilityFor('), `${rel} shows an answer that can't tell hidden from unreadable`);
     assert.ok(!body.includes('AdmitOptions'), `${rel} names AdmitOptions`);
   }
+  // Nothing on the joiner's sheet saves a switch entry for later, and its start never reads one.
+  const joiner = read('components/JoinerCeremony.tsx');
+  for (const gone of ['recordPendingVisibility', 'settleVisibility(', 'enqueueGateArrival']) assert.ok(!joiner.includes(gone), `the joiner's sheet still uses ${gone}`);
+  assert.doesNotMatch(joiner, /\bvisibilityStart\(/, 'the joiner reads the start that includes a saved entry');
 });
 
 test('T8/T9: screen 2 never sequences Admit and setVisible — the one call is admitWithVisibility', () => {
@@ -167,7 +172,7 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
   assert.ok(from !== -1, 'the Admit function moved: look at this test again');
   const body = whole.slice(from, whole.indexOf('const onDismiss = async', from));
   const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
-  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo });')];
+  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more))')];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.ok(!body.includes('vis.on'), 'the value on the screen is admitted instead of the one the decision named');
   assert.ok(!body.includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
@@ -186,41 +191,54 @@ test('screen 2: the sentence under the switch is the one for this sheet, between
   for (const wrong of [/SWITCH_COPY\.UNLOCKED_CHECK\b/, /SWITCH_COPY\.CHOICE_CHANGED\b/, /SWITCH_COPY\.CONTACT_REMOVED\b/]) assert.doesNotMatch(body, wrong, `it names the other screen's button: ${wrong}`);
 });
 
-test('screen 3: unlock, then save the choice, then everything else', () => {
+const acceptBody = (): string => {
   const whole = read('components/JoinerCeremony.tsx');
-  const from = whole.indexOf('const addToGate = useCallback');
-  assert.ok(from !== -1, 'the Confirm function moved: look at this test again');
-  const body = whole.slice(from);
+  const from = whole.indexOf('const acceptPick = useCallback');
+  const to = whole.indexOf('const finishBlocked = useCallback');
+  assert.ok(from !== -1 && to > from, 'the Accept function moved: look at this test again');
+  return whole.slice(from, to);
+};
+
+test('screen 3: the sheet is drawn only from an open book; Accept asks the key gates, then the ONE decision-and-commit, then the same owner, and only "done" sends', () => {
+  const whole = read('components/JoinerCeremony.tsx');
+  const draw = whole.slice(whole.indexOf('const drawSheet = useCallback'), whole.indexOf('const knownChecks = useCallback'));
+  const d = (t: string) => { const i = draw.indexOf(t); assert.ok(i !== -1, `drawSheet, missing: ${t}`); return i; };
+  assert.ok(d("if (!isSessionUnlocked()) { setRow('unknown'); return; }") < d('await getContactByFingerprint(') && d('await getContactByFingerprint(') < d('await joinerVisibilityStart(ownerFp, peer)'), 'drawn before the unlock');
+  // A lock during the reads: the last read is followed by the same question, before anything is put on the screen.
+  assert.ok(d('await loadLensGrants(ownerFp)') < d("if (!isSessionUnlocked()) { setRow('unknown'); setDrawn(null); return; }") && d("if (!isSessionUnlocked()) { setRow('unknown'); setDrawn(null); return; }") < d('setRow(sheetRow('), 'a late answer draws the sheet on a locked book');
+  const body = acceptBody();
   const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
-  const order = [at('if (!isSessionUnlocked())'), at('await settleVisibility(vis, {'), at('(await getActiveFingerprint()) === ownerFp'), at('if (save) await recordPendingVisibility(peer, on, expected);'), at("if (end.step !== 'done') {"), at('await getContactByFingerprint('), at('enqueueGateArrival(')];
+  const order = [at('await keyGateAtWrite('), at('await assertKeysUnchanged();'), at('await acceptSheet(pick, row, drawn, {'), at('(await getActiveFingerprint()) === ownerFp'), at("if (end.step === 'stopped') return;"), at("if (end.step !== 'done') {"), at('const carried = end.result.carried;'), at('depositJoinerResponse(')];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   const leaving = [at('lockSession();'), at('onStartOver();')];
   assert.ok(leaving[0] < leaving[1], 'it starts over with the old key still open');
 });
 
-test('screen 3: until a read has answered, the switch is off and unchangeable, with no sentence about what is set', () => {
+test('screen 3: until the sheet is drawn there is no switch; drawn, it shows the start and moves only after "Change what they see", with no sentence about what is set', () => {
   const body = read('components/JoinerCeremony.tsx');
-  assert.ok(body.includes('useState<ShownVisibility>(VISIBILITY_UNKNOWN)'));
-  assert.ok(body.includes('checked={vis.known && vis.on}'));
-  assert.ok(body.includes('disabled={!canMove(vis) || adding}'));
+  assert.match(body, /\) : row !== 'unknown' \? \(\s*renderSheet\(\)/);
+  assert.ok(body.includes('setSwitchOn(start.visible);'));
+  assert.ok(body.includes('checked={switchOn}'));
+  assert.ok(body.includes("disabled={!(stage === 'confirm' && pickKind === 'change') || adding}"));
   assert.ok(!body.includes('showOffState'));
 });
 
-test('screen 3: every end but "done" returns before anybody is added, and a tap counts as the owner\'s choice', () => {
-  const body = read('components/JoinerCeremony.tsx');
-  assert.match(body, /if \(end\.step === 'show'\) \{[^}]*setVis\(shownFrom\(end\.start\)\);\s*setCheckSwitch\(end\.line\);\s*setAdding\(false\);\s*return;\s*\}\s*if \(isStaleTab\(end\.error\)\) return startAgain\(\);/);
-  assert.match(body, /setVisSaveError\(own === null\);\s*setAdding\(false\);\s*return;\s*\}\s*try \{/);
-  assert.ok(body.includes('setVis((v) => ({ ...v, on: next, touched: true }));'));
-  assert.ok(body.includes('setVis((v) => (v.known ? v : '), 'a late first read can undo a tap');
-  const at = (s: string) => { const i = body.indexOf(s); assert.ok(i > 0, `missing: ${s}`); return i; };
-  assert.ok(at('<VisibilitySwitch') < at('{checkSwitch && ') && at('{checkSwitch && ') < at('data-testid="join-add-to-gate"'), 'the line says "the switch above"');
-  assert.ok(body.includes('<OneJoin key={JSON.stringify([round, code, keyFragment])} '), 'a changed link can keep the person before it on the screen');
+test('screen 3: every end but "done" returns before anything is sent, and a tap counts as the owner\'s choice', () => {
+  const body = acceptBody();
+  assert.match(body, /if \(end\.step === 'redraw'\) \{\s*\/\/[^\n]*\n\s*await drawSheet\(\);\s*setSheetNote\(JOINER_SHEET_COPY\.sheetChanged\);\s*return;\s*\}/);
+  assert.match(body, /if \(end\.step !== 'done'\) \{\s*if \(isStaleTab\(end\.error\)\) return startAgain\(\);/);
+  assert.match(body, /setError\(visibilityStopMessage\(end\.error\) \?\? joinerFailureMessage\(end\.error, 'accept'\)\);\s*return;\s*\}\s*\/\/ Committed\./);
+  assert.ok(body.includes("{ kind: 'switch', on: switchOn }"), 'the switch as tapped is the answer');
+  const sheet = read('components/JoinerCeremony.tsx');
+  const at = (s: string) => { const i = sheet.indexOf(s); assert.ok(i > 0, `missing: ${s}`); return i; };
+  assert.ok(at('<VisibilitySwitch') < at('{note}') && at('{note}') < at('data-testid="join-sheet-accept"'), 'the line says "check what they\'ll see, then tap Accept"');
+  assert.ok(sheet.includes('<OneJoin key={JSON.stringify([round, code, keyFragment])} '), 'a changed link can keep the person before it on the screen');
 });
 
-test('screen 3: the sentence under the switch is the one the decision named', () => {
+test('screen 3: the sentence under the sheet is the one the decision named', () => {
   const body = read('components/JoinerCeremony.tsx');
-  assert.ok(body.includes('{VISIBILITY_SWITCH_COPY[checkSwitch]}</p>}'));
-  assert.equal((body.match(/setCheckSwitch\(/g) ?? []).length, 3); // cleared by a lock, cleared by a tap, set by the decision
+  assert.ok(body.includes('data-testid="join-sheet-note">{sheetNote}</p>'));
+  assert.equal((body.match(/setSheetNote\(/g) ?? []).length, 3); // cleared by a tap, set by a redraw, set by a lens that moved
 });
 
 test('screen 1: the live contact card holds the switch, for the open owner and the contact on the card, with the name as it is', () => {
@@ -263,18 +281,23 @@ test('screen 1: the "Private" sentence needs a successful read', () => {
 });
 
 test('screens 2 and 3: a private contact cannot be moved there, and the sentence about the value stands between the switch and the button', () => {
-  for (const [rel, button] of [['components/GrowGatePanel.tsx', 'data-testid="grow-gate-admit-confirm"'], ['components/JoinerCeremony.tsx', 'data-testid="join-add-to-gate"']]) {
+  for (const [rel, button] of [['components/GrowGatePanel.tsx', 'data-testid="grow-gate-admit-confirm"']]) {
     const body = read(rel);
     const at = (s: string) => { const i = body.indexOf(s); assert.ok(i > 0, `${rel}, missing: ${s}`); return i; };
     assert.ok(body.includes('disabled={!canMove(vis) || '), `${rel} lets it move`);
     assert.ok(at('<VisibilitySwitch') < at('{VISIBILITY_SWITCH_COPY[standing]}') && at('{VISIBILITY_SWITCH_COPY[standing]}') < at(button), rel);
   }
+  // The joiner's sheet draws no switch at all for somebody already in the book ("Change" there moves the lens only).
+  assert.match(read('components/JoinerCeremony.tsx'), /\{!known && \(\s*\/\/[^\n]*\n\s*<VisibilitySwitch/);
 });
 
 test('screens 2 and 3: a stop shows its own sentence or "couldn\'t save", never both, and only a failed read takes the value off the screen', () => {
-  for (const rel of ['components/GrowGatePanel.tsx', 'components/JoinerCeremony.tsx']) {
+  for (const rel of ['components/GrowGatePanel.tsx']) {
     const body = read(rel);
     assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
     assert.equal((body.match(/setVisSaveError\(true\)/g) ?? []).length, 0, rel);
   }
+  // The joiner's sheet: one sentence per stop, its own or the joiner's failure line; the start shown stays, because every Accept reads again and redraws when it differs.
+  const joiner = read('components/JoinerCeremony.tsx');
+  assert.ok(!joiner.includes('setVisSaveError'), 'the joiner screen has no separate "couldn\'t save" line any more');
 });
