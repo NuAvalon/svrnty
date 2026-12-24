@@ -798,6 +798,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   // than it could do by refusing.
   let relayRemaining: { at: number; bytes: number } | null = null;
   const budget = deps.hourlyBudgetBytes ?? HOURLY_BUDGET_BYTES;
+  // The send record could not be written last time: until a write lands, this hour counts as FULL for bulk (fail closed).
+  let sentWriteFailed = false;
 
   /**
    * One upload. Update-class cells (acks, markers, a Block) always go; a bulk cell waits once it would pass (1 - HEADROOM_FRACTION)
@@ -807,11 +809,31 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
    */
   async function deposit(cells: Cell[], now: number): Promise<void> {
     if (cells.length === 0) return;
-    const sent = deps.store.getSent ? (await deps.store.getSent().catch(() => [] as SentEntry[])).filter((e) => now - e.at < BUDGET_WINDOW_MS) : [];
+    // An unreadable send record, or one we failed to write, never reads as "nothing sent": bulk waits (the safe direction), updates go.
+    let sent: SentEntry[] = [];
+    let full = false;
+    if (deps.store.getSent) {
+      try {
+        sent = (await deps.store.getSent()).filter((e) => now - e.at < BUDGET_WINDOW_MS);
+      } catch {
+        full = true;
+      }
+    }
+    if (sentWriteFailed && !full) {
+      // the last write failed: heal the record first, whatever is waiting (a held bulk cell must not keep it from healing)
+      try {
+        await deps.store.putSent!(sent);
+        sentWriteFailed = false;
+      } catch {
+        full = true;
+      }
+    } else if (sentWriteFailed) full = true;
     const fresh = relayRemaining !== null && now - relayRemaining.at < BUDGET_WINDOW_MS ? relayRemaining : null;
-    let left = fresh
-      ? fresh.bytes - sent.filter((e) => e.at > fresh.at).reduce((n, e) => n + e.bytes, 0) // the relay's figure already counts the batch it answered
-      : budget - sent.reduce((n, e) => n + e.bytes, 0);
+    let left = full
+      ? -Infinity
+      : fresh
+        ? fresh.bytes - sent.filter((e) => e.at > fresh.at).reduce((n, e) => n + e.bytes, 0) // the relay's figure already counts the batch it answered
+        : budget - sent.reduce((n, e) => n + e.bytes, 0);
     const floor = budget * HEADROOM_FRACTION;
     const go: Cell[] = [];
     const wait: Cell[] = [];
@@ -823,14 +845,24 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       } else wait.push(c);
     }
     let replies: Awaited<ReturnType<CarrierTransport['depositBatch']>> = [];
+    if (go.length > 0 && deps.store.putSent && !full) {
+      try {
+        await deps.store.putSent([...sent, { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) }]);
+        sentWriteFailed = false;
+      } catch {
+        // not counted: no bulk leaves on an uncounted upload, and the next batches wait until a write lands
+        sentWriteFailed = true;
+        full = true;
+        for (let i = go.length - 1; i >= 0; i--) if (go[i].sealed.length > UPDATE_SEALED_MAX) wait.unshift(...go.splice(i, 1));
+      }
+    }
     if (go.length > 0) {
-      if (deps.store.putSent) await deps.store.putSent([...sent, { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) }]).catch(() => undefined);
       replies = await deps.transport.depositBatch(go.map(({ peer, sealed }) => ({ peer, sealed })));
       const rem = replies.map((r) => r?.remaining).filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0);
       if (rem.length > 0) relayRemaining = { at: now, bytes: Math.min(...rem) };
     }
     const oldest = sent.length > 0 ? Math.min(...sent.map((e) => e.at)) : now;
-    const freesAt = Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS);
+    const freesAt = full ? now + RETRY_MS : Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS); // a record in doubt is retried soon
     const touched = new Map<string, PeerState>();
     const acked = new Set<string>();
     const track = async (c: Cell, apply: (e: OutEntry) => void) => {

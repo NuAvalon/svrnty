@@ -262,3 +262,43 @@ test('B13 every key family the store writes is in CARRIER_STORE_KEY_FAMILIES (a 
     assert.ok(CARRIER_STORE_KEY_FAMILIES.some((f) => (v as string).startsWith(f)), `${k} -> ${v} has its family listed`);
   }
 });
+
+test('B14 F-D an UNREADABLE send record never reads as "nothing sent": bulk waits, a Block still goes, and bulk goes once it reads again', async () => {
+  const bulk = new Uint8Array(8000).fill(1);
+  const p = phone(() => ({ mailboxAck: true }));
+  await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  const getSent = p.store.getSent!.bind(p.store);
+  p.store.getSent = async () => { throw new Error('unreadable'); };
+  const before = p.deposits.length;
+  await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk })));
+  await send(p, peerN(0), 'update', enc('block'), true);
+  const after = p.deposits.slice(before);
+  assert.equal(after.filter((d) => d.bytes > 1024).length, 0, 'no bulk on an unreadable record');
+  assert.ok(after.some((d) => d.bytes <= 1024), 'the Block went');
+  await p.run(10 * 60_000);
+  assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 0, 'still none while it stays unreadable');
+  p.store.getSent = getSent;
+  await p.run(5 * 60_000);
+  assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 3, 'all three go once the record reads');
+});
+
+test('B15 F-D a FAILED send-record write holds that batch\'s bulk and the next, a Block still goes, and bulk goes once a write lands', async () => {
+  const bulk = new Uint8Array(8000).fill(1);
+  const p = phone(() => ({ mailboxAck: true }));
+  await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  const putSent = p.store.putSent!.bind(p.store);
+  p.store.putSent = async () => { throw new Error('write failed'); };
+  const before = p.deposits.length;
+  await p.c.sendBatch(Array.from({ length: 2 }, (_, i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk })));
+  await send(p, peerN(2), 'bulk', bulk);
+  await send(p, peerN(0), 'update', enc('block'), true);
+  const after = p.deposits.slice(before);
+  assert.equal(after.filter((d) => d.bytes > 1024).length, 0, 'no bulk leaves on an uncounted upload, nor in the batches after it');
+  assert.ok(after.some((d) => d.bytes <= 1024), 'the Block went');
+  await p.run(10 * 60_000);
+  assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 0, 'still none while writes fail');
+  p.store.putSent = putSent;
+  await p.run(5 * 60_000);
+  assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 3, 'the record heals although bulk is waiting, and all three go');
+  assert.ok((await p.store.getSent!()).some((e) => e.bytes >= 3 * storedBytes(8000)), 'and they were counted');
+});
