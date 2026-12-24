@@ -2339,6 +2339,8 @@ async def route_poll(route_id: str):
 # recipient was online).
 SEND_ACK = {"status": "queued"}
 SEND_SINK_TTL_SECONDS = 3600   # undelivered bodies are kept only to cost the same as a deposit; nobody reads them
+SENDER_HOURLY_BYTES_BUDGET = 64 * 1024 * 1024   # shared per-sender budget across messages + send_sink inside the sink TTL window
+GLOBAL_SEND_SINK_BYTES_CAP = 256 * 1024 * 1024  # global floor cap on send_sink, purged oldest-first
 
 
 def _send_deliverable(db: sqlite3.Connection, sender: str, recipient: str, blob_bytes: int) -> bool:
@@ -2356,6 +2358,33 @@ def _send_deliverable(db: sqlite3.Connection, sender: str, recipient: str, blob_
                              " WHERE recipient = ? AND retrieved = 0 AND sender_fingerprint = ?", (recipient, sender)).fetchone()[0]
     fits = held + blob_bytes <= MAILBOX_BYTES_CAP and from_sender + blob_bytes <= SENDER_BYTES_SHARE
     return registered and not blocked and allowed and fits
+
+
+def _check_sender_hourly_budget(db: sqlite3.Connection, sender_fingerprint: str, incoming_bytes: int, now: datetime) -> bool:
+    """One shared per-sender byte budget across delivered AND sunk rows inside the sink-TTL window, so the
+    sink can never be used to multiply what a sender may push through the satellite. Same answer whatever
+    the recipient: this is the sender's own budget."""
+    cutoff = (now - timedelta(seconds=SEND_SINK_TTL_SECONDS)).isoformat()
+    used = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM messages"
+                      " WHERE sender_fingerprint = ? AND created_at >= ?", (sender_fingerprint, cutoff)).fetchone()[0]
+    used += db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM send_sink"
+                       " WHERE sender_fingerprint = ? AND created_at >= ?", (sender_fingerprint, cutoff)).fetchone()[0]
+    return (used + incoming_bytes) <= SENDER_HOURLY_BYTES_BUDGET
+
+
+def _enforce_global_send_sink_cap(db: sqlite3.Connection) -> None:
+    """send_sink exists to cost undeliverable sends the same work as real ones — it must never become an
+    unbounded store. Over the global cap, the oldest rows go first. Never an error, never a different reply."""
+    total = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM send_sink").fetchone()[0]
+    while total > GLOBAL_SEND_SINK_BYTES_CAP:
+        rows = db.execute("SELECT id, LENGTH(CAST(encrypted_blob AS BLOB)) FROM send_sink ORDER BY id ASC LIMIT 256").fetchall()
+        if not rows:
+            break
+        for row_id, size in rows:
+            if total <= GLOBAL_SEND_SINK_BYTES_CAP:
+                break
+            db.execute("DELETE FROM send_sink WHERE id = ?", (row_id,))
+            total -= size
 
 
 @app.post("/send", dependencies=[Depends(require_full_mode)])
@@ -2385,6 +2414,10 @@ async def send_message(req: SendMessageRequest):
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
+        # The sender's own hourly byte budget: shared across delivered and sunk rows, so the sink is never a multiplier.
+        if not _check_sender_hourly_budget(db, req.sender_fingerprint, len(req.encrypted_blob.encode()), datetime.now(timezone.utc)):
+            raise HTTPException(status_code=429, detail="Per-sender hourly byte budget exceeded")
+
         # Standing: registered, not blocked either way, allowed, room in bytes. All read every time; one reply.
         init_block_table()
         deliver = _send_deliverable(db, req.sender_fingerprint, req.recipient, len(req.encrypted_blob.encode()))
@@ -2396,6 +2429,7 @@ async def send_message(req: SendMessageRequest):
             f"INSERT INTO {table} (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
             (req.recipient, req.sender_fingerprint, req.encrypted_blob, now.isoformat())
         )
+        _enforce_global_send_sink_cap(db)
         # audit: no sender, no message id (a join key to who sent it). The owner's trail may say a send was sunk, not by whom.
         audit(db, "message_queued" if deliver else "send_sunk", req.recipient)
         db.commit()
@@ -2499,21 +2533,16 @@ async def send_batch(req: SendBatchRequest):
         if len(item.recipient.encode("utf-8")) > 65535:
             raise HTTPException(status_code=400, detail="Recipient too long")
 
-    # Parse (ts, nonce, signature): either split fields or the packed "ts:nonce_hex:b64sig" form.
+    # Parse (ts, nonce, signature): ONE form only — separate fields. No packed alias, so there is exactly
+    # one wire shape a batch can ever take.
+    if req.ts is None or req.nonce is None:
+        raise HTTPException(status_code=401, detail="Invalid batch signature")
     try:
-        if req.ts is not None and req.nonce is not None:
-            ts = req.ts
-            nonce_bytes = bytes.fromhex(req.nonce)
-            sig_b64 = req.signature
-        elif req.signature.count(":") == 2:
-            ts_str, nonce_hex, sig_b64 = req.signature.split(":", 2)
-            ts = int(ts_str)
-            nonce_bytes = bytes.fromhex(nonce_hex)
-        else:
-            raise ValueError("unrecognized signature form")
+        ts = req.ts
+        nonce_bytes = bytes.fromhex(req.nonce)
         if len(nonce_bytes) != 16:
             raise ValueError("nonce must be exactly 16 bytes")
-        sig_bytes = _b64.b64decode(sig_b64.replace(" ", "+"))
+        sig_bytes = _b64.b64decode(req.signature.replace(" ", "+"))
     except (ValueError, TypeError):
         raise HTTPException(status_code=401, detail="Invalid batch signature")
 
@@ -2534,10 +2563,20 @@ async def send_batch(req: SendBatchRequest):
             if plaintext_err:
                 raise HTTPException(status_code=400, detail=plaintext_err)
 
+        # The sender's own hourly byte budget for the WHOLE batch, before anything lands.
+        incoming = sum(len(item.encrypted_blob.encode("utf-8")) for item in req.items)
+        if not _check_sender_hourly_budget(db, req.sender_fingerprint, incoming, datetime.now(timezone.utc)):
+            raise HTTPException(status_code=429, detail="Per-sender hourly byte budget exceeded")
+
         init_block_table()
         now = datetime.now(timezone.utc)
-        db.execute("INSERT INTO batch_nonces (sender_fingerprint, nonce, ts) VALUES (?, ?, ?)",
-                   (req.sender_fingerprint, nonce_bytes.hex(), ts))
+        try:
+            db.execute("INSERT INTO batch_nonces (sender_fingerprint, nonce, ts) VALUES (?, ?, ?)",
+                       (req.sender_fingerprint, nonce_bytes.hex(), ts))
+        except sqlite3.IntegrityError:
+            # A concurrent batch with the same nonce won the race between our replay check and this insert.
+            db.rollback()
+            raise HTTPException(status_code=401, detail="Invalid batch signature")
         db.execute("DELETE FROM send_sink WHERE created_at < ?",
                    ((now - timedelta(seconds=SEND_SINK_TTL_SECONDS)).isoformat(),))
         for item in req.items:
@@ -2547,6 +2586,7 @@ async def send_batch(req: SendBatchRequest):
                 f"INSERT INTO {table} (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
                 (item.recipient, req.sender_fingerprint, item.encrypted_blob, now.isoformat())
             )
+        _enforce_global_send_sink_cap(db)
         # One audit row for the whole batch: no recipient, no sender, no item join key.
         audit(db, "batch_queued")
         db.commit()

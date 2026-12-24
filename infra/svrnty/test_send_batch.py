@@ -441,3 +441,192 @@ def test_signature_failure_never_reads_recipient_standing(world, monkeypatch):
     # control: a good batch does call it
     good = post_batch(client, sender, [(recip, BLOB)], sk)
     assert good.status_code == 200 and len(calls) == 1
+
+
+# ── PR #666 review items: S1/S2/C1/F1/B5 ──
+
+def test_s1_known_answer_digest_and_preimage_and_labelled_domain(world):
+    """Byte-exact known-answer: digest and preimage computed independently with inline struct/sha256,
+    and a signature over the un-labelled five fields is refused."""
+    import struct as _struct
+    import hashlib as _hashlib
+    kat_fp = "ab" * 32
+    kat_ts = 1_800_000_000
+    kat_nonce = bytes(range(16))
+    r1, r2 = "aa" * 32, "bb" * 32
+    b1, b2 = "Y2VsbC1vbmU=", "Y2VsbC10d28="
+    pairs = [(r1, b1), (r2, b2)]
+    # independent digest
+    buf = b""
+    for recip, blob in pairs:
+        rb, bb = recip.encode("utf-8"), blob.encode("utf-8")
+        buf += _struct.pack(">H", len(rb)) + rb + _struct.pack(">I", len(bb)) + bb
+    expected_digest = _hashlib.sha256(buf).digest()
+    literal_digest_hex = "5753d1900b1ebd1585990e6f192db19f74e6fae49fbe1d62d1e41698c7097c88"
+    literal_pre_hex = (
+        "000000147376726e74792d73656e642d62617463682d7631"
+        "00000040" + ("6162" * 32)
+        + "00000008000000006b49d200"
+        + "00000010000102030405060708090a0b0c0d0e0f"
+        + "0000000400000002"
+        + "00000020" + literal_digest_hex
+    )
+    assert expected_digest.hex() == literal_digest_hex
+    assert satellite.batch_items_digest(pairs) == bytes.fromhex(literal_digest_hex)
+    # independent preimage: six length-prefixed fields, label first
+    expected_pre = b""
+    for field in (b"svrnty-send-batch-v1", kat_fp.encode("utf-8"), _struct.pack(">q", kat_ts),
+                  kat_nonce, _struct.pack(">I", 2), expected_digest):
+        expected_pre += _struct.pack(">I", len(field)) + field
+    assert expected_pre.hex() == literal_pre_hex
+    assert satellite.send_batch_preimage(kat_fp, kat_ts, kat_nonce, 2, expected_digest) == bytes.fromhex(literal_pre_hex)
+
+    # a batch signed over the SAME five fields but WITHOUT the domain label is refused
+    client, db = world
+    sender, sk = make_sender(db)
+    recip = fp()
+    register(db, recip)
+    allow(db, recip, sender)
+    ts = int(time.time())
+    nonce = secrets.token_bytes(16)
+    live_pairs = [(recip, BLOB)]
+    digest = satellite.batch_items_digest(live_pairs)
+    bare = b""
+    for field in (sender.encode("utf-8"), _struct.pack(">q", ts), nonce, _struct.pack(">I", 1), digest):
+        bare += _struct.pack(">I", len(field)) + field  # NO "svrnty-send-batch-v1" label
+    sig = base64.b64encode(sk.sign(bare)).decode()
+    r = post_batch(client, sender, live_pairs, sk, ts=ts, nonce=nonce, sig=sig)
+    assert r.status_code == 401 and count_all(db) == (0, 0)
+
+
+def test_s2_mutating_last_or_middle_item_after_signing_is_refused(world):
+    client, db = world
+    sender, sk = make_sender(db)
+    r1, r2, r3 = fp(), fp(), fp()
+    register(db, r1, r2, r3)
+    for x in (r1, r2, r3):
+        allow(db, x, sender)
+    base = [(r1, BLOB), (r2, BLOB), (r3, BLOB)]
+    ts = int(time.time())
+
+    def attempt(pairs):
+        satellite._rate_limiter._hits.clear()
+        satellite._identity_send_hits.clear()
+        nonce = secrets.token_bytes(16)
+        sig = batch_sig(sk, sender, ts, nonce, base)  # signed over the UN-mutated base
+        items = [{"recipient": r, "encrypted_blob": b} for r, b in pairs]
+        return client.post("/send/batch", json={
+            "sender_fingerprint": sender, "signature": sig, "ts": ts, "nonce": nonce.hex(), "items": items})
+
+    mutated_last = [(r1, BLOB), (r2, BLOB), (r3, BLOB + "AA")]
+    assert attempt(mutated_last).status_code == 401, "last item mutated"
+    mutated_middle = [(r1, BLOB), (r2, BLOB + "AA"), (r3, BLOB)]
+    assert attempt(mutated_middle).status_code == 401, "middle item mutated"
+    assert count_all(db) == (0, 0)
+
+
+def test_c1_packed_signature_without_separate_fields_is_refused(world):
+    """The packed 'ts:nonce:sig' alias is gone: one wire shape only."""
+    client, db = world
+    sender, sk = make_sender(db)
+    recip = fp()
+    register(db, recip)
+    allow(db, recip, sender)
+    ts = int(time.time())
+    nonce = secrets.token_bytes(16)
+    sig = batch_sig(sk, sender, ts, nonce, [(recip, BLOB)])
+    packed = f"{ts}:{nonce.hex()}:{sig}"
+    r = client.post("/send/batch", json={
+        "sender_fingerprint": sender, "signature": packed,
+        "items": [{"recipient": recip, "encrypted_blob": BLOB}],
+    })
+    assert r.status_code == 401 and count_all(db) == (0, 0)
+
+
+def test_f1_concurrent_same_nonce_integrity_error_is_401_not_500(world, monkeypatch):
+    """A nonce that appears between the replay check and the insert (a concurrent winner) is a 401."""
+    client, db = world
+    sender, sk = make_sender(db)
+    recip = fp()
+    register(db, recip)
+    allow(db, recip, sender)
+    real_verify = satellite.verify_batch_signature
+
+    def racing_verify(db_conn, fprint, ts, nonce_bytes, pairs, sig):
+        ok = real_verify(db_conn, fprint, ts, nonce_bytes, pairs, sig)
+        if ok:
+            # simulate the concurrent winner: the nonce now exists by the time the endpoint's own insert runs,
+            # so its INSERT hits the PRIMARY KEY exactly as a lost race would
+            db_conn.execute("INSERT INTO batch_nonces (sender_fingerprint, nonce, ts) VALUES (?, ?, ?)",
+                            (fprint, nonce_bytes.hex(), ts))
+        return ok
+
+    monkeypatch.setattr(satellite, "verify_batch_signature", racing_verify)
+    r = post_batch(client, sender, [(recip, BLOB)], sk)
+    assert r.status_code == 401, f"must be 401, never 500 — got {r.status_code}"
+    assert count_all(db) == (0, 0), "nothing lands when the nonce race is lost"
+
+
+def test_b5_hourly_budget_bounds_batches_and_leaves_other_senders_alone(world, monkeypatch):
+    client, db = world
+    sender_a, sk_a = make_sender(db)
+    sender_b, sk_b = make_sender(db)
+    unknown = fp()  # unknown recipient: everything sinks, and the sink still counts toward the budget
+    monkeypatch.setattr(satellite, "SENDER_HOURLY_BYTES_BUDGET", 3 * BLOB_LEN)
+
+    satellite._identity_send_hits.clear()
+    first = post_batch(client, sender_a, [(unknown, BLOB), (unknown, BLOB)], sk_a)
+    assert first.status_code == 200, "two blobs fit inside 3x the blob size"
+    assert len(rows(db, "send_sink")) == 2
+
+    satellite._rate_limiter._hits.clear()
+    satellite._identity_send_hits.clear()
+    over = post_batch(client, sender_a, [(unknown, BLOB), (unknown, BLOB)], sk_a)
+    assert over.status_code == 429, "the crossing batch is refused wholesale"
+    assert len(rows(db, "send_sink")) == 2, "NONE of the refused batch's items land anywhere"
+    assert rows(db, "messages") == []
+
+    satellite._rate_limiter._hits.clear()
+    satellite._identity_send_hits.clear()
+    other = post_batch(client, sender_b, [(unknown, BLOB)], sk_b)
+    assert other.status_code == 200 and other.json() == {"status": "queued"}, "sender B's budget is untouched"
+
+
+def test_b5_plain_send_also_enforces_the_hourly_budget(world, monkeypatch):
+    client, db = world
+    monkeypatch.setattr(satellite, "verify_request_signature", lambda *a, **k: True)
+    monkeypatch.setattr(satellite, "SENDER_HOURLY_BYTES_BUDGET", 2 * BLOB_LEN)
+    sender = fp()
+    register(db, sender)
+    unknown = fp()
+    def plain_send():
+        satellite._identity_send_hits.clear()
+        return client.post("/send", json={
+            "recipient": unknown, "sender_fingerprint": sender, "encrypted_blob": BLOB, "signature": "1:x"})
+    assert plain_send().status_code == 200
+    assert plain_send().status_code == 200, "two blobs exactly hit the 2x budget"
+    third = plain_send()
+    assert third.status_code == 429 and third.json()["detail"] == "Per-sender hourly byte budget exceeded"
+    assert len(rows(db, "send_sink")) == 2, "the refused send lands nothing"
+
+
+def test_b5_global_send_sink_cap_purges_oldest_first_without_error(world, monkeypatch):
+    client, db = world
+    monkeypatch.setattr(satellite, "verify_request_signature", lambda *a, **k: True)
+    monkeypatch.setattr(satellite, "GLOBAL_SEND_SINK_BYTES_CAP", 2 * BLOB_LEN)
+    monkeypatch.setattr(satellite, "SENDER_HOURLY_BYTES_BUDGET", 100 * BLOB_LEN)  # isolate the global cap dimension
+    sender = fp()
+    register(db, sender)
+    unknown = fp()
+    blobs = [BLOB[:-2] + f"{i:02d}" for i in range(5)]
+    assert all(len(b.encode()) == BLOB_LEN for b in blobs)
+    for blob in blobs:
+        satellite._identity_send_hits.clear()
+        r = client.post("/send", json={
+            "recipient": unknown, "sender_fingerprint": sender, "encrypted_blob": blob, "signature": "1:x"})
+        assert r.status_code == 200 and r.json() == {"status": "queued"}, "purging is never an error and never a different reply"
+    total = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM send_sink").fetchone()[0]
+    assert total <= 2 * BLOB_LEN, f"sink bytes {total} stay within the global cap"
+    remaining_blobs = [row[0] for row in db.execute("SELECT encrypted_blob FROM send_sink ORDER BY id ASC").fetchall()]
+    assert remaining_blobs == blobs[-2:], "oldest rows purged first, newest two retained"
+    assert total == 2 * BLOB_LEN
