@@ -24,19 +24,6 @@ import type {
   WitnessNote,
 } from './types';
 
-export function defaultPolicy(L: number): GroupPolicy {
-  return {
-    L,
-    successorTakeoverMode: 'handover-only',
-    successorWaitDuration: 14 * 86_400_000,
-    falloutMode: 'both-stay-hidden',
-    checkpointCutoffLag: 2 * L,
-    checkpointChallengeWindow: L,
-    timeServerSwitchCoolingOff: 0,
-    removedAdminInvitePolicy: 'keep-all',
-  };
-}
-
 const TAKING_AWAY = new Set(['remove', 'demote', 'pause']);
 const KIND_ORDER: Record<string, number> = { remove: 0, demote: 1, pause: 2, invite: 3, promote: 3 };
 
@@ -66,19 +53,22 @@ export function evaluateGroupState(input: {
   banishedFps?: ReadonlySet<MemberFp>;
   policy: GroupPolicy;
   nowT: number;
-  verifyTimeStamp?: import('./types').VerifyTimeStamp;
-  verifyAuthorSignature?: import('./types').VerifyAuthorSignature;
+  verifyTimeStamp: import('./types').VerifyTimeStamp;
+  verifyAuthorSignature: import('./types').VerifyAuthorSignature;
 }): EvaluatedGroupState {
   const { genesis, policy, nowT } = input;
   const banished = input.banishedFps ?? new Set<MemberFp>();
 
   // ---- Section 9: anything a banished person signs is dropped locally, whatever the group state says. ----
   const sigOk = (c: GroupChange): boolean =>
-    !input.verifyAuthorSignature || input.verifyAuthorSignature(c.authorFp, c.id, c.authorSignature) === true;
+    input.verifyAuthorSignature(c.authorFp, c.id, c.authorSignature) === true;
   const filtered = input.changes.filter((c) => !banished.has(c.authorFp) && sigOk(c) && isHex64(c.nonceHex) && c.stamp !== undefined);
   const changes = new Map<ChangeId, GroupChange>();
   for (const c of filtered) if (!changes.has(c.id)) changes.set(c.id, c);
-  const notes = input.witnessNotes.filter((n) => !banished.has(n.witnessFp) && changes.has(n.changeId));
+  const notes = input.witnessNotes.filter((n) =>
+    !banished.has(n.witnessFp)
+    && changes.has(n.changeId)
+    && input.verifyAuthorSignature(n.witnessFp, n.id, n.signature) === true);
   const voidIds = new Set<ChangeId>();
   for (const c of input.changes) if (!changes.has(c.id)) voidIds.add(c.id);
   // Structural stamp rules: only remove/demote/pause may go unstamped (Section 5 offline taking-away).
@@ -124,11 +114,13 @@ export function evaluateGroupState(input: {
     pauseIds: ChangeId[];
     joinedAt: number;
     adminEvents: Array<{ id: ChangeId; kind: 'promote' | 'demote'; seenT: number }>;
+    acceptChangeId: ChangeId | null;
   }
   const stays = new Map<StayId, StayState>();
   stays.set(genesis.founderStayId, {
     fp: genesis.founderFp, stayId: genesis.founderStayId, admin: true, removed: false,
     removalId: null, demotedIds: [], pausedUntil: null, pauseIds: [], joinedAt: genesis.createdAt, adminEvents: [],
+    acceptChangeId: null,
   });
   const pendingInvitesTl = new Map<ChangeId, { targetFp: MemberFp; invitedByStayId: StayId; seenAt: number; targetStayId?: StayId }>();
   const removalsByFp = new Map<MemberFp, Array<{ id: ChangeId; seenT: number; stampT: number; stayId: StayId | null }>>();
@@ -145,11 +137,10 @@ export function evaluateGroupState(input: {
   const activations: Array<{ t: number; switchId: ChangeId }> = [];
   let activeSwitchId: ChangeId | null = null;
 
-  const verifyTs = input.verifyTimeStamp;
   function stampKeyValid(c: GroupChange): boolean {
     const stamp = c.stamp;
     if (!stamp) return false;
-    if (verifyTs && verifyTs(stamp, activeKeys) !== true) return false;
+    if (input.verifyTimeStamp(stamp, activeKeys) !== true) return false;
     const sw = activeSwitchId ? switchKeyMap.get(activeSwitchId) : undefined;
     if (!sw) return baseKeys.has(stamp.keyId);
     if (sw.newKeys.has(stamp.keyId)) {
@@ -164,7 +155,7 @@ export function evaluateGroupState(input: {
   }
 
   function noteKeyValid(n: WitnessNote): boolean {
-    if (verifyTs && verifyTs(n.stamp, activeKeys) !== true) return false;
+    if (input.verifyTimeStamp(n.stamp, activeKeys) !== true) return false;
     const sw = activeSwitchId ? switchKeyMap.get(activeSwitchId) : undefined;
     if (!sw) return baseKeys.has(n.stamp.keyId);
     return sw.newKeys.has(n.stamp.keyId);
@@ -298,6 +289,8 @@ export function evaluateGroupState(input: {
         if (invSeen === undefined || invSeen >= seenT) return false;
         const invite = changes.get(inviteId);
         if (!invite || invite.targetFp !== c.authorFp) return false;
+        // D1: the stay id an accept occupies must be fresh — never the founder's, an admin's, or any existing/past stay.
+        if (stays.has(c.targetStayId ?? c.id)) return false;
         return true;
       }
       case 'promote': {
@@ -343,10 +336,13 @@ export function evaluateGroupState(input: {
         const invEntry = [...pendingInvitesTl.entries()].find(([, inv]) => inv.targetFp === c.authorFp);
         if (invEntry) pendingInvitesTl.delete(invEntry[0]);
         const stayId = c.targetStayId ?? c.id;
-        stays.set(stayId, {
-          fp: c.authorFp, stayId, admin: false, removed: false, removalId: null,
-          demotedIds: [], pausedUntil: null, pauseIds: [], joinedAt: seenT, adminEvents: [],
-        });
+        if (!stays.has(stayId)) {
+          stays.set(stayId, {
+            fp: c.authorFp, stayId, admin: false, removed: false, removalId: null,
+            demotedIds: [], pausedUntil: null, pauseIds: [], joinedAt: seenT, adminEvents: [],
+            acceptChangeId: c.id,
+          });
+        }
         break;
       }
       case 'leave': {
@@ -565,6 +561,76 @@ export function evaluateGroupState(input: {
     founderStayId = null;
   }
 
+  const isVoidChange = (id: ChangeId): boolean => voidIds.has(id) || invalidAtSettlement.has(id);
+
+  // ---- V2: stamp-time founder and admin sets for checkpoint signer authority. ----
+  // A pure replay of the founder timeline using only settled changes, so a checkpoint is judged by who held the
+  // seat AT cp.stamp.t — never by the final state (an admin promoted afterwards must not count toward its majority).
+  function takeoverCancelled(claim: GroupChange, claimSeen: number): boolean {
+    for (const o of changes.values()) {
+      if (!settledValid.has(o.id)) continue;
+      if (o.kind !== 'object-successor' && o.kind !== 'name-successor') continue;
+      const afterClaim = (o.stamp?.t ?? 0) > (claim.stamp?.t ?? 0);
+      const stampedBefore = (o.stamp?.t ?? 0) < claimSeen + policy.successorWaitDuration;
+      const seenWithin = (seen.get(o.id) ?? Infinity) <= claimSeen + policy.successorWaitDuration + policy.L;
+      if (afterClaim && stampedBefore && seenWithin) return true;
+    }
+    return false;
+  }
+
+  function founderAt(t: number): MemberFp | null {
+    let f: MemberFp | null = genesis.founderFp;
+    let succ: MemberFp | null = null;
+    type FEv = { t: number; kind: 'name' | 'handover' | 'takeover' | 'leave'; c: GroupChange };
+    const fevs: FEv[] = [];
+    for (const c of changes.values()) {
+      if (!settledValid.has(c.id) || isVoidChange(c.id)) continue;
+      const seenT = seen.get(c.id);
+      if (seenT === undefined) continue;
+      if (c.kind === 'name-successor') fevs.push({ t: seenT, kind: 'name', c });
+      if (c.kind === 'handover-founder') {
+        const effectT = policy.successorTakeoverMode === 'handover-only' ? seenT : seenT + policy.successorWaitDuration + policy.L;
+        fevs.push({ t: effectT, kind: 'handover', c });
+      }
+      if (c.kind === 'claim-successor' && policy.successorTakeoverMode === 'after-wait') {
+        fevs.push({ t: seenT + policy.successorWaitDuration + policy.L, kind: 'takeover', c });
+      }
+      if (c.kind === 'leave') fevs.push({ t: c.stamp?.t ?? seenT, kind: 'leave', c });
+    }
+    fevs.sort((a, b) => a.t - b.t || a.c.id.localeCompare(b.c.id));
+    for (const ev of fevs) {
+      if (ev.t >= t) break; // only what took effect STRICTLY before t
+      if (ev.kind === 'name') {
+        if (ev.c.authorFp === f) succ = ev.c.successorFp ?? null;
+      } else if (ev.kind === 'handover') {
+        if (ev.c.authorFp !== f) continue;
+        if (policy.successorTakeoverMode === 'after-wait' && takeoverCancelled(ev.c, seen.get(ev.c.id) ?? 0)) continue;
+        f = ev.c.targetFp ?? null;
+      } else if (ev.kind === 'takeover') {
+        if (ev.c.authorFp !== succ) continue;
+        if (takeoverCancelled(ev.c, seen.get(ev.c.id) ?? 0)) continue;
+        f = ev.c.authorFp;
+        succ = null;
+      } else if (ev.kind === 'leave') {
+        if (ev.c.authorFp === f && succ === null) f = null;
+      }
+    }
+    return f;
+  }
+
+  function adminsAt(t: number): StayState[] {
+    const out: StayState[] = [];
+    for (const st of stays.values()) {
+      if (st.stayId !== genesis.founderStayId && st.joinedAt >= t) continue;
+      if (removalSeenAtOrBefore(st, t)) continue;
+      const leftBefore = leaves.some((l) => l.authorStayId === st.stayId && settledValid.has(l.id) && (l.stamp?.t ?? Infinity) <= t);
+      if (leftBefore) continue;
+      if (!holdsAdminAt(st.stayId, st.fp, t)) continue;
+      out.push(st);
+    }
+    return out;
+  }
+
   // ---- Q9 checkpoints ----
   const checkpointsOut = new Map<ChangeId, CheckpointStatus>();
   const checkpointVoidIds = new Set<ChangeId>();
@@ -576,15 +642,26 @@ export function evaluateGroupState(input: {
   for (const cp of cps) {
     const data = cp.checkpointData as NonNullable<GroupChange['checkpointData']>;
     const cpSeen = seen.get(cp.id) as number;
-    const lag = data.cutoffOffsetL !== undefined ? data.cutoffOffsetL * policy.L : policy.checkpointCutoffLag;
+    // D3: the cutoff lag can only ever be LENGTHENED by the author — never shortened below the policy floor.
+    const lag = Math.max(policy.checkpointCutoffLag, data.cutoffOffsetL !== undefined ? data.cutoffOffsetL * policy.L : 0);
     const cutoffT = cpSeen - lag; // measured from seen(cp), NEVER the author's stamp
     const windowEndsAt = cpSeen + policy.checkpointChallengeWindow;
-    // Signer rule: the founder at cp.stamp.t, or — with no founder — a strict majority of settled admins then.
-    let signerOk = founderFp !== null && cp.authorFp === founderFp;
-    if (!signerOk && founderFp === null) {
-      const adminsThen = [...stays.values()].filter((st) => st.admin && !st.removed);
-      const signerFps = new Set([cp.authorFp, ...(data.additionalSigners ?? []).map((s) => s.fp)]);
-      const signed = adminsThen.filter((st) => signerFps.has(st.fp)).length;
+    // Signer rule, judged at cp.stamp.t (V2): the founder then, or — with no founder — a strict majority of the
+    // admins then. D2: every co-signer must carry a verified signature over the checkpoint id; unverified entries
+    // are ignored, never counted.
+    const cpStampT = cp.stamp?.t ?? 0;
+    const founderThen = founderAt(cpStampT);
+    let signerOk = founderThen !== null && cp.authorFp === founderThen;
+    if (!signerOk && founderThen === null) {
+      const adminsThen = adminsAt(cpStampT);
+      const adminFpsThen = new Set(adminsThen.map((st) => st.fp));
+      const verifiedSigners = new Set<MemberFp>();
+      if (input.verifyAuthorSignature(cp.authorFp, cp.id, cp.authorSignature) === true) verifiedSigners.add(cp.authorFp);
+      for (const signer of data.additionalSigners ?? []) {
+        if (verifiedSigners.has(signer.fp)) continue;
+        if (input.verifyAuthorSignature(signer.fp, cp.id, signer.signature) === true) verifiedSigners.add(signer.fp);
+      }
+      const signed = [...verifiedSigners].filter((fp) => adminFpsThen.has(fp)).length;
       signerOk = adminsThen.length > 0 && signed > adminsThen.length / 2;
     }
     // Monotonic inclusion against the previous finalized checkpoint.
@@ -616,7 +693,7 @@ export function evaluateGroupState(input: {
       for (const id of included) finalIncluded.add(id);
       // Anything stamped at or before the cutoff that the finalized checkpoint does not include is void.
       for (const c of stamped) {
-        if ((c.stamp as { t: number }).t <= cutoffT && !included.has(c.id) && c.kind !== 'checkpoint' && c.kind !== 'checkpoint-omission') {
+        if ((c.stamp as { t: number }).t <= cutoffT && !included.has(c.id) && c.kind !== 'checkpoint' && c.kind !== 'checkpoint-omission' && c.kind !== 'leave') {
           checkpointVoidIds.add(c.id);
         }
       }
@@ -632,6 +709,7 @@ export function evaluateGroupState(input: {
   const voidedEffect = (id: ChangeId | null) => id !== null && isVoid(id);
 
   for (const st of stays.values()) {
+    if (st.acceptChangeId !== null && isVoid(st.acceptChangeId)) continue; // V3: a voided accept leaves no member behind
     if (st.removed && !voidedEffect(st.removalId)) continue;
     const leaveC = leaves.find((l) => l.authorStayId === st.stayId && settledValid.has(l.id) && !isVoid(l.id));
     if (leaveC && (leaveC.stamp?.t ?? Infinity) <= nowT) continue; // leave counts for exit immediately from stamp.t

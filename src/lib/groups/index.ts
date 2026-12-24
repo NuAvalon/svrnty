@@ -13,4 +13,4 @@ export type {
   CheckpointStatus,
   EvaluatedGroupState,
 } from './types';
-export { defaultPolicy, evaluateGroupState, effectiveLeaveForWitness } from './evaluator';
+export { evaluateGroupState, effectiveLeaveForWitness } from './evaluator';

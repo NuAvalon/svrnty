@@ -1,7 +1,7 @@
 // Groups v8 core — every rule of PAPER v7 Sections 1-5 & 9, the five v8 Q8 fixes, and the Q9 checkpoints.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluateGroupState, defaultPolicy } from './evaluator';
+import { evaluateGroupState } from './evaluator';
 import type { GroupChange, GroupGenesis, GroupPolicy, WitnessNote } from './types';
 
 const L = 100;
@@ -21,8 +21,21 @@ const GENESIS: GroupGenesis = {
   mainTimeKeyId: 'main', spareTimeKeyId: 'spare',
 };
 
+function testPolicy(lUnits: number): GroupPolicy {
+  return {
+    L: lUnits,
+    successorTakeoverMode: 'handover-only',
+    successorWaitDuration: 14 * 86_400_000,
+    falloutMode: 'both-stay-hidden',
+    checkpointCutoffLag: 2 * lUnits,
+    checkpointChallengeWindow: lUnits,
+    timeServerSwitchCoolingOff: 0,
+    removedAdminInvitePolicy: 'keep-all',
+  };
+}
+
 function pol(over: Partial<GroupPolicy> = {}): GroupPolicy {
-  return { ...defaultPolicy(L), successorWaitDuration: 200, ...over };
+  return { ...testPolicy(L), successorWaitDuration: 200, ...over };
 }
 
 const NONCE = 'ab'.repeat(32);
@@ -87,6 +100,8 @@ function evaluate(world: World, over: {
   policy?: GroupPolicy;
   banishedFps?: ReadonlySet<string>;
   genesis?: GroupGenesis;
+  verifyTimeStamp?: import('./types').VerifyTimeStamp;
+  verifyAuthorSignature?: import('./types').VerifyAuthorSignature;
 } = {}) {
   return evaluateGroupState({
     genesis: over.genesis ?? GENESIS,
@@ -94,6 +109,8 @@ function evaluate(world: World, over: {
     witnessNotes: world.notes,
     policy: over.policy ?? pol(),
     nowT: over.nowT ?? 100000,
+    verifyTimeStamp: over.verifyTimeStamp ?? (() => true),
+    verifyAuthorSignature: over.verifyAuthorSignature ?? (() => true),
     ...(over.banishedFps ? { banishedFps: over.banishedFps } : {}),
   });
 }
@@ -604,20 +621,20 @@ test('Q9 an omission proof inside the challenge window auto-amends the checkpoin
   world.changes.push(y);
   world.notes.push(note(y, A, SA, 305));
   const yNote = world.notes[world.notes.length - 1];
-  const cp = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 400, checkpointData: { cutoffOffsetL: 1, includedChangeIds: [] } });
+  const cp = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 600, checkpointData: { includedChangeIds: [] } });
   world.changes.push(cp);
-  world.notes.push(note(cp, A, SA, 405)); // seen 405: cutoff 305 covers y (stamped 300), window ends 505
+  world.notes.push(note(cp, A, SA, 605)); // seen 605: cutoff 405 covers y (stamped 300), window ends 705
   const omission = ch({
-    kind: 'checkpoint-omission', authorFp: A, authorStayId: SA, t: 410,
+    kind: 'checkpoint-omission', authorFp: A, authorStayId: SA, t: 610,
     omissionData: { checkpointId: cp.id, omittedChangeId: y.id, witnessNoteId: yNote.id },
   });
   world.changes.push(omission);
-  world.notes.push(note(omission, F, FS, 415));
-  const duringWindow = evaluate(world, { nowT: 500 });
+  world.notes.push(note(omission, F, FS, 615));
+  const duringWindow = evaluate(world, { nowT: 700 });
   const cpStatus = duringWindow.checkpoints.get(cp.id);
   assert.strictEqual(cpStatus?.status, 'settled');
   assert.strictEqual(cpStatus?.includedChangeIds.has(y.id), true, 'the omission proof amends the checkpoint inside the window');
-  const afterWindow = evaluate(world, { nowT: 506 });
+  const afterWindow = evaluate(world, { nowT: 706 });
   assert.strictEqual(afterWindow.checkpoints.get(cp.id)?.status, 'final');
   assert.strictEqual(afterWindow.checkpoints.get(cp.id)?.includedChangeIds.has(y.id), true);
 });
@@ -678,8 +695,8 @@ test('Rule 4 ordering: same-seen remove beats demote beats pause beats invite/pr
   assert.strictEqual(st.statusLabelFor(remA.id), 'settled');
 });
 
-test('defaultPolicy exposes every Section-10 open item as a hook with the documented defaults', () => {
-  const p = defaultPolicy(100);
+test('testPolicy exposes every Section-10 open item as a hook with the documented defaults', () => {
+  const p = testPolicy(100);
   assert.strictEqual(p.L, 100);
   assert.strictEqual(p.successorTakeoverMode, 'handover-only');
   assert.strictEqual(p.falloutMode, 'both-stay-hidden');
@@ -687,4 +704,203 @@ test('defaultPolicy exposes every Section-10 open item as a hook with the docume
   assert.strictEqual(p.checkpointChallengeWindow, 100);
   assert.strictEqual(p.timeServerSwitchCoolingOff, 0);
   assert.strictEqual(p.removedAdminInvitePolicy, 'keep-all');
+});
+
+// ---------- PR #664 review probes: D1-D4, T1-T5, V2/V3 pins ----------
+
+test('D1: an accept can never take over an existing stay id (founder, admin, or any past stay)', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  // F promotes A (Rule 7 self-settles in the two-member group) so A is an admin whose stay must be untouchable.
+  const pro = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  world.changes.push(pro);
+  // F invites B, witnessed by A.
+  const invB = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: B, t: 200 });
+  world.changes.push(invB);
+  world.notes.push(note(invB, A, SA, 205));
+  // B's accept tries to occupy A's stay id.
+  const evil = ch({ id: 'stay-b-acc', kind: 'accept', authorFp: B, authorStayId: 'stay-b-acc', targetStayId: SA, t: 210, knownParents: [invB.id] });
+  world.changes.push(evil);
+  world.notes.push(note(evil, F, FS, 215));
+  const st = evaluate(world);
+  assert.strictEqual(st.activeStays.get(SA)?.fp, A, "A's stay still belongs to A");
+  assert.strictEqual(st.activeStays.get(SA)?.admin, true, 'A keeps the admin role');
+  assert.strictEqual(st.sealRecipients.has(A), true);
+  assert.strictEqual(st.statusLabelFor(evil.id), 'void', 'the squatting accept is void');
+  assert.strictEqual(st.sealRecipients.has(B), false, 'B never became a member');
+});
+
+test('D2: forged checkpoint co-signer signatures are ignored — a forged majority never signs', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: C, stay: SC }]);
+  // F promotes all three, each witnessed by another member.
+  const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  const proB = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: B, targetStayId: SB, t: 110 });
+  const proC = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: C, targetStayId: SC, t: 120 });
+  world.changes.push(proA, proB, proC);
+  world.notes.push(note(proA, B, SB, 105), note(proB, A, SA, 115), note(proC, A, SA, 125));
+  // F leaves at t=300: the founder seat empties.
+  const leaveF = ch({ kind: 'leave', authorFp: F, authorStayId: FS, t: 300 });
+  world.changes.push(leaveF);
+  // A signs a checkpoint alone; B and C "co-sign" with forged signatures.
+  const cp = ch({
+    kind: 'checkpoint', authorFp: A, authorStayId: SA, t: 2000,
+    checkpointData: {
+      includedChangeIds: [],
+      additionalSigners: [
+        { fp: B, stayId: SB, signature: 'FORGED' },
+        { fp: C, stayId: SC, signature: 'FORGED' },
+      ],
+    },
+  });
+  world.changes.push(cp);
+  world.notes.push(note(cp, B, SB, 2005));
+  const st = evaluate(world, { verifyAuthorSignature: (_fp, _id, sig) => sig !== 'FORGED' });
+  assert.strictEqual(st.checkpoints.has(cp.id), false, 'one honest signer of three admins is not a majority');
+  assert.strictEqual(st.statusLabelFor(cp.id), 'void');
+});
+
+test('D3: cutoffOffsetL can never shorten the cutoff lag below the policy floor', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const policy = pol();
+  const cp = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 1000,
+    checkpointData: { includedChangeIds: [], cutoffOffsetL: 0 },
+  });
+  world.changes.push(cp);
+  world.notes.push(note(cp, A, SA, 1005));
+  const st = evaluate(world, { policy });
+  const got = st.checkpoints.get(cp.id);
+  assert.ok(got, 'a founder-signed checkpoint is accepted');
+  assert.ok(got.cutoffT <= 1005 - policy.checkpointCutoffLag, `cutoff ${got.cutoffT} must lag seen by at least the policy floor`);
+  assert.strictEqual(got.cutoffT, 1005 - policy.checkpointCutoffLag, 'offset 0 falls back to the policy floor exactly');
+});
+
+test('D4 (V4): a leave omitted from a finalized checkpoint is never voided and still exits the leaver', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  const includedIds = world.changes.map((c) => c.id); // every bootstrap change
+  const leaveA = ch({ kind: 'leave', authorFp: A, authorStayId: SA, t: 200 });
+  world.changes.push(leaveA);
+  const cp = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 1000,
+    checkpointData: { includedChangeIds: [...includedIds] }, // everything EXCEPT the leave
+  });
+  world.changes.push(cp);
+  world.notes.push(note(cp, B, SB, 1005));
+  const st = evaluate(world); // nowT far beyond the challenge window: the checkpoint is final
+  assert.strictEqual(st.checkpoints.get(cp.id)?.status, 'final');
+  assert.strictEqual(st.sealRecipients.has(A), false, 'the leaver stays out of sealRecipients');
+  assert.strictEqual(st.activeStays.has(SA), false, 'the leaver is out of activeStays');
+  assert.notStrictEqual(st.statusLabelFor(leaveA.id), 'void', 'a leave is never labelled void by a checkpoint');
+  assert.strictEqual(st.statusLabelFor(leaveA.id), 'settled');
+});
+
+test('T1: a banished founder is never in sealRecipients', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const st = evaluate(world, { banishedFps: new Set([F]) });
+  assert.strictEqual(st.sealRecipients.has(F), false, 'banished is never in sealRecipients, whatever else the state says');
+});
+
+test('T2: a change whose only witness is banished never settles', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 200 });
+  world.changes.push(inv);
+  world.notes.push(note(inv, B, SB, 205)); // B is the ONLY witness
+  const st = evaluate(world, { banishedFps: new Set([B]) });
+  assert.strictEqual(st.settledChangeIds.has(inv.id), false);
+  assert.strictEqual(st.pendingInvites.has(inv.id), false);
+  assert.notStrictEqual(st.statusLabelFor(inv.id), 'settled');
+});
+
+test('T3: a promotion stamped before the demotion was seen never confers authority afterwards', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: C, stay: SC }]);
+  const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  world.changes.push(proA);
+  world.notes.push(note(proA, B, SB, 105));
+  const demA = ch({ kind: 'demote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 200 });
+  world.changes.push(demA);
+  world.notes.push(note(demA, B, SB, 205)); // the demotion is seen at 205
+  // A stale duplicate promotion stamped at 150 (BEFORE the demotion was seen) witnessed at 210.
+  const stale = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 150 });
+  world.changes.push(stale);
+  world.notes.push(note(stale, B, SB, 210));
+  // A tries to act as admin afterwards: removing C at t=300.
+  const remC = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: C, targetStayId: SC, t: 300 });
+  world.changes.push(remC);
+  world.notes.push(note(remC, B, SB, 305));
+  const st = evaluate(world);
+  assert.strictEqual(st.statusLabelFor(stale.id), 'void', 'the stale promotion is void even though witnessed after the demotion');
+  assert.strictEqual(st.statusLabelFor(remC.id), 'void', 'A holds no admin authority, so the removal is void');
+  assert.strictEqual(st.sealRecipients.has(C), true, 'C was never removed');
+  assert.strictEqual(st.activeStays.get(SA)?.admin, false, 'A is not an admin');
+});
+
+test('T4: a witness note stamped more than L after the change does not settle it', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: B, t: 500 });
+  world.changes.push(inv);
+  world.notes.push(note(inv, A, SA, 500 + 101)); // 101 > L = 100
+  const st = evaluate(world);
+  assert.strictEqual(st.settledChangeIds.has(inv.id), false, 'a late note is no note');
+  assert.strictEqual(st.pendingInvites.has(inv.id), false);
+  assert.strictEqual(st.statusLabelFor(inv.id), 'no-open-notes-known');
+});
+
+test('T5: rejecting verifiers drop badly signed changes and badly signed witness notes', () => {
+  const strict = (fpv: string, id: string, sig: string): boolean => sig.endsWith(id) && sig.length > id.length;
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  // A badly signed change: dropped entirely.
+  const bad = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 200 });
+  bad.authorSignature = 'garbage';
+  world.changes.push(bad);
+  // A well signed change whose only witness note is badly signed: never settles.
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: C, t: 220 });
+  world.changes.push(inv);
+  const badNote = note(inv, A, SA, 225);
+  badNote.signature = 'forged-note';
+  world.notes.push(badNote);
+  const st = evaluate(world, { verifyAuthorSignature: strict });
+  assert.strictEqual(st.statusLabelFor(bad.id), 'void', 'a badly signed change is void');
+  assert.strictEqual(st.settledChangeIds.has(inv.id), false, 'a badly signed note settles nothing');
+  assert.strictEqual(st.pendingInvites.has(inv.id), false);
+  // And the honest bootstrap still stands under the strict verifier.
+  assert.strictEqual(st.sealRecipients.has(A), true);
+  assert.strictEqual(st.sealRecipients.has(B), true);
+});
+
+test('V2: an admin promoted after cp.stamp.t does not count toward the checkpoint majority', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  // F promotes ONLY A. F leaves. A is then the sole admin.
+  const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  world.changes.push(proA);
+  world.notes.push(note(proA, B, SB, 105));
+  const leaveF = ch({ kind: 'leave', authorFp: F, authorStayId: FS, t: 300 });
+  world.changes.push(leaveF);
+  // A signs a checkpoint alone at t=2000: majority of one admin = one signer.
+  const cp = ch({ kind: 'checkpoint', authorFp: A, authorStayId: SA, t: 2000, checkpointData: { includedChangeIds: [] } });
+  world.changes.push(cp);
+  world.notes.push(note(cp, B, SB, 2005));
+  // Only AFTER the checkpoint's stamp does A promote B.
+  const proB = ch({ kind: 'promote', authorFp: A, authorStayId: SA, targetFp: B, targetStayId: SB, t: 2500 });
+  world.changes.push(proB);
+  world.notes.push(note(proB, B, SB, 2505));
+  const st = evaluate(world);
+  assert.strictEqual(st.founderFp, null, 'the founder seat is empty');
+  assert.ok(st.checkpoints.has(cp.id), 'sole-admin majority at stamp time signs the checkpoint — the late promotion must not dilute it');
+});
+
+test('V3: a finalized checkpoint omitting an accept removes that member from activeStays and sealRecipients', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  const includedIds = world.changes.filter((c) => c.id !== SB).map((c) => c.id); // everything except B's accept
+  const cp = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 1000,
+    checkpointData: { includedChangeIds: [...includedIds] },
+  });
+  world.changes.push(cp);
+  world.notes.push(note(cp, A, SA, 1005));
+  const st = evaluate(world); // long after the challenge window
+  assert.strictEqual(st.checkpoints.get(cp.id)?.status, 'final');
+  assert.strictEqual(st.statusLabelFor(SB), 'void', "B's accept is void as omitted pre-cutoff");
+  assert.strictEqual(st.activeStays.has(SB), false, 'V3: no member is left behind by a voided accept');
+  assert.strictEqual(st.sealRecipients.has(B), false);
+  assert.strictEqual(st.activeStays.has(SA), true, 'A was included and stays a member');
+  assert.strictEqual(st.sealRecipients.has(A), true);
 });
