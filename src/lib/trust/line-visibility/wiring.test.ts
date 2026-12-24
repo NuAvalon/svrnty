@@ -49,6 +49,10 @@ class FakeUpdateCarrier implements UpdateCarrier {
   async relayHealthNotice(): Promise<boolean> { return false; }
   async endPeer(): Promise<void> {}
   async endSet(): Promise<void> {}
+  async announce(): Promise<boolean> { return false; }
+  onRelinkNeeded(): void {}
+  async relinkNeeded(): Promise<boolean> { return false; }
+  onPeerRestored(): void {}
 }
 
 class MemoryStateStore {

@@ -24,6 +24,24 @@
  * continues, so delivered-once holds. Updates that reached the receiver before its marker can't be opened
  * and are refused; when the marker's ack comes back, everything still unacked goes again at once.
  *
+ * ANSWERING A RESTORE: the vault keeps the pair keys but never these rows, so a contact's restored phone can open
+ * nothing sent under my epoch, and my marker was acked by the phone it lost. When a contact's fresh marker replaces an
+ * epoch I already held from it (a RESTORE; a first contact, a re-key, a re-delivery and an answer are not), the next
+ * tick answers with a marker of my own: a new epoch, mode ANSWER (handled like fresh, never answered back), and
+ * everything not yet phone-acked renumbered after it. At most RESTORE_ANSWERS_PER_DAY answers per row per rolling
+ * day; past that the answer waits. Each answer is also reported once to onPeerRestored, so every feature can resend
+ * its current state: updates the lost phone acked are never resent by the carrier. It is reported with the answer,
+ * never on arrival, so it is under the same cap: a contact sending fresh markers at will can't make every feature
+ * resend everything each time, and restores that arrive while an answer waits count once. A restore that lands on
+ * a WAITING set is answered once that set is current. One that lands on a LEAVING set (the contact's backup predates
+ * our latest pass exchange, so it holds only the key I am leaving) can't be answered usefully: it is reported once to
+ * onRelinkNeeded, because only a new pass exchange repairs that pair. The answer is NOT authentication:
+ * whoever holds a backup holds the pair keys and gets answered; the defence against a stolen backup is key rotation.
+ * The restored phone itself calls announce(peer) for each contact once its keys are back, so its own fresh marker
+ * goes out at once (it has no rows, so no tick would send it). Named bound: a relay operator watching timing sees one
+ * sender reach every contact's mailbox after a silence, which reads as a restore; the same as any change after a long
+ * time offline, and the contents stay sealed.
+ *
  * KEY SETS: carrier state lives per (contact, pair key), keyed by a labelled hash of the key. Sending always
  * uses the CURRENT key's row; a new current key (a fresh pass exchange) starts a new row with a fresh epoch and
  * marker, and updates still waiting for a phone ack under the old key move into it, renumbered. Receiving tries
@@ -105,7 +123,7 @@ interface OutEntry {
    * A restore or re-key marker: sealed under the restore key, acked once the receiver's ack reaches skip-to - 1.
    * Its bytes are rebuilt from the device-only epoch at every seal, so the epoch never enters this backed-up row.
    */
-  marker?: 'fresh' | 'rekey';
+  marker?: 'fresh' | 'rekey' | 'answer';
   inner: string; // empty for a marker // hex of the inner payload; every deposit seals it afresh, so no two deposits share bytes
   breakKind: boolean;
   sentAt: number;
@@ -133,6 +151,12 @@ export interface PeerState {
   held: HeldEntry[];
   ackOwedAt: number | null;
   ended: boolean;
+  /** The contact restored (a fresh marker replaced an epoch I held): the next tick answers it (see ANSWERING A RESTORE). */
+  answerOwed?: boolean;
+  /** When this row's answers were sent (rolling day, newest last). */
+  answersAt?: number[];
+  /** A restore landed on this LEAVING set: the relink report is due (the standing fact is stored per contact: getRelink). */
+  relinkOwed?: boolean;
   /** A frame from the contact has been authenticated under this row's key (reported once). */
   proved?: boolean;
 }
@@ -145,6 +169,9 @@ export interface CarrierStore {
   rows(): Promise<string[]>;
   getLastPhoneAckAt(): Promise<number | null>;
   setLastPhoneAckAt(t: number): Promise<void>;
+  /** Per contact, not per row: the pass id a contact's restore was stranded on (it holds only the key I am leaving); null = none. */
+  getRelink(peer: string): Promise<string | null>;
+  setRelink(peer: string, passId: string | null): Promise<void>;
 }
 
 export interface CarrierDeps {
@@ -181,6 +208,18 @@ export interface UpdateCarrier {
   endPeer(peer: string): Promise<void>;
   /** A second key set ended (its row and device epoch are deleted); never the current one. */
   endSet(peer: string, keyId: string): Promise<void>;
+  /**
+   * After an owner restore: if this phone holds the contact's current key but no epoch, send the fresh marker now
+   * (else the contact keeps sending under an epoch this phone lost until something here happens to send). The restore
+   * flow calls it once per contact; true = a marker went out.
+   */
+  announce(peer: string, now: number): Promise<boolean>;
+  /** Called once when a contact restored onto the key set I am leaving: only a new pass exchange (re-linking) repairs that pair. */
+  onRelinkNeeded(handler: (peer: string) => Promise<void>): void;
+  /** Standing: true while that contact can open nothing I send (never show it as linked); a read that fails = true. */
+  relinkNeeded(peer: string): Promise<boolean>;
+  /** Called when a contact's restore is answered (so at most RESTORE_ANSWERS_PER_DAY a day per contact; restores waiting for one answer count once). */
+  onPeerRestored(handler: (peer: string) => Promise<void>): void;
 }
 
 /** Own default hold: we resend at the earlier of this and the relay's hold-until. */
@@ -204,6 +243,9 @@ export const MAX_MISSING_PER_ACK = 16;
 export const RESTORE_SKIP = SEQ_WINDOW;
 /** How many of a contact's earlier epochs are remembered to refuse replayed markers. */
 export const SEEN_EPOCHS = 16;
+/** Restore answers per row per rolling day; past it the answer waits (a contact can make this phone draw at most this many epochs a day). */
+export const RESTORE_ANSWERS_PER_DAY = 2;
+const DAY_MS = 86_400_000;
 
 /** The store key of a carrier row: the contact's fingerprint and the pair key's id. */
 export function carrierRowId(peer: string, keyId: string): string {
@@ -218,6 +260,8 @@ const CARRIER_FEATURE = 'carrier';
 const U63 = BigInt(2) ** BigInt(63);
 const MARKER_REKEY = 0;
 const MARKER_FRESH = 1;
+const MARKER_ANSWER = 2;
+const MARKER_MODE: Record<'fresh' | 'rekey' | 'answer', number> = { rekey: MARKER_REKEY, fresh: MARKER_FRESH, answer: MARKER_ANSWER };
 
 function freshState(): PeerState {
   return {
@@ -232,7 +276,7 @@ function freshState(): PeerState {
   };
 }
 
-/** Marker payload: the new epoch (16 bytes) || 0 = re-key (numbering continues) / 1 = fresh (numbering jumps). */
+/** Marker payload: the new epoch (16 bytes) || 0 = re-key (numbering continues) / 1 = fresh (numbering jumps) / 2 = answer (as fresh, never answered). */
 function markerPayload(epoch: Uint8Array, mode: number): Uint8Array {
   const p = new Uint8Array(RESTORE_EPOCH_LEN + 1);
   p.set(epoch);
@@ -267,6 +311,18 @@ function decodeAck(framed: Uint8Array): { cumulative: bigint; missing: bigint[] 
 
 export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   const handlers = new Map<string, (msg: CarrierIncoming) => Promise<void>>();
+  const restoredHandlers: ((peer: string) => Promise<void>)[] = [];
+  const relinkHandlers: ((peer: string) => Promise<void>)[] = [];
+  /** Reports are best effort: a subscriber that throws must not stop the tick (every contact's sending) or the others. */
+  async function notify(list: ((peer: string) => Promise<void>)[], peer: string) {
+    for (const h of list) {
+      try {
+        await h(peer);
+      } catch {
+        // the stored facts (answersAt, the relink flag) stand; only this report is lost
+      }
+    }
+  }
   const counter = createSealCounter(deps.device);
 
   /** One carrier row: a contact under one pair key, and what that set may do. */
@@ -295,6 +351,9 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   /** The first authenticated frame under a set is reported once. */
   async function noteProved(r: Row, st: PeerState) {
     if (st.proved) return;
+    // Before the proof is stored: if this read throws, the proof is noted again on the next frame, never lost.
+    const stranded = await deps.store.getRelink(r.peer);
+    if (stranded !== null && stranded !== r.passId) await deps.store.setRelink(r.peer, null); // the contact holds another key: linked again
     st.proved = true;
     await deps.store.putRow(r.id, st);
     await deps.onSetProved?.(r.peer, r.passId);
@@ -342,10 +401,10 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
    * Draws a fresh epoch, persists it, and queues its marker (tracked like an update) ahead of anything else
    * in this upload. 'fresh' jumps the numbering and renumbers every update still waiting for a phone ack.
    */
-  async function rotate(r: Row, st: PeerState, cells: Cell[], mode: 'fresh' | 'rekey', now: number) {
+  async function rotate(r: Row, st: PeerState, cells: Cell[], mode: 'fresh' | 'rekey' | 'answer', now: number) {
     const epoch = newRestoreEpoch();
     let skipTo = BigInt(st.nextSeq);
-    if (mode === 'fresh') {
+    if (mode !== 'rekey') {
       skipTo += RESTORE_SKIP;
       let n = skipTo;
       st.out = st.out.filter((e) => !e.marker);
@@ -363,7 +422,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const entry: OutEntry = { seq: `marker:${skipTo}`, marker: mode, inner: '', breakKind: true, sentAt: now, lastDepositAt: now, mailboxAck: false, phoneAcked: false };
     st.out.push(entry);
     cells.push({ row: r.id, peer: r.peer, sealed: await sealMarker(r, entry), seq: entry.seq });
-    if (mode === 'fresh') {
+    if (mode !== 'rekey') {
       for (const e of st.out) {
         if (e.marker || e.phoneAcked) continue;
         e.lastDepositAt = now; // goes in this upload: a resend pass in the same tick must not send it twice
@@ -381,7 +440,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       g: await deps.gOf(r.peer),
       seq: BigInt(e.seq.slice(7)),
       feature: CARRIER_FEATURE,
-      body: frameBody(markerPayload(epoch, e.marker === 'fresh' ? MARKER_FRESH : MARKER_REKEY), 'update'),
+      body: frameBody(markerPayload(epoch, MARKER_MODE[e.marker ?? 'rekey']), 'update'),
     });
     return sealCounted(counter, deriveRestoreKey(r.key, deps.me, r.peer), inner);
   }
@@ -488,7 +547,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
    */
   async function applyMarker(r: Row, st: PeerState, m: { g: number; seq: bigint; body: Uint8Array }, now: number): Promise<ReceiveResult> {
     const p = unframeBody(m.body);
-    if (!p || p.length !== RESTORE_EPOCH_LEN + 1 || (p[RESTORE_EPOCH_LEN] !== MARKER_FRESH && p[RESTORE_EPOCH_LEN] !== MARKER_REKEY)) return 'refused';
+    const mode = p?.[RESTORE_EPOCH_LEN];
+    if (!p || p.length !== RESTORE_EPOCH_LEN + 1 || (mode !== MARKER_FRESH && mode !== MARKER_REKEY && mode !== MARKER_ANSWER)) return 'refused';
     if (m.seq < ONE || m.seq >= U63) return 'refused';
     if (m.g < (await deps.gOf(r.peer))) return 'refused';
     const epoch = bytesToHex(p.subarray(0, RESTORE_EPOCH_LEN));
@@ -498,9 +558,18 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       return 'duplicate';
     }
     if (st.seenEpochs.includes(epoch)) return 'refused';
+    const restore = mode === MARKER_FRESH && st.recvEpoch !== null; // a fresh epoch replacing one I held: the contact restored
+    if (restore && r.role === 'leaving') {
+      // Nothing I send under my current key can reach it: never answered. Stored per contact (this row is deleted when
+      // the set ends), reported once, and cleared only when a pass exchange other than this one proves.
+      if ((await deps.store.getRelink(r.peer)) === null) {
+        await deps.store.setRelink(r.peer, r.passId);
+        st.relinkOwed = true;
+      }
+    } else if (restore) st.answerOwed = true; // a waiting set's flag waits until that set is current
     if (st.recvEpoch) st.seenEpochs = [...st.seenEpochs, st.recvEpoch].slice(-SEEN_EPOCHS);
     st.recvEpoch = epoch;
-    if (p[RESTORE_EPOCH_LEN] === MARKER_FRESH) {
+    if (mode !== MARKER_REKEY) {
       st.recvHighest = (m.seq - ONE).toString();
       st.held = [];
     }
@@ -590,6 +659,41 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       return sendAll(outs, deps.now());
     },
 
+    async announce(peer, now) {
+      let r: Row | undefined;
+      try {
+        r = (await heldRows(peer)).find((x) => x.role === 'current');
+      } catch {
+        return false; // the keys can't be read yet (the vault restore isn't done): nothing is sent
+      }
+      // Announced already = an epoch AND its stored row. An epoch with no row is a crash between drawing the epoch and
+      // saving the row: the marker never left and no tick would find it, so it is drawn again.
+      if (!r || ((await deps.device.getEpoch(r.id)) && (await deps.store.getRow(r.id)) !== undefined)) return false;
+      const st = await load(r);
+      if (st.ended) return false;
+      const cells: Cell[] = [];
+      await rotate(r, st, cells, 'fresh', now);
+      await deps.store.putRow(r.id, st);
+      await deposit(cells, now);
+      return true;
+    },
+
+    async relinkNeeded(peer) {
+      try {
+        return (await deps.store.getRelink(peer)) !== null;
+      } catch {
+        return true; // can't tell: fail closed, never "linked"
+      }
+    },
+
+    onRelinkNeeded(handler) {
+      relinkHandlers.push(handler);
+    },
+
+    onPeerRestored(handler) {
+      restoredHandlers.push(handler);
+    },
+
     onDeliver(feature, handler) {
       handlers.set(feature, handler);
     },
@@ -646,6 +750,11 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         const existed = (await deps.store.getRow(id)) !== undefined;
         const st = await load(r);
         if (st.ended) continue;
+        if (st.relinkOwed) {
+          st.relinkOwed = false;
+          await deps.store.putRow(id, st);
+          await notify(relinkHandlers, peer);
+        }
         if (st.ackOwedAt !== null && now >= st.ackOwedAt + delay && r.role !== 'waiting') {
           const body = encodeAck(BigInt(st.recvHighest), missingOf(st));
           const g = await deps.gOf(peer);
@@ -657,6 +766,16 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         if (r.role === 'current') {
           // Only the current key sends: a leaving set's row acks what arrives on it, a waiting set's sends nothing.
           await adoptPending(r, st, cells, now);
+          if (st.answerOwed) {
+            const recent = (st.answersAt ?? []).filter((t) => now - t < DAY_MS);
+            if (recent.length < RESTORE_ANSWERS_PER_DAY) {
+              await rotate(r, st, cells, 'answer', now); // its own epoch: the resend pass below sees nothing newly due
+              st.answersAt = [...recent, now];
+              st.answerOwed = false;
+              // Reported with its answer, never on arrival: under the same daily cap, and restores that waited count once.
+              await notify(restoredHandlers, peer);
+            }
+          }
           // A row without its epoch (a restore) draws it before resending: the fresh marker then sends each unacked update once.
           if (st.out.some((e) => !e.phoneAcked)) await ensureEpoch(r, st, cells, now);
           for (const e of st.out) {
@@ -714,6 +833,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         st.ackOwedAt = null;
         await deps.store.putRow(id, st);
       }
+      await deps.store.setRelink(peer, null); // an ended contact leaves no relink flag behind (a later re-add starts clean)
     },
 
     async endSet(peer, keyId) {
@@ -729,6 +849,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
 /** In-memory backed-up store, for tests and as the shape a persistent store must match. */
 export function memoryCarrierStore(): CarrierStore {
   const rows = new Map<string, PeerState>();
+  const relink = new Map<string, string>();
   let lastAck: number | null = null;
   const clone = (s: PeerState): PeerState => JSON.parse(JSON.stringify(s));
   return {
@@ -750,6 +871,13 @@ export function memoryCarrierStore(): CarrierStore {
     },
     async setLastPhoneAckAt(t) {
       lastAck = t;
+    },
+    async getRelink(peer) {
+      return relink.get(peer) ?? null;
+    },
+    async setRelink(peer, passId) {
+      if (passId === null) relink.delete(peer);
+      else relink.set(peer, passId);
     },
   };
 }
