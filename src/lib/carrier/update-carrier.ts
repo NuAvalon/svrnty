@@ -114,17 +114,6 @@ export class CarrierRowUnreadableError extends Error {
   }
 }
 
-/**
- * The store is FROZEN: a copy to another generation (a passphrase change) is in flight or was left half done. Every write is refused until it is
- * resumed or thawed; `target` is the generation the copy is going to.
- */
-export class CarrierFrozenError extends Error {
-  constructor(readonly target: string) {
-    super('carrier store: frozen for a copy to another generation');
-    this.name = 'CarrierFrozenError';
-  }
-}
-
 /** What the carrier needs to repair an unreadable row and to read the restore mark (a sealed store gives it; without it nothing is ever reset). */
 export interface CarrierRepairPorts {
   /** Whether the owner's canary opens: false = the key, not a row, is in doubt. */
@@ -134,12 +123,14 @@ export interface CarrierRepairPorts {
   /** When this row was reset (newest last). Throws when that can't be read. */
   resetsAt(row: string): Promise<number[]>;
   noteReset(row: string, t: number): Promise<void>;
+  /** Pulls this row's reset times later than `now` back to `now` (the wall clock moved back): they keep counting, and free a real day later. */
+  rebaseResets(row: string, now: number): Promise<void>;
   /** When this phone was last restored; null = never. Throws when that can't be read (read as SET). */
   restoredAt(): Promise<number | null>;
 }
 
 export type LinkState = 'ok' | 'reconnecting' | 'relink';
-export type ResetHeld = 'many' | 'canary' | 'cap' | 'no-repair' | 'unreadable-log' | 'raced' | 'frozen';
+export type ResetHeld = 'many' | 'canary' | 'cap' | 'no-repair' | 'unreadable-log' | 'raced' | 'index';
 
 /** Device-only carrier state: this phone's sending epoch per row and its seal counts. Never in a backup. */
 export interface CarrierDeviceStore extends SealCountStore {
@@ -163,7 +154,13 @@ export interface CarrierTransport {
   /** One upload carrying one already-sealed cell per recipient. */
   depositBatch(
     cells: { peer: string; sealed: Uint8Array }[],
-  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number }[]>;
+  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number }[]>;
+}
+
+/** One deposit, as the relay counts it (stored, encoded bytes), for the client's rolling-hour headroom. */
+export interface SentEntry {
+  at: number;
+  bytes: number;
 }
 
 interface OutEntry {
@@ -179,6 +176,8 @@ interface OutEntry {
   lastDepositAt: number;
   mailboxAck: boolean;
   holdUntil?: number;
+  /** Deposits refused in a row since this entry's row was last acked (mailbox or phone): drives the backoff. */
+  refusals?: number;
   phoneAcked: boolean;
 }
 
@@ -211,9 +210,37 @@ export interface PeerState {
 }
 
 /** The carrier's per-row state, one row per (contact, pair key). Device only: never in a backup or an export (a restore = keys kept, rows gone). */
+/**
+ * A store's due index (optional): when each row next needs a tick. A row and its entry are written in ONE step (putRow with
+ * dueAt), so an entry is never later than its row; it may be early. A store without one gets a full pass on every tick.
+ */
+export interface CarrierDueIndex {
+  /** Rows whose entry is due at or before `now`, and the shards that could not be read (each forces a full pass). */
+  due(now: number): Promise<{ rows: string[]; unreadable: number[] }>;
+  /** The shard a row's entry lives in. */
+  shardOf(row: string): Promise<number>;
+  /** Mark rows due now, without their state (a key change); an entry may exist before its row. */
+  touch(rows: string[]): Promise<void>;
+  /** Remove a row's entry (its row is absent). */
+  clear(row: string): Promise<void>;
+  /** Replace one shard that cannot be read with these entries, on its exact bytes. 'locked' = nothing decided. */
+  rebuild(shard: number, entries: { row: string; dueAt: number }[]): Promise<'rebuilt' | 'raced' | 'locked'>;
+}
+
+/** A row cannot be written because its due-index shard cannot be read: the row is left as it was until the shard is rebuilt. */
+export class CarrierDueIndexUnreadableError extends Error {
+  constructor(readonly shard: number) {
+    super('carrier store: a due-index shard cannot be read');
+    this.name = 'CarrierDueIndexUnreadableError';
+  }
+}
+
 export interface CarrierStore {
   getRow(row: string): Promise<PeerState | undefined>;
-  putRow(row: string, state: PeerState): Promise<void>;
+  /** `dueAt` (from dueOf) is written in the same step as the row when the store keeps a due index; Infinity = nothing due. */
+  putRow(row: string, state: PeerState, dueAt?: number): Promise<void>;
+  /** Several rows at once (a batch): each row with its entry, grouped so each index shard is written once per group. Optional. */
+  putRows?(rows: { row: string; state: PeerState; dueAt: number }[]): Promise<void>;
   deleteRow(row: string): Promise<void>;
   rows(): Promise<string[]>;
   /** One contact's row ids, when the store can find them without opening every row (a sealed store can; optional). */
@@ -223,6 +250,10 @@ export interface CarrierStore {
   /** Per contact, not per row: the pass id a contact's restore was stranded on (it holds only the key I am leaving); null = none. */
   getRelink(peer: string): Promise<string | null>;
   setRelink(peer: string, passId: string | null): Promise<void>;
+  dueIndex?: CarrierDueIndex;
+  /** The rolling hour of this owner's deposits (newest last), for the headroom. Optional: a store without it gives no local count. */
+  getSent?(): Promise<SentEntry[]>;
+  putSent?(sent: SentEntry[]): Promise<void>;
 }
 
 export interface CarrierDeps {
@@ -238,8 +269,12 @@ export interface CarrierDeps {
   gOf(peer: string): Promise<number>;
   /** The clock (injected so resend timing is testable). */
   now(): number;
+  /** A monotonic clock (ms) for the once-a-day full pass, so moving the wall clock never delays it. Default: performance.now. */
+  mono?(): number;
   /** Optional ack delay (the owner's 1-15 s setting); 0 = ack at the next tick. */
   ackDelayMs?: number;
+  /** The relay's per-sender budget for one window, in stored bytes (default HOURLY_BUDGET_BYTES). */
+  hourlyBudgetBytes?: number;
   /**
    * The first frame a contact authenticates under a key set (once per set), named by that set's pass: the proof the
    * pass exchange uses to promote a waiting set, or to end a leaving one when it lands on the new set. The carrier
@@ -256,6 +291,8 @@ export interface UpdateCarrier {
   receive(peer: string, sealed: Uint8Array, now: number): Promise<ReceiveResult>;
   onDeliver(feature: string, handler: (msg: CarrierIncoming) => Promise<void>): void;
   tick(now: number): Promise<void>;
+  /** A contact's key sets changed (a pass exchange promoted, added or ended one): its rows are visited on the next tick. */
+  keysChanged(peer: string): Promise<void>;
   hop(peer: string, seq: bigint): Promise<Hop>;
   relayHealthNotice(now: number): Promise<boolean>;
   endPeer(peer: string): Promise<void>;
@@ -276,8 +313,8 @@ export interface UpdateCarrier {
   /** Called after a contact's row was reset: this phone's features resend their current state to that contact (an unacked block still arrives). */
   onRowReset(handler: (peer: string) => Promise<void>): void;
   /**
-   * Called once per HELD EPISODE: when rows can't be read and none is reset, or the store is frozen. Not again until the episode ends (a pass with nothing in
-   * doubt or a reset, or a write that lands again). The carrier gives a reason code only; the words are the screen's.
+   * Called once per HELD EPISODE: when rows can't be read and none is reset. Not again until the episode ends (a pass with nothing in doubt, or a reset).
+   * The carrier gives a reason code only; the words are the screen's.
    */
   onResetHeld(handler: (why: ResetHeld) => Promise<void>): void;
   /** Reads every row of these contacts once and runs the reset guard (the wiring calls it at unlock with the contact list). */
@@ -292,6 +329,18 @@ export const DEFAULT_HOLD_MS = 30 * 24 * 3_600_000;
 export const RETRY_MS = 60_000;
 /** Break-kind updates go again after this without a phone ack (placeholder, the owner's number). */
 export const BREAK_ACK_TIMEOUT_MS = 24 * 3_600_000;
+/** The longest wait between deposits the mailbox refused (60 s, 2, 4, 8, then 15 min). Any ack for the row starts it over. */
+export const BACKOFF_CAP_MS = 15 * 60_000;
+/** The relay's sender-budget window: a come-back time on a refusal is honoured only up to this long after the deposit. */
+export const BUDGET_WINDOW_MS = 3_600_000;
+/** The relay's per-sender budget for one window, as it counts bytes (stored, encoded). PROPOSAL: the owner's number. */
+export const HOURLY_BUDGET_BYTES = 128 * 1024 * 1024;
+/** Share of the hourly budget a bulk batch never uses, so a small update (a Block) still goes out that hour. PROPOSAL: the owner's number. */
+export const HEADROOM_FRACTION = 0.1;
+/** What the relay stores for a sealed cell of this length (base64: 4 bytes per 3). */
+export const storedBytes = (sealedLength: number): number => Math.ceil(sealedLength / 3) * 4;
+/** The largest sealed update-class cell (nonce + inner header + feature + the 192-byte body + tag); anything larger is bulk. */
+const UPDATE_SEALED_MAX = 1024;
 /** Ordinary updates: no phone ack from anyone for this long raises the relay notice (placeholder). */
 export const ORDINARY_NOTICE_MS = 72 * 3_600_000;
 /** The relay notice speaks only when at least this many contacts were sent to (else silence = offline). */
@@ -312,6 +361,55 @@ export const RESTORE_ANSWERS_PER_DAY = 2;
 /** Automatic resets of an unreadable row, per row per rolling day; past it the row is held. */
 export const RESETS_PER_DAY = 2;
 const DAY_MS = 86_400_000;
+
+/**
+ * When a row next needs a tick: the earliest of its resends, the ack it owes, and its flags. The ONE rule: tickRow's resend loop
+ * uses resendDueOf for each entry, so the index and the sends cannot drift. `role` narrows it (only the current key sends; a
+ * waiting set acks nothing); without it the answer is the earliest any role could need, which is only ever early.
+ */
+export function dueOf(st: PeerState, role?: 'current' | 'waiting' | 'leaving'): number {
+  if (st.ended) return Infinity;
+  let due = Infinity;
+  if (st.relinkOwed) due = 0;
+  if (st.ackOwedAt !== null && role !== 'waiting') due = Math.min(due, st.ackOwedAt);
+  if (role === undefined || role === 'current') {
+    if (st.answerOwed) {
+      const answers = [...(st.answersAt ?? [])].sort((a, b) => a - b);
+      due = Math.min(due, answers.length < RESTORE_ANSWERS_PER_DAY ? 0 : answers[answers.length - RESTORE_ANSWERS_PER_DAY] + DAY_MS);
+    }
+    for (const e of st.out) if (!e.phoneAcked) due = Math.min(due, resendDueOf(e));
+  }
+  return due;
+}
+
+/** Pull every time in a row that is later than `now` back to `now` (after the wall clock moved back). Returns whether anything moved. */
+function rebaseTimes(st: PeerState, now: number): boolean {
+  let moved = false;
+  for (const e of st.out) {
+    if (e.sentAt > now) { e.sentAt = now; moved = true; }
+    if (e.lastDepositAt > now) { e.lastDepositAt = now; moved = true; }
+    if (e.holdUntil !== undefined && e.holdUntil > now + DEFAULT_HOLD_MS) { e.holdUntil = now + DEFAULT_HOLD_MS; moved = true; }
+  }
+  if (st.ackOwedAt !== null && st.ackOwedAt > now) { st.ackOwedAt = now; moved = true; }
+  if (st.answersAt?.some((t) => t > now)) { st.answersAt = st.answersAt.map((t) => Math.min(t, now)); moved = true; }
+  return moved;
+}
+
+/**
+ * When one unacked update is due again (the hop rules in the header). Not acked by the mailbox: RETRY_MS, doubling with each
+ * refusal up to BACKOFF_CAP_MS; a come-back time the relay named is honoured, but never past BUDGET_WINDOW_MS after the deposit,
+ * so a relay can't park a Block for longer than its own budget window.
+ */
+export function resendDueOf(e: { mailboxAck: boolean; lastDepositAt: number; holdUntil?: number; breakKind: boolean; refusals?: number }): number {
+  if (!e.mailboxAck) {
+    const n = Math.min(Math.max(e.refusals ?? 0, 1), 16);
+    const due = e.lastDepositAt + Math.min(RETRY_MS * 2 ** (n - 1), BACKOFF_CAP_MS);
+    return e.holdUntil === undefined ? due : Math.max(due, Math.min(e.holdUntil, e.lastDepositAt + BUDGET_WINDOW_MS));
+  }
+  let due = Math.min(e.holdUntil ?? Infinity, e.lastDepositAt + DEFAULT_HOLD_MS);
+  if (e.breakKind) due = Math.min(due, e.lastDepositAt + BREAK_ACK_TIMEOUT_MS);
+  return due;
+}
 
 /** The store key of a carrier row: the contact's fingerprint and the pair key's id. */
 export function carrierRowId(peer: string, keyId: string): string {
@@ -398,11 +496,18 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   const doubt = new Set<string>();
   /** Contacts this carrier has touched since it started (send, receive, announce, repair): the tick visits their current rows even when no stored row opens. */
   const known = new Set<string>();
+  /** Contacts whose key sets changed since the last tick (keysChanged): their rows are visited on the next one. */
+  const keyChanged = new Set<string>();
+  /** The full pass: on the first tick, once a MONOTONIC day, and whenever the wall clock is seen to go back. */
+  const mono = deps.mono ?? (() => performance.now());
+  let lastFullAt: number | null = null;
+  let lastNow = -Infinity;
+  /** Whether the index's held notice was given (once per episode, like the guard's). */
+  let indexHeld = false;
   let guardChain: Promise<unknown> = Promise.resolve();
 
-  /** Whether a held episode's notice was given already (the guard's, and the freeze's): once per episode, re-armed when it ends. */
+  /** Whether a held episode's notice was given already: once per episode, re-armed when it ends. */
   let guardHeld = false;
-  let frozenHeld = false;
   async function heldNotice(why: ResetHeld) {
     for (const h of heldHandlers) {
       try {
@@ -412,13 +517,6 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       }
     }
   }
-  /** A pass hit a frozen store: one notice per episode. */
-  async function frozen() {
-    if (frozenHeld) return;
-    frozenHeld = true;
-    await heldNotice('frozen');
-  }
-
   /** Every row read goes through here: a row that can't be opened is put in doubt (and still throws). */
   async function getRow(id: string): Promise<PeerState | undefined> {
     try {
@@ -450,7 +548,10 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       if (doubt.size !== 1) return held('many'); // another path found one while the canary was read
       const [row] = doubt;
       try {
-        const recent = (await deps.repairs.resetsAt(row)).filter((t) => now - t < DAY_MS);
+        const log = await deps.repairs.resetsAt(row);
+        // A backward clock: a future-dated reset would count for as long as the jump. Pulled to now it still counts, and frees after a real day.
+        if (log.some((t) => t > now)) await deps.repairs.rebaseResets(row, now);
+        const recent = log.map((t) => Math.min(t, now)).filter((t) => now - t < DAY_MS);
         if (recent.length >= RESETS_PER_DAY) return held('cap');
         await deps.repairs.noteReset(row, now); // counted before the reset: a crash between the two over-counts, never under
       } catch {
@@ -475,11 +576,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   /** One pass of a single-path call: an unreadable row is decided on, and after a reset the call runs once more on the fresh row. */
   async function pass<T>(now: number, body: () => Promise<T>): Promise<T> {
     try {
-      const r = await body();
-      frozenHeld = false; // it got through: a freeze episode, if any, is over
-      return r;
+      return await body();
     } catch (e) {
-      if (e instanceof CarrierFrozenError) await frozen();
       if (!(e instanceof CarrierRowUnreadableError) || (await decide(now)) !== 'reset') throw e;
       return body();
     }
@@ -523,11 +621,22 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const stranded = await deps.store.getRelink(r.peer);
     if (stranded !== null && stranded !== r.passId) await deps.store.setRelink(r.peer, null); // the contact holds another key: linked again
     st.proved = true;
-    await deps.store.putRow(r.id, st);
+    await save(r.id, st);
     await deps.onSetProved?.(r.peer, r.passId);
   }
 
   const load = async (r: Row) => (await getRow(r.id)) ?? freshState();
+  /** Every row write: the row and its due time together (the store writes both in one step when it keeps an index). */
+  const save = (id: string, st: PeerState, role?: Row['role']) => deps.store.putRow(id, st, dueOf(st, role));
+  /** Many row writes as one grouped step when the store can (a batch to every contact writes each index shard once, not once per row). */
+  async function saveMany(rows: Map<string, PeerState>): Promise<void> {
+    if (rows.size === 0) return;
+    if (!deps.store.putRows) {
+      for (const [id, st] of rows) await save(id, st);
+      return;
+    }
+    await deps.store.putRows([...rows].map(([row, state]) => ({ row, state, dueAt: dueOf(state) })));
+  }
   const peerRows = async (peer: string) =>
     deps.store.rowsOf ? deps.store.rowsOf(peer) : (await deps.store.rows()).filter((id) => peerOfRow(id) === peer);
 
@@ -546,7 +655,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       if (!old || old.ended || old.out.length === 0) continue;
       for (const e of old.out) if (!e.marker && !e.phoneAcked) adopted.push(e);
       old.out = [];
-      await deps.store.putRow(id, old);
+      await save(id, old);
     }
     if (adopted.length === 0) return;
     let pushed = 0;
@@ -563,7 +672,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     if (hadEpoch) {
       for (const e of pushed > 0 ? st.out.slice(-pushed) : []) cells.push({ row: r.id, peer: r.peer, sealed: await sealEntry(r, st, cells, e, now), seq: e.seq });
     }
-    await deps.store.putRow(r.id, st);
+    await save(r.id, st);
   }
 
   /**
@@ -650,9 +759,11 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   async function sendAll(outs: CarrierOutgoing[], now: number): Promise<{ peer: string; seq: bigint }[]> {
     const cells: Cell[] = [];
     const result: { peer: string; seq: bigint }[] = [];
+    // Rows recorded in ONE grouped write before the deposit (still before anything leaves); a contact named twice reads its pending state.
+    const pending = new Map<string, PeerState>();
     for (const o of outs) {
       const r = await currentRow(o.peer);
-      const st = await load(r);
+      const st = pending.get(r.id) ?? (await load(r));
       if (st.ended) throw new Error('contact ended');
       await adoptPending(r, st, cells, now);
       await ensureEpoch(r, st, cells, now); // before numbering: a fresh epoch moves the numbering
@@ -670,10 +781,11 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         mailboxAck: false,
         phoneAcked: false,
       });
-      await deps.store.putRow(r.id, st);
+      pending.set(r.id, st);
       cells.push({ row: r.id, peer: o.peer, sealed: blob, seq: seq.toString() });
       result.push({ peer: o.peer, seq });
     }
+    await saveMany(pending);
     await deposit(cells, now);
     return result;
   }
@@ -681,19 +793,116 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   /** A cell with a seq is a tracked update; one without is an ack (never tracked). */
   type Cell = { row: string; peer: string; sealed: Uint8Array; seq?: string };
 
+  // The relay's own word on this owner's remaining budget (from the last ack that carried one): it wins over the local count, which
+  // only sees this device. Bound: a relay that reports 0 remaining holds back bulk cells, never update-class ones, which is no more
+  // than it could do by refusing.
+  let relayRemaining: { at: number; bytes: number } | null = null;
+  const budget = deps.hourlyBudgetBytes ?? HOURLY_BUDGET_BYTES;
+  // The send record could not be written last time: until a write lands, this hour counts as FULL for bulk (fail closed).
+  let sentWriteFailed = false;
+  // Update-class bytes sent while the record was in doubt (never written then): added to the record when it heals, so it is not left low.
+  let unrecorded: SentEntry[] = [];
+
+  /**
+   * One upload. Update-class cells (acks, markers, a Block) always go; a bulk cell waits once it would pass (1 - HEADROOM_FRACTION)
+   * of the hour's budget, so a person mid-sync can still Block someone at once. A bulk cell that waits is due again when the local
+   * hour frees (never past BUDGET_WINDOW_MS). The send record is written BEFORE the upload: a failed upload over-counts, which only
+   * makes bulk wait longer.
+   */
   async function deposit(cells: Cell[], now: number): Promise<void> {
     if (cells.length === 0) return;
-    const replies = await deps.transport.depositBatch(cells.map(({ peer, sealed }) => ({ peer, sealed })));
-    for (let i = 0; i < cells.length; i++) {
-      if (cells[i].seq === undefined) continue;
-      const st = await getRow(cells[i].row);
-      const e = st?.out.find((x) => x.seq === cells[i].seq);
-      if (!st || !e) continue;
-      e.lastDepositAt = now;
-      e.mailboxAck = !!replies[i]?.mailboxAck;
-      e.holdUntil = replies[i]?.holdUntil;
-      await deps.store.putRow(cells[i].row, st);
+    // An unreadable send record, or one we failed to write, never reads as "nothing sent": bulk waits (the safe direction), updates go.
+    let sent: SentEntry[] = [];
+    let full = false;
+    if (deps.store.getSent) {
+      try {
+        sent = (await deps.store.getSent()).filter((e) => now - e.at < BUDGET_WINDOW_MS);
+      } catch {
+        full = true;
+      }
     }
+    if ((sentWriteFailed || unrecorded.length > 0) && !full && deps.store.putSent) {
+      // heal the record first, whatever is waiting (a held bulk cell must not keep it from healing), with what went while it was in doubt
+      const healed = [...sent, ...unrecorded.filter((e) => now - e.at < BUDGET_WINDOW_MS)];
+      try {
+        await deps.store.putSent(healed);
+        sent = healed;
+        sentWriteFailed = false;
+        unrecorded = [];
+      } catch {
+        sentWriteFailed = true;
+        full = true;
+      }
+    } else if (sentWriteFailed) full = true;
+    const fresh = relayRemaining !== null && now - relayRemaining.at < BUDGET_WINDOW_MS ? relayRemaining : null;
+    let left = full
+      ? -Infinity
+      : fresh
+        ? fresh.bytes - sent.filter((e) => e.at > fresh.at).reduce((n, e) => n + e.bytes, 0) // the relay's figure already counts the batch it answered
+        : budget - sent.reduce((n, e) => n + e.bytes, 0);
+    const floor = budget * HEADROOM_FRACTION;
+    const go: Cell[] = [];
+    const wait: Cell[] = [];
+    for (const c of cells) {
+      const b = storedBytes(c.sealed.length);
+      if (c.sealed.length <= UPDATE_SEALED_MAX || left - b >= floor) {
+        go.push(c);
+        left -= b;
+      } else wait.push(c);
+    }
+    let replies: Awaited<ReturnType<CarrierTransport['depositBatch']>> = [];
+    if (go.length > 0 && deps.store.putSent && !full) {
+      try {
+        await deps.store.putSent([...sent, { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) }]);
+        sentWriteFailed = false;
+      } catch {
+        // not counted: no bulk leaves on an uncounted upload, and the next batches wait until a write lands
+        sentWriteFailed = true;
+        full = true;
+        for (let i = go.length - 1; i >= 0; i--) if (go[i].sealed.length > UPDATE_SEALED_MAX) wait.unshift(...go.splice(i, 1));
+      }
+    }
+    if (go.length > 0 && full && deps.store.putSent) {
+      unrecorded = unrecorded.filter((e) => now - e.at < BUDGET_WINDOW_MS); // bounded by the hour while the record stays broken
+      unrecorded.push({ at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) });
+    }
+    if (go.length > 0) {
+      replies = await deps.transport.depositBatch(go.map(({ peer, sealed }) => ({ peer, sealed })));
+      const rem = replies.map((r) => r?.remaining).filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0);
+      if (rem.length > 0) relayRemaining = { at: now, bytes: Math.min(...rem) };
+    }
+    const oldest = sent.length > 0 ? Math.min(...sent.map((e) => e.at)) : now;
+    const freesAt = full ? now + RETRY_MS : Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS); // a record in doubt is retried soon
+    const touched = new Map<string, PeerState>();
+    const acked = new Set<string>();
+    const track = async (c: Cell, apply: (e: OutEntry) => void) => {
+      if (c.seq === undefined) return;
+      const st = touched.get(c.row) ?? (await getRow(c.row));
+      const e = st?.out.find((x) => x.seq === c.seq);
+      if (!st || !e) return;
+      e.lastDepositAt = now;
+      apply(e);
+      touched.set(c.row, st);
+    };
+    for (let i = 0; i < go.length; i++) {
+      await track(go[i], (e) => {
+        e.mailboxAck = !!replies[i]?.mailboxAck;
+        e.holdUntil = replies[i]?.holdUntil;
+        if (e.mailboxAck) {
+          acked.add(go[i].row);
+          delete e.refusals;
+        } else e.refusals = (e.refusals ?? 0) + 1;
+      });
+    }
+    for (const c of wait) {
+      await track(c, (e) => {
+        e.mailboxAck = false;
+        e.holdUntil = freesAt; // waited for our own headroom: not a refusal, so the backoff doesn't grow
+      });
+    }
+    // The mailbox answered for these rows: every entry's backoff starts over.
+    for (const row of acked) for (const e of touched.get(row)?.out ?? []) delete e.refusals;
+    await saveMany(touched);
   }
 
   function missingOf(st: PeerState): bigint[] {
@@ -728,7 +937,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const epoch = bytesToHex(p.subarray(0, RESTORE_EPOCH_LEN));
     if (epoch === st.recvEpoch) {
       st.ackOwedAt = st.ackOwedAt ?? now;
-      await deps.store.putRow(r.id, st);
+      await save(r.id, st);
       return 'duplicate';
     }
     if (st.seenEpochs.includes(epoch)) return 'refused';
@@ -748,7 +957,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       st.held = [];
     }
     st.ackOwedAt = st.ackOwedAt ?? now;
-    await deps.store.putRow(r.id, st);
+    await save(r.id, st);
     return 'marker';
   }
 
@@ -784,7 +993,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         if (BigInt(e.seq) <= ack.cumulative) e.phoneAcked = true;
         else if (markerAcked || missing.has(e.seq)) resend.push({ row: r.id, peer, sealed: await sealEntry(r, st, resend, e, now), seq: e.seq });
       }
-      await deps.store.putRow(r.id, st);
+      for (const e of st.out) delete e.refusals; // the contact's phone answered: every backoff on this row starts over
+      await save(r.id, st);
       await deps.store.setLastPhoneAckAt(now);
       await deposit(resend, now);
       return 'ack';
@@ -794,7 +1004,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const highest = BigInt(st.recvHighest);
     if (inner.seq <= highest || st.held.some((h) => h.seq === inner.seq.toString())) {
       st.ackOwedAt = st.ackOwedAt ?? now;
-      await deps.store.putRow(r.id, st);
+      await save(r.id, st);
       return 'duplicate';
     }
     if (inner.seq > highest + SEQ_WINDOW) return 'refused';
@@ -811,7 +1021,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       }
       st.recvHighest = next.toString();
       st.ackOwedAt = st.ackOwedAt ?? now;
-      await deps.store.putRow(r.id, st);
+      await save(r.id, st);
       return 'delivered';
     }
 
@@ -819,7 +1029,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     if (st.held.length >= MAX_HELD_PER_PEER || heldBytes + inner.body.length > MAX_HELD_BYTES) return 'refused';
     st.held.push({ seq: inner.seq.toString(), g: inner.g, feature: inner.feature, body: bytesToHex(inner.body) });
     st.ackOwedAt = st.ackOwedAt ?? now;
-    await deps.store.putRow(r.id, st);
+    await save(r.id, st);
     return 'held';
   }
 
@@ -837,7 +1047,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     if (st.ended) return false;
     const cells: Cell[] = [];
     await rotate(r, st, cells, 'fresh', now);
-    await deps.store.putRow(r.id, st);
+    await save(r.id, st);
     await deposit(cells, now);
     return true;
   }
@@ -875,14 +1085,19 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       // This phone no longer holds the row's key (an owner restore, or a set that ended): its state can't be used.
       await deps.store.deleteRow(id);
       await deps.device.deleteEpoch(id);
+      await deps.store.dueIndex?.clear(id);
       return;
     }
     const existed = (await getRow(id)) !== undefined;
     const st = await load(r);
     if (st.ended) return;
+    // The wall clock went back (seen by this instance or not: the app may have been closed): a time this row holds from the old
+    // clock (later than now) is pulled back to now, so no resend or owed ack waits out the jump. Checked on every visit, from the
+    // row alone. Only ever earlier: a rebase can make something due sooner, never later.
+    if (rebaseTimes(st, now)) await save(id, st, r.role);
     if (st.relinkOwed) {
       st.relinkOwed = false;
-      await deps.store.putRow(id, st);
+      await save(id, st);
       await notify(relinkHandlers, peer);
     }
     if (st.ackOwedAt !== null && now >= st.ackOwedAt + delay && r.role !== 'waiting') {
@@ -891,7 +1106,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       const ack = encodeInner({ type: 'ack', g, seq: ZERO, feature: CARRIER_FEATURE, body });
       cells.push({ row: id, peer, sealed: await sealUpdate(r, st, cells, ack, now) });
       st.ackOwedAt = null;
-      await deps.store.putRow(id, st);
+      await save(id, st);
     }
     if (r.role === 'current') {
       // Only the current key sends: a leaving set's row acks what arrives on it, a waiting set's sends nothing.
@@ -910,17 +1125,12 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       if (st.out.some((e) => !e.phoneAcked)) await ensureEpoch(r, st, cells, now);
       for (const e of st.out) {
         if (e.phoneAcked) continue;
-        let due: number;
-        if (!e.mailboxAck) due = e.lastDepositAt + RETRY_MS;
-        else {
-          due = Math.min(e.holdUntil ?? Infinity, e.lastDepositAt + DEFAULT_HOLD_MS);
-          if (e.breakKind) due = Math.min(due, e.lastDepositAt + BREAK_ACK_TIMEOUT_MS);
-        }
-        if (now >= due) cells.push({ row: id, peer, sealed: await sealEntry(r, st, cells, e, now), seq: e.seq });
+        if (now >= resendDueOf(e)) cells.push({ row: id, peer, sealed: await sealEntry(r, st, cells, e, now), seq: e.seq });
       }
     }
     // a resend may have rotated the epoch: keep its marker and numbering (a current row that had nothing to do stays unstored)
-    if (existed || st.out.length > 0) await deps.store.putRow(id, st);
+    if (existed || st.out.length > 0) await save(id, st, r.role);
+    else await deps.store.dueIndex?.clear(id); // nothing stored for it: an entry left for it (a key change, a reset) is spent
   }
 
   async function hopOnce(peer: string, seq: bigint): Promise<Hop> {
@@ -942,7 +1152,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       st.out = [];
       st.held = [];
       st.ackOwedAt = null;
-      await deps.store.putRow(id, st);
+      await save(id, st);
     }
     await deps.store.setRelink(peer, null); // an ended contact leaves no relink flag behind (a later re-add starts clean)
   }
@@ -967,6 +1177,35 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     } catch {
       return 'reconnecting';
     }
+  }
+
+  /**
+   * A full pass found due-index shards that can't be read. The index is derived data, so ONE such shard is rebuilt from the rows,
+   * gated like a reset: only if the canary opens and it is the only shard in doubt. Otherwise nothing is rebuilt and the carrier
+   * holds, with one notice per episode; the rows in those shards are left as they are (their writes refuse until it heals).
+   */
+  async function rebuildIndex(index: CarrierDueIndex, unreadable: number[], stored: string[]) {
+    let ok = unreadable.length === 1 && !!deps.repairs && (await deps.repairs.canaryOpens().catch(() => false));
+    if (ok) {
+      const entries: { row: string; dueAt: number }[] = [];
+      try {
+        for (const id of stored) {
+          if ((await index.shardOf(id)) !== unreadable[0]) continue;
+          const st = await getRow(id);
+          if (st) entries.push({ row: id, dueAt: dueOf(st) });
+        }
+        ok = (await index.rebuild(unreadable[0], entries)) === 'rebuilt';
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      indexHeld = false;
+      return;
+    }
+    if (indexHeld) return;
+    indexHeld = true;
+    await heldNotice('index');
   }
 
   return {
@@ -1037,36 +1276,76 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     async tick(now) {
       const delay = deps.ackDelayMs ?? 0;
       const cells: Cell[] = [];
-      // Every stored row, plus each of those contacts' current row even before it is stored: a new current set with
-      // nothing sent yet still has to take over what its older set left unacked.
-      const stored = await deps.store.rows();
-      const visit = new Set(stored);
-      for (const peer of new Set([...stored.map(peerOfRow), ...known])) {
-        try {
-          const c = (await heldRows(peer)).find((x) => x.role === 'current');
-          if (c) visit.add(c.id);
-        } catch {
-          // the keys can't be read right now: that contact's rows are left alone below
+      const index = deps.store.dueIndex;
+      const backward = now < lastNow;
+      lastNow = Math.max(lastNow, now);
+      let visit: Set<string>;
+      let full = !index || lastFullAt === null || backward || mono() - lastFullAt >= DAY_MS;
+      let unreadable: number[] = [];
+      if (!full) {
+        const d = await index!.due(now);
+        unreadable = d.unreadable;
+        if (unreadable.length > 0) full = true;
+        visit = new Set(d.rows);
+      }
+      if (full) {
+        // The send record holds deposit times: one later than now (the clock moved back) is pulled to now, so it still counts and
+        // frees a real hour later. Bulk waits a little longer; update-class cells never wait on it.
+        if (deps.store.getSent && deps.store.putSent) {
+          const sent = await deps.store.getSent().catch(() => null);
+          if (sent && sent.some((e) => e.at > now)) await deps.store.putSent(sent.map((e) => ({ at: Math.min(e.at, now), bytes: e.bytes }))).catch(() => undefined);
         }
+        // Every stored row, plus each of those contacts' current row even before it is stored: a new current set with
+        // nothing sent yet still has to take over what its older set left unacked.
+        const stored = await deps.store.rows();
+        visit = new Set(stored);
+        for (const peer of new Set([...stored.map(peerOfRow), ...known])) {
+          try {
+            const c = (await heldRows(peer)).find((x) => x.role === 'current');
+            if (c) visit.add(c.id);
+          } catch {
+            // the keys can't be read right now: that contact's rows are left alone below
+          }
+        }
+        if (index && unreadable.length === 0) unreadable = (await index.due(now)).unreadable;
+        if (index && unreadable.length > 0) await rebuildIndex(index, unreadable, stored);
+        else indexHeld = false; // every shard reads: an index episode, if any, is over
+        lastFullAt = mono();
+      }
+      for (const peer of keyChanged) {
+        try {
+          for (const r of await heldRows(peer)) visit!.add(r.id);
+        } catch {
+          // the keys can't be read right now: tried again on the next tick
+          continue;
+        }
+        keyChanged.delete(peer);
       }
       let firstError: unknown = null;
-      let sawFrozen = false;
-      for (const id of visit) {
+      for (const id of visit!) {
         // One row at a time: an unreadable row is put in doubt and the others still run; its cells go out only if it finished.
         const rowCells: Cell[] = [];
         try {
           await tickRow(id, rowCells, now, delay);
           cells.push(...rowCells);
         } catch (e) {
-          if (e instanceof CarrierFrozenError) sawFrozen = true;
-          else if (!(e instanceof CarrierRowUnreadableError)) firstError ??= e;
+          if (!(e instanceof CarrierRowUnreadableError) && !(e instanceof CarrierDueIndexUnreadableError)) firstError ??= e;
         }
       }
       await deposit(cells, now);
       await decide(now);
-      if (sawFrozen) await frozen();
-      else if (cells.length > 0) frozenHeld = false; // something was written and sent: the freeze episode is over
       if (firstError !== null) throw firstError;
+    },
+
+    async keysChanged(peer) {
+      keyChanged.add(peer);
+      const index = deps.store.dueIndex;
+      if (!index) return;
+      try {
+        await index.touch((await heldRows(peer)).map((r) => r.id));
+      } catch {
+        // the keys or a shard can't be read now: the in-memory mark above still visits it on this run's next tick
+      }
     },
 
     hop(peer, seq) {
@@ -1109,6 +1388,7 @@ export function memoryCarrierStore(): CarrierStore {
   const rows = new Map<string, PeerState>();
   const relink = new Map<string, string>();
   let lastAck: number | null = null;
+  let sent: SentEntry[] = [];
   const clone = (s: PeerState): PeerState => JSON.parse(JSON.stringify(s));
   return {
     async getRow(r) {
@@ -1136,6 +1416,12 @@ export function memoryCarrierStore(): CarrierStore {
     async setRelink(peer, passId) {
       if (passId === null) relink.delete(peer);
       else relink.set(peer, passId);
+    },
+    async getSent() {
+      return sent.map((e) => ({ ...e }));
+    },
+    async putSent(s) {
+      sent = s.map((e) => ({ ...e }));
     },
   };
 }
