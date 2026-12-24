@@ -15,7 +15,7 @@
  * update (read-modify-write); that needs one writer per agent dir.
  */
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
+  chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync,
   readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -38,7 +38,25 @@ function unlinkQuiet(path: string): void {
   try { unlinkSync(path); } catch { /* absent */ }
 }
 
-const ATOMIC_TMP_NAME = /^(.+)\.tmp\.([1-9]\d{0,15})$/;
+// The reaper is deliberately name-based, never a directory-wide "*.tmp.*" sweep: these are the live
+// writeFileAtomic targets in a headless agent dir, plus send-attempts.jsonl as a legacy writer whose
+// orphans are still present in fleet agent dirs. For a target F both F.tmp.<pid> and F.bak.tmp.<pid>
+// are recognized; nothing else is.
+export const ATOMIC_TMP_REAPER_CURRENT_FILES = Object.freeze([
+  'store.json',
+  'ratchet-sessions.json',
+  'issued-codes.json',
+  'gate.json',
+  'decrypt-attempts.json',
+  'dead-letters.json',
+] as const);
+export const ATOMIC_TMP_REAPER_LEGACY_FILES = Object.freeze(['send-attempts.jsonl'] as const);
+export const ATOMIC_TMP_REAPER_FILES = Object.freeze([
+  ...ATOMIC_TMP_REAPER_CURRENT_FILES,
+  ...ATOMIC_TMP_REAPER_LEGACY_FILES,
+] as const);
+const ATOMIC_TMP_REAPER_FILE_SET: ReadonlySet<string> = new Set(ATOMIC_TMP_REAPER_FILES);
+const ATOMIC_TMP_NAME = /^(.+?)(\.bak)?\.tmp\.([1-9]\d{0,15})$/;
 
 function pidIsRunning(pid: number): boolean {
   try {
@@ -72,10 +90,11 @@ export function sweepAtomicTmpOrphans(
     throw e;
   }
   const removed: string[] = [];
+  let totalBytes = 0;
   for (const name of names) {
     const match = ATOMIC_TMP_NAME.exec(name);
-    if (!match) continue;
-    const pid = Number(match[2]);
+    if (!match || !ATOMIC_TMP_REAPER_FILE_SET.has(match[1])) continue;
+    const pid = Number(match[3]);
     if (!Number.isSafeInteger(pid) || isRunning(pid)) continue;
     const path = join(dir, name);
     let st;
@@ -89,11 +108,14 @@ export function sweepAtomicTmpOrphans(
     try {
       unlinkSync(path);
       removed.push(name);
+      totalBytes += st.size;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
   }
-  if (removed.length > 0) log(JSON.stringify({ atomic_tmp_reaper: { dir, removed } }));
+  if (removed.length > 0) {
+    log(JSON.stringify({ atomic_tmp_reaper: { dir, count: removed.length, total_bytes: totalBytes, removed } }));
+  }
   return removed;
 }
 
@@ -123,10 +145,24 @@ export function writeFileAtomic(
     if ((opts.backup ?? true) && existsSync(path) && isValidJson(path)) {
       const bakTmp = `${path}.bak.tmp.${process.pid}`;
       unlinkQuiet(bakTmp);
-      if (opts.backupTransform) {
-        writeFileSync(bakTmp, opts.backupTransform(readFileSync(path, 'utf8')), { mode: 0o600 });
-      } else {
-        copyFileSync(path, bakTmp);
+      const bakFd = openSync(bakTmp, 'wx', 0o600);
+      try {
+        if (opts.backupTransform) {
+          writeFileSync(bakFd, opts.backupTransform(readFileSync(path, 'utf8')));
+        } else {
+          const srcFd = openSync(path, 'r');
+          try {
+            const chunk = Buffer.allocUnsafe(1024 * 1024);
+            let n = 0;
+            while ((n = readSync(srcFd, chunk, 0, chunk.length, null)) > 0) {
+              writeFileSync(bakFd, chunk.subarray(0, n));
+            }
+          } finally {
+            closeSync(srcFd);
+          }
+        }
+      } finally {
+        closeSync(bakFd);
       }
       chmodSync(bakTmp, 0o600);                           // neither call's mode is guaranteed under every umask/fs
       renameSync(bakTmp, `${path}.bak`);

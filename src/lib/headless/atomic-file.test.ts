@@ -1,10 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readJsonStrict, sweepAtomicTmpOrphans, writeFileAtomic, RATCHET_HINT } from './atomic-file';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  ATOMIC_TMP_REAPER_CURRENT_FILES,
+  ATOMIC_TMP_REAPER_FILES,
+  ATOMIC_TMP_REAPER_LEGACY_FILES,
+  readJsonStrict,
+  sweepAtomicTmpOrphans,
+  writeFileAtomic,
+  RATCHET_HINT,
+} from './atomic-file';
 import { HeadlessStore } from './headless-store';
 
 const dir = () => mkdtempSync(join(tmpdir(), 'atomic-file-'));
@@ -35,6 +44,14 @@ test('writeFileAtomic: an invalid current file never overwrites the last good .b
   writeFileSync(p, TORN);                               // something else tore it
   writeFileAtomic(p, '{"v":3}');
   assert.equal(readFileSync(`${p}.bak`, 'utf8'), '{"v":1}');
+});
+
+test('writeFileAtomic: a multi-chunk backup copy is byte-identical', () => {
+  const d = dir(); const p = join(d, 'store.json');
+  const first = JSON.stringify({ v: 'x'.repeat(3 * 1024 * 1024 + 17) });
+  writeFileAtomic(p, first);
+  writeFileAtomic(p, '{"v":2}');
+  assert.equal(readFileSync(`${p}.bak`, 'utf8'), first);
 });
 
 test('readJsonStrict: missing → empty, valid → parsed, torn → throws and leaves the file alone', () => {
@@ -83,7 +100,7 @@ test('writeFileAtomic: a stale tmp from a crashed run (even a symlink) is replac
   assert.equal(readFileSync(p, 'utf8'), '{"ok":true}');
 });
 
-test('sweepAtomicTmpOrphans: only dead-pid pre-start exact tmp names are removed and logged', () => {
+test('sweepAtomicTmpOrphans: only allow-listed dead-pid pre-start exact tmp names are removed and logged', () => {
   const d = dir();
   const startedAt = 1_700_000_000_000;
   const old = new Date(startedAt - 1_000);
@@ -95,12 +112,18 @@ test('sweepAtomicTmpOrphans: only dead-pid pre-start exact tmp names are removed
   const deadOld = [
     'store.json.tmp.100',
     'store.json.bak.tmp.100',
+    'ratchet-sessions.json.tmp.100',
+    'issued-codes.json.tmp.100',
+    'gate.json.tmp.100',
     'decrypt-attempts.json.tmp.100',
+    'dead-letters.json.tmp.100',
     'send-attempts.jsonl.tmp.100',
+    'send-attempts.jsonl.bak.tmp.100',
   ];
   const survivors = [
     'ratchet-sessions.json.tmp.200',
     'gate.json.tmp.300',
+    'other-state.json.tmp.100',
     'store.json.tmp.abc',
     'store.json.tmp.0100',
     'store.json.tmp.100.extra',
@@ -121,6 +144,8 @@ test('sweepAtomicTmpOrphans: only dead-pid pre-start exact tmp names are removed
   assert.equal(logs.length, 1);
   const logged = JSON.parse(logs[0]);
   assert.equal(logged.atomic_tmp_reaper.dir, d);
+  assert.equal(logged.atomic_tmp_reaper.count, deadOld.length);
+  assert.equal(logged.atomic_tmp_reaper.total_bytes, deadOld.length);
   assert.deepEqual(logged.atomic_tmp_reaper.removed.sort(), [...deadOld].sort());
 });
 
@@ -148,4 +173,100 @@ test('HeadlessStore open sweeps a dead writer tmp orphan before reading', () => 
   utimesSync(tmp, new Date(0), new Date(0));
   new HeadlessStore({ path: p });
   assert.equal(existsSync(tmp), false);
+});
+
+test('the reaper allow-list matches every production writeFileAtomic call site', () => {
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const files: string[] = [];
+  const walk = (rel: string): void => {
+    for (const ent of readdirSync(join(root, rel), { withFileTypes: true })) {
+      const childRel = `${rel}/${ent.name}`;
+      if (ent.isDirectory()) walk(childRel);
+      else if (/\.tsx?$/.test(ent.name)) files.push(childRel);
+    }
+  };
+  walk('scripts');
+  walk('src');
+  const callers: [string, number][] = [];
+  for (const rel of files) {
+    if (rel.endsWith('.test.ts') || rel.endsWith('.test.tsx') || rel.endsWith('writer-lock.helper.ts')) continue;
+    if (rel === 'src/lib/headless/atomic-file.ts') continue;
+    const count = (readFileSync(join(root, rel), 'utf8').match(/\bwriteFileAtomic\s*\(/g) ?? []).length;
+    if (count > 0) callers.push([rel, count]);
+  }
+  assert.deepEqual(callers.sort(), [
+    ['scripts/devin-comm.ts', 5],
+    ['src/lib/headless/headless-dead-letter.ts', 1],
+    ['src/lib/headless/headless-store.ts', 1],
+  ]);
+
+  const comm = readFileSync(join(root, 'scripts/devin-comm.ts'), 'utf8');
+  assert.match(comm, /const STORE = `\$\{DIR\}\/store\.json`/);
+  assert.match(comm, /new HeadlessStore\(\{ path: STORE,/);
+  assert.match(comm, /const CODES = `\$\{DIR\}\/issued-codes\.json`/);
+  assert.match(comm, /\bwriteFileAtomic\(CODES,/);
+  assert.match(comm, /const GATE = `\$\{DIR\}\/gate\.json`/);
+  assert.match(comm, /\bwriteFileAtomic\(GATE,/);
+  assert.match(comm, /const RATCHETS = `\$\{DIR\}\/ratchet-sessions\.json`/);
+  assert.match(comm, /\bwriteFileAtomic\(RATCHETS,/);
+  assert.match(comm, /const attemptsPath = `\$\{DIR\}\/decrypt-attempts\.json`/);
+  assert.equal((comm.match(/\bwriteFileAtomic\(attemptsPath,/g) ?? []).length, 2);
+  assert.match(readFileSync(join(root, 'src/lib/headless/headless-store.ts'), 'utf8'), /\bwriteFileAtomic\(\s*this\.path,/);
+  assert.match(readFileSync(join(root, 'src/lib/headless/headless-dead-letter.ts'), 'utf8'), /\bwriteFileAtomic\(path,/);
+  assert.match(readFileSync(join(root, 'src/lib/headless/headless-dead-letter.ts'), 'utf8'), /DEAD_LETTER_FILE = 'dead-letters\.json'/);
+
+  assert.deepEqual([...ATOMIC_TMP_REAPER_CURRENT_FILES].sort(), [
+    'dead-letters.json',
+    'decrypt-attempts.json',
+    'gate.json',
+    'issued-codes.json',
+    'ratchet-sessions.json',
+    'store.json',
+  ]);
+  assert.deepEqual([...ATOMIC_TMP_REAPER_LEGACY_FILES], ['send-attempts.jsonl']);
+  assert.deepEqual([...ATOMIC_TMP_REAPER_FILES], [
+    ...ATOMIC_TMP_REAPER_CURRENT_FILES,
+    ...ATOMIC_TMP_REAPER_LEGACY_FILES,
+  ]);
+});
+
+test('writeFileAtomic: the tmp file is 0600 from its first byte', async () => {
+  const d = dir();
+  const p = join(d, 'store.json');
+  const root = fileURLToPath(new URL('../../../', import.meta.url));
+  const moduleUrl = pathToFileURL(join(root, 'src/lib/headless/atomic-file.ts')).href;
+  const payloadBytes = 128 * 1024 * 1024;
+  const source =
+    `const imported = await import(${JSON.stringify(moduleUrl)});` +
+    `const atomic = imported.default ?? imported;` +
+    `atomic.writeFileAtomic(${JSON.stringify(p)}, 'x'.repeat(${payloadBytes}), { backup: false });`;
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  let seen: { mode: number; size: number } | null = null;
+  const deadline = Date.now() + 15_000;
+  while (!seen && child.exitCode === null && Date.now() < deadline) {
+    const tmpName = readdirSync(d).find((name) => /^store\.json\.tmp\.[1-9]\d*$/.test(name));
+    if (tmpName) {
+      const st = statSync(join(d, tmpName));
+      seen = { mode: st.mode & 0o777, size: st.size };
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  const exit = await new Promise((resolve) => {
+    if (child.exitCode !== null) resolve(child.exitCode);
+    else child.once('exit', resolve);
+  });
+  assert.equal(exit, 0, stderr);
+  assert.ok(seen, `never observed the tmp file during a ${payloadBytes}-byte write`);
+  assert.equal(seen.mode, 0o600);
+
+  const src = readFileSync(join(root, 'src/lib/headless/atomic-file.ts'), 'utf8');
+  const openAt = src.indexOf("openSync(tmp, 'wx', mode)");
+  const writeAt = src.indexOf('writeFileSync(fd, data)');
+  assert.ok(openAt >= 0 && writeAt > openAt, 'tmp is opened with the target mode before any byte is written');
+  const bakOpenAt = src.indexOf("openSync(bakTmp, 'wx', 0o600)");
+  const bakWriteAt = src.indexOf('writeFileSync(bakFd,');
+  assert.ok(bakOpenAt >= 0 && bakWriteAt > bakOpenAt, 'backup tmp is opened 0600 before any byte is written');
 });
