@@ -61,8 +61,19 @@ function world(holdMs = 30 * DAY) {
   const stores = new Map<string, ReturnType<typeof memoryCarrierStore>>();
   const devices = new Map<string, ReturnType<typeof memoryDeviceStore>>();
   const delivered = new Map<string, { peer: string; seq: bigint; body: string }[]>();
-  /** Per phone and contact ('me>peer'): the key sets that phone holds; unset = the shared PAIR key only; null = none. */
-  const keySets = new Map<string, { current: { key: Uint8Array; passId: string } | null; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null } | null>();
+  /**
+   * Per phone and contact ('me>peer'): the key sets that phone holds; unset = the shared PAIR key only; null = none. Setting one tells
+   * that phone's carrier (keysChanged), as the pass exchange will: a carrier with a due index only visits a contact whose keys moved.
+   */
+  type KeySets = { current: { key: Uint8Array; passId: string } | null; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null } | null;
+  const keySets = new (class extends Map<string, KeySets> {
+    set(k: string, v: KeySets) {
+      super.set(k, v);
+      const [x, y] = k.split('>');
+      void phones?.get(x)?.keysChanged(y);
+      return this;
+    }
+  })();
   const proved: { me: string; peer: string; passId: string }[] = [];
   /** Phones whose key reads throw (the vault restore has not finished). */
   const keysLocked = new Set<string>();
