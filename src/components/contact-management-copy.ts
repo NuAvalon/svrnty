@@ -1,3 +1,4 @@
+import { UnreadableContactRows } from '@/lib/identity/client-store';
 // src/components/contact-management-copy.ts
 // What the contact book says when something fails. The rule (copy ledger, code-only): a screen sentence is chosen by a CODE or a SITE, and an error's own text is
 // never shown. The sentences are the copy owner's words (ledger row 228) and are constants:
@@ -79,7 +80,13 @@ export const CONTACT_FAILURE_MESSAGES: Readonly<Record<ContactFailureSite, strin
 });
 
 /** The sentence for a failed action: a typed refusal's own sentence (input, or a store refusal by code), else the site's fixed one (the real error is logged by tag only). */
+/** A contact row on this device does not open. Owner-only lines: never a count, a name, "blocked", "error" or "lost"; they go away by themselves when every row opens. */
+export const UNREADABLE_BOOK_LINE = "Some contacts on this device can't be opened right now.";
+export const UNREADABLE_REFUSAL_LINE = "This can't be done while some contacts can't be opened.";
+export const LINES_HIDDEN_LINE = "Lines are hidden while some contacts can't be opened.";
+
 export function contactFailureMessage(err: unknown, site: ContactFailureSite): string {
+  if (err instanceof UnreadableContactRows) return UNREADABLE_REFUSAL_LINE; // a book screen's write refused while a row does not open: the neutral line, never err.message
   if (err instanceof ContactInputError) return CONTACT_INPUT_MESSAGES[err.code];
   // preparing an invite or a card reads the identity's key. A refused key has its own line (never "check your connection"); one that can't be checked because the
   // session just locked shows the site's own locked sentence.
