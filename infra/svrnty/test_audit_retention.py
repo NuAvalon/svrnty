@@ -1,10 +1,10 @@
-"""The relay keeps its audit log for a fixed window, deletes old lines that named another person, and drops a handshake once it is done.
+"""The relay keeps its audit log for a fixed window, deletes old lines that named another person, and sweeps finished handshake rows left from before the routes were removed.
 Run from infra/svrnty:  python3 -m pytest -q test_audit_retention.py
 
 T1  rows just past the window go, rows just inside stay (both sides of the cutoff, several timestamp spellings).
 T2  every OLD line format that named someone is deleted at any age; the current lines of the same events stay.
 T3  an event outside the list is never touched by the naming rule, whatever its details say.
-T4  a handshake that reaches its final step leaves no row; the answer still reports the final state.
+T4  (removed with the handshake routes: see test_no_handshake_routes.py)
 T5  the sweep deletes completed handshakes already stored and keeps unfinished ones (idle deletion is off).
 T6  the cleanup's own line carries counts only.
 Every test uses a temp data dir (SATELLITE_DATA set before import)."""
@@ -141,42 +141,6 @@ def test_t3_other_events_never_touched_by_the_naming_rule(event, details):
     db.close()
 
 
-@pytest.fixture()
-def client(monkeypatch):
-    monkeypatch.setattr(satellite, "verify_request_signature", lambda *a, **k: True)
-    monkeypatch.setattr(satellite._rate_limiter, "check", lambda ip, path: (True, 999))
-    db = _db(); _reset(db)
-    for f in (FP_A, FP_B):
-        db.execute("INSERT OR IGNORE INTO identities (fingerprint, public_key, registered_at) VALUES (?, ?, ?)",
-                   (f, "00" * 32, satellite.now_iso()))
-    db.commit(); db.close()
-    return TestClient(satellite.app)
-
-
-def _respond(client, hid, who):
-    r = client.post("/handshake/respond", json={"handshake_id": hid, "responder_fingerprint": who,
-                                               "response_message": "", "signature": "1:sig"})
-    assert r.status_code == 200, r.text
-    return r.json()
-
-
-def test_t4_done_handshake_leaves_no_row(client):
-    r = client.post("/handshake/initiate", json={"initiator_fingerprint": FP_A, "target_fingerprint": FP_B,
-                                                "hello_message": "", "signature": "1:sig"})
-    assert r.status_code == 200, r.text
-    hid = r.json()["handshake_id"]
-    assert _respond(client, hid, FP_B)["status"] == "hello_response_sent"
-    assert _respond(client, hid, FP_A)["status"] == "verify_sent"
-    db = _db()
-    assert db.execute("SELECT count(*) FROM handshakes WHERE id = ?", (hid,)).fetchone()[0] == 1  # unfinished: kept
-    db.close()
-    last = _respond(client, hid, FP_B)
-    assert last["status"] == "trust_established" and last["step"] == "TRUST_ESTABLISHED"
-    db = _db()
-    assert db.execute("SELECT count(*) FROM handshakes WHERE id = ?", (hid,)).fetchone()[0] == 0
-    db.close()
-
-
 def test_t5_sweep_drops_done_rows_keeps_unfinished():
     db = _db(); _reset(db)
     old = (NOW - timedelta(days=400)).isoformat()
@@ -275,20 +239,3 @@ def test_t7b_purged_message_bytes_leave_the_file(build_default_off):
     blob = _file_blob()
     db.close()
     assert deleted >= 1 and marker.encode() not in blob
-
-
-def test_t4b_finished_handshake_bytes_leave_the_file(client, build_default_off):
-    """A finished handshake is deleted on the request's own connection; after a checkpoint its payloads are gone."""
-    marker = "zq" + os.urandom(8).hex() + "qz"
-    r = client.post("/handshake/initiate", json={"initiator_fingerprint": FP_A, "target_fingerprint": FP_B,
-                                                "hello_message": _long(marker), "signature": "1:sig"})
-    assert r.status_code == 200, r.text
-    hid = r.json()["handshake_id"]
-    assert marker.encode() in _file_blob()   # control: the payload is in the files while the handshake is open
-    for who in (FP_B, FP_A, FP_B):
-        _respond(client, hid, who)
-    db = satellite.get_db()
-    satellite._checkpoint_after_purge(db)
-    blob = _file_blob()
-    db.close()
-    assert marker.encode() not in blob
