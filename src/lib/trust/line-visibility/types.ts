@@ -1,7 +1,7 @@
 export interface CarrierOutgoing {
   peer: string;
   kind: 'update' | 'bulk';
-  feature: 'line';
+  feature: string;
   breakKind?: boolean;
   body: Uint8Array;
 }
@@ -10,14 +10,15 @@ export interface CarrierIncoming {
   peer: string;
   seq: bigint;
   g: number;
-  feature: 'line';
+  feature: string;
   body: Uint8Array;
 }
 
+/** Matches the frozen UpdateCarrier shape in src/lib/carrier/update-carrier.ts. */
 export interface Carrier {
   send(out: CarrierOutgoing): Promise<{ seq: bigint }>;
   sendBatch(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]>;
-  onDeliver(feature: 'line', handler: (msg: CarrierIncoming) => Promise<void>): void;
+  onDeliver(feature: string, handler: (msg: CarrierIncoming) => Promise<void>): void;
 }
 
 export interface LitBond {
@@ -56,16 +57,34 @@ export interface KnowInputProvider {
   knowInputFor(peer: string): Promise<{ kind: 'real'; contacts: string[] } | { kind: 'filler' }>;
 }
 
+export type KnowRunState = 'none' | 'queued' | 'running' | 'done';
+
 export interface KnowEngine {
   rerun(peer: string): Promise<'started' | 'budget-spent' | 'not-mutual'>;
-  onOverlap(handler: (peer: string, overlap: string[]) => Promise<void>): void;
+  onOverlap(handler: (peer: string, overlap: string[], kind?: 'full' | 'delta' | 'withdrawn') => Promise<void>): void;
+  nudge(peer: string): Promise<'sent' | 'not-eligible'>;
+  runState(peer: string, queued: boolean): Promise<KnowRunState>;
 }
 
 /** Store read over the sealed pass lists: true only while a live pass issued by owner exists, the peer's outbound
- *  row is present, and the peer is neither blocked nor removed. A locked or unreadable store reads as false. */
-export type IsLinked = (owner: string, peer: string) => boolean;
+ *  row is present, and the peer is neither blocked nor removed. A locked or unreadable store reads as false. Always
+ *  awaited fresh; never cached across publishes. */
+export type IsLinked = (owner: string, peer: string) => Promise<boolean>;
 
 export type LitStampVerifier = (stamp: Uint8Array, senderFp: string) => { valid: true; litAtMs: number } | { valid: false };
+
+/** Sealed publisher state: the control facts that MUST survive an app restart. previousSlots, firstContactDone, and
+ *  wireClassIds are deliberately absent, so a restart re-sends full sets under fresh random classIds. */
+export interface PublisherPersistedState {
+  cutPeers: string[];
+  peerConfirmedTrustTrust: string[];
+  adoptedE: Record<string, number>;
+}
+
+export interface PublisherStateStore {
+  load(): Promise<PublisherPersistedState | null>;
+  save(state: PublisherPersistedState): Promise<void>;
+}
 
 export interface DrawnLine {
   kind: 'trust' | 'know';
