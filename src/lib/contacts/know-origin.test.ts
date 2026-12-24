@@ -1,6 +1,6 @@
 // WHO ADDED THIS PERSON, kept apart from the answer about showing them: metadata.share_settings.know_origin = 'owner' (the owner added them: the Gate, by hand, a card
-// exchange) or 'file' (they came in a file). Nothing reads it on a screen, no rule uses it, no export carries it. It is only a record of the road, kept so that a later
-// decision about people from a file has something true to stand on. A missing, damaged or unknown value reads as 'file' (the cautious side).
+// exchange) or 'file' (they came in a file). No export carries it. It is a record of the road, kept so that a later decision has something true to stand on. ONE rule
+// uses it: a person added straight to the book ('hand': by hand or from a card) stays private until the phones are linked, held by the store and shown on the card. A missing, damaged or unknown value reads as 'file' (the cautious side).
 //
 // Run: npx tsx --test src/lib/contacts/know-origin.test.ts
 import 'fake-indexeddb/auto';
@@ -192,7 +192,7 @@ test('O11 (axis) the key is named in exactly the files that read, write, carry, 
   ]);
 });
 
-test('O12 no screen and no rule reads it: only the reader function is named outside the files above', () => {
+test('O12 only the reader function is named outside the files above, and only by the one rule (hand-added stays private until linked: the store guard and the card\'s lock)', () => {
   const root = join(new URL('../../..', import.meta.url).pathname, 'src');
   const users: string[] = [];
   const walk = (dir: string) => {
@@ -204,5 +204,5 @@ test('O12 no screen and no rule reads it: only the reader function is named outs
     }
   };
   walk(root);
-  assert.deepEqual(users.sort(), ['lib/contacts/contact-visibility.ts']);
+  assert.deepEqual(users.sort(), ['lib/contacts/contact-visibility.ts', 'lib/contacts/set-contact-visibility.ts', 'lib/identity/client-store.ts']);
 });

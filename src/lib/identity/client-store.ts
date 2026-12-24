@@ -77,7 +77,7 @@ import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
-import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, readVisibility, readsLegacyPrivate, applyVisibility, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
+import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, readKnowOrigin, readVisibility, readsLegacyPrivate, applyVisibility, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
@@ -2799,6 +2799,40 @@ export async function listIssuedGatePassPeers(ownerFingerprint: string): Promise
   return r.state === 'ok' ? [...new Set(r.value.map((e) => e.peer))] : [];
 }
 
+/** The three facts LINKED reads. Injected only by tests; the default reads the sealed records. */
+export interface LinkedPorts {
+  /** My own Block or Remove, or their removal of me: any latch on this device. Throws when it can't be read. */
+  latched(peer: string): Promise<boolean>;
+  /** Their pass + v2 mailbox, held by me. Throws when it can't be read. */
+  hasOutbound(peer: string): Promise<boolean>;
+  /** Everyone I have issued a live pass to. Throws when it can't be read. */
+  issuedPeers(): Promise<string[]>;
+}
+
+const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
+  latched: (peer) => isPeerLatchedAnySource(ownerFingerprint, peer),
+  hasOutbound: async (peer) => (await getOutboundGatePass(ownerFingerprint, peer)) !== null,
+  issuedPeers: () => listIssuedGatePassPeers(ownerFingerprint),
+});
+
+/**
+ * LINKED: the owner and this person have an established channel. The ONE authoritative reading, from the sealed records at the time of the call (never the in-memory mirror):
+ * not latched on either side, AND their outbound row is held (I can reach them), AND I have issued them a live pass (they can reach me). Keyed by the canonical fingerprint only,
+ * never a name or an alias. Locked, unreadable, a non-canonical id or any throw reads NOT linked. The latch is read first, so a blocked or removed person is never linked
+ * however their lists stand. This is what may gate a reveal (a hand-added contact's visibility, Know's mutual input, a line's eligibility); the pass-exchange display
+ * reading is the screen's words over two of these facts and never gates anything. Linked is not Verify: Trust stays behind Verify before Trust.
+ */
+export async function isLinked(ownerFingerprint: string, peer: string, ports: LinkedPorts = linkedPortsFor(ownerFingerprint)): Promise<boolean> {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
+  try {
+    if ((await ports.latched(peer)) !== false) return false;
+    if ((await ports.hasOutbound(peer)) !== true) return false;
+    return (await ports.issuedPeers()).includes(peer);
+  } catch {
+    return false;
+  }
+}
+
 export type GrantTrustResult = { ok: true; changed: boolean } | { ok: false; reason: 'bad-peer' | 'not-mutual' };
 
 /**
@@ -4503,7 +4537,7 @@ function buildStoredContactNow(record: ContactRecord): Promise<{ row: Record<str
  */
 export class ContactRefused extends Error {
   readonly code = 'contact-refused' as const;
-  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp', message: string) { super(message); this.name = 'ContactRefused'; }
+  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp' | 'hand-not-linked', message: string) { super(message); this.name = 'ContactRefused'; }
 }
 
 /** The hand-add found the person already in the book: nothing was added and nothing about them was changed (the dialog's switch never reaches an existing row). `existing` is the row found. */
@@ -4673,6 +4707,12 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     // Whoever comes back without trust comes back not open to them, at once: the same rule the unlock sweep applies, so there is no gap until the next unlock.
     if (keepStamp) record = { ...record, ...clearOpenVisibilityIfUntrusted(record) };
   }
+  // A person added straight to the book (by hand or from a card) stays private until the two phones are LINKED. A new row that would land shown is refused;
+  // the owner's own proven backup is never refused (nobody is lost to a restore): it puts the person back private instead.
+  if (readKnowOrigin(sealed(record).metadata) === 'hand' && readVisibility(sealed(record).metadata) === 'visible' && !(await isLinked(ownerFingerprint, record.fingerprint))) {
+    if (!keepStamp) throw new ContactRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
+    record = { ...record, metadata: applyVisibility(record.metadata, false) as ContactRecord['metadata'] };
+  }
   // enc-b B4: recompute the book manifest over the POST-insert set (existing owner contacts + this new
   // record) and write it in the SAME tx as the record. Decrypt-all + MAC happen BEFORE the tx (the
   // auto-commit footgun). A ConstraintError aborts BOTH puts → the book and manifest stay consistent.
@@ -4799,6 +4839,14 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
   // stamp (equality on its named fields) is a programming fault and is refused loudly.
   if (!opts?.stampEntry && ownerStampChanged(existing, next)) {
     throw new ContactUpdateRefused('owner-stamp', 'owner-stamp: refusing to change a contact\'s verification; only the owner\'s own Verify tap writes one');
+  }
+  // Hand-added (by hand or from a card): the mark is sticky, so a merge, an import or a restore that lost it keeps 'hand'; and such a contact is not made SHOWN
+  // until the two phones are linked. One already shown stays as it is: losing the link later changes nothing either way.
+  if (readKnowOrigin(existing.metadata) === 'hand') {
+    if (readKnowOrigin(next.metadata) !== 'hand') next.metadata = withKnowOrigin(next.metadata, 'hand') as ContactRecord['metadata'];
+    if (readVisibility(existing.metadata) !== 'visible' && readVisibility(next.metadata) === 'visible' && !(await isLinked(existing.owner_fingerprint, existing.fingerprint))) {
+      throw new ContactUpdateRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
+    }
   }
   // pt5 verify-before-trust (survivor-safety SINK gate — Flint seal-criteria #158146 / Archie #92153):
   // block the unverified/known → trusted PROMOTION unless a REAL owner-verification backs it. Every
@@ -5234,7 +5282,13 @@ async function healOwnerBook(owner: string): Promise<'nothing' | 'sealed' | 'pla
     const expects = new Map<string, Expect>([[`settings|${contactManifestSettingKey(owner)}`, { store: 'settings', key: contactManifestSettingKey(owner), expected: null } as Expect]]);
     const ops: TxOp[] = [], entries: ManifestEntry[] = []; let strippedRows = 0, strippedFields = 0;
     for (const rec of plain) {
-      const { clean, stripped } = stripOwnerMadeState(rec);
+      const { clean: stripped0, stripped } = stripOwnerMadeState(rec);
+      let clean = stripped0;
+      // The same rule as every add: a person added straight to the book is never sealed shown before the two phones are linked (it is sealed private instead).
+      const md = (clean as { metadata?: unknown }).metadata;
+      if (readKnowOrigin(md) === 'hand' && readVisibility(md) === 'visible' && !(await isLinked(owner, String((clean as { fingerprint?: unknown }).fingerprint ?? '')))) {
+        clean = { ...clean, metadata: applyVisibility(md, false) };
+      }
       const built = await buildStoredContactNow(clean as unknown as ContactRecord);
       expects.set(`contacts|${String(rec.id)}`, { store: 'contacts', key: String(rec.id), expected: rec as StoredRow } as Expect);
       for (const e of built.expects) expects.set(`${(e as { store: string }).store}|${(e as { key: string }).key}`, e);
