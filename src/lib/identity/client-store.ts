@@ -16,9 +16,10 @@ import { restoreVaultContacts, type VaultContactsReport } from '../contacts/rest
 import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
+import { createSealedCarrierStores, type CarrierKV, type CarrierSealer, type SealedCarrierStores } from '../carrier/carrier-store';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
-import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { KEY_EPOCH_UNREADABLE_COPY, keyRefusalReasonProves } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
@@ -104,6 +105,8 @@ let _contactKeys: ContactCryptoKeys | null = null;
 let _ownerIndexKeys = new Map<string, Promise<CryptoKey>>();
 // each owner's Know session row-id key (deriveKnowRowIdKey), derived when first needed and cleared with the index keys.
 let _knowRowIdKeys = new Map<string, Promise<CryptoKey>>();
+// each owner's carrier tag key (deriveCarrierRowIdKey), the same way.
+let _carrierRowIdKeys = new Map<string, Promise<CryptoKey>>();
 
 // ── the device's key epoch ─────────────────────────────────────────────────────────────────────────────────────────────────────
 // The settings row `key_epoch` is read ONCE, at unlock, and kept exactly as read: null = the row is absent (epoch 0, every device today), an object = the row. Every write
@@ -320,6 +323,7 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   _unlockVerifiedOwners = new Set();
   _ownerIndexKeys = new Map();
   _knowRowIdKeys = new Map();
+  _carrierRowIdKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
   // The device key epoch, read in the same step as the salt and BEFORE anything is written: a row that is not exactly what a re-key writes refuses the unlock (and leaves
@@ -520,6 +524,7 @@ export function lockSession(): void {
   _contactKeys = null;
   _ownerIndexKeys = new Map();
   _knowRowIdKeys = new Map();
+  _carrierRowIdKeys = new Map();
   _unlockVerifiedOwners = new Set();
   _keyBindChecked = new Map();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
@@ -7407,6 +7412,73 @@ export function createKnowSessionPorts(ownerFingerprint: string, record: (r: Kno
     rowIdOf: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await knowRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
     unlocked: () => _sessionKey !== null,
     record,
+  });
+}
+
+// ── the update carrier's sealed store (carrier-store.ts) ──────────────────────────────────────────────────────────────────────────
+// Rows `carrier_<kind>:<owner>:...`, a contact's keyed by its tag = HMAC(the owner's carrier tag key, peer), each sealed under its own AAD (carrierAad, from the row KEY).
+// DEVICE ONLY: never in the restore's held set, exportAll, the vault or a backup (a restore = keys kept, rows gone). Unlike a cache, an unreadable row is NOT
+// reset here in bulk: the carrier's guard decides one row at a time (update-carrier.ts UNREADABLE ROWS). Accounted for BY NAME (legacy-key-device P2,
+// owner-sealed-settings S3), like the Know session rows.
+async function carrierRowIdKey(ownerFingerprint: string): Promise<CryptoKey> {
+  const keys = _contactKeys;
+  if (!keys) throw new Error('Session locked — refusing to derive a carrier tag. Call initSessionKey() first.');
+  let p = _carrierRowIdKeys.get(ownerFingerprint);
+  if (!p) {
+    const map = _carrierRowIdKeys;
+    p = deriveCarrierRowIdKey(keys, ownerFingerprint);
+    map.set(ownerFingerprint, p);
+    p.catch(() => map.delete(ownerFingerprint));
+  }
+  return p;
+}
+
+function carrierSettingsKV(snapshot: () => SessionSnapshot): CarrierKV {
+  const swapAll: CarrierKV['swapAll'] = async (ops) => {
+    const snap = snapshot();
+    return sealedCommit(
+      await openDB(),
+      [...ops.map((o) => ({ store: 'settings' as const, key: o.key, expected: o.expected === undefined ? null : { key: o.key, value: o.expected } })), epochExpectOf(snap)],
+      ops.map((o) => (o.next === undefined ? { store: 'settings' as const, delete: o.key } : { store: 'settings' as const, value: { key: o.key, value: o.next } })),
+    );
+  };
+  return {
+    async get(key) {
+      const row = await txGet<{ key: string; value: unknown }>('settings', key);
+      if (!row) return undefined;
+      if (typeof row.value !== 'string') throw new Error('carrier kv: a stored row is not readable');
+      return row.value;
+    },
+    swap: (key, expected, next) => swapAll([{ key, expected, next }]),
+    swapAll,
+    keys: (prefix) => txKeysWithPrefix('settings', prefix),
+  };
+}
+
+function carrierSealer(ownerFingerprint: string, snapshot: () => SessionSnapshot): CarrierSealer {
+  return {
+    async seal(carrierAad, value) {
+      if (!_sessionKey) throw new Error('Session locked — refusing to store a carrier row unencrypted (fail-closed)');
+      return JSON.stringify(await encryptContactRecord(snapshot().key, carrierAad, ownerFingerprint, value));
+    },
+    async open(carrierAad, blob) {
+      if (!_sessionKey) throw new Error('carrier row unreadable: session locked');
+      const payload = JSON.parse(blob) as { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null;
+      if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') throw new Error('carrier row unreadable: malformed');
+      return decryptContactRecord<unknown>(_sessionKey, carrierAad, ownerFingerprint, { iv: payload.iv, ciphertext: payload.ciphertext, enc_version: payload.enc_version });
+    },
+  };
+}
+
+/** The update carrier's sealed store over the app's IndexedDB for one owner (build one per unlock: its seals and swaps share one pinned snapshot). Nothing calls it yet. */
+export function createCarrierStorePorts(ownerFingerprint: string): SealedCarrierStores {
+  const snapshot = pinnedSnapshot();
+  return createSealedCarrierStores({
+    kv: carrierSettingsKV(snapshot),
+    sealer: carrierSealer(ownerFingerprint, snapshot),
+    owner: ownerFingerprint,
+    peerTag: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await carrierRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
+    unlocked: () => _sessionKey !== null,
   });
 }
 

@@ -49,6 +49,20 @@
  * hold and replay memory, so a frame is judged with the key of the set it came in on and the two numberings
  * never mix. A row whose key this phone no longer holds (an owner restore, or a set that ended) is deleted.
  *
+ * UNREADABLE ROWS (a sealed store whose row no longer opens): every public call is one PASS. A row found
+ * unreadable is held in doubt, never read as absent. At the end of the pass ONE serialized guard decides: exactly one
+ * row in doubt, the owner's canary opens, and that row is under RESETS_PER_DAY -> the row and its epoch are reset
+ * (as lost: a fresh epoch and marker follow, the contact answers it) and onRowReset tells this phone's features to
+ * resend their current state to that contact; the call then runs once more. Two or more rows in doubt (a key problem
+ * looks like that), a canary in doubt, or the cap -> nothing is reset and onResetHeld is told once. The tick catches
+ * per row, so one bad row never stalls the other contacts. repair(peers) looks at every contact's rows once (the
+ * wiring calls it at unlock), so a contact that is idle is found too. A restore key whose seal count can't be used
+ * (unreadable, or at its limit) can seal no marker again: that pair needs a new pass exchange, so it sets the relink flag.
+ *
+ * LINK STATE: 'relink' (the relink flag, or it can't be read), 'reconnecting' (this phone was restored and the
+ * contact's CURRENT set has authenticated nothing since; a proof on a leaving set never counts), else 'ok'.
+ * relinkNeeded is true unless 'ok'.
+ *
  * Nothing here talks to a mailbox directly: deposits go through the injected transport (relay now, a radio
  * link later), keys through the injected provider, state through the injected store.
  */
@@ -91,6 +105,30 @@ export interface CarrierIncoming {
 
 export type ReceiveResult = 'delivered' | 'held' | 'duplicate' | 'ack' | 'marker' | 'refused';
 export type Hop = 'queued' | 'mailbox-acked' | 'phone-acked' | 'stopped';
+
+/** A carrier row is stored but cannot be opened (a sealed store). `row` is the carrier row id it was asked for. Never read as absent. */
+export class CarrierRowUnreadableError extends Error {
+  constructor(readonly row: string) {
+    super('carrier store: a stored row cannot be read');
+    this.name = 'CarrierRowUnreadableError';
+  }
+}
+
+/** What the carrier needs to repair an unreadable row and to read the restore mark (a sealed store gives it; without it nothing is ever reset). */
+export interface CarrierRepairPorts {
+  /** Whether the owner's canary opens: false = the key, not a row, is in doubt. */
+  canaryOpens(): Promise<boolean>;
+  /** Deletes a row and its device epoch together, on the exact bytes read. */
+  resetRow(row: string): Promise<'reset' | 'absent' | 'raced' | 'locked'>;
+  /** When this row was reset (newest last). Throws when that can't be read. */
+  resetsAt(row: string): Promise<number[]>;
+  noteReset(row: string, t: number): Promise<void>;
+  /** When this phone was last restored; null = never. Throws when that can't be read (read as SET). */
+  restoredAt(): Promise<number | null>;
+}
+
+export type LinkState = 'ok' | 'reconnecting' | 'relink';
+export type ResetHeld = 'many' | 'canary' | 'cap' | 'no-repair' | 'unreadable-log' | 'raced';
 
 /** Device-only carrier state: this phone's sending epoch per row and its seal counts. Never in a backup. */
 export interface CarrierDeviceStore extends SealCountStore {
@@ -161,12 +199,14 @@ export interface PeerState {
   proved?: boolean;
 }
 
-/** The carrier state that belongs in the owner's backup, one row per (contact, pair key). */
+/** The carrier's per-row state, one row per (contact, pair key). Device only: never in a backup or an export (a restore = keys kept, rows gone). */
 export interface CarrierStore {
   getRow(row: string): Promise<PeerState | undefined>;
   putRow(row: string, state: PeerState): Promise<void>;
   deleteRow(row: string): Promise<void>;
   rows(): Promise<string[]>;
+  /** One contact's row ids, when the store can find them without opening every row (a sealed store can; optional). */
+  rowsOf?(peer: string): Promise<string[]>;
   getLastPhoneAckAt(): Promise<number | null>;
   setLastPhoneAckAt(t: number): Promise<void>;
   /** Per contact, not per row: the pass id a contact's restore was stranded on (it holds only the key I am leaving); null = none. */
@@ -195,6 +235,8 @@ export interface CarrierDeps {
    * reports; it writes no key rows.
    */
   onSetProved?(peer: string, passId: string): Promise<void>;
+  /** The sealed store's repair side. Without it an unreadable row is never reset (held) and no restore mark is read. */
+  repairs?: CarrierRepairPorts;
 }
 
 export interface UpdateCarrier {
@@ -216,8 +258,16 @@ export interface UpdateCarrier {
   announce(peer: string, now: number): Promise<boolean>;
   /** Called once when a contact restored onto the key set I am leaving: only a new pass exchange (re-linking) repairs that pair. */
   onRelinkNeeded(handler: (peer: string) => Promise<void>): void;
-  /** Standing: true while that contact can open nothing I send (never show it as linked); a read that fails = true. */
+  /** Standing: true unless linkState is 'ok' (never show it as linked); a read that fails = true. */
   relinkNeeded(peer: string): Promise<boolean>;
+  /** 'relink' (only a new pass exchange repairs it) / 'reconnecting' (restored, the current set not proved since) / 'ok'. A read that fails is never 'ok'. */
+  linkState(peer: string): Promise<LinkState>;
+  /** Called after a contact's row was reset: this phone's features resend their current state to that contact (an unacked block still arrives). */
+  onRowReset(handler: (peer: string) => Promise<void>): void;
+  /** Called once per pass that found rows it could not read and reset none of them. */
+  onResetHeld(handler: (why: ResetHeld) => Promise<void>): void;
+  /** Reads every row of these contacts once and runs the reset guard (the wiring calls it at unlock with the contact list). */
+  repair(peers: string[], now: number): Promise<'none' | 'reset' | 'held'>;
   /** Called when a contact's restore is answered (so at most RESTORE_ANSWERS_PER_DAY a day per contact; restores waiting for one answer count once). */
   onPeerRestored(handler: (peer: string) => Promise<void>): void;
 }
@@ -245,6 +295,8 @@ export const RESTORE_SKIP = SEQ_WINDOW;
 export const SEEN_EPOCHS = 16;
 /** Restore answers per row per rolling day; past it the answer waits (a contact can make this phone draw at most this many epochs a day). */
 export const RESTORE_ANSWERS_PER_DAY = 2;
+/** Automatic resets of an unreadable row, per row per rolling day; past it the row is held. */
+export const RESETS_PER_DAY = 2;
 const DAY_MS = 86_400_000;
 
 /** The store key of a carrier row: the contact's fingerprint and the pair key's id. */
@@ -325,11 +377,96 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   }
   const counter = createSealCounter(deps.device);
 
+  // ── unreadable rows: held in doubt, one serialized guard decides (see UNREADABLE ROWS) ──
+  const resetHandlers: ((peer: string) => Promise<void>)[] = [];
+  const heldHandlers: ((why: ResetHeld) => Promise<void>)[] = [];
+  /** Rows found unreadable and not yet reset or read again. Added the moment a read fails, before any decision. */
+  const doubt = new Set<string>();
+  /** Contacts this carrier has touched since it started (send, receive, announce, repair): the tick visits their current rows even when no stored row opens. */
+  const known = new Set<string>();
+  let guardChain: Promise<unknown> = Promise.resolve();
+
+  /** Every row read goes through here: a row that can't be opened is put in doubt (and still throws). */
+  async function getRow(id: string): Promise<PeerState | undefined> {
+    try {
+      const st = await deps.store.getRow(id);
+      doubt.delete(id);
+      return st;
+    } catch (e) {
+      if (e instanceof CarrierRowUnreadableError) doubt.add(id);
+      throw e;
+    }
+  }
+
+  /**
+   * The one guard, serialized across every path: reset only when exactly one row is in doubt, the canary opens, and that row is under the cap. The
+   * reset's subscribers are told AFTER the guard is released: a feature that resends through a row in doubt would otherwise wait on its own guard.
+   */
+  async function decide(now: number): Promise<'none' | 'reset' | 'held'> {
+    let resetPeer: string | null = null;
+    let heldWhy: ResetHeld | null = null;
+    const held = (why: ResetHeld): 'held' => {
+      heldWhy = why;
+      return 'held';
+    };
+    const run = guardChain.then(async (): Promise<'none' | 'reset' | 'held'> => {
+      if (doubt.size === 0) return 'none';
+      if (!deps.repairs) return held('no-repair');
+      if (doubt.size > 1) return held('many');
+      if (!(await deps.repairs.canaryOpens())) return held('canary');
+      if (doubt.size !== 1) return held('many'); // another path found one while the canary was read
+      const [row] = doubt;
+      try {
+        const recent = (await deps.repairs.resetsAt(row)).filter((t) => now - t < DAY_MS);
+        if (recent.length >= RESETS_PER_DAY) return held('cap');
+        await deps.repairs.noteReset(row, now); // counted before the reset: a crash between the two over-counts, never under
+      } catch {
+        return held('unreadable-log');
+      }
+      const r = await deps.repairs.resetRow(row);
+      if (r !== 'reset' && r !== 'absent') return held('raced');
+      doubt.delete(row);
+      resetPeer = peerOfRow(row);
+      return 'reset';
+    });
+    guardChain = run.catch(() => undefined);
+    const result = await run;
+    if (resetPeer !== null) await notify(resetHandlers, resetPeer);
+    if (heldWhy !== null) {
+      for (const h of heldHandlers) {
+        try {
+          await h(heldWhy);
+        } catch {
+          // only the notice is lost
+        }
+      }
+    }
+    return result;
+  }
+
+  /** One pass of a single-path call: an unreadable row is decided on, and after a reset the call runs once more on the fresh row. */
+  async function pass<T>(now: number, body: () => Promise<T>): Promise<T> {
+    try {
+      return await body();
+    } catch (e) {
+      if (!(e instanceof CarrierRowUnreadableError) || (await decide(now)) !== 'reset') throw e;
+      return body();
+    }
+  }
+
+  /** A restore key that can seal no marker again (count unreadable or at its limit): only a new pass exchange repairs the pair. */
+  async function strand(r: { peer: string; passId: string }) {
+    if ((await deps.store.getRelink(r.peer)) !== null) return;
+    await deps.store.setRelink(r.peer, r.passId);
+    await notify(relinkHandlers, r.peer);
+  }
+
   /** One carrier row: a contact under one pair key, and what that set may do. */
   type Row = { peer: string; id: string; key: Uint8Array; passId: string; role: 'current' | 'waiting' | 'leaving' };
 
   /** The rows this phone can use for a contact: the current key first (if any), then the second set while one exists. */
   async function heldRows(peer: string): Promise<Row[]> {
+    known.add(peer);
     const ks = await deps.keys(peer);
     if (!ks) return [];
     const rows: Row[] = [];
@@ -359,8 +496,9 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     await deps.onSetProved?.(r.peer, r.passId);
   }
 
-  const load = async (r: Row) => (await deps.store.getRow(r.id)) ?? freshState();
-  const peerRows = async (peer: string) => (await deps.store.rows()).filter((id) => peerOfRow(id) === peer);
+  const load = async (r: Row) => (await getRow(r.id)) ?? freshState();
+  const peerRows = async (peer: string) =>
+    deps.store.rowsOf ? deps.store.rowsOf(peer) : (await deps.store.rows()).filter((id) => peerOfRow(id) === peer);
 
   /**
    * The current row takes over the updates still waiting for a phone ack under the contact's other rows, so a pending
@@ -373,7 +511,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const adopted: OutEntry[] = [];
     for (const id of await peerRows(r.peer)) {
       if (id === r.id) continue;
-      const old = await deps.store.getRow(id);
+      const old = await getRow(id);
       if (!old || old.ended || old.out.length === 0) continue;
       for (const e of old.out) if (!e.marker && !e.phoneAcked) adopted.push(e);
       old.out = [];
@@ -442,7 +580,12 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       feature: CARRIER_FEATURE,
       body: frameBody(markerPayload(epoch, MARKER_MODE[e.marker ?? 'rekey']), 'update'),
     });
-    return sealCounted(counter, deriveRestoreKey(r.key, deps.me, r.peer), inner);
+    try {
+      return await sealCounted(counter, deriveRestoreKey(r.key, deps.me, r.peer), inner);
+    } catch (e) {
+      if (e instanceof RekeyRequiredError) await strand(r);
+      throw e;
+    }
   }
 
   /** This phone's epoch for a row; a missing one (first contact, a restore, a new key) starts a fresh epoch. */
@@ -512,7 +655,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const replies = await deps.transport.depositBatch(cells.map(({ peer, sealed }) => ({ peer, sealed })));
     for (let i = 0; i < cells.length; i++) {
       if (cells[i].seq === undefined) continue;
-      const st = await deps.store.getRow(cells[i].row);
+      const st = await getRow(cells[i].row);
       const e = st?.out.find((x) => x.seq === cells[i].seq);
       if (!st || !e) continue;
       e.lastDepositAt = now;
@@ -649,41 +792,199 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     return 'held';
   }
 
+  async function announceOnce(peer: string, now: number): Promise<boolean> {
+    let r: Row | undefined;
+    try {
+      r = (await heldRows(peer)).find((x) => x.role === 'current');
+    } catch {
+      return false; // the keys can't be read yet (the vault restore isn't done): nothing is sent
+    }
+    // Announced already = an epoch AND its stored row. An epoch with no row is a crash between drawing the epoch and
+    // saving the row: the marker never left and no tick would find it, so it is drawn again.
+    if (!r || ((await deps.device.getEpoch(r.id)) && (await getRow(r.id)) !== undefined)) return false;
+    const st = await load(r);
+    if (st.ended) return false;
+    const cells: Cell[] = [];
+    await rotate(r, st, cells, 'fresh', now);
+    await deps.store.putRow(r.id, st);
+    await deposit(cells, now);
+    return true;
+  }
+
+  async function receiveOnce(peer: string, sealed: Uint8Array, now: number): Promise<ReceiveResult> {
+    for (const r of await heldRows(peer)) {
+      const st = await load(r);
+      if (st.ended) return 'refused';
+      const opened = await openOn(r, st, sealed);
+      if (!opened) continue;
+      let result: ReceiveResult;
+      if ('inner' in opened && opened.inner) result = await receiveOn(r, st, opened.inner, now);
+      else {
+        const m = opened.marker;
+        if (!m || m.type !== 'restore') return 'refused'; // the restore key carries markers only
+        result = await applyMarker(r, st, m, now);
+      }
+      if (result !== 'refused') await noteProved(r, (await getRow(r.id)) ?? st);
+      return result;
+    }
+    return 'refused';
+  }
+
+  /** One row of a tick: acks owed, adoption, a restore answer, resends. Its cells are kept only if it finishes. */
+  async function tickRow(id: string, cells: Cell[], now: number, delay: number): Promise<void> {
+    const peer = peerOfRow(id);
+    let held: Row[];
+    try {
+      held = await heldRows(peer);
+    } catch {
+      return; // the keys can't be read right now: leave the row as it is
+    }
+    const r = held.find((x) => x.id === id);
+    if (!r) {
+      // This phone no longer holds the row's key (an owner restore, or a set that ended): its state can't be used.
+      await deps.store.deleteRow(id);
+      await deps.device.deleteEpoch(id);
+      return;
+    }
+    const existed = (await getRow(id)) !== undefined;
+    const st = await load(r);
+    if (st.ended) return;
+    if (st.relinkOwed) {
+      st.relinkOwed = false;
+      await deps.store.putRow(id, st);
+      await notify(relinkHandlers, peer);
+    }
+    if (st.ackOwedAt !== null && now >= st.ackOwedAt + delay && r.role !== 'waiting') {
+      const body = encodeAck(BigInt(st.recvHighest), missingOf(st));
+      const g = await deps.gOf(peer);
+      const ack = encodeInner({ type: 'ack', g, seq: ZERO, feature: CARRIER_FEATURE, body });
+      cells.push({ row: id, peer, sealed: await sealUpdate(r, st, cells, ack, now) });
+      st.ackOwedAt = null;
+      await deps.store.putRow(id, st);
+    }
+    if (r.role === 'current') {
+      // Only the current key sends: a leaving set's row acks what arrives on it, a waiting set's sends nothing.
+      await adoptPending(r, st, cells, now);
+      if (st.answerOwed) {
+        const recent = (st.answersAt ?? []).filter((t) => now - t < DAY_MS);
+        if (recent.length < RESTORE_ANSWERS_PER_DAY) {
+          await rotate(r, st, cells, 'answer', now); // its own epoch: the resend pass below sees nothing newly due
+          st.answersAt = [...recent, now];
+          st.answerOwed = false;
+          // Reported with its answer, never on arrival: under the same daily cap, and restores that waited count once.
+          await notify(restoredHandlers, peer);
+        }
+      }
+      // A row without its epoch (a restore) draws it before resending: the fresh marker then sends each unacked update once.
+      if (st.out.some((e) => !e.phoneAcked)) await ensureEpoch(r, st, cells, now);
+      for (const e of st.out) {
+        if (e.phoneAcked) continue;
+        let due: number;
+        if (!e.mailboxAck) due = e.lastDepositAt + RETRY_MS;
+        else {
+          due = Math.min(e.holdUntil ?? Infinity, e.lastDepositAt + DEFAULT_HOLD_MS);
+          if (e.breakKind) due = Math.min(due, e.lastDepositAt + BREAK_ACK_TIMEOUT_MS);
+        }
+        if (now >= due) cells.push({ row: id, peer, sealed: await sealEntry(r, st, cells, e, now), seq: e.seq });
+      }
+    }
+    // a resend may have rotated the epoch: keep its marker and numbering (a current row that had nothing to do stays unstored)
+    if (existed || st.out.length > 0) await deps.store.putRow(id, st);
+  }
+
+  async function hopOnce(peer: string, seq: bigint): Promise<Hop> {
+    const r = (await heldRows(peer)).find((x) => x.role === 'current');
+    if (!r) return 'stopped';
+    const st = await load(r);
+    if (st.ended) return 'stopped';
+    const e = st.out.find((x) => x.seq === seq.toString());
+    if (!e) return 'queued';
+    if (e.phoneAcked) return 'phone-acked';
+    return e.mailboxAck ? 'mailbox-acked' : 'queued';
+  }
+
+  async function endPeerOnce(peer: string): Promise<void> {
+    const ids = new Set([...(await peerRows(peer)), ...(await heldRows(peer)).map((r) => r.id)]);
+    for (const id of ids) {
+      const st = (await getRow(id)) ?? freshState();
+      st.ended = true;
+      st.out = [];
+      st.held = [];
+      st.ackOwedAt = null;
+      await deps.store.putRow(id, st);
+    }
+    await deps.store.setRelink(peer, null); // an ended contact leaves no relink flag behind (a later re-add starts clean)
+  }
+
+  async function linkStateOf(peer: string): Promise<LinkState> {
+    try {
+      if ((await deps.store.getRelink(peer)) !== null) return 'relink';
+    } catch {
+      return 'relink'; // can't tell: never "linked"
+    }
+    let restored: number | null;
+    try {
+      restored = deps.repairs ? await deps.repairs.restoredAt() : null;
+    } catch {
+      return 'reconnecting'; // an unreadable restore mark counts as set
+    }
+    if (restored === null) return 'ok';
+    try {
+      // Only the CURRENT set's proof counts: a frame on a leaving set says nothing about the key I send under.
+      const r = (await heldRows(peer)).find((x) => x.role === 'current');
+      return r && (await getRow(r.id))?.proved ? 'ok' : 'reconnecting';
+    } catch {
+      return 'reconnecting';
+    }
+  }
+
   return {
     async send(out) {
-      const [r] = await sendAll([out], deps.now());
+      const now = deps.now();
+      const [r] = await pass(now, () => sendAll([out], now));
       return { seq: r.seq };
     },
 
     async sendBatch(outs) {
-      return sendAll(outs, deps.now());
+      const now = deps.now();
+      return pass(now, () => sendAll(outs, now));
     },
 
-    async announce(peer, now) {
-      let r: Row | undefined;
-      try {
-        r = (await heldRows(peer)).find((x) => x.role === 'current');
-      } catch {
-        return false; // the keys can't be read yet (the vault restore isn't done): nothing is sent
-      }
-      // Announced already = an epoch AND its stored row. An epoch with no row is a crash between drawing the epoch and
-      // saving the row: the marker never left and no tick would find it, so it is drawn again.
-      if (!r || ((await deps.device.getEpoch(r.id)) && (await deps.store.getRow(r.id)) !== undefined)) return false;
-      const st = await load(r);
-      if (st.ended) return false;
-      const cells: Cell[] = [];
-      await rotate(r, st, cells, 'fresh', now);
-      await deps.store.putRow(r.id, st);
-      await deposit(cells, now);
-      return true;
+    announce(peer, now) {
+      return pass(now, () => announceOnce(peer, now));
     },
+
+    linkState: linkStateOf,
 
     async relinkNeeded(peer) {
-      try {
-        return (await deps.store.getRelink(peer)) !== null;
-      } catch {
-        return true; // can't tell: fail closed, never "linked"
+      return (await linkStateOf(peer)) !== 'ok';
+    },
+
+    onRowReset(handler) {
+      resetHandlers.push(handler);
+    },
+
+    onResetHeld(handler) {
+      heldHandlers.push(handler);
+    },
+
+    async repair(peers, now) {
+      for (const peer of peers) {
+        let rows: Row[];
+        try {
+          rows = await heldRows(peer);
+        } catch {
+          continue; // the keys can't be read right now
+        }
+        for (const r of rows) {
+          try {
+            await getRow(r.id);
+          } catch {
+            // an unreadable row is now in doubt; anything else is left as it is
+          }
+        }
       }
+      return decide(now);
     },
 
     onRelinkNeeded(handler) {
@@ -698,23 +999,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       handlers.set(feature, handler);
     },
 
-    async receive(peer, sealed, now) {
-      for (const r of await heldRows(peer)) {
-        const st = await load(r);
-        if (st.ended) return 'refused';
-        const opened = await openOn(r, st, sealed);
-        if (!opened) continue;
-        let result: ReceiveResult;
-        if ('inner' in opened && opened.inner) result = await receiveOn(r, st, opened.inner, now);
-        else {
-          const m = opened.marker;
-          if (!m || m.type !== 'restore') return 'refused'; // the restore key carries markers only
-          result = await applyMarker(r, st, m, now);
-        }
-        if (result !== 'refused') await noteProved(r, (await deps.store.getRow(r.id)) ?? st);
-        return result;
-      }
-      return 'refused';
+    receive(peer, sealed, now) {
+      return pass(now, () => receiveOnce(peer, sealed, now));
     },
 
     async tick(now) {
@@ -724,7 +1010,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       // nothing sent yet still has to take over what its older set left unacked.
       const stored = await deps.store.rows();
       const visit = new Set(stored);
-      for (const peer of new Set(stored.map(peerOfRow))) {
+      for (const peer of new Set([...stored.map(peerOfRow), ...known])) {
         try {
           const c = (await heldRows(peer)).find((x) => x.role === 'current');
           if (c) visit.add(c.id);
@@ -732,78 +1018,24 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           // the keys can't be read right now: that contact's rows are left alone below
         }
       }
+      let firstError: unknown = null;
       for (const id of visit) {
-        const peer = peerOfRow(id);
-        let held: Row[];
+        // One row at a time: an unreadable row is put in doubt and the others still run; its cells go out only if it finished.
+        const rowCells: Cell[] = [];
         try {
-          held = await heldRows(peer);
-        } catch {
-          continue; // the keys can't be read right now: leave the row as it is
+          await tickRow(id, rowCells, now, delay);
+          cells.push(...rowCells);
+        } catch (e) {
+          if (!(e instanceof CarrierRowUnreadableError)) firstError ??= e;
         }
-        const r = held.find((x) => x.id === id);
-        if (!r) {
-          // This phone no longer holds the row's key (an owner restore, or a set that ended): its state can't be used.
-          await deps.store.deleteRow(id);
-          await deps.device.deleteEpoch(id);
-          continue;
-        }
-        const existed = (await deps.store.getRow(id)) !== undefined;
-        const st = await load(r);
-        if (st.ended) continue;
-        if (st.relinkOwed) {
-          st.relinkOwed = false;
-          await deps.store.putRow(id, st);
-          await notify(relinkHandlers, peer);
-        }
-        if (st.ackOwedAt !== null && now >= st.ackOwedAt + delay && r.role !== 'waiting') {
-          const body = encodeAck(BigInt(st.recvHighest), missingOf(st));
-          const g = await deps.gOf(peer);
-          const ack = encodeInner({ type: 'ack', g, seq: ZERO, feature: CARRIER_FEATURE, body });
-          cells.push({ row: id, peer, sealed: await sealUpdate(r, st, cells, ack, now) });
-          st.ackOwedAt = null;
-          await deps.store.putRow(id, st);
-        }
-        if (r.role === 'current') {
-          // Only the current key sends: a leaving set's row acks what arrives on it, a waiting set's sends nothing.
-          await adoptPending(r, st, cells, now);
-          if (st.answerOwed) {
-            const recent = (st.answersAt ?? []).filter((t) => now - t < DAY_MS);
-            if (recent.length < RESTORE_ANSWERS_PER_DAY) {
-              await rotate(r, st, cells, 'answer', now); // its own epoch: the resend pass below sees nothing newly due
-              st.answersAt = [...recent, now];
-              st.answerOwed = false;
-              // Reported with its answer, never on arrival: under the same daily cap, and restores that waited count once.
-              await notify(restoredHandlers, peer);
-            }
-          }
-          // A row without its epoch (a restore) draws it before resending: the fresh marker then sends each unacked update once.
-          if (st.out.some((e) => !e.phoneAcked)) await ensureEpoch(r, st, cells, now);
-          for (const e of st.out) {
-            if (e.phoneAcked) continue;
-            let due: number;
-            if (!e.mailboxAck) due = e.lastDepositAt + RETRY_MS;
-            else {
-              due = Math.min(e.holdUntil ?? Infinity, e.lastDepositAt + DEFAULT_HOLD_MS);
-              if (e.breakKind) due = Math.min(due, e.lastDepositAt + BREAK_ACK_TIMEOUT_MS);
-            }
-            if (now >= due) cells.push({ row: id, peer, sealed: await sealEntry(r, st, cells, e, now), seq: e.seq });
-          }
-        }
-        // a resend may have rotated the epoch: keep its marker and numbering (a current row that had nothing to do stays unstored)
-        if (existed || st.out.length > 0) await deps.store.putRow(id, st);
       }
       await deposit(cells, now);
+      await decide(now);
+      if (firstError !== null) throw firstError;
     },
 
-    async hop(peer, seq) {
-      const r = (await heldRows(peer)).find((x) => x.role === 'current');
-      if (!r) return 'stopped';
-      const st = await load(r);
-      if (st.ended) return 'stopped';
-      const e = st.out.find((x) => x.seq === seq.toString());
-      if (!e) return 'queued';
-      if (e.phoneAcked) return 'phone-acked';
-      return e.mailboxAck ? 'mailbox-acked' : 'queued';
+    hop(peer, seq) {
+      return pass(deps.now(), () => hopOnce(peer, seq));
     },
 
     async relayHealthNotice(now) {
@@ -811,7 +1043,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       const breakPeers = new Set<string>();
       const ordinaryPeers = new Set<string>();
       for (const id of await deps.store.rows()) {
-        const st = await deps.store.getRow(id);
+        const st = await getRow(id);
         if (!st || st.ended) continue;
         const peer = peerOfRow(id);
         for (const e of st.out) {
@@ -823,17 +1055,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       return breakPeers.size >= RELAY_NOTICE_MIN_RECIPIENTS || ordinaryPeers.size >= RELAY_NOTICE_MIN_RECIPIENTS;
     },
 
-    async endPeer(peer) {
-      const ids = new Set([...(await peerRows(peer)), ...(await heldRows(peer)).map((r) => r.id)]);
-      for (const id of ids) {
-        const st = (await deps.store.getRow(id)) ?? freshState();
-        st.ended = true;
-        st.out = [];
-        st.held = [];
-        st.ackOwedAt = null;
-        await deps.store.putRow(id, st);
-      }
-      await deps.store.setRelink(peer, null); // an ended contact leaves no relink flag behind (a later re-add starts clean)
+    endPeer(peer) {
+      return pass(deps.now(), () => endPeerOnce(peer));
     },
 
     async endSet(peer, keyId) {

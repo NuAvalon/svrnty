@@ -20,6 +20,7 @@ import {
   type UpdateCarrier,
 } from './update-carrier';
 import { frameBody, unframeBody } from './body-frame';
+import { ownerOf, sealedSide, serialized } from './carrier-store-test-fixture';
 import {
   MAX_SEALS_PER_KEY,
   createSealCounter,
@@ -42,6 +43,8 @@ const PAIR = new Uint8Array(32).fill(9);
 const EPOCH = new Uint8Array(16).fill(2);
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+/** CARRIER_STORE=sealed runs this whole suite over the sealed store (carrier-store.ts) instead of the in-memory one. */
+const SEALED = process.env.CARRIER_STORE === 'sealed';
 const big = (n: number) => BigInt(n);
 /** The carrier row of a contact under the shared test key. */
 const R = (peer: string, key: Uint8Array = PAIR) => carrierRowId(peer, pairKeyId(key));
@@ -66,8 +69,9 @@ function world(holdMs = 30 * DAY) {
   /** seeded = both directions already share EPOCH (no markers); unseeded = a phone meeting contacts for the first time. */
   function phone(me: string, now: () => number, g: () => number = () => 0, seeded = true, restart = false) {
     // restart = the same phone's stored state under a new carrier (an app restart)
-    const store = restart ? stores.get(me)! : memoryCarrierStore();
-    const device = restart ? devices.get(me)! : memoryDeviceStore();
+    const sealed = !restart && SEALED ? sealedSide(ownerOf(me)) : null;
+    const store = restart ? stores.get(me)! : sealed ? serialized(sealed.store) : memoryCarrierStore();
+    const device = restart ? devices.get(me)! : sealed ? serialized(sealed.device) : memoryDeviceStore();
     if (seeded && !restart) {
       for (const p of [A, B, C, D, E].filter((x) => x !== me)) {
         void device.setEpoch(R(p), EPOCH);

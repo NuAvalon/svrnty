@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { NOT_LINKED_COPY } from '../../../components/contacts/not-linked-line';
-import type { UpdateCarrier, CarrierIncoming, CarrierOutgoing, ReceiveResult, Hop } from '../../carrier/update-carrier';
+import type { UpdateCarrier, CarrierIncoming, CarrierOutgoing, ReceiveResult, Hop, LinkState } from '../../carrier/update-carrier';
 import { buildContactRelations, createDarkBondsStub, createDarkKnowEngineStub, createDarkLitStampVerifier, wireLineVisibility } from './wiring';
 import { decodeLineCell } from './wire';
 import { formatLastSeen, linkStatusCopy, notLinkedNotice } from './copy';
@@ -53,6 +53,10 @@ class FakeUpdateCarrier implements UpdateCarrier {
   onRelinkNeeded(): void {}
   async relinkNeeded(): Promise<boolean> { return false; }
   onPeerRestored(): void {}
+  async linkState(): Promise<LinkState> { return 'ok'; }
+  onRowReset(): void {}
+  onResetHeld(): void {}
+  async repair(): Promise<'none' | 'reset' | 'held'> { return 'none'; }
 }
 
 class MemoryStateStore {
