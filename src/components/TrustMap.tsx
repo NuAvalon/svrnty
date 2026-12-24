@@ -33,7 +33,7 @@ import { gateEdgeTransitiveSets, type HeldAffirmatives } from '@/lib/trust/held-
 import { isPiece2MutualBlockLive } from '@/lib/claim-gates';
 import { GalaxyGateMembrane, GATE_RESERVE_PX } from '@/components/GalaxyGateMembrane';
 import { GrowGatePanel } from '@/components/GrowGatePanel';
-import { loadGateArrivals, getHeldAffirmatives } from '@/lib/identity/client-store';
+import { loadGateArrivals, getHeldAffirmatives, assertBookOpens, UnreadableContactRows } from '@/lib/identity/client-store';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { offsetSpokePair } from '@/components/trust/trust-spoke-paint';
 import {
@@ -65,6 +65,7 @@ import {
   type TrustActionKind,
   type TrustActionTarget,
 } from '@/components/trust-actions/trust-actions';
+import { LINES_HIDDEN_LINE, UNREADABLE_REFUSAL_LINE } from '@/components/contact-management-copy';
 import { MethodHistoryPanel } from '@/components/identity/MethodHistoryPanel';
 import {
   ownerHasVerified,
@@ -111,6 +112,8 @@ interface TrustMapProps {
   ownerFingerprint: string;
   ownerName: string;
   contacts: TrustEdge[];
+  /** A row of the owner's book doesn't open: draw people only, no lines (a blocked person's readable twin must not reappear joined to anyone). */
+  linesWithheld?: boolean;
   /** Empty galaxy CTA — opens Grow (share / in-person). */
   onGrow?: () => void;
   /** Assign a local group label (tag) to selected peers */
@@ -204,6 +207,7 @@ export function TrustMap({
   ownerFingerprint,
   ownerName,
   contacts,
+  linesWithheld = false,
   onGrow,
   onAssignGroup,
   onTrustToggle,
@@ -392,8 +396,9 @@ export function TrustMap({
     const raw = computeTrustLayout(ownerFingerprint, ownerName, visibleContacts, {
       width: world,
       height: world,
+      noBonds: linesWithheld,
     });
-    const mutualBonds = witnessedPeerChords(visibleContacts).map((c) => ({
+    const mutualBonds = (linesWithheld ? [] : witnessedPeerChords(visibleContacts)).map((c) => ({
       a: c.a,
       b: c.b,
     }));
@@ -432,7 +437,7 @@ export function TrustMap({
       margin: 22,
     });
     return { ...raw, nodes, bonds: mutualBonds, glass };
-  }, [ownerFingerprint, ownerName, visibleContacts, world]);
+  }, [ownerFingerprint, ownerName, visibleContacts, world, linesWithheld]);
 
   useEffect(() => {
     if (!ownerFingerprint || layout.nodes.length === 0) return;
@@ -491,12 +496,12 @@ export function TrustMap({
   }, [layout.nodes]);
 
   const chords = useMemo(
-    () => latticeChords(visibleContacts, posById, 2),
-    [visibleContacts, posById],
+    () => (linesWithheld ? [] : latticeChords(visibleContacts, posById, 2)),
+    [visibleContacts, posById, linesWithheld],
   );
   const peerChords = useMemo(
-    () => witnessedPeerChords(visibleContacts),
-    [visibleContacts],
+    () => (linesWithheld ? [] : witnessedPeerChords(visibleContacts)),
+    [visibleContacts, linesWithheld],
   );
   const edgeByFp = useMemo(() => {
     const m = new Map<string, EdgeExtras>();
@@ -598,6 +603,7 @@ export function TrustMap({
       if (!focusEdge || !confirmTarget) return;
       setConfirmBusy(true);
       try {
+        await assertBookOpens(ownerFingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
         const result = await applyTrustAction(kind, confirmTarget, {
           applyLocal: async (patch) => {
             if (patch.kind === 'remove') {
@@ -629,11 +635,15 @@ export function TrustMap({
         if (kind === 'remove' || kind === 'block') {
           clearFocus();
         }
+      } catch (err) {
+        if (!(err instanceof UnreadableContactRows)) throw err;
+        setConfirmKind(null);
+        setActionNote(UNREADABLE_REFUSAL_LINE); // refused while a row of the book doesn't open: nothing written
       } finally {
         setConfirmBusy(false);
       }
     },
-    [focusEdge, confirmTarget, onRemoveContact, onTrustToggle, onBlockContact, clearFocus]
+    [focusEdge, confirmTarget, onRemoveContact, onTrustToggle, onBlockContact, clearFocus, ownerFingerprint]
   );
 
   const openFocus = useCallback((id: string) => {
@@ -869,6 +879,9 @@ export function TrustMap({
 
   return (
     <div style={shellStyle} data-testid="trust-map-shell" data-fullscreen={fullscreen ? '1' : '0'}>
+      {linesWithheld && (
+        <p role="status" data-testid="trust-map-lines-withheld" style={{ margin: '0 0 8px', fontSize: 13, lineHeight: 1.5 }}>{LINES_HIDDEN_LINE}</p>
+      )}
       <div
         style={{
           display: 'flex',

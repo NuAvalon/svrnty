@@ -9,6 +9,7 @@ import { EnvelopeRefused, EnvelopeWrongPassword, MIN_EXPORT_PASSWORD_LENGTH } fr
 import { RESTORE_MESSAGES } from '@/lib/identity/restore-errors';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
 import { ContactBookTooLarge } from './book-import';
+import { UnreadableContactRows, UNREADABLE_REFUSAL_WORDS } from './unreadable-rows';
 import { SEALED_BOOK_MESSAGES } from './sealed-book-import';
 import { errorTag } from '@/lib/error-tag';
 import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
@@ -64,6 +65,7 @@ export function importFailureView(err: unknown): ImportFailureView {
 
 /** The contact book's plain-paste import catch. */
 export function plainPasteFailureMessage(err: unknown): string {
+  if (err instanceof UnreadableContactRows) return UNREADABLE_REFUSAL_WORDS; // refused before any write: a row of the book does not open
   if (err instanceof ContactBookTooLarge) return SEALED_BOOK_MESSAGES.tooLarge;
   if (err instanceof SyntaxError) return CONTACT_IO_MESSAGES.invalidJson;
   return dbUpgradeBlockedMessage(err) ?? CONTACT_IO_MESSAGES.importUnknown;
