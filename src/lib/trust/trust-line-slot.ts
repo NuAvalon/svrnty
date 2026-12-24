@@ -163,6 +163,17 @@ export function pairSlots(
   return { presenterSlot: concatBytes(t, checkHalf(k, V)), voucherSlot: concatBytes(vouchHalf(t, P), k) };
 }
 
+/** Both ends' slots for a class-wide viewer set, without a viewer fingerprint or roll. This is the minimal v2 helper
+ *  shared by the line-visibility builder; the v1 viewer/roll exports above are unchanged. */
+export function classPairSlots(kRole: Uint8Array, fpPresenter: string, fpVoucher: string): { presenterSlot: Uint8Array; voucherSlot: Uint8Array } {
+  const key = bytesOf('bad-line-key', 'kRole', kRole, 32);
+  const P = fp('fpPresenter', fpPresenter);
+  const V = fp('fpVoucher', fpVoucher);
+  const t = hmac(sha256, key, LABEL_T).slice(0, PRF);
+  const k = hmac(sha256, key, LABEL_K).slice(0, PRF);
+  return { presenterSlot: concatBytes(t, checkHalf(k, V)), voucherSlot: concatBytes(vouchHalf(t, P), k) };
+}
+
 /**
  * The slot of role `role` I put in my frame to `viewerFp` for my bond with `peerFp`. Refuses a viewer who is one of the
  * pair (a line is never shown to its own ends) and a pair with myself. Which role(s) a viewer gets is the caller's rule.
