@@ -63,8 +63,9 @@ export function createVisibilitySettings(initial?: Partial<{
     setLevelFor(peer, level) { levels.set(peer, level); },
     levelFor(peer) { return levels.get(peer) ?? defaultTrustLevel; },
     effectiveLevelFor(contact, consentRecorded = false) {
-      // Hand-added contacts stay private until the cryptographic channel is established and consent is recorded.
-      if (contact.handAdded && (!contact.linked || !consentRecorded)) return 'private';
+      // Unlinked contacts are always private; hand-added contacts also need recorded consent.
+      if (!contact.linked) return 'private';
+      if (contact.handAdded && !consentRecorded) return 'private';
       return levels.get(contact.fp) ?? defaultTrustLevel;
     },
     setExcluded(fp, excluded) {
@@ -83,7 +84,23 @@ export function createVisibilitySettings(initial?: Partial<{
       ]);
     },
     setGroup(name, members) { groupMembers.set(name, new Set(members)); },
-    deleteGroup(name) { groupMembers.delete(name); },
+    deleteGroup(name) {
+      // Deleting a group must never silently un-hide: every member hidden through it becomes a direct hide first.
+      const members = groupMembers.get(name);
+      if (members) {
+        const promote = (groups: Map<string, Set<string>>, direct: Map<string, Set<string>>) => {
+          for (const [key, names] of groups) {
+            if (!names.has(name)) continue;
+            for (const member of members) put(direct, key, member);
+            names.delete(name);
+            if (names.size === 0) groups.delete(key);
+          }
+        };
+        promote(hiddenGroups, hiddenPeople);
+        promote(knowHiddenGroups, knowHiddenPeople);
+      }
+      groupMembers.delete(name);
+    },
     groups() {
       return [...groupMembers.entries()].map(([name, members]) => ({ name, members: dedupe(members) }));
     },

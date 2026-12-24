@@ -61,6 +61,10 @@ export interface KnowEngine {
   onOverlap(handler: (peer: string, overlap: string[]) => Promise<void>): void;
 }
 
+/** Store read over the sealed pass lists: true only while a live pass issued by owner exists, the peer's outbound
+ *  row is present, and the peer is neither blocked nor removed. A locked or unreadable store reads as false. */
+export type IsLinked = (owner: string, peer: string) => boolean;
+
 export type LitStampVerifier = (stamp: Uint8Array, senderFp: string) => { valid: true; litAtMs: number } | { valid: false };
 
 export interface DrawnLine {

@@ -7,6 +7,7 @@ export type {
   ContactRelation,
   VisibilityLevel,
   VisibilitySettings,
+  IsLinked,
   KnowInputProvider,
   KnowEngine,
   LitStampVerifier,
@@ -21,7 +22,11 @@ export { createLineViewer } from './viewer';
 export {
   NEUTRAL_UNSHARED_COPY,
   KNOW_HIDE_EFFECT_COPY,
+  KEY_ONLY_STATUS_COPY,
+  DELETE_GROUP_NOTICE_COPY,
   excludeToggleNotice,
   formatLastSeen,
   viewerLineScreen,
+  notLinkedNotice,
+  linkStatusCopy,
 } from './copy';

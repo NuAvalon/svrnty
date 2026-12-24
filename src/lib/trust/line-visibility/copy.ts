@@ -17,3 +17,15 @@ export function viewerLineScreen(
   void reason;
   return { text: NEUTRAL_UNSHARED_COPY };
 }
+
+export const KEY_ONLY_STATUS_COPY = 'Can message';
+
+export function notLinkedNotice(name: string): string {
+  return `${name} isn't linked yet. You'll be linked once you've both exchanged passes.`;
+}
+
+export function linkStatusCopy(state: 'linked' | 'key-only'): string {
+  return state === 'linked' ? 'linked' : KEY_ONLY_STATUS_COPY;
+}
+
+export const DELETE_GROUP_NOTICE_COPY = 'The people in this group will still not see what you hid from it.';

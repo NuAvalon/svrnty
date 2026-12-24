@@ -1,4 +1,4 @@
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bondRoles, classSlotFor, deriveBondLineKey, rolesForClass } from './slot-v2';
 import { encodeFillerCell, encodeLineCells, decodeLineCell, type LineCellPayload } from './wire';
@@ -9,6 +9,7 @@ import type {
   CarrierIncoming,
   CarrierOutgoing,
   ContactRelation,
+  IsLinked,
   LitBond,
   LitStampVerifier,
   LineSlotItem,
@@ -29,6 +30,7 @@ export interface LinePublisherArgs {
   nowMs(): number;
   trialInstantReleaseEnabled?: boolean;
   consentRecordedFor?: (peer: string) => boolean;
+  isLinked?: IsLinked;
 }
 
 export interface PublishOptions {
@@ -45,8 +47,9 @@ function sortedPair(fpA: string, fpB: string): [string, string] {
 /** Publishes class-wide line halves. Same-class viewers receive the same item set for every bond whose ends they
  *  are not; distinct hide rules make distinct sub-classes. Accepted limits: colluding viewers in one class can join
  *  their copies of that class key; a modified app can retain halves it already received; offline cuts are visible only
- *  after the partner next bumps e; e-bump timing says when a change happened, not who caused it; first contact is
- *  bulk-sized by design. Halves are authenticated only by the pair channel and are never signed. */
+ *  after the partner next bumps e; e-bump timing says when a change happened, not who caused it; full sets go as one
+ *  or more 'update' cells, every cell the identical LINE_CELL_BYTES length. Halves are authenticated only by the pair
+ *  channel and are never signed. */
 export function createLinePublisher(args: LinePublisherArgs) {
   const peerConfirmedTrustTrust = new Set<string>();
   const adoptedE = new Map<string, number>();
@@ -55,8 +58,19 @@ export function createLinePublisher(args: LinePublisherArgs) {
   const cutPeers = new Set<string>();
   const pendingResync = new Set<string>();
   const fullEpochs = new Map<string, number>();
+  // Opaque random per audience+epoch, never derived from the hide set: the wire must not leak who is hidden.
+  const wireClassIds = new Map<string, string>();
 
   const eFor = (bond: LitBond) => Math.max(bond.e, adoptedE.get(bond.peer) ?? 0);
+
+  function isContactLinked(contact: ContactRelation): boolean {
+    if (!args.isLinked) return contact.linked === true;
+    try {
+      return args.isLinked(args.myFp, contact.fp) === true;
+    } catch {
+      return false; // a locked or unreadable pass store fails closed
+    }
+  }
 
   async function bumpLitBonds(except?: string): Promise<Map<string, number>> {
     const out = new Map<string, number>();
@@ -110,8 +124,8 @@ export function createLinePublisher(args: LinePublisherArgs) {
     for (const bond of lit) {
       if (cutPeers.has(bond.peer) || bond.peer === args.myFp) continue;
       const relation = contactByFp.get(bond.peer);
-      if (!relation) continue; // fail closed when bond state and contact state disagree
-      const level = args.settings.effectiveLevelFor(relation, args.consentRecordedFor?.(bond.peer) === true);
+      if (!relation || !isContactLinked(relation)) continue; // fail closed when bond/contact/pass state disagree
+      const level = args.settings.effectiveLevelFor({ ...relation, linked: true }, args.consentRecordedFor?.(bond.peer) === true);
       if (level === 'private') continue;
       if (level === 'trust-trust' && !peerConfirmedTrustTrust.has(bond.peer)) {
         confirmPeers.add(bond.peer);
@@ -150,6 +164,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
     const firstContactDraft = new Set(firstContactDone);
     const pendingResyncDraft = new Set(pendingResync);
     const fullEpochDraft = new Map(fullEpochs);
+    const wireClassIdsDraft = new Map(wireClassIds);
     const contactByFp = new Map(contacts.map((c) => [c.fp, c]));
     for (const peer of [...firstContactDraft]) {
       if (!contactByFp.has(peer)) {
@@ -163,7 +178,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
     const audienceByContact = new Map<string, { key: string; targetClass: 'T' | 'K' }>();
     const audiencePlans = new Map<string, { targetClass: 'T' | 'K'; contacts: ContactRelation[] }>();
     for (const contact of contacts) {
-      if (!contact.knows || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp)) continue;
+      if (!contact.knows || !isContactLinked(contact) || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp)) continue;
       const audience = audienceKey(contact, hidden);
       audienceByContact.set(contact.fp, audience);
       const existing = audiencePlans.get(audience.key) ?? { targetClass: audience.targetClass, contacts: [] };
@@ -178,7 +193,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
 
     const outs: CarrierOutgoing[] = [];
     for (const contact of contacts) {
-      const sendFiller = !contact.knows || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp);
+      const sendFiller = !contact.knows || !isContactLinked(contact) || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp);
       const common = { peer: contact.fp, feature: 'line' as const, ...(opts.breakKind === true ? { breakKind: true } : {}) };
       if (opts.cutTarget === contact.fp) {
         // Remove and block deliberately produce the same control body; neither carries a timestamp.
@@ -210,9 +225,13 @@ export function createLinePublisher(args: LinePublisherArgs) {
       const levelConfirms = classState.confirmPeers.has(contact.fp)
         ? [{ peer: contact.fp, level: 'trust-trust' as const }]
         : undefined;
+      // The epoch inside the key makes every full set mint a fresh opaque id; deltas in one epoch reuse it.
+      const classKey = `${audience.key}:${currentEpoch}`;
+      const classId = wireClassIdsDraft.get(classKey) ?? bytesToHex(randomBytes(16));
+      wireClassIdsDraft.set(classKey, classId);
       let payloads: LineCellPayload[];
       if (mustFull) {
-        payloads = [cellPayload({ kind: 'full-chunk', adds: visibleItems, ...(eBumps ? { eBumps } : {}), ...(levelConfirms ? { levelConfirms } : {}) }, audience.key, currentEpoch)];
+        payloads = [cellPayload({ kind: 'full-chunk', adds: visibleItems, ...(eBumps ? { eBumps } : {}), ...(levelConfirms ? { levelConfirms } : {}) }, classId, currentEpoch)];
         firstContactDraft.add(contact.fp);
         pendingResyncDraft.delete(contact.fp);
       } else {
@@ -220,10 +239,10 @@ export function createLinePublisher(args: LinePublisherArgs) {
         const removes: Uint8Array[] = [];
         for (const [key, item] of current) if (!prior.has(key)) adds.push(item);
         for (const [key, item] of prior) if (!current.has(key)) removes.push(item.slot);
-        payloads = [cellPayload({ kind: 'delta', adds, removes, ...(eBumps ? { eBumps } : {}), ...(levelConfirms ? { levelConfirms } : {}) }, audience.key, currentEpoch)];
+        payloads = [cellPayload({ kind: 'delta', adds, removes, ...(eBumps ? { eBumps } : {}), ...(levelConfirms ? { levelConfirms } : {}) }, classId, currentEpoch)];
       }
       previousDraft.set(contact.fp, current);
-      const kind = mustFull ? 'bulk' : 'update';
+      const kind = 'update' as const; // every line cell is an update cell; bulk shape is for Know batches only
       for (const payload of payloads) {
         for (const body of encodeLineCells(payload)) outs.push({ ...common, kind, body });
       }
@@ -237,6 +256,8 @@ export function createLinePublisher(args: LinePublisherArgs) {
     for (const peer of pendingResyncDraft) pendingResync.add(peer);
     fullEpochs.clear();
     for (const [peer, epoch] of fullEpochDraft) fullEpochs.set(peer, epoch);
+    wireClassIds.clear();
+    for (const [key, id] of wireClassIdsDraft) wireClassIds.set(key, id);
     return result;
   }
 

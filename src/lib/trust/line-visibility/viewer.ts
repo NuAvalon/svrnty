@@ -8,6 +8,7 @@ import type {
   CarrierIncoming,
   ContactRelation,
   DrawnLine,
+  IsLinked,
   KnowEngine,
   KnowInputProvider,
   LitStampVerifier,
@@ -62,6 +63,7 @@ export function createLineViewer(args: {
   verifyLitStamp: LitStampVerifier;
   nowMs(): number;
   trialInstantReleaseEnabled?: boolean;
+  isLinked?: IsLinked;
 }): KnowInputProvider & {
   handleIncoming(msg: CarrierIncoming): Promise<void>;
   litTrustLines(atMs?: number): DrawnLine[];
@@ -176,8 +178,17 @@ export function createLineViewer(args: {
     overlaps.set(peer, [...new Set(overlap)]); // newer overlap overwrites older wholesale
   });
 
+  function isContactLinked(contact: ContactRelation): boolean {
+    if (!args.isLinked) return contact.linked === true;
+    try {
+      return args.isLinked(args.myFp, contact.fp) === true;
+    } catch {
+      return false; // a locked or unreadable pass store fails closed
+    }
+  }
+
   function contactKnown(fp: string): boolean {
-    return !args.settings.excluded(fp) && args.getContacts().some((contact) => contact.fp === fp && contact.knows);
+    return !args.settings.excluded(fp) && args.getContacts().some((contact) => contact.fp === fp && contact.knows && isContactLinked(contact));
   }
 
   function litTrustLines(atMs = args.nowMs()): DrawnLine[] {
@@ -235,11 +246,14 @@ export function createLineViewer(args: {
     drawnLines,
     async knowInputFor(peer) {
       if (!args.settings.isKnowVisible() || args.settings.excluded(peer)) return { kind: 'filler' };
-      const contacts = args.getContacts()
+      const all = args.getContacts();
+      const peerContact = all.find((c) => c.fp === peer);
+      if (!peerContact || !peerContact.knows || !isContactLinked(peerContact)) return { kind: 'filler' };
+      const contacts = all
         .filter((c) => c.knows
+          && isContactLinked(c)
           && c.fp !== peer
           && c.fp !== args.myFp
-          && !(c.handAdded && !c.linked)
           && !args.settings.isContactHiddenInKnowFrom(c.fp, peer))
         .map((c) => c.fp)
         .sort();
