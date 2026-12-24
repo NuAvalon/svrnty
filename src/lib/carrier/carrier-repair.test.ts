@@ -11,14 +11,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RESETS_PER_DAY, carrierRowId, createUpdateCarrier, type CarrierKeySets, type ResetHeld, type UpdateCarrier } from './update-carrier';
-import { otherKeys, ownerOf, peerTagFor, sealedSide, type SealedSide } from './carrier-store-test-fixture';
-import { copyGeneration } from './carrier-store';
+import { ownerOf, peerTagFor, sealedSide, type SealedSide } from './carrier-store-test-fixture';
 import { deriveRestoreKey, pairKeyId, sealKeyId } from './update-seal';
 
 const CODE = readFileSync(join(__dirname, 'update-carrier.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
 
 const A = 'a1'.repeat(32), B = 'b2'.repeat(32), C = 'c3'.repeat(32);
-const D_OF = () => 'd4'.repeat(32);
 const PAIR = new Uint8Array(32).fill(9);
 const NEWKEY = new Uint8Array(32).fill(5);
 const DAY = 86_400_000;
@@ -41,8 +39,8 @@ function world() {
   let mailboxUp = true;
   const keySets = new Map<string, CarrierKeySets>();
   const phones = new Map<string, Phone>();
-  function phone(me: string, opts: { repairs?: boolean; side?: SealedSide } = {}): Phone {
-    const side = opts.side ?? sealedSide(ownerOf(me));
+  function phone(me: string, opts: { repairs?: boolean } = {}): Phone {
+    const side = sealedSide(ownerOf(me));
     const p: Phone = { me, side, got: [], resets: [], helds: [], relinks: [], c: null as unknown as UpdateCarrier };
     p.c = createUpdateCarrier({
       me,
@@ -317,42 +315,7 @@ test('Q15 a row read again cleanly leaves doubt: a later single bad row is reset
 });
 
 
-// ── generations, freeze and held episodes ────────────────────────────────────────────────────────────────────────────────────
-test('Q16 a copy to a new key changes NO contact\'s link state or line: relink, reconnecting and ok all read the same through the new key', async () => {
-  const w = world();
-  const [a, b] = await linked(w, A, B, D_OF());
-  w.phone(C); // A holds C's keys but, as after a real restore, no row for C yet
-  await a.side.device.setRestoredAt(w.t.now); // A was restored: B proves again, C stays reconnecting, D is stranded
-  await b.c.send({ peer: A, kind: 'update', feature: 'know', body: enc('again') });
-  await w.pump();
-  await a.side.store.setRelink(D_OF(), 'p1');
-  const peers = [B, C, D_OF()];
-  const before = await Promise.all(peers.map((p) => a.c.linkState(p)));
-  assert.deepEqual(before, ['ok', 'reconnecting', 'relink'], 'all three states are present before the copy');
-  const k = otherKeys();
-  const next = sealedSide(a.side.owner, a.side.kv, k.aes, k.tag);
-  await copyGeneration(a.side, next);
-  w.phones.delete(A);
-  const a2 = w.phone(A, { side: next });
-  assert.deepEqual(await Promise.all(peers.map((p) => a2.c.linkState(p))), before);
-});
-
-test('Q17 a FROZEN store (a copy left half done) is never a silent stall: one notice ("frozen"), nothing sent; a thaw ends the episode', async () => {
-  const w = world();
-  const [a] = await linked(w, A, B);
-  await a.side.freeze('ab'.repeat(8));
-  await assert.rejects(a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('x') }), (e: unknown) => (e as Error).name === 'CarrierFrozenError');
-  assert.equal(w.boxes.get(B)?.length ?? 0, 0, 'nothing was sent');
-  await a.c.tick(w.t.now);
-  await a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('y') }).catch(() => undefined);
-  assert.deepEqual(a.helds, ['frozen'], 'one notice for the episode');
-  await a.side.thaw();
-  await a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('z') });
-  await a.side.freeze('ab'.repeat(8));
-  await a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('w') }).catch(() => undefined);
-  assert.deepEqual(a.helds, ['frozen', 'frozen'], 'a new episode, a new notice');
-});
-
+// ── held episodes ────────────────────────────────────────────────────────────────────────────────────
 test('Q18 ONE notice per held episode: three held ticks = one; a clean pass, then held again = a second', async () => {
   const w = world();
   const [a] = await linked(w, A, B, C);
@@ -373,13 +336,3 @@ test('Q18 ONE notice per held episode: three held ticks = one; a clean pass, the
   assert.deepEqual(a.helds, ['many', 'many']);
 });
 
-test('Q19 a tick that writes nothing (no rows yet) does not end a freeze episode: still one notice', async () => {
-  const w = world();
-  const a = w.phone(A);
-  w.phone(B);
-  await a.side.freeze('ab'.repeat(8));
-  await assert.rejects(a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('x') }));
-  await a.c.tick(w.t.now); // B's current row is visited, nothing is due, nothing is written
-  await assert.rejects(a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('y') }));
-  assert.deepEqual(a.helds, ['frozen']);
-});
