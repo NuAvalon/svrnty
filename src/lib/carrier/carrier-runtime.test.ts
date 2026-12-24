@@ -246,3 +246,26 @@ test('R11 the doorbell listener never reads the message: any message, even one s
   sender.close(); close();
   assert.deepEqual(rings, [0, 0], 'rung twice, with nothing passed on');
 });
+
+test('R12 LOCK during a pending look: running() is null at once, the lock is held until that look settles (never two carriers), then released, and no look follows', async () => {
+  const lm = lockManager(); const c = clock();
+  let release: (() => void) | null = null;
+  let looks = 0;
+  const t1 = tab(lm, c, { tick: async () => {
+    looks += 1;
+    if (looks === 2) await new Promise<void>((r) => { release = r; });
+  } });
+  const t2 = tab(lm, c);
+  t1.rt.onUnlock(A); t2.rt.onUnlock(A);
+  await c.advance(TICK_MS);
+  assert.equal(looks, 2, 'the second look is held open');
+  t1.rt.onLock();
+  assert.equal(t1.rt.running(), null, 'not running from the moment of the lock');
+  await c.advance(TICK_MS);
+  assert.ok(lm.held(carrierLockName(A)), 'still held while the look is in flight');
+  assert.deepEqual(t2.built, [], 'so the other tab has not started a second carrier');
+  release!();
+  await c.advance(3 * TICK_MS);
+  assert.equal(looks, 2, 'no look after the lock, not even the one a ring or the timer would have run');
+  assert.deepEqual(t2.built, [A], 'released once the look settled: the other tab took over');
+});

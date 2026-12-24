@@ -83,6 +83,7 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
         let again = false;
         let last = -Infinity;
         let dueAt = Infinity;
+        let current: Promise<void> = Promise.resolve(); // the look in flight, if any
         const arm = (at: number) => {
           if (!live() || at >= dueAt) return;
           cancelTimer?.();
@@ -97,11 +98,11 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
           if (!live()) return;
           if (inFlight) { again = true; return; }
           inFlight = true;
-          try {
-            await carrier.tick(d.now());
-          } catch {
-            // dropped: the next look runs on time
-          }
+          current = carrier.tick(d.now()).then(
+            () => undefined,
+            () => undefined, // dropped: the next look runs on time
+          );
+          await current;
           inFlight = false;
           last = d.now();
           if (!live()) return;
@@ -121,6 +122,7 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
         if (!live()) return;
         void look();
         await held;
+        await current; // a look still in flight finishes under the lock: never two carriers for one owner
       })
       .catch(() => {
         // withdrawn (AbortError) or the lock manager refused: nothing runs
