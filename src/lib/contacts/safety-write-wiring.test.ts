@@ -20,11 +20,13 @@ function body(text: string, startMarker: string, endMarker: string): string {
 test('block / unblock takes the contact lock around its write', () => {
   const ui = src('../../components/ContactManagement.tsx');
   const h = body(ui, 'const handleSetBlocked', 'const confirmTarget');
-  // Block writes the clicked row, Unblock every row of the person in one commit (unblockPerson): both under the one lock of the clicked row.
-  assert.match(h, /const writeBlockFlag = \(\) => withSafetyWrite\(contact\.id, \(\) => \(blocked \? updateContact\(contact\.id, \(fresh\) => blockPatch\(fresh, true\)\) : unblockPerson\(fingerprint, contact\.id\)\)\);/);
+  // Block writes the clicked row with the person's whole set (blockContactWithSets: flag + pair key + passes + second sets in one commit), Unblock every row of the person in one commit (unblockPerson): both under the one lock of the clicked row.
+  assert.match(h, /const writeBlockFlag = \(\) => withSafetyWrite\(contact\.id, \(\) => \(blocked \? blockContactWithSets\(fingerprint, contact\.id, durableId\) : unblockPerson\(fingerprint, contact\.id\)\)\);/);
   // the durable id handed to the latch/suppression is the one derived from the row's KEYS (a prefix or colon row still names the person).
   assert.match(h, /const durableId = \(await derivedIdOfStoredRow\(clickedRow\)\) \?\? contact\.fingerprint;/);
   assert.match(h, /await setContactBlocked\(fingerprint, durableId, blocked, writeBlockFlag\)/);
+  // and the helper still writes the block patch of the HELD record, compared at commit time (the same patch the screen wrote before M4).
+  assert.match(src('../trust/block-latch-wiring.ts'), /await updateContactIfWithin\(contactId, \(fresh\) => blockPatch\(fresh, true\), async \(\) => \{/);
 });
 
 test('a share-settings change (go-private among them) takes the contact lock around its write', () => {
