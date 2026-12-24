@@ -65,10 +65,11 @@ test('importPlaintextContacts: only a row addContact REFUSED is skipped; a faile
   const s = body('export async function importPlaintextContacts(', 'export async function importAll(');
   assert.match(s, /if \(!\(e instanceof ContactRefused\)\) throw e;/);
   const add = body('async function addContactChecked(', '\n}\n'); // the one add body: addContact and the restore add are thin wrappers over it
-  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 3, 'the three deliberate refusals are typed, the first two with their messages unchanged');
+  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 4, 'the four deliberate refusals are typed, the first two with their messages unchanged');
   assert.match(add, /ContactRefused\('owner-stamp'/);
   assert.match(add, /fingerprint↔key binding failed/);
   assert.match(add, /verify-before-trust/);
+  assert.match(add, /ContactRefused\('hand-not-linked'/);
 });
 
 test('keyless contact matching ignores the block flag (a row blocked in the backup and the same row unblocked here are one contact, so the restore tightens it instead of adding a copy)', () => {

@@ -59,7 +59,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, hasUnprotectedContactRows, addContact, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
+  getAllContacts, hasUnprotectedContactRows, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -866,7 +866,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           setExchangeResult({ success: true, message: `You already have "${displayName}".` });
         }
       } else {
-        await addContact(fingerprint, {
+        // A card is a straight-to-book add, like a hand-add: the person starts private and stays so until the two phones are linked.
+        await addContactByHand(fingerprint, {
           name: displayName,
           email: contactIdentity.email || '',
           fingerprint: contactIdentity.fingerprint,
@@ -891,6 +892,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     } catch (err) {
       if (err instanceof SyntaxError) {
         setExchangeResult({ success: false, message: 'Invalid JSON — paste a valid identity exchange package' });
+      } else if (err instanceof ContactAlreadyHere) {
+        setExchangeResult({ success: true, message: err.existing.name ? `You already have "${err.existing.name}".` : VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY_SHORT }); // added meanwhile by another road: nothing about them changed
       } else {
         setExchangeResult({ success: false, message: contactFailureMessage(err, 'import') });
       }
