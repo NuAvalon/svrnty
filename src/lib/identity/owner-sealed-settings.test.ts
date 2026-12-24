@@ -54,10 +54,10 @@ test('S1b the cache list holds ONLY the trust-line tables, shares nothing with t
     assert.equal(listed.some((l) => l.name === c.name || l.recordId === c.recordId || l.settingKey === c.settingKey), false, `${c.name} is not also an owner record`);
   }
   const held = store.slice(store.indexOf('async function readHeldSet('), store.indexOf('\n}\n', store.indexOf('async function readHeldSet(')));
-  assert.doesNotMatch(held, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|know_session|KnowSession|knowSession/, 'the held set never enumerates a cache: a leftover row can never refuse a restore');
+  assert.doesNotMatch(held, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|know_session|KnowSession|knowSession|carrier_|CarrierStore|carrierSealer/, 'the held set never enumerates a cache or a carrier row: a leftover row can never refuse a restore');
   const ex = store.slice(store.indexOf('export async function exportAll('), store.indexOf('\n}\n', store.indexOf('export async function exportAll(')));
   assert.ok(ex.length > 0, 'exportAll exists');
-  assert.doesNotMatch(ex, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|TrustLine|know_session|KnowSession|knowSession/, 'exportAll never names the tables or the Know session rows');
+  assert.doesNotMatch(ex, /OWNER_SEALED_CACHES|trust_line|TRUST_LINE|TrustLine|know_session|KnowSession|knowSession|carrier_|CarrierStore|carrierSealer/, 'exportAll never names the tables, the Know session rows or the carrier rows');
 });
 
 test('S2 the list has no duplicate name, id or key, and its ids are the reserved ones (never a contact id)', () => {
@@ -68,9 +68,9 @@ test('S2 the list has no duplicate name, id or key, and its ids are the reserved
   for (const l of listed) assert.match(store, new RegExp(`const ${l.recordId} = '[a-z0-9]+:[a-z-]+';`), `${l.recordId} is a reserved id constant`);
 });
 
-test('S3 the sealed writes that are NOT a listed record are exactly four: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows), the Know session sealer (the AAD is from the ROW KEY) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
+test('S3 the sealed writes that are NOT a listed record are exactly five: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows), the Know session sealer and the carrier sealer (each AAD from the ROW KEY) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
   const m = [...store.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].map((x) => x[1]);
-  assert.deepEqual(m, ['id', 'aad', 'knowAad', 'recordId'], 'the contact row, the beacon sealer, the Know session sealer, then the replay store\'s sealer: a fifth lowercase-id site must be classified and covered by the restore check before it is added here');
+  assert.deepEqual(m, ['id', 'aad', 'knowAad', 'carrierAad', 'recordId'], 'the contact row, the beacon sealer, the Know session sealer, the carrier sealer, then the replay store\'s sealer: a sixth lowercase-id site must be classified and covered by the restore check before it is added here');
   const a = store.indexOf('function beaconSessionSealer(');
   assert.ok(a >= 0, 'the sealer exists');
   assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
@@ -82,6 +82,13 @@ test('S3 the sealed writes that are NOT a listed record are exactly four: the co
   assert.match(store.slice(k, store.indexOf('\n}\n', k)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*knowAad\s*,/, 'the knowAad site is the Know session sealer');
   const heldK = store.indexOf('async function readHeldSet(');
   assert.doesNotMatch(store.slice(heldK, store.indexOf('\n}\n', heldK)), /know_session|KnowSession|knowSession/, 'and the held set does not enumerate it: the exemption is stated, not an oversight');
+  // The carrier site, classified: its rows are DEVICE-ONLY transport state of the update carrier (carrier-store.ts), not owner records and never in a backup (a restore =
+  // keys kept, rows gone), so they are DELIBERATELY not members of the held set. Unlike a cache they are never reset in bulk: the carrier's guard resets one row at a time
+  // when the owner's canary still opens (update-carrier.ts UNREADABLE ROWS; carrier-repair.test.ts Q1-Q5).
+  const c = store.indexOf('function carrierSealer(');
+  assert.ok(c >= 0, 'the carrier sealer exists');
+  assert.match(store.slice(c, store.indexOf('\n}\n', c)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*carrierAad\s*,/, 'the carrierAad site is the carrier sealer');
+  assert.doesNotMatch(store.slice(heldK, store.indexOf('\n}\n', heldK)), /carrier_|CarrierStore|carrierSealer/, 'and the held set does not enumerate it: the exemption is stated, not an oversight');
   // The third site, classified: the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
   // held set that the restore's passphrase check opens (a restore must not read as "stopped partway" because of them). Their safety across a re-key lives elsewhere and is pinned there:
   // a restore that changes the key is refused by the domain guard whenever held records exist, the passphrase change purges them BEFORE it re-keys (gate-claim-glue.test.ts G18), and a

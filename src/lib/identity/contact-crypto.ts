@@ -390,3 +390,27 @@ export async function deriveKnowRowIdKey(keys: Pick<ContactCryptoKeys, 'indexBas
     ['sign'],
   );
 }
+
+/** The label of the carrier store's contact tag key. Its own label, so a contact's carrier rows can never be linked to its Know rows or its index entry. */
+export const CARRIER_ROW_ID_INFO = 'svrnty:carrier-rowid:v1';
+
+/**
+ * ONE owner's carrier tag key: HKDF-Expand(master, info = CARRIER_ROW_ID_INFO || 0x00 || ownerFingerprint), built like deriveKnowRowIdKey.
+ * A contact's tag is hex(HMAC-SHA256(this key, peer)), so no stored carrier key names the contact. Non-extractable, ['sign'] only.
+ */
+export async function deriveCarrierRowIdKey(keys: Pick<ContactCryptoKeys, 'indexBase' | 'indexSalt'>, ownerFingerprint: string): Promise<CryptoKey> {
+  if (typeof ownerFingerprint !== 'string' || ownerFingerprint.length === 0 || ownerFingerprint.includes('\u0000')) throw new Error('carrier row-id key: a non-empty owner without NUL is required');
+  const label = new TextEncoder().encode(CARRIER_ROW_ID_INFO);
+  const owner = new TextEncoder().encode(ownerFingerprint);
+  const info = new Uint8Array(label.length + 1 + owner.length);
+  info.set(label, 0);
+  info[label.length] = 0;
+  info.set(owner, label.length + 1);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: keys.indexSalt, info },
+    keys.indexBase,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+}

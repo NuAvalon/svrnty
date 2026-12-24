@@ -574,6 +574,7 @@ test('P2 every sealed settings family is accounted for: the owner records and th
     if (id === 'aad') return READ + ': the beacon pair and latch rows';
     if (id === 'recordId') return 'NOT counted: the gate-claim replay rows, switched off (live-book-poll opts.v2.state.persisted)';
     if (id === 'knowAad') return 'NOT counted: the Know session rows, a cache, reset when unreadable (know-session-store.ts)';
+    if (id === 'carrierAad') return 'NOT counted: the carrier rows, device-only transport state, reset one row at a time by the carrier\'s guard (carrier-store.ts)';
     const name = listed.get(id);
     if (name && settingsNames.has(name)) return READ;
     if (name && cacheNames.has(name)) return 'NOT counted: a cache, reset when unreadable';
@@ -589,6 +590,14 @@ test('P2b the Know session seal site is named knowAad, so P2 accounts it as a ca
   assert.ok(body.length > 0, 'the Know sealer exists');
   assert.match(body, /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*knowAad\s*,/, 'seals under its own identifier');
   assert.match(body, /decryptContactRecord<unknown>\(\s*_sessionKey\s*,\s*knowAad\s*,/, 'opens under the same one');
+  assert.doesNotMatch(body, /\baad\b/, 'a bare aad would be counted as a beacon row (held set) by P2');
+});
+
+test('P2c the carrier seal site is named carrierAad, so P2 accounts it as device-only carrier state and never counts it under the beacon rows\' \'aad\' rule', () => {
+  const body = code(SRC).slice(code(SRC).indexOf('function carrierSealer('), code(SRC).indexOf('export function createCarrierStorePorts('));
+  assert.ok(body.length > 0, 'the carrier sealer exists');
+  assert.match(body, /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*carrierAad\s*,/, 'seals under its own identifier');
+  assert.match(body, /decryptContactRecord<unknown>\(\s*_sessionKey\s*,\s*carrierAad\s*,/, 'opens under the same one');
   assert.doesNotMatch(body, /\baad\b/, 'a bare aad would be counted as a beacon row (held set) by P2');
 });
 
