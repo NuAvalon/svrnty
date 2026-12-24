@@ -215,3 +215,38 @@ test('road a reads nothing: an unreadable pass book does not block the admit', a
   assert.ok(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), 'admitted');
   await assert.rejects(admit(carried('c'), 'nonce-live'), /unreadable/, 'control: with a set, the unreadable book refuses');
 });
+
+// The commit is compare-and-swap: giverSetRows reads first, then the commit checks every pinned row is unchanged, and a change makes the admit try again.
+// So the two pins that guard a refusal must hold against a RACE, not only a static state: a Block, or another identity opened, landing between the read and
+// the commit makes the retry read again and refuse, and nothing is written.
+async function putRaw(key: string, value: unknown): Promise<void> {
+  const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  await new Promise<void>((res, rej) => { const t = db.transaction('settings', 'readwrite'); t.objectStore('settings').put({ key, value }); t.oncomplete = () => res(); t.onerror = () => rej(t.error); });
+  db.close();
+}
+async function admitWithRace(set: JoinerCarriedPass, nonce: string, race: () => Promise<void>): Promise<number> {
+  let calls = 0;
+  const a = arrival(nonce);
+  await admitWithVisibility(a, true, fields, 'none', answered, async () => {
+    calls += 1;
+    const x = await giverSetRows(alice.fingerprint, a, set, () => {});
+    if (calls === 1) await race(); // lands after the read, before the commit checks it
+    return x;
+  });
+  return calls;
+}
+
+test('RACE: a Block landing between the read and the commit -> the retry refuses, nothing written', async () => {
+  const ports = createBeaconPorts(alice.fingerprint);
+  await assert.rejects(admitWithRace(carried('c'), 'nonce-r1', async () => { await ports.latch.setLatched(await ports.pairIdFor(bob.fingerprint), 'local'); }), /latched/);
+  assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
+  assert.equal(await getPairKey(alice.fingerprint, bob.fingerprint), null);
+  assert.equal((await issuedTo(bob.fingerprint)).length, 0);
+});
+
+test('RACE: another identity opened between the read and the commit -> the retry refuses, nothing written', async () => {
+  await assert.rejects(admitWithRace(carried('c'), 'nonce-r2', async () => { await putRaw('active_fingerprint', bob.fingerprint); }), /open identity|no active identity|not this owner/);
+  await putRaw('active_fingerprint', alice.fingerprint);
+  assert.equal(await getPairKey(alice.fingerprint, bob.fingerprint), null);
+  assert.equal((await issuedTo(bob.fingerprint)).length, 0);
+});
