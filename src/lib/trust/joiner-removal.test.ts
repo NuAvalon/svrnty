@@ -62,7 +62,12 @@ async function withClock<T>(offsetMs: number, f: () => Promise<T>): Promise<T> {
   }
 }
 async function rawIssued(): Promise<string> {
-  return atRestPayloadText('pw-removal-test', 'atrest:codes', alice.fingerprint);
+  const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  try {
+    return await atRestPayloadText(db, 'pw-removal-test', 'atrest:codes', alice.fingerprint);
+  } finally {
+    db.close();
+  }
 }
 const owner = () => ({ fingerprint: alice.fingerprint, publicKeyArmored: alice.publicKeyArmored, privateKeyArmored: alice.privateKeyArmored, passphrase: alice.passphrase });
 

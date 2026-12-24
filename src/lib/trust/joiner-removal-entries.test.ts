@@ -63,7 +63,12 @@ async function rawRows(): Promise<Array<Record<string, unknown> & { id: string }
   }
 }
 async function rawIssued(): Promise<string> {
-  return atRestPayloadText(PASS, 'atrest:codes', O());
+  const db = await openDb();
+  try {
+    return await atRestPayloadText(db, PASS, 'atrest:codes', O());
+  } finally {
+    db.close();
+  }
 }
 async function relock(): Promise<void> {
   lockSession();

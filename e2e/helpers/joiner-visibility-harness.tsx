@@ -7,6 +7,7 @@ import { JoinerCeremony } from '@/components/JoinerCeremony';
 import * as store from '@/lib/identity/client-store';
 import { pendingVisibilityFor, recordPendingVisibility } from '@/lib/contacts/pending-visibility';
 import { setContactVisibility, storedContactVisibility } from '@/lib/contacts/set-contact-visibility';
+import { atrestRowKey } from '@/lib/identity/atrest-test-fixture';
 
 export interface OwnerKeys {
   fingerprint: string;
@@ -167,6 +168,7 @@ const harness = {
   lock: () => store.lockSession(),
   isUnlocked: () => store.isSessionUnlocked(),
   atTheGate: async (ownerFp: string, fingerprint: string) => (await store.getGateArrival(ownerFp, fingerprint)) !== null,
+  rawGateRow: async (ownerFp: string) => (await rawGet(atrestRowKey('atrest:gate', ownerFp))) ?? null,
   /** Is this person a contact of this owner (the joiner's Accept makes one; nothing waits at the joiner's Gate)? */
   isContact: async (ownerFp: string, fingerprint: string) => (await store.getContactByFingerprint(ownerFp, fingerprint)) !== null,
   saved: (p: OwnerKeys) => pendingVisibilityFor(cardOf(p)),

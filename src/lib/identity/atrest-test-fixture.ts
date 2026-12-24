@@ -4,33 +4,17 @@
 
 import { decryptContactRecord } from './contact-crypto';
 
-async function openSvrntyDb(): Promise<IDBDatabase> {
-  const dbs = await (indexedDB as unknown as { databases(): Promise<Array<{ name?: string }>> }).databases();
-  const name = dbs.map((d) => d.name).find((n) => n === 'svrnty');
-  if (!name) throw new Error('the client database does not exist');
+export async function rawSettingRow(db: IDBDatabase, key: string): Promise<{ value?: unknown } | null> {
   return await new Promise((res, rej) => {
-    const r = indexedDB.open(name);
-    r.onsuccess = () => res(r.result);
+    const r = db.transaction('settings', 'readonly').objectStore('settings').get(key);
+    r.onsuccess = () => res((r.result ?? null) as { value?: unknown } | null);
     r.onerror = () => rej(r.error);
   });
 }
 
-export async function rawSettingRow(key: string): Promise<{ value?: unknown } | null> {
-  const db = await openSvrntyDb();
-  try {
-    return await new Promise((res, rej) => {
-      const r = db.transaction('settings', 'readonly').objectStore('settings').get(key);
-      r.onsuccess = () => res((r.result ?? null) as { value?: unknown } | null);
-      r.onerror = () => rej(r.error);
-    });
-  } finally {
-    db.close();
-  }
-}
-
 const keyCache = new Map<string, Promise<CryptoKey>>();
-async function passKey(passphrase: string): Promise<CryptoKey> {
-  const saltRow = await rawSettingRow('key_encryption_salt');
+async function passKey(db: IDBDatabase, passphrase: string): Promise<CryptoKey> {
+  const saltRow = await rawSettingRow(db, 'key_encryption_salt');
   if (typeof saltRow?.value !== 'string') throw new Error('no key salt row');
   const cacheKey = passphrase + ':' + saltRow.value;
   let cached = keyCache.get(cacheKey);
@@ -52,15 +36,15 @@ async function passKey(passphrase: string): Promise<CryptoKey> {
 }
 
 /** The decrypted payload of one sealed at-rest row, or null when the row is genuinely absent. Throws when present but unopenable. */
-export async function openAtRestRow(passphrase: string, recordId: string, ownerFp: string): Promise<unknown | null> {
-  const row = await rawSettingRow(`${recordId}:${ownerFp}`);
+export async function openAtRestRow(db: IDBDatabase, passphrase: string, recordId: string, ownerFp: string): Promise<unknown | null> {
+  const row = await rawSettingRow(db, `${recordId}:${ownerFp}`);
   if (!row) return null;
-  return decryptContactRecord(await passKey(passphrase), recordId, ownerFp, row.value as { iv: string; ciphertext: string; enc_version?: number });
+  return decryptContactRecord(await passKey(db, passphrase), recordId, ownerFp, row.value as { iv: string; ciphertext: string; enc_version?: number });
 }
 
 /** The decrypted payload as JSON text, for assertions that no spelling of a removed person remains anywhere in the stored bag. */
-export async function atRestPayloadText(passphrase: string, recordId: string, ownerFp: string): Promise<string> {
-  const opened = await openAtRestRow(passphrase, recordId, ownerFp);
+export async function atRestPayloadText(db: IDBDatabase, passphrase: string, recordId: string, ownerFp: string): Promise<string> {
+  const opened = await openAtRestRow(db, passphrase, recordId, ownerFp);
   return opened === null ? '' : JSON.stringify(opened);
 }
 

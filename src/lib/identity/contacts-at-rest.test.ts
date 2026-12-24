@@ -288,6 +288,8 @@ test('A4: absent → empty; corrupt / locked → throw; the poll cycle drops on 
   await assert.doesNotReject(() => loadIssuedCodeMap(OWNER));
 
   lockSession();
+  assert.deepEqual(Object.keys(await loadIssuedCodeMap(OTHER)), [], 'a genuinely absent codes row is empty even while locked');
+  assert.deepEqual(await loadGateArrivals(OTHER), [], 'a genuinely absent gate row is empty even while locked');
   await assert.rejects(() => loadIssuedCodeMap(OWNER), AtRestLockedError);
   await assert.rejects(() => loadGateArrivals(OWNER), AtRestLockedError);
   await initSessionKey(PASS);

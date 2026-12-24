@@ -126,8 +126,13 @@ test('P4 the persisted count SATURATES at a fixed ceiling, is ignored for a code
   assert.deepEqual([(await rowOf('SAT2xx'))?.replayForged, (await rowOf('SAT2xx'))?.replayFailed, (await rowOf('SATaxx'))?.replayForged], [2, 1, undefined], 'each class is its own number; an absent class stays absent');
   // read the PERSISTED row itself: the loader clamps on read, which would hide a write path that does not saturate (the stored number would grow without bound underneath)
   const stored = async (code: string, field: 'replaySpent' | 'replayForged' | 'replayFailed' = 'replaySpent'): Promise<number | undefined> => {
-    const bag = await openAtRestRow('session-pass-replay', 'atrest:codes', alice.fingerprint) as Record<string, Record<string, number | undefined>> | null;
-    return bag?.[code]?.[field];
+    const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    try {
+      const bag = await openAtRestRow(db, 'session-pass-replay', 'atrest:codes', alice.fingerprint) as Record<string, Record<string, number | undefined>> | null;
+      return bag?.[code]?.[field];
+    } finally {
+      db.close();
+    }
   };
   await recordJoinerReplays(alice.fingerprint, { 'SATaxx': { spent: ISSUED_REPLAYS_CEILING * 2, forged: ISSUED_REPLAYS_CEILING * 2, failed: ISSUED_REPLAYS_CEILING * 2 } });
   for (const f of ['replaySpent', 'replayForged', 'replayFailed'] as const) assert.equal(await stored('SATaxx', f), ISSUED_REPLAYS_CEILING, `the PERSISTED ${f} saturates at the ceiling, never grows without bound`);

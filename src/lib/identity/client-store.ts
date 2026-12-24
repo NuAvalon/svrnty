@@ -6446,12 +6446,12 @@ async function readAtRestRecord<T extends object>(
   parse: (x: unknown) => T | null,
   row?: StoredRow,
 ): Promise<T | null> {
-  const key = _sessionKey;
-  if (!key) throw new AtRestLockedError(recordId);
   const stored = row !== undefined
     ? row
     : ((await txGet<Record<string, unknown>>('settings', `${recordId}:${ownerFingerprint}`)) ?? null);
   if (stored === null) return null; // ONLY genuine absence is empty: a present row with no usable payload is unreadable, not absent
+  const key = _sessionKey;
+  if (!key) throw new AtRestLockedError(recordId);
   let decoded: unknown;
   try {
     decoded = await decryptContactRecord<unknown>(key, recordId, ownerFingerprint, stored.value as { iv: string; ciphertext: string; enc_version?: number });

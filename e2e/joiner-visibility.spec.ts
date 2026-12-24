@@ -131,6 +131,7 @@ const saveCode = (page: Page, who: Identity, visible: boolean) => page.evaluate(
 const unreadable = (page: Page) => page.getByText("Choices saved on this device for people not yet in your contacts can't be read, so the switch above starts at private. Check it before you go on.");
 const privateContact = (page: Page) => page.getByText('This person is already in your contacts, kept private. To change that, open them in Contacts.');
 const atTheGate = (page: Page, owner: string, fp: string) => page.evaluate(([o, f]) => (window as unknown as W).__join.atTheGate(o, f), [owner, fp] as const);
+const rawGateRow = (page: Page, owner: string) => page.evaluate((o) => (window as unknown as W).__join.rawGateRow(o), owner);
 const unlock = (page: Page, pass: string) => page.evaluate((p) => (window as unknown as W).__join.unlock(p), pass);
 const contactIs = (page: Page, owner: string, fp: string) => page.evaluate(([o, f]) => (window as unknown as W).__join.contactIs(o, f), [owner, fp] as const);
 const notSaved = (page: Page) => page.getByText("Couldn't save. Try again.");
@@ -507,13 +508,15 @@ test('G8 another identity is opened in another tab: the tap admits nobody, write
     await h.addOwner(o, p);
     await h.openAs(o.fingerprint);
   }, [ben, PASS_B] as const);
+  const gateBefore = await rawGateRow(page, ann.fingerprint);
+  expect(gateBefore?.value).toBeTruthy();
   const restarted = page.waitForEvent('load');
   await admit(page).click();
   await restarted;
   await expect(admit(page)).toHaveCount(0);
   for (const owner of [ann, ben]) expect(await anythingSaved(other, owner)).toBe(false);
-  expect(await atTheGate(other, ann.fingerprint, cleo.fingerprint)).toBe(true);
-  expect(await atTheGate(other, ben.fingerprint, cleo.fingerprint)).toBe(false);
+  expect(await rawGateRow(other, ann.fingerprint)).toEqual(gateBefore);
+  expect(await rawGateRow(other, ben.fingerprint)).toBeNull();
 });
 
 test('G9 a sheet opened on a locked book: somebody stored as private is not shown as ON, and the tap admits nobody', async ({ page }) => {
@@ -646,11 +649,13 @@ test('G16 the keys on this device changed in another tab: the tap admits nobody,
   await moveKeyEpoch(other);
   // CONTROL: this really is the case where every save in this tab is refused for its old keys.
   expect(await saveCode(page, dov, false)).toBe('key-epoch-moved');
+  const gateBefore = await rawGateRow(page, ann.fingerprint);
+  expect(gateBefore?.value).toBeTruthy();
   const restarted = page.waitForEvent('load');
   await admit(page).click();
   await restarted;
   await expect(admit(page)).toHaveCount(0);
-  expect(await atTheGate(other, ann.fingerprint, cleo.fingerprint)).toBe(true);
+  expect(await rawGateRow(other, ann.fingerprint)).toEqual(gateBefore);
   expect(await anythingSaved(other, ann)).toBe(false);
   await page.addScriptTag({ content: bundle });
   await unlock(page, PASS_A);
