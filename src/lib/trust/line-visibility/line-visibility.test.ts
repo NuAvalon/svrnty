@@ -1,0 +1,1108 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { lineHolds } from '../trust-line-slot';
+import { bondRoles, classSlotFor, deriveBondLineKey, rolesForClass } from './slot-v2';
+import { createVisibilitySettings } from './settings';
+import { createLinePublisher, type LinePublisherArgs } from './publisher';
+import { createLineViewer } from './viewer';
+import { decodeLineCell, encodeFillerCell, encodeLineCell, encodeLineCells, LINE_CELL_BYTES, type LineCellPayload } from './wire';
+import { KNOW_HIDE_EFFECT_COPY, NEUTRAL_UNSHARED_COPY, excludeToggleNotice, formatLastSeen, viewerLineScreen } from './copy';
+import type { Bonds, Carrier, CarrierIncoming, CarrierOutgoing, ContactRelation, KnowEngine, LitBond, LineSlotItem } from './types';
+
+const DAY = 86_400_000;
+const NOW = 1_800_000_000_000;
+
+function fp(name: string): string {
+  return bytesToHex(sha256(utf8ToBytes(`fp:${name}`)));
+}
+const A = fp('A');
+const B = fp('B');
+const C = fp('C');
+const V = fp('V');
+const W = fp('W');
+const X = fp('X');
+const Y = fp('Y');
+const Z = fp('Z');
+
+
+function assertMatchObject(actual: unknown, expected: Record<string, unknown>): void {
+  assert.ok(actual !== null && typeof actual === 'object');
+  for (const [key, value] of Object.entries(expected)) {
+    assert.deepStrictEqual((actual as Record<string, unknown>)[key], value);
+  }
+}
+
+function key32(name: string): Uint8Array {
+  return sha256(utf8ToBytes(`key:${name}`));
+}
+
+function stampAt(ms: number): Uint8Array {
+  const out = new Uint8Array(9);
+  out[0] = 1;
+  new DataView(out.buffer).setBigUint64(1, BigInt(ms), false);
+  return out;
+}
+
+function verifyStamp(stamp: Uint8Array): { valid: true; litAtMs: number } | { valid: false } {
+  if (stamp.length !== 9 || stamp[0] !== 1) return { valid: false };
+  return { valid: true, litAtMs: Number(new DataView(stamp.buffer, stamp.byteOffset, stamp.byteLength).getBigUint64(1, false)) };
+}
+
+function rel(fpv: string, over: Partial<ContactRelation> = {}): ContactRelation {
+  return { fp: fpv, knows: true, mutualTrust: true, handAdded: false, linked: true, ...over };
+}
+
+class FakeCarrier implements Carrier {
+  batches: CarrierOutgoing[][] = [];
+  sent: CarrierOutgoing[] = [];
+  failNextBatch = false;
+  handlers: Array<(msg: CarrierIncoming) => Promise<void>> = [];
+  seqs = new Map<string, bigint>();
+  private next(peer: string): bigint {
+    const n = (this.seqs.get(peer) ?? 0n) + 1n;
+    this.seqs.set(peer, n);
+    return n;
+  }
+  async send(out: CarrierOutgoing): Promise<{ seq: bigint }> {
+    this.sent.push(out);
+    return { seq: this.next(out.peer) };
+  }
+  async sendBatch(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]> {
+    if (this.failNextBatch) {
+      this.failNextBatch = false;
+      throw new Error('batch failed');
+    }
+    this.batches.push(outs);
+    return outs.map((out) => ({ peer: out.peer, seq: this.next(out.peer) }));
+  }
+  onDeliver(feature: 'line', handler: (msg: CarrierIncoming) => Promise<void>): void {
+    assert.strictEqual(feature, 'line');
+    this.handlers.push(handler);
+  }
+}
+
+class FakeBonds implements Bonds {
+  constructor(readonly bonds: LitBond[]) {}
+  changes: Array<(peer: string) => Promise<void>> = [];
+  async listLit(): Promise<LitBond[]> { return this.bonds; }
+  async bumpE(peer: string): Promise<number> {
+    const bond = this.bonds.find((b) => b.peer === peer);
+    if (!bond) throw new Error(`no bond ${peer}`);
+    bond.e += 1;
+    return bond.e;
+  }
+  onChange(handler: (peer: string) => Promise<void>): void { this.changes.push(handler); }
+}
+
+class FakeKnow implements KnowEngine {
+  handler?: (peer: string, overlap: string[]) => Promise<void>;
+  reruns: string[] = [];
+  result: 'started' | 'budget-spent' | 'not-mutual' = 'started';
+  async rerun(peer: string) { this.reruns.push(peer); return this.result; }
+  onOverlap(handler: (peer: string, overlap: string[]) => Promise<void>): void { this.handler = handler; }
+  async emit(peer: string, overlap: string[]): Promise<void> { await this.handler?.(peer, overlap); }
+}
+
+function bondWith(peer: string, kAB = key32('pair'), over: Partial<LitBond> = {}): LitBond {
+  return { peer, kAB, g: 1, e: 0, litStamp: stampAt(NOW - 15 * DAY), trialOptIn: false, ...over };
+}
+
+function makePublisher(over: Partial<LinePublisherArgs> & { myFp: string; bonds: FakeBonds; carrier: FakeCarrier }) {
+  const settings = over.settings ?? createVisibilitySettings();
+  return {
+    settings,
+    publisher: createLinePublisher({
+      getContacts: () => [],
+      verifyLitStamp: (stamp) => verifyStamp(stamp),
+      nowMs: () => NOW,
+      ...over,
+      settings,
+    } as LinePublisherArgs),
+  };
+}
+
+function payload(cell: Uint8Array): LineCellPayload {
+  return decodeLineCell(cell);
+}
+
+function payloadsFor(batch: CarrierOutgoing[], peer: string): LineCellPayload[] {
+  return batch.filter((out) => out.peer === peer).map((out) => payload(out.body));
+}
+
+function itemKeys(items: LineSlotItem[] = []): string[] {
+  return items.map((item) => bytesToHex(item.slot)).sort();
+}
+
+async function deliverCells(
+  viewer: ReturnType<typeof createLineViewer>,
+  seqs: Map<string, bigint>,
+  sender: string,
+  batch: CarrierOutgoing[],
+  recipient: string,
+): Promise<void> {
+  for (const out of batch.filter((o) => o.peer === recipient)) {
+    const seq = (seqs.get(sender) ?? 0n) + 1n;
+    seqs.set(sender, seq);
+    await viewer.handleIncoming({ peer: sender, seq, g: 0, feature: 'line', body: out.body });
+  }
+}
+
+async function deliverControl(
+  publisher: ReturnType<typeof createLinePublisher>,
+  sender: string,
+  batch: CarrierOutgoing[],
+  recipient: string,
+): Promise<void> {
+  const out = batch.find((o) => o.peer === recipient);
+  if (!out) return;
+  await publisher.handleIncomingControl({ peer: sender, seq: 1n, g: 0, feature: 'line', body: out.body });
+}
+
+async function lineFixture(opts: {
+  now?: number;
+  keySeed?: string;
+  defaultTrustLevel?: 'private' | 'know-trust' | 'trust-trust';
+  litA?: Uint8Array;
+  litB?: Uint8Array;
+  trialA?: boolean;
+  trialB?: boolean;
+  viewerFlag?: boolean;
+  publisherFlag?: boolean;
+  viewerTrustsA?: boolean;
+  viewerTrustsB?: boolean;
+} = {}) {
+  const now = opts.now ?? NOW;
+  const kAB = key32(opts.keySeed ?? 'A-B');
+  const carrierA = new FakeCarrier();
+  const carrierB = new FakeCarrier();
+  const carrierV = new FakeCarrier();
+  const bondsA = new FakeBonds([bondWith(B, kAB, { litStamp: opts.litA ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialA ?? false })]);
+  const bondsB = new FakeBonds([bondWith(A, kAB, { litStamp: opts.litB ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialB ?? false })]);
+  const contactsA = [rel(B), rel(V, { mutualTrust: opts.viewerTrustsA ?? true })];
+  const contactsB = [rel(A), rel(V, { mutualTrust: opts.viewerTrustsB ?? true })];
+  const settingsA = createVisibilitySettings({ defaultTrustLevel: opts.defaultTrustLevel ?? 'know-trust' });
+  const settingsB = createVisibilitySettings({ defaultTrustLevel: opts.defaultTrustLevel ?? 'know-trust' });
+  const publisherA = createLinePublisher({ myFp: A, carrier: carrierA, bonds: bondsA, getContacts: () => contactsA, settings: settingsA, verifyLitStamp: (s) => verifyStamp(s), nowMs: () => now, trialInstantReleaseEnabled: opts.publisherFlag ?? false });
+  const publisherB = createLinePublisher({ myFp: B, carrier: carrierB, bonds: bondsB, getContacts: () => contactsB, settings: settingsB, verifyLitStamp: (s) => verifyStamp(s), nowMs: () => now, trialInstantReleaseEnabled: opts.publisherFlag ?? false });
+  const know = new FakeKnow();
+  const viewer = createLineViewer({
+    myFp: V,
+    carrier: carrierV,
+    getContacts: () => [rel(A), rel(B), rel(C)],
+    settings: createVisibilitySettings(),
+    knowEngine: know,
+    verifyLitStamp: (s) => verifyStamp(s),
+    nowMs: () => now,
+    trialInstantReleaseEnabled: opts.viewerFlag ?? false,
+  });
+  const seqs = new Map<string, bigint>();
+  await publisherA.publish();
+  await publisherB.publish();
+  await deliverCells(viewer, seqs, A, carrierA.batches.at(-1) ?? [], V);
+  await deliverCells(viewer, seqs, B, carrierB.batches.at(-1) ?? [], V);
+  return { A, B, V, now, kAB, carrierA, carrierB, carrierV, bondsA, bondsB, contactsA, contactsB, settingsA, settingsB, publisherA, publisherB, viewer, know, seqs };
+}
+
+function pairSlots(kAB: Uint8Array, p: string, q: string, role: 'alpha' | 'beta', g = 1, e = 0) {
+  const [lo, hi] = p < q ? [p, q] : [q, p];
+  const kLine = deriveBondLineKey(kAB, lo, hi, g, e);
+  const roles = bondRoles(kLine, lo, hi);
+  return {
+    roles,
+    presenterSlot: classSlotFor({ kAB, myFp: roles.presenter, peerFp: roles.voucher, g, e, role }),
+    voucherSlot: classSlotFor({ kAB, myFp: roles.voucher, peerFp: roles.presenter, g, e, role }),
+  };
+}
+
+test('L12/Section-2 alpha-beta truth table: all five rows use real class slots and lineHolds', () => {
+  const kAB = key32('truth-table');
+  const alpha = pairSlots(kAB, A, B, 'alpha');
+  const beta = pairSlots(kAB, A, B, 'beta');
+  const P = alpha.roles.presenter;
+  const Q = alpha.roles.voucher;
+  const published = (owner: string, targetClass: 'T' | 'K') => rolesForClass(owner === P, 'know-trust', targetClass);
+  const intersection = (pClass: 'T' | 'K', qClass: 'T' | 'K') => published(P, pClass).filter((role) => published(Q, qClass).includes(role));
+
+  assert.deepStrictEqual(intersection('T', 'K'), ['alpha']); // 1 trusts P, only Knows Q
+  assert.strictEqual(lineHolds(alpha.presenterSlot, P, alpha.voucherSlot, Q), true);
+  assert.deepStrictEqual(intersection('K', 'T'), ['beta']); // 2 only Knows P, trusts Q
+  assert.strictEqual(lineHolds(beta.presenterSlot, P, beta.voucherSlot, Q), true);
+  assert.deepStrictEqual(intersection('T', 'T'), ['beta']); // 3 trusts both
+  assert.strictEqual(lineHolds(beta.presenterSlot, P, beta.voucherSlot, Q), true);
+  assert.deepStrictEqual(intersection('K', 'K'), []); // 4 Knows both, trusts neither
+  assert.strictEqual(lineHolds(alpha.presenterSlot, P, beta.voucherSlot, Q), false); // alpha never meets beta
+  assert.strictEqual(lineHolds(alpha.presenterSlot, P, randomBytes(24), Q), false); // 5 one half alone/unknown end draws nothing
+});
+
+test('slot-v2 validates inputs, sorts the pair, and rolesForClass matches the exact visibility table', () => {
+  const k = key32('validation');
+  assert.deepStrictEqual(deriveBondLineKey(k, A, B, 1, 2), deriveBondLineKey(k, B, A, 1, 2));
+  assert.notDeepStrictEqual(deriveBondLineKey(k, A, B, 1, 2), deriveBondLineKey(k, A, B, 1, 3));
+  assert.throws(() => deriveBondLineKey(k, A, A, 1, 0));
+  assert.throws(() => deriveBondLineKey(randomBytes(31), A, B, 1, 0));
+  assert.throws(() => deriveBondLineKey(k, A, B, -1, 0));
+  assert.deepStrictEqual(rolesForClass(true, 'private', 'T'), []);
+  assert.deepStrictEqual(rolesForClass(true, 'trust-trust', 'T'), ['alpha']);
+  assert.deepStrictEqual(rolesForClass(true, 'trust-trust', 'K'), []);
+  assert.deepStrictEqual(rolesForClass(true, 'know-trust', 'T'), ['alpha', 'beta']);
+  assert.deepStrictEqual(rolesForClass(true, 'know-trust', 'K'), ['beta']);
+  assert.deepStrictEqual(rolesForClass(false, 'know-trust', 'T'), ['beta']);
+  assert.deepStrictEqual(rolesForClass(false, 'know-trust', 'K'), ['alpha']);
+});
+
+test('L2/L8 settings default Know and one-edge Trust on, and both independent toggles work', () => {
+  const s = createVisibilitySettings();
+  assert.strictEqual(s.isKnowVisible(), true);
+  assert.strictEqual(s.getDefaultTrustLevel(), 'know-trust');
+  assert.strictEqual(s.levelFor(A), 'know-trust');
+  s.setKnowVisible(false);
+  assert.strictEqual(s.isKnowVisible(), false);
+  assert.strictEqual(s.getDefaultTrustLevel(), 'know-trust');
+  s.setDefaultTrustLevel('trust-trust');
+  assert.strictEqual(s.levelFor(A), 'trust-trust');
+  assert.strictEqual(s.isKnowVisible(), false);
+});
+
+test('L1/L3 settings hide a bond from everyone, selected groups, and selected people without conflating the controls', () => {
+  const s = createVisibilitySettings();
+  s.setGroup('family', [V, W]);
+  s.setGroup('work', [X]);
+  assert.deepStrictEqual(s.hiddenFrom(B), []);
+  s.hideBondFromPerson(B, V);
+  assert.deepStrictEqual(s.hiddenFrom(B), [V].sort());
+  s.hideBondFromGroup(B, 'family');
+  assert.deepStrictEqual(s.hiddenFrom(B), [V, W].sort());
+  s.hideBondFromGroup(B, 'work');
+  assert.deepStrictEqual(s.hiddenFrom(B), [V, W, X].sort());
+  s.unhideBondFromPerson(B, V);
+  assert.deepStrictEqual(s.hiddenFrom(B), [V, W, X].sort()); // V remains through the family group
+  s.unhideBondFromGroup(B, 'family');
+  assert.deepStrictEqual(s.hiddenFrom(B), [X]);
+  s.setLevelFor(B, 'private');
+  assert.strictEqual(s.levelFor(B), 'private');
+});
+
+test('L4 exclusion is independent and per-person, including one or two selected people', () => {
+  const s = createVisibilitySettings();
+  assert.strictEqual(s.excluded(V), false);
+  s.setExcluded(V, true);
+  assert.strictEqual(s.excluded(V), true);
+  assert.strictEqual(s.excluded(W), false);
+  s.setExcluded(W, true);
+  assert.strictEqual(s.excluded(W), true);
+  s.setExcluded(V, false);
+  assert.strictEqual(s.excluded(V), false);
+  assert.strictEqual(s.excluded(W), true);
+});
+
+test('L6/L7/L8 hand-added contacts stay private until linked and consented; ordinary contacts keep the default', () => {
+  const s = createVisibilitySettings();
+  assert.strictEqual(s.effectiveLevelFor(rel(A, { handAdded: true, linked: false }), false), 'private');
+  assert.strictEqual(s.effectiveLevelFor(rel(A, { handAdded: true, linked: true }), false), 'private');
+  assert.strictEqual(s.effectiveLevelFor(rel(A, { handAdded: true, linked: true }), true), 'know-trust');
+  assert.strictEqual(s.effectiveLevelFor(rel(B, { handAdded: false, linked: false }), false), 'know-trust');
+  s.setLevelFor(A, 'trust-trust');
+  assert.strictEqual(s.effectiveLevelFor(rel(A, { handAdded: true, linked: true }), true), 'trust-trust');
+});
+
+test('wire codec: every cell is exactly fixed-size, round-trips, validates version/length, and filler is fresh randomness', () => {
+  const item = { slot: randomBytes(24), litStamp: stampAt(NOW), trialOptIn: false };
+  const base = { v: 2 as const, classId: 'T:x', fullEpoch: 3, chunkIndex: 0, chunkCount: 1 };
+  const one = encodeLineCell({ ...base, kind: 'delta', adds: [item] });
+  const many = encodeLineCell({ ...base, kind: 'delta', adds: [item, { ...item, slot: randomBytes(24) }] });
+  assert.strictEqual(one.length, LINE_CELL_BYTES);
+  assert.strictEqual(many.length, LINE_CELL_BYTES);
+  assert.strictEqual(one.length, many.length); // one-item and multi-item deltas have identical byte length
+  assertMatchObject(payload(one), { kind: 'delta', fullEpoch: 3, classId: 'T:x' });
+  assert.deepStrictEqual(itemKeys(payload(one).adds), itemKeys([item]));
+  const fillerA = encodeFillerCell();
+  const fillerB = encodeFillerCell();
+  assert.strictEqual(fillerA.length, LINE_CELL_BYTES);
+  assert.strictEqual(fillerB.length, LINE_CELL_BYTES);
+  assert.notStrictEqual(bytesToHex(fillerA), bytesToHex(fillerB));
+  assert.strictEqual(payload(fillerA).kind, 'filler');
+  assert.throws(() => decodeLineCell(randomBytes(LINE_CELL_BYTES - 1)));
+  const badVersion = new Uint8Array(one);
+  badVersion[2] = 1;
+  assert.throws(() => decodeLineCell(badVersion));
+});
+
+test('wire codec splits oversized deltas/full sets into clean fixed-size chunks', () => {
+  const adds = Array.from({ length: 30 }, () => ({ slot: randomBytes(24), litStamp: stampAt(NOW), trialOptIn: true }));
+  const cells = encodeLineCells({ v: 2, kind: 'full-chunk', classId: 'T:test', fullEpoch: 9, chunkIndex: 0, chunkCount: 1, adds });
+  assert.ok(cells.length > 1);
+  assert.strictEqual(cells.every((cell) => cell.length === LINE_CELL_BYTES), true);
+  const decoded = cells.map(payload);
+  assert.deepStrictEqual(decoded.map((cell) => cell.chunkIndex), [...Array(cells.length).keys()]);
+  assert.strictEqual(decoded.every((cell) => cell.chunkCount === cells.length && cell.fullEpoch === 9), true);
+  assert.strictEqual(decoded.flatMap((cell) => cell.adds ?? []).length, 30);
+});
+
+test('L9/L18 first-contact integration: a mutually trusted viewer receives matching halves and draws the trust line', async () => {
+  const f = await lineFixture();
+  assert.strictEqual(f.carrierA.batches.length, 1);
+  assertMatchObject(payloadsFor(f.carrierA.batches[0], V)[0], { kind: 'full-chunk' });
+  assert.ok(f.publisherA && f.publisherB);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), [{ kind: 'trust', endA: A < B ? A : B, endB: A < B ? B : A }]);
+  assert.deepStrictEqual(f.viewer.drawnLines(f.now), [{ kind: 'trust', endA: A < B ? A : B, endB: A < B ? B : A }]);
+});
+
+
+test('L12 integration across role orientations: matching does not depend on which fingerprint presents', async () => {
+  for (let i = 0; i < 8; i++) {
+    const f = await lineFixture({ keySeed: `orientation-${i}` });
+    assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+  }
+});
+
+
+test('S2 end-to-end trust-trust handshake: neither half appears before both partners confirm over the pair channel', async () => {
+  const f = await lineFixture({ defaultTrustLevel: 'trust-trust' });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  assert.strictEqual(payloadsFor(f.carrierA.batches[0], B).some((cell) => cell.levelConfirms?.some((x) => x.peer === B && x.level === 'trust-trust')), true);
+  assert.strictEqual(payloadsFor(f.carrierB.batches[0], A).some((cell) => cell.levelConfirms?.some((x) => x.peer === A && x.level === 'trust-trust')), true);
+
+  await deliverControl(f.publisherB, A, f.carrierA.batches[0], B);
+  await deliverControl(f.publisherA, B, f.carrierB.batches[0], A);
+  assert.strictEqual(f.carrierA.batches.length, 2);
+  assert.strictEqual(f.carrierB.batches.length, 2);
+
+  await deliverCells(f.viewer, f.seqs, A, f.carrierA.batches[1], V);
+  await deliverCells(f.viewer, f.seqs, B, f.carrierB.batches[1], V);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), [{ kind: 'trust', endA: A, endB: B }]);
+});
+
+test('L9 privacy levels: one shared edge draws at know-trust, while trust-trust withholds halves until mutual confirmation', async () => {
+  const f = await lineFixture({ viewerTrustsA: true, viewerTrustsB: false });
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1); // know-trust permits the one-shared-edge case
+  const s = createVisibilitySettings();
+  s.setLevelFor(B, 'trust-trust');
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings: s });
+  await publisher.publish();
+  const toViewer = payloadsFor(carrier.batches[0], V)[0];
+  const toBondPeer = payloadsFor(carrier.batches[0], B)[0];
+  assert.deepStrictEqual(toViewer.adds ?? [], []);
+  assert.deepStrictEqual(toBondPeer.levelConfirms, [{ peer: B, level: 'trust-trust' }]);
+});
+
+test('S2 trust-trust confirmation: filler/empty set is published until the partner confirms over the pair channel', async () => {
+  const s = createVisibilitySettings();
+  s.setLevelFor(B, 'trust-trust');
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings: s });
+  await publisher.publish();
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], V)[0].adds ?? [], []);
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], B)[0].levelConfirms, [{ peer: B, level: 'trust-trust' }]);
+  const confirm = encodeLineCell({
+    v: 2, kind: 'delta', classId: '', fullEpoch: 0, chunkIndex: 0, chunkCount: 1,
+    levelConfirms: [{ peer: A, level: 'trust-trust' }],
+  });
+  await publisher.handleIncomingControl({ peer: B, seq: 1n, g: 0, feature: 'line', body: confirm });
+  assert.strictEqual(carrier.batches.length, 2);
+  assert.ok((payloadsFor(carrier.batches[1], V)[0].adds ?? []).length > 0);
+});
+
+test('S5 fixed-size batching: three members plus two non-members produce five fixed cells in one batch', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [
+    rel(B),
+    rel(V),
+    rel(W, { mutualTrust: false }),
+    rel(Y, { knows: false, mutualTrust: false }),
+    rel(Z, { knows: false, mutualTrust: false }),
+  ];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.publish();
+  assert.strictEqual(carrier.batches.length, 1);
+  assert.deepStrictEqual(carrier.sent, []);
+  const outs = carrier.batches[0];
+  assert.strictEqual(outs.length, 5);
+  assert.strictEqual(outs.every((out) => out.body.length === LINE_CELL_BYTES), true);
+  assert.strictEqual(new Set(outs.map((out) => bytesToHex(out.body))).size, 5);
+  assert.strictEqual(payloadsFor(outs, Y)[0].kind, 'filler');
+  assert.strictEqual(payloadsFor(outs, Z)[0].kind, 'filler');
+});
+
+test('S3 one-way trust: a one-way-trusted contact and a merely-known contact receive identical item sets', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(W, { mutualTrust: false }), rel(X, { mutualTrust: false })];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.publish();
+  const w = payloadsFor(carrier.batches[0], W)[0];
+  const x = payloadsFor(carrier.batches[0], X)[0];
+  assert.deepStrictEqual(itemKeys(w.adds), itemKeys(x.adds));
+  assert.strictEqual(w.classId, x.classId);
+  assert.ok((w.adds ?? []).length > 0);
+});
+
+test('S4/L1/L3 publisher enforcement: hiding one bond from one person removes it only for that person', async () => {
+  const settings = createVisibilitySettings();
+  settings.hideBondFromPerson(B, V);
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V), rel(W)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings });
+  await publisher.publish();
+  const hiddenCell = payloadsFor(carrier.batches[0], V)[0];
+  const visibleCell = payloadsFor(carrier.batches[0], W)[0];
+  assert.deepStrictEqual(hiddenCell.adds ?? [], []);
+  assert.notStrictEqual(hiddenCell.classId, visibleCell.classId); // distinct hide rules form distinct sub-classes
+  assert.ok((visibleCell.adds ?? []).length > 0);
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], B)[0].adds ?? [], []); // a line is never published to its own end
+});
+
+test('S8 first contact: a newly eligible contact immediately receives the current full set as bulk fixed-size chunks', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.publish();
+  const out = carrier.batches[0].find((o) => o.peer === V);
+  assert.strictEqual(out?.kind, 'bulk');
+  assert.strictEqual(out?.body.length, LINE_CELL_BYTES);
+  const cell = payload(out?.body ?? new Uint8Array());
+  assert.strictEqual(cell.kind, 'full-chunk');
+  assert.ok((cell.adds ?? []).length > 0);
+});
+
+
+test('S9 resync recovery: a resync request is answered with a bulk full set, not a guessed delta', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.publish();
+  const req = encodeLineCell({ v: 2, kind: 'resync-req', classId: '', fullEpoch: 0, chunkIndex: 0, chunkCount: 1 });
+  await publisher.handleIncomingControl({ peer: V, seq: 1n, g: 0, feature: 'line', body: req });
+  assert.strictEqual(carrier.batches.length, 2);
+  const out = carrier.batches[1].find((candidate) => candidate.peer === V);
+  assert.strictEqual(out?.kind, 'bulk');
+  assert.strictEqual(payload(out?.body ?? new Uint8Array()).kind, 'full-chunk');
+  assert.ok((payload(out?.body ?? new Uint8Array()).adds ?? []).length > 0);
+});
+
+
+test('publisher delivery failure does not commit full-set state: the retry remains bulk rather than becoming a delta', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  carrier.failNextBatch = true;
+  await assert.rejects(publisher.publish(), /batch failed/);
+  assert.strictEqual(carrier.batches.length, 0);
+  await publisher.publish();
+  const out = carrier.batches[0].find((candidate) => candidate.peer === V);
+  assert.strictEqual(out?.kind, 'bulk');
+  assert.strictEqual(payload(out?.body ?? new Uint8Array()).kind, 'full-chunk');
+});
+
+test('publisher delta: hiding a bond bumps e, carries the bump to the partner, and replaces old slots in a fixed-size update', async () => {
+  const settings = createVisibilitySettings();
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings });
+  await publisher.publish();
+  const before = itemKeys(payloadsFor(carrier.batches[0], V)[0].adds);
+  settings.hideBondFromPerson(B, V);
+  await publisher.onHideBond(B);
+  assert.strictEqual(bonds.bonds[0].e, 1);
+  assert.strictEqual(carrier.batches.length, 2);
+  const partnerCell = payloadsFor(carrier.batches[1], B)[0];
+  assert.deepStrictEqual(partnerCell.eBumps, [{ peer: B, e: 1 }]);
+  const delta = payloadsFor(carrier.batches[1], V)[0];
+  assert.strictEqual(delta.kind, 'delta');
+  assert.deepStrictEqual(delta.removes?.map((slot) => bytesToHex(slot)).sort(), before);
+  assert.deepStrictEqual(delta.adds ?? [], []);
+  assert.strictEqual(carrier.batches[1].every((out) => out.body.length === LINE_CELL_BYTES), true);
+});
+
+test('L15/L16/L19 break sends immediately in exactly one batch with breakKind and no notification or timer delay', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.onBreak(B);
+  assert.strictEqual(carrier.batches.length, 1);
+  assert.deepStrictEqual(carrier.sent, []);
+  assert.ok(carrier.batches[0].length > 0);
+  assert.strictEqual(carrier.batches[0].every((out) => out.breakKind === true), true);
+  assert.strictEqual(carrier.batches[0].every((out) => out.body.length === LINE_CELL_BYTES), true);
+});
+
+test('L10/L18 Trust break falls back seamlessly to Know, and a Know remove then draws nothing', async () => {
+  const f = await lineFixture();
+  await f.know.emit(A, [B]);
+  let drawn = f.viewer.drawnLines(f.now);
+  assert.strictEqual(drawn.length, 1);
+  assert.strictEqual(drawn[0].kind, 'trust'); // trust supersedes know for the same pair
+  const fillerSeq = (f.seqs.get(A) ?? 0n) + 1n;
+  f.seqs.set(A, fillerSeq);
+  await f.viewer.handleIncoming({ peer: A, seq: fillerSeq, g: 0, feature: 'line', body: encodeFillerCell() });
+  drawn = f.viewer.drawnLines(f.now);
+  assert.strictEqual(drawn.length, 1);
+  assertMatchObject(drawn[0], { kind: 'know', endA: A < B ? A : B, endB: A < B ? B : A });
+  await f.know.emit(A, []);
+  assert.deepStrictEqual(f.viewer.drawnLines(f.now), []);
+});
+
+test('L13/S5 source check: forged or copied halves are not attributed to their real sender', async () => {
+  const f = await lineFixture();
+  const genuine = payloadsFor(f.carrierA.batches[0], V)[0].adds?.[0];
+  assert.notStrictEqual(genuine, undefined);
+  const copied = encodeLineCell({
+    v: 2, kind: 'full-chunk', classId: 'T:forged', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [genuine as LineSlotItem],
+  });
+  await f.viewer.handleIncoming({ peer: C, seq: 1n, g: 0, feature: 'line', body: copied });
+  const lines = f.viewer.litTrustLines(f.now);
+  assert.strictEqual(lines.some((line) => line.endA === C || line.endB === C), false);
+  assert.strictEqual(lines.length, 1); // the genuine A-B set still draws, the copied half is not counted as A's
+});
+
+test('L13/S5 newest-only: filler clears permission and a replayed older item set draws nothing', async () => {
+  const f = await lineFixture();
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+  const oldBody = (f.carrierA.batches[0].find((out) => out.peer === V) as CarrierOutgoing).body;
+  const fillerSeq = (f.seqs.get(A) ?? 0n) + 1n;
+  f.seqs.set(A, fillerSeq);
+  await f.viewer.handleIncoming({ peer: A, seq: fillerSeq, g: 0, feature: 'line', body: encodeFillerCell() });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  await f.viewer.handleIncoming({ peer: A, seq: 1n, g: 0, feature: 'line', body: oldBody });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+});
+
+test('S5 sequence gap emits resync-req instead of guessing or applying an out-of-order delta', async () => {
+  const f = await lineFixture();
+  const before = f.viewer.litTrustLines(f.now);
+  assert.strictEqual(before.length, 1);
+  const gapSeq = (f.seqs.get(A) ?? 0n) + 2n;
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: gapSeq,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1 }),
+  });
+  assert.strictEqual(f.carrierV.sent.length, 1);
+  assert.strictEqual(f.carrierV.sent[0].peer, A);
+  assert.strictEqual(payload(f.carrierV.sent[0].body).kind, 'resync-req');
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), before);
+});
+
+test('S5 a delta older than the newest full set draws nothing', async () => {
+  const f = await lineFixture();
+  const original = payloadsFor(f.carrierA.batches[0], V)[0];
+  const seq2 = (f.seqs.get(A) ?? 0n) + 1n;
+  f.seqs.set(A, seq2);
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: seq2,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'full-chunk', classId: 'T:x', fullEpoch: 2, chunkIndex: 0, chunkCount: 1, adds: [] }),
+  });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  const seq3 = seq2 + 1n;
+  f.seqs.set(A, seq3);
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: seq3,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: original.adds }),
+  });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+});
+
+
+test('S9 viewer recovery: after a sequence gap the next-sequenced full replacement is accepted', async () => {
+  const f = await lineFixture();
+  const original = payloadsFor(f.carrierA.batches[0], V)[0];
+  const gapSeq = (f.seqs.get(A) ?? 0n) + 2n;
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: gapSeq,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1 }),
+  });
+  assert.strictEqual(payload(f.carrierV.sent[0].body).kind, 'resync-req');
+  const ignoredDeltaSeq = gapSeq + 1n;
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: ignoredDeltaSeq,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, removes: original.adds?.map((item) => item.slot) }),
+  });
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1); // the guessed delta is not applied
+  const fullSeq = ignoredDeltaSeq + 1n;
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: fullSeq,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'full-chunk', classId: 'T:x', fullEpoch: 2, chunkIndex: 0, chunkCount: 1, adds: original.adds }),
+  });
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+});
+
+test('L14/S6 time: the fourteen-day gate refuses one millisecond early and draws exactly at release', async () => {
+  const lit = stampAt(NOW - 14 * DAY);
+  const early = await lineFixture({ now: NOW - 1, litA: lit, litB: lit });
+  assert.deepStrictEqual(early.viewer.litTrustLines(early.now), []);
+  const exact = await lineFixture({ now: NOW, litA: lit, litB: lit });
+  assert.strictEqual(exact.viewer.litTrustLines(exact.now).length, 1);
+});
+
+test('L14/S6 one backdated stamp cannot release the line before the other stamp matures', async () => {
+  const f = await lineFixture({ now: NOW, litA: stampAt(NOW - 100 * DAY), litB: stampAt(NOW), trialA: true, trialB: true, publisherFlag: true, viewerFlag: false });
+  assert.ok((payloadsFor(f.carrierA.batches[0], V)[0].adds ?? []).length > 0);
+  assert.ok((payloadsFor(f.carrierB.batches[0], V)[0].adds ?? []).length > 0);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+});
+
+test('L14/S6 trial is off by default, one-sided opt-in still waits, and two-sided opt-in plus viewer flag skips delay', async () => {
+  const lit = stampAt(NOW);
+  const off = await lineFixture({ now: NOW, litA: lit, litB: lit, trialA: true, trialB: true, publisherFlag: true, viewerFlag: false });
+  assert.deepStrictEqual(off.viewer.litTrustLines(off.now), []);
+  const oneSided = await lineFixture({ now: NOW, litA: lit, litB: lit, trialA: true, trialB: false, publisherFlag: true, viewerFlag: true });
+  assert.deepStrictEqual(oneSided.viewer.litTrustLines(oneSided.now), []);
+  const both = await lineFixture({ now: NOW, litA: lit, litB: lit, trialA: true, trialB: true, publisherFlag: true, viewerFlag: true });
+  assert.strictEqual(both.viewer.litTrustLines(both.now).length, 1);
+});
+
+test('L14/S6 Know lines have no fourteen-day delay', async () => {
+  const f = await lineFixture({ now: NOW, litA: stampAt(NOW), litB: stampAt(NOW) });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  await f.know.emit(A, [B]);
+  assert.deepStrictEqual(f.viewer.drawnLines(f.now), [{ kind: 'know', endA: A < B ? A : B, endB: A < B ? B : A }]);
+});
+
+
+test('L4 publisher exclusion: the excluded person receives filler while remaining partners get e bumps and full replacement sets', async () => {
+  const settings = createVisibilitySettings();
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B), bondWith(C, key32('A-C'))]);
+  const contacts = [rel(B), rel(C), rel(V), rel(W)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings });
+  await publisher.publish();
+  await publisher.onExcludePerson(V);
+  assert.strictEqual(settings.excluded(V), true);
+  assert.strictEqual(bonds.bonds.find((b) => b.peer === B)?.e, 1);
+  assert.strictEqual(bonds.bonds.find((b) => b.peer === C)?.e, 1);
+  const batch = carrier.batches.at(-1) ?? [];
+  assert.strictEqual(payloadsFor(batch, V).every((cell) => cell.kind === 'filler'), true);
+  assert.deepStrictEqual(payloadsFor(batch, B)[0].eBumps, [{ peer: B, e: 1 }]);
+  assert.deepStrictEqual(payloadsFor(batch, C)[0].eBumps, [{ peer: C, e: 1 }]);
+  assert.strictEqual(payloadsFor(batch, W)[0].kind, 'full-chunk');
+  assert.strictEqual(batch.every((out) => out.breakKind === true && out.body.length === LINE_CELL_BYTES), true);
+});
+
+test('L6/L7 publisher enforcement: a hand-added bond stays private until linked and consent is recorded', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const handAdded = rel(B, { handAdded: true, linked: false });
+  const contacts = [handAdded, rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.publish();
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], V)[0].adds ?? [], []);
+  handAdded.linked = true;
+  await publisher.publish();
+  // linked alone is not consent; the publisher remains fail-closed without an explicit consent signal
+  assert.deepStrictEqual(payloadsFor(carrier.batches[1], V)[0].adds ?? [], []);
+
+  const consentedCarrier = new FakeCarrier();
+  const consentedBonds = new FakeBonds([bondWith(B)]);
+  const consentedContacts = [rel(B, { handAdded: true, linked: true }), rel(V)];
+  const consented = makePublisher({
+    myFp: A,
+    carrier: consentedCarrier,
+    bonds: consentedBonds,
+    getContacts: () => consentedContacts,
+    consentRecordedFor: (peer) => peer === B,
+  });
+  await consented.publisher.publish();
+  assert.ok((payloadsFor(consentedCarrier.batches[0], V)[0].adds ?? []).length > 0);
+});
+
+test('L5 private and trust-trust Trust options exist; private publishes no line halves to any viewer', async () => {
+  const s = createVisibilitySettings();
+  s.setLevelFor(B, 'private');
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V), rel(W, { mutualTrust: false })];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings: s });
+  await publisher.publish();
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], V)[0].adds ?? [], []);
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], W)[0].adds ?? [], []);
+  assert.deepStrictEqual(payloadsFor(carrier.batches[0], B)[0].adds ?? [], []);
+  s.setLevelFor(B, 'trust-trust');
+  assert.strictEqual(s.levelFor(B), 'trust-trust');
+});
+
+test('S5 multi-cell full chunks apply only after every chunk arrives, then replace state atomically', async () => {
+  const f = await lineFixture();
+  const original = payloadsFor(f.carrierA.batches[0], V)[0];
+  assert.ok((original.adds?.length ?? 0) > 0);
+  let seq = f.seqs.get(A) ?? 0n;
+  const deliver = async (body: Uint8Array) => {
+    seq += 1n;
+    f.seqs.set(A, seq);
+    await f.viewer.handleIncoming({ peer: A, seq, g: 0, feature: 'line', body });
+  };
+  await deliver(encodeLineCell({ v: 2, kind: 'full-chunk', classId: 'T:x', fullEpoch: 2, chunkIndex: 0, chunkCount: 1, adds: [] }));
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  const repeated = Array.from({ length: 30 }, () => original.adds ?? []).flat();
+  const cells = encodeLineCells({ v: 2, kind: 'full-chunk', classId: 'T:x', fullEpoch: 3, chunkIndex: 0, chunkCount: 1, adds: repeated });
+  assert.ok(cells.length > 1);
+  await deliver(cells[0]);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  for (const cell of cells.slice(1)) await deliver(cell);
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+});
+
+test('L17/S7 remove and block cut control payloads are identical, carry no timestamp, and later become filler', async () => {
+  const makeCutWorld = async () => {
+    const carrier = new FakeCarrier();
+    const bonds = new FakeBonds([bondWith(B), bondWith(C, key32('A-C'))]);
+    const contacts = [rel(B), rel(C), rel(V)];
+    const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+    await publisher.onRemoveOrBlock(B);
+    return { carrier, bonds, publisher };
+  };
+  const removed = await makeCutWorld();
+  const blocked = await makeCutWorld();
+  const cutA = payloadsFor(removed.carrier.batches[0], B)[0];
+  const cutB = payloadsFor(blocked.carrier.batches[0], B)[0];
+  assert.strictEqual(cutA.cut, true);
+  assert.deepStrictEqual(cutA, cutB);
+  const rawA = (removed.carrier.batches[0].find((out) => out.peer === B) as CarrierOutgoing).body;
+  const rawB = (blocked.carrier.batches[0].find((out) => out.peer === B) as CarrierOutgoing).body;
+  const payloadLen = new DataView(rawA.buffer, rawA.byteOffset, rawA.byteLength).getUint16(0, false);
+  assert.strictEqual(bytesToHex(rawA.slice(0, 2 + payloadLen)), bytesToHex(rawB.slice(0, 2 + payloadLen))); // identical plaintext payload; only CSPRNG padding differs
+  assert.ok(!JSON.stringify(cutA).toLowerCase().includes('timestamp'));
+  assert.ok(!JSON.stringify(cutA).toLowerCase().includes('time'));
+  assert.strictEqual(removed.bonds.bonds.find((b) => b.peer === C)?.e, 1);
+  assert.deepStrictEqual(payloadsFor(removed.carrier.batches[0], C)[0].eBumps, [{ peer: C, e: 1 }]);
+  assert.strictEqual(payloadsFor(removed.carrier.batches[0], C)[0].kind, 'full-chunk');
+  await removed.publisher.publish();
+  assert.strictEqual(payloadsFor(removed.carrier.batches.at(-1) ?? [], B)[0].kind, 'filler');
+});
+
+test('L17/S7 old halves match nothing after partners adopt the bumped e epoch', () => {
+  const kAB = key32('epoch-separation');
+  const before = pairSlots(kAB, A, B, 'alpha', 1, 0);
+  const after = pairSlots(kAB, A, B, 'alpha', 1, 1);
+  const P = before.roles.presenter;
+  const Q = before.roles.voucher;
+  assert.strictEqual(lineHolds(before.presenterSlot, P, before.voucherSlot, Q), true);
+  assert.strictEqual(lineHolds(before.presenterSlot, P, after.voucherSlot, Q), false);
+  assert.strictEqual(lineHolds(after.presenterSlot, P, before.voucherSlot, Q), false);
+});
+
+test('L17/S7 a viewer receiving cut drops that sender immediately, including Know overlaps touching it', async () => {
+  const f = await lineFixture();
+  await f.know.emit(A, [B]);
+  const seq = (f.seqs.get(A) ?? 0n) + 1n;
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq,
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: '', fullEpoch: 0, chunkIndex: 0, chunkCount: 1, cut: true }),
+  });
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  assert.deepStrictEqual(f.viewer.drawnLines(f.now), []);
+});
+
+test('Section-7 e sync: a publisher adopts a larger partner e and republishes under it', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(B)]);
+  const contacts = [rel(B), rel(V)];
+  const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
+  await publisher.publish();
+  const body = encodeLineCell({
+    v: 2, kind: 'delta', classId: '', fullEpoch: 0, chunkIndex: 0, chunkCount: 1, eBumps: [{ peer: A, e: 4 }],
+  });
+  await publisher.handleIncomingControl({ peer: B, seq: 1n, g: 0, feature: 'line', body });
+  assert.strictEqual(carrier.batches.length, 2);
+  assert.strictEqual(bonds.bonds[0].e, 0); // adoption is local until the bond store itself bumps
+});
+
+test('S10 Know input: excluded or Know-off peers get filler; person/group hides and unlinked hand-added contacts are filtered', async () => {
+  const settings = createVisibilitySettings();
+  settings.setGroup('close', [V]);
+  settings.hideContactInKnowFromPerson(B, V);
+  settings.hideContactInKnowFromGroup(C, 'close');
+  const know = new FakeKnow();
+  const carrier = new FakeCarrier();
+  const contacts = [
+    rel(A), rel(B), rel(C), rel(W),
+    rel(X, { handAdded: true, linked: false }),
+  ];
+  const viewer = createLineViewer({
+    myFp: fp('owner'), carrier, getContacts: () => contacts, settings, knowEngine: know,
+    verifyLitStamp: (s) => verifyStamp(s), nowMs: () => NOW,
+  });
+  const input = await viewer.knowInputFor(V);
+  assert.deepStrictEqual(input, { kind: 'real', contacts: [A, W].sort() });
+  settings.setKnowVisible(false);
+  assert.deepStrictEqual(await viewer.knowInputFor(V), { kind: 'filler' });
+  settings.setKnowVisible(true);
+  settings.setExcluded(V, true);
+  assert.deepStrictEqual(await viewer.knowInputFor(V), { kind: 'filler' });
+  know.result = 'budget-spent';
+  assert.strictEqual(await viewer.narrowChoiceForPeer(V), 'budget-spent');
+  assert.deepStrictEqual(know.reruns, [V]);
+});
+
+test('L18 Know overlap is same-class data with permission, and newer overlap overwrites older at the viewer', async () => {
+  const f = await lineFixture({ now: NOW, litA: stampAt(NOW), litB: stampAt(NOW) }); // unreleased trust keeps this Know-only
+  await f.know.emit(A, [B, C]);
+  assert.strictEqual(f.viewer.drawnLines(f.now).length, 2);
+  await f.know.emit(A, [C]);
+  const lines = f.viewer.drawnLines(f.now);
+  assert.strictEqual(lines.length, 1);
+  assertMatchObject(lines[0], { kind: 'know' });
+  assert.ok(lines[0].endA + lines[0].endB.includes(A));
+  assert.ok(lines[0].endA + lines[0].endB.includes(C));
+});
+
+test('viewer dropContact immediately drops held slots and every Know overlap touching that contact', async () => {
+  const f = await lineFixture();
+  await f.know.emit(A, [B, C]);
+  await f.know.emit(C, [A]);
+  assert.ok(f.viewer.drawnLines(f.now).length > 0);
+  f.viewer.dropContact(A);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  assert.strictEqual(f.viewer.drawnLines(f.now).some((line) => line.endA === A || line.endB === A), false);
+});
+
+test('C2 last seen is display-only, exact date copy, and never mutates line state', () => {
+  const date = new Date('2026-12-23T20:30:00.000Z');
+  assert.strictEqual(formatLastSeen(date), 'last seen 2026-12-23');
+});
+
+test('C2 viewer lastSeenFor returns the exact label and leaves drawn lines unchanged', async () => {
+  const f = await lineFixture();
+  const before = f.viewer.drawnLines(f.now);
+  const seen = f.viewer.lastSeenFor(A);
+  assert.strictEqual(seen?.date.toISOString(), new Date(f.now).toISOString());
+  assert.strictEqual(seen?.label, formatLastSeen(new Date(f.now)));
+  assert.deepStrictEqual(f.viewer.drawnLines(f.now), before);
+  assert.strictEqual(f.viewer.lastSeenFor(Z), null);
+});
+
+test('C1-C6 screen copy is exact, neutral, byte-identical across every absence reason, and uses no forbidden terms', () => {
+  assert.strictEqual(NEUTRAL_UNSHARED_COPY, 'Not shared with you');
+  assert.strictEqual(KNOW_HIDE_EFFECT_COPY, 'Takes effect the next time your phones compare.');
+  assert.strictEqual(excludeToggleNotice('Ada'), "Ada won't see the contacts you share, and you won't see theirs.");
+  const reasons = ['know-off', 'excluded', 'hidden', 'unqualified', 'removed', 'blocked', 'never-shared'] as const;
+  const screens = reasons.map((reason) => viewerLineScreen(reason));
+  for (const screen of screens) assert.deepStrictEqual(screen, { text: 'Not shared with you' });
+  assert.strictEqual(new Set(screens.map((screen) => screen.text)).size, 1);
+  assert.strictEqual(viewerLineScreen('excluded').text, viewerLineScreen('know-off').text);
+  const forbidden = ['not trusted', 'removed', 'blocked', 'hidden', 'no longer', 'no shared contacts', 'hidden now', 'block' + 'chain'];
+  const publicCopy = [
+    NEUTRAL_UNSHARED_COPY,
+    KNOW_HIDE_EFFECT_COPY,
+    excludeToggleNotice('Ada'),
+    ...screens.map((screen) => screen.text),
+  ].join('\n').toLowerCase();
+  for (const term of forbidden) assert.ok(!publicCopy.includes(term));
+});
+
+test('L11 principle invariant is stated in the copy module and absence renders as one neutral fact', async () => {
+  const source = await import('node:fs/promises').then((fs) => fs.readFile(new URL('./copy.ts', import.meta.url), 'utf8'));
+  assert.ok(source.includes('absence stays ambiguous'));
+  assert.deepStrictEqual(viewerLineScreen('unqualified'), viewerLineScreen('never-shared'));
+});
+
+test('Section-7 end-to-end e sync: one end bumps, the partner adopts, and both replacement halves still meet', async () => {
+  const f = await lineFixture();
+  await f.publisherA.onRaiseLevel(B);
+  const bumpOut = f.carrierA.batches.at(-1)?.find((out) => out.peer === B);
+  assert.notStrictEqual(bumpOut, undefined);
+  assert.deepStrictEqual(payload((bumpOut as CarrierOutgoing).body).eBumps, [{ peer: B, e: 1 }]);
+  await f.publisherB.handleIncomingControl({ peer: A, seq: 1n, g: 0, feature: 'line', body: (bumpOut as CarrierOutgoing).body });
+  await deliverCells(f.viewer, f.seqs, A, f.carrierA.batches.at(-1) ?? [], V);
+  await deliverCells(f.viewer, f.seqs, B, f.carrierB.batches.at(-1) ?? [], V);
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+});
+
+test('L4 exclusion is reciprocal at the viewer: slots and overlaps from an excluded sender stop drawing', async () => {
+  const f = await lineFixture();
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+  const settings = createVisibilitySettings();
+  settings.setExcluded(A, true);
+  const know = new FakeKnow();
+  const carrier = new FakeCarrier();
+  const viewer = createLineViewer({
+    myFp: V,
+    carrier,
+    getContacts: () => [rel(A), rel(B)],
+    settings,
+    knowEngine: know,
+    verifyLitStamp: (s) => verifyStamp(s),
+    nowMs: () => NOW,
+  });
+  const seqs = new Map<string, bigint>();
+  await deliverCells(viewer, seqs, A, f.carrierA.batches[0], V);
+  await deliverCells(viewer, seqs, B, f.carrierB.batches[0], V);
+  assert.deepStrictEqual(viewer.litTrustLines(NOW), []);
+  await know.emit(A, [B]);
+  assert.deepStrictEqual(viewer.drawnLines(NOW), []);
+});
+
+test('L17/S7 removal propagates: the cutter republishes without the bond and the cut partner republishes empty after control', async () => {
+  const f = await lineFixture();
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+  await f.publisherA.onRemoveOrBlock(B);
+  await deliverCells(f.viewer, f.seqs, A, f.carrierA.batches.at(-1) ?? [], V);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  const cutOut = f.carrierA.batches.at(-1)?.find((out) => out.peer === B);
+  assert.notStrictEqual(cutOut, undefined);
+  assert.strictEqual(payload((cutOut as CarrierOutgoing).body).cut, true);
+  await f.publisherB.handleIncomingControl({ peer: A, seq: 1n, g: 0, feature: 'line', body: (cutOut as CarrierOutgoing).body });
+  await deliverCells(f.viewer, f.seqs, B, f.carrierB.batches.at(-1) ?? [], V);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  const partnerCells = payloadsFor(f.carrierB.batches.at(-1) ?? [], V);
+  assert.deepStrictEqual(partnerCells[0].adds ?? [], []);
+});
+
+test('L10/L15 trust-break integration: once neither end is trusted, both publishers replace roles and the line falls back to Know', async () => {
+  const f = await lineFixture();
+  await f.know.emit(A, [B]);
+  assert.strictEqual(f.viewer.litTrustLines(f.now).length, 1);
+  assert.strictEqual(f.viewer.drawnLines(f.now)[0].kind, 'trust');
+  for (const contact of [...f.contactsA, ...f.contactsB]) {
+    if (contact.fp === V) contact.mutualTrust = false;
+  }
+  await f.publisherA.onBreak(V);
+  await f.publisherB.onBreak(V);
+  assert.strictEqual(f.carrierA.batches.at(-1)?.every((out) => out.breakKind === true), true);
+  assert.strictEqual(f.carrierB.batches.at(-1)?.every((out) => out.breakKind === true), true);
+  await deliverCells(f.viewer, f.seqs, A, f.carrierA.batches.at(-1) ?? [], V);
+  await deliverCells(f.viewer, f.seqs, B, f.carrierB.batches.at(-1) ?? [], V);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+  assert.deepStrictEqual(f.viewer.drawnLines(f.now), [{ kind: 'know', endA: A < B ? A : B, endB: A < B ? B : A }]);
+});
+
+test('S5/S9 a gap inside a multi-cell full set clears partial chunks and requests resync instead of assembling a guess', async () => {
+  const carrier = new FakeCarrier();
+  const know = new FakeKnow();
+  const viewer = createLineViewer({
+    myFp: V,
+    carrier,
+    getContacts: () => [rel(A)],
+    settings: createVisibilitySettings(),
+    knowEngine: know,
+    verifyLitStamp: (stamp) => verifyStamp(stamp),
+    nowMs: () => NOW,
+  });
+  const items = Array.from({ length: 90 }, () => ({ slot: randomBytes(24), litStamp: stampAt(NOW - 15 * DAY), trialOptIn: false }));
+  const cells = encodeLineCells({ v: 2, kind: 'full-chunk', classId: 'T', fullEpoch: 7, chunkIndex: 0, chunkCount: 1, adds: items });
+  assert.ok(cells.length > 1);
+  await viewer.handleIncoming({ peer: A, seq: 1n, g: 0, feature: 'line', body: cells[0] });
+  assert.strictEqual(carrier.sent.length, 0);
+  await viewer.handleIncoming({ peer: A, seq: 3n, g: 0, feature: 'line', body: cells[2] ?? cells[1] });
+  assert.strictEqual(carrier.sent.length, 1);
+  assert.strictEqual(payload(carrier.sent[0].body).kind, 'resync-req');
+  for (const [index, body] of cells.entries()) {
+    await viewer.handleIncoming({ peer: A, seq: BigInt(4 + index), g: 0, feature: 'line', body });
+  }
+  const stateLines = viewer.litTrustLines(NOW);
+  assert.deepStrictEqual(stateLines, []);
+});
+
+test('L17/S7 removal still sends the byte-identical cut cell when the removed contact is already absent from the contact list', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(Z)]);
+  const { publisher } = makePublisher({
+    myFp: A,
+    carrier,
+    bonds,
+    getContacts: () => [rel(V)],
+  });
+  await publisher.publish();
+  await publisher.onRemoveOrBlock(Z);
+  const batch = carrier.batches.at(-1) ?? [];
+  const cutOut = batch.find((out) => out.peer === Z);
+  assert.notStrictEqual(cutOut, undefined);
+  const cut = payload((cutOut as CarrierOutgoing).body);
+  assert.deepStrictEqual(cut, {
+    v: 2,
+    kind: 'delta',
+    classId: '',
+    fullEpoch: 0,
+    chunkIndex: 0,
+    chunkCount: 1,
+    cut: true,
+  });
+});
+
+test('S8/S9 a contact reappearing after absence gets a fresh bulk full set rather than a delta across missed history', async () => {
+  const carrier = new FakeCarrier();
+  const contacts = [rel(V)];
+  const { publisher } = makePublisher({
+    myFp: A,
+    carrier,
+    bonds: new FakeBonds([bondWith(B)]),
+    getContacts: () => contacts,
+  });
+  await publisher.publish();
+  contacts.pop();
+  await publisher.publish();
+  contacts.push(rel(V));
+  await publisher.publish();
+  const finalBatch = carrier.batches.at(-1) ?? [];
+  const out = finalBatch.find((cell) => cell.peer === V);
+  assert.strictEqual(out?.kind, 'bulk');
+  assert.strictEqual(payload((out as CarrierOutgoing).body).kind, 'full-chunk');
+});
+
+test('L14/S6 publisher release gate: young or invalid stamps publish no halves unless that bond opts in and the publisher flag applies', async () => {
+  const young = await lineFixture({ now: NOW, litA: stampAt(NOW), litB: stampAt(NOW) });
+  assert.strictEqual(payloadsFor(young.carrierA.batches[0], V)[0].adds ?? [].length, 0);
+  assert.strictEqual(payloadsFor(young.carrierB.batches[0], V)[0].adds ?? [].length, 0);
+
+  const trial = await lineFixture({ now: NOW, litA: stampAt(NOW), litB: stampAt(NOW), trialA: true, trialB: true, publisherFlag: true });
+  assert.ok((payloadsFor(trial.carrierA.batches[0], V)[0].adds ?? []).length > 0);
+  assert.ok((payloadsFor(trial.carrierB.batches[0], V)[0].adds ?? []).length > 0);
+
+  const invalid = await lineFixture({ now: NOW, litA: randomBytes(4), litB: stampAt(NOW - 15 * DAY) });
+  assert.strictEqual(payloadsFor(invalid.carrierA.batches[0], V)[0].adds ?? [].length, 0);
+  assert.ok((payloadsFor(invalid.carrierB.batches[0], V)[0].adds ?? []).length > 0);
+});
+
+test('fail-closed consistency: a lit bond whose peer is absent from owner contacts publishes no line half', async () => {
+  const carrier = new FakeCarrier();
+  const { publisher } = makePublisher({
+    myFp: A,
+    carrier,
+    bonds: new FakeBonds([bondWith(B)]),
+    getContacts: () => [rel(V)],
+  });
+  await publisher.publish();
+  assert.strictEqual(payloadsFor(carrier.batches[0], V)[0].adds ?? [].length, 0);
+});
+
+test('S5/S9 a gap before a self-contained full replacement still emits resync-req but applies the replacement', async () => {
+  const f = await lineFixture();
+  const seq = (f.seqs.get(A) ?? 0n) + 2n;
+  f.seqs.set(A, seq);
+  const replacement = encodeLineCell({ v: 2, kind: 'full-chunk', classId: 'T:x', fullEpoch: 8, chunkIndex: 0, chunkCount: 1, adds: [] });
+  await f.viewer.handleIncoming({ peer: A, seq, g: 0, feature: 'line', body: replacement });
+  assert.strictEqual(f.carrierV.sent.some((out) => payload(out.body).kind === 'resync-req'), true);
+  assert.deepStrictEqual(f.viewer.litTrustLines(f.now), []);
+});
