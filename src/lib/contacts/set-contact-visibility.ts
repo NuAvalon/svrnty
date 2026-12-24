@@ -4,9 +4,9 @@
 //   1. the write, under the same locks as every other write that protects the owner
 //   2. read the record back: the answer is what is STORED, never what was asked for
 //   3. bring the server's allowed list in line with the stored record (best effort: a failed call is paid by the next tick)
-import { getContactByFingerprint } from '../identity/client-store';
+import { getContactByFingerprint, isLinked } from '../identity/client-store';
 import { reconcileAllowedOnConsentChange } from '../sync/reconcile-allowed-hook';
-import { readVisibility, type Visibility } from './contact-visibility';
+import { readKnowOrigin, readVisibility, type Visibility } from './contact-visibility';
 import { contactVisibilityFor } from './contact-visibility-bound';
 import { withSafetyWrite } from './safety-write';
 import { consentFromRecord, NO_CONSENT } from './share-settings-patch';
@@ -45,6 +45,32 @@ export async function storedContactVisibility(
     return row === null ? 'unreadable' : readVisibility(row.metadata);
   } catch {
     return 'unreadable';
+  }
+}
+
+/**
+ * Whether the switch is held shut for a person added straight to the book (by hand or from a card) who is not shown and whose phone isn't linked to this one:
+ * 'locked'. The store refuses that change anyway; this only lets the screen say why before a tap. A row that can't be read is 'unknown' (the screen's own
+ * unreadable state covers it). Never rejects; a failed link read is 'locked', the cautious side.
+ */
+export async function storedHandLock(
+  ownerFp: string,
+  contactFp: string,
+  deps: Pick<SetContactVisibilityDeps, 'read'> & { linked(ownerFp: string, contactFp: string): Promise<boolean> } = { read: realDeps.read, linked: isLinked },
+): Promise<'locked' | 'open' | 'unknown'> {
+  let row: StoredContact | null;
+  try {
+    row = await deps.read(ownerFp, contactFp);
+  } catch {
+    return 'unknown';
+  }
+  if (row === null) return 'unknown';
+  const md = (row as { metadata?: unknown }).metadata;
+  if (readKnowOrigin(md) !== 'hand' || readVisibility(md) === 'visible') return 'open';
+  try {
+    return (await deps.linked(ownerFp, contactFp)) ? 'open' : 'locked';
+  } catch {
+    return 'locked';
   }
 }
 
