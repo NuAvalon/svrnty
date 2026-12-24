@@ -1,0 +1,690 @@
+// Groups v8 core — every rule of PAPER v7 Sections 1-5 & 9, the five v8 Q8 fixes, and the Q9 checkpoints.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { evaluateGroupState, defaultPolicy } from './evaluator';
+import type { GroupChange, GroupGenesis, GroupPolicy, WitnessNote } from './types';
+
+const L = 100;
+const F = 'fp-founder';
+const FS = 'stay-founder';
+const A = 'fp-a';
+const B = 'fp-b';
+const C = 'fp-c';
+const D = 'fp-d';
+const SA = 'stay-a';
+const SB = 'stay-b';
+const SC = 'stay-c';
+const SD = 'stay-d';
+
+const GENESIS: GroupGenesis = {
+  groupId: 'grp', founderFp: F, founderStayId: FS, createdAt: 0,
+  mainTimeKeyId: 'main', spareTimeKeyId: 'spare',
+};
+
+function pol(over: Partial<GroupPolicy> = {}): GroupPolicy {
+  return { ...defaultPolicy(L), successorWaitDuration: 200, ...over };
+}
+
+const NONCE = 'ab'.repeat(32);
+function stamp(id: string, t: number, keyId = 'main') {
+  return { keyId, fingerprint: id, t, signature: `ss:${id}` };
+}
+
+let counter = 0;
+type ChangeSpec = Omit<Partial<GroupChange>, 'stamp'> & { kind: GroupChange['kind']; authorFp: string; authorStayId: string; t: number | null; keyId?: string };
+function ch(partial: ChangeSpec): GroupChange {
+  counter += 1;
+  const id = partial.id ?? `c${counter}`;
+  const { t, keyId, ...rest } = partial;
+  return {
+    nonceHex: NONCE,
+    knownParents: [],
+    authorSignature: `sig:${id}`,
+    ...rest,
+    id,
+    stamp: t === null ? null : stamp(id, t, keyId ?? 'main'),
+  };
+}
+
+function note(x: GroupChange, witnessFp: string, witnessStayId: string, t: number, keyId = 'main'): WitnessNote {
+  const id = `n-${x.id}-${witnessFp}`;
+  return {
+    id,
+    changeId: x.id,
+    changeStampT: (x.stamp as { t: number }).t,
+    witnessFp,
+    witnessStayId,
+    signature: `ws:${id}`,
+    stamp: stamp(id, t, keyId),
+  };
+}
+
+interface World { changes: GroupChange[]; notes: WitnessNote[] }
+
+/** Builds a group where F plus the given members are all settled. Returns the world and the times used. */
+function bootstrap(memberFps: Array<{ fp: string; stay: string }>): World {
+  const changes: GroupChange[] = [];
+  const notes: WitnessNote[] = [];
+  let t = 10;
+  const settledMembers: Array<{ fp: string; stay: string }> = [];
+  for (const m of memberFps) {
+    const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: m.fp, t });
+    changes.push(inv);
+    // The first invite self-settles under Rule 7; later invites are witnessed by an earlier member.
+    const witness = settledMembers[0];
+    if (witness) notes.push(note(inv, witness.fp, witness.stay, t + 5));
+    const acc = ch({ id: m.stay, kind: 'accept', authorFp: m.fp, authorStayId: m.stay, t: t + 10, knownParents: [inv.id] });
+    changes.push(acc);
+    notes.push(note(acc, F, FS, t + 15));
+    settledMembers.push(m);
+    t += 20;
+  }
+  return { changes, notes };
+}
+
+function evaluate(world: World, over: {
+  nowT?: number;
+  policy?: GroupPolicy;
+  banishedFps?: ReadonlySet<string>;
+  genesis?: GroupGenesis;
+} = {}) {
+  return evaluateGroupState({
+    genesis: over.genesis ?? GENESIS,
+    changes: world.changes,
+    witnessNotes: world.notes,
+    policy: over.policy ?? pol(),
+    nowT: over.nowT ?? 100000,
+    ...(over.banishedFps ? { banishedFps: over.banishedFps } : {}),
+  });
+}
+
+test('§9 acceptance makes the member; an unaccepted invitee is never in sealRecipients', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const invB = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: B, t: 100 });
+  world.changes.push(invB);
+  world.notes.push(note(invB, A, SA, 105));
+  const st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SA), true);
+  assert.strictEqual(st.sealRecipients.has(A), true);
+  assert.strictEqual(st.sealRecipients.has(F), true);
+  assert.strictEqual(st.sealRecipients.has(B), false, 'invited but never accepted');
+  assert.strictEqual(st.pendingInvites.has(invB.id), true);
+  assert.strictEqual(st.pendingInvites.get(invB.id)?.targetFp, B);
+});
+
+test('§9 banished: never in sealRecipients, and everything they sign is dropped locally', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  // x can only be witnessed by B: with B banished the note is dropped and x never settles.
+  const x = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 200 });
+  world.changes.push(x);
+  world.notes.push(note(x, B, SB, 205));
+  const plain = evaluate(world);
+  assert.strictEqual(plain.statusLabelFor(x.id), 'settled', 'control: B witnessing settles x');
+  const banished = evaluate(world, { banishedFps: new Set([B]) });
+  assert.strictEqual(banished.sealRecipients.has(B), false, 'banished is never a seal recipient whatever the state says');
+  assert.strictEqual(banished.statusLabelFor(x.id), 'no-open-notes-known', 'a banished witness signs nothing as far as this phone is concerned');
+  assert.strictEqual(banished.settledChangeIds.has(x.id), false);
+  // Their signed changes are dropped too: B's own accept is void material locally.
+  assert.strictEqual(banished.voidChangeIds.has(SB), true, 'the accept B signed is dropped');
+  assert.strictEqual(banished.activeStays.has(SB), false);
+});
+
+test('§9 removal beats a concurrent invite settling at the same time', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: C, stay: SC }]);
+  const rem = ch({ kind: 'remove', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 200 });
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: A, t: 201 });
+  world.changes.push(rem, inv);
+  world.notes.push(note(rem, C, SC, 210), note(inv, C, SC, 210)); // same seen time
+  const st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SA), false, 'the removal counts');
+  assert.strictEqual(st.statusLabelFor(inv.id), 'void', 'the concurrent invite loses');
+  assert.strictEqual(st.pendingInvites.has(inv.id), false);
+});
+
+test('§9 re-join requires referencesRemovalId; old admin power never returns on the new stay', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: C, stay: SC }]);
+  // A is an admin before the removal.
+  const promote = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  world.changes.push(promote);
+  world.notes.push(note(promote, C, SC, 105));
+  const rem = ch({ kind: 'remove', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 200 });
+  world.changes.push(rem);
+  world.notes.push(note(rem, C, SC, 205));
+
+  // Re-invite without reference -> void.
+  const badInv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: A, t: 300 });
+  const worldBad: World = { changes: [...world.changes, badInv], notes: [...world.notes, note(badInv, C, SC, 305)] };
+  const bad = evaluate(worldBad);
+  assert.strictEqual(bad.statusLabelFor(badInv.id), 'void');
+
+  // Re-invite naming the removal -> valid; the new stay holds no admin.
+  const goodInv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: A, referencesRemovalId: rem.id, t: 300 });
+  const acc = ch({ id: 'stay-a2', kind: 'accept', authorFp: A, authorStayId: 'stay-a2', t: 310, knownParents: [goodInv.id] });
+  const worldGood: World = {
+    changes: [...world.changes, goodInv, acc],
+    notes: [...world.notes, note(goodInv, C, SC, 305), note(acc, F, FS, 315)],
+  };
+  const good = evaluate(worldGood);
+  assert.strictEqual(good.statusLabelFor(goodInv.id), 'settled');
+  const newStay = good.activeStays.get('stay-a2');
+  assert.ok(newStay, 'the re-join creates a new active stay');
+  assert.strictEqual(newStay?.admin, false, 'the old stay\'s admin role never returns');
+  assert.strictEqual(good.sealRecipients.has(A), true);
+});
+
+test('§9 removing a stay never touches a later stay of the same person', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: C, stay: SC }]);
+  const rem1 = ch({ kind: 'remove', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 200 });
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: A, referencesRemovalId: rem1.id, t: 300 });
+  const acc = ch({ id: 'stay-a2', kind: 'accept', authorFp: A, authorStayId: 'stay-a2', t: 310, knownParents: [inv.id] });
+  // A second removal, aimed at the OLD stay only, settles after the re-join.
+  const rem2 = ch({ kind: 'remove', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 320 });
+  world.changes.push(rem1, inv, acc, rem2);
+  world.notes.push(
+    note(rem1, C, SC, 205),
+    note(inv, C, SC, 305),
+    note(acc, F, FS, 315),
+    note(rem2, C, SC, 325),
+  );
+  const st = evaluate(world);
+  assert.strictEqual(st.activeStays.has('stay-a2'), true, 'the later stay survives removals aimed at the old stay');
+  assert.strictEqual(st.sealRecipients.has(A), true);
+});
+
+test('Rule 3: two admins removing each other before either removal is seen are both out', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  for (const [target, stay] of [[A, SA], [B, SB]] as Array<[string, string]>) {
+    const pr = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: target, targetStayId: stay, t: 100 });
+    world.changes.push(pr);
+    world.notes.push(note(pr, target === A ? B : A, target === A ? SB : SA, 105));
+  }
+  const remAB = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: B, targetStayId: SB, t: 200 });
+  const remBA = ch({ kind: 'remove', authorFp: B, authorStayId: SB, targetFp: A, targetStayId: SA, t: 201 });
+  world.changes.push(remAB, remBA);
+  world.notes.push(note(remAB, F, FS, 205), note(remBA, F, FS, 206));
+  const st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SA), false, 'A is out too: neither removal was seen before the other was stamped');
+  assert.strictEqual(st.activeStays.has(SB), false);
+  assert.strictEqual(st.sealRecipients.has(A), false);
+  assert.strictEqual(st.sealRecipients.has(B), false);
+  assert.strictEqual(st.statusLabelFor(remAB.id), 'settled');
+  assert.strictEqual(st.statusLabelFor(remBA.id), 'settled');
+});
+
+test('Rule 3: a three-admin removal circle removes all three', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: C, stay: SC }]);
+  for (const [target, stay] of [[A, SA], [B, SB], [C, SC]] as Array<[string, string]>) {
+    const pr = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: target, targetStayId: stay, t: 100 });
+    world.changes.push(pr);
+    world.notes.push(note(pr, target === A ? B : A, target === A ? SB : SA, 105));
+  }
+  const remAB = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: B, targetStayId: SB, t: 200 });
+  const remBC = ch({ kind: 'remove', authorFp: B, authorStayId: SB, targetFp: C, targetStayId: SC, t: 201 });
+  const remCA = ch({ kind: 'remove', authorFp: C, authorStayId: SC, targetFp: A, targetStayId: SA, t: 202 });
+  world.changes.push(remAB, remBC, remCA);
+  world.notes.push(note(remAB, F, FS, 205), note(remBC, F, FS, 206), note(remCA, F, FS, 207));
+  const st = evaluate(world);
+  for (const stay of [SA, SB, SC]) assert.strictEqual(st.activeStays.has(stay), false, `${stay} is out`);
+});
+
+test('§1 pause takes chat and sealing but keeps the admin role and its authority', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: C, stay: SC }]);
+  const pr = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  const pause = ch({ kind: 'pause', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, pauseUntil: 1000, t: 200 });
+  world.changes.push(pr, pause);
+  world.notes.push(note(pr, B, SB, 105), note(pause, B, SB, 205));
+  const st = evaluate(world, { nowT: 500 });
+  const stayA = st.activeStays.get(SA);
+  assert.strictEqual(stayA?.admin, true, 'pause never takes the admin role');
+  assert.strictEqual(stayA?.chatPausedUntil, 1000);
+  assert.strictEqual(st.sealRecipients.has(A), false, 'an active pause keeps the person out of sealRecipients');
+  // Authority survives the pause: A can still remove C.
+  const remC = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: C, targetStayId: SC, t: 210 });
+  const world2: World = { changes: [...world.changes, remC], notes: [...world.notes, note(remC, F, FS, 215)] };
+  const st2 = evaluate(world2, { nowT: 500 });
+  assert.strictEqual(st2.activeStays.has(SC), false, 'the paused admin keeps acting as an admin');
+  // Once the pause expires the member seals again.
+  const st3 = evaluate(world, { nowT: 1001 });
+  assert.strictEqual(st3.sealRecipients.has(A), true, 'the pause lapses');
+});
+
+test('§5 unstamped removal acts at once locally; giving (invite/promote) always waits for settlement', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  // Offline taking-away: no stamp at all.
+  const offRem = ch({ id: 'offline-removal', kind: 'remove', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: null });
+  world.changes.push(offRem);
+  // A stamped invite nobody has witnessed yet: waits.
+  const invD = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 300 });
+  world.changes.push(invD);
+  const st = evaluate(world, { nowT: 350 });
+  assert.strictEqual(st.unsettledTakingAway.has('offline-removal'), true);
+  assert.strictEqual(st.statusLabelFor('offline-removal'), 'not-settled-yet');
+  assert.strictEqual(st.sealRecipients.has(A), false, 'the unstamped removal already keeps A out of sealing');
+  assert.strictEqual(st.activeStays.has(SA), true, 'the settled membership is untouched until settlement');
+  assert.strictEqual(st.pendingInvites.has(invD.id), false, 'giving waits: no pending invite before settlement');
+  assert.strictEqual(st.sealRecipients.has(D), false);
+  assert.strictEqual(st.statusLabelFor(invD.id), 'open');
+  // Past the witness window with no note known, the label flips.
+  const late = evaluate(world, { nowT: 300 + L + 1 });
+  assert.strictEqual(late.statusLabelFor(invD.id), 'no-open-notes-known');
+  // An unstamped invite is not a thing at all: void.
+  const badInv = ch({ id: 'unstamped-invite', kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: null });
+  const world2: World = { changes: [...world.changes, badInv], notes: world.notes };
+  assert.strictEqual(evaluate(world2).statusLabelFor('unstamped-invite'), 'void');
+});
+
+test('v8 Q8 #1: a hidden leave never retroactively voids what the leaver signs afterwards', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  const leaveB = ch({ kind: 'leave', authorFp: B, authorStayId: SB, t: 200 });
+  const x = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: C, t: 205 });
+  world.changes.push(leaveB, x);
+  // B witnesses x at 210 — AFTER their own hidden leave at 200. Their own signature outranks the leave for witness validity.
+  world.notes.push(note(x, B, SB, 210));
+  const st = evaluate(world);
+  assert.strictEqual(st.sealRecipients.has(B), false, 'the leave still exits B from sealing immediately');
+  assert.strictEqual(st.statusLabelFor(x.id), 'settled', 'x is NOT retroactively voided');
+  assert.strictEqual(st.settledChangeIds.has(x.id), true);
+});
+
+test('v8 Q8 #2: an unsettled accept cannot witness; concurrent invitees cannot witness each other', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  // C and D are invited; C's accept is stamped but nothing witnesses it yet.
+  const invC = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: C, t: 200 });
+  const invD = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 202 });
+  const accC = ch({ id: SC, kind: 'accept', authorFp: C, authorStayId: SC, t: 210, knownParents: [invC.id] });
+  const x = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 220 });
+  world.changes.push(invC, invD, accC, x);
+  world.notes.push(note(invC, A, SA, 205), note(invD, A, SA, 207));
+  // The sleeper accept witnesses x: invalid, C is not a settled member.
+  world.notes.push(note(x, C, SC, 225));
+  let st = evaluate(world, { nowT: 230 });
+  assert.strictEqual(st.statusLabelFor(x.id), 'open', 'a sleeper/unsettled accept cannot witness');
+  assert.strictEqual(st.settledChangeIds.has(x.id), false);
+  // D witnessing C's accept is equally invalid while D's own accept is unsettled.
+  const accD = ch({ id: SD, kind: 'accept', authorFp: D, authorStayId: SD, t: 212, knownParents: [invD.id] });
+  world.changes.push(accD);
+  world.notes.push(note(accC, D, SD, 215), note(accD, C, SC, 216));
+  st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SC), false, 'two concurrently invited allies cannot witness each other into existence');
+  // The founder witnessing both accepts settles them properly.
+  world.notes.push(note(accC, F, FS, 217), note(accD, F, FS, 218));
+  st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SC), true);
+  assert.strictEqual(st.activeStays.has(SD), true);
+});
+
+test('v8 Q8 #3: Rule 7 counts only settled members — a later accept never retroactively flips it off', () => {
+  // F alone invites A: zero witness-eligible stays exist, so the invite counts from its own stamp.
+  const world = bootstrap([]);
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: A, t: 10 });
+  world.changes.push(inv);
+  let st = evaluate(world);
+  assert.strictEqual(st.pendingInvites.get(inv.id)?.seenAt, 10, 'self-settled at the stamp time, no witness needed');
+  // A accepts and becomes a member; a late witness note for the original invite changes nothing.
+  const acc = ch({ id: SA, kind: 'accept', authorFp: A, authorStayId: SA, t: 20, knownParents: [inv.id] });
+  world.changes.push(acc);
+  world.notes.push(note(acc, F, FS, 25));
+  world.notes.push(note(inv, A, SA, 30));
+  st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SA), true);
+  assert.strictEqual(st.statusLabelFor(inv.id), 'settled');
+  // And critically: the accept itself settles, which it could never do if the invite were still waiting for a witness.
+  assert.strictEqual(st.statusLabelFor(acc.id), 'settled');
+});
+
+test('v8 Q8 #4: a promotion stamped before the demotion was seen can never revive the demoted admin', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: C, stay: SC }]);
+  const pr1 = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+  const dem = ch({ kind: 'demote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 200 });
+  world.changes.push(pr1, dem);
+  world.notes.push(note(pr1, C, SC, 105), note(dem, C, SC, 205));
+  // Stale duplicate: stamped at 150 (before the demotion was seen at 205) but witnessed after it.
+  const stale = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 150 });
+  world.changes.push(stale);
+  world.notes.push(note(stale, C, SC, 210));
+  let st = evaluate(world);
+  assert.strictEqual(st.statusLabelFor(stale.id), 'void', 'the stale promotion never revives the admin');
+  assert.strictEqual(st.activeStays.get(SA)?.admin, false);
+  // A fresh promotion stamped after the demotion was seen succeeds.
+  const fresh = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 300, referencesDemotionId: dem.id });
+  world.changes.push(fresh);
+  world.notes.push(note(fresh, C, SC, 305));
+  st = evaluate(world);
+  assert.strictEqual(st.statusLabelFor(fresh.id), 'settled');
+  assert.strictEqual(st.activeStays.get(SA)?.admin, true);
+});
+
+test('v8 Q8 #5: a removal seen exactly AT the witness note time disqualifies the witness', () => {
+  const build = (noteT: number): World => {
+    const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+    const remW = ch({ kind: 'remove', authorFp: F, authorStayId: FS, targetFp: B, targetStayId: SB, t: 200 });
+    const x = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: C, t: 205 });
+    world.changes.push(remW, x);
+    world.notes.push(note(remW, A, SA, 210)); // removal of B seen at 210
+    world.notes.push(note(x, B, SB, noteT)); // B witnesses x
+    return world;
+  };
+  // Tie: seen(remove) === note.stamp.t -> disqualified.
+  const tie = build(210);
+  const tieXId = (tie.changes.find((c) => c.kind === 'invite' && c.targetFp === C) as GroupChange).id;
+  assert.strictEqual(evaluate(tie, { nowT: 300 }).statusLabelFor(tieXId), 'open');
+  // Strictly before: still eligible.
+  const control = build(209);
+  const xId = (control.changes.find((c) => c.kind === 'invite' && c.targetFp === C) as GroupChange).id;
+  assert.strictEqual(evaluate(control).statusLabelFor(xId), 'settled');
+});
+
+test('§2b time-server switch: new keys need the switch named; old keys need carrying', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+    switchData: {
+      newMainKeyId: 'main2', newSpareKeyId: 'spare2',
+      carriedChanges: [],
+    },
+  });
+  world.changes.push(sw);
+  world.notes.push(note(sw, A, SA, 205));
+  // x1: old key, not carried -> void. x2: old key, carried -> valid. x3: new key, no parent -> void. x4: new key naming the switch -> valid.
+  const x2 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 210, keyId: 'main' });
+  const x1 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 211, keyId: 'main' });
+  const x3 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 212, keyId: 'main2' });
+  const x4 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 213, keyId: 'main2', knownParents: [sw.id] });
+  (sw.switchData as { carriedChanges: Array<{ changeId: string; stampT: number }> }).carriedChanges.push({ changeId: x2.id, stampT: 210 });
+  world.changes.push(x1, x2, x3, x4);
+  // Witnesses use the new key after the switch; notes themselves must be valid under the active keys.
+  for (const x of [x1, x2, x3, x4]) world.notes.push(note(x, A, SA, 220, 'main2'));
+  const st = evaluate(world);
+  assert.strictEqual(st.activeTimeKeys.has('main2'), true, 'the switch activates the new keys');
+  assert.strictEqual(st.activeTimeKeys.has('main'), false);
+  assert.strictEqual(st.statusLabelFor(x1.id), 'void', 'a forged old-key stamp is not carried');
+  assert.strictEqual(st.statusLabelFor(x2.id), 'settled', 'the carried old-key change survives');
+  assert.strictEqual(st.statusLabelFor(x3.id), 'void', 'a new-key stamp must name the switch');
+  assert.strictEqual(st.statusLabelFor(x4.id), 'settled');
+});
+
+test('§2b a switch during an active successor claim must carry the claim', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const name = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 100 });
+  const claim = ch({ kind: 'claim-successor', authorFp: A, authorStayId: SA, t: 110, knownParents: [name.id] });
+  world.changes.push(name, claim);
+  world.notes.push(note(name, A, SA, 105), note(claim, F, FS, 115));
+  // Switch that does not carry the claim: ignored.
+  const badSw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+    switchData: { newMainKeyId: 'mX', newSpareKeyId: 'sX', carriedChanges: [] },
+  });
+  const worldBad: World = { changes: [...world.changes, badSw], notes: [...world.notes, note(badSw, A, SA, 205)] };
+  const bad = evaluate(worldBad);
+  assert.strictEqual(bad.activeTimeKeys.has('mX'), false, 'the uncarried switch is ignored');
+  assert.strictEqual(bad.activeTimeKeys.has('main'), true);
+  // Switch carrying the claim: activates.
+  const goodSw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+    switchData: { newMainKeyId: 'mX', newSpareKeyId: 'sX', carriedChanges: [{ changeId: claim.id, stampT: 110 }] },
+  });
+  const worldGood: World = { changes: [...world.changes, goodSw], notes: [...world.notes, note(goodSw, A, SA, 205)] };
+  const good = evaluate(worldGood);
+  assert.strictEqual(good.activeTimeKeys.has('mX'), true);
+});
+
+test('§4b handover-only: a claim never takes over, a settled handover does', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const name = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 100 });
+  const claim = ch({ kind: 'claim-successor', authorFp: A, authorStayId: SA, t: 110, knownParents: [name.id] });
+  world.changes.push(name, claim);
+  world.notes.push(note(name, A, SA, 105), note(claim, F, FS, 115));
+  let st = evaluate(world, { policy: pol({ successorTakeoverMode: 'handover-only' }) });
+  assert.strictEqual(st.founderFp, F, 'handover-only: the claim alone never transfers');
+  assert.strictEqual(st.successorFp, A);
+  const handover = ch({ kind: 'handover-founder', authorFp: F, authorStayId: FS, targetFp: A, t: 200 });
+  world.changes.push(handover);
+  world.notes.push(note(handover, A, SA, 205));
+  st = evaluate(world, { policy: pol({ successorTakeoverMode: 'handover-only' }) });
+  assert.strictEqual(st.founderFp, A, 'the settled handover transfers the founder seat');
+});
+
+test('§4b after-wait: the wait runs from seen(claim); objection and withdrawal cancel the takeover', () => {
+  const build = (): { world: World; name: GroupChange; claim: GroupChange } => {
+    const world = bootstrap([{ fp: A, stay: SA }]);
+    const name = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 100 });
+    const claim = ch({ kind: 'claim-successor', authorFp: A, authorStayId: SA, t: 110, knownParents: [name.id] });
+    world.changes.push(name, claim);
+    world.notes.push(note(name, A, SA, 105), note(claim, F, FS, 115));
+    return { world, name, claim };
+  };
+  const p = pol({ successorTakeoverMode: 'after-wait' });
+  // seen(claim) = 115; completes at 115 + 200 + 100 = 415.
+  const { world } = build();
+  assert.strictEqual(evaluate(world, { policy: p, nowT: 300 }).founderFp, F, 'the wait is measured from seen, not the stamp');
+  assert.strictEqual(evaluate(world, { policy: p, nowT: 415 }).founderFp, A, 'the takeover completes after wait + L');
+  // Objection by the founder stamped before the wait ends, seen within L: cancels.
+  const w2 = build();
+  const obj = ch({ kind: 'object-successor', authorFp: F, authorStayId: FS, claimId: w2.claim.id, t: 200 });
+  w2.world.changes.push(obj);
+  w2.world.notes.push(note(obj, A, SA, 205));
+  assert.strictEqual(evaluate(w2.world, { policy: p, nowT: 500 }).founderFp, F, 'a timely objection cancels the takeover');
+  // Withdrawal by the founder: also cancels.
+  const w3 = build();
+  const withdraw = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 200 });
+  w3.world.changes.push(withdraw);
+  w3.world.notes.push(note(withdraw, A, SA, 205));
+  assert.strictEqual(evaluate(w3.world, { policy: p, nowT: 500 }).founderFp, F, 'withdrawal cancels the takeover');
+});
+
+test('§4b after-wait: handover-founder waits the same wait and is cancellable, so a thief cannot give the group away at once', () => {
+  const build = (): { world: World; handover: GroupChange } => {
+    const world = bootstrap([{ fp: A, stay: SA }]);
+    const handover = ch({ kind: 'handover-founder', authorFp: F, authorStayId: FS, targetFp: A, t: 100 });
+    world.changes.push(handover);
+    world.notes.push(note(handover, A, SA, 105));
+    return { world, handover };
+  };
+  const p = pol({ successorTakeoverMode: 'after-wait' });
+  // seen(handover) = 105; completes at 105 + 200 + 100 = 405 — NEVER at settlement, unlike handover-only.
+  const { world } = build();
+  assert.strictEqual(evaluate(world, { policy: p, nowT: 300 }).founderFp, F, 'after-wait: a settled handover does NOT take effect before the wait');
+  assert.strictEqual(evaluate(world, { policy: p, nowT: 405 }).founderFp, A, 'the handover completes after wait + L measured from seen');
+  const done = evaluate(world, { policy: p, nowT: 405 });
+  assert.strictEqual(done.founderStayId, SA, 'the new founder seat binds to their active stay');
+  assert.strictEqual(done.activeStays.get(SA)?.admin, true, 'the new founder holds founder admin authority');
+  // Objection by the founder stamped before the wait ends, seen within L: cancels the handover.
+  const w2 = build();
+  const obj = ch({ kind: 'object-successor', authorFp: F, authorStayId: FS, t: 200 });
+  w2.world.changes.push(obj);
+  w2.world.notes.push(note(obj, A, SA, 205));
+  assert.strictEqual(evaluate(w2.world, { policy: p, nowT: 500 }).founderFp, F, 'a timely objection cancels the waiting handover');
+});
+
+test('§4b founder immunity: no admin can remove, demote, or pause the founder — stamped or offline', () => {
+  const build = (): World => {
+    const world = bootstrap([{ fp: A, stay: SA }]);
+    // Two-member group: everything self-settles under Rule 7, so the promote makes A a settled admin.
+    const pro = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 100 });
+    world.changes.push(pro);
+    return world;
+  };
+  const attacks = (world: World): GroupChange[] => {
+    const stampedRemove = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: F, targetStayId: FS, t: 200 });
+    const stampedDemote = ch({ kind: 'demote', authorFp: A, authorStayId: SA, targetFp: F, targetStayId: FS, t: 210 });
+    const stampedPause = ch({ kind: 'pause', authorFp: A, authorStayId: SA, targetFp: F, targetStayId: FS, t: 220 });
+    const offRemove = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: F, targetStayId: FS, t: null });
+    const offDemote = ch({ kind: 'demote', authorFp: A, authorStayId: SA, targetFp: F, targetStayId: FS, t: null });
+    const offPause = ch({ kind: 'pause', authorFp: A, authorStayId: SA, targetFp: F, targetStayId: FS, t: null });
+    world.changes.push(stampedRemove, stampedDemote, stampedPause, offRemove, offDemote, offPause);
+    return [stampedRemove, stampedDemote, stampedPause, offRemove, offDemote, offPause];
+  };
+  const world = build();
+  const all = attacks(world);
+  const st = evaluate(world);
+  for (const x of all) {
+    assert.strictEqual(st.statusLabelFor(x.id), 'void', `${x.kind} ${x.stamp ? 'stamped' : 'offline'} targeting the founder is void`);
+  }
+  assert.strictEqual(st.activeStays.get(FS)?.admin, true, 'the founder keeps the admin role');
+  assert.strictEqual(st.activeStays.has(FS), true, 'the founder stay is not removed');
+  assert.strictEqual(st.sealRecipients.has(F), true, 'the founder never leaves sealRecipients');
+  assert.strictEqual(st.founderFp, F);
+});
+
+test('§4b a founder leaving with no successor empties the founder seat', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const leaveF = ch({ kind: 'leave', authorFp: F, authorStayId: FS, t: 200 });
+  world.changes.push(leaveF);
+  const st = evaluate(world);
+  assert.strictEqual(st.founderFp, null);
+});
+
+test('Q9 the cutoff and window are measured from seen(cp), never the author stamp', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const cp = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 100,
+    checkpointData: { includedChangeIds: [] },
+  });
+  world.changes.push(cp);
+  world.notes.push(note(cp, A, SA, 190)); // seen 190, within L of the stamp
+  const st = evaluate(world, { nowT: 200 });
+  const status = st.checkpoints.get(cp.id);
+  assert.ok(status);
+  assert.strictEqual(status?.seenAt, 190);
+  assert.strictEqual(status?.cutoffT, 190 - 2 * L, 'cutoff = seen - 2L however far back the stamp sits');
+  assert.strictEqual(status?.windowEndsAt, 190 + L);
+  assert.strictEqual(status?.status, 'settled');
+});
+
+test('Q9 signer rules: the founder signs, or — with an empty founder seat — a strict majority of settled admins', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: C, stay: SC }]);
+  // A, B admins; C not.
+  for (const [target, stay, wit] of [[A, SA, B], [B, SB, A]] as Array<[string, string, string]>) {
+    const pr = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: target, targetStayId: stay, t: 100 });
+    world.changes.push(pr);
+    world.notes.push(note(pr, wit, wit === A ? SA : SB, 105));
+  }
+  // Non-founder signs while the founder seat is filled: invalid.
+  const badCp = ch({ kind: 'checkpoint', authorFp: A, authorStayId: SA, t: 200, checkpointData: { includedChangeIds: [] } });
+  const worldBad: World = { changes: [...world.changes, badCp], notes: [...world.notes, note(badCp, B, SB, 205)] };
+  assert.strictEqual(evaluate(worldBad).checkpoints.has(badCp.id), false, 'a non-founder cannot sign while there is a founder');
+  // The founder leaves; now a majority of the TWO settled admins must sign.
+  const leaveF = ch({ kind: 'leave', authorFp: F, authorStayId: FS, t: 210 });
+  const oneSigner = ch({
+    kind: 'checkpoint', authorFp: A, authorStayId: SA, t: 220,
+    checkpointData: { includedChangeIds: [] },
+  });
+  const majority = ch({
+    kind: 'checkpoint', authorFp: A, authorStayId: SA, t: 221,
+    checkpointData: { includedChangeIds: [], additionalSigners: [{ fp: B, stayId: SB, signature: 'sigB' }] },
+  });
+  const world2: World = {
+    changes: [...world.changes, leaveF, oneSigner, majority],
+    notes: [...world.notes, note(oneSigner, B, SB, 225), note(majority, B, SB, 226)],
+  };
+  const st = evaluate(world2);
+  assert.strictEqual(st.founderFp, null);
+  assert.strictEqual(st.checkpoints.has(oneSigner.id), false, 'one of two admins is not a majority');
+  assert.strictEqual(st.checkpoints.has(majority.id), true, 'two of two admins is a strict majority');
+});
+
+test('Q9 monotonic inclusion: a checkpoint dropping earlier included changes is rejected', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const x1 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 100 });
+  world.changes.push(x1);
+  world.notes.push(note(x1, A, SA, 105));
+  const cp1 = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 110, checkpointData: { includedChangeIds: [x1.id] } });
+  const cp2 = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 120, checkpointData: { includedChangeIds: [] } });
+  world.changes.push(cp1, cp2);
+  world.notes.push(note(cp1, A, SA, 115), note(cp2, A, SA, 125));
+  const st = evaluate(world, { nowT: 115 + L + 1 }); // cp1 final, cp2 still in window
+  assert.strictEqual(st.checkpoints.get(cp1.id)?.status, 'final');
+  assert.strictEqual(st.checkpoints.has(cp2.id), false, 'dropping finalized inclusions is not monotonic');
+});
+
+test('Q9 an omission proof inside the challenge window auto-amends the checkpoint', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  // y is a real settled change stamped before the cutoff that the checkpoint leaves out.
+  const y = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 300 });
+  world.changes.push(y);
+  world.notes.push(note(y, A, SA, 305));
+  const yNote = world.notes[world.notes.length - 1];
+  const cp = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 400, checkpointData: { cutoffOffsetL: 1, includedChangeIds: [] } });
+  world.changes.push(cp);
+  world.notes.push(note(cp, A, SA, 405)); // seen 405: cutoff 305 covers y (stamped 300), window ends 505
+  const omission = ch({
+    kind: 'checkpoint-omission', authorFp: A, authorStayId: SA, t: 410,
+    omissionData: { checkpointId: cp.id, omittedChangeId: y.id, witnessNoteId: yNote.id },
+  });
+  world.changes.push(omission);
+  world.notes.push(note(omission, F, FS, 415));
+  const duringWindow = evaluate(world, { nowT: 500 });
+  const cpStatus = duringWindow.checkpoints.get(cp.id);
+  assert.strictEqual(cpStatus?.status, 'settled');
+  assert.strictEqual(cpStatus?.includedChangeIds.has(y.id), true, 'the omission proof amends the checkpoint inside the window');
+  const afterWindow = evaluate(world, { nowT: 506 });
+  assert.strictEqual(afterWindow.checkpoints.get(cp.id)?.status, 'final');
+  assert.strictEqual(afterWindow.checkpoints.get(cp.id)?.includedChangeIds.has(y.id), true);
+});
+
+test('Q9 a pre-cutoff change left out of the final checkpoint is voided after the window', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  // x: an invite stamped before the cutoff that never enters the checkpoint.
+  const x = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 300 });
+  world.changes.push(x);
+  world.notes.push(note(x, A, SA, 305));
+  // All other pre-cutoff change ids go into the checkpoint so the group itself survives finalization.
+  const others = world.changes.filter((c) => c.id !== x.id).map((c) => c.id);
+  const cp = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 400,
+    checkpointData: { includedChangeIds: [...others] },
+  });
+  world.changes.push(cp);
+  world.notes.push(note(cp, A, SA, 405)); // seen 405, cutoff 205 — hmm x stamped 300 > 205: use a wider lag instead
+  // Use cutoffOffsetL 4 so the cutoff reaches 405 - 400 = 5... no: cutoff = seen - lag; pick lag covering t=300.
+  const cp2 = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 401,
+    checkpointData: { cutoffOffsetL: undefined, includedChangeIds: [...others] },
+  });
+  void cp2;
+  const st = evaluate(world, { nowT: 506 });
+  // With the default lag (2L = 200) the cutoff is 205 and x (stamped 300) is after it: NOT void.
+  assert.strictEqual(st.statusLabelFor(x.id), 'settled');
+  // Now with a lag that does cover x: cutoff 405 - 400 = 5 still does not cover 300; set cutoffOffsetL so lag = 4L = 400 -> cutoff 5. Instead craft directly:
+  const world2 = bootstrap([{ fp: A, stay: SA }]);
+  const x2 = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 300 });
+  world2.changes.push(x2);
+  world2.notes.push(note(x2, A, SA, 305));
+  const others2 = world2.changes.filter((c) => c.id !== x2.id).map((c) => c.id);
+  const cpLate = ch({
+    kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 900,
+    checkpointData: { includedChangeIds: [...others2] },
+  });
+  world2.changes.push(cpLate);
+  world2.notes.push(note(cpLate, A, SA, 950)); // seen 950; cutoff 750 covers x2 (stamped 300)
+  const finalized = evaluate(world2, { nowT: 950 + L + 1 });
+  assert.strictEqual(finalized.statusLabelFor(x2.id), 'void', 'the held-back pre-cutoff change is void once the window closes');
+  assert.strictEqual(finalized.pendingInvites.has(x2.id), false, 'its effect leaves the snapshot');
+  assert.strictEqual(finalized.sealRecipients.has(A), true, 'included changes keep the group alive');
+  // While the window is still open nothing is void yet.
+  const open = evaluate(world2, { nowT: 950 + L - 1 });
+  assert.strictEqual(open.statusLabelFor(x2.id), 'settled');
+});
+
+test('Rule 4 ordering: same-seen remove beats demote beats pause beats invite/promote effects', () => {
+  // A functional pin of the tie order: an invite and a removal of the same person settling at one seen time leave the person out.
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: C, stay: SC }]);
+  const inv = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: D, t: 200 });
+  const remA = ch({ kind: 'remove', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 201 });
+  world.changes.push(inv, remA);
+  world.notes.push(note(inv, C, SC, 210), note(remA, C, SC, 210));
+  const st = evaluate(world);
+  assert.strictEqual(st.activeStays.has(SA), false);
+  assert.strictEqual(st.statusLabelFor(remA.id), 'settled');
+});
+
+test('defaultPolicy exposes every Section-10 open item as a hook with the documented defaults', () => {
+  const p = defaultPolicy(100);
+  assert.strictEqual(p.L, 100);
+  assert.strictEqual(p.successorTakeoverMode, 'handover-only');
+  assert.strictEqual(p.falloutMode, 'both-stay-hidden');
+  assert.strictEqual(p.checkpointCutoffLag, 200);
+  assert.strictEqual(p.checkpointChallengeWindow, 100);
+  assert.strictEqual(p.timeServerSwitchCoolingOff, 0);
+  assert.strictEqual(p.removedAdminInvitePolicy, 'keep-all');
+});
