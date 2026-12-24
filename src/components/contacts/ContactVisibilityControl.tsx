@@ -9,6 +9,8 @@ import type { Visibility } from '@/lib/contacts/contact-visibility';
 import { setContactVisibility, storedContactVisibility, storedHandLock } from '@/lib/contacts/set-contact-visibility';
 import { VisibilitySwitch } from './VisibilitySwitch';
 import { SAVABLE_CONTACT_ID } from '@/lib/contacts/is-svrn-contact';
+import { assertBookOpens, UnreadableContactRows } from '@/lib/identity/client-store';
+import { UNREADABLE_REFUSAL_LINE } from '@/components/contact-management-copy';
 
 export interface ContactVisibilityControlProps {
   ownerFp: string;
@@ -42,6 +44,7 @@ export function ContactVisibilityControl(props: ContactVisibilityControlProps) {
 
 function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) {
   const [vis, setVis] = useState<State>(PENDING);
+  const [refused, setRefused] = useState(false); // refused while a row of the book does not open
   // The newest read or save wins: an older answer that arrives late is dropped.
   const turn = useRef(0);
   const saving = useRef(false);
@@ -63,13 +66,16 @@ function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) 
     saving.current = true;
     const mine = ++turn.current;
     setVis((v) => ({ ...v, saving: true, saveError: false }));
+    setRefused(false);
     let after: State;
     let saved = false;
     try {
+      await assertBookOpens(ownerFp); // the whole book must open before the switch writes (a row that doesn't could be a blocked person's)
       const stored = await setContactVisibility(ownerFp, contactFp, next);
       after = stateOf(stored, false, (await storedHandLock(ownerFp, contactFp)) === 'locked');
       saved = true;
-    } catch {
+    } catch (err) {
+      if (err instanceof UnreadableContactRows) setRefused(true); // the neutral line, never the error; nothing was written
       // Not saved, and only then does the screen say so. What is stored is read again, not assumed.
       const [stored, locked] = await readBoth(ownerFp, contactFp);
       after = stateOf(stored, true, locked);
@@ -82,14 +88,17 @@ function OnePerson({ ownerFp, contactFp, name }: ContactVisibilityControlProps) 
 
   if (vis.read === 'pending') return null;
   return (
-    <VisibilitySwitch
-      name={name}
-      checked={vis.read === 'ready' && vis.on}
-      disabled={vis.read === 'error' || vis.saving}
-      showOffState={vis.read === 'ready'}
-      lockedUntilLinked={vis.read === 'ready' && vis.locked}
-      saveError={vis.saveError}
-      onToggle={(next) => void onToggle(next)}
-    />
+    <>
+      <VisibilitySwitch
+        name={name}
+        checked={vis.read === 'ready' && vis.on}
+        disabled={vis.read === 'error' || vis.saving}
+        showOffState={vis.read === 'ready'}
+        lockedUntilLinked={vis.read === 'ready' && vis.locked}
+        saveError={vis.saveError && !refused}
+        onToggle={(next) => void onToggle(next)}
+      />
+      {refused && <p role="status" data-testid="visibility-refused-unreadable" style={{ margin: '6px 0 0', fontSize: 13 }}>{UNREADABLE_REFUSAL_LINE}</p>}
+    </>
   );
 }

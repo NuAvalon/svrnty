@@ -43,6 +43,7 @@ import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfi
 import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
+import { UnreadableContactRows } from '@/lib/contacts/unreadable-rows';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
 import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged } from '../trust/owner-made-state';
@@ -5577,6 +5578,34 @@ async function freeIndexFor(owner: string, stored: Record<string, unknown>, next
 export async function getAllContacts(ownerFingerprint: string): Promise<ContactRecord[]> {
   const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<any>('contacts', 'owner', ownerFingerprint));
   return Promise.all(recs.map(decryptContactIfNeeded));
+}
+
+/** A contact row of this book does not open. The book screens show one neutral line for it (never a count or a name), and refuse their writes while it lasts. */
+// The refusal class lives in a leaf module so the shared error mappers can recognise it without importing this store.
+export { UnreadableContactRows };
+
+/**
+ * Before a write a book screen starts: the whole book must open. A row that does not open could be a blocked person's blocked row, and its person is unknown (the fingerprint
+ * is inside the seal), so a write on a readable twin could undo that block's effect. While any row does not open: UnreadableContactRows, nothing written. A locked session
+ * throws as it does everywhere (it is not an unreadable row).
+ */
+export async function assertBookOpens(ownerFingerprint: string): Promise<void> {
+  const { unreadable } = await listReadableContacts(ownerFingerprint);
+  if (unreadable > 0) throw new UnreadableContactRows();
+}
+
+/**
+ * The book as the two BOOK SCREENS read it (Home and the contacts screen): every row that opens, and HOW MANY did not. A sealed row whose ciphertext does not open
+ * is skipped here, never repaired, rewritten or deleted (the decrypt guard is untouched and still refuses it). Only the screens use this: every other reader
+ * keeps getAllContacts, which fails closed on such a row. A locked session is not an unreadable row: it throws, as getAllContacts does.
+ */
+export async function listReadableContacts(ownerFingerprint: string): Promise<{ contacts: ContactRecord[]; unreadable: number }> {
+  const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
+  if (!_sessionKey && recs.some(openedWithKey)) throw new Error('Session locked — cannot decrypt contact');
+  const opened = await Promise.all(recs.map((r) => decryptContactIfNeeded(r).then((c) => c, () => null)));
+  if (!_sessionKey && recs.some(openedWithKey)) throw new Error('Session locked — cannot decrypt contact'); // locked during the reads: not unreadable rows
+  const contacts = opened.filter((c): c is ContactRecord => c !== null);
+  return { contacts, unreadable: opened.length - contacts.length };
 }
 
 // ── enc-b B5: on-unlock heal + book-integrity establish/verify ────

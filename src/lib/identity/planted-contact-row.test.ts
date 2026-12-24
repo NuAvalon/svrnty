@@ -174,6 +174,7 @@ test('who reads contact rows directly is a closed list: a new reader must ask wh
     'addContactChecked', 'contactCasIO', 'removeContact', 'healOwnerBook', // the writes: an unused row is never sealed and never written back
     'getContact', 'getContactByFingerprint', 'getAllContacts', 'hasUnprotectedContactRows', // the readers: they ask bookWasEverSealed
     'unblockPerson', 'updateContactsWithin', // both ask rowsInUse first: an unused row is neither counted nor written
+    'listReadableContacts', // the book screens' read: asks rowsInUse like getAllContacts; skips a row that doesn't open, never writes it
     'freeIndexFor', // asks who holds an index value; of this owner's rows it changes only those in use, and only their index
     'migrateAndVerifyContactsOnUnlock', 'migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTaintOnUnlock', 'planIndexMigration', // sealed rows only
     'ownersVerifiedBySession', 'pieceRefusalCause', 'finishAfterSeal', 'readHeldSet', 'snapshotOwnerRows', // ask what the device holds and whose it is; no contact leaves them
