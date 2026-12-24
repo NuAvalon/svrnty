@@ -13,12 +13,13 @@ import type {
   LitBond,
   LitStampVerifier,
   LineSlotItem,
+  PublisherStateStore,
 } from './types';
 
 const DAY_MS = 86_400_000;
 const RELEASE_DELAY_MS = 14 * DAY_MS;
 
-type GetContacts = () => ContactRelation[];
+export type GetContacts = () => ContactRelation[] | Promise<ContactRelation[]>;
 
 export interface LinePublisherArgs {
   myFp: string;
@@ -28,9 +29,10 @@ export interface LinePublisherArgs {
   settings: OwnerVisibilitySettings;
   verifyLitStamp: LitStampVerifier;
   nowMs(): number;
+  isLinked: IsLinked;
   trialInstantReleaseEnabled?: boolean;
   consentRecordedFor?: (peer: string) => boolean;
-  isLinked?: IsLinked;
+  stateStore?: PublisherStateStore;
 }
 
 export interface PublishOptions {
@@ -61,15 +63,55 @@ export function createLinePublisher(args: LinePublisherArgs) {
   // Opaque random per audience+epoch, never derived from the hide set: the wire must not leak who is hidden.
   const wireClassIds = new Map<string, string>();
 
+  // One-time lazy hydration of the sealed control facts. previousSlots, firstContactDone, and wireClassIds are
+  // deliberately NOT persisted: after a restart the next publish sends a fresh full set under a fresh random classId,
+  // while cut peers stay cut, trust-trust confirmations survive, and adopted e values stay monotonic.
+  let hydration: Promise<void> | null = null;
+  function ensureHydrated(): Promise<void> {
+    if (!hydration) {
+      hydration = (async () => {
+        if (!args.stateStore) return;
+        let state = null;
+        try {
+          state = await args.stateStore.load();
+        } catch {
+          return; // an unreadable store fails closed: control facts simply start empty
+        }
+        if (!state) return;
+        for (const fp of state.cutPeers ?? []) cutPeers.add(fp);
+        for (const fp of state.peerConfirmedTrustTrust ?? []) peerConfirmedTrustTrust.add(fp);
+        for (const [peer, e] of Object.entries(state.adoptedE ?? {})) {
+          adoptedE.set(peer, Math.max(adoptedE.get(peer) ?? 0, e));
+        }
+      })();
+    }
+    return hydration;
+  }
+
+  async function persistState(): Promise<void> {
+    if (!args.stateStore) return;
+    await args.stateStore.save({
+      cutPeers: [...cutPeers].sort(),
+      peerConfirmedTrustTrust: [...peerConfirmedTrustTrust].sort(),
+      adoptedE: Object.fromEntries([...adoptedE.entries()].sort()),
+    });
+  }
+
   const eFor = (bond: LitBond) => Math.max(bond.e, adoptedE.get(bond.peer) ?? 0);
 
-  function isContactLinked(contact: ContactRelation): boolean {
-    if (!args.isLinked) return contact.linked === true;
+  async function isContactLinked(peer: string): Promise<boolean> {
     try {
-      return args.isLinked(args.myFp, contact.fp) === true;
+      return (await args.isLinked(args.myFp, peer)) === true;
     } catch {
       return false; // a locked or unreadable pass store fails closed
     }
+  }
+
+  async function resolveLinked(fps: Iterable<string>): Promise<Map<string, boolean>> {
+    const unique = [...new Set(fps)];
+    const out = new Map<string, boolean>();
+    await Promise.all(unique.map(async (fp) => out.set(fp, await isContactLinked(fp))));
+    return out;
   }
 
   async function bumpLitBonds(except?: string): Promise<Map<string, number>> {
@@ -118,13 +160,14 @@ export function createLinePublisher(args: LinePublisherArgs) {
     targetClass: 'T' | 'K',
     lit: LitBond[],
     contactByFp: Map<string, ContactRelation>,
+    linkedByFp: Map<string, boolean>,
   ): { items: TaggedItem[]; confirmPeers: Set<string> } {
     const items = new Map<string, TaggedItem>();
     const confirmPeers = new Set<string>();
     for (const bond of lit) {
       if (cutPeers.has(bond.peer) || bond.peer === args.myFp) continue;
       const relation = contactByFp.get(bond.peer);
-      if (!relation || !isContactLinked(relation)) continue; // fail closed when bond/contact/pass state disagree
+      if (!relation || linkedByFp.get(bond.peer) !== true) continue; // fail closed when bond/contact/pass state disagree
       const level = args.settings.effectiveLevelFor({ ...relation, linked: true }, args.consentRecordedFor?.(bond.peer) === true);
       if (level === 'private') continue;
       if (level === 'trust-trust' && !peerConfirmedTrustTrust.has(bond.peer)) {
@@ -154,17 +197,21 @@ export function createLinePublisher(args: LinePublisherArgs) {
   }
 
   async function publish(opts: PublishOptions = {}) {
-    const contacts = args.getContacts().filter((c) => c.fp !== args.myFp);
+    await ensureHydrated();
+    const contacts = (await args.getContacts()).filter((c) => c.fp !== args.myFp);
     if (opts.cutTarget && opts.cutTarget !== args.myFp && !contacts.some((c) => c.fp === opts.cutTarget)) {
       contacts.push({ fp: opts.cutTarget, knows: false, mutualTrust: false, handAdded: false, linked: false });
     }
     const lit = await args.bonds.listLit();
+    // Resolved fresh on every publish (never cached): a fresh Block takes effect on the very next publish.
+    const linkedByFp = await resolveLinked(contacts.map((c) => c.fp));
     // Delivery state commits only after sendBatch succeeds; a failed send must not make the next publish skip a full set.
     const previousDraft = new Map(previousSlots);
     const firstContactDraft = new Set(firstContactDone);
     const pendingResyncDraft = new Set(pendingResync);
     const fullEpochDraft = new Map(fullEpochs);
     const wireClassIdsDraft = new Map(wireClassIds);
+    const usedClassKeys = new Set<string>();
     const contactByFp = new Map(contacts.map((c) => [c.fp, c]));
     for (const peer of [...firstContactDraft]) {
       if (!contactByFp.has(peer)) {
@@ -178,7 +225,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
     const audienceByContact = new Map<string, { key: string; targetClass: 'T' | 'K' }>();
     const audiencePlans = new Map<string, { targetClass: 'T' | 'K'; contacts: ContactRelation[] }>();
     for (const contact of contacts) {
-      if (!contact.knows || !isContactLinked(contact) || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp)) continue;
+      if (!contact.knows || linkedByFp.get(contact.fp) !== true || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp)) continue;
       const audience = audienceKey(contact, hidden);
       audienceByContact.set(contact.fp, audience);
       const existing = audiencePlans.get(audience.key) ?? { targetClass: audience.targetClass, contacts: [] };
@@ -188,12 +235,12 @@ export function createLinePublisher(args: LinePublisherArgs) {
 
     const itemsByTargetClass = new Map<'T' | 'K', { items: TaggedItem[]; confirmPeers: Set<string> }>();
     for (const plan of audiencePlans.values()) {
-      if (!itemsByTargetClass.has(plan.targetClass)) itemsByTargetClass.set(plan.targetClass, itemsForClass(plan.targetClass, lit, contactByFp));
+      if (!itemsByTargetClass.has(plan.targetClass)) itemsByTargetClass.set(plan.targetClass, itemsForClass(plan.targetClass, lit, contactByFp, linkedByFp));
     }
 
     const outs: CarrierOutgoing[] = [];
     for (const contact of contacts) {
-      const sendFiller = !contact.knows || !isContactLinked(contact) || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp);
+      const sendFiller = !contact.knows || linkedByFp.get(contact.fp) !== true || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp);
       const common = { peer: contact.fp, feature: 'line' as const, ...(opts.breakKind === true ? { breakKind: true } : {}) };
       if (opts.cutTarget === contact.fp) {
         // Remove and block deliberately produce the same control body; neither carries a timestamp.
@@ -229,6 +276,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
       const classKey = `${audience.key}:${currentEpoch}`;
       const classId = wireClassIdsDraft.get(classKey) ?? bytesToHex(randomBytes(16));
       wireClassIdsDraft.set(classKey, classId);
+      usedClassKeys.add(classKey);
       let payloads: LineCellPayload[];
       if (mustFull) {
         payloads = [cellPayload({ kind: 'full-chunk', adds: visibleItems, ...(eBumps ? { eBumps } : {}), ...(levelConfirms ? { levelConfirms } : {}) }, classId, currentEpoch)];
@@ -256,12 +304,17 @@ export function createLinePublisher(args: LinePublisherArgs) {
     for (const peer of pendingResyncDraft) pendingResync.add(peer);
     fullEpochs.clear();
     for (const [peer, epoch] of fullEpochDraft) fullEpochs.set(peer, epoch);
+    // Only the keys this publish actually used survive the commit; every older epoch's id is pruned.
     wireClassIds.clear();
-    for (const [key, id] of wireClassIdsDraft) wireClassIds.set(key, id);
+    for (const key of usedClassKeys) {
+      const id = wireClassIdsDraft.get(key);
+      if (id) wireClassIds.set(key, id);
+    }
     return result;
   }
 
   async function publishAfterControl(msg: CarrierIncoming): Promise<void> {
+    await ensureHydrated();
     if (msg.feature !== 'line') return;
     let cell: LineCellPayload;
     try {
@@ -271,9 +324,11 @@ export function createLinePublisher(args: LinePublisherArgs) {
     }
     let republish = false;
     let full = false;
+    let mutated = false;
     let bumps: Map<string, number> | undefined;
     if (cell.cut && !cutPeers.has(msg.peer)) {
       cutPeers.add(msg.peer);
+      mutated = true;
       firstContactDone.delete(msg.peer);
       previousSlots.delete(msg.peer);
       bumps = await bumpLitBonds(msg.peer);
@@ -291,6 +346,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
         const local = Math.max(adoptedE.get(msg.peer) ?? 0, controlBond.e);
         if (bump.e > local) {
           adoptedE.set(msg.peer, bump.e);
+          mutated = true;
           republish = true;
         }
       }
@@ -298,6 +354,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
     if (controlBond && hasTrustTrustConfirm) {
       if (!peerConfirmedTrustTrust.has(msg.peer)) {
         peerConfirmedTrustTrust.add(msg.peer);
+        mutated = true;
         republish = true;
       }
     }
@@ -306,35 +363,48 @@ export function createLinePublisher(args: LinePublisherArgs) {
       republish = true;
       full = true;
     }
+    if (mutated) await persistState();
     if (republish) await publish({ breakKind: cell.cut === true, forceFull: full, eBumpsToPartners: bumps });
   }
 
   return {
     publish,
+    wireClassIdCount(): number {
+      return wireClassIds.size;
+    },
     async onBreak(peer: string) {
       void peer;
+      await ensureHydrated();
       await publish({ breakKind: true });
     },
     async onRemoveOrBlock(peer: string) {
+      await ensureHydrated();
       cutPeers.add(peer);
       firstContactDone.delete(peer);
       previousSlots.delete(peer);
       const bumps = await bumpLitBonds(peer);
+      await persistState();
       await publish({ forceFull: true, breakKind: true, eBumpsToPartners: bumps, cutTarget: peer });
     },
     async onExcludePerson(fp: string) {
+      await ensureHydrated();
       args.settings.setExcluded(fp, true);
       const bumps = await bumpLitBonds();
+      await persistState();
       await publish({ forceFull: true, breakKind: true, eBumpsToPartners: bumps });
     },
     async onHideBond(bondPeer: string) {
+      await ensureHydrated();
       const e = await args.bonds.bumpE(bondPeer);
       adoptedE.set(bondPeer, e);
+      await persistState();
       await publish({ breakKind: true, eBumpsToPartners: new Map([[bondPeer, e]]) });
     },
     async onRaiseLevel(bondPeer: string) {
+      await ensureHydrated();
       const e = await args.bonds.bumpE(bondPeer);
       adoptedE.set(bondPeer, e);
+      await persistState();
       await publish({ breakKind: true, eBumpsToPartners: new Map([[bondPeer, e]]) });
     },
     handleIncomingControl(msg: CarrierIncoming) {

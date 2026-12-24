@@ -31,7 +31,7 @@ interface SenderState {
   lastUpdateMs: number;
 }
 
-type GetContacts = () => ContactRelation[];
+export type GetContacts = () => ContactRelation[] | Promise<ContactRelation[]>;
 
 function emptyState(): SenderState {
   return {
@@ -62,19 +62,23 @@ export function createLineViewer(args: {
   knowEngine: KnowEngine;
   verifyLitStamp: LitStampVerifier;
   nowMs(): number;
+  isLinked: IsLinked;
   trialInstantReleaseEnabled?: boolean;
-  isLinked?: IsLinked;
 }): KnowInputProvider & {
   handleIncoming(msg: CarrierIncoming): Promise<void>;
-  litTrustLines(atMs?: number): DrawnLine[];
-  drawnLines(atMs?: number): DrawnLine[];
+  litTrustLines(atMs?: number): Promise<DrawnLine[]>;
+  drawnLines(atMs?: number): Promise<DrawnLine[]>;
   dropContact(fp: string): void;
   lastSeenFor(fp: string): { date: Date; label: string } | null;
   narrowChoiceForPeer(peer: string): Promise<'started' | 'budget-spent' | 'not-mutual'>;
+  scheduleKnowNudge(peers: Iterable<string>): void;
+  flushKnowNudges(): Promise<Map<string, 'sent' | 'not-eligible'>>;
+  nudgeKnowFor(peers: Iterable<string>): Promise<Map<string, 'sent' | 'not-eligible'>>;
 } {
   const trialInstantReleaseEnabled = args.trialInstantReleaseEnabled ?? false;
   const states = new Map<string, SenderState>();
   const overlaps = new Map<string, string[]>();
+  const nudgeQueue = new Set<string>();
 
   const stateFor = (fp: string) => {
     const existing = states.get(fp);
@@ -174,25 +178,36 @@ export function createLineViewer(args: {
   }
 
   args.carrier.onDeliver('line', handleIncoming);
-  args.knowEngine.onOverlap(async (peer, overlap) => {
+  args.knowEngine.onOverlap(async (peer, overlap, kind) => {
+    if (kind === 'withdrawn') {
+      overlaps.delete(peer); // a withdrawn comparison leaves no trace and no notice
+      return;
+    }
     overlaps.set(peer, [...new Set(overlap)]); // newer overlap overwrites older wholesale
   });
 
-  function isContactLinked(contact: ContactRelation): boolean {
-    if (!args.isLinked) return contact.linked === true;
+  async function isContactLinked(peer: string): Promise<boolean> {
     try {
-      return args.isLinked(args.myFp, contact.fp) === true;
+      return (await args.isLinked(args.myFp, peer)) === true;
     } catch {
       return false; // a locked or unreadable pass store fails closed
     }
   }
 
-  function contactKnown(fp: string): boolean {
-    return !args.settings.excluded(fp) && args.getContacts().some((contact) => contact.fp === fp && contact.knows && isContactLinked(contact));
+  /** The currently known+linked contact fps, resolved fresh on every call: a fresh Block bites immediately. */
+  async function knownContactFps(): Promise<Set<string>> {
+    const all = await args.getContacts();
+    const candidates = all.filter((c) => c.knows && !args.settings.excluded(c.fp));
+    const out = new Set<string>();
+    await Promise.all(candidates.map(async (c) => {
+      if (await isContactLinked(c.fp)) out.add(c.fp);
+    }));
+    return out;
   }
 
-  function litTrustLines(atMs = args.nowMs()): DrawnLine[] {
-    const knownSenders = [...states.entries()].filter(([fp]) => contactKnown(fp));
+  async function litTrustLines(atMs = args.nowMs()): Promise<DrawnLine[]> {
+    const known = await knownContactFps();
+    const knownSenders = [...states.entries()].filter(([fp]) => known.has(fp));
     const byBinding = new Map<string, Array<{ sender: string; item: LineSlotItem }>>();
     for (const [sender, state] of knownSenders) {
       for (const item of state.activeSlots.values()) {
@@ -224,14 +239,15 @@ export function createLineViewer(args: {
     return sortLines([...out.values()]);
   }
 
-  function drawnLines(atMs = args.nowMs()): DrawnLine[] {
-    const trust = litTrustLines(atMs);
+  async function drawnLines(atMs = args.nowMs()): Promise<DrawnLine[]> {
+    const known = await knownContactFps();
+    const trust = await litTrustLines(atMs);
     const out = new Map<string, DrawnLine>();
     for (const line of trust) out.set(pairKey(line.endA, line.endB), line);
     for (const [peer, overlap] of overlaps) {
-      if (!contactKnown(peer)) continue;
+      if (!known.has(peer)) continue;
       for (const other of overlap) {
-        if (other === args.myFp || other === peer || !contactKnown(other)) continue;
+        if (other === args.myFp || other === peer || !known.has(other)) continue;
         const key = pairKey(peer, other);
         if (out.has(key)) continue; // trust supersedes know for the same pair
         out.set(key, { kind: 'know', endA: peer < other ? peer : other, endB: peer < other ? other : peer });
@@ -246,21 +262,42 @@ export function createLineViewer(args: {
     drawnLines,
     async knowInputFor(peer) {
       if (!args.settings.isKnowVisible() || args.settings.excluded(peer)) return { kind: 'filler' };
-      const all = args.getContacts();
+      const all = await args.getContacts();
       const peerContact = all.find((c) => c.fp === peer);
-      if (!peerContact || !peerContact.knows || !isContactLinked(peerContact)) return { kind: 'filler' };
-      const contacts = all
+      if (!peerContact || !peerContact.knows || !(await isContactLinked(peer))) return { kind: 'filler' };
+      const candidates = all
         .filter((c) => c.knows
-          && isContactLinked(c)
           && c.fp !== peer
           && c.fp !== args.myFp
-          && !args.settings.isContactHiddenInKnowFrom(c.fp, peer))
-        .map((c) => c.fp)
-        .sort();
+          && !args.settings.isContactHiddenInKnowFrom(c.fp, peer));
+      const linked = await Promise.all(candidates.map((c) => isContactLinked(c.fp)));
+      const contacts = candidates.filter((_, i) => linked[i]).map((c) => c.fp).sort();
       return { kind: 'real', contacts };
     },
     async narrowChoiceForPeer(peer) {
       return args.knowEngine.rerun(peer);
+    },
+    scheduleKnowNudge(peers) {
+      for (const peer of peers) nudgeQueue.add(peer); // coalesced while the app is open: one nudge per peer
+    },
+    async flushKnowNudges() {
+      const pending = [...nudgeQueue];
+      nudgeQueue.clear();
+      const out = new Map<string, 'sent' | 'not-eligible'>();
+      for (const peer of pending) {
+        out.set(peer, (await args.knowEngine.nudge?.(peer)) ?? 'not-eligible'); // no reason is ever passed
+      }
+      return out;
+    },
+    async nudgeKnowFor(peers) {
+      for (const peer of peers) nudgeQueue.add(peer);
+      const pending = [...nudgeQueue];
+      nudgeQueue.clear();
+      const out = new Map<string, 'sent' | 'not-eligible'>();
+      for (const peer of pending) {
+        out.set(peer, (await args.knowEngine.nudge?.(peer)) ?? 'not-eligible');
+      }
+      return out;
     },
     dropContact(fp) {
       states.delete(fp);
