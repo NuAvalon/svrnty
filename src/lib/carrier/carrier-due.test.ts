@@ -323,3 +323,34 @@ test('D16 PIN a reset row leaves its entry; the next index visit clears it with 
   assert.equal(rowsAfter.length, rowsBefore.size, 'no row was written back for the reset contact');
   assert.ok(rowsAfter.every(([k]) => rowsBefore.has(k)), 'every row key after the visit existed before it');
 });
+
+test('D17 the clock moved back while NO carrier ran: a new instance\'s first tick rebases from the rows alone; a break is resent within 24 h of real time', async () => {
+  const p = await phone(3);
+  await p.c.send({ peer: p.peers[1], kind: 'update', breakKind: true, feature: 'trust', body: enc('block') });
+  await p.c.tick(p.t.now);
+  // the app closes; the clock is set back a month; a new tab or unlock starts a fresh carrier on the same store
+  const t = { now: p.t.now - 30 * DAY, mono: 0 };
+  let cells = 0;
+  const c2 = createUpdateCarrier({
+    me: ME,
+    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
+    transport: { async depositBatch(cs) { cells += cs.length; return cs.map((x) => ({ peer: x.peer, mailboxAck: true, holdUntil: t.now + 30 * DAY })); } },
+    store: p.side.store,
+    device: p.side.device,
+    repairs: p.side.repairs,
+    gOf: async () => 0,
+    now: () => t.now,
+    mono: () => t.mono,
+  });
+  await c2.tick(t.now);
+  const row = await p.side.store.getRow(carrierRowId(p.peers[1], pairKeyId(PAIR)));
+  assert.ok(row && row.out.every((e) => e.sentAt <= t.now && e.lastDepositAt <= t.now), 'the first tick pulled every stored time back to now');
+  t.now += BREAK_ACK_TIMEOUT_MS - 60_000;
+  t.mono += 1_000;
+  await c2.tick(t.now);
+  assert.equal(cells, 0, 'not resent early');
+  t.now += 120_000;
+  t.mono += 1_000;
+  await c2.tick(t.now);
+  assert.ok(cells >= 1, 'resent a real day after the jump, not a month later');
+});

@@ -943,7 +943,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   }
 
   /** One row of a tick: acks owed, adoption, a restore answer, resends. Its cells are kept only if it finishes. */
-  async function tickRow(id: string, cells: Cell[], now: number, delay: number, rebase = false): Promise<void> {
+  async function tickRow(id: string, cells: Cell[], now: number, delay: number): Promise<void> {
     const peer = peerOfRow(id);
     let held: Row[];
     try {
@@ -962,9 +962,10 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const existed = (await getRow(id)) !== undefined;
     const st = await load(r);
     if (st.ended) return;
-    // The wall clock went back: a time this row holds from the old clock (later than now) is pulled back to now, so no resend or
-    // owed ack waits out the jump. Only ever earlier: a rebase can make something due sooner, never later.
-    if (rebase && rebaseTimes(st, now)) await save(id, st, r.role);
+    // The wall clock went back (seen by this instance or not: the app may have been closed): a time this row holds from the old
+    // clock (later than now) is pulled back to now, so no resend or owed ack waits out the jump. Checked on every visit, from the
+    // row alone. Only ever earlier: a rebase can make something due sooner, never later.
+    if (rebaseTimes(st, now)) await save(id, st, r.role);
     if (st.relinkOwed) {
       st.relinkOwed = false;
       await save(id, st);
@@ -1190,7 +1191,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         // One row at a time: an unreadable row is put in doubt and the others still run; its cells go out only if it finished.
         const rowCells: Cell[] = [];
         try {
-          await tickRow(id, rowCells, now, delay, backward);
+          await tickRow(id, rowCells, now, delay);
           cells.push(...rowCells);
         } catch (e) {
           if (!(e instanceof CarrierRowUnreadableError) && !(e instanceof CarrierDueIndexUnreadableError)) firstError ??= e;
