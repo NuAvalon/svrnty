@@ -15,6 +15,7 @@ import {
   RATCHET_HINT,
 } from './atomic-file';
 import { HeadlessStore } from './headless-store';
+import { cliTestEnv } from './cli-test-env';
 
 const dir = () => mkdtempSync(join(tmpdir(), 'atomic-file-'));
 const TORN = '{"contacts": [{"id": "c1", "fingerp';          // a write caught half-way
@@ -165,7 +166,7 @@ test('sweepAtomicTmpOrphans: unlinks the symlink itself and never follows it', (
 
 test('HeadlessStore open sweeps a dead writer tmp orphan before reading', () => {
   const d = dir(); const p = join(d, 'store.json');
-  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { env: cliTestEnv() });
   const deadPid = child.pid;
   assert.ok(deadPid > 0);
   const tmp = `${p}.tmp.${deadPid}`;
@@ -240,7 +241,7 @@ test('writeFileAtomic: the tmp file is 0600 from its first byte', async () => {
     `const imported = await import(${JSON.stringify(moduleUrl)});` +
     `const atomic = imported.default ?? imported;` +
     `atomic.writeFileAtomic(${JSON.stringify(p)}, 'x'.repeat(${payloadBytes}), { backup: false });`;
-  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source], { cwd: root, stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source], { cwd: root, env: cliTestEnv(), stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   let seen: { mode: number; size: number } | null = null;
