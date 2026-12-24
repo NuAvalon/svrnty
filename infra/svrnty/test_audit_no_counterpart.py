@@ -10,7 +10,7 @@ Run (from infra/svrnty, with the packages pinned in the Dockerfile plus pytest a
 T1 drives every endpoint that writes such a line through the real handlers. Signature checks and the PSI envelope are stubbed, because
 what is under test is what each handler WRITES, not who may call it (other tests cover auth). Each counterpart is a random 64-hex
 fingerprint, and every column of every audit_log row is scanned for ANY 8-hex piece of it, not only the 16-hex prefix the code used to write.
-T1b records every id the flows mint (handshake, PSI session, group, message) and scans for those too: the allow-list is empty.
+T1b records every id the flows mint (PSI session, group, message; the handshake routes are gone) and scans for those too: the allow-list is empty.
 T2 reads satellite.py itself, so a NEW call site can't put an id back: every audit(...) call and every raw "INSERT INTO audit_log".
 """
 import ast
@@ -99,8 +99,8 @@ def events(db):
 
 def run_flows(client, db):
     """Drive every audited flow once. Returns (owner, counterparts, minted ids) and asserts each flow wrote its event."""
-    owner, x_allow, x_send, x_hs, x_block, x_card, x_group, x_psi, x_psi2 = (fp() for _ in range(9))
-    register(db, owner, x_allow, x_send, x_hs, x_block, x_card, x_group, x_psi, x_psi2)
+    owner, x_allow, x_send, x_block, x_card, x_group, x_psi, x_psi2 = (fp() for _ in range(8))
+    register(db, owner, x_allow, x_send, x_block, x_card, x_group, x_psi, x_psi2)
     minted = set()
 
     # allowed_added + mutual_contact (x_allow already lists owner -> mutual), then allowed_removed
@@ -121,17 +121,6 @@ def run_flows(client, db):
     r = client.post("/send", json={"recipient": owner, "sender_fingerprint": x_send,
                                   "encrypted_blob": "hello this is plain readable text", "signature": "1:sig"})
     assert r.status_code in (400, 422), r.text
-
-    # handshake_initiated (owner -> x_hs), then handshake_<step> by x_hs
-    r = client.post("/handshake/initiate", json={"initiator_fingerprint": owner, "target_fingerprint": x_hs,
-                                                "hello_message": "", "signature": "1:sig"})
-    assert r.status_code == 200, r.text
-    hid = r.json().get("handshake_id")
-    assert hid is not None, r.json()
-    minted.add(str(hid))
-    r = client.post("/handshake/respond", json={"handshake_id": hid, "responder_fingerprint": x_hs,
-                                               "response_message": "", "signature": "1:sig"})
-    assert r.status_code == 200, r.text
 
     # block + unblock
     for path in ("/trust/block", "/trust/unblock"):
@@ -183,12 +172,12 @@ def run_flows(client, db):
     r = client.delete(f"/trust/psi/session/{sid2}", params={"fingerprint": owner}, headers={"X-Signature": "1:sig"})
     assert r.status_code == 200, r.text
 
-    counterparts = {"allow": x_allow, "send": x_send, "handshake": x_hs, "block": x_block, "card": x_card,
+    counterparts = {"allow": x_allow, "send": x_send, "block": x_block, "card": x_card,
                     "group": x_group, "psi": x_psi, "psi2": x_psi2}
     return owner, counterparts, minted
 
 
-EVENTS = {"allowed_added", "mutual_contact", "allowed_removed", "message_queued", "plaintext_rejected", "handshake_initiated",
+EVENTS = {"allowed_added", "mutual_contact", "allowed_removed", "message_queued", "plaintext_rejected",
           "block", "unblock", "contact_card_stored", "contact_card_revoked", "group_created", "group_message",
           "group_plaintext_rejected", "psi_initiated", "psi_responded", "psi_completed", "psi_cancelled"}
 
@@ -199,7 +188,6 @@ def test_every_flow_writes_its_event(world):
     seen = set(events(db))
     missing = EVENTS - seen
     assert not missing, f"flows did not reach these audit events: {sorted(missing)} (seen {sorted(seen)})"
-    assert any(e.startswith("handshake_") and e != "handshake_initiated" for e in seen), sorted(seen)
 
 
 def test_T1_no_counterpart_in_any_audit_row(world):
@@ -235,7 +223,7 @@ def test_T3_owner_still_reads_the_events(world):
     r = client.get(f"/audit/{owner}", params={"limit": 200}, headers={"X-Signature": "1:sig"})
     assert r.status_code == 200, r.text
     got = {e["event"] for e in r.json()["entries"]}
-    for e in ("allowed_added", "allowed_removed", "block", "unblock", "handshake_initiated", "contact_card_stored",
+    for e in ("allowed_added", "allowed_removed", "block", "unblock", "contact_card_stored",
               "contact_card_revoked", "group_created", "psi_initiated", "psi_completed", "psi_cancelled", "message_queued"):
         assert e in got, (e, sorted(got))
     rows = db.execute("SELECT event, details, timestamp FROM audit_log WHERE fingerprint = ? ORDER BY id", (owner,)).fetchall()
