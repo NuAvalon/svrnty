@@ -114,6 +114,17 @@ export class CarrierRowUnreadableError extends Error {
   }
 }
 
+/**
+ * The store is FROZEN: a copy to another generation (a passphrase change) is in flight or was left half done. Every write is refused until it is
+ * resumed or thawed; `target` is the generation the copy is going to.
+ */
+export class CarrierFrozenError extends Error {
+  constructor(readonly target: string) {
+    super('carrier store: frozen for a copy to another generation');
+    this.name = 'CarrierFrozenError';
+  }
+}
+
 /** What the carrier needs to repair an unreadable row and to read the restore mark (a sealed store gives it; without it nothing is ever reset). */
 export interface CarrierRepairPorts {
   /** Whether the owner's canary opens: false = the key, not a row, is in doubt. */
@@ -128,7 +139,7 @@ export interface CarrierRepairPorts {
 }
 
 export type LinkState = 'ok' | 'reconnecting' | 'relink';
-export type ResetHeld = 'many' | 'canary' | 'cap' | 'no-repair' | 'unreadable-log' | 'raced';
+export type ResetHeld = 'many' | 'canary' | 'cap' | 'no-repair' | 'unreadable-log' | 'raced' | 'frozen';
 
 /** Device-only carrier state: this phone's sending epoch per row and its seal counts. Never in a backup. */
 export interface CarrierDeviceStore extends SealCountStore {
@@ -264,7 +275,10 @@ export interface UpdateCarrier {
   linkState(peer: string): Promise<LinkState>;
   /** Called after a contact's row was reset: this phone's features resend their current state to that contact (an unacked block still arrives). */
   onRowReset(handler: (peer: string) => Promise<void>): void;
-  /** Called once per pass that found rows it could not read and reset none of them. */
+  /**
+   * Called once per HELD EPISODE: when rows can't be read and none is reset, or the store is frozen. Not again until the episode ends (a pass with nothing in
+   * doubt or a reset, or a write that lands again). The carrier gives a reason code only; the words are the screen's.
+   */
   onResetHeld(handler: (why: ResetHeld) => Promise<void>): void;
   /** Reads every row of these contacts once and runs the reset guard (the wiring calls it at unlock with the contact list). */
   repair(peers: string[], now: number): Promise<'none' | 'reset' | 'held'>;
@@ -386,6 +400,25 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   const known = new Set<string>();
   let guardChain: Promise<unknown> = Promise.resolve();
 
+  /** Whether a held episode's notice was given already (the guard's, and the freeze's): once per episode, re-armed when it ends. */
+  let guardHeld = false;
+  let frozenHeld = false;
+  async function heldNotice(why: ResetHeld) {
+    for (const h of heldHandlers) {
+      try {
+        await h(why);
+      } catch {
+        // only the notice is lost
+      }
+    }
+  }
+  /** A pass hit a frozen store: one notice per episode. */
+  async function frozen() {
+    if (frozenHeld) return;
+    frozenHeld = true;
+    await heldNotice('frozen');
+  }
+
   /** Every row read goes through here: a row that can't be opened is put in doubt (and still throws). */
   async function getRow(id: string): Promise<PeerState | undefined> {
     try {
@@ -432,23 +465,21 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     guardChain = run.catch(() => undefined);
     const result = await run;
     if (resetPeer !== null) await notify(resetHandlers, resetPeer);
-    if (heldWhy !== null) {
-      for (const h of heldHandlers) {
-        try {
-          await h(heldWhy);
-        } catch {
-          // only the notice is lost
-        }
-      }
-    }
+    if (heldWhy !== null && !guardHeld) {
+      guardHeld = true;
+      await heldNotice(heldWhy);
+    } else if (result !== 'held') guardHeld = false; // the episode ended: nothing in doubt, or a reset
     return result;
   }
 
   /** One pass of a single-path call: an unreadable row is decided on, and after a reset the call runs once more on the fresh row. */
   async function pass<T>(now: number, body: () => Promise<T>): Promise<T> {
     try {
-      return await body();
+      const r = await body();
+      frozenHeld = false; // it got through: a freeze episode, if any, is over
+      return r;
     } catch (e) {
+      if (e instanceof CarrierFrozenError) await frozen();
       if (!(e instanceof CarrierRowUnreadableError) || (await decide(now)) !== 'reset') throw e;
       return body();
     }
@@ -1019,6 +1050,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         }
       }
       let firstError: unknown = null;
+      let sawFrozen = false;
       for (const id of visit) {
         // One row at a time: an unreadable row is put in doubt and the others still run; its cells go out only if it finished.
         const rowCells: Cell[] = [];
@@ -1026,11 +1058,14 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           await tickRow(id, rowCells, now, delay);
           cells.push(...rowCells);
         } catch (e) {
-          if (!(e instanceof CarrierRowUnreadableError)) firstError ??= e;
+          if (e instanceof CarrierFrozenError) sawFrozen = true;
+          else if (!(e instanceof CarrierRowUnreadableError)) firstError ??= e;
         }
       }
       await deposit(cells, now);
       await decide(now);
+      if (sawFrozen) await frozen();
+      else if (cells.length > 0) frozenHeld = false; // something was written and sent: the freeze episode is over
       if (firstError !== null) throw firstError;
     },
 

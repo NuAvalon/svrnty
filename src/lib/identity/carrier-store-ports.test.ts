@@ -6,12 +6,12 @@
 // Runs the real client-store against fake-indexeddb (a test double: the real browser is the e2e specs' job).
 // Run: npx tsx --test src/lib/identity/carrier-store-ports.test.ts
 import 'fake-indexeddb/auto';
-import { test } from 'node:test';
+import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pbkdf2Sync, hkdfSync, createHmac } from 'node:crypto';
 import * as store from '@/lib/identity/client-store';
 import { CARRIER_ROW_ID_INFO, deriveCarrierRowIdKey, deriveContactCryptoKeys, deriveKnowRowIdKey, deriveOwnerIndexKey } from '@/lib/identity/contact-crypto';
-import { CARRIER_STORE_KEY_FAMILIES, carrierStorePrefixes } from '@/lib/carrier/carrier-store';
+import { CARRIER_STORE_KEY_FAMILIES, type CarrierStoreLayout } from '@/lib/carrier/carrier-store';
 import { carrierRowId, type PeerState } from '@/lib/carrier/update-carrier';
 
 const PASS = 'carrier-store-ports-passphrase';
@@ -20,7 +20,9 @@ const PEER = 'b2'.repeat(32);
 const KEY_ID = '11'.repeat(16);
 const ROW = carrierRowId(PEER, KEY_ID);
 const EPOCH = new Uint8Array(16).fill(0x5a);
-const P = carrierStorePrefixes(OWNER);
+/** OWNER's layout under PASS (its generation comes from the tag key, so it is read from a store once unlocked). */
+let P!: CarrierStoreLayout;
+before(async () => { await store.initSessionKey(PASS); P = await store.createCarrierStorePorts(OWNER).layout(); });
 const state = (): PeerState => ({ nextSeq: '2', recvEpoch: null, seenEpochs: [], out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false });
 
 /** Every raw row of the settings store, read straight from IndexedDB (as know-session-ports.test.ts does). */
@@ -95,7 +97,7 @@ test('C5 the tag is KEYED: another passphrase gives the same contact another tag
     store.lockSession();
     await store.initSessionKey(pass);
     await store.createCarrierStorePorts(OWNER).store.setRelink('e5'.repeat(32), 'p');
-    return (await carrierKeys()).filter((k) => k.startsWith(P.relink));
+    return (await carrierKeys()).filter((k) => k.startsWith(`carrier_relink:${OWNER}:`)); // every generation: each passphrase has its own
   };
   const a = await rowKeysUnder(PASS);
   const b = await rowKeysUnder(`${PASS}-other`);
@@ -103,4 +105,19 @@ test('C5 the tag is KEYED: another passphrase gives the same contact another tag
   store.lockSession();
   await store.initSessionKey(PASS);
   assert.equal(await store.createCarrierStorePorts(OWNER).store.getRelink('e5'.repeat(32)), 'p', 'under the first passphrase the row opens again');
+});
+
+test('C6 ONE TRANSACTION: two instances on one database; a write that read before the other froze the generation loses its compare and is refused', { timeout: 60_000 }, async () => {
+  store.lockSession();
+  await store.initSessionKey(PASS);
+  const writer = store.createCarrierStorePorts(OWNER);
+  const copier = store.createCarrierStorePorts(OWNER);
+  const before = await writer.store.getRow(ROW);
+  assert.ok(before, 'the row C2/C3 left');
+  await copier.freeze('ab'.repeat(8));
+  await assert.rejects(writer.store.putRow(ROW, { ...before!, nextSeq: '77' }), (e: unknown) => (e as Error).name === 'CarrierFrozenError');
+  assert.equal((await writer.store.getRow(ROW))!.nextSeq, before!.nextSeq, 'the write did not land');
+  await copier.thaw();
+  await writer.store.putRow(ROW, { ...before!, nextSeq: '78' });
+  assert.equal((await copier.store.getRow(ROW))!.nextSeq, '78');
 });

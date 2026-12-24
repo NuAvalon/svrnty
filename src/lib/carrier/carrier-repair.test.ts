@@ -11,13 +11,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { RESETS_PER_DAY, carrierRowId, createUpdateCarrier, type CarrierKeySets, type ResetHeld, type UpdateCarrier } from './update-carrier';
-import { carrierStorePrefixes } from './carrier-store';
-import { ownerOf, peerTagFor, sealedSide, type SealedSide } from './carrier-store-test-fixture';
+import { otherKeys, ownerOf, peerTagFor, sealedSide, type SealedSide } from './carrier-store-test-fixture';
+import { copyGeneration } from './carrier-store';
 import { deriveRestoreKey, pairKeyId, sealKeyId } from './update-seal';
 
 const CODE = readFileSync(join(__dirname, 'update-carrier.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
 
 const A = 'a1'.repeat(32), B = 'b2'.repeat(32), C = 'c3'.repeat(32);
+const D_OF = () => 'd4'.repeat(32);
 const PAIR = new Uint8Array(32).fill(9);
 const NEWKEY = new Uint8Array(32).fill(5);
 const DAY = 86_400_000;
@@ -40,8 +41,8 @@ function world() {
   let mailboxUp = true;
   const keySets = new Map<string, CarrierKeySets>();
   const phones = new Map<string, Phone>();
-  function phone(me: string, opts: { repairs?: boolean } = {}): Phone {
-    const side = sealedSide(ownerOf(me));
+  function phone(me: string, opts: { repairs?: boolean; side?: SealedSide } = {}): Phone {
+    const side = opts.side ?? sealedSide(ownerOf(me));
     const p: Phone = { me, side, got: [], resets: [], helds: [], relinks: [], c: null as unknown as UpdateCarrier };
     p.c = createUpdateCarrier({
       me,
@@ -88,7 +89,7 @@ function world() {
 
 /** The sealed key of `p`'s carrier row for `peer` under `key`. */
 async function rowKeyOf(p: Phone, peer: string, key = PAIR) {
-  return `${carrierStorePrefixes(p.side.owner).row}${await peerTagFor(p.side.owner)(peer)}:${pairKeyId(key)}`;
+  return `${(await p.side.layout()).row}${await peerTagFor(p.side.owner)(peer)}:${pairKeyId(key)}`;
 }
 function tamperKey(p: Phone, key: string) {
   const blob = JSON.parse(p.side.kv.map.get(key)!) as { ciphertext: string };
@@ -120,7 +121,7 @@ test('Q1 TWO rows in doubt in one tick: nothing is reset, one notice ("many"), t
 test('Q2 the canary in doubt (deleted while rows exist, or another key): nothing is reset ("canary")', async () => {
   const w = world();
   const [a] = await linked(w, A, B);
-  a.side.kv.map.delete(carrierStorePrefixes(a.side.owner).canary);
+  a.side.kv.map.delete((await a.side.layout()).canary);
   await tamperRow(a, B);
   await a.c.tick(w.t.now);
   assert.deepEqual(a.resets, []);
@@ -176,7 +177,7 @@ test('Q5 two concurrent paths, each on its own bad row: nothing is reset (one gu
 test('Q6 a restore key that can seal no marker (count unreadable): the relink flag is set, linkState = relink, never a silent "ok"', async () => {
   const w = world();
   const [a] = await linked(w, A, B);
-  const countKey = `${carrierStorePrefixes(a.side.owner).count}${sealKeyId(deriveRestoreKey(PAIR, A, B))}`;
+  const countKey = `${(await a.side.layout()).count}${sealKeyId(deriveRestoreKey(PAIR, A, B))}`;
   assert.ok(a.side.kv.map.has(countKey), 'the restore key sealed a marker already');
   tamperKey(a, countKey);
   await a.side.device.deleteEpoch(carrierRowId(B, pairKeyId(PAIR))); // the next send needs a fresh marker under the restore key
@@ -269,7 +270,7 @@ test('Q12 a proof on a LEAVING set never ends "reconnecting"; relink wins over r
   await a.side.store.setRelink(B, 'p1');
   assert.equal(await a.c.linkState(B), 'relink');
   await a.side.store.setRelink(B, null);
-  tamperKey(a, carrierStorePrefixes(a.side.owner).restored);
+  tamperKey(a, (await a.side.layout()).restored);
   assert.equal(await a.c.linkState(B), 'reconnecting');
 });
 
@@ -299,7 +300,7 @@ test('Q14 a row that fails part way (its write throws after its ack was sealed) 
 test('Q15 a row read again cleanly leaves doubt: a later single bad row is reset, not held as "two"', async () => {
   const w = world();
   const [a] = await linked(w, A, B, C);
-  const canaryKey = carrierStorePrefixes(a.side.owner).canary;
+  const canaryKey = (await a.side.layout()).canary;
   const canary = a.side.kv.map.get(canaryKey)!;
   const bKey = await rowKeyOf(a, B);
   const good = a.side.kv.map.get(bKey)!;
@@ -313,4 +314,72 @@ test('Q15 a row read again cleanly leaves doubt: a later single bad row is reset
   await tamperRow(a, C);
   await a.c.tick(w.t.now);
   assert.deepEqual(a.resets, [C]);
+});
+
+
+// ── generations, freeze and held episodes ────────────────────────────────────────────────────────────────────────────────────
+test('Q16 a copy to a new key changes NO contact\'s link state or line: relink, reconnecting and ok all read the same through the new key', async () => {
+  const w = world();
+  const [a, b] = await linked(w, A, B, D_OF());
+  w.phone(C); // A holds C's keys but, as after a real restore, no row for C yet
+  await a.side.device.setRestoredAt(w.t.now); // A was restored: B proves again, C stays reconnecting, D is stranded
+  await b.c.send({ peer: A, kind: 'update', feature: 'know', body: enc('again') });
+  await w.pump();
+  await a.side.store.setRelink(D_OF(), 'p1');
+  const peers = [B, C, D_OF()];
+  const before = await Promise.all(peers.map((p) => a.c.linkState(p)));
+  assert.deepEqual(before, ['ok', 'reconnecting', 'relink'], 'all three states are present before the copy');
+  const k = otherKeys();
+  const next = sealedSide(a.side.owner, a.side.kv, k.aes, k.tag);
+  await copyGeneration(a.side, next);
+  w.phones.delete(A);
+  const a2 = w.phone(A, { side: next });
+  assert.deepEqual(await Promise.all(peers.map((p) => a2.c.linkState(p))), before);
+});
+
+test('Q17 a FROZEN store (a copy left half done) is never a silent stall: one notice ("frozen"), nothing sent; a thaw ends the episode', async () => {
+  const w = world();
+  const [a] = await linked(w, A, B);
+  await a.side.freeze('ab'.repeat(8));
+  await assert.rejects(a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('x') }), (e: unknown) => (e as Error).name === 'CarrierFrozenError');
+  assert.equal(w.boxes.get(B)?.length ?? 0, 0, 'nothing was sent');
+  await a.c.tick(w.t.now);
+  await a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('y') }).catch(() => undefined);
+  assert.deepEqual(a.helds, ['frozen'], 'one notice for the episode');
+  await a.side.thaw();
+  await a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('z') });
+  await a.side.freeze('ab'.repeat(8));
+  await a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('w') }).catch(() => undefined);
+  assert.deepEqual(a.helds, ['frozen', 'frozen'], 'a new episode, a new notice');
+});
+
+test('Q18 ONE notice per held episode: three held ticks = one; a clean pass, then held again = a second', async () => {
+  const w = world();
+  const [a] = await linked(w, A, B, C);
+  await tamperRow(a, B);
+  await tamperRow(a, C);
+  for (let i = 0; i < 3; i++) await a.c.tick(w.t.now);
+  assert.deepEqual(a.helds, ['many']);
+  // the episode ends: both rows read again (here: restored by the owner), a clean pass
+  await a.side.resetRow(carrierRowId(B, pairKeyId(PAIR)));
+  await a.side.resetRow(carrierRowId(C, pairKeyId(PAIR)));
+  await a.c.tick(w.t.now);
+  await w.pump();
+  for (const p of [B, C]) await a.c.send({ peer: p, kind: 'update', feature: 'know', body: enc('rows again') });
+  await w.pump();
+  await tamperRow(a, B);
+  await tamperRow(a, C);
+  await a.c.tick(w.t.now);
+  assert.deepEqual(a.helds, ['many', 'many']);
+});
+
+test('Q19 a tick that writes nothing (no rows yet) does not end a freeze episode: still one notice', async () => {
+  const w = world();
+  const a = w.phone(A);
+  w.phone(B);
+  await a.side.freeze('ab'.repeat(8));
+  await assert.rejects(a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('x') }));
+  await a.c.tick(w.t.now); // B's current row is visited, nothing is due, nothing is written
+  await assert.rejects(a.c.send({ peer: B, kind: 'update', feature: 'trust', body: enc('y') }));
+  assert.deepEqual(a.helds, ['frozen']);
 });

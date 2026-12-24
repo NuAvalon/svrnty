@@ -22,8 +22,15 @@
 //    is in doubt and no reset may be decided (canaryOpens = false).
 //  - resetRow deletes a carrier row AND its device epoch in one swapAll on the exact bytes read, only while unlocked. Never the row alone: an old epoch
 //    with a fresh row would restart numbering under a key the contact already used.
+//  - GENERATIONS: every key carries a generation, gen = 16 hex of HMAC(the tag key, NUL || "carrier-generation"), so a store sees only the rows of its own
+//    key (a passphrase change makes another). A peer containing NUL is refused, so no contact's tag can equal it. copyGeneration re-seals one generation
+//    into another WITHOUT deleting anything, the new canary last (so a half copy has rows and no canary: in doubt); dropOtherGenerations deletes the
+//    others only once this store's own canary is there and opens. Nothing calls either yet (the passphrase change is off until every collection re-seals).
+//  - FREEZE: a plaintext key carrier_freeze:<owner>:<gen> holding the TARGET generation of a copy. Every write here is a swapAll whose compare set says the
+//    freeze key is absent, so once a copy has frozen a generation no write lands in it, from any tab or instance, until it is thawed (CarrierFrozenError).
+//    BOUND: whoever can write this browser's storage can set it (a stall, surfaced as a held notice) or remove it; that person already holds the device.
 import { RekeyRequiredError } from './update-seal';
-import { CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierRepairPorts, type CarrierStore, type PeerState } from './update-carrier';
+import { CarrierFrozenError, CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierRepairPorts, type CarrierStore, type PeerState } from './update-carrier';
 
 export interface CarrierKV {
   /** undefined = absent. A read FAILURE throws; it is never reported as absent. */
@@ -52,7 +59,7 @@ export interface CarrierStoreDeps {
   unlocked: () => boolean;
 }
 
-export { CarrierRowUnreadableError };
+export { CarrierFrozenError, CarrierRowUnreadableError };
 
 /** The device store plus the restore mark: when this phone was last restored, written only by the restore flow. */
 export interface SealedCarrierDeviceStore extends CarrierDeviceStore {
@@ -70,7 +77,40 @@ export interface SealedCarrierStores {
   resetRow(row: string): Promise<'reset' | 'absent' | 'raced' | 'locked'>;
   /** Whether the owner's canary row opens (written before the first row). A false answer means the key, not a row, is in doubt. */
   canaryOpens(): Promise<boolean>;
+  /** This store's generation and key prefixes. */
+  layout(): Promise<CarrierStoreLayout>;
+  /** The target generation this store is frozen for, or null. */
+  freezeState(): Promise<string | null>;
+  /** Freeze this generation for a copy to `target` (idempotent for the same target; another target is refused). */
+  freeze(target: string): Promise<void>;
+  /** Lift a freeze (an aborted copy). */
+  thaw(): Promise<void>;
+  /** INTERNAL to copyGeneration: every entry of this generation, opened; THROWS on any that can't be opened. */
+  _entries(): Promise<CarrierEntry[]>;
+  /** INTERNAL to copyGeneration: write one entry into this generation (never the canary). */
+  _putEntry(e: CarrierEntry): Promise<void>;
+  /** INTERNAL to copyGeneration: write the canary, whatever rows exist (the copy's last step). */
+  _writeCanary(): Promise<void>;
+  /** INTERNAL to dropOtherGenerations: whether the canary is there and opens, never writing one. */
+  _canaryStrict(): Promise<boolean>;
+  /** INTERNAL: the injected KV (dropOtherGenerations deletes through it). */
+  _kv: CarrierKV;
 }
+
+export interface CarrierStoreLayout {
+  gen: string;
+  row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string; freeze: string;
+}
+
+/** One opened entry of a generation (the canary is not one: a copy writes it fresh). */
+export type CarrierEntry =
+  | { kind: 'row'; id: string; state: PeerState }
+  | { kind: 'epoch'; id: string; epoch: Uint8Array }
+  | { kind: 'relink'; peer: string; passId: string }
+  | { kind: 'count'; keyId: string; n: bigint }
+  | { kind: 'resets'; id: string; at: number[] }
+  | { kind: 'owner'; lastPhoneAckAt: number }
+  | { kind: 'restored'; at: number };
 
 const CANONICAL = /^[0-9a-f]{64}$/;
 const TAG = /^[0-9a-f]{64}$/;
@@ -81,24 +121,30 @@ const EPOCH_BYTES = 16;
 const CANARY = 'svrnty:carrier:canary:v1';
 /** Reset times kept per row (newest last); the carrier's cap reads a rolling day of them. */
 const RESETS_KEPT = 16;
+const GEN = /^[0-9a-f]{16}$/;
+/** What the generation is the tag of: no peer can be it (peers never contain NUL). */
+const GEN_INPUT = '\u0000carrier-generation';
 
-/** The settings-key prefix of each row kind, for one owner. Exported so the export and backup pins can name every kind. */
-export function carrierStorePrefixes(owner: string): { row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string } {
+/** The settings keys of one owner's generation. Exported so the export and backup pins can name every kind. */
+export function carrierStorePrefixes(owner: string, gen: string): CarrierStoreLayout {
   if (typeof owner !== 'string' || !CANONICAL.test(owner)) throw new Error('carrier store: the owner is not a canonical durable id');
+  if (typeof gen !== 'string' || !GEN.test(gen)) throw new Error('carrier store: a malformed generation');
   return {
-    row: `carrier_row:${owner}:`,
-    relink: `carrier_relink:${owner}:`,
-    epoch: `carrier_epoch:${owner}:`,
-    count: `carrier_count:${owner}:`,
-    resets: `carrier_resets:${owner}:`,
-    owner: `carrier_owner:${owner}`,
-    canary: `carrier_canary:${owner}`,
-    restored: `carrier_restored:${owner}`,
+    gen,
+    row: `carrier_row:${owner}:${gen}:`,
+    relink: `carrier_relink:${owner}:${gen}:`,
+    epoch: `carrier_epoch:${owner}:${gen}:`,
+    count: `carrier_count:${owner}:${gen}:`,
+    resets: `carrier_resets:${owner}:${gen}:`,
+    owner: `carrier_owner:${owner}:${gen}`,
+    canary: `carrier_canary:${owner}:${gen}`,
+    restored: `carrier_restored:${owner}:${gen}`,
+    freeze: `carrier_freeze:${owner}:${gen}`,
   };
 }
 
 /** Every settings-key family this module writes (for the allow-list pins). */
-export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:'] as const;
+export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:', 'carrier_freeze:'] as const;
 
 // ── strict parsing: anything not recognised is unreadable, never repaired ─────────────────────────────────────────────────────────────────────────────────
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -146,26 +192,47 @@ function splitRow(row: string): { peer: string; keyId: string } {
 
 export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrierStores {
   const { kv, sealer, owner, peerTag, unlocked } = deps;
-  const P = carrierStorePrefixes(owner);
+  carrierStorePrefixes(owner, '0'.repeat(16)); // the owner is checked now, before anything else
   if (!kv || !sealer || typeof peerTag !== 'function' || typeof unlocked !== 'function') {
     throw new Error('carrier store: every dependency is required; there are no defaults');
+  }
+  /** This store's layout, from its own tag key; kept only once it is derived (a locked first call is tried again later). */
+  let layoutP: Promise<CarrierStoreLayout> | null = null;
+  function L(): Promise<CarrierStoreLayout> {
+    if (!layoutP) {
+      const p = (async () => {
+        const t = await peerTag(GEN_INPUT);
+        if (typeof t !== 'string' || !TAG.test(t)) throw new Error('carrier store: a malformed generation tag');
+        return carrierStorePrefixes(owner, t.slice(0, 16));
+      })();
+      layoutP = p;
+      p.catch(() => { if (layoutP === p) layoutP = null; });
+    }
+    return layoutP;
   }
   const aadOf = (key: string) => `${key.replace(/^carrier_/, 'carrier-').replace(/:.*$/, '')}:${key.slice(key.indexOf(':') + 1)}`;
 
   async function tagOf(peer: string): Promise<string> {
-    if (typeof peer !== 'string' || peer.length === 0) throw new Error('carrier store: a malformed peer');
+    if (typeof peer !== 'string' || peer.length === 0 || peer.includes('\u0000')) throw new Error('carrier store: a malformed peer');
     const t = await peerTag(peer);
     if (typeof t !== 'string' || !TAG.test(t)) throw new Error('carrier store: a malformed peer tag');
     return t;
   }
-  const rowKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${P.row}${await tagOf(peer)}:${keyId}`; };
-  const epochKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${P.epoch}${await tagOf(peer)}:${keyId}`; };
-  const resetsKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${P.resets}${await tagOf(peer)}:${keyId}`; };
-  const relinkKey = async (peer: string) => `${P.relink}${await tagOf(peer)}`;
-  const countKey = (keyId: string) => {
+  const rowKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${(await L()).row}${await tagOf(peer)}:${keyId}`; };
+  const epochKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${(await L()).epoch}${await tagOf(peer)}:${keyId}`; };
+  const resetsKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${(await L()).resets}${await tagOf(peer)}:${keyId}`; };
+  const relinkKey = async (peer: string) => `${(await L()).relink}${await tagOf(peer)}`;
+  const countKey = async (keyId: string) => {
     if (typeof keyId !== 'string' || !KEY_ID.test(keyId)) throw new Error('carrier store: a malformed count id');
-    return `${P.count}${keyId}`;
+    return `${(await L()).count}${keyId}`;
   };
+  /** The compare every write carries: this generation is not frozen. */
+  const unfrozen = async () => ({ key: (await L()).freeze, expected: undefined, next: undefined });
+  /** After a lost swap: if this generation is frozen, say so (no retry can land). */
+  async function throwIfFrozen(): Promise<void> {
+    const target = await kv.get((await L()).freeze);
+    if (target !== undefined) throw new CarrierFrozenError(target);
+  }
 
   /** These exact bytes opened and checked by `parse`, or null when they cannot be read. */
   async function openRaw<T>(key: string, raw: string, parse: (v: unknown) => T | null): Promise<T | null> {
@@ -191,7 +258,8 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
       const value = typeof next === 'function' ? (next as (now: T | undefined) => unknown)(current) : next;
       if (value === undefined && raw === undefined) return;
       const blob = value === undefined ? undefined : await sealer.seal(aadOf(key), value);
-      if (await kv.swap(key, raw, blob)) return;
+      if (await kv.swapAll([{ key, expected: raw, next: blob }, await unfrozen()])) return;
+      await throwIfFrozen();
     }
     throw new Error('carrier store: the row kept changing');
   }
@@ -226,10 +294,11 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
    * but no canary stays without one: canaryOpens then answers false, and no reset is ever decided in it.
    */
   async function ensureCanary(): Promise<boolean> {
+    const P = await L();
     const raw = await kv.get(P.canary);
     if (raw !== undefined) return (await openRaw(P.canary, raw, parseCanary)) === true;
     if (!unlocked() || (await kv.keys(P.row)).length > 0) return false;
-    await kv.swap(P.canary, undefined, await sealer.seal(aadOf(P.canary), { v: 1, canary: CANARY }));
+    if (!(await kv.swapAll([{ key: P.canary, expected: undefined, next: await sealer.seal(aadOf(P.canary), { v: 1, canary: CANARY }) }, await unfrozen()]))) await throwIfFrozen();
     const now = await kv.get(P.canary);
     return now !== undefined && (await openRaw(P.canary, now, parseCanary)) === true;
   }
@@ -250,7 +319,7 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     async rows() {
       // Only rows that open: an unreadable one can't name its contact here; it is found (and reset) where its peer is known.
       const out: string[] = [];
-      for (const key of await kv.keys(P.row)) {
+      for (const key of await kv.keys((await L()).row)) {
         const raw = await kv.get(key);
         if (raw === undefined) continue;
         const v = await openRaw(key, raw, parseRowAny);
@@ -260,7 +329,7 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     },
     async rowsOf(peer) {
       // Only this contact's keys (they share its tag): nothing else is opened.
-      const prefix = `${P.row}${await tagOf(peer)}:`;
+      const prefix = `${(await L()).row}${await tagOf(peer)}:`;
       const out: string[] = [];
       for (const key of await kv.keys(prefix)) {
         const raw = await kv.get(key);
@@ -271,11 +340,11 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
       return out;
     },
     async getLastPhoneAckAt() {
-      return (await readAt(P.owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'))).value ?? null;
+      return (await readAt((await L()).owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'))).value ?? null;
     },
     async setLastPhoneAckAt(t) {
       if (!isTime(t)) throw new Error('carrier store: a malformed time');
-      await write(P.owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'), { v: 1, lastPhoneAckAt: t });
+      await write((await L()).owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'), { v: 1, lastPhoneAckAt: t });
     },
     async getRelink(peer) {
       return (await readAt(await relinkKey(peer), parseRelink(peer), plain('a relink row'))).value ?? null;
@@ -299,7 +368,7 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     },
     async get(keyId) {
       // Unreadable = exhausted, never 0: the carrier re-keys an update key, and no seal is ever undercounted.
-      const key = countKey(keyId);
+      const key = await countKey(keyId);
       try {
         return (await readAt(key, parseCount(keyId), plain('a seal count'))).value ?? BigInt(0);
       } catch {
@@ -308,14 +377,14 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     },
     async set(keyId, n) {
       if (typeof n !== 'bigint' || n < BigInt(0)) throw new Error('carrier store: a malformed count');
-      await write(countKey(keyId), parseCount(keyId), plain('a seal count'), { v: 1, keyId, n: n.toString() });
+      await write(await countKey(keyId), parseCount(keyId), plain('a seal count'), { v: 1, keyId, n: n.toString() });
     },
     async getRestoredAt() {
-      return (await readAt(P.restored, parseTimeValue('at'), plain('the restore mark'))).value ?? null;
+      return (await readAt((await L()).restored, parseTimeValue('at'), plain('the restore mark'))).value ?? null;
     },
     async setRestoredAt(t) {
       if (t !== null && !isTime(t)) throw new Error('carrier store: a malformed time');
-      await write(P.restored, parseTimeValue('at'), plain('the restore mark'), t === null ? undefined : { v: 1, at: t });
+      await write((await L()).restored, parseTimeValue('at'), plain('the restore mark'), t === null ? undefined : { v: 1, at: t });
     },
   };
 
@@ -326,9 +395,12 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     if (rowRaw === undefined && epochRaw === undefined) return 'absent';
     if (!unlocked()) return 'locked'; // decided on a locked read: every row would look unreadable
     // The exact bytes read, so a row written since is never erased; row and epoch go together or not at all.
-    return (await kv.swapAll([{ key: rk, expected: rowRaw, next: undefined }, { key: ek, expected: epochRaw, next: undefined }])) ? 'reset' : 'raced';
+    if (await kv.swapAll([{ key: rk, expected: rowRaw, next: undefined }, { key: ek, expected: epochRaw, next: undefined }, await unfrozen()])) return 'reset';
+    await throwIfFrozen();
+    return 'raced';
   }
   async function canaryOpens(): Promise<boolean> {
+    const P = await L();
     const raw = await kv.get(P.canary);
     if (raw !== undefined) return (await openRaw(P.canary, raw, parseCanary)) === true;
     // Absent while carrier rows exist = in doubt (someone deleted it, or this is not the store it was written in): never rewritten then.
@@ -348,5 +420,140 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     restoredAt: () => device.getRestoredAt(),
   };
 
-  return { store, device, repairs, resetRow, canaryOpens };
+  /** Every key of one family in this generation, opened by `parse`; THROWS (naming the family) on any that can't be opened or sits under the wrong key. */
+  async function family<T>(prefix: string, what: string, parse: (v: unknown) => T | null, keyOf: (v: T) => Promise<string>): Promise<T[]> {
+    const out: T[] = [];
+    for (const key of await kv.keys(prefix)) {
+      const raw = await kv.get(key);
+      if (raw === undefined) continue;
+      const v = await openRaw(key, raw, parse);
+      if (v === null || (await keyOf(v).catch(() => null)) !== key) throw new Error(`carrier store: cannot copy an unreadable ${what}`);
+      out.push(v);
+    }
+    return out;
+  }
+  const parseEpochAny = (v: unknown): { id: string; epoch: Uint8Array } | null => {
+    if (!isObj(v) || typeof v.id !== 'string') return null;
+    const epoch = parseEpoch(v.id)(v);
+    return epoch ? { id: v.id, epoch } : null;
+  };
+  const parseRelinkAny = (v: unknown): { peer: string; passId: string } | null => {
+    if (!isObj(v) || typeof v.peer !== 'string') return null;
+    const passId = parseRelink(v.peer)(v);
+    return passId ? { peer: v.peer, passId } : null;
+  };
+  const parseCountAny = (v: unknown): { keyId: string; n: bigint } | null => {
+    if (!isObj(v) || typeof v.keyId !== 'string') return null;
+    const n = parseCount(v.keyId)(v);
+    return n === null ? null : { keyId: v.keyId, n };
+  };
+  const parseResetsAny = (v: unknown): { id: string; at: number[] } | null => {
+    if (!isObj(v) || typeof v.id !== 'string') return null;
+    const at = parseResets(v.id)(v);
+    return at ? { id: v.id, at } : null;
+  };
+
+  return {
+    store,
+    device,
+    repairs,
+    resetRow,
+    canaryOpens,
+    layout: L,
+    async freezeState() {
+      return (await kv.get((await L()).freeze)) ?? null;
+    },
+    async freeze(target) {
+      if (typeof target !== 'string' || !GEN.test(target)) throw new Error('carrier store: a malformed generation');
+      const key = (await L()).freeze;
+      for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
+        const now = await kv.get(key);
+        if (now === target) return;
+        if (now !== undefined) throw new CarrierFrozenError(now); // frozen for another copy
+        if (await kv.swap(key, undefined, target)) return;
+      }
+      throw new Error('carrier store: the freeze kept changing');
+    },
+    async thaw() {
+      const key = (await L()).freeze;
+      for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
+        const now = await kv.get(key);
+        if (now === undefined || (await kv.swap(key, now, undefined))) return;
+      }
+      throw new Error('carrier store: the freeze kept changing');
+    },
+    async _entries() {
+      const P = await L();
+      const out: CarrierEntry[] = [];
+      for (const r of await family(P.row, 'row', parseRowAny, (v) => rowKey(v.id))) out.push({ kind: 'row', id: r.id, state: r.state });
+      for (const e of await family(P.epoch, 'epoch', parseEpochAny, (v) => epochKey(v.id))) out.push({ kind: 'epoch', ...e });
+      for (const r of await family(P.relink, 'relink row', parseRelinkAny, (v) => relinkKey(v.peer))) out.push({ kind: 'relink', ...r });
+      for (const c of await family(P.count, 'seal count', parseCountAny, (v) => countKey(v.keyId))) out.push({ kind: 'count', ...c });
+      for (const r of await family(P.resets, 'reset log', parseResetsAny, (v) => resetsKey(v.id))) out.push({ kind: 'resets', ...r });
+      const ack = await readAt(P.owner, parseTimeValue('lastPhoneAckAt'), () => new Error('carrier store: cannot copy an unreadable owner row'));
+      if (ack.value !== undefined) out.push({ kind: 'owner', lastPhoneAckAt: ack.value });
+      const mark = await readAt(P.restored, parseTimeValue('at'), () => new Error('carrier store: cannot copy an unreadable restore mark'));
+      if (mark.value !== undefined) out.push({ kind: 'restored', at: mark.value });
+      return out;
+    },
+    async _putEntry(e) {
+      switch (e.kind) {
+        case 'row': return write(await rowKey(e.id), parseRowValue(e.id), () => new CarrierRowUnreadableError(e.id), { v: 1, id: e.id, state: e.state });
+        case 'epoch': return device.setEpoch(e.id, e.epoch);
+        case 'relink': return store.setRelink(e.peer, e.passId);
+        case 'count': return device.set(e.keyId, e.n);
+        case 'resets': return write(await resetsKey(e.id), parseResets(e.id), plain('a reset log'), { v: 1, id: e.id, at: e.at });
+        case 'owner': return store.setLastPhoneAckAt(e.lastPhoneAckAt);
+        case 'restored': return device.setRestoredAt(e.at);
+      }
+    },
+    async _writeCanary() {
+      const P = await L();
+      await write(P.canary, parseCanary, plain('the canary'), { v: 1, canary: CANARY });
+    },
+    async _canaryStrict() {
+      const P = await L();
+      const raw = await kv.get(P.canary);
+      return raw !== undefined && (await openRaw(P.canary, raw, parseCanary)) === true;
+    },
+    _kv: kv,
+  };
+}
+
+/**
+ * Re-seal every entry of `from`'s generation into `to`'s (a passphrase change: `to` is the same owner under the new key). FREEZES `from` first (for `to`'s
+ * generation), so nothing can land in it during or after the copy until it is thawed: run it over a stopped carrier and switch keys before starting one.
+ * NEVER deletes anything. Idempotent: a rerun overwrites the copies from the source, which is the truth until the switch. An entry that can't be opened STOPS
+ * the copy (thrown; never skipped: a skipped relink would show a stranded contact as linked). The new canary is written LAST, so a copy that stopped part
+ * way has rows and no canary, which every guard reads as in doubt.
+ */
+export async function copyGeneration(from: SealedCarrierStores, to: SealedCarrierStores): Promise<{ copied: number }> {
+  const [a, b] = [await from.layout(), await to.layout()];
+  if (a.gen === b.gen) throw new Error('carrier store: copying a generation onto itself');
+  await from.freeze(b.gen);
+  const entries = await from._entries();
+  for (const e of entries) await to._putEntry(e);
+  await to._writeCanary();
+  return { copied: entries.length };
+}
+
+/**
+ * Delete every carrier key of this owner that belongs to another generation. ONLY after the key switch has committed: refused unless this store's own canary
+ * is there and opens (a complete copy, under the key in use) and this generation is not itself frozen (a copy away from it in flight).
+ */
+export async function dropOtherGenerations(s: SealedCarrierStores, owner: string): Promise<{ dropped: number }> {
+  const mine = await s.layout();
+  if (!(await s._canaryStrict())) throw new Error('carrier store: refusing to drop other generations: this generation\'s canary is not there or does not open');
+  if ((await s.freezeState()) !== null) throw new Error('carrier store: refusing to drop other generations: this generation is frozen');
+  let dropped = 0;
+  for (const fam of CARRIER_STORE_KEY_FAMILIES) {
+    const prefix = `${fam}${owner}:`;
+    for (const key of await s._kv.keys(prefix)) {
+      const gen = key.slice(prefix.length, prefix.length + 16);
+      if (gen === mine.gen) continue;
+      const raw = await s._kv.get(key);
+      if (raw !== undefined && (await s._kv.swap(key, raw, undefined))) dropped++;
+    }
+  }
+  return { dropped };
 }

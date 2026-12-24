@@ -58,9 +58,19 @@ export function sealerFor(owner: string, locked = { v: false }, key: Promise<Cry
 }
 
 const hmacKeys = new Map<string, Promise<CryptoKey>>();
-export function peerTagFor(owner: string): (peer: string) => Promise<string> {
+/** The owner's tag function: under its one fixture key per owner, or under `key` (another passphrase's tag key). */
+export function peerTagFor(owner: string, key?: Promise<CryptoKey>): (peer: string) => Promise<string> {
   if (!hmacKeys.has(owner)) hmacKeys.set(owner, crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']));
-  return async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await hmacKeys.get(owner)!, new TextEncoder().encode(peer))));
+  const k = key ?? hmacKeys.get(owner)!;
+  return async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await k, new TextEncoder().encode(peer))));
+}
+
+/** A fresh pair of keys, as another passphrase would derive: an AES key and a tag key. */
+export function otherKeys(): { aes: Promise<CryptoKey>; tag: Promise<CryptoKey> } {
+  return {
+    aes: crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']),
+    tag: crypto.subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']),
+  };
 }
 
 /** A canonical 64-hex owner id for a test phone's name. */
@@ -68,9 +78,9 @@ export const ownerOf = (name: string): string => bytesToHex(sha256(new TextEncod
 
 export interface SealedSide extends SealedCarrierStores { kv: MemKV; locked: { v: boolean }; owner: string }
 
-export function sealedSide(owner: string, kv: MemKV = memKV(), key?: Promise<CryptoKey>): SealedSide {
+export function sealedSide(owner: string, kv: MemKV = memKV(), key?: Promise<CryptoKey>, tagKey?: Promise<CryptoKey>): SealedSide {
   const locked = { v: false };
-  const s = createSealedCarrierStores({ kv, sealer: sealerFor(owner, locked, key), owner, peerTag: peerTagFor(owner), unlocked: () => !locked.v });
+  const s = createSealedCarrierStores({ kv, sealer: sealerFor(owner, locked, key), owner, peerTag: peerTagFor(owner, tagKey), unlocked: () => !locked.v });
   return { ...s, kv, locked, owner };
 }
 

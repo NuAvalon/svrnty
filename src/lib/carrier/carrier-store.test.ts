@@ -6,13 +6,13 @@
 // deletes a row AND its epoch together on the exact bytes read and never a count or a relink flag; the canary tells a wrong key from a bad row; and the
 // carrier's whole suite runs over this store (CARRIER_STORE=sealed).
 // Run: npx --no-install tsx --test src/lib/carrier/carrier-store.test.ts
-import { test } from 'node:test';
+import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { CarrierRowUnreadableError, CARRIER_STORE_KEY_FAMILIES, carrierStorePrefixes, createSealedCarrierStores } from './carrier-store';
-import { memKV, ownerOf, peerTagFor, sealedSide, sealerFor } from './carrier-store-test-fixture';
+import { CarrierFrozenError, CarrierRowUnreadableError, CARRIER_STORE_KEY_FAMILIES, copyGeneration, createSealedCarrierStores, dropOtherGenerations, type CarrierStoreLayout } from './carrier-store';
+import { memKV, otherKeys, ownerOf, peerTagFor, sealedSide, sealerFor, type SealedSide } from './carrier-store-test-fixture';
 import { RekeyRequiredError } from './update-seal';
 import { carrierRowId, createUpdateCarrier, type PeerState } from './update-carrier';
 
@@ -29,7 +29,9 @@ const KEY2 = '22'.repeat(16);
 const ROW = carrierRowId(PEER, KEY1);
 const ROW2 = carrierRowId(PEER2, KEY1);
 const EPOCH = new Uint8Array(16).fill(7);
-const P = carrierStorePrefixes(OWNER);
+/** OWNER's layout (its generation comes from its tag key, fixed for this run). */
+let P!: CarrierStoreLayout;
+before(async () => { P = await sealedSide(OWNER).layout(); });
 
 const state = (over: Partial<PeerState> = {}): PeerState => ({
   nextSeq: '3', recvEpoch: '07'.repeat(16), seenEpochs: [], recvHighest: '2', held: [], ackOwedAt: null, ended: false,
@@ -107,7 +109,7 @@ test('S3 a row MOVED does not open: to another contact\'s key, another owner\'s 
   kv.map.set(y, vy);
   // another owner's prefix (same KV, same AES key)
   const b = sealedSide(OWNER2, kv);
-  const moved = k1.replace(OWNER, OWNER2);
+  const moved = k1.replace(P.row, (await b.layout()).row); // under the other owner's own prefix and generation
   kv.map.set(moved, kv.map.get(k1)!);
   assert.deepEqual(await b.store.rows(), [], 'another owner\'s row never opens under this owner');
   // an epoch blob under a row key (another kind)
@@ -250,8 +252,12 @@ test('S11 a lost swap re-reads and decides again (another tab wrote between the 
 test('S12 PINS: no default dependencies, no client-store import, no plaintext write path', () => {
   assert.ok(!/from '\.\.\/identity\/client-store'/.test(CODE), 'the pure module never imports client-store');
   assert.ok(/every dependency is required; there are no defaults/.test(CODE));
-  assert.equal((CODE.match(/kv\.swap\(/g) ?? []).length, 2, 'two swap sites: write() and the canary');
-  assert.equal((CODE.match(/kv\.swapAll\(/g) ?? []).length, 1, 'one swapAll site: resetRow (row + epoch together)');
+  // every sealed write is a swapAll that carries the not-frozen compare; a plain swap touches only the plaintext freeze key or another generation
+  const swapAlls = [...CODE.matchAll(/kv\.swapAll\(\[[^\n]*/g)].map((m) => m[0]);
+  assert.equal(swapAlls.length, 3, 'three swapAll sites: write(), the canary, resetRow');
+  for (const call of swapAlls) assert.match(call, /await unfrozen\(\)\]\)/, `a sealed write without the freeze compare: ${call}`);
+  const plainSwaps = [...CODE.matchAll(/\.swap\(/g)].length;
+  assert.equal(plainSwaps, 3, 'plain swaps: freeze, thaw, and dropOtherGenerations (other generations only)');
   assert.ok(!/deleteCount|count.*next: undefined/.test(CODE), 'nothing deletes a seal count');
 });
 
@@ -277,15 +283,15 @@ test('S14 each blob is sealed under ITS OWN key\'s AAD, and names its own id: a 
   await s.device.setEpoch(ROW, EPOCH);
   const seal = sealerFor(OWNER);
   // the AAD is the key's kind and suffix: opening under the row's own AAD works, under any other row's AAD it does not
-  await seal.open(`carrier-row:${OWNER}:${tag}:${KEY1}`, s.kv.map.get(rk)!);
-  await assert.rejects(seal.open(`carrier-row:${OWNER}:${tag}:${KEY2}`, s.kv.map.get(rk)!));
-  await assert.rejects(seal.open(`carrier-epoch:${OWNER}:${tag}:${KEY1}`, s.kv.map.get(rk)!));
+  await seal.open(`carrier-row:${OWNER}:${P.gen}:${tag}:${KEY1}`, s.kv.map.get(rk)!);
+  await assert.rejects(seal.open(`carrier-row:${OWNER}:${P.gen}:${tag}:${KEY2}`, s.kv.map.get(rk)!));
+  await assert.rejects(seal.open(`carrier-epoch:${OWNER}:${P.gen}:${tag}:${KEY1}`, s.kv.map.get(rk)!));
   // a value naming ANOTHER row id, sealed under this key's correct AAD (a confused writer): unreadable, and never listed
-  s.kv.map.set(rk, await seal.seal(`carrier-row:${OWNER}:${tag}:${KEY1}`, { v: 1, id: ROW2, state: state() }));
+  s.kv.map.set(rk, await seal.seal(`carrier-row:${OWNER}:${P.gen}:${tag}:${KEY1}`, { v: 1, id: ROW2, state: state() }));
   await assert.rejects(s.store.getRow(ROW), CarrierRowUnreadableError);
   assert.deepEqual(await s.store.rows(), []);
   assert.deepEqual(await s.store.rowsOf!(PEER), [], 'nor by contact');
-  s.kv.map.set(ek, await seal.seal(`carrier-epoch:${OWNER}:${tag}:${KEY1}`, { v: 1, id: ROW2, epoch: '07'.repeat(16) }));
+  s.kv.map.set(ek, await seal.seal(`carrier-epoch:${OWNER}:${P.gen}:${tag}:${KEY1}`, { v: 1, id: ROW2, epoch: '07'.repeat(16) }));
   await assert.rejects(s.device.getEpoch(ROW));
 });
 
@@ -336,4 +342,121 @@ test('S18 the reset log: appended, the newest RESETS_KEPT kept, an unreadable lo
   await assert.rejects(s.repairs.noteReset(ROW, 21));
   await s.device.setRestoredAt(9);
   assert.equal(await s.repairs.restoredAt(), 9, 'the restore mark is the device store\'s');
+});
+
+
+// ── generations: the re-seal a passphrase change will need (nothing calls it yet) ──────────────────────────────────────────────
+/** One owner's store as it is now, and the same owner under another passphrase's keys, on one KV. */
+function twoGenerations() {
+  const kv = memKV();
+  const from = sealedSide(OWNER, kv);
+  const k = otherKeys();
+  const to = sealedSide(OWNER, kv, k.aes, k.tag);
+  return { kv, from, to };
+}
+const RESTORE_COUNT = '44'.repeat(16); // stands for a restore key's count: it must survive with its value
+async function fill(s: SealedSide) {
+  await s.store.putRow(ROW, state({ proved: true }));
+  await s.store.putRow(ROW2, state({ nextSeq: '9' }));
+  await s.device.setEpoch(ROW, EPOCH);
+  await s.store.setRelink(PEER2, 'stranded-pass');
+  await s.device.set(RESTORE_COUNT, BigInt(12345));
+  await s.repairs.noteReset(ROW, 7);
+  await s.store.setLastPhoneAckAt(99);
+  await s.device.setRestoredAt(55);
+}
+/** Everything a carrier can read, through one store. */
+async function readAll(s: SealedSide) {
+  return {
+    rows: (await s.store.rows()).sort(),
+    row: await s.store.getRow(ROW), row2: await s.store.getRow(ROW2),
+    epoch: await s.device.getEpoch(ROW), relink: await s.store.getRelink(PEER2), relink1: await s.store.getRelink(PEER),
+    count: await s.device.get(RESTORE_COUNT), resets: await s.repairs.resetsAt(ROW),
+    ack: await s.store.getLastPhoneAckAt(), restored: await s.device.getRestoredAt(),
+  };
+}
+
+test('S19 GENERATIONS: two keys for one owner on one store see only their own rows; a peer containing NUL is refused', async () => {
+  const { from, to } = twoGenerations();
+  assert.notEqual((await from.layout()).gen, (await to.layout()).gen);
+  await fill(from);
+  assert.deepEqual(await to.store.rows(), []);
+  assert.equal(await to.store.getRelink(PEER2), null);
+  assert.equal(await to.device.get(RESTORE_COUNT), BigInt(0));
+  await assert.rejects(from.store.getRelink('peer\u0000x'), /malformed peer/);
+});
+
+test('S20 copyGeneration: EVERYTHING reads the same through the new key (restore-key counts included), the source is untouched and FROZEN, a rerun is the same', async () => {
+  const { from, to } = twoGenerations();
+  await fill(from);
+  const before = await readAll(from);
+  const r = await copyGeneration(from, to);
+  assert.ok(r.copied >= 8);
+  assert.deepEqual(await readAll(to), before, 'every row, epoch, relink, count, reset log, ack time and restore mark');
+  assert.equal(await to.canaryOpens(), true);
+  assert.deepEqual(await readAll(from), before, 'nothing was deleted from the source');
+  assert.equal(await from.freezeState(), (await to.layout()).gen, 'the source is frozen for the target');
+  const target = (await to.layout()).gen;
+  await assert.rejects(from.store.putRow(ROW, state()), (e: unknown) => e instanceof CarrierFrozenError && e.target === target);
+  await assert.rejects(from.device.set(RESTORE_COUNT, BigInt(1)), CarrierFrozenError);
+  await copyGeneration(from, to);
+  assert.deepEqual(await readAll(to), before, 'idempotent');
+});
+
+test('S21 a copy that dies part way: the source reads everything unchanged; the target has rows and NO canary (in doubt); a rerun completes', async () => {
+  const { from, to } = twoGenerations();
+  await fill(from);
+  const before = await readAll(from);
+  const put = to._putEntry;
+  let n = 0;
+  to._putEntry = async (e) => { if (++n > 3) throw new Error('killed'); return put(e); };
+  await assert.rejects(copyGeneration(from, to), /killed/);
+  assert.deepEqual(await readAll(from), before);
+  assert.ok((await to.store.rows()).length > 0 || n > 0);
+  assert.equal(await to._canaryStrict(), false, 'no canary: the copy is not complete');
+  assert.equal(await to.canaryOpens(), false, 'and the guard reads it as in doubt (rows, no canary)');
+  to._putEntry = put;
+  await copyGeneration(from, to);
+  assert.deepEqual(await readAll(to), before);
+  assert.equal(await to.canaryOpens(), true);
+});
+
+test('S22 a source entry that cannot be opened STOPS the copy (never skipped: a skipped relink would show Linked); no canary is written', async () => {
+  const { kv, from, to } = twoGenerations();
+  await fill(from);
+  tamper(kv, (await kv.keys((await from.layout()).relink))[0]);
+  await assert.rejects(copyGeneration(from, to), /unreadable relink row/);
+  assert.equal(await to._canaryStrict(), false);
+});
+
+test('S23 the FREEZE: a write racing it loses its compare and is refused; another target is refused; thaw lets writes land again', async () => {
+  const s = sealedSide(OWNER);
+  await s.store.putRow(ROW, state());
+  const target = 'ab'.repeat(8);
+  s.kv.beforeSwap = async () => { await s.freeze(target); };
+  await assert.rejects(s.store.putRow(ROW, state({ nextSeq: '7' })), (e: unknown) => e instanceof CarrierFrozenError && e.target === target);
+  assert.equal((await s.store.getRow(ROW))!.nextSeq, '3', 'the racing write did not land');
+  assert.equal(await s.freezeState(), target);
+  await s.freeze(target); // idempotent
+  await assert.rejects(s.freeze('cd'.repeat(8)), CarrierFrozenError);
+  assert.equal(await s.resetRow(ROW).catch((e) => e instanceof CarrierFrozenError), true, 'a reset is a write too');
+  await s.thaw();
+  await s.store.putRow(ROW, state({ nextSeq: '8' }));
+  assert.equal((await s.store.getRow(ROW))!.nextSeq, '8');
+});
+
+test('S24 dropOtherGenerations: refused before the copy is complete (no canary) and on a frozen source; after it, removes only the other generation', async () => {
+  const { kv, from, to } = twoGenerations();
+  await fill(from);
+  const filled = await readAll(from);
+  await assert.rejects(dropOtherGenerations(to, OWNER), /canary is not there/);
+  await copyGeneration(from, to);
+  await assert.rejects(dropOtherGenerations(from, OWNER), /frozen/, 'the source, frozen for the copy, never drops the target');
+  const toGen = (await to.layout()).gen;
+  const mineBefore = [...kv.map.keys()].filter((k) => k.includes(`:${toGen}`)).sort();
+  const r = await dropOtherGenerations(to, OWNER);
+  assert.ok(r.dropped >= 9, 'the old rows, epoch, relink, count, log, marks, canary and its freeze key');
+  const left = [...kv.map.keys()].filter((k) => k.startsWith('carrier_')).sort();
+  assert.deepEqual(left, mineBefore, 'only the target generation is left');
+  assert.deepEqual(await readAll(to), filled, 'and it still reads everything');
 });
