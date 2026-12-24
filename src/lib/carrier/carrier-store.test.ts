@@ -252,8 +252,9 @@ test('S11 a lost swap re-reads and decides again (another tab wrote between the 
 test('S12 PINS: no default dependencies, no client-store import, no plaintext write path', () => {
   assert.ok(!/from '\.\.\/identity\/client-store'/.test(CODE), 'the pure module never imports client-store');
   assert.ok(/every dependency is required; there are no defaults/.test(CODE));
-  assert.equal((CODE.match(/kv\.swap\(/g) ?? []).length, 2, 'two swap sites: write() and the canary');
-  assert.equal((CODE.match(/kv\.swapAll\(/g) ?? []).length, 1, 'one swapAll site: resetRow (row + epoch together)');
+  assert.equal((CODE.match(/kv\.swap\(/g) ?? []).length, 4, 'four swap sites: write(), the canary, a due-index shard edit, and the rebuild of an unreadable shard');
+  assert.equal((CODE.match(/kv\.swapAll\(/g) ?? []).length, 3, 'three swapAll sites: putRow (a row and its due entry together), putRows (a shard group of rows and their one shard), and resetRow (row + epoch together)');
+  assert.match(CODE, /kv\.swapAll\(\[\{ key, expected: raw, next: rowBlob \}, \{ key: sk, expected: sh\.raw/, 'a row and its due entry are ONE swapAll');
   assert.doesNotMatch(CODE, /carrier_freeze|copyGeneration|dropOtherGenerations/, 'no re-seal path: the passphrase change re-keys in its own single transaction');
   assert.ok(!/deleteCount|count.*next: undefined/.test(CODE), 'nothing deletes a seal count');
 });
