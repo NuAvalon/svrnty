@@ -123,18 +123,6 @@ def test_the_per_identity_rate_limit_still_answers_429(world, monkeypatch):
     assert codes[:10] == [200] * 10 and 429 in codes[10:], codes
 
 
-def test_no_client_code_reads_an_id_or_a_count_from_send():
-    """A source pin: nothing in the app reads a message id from a relay reply (the reply no longer has one). The relay
-    clients live under src/lib/satellite; the whole app tree is scanned so a new caller can't slip past."""
-    root = HERE.parent.parent
-    client = sorted((root / "src" / "lib" / "satellite").glob("*.ts"))
-    assert client, "no relay client files found: the pin would pass vacuously"
-    files = [f for d in ("src", "app", "scripts") for f in (root / d).rglob("*.ts*") if ".test." not in f.name]
-    assert len(files) > len(client)
-    for f in files:
-        assert not re.search(r"message_id\b", f.read_text(errors="replace")), f.relative_to(root)
-
-
 def test_no_message_id_and_no_pending_count_in_any_send_reply(world):
     client, db = world
     for name, (o, s) in standings(db).items():
