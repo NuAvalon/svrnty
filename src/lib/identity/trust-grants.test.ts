@@ -384,11 +384,17 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const lines = src.split('\n');
   const setRowsAt = src.indexOf('export async function joinerSetRows(');
   const inJoinerSetRows = (l: string): boolean => { const at = src.indexOf(l); return at > setRowsAt && at < src.indexOf('\n}\n', setRowsAt); };
+  const giverAt = src.indexOf('export async function giverSetRows(');
+  const inGiverSetRows = (l: string): boolean => { const at = src.indexOf(l); return giverAt >= 0 && at > giverAt && at < src.indexOf('\n}\n', giverAt); };
+  const GIVER_KEYS_LINE = 'book: gatePassesSettingKey(ownerFingerprint), out: gateOutboundSettingKey(ownerFingerprint), pair: pairKeysSettingKey(ownerFingerprint),';
   const uses = (name: string): string[] => lines.filter((l) => new RegExp(`\\b${name}\\b`).test(l));
   for (const [keyFn, factory] of [['gatePassesSettingKey', 'updateGatePasses'], ['gateOutboundSettingKey', 'updateOutboundGatePasses'], ['trustGrantsSettingKey', 'updateTrustGrants']] as const) {
     for (const l of uses(keyFn)) {
       // The joiner's Accept: its set rows (a pass for the giver, in the same commit as the contact) are the one other writer of the pass book. Pinned below: its only caller tells the mirror.
       if (keyFn === 'gatePassesSettingKey' && l.trim() === 'const bookKey = gatePassesSettingKey(ownerFingerprint);' && inJoinerSetRows(l)) continue;
+      // The giver's Admit (M2): its set rows (a pass for the joiner + the joiner's pass as my outbound entry, in the same commit as the contact) are the other writer of the
+      // pass book and the one other writer of the outbound list. Pinned below: its only caller tells the mirror.
+      if ((keyFn === 'gatePassesSettingKey' || keyFn === 'gateOutboundSettingKey') && l.trim() === GIVER_KEYS_LINE && inGiverSetRows(l)) continue;
       const ok = new RegExp(`^function ${keyFn}\\(`).test(l) || /readSealed\(/.test(l) || /notifyingUpdate\(/.test(l) || /settingKey: /.test(l) || (keyFn === 'trustGrantsSettingKey' && /const key = trustGrantsSettingKey\(/.test(l));
       assert.ok(ok, `${keyFn} is used outside a definition, a read, the notifying factory, the list or the reset: ${l.trim().slice(0, 110)}`);
     }
@@ -397,8 +403,8 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
     assert.ok(lines[lines.indexOf(def!) + 1].includes('notifyingUpdate('), `${factory} is built through notifyingUpdate`);
   }
   // Each record is sealed through its own seal function, used only inside its factory: no second way to write the row.
-  for (const [seal, n] of [['sealGatePasses', 3], ['sealOutboundGatePasses', 2], ['sealTrustGrants', 2]] as const) {
-    assert.equal(uses(seal).length, n, `${seal}: its definition and its factory, nothing else (sealGatePasses: and the joiner's set rows)`);
+  for (const [seal, n] of [['sealGatePasses', 4], ['sealOutboundGatePasses', 3], ['sealTrustGrants', 2]] as const) {
+    assert.equal(uses(seal).length, n, `${seal}: its definition and its factory, nothing else (sealGatePasses: and the joiner's and the giver's set rows; sealOutboundGatePasses: and the giver's)`);
   }
   const setRows = src.slice(src.indexOf('export async function joinerSetRows('), src.indexOf('\n}\n', src.indexOf('export async function joinerSetRows(')));
   assert.equal((setRows.match(/\bsealGatePasses\(/g) ?? []).length, 1, 'the third use of sealGatePasses is in the joiner\'s set rows');
@@ -408,6 +414,15 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const real = readFileSync(new URL('../trust/joiner-accept-real.ts', import.meta.url), 'utf8');
   assert.match(real, /evidenceChanged: fireTrustEvidenceChange,/);
   assert.equal((src.match(/\bjoinerSetRows\(/g) ?? []).length, 1, 'joinerSetRows is called from nowhere else in the store');
+  // The giver's set rows (M2): one seal of the book and one of the outbound list, called from nowhere else in the store; its only caller (giver-admit.ts) tells the
+  // mirror after a commit that wrote them ('new' / 'new-leaving'), through the real fireTrustEvidenceChange.
+  const giverRows = src.slice(giverAt, src.indexOf('\n}\n', giverAt));
+  assert.equal((giverRows.match(/\bsealGatePasses\(/g) ?? []).length, 1, 'one seal of the book in the giver\'s set rows');
+  assert.equal((giverRows.match(/\bsealOutboundGatePasses\(/g) ?? []).length, 1, 'one seal of the outbound list in the giver\'s set rows');
+  assert.equal((src.match(/\bgiverSetRows\(/g) ?? []).length, 1, 'giverSetRows is called from nowhere else in the store');
+  const giverAdmit = readFileSync(new URL('../trust/giver-admit.ts', import.meta.url), 'utf8');
+  assert.match(giverAdmit, /if \(road === 'new' \|\| road === 'new-leaving'\) deps\.evidenceChanged\(owner\);/);
+  assert.match(giverAdmit, /evidenceChanged: fireTrustEvidenceChange \}/);
   // The one write that does not go through a factory (the reset of an unreadable grants row) is reached from revokeTrust, which tells the mirror itself.
   const revoke = src.slice(src.indexOf('export async function revokeTrust('), src.indexOf('\n}\n', src.indexOf('export async function revokeTrust(')));
   assert.match(revoke, /resetUnreadableTrustGrants\(/);
