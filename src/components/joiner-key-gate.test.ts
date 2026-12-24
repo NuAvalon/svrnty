@@ -80,35 +80,39 @@ test('JK5 each stop shows its own sentence, and a refused row never shows the un
   assert.ok(!/KEY_REFUSAL_LINES\.unlock/.test(gateSrc), 'the module never reads the unlock lines');
 });
 
-test('JK6 THE SCREEN asks before the prompt (twice: at mount and at the top of addToGate) and at the write, BEFORE the contact lookup and before the only Gate write, and returns on a stop', () => {
+test('JK6 THE SCREEN asks before the prompt (at mount, at the top of drawSheet, and before a typed passphrase is used) and at the write (Accept, and the blocked giver\'s Continue), BEFORE the contact lookup and before any commit or reply, and returns on a stop', () => {
   assert.equal(jc.split("from './joiner-key-gate'").length - 1, 1);
-  assert.equal(jc.split('keyGateBeforePrompt(').length - 1, 2, 'mount + top of addToGate');
-  assert.equal(jc.split('keyGateAtWrite(').length - 1, 1);
-  assert.equal(jc.split('enqueueGateArrival(').length - 1, 1, 'one joiner-side Gate writer');
+  assert.equal(jc.split('keyGateBeforePrompt(').length - 1, 3, 'mount + top of drawSheet + the passphrase submit');
+  const submit = jc.slice(jc.indexOf('const submitUnlock = useCallback'), jc.indexOf('const keepShard = useCallback'));
+  assert.ok(/const early = await keyGateBeforePrompt\(ownerFp, \{ readKeyRecordForm \}\);\s*if \(early\) \{ setUnlockPass\(''\); setJoinStop\(early\); return; \}\s*await initSessionKey\(unlockPass\);/.test(submit), 'the typed passphrase is never used on a device that turned out to hold no key');
+  assert.equal(jc.split('keyGateAtWrite(').length - 1, 2, 'Accept + the blocked giver\'s Continue');
+  assert.ok(!jc.includes('enqueueGateArrival('), 'the joiner writes nothing at the Gate any more: Accept is the Admit');
   const mount = jc.slice(jc.indexOf('const fp = await getActiveFingerprint()'), jc.indexOf('const decrypted = await resolveRelay('));
   assert.ok(mount.includes('keyGateBeforePrompt(fp, { readKeyRecordForm })') && mount.includes('setJoinStop(stop)'), 'read at mount, before the link is even opened');
-  const add = jc.slice(jc.indexOf('const addToGate = useCallback'), jc.indexOf('const submitUnlock = useCallback'));
-  const at = (s: string): number => { const i = add.indexOf(s); assert.ok(i >= 0, `${s} is in addToGate`); return i; };
-  assert.ok(at('keyGateBeforePrompt(ownerFp, { readKeyRecordForm })') < at('setNeedsUnlock(true)'), 'before the passphrase prompt');
-  assert.ok(/const early = await keyGateBeforePrompt[\s\S]*?if \(early\) \{\s*setJoinStop\(early\);\s*return;\s*\}/.test(add), 'a stop at the prompt read returns');
-  assert.ok(at('setAdding(true)') < at('keyGateAtWrite(ownerFp, { loadKey })'), 'in the open session, after the unlock check');
-  assert.ok(at('keyGateAtWrite(ownerFp, { loadKey })') < at('getContactByFingerprint('), 'BEFORE the contact lookup (the known-giver road writes a contact and sends a reply too)');
-  assert.ok(at('keyGateAtWrite(ownerFp, { loadKey })') < at('enqueueGateArrival('), 'before the Gate write');
-  assert.ok(/const atWrite = await keyGateAtWrite[\s\S]*?if \(atWrite\) \{\s*setJoinStop\(atWrite\);\s*return;\s*\}/.test(add), 'a stop at the write returns');
-  assert.ok(at('keyGateAtWrite(ownerFp, { loadKey })') < at('depositJoinerResponse('), 'before any reply');
+  const draw = jc.slice(jc.indexOf('const drawSheet = useCallback'), jc.indexOf('const knownChecks = useCallback'));
+  const d = (s: string): number => { const i = draw.indexOf(s); assert.ok(i >= 0, `${s} is in drawSheet`); return i; };
+  assert.ok(d('keyGateBeforePrompt(ownerFp, { readKeyRecordForm })') < d("setRow('unknown')"), 'before the passphrase prompt (row unknown = the prompt)');
+  assert.ok(/const early = await keyGateBeforePrompt[\s\S]*?if \(early\) \{ setJoinStop\(early\); return; \}/.test(draw), 'a stop at the prompt read returns');
+  for (const [from, to, writes] of [['const acceptPick = useCallback', 'const finishBlocked = useCallback', ['getGateArrival(', 'knownChecks(', 'acceptSheet(', 'depositJoinerResponse(']], ['const finishBlocked = useCallback', 'const notNow = ', ['knownChecks(', 'runKnownGiverTail(']]] as const) {
+    const body = jc.slice(jc.indexOf(from), jc.indexOf(to));
+    const at = (s: string): number => { const i = body.indexOf(s); assert.ok(i >= 0, `${s} is in ${from}`); return i; };
+    assert.ok(at('setAdding(true)') < at('keyGateAtWrite(ownerFp, { loadKey })'), `${from}: in the open session, after the busy flag`);
+    for (const w of writes) assert.ok(at('keyGateAtWrite(ownerFp, { loadKey })') < at(w), `${from}: before ${w}`);
+    assert.ok(/const atWrite = await keyGateAtWrite[\s\S]*?if \(atWrite\) \{ setJoinStop\(atWrite\); return; \}/.test(body), `${from}: a stop at the write returns`);
+  }
 });
 
-test('JK7 THE STOP VIEW is the line, plus ONE button that exists only for a failed read (row 415a): no "Add to my Gate" button, no passphrase box; the button runs the retry and nothing else', () => {
-  const stop = jc.slice(jc.indexOf('{joinStop ? ('), jc.indexOf(') : !needsUnlock ? ('));
+test('JK7 THE STOP VIEW is the line, plus ONE button that exists only for a failed read (row 415a): no sheet button, no passphrase box; the button runs the retry and nothing else', () => {
+  const stop = jc.slice(jc.indexOf('{joinStop ? ('), jc.indexOf(") : row !== 'unknown' ? ("));
   assert.ok(stop.length > 0 && stop.includes('{joinStopLine(joinStop)}'));
-  assert.doesNotMatch(stop, /join-add-to-gate|Your passphrase|<input|Add to my Gate/);
+  assert.doesNotMatch(stop, /join-sheet-|join-add-to-gate|Your passphrase|<input|Add to my Gate/);
   assert.equal(stop.split('<button').length - 1, 1, 'exactly one button in the stop view');
   assert.ok(/\{stopHasRetry\(joinStop\) && ownerFp && \(\s*<button/.test(stop), 'the button is guarded by stopHasRetry');
   assert.ok(stop.includes('data-testid="join-key-retry"') && stop.includes('{JOIN_RETRY_LABEL}'), 'its label is the frozen one');
   assert.ok(/onClick=\{\(\) => void retryKeyRead\(joinStop, ownerFp, \{ readKeyRecordForm \}\)\.then\(setJoinStop\)\}/.test(stop), 'the click runs the retry and sets the stop: nothing else');
-  assert.doesNotMatch(stop, /keyGateAtWrite|addToGate|loadKey|setNeedsUnlock|submitUnlock|unlock/i, 'the retry never touches the write-time gate, the unlock or the Gate');
+  assert.doesNotMatch(stop, /keyGateAtWrite|acceptPick|drawSheet|finishBlocked|loadKey|submitUnlock|unlock/i, 'the retry never touches the write-time gate, the unlock, the sheet or a commit');
   assert.equal(jc.split('{joinStop ? (').length - 1, 1, 'one stop view');
-  assert.ok(jc.includes(') : !needsUnlock ? ('), 'the old button and prompt chain follows it, unchanged');
+  assert.ok(jc.includes(") : row !== 'unknown' ? ("), 'the sheet and the prompt chain follow it');
 });
 
 test('JK8 THE REPLY\'S LOG LINE no longer says "identity locked" (it named a cause nobody knew)', () => {
@@ -145,14 +149,15 @@ test('JK11 THE SCREEN: the deposit returns its outcome; ONLY the new-contact roa
   assert.doesNotMatch(dep, /return;/, 'no bare return left: every path reports');
   assert.equal(jc.split('replyNoteFor(').length - 1, 1, 'ONE handler: the new-contact road');
   assert.equal(jc.split('setReplyNote(').length - 1, 1, 'one call, in that handler (the state declaration is a destructuring, not a call)');
-  assert.equal(jc.split('depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)))').length - 1, 1, 'the new-contact road only, still not awaited (done advances whether or not the deposit lands)');
+  // The new-contact road awaits the outcome now: the done line says whether the answer was sent (joiner-sheet doneLinesNew), so it needs it. The deposit never throws.
+  assert.match(jc, /if \(row === 'new'\) \{\s*const outcome = await answerWithin\(depositJoinerResponse\(ownerFp, peer, code, carried\)\);[\s\S]{0,300}?setReplyNote\(replyNoteFor\(outcome\)\);/, 'the new-contact road only, with the set its commit stored');
   const doneAt = jc.indexOf("{phase === 'done' && (");
   assert.ok(doneAt > 0, 'the done block is there');
   const done = jc.slice(doneAt, jc.indexOf('{error && <ErrorLine', doneAt));
   assert.ok(done.length > 0, 'the end marker comes AFTER the start (an earlier ErrorLine once made this slice empty)');
   assert.equal(done.split('data-testid="join-reply-note"').length - 1, 1, 'shown once on the done screen');
   assert.ok(done.indexOf('join-reply-note') < done.indexOf('Open SVRNTY'), 'before the link');
-  const stop = jc.slice(jc.indexOf('{joinStop ? ('), jc.indexOf(') : !needsUnlock ? ('));
+  const stop = jc.slice(jc.indexOf('{joinStop ? ('), jc.indexOf(") : row !== 'unknown' ? ("));
   assert.doesNotMatch(stop, /replyNote/, 'the stop view shows the stop line alone');
   assert.doesNotMatch(jc, /removeGateArrival|deleteGateArrival/, 'no auto-removal of the Gate entry on this race');
 });
@@ -170,14 +175,15 @@ test('JK12 THE KEY AT THE DEPOSIT: ONLY a null/undefined from loadKey is "no-key
   assert.equal(replyNoteFor('no-key'), JOIN_ADDED_NOT_SENT, 'only the null path reaches the sentence');
 });
 
-test('JK13 A KNOWN GIVER GETS NO "ADDED TO YOUR GATE": nothing was added on that road, so the note is never wired to it and the sentence is not in the screen source at all', () => {
-  const from = jc.indexOf('runKnownGiverTail(');
+test('JK13 A KNOWN GIVER GETS NO "ADDED TO YOUR GATE": the note is never wired to that road (nor to the blocked giver\'s), and the sentence is not in the screen source at all', () => {
+  const from = jc.indexOf('const sending: { outcome?: Promise<DepositOutcome> } = {};');
   assert.ok(from > 0, 'the known-giver road is there');
-  const road = jc.slice(from, jc.indexOf('} else {', from));
-  assert.doesNotMatch(road, /replyNote|ReplyNote|JOIN_ADDED_NOT_SENT|Added to your Gate/, 'no note on the known-giver road');
+  const road = jc.slice(from, jc.indexOf('const notNow = ', from));
+  assert.ok(road.includes('runKnownGiverTail('), 'the slice holds both tails');
+  assert.doesNotMatch(road, /replyNote|ReplyNote|JOIN_ADDED_NOT_SENT|Added to your Gate/, 'no note on the known-giver roads');
   assert.ok(!jc.includes('Added to your Gate'), 'the sentence is never written into the screen: it only comes through replyNoteFor');
   assert.ok(!/JOIN_ADDED_NOT_SENT/.test(jc), 'the screen does not read the constant directly either');
-  assert.ok(/enqueueGateArrival\(/.test(jc.slice(jc.indexOf('} else {', from))), 'the Gate write is on the other road: the only place the note can be true');
+  assert.ok(jc.indexOf('setReplyNote(replyNoteFor(outcome))') < from, 'the note is on the new-contact road, before the known road');
 });
 
 test('JK14 THE BUTTON EXISTS ONLY FOR A FAILED READ (row 415a, 9 B d8b8392e2c54 "Try again"): true for read-failed alone; no-key and both refusals have none, because a retry cannot help them', () => {
@@ -215,13 +221,15 @@ test('JK16 THE WRITE-TIME GATE IS NOT REMEMBERED: a failed read AT THE WRITE, th
   assert.equal(calls.writes, 1);
 });
 
-test('JK17 THE SCREEN does not remember that a gate passed: the write-time gate is the first, UNCONDITIONAL statement of the Add\'s try; no state, ref or flag set by the retry can skip it', () => {
-  const add = jc.slice(jc.indexOf('const addToGate = useCallback'), jc.indexOf('const submitUnlock = useCallback'));
-  const tryAt = add.indexOf('try {'); const gateAt = add.indexOf('const atWrite = await keyGateAtWrite(ownerFp, { loadKey });');
-  assert.ok(tryAt > 0 && gateAt > tryAt, 'the gate call is inside the try');
-  assert.doesNotMatch(add.slice(tryAt, gateAt), /\bif\b|\?|&&|\|\||\bwhile\b|\bfor\b/, 'nothing conditional sits between the try and the write-time gate');
-  assert.equal(add.split('keyGateAtWrite(').length - 1, 1, 'one write-time gate');
+test('JK17 THE SCREEN does not remember that a gate passed: the write-time gate is the first, UNCONDITIONAL statement of each writer\'s try; no state, ref or flag set by the retry can skip it', () => {
+  for (const [from, to] of [['const acceptPick = useCallback', 'const finishBlocked = useCallback'], ['const finishBlocked = useCallback', 'const notNow = ']]) {
+    const add = jc.slice(jc.indexOf(from), jc.indexOf(to));
+    const tryAt = add.indexOf('try {'); const gateAt = add.indexOf('const atWrite = await keyGateAtWrite(ownerFp, { loadKey });');
+    assert.ok(tryAt > 0 && gateAt > tryAt, `${from}: the gate call is inside the try`);
+    assert.doesNotMatch(add.slice(tryAt, gateAt), /\bif\b|\?|&&|\|\||\bwhile\b|\bfor\b/, `${from}: nothing conditional sits between the try and the write-time gate`);
+    assert.equal(add.split('keyGateAtWrite(').length - 1, 1, `${from}: one write-time gate`);
+  }
   assert.doesNotMatch(jc, /gatePassed|keyChecked|gateOk|readOk|skipGate|retried|\b(gate|key|retry)[A-Za-z]*Ref\b/, 'no state or ref named for a remembered pass (startedRef, the mount guard, is unrelated)');
   const retry = jc.slice(jc.indexOf('data-testid="join-key-retry"') - 200, jc.indexOf('data-testid="join-key-retry"') + 260);
-  assert.doesNotMatch(retry, /setNeedsUnlock|setAdding|setError|keyGateAtWrite/, 'the click sets the stop and nothing else');
+  assert.doesNotMatch(retry, /setRow|setAdding|setError|keyGateAtWrite/, 'the click sets the stop and nothing else');
 });

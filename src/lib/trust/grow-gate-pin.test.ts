@@ -59,18 +59,21 @@ test('B1 buildAdmitRecord puts a canonical pin on the contact, and none when the
   assert.equal('next_authority_commitment' in buildAdmitRecord(arrival({ nextAuthorityCommitment: 'ZZ' })), false);
 });
 
-test('J1 [static] on the join link the gate branch checks the pin conflict BEFORE it enqueues, returns on a conflict, and passes the merged pin', () => {
+test('J1 [static] on the join link the new-person road checks the pin conflict BEFORE the commit, returns on a conflict, and the arrival carries the merged pin', () => {
   const s = readFileSync('src/components/JoinerCeremony.tsx', 'utf8');
   const merge = s.indexOf('mergeArrivalPin(');
-  const enqueue = s.indexOf('await enqueueGateArrival(ownerFp, {');
-  assert.ok(merge > 0 && enqueue > 0);
-  assert.ok(merge < enqueue, 'the merge (and its conflict check) comes first');
-  const between = s.slice(merge, enqueue);
+  const commit = s.indexOf('await acceptSheet(pick, row, drawn, {');
+  assert.ok(merge > 0 && commit > 0);
+  assert.ok(merge < commit, 'the merge (and its conflict check) comes first');
+  const between = s.slice(merge, commit);
   assert.match(between, /pinMerge\.conflict/);
   assert.match(between, /gateAuthorityPinConflictMessage\(\)/, 'the Gate conflict carries no name (every Gate name came from a card)');
-  assert.doesNotMatch(between, /peer\.name\)/, 'the card name never reaches the warning');
-  assert.match(between, /return;/, 'a conflict returns before the enqueue');
-  assert.match(s.slice(enqueue, enqueue + 900), /nextAuthorityCommitment: pinMerge\.pin/, 'the arrival carries the MERGED pin (a held pin is never dropped)');
+  const branch = between.slice(between.indexOf('if (pinMerge.conflict)'), between.indexOf('return;') + 'return;'.length);
+  assert.ok(branch.length > 0);
+  assert.doesNotMatch(branch, /peer\.name/, 'the card name never reaches the warning');
+  assert.match(between, /return;/, 'a conflict returns before the commit');
+  assert.match(between, /pin = pinMerge\.pin \?\? null;[\s\S]*const arrival = sheetArrival\(peer, clampArrivalName\(peer\.name\), code, pin, new Date\(\)\);/, 'the arrival is built from the MERGED pin (a held pin is never dropped)');
+  assert.match(readFileSync('src/components/joiner-sheet-commit.ts', 'utf8'), /\.\.\.\(pin \? \{ nextAuthorityCommitment: pin \} : \{\}\)/, 'and the arrival carries it');
 });
 
 test('S1 [static] the storage layer takes no signing code for the pin: client-store does not import identity-card-sign, and the pin module has no imports', () => {

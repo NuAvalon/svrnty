@@ -19,7 +19,7 @@
 
 import type { OwnerCardBag, OwnerLens } from '../../components/identity/owner-card';
 import { lensForSend, methodsForSend, type LensSendMethod } from './lens-send';
-import { lensSentKeys, recordLensKeys, setRecipientLens, type LensGrantBook } from './lens-grants';
+import { lensSentKeys, parseLensGrantBook, recordLensKeys, serializeLensGrantBook, setRecipientLens, type LensGrantBook } from './lens-grants';
 
 export interface LensReassignPlan {
   fingerprint: string;
@@ -84,4 +84,25 @@ export function commitReassignPlan(book: LensGrantBook, plan: LensReassignPlan):
 /** Resolve the OwnerLens a plan names (display helper for the view). */
 export function lensById(bag: OwnerCardBag, id: string | null): OwnerLens | null {
   return id === null ? null : bag.lenses.find((l) => l.id === id) ?? null;
+}
+
+/** The owner confirmed one set of widenings, but the book now says a different set would widen (a lens write landed in between). Nothing was written; the screen
+ *  plans again and asks again. */
+export class LensConfirmStale extends Error {
+  readonly code = 'lens-confirm-stale' as const;
+  constructor() { super('the lens change the owner confirmed is not the change the book would make now; nothing was written'); this.name = 'LensConfirmStale'; }
+}
+
+/**
+ * The stored book (serialized, null = absent) after ONE recipient's CONFIRMED plan, for a commit that writes it together with other rows. The plan is
+ * made again against the book as stored: if the widening set differs from the one the owner was shown and confirmed, LensConfirmStale (R3: a widening is
+ * never given that wasn't confirmed). An unreadable book THROWS (R2a: never written over). Pure.
+ */
+export function lensBookAfterConfirm(raw: string | null, bag: OwnerCardBag, confirmed: LensReassignPlan): string {
+  const book = parseLensGrantBook(raw);
+  if (book.unreadable === true) throw new Error('the lens grant book is unreadable; refusing to write over it');
+  const now = planLensReassign(bag, book, confirmed.fingerprint, confirmed.toLensId);
+  const ids = (p: LensReassignPlan) => p.added.map((m) => m.id).sort().join('\n');
+  if (ids(now) !== ids(confirmed)) throw new LensConfirmStale();
+  return serializeLensGrantBook(commitReassignPlan(book, now));
 }

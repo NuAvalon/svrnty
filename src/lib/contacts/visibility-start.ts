@@ -109,6 +109,14 @@ export async function visibilityStart(
   throw new Error('visibility-start: unknown saved value');
 }
 
+/**
+ * The joiner's sheet: the same start, except that a saved switch entry is never read. Nothing writes those entries any more, so one is only ever left over from an
+ * older build; the sheet starts from the contact or the owner's default, and its commit deletes the entry without applying it (see AdmitAnswer in pending-visibility.ts).
+ */
+export function joinerVisibilityStart(ownerFp: string, person: { fingerprint?: string }, deps: VisibilityStartDeps = realDeps): Promise<VisibilityStart> {
+  return visibilityStart(ownerFp, person, { ...deps, saved: async () => 'none' });
+}
+
 /** What the joiner's switch shows. Not known = nothing has been read yet, or the read failed: off and unchangeable. */
 export interface ShownVisibility {
   known: boolean;

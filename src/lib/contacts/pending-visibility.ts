@@ -25,7 +25,7 @@ import {
   type GateArrival,
   type PendingVisibilityRecordRead,
 } from '@/lib/identity/client-store';
-import { casRetry } from '@/lib/identity/contact-cas';
+import { casRetry, sameStoredRow, type StoredRow } from '@/lib/identity/contact-cas';
 import { fingerprintMatchesKey } from '@/lib/identity/fingerprint';
 import { buildAdmitRecord } from '@/lib/trust/grow-gate';
 import { emitContactChange } from './contact-events';
@@ -169,6 +169,11 @@ async function forgetChoice(owner: string, fp: string): Promise<ContactWriteExtr
   return { expects, ops: changed ? [await pendingVisibilityPutOp(owner, kept, rec.lostAt)] : [] };
 }
 
+/** The saved-choices record as stored now, for the joiner's sheet to carry as AdmitAnswer.discardSaved. Never writes; rejects when locked. */
+export async function savedChoicesRow(owner: string): Promise<StoredRow> {
+  return (await readPendingVisibilityRecord(owner)).row;
+}
+
 /** Where the switch starts for somebody who isn't a contact yet. Never writes. */
 export async function pendingVisibilityFor(arrival: unknown): Promise<PendingVisibility> {
   const { owner, fp } = await whoAndWhose(arrival);
@@ -189,6 +194,16 @@ export interface AdmitAnswer {
   kind?: HeldKind;
   /** The screen said a "private" was saved for this contact (who has no answer on it). Compared again inside the commit that removes the saved row: a different saved choice = choice-changed. */
   savedNo?: true;
+  /**
+   * The joiner's sheet only. A saved switch entry for this person is a leftover from an older build (nothing writes them now): the commit deletes it as always, but never
+   * compares it with the screen and never applies it. The screen passes `expected` from the contact or the default (joinerVisibilityStart), never from the entry.
+   * `savedRow` = the saved-choices record exactly as the sheet read it at the tap (savedChoicesRow): if it is not the same write by the commit (another tab, perhaps an older
+   * build, wrote meanwhile), nothing is written and the screen reads again. So an entry is only ever dropped as it was when the owner tapped.
+   * The bound: a leftover "off" was an owner's "keep private" from that older build, and dropping it can make the person MORE visible than once chosen when the default
+   * is "on". That is acceptable only because no real address book predates this screen and the sheet shows the default before Accept. If books from before it ever
+   * exist, this must apply the stricter of the entry and the default instead.
+   */
+  discardSaved?: { savedRow: StoredRow };
 }
 
 /** Still the same contact the screen was about: hidden, and of the same kind. */
@@ -218,9 +233,29 @@ async function keepAsTheyAre(owner: string, existing: ContactRecord, visible: bo
   if (!r.applied) await casRetry('pending-visibility', () => commitExtra(extra)); // no change needed: the other rows still go
 }
 
-/** The Admit sheet: ONE call instead of Admit followed by the switch. A failed or refused write leaves everything as it was. */
-export async function admitWithVisibility(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer): Promise<void> {
+/** `extra`, then `more` (when given): one set of rows, judged and committed together. */
+function plus(extra: () => Promise<ContactWriteExtra>, more?: () => Promise<ContactWriteExtra>): () => Promise<ContactWriteExtra> {
+  if (!more) return extra;
+  return async () => {
+    const a = await extra();
+    const b = await more();
+    return { expects: [...a.expects, ...b.expects], ops: [...a.ops, ...b.ops] };
+  };
+}
+
+/**
+ * The Admit sheet: ONE call instead of Admit followed by the switch. A failed or refused write leaves everything as it was.
+ * `more` (the joiner's set): rows committed in the SAME transaction as whatever this call commits, on every road (a new contact, a contact who is
+ * already here, or no change to the contact at all). It runs once per attempt; if no attempt commits, none of its rows is written.
+ */
+export async function admitWithVisibility(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: () => Promise<ContactWriteExtra>): Promise<void> {
   const shownDefault = answer.defaultState;
+  // Discarding the saved entry and carrying a saved No from it contradict each other: refused before anything is read.
+  if (answer.discardSaved && answer.savedNo) throw new Error('pending-visibility: discardSaved cannot carry a saved No');
+  // Only with discardSaved: the saved-choices record each attempt reads must be the very write the sheet read at the tap.
+  const sameAsTapped = (pending: { row: StoredRow }): void => {
+    if (answer.discardSaved && !sameStoredRow(pending.row, answer.discardSaved.savedRow)) throw new VisibilityChoiceChanged();
+  };
   // Nobody answered: for a new person the screen must say which default it showed (and that nothing was stored). For somebody who already is a contact (expected is not 'none') nothing is
   // written on them, so there is no default to say.
   if (!answer.answered && expected === 'none' && shownDefault === undefined) throw new Error('pending-visibility: an admit nobody answered must say which default the screen showed (defaultState) and that nothing was stored');
@@ -235,15 +270,17 @@ export async function admitWithVisibility(arrival: GateArrival, visible: boolean
     // An answered admit carries the owner's answer; one nobody answered carries none, and the add stamps the default it reads inside the same commit.
     const metadata = answer.answered ? applyVisibility(base.metadata, visible) : base.metadata;
     const res = await addContactWithin(owner, { ...base, metadata }, (rec) =>
-      admitCleanupRows(owner, rec.fingerprint, Date.now(), (pending) => {
-        const stored = choiceIn(pending, fp, Date.now());
+      plus(() => admitCleanupRows(owner, rec.fingerprint, Date.now(), (pending) => {
+        // discardSaved: the entry goes in this commit unread, so the comparison is made against what the screen carried (the record itself must be as read at the tap).
+        sameAsTapped(pending);
+        const stored = answer.discardSaved ? expected : choiceIn(pending, fp, Date.now());
         if (answer.answered) assertStillExpected(visible, stored, expected);
         else assertUnansweredStillSame(stored, expected, rec, shownDefault as VisibilityDefaultLabel);
-      }));
+      }), more)());
     if (res.created) return emitContactChange({ ids: [res.record.id], reason: 'ui-edit' });
     existing = res.record; // somebody else's add of the same person won: the rule for a contact applies to that row
   }
-  if (answer.answered) await setExisting(owner, existing, visible, () => admitCleanupRows(owner, fp), answer.kind);
+  if (answer.answered) await setExisting(owner, existing, visible, plus(() => admitCleanupRows(owner, fp, Date.now(), sameAsTapped), more), answer.kind);
   else {
     // Nobody tapped, and the same commit removes the saved choice for this person. For a contact the screen shows what is stored on the contact, so the saved choice rides along as `savedNo`.
     // A saved "private" is the owner's answer: it goes onto a contact who has none, in the same commit that removes it. A saved "on" never does (nobody is shown without a tap), and a
@@ -253,7 +290,7 @@ export async function admitWithVisibility(arrival: GateArrival, visible: boolean
     // Compared unless the screen was filled from a contact who HAS a private answer (kept whatever an old row says, and a row left behind must not stop the Admit). Somebody who was new on the
     // screen (no kind) is compared too: a No saved and the person added from a file since then is a No that would otherwise be deleted unseen.
     const noAnswer = answer.kind !== 'private';
-    const sameSaved = () => admitCleanupRows(owner, fp, Date.now(), (pending) => { if (noAnswer && (choiceIn(pending, fp, Date.now()) === 'off') !== carried) throw new VisibilityChoiceChanged(); });
+    const sameSaved = plus(() => admitCleanupRows(owner, fp, Date.now(), (pending) => { sameAsTapped(pending); if (!answer.discardSaved && noAnswer && (choiceIn(pending, fp, Date.now()) === 'off') !== carried) throw new VisibilityChoiceChanged(); }), more);
     if (carried) await setExisting(owner, existing, false, sameSaved, answer.kind);
     else await keepAsTheyAre(owner, existing, visible, sameSaved, answer.kind);
   }

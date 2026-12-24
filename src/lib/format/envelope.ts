@@ -144,6 +144,9 @@ export interface JoinerResponseEnvelope {
   joiner_pass_seq?: number;           // its issue sequence, integer 0..2^32-1 (the giver never lowers a held pass)
   joiner_mailbox_id?: string;         // the joiner's v2 mailbox id, 'mbx2_' + 64 lower-case hex (where the giver writes, gated by this pass)
   pair_key?: string;                  // K, 32 random bytes as 64 lower-case hex (Step 2 derives the trust-line MAC key from it)
+  // Padding, '0' characters only, so the envelope has ONE length whether or not the five fields above are in it (plan v8 M1j). Signed with
+  // the rest, so nobody can strip it; an old receiver ignores it. It hides WHETHER a pass is inside, not who runs the new version (old answers stay shorter).
+  pad?: string;
 }
 
 /**

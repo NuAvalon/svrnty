@@ -168,6 +168,8 @@ const harness = {
   lock: () => store.lockSession(),
   isUnlocked: () => store.isSessionUnlocked(),
   atTheGate: async (ownerFp: string, fingerprint: string) => (await store.getGateArrival(ownerFp, fingerprint)) !== null,
+  /** Is this person a contact of this owner (the joiner's Accept makes one; nothing waits at the joiner's Gate)? */
+  isContact: async (ownerFp: string, fingerprint: string) => (await store.getContactByFingerprint(ownerFp, fingerprint)) !== null,
   saved: (p: OwnerKeys) => pendingVisibilityFor(cardOf(p)),
   save,
   /** The code a save is refused with in this tab, or null when it is stored. */
