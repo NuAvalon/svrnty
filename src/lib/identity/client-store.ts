@@ -397,6 +397,10 @@ export async function initSessionKey(passphrase: string): Promise<void> {
  * these owners. An owner with no encrypted rows can't be verified and stays as it was; a key lost under a typo can't be recovered.
  */
 let _unlockVerifiedOwners: Set<string> = new Set();
+/** Did this session's unlock verify the owner (their encrypted records open under the key)? Read-only; the update carrier starts only for these (#1340 A3). */
+export function isOwnerVerifiedBySession(owner: string): boolean {
+  return _sessionKey !== null && _unlockVerifiedOwners.has(owner);
+}
 
 const OWNER_KEY_STORES = ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox'];
 const MAX_CONTACT_SAMPLES = 3;
