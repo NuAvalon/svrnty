@@ -1,0 +1,87 @@
+// src/lib/identity/is-linked.test.ts
+// Gate for isLinked, the one authoritative LINKED reading: not latched, their outbound row held, a live pass issued to them; every doubt is false.
+// The real-store cases run the real client-store against fake-indexeddb (a test double: real-browser behaviour is not covered here).
+// Run: npx tsx --test src/lib/identity/is-linked.test.ts
+import 'fake-indexeddb/auto';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { blockLatchPortsFor, initSessionKey, isLinked, issueGatePass, lockSession, setOutboundGatePass, type LinkedPorts } from '@/lib/identity/client-store';
+
+const PASS = 'is-linked-test-passphrase';
+let n = 0;
+const owner = (): string => `${(++n % 256).toString(16).padStart(2, '0')}ab`.repeat(16);
+const P = 'c1'.repeat(32);
+const OTHER = 'e3'.repeat(32);
+const NOT_LATCHED = async () => false;
+
+/** Fake facts: each one true, false, or a throw ('x'). */
+function ports(f: { latched: boolean | 'x'; outbound: boolean | 'x'; issued: string[] | 'x' }): LinkedPorts {
+  const val = <T,>(v: T | 'x'): Promise<T> => (v === 'x' ? Promise.reject(new Error('unreadable')) : Promise.resolve(v));
+  return { latched: () => val(f.latched), hasOutbound: () => val(f.outbound), issuedPeers: () => val(f.issued) };
+}
+
+test('L1 TABLE: linked only when not latched AND outbound held AND a pass issued to them; each fact missing or unreadable alone is not linked', async () => {
+  const o = owner();
+  const cases: Array<[Parameters<typeof ports>[0], boolean]> = [
+    [{ latched: false, outbound: true, issued: [P] }, true],
+    [{ latched: true, outbound: true, issued: [P] }, false],
+    [{ latched: 'x', outbound: true, issued: [P] }, false],
+    [{ latched: false, outbound: false, issued: [P] }, false],
+    [{ latched: false, outbound: 'x', issued: [P] }, false],
+    [{ latched: false, outbound: true, issued: [] }, false],
+    [{ latched: false, outbound: true, issued: 'x' }, false],
+  ];
+  for (const [f, want] of cases) assert.equal(await isLinked(o, P, ports(f)), want, JSON.stringify(f));
+});
+
+test('L2 SAME PERSON: a pass issued to a different fingerprint does not link this one; a non-canonical id is never linked', async () => {
+  const o = owner();
+  assert.equal(await isLinked(o, P, ports({ latched: false, outbound: true, issued: [OTHER] })), false);
+  assert.equal(await isLinked(o, P.toUpperCase(), ports({ latched: false, outbound: true, issued: [P.toUpperCase()] })), false);
+  assert.equal(await isLinked(o, 'Alice', ports({ latched: false, outbound: true, issued: ['Alice'] })), false);
+});
+
+test('L3 LATCHED IS READ FIRST: a latched person is not linked, and their lists are not even read', async () => {
+  const o = owner();
+  let read = 0;
+  const p: LinkedPorts = { latched: async () => true, hasOutbound: async () => (read++, true), issuedPeers: async () => (read++, [P]) };
+  assert.equal(await isLinked(o, P, p), false);
+  assert.equal(read, 0);
+});
+
+test('L4 REAL STORE, real wiring: issued + outbound reads linked; issued alone, outbound alone or someone else\'s row does not; locked reads not linked', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  assert.equal(await isLinked(o, P), false, 'nothing held');
+  await issueGatePass(o, P);
+  assert.equal(await isLinked(o, P), false, 'issued alone');
+  await setOutboundGatePass(o, { peer: OTHER, passId: 'aa'.repeat(16), pass: 'bb'.repeat(32), peerMailboxId: `mbx2_${'cc'.repeat(32)}`, seq: 1 }, NOT_LATCHED);
+  assert.equal(await isLinked(o, P), false, "someone else's outbound row");
+  await setOutboundGatePass(o, { peer: P, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${'ef'.repeat(32)}`, seq: 1 }, NOT_LATCHED);
+  assert.equal(await isLinked(o, P), true, 'both lists name them, no latch');
+  assert.equal(await isLinked(o, OTHER), false, 'outbound alone');
+  lockSession();
+  assert.equal(await isLinked(o, P), false, 'locked');
+});
+
+test('L5 REAL STORE, real latch: a linked person who is then latched (blocked or removed) is not linked, though both lists still name them', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await issueGatePass(o, P);
+  await setOutboundGatePass(o, { peer: P, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${'ef'.repeat(32)}`, seq: 1 }, NOT_LATCHED);
+  assert.equal(await isLinked(o, P), true);
+  const { pairIdFor, latch } = blockLatchPortsFor(o);
+  await latch.setLatched(await pairIdFor(P), 'local');
+  assert.equal(await isLinked(o, P), false, 'latched + listed both ways = not linked');
+});
+
+test('L6 REAL STORE, their side: a person who removed ME (a remote latch row on this device) is not linked either', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await issueGatePass(o, P);
+  await setOutboundGatePass(o, { peer: P, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${'ef'.repeat(32)}`, seq: 1 }, NOT_LATCHED);
+  assert.equal(await isLinked(o, P), true);
+  const { pairIdFor, latch } = blockLatchPortsFor(o);
+  await latch.setLatched(await pairIdFor(P), 'remote');
+  assert.equal(await isLinked(o, P), false, 'a bond the other side ended is not a channel');
+});

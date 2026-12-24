@@ -35,6 +35,8 @@ export const VISIBILITY_SWITCH_COPY = Object.freeze({
   HAND_ADD_ALREADY: "This person is already in your contacts, so nothing was added or changed. To change whether they're shown as someone you know, open them in Contacts.",
   /** The same, when the row found has a card WITHOUT the switch: no pointer to a control that isn't there. */
   HAND_ADD_ALREADY_SHORT: 'This person is already in your contacts, so nothing was added or changed.',
+  /** In place of OFF_STATE on the card of a person added by hand or from a card whose phone isn't linked yet: the switch is held shut, and this says why. */
+  HAND_LOCKED: '{name} stays private until your phones are linked. After that, you choose who sees them.',
 });
 
 /** Stands in for a name that would show nothing. A subject in most of the sentences above, so not "them". Never in quotes: it is our word, not theirs. */

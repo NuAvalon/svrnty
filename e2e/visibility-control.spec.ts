@@ -15,7 +15,7 @@ const NOT_SAVED = "Couldn't save. Try again.";
 
 const FAKE = join(process.cwd(), 'e2e/helpers/visibility-fake-book.ts');
 const REAL = { 'client-store': 'src/lib/identity/client-store.ts', 'reconcile-allowed-hook': 'src/lib/sync/reconcile-allowed-hook.ts' } as const;
-const TAKEN_OVER = { 'client-store': 'getContactByFingerprint, updateContactIf', 'reconcile-allowed-hook': 'reconcileAllowedOnConsentChange' } as const;
+const TAKEN_OVER = { 'client-store': 'getContactByFingerprint, updateContactIf, isLinked', 'reconcile-allowed-hook': 'reconcileAllowedOnConsentChange' } as const;
 
 // Each module keeps all its real exports; only the named calls are taken over.
 const fakeBook: Plugin = {
@@ -191,4 +191,38 @@ test('V11 a contact whose id the save would refuse gets no switch', async ({ pag
   await expect(theSwitch(page)).toHaveCount(1);              // the control: the page does draw one
   await show(page, ADA.toUpperCase(), 'Ada');
   await expect(theSwitch(page)).toHaveCount(0);
+});
+
+const HAND_LOCKED_ADA = '"Ada" stays private until your phones are linked. After that, you choose who sees them.';
+const linkAda = (page: Page) => page.evaluate((f) => { (window as unknown as W).__vis.book.linked.push(f); }, ADA);
+
+test('H1 added by hand, phones not linked: the switch is off and held shut, and the screen says why (never "Private:")', async ({ page }) => {
+  await put(page, ADA, 'Ada', { know_origin: 'hand', know_choice: 'pending' });
+  await show(page, ADA, 'Ada');
+  await expect(theSwitch(page)).toHaveAttribute('aria-checked', 'false');
+  await expect(theSwitch(page)).toBeDisabled();
+  await expect(page.getByTestId('visibility-hand-locked')).toHaveText(HAND_LOCKED_ADA);
+  await expect(page.getByText(PRIVATE_ADA)).toHaveCount(0);
+  expect((await state(page, ADA)).writes).toBe(0);
+});
+
+test('H2 added by hand and linked: the switch opens, still off (linking shows nobody), and a tap shows them', async ({ page }) => {
+  await put(page, ADA, 'Ada', { know_origin: 'hand', know_choice: 'pending' });
+  await linkAda(page);
+  await show(page, ADA, 'Ada');
+  await expect(theSwitch(page)).toBeEnabled();
+  await expect(theSwitch(page)).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByTestId('visibility-hand-locked')).toHaveCount(0);
+  await theSwitch(page).click();
+  await expect(theSwitch(page)).toHaveAttribute('aria-checked', 'true');
+});
+
+test('H3 added by hand and already shown, phones not linked: it stays on and can still be turned off', async ({ page }) => {
+  await put(page, ADA, 'Ada', { know_origin: 'hand', know_choice: 'shown', per_contact_private: false });
+  await show(page, ADA, 'Ada');
+  await expect(theSwitch(page)).toHaveAttribute('aria-checked', 'true');
+  await expect(theSwitch(page)).toBeEnabled();
+  await theSwitch(page).click();
+  await expect(theSwitch(page)).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByTestId('visibility-hand-locked')).toHaveText(HAND_LOCKED_ADA);
 });

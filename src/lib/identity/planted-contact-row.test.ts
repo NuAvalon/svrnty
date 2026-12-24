@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
-import { readKnowChoice } from '@/lib/contacts/contact-visibility';
+import { applyVisibility, readKnowChoice, readVisibility, withKnowOrigin } from '@/lib/contacts/contact-visibility';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 
 const PASS = 'planted-row-passphrase';
@@ -201,4 +201,15 @@ test('every look-up by id says whose book it means, and never takes the owner fr
     'src/lib/sync/receipt-allowed.ts: ownerFingerprint, senderFingerprint', // its own port of this name: a look-up by fingerprint, the owner comes first
     'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', 'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', // the owner who taps Trust
   ].sort());
+});
+
+test("an old book's hand-added contact that was shown is sealed private until the phones are linked; another road's stays shown", { timeout: 120_000 }, async () => {
+  const [alice, , bob] = await keys; await fresh(); store.lockSession();
+  await rawPut('contacts', { ...planted('h1', 'Hand', alice), metadata: applyVisibility(withKnowOrigin({}, 'hand'), true) });
+  await rawPut('contacts', { ...planted('o1', 'Owner', bob), metadata: applyVisibility(withKnowOrigin({}, 'owner'), true) });
+  await relock();
+  const all = await store.getAllContacts(O);
+  assert.equal(readVisibility(all.find((c) => c.name === 'Hand')!.metadata), 'hidden');
+  assert.equal(readVisibility(all.find((c) => c.name === 'Owner')!.metadata), 'visible', 'control: not hand-added, unchanged');
+  assert.ok((await raw()).every((r) => r.enc_version), 'both sealed');
 });

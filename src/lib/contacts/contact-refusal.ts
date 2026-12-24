@@ -23,6 +23,8 @@ export const CONTACT_REFUSAL_MESSAGES = Object.freeze({
   notMutual: "Trust opens once you've both added each other.",
   /** R6: a change of fingerprint on a contact that already has one. */
   identityImmutable: "Nothing was saved: a contact's fingerprint can't be changed. If they have a new key, add them as a new contact.",
+  /** R8: showing a person added by hand or from a card before the two phones are linked. */
+  handNotLinked: 'This contact stays private until your phones are linked. After that, you choose who sees them.',
 });
 
 const codeOf = (e: unknown): unknown => (typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined);
@@ -35,12 +37,14 @@ export function contactRefusalMessage(err: unknown, ctx: ContactRefusalContext =
   if (code === 'contact-refused') {
     if (reason === 'binding') return ctx === 'import' ? CONTACT_REFUSAL_MESSAGES.importBinding : ctx === 'add' ? CONTACT_REFUSAL_MESSAGES.addBinding : CONTACT_REFUSAL_MESSAGES.updateBinding;
     if (reason === 'verify-before-trust') return CONTACT_REFUSAL_MESSAGES.verifyBeforeTrust;
+    if (reason === 'hand-not-linked') return CONTACT_REFUSAL_MESSAGES.handNotLinked;
     return null;
   }
   if (code === 'contact-update-refused') {
     if (reason === 'binding') return CONTACT_REFUSAL_MESSAGES.updateBinding;
     if (reason === 'verify-before-trust') return CONTACT_REFUSAL_MESSAGES.verifyBeforeTrust;
     if (reason === 'identity-immutable') return CONTACT_REFUSAL_MESSAGES.identityImmutable;
+    if (reason === 'hand-not-linked') return CONTACT_REFUSAL_MESSAGES.handNotLinked;
     return null;
   }
   if (code === 'trust-refused' && reason === 'blocked') return CONTACT_REFUSAL_MESSAGES.blocked;
