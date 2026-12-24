@@ -564,7 +564,7 @@ test('Q9 the cutoff and window are measured from seen(cp), never the author stam
   assert.ok(status);
   assert.strictEqual(status?.seenAt, 190);
   assert.strictEqual(status?.cutoffT, 190 - 2 * L, 'cutoff = seen - 2L however far back the stamp sits');
-  assert.strictEqual(status?.windowEndsAt, 190 + L);
+  assert.strictEqual(status?.windowEndsAt, 190 + 2 * L, 'v9: the proof window is W plus the L settlement bound');
   assert.strictEqual(status?.status, 'settled');
 });
 
@@ -609,7 +609,7 @@ test('Q9 monotonic inclusion: a checkpoint dropping earlier included changes is 
   const cp2 = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 120, checkpointData: { includedChangeIds: [] } });
   world.changes.push(cp1, cp2);
   world.notes.push(note(cp1, A, SA, 115), note(cp2, A, SA, 125));
-  const st = evaluate(world, { nowT: 115 + L + 1 }); // cp1 final, cp2 still in window
+  const st = evaluate(world, { nowT: 115 + 2 * L + 1 }); // cp1 final (window ends seen + W + L), cp2 still in window
   assert.strictEqual(st.checkpoints.get(cp1.id)?.status, 'final');
   assert.strictEqual(st.checkpoints.has(cp2.id), false, 'dropping finalized inclusions is not monotonic');
 });
@@ -634,7 +634,7 @@ test('Q9 an omission proof inside the challenge window auto-amends the checkpoin
   const cpStatus = duringWindow.checkpoints.get(cp.id);
   assert.strictEqual(cpStatus?.status, 'settled');
   assert.strictEqual(cpStatus?.includedChangeIds.has(y.id), true, 'the omission proof amends the checkpoint inside the window');
-  const afterWindow = evaluate(world, { nowT: 706 });
+  const afterWindow = evaluate(world, { nowT: 806 });
   assert.strictEqual(afterWindow.checkpoints.get(cp.id)?.status, 'final');
   assert.strictEqual(afterWindow.checkpoints.get(cp.id)?.includedChangeIds.has(y.id), true);
 });
@@ -674,7 +674,7 @@ test('Q9 a pre-cutoff change left out of the final checkpoint is voided after th
   });
   world2.changes.push(cpLate);
   world2.notes.push(note(cpLate, A, SA, 950)); // seen 950; cutoff 750 covers x2 (stamped 300)
-  const finalized = evaluate(world2, { nowT: 950 + L + 1 });
+  const finalized = evaluate(world2, { nowT: 950 + 2 * L + 1 });
   assert.strictEqual(finalized.statusLabelFor(x2.id), 'void', 'the held-back pre-cutoff change is void once the window closes');
   assert.strictEqual(finalized.pendingInvites.has(x2.id), false, 'its effect leaves the snapshot');
   assert.strictEqual(finalized.sealRecipients.has(A), true, 'included changes keep the group alive');
@@ -903,4 +903,123 @@ test('V3: a finalized checkpoint omitting an accept removes that member from act
   assert.strictEqual(st.sealRecipients.has(B), false);
   assert.strictEqual(st.activeStays.has(SA), true, 'A was included and stays a member');
   assert.strictEqual(st.sealRecipients.has(A), true);
+});
+
+// ---------- PAPER v9 updates ----------
+
+test('v9 policy guard: checkpointCutoffLag below 2 * L throws', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  assert.throws(() => evaluate(world, { policy: pol({ checkpointCutoffLag: L }) }), /checkpointCutoffLag must be at least 2 \* L/);
+  assert.throws(() => evaluate(world, { policy: pol({ checkpointCutoffLag: 2 * L - 1 }) }), /at least 2 \* L/);
+  // Exactly 2 * L is the floor and does not throw.
+  evaluate(world, { policy: pol({ checkpointCutoffLag: 2 * L }) });
+});
+
+test("v9 Rule 6: once another member names W's leave in knownParents, W's own note can no longer witness", () => {
+  const build = (nameLeave: boolean): { world: World; rem: GroupChange; leaveD: GroupChange } => {
+    const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: D, stay: SD }]);
+    // F promotes A so A holds admin authority.
+    const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 80 });
+    world.changes.push(proA);
+    world.notes.push(note(proA, B, SB, 85));
+    // D (= Flint's W) leaves at t=100.
+    const leaveD = ch({ kind: 'leave', authorFp: D, authorStayId: SD, t: 100 });
+    world.changes.push(leaveD);
+    // A removes B at t=150 — naming the leave in knownParents exactly when nameLeave.
+    const rem = ch({
+      kind: 'remove', authorFp: A, authorStayId: SA, targetFp: B, targetStayId: SB, t: 150,
+      knownParents: nameLeave ? [leaveD.id] : [],
+    });
+    world.changes.push(rem);
+    // D alone witnesses the removal at t=155.
+    world.notes.push(note(rem, D, SD, 155));
+    return { world, rem, leaveD };
+  };
+  // Flint's case 11: the removal names the leave, so leaveKnownT = 150 and D's note at 155 extends nothing.
+  const named = build(true);
+  const stNamed = evaluate(named.world);
+  assert.strictEqual(stNamed.settledChangeIds.has(named.rem.id), false, "A's removal does NOT settle on the leaver's note");
+  assert.strictEqual(stNamed.sealRecipients.has(B), true, 'B was never removed');
+  assert.strictEqual(stNamed.activeStays.has(SB), true);
+  // Control: the same world but nothing names the leave — the hidden leave stays outranked by D's own signature (v8 Q8 #1).
+  const hidden = build(false);
+  const stHidden = evaluate(hidden.world);
+  assert.strictEqual(stHidden.settledChangeIds.has(hidden.rem.id), true, 'while the leave is hidden the self-outranking rule still holds');
+});
+
+test('v9 omission proofs: stamped before seen(cp) + W, seen within W + L; final only after W + L', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const y = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 300 });
+  world.changes.push(y);
+  world.notes.push(note(y, A, SA, 305));
+  const yNote = world.notes[world.notes.length - 1];
+  const cp = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 600, checkpointData: { includedChangeIds: [] } });
+  world.changes.push(cp);
+  world.notes.push(note(cp, A, SA, 605)); // seen 605: W ends 705, W + L ends 805
+  const omission = ch({
+    kind: 'checkpoint-omission', authorFp: A, authorStayId: SA, t: 704, // stamped just before seen(cp) + W
+    omissionData: { checkpointId: cp.id, omittedChangeId: y.id, witnessNoteId: yNote.id },
+  });
+  world.changes.push(omission);
+  world.notes.push(note(omission, F, FS, 760)); // seen inside [705, 805]
+  const atBoundary = evaluate(world, { nowT: 805 });
+  const status = atBoundary.checkpoints.get(cp.id);
+  assert.strictEqual(status?.includedChangeIds.has(y.id), true, 'the late-seen but early-stamped proof amends the checkpoint');
+  assert.strictEqual(status?.status, 'settled', 'still settled exactly at seen + W + L');
+  const after = evaluate(world, { nowT: 806 });
+  assert.strictEqual(after.checkpoints.get(cp.id)?.status, 'final', 'final only after seen + W + L');
+  // Counter-case: a proof stamped AT or AFTER seen(cp) + W never counts, however early it is seen.
+  const world2 = bootstrap([{ fp: A, stay: SA }]);
+  const y2 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 300 });
+  world2.changes.push(y2);
+  world2.notes.push(note(y2, A, SA, 305));
+  const y2Note = world2.notes[world2.notes.length - 1];
+  const cp2 = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 600, checkpointData: { includedChangeIds: [] } });
+  world2.changes.push(cp2);
+  world2.notes.push(note(cp2, A, SA, 605));
+  const late = ch({
+    kind: 'checkpoint-omission', authorFp: A, authorStayId: SA, t: 705, // stamped AT seen(cp) + W: too late
+    omissionData: { checkpointId: cp2.id, omittedChangeId: y2.id, witnessNoteId: y2Note.id },
+  });
+  world2.changes.push(late);
+  world2.notes.push(note(late, F, FS, 706));
+  const st2 = evaluate(world2, { nowT: 800 });
+  assert.strictEqual(st2.checkpoints.get(cp2.id)?.includedChangeIds.has(y2.id), false, 'stamped at the window edge: never counts');
+});
+
+test('v9 causal closure: a checkpoint listing a change but not its settled knownParents is rejected', () => {
+  const build = (includeParent: boolean): { world: World; cp: GroupChange } => {
+    const world = bootstrap([{ fp: A, stay: SA }]);
+    const x = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 300 });
+    const y = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: null, t: 310, knownParents: [x.id] });
+    world.changes.push(x, y);
+    world.notes.push(note(x, A, SA, 305), note(y, A, SA, 315));
+    const cp = ch({
+      kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 600,
+      checkpointData: { includedChangeIds: includeParent ? [x.id, y.id] : [y.id] },
+    });
+    world.changes.push(cp);
+    world.notes.push(note(cp, A, SA, 605));
+    return { world, cp };
+  };
+  assert.strictEqual(evaluate(build(false).world).checkpoints.has(build(false).cp.id), false, 'omitting a settled parent is not causally closed');
+  const closed = build(true);
+  assert.strictEqual(evaluate(closed.world).checkpoints.has(closed.cp.id), true, 'listing the parent closes the checkpoint');
+});
+
+test('Q2: an expired unwitnessed accept does not consume the invite — a later retry settles cleanly', () => {
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const invB = ch({ kind: 'invite', authorFp: F, authorStayId: FS, targetFp: B, t: 200 });
+  world.changes.push(invB);
+  world.notes.push(note(invB, A, SA, 205)); // invite settled at 205
+  const acc1 = ch({ kind: 'accept', authorFp: B, authorStayId: 'stay-b-first', t: 210, knownParents: [invB.id] });
+  world.changes.push(acc1); // never witnessed: expires past 210 + L
+  const acc2 = ch({ kind: 'accept', authorFp: B, authorStayId: SB, targetStayId: SB, t: 400, knownParents: [invB.id] });
+  world.changes.push(acc2);
+  world.notes.push(note(acc2, A, SA, 405));
+  const st = evaluate(world);
+  assert.strictEqual(st.statusLabelFor(acc1.id), 'no-open-notes-known', 'the first accept expired unwitnessed');
+  assert.strictEqual(st.settledChangeIds.has(acc2.id), true, 'the retry settles against the same settled invite');
+  assert.strictEqual(st.activeStays.has(SB), true);
+  assert.strictEqual(st.sealRecipients.has(B), true);
 });

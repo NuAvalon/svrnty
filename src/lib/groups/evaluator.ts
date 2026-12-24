@@ -31,19 +31,42 @@ function isHex64(s: string): boolean {
   return typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 }
 
-/** Rule 6 + v8 Q8 #1: the leave time used for WITNESS VALIDITY. A member's own later signed material outranks their
- *  earlier hidden leave, so what they sign afterwards can never be retroactively voided by that leave. */
+/** Rule 6 v9: a leave is KNOWN once another member's non-void stamped change names it in knownParents. */
+export function leaveKnownT(leave: GroupChange, allChanges: readonly GroupChange[]): number {
+  let knownT = Infinity;
+  for (const c of allChanges) {
+    if (!c.stamp) continue;
+    if (c.authorFp === leave.authorFp) continue;
+    if (!c.knownParents.includes(leave.id)) continue;
+    knownT = Math.min(knownT, c.stamp.t);
+  }
+  return knownT;
+}
+
+/** Rule 6 + v8 Q8 #1, bounded by v9: the leave time used for WITNESS VALIDITY. While the leave is still hidden, the
+ *  leaver's own later signed material outranks it, so what they sign cannot be retroactively voided by that leave.
+ *  Once another member names the leave in knownParents (leaveKnownT), nothing the leaver signs at or after that
+ *  moment extends it any further — a leave already acted upon can never be hidden again. */
 export function effectiveLeaveForWitness(
   stayId: StayId,
   leaves: readonly GroupChange[],
   signed: ReadonlyArray<{ stampT: number }>,
+  allChanges?: readonly GroupChange[],
 ): number | null {
   const mine = leaves.filter((l) => l.kind === 'leave' && l.authorStayId === stayId);
   if (mine.length === 0) return null;
-  const leaveT = Math.min(...mine.map((l) => (l.stamp ? l.stamp.t : 0)));
-  let post = -1;
-  for (const s of signed) if (s.stampT > leaveT) post = Math.max(post, s.stampT);
-  return post >= 0 ? Math.max(leaveT, post + 1) : leaveT;
+  let best: number | null = null;
+  for (const l of mine) {
+    const leaveT = l.stamp ? l.stamp.t : 0;
+    const knownT = allChanges ? leaveKnownT(l, allChanges) : Infinity;
+    let post = -1;
+    for (const s of signed) {
+      if (s.stampT > leaveT && s.stampT < knownT) post = Math.max(post, s.stampT); // only what they signed while the leave was hidden
+    }
+    const eff = post >= 0 ? Math.max(leaveT, post + 1) : leaveT;
+    best = best === null ? eff : Math.min(best, eff);
+  }
+  return best;
 }
 
 export function evaluateGroupState(input: {
@@ -57,6 +80,9 @@ export function evaluateGroupState(input: {
   verifyAuthorSignature: import('./types').VerifyAuthorSignature;
 }): EvaluatedGroupState {
   const { genesis, policy, nowT } = input;
+  if (policy.checkpointCutoffLag < 2 * policy.L) {
+    throw new Error('checkpointCutoffLag must be at least 2 * L');
+  }
   const banished = input.banishedFps ?? new Set<MemberFp>();
 
   // ---- Section 9: anything a banished person signs is dropped locally, whatever the group state says. ----
@@ -96,7 +122,12 @@ export function evaluateGroupState(input: {
   for (const n of notes) recordSigned(n.witnessStayId, n.stamp.t);
   const leaves = stamped.filter((c) => c.kind === 'leave');
   const effLeave = (stayId: StayId): number | null =>
-    effectiveLeaveForWitness(stayId, leaves, signedByStayId.get(stayId) ?? []);
+    effectiveLeaveForWitness(
+      stayId,
+      leaves,
+      signedByStayId.get(stayId) ?? [],
+      stamped.filter((c) => !voidIds.has(c.id)),
+    );
 
   // ---- Chronological settlement pass ----
   const seen = new Map<ChangeId, number>();
@@ -179,7 +210,7 @@ export function evaluateGroupState(input: {
     if (removalSeenAtOrBefore(st, t)) return false; // v8 Q8 #5: removal seen AT the note time disqualifies
     if (st.joinedAt >= t && st.stayId !== genesis.founderStayId) return false; // settled membership STRICTLY before t
     const left = effLeave(st.stayId);
-    if (left !== null && left < t) return false; // v8 Q8 #1: left before the note under the self-outranking rule
+    if (left !== null && left <= t) return false; // v8 Q8 #1 + v9: left at or before the note under the bounded self-outranking rule
     if (banished.has(st.fp)) return false;
     return true;
   }
@@ -645,7 +676,7 @@ export function evaluateGroupState(input: {
     // D3: the cutoff lag can only ever be LENGTHENED by the author — never shortened below the policy floor.
     const lag = Math.max(policy.checkpointCutoffLag, data.cutoffOffsetL !== undefined ? data.cutoffOffsetL * policy.L : 0);
     const cutoffT = cpSeen - lag; // measured from seen(cp), NEVER the author's stamp
-    const windowEndsAt = cpSeen + policy.checkpointChallengeWindow;
+    const windowEndsAt = cpSeen + policy.checkpointChallengeWindow + policy.L; // v9: the proof window is W plus the same L settlement bound as Section 4b
     // Signer rule, judged at cp.stamp.t (V2): the founder then, or — with no founder — a strict majority of the
     // admins then. D2: every co-signer must carry a verified signature over the checkpoint id; unverified entries
     // are ignored, never counted.
@@ -664,8 +695,15 @@ export function evaluateGroupState(input: {
       const signed = [...verifiedSigners].filter((fp) => adminFpsThen.has(fp)).length;
       signerOk = adminsThen.length > 0 && signed > adminsThen.length / 2;
     }
-    // Monotonic inclusion against the previous finalized checkpoint.
+    // Causal closure (v9): everything a listed change causally depends on must be listed too.
     const included = new Set(data.includedChangeIds);
+    for (const id of [...included]) {
+      const parentIds = changes.get(id)?.knownParents ?? [];
+      for (const parentId of parentIds) {
+        if (settledValid.has(parentId) && !included.has(parentId)) signerOk = false;
+      }
+    }
+    // Monotonic inclusion against the previous finalized checkpoint.
     if (prevFinal) {
       for (const id of prevFinal.included) if (!included.has(id)) signerOk = false;
     }
@@ -678,7 +716,8 @@ export function evaluateGroupState(input: {
       if (om.kind !== 'checkpoint-omission' || !settledValid.has(om.id) || !om.omissionData) continue;
       if (om.omissionData.checkpointId !== cp.id) continue;
       const omSeen = seen.get(om.id) ?? Infinity;
-      if (omSeen < cpSeen || omSeen > windowEndsAt) continue;
+      if ((om.stamp?.t ?? Infinity) >= cpSeen + policy.checkpointChallengeWindow) continue; // v9: stamped before seen(cp) + W
+      if (omSeen < cpSeen || omSeen > windowEndsAt) continue; // seen within W + L
       const omitted = changes.get(om.omissionData.omittedChangeId);
       if (!omitted || !settledValid.has(omitted.id) || !omitted.stamp) continue;
       if (omitted.stamp.t > cutoffT) continue; // only genuinely omitted pre-cutoff changes count
