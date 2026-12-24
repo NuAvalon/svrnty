@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { CarrierFrozenError, CarrierRowUnreadableError, CARRIER_STORE_KEY_FAMILIES, copyGeneration, createSealedCarrierStores, dropOtherGenerations, type CarrierStoreLayout } from './carrier-store';
+import { CarrierRowUnreadableError, CARRIER_STORE_KEY_FAMILIES, createSealedCarrierStores, type CarrierStoreLayout } from './carrier-store';
 import { memKV, otherKeys, ownerOf, peerTagFor, sealedSide, sealerFor, type SealedSide } from './carrier-store-test-fixture';
 import { RekeyRequiredError } from './update-seal';
 import { carrierRowId, createUpdateCarrier, type PeerState } from './update-carrier';
@@ -252,12 +252,9 @@ test('S11 a lost swap re-reads and decides again (another tab wrote between the 
 test('S12 PINS: no default dependencies, no client-store import, no plaintext write path', () => {
   assert.ok(!/from '\.\.\/identity\/client-store'/.test(CODE), 'the pure module never imports client-store');
   assert.ok(/every dependency is required; there are no defaults/.test(CODE));
-  // every sealed write is a swapAll that carries the not-frozen compare; a plain swap touches only the plaintext freeze key or another generation
-  const swapAlls = [...CODE.matchAll(/kv\.swapAll\(\[[^\n]*/g)].map((m) => m[0]);
-  assert.equal(swapAlls.length, 3, 'three swapAll sites: write(), the canary, resetRow');
-  for (const call of swapAlls) assert.match(call, /await unfrozen\(\)\]\)/, `a sealed write without the freeze compare: ${call}`);
-  const plainSwaps = [...CODE.matchAll(/\.swap\(/g)].length;
-  assert.equal(plainSwaps, 4, 'plain swaps: freeze, thaw, and dropOtherGenerations (a generation copied into this one: its keys, then its freeze key last)');
+  assert.equal((CODE.match(/kv\.swap\(/g) ?? []).length, 2, 'two swap sites: write() and the canary');
+  assert.equal((CODE.match(/kv\.swapAll\(/g) ?? []).length, 1, 'one swapAll site: resetRow (row + epoch together)');
+  assert.doesNotMatch(CODE, /carrier_freeze|copyGeneration|dropOtherGenerations/, 'no re-seal path: the passphrase change re-keys in its own single transaction');
   assert.ok(!/deleteCount|count.*next: undefined/.test(CODE), 'nothing deletes a seal count');
 });
 
@@ -345,7 +342,7 @@ test('S18 the reset log: appended, the newest RESETS_KEPT kept, an unreadable lo
 });
 
 
-// ── generations: the re-seal a passphrase change will need (nothing calls it yet) ──────────────────────────────────────────────
+// ── generations: one store per key, never meeting another key's rows ──────────────────────────────────────────────
 /** One owner's store as it is now, and the same owner under another passphrase's keys, on one KV. */
 function twoGenerations() {
   const kv = memKV();
@@ -365,16 +362,6 @@ async function fill(s: SealedSide) {
   await s.store.setLastPhoneAckAt(99);
   await s.device.setRestoredAt(55);
 }
-/** Everything a carrier can read, through one store. */
-async function readAll(s: SealedSide) {
-  return {
-    rows: (await s.store.rows()).sort(),
-    row: await s.store.getRow(ROW), row2: await s.store.getRow(ROW2),
-    epoch: await s.device.getEpoch(ROW), relink: await s.store.getRelink(PEER2), relink1: await s.store.getRelink(PEER),
-    count: await s.device.get(RESTORE_COUNT), resets: await s.repairs.resetsAt(ROW),
-    ack: await s.store.getLastPhoneAckAt(), restored: await s.device.getRestoredAt(),
-  };
-}
 
 test('S19 GENERATIONS: two keys for one owner on one store see only their own rows; a peer containing NUL is refused', async () => {
   const { from, to } = twoGenerations();
@@ -386,149 +373,3 @@ test('S19 GENERATIONS: two keys for one owner on one store see only their own ro
   await assert.rejects(from.store.getRelink('peer\u0000x'), /malformed peer/);
 });
 
-test('S20 copyGeneration: EVERYTHING reads the same through the new key (restore-key counts included), the source is untouched and FROZEN, a rerun is the same', async () => {
-  const { from, to } = twoGenerations();
-  await fill(from);
-  const before = await readAll(from);
-  const r = await copyGeneration(from, to);
-  assert.ok(r.copied >= 8);
-  assert.deepEqual(await readAll(to), before, 'every row, epoch, relink, count, reset log, ack time and restore mark');
-  assert.equal(await to.canaryOpens(), true);
-  assert.deepEqual(await readAll(from), before, 'nothing was deleted from the source');
-  assert.equal(await from.freezeState(), (await to.layout()).gen, 'the source is frozen for the target');
-  const target = (await to.layout()).gen;
-  await assert.rejects(from.store.putRow(ROW, state()), (e: unknown) => e instanceof CarrierFrozenError && e.target === target);
-  await assert.rejects(from.device.set(RESTORE_COUNT, BigInt(1)), CarrierFrozenError);
-  await assert.rejects(copyGeneration(from, to), /refusing to copy over a complete generation/, 'a complete target is never copied over');
-  assert.deepEqual(await readAll(to), before);
-});
-
-test('S21 a copy that dies part way: the source reads everything unchanged; the target has rows and NO canary (in doubt); a rerun completes', async () => {
-  const { from, to } = twoGenerations();
-  await fill(from);
-  const before = await readAll(from);
-  const put = to._putEntry;
-  let n = 0;
-  to._putEntry = async (e) => { if (++n > 3) throw new Error('killed'); return put(e); };
-  await assert.rejects(copyGeneration(from, to), /killed/);
-  assert.deepEqual(await readAll(from), before);
-  assert.ok((await to.store.rows()).length > 0 || n > 0);
-  assert.equal(await to._canaryStrict(), false, 'no canary: the copy is not complete');
-  assert.equal(await to.canaryOpens(), false, 'and the guard reads it as in doubt (rows, no canary)');
-  to._putEntry = put;
-  await copyGeneration(from, to);
-  assert.deepEqual(await readAll(to), before);
-  assert.equal(await to.canaryOpens(), true);
-});
-
-test('S22 a source entry that cannot be opened STOPS the copy (never skipped: a skipped relink would show Linked); no canary is written', async () => {
-  const { kv, from, to } = twoGenerations();
-  await fill(from);
-  tamper(kv, (await kv.keys((await from.layout()).relink))[0]);
-  await assert.rejects(copyGeneration(from, to), /unreadable relink row/);
-  assert.equal(await to._canaryStrict(), false);
-});
-
-test('S23 the FREEZE: a write racing it loses its compare and is refused; another target is refused; thaw lets writes land again', async () => {
-  const s = sealedSide(OWNER);
-  await s.store.putRow(ROW, state());
-  const target = 'ab'.repeat(8);
-  s.kv.beforeSwap = async () => { await s.freeze(target); };
-  await assert.rejects(s.store.putRow(ROW, state({ nextSeq: '7' })), (e: unknown) => e instanceof CarrierFrozenError && e.target === target);
-  assert.equal((await s.store.getRow(ROW))!.nextSeq, '3', 'the racing write did not land');
-  assert.equal(await s.freezeState(), target);
-  await s.freeze(target); // idempotent
-  await assert.rejects(s.freeze('cd'.repeat(8)), CarrierFrozenError);
-  assert.equal(await s.resetRow(ROW).catch((e) => e instanceof CarrierFrozenError), true, 'a reset is a write too');
-  await s.thaw();
-  await s.store.putRow(ROW, state({ nextSeq: '8' }));
-  assert.equal((await s.store.getRow(ROW))!.nextSeq, '8');
-});
-
-test('S24 dropOtherGenerations: refused before the copy is complete (no canary) and on a frozen source; after it, removes only the other generation', async () => {
-  const { kv, from, to } = twoGenerations();
-  await fill(from);
-  const filled = await readAll(from);
-  await assert.rejects(dropOtherGenerations(to, OWNER), /canary is not there/);
-  await copyGeneration(from, to);
-  await assert.rejects(dropOtherGenerations(from, OWNER), /frozen/, 'the source, frozen for the copy, never drops the target');
-  const toGen = (await to.layout()).gen;
-  const mineBefore = [...kv.map.keys()].filter((k) => k.includes(`:${toGen}`)).sort();
-  const r = await dropOtherGenerations(to, OWNER);
-  assert.ok(r.dropped >= 9, 'the old rows, epoch, relink, count, log, marks, canary and its freeze key');
-  const left = [...kv.map.keys()].filter((k) => k.startsWith('carrier_')).sort();
-  assert.deepEqual(left, mineBefore, 'only the target generation is left');
-  assert.deepEqual(await readAll(to), filled, 'and it still reads everything');
-});
-
-test('S25 a copy rerun AFTER the switch is refused: the live target is never rolled back to the frozen source', async () => {
-  const { from, to } = twoGenerations();
-  await from.store.putRow(ROW, state({ nextSeq: '5' }));
-  await copyGeneration(from, to);
-  await to.store.putRow(ROW, state({ nextSeq: '9' })); // the new key is in use and the row moved on
-  await assert.rejects(copyGeneration(from, to), /refusing to copy over a complete generation/);
-  assert.equal((await to.store.getRow(ROW))!.nextSeq, '9');
-});
-
-test('S26 drop LEAVES a generation not copied into it: after an abort (source thawed and live again), its rows survive and are reported', async () => {
-  const { kv, from, to } = twoGenerations();
-  await from.store.putRow(ROW, state({ nextSeq: '5' }));
-  await copyGeneration(from, to);
-  await from.thaw(); // the switch was abandoned: the old key stays in use
-  await from.store.putRow(ROW, state({ nextSeq: '7' }));
-  const r = await dropOtherGenerations(to, OWNER);
-  assert.equal(r.dropped, 0);
-  assert.deepEqual(r.kept, [(await from.layout()).gen]);
-  assert.equal((await from.store.getRow(ROW))!.nextSeq, '7', 'the live source is untouched');
-  // a third generation frozen for ANOTHER target is left too
-  const k = otherKeys();
-  const third = sealedSide(OWNER, kv, k.aes, k.tag);
-  await third.store.putRow(ROW, state());
-  await third.freeze('ab'.repeat(8));
-  const r2 = await dropOtherGenerations(to, OWNER);
-  assert.equal(r2.dropped, 0);
-  assert.equal(r2.kept.length, 2);
-});
-
-test('S27 a drop that stops part way leaves the freeze key, so a rerun finishes it', async () => {
-  const { kv, from, to } = twoGenerations();
-  await fill(from);
-  await copyGeneration(from, to);
-  const fromGen = (await from.layout()).gen;
-  const swap = kv.swap.bind(kv);
-  let n = 0;
-  kv.swap = async (k, e, x) => { if (++n > 3) throw new Error('killed'); return swap(k, e, x); };
-  await assert.rejects(dropOtherGenerations(to, OWNER), /killed/);
-  kv.swap = swap;
-  assert.equal(await kv.get(`carrier_freeze:${OWNER}:${fromGen}`), (await to.layout()).gen, 'the mark that it was copied into me is still there');
-  const r = await dropOtherGenerations(to, OWNER);
-  assert.ok(r.dropped > 0);
-  assert.deepEqual([...kv.map.keys()].filter((k) => k.includes(`:${fromGen}`)), []);
-});
-
-test('S28 killed at EVERY write in turn, a drop leaves the freeze mark or nothing of that generation (never data without its mark)', async () => {
-  const fullDrop = async () => {
-    const g = twoGenerations();
-    await fill(g.from);
-    await copyGeneration(g.from, g.to);
-    return g;
-  };
-  const probe = await fullDrop();
-  const swap0 = probe.kv.swap.bind(probe.kv);
-  let total = 0;
-  probe.kv.swap = async (k, e, x) => { total++; return swap0(k, e, x); };
-  await dropOtherGenerations(probe.to, OWNER);
-  assert.ok(total >= 9);
-  for (let k = 1; k <= total; k++) {
-    const { kv, from, to } = await fullDrop();
-    const fromGen = (await from.layout()).gen;
-    const swap = kv.swap.bind(kv);
-    let n = 0;
-    kv.swap = async (key, e, x) => { if (++n >= k) throw new Error('killed'); return swap(key, e, x); };
-    await assert.rejects(dropOtherGenerations(to, OWNER), /killed/);
-    kv.swap = swap;
-    const left = [...kv.map.keys()].filter((key) => key.includes(`:${fromGen}`));
-    const marked = left.includes(`carrier_freeze:${OWNER}:${fromGen}`);
-    assert.ok(marked || left.length === 0, `killed at write ${k}: ${left.length} keys of the old generation left without its freeze mark`);
-  }
-});
