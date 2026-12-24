@@ -800,6 +800,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   const budget = deps.hourlyBudgetBytes ?? HOURLY_BUDGET_BYTES;
   // The send record could not be written last time: until a write lands, this hour counts as FULL for bulk (fail closed).
   let sentWriteFailed = false;
+  // Update-class bytes sent while the record was in doubt (never written then): added to the record when it heals, so it is not left low.
+  let unrecorded: SentEntry[] = [];
 
   /**
    * One upload. Update-class cells (acks, markers, a Block) always go; a bulk cell waits once it would pass (1 - HEADROOM_FRACTION)
@@ -819,12 +821,16 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         full = true;
       }
     }
-    if (sentWriteFailed && !full) {
-      // the last write failed: heal the record first, whatever is waiting (a held bulk cell must not keep it from healing)
+    if ((sentWriteFailed || unrecorded.length > 0) && !full && deps.store.putSent) {
+      // heal the record first, whatever is waiting (a held bulk cell must not keep it from healing), with what went while it was in doubt
+      const healed = [...sent, ...unrecorded.filter((e) => now - e.at < BUDGET_WINDOW_MS)];
       try {
-        await deps.store.putSent!(sent);
+        await deps.store.putSent(healed);
+        sent = healed;
         sentWriteFailed = false;
+        unrecorded = [];
       } catch {
+        sentWriteFailed = true;
         full = true;
       }
     } else if (sentWriteFailed) full = true;
@@ -856,6 +862,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         for (let i = go.length - 1; i >= 0; i--) if (go[i].sealed.length > UPDATE_SEALED_MAX) wait.unshift(...go.splice(i, 1));
       }
     }
+    if (go.length > 0 && full && deps.store.putSent) unrecorded.push({ at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) });
     if (go.length > 0) {
       replies = await deps.transport.depositBatch(go.map(({ peer, sealed }) => ({ peer, sealed })));
       const rem = replies.map((r) => r?.remaining).filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0);

@@ -302,3 +302,21 @@ test('B15 F-D a FAILED send-record write holds that batch\'s bulk and the next, 
   assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 3, 'the record heals although bulk is waiting, and all three go');
   assert.ok((await p.store.getSent!()).some((e) => e.bytes >= 3 * storedBytes(8000)), 'and they were counted');
 });
+
+test('B16 updates sent while the record was in doubt are counted when it heals (the record is never left low)', async () => {
+  const p = phone(() => ({ mailboxAck: true }));
+  await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  const getSent = p.store.getSent!.bind(p.store);
+  const total = async () => (await getSent()).reduce((n, e) => n + e.bytes, 0);
+  const base = await total();
+  p.store.getSent = async () => { throw new Error('unreadable'); };
+  const before = p.deposits.length;
+  for (let i = 0; i < 3; i++) await send(p, peerN(i), 'update', enc('block'), true);
+  const broken = p.deposits.slice(before).reduce((n, d) => n + storedBytes(d.bytes), 0);
+  assert.ok(broken > 0);
+  assert.equal(await total(), base, 'nothing written while it was unreadable');
+  p.store.getSent = getSent;
+  await send(p, peerN(0), 'update', enc('after'));
+  const after = p.deposits.slice(before).reduce((n, d) => n + storedBytes(d.bytes), 0);
+  assert.equal(await total(), base + after, 'the heal wrote what went while it was in doubt, then the new upload');
+});
