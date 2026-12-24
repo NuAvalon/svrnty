@@ -523,13 +523,15 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
 /**
  * Re-seal every entry of `from`'s generation into `to`'s (a passphrase change: `to` is the same owner under the new key). FREEZES `from` first (for `to`'s
  * generation), so nothing can land in it during or after the copy until it is thawed: run it over a stopped carrier and switch keys before starting one.
- * NEVER deletes anything. Idempotent: a rerun overwrites the copies from the source, which is the truth until the switch. An entry that can't be opened STOPS
- * the copy (thrown; never skipped: a skipped relink would show a stranded contact as linked). The new canary is written LAST, so a copy that stopped part
- * way has rows and no canary, which every guard reads as in doubt.
+ * NEVER deletes anything. A rerun finishes a copy that stopped part way. A target whose canary is already there is REFUSED: a complete copy already equals
+ * the source (frozen since the copy began), and once the switch is made the target is live, so copying over it again would roll it back (numbers reused,
+ * counts dropped). An entry that can't be opened STOPS the copy (thrown; never skipped: a skipped relink would show a stranded contact as linked). The new
+ * canary is written LAST, so a copy that stopped part way has rows and no canary, which every guard reads as in doubt.
  */
 export async function copyGeneration(from: SealedCarrierStores, to: SealedCarrierStores): Promise<{ copied: number }> {
   const [a, b] = [await from.layout(), await to.layout()];
   if (a.gen === b.gen) throw new Error('carrier store: copying a generation onto itself');
+  if (await to._canaryStrict()) throw new Error('carrier store: refusing to copy over a complete generation (it may be live)');
   await from.freeze(b.gen);
   const entries = await from._entries();
   for (const e of entries) await to._putEntry(e);
@@ -538,22 +540,34 @@ export async function copyGeneration(from: SealedCarrierStores, to: SealedCarrie
 }
 
 /**
- * Delete every carrier key of this owner that belongs to another generation. ONLY after the key switch has committed: refused unless this store's own canary
- * is there and opens (a complete copy, under the key in use) and this generation is not itself frozen (a copy away from it in flight).
+ * Delete the generations of this owner that were COPIED INTO this one: those whose freeze key names this store's generation as its target. ONLY after the
+ * key switch has committed: refused unless this store's own canary is there and opens (a complete copy, under the key in use) and this generation is not
+ * itself frozen (a copy away from it in flight). Any other generation (unfrozen, as after an aborted copy that thawed its source, or frozen for another
+ * target) may be live and is LEFT, and reported. Each generation's freeze key is deleted last, so a drop that stops part way can be run again.
  */
-export async function dropOtherGenerations(s: SealedCarrierStores, owner: string): Promise<{ dropped: number }> {
+export async function dropOtherGenerations(s: SealedCarrierStores, owner: string): Promise<{ dropped: number; kept: string[] }> {
   const mine = await s.layout();
   if (!(await s._canaryStrict())) throw new Error('carrier store: refusing to drop other generations: this generation\'s canary is not there or does not open');
   if ((await s.freezeState()) !== null) throw new Error('carrier store: refusing to drop other generations: this generation is frozen');
-  let dropped = 0;
+  const gens = new Set<string>();
   for (const fam of CARRIER_STORE_KEY_FAMILIES) {
     const prefix = `${fam}${owner}:`;
-    for (const key of await s._kv.keys(prefix)) {
-      const gen = key.slice(prefix.length, prefix.length + 16);
-      if (gen === mine.gen) continue;
-      const raw = await s._kv.get(key);
-      if (raw !== undefined && (await s._kv.swap(key, raw, undefined))) dropped++;
-    }
+    for (const key of await s._kv.keys(prefix)) gens.add(key.slice(prefix.length, prefix.length + 16));
   }
-  return { dropped };
+  gens.delete(mine.gen);
+  let dropped = 0;
+  const kept: string[] = [];
+  for (const gen of [...gens].sort()) {
+    const freezeKey = `carrier_freeze:${owner}:${gen}`;
+    if ((await s._kv.get(freezeKey)) !== mine.gen) { kept.push(gen); continue; } // not copied into me: it may be live
+    for (const fam of CARRIER_STORE_KEY_FAMILIES) {
+      for (const key of await s._kv.keys(`${fam}${owner}:${gen}`)) {
+        if (key === freezeKey) continue;
+        const raw = await s._kv.get(key);
+        if (raw !== undefined && (await s._kv.swap(key, raw, undefined))) dropped++;
+      }
+    }
+    if (await s._kv.swap(freezeKey, mine.gen, undefined)) dropped++; // last: it is what marks this generation as copied into me
+  }
+  return { dropped, kept };
 }

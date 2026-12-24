@@ -257,7 +257,7 @@ test('S12 PINS: no default dependencies, no client-store import, no plaintext wr
   assert.equal(swapAlls.length, 3, 'three swapAll sites: write(), the canary, resetRow');
   for (const call of swapAlls) assert.match(call, /await unfrozen\(\)\]\)/, `a sealed write without the freeze compare: ${call}`);
   const plainSwaps = [...CODE.matchAll(/\.swap\(/g)].length;
-  assert.equal(plainSwaps, 3, 'plain swaps: freeze, thaw, and dropOtherGenerations (other generations only)');
+  assert.equal(plainSwaps, 4, 'plain swaps: freeze, thaw, and dropOtherGenerations (a generation copied into this one: its keys, then its freeze key last)');
   assert.ok(!/deleteCount|count.*next: undefined/.test(CODE), 'nothing deletes a seal count');
 });
 
@@ -399,8 +399,8 @@ test('S20 copyGeneration: EVERYTHING reads the same through the new key (restore
   const target = (await to.layout()).gen;
   await assert.rejects(from.store.putRow(ROW, state()), (e: unknown) => e instanceof CarrierFrozenError && e.target === target);
   await assert.rejects(from.device.set(RESTORE_COUNT, BigInt(1)), CarrierFrozenError);
-  await copyGeneration(from, to);
-  assert.deepEqual(await readAll(to), before, 'idempotent');
+  await assert.rejects(copyGeneration(from, to), /refusing to copy over a complete generation/, 'a complete target is never copied over');
+  assert.deepEqual(await readAll(to), before);
 });
 
 test('S21 a copy that dies part way: the source reads everything unchanged; the target has rows and NO canary (in doubt); a rerun completes', async () => {
@@ -459,4 +459,49 @@ test('S24 dropOtherGenerations: refused before the copy is complete (no canary) 
   const left = [...kv.map.keys()].filter((k) => k.startsWith('carrier_')).sort();
   assert.deepEqual(left, mineBefore, 'only the target generation is left');
   assert.deepEqual(await readAll(to), filled, 'and it still reads everything');
+});
+
+test('S25 a copy rerun AFTER the switch is refused: the live target is never rolled back to the frozen source', async () => {
+  const { from, to } = twoGenerations();
+  await from.store.putRow(ROW, state({ nextSeq: '5' }));
+  await copyGeneration(from, to);
+  await to.store.putRow(ROW, state({ nextSeq: '9' })); // the new key is in use and the row moved on
+  await assert.rejects(copyGeneration(from, to), /refusing to copy over a complete generation/);
+  assert.equal((await to.store.getRow(ROW))!.nextSeq, '9');
+});
+
+test('S26 drop LEAVES a generation not copied into it: after an abort (source thawed and live again), its rows survive and are reported', async () => {
+  const { kv, from, to } = twoGenerations();
+  await from.store.putRow(ROW, state({ nextSeq: '5' }));
+  await copyGeneration(from, to);
+  await from.thaw(); // the switch was abandoned: the old key stays in use
+  await from.store.putRow(ROW, state({ nextSeq: '7' }));
+  const r = await dropOtherGenerations(to, OWNER);
+  assert.equal(r.dropped, 0);
+  assert.deepEqual(r.kept, [(await from.layout()).gen]);
+  assert.equal((await from.store.getRow(ROW))!.nextSeq, '7', 'the live source is untouched');
+  // a third generation frozen for ANOTHER target is left too
+  const k = otherKeys();
+  const third = sealedSide(OWNER, kv, k.aes, k.tag);
+  await third.store.putRow(ROW, state());
+  await third.freeze('ab'.repeat(8));
+  const r2 = await dropOtherGenerations(to, OWNER);
+  assert.equal(r2.dropped, 0);
+  assert.equal(r2.kept.length, 2);
+});
+
+test('S27 a drop that stops part way leaves the freeze key, so a rerun finishes it', async () => {
+  const { kv, from, to } = twoGenerations();
+  await fill(from);
+  await copyGeneration(from, to);
+  const fromGen = (await from.layout()).gen;
+  const swap = kv.swap.bind(kv);
+  let n = 0;
+  kv.swap = async (k, e, x) => { if (++n > 3) throw new Error('killed'); return swap(k, e, x); };
+  await assert.rejects(dropOtherGenerations(to, OWNER), /killed/);
+  kv.swap = swap;
+  assert.equal(await kv.get(`carrier_freeze:${OWNER}:${fromGen}`), (await to.layout()).gen, 'the mark that it was copied into me is still there');
+  const r = await dropOtherGenerations(to, OWNER);
+  assert.ok(r.dropped > 0);
+  assert.deepEqual([...kv.map.keys()].filter((k) => k.includes(`:${fromGen}`)), []);
 });
