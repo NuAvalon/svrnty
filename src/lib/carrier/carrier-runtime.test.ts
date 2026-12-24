@@ -247,6 +247,29 @@ test('R11 the doorbell listener never reads the message: any message, even one s
   assert.deepEqual(rings, [0, 0], 'rung twice, with nothing passed on');
 });
 
+test('R13 the doorbell listener reads NOTHING of the event: a message event whose every property read is counted is rung with zero reads', () => {
+  const rings: number[] = [];
+  let reads = 0;
+  const saved = globalThis.BroadcastChannel;
+  let handler: ((e: unknown) => void) | null = null;
+  class FakeChannel {
+    constructor(public name: string) {}
+    set onmessage(fn: (e: unknown) => void) { handler = fn; }
+    close() {}
+  }
+  (globalThis as { BroadcastChannel: unknown }).BroadcastChannel = FakeChannel;
+  try {
+    const close = listenCarrierDoorbell('svrnty-carrier-test', { ring: (...args: unknown[]) => { rings.push(args.length); } });
+    const event = new Proxy({}, { get: () => { reads += 1; throw new Error('read'); }, has: () => { reads += 1; return false; } });
+    handler!(event);
+    handler!(event);
+    close();
+  } finally {
+    (globalThis as { BroadcastChannel: unknown }).BroadcastChannel = saved;
+  }
+  assert.deepEqual([rings, reads], [[0, 0], 0], 'rung twice, nothing read from the event');
+});
+
 test('R12 LOCK during a pending look: running() is null at once, the lock is held until that look settles (never two carriers), then released, and no look follows', async () => {
   const lm = lockManager(); const c = clock();
   let release: (() => void) | null = null;
@@ -268,4 +291,40 @@ test('R12 LOCK during a pending look: running() is null at once, the lock is hel
   await c.advance(3 * TICK_MS);
   assert.equal(looks, 2, 'no look after the lock, not even the one a ring or the timer would have run');
   assert.deepEqual(t2.built, [A], 'released once the look settled: the other tab took over');
+});
+
+test('R14 a lock granted LATE (after a lock, or after a switch away): the grant finds the run dead or the owner unverified, builds nothing, looks never', async () => {
+  const c = clock();
+  const pending: { name: string; cb: () => Promise<void>; signal: AbortSignal }[] = [];
+  const locks: CarrierLocks = { request: (name, { signal }, cb) => { pending.push({ name, cb, signal }); return new Promise<void>(() => {}); } };
+  let verified = true;
+  const built: string[] = [];
+  let looks = 0;
+  const rt = createCarrierRuntime({
+    verified: () => verified,
+    build: (o) => { built.push(o); return { tick: async () => { looks += 1; }, repair: async () => 'none' as const }; },
+    knownPeers: async () => [],
+    locks,
+    now: c.now,
+    schedule: c.schedule,
+  });
+  rt.onUnlock(A);
+  rt.onLock();
+  await pending[0].cb(); // the grant lands after the stop (a manager that ignores the abort)
+  rt.onUnlock(B);
+  verified = false; // B's session lost its proof before B's grant
+  await pending[1].cb();
+  await c.advance(3 * TICK_MS);
+  assert.deepEqual([pending.map((p) => p.name), built, looks, rt.running()], [[carrierLockName(A), carrierLockName(B)], [], 0, null]);
+});
+
+test('R15 a tick that throws SYNCHRONOUSLY (not a rejected promise) is dropped like any other: the next look still runs on time', async () => {
+  const lm = lockManager(); const c = clock();
+  let calls = 0;
+  const syncThrowOnce = ((now: number) => { calls += 1; if (calls === 1) throw new Error('sync'); return Promise.resolve(void now); }) as unknown as () => Promise<void>;
+  const t1 = tab(lm, c, { tick: syncThrowOnce });
+  t1.rt.onUnlock(A);
+  await c.advance(3 * TICK_MS);
+  assert.ok(calls >= 3, `looks kept running after a synchronous throw (${calls})`);
+  t1.rt.onLock();
 });

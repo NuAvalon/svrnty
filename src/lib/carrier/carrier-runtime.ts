@@ -76,7 +76,7 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
     const live = () => my === gen;
     d.locks
       .request(carrierLockName(owner), { signal: ctrl.signal }, async () => {
-        if (!live()) return;
+        if (!live() || !d.verified(owner)) return; // a grant can arrive after a lock or a switch: ask again, under the lock
         const carrier = d.build(owner);
         holder = owner;
         let inFlight = false;
@@ -98,7 +98,7 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
           if (!live()) return;
           if (inFlight) { again = true; return; }
           inFlight = true;
-          current = carrier.tick(d.now()).then(
+          current = Promise.resolve().then(() => carrier.tick(d.now())).then(
             () => undefined,
             () => undefined, // dropped: the next look runs on time
           );
