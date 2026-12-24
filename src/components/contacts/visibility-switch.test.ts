@@ -172,7 +172,7 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
   assert.ok(from !== -1, 'the Admit function moved: look at this test again');
   const body = whole.slice(from, whole.indexOf('const onDismiss = async', from));
   const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
-  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo });')];
+  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more))')];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.ok(!body.includes('vis.on'), 'the value on the screen is admitted instead of the one the decision named');
   assert.ok(!body.includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
