@@ -1002,7 +1002,8 @@ test('v9 causal closure: a checkpoint listing a change but not its settled known
     world.notes.push(note(cp, A, SA, 605));
     return { world, cp };
   };
-  assert.strictEqual(evaluate(build(false).world).checkpoints.has(build(false).cp.id), false, 'omitting a settled parent is not causally closed');
+  const open = build(false); // ONE build, evaluated once: x and y both settle before the cutoff, y names x, only x is omitted
+  assert.strictEqual(evaluate(open.world).checkpoints.has(open.cp.id), false, 'omitting a settled parent is not causally closed');
   const closed = build(true);
   assert.strictEqual(evaluate(closed.world).checkpoints.has(closed.cp.id), true, 'listing the parent closes the checkpoint');
 });
@@ -1022,4 +1023,63 @@ test('Q2: an expired unwitnessed accept does not consume the invite — a later 
   assert.strictEqual(st.settledChangeIds.has(acc2.id), true, 'the retry settles against the same settled invite');
   assert.strictEqual(st.activeStays.has(SB), true);
   assert.strictEqual(st.sealRecipients.has(B), true);
+});
+
+test('order-invariance: a reversed input ordering evaluates to the identical state', () => {
+  const buildWorld = (): World => {
+    const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: D, stay: SD }]);
+    const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 80 });
+    world.changes.push(proA);
+    world.notes.push(note(proA, B, SB, 85));
+    // D leaves hidden at t=100, then signs while the leave is still hidden (self-outranking material).
+    const leaveD = ch({ kind: 'leave', authorFp: D, authorStayId: SD, t: 100 });
+    const x2 = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 102 });
+    world.changes.push(leaveD, x2);
+    world.notes.push(note(x2, D, SD, 105));
+    // A removes B at t=150 naming the leave; D's note must not count, F's settles it.
+    const rem = ch({ kind: 'remove', authorFp: A, authorStayId: SA, targetFp: B, targetStayId: SB, t: 150, knownParents: [leaveD.id] });
+    world.changes.push(rem);
+    world.notes.push(note(rem, D, SD, 155), note(rem, F, FS, 156));
+    // A demote (self-settles under Rule 7: every other member is removed/left/target/author).
+    const demA = ch({ kind: 'demote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 200 });
+    world.changes.push(demA);
+    const pro2 = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 210 });
+    world.changes.push(pro2);
+    // A checkpoint carrying the causally closed inclusion set.
+    const ids = world.changes.map((c) => c.id);
+    const cp = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 600, checkpointData: { includedChangeIds: [...ids] } });
+    world.changes.push(cp);
+    world.notes.push(note(cp, A, SA, 605));
+    return world;
+  };
+  const snapshot = (st: ReturnType<typeof evaluate>) => ({
+    founderFp: st.founderFp,
+    founderStayId: st.founderStayId,
+    successorFp: st.successorFp,
+    activeStays: [...st.activeStays.entries()].sort(([a], [b]) => a.localeCompare(b)),
+    sealRecipients: [...st.sealRecipients].sort(),
+    settledChangeIds: [...st.settledChangeIds].sort(),
+    voidChangeIds: [...st.voidChangeIds].sort(),
+    checkpoints: [...st.checkpoints.keys()].sort(),
+  });
+  const forward = buildWorld();
+  const reversedWorld: World = { changes: [...forward.changes].reverse(), notes: [...forward.notes].reverse() };
+  assert.deepStrictEqual(snapshot(evaluate(reversedWorld)), snapshot(evaluate(forward)),
+    'reversing the input order must not move any piece of the evaluated state');
+});
+
+test('exact tie: a witness note stamped at the very instant of the leaver\'s leave stamp does not count', () => {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: D, stay: SD }]);
+  const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 80 });
+  world.changes.push(proA);
+  world.notes.push(note(proA, B, SB, 85));
+  // x by admin A at t=140; D leaves at exactly t=150 with NOTHING hidden (no later signed material before anyone names it).
+  const x = ch({ kind: 'invite', authorFp: A, authorStayId: SA, targetFp: C, t: 140 });
+  const leaveD = ch({ kind: 'leave', authorFp: D, authorStayId: SD, t: 150 });
+  world.changes.push(x, leaveD);
+  // D's note for x is stamped at t=150 — an exact tie with the leave stamp.
+  world.notes.push(note(x, D, SD, 150));
+  const st = evaluate(world);
+  assert.strictEqual(st.settledChangeIds.has(x.id), false, 'a leave at exactly the note time disqualifies the witness');
+  assert.strictEqual(st.pendingInvites.has(x.id), false);
 });

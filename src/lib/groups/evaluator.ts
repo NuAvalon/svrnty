@@ -15,6 +15,7 @@
 import type {
   ChangeId,
   CheckpointStatus,
+  SignedTimeStamp,
   EvaluatedGroupState,
   GroupChange,
   GroupGenesis,
@@ -51,14 +52,14 @@ export function effectiveLeaveForWitness(
   stayId: StayId,
   leaves: readonly GroupChange[],
   signed: ReadonlyArray<{ stampT: number }>,
-  allChanges?: readonly GroupChange[],
+  allChanges: readonly GroupChange[],
 ): number | null {
   const mine = leaves.filter((l) => l.kind === 'leave' && l.authorStayId === stayId);
   if (mine.length === 0) return null;
   let best: number | null = null;
   for (const l of mine) {
     const leaveT = l.stamp ? l.stamp.t : 0;
-    const knownT = allChanges ? leaveKnownT(l, allChanges) : Infinity;
+    const knownT = leaveKnownT(l, allChanges);
     let post = -1;
     for (const s of signed) {
       if (s.stampT > leaveT && s.stampT < knownT) post = Math.max(post, s.stampT); // only what they signed while the leave was hidden
@@ -121,12 +122,26 @@ export function evaluateGroupState(input: {
   for (const c of stamped) recordSigned(c.authorStayId, (c.stamp as { t: number }).t);
   for (const n of notes) recordSigned(n.witnessStayId, n.stamp.t);
   const leaves = stamped.filter((c) => c.kind === 'leave');
+  // leaveKnownBasis is computed ONCE, before the settlement pass, so effLeave never depends on voidIds or on
+  // input order: any change whose author signature AND time stamp verified counts toward leaveKnownT — settled,
+  // unwitnessed, or later voided — while forged/unverified changes never cut off hidden-period witnessing. The
+  // candidate keys are the base keys plus anything a switch-time-server change introduces, so a new-key stamp is
+  // not excluded merely because its switch has not activated yet at whatever moment effLeave happens to be read.
+  const candidateTimeKeys = new Set<string>([genesis.mainTimeKeyId, genesis.spareTimeKeyId]);
+  for (const c of stamped) {
+    if (c.kind === 'switch-time-server' && c.switchData) {
+      candidateTimeKeys.add(c.switchData.newMainKeyId);
+      candidateTimeKeys.add(c.switchData.newSpareKeyId);
+    }
+  }
+  const leaveKnownBasis = stamped.filter((c) =>
+    input.verifyTimeStamp(c.stamp as SignedTimeStamp, candidateTimeKeys) === true);
   const effLeave = (stayId: StayId): number | null =>
     effectiveLeaveForWitness(
       stayId,
       leaves,
       signedByStayId.get(stayId) ?? [],
-      stamped.filter((c) => !voidIds.has(c.id)),
+      leaveKnownBasis,
     );
 
   // ---- Chronological settlement pass ----
