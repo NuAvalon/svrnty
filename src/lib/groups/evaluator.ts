@@ -123,19 +123,69 @@ export function evaluateGroupState(input: {
   for (const n of notes) recordSigned(n.witnessStayId, n.stamp.t);
   const leaves = stamped.filter((c) => c.kind === 'leave');
   // leaveKnownBasis is computed ONCE, before the settlement pass, so effLeave never depends on voidIds or on
-  // input order: any change whose author signature AND time stamp verified counts toward leaveKnownT — settled,
-  // unwitnessed, or later voided — while forged/unverified changes never cut off hidden-period witnessing. The
-  // candidate keys are the base keys plus anything a switch-time-server change introduces, so a new-key stamp is
-  // not excluded merely because its switch has not activated yet at whatever moment effLeave happens to be read.
-  const candidateTimeKeys = new Set<string>([genesis.mainTimeKeyId, genesis.spareTimeKeyId]);
-  for (const c of stamped) {
-    if (c.kind === 'switch-time-server' && c.switchData) {
-      candidateTimeKeys.add(c.switchData.newMainKeyId);
-      candidateTimeKeys.add(c.switchData.newSpareKeyId);
+  // input order. A key a switch-time-server brings verifies stamps ONLY at or after that switch's own stamp time
+  // (rule (b)), and the switch itself counts ONLY when it carries Section-2b authority — signed by whoever holds
+  // founder authority at its stamp time — and is validly witnessed within L. An unauthorized or unwitnessed
+  // switch adds nothing, so keys it names can never cut off hidden-period witnessing.
+  const keyValidFrom = new Map<string, number>([
+    [genesis.mainTimeKeyId, -Infinity],
+    [genesis.spareTimeKeyId, -Infinity],
+  ]);
+  const acceptedKeysAt = (t: number): Set<string> => {
+    const out = new Set<string>();
+    for (const [k, validFrom] of keyValidFrom) if (validFrom <= t) out.add(k);
+    return out;
+  };
+  const basisNoteValid = (x: GroupChange, keys: Set<string>): boolean => {
+    const xt = (x.stamp as SignedTimeStamp).t;
+    return notes.some((n) =>
+      n.changeId === x.id
+      && n.witnessFp !== x.authorFp
+      && !banished.has(n.witnessFp)
+      && n.stamp.t >= xt
+      && n.stamp.t <= xt + policy.L
+      && input.verifyTimeStamp(n.stamp, keys) === true);
+  };
+  // Walk everything in stamp order, tracking founder authority through witnessed handovers so a switch is judged
+  // against whoever held the founder seat at the switch's own stamp time. Conservative approximation: in
+  // after-wait mode any object-successor stamped inside the wait window cancels the transfer, and claim-successor
+  // takeovers are not tracked (an untracked transfer only ever shrinks the basis, never widens it).
+  const sortedForBasis = [...stamped].sort((a, b) =>
+    (a.stamp as SignedTimeStamp).t - (b.stamp as SignedTimeStamp).t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const transfers: Array<{ effectT: number; fp: MemberFp | null }> = [];
+  const basisFounderAt = (t: number): MemberFp | null => {
+    let fp: MemberFp | null = genesis.founderFp;
+    for (const tr of transfers) if (tr.effectT <= t) fp = tr.fp;
+    return fp;
+  };
+  for (const x of sortedForBasis) {
+    const xt = (x.stamp as SignedTimeStamp).t;
+    if (x.kind === 'switch-time-server' && x.switchData) {
+      const switchVerifyKeys = new Set([...acceptedKeysAt(xt), x.switchData.newMainKeyId, x.switchData.newSpareKeyId]);
+      const authoritative = x.authorFp === basisFounderAt(xt) && basisFounderAt(xt) !== null;
+      const stampOk = input.verifyTimeStamp(x.stamp as SignedTimeStamp, switchVerifyKeys) === true;
+      if (authoritative && stampOk && basisNoteValid(x, switchVerifyKeys)) {
+        const record = (k: string) => keyValidFrom.set(k, Math.min(keyValidFrom.get(k) ?? Infinity, xt));
+        record(x.switchData.newMainKeyId);
+        record(x.switchData.newSpareKeyId);
+      }
+    } else if (x.kind === 'handover-founder' && x.targetFp && x.authorFp === basisFounderAt(xt)) {
+      if (basisNoteValid(x, acceptedKeysAt(xt))) {
+        let effectT = xt;
+        let objected = false;
+        if (policy.successorTakeoverMode === 'after-wait') {
+          effectT = xt + policy.successorWaitDuration;
+          objected = sortedForBasis.some((o) =>
+            o.kind === 'object-successor'
+            && (o.stamp as SignedTimeStamp).t > xt
+            && (o.stamp as SignedTimeStamp).t <= xt + policy.successorWaitDuration);
+        }
+        if (!objected) transfers.push({ effectT, fp: x.targetFp });
+      }
     }
   }
   const leaveKnownBasis = stamped.filter((c) =>
-    input.verifyTimeStamp(c.stamp as SignedTimeStamp, candidateTimeKeys) === true);
+    input.verifyTimeStamp(c.stamp as SignedTimeStamp, acceptedKeysAt((c.stamp as SignedTimeStamp).t)) === true);
   const effLeave = (stayId: StayId): number | null =>
     effectiveLeaveForWitness(
       stayId,
@@ -298,6 +348,10 @@ export function evaluateGroupState(input: {
     let ok = true;
     if (['invite', 'remove', 'demote', 'pause', 'promote'].includes(c.kind)) {
       ok = holdsAdminAt(c.authorStayId, c.authorFp, c.stamp?.t ?? 0);
+    }
+    if (c.kind === 'switch-time-server') {
+      // Section 2b: the founder signs a switch — never an admin, never anyone else.
+      ok = currentFounderFp() !== null && c.authorFp === currentFounderFp();
     }
     authorityCache.set(c.id, ok);
     return ok;

@@ -1045,6 +1045,16 @@ test('order-invariance: a reversed input ordering evaluates to the identical sta
     world.changes.push(demA);
     const pro2 = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 210 });
     world.changes.push(pro2);
+    // A valid witnessed switch and a post-switch naming change, so the leaveKnownBasis key walk is exercised too.
+    const sw = ch({
+      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 250,
+      switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+    });
+    world.changes.push(sw);
+    world.notes.push(note(sw, A, SA, 255));
+    const post = ch({ kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 260, keyId: 'main2', knownParents: [sw.id] });
+    world.changes.push(post);
+    world.notes.push(note(post, F, FS, 265, 'main2'));
     // A checkpoint carrying the causally closed inclusion set.
     const ids = world.changes.map((c) => c.id);
     const cp = ch({ kind: 'checkpoint', authorFp: F, authorStayId: FS, t: 600, checkpointData: { includedChangeIds: [...ids] } });
@@ -1082,4 +1092,87 @@ test('exact tie: a witness note stamped at the very instant of the leaver\'s lea
   const st = evaluate(world);
   assert.strictEqual(st.settledChangeIds.has(x.id), false, 'a leave at exactly the note time disqualifies the witness');
   assert.strictEqual(st.pendingInvites.has(x.id), false);
+});
+
+// ---------- leaveKnownBasis: authority / witnessing / validFrom on switch keys ----------
+
+/** A key-aware verifier: a stamp verifies exactly when its key both exists and is in the accepted set the evaluator offers. */
+function keyAwareVerifier(existingKeys: ReadonlySet<string>): import('./types').VerifyTimeStamp {
+  return (st, activeKeys) => existingKeys.has(st.keyId) && activeKeys.has(st.keyId);
+}
+
+/** Shared hidden-leave world: D leaves at t=100 hidden; x is A's invite at t=140 that ONLY D ever witnesses. */
+function hiddenLeaveWorld(): { world: World; x: GroupChange; leaveD: GroupChange } {
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }, { fp: D, stay: SD }]);
+  const proA = ch({ kind: 'promote', authorFp: F, authorStayId: FS, targetFp: A, targetStayId: SA, t: 80 });
+  world.changes.push(proA);
+  world.notes.push(note(proA, B, SB, 85));
+  const leaveD = ch({ kind: 'leave', authorFp: D, authorStayId: SD, t: 100 });
+  const x = ch({ kind: 'invite', authorFp: A, authorStayId: SA, targetFp: C, t: 140 });
+  world.changes.push(leaveD, x);
+  return { world, x, leaveD };
+}
+
+test('leaveKnownBasis: a naming change whose stamp is REJECTED never cuts off hidden-period witnessing', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare'])); // 'evil' is not a key the time server has ever held
+  const build = (keyId: string): { world: World; x: GroupChange } => {
+    const { world, x, leaveD } = hiddenLeaveWorld();
+    // A names the leave at t=142 — before D's hidden-period note — but stamped under keyId.
+    const y = ch({ kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 142, keyId, knownParents: [leaveD.id] });
+    world.changes.push(y);
+    world.notes.push(note(x, D, SD, 145)); // D's only-signed-while-hidden witness note
+    return { world, x };
+  };
+  const forged = build('evil');
+  assert.strictEqual(evaluate(forged.world, { verifyTimeStamp: verifier }).settledChangeIds.has(forged.x.id), true,
+    'the rejected stamp is not in leaveKnownBasis, so the leave stays hidden and the note still witnesses');
+  const control = build('main');
+  assert.strictEqual(evaluate(control.world, { verifyTimeStamp: verifier }).settledChangeIds.has(control.x.id), false,
+    'control: the same naming change under a valid key DOES cut the note off');
+});
+
+test('leaveKnownBasis: an unauthorized switch-time-server never lends its keys authority', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const { world, x, leaveD } = hiddenLeaveWorld();
+  // B — a plain member with no founder authority — authors a switch, even validly witnessed.
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: B, authorStayId: SB, t: 105,
+    switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+  });
+  world.changes.push(sw);
+  world.notes.push(note(sw, A, SA, 108));
+  // A names the leave at t=142 stamped under the unauthorized switch's key.
+  const y = ch({ kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 142, keyId: 'main2', knownParents: [leaveD.id] });
+  world.changes.push(y);
+  world.notes.push(note(x, D, SD, 145));
+  const st = evaluate(world, { verifyTimeStamp: verifier });
+  assert.strictEqual(st.settledChangeIds.has(x.id), true,
+    'main2 never entered the basis through an unauthorized switch, so the leave stays hidden and the note witnesses');
+  assert.strictEqual(st.activeTimeKeys.has('main2'), false, 'the unauthorized switch never activates in the main pass either');
+});
+
+test('leaveKnownBasis: a valid switch key verifies stamps only at or after the switch stamp time', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const build = (yT: number, yKey: string, noteT: number): { world: World; x: GroupChange } => {
+    const { world, x, leaveD } = hiddenLeaveWorld();
+    // The founder's own valid, witnessed switch at t=200 bringing main2.
+    const sw = ch({
+      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+      switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+    });
+    world.changes.push(sw);
+    world.notes.push(note(sw, A, SA, 205));
+    const y = ch({ kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: yT, keyId: yKey, knownParents: [leaveD.id] });
+    world.changes.push(y);
+    world.notes.push(note(x, D, SD, noteT));
+    return { world, x };
+  };
+  // main2 stamped at t=160 — BEFORE the switch's own t=200: not yet a key anything may use.
+  const early = build(160, 'main2', 180);
+  assert.strictEqual(evaluate(early.world, { verifyTimeStamp: verifier }).settledChangeIds.has(early.x.id), true,
+    'a pre-switch main2 stamp is not in the basis, so the hidden-period note at 180 still witnesses');
+  // Control: main2 at t=205 (at/after the switch) — the leave is known at 205 and the later note at 210 extends nothing.
+  const late = build(205, 'main2', 210);
+  assert.strictEqual(evaluate(late.world, { verifyTimeStamp: verifier }).settledChangeIds.has(late.x.id), false,
+    'a post-switch main2 stamp names the leave for real and cuts off the later note');
 });
