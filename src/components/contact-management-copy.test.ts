@@ -103,7 +103,7 @@ test('CM5 an unknown error is logged by class name and code only (never the mess
   } finally { console.error = real; }
 });
 
-test('CM6 THE COMPONENT: no error text is read, the nine refusals are typed, the fifteen catches use the site map, and the safety message still comes first', () => {
+test('CM6 THE COMPONENT: no error text is read, the nine refusals are typed, the fifteen catches and the book refusal use the site map, and the safety message still comes first', () => {
   const cm = code('ContactManagement.tsx');
   assert.ok(!/\.message\b/.test(cm.replace(/\b(result|exchangeResult|view|failure|status)\.message\b/g, '')), 'no error .message left in the contact book');
   assert.equal((cm.match(/throw new Error\(/g) ?? []).length, 0, 'no sentence is thrown as text');
@@ -117,7 +117,8 @@ test('CM6 THE COMPONENT: no error text is read, the nine refusals are typed, the
     "setError(contactFailureMessage(err, 'share'))", "message: contactFailureMessage(err, 'import')", "setError(contactFailureMessage(err, 'export'))",
     "setLinkError(contactFailureMessage(err, 'link'))", "setError(contactFailureMessage(err, 'renameGroup'))", "setError(contactFailureMessage(err, 'removeGroup'))",
     "setError(contactFailureMessage(err, 'assignGroup'))",
+    "setError(contactFailureMessage(err, site))", // bookRefused: a write refused while a row of the book doesn't open (the trust action and the tag toggle use it)
   ];
   for (const e of expected) assert.equal(cm.split(e).length - 1, 1, e);
-  assert.equal((cm.match(/contactFailureMessage\(/g) ?? []).length, 15, 'fifteen catches, one call each (Block/Unblock is one call, the site chosen by `blocked`)');
+  assert.equal((cm.match(/contactFailureMessage\(/g) ?? []).length, 16, 'fifteen catches + the book refusal, one call each (Block/Unblock is one call, the site chosen by `blocked`)');
 });

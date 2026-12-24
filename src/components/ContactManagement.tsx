@@ -59,7 +59,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, hasUnprotectedContactRows, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
+  getAllContacts, listReadableContacts, assertBookOpens, UnreadableContactRows, hasUnprotectedContactRows, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -91,7 +91,7 @@ import { toContactBookJson } from '@/lib/contacts/book-export';
 import { exportable, exportCountLine, vcfEdge } from '@/lib/contacts/exportable';
 import { ContactBookTooLarge, contactBookEntries, contactBookFile, importContactBook, importMessage } from '@/lib/contacts/book-import';
 import { errorTag, plainPasteFailureMessage } from '@/lib/contacts/contact-io-errors';
-import { ContactInputError, contactFailureMessage } from './contact-management-copy';
+import { ContactInputError, contactFailureMessage, UNREADABLE_BOOK_LINE, UNREADABLE_REFUSAL_LINE, type ContactFailureSite } from './contact-management-copy';
 import { CONTACT_REFUSAL_MESSAGES } from '@/lib/contacts/contact-refusal';
 import { SEALED_BOOK_MESSAGES, looksSealed, namesDifferentOwner, openSealedBook, sealedFailureMessage, splitMissingKeys, splitUnbindable } from '@/lib/contacts/sealed-book-import';
 import {
@@ -222,6 +222,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [liveIds, setLiveIds] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(false);
   const [unprotectedRows, setUnprotectedRows] = useState(false);
+  const [bookUnreadable, setBookUnreadable] = useState(false); // a row of the book does not open: one neutral line, never a count or a name
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [bookSort, setBookSort] = useState<BookSort>('name-asc');
@@ -312,12 +313,19 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
   // --- IndexedDB operations ---
 
+  // A write this screen starts, refused while a row of the book does not open: the neutral line (never err.message), and nothing written.
+  const bookRefused = async (site: ContactFailureSite): Promise<boolean> => {
+    try { await assertBookOpens(fingerprint!); return false; } catch (err) { setError(contactFailureMessage(err, site)); return true; }
+  };
+
   const loadContacts = useCallback(async () => {
     if (!fingerprint) return;
     try {
       setLoading(true);
       setError(null);
-      const records = await getAllContacts(fingerprint);
+      // The rows that open, and whether any did not: one row that doesn't open no longer empties the whole book (it is skipped, never repaired or deleted).
+      const { contacts: records, unreadable } = await listReadableContacts(fingerprint);
+      setBookUnreadable(unreadable > 0);
       // a row shows blocked if ANY row of its person is blocked (isBlockedPerson), the same rule inbound admission uses, so a
       // blocked person's twin row never reads "not blocked" in the book.
       const blockedOf = blockedPersonIndex(records);
@@ -506,6 +514,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     const handleAddContact = async () => {
     if (!fingerprint) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setError(null);
       if (!newContactForm.name || !newContactForm.fingerprint) {
@@ -537,6 +546,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleUpdateContact = async () => {
     if (!fingerprint) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setError(null);
       if (!editContactForm.name) {
@@ -564,6 +574,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleDeleteContact = async (contactId: string) => {
     if (!fingerprint) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setError(null);
       // #572 part 2 (6th invariant-exit, Flint seal #157713): contact-REMOVE is a reveal-set exit too —
@@ -596,6 +607,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     if (!fingerprint) return;
     const newLevel = isTrusted(contact) ? 'unverified' : 'trusted';
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setError(null);
       // Route through the single trust-transition chokepoint: local write (+trust_history +#111) +
@@ -634,6 +646,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleOwnerVerify = async (contact: Contact, method: OwnerLocalVerify['method']) => {
     if (!fingerprint) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setError(null);
       // Owner-local verify (trust prereq): persist owner_verified_at via the REAL recipe patch
@@ -651,6 +664,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleSetBlocked = async (contact: Contact, blocked: boolean) => {
     if (!fingerprint) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setError(null);
       // Blocking clears open_visibility so the peer leaves every PSI reveal set (a blocked peer must never keep discovering you via a stale
@@ -693,13 +707,14 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleSetDelivery = async (choice: ContactDeliveryChoice) => {
     if (!deliveryContact) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setDeliveryBusy(true);
       setDeliveryError(null);
       await updateContact(deliveryContact.id, (fresh) => contactDeliveryPatch(fresh, choice));
       await loadContacts();
       onContactsChange?.();
-    } catch {
-      setDeliveryError(DELIVERY_COPY.writeFailed);
+    } catch (err) {
+      setDeliveryError(err instanceof UnreadableContactRows ? UNREADABLE_REFUSAL_LINE : DELIVERY_COPY.writeFailed);
     } finally {
       setDeliveryBusy(false);
     }
@@ -727,6 +742,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     if (!selectedContact || !confirmTarget) return;
     setConfirmBusy(true);
     try {
+      if (await bookRefused('trust')) return; // the whole book must open before a write (a row that doesn't could be a blocked person's)
       const result = await applyTrustAction(kind, confirmTarget, {
         applyLocal: async (patch) => {
           if (patch.kind === 'remove') {
@@ -775,6 +791,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleImportExchange = async () => {
     if (!fingerprint || !exchangeImportData.trim()) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setExchangeResult(null);
       const card = JSON.parse(exchangeImportData.trim());
@@ -955,6 +972,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     if (!fingerprint || !importData) return;
     if (importSealed && !importPassword) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setImportError(null);
       setImportNote(null);
@@ -1017,7 +1035,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setImportPassword('');
       setShowImportDialog(false);
     } catch (err) {
-      if (!(err instanceof ContactBookTooLarge || err instanceof SyntaxError)) console.error('Contact import failed:', errorTag(err));
+      if (!(err instanceof ContactBookTooLarge || err instanceof SyntaxError || err instanceof UnreadableContactRows)) console.error('Contact import failed:', errorTag(err));
       setImportError(plainPasteFailureMessage(err));
     } finally {
       setLoading(false);
@@ -1049,6 +1067,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleLinkToSvrnty = async () => {
     if (!selectedContact || !fingerprint) return;
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLinkError(null);
       setLoading(true);
       const fp = linkFingerprint.trim();
@@ -1076,6 +1095,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const handleToggleGroup = async (tag: string) => {
     if (!selectedContact || !fingerprint) return;
     // The tag list is recomputed from the record held when the write runs, not from the copy this dialog opened with.
+    if (await bookRefused('edit')) return; // the whole book must open before a write (a row that doesn't could be a blocked person's)
     await updateContact(selectedContact.id, (fresh) => toggleTagPatch(fresh, tag));
     const after = await getContact(selectedContact.id, fingerprint);
     if (after) setSelectedContact(recordToContact(after));
@@ -1097,6 +1117,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     const seen = readShareSettings(selectedContact);
     // Go-private is a write that protects the owner, and a share-settings change cannot be told apart in advance: all of them take the book lock (shared) and the contact's lock.
     try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       await withSafetyWrite(selectedContact.id, () => updateContact(selectedContact.id, (fresh) => shareSettingsPatch(fresh, seen, next)));
     } catch (err) {
       const words = describeSafetyWriteFailure(err, 'Sharing setting');
@@ -1142,6 +1163,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       }}
     >
       
+      {bookUnreadable && (
+        <p role="status" data-testid="unreadable-contact-rows" style={{ margin: 0, padding: '14px 20px', borderBottom: `1px solid ${E.border}`, color: E.text, fontSize: 13, lineHeight: 1.5 }}>
+          {UNREADABLE_BOOK_LINE}
+        </p>
+      )}
       {unprotectedRows && (
         <p role="status" data-testid="unprotected-contact-rows" style={{ margin: 0, padding: '14px 20px', borderBottom: `1px solid ${E.border}`, color: E.text, fontSize: 13, lineHeight: 1.5 }}>
           {UNPROTECTED_CONTACT_ROWS_LINE}
@@ -1513,6 +1539,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                               const next = editGroupTagName.trim();
                               if (!next || next === tag) return;
                               try {
+                                await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                                 for (const c of contacts) {
                                   if (!(c.metadata?.tags || []).includes(tag)) continue; // a cheap filter on the loaded list; the write re-checks on the record it holds
                                   await updateContact(c.id, (fresh) => renameTagPatch(fresh, tag, next));
@@ -1596,6 +1623,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                             onClick={async () => {
                               if (!window.confirm(`Remove group “${tag}” from all contacts? Tags are local-only.`)) return;
                               try {
+                                await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                                 for (const c of contacts) {
                                   if (!(c.metadata?.tags || []).includes(tag)) continue; // a cheap filter on the loaded list; the write re-checks on the record it holds
                                   await updateContact(c.id, (fresh) => removeTagPatch(fresh, tag));
@@ -1703,6 +1731,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                   void (async () => {
                     setLoading(true);
                     try {
+                      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                       for (const id of selectedIds) {
                         const c = contacts.find((x) => x.id === id);
                         if (!c) continue;
