@@ -154,8 +154,9 @@ test('T9/T10: one unreadable contact row elsewhere in the book: the join for a c
   await breakRow(A, otherId[0]);
   const sent: string[] = [];
   A.on('request', (r) => {
-    const path = new URL(r.url()).pathname;
-    if (r.method() !== 'GET' && r.method() !== 'HEAD' && path !== DEV_OVERLAY) sent.push(`${r.method()} ${path}`);
+    const u = new URL(r.url());
+    const devOverlay = u.pathname === DEV_OVERLAY && u.origin === new URL(A.url()).origin;   // only to the page's own dev server
+    if (r.method() !== 'GET' && r.method() !== 'HEAD' && !devOverlay) sent.push(`${r.method()} ${u.pathname}`);
   });
   await A.getByTestId('join-sheet-keep').click();
   await expect(A.getByText(DONE_UNKNOWN)).toBeVisible({ timeout: 60_000 });

@@ -130,8 +130,9 @@ const DEV_OVERLAY = '/__nextjs_original-stack-frames';
 function watchWrites(page: Page): string[] {
   const out: string[] = [];
   page.on('request', (r) => {
-    const path = new URL(r.url()).pathname;
-    if (!['GET', 'HEAD', 'OPTIONS'].includes(r.method()) && path !== DEV_OVERLAY) out.push(`${r.method()} ${path}`);
+    const u = new URL(r.url());
+    const devOverlay = u.pathname === DEV_OVERLAY && u.origin === new URL(page.url()).origin;   // only to the page's own dev server
+    if (!['GET', 'HEAD', 'OPTIONS'].includes(r.method()) && !devOverlay) out.push(`${r.method()} ${u.pathname}`);
   });
   return out;
 }
