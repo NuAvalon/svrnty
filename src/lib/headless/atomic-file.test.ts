@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readJsonStrict, writeFileAtomic, RATCHET_HINT } from './atomic-file';
+import { readJsonStrict, sweepAtomicTmpOrphans, writeFileAtomic, RATCHET_HINT } from './atomic-file';
 import { HeadlessStore } from './headless-store';
 
 const dir = () => mkdtempSync(join(tmpdir(), 'atomic-file-'));
@@ -80,4 +81,71 @@ test('writeFileAtomic: a stale tmp from a crashed run (even a symlink) is replac
   writeFileAtomic(p, '{"ok":true}');
   assert.equal(readFileSync(victim, 'utf8'), 'keep');
   assert.equal(readFileSync(p, 'utf8'), '{"ok":true}');
+});
+
+test('sweepAtomicTmpOrphans: only dead-pid pre-start exact tmp names are removed and logged', () => {
+  const d = dir();
+  const startedAt = 1_700_000_000_000;
+  const old = new Date(startedAt - 1_000);
+  const fresh = new Date(startedAt + 1_000);
+  const plant = (name: string, date: Date = old) => {
+    writeFileSync(join(d, name), 'x');
+    utimesSync(join(d, name), date, date);
+  };
+  const deadOld = [
+    'store.json.tmp.100',
+    'store.json.bak.tmp.100',
+    'decrypt-attempts.json.tmp.100',
+    'send-attempts.jsonl.tmp.100',
+  ];
+  const survivors = [
+    'ratchet-sessions.json.tmp.200',
+    'gate.json.tmp.300',
+    'store.json.tmp.abc',
+    'store.json.tmp.0100',
+    'store.json.tmp.100.extra',
+    '.tmp.100',
+    'store.json',
+    'store.json.bak',
+  ];
+  for (const name of deadOld) plant(name);
+  for (const name of survivors) plant(name, name === 'gate.json.tmp.300' ? fresh : old);
+  const logs: string[] = [];
+  const removed = sweepAtomicTmpOrphans(d, {
+    startedAt,
+    isPidRunning: (pid) => pid === 200,
+    log: (line) => logs.push(line),
+  });
+  assert.deepEqual(removed.sort(), [...deadOld].sort());
+  assert.deepEqual(readdirSync(d).sort(), [...survivors].sort());
+  assert.equal(logs.length, 1);
+  const logged = JSON.parse(logs[0]);
+  assert.equal(logged.atomic_tmp_reaper.dir, d);
+  assert.deepEqual(logged.atomic_tmp_reaper.removed.sort(), [...deadOld].sort());
+});
+
+test('sweepAtomicTmpOrphans: unlinks the symlink itself and never follows it', () => {
+  const d = dir(); const victim = join(d, 'victim'); const tmp = join(d, 'store.json.tmp.400');
+  writeFileSync(victim, 'keep');
+  symlinkSync(victim, tmp);
+  const removed = sweepAtomicTmpOrphans(d, {
+    startedAt: Date.now() + 60_000,
+    isPidRunning: () => false,
+    log: () => {},
+  });
+  assert.deepEqual(removed, ['store.json.tmp.400']);
+  assert.equal(readFileSync(victim, 'utf8'), 'keep');
+  assert.equal(existsSync(tmp), false);
+});
+
+test('HeadlessStore open sweeps a dead writer tmp orphan before reading', () => {
+  const d = dir(); const p = join(d, 'store.json');
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  const deadPid = child.pid;
+  assert.ok(deadPid > 0);
+  const tmp = `${p}.tmp.${deadPid}`;
+  writeFileSync(tmp, 'orphan');
+  utimesSync(tmp, new Date(0), new Date(0));
+  new HeadlessStore({ path: p });
+  assert.equal(existsSync(tmp), false);
 });

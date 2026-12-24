@@ -15,10 +15,10 @@
  * update (read-modify-write); that needs one writer per agent dir.
  */
 import {
-  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync,
-  unlinkSync, writeFileSync,
+  chmodSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readFileSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const RESTORE_BAK_HINT = 'Restore from <path>.bak or repair it by hand.';
 export const RATCHET_HINT =
@@ -36,6 +36,65 @@ function isValidJson(path: string): boolean {
 
 function unlinkQuiet(path: string): void {
   try { unlinkSync(path); } catch { /* absent */ }
+}
+
+const ATOMIC_TMP_NAME = /^(.+)\.tmp\.([1-9]\d{0,15})$/;
+
+function pidIsRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function processStartMs(): number {
+  return Date.now() - process.uptime() * 1000;
+}
+
+export function sweepAtomicTmpOrphans(
+  dir: string,
+  opts: {
+    startedAt?: number;
+    isPidRunning?: (pid: number) => boolean;
+    log?: (line: string) => void;
+  } = {},
+): string[] {
+  const startedAt = opts.startedAt ?? processStartMs();
+  const isRunning = opts.isPidRunning ?? pidIsRunning;
+  const log = opts.log ?? ((line: string) => console.error(line));
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw e;
+  }
+  const removed: string[] = [];
+  for (const name of names) {
+    const match = ATOMIC_TMP_NAME.exec(name);
+    if (!match) continue;
+    const pid = Number(match[2]);
+    if (!Number.isSafeInteger(pid) || isRunning(pid)) continue;
+    const path = join(dir, name);
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch {
+      continue;
+    }
+    if (!(st.isFile() || st.isSymbolicLink())) continue;
+    if (st.mtimeMs >= startedAt) continue;
+    try {
+      unlinkSync(path);
+      removed.push(name);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+  }
+  if (removed.length > 0) log(JSON.stringify({ atomic_tmp_reaper: { dir, removed } }));
+  return removed;
 }
 
 /**

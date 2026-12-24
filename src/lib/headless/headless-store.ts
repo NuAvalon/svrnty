@@ -8,7 +8,8 @@
 //
 // NOTE: this is a HEADLESS-ONLY module (imports node:fs) — never import it into the browser bundle.
 
-import { readJsonStrict, writeFileAtomic } from './atomic-file';
+import { readJsonStrict, sweepAtomicTmpOrphans, writeFileAtomic } from './atomic-file';
+import { dirname } from 'node:path';
 import type { DeliveryDefaultRead } from '@/lib/trust/delivery-receipt-setting';
 import { withWriterLock } from './writer-lock';
 import { assertFingerprintUnchanged } from '@/lib/identity/contact-identity';
@@ -165,6 +166,7 @@ export class HeadlessStore {
     if (this.atRestKey && this.atRestKey.length !== 32) {
       throw new Error('HeadlessStore atRestKey must be 32 bytes (AES-256-GCM)');
     }
+    if (this.path) sweepAtomicTmpOrphans(dirname(this.path));
     this.load();
   }
 
