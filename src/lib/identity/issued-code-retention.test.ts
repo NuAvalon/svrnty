@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import {
   initSessionKey,
+  storeKey,
   recordIssuedGrowCode,
   recordAcceptedJoiner,
   loadIssuedCodeMap,
@@ -26,13 +27,14 @@ import {
   pruneIssuedCodes,
   type IssuedCodeMap,
 } from './client-store';
+import { decryptContactRecord } from './contact-crypto';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { mailboxConfig } from '../relay/mailbox-config';
 
 const DAY = 24 * 60 * 60 * 1000;
 const WINDOW = 7 * DAY; // the code's own acceptance window (R1_ACCEPTANCE_WINDOW_MS)
 const fp = (): string => bytesToHex(randomBytes(32)); // a canonical 64 lower-hex id; unique per test so the raw map never carries another test's rows
-const ISSUED_KEY = 'issued_grow_codes';
+const issuedKey = (owner: string): string => `atrest:codes:${owner}`;
 
 async function withClock<T>(offsetMs: number, f: () => Promise<T>): Promise<T> {
   const real = Date.now;
@@ -43,56 +45,79 @@ async function withClock<T>(offsetMs: number, f: () => Promise<T>): Promise<T> {
     Date.now = real;
   }
 }
-/** The persisted row EXACTLY as stored (a string), read straight from IndexedDB: what a person holding the device could read. */
-async function rawIssued(): Promise<string> {
+/** The persisted sealed bag OPENED as JSON. contacts-at-rest means the stored row itself is ciphertext, so the release assertions open it with the test passphrase rather than reading plaintext off the device. */
+async function rawSetting(key: string): Promise<{ value?: unknown } | undefined> {
   const dbs = await (indexedDB as unknown as { databases(): Promise<Array<{ name?: string }>> }).databases();
   const name = dbs.map((d) => d.name).find((n) => n === 'svrnty');
   assert.ok(name, 'the client database exists');
   const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open(name!); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
   try {
-    const rec = await new Promise<{ value?: string } | undefined>((res, rej) => { const r = db.transaction('settings', 'readonly').objectStore('settings').get(ISSUED_KEY); r.onsuccess = () => res(r.result as { value?: string } | undefined); r.onerror = () => rej(r.error); });
-    return rec?.value ?? '';
+    return await new Promise<{ value?: unknown } | undefined>((res, rej) => { const r = db.transaction('settings', 'readonly').objectStore('settings').get(key); r.onsuccess = () => res(r.result as { value?: unknown } | undefined); r.onerror = () => rej(r.error); });
   } finally {
     db.close();
   }
+}
+let testKey: CryptoKey | null = null;
+async function rawIssued(owner: string): Promise<string> {
+  const rec = await rawSetting(issuedKey(owner));
+  const sealed = rec?.value as { iv: string; ciphertext: string; enc_version?: number } | undefined;
+  if (!sealed) return '';
+  if (!testKey) {
+    const saltRow = await rawSetting('key_encryption_salt');
+    const km = await crypto.subtle.importKey('raw', new TextEncoder().encode('pw-retention-test'), 'PBKDF2', false, ['deriveKey']);
+    testKey = await crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: Uint8Array.from(Buffer.from(String(saltRow?.value), 'base64')), iterations: 600_000, hash: 'SHA-256' },
+      km,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  }
+  return JSON.stringify(await decryptContactRecord(testKey, 'atrest:codes', owner, sealed));
 }
 let unlocked = false;
 async function unlock(): Promise<void> {
   if (!unlocked) await initSessionKey('pw-retention-test');
   unlocked = true;
 }
+/** An owner whose own key record opens under this session (the A11/M9 proof every at-rest write requires). */
+async function verifiedOwner(): Promise<string> {
+  const owner = fp();
+  await storeKey(owner, 'private-key-material', 'p');
+  return owner;
+}
 
 test('K1 (a\') on the REAL loader a redelivery AFTER the window still finds the accepted joiner: the row is kept, non-outstanding, until acceptUntil + the relay hold, then gone', async () => {
   await unlock();
-  const owner = fp();
+  const owner = await verifiedOwner();
   const joiner = fp();
   await recordIssuedGrowCode(owner, 'KEEP1', 1, 'remote');
   await recordAcceptedJoiner(owner, 'KEEP1', joiner);
-  const inWindow = await loadIssuedCodeMap();
+  const inWindow = await loadIssuedCodeMap(owner);
   assert.equal(alreadyAccepted(inWindow, owner, 'KEEP1', joiner), true, 'in the window');
   // 8 days on: the window is over, the relay may still hold the envelope
-  const later = await withClock(WINDOW + DAY, () => loadIssuedCodeMap());
+  const later = await withClock(WINDOW + DAY, () => loadIssuedCodeMap(owner));
   assert.equal(alreadyAccepted(later, owner, 'KEEP1', joiner), true, 'after the window the accepted joiner is still known (this was FALSE: the row was pruned)');
   assert.equal(isCodeOutstanding(later, owner, 'KEEP1', Date.now() + WINDOW + DAY), false, 'but the code is NOT outstanding: nothing new is ever accepted from a kept row');
   assert.equal(issuedCodeSpent(later, owner, 'KEEP1'), true);
   // the bound: acceptUntil + the relay hold, read from ONE constant
-  const justInside = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS - 60_000, () => loadIssuedCodeMap());
+  const justInside = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS - 60_000, () => loadIssuedCodeMap(owner));
   assert.equal(alreadyAccepted(justInside, owner, 'KEEP1', joiner), true, 'still kept a minute before the bound');
-  const justPast = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS + 60_000, () => loadIssuedCodeMap());
+  const justPast = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS + 60_000, () => loadIssuedCodeMap(owner));
   assert.equal(justPast[owner]?.KEEP1, undefined, 'gone a minute after the bound: the retention is bounded, not forever');
 });
 
 test('K2 a row that holds NOBODY is kept past the window too, until acceptUntil + the relay hold, then gone (a reply to a link nobody used must not look like a stranger\'s)', async () => {
   await unlock();
-  const owner = fp();
+  const owner = await verifiedOwner();
   await recordIssuedGrowCode(owner, 'EMPTY1', 1, 'remote');
-  assert.ok((await loadIssuedCodeMap())[owner]?.EMPTY1, 'present in the window');
-  const later = await withClock(WINDOW + DAY, () => loadIssuedCodeMap());
+  assert.ok((await loadIssuedCodeMap(owner))[owner]?.EMPTY1, 'present in the window');
+  const later = await withClock(WINDOW + DAY, () => loadIssuedCodeMap(owner));
   assert.ok(later[owner]?.EMPTY1, 'unused and expired, but the relay may still hold a reply: kept (this was FALSE: the row was pruned at the window)');
   assert.equal(isCodeOutstanding(later, owner, 'EMPTY1', Date.now() + WINDOW + DAY), false, 'and it is NOT outstanding: nothing new is ever accepted from a kept row');
-  const justInside = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS - 60_000, () => loadIssuedCodeMap());
+  const justInside = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS - 60_000, () => loadIssuedCodeMap(owner));
   assert.ok(justInside[owner]?.EMPTY1, 'still kept a minute before the bound');
-  const justPast = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS + 60_000, () => loadIssuedCodeMap());
+  const justPast = await withClock(WINDOW + RELAY_ENVELOPE_HOLD_MS + 60_000, () => loadIssuedCodeMap(owner));
   assert.equal(justPast[owner]?.EMPTY1, undefined, 'gone a minute after the bound: bounded, as before');
 });
 
@@ -125,14 +150,14 @@ test('K4 the stored shape is read defensively: a legacy row has no consumed (0),
 
 test('K5 release is OWNER-SCOPED: the fingerprint leaves EVERY code row of the identity that removed them, each place stays USED as a number, and the persisted rows of that identity name nobody who was released; ANOTHER identity on the device is untouched', async () => {
   await unlock();
-  const [ownerA, ownerB, a, b] = [fp(), fp(), fp(), fp()];
+  const [ownerA, ownerB, a, b] = [await verifiedOwner(), await verifiedOwner(), fp(), fp()];
   await recordIssuedGrowCode(ownerA, 'R-A1', 5, 'remote');
   await recordIssuedGrowCode(ownerA, 'R-A2', 1, 'remote');
   await recordIssuedGrowCode(ownerB, 'R-B1', 5, 'remote');
   for (const [o, c, j] of [[ownerA, 'R-A1', a], [ownerA, 'R-A1', b], [ownerA, 'R-A2', a], [ownerB, 'R-B1', a]] as const) await recordAcceptedJoiner(o, c, j);
-  assert.ok((await rawIssued()).includes(a), 'control: the person is in the stored row before the release');
+  assert.ok((await rawIssued(ownerA)).includes(a), 'control: the person is in the stored row before the release');
   await releaseAcceptedJoiner(ownerA, a);
-  const map = await loadIssuedCodeMap();
+  const map = await loadIssuedCodeMap(ownerA);
   assert.deepEqual(map[ownerA]['R-A1'].accepted, [b], 'identity A: the person is off the code, the other joiner stays');
   assert.deepEqual(map[ownerA]['R-A2'].accepted, [], 'and off A\'s second code');
   assert.equal((map[ownerA]['R-A1'] as { consumed?: number }).consumed, 1);
@@ -141,50 +166,51 @@ test('K5 release is OWNER-SCOPED: the fingerprint leaves EVERY code row of the i
   const rowsOfA = JSON.stringify(map[ownerA]);
   assert.equal(rowsOfA.includes(a), false, 'nothing in identity A\'s rows names the released person');
   assert.equal(rowsOfA.includes(b), true, 'and still names the one who was not released (the strip is targeted)');
-  // ANOTHER identity on the same device: its rows are exactly as they were (accepted AND consumed), so it still recognises the same person's redelivery
-  assert.deepEqual(map[ownerB]['R-B1'].accepted, [a], 'identity B still has the person');
-  assert.equal((map[ownerB]['R-B1'] as { consumed?: number }).consumed, undefined, 'and its consumed is untouched');
-  assert.equal(alreadyAccepted(map, ownerB, 'R-B1', a), true);
+  // ANOTHER identity on the same device: its rows are exactly as they were (accepted AND consumed), so it still recognises the same person's redelivery.
+  const mapB = await loadIssuedCodeMap(ownerB);
+  assert.deepEqual(mapB[ownerB]['R-B1'].accepted, [a], 'identity B still has the person');
+  assert.equal((mapB[ownerB]['R-B1'] as { consumed?: number }).consumed, undefined, 'and its consumed is untouched');
+  assert.equal(alreadyAccepted(mapB, ownerB, 'R-B1', a), true);
 });
 
 test('K6 a released slot stays USED: a cap-1 link stays spent (the Grow sheet and the oracle agree), and a multi-use link has one fewer place, never one more', async () => {
   await unlock();
-  const [owner, a, b] = [fp(), fp(), fp()];
+  const [owner, a, b] = [await verifiedOwner(), fp(), fp()];
   await recordIssuedGrowCode(owner, 'U-1', 1, 'remote');
   await recordIssuedGrowCode(owner, 'U-3', 3, 'remote');
   await recordAcceptedJoiner(owner, 'U-1', a);
   await recordAcceptedJoiner(owner, 'U-3', a);
   await recordAcceptedJoiner(owner, 'U-3', b);
-  const before = await loadIssuedCodeMap();
+  const before = await loadIssuedCodeMap(owner);
   assert.deepEqual([issuedCodeSpent(before, owner, 'U-1'), codeUnderCap(before, owner, 'U-1'), codeUnderCap(before, owner, 'U-3')], [true, false, true]);
   await releaseAcceptedJoiner(owner, a);
-  const after = await loadIssuedCodeMap();
+  const after = await loadIssuedCodeMap(owner);
   assert.equal(issuedCodeSpent(after, owner, 'U-1'), true, 'cap 1 stays SPENT after the release (issuedCodeSpent, used by the Grow sheet)');
   assert.equal(codeUnderCap(after, owner, 'U-1'), false, 'and the oracle agrees: no room');
   assert.equal(codeUnderCap(after, owner, 'U-3'), true, 'cap 3 with b + one released slot still has one place');
   await recordAcceptedJoiner(owner, 'U-3', fp());
-  assert.equal(codeUnderCap(await loadIssuedCodeMap(), owner, 'U-3'), false, 'and then it is full: 1 accepted + 1 accepted + 1 released = 3');
+  assert.equal(codeUnderCap(await loadIssuedCodeMap(owner), owner, 'U-3'), false, 'and then it is full: 1 accepted + 1 accepted + 1 released = 3');
 });
 
 test('K7 release is idempotent and writes nothing for someone who is on no code; a re-issue of a code keeps its released slots', async () => {
   await unlock();
-  const [owner, a] = [fp(), fp()];
+  const [owner, a] = [await verifiedOwner(), fp()];
   await recordIssuedGrowCode(owner, 'I-1', 2, 'remote');
   await recordAcceptedJoiner(owner, 'I-1', a);
   const stranger = fp();
-  const before = await rawIssued();
+  const before = await rawIssued(owner);
   // count the REAL writes to the issued-code row (a no-op write serialises to the same string, so comparing the string alone cannot see it)
   const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (this: IDBObjectStore, v: unknown, k?: IDBValidKey) => IDBRequest } } }).IDBObjectStore.prototype;
   const realPut = proto.put;
   let writes = 0;
   proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
-    if (this.name === 'settings' && (v as { key?: string } | null)?.key === ISSUED_KEY) writes++;
+    if (this.name === 'settings' && (v as { key?: string } | null)?.key === issuedKey(owner)) writes++;
     return realPut.call(this, v, k);
   };
   try {
     await releaseAcceptedJoiner(owner, stranger);
     assert.equal(writes, 0, 'a fingerprint on no code is NOT written at all (not even a rewrite of the same bytes)');
-    assert.equal(await rawIssued(), before, 'and the persisted row is unchanged');
+    assert.equal(await rawIssued(owner), before, 'and the persisted row is unchanged');
     await releaseAcceptedJoiner(owner, a);
     assert.equal(writes, 1, 'releasing someone who is on a code is ONE write');
     await releaseAcceptedJoiner(owner, a);
@@ -192,11 +218,11 @@ test('K7 release is idempotent and writes nothing for someone who is on no code;
   } finally {
     proto.put = realPut;
   }
-  const once = await rawIssued();
+  const once = await rawIssued(owner);
   await releaseAcceptedJoiner(owner, a);
-  assert.equal(await rawIssued(), once, 'a second release of the same person changes nothing (consumed is not bumped twice)');
+  assert.equal(await rawIssued(owner), once, 'a second release of the same person changes nothing (consumed is not bumped twice)');
   await recordIssuedGrowCode(owner, 'I-1', 2, 'remote'); // re-issue: a fresh window
-  const again = (await loadIssuedCodeMap())[owner]['I-1'] as { consumed?: number };
+  const again = (await loadIssuedCodeMap(owner))[owner]['I-1'] as { consumed?: number };
   assert.equal(again.consumed, 1, 'the released slot survives a re-issue (a person cannot be un-counted by re-issuing the link)');
 });
 

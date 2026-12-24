@@ -294,7 +294,7 @@ test('screens 2 and 3: a private contact cannot be moved there, and the sentence
 test('screens 2 and 3: a stop shows its own sentence or "couldn\'t save", never both, and only a failed read takes the value off the screen', () => {
   for (const rel of ['components/GrowGatePanel.tsx']) {
     const body = read(rel);
-    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
+    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = describeAtRestError\(end\.error\) \?\? visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
     assert.equal((body.match(/setVisSaveError\(true\)/g) ?? []).length, 0, rel);
   }
   // The joiner's sheet: one sentence per stop, its own or the joiner's failure line; the start shown stays, because every Accept reads again and redraws when it differs.

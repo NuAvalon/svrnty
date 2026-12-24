@@ -48,7 +48,7 @@ const gateRowPresent = (page: Page) =>
   page.evaluate(async () => {
     const db = await new Promise<IDBDatabase>((ok, no) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
     try {
-      return await new Promise<boolean>((ok, no) => { const q = db.transaction('settings', 'readonly').objectStore('settings').get('grow_gate_arrivals'); q.onsuccess = () => ok(q.result !== undefined); q.onerror = () => no(q.error); });
+      return await new Promise<boolean>((ok, no) => { const q = db.transaction('settings', 'readonly').objectStore('settings').getAllKeys(); q.onsuccess = () => ok((q.result as IDBValidKey[]).some((k) => k === 'grow_gate_arrivals' || String(k).startsWith('atrest:gate:'))); q.onerror = () => no(q.error); });
     } finally { db.close(); }
   });
 

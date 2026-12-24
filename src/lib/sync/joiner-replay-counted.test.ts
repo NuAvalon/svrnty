@@ -16,6 +16,7 @@ import { dismissGateArrival } from '@/lib/trust/grow-gate';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
 import { isMintedInviteCode } from '@/lib/invite/minted-code';
+import { atrestRowKey, openAtRestRow } from '@/lib/identity/atrest-test-fixture';
 
 let alice: HybridRecipient;
 let bob: HybridRecipient;
@@ -55,7 +56,8 @@ function relay(id: string, blob: string) {
   return { fetchImpl, acks };
 }
 const poll = (fetchImpl: typeof fetch) => pollLiveBookOnce(identity(), { fetchImpl });
-const rowOf = async (code: string) => (await loadIssuedCodeMap())[alice.fingerprint]?.[code] as { replaySpent?: number; replayForged?: number; replayFailed?: number; consumed?: number; accepted: string[] } | undefined;
+const rowOf = async (code: string) => (await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as { replaySpent?: number; replayForged?: number; replayFailed?: number; consumed?: number; accepted: string[] } | undefined;
+const sealedIssuedKey = (): string => atrestRowKey('atrest:codes', alice.fingerprint);
 
 test('P1 on the REAL poll: accept a joiner, DECLINE them, redeliver their ORIGINAL reply: 0 dead-letter rows, counted ONCE however often it is redelivered, acked each time; before the decline a redelivery is a duplicate and counts nothing', async () => {
   await resetWorld();
@@ -84,7 +86,7 @@ test('P2 a reply to a code this device NEVER issued (no row: UNKNOWN) keeps toda
   const rows = await listDeadLetters();
   assert.equal(rows.length, 1, 'unknown stays a loss row (the generic line)');
   assert.equal(rows[0].reason, 'decrypt-failed');
-  assert.equal(Object.keys((await loadIssuedCodeMap())[alice.fingerprint] ?? {}).length, 0, 'and nothing is invented on the issued codes');
+  assert.equal(Object.keys((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint] ?? {}).length, 0, 'and nothing is invented on the issued codes');
 });
 
 test('P3 a stranger replaying a link that is SPENT (a real reply, but the code is used up by someone else) is counted, acked, no row', async () => {
@@ -107,7 +109,7 @@ test('P4 the persisted count SATURATES at a fixed ceiling, is ignored for a code
   const realPut = proto.put;
   let writes = 0;
   proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
-    if (this.name === 'settings' && (v as { key?: string } | null)?.key === 'issued_grow_codes') writes++;
+    if (this.name === 'settings' && (v as { key?: string } | null)?.key === sealedIssuedKey()) writes++;
     return realPut.call(this, v, k);
   };
   try {
@@ -124,13 +126,8 @@ test('P4 the persisted count SATURATES at a fixed ceiling, is ignored for a code
   assert.deepEqual([(await rowOf('SAT2xx'))?.replayForged, (await rowOf('SAT2xx'))?.replayFailed, (await rowOf('SATaxx'))?.replayForged], [2, 1, undefined], 'each class is its own number; an absent class stays absent');
   // read the PERSISTED row itself: the loader clamps on read, which would hide a write path that does not saturate (the stored number would grow without bound underneath)
   const stored = async (code: string, field: 'replaySpent' | 'replayForged' | 'replayFailed' = 'replaySpent'): Promise<number | undefined> => {
-    const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-    try {
-      const rec = await new Promise<{ value?: string } | undefined>((res, rej) => { const r = db.transaction('settings', 'readonly').objectStore('settings').get('issued_grow_codes'); r.onsuccess = () => res(r.result as { value?: string } | undefined); r.onerror = () => rej(r.error); });
-      return (JSON.parse(rec?.value ?? '{}')[alice.fingerprint]?.[code] as Record<string, number | undefined> | undefined)?.[field];
-    } finally {
-      db.close();
-    }
+    const bag = await openAtRestRow('session-pass-replay', 'atrest:codes', alice.fingerprint) as Record<string, Record<string, number | undefined>> | null;
+    return bag?.[code]?.[field];
   };
   await recordJoinerReplays(alice.fingerprint, { 'SATaxx': { spent: ISSUED_REPLAYS_CEILING * 2, forged: ISSUED_REPLAYS_CEILING * 2, failed: ISSUED_REPLAYS_CEILING * 2 } });
   for (const f of ['replaySpent', 'replayForged', 'replayFailed'] as const) assert.equal(await stored('SATaxx', f), ISSUED_REPLAYS_CEILING, `the PERSISTED ${f} saturates at the ceiling, never grows without bound`);
@@ -257,7 +254,7 @@ test('P11 a SAVE that fails once: the replies of that chunk are NOT acked and st
   const realPut = proto.put;
   let failNext = true;
   proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
-    if (failNext && this.name === 'settings' && (v as { key?: string } | null)?.key === 'issued_grow_codes') {
+    if (failNext && this.name === 'settings' && (v as { key?: string } | null)?.key === sealedIssuedKey()) {
       failNext = false;
       throw new Error('disk full');
     }
@@ -326,7 +323,7 @@ test('P13 a chunk with TWO replies to two different links and one ordinary mail,
   const realPut = proto.put;
   let failNext = true;
   proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
-    if (failNext && this.name === 'settings' && (v as { key?: string } | null)?.key === 'issued_grow_codes') {
+    if (failNext && this.name === 'settings' && (v as { key?: string } | null)?.key === sealedIssuedKey()) {
       failNext = false;
       throw new Error('disk full');
     }

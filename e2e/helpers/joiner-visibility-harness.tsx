@@ -111,10 +111,9 @@ async function saveRightAfterNextRead(ownerFp: string): Promise<void> {
 }
 /** Somebody's card in which the keys are another person's: the id no longer matches them. */
 async function forgeArrival(ownerFp: string, fingerprint: string, other: OwnerKeys): Promise<void> {
-  const row = await rawGet('grow_gate_arrivals');
-  const map = JSON.parse(String(row?.value)) as Record<string, Record<string, { publicKeyArmored: string }>>;
-  map[ownerFp][fingerprint].publicKeyArmored = other.publicKey;
-  await rawPut({ key: 'grow_gate_arrivals', value: JSON.stringify(map) });
+  const arrival = await store.getGateArrival(ownerFp, fingerprint);
+  if (!arrival) throw new Error('harness: no such arrival to forge');
+  await store.enqueueGateArrival(ownerFp, { ...arrival, publicKeyArmored: other.publicKey });
 }
 const cardOf = (p: OwnerKeys) => ({ fingerprint: p.fingerprint, publicKey: p.publicKey, pq: { pq_kem_public_key: p.pq.kemPublic, pq_sig_public_key: p.pq.sigPublic } });
 /** Saves a choice the way a screen does that has just shown what is stored. */

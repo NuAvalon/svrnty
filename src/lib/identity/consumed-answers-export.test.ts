@@ -35,12 +35,12 @@ test('no export or backup carries the issued codes or the consumed answers (the 
   await casRetry('consumed-answers-test', () => commitExtra(() => giverSetRows(fp, { fingerprint: peer, inviteNonce: NONCE, publicKeyArmored: 'unused' }, set, () => {})));
   // controls: both are really at rest on this device
   const keys = await rawSettingKeys();
-  assert.ok(keys.includes('issued_grow_codes'), 'control: the issued codes row exists');
+  assert.ok(keys.includes(`atrest:codes:${fp}`), 'control: the sealed issued codes row exists');
   assert.ok(keys.includes(`consumed_answers:${fp}`), 'control: the consumed answers row exists');
   const rec = OWNER_SEALED_SETTINGS.find((s) => s.name === 'consumed-answers');
   assert.equal(rec?.settingKey(fp), `consumed_answers:${fp}`);
   const exported = JSON.stringify([await exportAll(fp, false), await exportAll(fp, true), await bi.exportSovereignBackup(fp, true)]);
-  for (const needle of [CODE, NONCE, 'issued_grow_codes', 'consumed_answers', 'gate:consumed-answers']) assert.equal(exported.includes(needle), false, 'no export carries ' + needle);
+  for (const needle of [CODE, NONCE, 'issued_grow_codes', 'atrest:codes', 'atrest:gate', 'consumed_answers', 'gate:consumed-answers']) assert.equal(exported.includes(needle), false, 'no export carries ' + needle);
   assert.ok(JSON.stringify({ c: CODE }).includes(CODE), 'control: the search finds a planted code');
 });
 

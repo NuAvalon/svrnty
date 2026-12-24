@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { mintHybridRecipient, type HybridRecipient } from '../sync/hybrid-test-fixture';
-import { initSessionKey, lockSession, addContact, getAllContacts, updateContact, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap } from '../identity/client-store';
+import { initSessionKey, lockSession, storeKey, addContact, getAllContacts, updateContact, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap } from '../identity/client-store';
 import { blockPatch } from '../contacts/metadata-patches';
 import { setContactBlocked } from './block-latch-wiring';
 import { admitPerson, isFrozenPerson, isBlockedPerson, blockedPersonIndex, derivedIdOfStoredRow, unblockRowIds } from './admit-person';
@@ -72,9 +72,10 @@ async function fresh(): Promise<void> {
   lockSession();
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('pw-person-id-readers');
+  await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
 }
 const addContactSavedAs = (who: HybridRecipient, saved: string) => addContact(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: saved, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', metadata: {} } as never);
-const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap())[alice.fingerprint]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
+const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
 const flagWrite = (contactId: string) => async (): Promise<void> => { await updateContact(contactId, (fresh2) => blockPatch(fresh2, true)); };
 
 for (const [from, passed] of [['the saved text', (id: string) => id + 'Z'], ['the id the keys give', (id: string) => id]] as const) {

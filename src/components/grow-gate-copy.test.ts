@@ -46,7 +46,8 @@ test('GG3 THE COMPONENT: no error text is read, dismissing uses the site map, le
   const gp = code('GrowGatePanel.tsx');
   assert.ok(!/\.message\b/.test(gp), 'no .message left in the Gate panel');
   assert.equal(gp.split("import { growGateFailureMessage } from './grow-gate-copy';").length - 1, 1);
-  assert.equal(gp.split("setError(growGateFailureMessage(e, 'dismiss'));").length - 1, 1);
+  assert.equal(gp.split("setError(describeAtRestError(e) ?? growGateFailureMessage(e, 'dismiss'));").length - 1, 1);
+  assert.equal((gp.match(/describeAtRestError\(/g) ?? []).length, 3, 'list, admit-stop and dismiss at-rest failures all use the fixed lines');
   assert.equal((gp.match(/growGateFailureMessage\(/g) ?? []).length, 1);
   assert.ok(!gp.includes('Could not admit them.') && !gp.includes('Could not dismiss.'), 'the old fallbacks are gone');
   assert.ok(!gp.includes("didn't finish"), 'the sentences live only in the copy module');

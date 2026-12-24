@@ -386,6 +386,9 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // Complete a Block whose record write did not finish, and latch every person the record or the removed list names that has no latch yet (a crash between a restore and its
   // rebuild leaves exactly that). Best-effort, never throws into unlock.
   await repairBlocksOnUnlock();
+  // contacts-at-rest (#828): seal each verified owner's legacy Gate queue and issued-code bag before the first poll cycle.
+  // Best-effort per owner; the old plaintext rows are left in place (their deletion is a separate owner decision).
+  await migrateAtRestStoresOnUnlock();
   // Last of all, once the key is set and every unlock step has run: tell the registered holders (the trust mirror) which owner is now active. Not awaited.
   fireSessionUnlockHooks();
 }
@@ -3062,6 +3065,14 @@ export async function revokeTrust(ownerFingerprint: string, peer: string): Promi
 const METHOD_HISTORY_RECORD_ID = 'owner:method-history'; // reserved AAD id
 const OWNER_CARD_RECORD_ID = 'owner:owner-card'; // reserved AAD id
 const LOCAL_METHODS_RECORD_ID = 'owner:local-methods'; // reserved AAD id
+const ATREST_CODES_RECORD_ID = 'atrest:codes'; // reserved AAD id (contacts use random UUIDs — never this)
+const ATREST_GATE_RECORD_ID = 'atrest:gate'; // reserved AAD id
+function atrestCodesSettingKey(ownerFingerprint: string): string {
+  return `${ATREST_CODES_RECORD_ID}:${ownerFingerprint}`;
+}
+function atrestGateSettingKey(ownerFingerprint: string): string {
+  return `${ATREST_GATE_RECORD_ID}:${ownerFingerprint}`;
+}
 function methodHistorySettingKey(ownerFingerprint: string): string {
   return `method_history:${ownerFingerprint}`;
 }
@@ -3206,6 +3217,9 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
  *    It is in NO export, NO backup and NOT in the vault.
  *  - 'visibility-default': TIGHTENING. Whether a person added from now on starts shown or private (only 'on' starts shown). Losing it reads as absent, which is private, so no restore
  *    marks it. It is in NO export, NO backup and NOT in the vault.
+ *  - 'atrest-codes', 'atrest-gate': owner-local contact data, not a stop. The issued-code bag is how a redelivery is recognised and the Gate bag is who is still waiting;
+ *    neither the plaintext rows they replace nor these sealed rows is carried by an export, backup or vault, so a fresh device starts without them. On a device that already
+ *    holds them they are still held records: a restore never silently writes another passphrase beside them.
  */
 const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
@@ -3230,6 +3244,8 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'local-methods', recordId: LOCAL_METHODS_RECORD_ID, settingKey: localMethodsSettingKey },
   { name: 'pending-visibility', recordId: PENDING_VISIBILITY_RECORD_ID, settingKey: pendingVisibilitySettingKey },
   { name: 'visibility-default', recordId: VISIBILITY_DEFAULT_RECORD_ID, settingKey: visibilityDefaultSettingKey },
+  { name: 'atrest-codes', recordId: ATREST_CODES_RECORD_ID, settingKey: atrestCodesSettingKey },
+  { name: 'atrest-gate', recordId: ATREST_GATE_RECORD_ID, settingKey: atrestGateSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -3824,6 +3840,7 @@ async function markVerifiedAndHealOwner(fingerprint: string, snap: SessionSnapsh
     const book = await getAllContacts(fingerprint);
     if (book.length > 0 || (await hasUnprotectedContactRows(fingerprint))) await establishOrVerifyContactManifest(fingerprint, book); // as the unlock does: an owner with no contacts has no manifest to keep
   });
+  await step('at-rest stores', () => migrateAtRestStoresForOwners([fingerprint])); // the mixed/legacy path is the owner's unlock too: its Gate and codes move in this same verification breath
   if (!finished) return { finished, open: true };
   try {
     const unusedRows = await hasUnprotectedContactRows(fingerprint); // never sealed, so never left over
@@ -5041,10 +5058,16 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
       // A lock can land inside this open transaction, after the early check and before the writes are issued here: a revoked snapshot's writes are never issued.
       if (carried) { try { assertLive(carried); } catch (e) { firstError = firstError ?? e; tx.abort(); return; } }
       for (const op of ops) {
-        const store = tx.objectStore(op.store);
-        const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
-        // The FIRST error is the real one: once a write fails the transaction aborts, and every request still pending reports an AbortError after it.
-        req.onerror = () => { firstError = firstError ?? req.error; };
+        try {
+          const store = tx.objectStore(op.store);
+          const req = 'delete' in op ? store.delete(op.delete) : store.put(op.value);
+          // The FIRST error is the real one: once a write fails the transaction aborts, and every request still pending reports an AbortError after it.
+          req.onerror = () => { firstError = firstError ?? req.error; };
+        } catch (e) {
+          firstError = firstError ?? e;
+          try { tx.abort(); } catch { db.close(); reject(firstError); }
+          return;
+        }
       }
     };
     for (const e of expects) {
@@ -5368,14 +5391,15 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
     // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
     if (opts?.releaseJoinerFp) {
-      const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
       // The row names a person by the id their keys give; the caller hands over the spelling the contact was saved under. Both go, so a contact saved in capitals or with colons leaves nothing behind. But while ANOTHER
       // entry of the same person (the same id from readable keys) stays in the book, nothing is released: they removed an entry, not the person, and their reply again must still be a redelivery. An entry whose keys can't be read is not another entry.
       const keep = goneContact !== undefined && (await anotherEntryOfSamePerson(bookNow, goneContact));
-      const released = keep ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
-      if (released !== null) {
-        expected.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: issuedBefore });
-        ops.push({ store: 'settings', value: { key: ISSUED_GROW_CODES_KEY, value: released } });
+      if (!keep) {
+        // contacts-at-rest: the sealed issued-code write is computed under THIS attempt's snapshot and lands in THIS commit.
+        // Its rows are pinned even when nobody is released: "nobody was on a code" is a decision those bytes decided too.
+        const rows = await issuedCodeReleaseRows(owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []), snap);
+        expected.push(...rows.expects);
+        ops.push(...rows.ops);
       }
     }
     return sealedCommit(await openDB(), expected, ops);
@@ -6377,6 +6401,129 @@ export async function clearAll(confirm: 'I understand this deletes all keys'): P
 }
 
 // ── Issued Grow-code tracking (R1 pending-joiner accept-oracle, giver-side) ───
+// ── Contacts at rest (#828): the shared sealed-record rules ─────────────────────────────────────────────────────────
+// The Gate queue and the issued Grow-code bag are owner-local contact data. They use the same cipher path as the other
+// owner-sealed records: no new key material, a reserved AAD id, the owner as authenticated data, and the session key.
+// Writes fail closed while locked; reads throw on anything but genuine absence. While a sealed row is absent, the old
+// plaintext row still answers once so the first unlocked write can migrate it; the plaintext row is left in place (A7).
+export class AtRestLockedError extends Error {
+  constructor(store: string) {
+    super(`at-rest store "${store}" is locked`);
+    this.name = 'AtRestLockedError';
+  }
+}
+export class AtRestUnreadableError extends Error {
+  constructor(store: string) {
+    super(`at-rest store "${store}" is present but unreadable`);
+    this.name = 'AtRestUnreadableError';
+  }
+}
+
+/** The only lines a person may ever see from an at-rest failure: no record id, cipher text or stack crosses the glass. */
+export const ATREST_COPY = {
+  locked: 'Unlock svrnty to continue.',
+  unreadable: "Your invite records couldn't be read on this device. Nothing was changed.",
+  lockedList: 'Unlock to see your invites',
+} as const;
+
+/** Map an at-rest failure to its person-facing line. Unknown errors return null, so the caller keeps its own neutral wording. */
+export function describeAtRestError(err: unknown): string | null {
+  if (err instanceof AtRestLockedError) return ATREST_COPY.locked;
+  if (err instanceof AtRestUnreadableError) return ATREST_COPY.unreadable;
+  return null;
+}
+
+const isPlainRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * Read one sealed at-rest row. Locked throws AtRestLockedError; a tag/decrypt failure or a strict-shape refusal throws
+ * AtRestUnreadableError. Only a genuinely absent row returns null. `row` may be supplied by a compare-and-commit caller
+ * so the bytes decrypted are exactly the bytes later pinned in the transaction.
+ */
+async function readAtRestRecord<T extends object>(
+  recordId: string,
+  ownerFingerprint: string,
+  parse: (x: unknown) => T | null,
+  row?: StoredRow,
+): Promise<T | null> {
+  const key = _sessionKey;
+  if (!key) throw new AtRestLockedError(recordId);
+  const stored = row !== undefined
+    ? row
+    : ((await txGet<Record<string, unknown>>('settings', `${recordId}:${ownerFingerprint}`)) ?? null);
+  if (stored === null) return null; // ONLY genuine absence is empty: a present row with no usable payload is unreadable, not absent
+  let decoded: unknown;
+  try {
+    decoded = await decryptContactRecord<unknown>(key, recordId, ownerFingerprint, stored.value as { iv: string; ciphertext: string; enc_version?: number });
+  } catch {
+    throw new AtRestUnreadableError(recordId);
+  }
+  const parsed = parse(decoded);
+  if (parsed === null) throw new AtRestUnreadableError(recordId);
+  return parsed;
+}
+
+/** Parse the pre-seal plaintext row. Absent is null; present but malformed is unreadable, never empty. */
+function parseLegacySettingMap(recordId: string, setting: { key?: string; value?: unknown } | null): Record<string, unknown> | null {
+  if (setting === null) return null; // ONLY genuine absence is empty: a present row that is empty or not a string is malformed
+  if (typeof setting.value !== 'string' || setting.value.length === 0) throw new AtRestUnreadableError(recordId);
+  try {
+    const parsed = JSON.parse(setting.value);
+    if (isPlainRecord(parsed)) return parsed;
+  } catch { /* falls through to the throw */ }
+  throw new AtRestUnreadableError(recordId);
+}
+
+/** Read the pre-seal plaintext row. */
+async function loadLegacySettingMap(recordId: string, legacyKey: string): Promise<Record<string, unknown> | null> {
+  return parseLegacySettingMap(recordId, (await txGet<{ key: string; value: string }>('settings', legacyKey)) ?? null);
+}
+
+// One direct seal call per reserved id, so the owner-sealed-settings static guard can see exactly which record each write uses.
+// A11/M9: a session key alone is not enough. The owner's own sealed key record must open under this session before either bag
+// is written; otherwise a mistyped passphrase could seal the queue under a key the owner can never open again.
+async function sealIssuedCodes(ownerFingerprint: string, value: unknown, snap: SessionSnapshot): Promise<unknown> {
+  if (!(await sessionMayWriteOwner(ownerFingerprint))) throw new AtRestLockedError(ATREST_CODES_RECORD_ID);
+  return encryptContactRecord(snap.key, ATREST_CODES_RECORD_ID, ownerFingerprint, value);
+}
+async function sealGateArrivals(ownerFingerprint: string, value: unknown, snap: SessionSnapshot): Promise<unknown> {
+  if (!(await sessionMayWriteOwner(ownerFingerprint))) throw new AtRestLockedError(ATREST_GATE_RECORD_ID);
+  return encryptContactRecord(snap.key, ATREST_GATE_RECORD_ID, ownerFingerprint, value);
+}
+
+/** Write a first sealed row only while the row is still absent. A race or an existing row writes nothing and is left to the ordinary update path. */
+async function writeAtRestIfAbsent(ownerFingerprint: string, settingKey: string, seal: (owner: string, value: unknown, snap: SessionSnapshot) => Promise<unknown>, value: unknown, sourceExpect: Expect): Promise<boolean> {
+  const snap = sealSnapshot();
+  const row = (await txGet<Record<string, unknown>>('settings', settingKey)) ?? null;
+  if (row) return true;
+  const payload = await seal(ownerFingerprint, value, snap);
+  return sealedCommit(await openDB(), [{ store: 'settings', key: settingKey, expected: null }, sourceExpect, epochExpectOf(snap)], [{ store: 'settings', value: { key: settingKey, value: payload } }]);
+}
+
+/**
+ * Move each session-verified owner's legacy Gate/code bags into sealed rows at unlock, before polling can read them.
+ * Verified-owner-only is the same A11 rule as the other unlock migrations: a mistyped passphrase must never seal data under
+ * a key that cannot open the owner's existing rows. Best-effort per owner and store; a corrupt sealed row is never overwritten.
+ */
+async function migrateAtRestStoresForOwners(ownerFps: Iterable<string>): Promise<void> {
+  for (const ownerFp of ownerFps) {
+    try {
+      const source = (await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY)) ?? null;
+      const bag = await loadLegacyIssuedCodeBag(ownerFp, source);
+      if (bag && Object.keys(bag).length > 0) await writeAtRestIfAbsent(ownerFp, atrestCodesSettingKey(ownerFp), sealIssuedCodes, bag, { store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: source });
+    } catch { /* left for the first unlocked write or the next unlock; never throw into unlock */ }
+    try {
+      const source = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
+      const bag = await loadLegacyGateBag(ownerFp, source);
+      if (bag && Object.keys(bag).length > 0) await writeAtRestIfAbsent(ownerFp, atrestGateSettingKey(ownerFp), sealGateArrivals, bag, { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: source });
+    } catch { /* same */ }
+  }
+}
+
+async function migrateAtRestStoresOnUnlock(): Promise<void> {
+  await migrateAtRestStoresForOwners(_unlockVerifiedOwners);
+}
+
 // When a giver mints a Grow invite (createRelay), we remember the shortcode. A
 // joiner's SIGNED response binds this code as its inviteNonce (the
 // verifyJoinerResponse); the giver's accept-oracle admits the response only if the
@@ -6512,9 +6659,9 @@ export function isSpentNoticePending(e: IssuedCodeEntry | undefined | null): boo
 }
 
 export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeMap {
-  const out: IssuedCodeMap = {};
+  const out: IssuedCodeMap = Object.create(null);
   for (const [fp, codes] of Object.entries(map || {})) {
-    const kept: Record<string, IssuedCodeEntry> = {};
+    const kept: Record<string, IssuedCodeEntry> = Object.create(null);
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
       const heldForNotice = !!entry && (isNoticePending(entry) || isSpentNoticePending(entry)) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
@@ -6583,7 +6730,7 @@ export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: str
 export async function recordJoinerReplays(ownerFp: string, counts: Record<string, JoinerReplayCounts>): Promise<void> {
   const entries = Object.entries(counts || {}).filter(([, c]) => c && REPLAY_FIELDS.some(([k]) => Number.isFinite(c[k]) && (c[k] as number) > 0));
   if (!ownerFp || entries.length === 0) return;
-  await updateIssuedCodeMap((map) => {
+  await updateIssuedCodeMap(ownerFp, (map) => {
     let changed = false;
     for (const [code, c] of entries) {
       const e = issuedCodeEntry(map, ownerFp, code);
@@ -6628,7 +6775,7 @@ function allPendingNotices(map: IssuedCodeMap, ownerFp: string): PendingJoinerNo
 /** This owner's notices nobody has seen (both classes), soonest expiry first. A row past its window is kept while it carries one, up to ISSUED_NOTICE_KEEP_MS past expiry (pruneIssuedCodes); after that it is dropped and counted (countExpiredJoinerNotices). */
 export async function listPendingJoinerNotices(ownerFp: string): Promise<PendingJoinerNotice[]> {
   if (!ownerFp) return [];
-  return allPendingNotices(await loadIssuedCodeMap(), ownerFp);
+  return allPendingNotices(await loadIssuedCodeMap(ownerFp), ownerFp);
 }
 
 /**
@@ -6641,7 +6788,7 @@ export interface JoinerNoticeRead { pending: PendingJoinerNotice[]; expired: num
 /** One read for the screen: the pending links (oldest first), the expired count, and the token to dismiss exactly that. Same answers as listPendingJoinerNotices and countExpiredJoinerNotices. */
 export async function readJoinerNotices(ownerFp: string): Promise<JoinerNoticeRead> {
   if (!ownerFp) return { pending: [], expired: 0, expiredSpent: 0, seen: { owner: '', failed: new Map(), spent: new Set(), expired: 0, spentExpired: 0 } };
-  const map = await loadIssuedCodeMap();
+  const map = await loadIssuedCodeMap(ownerFp);
   const rows = pendingNoticeEntries(map, ownerFp);
   const spentRows = pendingSpentEntries(map, ownerFp);
   const expired = await countExpiredJoinerNotices(ownerFp);
@@ -6664,19 +6811,23 @@ export async function dismissJoinerNotices(ownerFp: string, seen: JoinerNoticeSe
   const seenSpent: ReadonlySet<string> = seen.spent instanceof Set ? seen.spent : new Set<string>();
   const seenSpentExpired = Number.isSafeInteger(seen.spentExpired) && seen.spentExpired > 0 ? seen.spentExpired : 0;
   let dismissed = 0;
-  await updateIssuedCodeMap((map) => {
+  await updateIssuedCodeMap(ownerFp, (map) => {
+    let inThisAttempt = 0; // the decide function can run again after a lost compare; assign, never accumulate across attempts
     for (const [code, e] of pendingNoticeEntries(map, ownerFp)) {
       const covered = seen.failed.get(code);
       if (covered === undefined) continue; // not on the screen the user read
       e.dismissedAtFailed = Math.min(replayCount(covered), replayCount(e.replayFailed));
-      dismissed++;
+      inThisAttempt++;
     }
     for (const [code, e] of pendingSpentEntries(map, ownerFp)) {
       if (!seenSpent.has(code)) continue; // not on the screen the user read: a spent notice that landed since stays pending
       e.dismissedSpent = true;
-      dismissed++;
+      inThisAttempt++;
     }
-    return true; // always written: the expired count the screen showed comes off even when no link is pending
+    dismissed = inThisAttempt;
+    // Written only when something the screen showed can change: a shown expired count comes off even when no link is pending,
+    // while an empty or foreign bag with nothing shown writes nothing (and never creates an empty sealed row).
+    return inThisAttempt > 0 || seenExpired > 0 || seenSpentExpired > 0;
   }, { subtractExpired: { owner: ownerFp, n: seenExpired }, subtractSpentExpired: { owner: ownerFp, n: seenSpentExpired } });
   return dismissed;
 }
@@ -6685,7 +6836,7 @@ export async function dismissJoinerNotices(ownerFp: string, seen: JoinerNoticeSe
 export async function countExpiredJoinerNotices(ownerFp: string): Promise<number> {
   if (!ownerFp) return 0;
   const stored = parseExpiredCounts((await txGet<{ key: string; value: string }>('settings', ISSUED_NOTICES_EXPIRED_KEY))?.value);
-  const raw = await loadRawIssuedCodeMap();
+  const raw = await loadRawIssuedCodeMap(ownerFp);
   const unpersisted = droppedNoticeCounts(raw, pruneIssuedCodes(raw, Date.now()));
   const n = (Object.hasOwn(stored, ownerFp) ? stored[ownerFp] : 0) + (Object.hasOwn(unpersisted, ownerFp) ? unpersisted[ownerFp] : 0);
   return Math.min(ISSUED_REPLAYS_CEILING, n);
@@ -6698,7 +6849,7 @@ export async function countExpiredJoinerNotices(ownerFp: string): Promise<number
 export async function countExpiredSpentNotices(ownerFp: string): Promise<number> {
   if (!ownerFp) return 0;
   const stored = parseExpiredCounts((await txGet<{ key: string; value: string }>('settings', ISSUED_NOTICES_EXPIRED_KEY))?.value);
-  const raw = await loadRawIssuedCodeMap();
+  const raw = await loadRawIssuedCodeMap(ownerFp);
   const unpersisted = droppedNoticeCounts(raw, pruneIssuedCodes(raw, Date.now()), isSpentNoticePending);
   const key = SPENT_EXPIRED_PREFIX + ownerFp;
   const n = (Object.hasOwn(stored, key) ? stored[key] : 0) + (Object.hasOwn(unpersisted, ownerFp) ? unpersisted[ownerFp] : 0);
@@ -6713,7 +6864,8 @@ export async function countExpiredSpentNotices(ownerFp: string): Promise<number>
 export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joinerFp: string): number {
   if (!ownerFp || !joinerFp) return 0;
   let released = 0;
-  for (const e of Object.values(map?.[ownerFp] || {})) {
+  const bag = map && Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
+  for (const e of Object.values(bag || {})) {
     if (!e || !Array.isArray(e.accepted)) continue;
     const kept = e.accepted.filter((f) => f !== joinerFp);
     const n = e.accepted.length - kept.length;
@@ -6732,7 +6884,7 @@ export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joiner
 export async function releaseAcceptedId(ownerFp: string, joinerFp: string): Promise<number> {
   if (!ownerFp || !joinerFp) return 0;
   let released = 0;
-  await updateIssuedCodeMap((map) => {
+  await updateIssuedCodeMap(ownerFp, (map) => {
     released = releaseAcceptedInMap(map, ownerFp, joinerFp);
     return released > 0;
   });
@@ -6749,7 +6901,7 @@ export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): 
   const entries = await entriesOfPerson(await getAllContacts(ownerFp), joinerFp);
   const ids = await joinerIdsToRelease(joinerFp, entries);
   let released = 0;
-  await updateIssuedCodeMap((map) => {
+  await updateIssuedCodeMap(ownerFp, (map) => {
     released = ids.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0);
     return released > 0;
   });
@@ -6815,26 +6967,23 @@ async function joinerIdsToRelease(spelling: string, entries: readonly ContactRec
 }
 
 /**
- * Pure: the issued-code row's new stored string after `joinerFp` is released, or null when they are on no code (nothing to write). removeContact puts this into the SAME commit as the contact's delete, so the
- * release and the delete land together or not at all.
+ * The sealed issued-code rows for a release composed into removeContact's own commit. The bag is NOT pruned here: this commit does not touch the
+ * expired-unseen counts, so pruning would drop a row that still carries an unseen notice without counting it. The rows read are returned as expects
+ * whether or not a release writes, because the decision "nothing to release" was made from exactly those bytes.
  */
-function releasedIssuedValue(current: string | undefined, ownerFp: string, joinerIds: readonly string[]): string | null {
-  const map = issuedMapFromStored(current);
-  return joinerIds.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0) > 0 ? JSON.stringify(map) : null;
-}
-
-function issuedMapFromStored(raw: string | undefined): IssuedCodeMap {
-  let parsed: unknown = {};
-  if (raw) {
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = {};
-    }
-  }
-  // NOT pruned here: this value is written straight back by the removal commit, which does not touch the expired-unseen counts, so a prune here would drop a row that still carries an unseen notice without counting it.
-  // The next ordinary write (updateIssuedCodeMap) prunes the stored map and counts what it drops; every reader counts the rows already past their date.
-  return parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {};
+async function issuedCodeReleaseRows(ownerFp: string, joinerIds: readonly string[], snap: SessionSnapshot): Promise<{ expects: Expect[]; ops: TxOp[]; released: number }> {
+  const key = atrestCodesSettingKey(ownerFp);
+  const sealedRow = (await txGet<Record<string, unknown>>('settings', key)) ?? null;
+  const legacyRow = sealedRow ? null : ((await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY)) ?? null);
+  const bag = await readIssuedCodeBag(ownerFp, sealedRow, legacyRow);
+  const map: IssuedCodeMap = Object.create(null);
+  map[ownerFp] = bag;
+  const released = joinerIds.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0);
+  const expects: Expect[] = [{ store: 'settings', key, expected: sealedRow }];
+  if (!sealedRow) expects.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: legacyRow });
+  if (released === 0) return { expects, ops: [], released };
+  const payload = await sealIssuedCodes(ownerFp, bag, snap);
+  return { expects, ops: [{ store: 'settings', value: { key, value: payload } }], released };
 }
 
 const ISSUED_NOTICES_EXPIRED_KEY = 'issued_grow_notices_expired';
@@ -6868,49 +7017,84 @@ function droppedNoticeCounts(raw: IssuedCodeMap, pruned: IssuedCodeMap, isPendin
   return out;
 }
 
-/** Read-modify-write TWO `settings` rows in ONE readwrite transaction (no await between the gets and the puts): `mutate` gets both stored strings and returns the two strings to store (null = leave that row alone).
- *  The rows are plaintext by design (shared by every identity on this device, no sealed data), so, like the single-row write it replaced, this write does not compare the key epoch: the opt-out is explicit (`{ plain: true }`) and is on the closed list pinned in key-epoch-snapshot.test.ts (P7). */
-async function txUpdateSettingPair(keyA: string, keyB: string, mutate: (a: string | undefined, b: string | undefined) => [string | null, string | null], opts: PlainOpt): Promise<boolean> {
-  if (opts.plain !== true) throw new Error('txUpdateSettingPair writes plaintext rows: its caller must say so with the plain option');
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = rwTx(db, 'settings');
-    const store = tx.objectStore('settings');
-    let wrote = false;
-    const fail = (e: unknown) => { tx.abort(); reject(e); };
-    const ga = store.get(keyA);
-    ga.onsuccess = () => {
-      const gb = store.get(keyB);
-      gb.onsuccess = () => {
-        try {
-          const ca = ga.result as { value?: unknown } | undefined;
-          const cb = gb.result as { value?: unknown } | undefined;
-          const [na, nb] = mutate(typeof ca?.value === 'string' ? ca.value : undefined, typeof cb?.value === 'string' ? cb.value : undefined);
-          if (na !== null) { store.put({ key: keyA, value: na }); wrote = true; }
-          if (nb !== null) { store.put({ key: keyB, value: nb }); wrote = true; }
-        } catch (e) { fail(e); }
-      };
-    };
-    tx.oncomplete = () => { db.close(); resolve(wrote); };
-    tx.onerror = () => { db.close(); reject(tx.error); };
-    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('issued-code transaction aborted')); };
-  });
+/** Strictly read one stored code entry. Legacy entries may omit cap/channel and the later notice fields; anything malformed
+ *  or unknown is unreadable, never silently dropped (a partial read would make a later write lose live codes or notices). */
+const ISSUED_ENTRY_FIELDS = new Set([
+  'acceptUntil', 'accepted', 'cap', 'channel', 'consumed',
+  'replaySpent', 'replayForged', 'replayFailed',
+  'noticedFailed', 'dismissedAtFailed', 'noticedSpent', 'dismissedSpent',
+]);
+function strictIssuedEntry(raw: unknown): IssuedCodeEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).some((k) => !ISSUED_ENTRY_FIELDS.has(k))) return null;
+  if (typeof r.acceptUntil !== 'number' || !Number.isFinite(r.acceptUntil)) return null;
+  if (r.accepted !== undefined && (!Array.isArray(r.accepted) || r.accepted.some((x) => typeof x !== 'string'))) return null;
+  if (r.cap !== undefined && (typeof r.cap !== 'number' || !Number.isFinite(r.cap))) return null;
+  if (r.channel !== undefined && r.channel !== 'in_person' && r.channel !== 'remote') return null;
+  for (const k of ['consumed', 'replaySpent', 'replayForged', 'replayFailed', 'dismissedAtFailed'] as const) {
+    if (r[k] !== undefined && (typeof r[k] !== 'number' || !Number.isFinite(r[k] as number))) return null;
+  }
+  for (const k of ['noticedFailed', 'noticedSpent', 'dismissedSpent'] as const) {
+    if (r[k] !== undefined && r[k] !== true) return null;
+  }
+  return normalizeEntry(r);
+}
+
+/** Strictly read one owner's bag of code rows into a null-prototype object. ANY bad entry makes the whole bag unreadable. */
+function parseIssuedCodeBag(x: unknown): Record<string, IssuedCodeEntry> | null {
+  if (!isPlainRecord(x)) return null;
+  const out: Record<string, IssuedCodeEntry> = Object.create(null);
+  for (const [code, raw] of Object.entries(x)) {
+    const entry = strictIssuedEntry(raw);
+    if (!entry) return null;
+    out[code] = entry;
+  }
+  return out;
+}
+
+/** This owner's bag from the pre-seal global plaintext row, or null when that row has no own entry for them. */
+async function loadLegacyIssuedCodeBag(ownerFp: string, legacyRow?: StoredRow | null): Promise<Record<string, IssuedCodeEntry> | null> {
+  const legacy = legacyRow === undefined
+    ? await loadLegacySettingMap(ATREST_CODES_RECORD_ID, ISSUED_GROW_CODES_KEY)
+    : parseLegacySettingMap(ATREST_CODES_RECORD_ID, legacyRow as { key?: string; value?: unknown } | null);
+  if (!legacy || !Object.hasOwn(legacy, ownerFp)) return null;
+  const parsed = parseIssuedCodeBag(legacy[ownerFp]);
+  if (!parsed) throw new AtRestUnreadableError(ATREST_CODES_RECORD_ID);
+  return parsed;
+}
+
+/** This owner's issued-code bag, sealed first and legacy only while the sealed row is genuinely absent. */
+async function readIssuedCodeBag(ownerFp: string, row?: StoredRow, legacyRow?: StoredRow | null): Promise<Record<string, IssuedCodeEntry>> {
+  const sealed = await readAtRestRecord(ATREST_CODES_RECORD_ID, ownerFp, parseIssuedCodeBag, row);
+  if (sealed) return sealed;
+  return (await loadLegacyIssuedCodeBag(ownerFp, legacyRow)) ?? Object.create(null);
 }
 
 /**
- * Read-modify-write the issued-code row in ONE readwrite transaction (no await between the get and the put). Every writer of this row (issue, accept, release) goes through here: two of them can never read the same
- * old bytes and let the later write undo the earlier (a release undone by an accept for someone else would silently put a removed person back). `mutate` edits the pruned map in place and says whether to write.
+ * The ONE write path for this owner's issued-code bag. The read, decision and seal are compare-and-committed: the sealed row,
+ * the plaintext notice-count row (numbers only, no contact data) and the device key epoch are re-read in ONE transaction and
+ * the writes land only if all three are exactly what this attempt read. A lost compare runs the whole attempt again on the
+ * newer rows; never a stale read-modify-write. `mutate` edits the pruned map in place and must be pure: it can run once per attempt.
  */
-async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts: { subtractExpired?: { owner: string; n: number }; subtractSpentExpired?: { owner: string; n: number } } = {}): Promise<boolean> {
-  return txUpdateSettingPair(ISSUED_GROW_CODES_KEY, ISSUED_NOTICES_EXPIRED_KEY, (rawMap, rawCounts) => {
-    let parsed: unknown = {};
-    if (rawMap) { try { parsed = JSON.parse(rawMap); } catch { parsed = {}; } }
-    const raw = (parsed && typeof parsed === 'object' ? parsed : {}) as IssuedCodeMap;
+async function updateIssuedCodeMap(ownerFp: string, mutate: (map: IssuedCodeMap) => boolean, opts: { subtractExpired?: { owner: string; n: number }; subtractSpentExpired?: { owner: string; n: number } } = {}): Promise<boolean> {
+  if (!ownerFp) return false;
+  if (!_sessionKey) throw new AtRestLockedError(ATREST_CODES_RECORD_ID);
+  await casRetry('issued-codes', async () => {
+    const snap = sealSnapshot();
+    const key = atrestCodesSettingKey(ownerFp);
+    const sealedRow = (await txGet<Record<string, unknown>>('settings', key)) ?? null;
+    const countsRow = (await txGet<Record<string, unknown>>('settings', ISSUED_NOTICES_EXPIRED_KEY)) ?? null;
+    // While the sealed row is absent the legacy row is input to this write, so the exact bytes read join the compare set too.
+    const legacyRow = sealedRow ? null : ((await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY)) ?? null);
+    const bag = await readIssuedCodeBag(ownerFp, sealedRow, legacyRow);
+    const raw: IssuedCodeMap = Object.create(null);
+    if (Object.keys(bag).length > 0) raw[ownerFp] = bag;
     const map = pruneIssuedCodes(raw, Date.now());
     const dropped = droppedNoticeCounts(raw, map); // the rows this write drops while they still carry a pending notice
     const droppedSpent = droppedNoticeCounts(raw, map, isSpentNoticePending); // the same, for the spent class
-    if (!mutate(map)) return [null, null];
-    const counts = parseExpiredCounts(rawCounts);
+    if (!mutate(map)) return true;
+    const counts = parseExpiredCounts(typeof countsRow?.value === 'string' ? countsRow.value : undefined);
     for (const [fp, n] of Object.entries(dropped)) counts[fp] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, fp) ? counts[fp] : 0) + n);
     for (const [fp, n] of Object.entries(droppedSpent)) { const key = SPENT_EXPIRED_PREFIX + fp; counts[key] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, key) ? counts[key] : 0) + n); }
     if (opts.subtractSpentExpired && Object.hasOwn(counts, SPENT_EXPIRED_PREFIX + opts.subtractSpentExpired.owner)) {
@@ -6922,27 +7106,35 @@ async function updateIssuedCodeMap(mutate: (map: IssuedCodeMap) => boolean, opts
       const left = counts[opts.subtractExpired.owner] - opts.subtractExpired.n; // what the screen SHOWED goes; a notice that expired since the read stays counted
       if (left > 0) counts[opts.subtractExpired.owner] = left; else delete counts[opts.subtractExpired.owner];
     }
-    return [JSON.stringify(map), JSON.stringify(counts)];
-  }, { plain: true });
+    const nextBag = Object.hasOwn(map, ownerFp) ? map[ownerFp] : Object.create(null);
+    const payload = await sealIssuedCodes(ownerFp, nextBag, snap);
+    return sealedCommit(await openDB(), [
+      { store: 'settings', key, expected: sealedRow },
+      ...(sealedRow ? [] : [{ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: legacyRow } satisfies Expect]),
+      { store: 'settings', key: ISSUED_NOTICES_EXPIRED_KEY, expected: countsRow },
+      epochExpectOf(snap),
+    ], [
+      { store: 'settings', value: { key, value: payload } },
+      { store: 'settings', value: { key: ISSUED_NOTICES_EXPIRED_KEY, value: JSON.stringify(counts) } },
+    ]);
+  });
+  return true;
 }
 
-async function loadRawIssuedCodeMap(): Promise<IssuedCodeMap> {
-  const setting = await txGet<{ key: string; value: string }>('settings', ISSUED_GROW_CODES_KEY);
-  if (!setting?.value) return {};
-  try {
-    const parsed = JSON.parse(setting.value);
-    return parsed && typeof parsed === 'object' ? (parsed as IssuedCodeMap) : {};
-  } catch {
-    return {};
-  }
+/** The unpruned owner-scoped map. Internal readers that need rows already past their date (the expired-notice counts) use this; the poll uses the pruned wrapper below. */
+async function loadRawIssuedCodeMap(ownerFp: string): Promise<IssuedCodeMap> {
+  const bag = await readIssuedCodeBag(ownerFp);
+  const out: IssuedCodeMap = Object.create(null);
+  if (Object.keys(bag).length > 0) out[ownerFp] = bag;
+  return out;
 }
 
 /**
- * Load the pruned issued-code map for building the SYNC accept-oracle in the consume
+ * Load this owner's pruned issued-code map for building the SYNC accept-oracle in the consume
  * path. Load ONCE per poll, then pass the snapshot to the pure helpers above.
  */
-export async function loadIssuedCodeMap(): Promise<IssuedCodeMap> {
-  return pruneIssuedCodes(await loadRawIssuedCodeMap(), Date.now());
+export async function loadIssuedCodeMap(ownerFp: string): Promise<IssuedCodeMap> {
+  return pruneIssuedCodes(await loadRawIssuedCodeMap(ownerFp), Date.now());
 }
 
 /** Remember a Grow shortcode this owner just issued, opening a ~7d acceptance window with a per-code
@@ -6955,8 +7147,8 @@ export async function recordIssuedGrowCode(
   channel?: GrowMintChannel,
 ): Promise<void> {
   if (!ownerFp || !code) return;
-  await updateIssuedCodeMap((map) => {
-    if (!map[ownerFp]) map[ownerFp] = {};
+  await updateIssuedCodeMap(ownerFp, (map) => {
+    if (!Object.hasOwn(map, ownerFp)) map[ownerFp] = Object.create(null);
     const prior = map[ownerFp][code];
     const nextChannel: GrowMintChannel =
       channel === 'in_person' || channel === 'remote'
@@ -6990,7 +7182,7 @@ export async function recordIssuedGrowCode(
  */
 export async function recordAcceptedJoiner(ownerFp: string, code: string, verifiedJoinerFp: string): Promise<void> {
   if (!ownerFp || !code || !verifiedJoinerFp) return;
-  await updateIssuedCodeMap((map) => {
+  await updateIssuedCodeMap(ownerFp, (map) => {
     markAcceptedInMap(map, ownerFp, code, verifiedJoinerFp);
     return true;
   });
@@ -7001,7 +7193,7 @@ export async function recordAcceptedJoiner(ownerFp: string, code: string, verifi
  * loadIssuedCodeMap + the sync helpers so the accept-oracle stays synchronous.
  */
 export async function isOutstandingIssuedCode(ownerFp: string, code: string): Promise<boolean> {
-  return isCodeOutstanding(await loadIssuedCodeMap(), ownerFp, code, Date.now());
+  return isCodeOutstanding(await loadIssuedCodeMap(ownerFp), ownerFp, code, Date.now());
 }
 
 // ── Grow Gate arrivals (glass) ───────────────────────────────────────────────
@@ -7061,55 +7253,97 @@ export function normalizeArrival(raw: unknown): GateArrival | null {
   return arrival;
 }
 
-async function loadRawGateMap(): Promise<GateArrivalMap> {
-  const setting = await txGet<{ key: string; value: string }>('settings', GROW_GATE_ARRIVALS_KEY);
-  if (!setting?.value) return {};
-  try {
-    const parsed = JSON.parse(setting.value);
-    return parsed && typeof parsed === 'object' ? (parsed as GateArrivalMap) : {};
-  } catch {
-    return {};
-  }
+/** Strictly read one stored Gate arrival. Missing optional fields keep their legacy defaults; malformed or unknown fields make the row unreadable. */
+const GATE_ARRIVAL_FIELDS = new Set(['fingerprint', 'displayName', 'publicKeyArmored', 'pqSigPublicKey', 'pqKemPublicKey', 'nextAuthorityCommitment', 'epoch', 'inviteNonce', 'mintChannel', 'arrivedAt', 'direction']);
+function strictGateArrival(raw: unknown): GateArrival | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  if (Object.keys(r).some((k) => !GATE_ARRIVAL_FIELDS.has(k))) return null;
+  if (r.displayName !== undefined && typeof r.displayName !== 'string') return null;
+  if (r.epoch !== undefined && !Number.isSafeInteger(r.epoch)) return null;
+  if (r.mintChannel !== undefined && !isGrowMintChannel(r.mintChannel)) return null;
+  if (r.arrivedAt !== undefined && typeof r.arrivedAt !== 'string') return null;
+  if (r.direction !== undefined && r.direction !== 'inbound_joiner' && r.direction !== 'scanned_giver') return null;
+  for (const k of ['pqSigPublicKey', 'pqKemPublicKey'] as const) if (r[k] !== undefined && (typeof r[k] !== 'string' || !r[k])) return null;
+  if (r.nextAuthorityCommitment !== undefined && canonicalAuthorityPin(r.nextAuthorityCommitment) === null) return null;
+  return normalizeArrival(r);
 }
 
-async function saveGateMap(map: GateArrivalMap): Promise<void> {
-  await txPut('settings', { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) }, { plain: true });
-}
-
-// The map is keyed by fingerprints, and a fingerprint is text from outside (a scanned card, a reply). Both levels are null-prototype objects, so "__proto__" is an ordinary key that stringifies and parses back as itself, and every read goes through the OWN-key helpers below.
-function normalizeGateMap(map: GateArrivalMap): GateArrivalMap {
-  const out: GateArrivalMap = Object.create(null);
-  for (const [fp, bag] of Object.entries(map || {})) {
-    const kept: Record<string, GateArrival> = Object.create(null);
-    for (const [peer, raw] of Object.entries(bag || {})) {
-      const arrival = normalizeArrival(raw);
-      if (arrival) kept[arrival.fingerprint || peer] = arrival;
-    }
-    if (Object.keys(kept).length > 0) out[fp] = kept;
+/** Strictly read one owner's Gate bag into a null-prototype object. ANY bad arrival makes the whole bag unreadable. */
+function parseGateBag(x: unknown): Record<string, GateArrival> | null {
+  if (!isPlainRecord(x)) return null;
+  const out: Record<string, GateArrival> = Object.create(null);
+  for (const [peer, raw] of Object.entries(x)) {
+    const arrival = strictGateArrival(raw);
+    if (!arrival || peer !== arrival.fingerprint) return null; // a row keyed one way and naming another is corrupt, never silently re-keyed
+    out[peer] = arrival;
   }
   return out;
 }
 
-function ownGateBag(map: GateArrivalMap, ownerFp: string): Record<string, GateArrival> | undefined {
-  return Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
-}
-function ownGateArrival(map: GateArrivalMap, ownerFp: string, peerFp: string): GateArrival | null {
-  const bag = ownGateBag(map, ownerFp);
-  return bag && Object.hasOwn(bag, peerFp) ? bag[peerFp] : null;
+/** This owner's bag from the pre-seal global plaintext row, or null when that row has no own entry for them. */
+async function loadLegacyGateBag(ownerFp: string, legacyRow?: StoredRow | null): Promise<Record<string, GateArrival> | null> {
+  const legacy = legacyRow === undefined
+    ? await loadLegacySettingMap(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY)
+    : parseLegacySettingMap(ATREST_GATE_RECORD_ID, legacyRow as { key?: string; value?: unknown } | null);
+  if (!legacy || !Object.hasOwn(legacy, ownerFp)) return null;
+  const parsed = parseGateBag(legacy[ownerFp]);
+  if (!parsed) throw new AtRestUnreadableError(ATREST_GATE_RECORD_ID);
+  return parsed;
 }
 
+/** This owner's Gate bag, sealed first and legacy only while the sealed row is genuinely absent. */
+async function readGateBag(ownerFp: string, row?: StoredRow, legacyRow?: StoredRow | null): Promise<Record<string, GateArrival>> {
+  const sealed = await readAtRestRecord(ATREST_GATE_RECORD_ID, ownerFp, parseGateBag, row);
+  if (sealed) return sealed;
+  return (await loadLegacyGateBag(ownerFp, legacyRow)) ?? Object.create(null);
+}
+
+/** The put op for this owner's whole sealed Gate bag. Throws when locked: never stored unencrypted. */
+async function gateArrivalsPutOp(ownerFp: string, bag: Record<string, GateArrival>, snap: SessionSnapshot = sealSnapshot()): Promise<TxOp> {
+  const payload = await sealGateArrivals(ownerFp, bag, snap);
+  return { store: 'settings', value: { key: atrestGateSettingKey(ownerFp), value: payload } };
+}
+
+/**
+ * The ONE write path for this owner's Gate bag, outside the admit cleanup composition. The read, decision and seal are
+ * compare-and-committed in ONE transaction exactly as for the issued codes: a lost compare decides again on the newer row.
+ */
+async function updateGateBag(ownerFp: string, mutate: (bag: Record<string, GateArrival>) => boolean): Promise<boolean> {
+  if (!ownerFp) return false;
+  if (!_sessionKey) throw new AtRestLockedError(ATREST_GATE_RECORD_ID);
+  await casRetry('gate-arrivals', async () => {
+    const snap = sealSnapshot();
+    const key = atrestGateSettingKey(ownerFp);
+    const row = (await txGet<Record<string, unknown>>('settings', key)) ?? null;
+    const legacyRow = row ? null : ((await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null);
+    const bag = await readGateBag(ownerFp, row, legacyRow);
+    const next: Record<string, GateArrival> = Object.create(null);
+    for (const [peer, arrival] of Object.entries(bag)) next[peer] = arrival;
+    if (!mutate(next)) return true;
+    const op = await gateArrivalsPutOp(ownerFp, next, snap);
+    return sealedCommit(await openDB(), [
+      { store: 'settings', key, expected: row },
+      ...(row ? [] : [{ store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyRow } satisfies Expect]),
+      epochExpectOf(snap),
+    ], [op]);
+  });
+  return true;
+}
+
+// The bag is keyed by fingerprints, and a fingerprint is text from outside (a scanned card, a reply). Stored bags are parsed into
+// null-prototype objects, so "__proto__" is an ordinary key that stringifies and parses back as itself, and every read goes through Object.hasOwn.
 /** Load Gate arrivals for one owner (not contacts — not on Galaxy). */
 export async function loadGateArrivals(ownerFp: string): Promise<GateArrival[]> {
   if (!ownerFp) return [];
-  const map = normalizeGateMap(await loadRawGateMap());
-  const bag = ownGateBag(map, ownerFp) || {};
+  const bag = await readGateBag(ownerFp);
   return Object.values(bag).sort((a, b) => (a.arrivedAt < b.arrivedAt ? 1 : -1));
 }
 
 export async function getGateArrival(ownerFp: string, peerFp: string): Promise<GateArrival | null> {
   if (!ownerFp || !peerFp) return null;
-  const map = normalizeGateMap(await loadRawGateMap());
-  return ownGateArrival(map, ownerFp, peerFp);
+  const bag = await readGateBag(ownerFp);
+  return Object.hasOwn(bag, peerFp) ? bag[peerFp] : null;
 }
 
 /** Idempotent by fingerprint: a retry overwrites the same arrival. */
@@ -7117,19 +7351,19 @@ export async function enqueueGateArrival(ownerFp: string, arrival: GateArrival):
   if (!ownerFp) return;
   const normalized = normalizeArrival(arrival);
   if (!normalized) return;
-  const map = normalizeGateMap(await loadRawGateMap());
-  if (!ownGateBag(map, ownerFp)) map[ownerFp] = Object.create(null);
-  map[ownerFp][normalized.fingerprint] = normalized;
-  await saveGateMap(map);
+  await updateGateBag(ownerFp, (bag) => {
+    bag[normalized.fingerprint] = normalized;
+    return true;
+  });
 }
 
 export async function removeGateArrival(ownerFp: string, peerFp: string): Promise<void> {
   if (!ownerFp || !peerFp) return;
-  const map = normalizeGateMap(await loadRawGateMap());
-  if (!ownGateArrival(map, ownerFp, peerFp)) return;
-  delete map[ownerFp][peerFp];
-  if (Object.keys(map[ownerFp]).length === 0) delete map[ownerFp];
-  await saveGateMap(map);
+  await updateGateBag(ownerFp, (bag) => {
+    if (!Object.hasOwn(bag, peerFp)) return false;
+    delete bag[peerFp];
+    return true;
+  });
 }
 
 /**
@@ -7141,16 +7375,18 @@ export async function removeGateArrival(ownerFp: string, peerFp: string): Promis
 export async function admitCleanupRows(ownerFp: string, peerFp: string, now: number = Date.now(), judge?: (pending: PendingVisibilityRecordRead) => void): Promise<ContactWriteExtra> {
   const expects: Expect[] = [];
   const ops: TxOp[] = [];
-  const gateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
-  expects.push({ store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: gateRow });
-  if (peerFp && typeof gateRow?.value === 'string') {
-    let parsed: unknown = null;
-    try { parsed = JSON.parse(gateRow.value); } catch { parsed = null; }
-    const map = normalizeGateMap(parsed && typeof parsed === 'object' ? (parsed as GateArrivalMap) : {});
-    if (map[ownerFp]?.[peerFp]) {
-      delete map[ownerFp][peerFp];
-      if (Object.keys(map[ownerFp]).length === 0) delete map[ownerFp];
-      ops.push({ store: 'settings', value: { key: GROW_GATE_ARRIVALS_KEY, value: JSON.stringify(map) } });
+  const gateKey = atrestGateSettingKey(ownerFp);
+  const gateRow = (await txGet<Record<string, unknown>>('settings', gateKey)) ?? null;
+  expects.push({ store: 'settings', key: gateKey, expected: gateRow });
+  const legacyGateRow = gateRow ? null : ((await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null);
+  if (!gateRow) expects.push({ store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow });
+  if (peerFp) {
+    // The bytes decrypted here are exactly the rows pinned above. A legacy plaintext bag can answer only while that sealed row is absent.
+    const bag = await readGateBag(ownerFp, gateRow, legacyGateRow);
+    if (Object.hasOwn(bag, peerFp)) {
+      const next: Record<string, GateArrival> = Object.create(null);
+      for (const [peer, arrival] of Object.entries(bag)) if (peer !== peerFp) next[peer] = arrival;
+      ops.push(await gateArrivalsPutOp(ownerFp, next));
     }
   }
   const pending = await readPendingVisibilityRecord(ownerFp);

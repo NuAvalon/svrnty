@@ -46,6 +46,7 @@ import {
   getAllContacts,
   readBeaconKeyRecord,
   assertKeysUnchanged,
+  describeAtRestError,
 } from '@/lib/identity/client-store';
 import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
@@ -383,7 +384,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     } catch (err) {
       setRow('unknown');
       setDrawn(null);
-      setError(visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'));
+      setError(describeAtRestError(err) ?? visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'));
     } finally {
       setDrawing(false);
     }
@@ -538,7 +539,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       setPhase('done');
     } catch (err: any) {
       if (isStaleTab(err)) return startAgain();
-      setError(joinerFailureMessage(err, 'accept'));
+      setError(describeAtRestError(err) ?? joinerFailureMessage(err, 'accept'));
     } finally {
       setAdding(false);
     }
@@ -566,7 +567,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       });
     } catch (err: any) {
       if (isStaleTab(err)) { lockSession(); onStartOver(); return; }
-      setError(joinerFailureMessage(err, 'accept'));
+      setError(describeAtRestError(err) ?? joinerFailureMessage(err, 'accept'));
     } finally {
       setAdding(false);
     }

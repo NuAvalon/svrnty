@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRelay } from '@/lib/sync/relay';
 import {
+  describeAtRestError,
   issuedCodeSpent,
   loadIssuedCodeMap,
   recordIssuedGrowCode,
@@ -84,8 +85,9 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
       setRelay({ url: result.url, code: result.code });
       try {
         await recordIssuedGrowCode(fp, result.code, cap, ch);
-      } catch {
-        /* non-fatal */
+      } catch (e) {
+        // contacts-at-rest A3/A9: this failure must surface. A code the device cannot record is one every joiner is refused on.
+        setError(describeAtRestError(e) ?? 'Could not record the invite on this device.');
       }
     } catch (e: any) {
       setError(contactFailureMessage(e, 'invite'));
@@ -130,8 +132,9 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     const fp = identity?.identity?.fingerprint;
     if (!fp || !relay?.code) return;
     if (channel === 'in_person') return; // cap locked at mint
-    void recordIssuedGrowCode(fp, relay.code, uses).catch(() => {
-      /* non-fatal — preserves prior channel */
+    void recordIssuedGrowCode(fp, relay.code, uses).catch((e) => {
+      // Same failure shape as the mint write: never a silent drop.
+      setError(describeAtRestError(e) ?? 'Could not record the invite on this device.');
     });
   }, [uses, relay?.code, identity, channel]);
 
@@ -141,10 +144,12 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     let cancelled = false;
     const tick = async () => {
       try {
-        const map = await loadIssuedCodeMap();
+        const map = await loadIssuedCodeMap(fp);
         if (!cancelled && issuedCodeSpent(map, fp, relay.code)) setSpent(true);
-      } catch {
-        /* non-fatal */
+      } catch (e) {
+        // A corrupt or locked invite record is not "still usable": show the one safe line instead of silently treating the link as unspent.
+        const line = describeAtRestError(e);
+        if (!cancelled && line) setError(line);
       }
     };
     void tick();

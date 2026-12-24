@@ -14,6 +14,7 @@ import { mintHybridRecipient, type HybridRecipient } from '../sync/hybrid-test-f
 import {
   initSessionKey,
   lockSession,
+  storeKey,
   addContact,
   getContactByFingerprint,
   getAllContacts,
@@ -30,10 +31,11 @@ import { buildJoinerResponse, isPendingJoiner, type PendingJoiner } from './join
 import { buildJoinerSeam } from '../sync/live-book-poll';
 import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
 import { base64ToUint8 } from '../crypto/pq';
+import { atRestPayloadText, atrestRowKey } from '../identity/atrest-test-fixture';
 import { isMintedInviteCode } from '@/lib/invite/minted-code';
 
 const DAY = 24 * 60 * 60 * 1000;
-const ISSUED_KEY = 'issued_grow_codes';
+const issuedRowKey = (): string => atrestRowKey('atrest:codes', alice.fingerprint);
 let alice: HybridRecipient;
 let bob: HybridRecipient;
 let carol: HybridRecipient;
@@ -47,6 +49,8 @@ async function fresh(): Promise<void> {
   lockSession();
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('pw-removal-test');
+  await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
+  await storeKey(carol.fingerprint, carol.privateKeyArmored, carol.passphrase); // D11 uses carol as a second owner on this device
 }
 async function withClock<T>(offsetMs: number, f: () => Promise<T>): Promise<T> {
   const real = Date.now;
@@ -58,16 +62,7 @@ async function withClock<T>(offsetMs: number, f: () => Promise<T>): Promise<T> {
   }
 }
 async function rawIssued(): Promise<string> {
-  const dbs = await (indexedDB as unknown as { databases(): Promise<Array<{ name?: string }>> }).databases();
-  const name = dbs.map((d) => d.name).find((n) => n === 'svrnty');
-  if (!name) return '';
-  const db: IDBDatabase = await new Promise((res, rej) => { const r = indexedDB.open(name); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-  try {
-    const rec = await new Promise<{ value?: string } | undefined>((res, rej) => { const r = db.transaction('settings', 'readonly').objectStore('settings').get(ISSUED_KEY); r.onsuccess = () => res(r.result as { value?: string } | undefined); r.onerror = () => rej(r.error); });
-    return rec?.value ?? '';
-  } finally {
-    db.close();
-  }
+  return atRestPayloadText('pw-removal-test', 'atrest:codes', alice.fingerprint);
 }
 const owner = () => ({ fingerprint: alice.fingerprint, publicKeyArmored: alice.publicKeyArmored, privateKeyArmored: alice.privateKeyArmored, passphrase: alice.passphrase });
 
@@ -93,7 +88,7 @@ const pendingFor = (who: HybridRecipient, code: string): PendingJoiner => ({
 });
 /** What the poll does for one reply: the shipped seam over the REAL loader's map, then the real accept. Returns what happened. */
 async function pollReply(blob: string): Promise<{ result: 'new-joiner' | 'duplicate' | 'refused' | 'class'; arrival: boolean }> {
-  const seam = buildJoinerSeam(owner() as never, await loadIssuedCodeMap());
+  const seam = buildJoinerSeam(owner() as never, await loadIssuedCodeMap(alice.fingerprint));
   const r = await seam.verify(blob);
   if (r === null) return { result: 'refused', arrival: false };
   if (!isPendingJoiner(r)) return { result: r.replay === 'duplicate' ? 'duplicate' : 'class', arrival: false };
@@ -103,13 +98,13 @@ async function pollReply(blob: string): Promise<{ result: 'new-joiner' | 'duplic
 /** A joiner accepted through the REAL Gate on `code`: an arrival is queued and the accept is recorded on the code row. */
 async function acceptedViaGate(who: HybridRecipient, code: string, cap: number): Promise<void> {
   await recordIssuedGrowCode(alice.fingerprint, code, cap, 'remote');
-  const codes = await loadIssuedCodeMap();
+  const codes = await loadIssuedCodeMap(alice.fingerprint);
   const r = await acceptJoinerAtGate(alice.fingerprint, pendingFor(who, code), codes);
   assert.deepEqual(r, { ignited: true }, 'control: the real Gate queued an arrival');
-  assert.equal(alreadyAccepted(await loadIssuedCodeMap(), alice.fingerprint, code, who.fingerprint), true, 'control: the accept is on the code row');
+  assert.equal(alreadyAccepted(await loadIssuedCodeMap(alice.fingerprint), alice.fingerprint, code, who.fingerprint), true, 'control: the accept is on the code row');
 }
 const addContactFor = (who: HybridRecipient) => addContact(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: who.fingerprint, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', epoch: 0, version: 0 } as never);
-const consumedOf = async (code: string): Promise<number> => ((await loadIssuedCodeMap())[alice.fingerprint]?.[code] as { consumed?: number } | undefined)?.consumed ?? 0;
+const consumedOf = async (code: string): Promise<number> => ((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as { consumed?: number } | undefined)?.consumed ?? 0;
 
 test('D1 (i)(ii) DECLINE at the Gate: the person leaves the code row in the same step, the cap-1 link stays spent, and nothing names them in the window or after it; their reply, re-sent or redelivered, is not a new joiner and no Gate arrival appears', async () => {
   await fresh();
@@ -138,7 +133,7 @@ test('D2 (i)(ii) REMOVE a contact: the delete and the strip are ONE commit (a si
   const realPut = proto.put;
   const landed: string[][] = [];
   proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
-    if (this.name === 'settings' && (v as { key?: string } | null)?.key === ISSUED_KEY) landed.push(Array.from(this.transaction.objectStoreNames));
+    if (this.name === 'settings' && (v as { key?: string } | null)?.key === issuedRowKey()) landed.push(Array.from(this.transaction.objectStoreNames));
     return realPut.call(this, v, k);
   };
   try {
@@ -226,7 +221,7 @@ test('D7 the issued-code row has ONE atomic read-modify-write: an accept for som
   await recordIssuedGrowCode(alice.fingerprint, 'RACUEA', 1, 'remote');
   await recordAcceptedJoiner(alice.fingerprint, 'RACUEA', carol.fingerprint);
   await Promise.all([recordIssuedGrowCode(alice.fingerprint, 'RACUEB', 1, 'remote'), releaseAcceptedJoiner(alice.fingerprint, carol.fingerprint)]);
-  const map = await loadIssuedCodeMap();
+  const map = await loadIssuedCodeMap(alice.fingerprint);
   assert.ok(map[alice.fingerprint]['RACUEB'], 'the new code survived the release');
   assert.equal((await rawIssued()).includes(carol.fingerprint), false);
 });
@@ -236,7 +231,7 @@ function failIssuedWrites(): () => void {
   const proto = (globalThis as unknown as { IDBObjectStore: { prototype: { put: (this: IDBObjectStore, v: unknown, k?: IDBValidKey) => IDBRequest } } }).IDBObjectStore.prototype;
   const realPut = proto.put;
   proto.put = function (this: IDBObjectStore, v: unknown, k?: IDBValidKey) {
-    if (this.name === 'settings' && (v as { key?: string } | null)?.key === ISSUED_KEY) throw new Error('simulated IndexedDB fault on the issued-code row');
+    if (this.name === 'settings' && (v as { key?: string } | null)?.key === issuedRowKey()) throw new Error('simulated IndexedDB fault on the issued-code row');
     return realPut.call(this, v, k);
   };
   return () => { proto.put = realPut; };
@@ -297,24 +292,25 @@ test('D11 TWO IDENTITIES on one device both accepted the same person: identity A
   await recordAcceptedJoiner(carol.fingerprint, 'TWoBxx', bob.fingerprint);
   const contact = await addContactFor(bob); // in ALICE's book
   await removeContactWithLatch(alice.fingerprint, contact.id, bob.fingerprint);
-  const map = await loadIssuedCodeMap();
+  const map = await loadIssuedCodeMap(alice.fingerprint);
+  const mapB = await loadIssuedCodeMap(carol.fingerprint);
   assert.equal(JSON.stringify(map[alice.fingerprint]).includes(bob.fingerprint), false, 'A\'s rows no longer name him');
   assert.equal((map[alice.fingerprint][bobsCode] as { consumed?: number }).consumed, 1);
-  assert.deepEqual(map[carol.fingerprint]['TWoBxx'].accepted, [bob.fingerprint], 'B\'s rows are unchanged: accepted');
-  assert.equal((map[carol.fingerprint]['TWoBxx'] as { consumed?: number }).consumed, undefined, 'and consumed');
+  assert.deepEqual(mapB[carol.fingerprint]['TWoBxx'].accepted, [bob.fingerprint], 'B\'s rows are unchanged: accepted');
+  assert.equal((mapB[carol.fingerprint]['TWoBxx'] as { consumed?: number }).consumed, undefined, 'and consumed');
   // the Gate decline is owner-scoped the same way
   await recordIssuedGrowCode(alice.fingerprint, 'TWoA2x', 1, 'remote');
-  const codes = await loadIssuedCodeMap();
+  const codes = await loadIssuedCodeMap(alice.fingerprint);
   await acceptJoinerAtGate(alice.fingerprint, pendingFor(bob, 'TWoA2x'), codes);
   await dismissGateArrival(alice.fingerprint, bob.fingerprint);
-  const after = await loadIssuedCodeMap();
-  assert.deepEqual(after[carol.fingerprint]['TWoBxx'].accepted, [bob.fingerprint], 'B is still untouched after A declines');
+  const afterB = await loadIssuedCodeMap(carol.fingerprint);
+  assert.deepEqual(afterB[carol.fingerprint]['TWoBxx'].accepted, [bob.fingerprint], 'B is still untouched after A declines');
 });
 
 test('D12 FINGERPRINT FORM end to end: a person admitted through the REAL Gate path, then removed with the fingerprint READ BACK from the stored contact (as ContactManagement does), leaves the issued-code row; their place stays used', async () => {
   await fresh();
   await recordIssuedGrowCode(alice.fingerprint, 'FoRMax', 1, 'remote');
-  const codes = await loadIssuedCodeMap();
+  const codes = await loadIssuedCodeMap(alice.fingerprint);
   assert.deepEqual(await acceptJoinerAtGate(alice.fingerprint, pendingFor(bob, 'FoRMax'), codes), { ignited: true }, 'control: the real Gate queued an arrival');
   const arrival = await getGateArrival(alice.fingerprint, bob.fingerprint);
   assert.ok(arrival, 'control: the arrival exists');
@@ -349,12 +345,12 @@ for (const path of ['decline', 'remove', 'block'] as const) {
     const spellings = spellingsOf(bob.fingerprint);
     const first = await pollReply(await replyFromAs(bob, 'SPLaxx', spellings[0]));
     assert.deepEqual(first, { result: 'new-joiner', arrival: true }, 'control: the first reply (in capitals) is a new joiner');
-    const accepted = (await loadIssuedCodeMap())[alice.fingerprint]?.['SPLaxx']?.accepted;
+    const accepted = (await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.['SPLaxx']?.accepted;
     assert.deepEqual(accepted, [bob.fingerprint], 'the row holds the id derived from the keys, not the capitals the sender typed');
     for (const s of spellings.slice(1)) {
       assert.deepEqual(await pollReply(await replyFromAs(bob, 'SPLaxx', s)), { result: 'duplicate', arrival: false }, `the same person written as "${s.slice(0, 24)}" is a redelivery`);
     }
-    assert.deepEqual((await loadIssuedCodeMap())[alice.fingerprint]?.['SPLaxx']?.accepted, [bob.fingerprint], 'still one id on the row: no second spelling, no second place');
+    assert.deepEqual((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.['SPLaxx']?.accepted, [bob.fingerprint], 'still one id on the row: no second spelling, no second place');
     if (path === 'decline') {
       await dismissGateArrival(alice.fingerprint, bob.fingerprint);
     } else {
@@ -378,7 +374,7 @@ test('D14 the order does not matter, and a FULL link does not turn a redelivery 
     assert.deepEqual(await pollReply(await replyFromAs(bob, code, bob.fingerprint)), { result: 'new-joiner', arrival: true }, `control (cap ${cap}): the plain id is a new joiner`);
     const again = await pollReply(await replyFromAs(bob, code, bob.fingerprint.toUpperCase()));
     assert.deepEqual(again, { result: 'duplicate', arrival: false }, `cap ${cap}: the same person in capitals is a redelivery, never a second place and never counted as a reply to a full link`);
-    assert.deepEqual((await loadIssuedCodeMap())[alice.fingerprint]?.[code]?.accepted, [bob.fingerprint], `cap ${cap}: one id on the row`);
+    assert.deepEqual((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code]?.accepted, [bob.fingerprint], `cap ${cap}: one id on the row`);
   }
 });
 
@@ -388,7 +384,7 @@ function bobSpelling(kind: 'upper' | 'colons' | 'short'): () => string {
   return () => (kind === 'upper' ? bob.fingerprint.toUpperCase() : kind === 'colons' ? (bob.fingerprint.match(/.{1,2}/g) || []).join(':') : bob.fingerprint.slice(0, 20));
 }
 const SPELLED = [['capitals', bobSpelling('upper')], ['colons', bobSpelling('colons')], ['shortened', bobSpelling('short')]] as const;
-const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap())[alice.fingerprint]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
+const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
 async function rowHoldsNoSpellingOfBob(after: string): Promise<void> {
   const raw = (await rawIssued()).toLowerCase();
   for (const s of spellingsOf(bob.fingerprint)) assert.equal(raw.includes(s.toLowerCase()), false, `${after}: the row does not carry "${s.slice(0, 24)}" in any letter case`);

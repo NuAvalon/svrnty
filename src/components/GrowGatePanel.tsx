@@ -15,7 +15,7 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { getActiveFingerprint, loadGateArrivals, lockSession, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, describeAtRestError, getActiveFingerprint, loadGateArrivals, lockSession, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
@@ -94,6 +94,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   // Reading can be left with Back. Writing can't: by then somebody is being admitted or dismissed.
   const [busy, setBusy] = useState<'no' | 'reading' | 'writing'>('no');
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   // The visibility switch: absent until its first read has answered. Somebody who already is a contact shows the STORED value; otherwise the saved choice, or ON when
   // there is none. A failed read shows it OFF and unchangeable.
   const [vis, setVis] = useState<ShownVisibility>(VISIBILITY_UNKNOWN);
@@ -121,6 +122,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   const refresh = async () => {
     try {
       const list = await loadGateArrivals(ownerFp);
+      setLoadError(null);
       const ids = list.map((a) => a.fingerprint);
       if (bootedRef.current) {
         const fresh = ids.filter((id) => !seenRef.current.has(id));
@@ -132,8 +134,10 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       bootedRef.current = true;
       seenRef.current = new Set(ids);
       setArrivals(list);
-    } catch {
-      /* non-fatal */
+    } catch (e) {
+      // contacts-at-rest A9: a list that cannot be read never draws as empty. Locked shows the unlock line;
+      // unreadable shows the one safe invite-records line. An unrelated failure keeps the last good list.
+      setLoadError(e instanceof AtRestLockedError ? ATREST_COPY.lockedList : (describeAtRestError(e) ?? ATREST_COPY.unreadable));
     }
   };
 
@@ -219,7 +223,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       if (isStaleTab(end.error)) return startAgain();
       // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays. Nobody was admitted either way.
       if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
-      const own = visibilityStopMessage(end.error);
+      const own = describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
       setError(own);
       setVisSaveError(own === null);
       setBusy('no');
@@ -241,7 +245,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       await dismissGateArrival(ownerFp, focus.fingerprint);
     } catch (e) {
       if (turn.current !== mine) return;
-      setError(growGateFailureMessage(e, 'dismiss'));
+      setError(describeAtRestError(e) ?? growGateFailureMessage(e, 'dismiss'));
       setBusy('no');
       return;
     }
@@ -386,7 +390,9 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           style={{ ...fieldStyle, marginTop: 10 }}
         />
       )}
-      {arrivals.length === 0 ? (
+      {loadError ? (
+        <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{loadError}</p>
+      ) : arrivals.length === 0 ? (
         <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{GATE_COPY.empty}</p>
       ) : visible.length === 0 ? (
         <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim }}>No matches.</p>
