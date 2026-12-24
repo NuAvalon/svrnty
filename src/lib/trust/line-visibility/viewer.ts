@@ -35,7 +35,7 @@ type GetContacts = () => ContactRelation[];
 
 function emptyState(): SenderState {
   return {
-    lastSeq: 0n,
+    lastSeq: BigInt(0),
     fullEpoch: 0,
     pendingChunks: new Map(),
     activeSlots: new Map(),
@@ -133,7 +133,7 @@ export function createLineViewer(args: {
     const state = stateFor(msg.peer);
     if (msg.seq <= state.lastSeq) return; // replay or stale data draws nothing
     const selfContained = (cell.kind === 'full-chunk' && cell.chunkCount === 1) || cell.kind === 'filler' || cell.cut === true;
-    if (state.lastSeq > 0n && msg.seq > state.lastSeq + 1n) {
+    if (state.lastSeq > BigInt(0) && msg.seq > state.lastSeq + BigInt(1)) {
       state.needsResync = true;
       state.pendingChunks.clear();
       state.lastSeq = msg.seq; // accept the replacement full set when it is the next sequence after the gap witness
