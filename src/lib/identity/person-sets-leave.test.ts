@@ -7,7 +7,7 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
@@ -190,4 +190,78 @@ test('M1 the mirror hears of a Remove and of a Block that took a person\'s passe
   fired.length = 0;
   await store.removeContact(c.id, { releaseJoinerFp: ann.fingerprint, personSetsOf: ann.fingerprint });
   assert.deepEqual(fired, [], 'nothing of the person was there: no notice');
+});
+
+// ── Review fixes: the map's Block road, the id spelling, every read pinned, a reset said out loud ─────────────────────────────
+
+test('C1 a contact saved in capitals with colons still loses the whole set (the id is cleaned by canonicalPersonId first)', async () => {
+  const [ann] = await keys; await fresh();
+  const a = await store.addContact(O, card('Ann', ann)) as { id: string };
+  await plantSet(ann.fingerprint, 'a');
+  const spelled = ann.fingerprint.toUpperCase().match(/.{2}/g)!.join(':');
+  await blockContactWithSets(O, a.id, spelled);
+  assert.deepEqual(await setOf(ann.fingerprint), NONE);
+  assert.deepEqual(await store.personSetsLeaveRows(O, `${ann.fingerprint}zz`), { expects: [], ops: [] }, 'a string that is still not a person id after cleaning gives no rows');
+});
+
+test('P1 every record is pinned, also absent or not holding the person: a pass or K for them written between the read and the commit makes that commit lose', async () => {
+  const [ann, bob] = await keys; await fresh();
+  await store.addContact(O, card('Ann', ann)); await store.addContact(O, card('Bob', bob));
+  const absent = await store.personSetsLeaveRows(O, ann.fingerprint); // nothing planted yet: all four records absent
+  assert.equal(absent.ops.length, 0);
+  assert.equal(absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).length, 4, 'four absent records, each pinned as absent');
+  assert.equal(await store.setPairKey(O, ann.fingerprint, hex64('a')), 'stored');
+  assert.equal(await store.commitExtra(async () => absent), false, 'K appeared after the read: the commit refuses, it does not land without taking it');
+  await plantSet(bob.fingerprint, 'b'); // the four records now exist and hold Bob (and Ann's K)
+  const notHolding = await store.personSetsLeaveRows(O, `${'1'.repeat(64)}`);
+  assert.equal(notHolding.ops.length, 0);
+  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 4, 'four records that do not hold this person, each pinned');
+  await store.issueGatePass(O, '1'.repeat(64));
+  assert.equal(await store.commitExtra(async () => notHolding), false, 'a pass issued to them after the read: the commit refuses');
+});
+
+test('W1 a reset with no listener is said in ONE console line that counts record kinds and names no person', async () => {
+  const [ann] = await keys; await fresh();
+  await store.addContact(O, card('Ann', ann));
+  await plantSet(ann.fingerprint, 'a');
+  await write('settings', (o) => { o.put({ key: `pair_keys:${O}`, value: { enc_version: 1, iv: 'AAAA', ciphertext: 'AAAA' } }); });
+  const said: string[] = []; const was = console.warn; console.warn = (...a: unknown[]) => { said.push(a.map(String).join(' ')); };
+  try { await store.personSetsLeaveRows(O, ann.fingerprint); } finally { console.warn = was; }
+  assert.equal(said.length, 1);
+  assert.match(said[0], /reset 1 unreadable record\(s\): pair-keys/);
+  assert.ok(!said[0].includes(ann.fingerprint) && !/[0-9a-f]{64}/.test(said[0]), 'no person id in the line');
+});
+
+/** Every Block FLAG write in app/ and src/ (non-test) takes the set: no updateContact(...blockPatch(...)) anywhere, and each `blockPatch(fresh, true)` sits in an
+ *  updateContactIfWithin whose extra is personSetsLeaveRows. Record BUILDS ({ ...record, ...blockPatch(record, true) }) are new rows of an import, not a write of a held contact. */
+export function blockFlagWritesWithoutSets(files: Record<string, string>): string[] {
+  const bad: string[] = [];
+  for (const [f, src] of Object.entries(files)) {
+    if (/updateContact\(\s*[^)]*?,\s*\([^)]*\)\s*=>\s*blockPatch\(/.test(src)) bad.push(`${f}: updateContact with blockPatch`);
+    const writes = /\([a-z]+\)\s*=>\s*blockPatch\([a-z]+, true\)/g; // an UPDATER (the held record in, the flag out): a write of a contact already here
+    for (let m = writes.exec(src); m !== null; m = writes.exec(src)) {
+      const i = m.index; const before = src.slice(Math.max(0, i - 80), i); const after = src.slice(i, i + 400);
+      if (!before.includes('updateContactIfWithin(') || !after.includes('personSetsLeaveRows(')) bad.push(`${f}: flag write without the set`);
+    }
+  }
+  return bad;
+}
+function sourceFiles(): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (d: string) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = `${d}/${e.name}`; if (e.isDirectory()) { if (e.name !== 'node_modules') walk(p); } else if (/\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name)) out[p] = readFileSync(p, 'utf8'); } };
+  walk('app'); walk('src');
+  return out;
+}
+
+test('MAP1 the Trust Map\'s Block takes the set like the contact screen (blockContactWithSets, the id from the row\'s keys), and NO Block flag write anywhere leaves the set behind', () => {
+  const files = sourceFiles();
+  assert.deepEqual(blockFlagWritesWithoutSets(files), []);
+  const page = files['app/page.tsx'];
+  const h = page.slice(page.indexOf('onBlockContact={'), page.indexOf('onBlockContact={') + 2500);
+  assert.match(h, /blockContactWithSets\(identity\.identity\.fingerprint, edge\.id, durableId\)/);
+  assert.match(h, /derivedIdOfStoredRow\(clickedRow\)/);
+  // planted: the old map line, and the old restore-road line, must each be caught
+  const oldMap = page.replace('blockContactWithSets(identity.identity.fingerprint, edge.id, durableId)', 'updateContact(edge.id, (fresh) => blockPatch(fresh, true))');
+  assert.ok(blockFlagWritesWithoutSets({ 'app/page.tsx': oldMap }).length > 0, 'CONTROL: the old map line is caught');
+  assert.ok(blockFlagWritesWithoutSets({ x: 'await updateContactIfWithin(id, (fresh) => blockPatch(fresh, true), async () => ({ expects: [], ops: [] }));' }).length > 0, 'CONTROL: a flag write whose extra is not the set is caught');
 });

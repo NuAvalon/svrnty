@@ -412,7 +412,8 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   }
   // M4: personSetsLeaveRows has exactly two callers, and each tells the mirror after its commit when the person's rows changed.
   const leaveCalls = lines.filter((l) => /personSetsLeaveRows\(/.test(l) && !/export async function personSetsLeaveRows\(/.test(l));
-  assert.equal(leaveCalls.length, 1, 'client-store calls personSetsLeaveRows once (removeContact)');
+  assert.equal(leaveCalls.length, 2, 'client-store calls personSetsLeaveRows twice (removeContact, and withBlockOfBackup: a Block from the owner\'s backup)');
+  assert.ok(src.includes('if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);'), 'withBlockOfBackup tells the mirror after a commit that changed the person\'s rows');
   assert.ok(src.includes('setsWrote = sets.ops.length > 0;') && src.includes('if (setsWrote) fireTrustEvidenceChange(owner);'), 'removeContact tells the mirror after a commit that changed the person\'s rows');
   const blockWiring = readFileSync(new URL('../trust/block-latch-wiring.ts', import.meta.url), 'utf8');
   assert.equal((blockWiring.match(/personSetsLeaveRows\(/g) ?? []).length, 1, 'block-latch-wiring calls personSetsLeaveRows once (blockContactWithSets)');

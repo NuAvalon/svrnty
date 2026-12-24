@@ -2762,14 +2762,18 @@ export async function secondSetFor(ownerFingerprint: string, peer: string): Prom
 
 /**
  * The rows that take ONE person's set out, to be committed in the same transaction as the Remove's delete or the Block's flag (`ContactWriteExtra`). Each of the four records is
- * read once here and pinned: the commit lands only if none changed since. A record that does not hold the person writes nothing. Locked THROWS before anything is decided (a locked
- * session reads every record as unreadable). A person id that is not canonical (a keyless contact) gives no rows.
+ * read once here and pinned, ALSO when it is absent or does not hold the person (compared, nothing written): the commit lands only if none changed since, so a pass issued or a set
+ * started for this person between the read and the commit makes the commit retry and take it too. Locked THROWS before anything is decided (a locked session reads every record as
+ * unreadable). The id is cleaned by canonicalPersonId first (capitals, colons, spaces); one that is still not a person id (a keyless contact) gives no rows.
  * An UNREADABLE record is RESET (its exact row deleted in the same commit), never a refusal: a Remove or a Block must never be stoppable by our own storage fault (as
- * deletePairKey). Every one of these records fails closed when lost (no K: the line stays dark until a re-Grow; no pass: nobody gets in on it). `reset` names them.
+ * deletePairKey). Every one of these records fails closed when lost (no K: the line stays dark until a re-Grow; no pass: nobody gets in on it). THE BOUND: such a record is deleted WHOLE,
+ * so every OTHER person's entries in it go too (they re-pair or are issued a new pass); a record this build cannot read includes one written by a newer build. `reset` names the lost
+ * records; with no `reset`, one console line counts them (record kinds only, never a person id or a key).
  */
 export async function personSetsLeaveRows(ownerFingerprint: string, peer: string, reset?: (records: string[]) => void): Promise<ContactWriteExtra> {
   requireUnlockedBook();
-  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return { expects: [], ops: [] };
+  const person = canonicalPersonId(peer); // the same person however the contact was saved (capitals, colons, spaced groups)
+  if (person === null) return { expects: [], ops: [] };
   const snap = sealSnapshot(); // BEFORE any read: the reads, the decisions and the sealing are judged by one session
   const expects: Expect[] = [];
   const ops: TxOp[] = [];
@@ -2777,7 +2781,7 @@ export async function personSetsLeaveRows(ownerFingerprint: string, peer: string
   const one = async <T>(name: string, key: string, recordId: string, parse: (x: unknown) => T | null, without: (v: T) => T | null, seal: (v: T) => Promise<unknown>): Promise<void> => {
     const row = (await txGet<SealedRow>('settings', key)) ?? null;
     const held = await decodeSealed(row, ownerFingerprint, recordId, parse);
-    if (held.state === 'absent') return;
+    if (held.state === 'absent') { expects.push({ store: 'settings', key, expected: null }); return; } // pinned absent: one written meanwhile makes the commit retry
     if (held.state === 'unreadable') {
       expects.push({ store: 'settings', key, expected: row as StoredRow });
       ops.push({ store: 'settings', delete: key });
@@ -2785,24 +2789,25 @@ export async function personSetsLeaveRows(ownerFingerprint: string, peer: string
       return;
     }
     const next = without(held.value);
-    if (next === null) return; // the person is not in it: nothing written, nothing pinned
+    if (next === null) { expects.push({ store: 'settings', key, expected: row as StoredRow }); return; } // the person is not in it: nothing written, but pinned
     expects.push({ store: 'settings', key, expected: row as StoredRow });
     ops.push({ store: 'settings', value: { key, value: await seal(next) } });
   };
   await one('pass-book', gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook,
-    (b) => (b.passes.some((e) => e.peer === peer) ? { hwm: b.hwm, passes: b.passes.filter((e) => e.peer !== peer) } : null), // the mark stays: a later issue never goes lower
+    (b) => (b.passes.some((e) => e.peer === person) ? { hwm: b.hwm, passes: b.passes.filter((e) => e.peer !== person) } : null), // the mark stays: a later issue never goes lower
     (b) => sealGatePasses(ownerFingerprint, b, snap));
   await one('outbound-passes', gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses,
-    (l) => (l.some((e) => e.peer === peer) ? l.filter((e) => e.peer !== peer) : null),
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
     (l) => sealOutboundGatePasses(ownerFingerprint, l, snap));
   await one('pair-keys', pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys,
-    (l) => (l.some((e) => e.peer === peer) ? l.filter((e) => e.peer !== peer) : null),
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
     (l) => sealPairKeys(ownerFingerprint, l, snap));
   await one('second-sets', secondSetsSettingKey(ownerFingerprint), SECOND_SETS_RECORD_ID, parseSecondSets,
-    (l) => (l.some((e) => e.peer === peer) ? l.filter((e) => e.peer !== peer) : null),
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
     (l) => sealSecondSets(ownerFingerprint, l, snap));
-  if (ops.length > 0) expects.push(epochExpectOf(snap));
-  reset?.(lost);
+  expects.push(epochExpectOf(snap)); // the reads above, pinned or not, were judged by this session
+  if (reset) reset(lost);
+  else if (lost.length > 0) console.warn(`[contacts] a Remove or Block reset ${lost.length} unreadable record(s): ${lost.join(', ')}`);
   return { expects, ops };
 }
 
@@ -4800,7 +4805,13 @@ export async function addContactFromProvenRestore(ownerFingerprint: string, cont
 async function withBlockOfBackup(ownerFingerprint: string, here: ContactRecord, fromBackup: ContactRecord): Promise<ContactRecord | null> {
   if (admitContact(fromBackup) || !admitContact(here)) return here;
   try {
-    await updateContact(here.id, (fresh) => blockPatch(fresh, true));
+    let setsWrote = false; // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one
+    await updateContactIfWithin(here.id, (fresh) => blockPatch(fresh, true), async () => {
+      const sets = await personSetsLeaveRows(ownerFingerprint, (await idOfEntry(here)) ?? here.fingerprint);
+      setsWrote = sets.ops.length > 0;
+      return sets;
+    });
+    if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
   } catch (e) {
     if (await getContact(here.id, ownerFingerprint)) throw e;
     return null;

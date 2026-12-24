@@ -95,7 +95,7 @@ test('the trust-map block is an owner-protecting write: under the safety lock, o
   const b = page.indexOf('onAcceptIntro={async');
   assert.ok(a > 0 && b > a, 'the block handler was found');
   const h = page.slice(a, b);
-  assert.match(h, /await withSafetyWrite\(edge\.id, \(\) => \(blocked \? updateContact\(edge\.id, \(fresh\) => blockPatch\(fresh, true\)\) : unblockPerson\(identity\.identity\.fingerprint, edge\.id\)\)\);/);
+  assert.match(h, /await withSafetyWrite\(edge\.id, \(\) => \(blocked \? blockContactWithSets\(identity\.identity\.fingerprint, edge\.id, durableId\) : unblockPerson\(identity\.identity\.fingerprint, edge\.id\)\)\);/);
   assert.doesNotMatch(h, /throw words \? new Error\(words\) : err;/);
   assert.doesNotMatch(h, /\bcatch\b/, 'a failed block or remove must PROPAGATE: no catch (and no .catch) in the handler, so applyTrustAction words the failure and the map does not clear focus as if it had worked');
   // the plain words for a failed protecting write are made where the failure is worded, BY CLASS (copy ledger row 257), so the page rethrows the original error and does not wrap it
