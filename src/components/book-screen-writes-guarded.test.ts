@@ -15,26 +15,46 @@ const WRITES = ['addContact', 'addContactByHand', 'addContactFromFile', 'updateC
 const GUARD = /assertBookOpens\(|bookRefused\(/;
 const HANDLER = /(const \w+ = (useCallback\(\s*)?async\b|on\w+=\{async\b|void \(async \(\) => \{|=\s*async \()/;
 
-/** Every awaited write in `file`: the text from the handler it sits in up to the write must hold the check. Returns the writes that don't. */
-function unguarded(file: string): string[] {
-  const lines = src(file).split('\n');
+const indent = (s: string) => s.length - s.trimStart().length;
+/** A helper defined INSIDE a handler, which checks the book at its own top before calling the helper. Each entry names the helper and that outer handler;
+ * a nested helper not listed here must check the book itself. */
+const NESTED: Record<string, string> = { backfillSigner: 'handleImportExchange' };
+
+/** True if `lines[from..to]` holds the check OUTSIDE every handler nested in it (a sibling handler's check is not this handler's). */
+function guardedWithin(lines: string[], from: number, to: number): boolean {
+  let skipAt = -1;
+  for (let k = from; k <= to; k += 1) {
+    const l = lines[k];
+    if (skipAt >= 0) { if (l.trim() && indent(l) <= skipAt) skipAt = -1; else continue; }
+    if (k > from && k < to && HANDLER.test(l)) { skipAt = indent(l); continue; }
+    if (GUARD.test(l)) return true;
+  }
+  return false;
+}
+
+/** Every awaited write in `file` must have the check inside its INNERMOST enclosing handler (or, for a listed nested helper, in that helper's outer handler
+ * before the helper). Returns the writes that don't. */
+function unguardedIn(lines: string[], file: string): string[] {
   const bad: string[] = [];
   lines.forEach((line, i) => {
     const m = line.match(new RegExp(`(?:await|=>) (${WRITES.join('|')})\\(`));
     if (!m || /^\s*(\/\/|\*)/.test(line)) return;
-    // Walk out through the ENCLOSING handlers (a helper defined inside a checked handler is covered by that handler's check).
-    const indent = (s: string) => s.length - s.trimStart().length;
-    let min = indent(line), ok = false;
-    for (let j = i; j >= 0 && !ok; j -= 1) {
-      if (!HANDLER.test(lines[j]) || indent(lines[j]) >= min) continue;
-      if (GUARD.test(lines.slice(j, i + 1).join('\n'))) ok = true;
-      min = indent(lines[j]);
-      if (min <= 2) break;
+    let j = i;
+    if (!(HANDLER.test(line) && line.search(HANDLER) < (m.index ?? 0))) {
+      for (j = i - 1; j >= 0; j -= 1) if (HANDLER.test(lines[j]) && indent(lines[j]) < indent(line)) break;
+    }
+    if (j < 0) { bad.push(`${file}:${i + 1} ${m[1]} (no handler)`); return; }
+    let ok = guardedWithin(lines, j, i);
+    const helper = lines[j].match(/const (\w+) = (?:useCallback\(\s*)?async\b/)?.[1];
+    if (!ok && helper && NESTED[helper]) {
+      const outer = lines.slice(0, j).map((l, k) => [l, k] as const).reverse().find(([l]) => new RegExp(`const ${NESTED[helper]} = (?:useCallback\\(\\s*)?async\\b`).test(l));
+      ok = !!outer && indent(outer[0]) < indent(lines[j]) && guardedWithin(lines, outer[1], j);
     }
     if (!ok) bad.push(`${file}:${i + 1} ${m[1]}`);
   });
   return bad;
 }
+const unguarded = (file: string) => unguardedIn(src(file).split('\n'), file);
 
 test('every write the contacts screen starts is checked: the whole book must open first', () => {
   assert.deepEqual(unguarded('src/components/ContactManagement.tsx'), []);
