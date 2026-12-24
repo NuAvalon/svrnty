@@ -893,7 +893,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (err instanceof SyntaxError) {
         setExchangeResult({ success: false, message: 'Invalid JSON — paste a valid identity exchange package' });
       } else if (err instanceof ContactAlreadyHere) {
-        setExchangeResult({ success: true, message: `You already have "${err.existing.name || 'this contact'}".` }); // added meanwhile by another road: nothing about them changed
+        setExchangeResult({ success: true, message: err.existing.name ? `You already have "${err.existing.name}".` : VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY_SHORT }); // added meanwhile by another road: nothing about them changed
       } else {
         setExchangeResult({ success: false, message: contactFailureMessage(err, 'import') });
       }
