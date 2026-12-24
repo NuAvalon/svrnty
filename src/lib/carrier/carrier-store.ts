@@ -29,7 +29,7 @@
 //    and its shard entry are written in ONE swapAll (putRow with dueAt), so an entry is never later than its row. A shard is derived data: one that can't
 //    be opened is never written over by a row write (CarrierDueIndexUnreadableError); only rebuild() replaces it, on its exact bytes, while unlocked.
 import { RekeyRequiredError } from './update-seal';
-import { CarrierDueIndexUnreadableError, CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierDueIndex, type CarrierRepairPorts, type CarrierStore, type PeerState } from './update-carrier';
+import { CarrierDueIndexUnreadableError, CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierDueIndex, type CarrierRepairPorts, type CarrierStore, type PeerState, type SentEntry } from './update-carrier';
 
 export interface CarrierKV {
   /** undefined = absent. A read FAILURE throws; it is never reported as absent. */
@@ -82,7 +82,7 @@ export interface SealedCarrierStores {
 
 export interface CarrierStoreLayout {
   gen: string;
-  row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string; due: string;
+  row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string; due: string; sent: string;
 }
 
 const CANONICAL = /^[0-9a-f]{64}$/;
@@ -94,6 +94,8 @@ const EPOCH_BYTES = 16;
 const CANARY = 'svrnty:carrier:canary:v1';
 /** Reset times kept per row (newest last); the carrier's cap reads a rolling day of them. */
 const RESETS_KEPT = 16;
+/** Deposit records kept (a rolling hour of batches; older ones are dropped on write). */
+const SENT_KEPT = 4096;
 const GEN = /^[0-9a-f]{16}$/;
 const SHARDS = 16;
 const ENTRY_KEY = /^[0-9a-f]{64}:[0-9a-f]{32}$/;
@@ -115,11 +117,12 @@ export function carrierStorePrefixes(owner: string, gen: string): CarrierStoreLa
     canary: `carrier_canary:${owner}:${gen}`,
     restored: `carrier_restored:${owner}:${gen}`,
     due: `carrier_due:${owner}:${gen}:`,
+    sent: `carrier_sent:${owner}:${gen}`,
   };
 }
 
 /** Every settings-key family this module writes (for the allow-list pins). */
-export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:', 'carrier_due:'] as const;
+export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:', 'carrier_due:', 'carrier_sent:'] as const;
 
 // ── strict parsing: anything not recognised is unreadable, never repaired ─────────────────────────────────────────────────────────────────────────────────
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -130,11 +133,12 @@ const isHexStr = (x: unknown): x is string => typeof x === 'string' && HEX.test(
 const isBool = (x: unknown): x is boolean => typeof x === 'boolean';
 
 function parseOut(e: unknown): boolean {
-  if (!isObj(e) || !exactKeys(e, ['seq', 'marker', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'holdUntil', 'phoneAcked'],
+  if (!isObj(e) || !exactKeys(e, ['seq', 'marker', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'holdUntil', 'refusals', 'phoneAcked'],
     ['seq', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'phoneAcked'])) return false;
   if ('marker' in e && e.marker !== 'fresh' && e.marker !== 'rekey' && e.marker !== 'answer') return false;
   const seqOk = 'marker' in e ? typeof e.seq === 'string' && isDec(e.seq.replace(/^marker:/, '')) && e.seq.startsWith('marker:') : isDec(e.seq);
   if (!seqOk || !isHexStr(e.inner) || !isBool(e.breakKind) || !isTime(e.sentAt) || !isTime(e.lastDepositAt) || !isBool(e.mailboxAck) || !isBool(e.phoneAcked)) return false;
+  if ('refusals' in e && e.refusals !== undefined && !(Number.isSafeInteger(e.refusals) && (e.refusals as number) >= 0)) return false;
   return !('holdUntil' in e) || e.holdUntil === undefined || isTime(e.holdUntil);
 }
 
@@ -280,6 +284,11 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     isObj(v) && exactKeys(v, ['v', field], ['v', field]) && v.v === 1 && isTime(v[field]) ? (v[field] as number) : null;
   const parseResets = (expectId: string) => (v: unknown): number[] | null =>
     isObj(v) && exactKeys(v, ['v', 'id', 'at'], ['v', 'id', 'at']) && v.v === 1 && v.id === expectId && Array.isArray(v.at) && v.at.length <= RESETS_KEPT && v.at.every(isTime) ? (v.at as number[]) : null;
+  const parseSent = (v: unknown): SentEntry[] | null =>
+    isObj(v) && exactKeys(v, ['v', 'sent'], ['v', 'sent']) && v.v === 1 && Array.isArray(v.sent) && v.sent.length <= SENT_KEPT &&
+    v.sent.every((e) => isObj(e) && exactKeys(e, ['at', 'bytes'], ['at', 'bytes']) && isTime(e.at) && Number.isSafeInteger(e.bytes) && (e.bytes as number) >= 0)
+      ? (v.sent as SentEntry[])
+      : null;
   const parseCanary = (v: unknown): true | null => (isObj(v) && exactKeys(v, ['v', 'canary'], ['v', 'canary']) && v.v === 1 && v.canary === CANARY ? true : null);
   type DueMap = Record<string, { id: string; at: number }>;
   const parseShard = (expect: number) => (v: unknown): DueMap | null => {
@@ -389,6 +398,13 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
         if (v && (await rowKey(v.id).catch(() => null)) === key) out.push(v.id);
       }
       return out;
+    },
+    async getSent() {
+      return (await readAt((await L()).sent, parseSent, plain('the send record'))).value ?? [];
+    },
+    async putSent(sent) {
+      if (!Array.isArray(sent) || !sent.every((e) => isTime(e.at) && Number.isSafeInteger(e.bytes) && e.bytes >= 0)) throw new Error('carrier store: a malformed send record');
+      await write((await L()).sent, parseSent, plain('the send record'), { v: 1, sent: sent.slice(-SENT_KEPT).map((e) => ({ at: e.at, bytes: e.bytes })) });
     },
     async getLastPhoneAckAt() {
       return (await readAt((await L()).owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'))).value ?? null;

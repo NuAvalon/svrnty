@@ -154,7 +154,13 @@ export interface CarrierTransport {
   /** One upload carrying one already-sealed cell per recipient. */
   depositBatch(
     cells: { peer: string; sealed: Uint8Array }[],
-  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number }[]>;
+  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number }[]>;
+}
+
+/** One deposit, as the relay counts it (stored, encoded bytes), for the client's rolling-hour headroom. */
+export interface SentEntry {
+  at: number;
+  bytes: number;
 }
 
 interface OutEntry {
@@ -170,6 +176,8 @@ interface OutEntry {
   lastDepositAt: number;
   mailboxAck: boolean;
   holdUntil?: number;
+  /** Deposits refused in a row since this entry's row was last acked (mailbox or phone): drives the backoff. */
+  refusals?: number;
   phoneAcked: boolean;
 }
 
@@ -243,6 +251,9 @@ export interface CarrierStore {
   getRelink(peer: string): Promise<string | null>;
   setRelink(peer: string, passId: string | null): Promise<void>;
   dueIndex?: CarrierDueIndex;
+  /** The rolling hour of this owner's deposits (newest last), for the headroom. Optional: a store without it gives no local count. */
+  getSent?(): Promise<SentEntry[]>;
+  putSent?(sent: SentEntry[]): Promise<void>;
 }
 
 export interface CarrierDeps {
@@ -262,6 +273,8 @@ export interface CarrierDeps {
   mono?(): number;
   /** Optional ack delay (the owner's 1-15 s setting); 0 = ack at the next tick. */
   ackDelayMs?: number;
+  /** The relay's per-sender budget for one window, in stored bytes (default HOURLY_BUDGET_BYTES). */
+  hourlyBudgetBytes?: number;
   /**
    * The first frame a contact authenticates under a key set (once per set), named by that set's pass: the proof the
    * pass exchange uses to promote a waiting set, or to end a leaving one when it lands on the new set. The carrier
@@ -316,6 +329,18 @@ export const DEFAULT_HOLD_MS = 30 * 24 * 3_600_000;
 export const RETRY_MS = 60_000;
 /** Break-kind updates go again after this without a phone ack (placeholder, the owner's number). */
 export const BREAK_ACK_TIMEOUT_MS = 24 * 3_600_000;
+/** The longest wait between deposits the mailbox refused (60 s, 2, 4, 8, then 15 min). Any ack for the row starts it over. */
+export const BACKOFF_CAP_MS = 15 * 60_000;
+/** The relay's sender-budget window: a come-back time on a refusal is honoured only up to this long after the deposit. */
+export const BUDGET_WINDOW_MS = 3_600_000;
+/** The relay's per-sender budget for one window, as it counts bytes (stored, encoded). PROPOSAL: the owner's number. */
+export const HOURLY_BUDGET_BYTES = 128 * 1024 * 1024;
+/** Share of the hourly budget a bulk batch never uses, so a small update (a Block) still goes out that hour. PROPOSAL: the owner's number. */
+export const HEADROOM_FRACTION = 0.1;
+/** What the relay stores for a sealed cell of this length (base64: 4 bytes per 3). */
+export const storedBytes = (sealedLength: number): number => Math.ceil(sealedLength / 3) * 4;
+/** The largest sealed update-class cell (nonce + inner header + feature + the 192-byte body + tag); anything larger is bulk. */
+const UPDATE_SEALED_MAX = 1024;
 /** Ordinary updates: no phone ack from anyone for this long raises the relay notice (placeholder). */
 export const ORDINARY_NOTICE_MS = 72 * 3_600_000;
 /** The relay notice speaks only when at least this many contacts were sent to (else silence = offline). */
@@ -370,9 +395,17 @@ function rebaseTimes(st: PeerState, now: number): boolean {
   return moved;
 }
 
-/** When one unacked update is due again (the hop rules in the header). */
-export function resendDueOf(e: { mailboxAck: boolean; lastDepositAt: number; holdUntil?: number; breakKind: boolean }): number {
-  if (!e.mailboxAck) return e.lastDepositAt + RETRY_MS;
+/**
+ * When one unacked update is due again (the hop rules in the header). Not acked by the mailbox: RETRY_MS, doubling with each
+ * refusal up to BACKOFF_CAP_MS; a come-back time the relay named is honoured, but never past BUDGET_WINDOW_MS after the deposit,
+ * so a relay can't park a Block for longer than its own budget window.
+ */
+export function resendDueOf(e: { mailboxAck: boolean; lastDepositAt: number; holdUntil?: number; breakKind: boolean; refusals?: number }): number {
+  if (!e.mailboxAck) {
+    const n = Math.min(Math.max(e.refusals ?? 0, 1), 16);
+    const due = e.lastDepositAt + Math.min(RETRY_MS * 2 ** (n - 1), BACKOFF_CAP_MS);
+    return e.holdUntil === undefined ? due : Math.max(due, Math.min(e.holdUntil, e.lastDepositAt + BUDGET_WINDOW_MS));
+  }
   let due = Math.min(e.holdUntil ?? Infinity, e.lastDepositAt + DEFAULT_HOLD_MS);
   if (e.breakKind) due = Math.min(due, e.lastDepositAt + BREAK_ACK_TIMEOUT_MS);
   return due;
@@ -760,20 +793,73 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   /** A cell with a seq is a tracked update; one without is an ack (never tracked). */
   type Cell = { row: string; peer: string; sealed: Uint8Array; seq?: string };
 
+  // The relay's own word on this owner's remaining budget (from the last ack that carried one): it wins over the local count, which
+  // only sees this device. Bound: a relay that reports 0 remaining holds back bulk cells, never update-class ones, which is no more
+  // than it could do by refusing.
+  let relayRemaining: { at: number; bytes: number } | null = null;
+  const budget = deps.hourlyBudgetBytes ?? HOURLY_BUDGET_BYTES;
+
+  /**
+   * One upload. Update-class cells (acks, markers, a Block) always go; a bulk cell waits once it would pass (1 - HEADROOM_FRACTION)
+   * of the hour's budget, so a person mid-sync can still Block someone at once. A bulk cell that waits is due again when the local
+   * hour frees (never past BUDGET_WINDOW_MS). The send record is written BEFORE the upload: a failed upload over-counts, which only
+   * makes bulk wait longer.
+   */
   async function deposit(cells: Cell[], now: number): Promise<void> {
     if (cells.length === 0) return;
-    const replies = await deps.transport.depositBatch(cells.map(({ peer, sealed }) => ({ peer, sealed })));
-    const touched = new Map<string, PeerState>();
-    for (let i = 0; i < cells.length; i++) {
-      if (cells[i].seq === undefined) continue;
-      const st = touched.get(cells[i].row) ?? (await getRow(cells[i].row));
-      const e = st?.out.find((x) => x.seq === cells[i].seq);
-      if (!st || !e) continue;
-      e.lastDepositAt = now;
-      e.mailboxAck = !!replies[i]?.mailboxAck;
-      e.holdUntil = replies[i]?.holdUntil;
-      touched.set(cells[i].row, st);
+    const sent = deps.store.getSent ? (await deps.store.getSent().catch(() => [] as SentEntry[])).filter((e) => now - e.at < BUDGET_WINDOW_MS) : [];
+    const fresh = relayRemaining !== null && now - relayRemaining.at < BUDGET_WINDOW_MS ? relayRemaining : null;
+    let left = fresh
+      ? fresh.bytes - sent.filter((e) => e.at > fresh.at).reduce((n, e) => n + e.bytes, 0) // the relay's figure already counts the batch it answered
+      : budget - sent.reduce((n, e) => n + e.bytes, 0);
+    const floor = budget * HEADROOM_FRACTION;
+    const go: Cell[] = [];
+    const wait: Cell[] = [];
+    for (const c of cells) {
+      const b = storedBytes(c.sealed.length);
+      if (c.sealed.length <= UPDATE_SEALED_MAX || left - b >= floor) {
+        go.push(c);
+        left -= b;
+      } else wait.push(c);
     }
+    let replies: Awaited<ReturnType<CarrierTransport['depositBatch']>> = [];
+    if (go.length > 0) {
+      if (deps.store.putSent) await deps.store.putSent([...sent, { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) }]).catch(() => undefined);
+      replies = await deps.transport.depositBatch(go.map(({ peer, sealed }) => ({ peer, sealed })));
+      const rem = replies.map((r) => r?.remaining).filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0);
+      if (rem.length > 0) relayRemaining = { at: now, bytes: Math.min(...rem) };
+    }
+    const oldest = sent.length > 0 ? Math.min(...sent.map((e) => e.at)) : now;
+    const freesAt = Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS);
+    const touched = new Map<string, PeerState>();
+    const acked = new Set<string>();
+    const track = async (c: Cell, apply: (e: OutEntry) => void) => {
+      if (c.seq === undefined) return;
+      const st = touched.get(c.row) ?? (await getRow(c.row));
+      const e = st?.out.find((x) => x.seq === c.seq);
+      if (!st || !e) return;
+      e.lastDepositAt = now;
+      apply(e);
+      touched.set(c.row, st);
+    };
+    for (let i = 0; i < go.length; i++) {
+      await track(go[i], (e) => {
+        e.mailboxAck = !!replies[i]?.mailboxAck;
+        e.holdUntil = replies[i]?.holdUntil;
+        if (e.mailboxAck) {
+          acked.add(go[i].row);
+          delete e.refusals;
+        } else e.refusals = (e.refusals ?? 0) + 1;
+      });
+    }
+    for (const c of wait) {
+      await track(c, (e) => {
+        e.mailboxAck = false;
+        e.holdUntil = freesAt; // waited for our own headroom: not a refusal, so the backoff doesn't grow
+      });
+    }
+    // The mailbox answered for these rows: every entry's backoff starts over.
+    for (const row of acked) for (const e of touched.get(row)?.out ?? []) delete e.refusals;
     await saveMany(touched);
   }
 
@@ -865,6 +951,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         if (BigInt(e.seq) <= ack.cumulative) e.phoneAcked = true;
         else if (markerAcked || missing.has(e.seq)) resend.push({ row: r.id, peer, sealed: await sealEntry(r, st, resend, e, now), seq: e.seq });
       }
+      for (const e of st.out) delete e.refusals; // the contact's phone answered: every backoff on this row starts over
       await save(r.id, st);
       await deps.store.setLastPhoneAckAt(now);
       await deposit(resend, now);
@@ -1160,6 +1247,12 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         visit = new Set(d.rows);
       }
       if (full) {
+        // The send record holds deposit times: one later than now (the clock moved back) is pulled to now, so it still counts and
+        // frees a real hour later. Bulk waits a little longer; update-class cells never wait on it.
+        if (deps.store.getSent && deps.store.putSent) {
+          const sent = await deps.store.getSent().catch(() => null);
+          if (sent && sent.some((e) => e.at > now)) await deps.store.putSent(sent.map((e) => ({ at: Math.min(e.at, now), bytes: e.bytes }))).catch(() => undefined);
+        }
         // Every stored row, plus each of those contacts' current row even before it is stored: a new current set with
         // nothing sent yet still has to take over what its older set left unacked.
         const stored = await deps.store.rows();
@@ -1253,6 +1346,7 @@ export function memoryCarrierStore(): CarrierStore {
   const rows = new Map<string, PeerState>();
   const relink = new Map<string, string>();
   let lastAck: number | null = null;
+  let sent: SentEntry[] = [];
   const clone = (s: PeerState): PeerState => JSON.parse(JSON.stringify(s));
   return {
     async getRow(r) {
@@ -1280,6 +1374,12 @@ export function memoryCarrierStore(): CarrierStore {
     async setRelink(peer, passId) {
       if (passId === null) relink.delete(peer);
       else relink.set(peer, passId);
+    },
+    async getSent() {
+      return sent.map((e) => ({ ...e }));
+    },
+    async putSent(s) {
+      sent = s.map((e) => ({ ...e }));
     },
   };
 }
