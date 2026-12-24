@@ -28,11 +28,17 @@ test('cameThroughGate reads the invite nonce the Admit writes; anything else is 
   for (const c of [null, undefined, {}, { metadata: null }, { metadata: {} }, { metadata: { grow_invite_nonce: '' } }, { metadata: { grow_invite_nonce: 7 } }]) assert.equal(cameThroughGate(c as never), false);
 });
 
-test('DARK until the pass exchange goes live: no shipped file imports this line yet (the go-live change wires it into the open contact card)', async () => {
+test('DARK until the pass exchange goes live: the sole allowed importer is the dark line-visibility copy module (itself zero shipped callers)', async () => {
   const { readdirSync, readFileSync, statSync } = await import('node:fs');
-  const { join } = await import('node:path');
+  const { join, relative } = await import('node:path');
   const repo = join(__dirname, '..', '..', '..');
   const walk = (d: string, out: string[] = []): string[] => { for (const n of readdirSync(d)) { const p = join(d, n); if (statSync(p).isDirectory()) { if (n !== 'node_modules') walk(p, out); } else if (/\.(ts|tsx)$/.test(n) && !/\.(test|spec)\.tsx?$/.test(n) && !p.endsWith('not-linked-line.ts')) out.push(p); } return out; };
-  const importers = [...walk(join(repo, 'src')), ...walk(join(repo, 'app'))].filter((f) => /not-linked-line['"]/.test(readFileSync(f, 'utf8')));
-  assert.deepEqual(importers, []);
+  // The one allowed importer: line-visibility's copy.ts re-uses NOT_LINKED_COPY rather than duplicating the string.
+  // It is itself dark — nothing shipped imports line-visibility — so the screen words stay unwired either way.
+  const ALLOWED = [join('src', 'lib', 'trust', 'line-visibility', 'copy.ts')];
+  const importers = [...walk(join(repo, 'src')), ...walk(join(repo, 'app'))]
+    .filter((f) => /not-linked-line['"]/.test(readFileSync(f, 'utf8')))
+    .map((f) => relative(repo, f))
+    .sort();
+  assert.deepEqual(importers, ALLOWED);
 });

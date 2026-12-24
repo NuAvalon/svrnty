@@ -192,7 +192,7 @@ test('O11 (axis) the key is named in exactly the files that read, write, carry, 
   ]);
 });
 
-test('O12 only the reader function is named outside the files above, and only by the one rule (hand-added stays private until linked: the store guard and the card\'s lock)', () => {
+test('O12 only the reader function is named outside the files above, and only by the one rule (hand-added stays private until linked: the store guard, the card\'s lock, and line visibility)', () => {
   const root = join(new URL('../../..', import.meta.url).pathname, 'src');
   const users: string[] = [];
   const walk = (dir: string) => {
@@ -204,5 +204,10 @@ test('O12 only the reader function is named outside the files above, and only by
     }
   };
   walk(root);
-  assert.deepEqual(users.sort(), ['lib/contacts/contact-visibility.ts', 'lib/contacts/set-contact-visibility.ts', 'lib/identity/client-store.ts']);
+  assert.deepEqual(users.sort(), [
+    'lib/contacts/contact-visibility.ts',
+    'lib/contacts/set-contact-visibility.ts',
+    'lib/identity/client-store.ts',
+    'lib/trust/line-visibility/wiring.ts', // line visibility: hand-added stays private until consent (settings.ts effectiveLevelFor, after the linked gate)
+  ]);
 });
