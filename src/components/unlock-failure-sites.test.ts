@@ -37,22 +37,25 @@ test('D2 messaging lock screen: same shape, its own existing sentence, and the n
   assert.ok(/unlockFailureLineFor\(/.test(body) && !/unlockFailureLine\(e,/.test(body));
 });
 
-test('D3 joiner peer unlock: classifies, keeps its existing sentence, still locks; and addToGate runs only AFTER the two unlock steps', () => {
+test('D3 joiner peer unlock: classifies, keeps its existing sentence, still locks; and the sheet is drawn only AFTER the two unlock steps', () => {
   const j = code('src/components/JoinerCeremony.tsx');
-  const body = between(j, 'const submitUnlock = useCallback', '[ownerFp, unlockPass, unlockBusy, addToGate]');
+  const body = between(j, 'const submitUnlock = useCallback', '[ownerFp, unlockPass, unlockBusy, drawSheet]');
   assert.match(body, /classifyUnlockFailure\(e, \(\) => readKeyRecordForm\(ownerFp\)\)/);
   assert.ok(body.includes(`'${JOINER_WRONG}'`), 'its own existing sentence');
   assert.ok(body.includes('lockSession();'));
   assert.ok(!/unlockFailureLine\(e,/.test(body));
   // The second unlock step is the store's one rule (proveUnlockFor), not loadKey: a plaintext key never throws, so "loadKey did not throw" proved nothing on it.
   assert.ok(!body.includes('await loadKey(ownerFp)'), 'loadKey is not the proof');
-  assert.ok(body.indexOf('await initSessionKey(unlockPass)') >= 0 && body.indexOf('await initSessionKey(unlockPass)') < body.indexOf('await proveUnlockFor(ownerFp)') && body.indexOf('await proveUnlockFor(ownerFp)') < body.indexOf('await addToGate()'), 'the unlock steps come first');
+  assert.ok(body.indexOf('await initSessionKey(unlockPass)') >= 0 && body.indexOf('await initSessionKey(unlockPass)') < body.indexOf('await proveUnlockFor(ownerFp)') && body.indexOf('await proveUnlockFor(ownerFp)') < body.indexOf('await drawSheet()'), 'the unlock steps come first');
 });
 
-test('D4 NEG (joiner): a fault INSIDE addToGate after a good unlock shows the joiner\'s own failure line; addToGate never classifies and never shows the unlock-fault sentence', () => {
-  const body = between(code('src/components/JoinerCeremony.tsx'), 'const addToGate = useCallback', '[peer, ownerFp, code, adding');
-  assert.ok(body.includes("joinerFailureMessage(err, 'addToGate')"), 'its own catch keeps its own line');
-  assert.ok(!/classifyUnlockFailure|unlockFailureLineFor|UNLOCK_FAULT_COPY/.test(body), 'no classification inside addToGate');
+test('D4 NEG (joiner): a fault INSIDE the sheet (drawing it, Accept, the blocked giver\'s Continue) after a good unlock shows the joiner\'s own failure line; none of them classifies or shows the unlock-fault sentence', () => {
+  const j = code('src/components/JoinerCeremony.tsx');
+  for (const [from, to] of [['const drawSheet = useCallback', 'const knownChecks = useCallback'], ['const acceptPick = useCallback', 'const finishBlocked = useCallback'], ['const finishBlocked = useCallback', 'const notNow = ']]) {
+    const body = between(j, from, to);
+    assert.ok(body.includes("joinerFailureMessage(err, 'accept')"), `${from}: its own catch keeps its own line`);
+    assert.ok(!/classifyUnlockFailure|unlockFailureLineFor|UNLOCK_FAULT_COPY/.test(body), `${from}: no classification inside`);
+  }
 });
 
 test('D5 SEAM: the shard-keep catch is UNCHANGED (a fault is "couldn\'t be saved", never a wrong passphrase) and does not call the classifier', () => {

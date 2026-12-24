@@ -38,15 +38,20 @@ test('C3 [static] both import paths raise it on a different pin (Contacts import
   }
 });
 
-test('C4 [static] on the join link a conflicting pin stops BEFORE any back-fill and before the joiner reply (no back-fill, no reply, only the alarm)', () => {
+test('C4 [static] on the join link a conflicting pin stops BEFORE any back-fill and before any commit or joiner reply (no back-fill, no reply, only the alarm)', () => {
   const s = readFileSync('src/components/JoinerCeremony.tsx', 'utf8');
   const conflict = s.indexOf('authorityPinConflictMessage(existing.name)');
   const backfill = s.indexOf('await updateContact(existing.id');
-  const reply = s.indexOf('void depositJoinerResponse(');
-  assert.ok(conflict > 0 && backfill > 0 && reply > 0);
+  assert.ok(conflict > 0 && backfill > 0);
   assert.ok(conflict < backfill, 'the conflict check precedes the back-fill');
-  assert.ok(conflict < reply, 'the conflict check precedes the joiner reply');
-  assert.match(s.slice(conflict, conflict + 120), /return;/, 'it returns before reaching either');
+  assert.match(s.slice(conflict, conflict + 120), /return false;/, 'it returns before reaching either');
+  // Both writers stop on a false, before their commit and their reply.
+  const accept = s.slice(s.indexOf('const acceptPick = useCallback'), s.indexOf('const finishBlocked = useCallback'));
+  const blocked = s.slice(s.indexOf('const finishBlocked = useCallback'), s.indexOf('const notNow = '));
+  assert.match(accept, /\} else if \(!existingRow \|\| !\(await knownChecks\(existingRow\)\)\) \{\s*return;\s*\}/);
+  assert.ok(accept.indexOf('knownChecks(existingRow)') < accept.indexOf('await acceptSheet(') && accept.indexOf('knownChecks(existingRow)') < accept.indexOf('depositJoinerResponse('));
+  assert.match(blocked, /if \(!\(await knownChecks\(existingRow\)\)\) return;/);
+  assert.ok(blocked.indexOf('knownChecks(existingRow)') < blocked.indexOf('depositJoinerResponse('));
 });
 
 // ── the sentences, byte for byte (ledger rows 200 + 201) ──
@@ -98,14 +103,15 @@ test('N3 [static] all 5 call sites pass the BOOK name or nothing: no card name (
     assert.doesNotMatch(s, /possible tampering[^\n]*\$\{(displayName|peer\.name)\}|\$\{(displayName|peer\.name)\}[^\n]*possible tampering/);
   }
 });
-test('N4 [static] the Gate conflict path writes nothing: it sets the alarm and returns, before any await or Gate write', () => {
+test('N4 [static] the Gate conflict path writes nothing: it sets the alarm and returns, before any await, commit or reply', () => {
   const s = readFileSync('src/components/JoinerCeremony.tsx', 'utf8');
   const at = s.indexOf('if (pinMerge.conflict) {');
   assert.ok(at > 0);
   const branch = s.slice(at, s.indexOf('return;', at) + 'return;'.length);
   assert.match(branch, /setError\(gateAuthorityPinConflictMessage\(\)\);/);
-  assert.doesNotMatch(branch, /await|enqueueGateArrival|updateContact|addContact|setGate|put\(|\.set\(/, 'nothing is written on the conflict path');
-  assert.ok(at < s.indexOf('await enqueueGateArrival(ownerFp, {'), 'the conflict returns before the enqueue');
+  assert.doesNotMatch(branch, /await|acceptSheet|admitWithVisibility|updateContact|addContact|setGate|put\(|\.set\(/, 'nothing is written on the conflict path');
+  assert.ok(at < s.indexOf('await acceptSheet(pick, row, drawn, {'), 'the conflict returns before the commit');
+  assert.ok(at < s.indexOf('depositJoinerResponse(ownerFp, peer, code, carried)'), 'and before the reply');
 });
 
 // ── the clamp (Flint (c)): the book name is bounded and cleaned, and nothing else ──

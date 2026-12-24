@@ -105,6 +105,13 @@ export function trustOffered(owner: string, peer: unknown): boolean {
   return trustOfferedIn(mirror.get(k), peer);
 }
 
+/** Is this owner's mirror loaded right now? A screen that says something is NOT the case ("not linked yet") asks this first: an unloaded mirror reads false for
+ *  every person, which is "I don't know", not "no". Sync; never throws. */
+export function trustMirrorLoaded(owner: string): boolean {
+  const k = ownerKey(owner);
+  return k !== null && mirror.has(k);
+}
+
 /** A write to the grants, the issued passes or the passes held changed the facts: read false until the next load. */
 export function invalidateTrustMirror(owner: string): void {
   const k = ownerKey(owner);

@@ -28,7 +28,7 @@
 // component injects the identities.
 
 import { deriveMailboxId } from '../relay/mailbox-auth';
-import { buildJoinerResponse, encryptJoinerResponseTo } from '../trust/joiner-response';
+import { buildJoinerResponse, encryptJoinerResponseTo, type JoinerCarriedPass } from '../trust/joiner-response';
 
 /** The joiner's signing identity (from the unlocked vault) + self-asserted claim. Classical for launch. */
 export interface JoinerResponseSender {
@@ -52,6 +52,8 @@ export interface JoinerResponseSender {
   sigPublicKeyB64?: string;
   /** The joiner's own next-authority pin (64 lowercase hex), the one its signed card carries. Pass only a canonical value; omitted when the identity has none. */
   nextAuthorityCommitment?: string;
+  /** The joiner's set for this giver (all five fields). Pass ONLY a set the joiner's own Accept committed and read back (joiner-accept.ts). */
+  carriedPass?: JoinerCarriedPass;
 }
 
 /** The giver being connected back to: fingerprint (→ mailbox + binding) + pubkey (→ encrypt-to) + code. */
@@ -110,6 +112,7 @@ export async function buildJoinerResponseDeposit(
           ? { joinerPqKemPublicKey: sender.kemPublicKeyB64, joinerPqSigPublicKey: sender.sigPublicKeyB64 }
           : {}),
         ...(sender.nextAuthorityCommitment ? { joinerNextAuthorityCommitment: sender.nextAuthorityCommitment } : {}),
+        ...(sender.carriedPass ? { carriedPass: sender.carriedPass } : {}),
       },
       sender.privateKeyArmored,
       sender.passphrase,
