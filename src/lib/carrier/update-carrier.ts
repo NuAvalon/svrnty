@@ -862,7 +862,10 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         for (let i = go.length - 1; i >= 0; i--) if (go[i].sealed.length > UPDATE_SEALED_MAX) wait.unshift(...go.splice(i, 1));
       }
     }
-    if (go.length > 0 && full && deps.store.putSent) unrecorded.push({ at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) });
+    if (go.length > 0 && full && deps.store.putSent) {
+      unrecorded = unrecorded.filter((e) => now - e.at < BUDGET_WINDOW_MS); // bounded by the hour while the record stays broken
+      unrecorded.push({ at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) });
+    }
     if (go.length > 0) {
       replies = await deps.transport.depositBatch(go.map(({ peer, sealed }) => ({ peer, sealed })));
       const rem = replies.map((r) => r?.remaining).filter((x): x is number => typeof x === 'number' && Number.isFinite(x) && x >= 0);
