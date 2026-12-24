@@ -122,3 +122,18 @@ test("the refusal's own message is the owner's approved line, word for word (a s
   assert.equal(new store.UnreadableContactRows().message, UNREADABLE_REFUSAL_LINE);
   assert.equal(contactFailureMessage(new store.UnreadableContactRows(), 'edit'), UNREADABLE_REFUSAL_LINE);
 });
+
+test('a row out of use (a plaintext row planted in a sealed book) is neither shown nor counted as unreadable', async () => {
+  const me = await openApp();
+  const ids = await addThree(me);
+  const planted = { id: 'planted-1', owner_fingerprint: me.fingerprint, name: 'Planted', email: '', trust_level: 'known', metadata: {}, added_at: '2026-01-01T00:00:00Z' };
+  await put('contacts', planted);
+  assert.ok((await all('contacts')).some((r) => r.id === 'planted-1' && !('ciphertext' in r)), 'control: the planted row is at rest, unsealed');
+  const { contacts, unreadable } = await store.listReadableContacts(me.fingerprint);
+  assert.deepEqual(contacts.map((c) => c.id).sort(), [...ids].sort(), 'only the three rows in use are shown');
+  assert.equal(unreadable, 0, 'a row out of use is not an unreadable row');
+  await damage(ids[0]);
+  const after = await store.listReadableContacts(me.fingerprint);
+  assert.equal(after.unreadable, 1, 'one damaged row in use counts; the planted row still does not');
+  assert.ok(!after.contacts.some((c) => c.id === 'planted-1'), 'the planted row is still not shown');
+});

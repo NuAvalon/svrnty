@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { witnessedPeerChords } from '@/lib/trust/peer-trust-chords';
 import type { TrustEdge } from '@/lib/trust/types';
+import { computeTrustLayout } from '@/lib/trust/trust-map-layout';
 
 const src = (p: string) => readFileSync(join(process.cwd(), p), 'utf8');
 const WRITES = ['addContact', 'addContactByHand', 'addContactFromFile', 'updateContact', 'unblockPerson', 'ownerVerifyContact', 'removeContactWithLatch',
@@ -121,4 +122,23 @@ test('the shared mappers turn the book refusal into the owner\'s refusal line (p
   assert.equal(plainPasteFailureMessage(new UnreadableContactRows()), UNREADABLE_REFUSAL_LINE);
   assert.equal(describeSafetyWriteFailure(new UnreadableContactRows(), 'Sharing setting'), UNREADABLE_REFUSAL_LINE);
   assert.equal(describeSafetyWriteFailure(new Error('other'), 'Block'), null, 'control: any other error still falls through');
+});
+
+test('noBonds: while lines are withheld the layout pulls nobody toward anyone (positions as if no one vouched for anyone)', () => {
+  const CAROL = 'c'.repeat(64), DAVE = 'd'.repeat(64);
+  const vouch = (self: string, other: string) => ({
+    id: self, peer_fingerprint: self, peer_name: self.slice(0, 4), trusted: true, blocked: false, tags: [],
+    mutual: { reciprocal: true, they_trust_me: true }, open_visibility: true,
+    they_trust: [other], disclosed_circle: [other], peer_mutual: [{ peer_fingerprint: other }],
+    metadata: { blocked: false, they_trust: [other], disclosed_circle: [other], share_settings: { open_visibility: true } },
+  });
+  const strip = (e: ReturnType<typeof vouch>) => ({ ...e, they_trust: [], disclosed_circle: [], peer_mutual: [], metadata: { ...e.metadata, they_trust: [], disclosed_circle: [] } });
+  const withBond = [vouch(CAROL, DAVE), vouch(DAVE, CAROL)] as unknown as TrustEdge[];
+  const without = [strip(vouch(CAROL, DAVE)), strip(vouch(DAVE, CAROL))] as unknown as TrustEdge[];
+  assert.ok(witnessedPeerChords(withBond).length > 0, 'control: Carol and Dave vouch for each other');
+  assert.equal(witnessedPeerChords(without).length, 0, 'control: stripped, nobody vouches');
+  const pos = (l: ReturnType<typeof computeTrustLayout>) => l.nodes.map((nd) => [Math.round(nd.x * 1000), Math.round(nd.y * 1000)]);
+  const O = 'a'.repeat(64);
+  assert.notDeepEqual(pos(computeTrustLayout(O, 'me', withBond)), pos(computeTrustLayout(O, 'me', without)), 'control: the bond moves people on the map');
+  assert.deepEqual(pos(computeTrustLayout(O, 'me', withBond, { noBonds: true })), pos(computeTrustLayout(O, 'me', without)), 'noBonds: laid out as if no one vouched');
 });
