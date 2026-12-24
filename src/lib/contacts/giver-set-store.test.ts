@@ -250,3 +250,32 @@ test('RACE: another identity opened between the read and the commit -> the retry
   assert.equal(await getPairKey(alice.fingerprint, bob.fingerprint), null);
   assert.equal((await issuedTo(bob.fingerprint)).length, 0);
 });
+
+test('RACE: another Admit marking ONLY a used answer between the read and the commit -> the retry keeps BOTH marks (no lost update)', async () => {
+  // Carol is already linked (her set committed). Another tab admits her answer again with the SAME key: the 'same' road writes only the used-answers row. That lands
+  // while this Admit (Bob) is between its read and its commit, so the used row is the ONLY pinned row that changed: its pin alone must make Bob's commit retry.
+  const carol = await mintHybridRecipient();
+  const carolArrival = (nonce: string) => ({ fingerprint: carol.fingerprint, displayName: 'Carol', publicKeyArmored: carol.publicKeyArmored, pqKemPublicKey: carol.pqKemPublicKey,
+    pqSigPublicKey: carol.pqSigPublicKey, epoch: 0, inviteNonce: nonce, mintChannel: 'remote', arrivedAt: new Date().toISOString(), direction: 'inbound_joiner' }) as never;
+  const carolSet = carried('e');
+  await admitWithVisibility(carolArrival('nonce-carol1'), true, { name: 'Carol', tags: [], notes: '' }, 'none', answered, () => giverSetRows(alice.fingerprint, carolArrival('nonce-carol1'), carolSet, () => {}));
+  let road: string | null = null;
+  const sameAgain = async () => {
+    const x = await giverSetRows(alice.fingerprint, carolArrival('nonce-carol2'), carolSet, (d) => { road = d; });
+    assert.equal(x.ops.length, 1, 'the same road writes only the used-answers row');
+    const { commitExtra } = await import('@/lib/identity/client-store');
+    await commitExtra(async () => x);
+  };
+  await admitWithRace(carried('c'), 'nonce-bob', sameAgain);
+  assert.equal(road, 'same');
+  await assert.rejects(admit(carried('c'), 'nonce-bob'), AnswerAlreadyUsed);
+  const ca = { fingerprint: carol.fingerprint, inviteNonce: 'nonce-carol2', publicKeyArmored: carol.publicKeyArmored };
+  await assert.rejects(giverSetRows(alice.fingerprint, ca, carolSet, () => {}), AnswerAlreadyUsed, "Carol's mark written in the race survived");
+});
+
+test('the used marks per person are capped: a fifth answer from one person keeps the newest four', async () => {
+  for (let i = 1; i <= 5; i += 1) await admit(carried(i % 2 ? 'c' : 'd', 0), `nonce-cap${i}`);
+  const a = (n: number) => ({ fingerprint: bob.fingerprint, inviteNonce: `nonce-cap${n}`, publicKeyArmored: bob.publicKeyArmored });
+  for (const n of [2, 3, 4, 5]) await assert.rejects(giverSetRows(alice.fingerprint, a(n), carried('c'), () => {}), AnswerAlreadyUsed, `cap${n} kept`);
+  await giverSetRows(alice.fingerprint, a(1), carried('c'), () => {}); // the oldest mark fell off the cap: not refused as used
+});
