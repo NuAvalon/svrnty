@@ -963,15 +963,6 @@ async def add_contact_page(request: Request):
     return HTMLResponse(content=f"<h1>Unknown identity</h1><p>Fingerprint: {_escape_html(fp)}</p>")
 
 
-@app.get("/", response_class=HTMLResponse)
-async def landing_page():
-    """Serve the svrnty signup landing page."""
-    landing_path = Path(__file__).parent / "landing.html"
-    if landing_path.exists():
-        return HTMLResponse(content=landing_path.read_text())
-    return HTMLResponse(content="<h1>svrnty</h1><p>Landing page not found.</p>")
-
-
 @app.get("/about", response_class=HTMLResponse)
 async def about_page():
     """Serve the svrnty about page — the Three Ceremonies."""
