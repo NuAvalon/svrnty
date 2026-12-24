@@ -505,3 +505,30 @@ test('S27 a drop that stops part way leaves the freeze key, so a rerun finishes 
   assert.ok(r.dropped > 0);
   assert.deepEqual([...kv.map.keys()].filter((k) => k.includes(`:${fromGen}`)), []);
 });
+
+test('S28 killed at EVERY write in turn, a drop leaves the freeze mark or nothing of that generation (never data without its mark)', async () => {
+  const fullDrop = async () => {
+    const g = twoGenerations();
+    await fill(g.from);
+    await copyGeneration(g.from, g.to);
+    return g;
+  };
+  const probe = await fullDrop();
+  const swap0 = probe.kv.swap.bind(probe.kv);
+  let total = 0;
+  probe.kv.swap = async (k, e, x) => { total++; return swap0(k, e, x); };
+  await dropOtherGenerations(probe.to, OWNER);
+  assert.ok(total >= 9);
+  for (let k = 1; k <= total; k++) {
+    const { kv, from, to } = await fullDrop();
+    const fromGen = (await from.layout()).gen;
+    const swap = kv.swap.bind(kv);
+    let n = 0;
+    kv.swap = async (key, e, x) => { if (++n >= k) throw new Error('killed'); return swap(key, e, x); };
+    await assert.rejects(dropOtherGenerations(to, OWNER), /killed/);
+    kv.swap = swap;
+    const left = [...kv.map.keys()].filter((key) => key.includes(`:${fromGen}`));
+    const marked = left.includes(`carrier_freeze:${OWNER}:${fromGen}`);
+    assert.ok(marked || left.length === 0, `killed at write ${k}: ${left.length} keys of the old generation left without its freeze mark`);
+  }
+});
