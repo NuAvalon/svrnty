@@ -9,6 +9,7 @@ import {
   BREAK_ACK_TIMEOUT_MS,
   MAX_HELD_PER_PEER,
   RELAY_NOTICE_MIN_RECIPIENTS,
+  RESTORE_ANSWERS_PER_DAY,
   SEQ_WINDOW,
   carrierRowId,
   createUpdateCarrier,
@@ -18,7 +19,7 @@ import {
   type CarrierOutgoing,
   type UpdateCarrier,
 } from './update-carrier';
-import { frameBody } from './body-frame';
+import { frameBody, unframeBody } from './body-frame';
 import {
   MAX_SEALS_PER_KEY,
   createSealCounter,
@@ -60,11 +61,14 @@ function world(holdMs = 30 * DAY) {
   /** Per phone and contact ('me>peer'): the key sets that phone holds; unset = the shared PAIR key only; null = none. */
   const keySets = new Map<string, { current: { key: Uint8Array; passId: string } | null; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null } | null>();
   const proved: { me: string; peer: string; passId: string }[] = [];
+  /** Phones whose key reads throw (the vault restore has not finished). */
+  const keysLocked = new Set<string>();
   /** seeded = both directions already share EPOCH (no markers); unseeded = a phone meeting contacts for the first time. */
-  function phone(me: string, now: () => number, g: () => number = () => 0, seeded = true) {
-    const store = memoryCarrierStore();
-    const device = memoryDeviceStore();
-    if (seeded) {
+  function phone(me: string, now: () => number, g: () => number = () => 0, seeded = true, restart = false) {
+    // restart = the same phone's stored state under a new carrier (an app restart)
+    const store = restart ? stores.get(me)! : memoryCarrierStore();
+    const device = restart ? devices.get(me)! : memoryDeviceStore();
+    if (seeded && !restart) {
       for (const p of [A, B, C, D, E].filter((x) => x !== me)) {
         void device.setEpoch(R(p), EPOCH);
         void store.putRow(R(p), { nextSeq: '1', recvEpoch: bytesToHex(EPOCH), seenEpochs: [], out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false });
@@ -72,7 +76,10 @@ function world(holdMs = 30 * DAY) {
     }
     const deps: CarrierDeps = {
       me,
-      keys: async (peer) => (keySets.has(`${me}>${peer}`) ? keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), second: null }),
+      keys: async (peer) => {
+        if (keysLocked.has(me)) throw new Error('keys locked');
+        return keySets.has(`${me}>${peer}`) ? keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), second: null };
+      },
       device,
       transport: {
         async depositBatch(cells) {
@@ -121,6 +128,7 @@ function world(holdMs = 30 * DAY) {
     delivered,
     boxes,
     keySets,
+    keysLocked,
     proved,
     setMailbox(up: boolean) {
       mailboxUp = up;
@@ -950,4 +958,380 @@ test('ADOPT: an adopted entry that cannot be decoded is skipped, and only the ad
   const from = w.deposits.length;
   await b.tick(1);
   assert.deepEqual(await updateSeqsSent(w, B, A, K2, from), ['2'], 'only the decodable adopted update, renumbered');
+});
+
+/** The mode byte of every marker `from` deposited for `to` (0 re-key, 1 fresh, 2 answer), oldest first. */
+async function markerModes(w: ReturnType<typeof world>, from: string, to: string, key: Uint8Array = PAIR): Promise<number[]> {
+  const out: number[] = [];
+  for (const blob of cellsFrom(w, from, to)) {
+    const pt = await openBlob(deriveRestoreKey(key, from, to), blob);
+    const inner = pt && decodeInner(pt);
+    const body = inner && inner.type === 'restore' ? unframeBody(inner.body) : null;
+    if (body) out.push(body[16]);
+  }
+  return out;
+}
+
+/** A and B have talked (first contact done, each side's first update delivered and phone-acked). */
+async function talked(t: { now: number }) {
+  const w = world();
+  const a = w.phone(A, () => t.now, () => 0, false);
+  const b = w.phone(B, () => t.now, () => 0, false);
+  const restored: string[] = [];
+  b.onPeerRestored(async (peer) => { restored.push(peer); });
+  await send(a, B, 'one');
+  await w.fetch(B, A);
+  await send(b, A, 'hello');
+  await w.fetch(A, B);
+  await a.tick(t.now); await b.tick(t.now);
+  await w.fetch(A, B); await w.fetch(B, A);
+  return { w, a, b, restored };
+}
+
+/** A's phone is restored: the pair key is kept, the carrier rows and device epochs are not (the vault carries keys only). */
+function restoreA(w: ReturnType<typeof world>, t: { now: number }) {
+  const a2 = w.phone(A, () => t.now, () => 0, false);
+  const restored: string[] = [];
+  a2.onPeerRestored(async (peer) => { restored.push(peer); });
+  return { a2, restored };
+}
+
+test('P1 RESTORE ANSWERED: a restored phone (keys kept, rows gone) gets my answer, then my updates, including one sent before I knew', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  assert.deepEqual(restored, [], 'P3: a first contact is not a restore');
+  assert.deepEqual(await markerModes(w, B, A), [1], 'B\'s own first marker only');
+  const { a2 } = restoreA(w, t);
+  await send(b, A, 'before-i-knew'); // sealed under B's epoch, which the restored phone no longer knows
+  await w.fetch(A, B);
+  assert.deepEqual(w.delivered.get(A)!.map((m) => m.body), [], 'the restored phone can open nothing');
+  await send(a2, B, 'r1');
+  await w.fetch(B, A);
+  assert.deepEqual(restored, [], 'not reported on arrival');
+  assert.equal((await w.stores.get(B)!.getRow(R(A)))!.answerOwed, true);
+  await b.tick(t.now);
+  assert.deepEqual(restored, [A], 'reported once, with its answer');
+  assert.deepEqual(await markerModes(w, B, A), [1, 2], 'one answer, mode 2');
+  await w.fetch(A, B);
+  await send(b, A, 'after');
+  await w.fetch(A, B);
+  assert.deepEqual(w.delivered.get(A)!.map((m) => m.body), ['before-i-knew', 'after']);
+  assert.equal(w.delivered.get(B)!.at(-1)!.body, 'r1');
+});
+
+test('P2 an answer is never answered back and is never a restore', async () => {
+  const t = { now: 0 };
+  const { w, b } = await talked(t);
+  const { a2, restored } = restoreA(w, t);
+  await send(a2, B, 'r1');
+  await w.fetch(B, A);
+  await b.tick(t.now);
+  await w.fetch(A, B);
+  await a2.tick(t.now);
+  assert.deepEqual(restored, [], 'the restored phone sees an answer, not a restore');
+  assert.notEqual((await w.stores.get(A)!.getRow(R(B)))!.answerOwed, true);
+  assert.deepEqual(await markerModes(w, A, B), [1, 1], 'A\'s markers: its first contact and its restore; no answer from A');
+});
+
+test('P4 BOTH RESTORE AT ONCE: no loop, and both directions deliver', async () => {
+  const t = { now: 0 };
+  const { w } = await talked(t);
+  const a2 = w.phone(A, () => t.now, () => 0, false);
+  const b2 = w.phone(B, () => t.now, () => 0, false);
+  await send(a2, B, 'from-a'); await send(b2, A, 'from-b');
+  for (let i = 0; i < 3; i++) {
+    await w.fetch(B, A); await w.fetch(A, B);
+    await a2.tick(t.now); await b2.tick(t.now);
+  }
+  assert.equal(w.delivered.get(B)!.at(-1)!.body, 'from-a');
+  assert.equal(w.delivered.get(A)!.at(-1)!.body, 'from-b');
+  assert.ok(!(await markerModes(w, A, B)).includes(2) && !(await markerModes(w, B, A)).slice(1).includes(2), 'neither holds the other\'s old epoch: no answers, no ping-pong');
+});
+
+test('P5 a marker whose mode byte is changed in transit fails to open and changes nothing (the byte is inside the seal)', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  const { a2 } = restoreA(w, t);
+  await send(a2, B, 'r1');
+  const blobs = cellsFrom(w, A, B);
+  const marker = blobs.at(-2)!;
+  const before = JSON.stringify(await w.stores.get(B)!.getRow(R(A)));
+  for (const at of [marker.length - 17, Math.floor(marker.length / 2), 40]) {
+    const bent = marker.slice(); bent[at] ^= 0x01;
+    assert.equal(await b.receive(A, bent, t.now), 'refused');
+  }
+  assert.equal(JSON.stringify(await w.stores.get(B)!.getRow(R(A))), before);
+  assert.deepEqual(restored, []);
+});
+
+test('P6 at most RESTORE_ANSWERS_PER_DAY answers a day per contact; the next one waits and goes when the day allows', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  let last = restoreA(w, t);
+  for (let i = 0; i < RESTORE_ANSWERS_PER_DAY + 1; i++) {
+    t.now += 1000;
+    last = restoreA(w, t);
+    const { a2 } = last;
+    await send(a2, B, `r${i}`);
+    await w.fetch(B, A);
+    await b.tick(t.now);
+  }
+  assert.equal(restored.length, RESTORE_ANSWERS_PER_DAY, 'reports follow answers: two today, not three');
+  assert.deepEqual((await markerModes(w, B, A)).filter((m) => m === 2).length, RESTORE_ANSWERS_PER_DAY, 'two answers today');
+  assert.equal((await w.stores.get(B)!.getRow(R(A)))!.answerOwed, true, 'the third waits');
+  t.now += DAY;
+  await b.tick(t.now);
+  assert.equal((await markerModes(w, B, A)).filter((m) => m === 2).length, RESTORE_ANSWERS_PER_DAY + 1, 'and goes the next day');
+  assert.equal(restored.length, RESTORE_ANSWERS_PER_DAY + 1, 'reported with it');
+  assert.notEqual((await w.stores.get(B)!.getRow(R(A)))!.answerOwed, true);
+  // The last restored phone takes every answer: after the first it holds B's epoch, so each later answer replaces an epoch it held.
+  await w.fetch(A, B);
+  await last.a2.tick(t.now);
+  assert.deepEqual(last.restored, [], 'an answer replacing an epoch I held is still not a restore');
+  assert.ok(!(await markerModes(w, A, B)).includes(2), 'no answer back: no ping-pong');
+});
+
+test('P8 a re-delivered restore marker is acked again only: no second answer, no second notice', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  const { a2 } = restoreA(w, t);
+  await send(a2, B, 'r1');
+  const marker = cellsFrom(w, A, B).at(-2)!;
+  await w.fetch(B, A);
+  await b.tick(t.now);
+  assert.equal(await b.receive(A, marker, t.now), 'duplicate');
+  await b.tick(t.now);
+  assert.deepEqual(restored, [A]);
+  assert.equal((await markerModes(w, B, A)).filter((m) => m === 2).length, 1);
+});
+
+test('P3 a re-key marker replaces an epoch I held, but it is not a restore: no answer, no notice', async () => {
+  const w = world();
+  const a = w.phone(A, () => 0);
+  const b = w.phone(B, () => 0);
+  const restored: string[] = [];
+  b.onPeerRestored(async (peer) => { restored.push(peer); });
+  await send(a, B, 'one');
+  await w.devices.get(A)!.set(sealKeyId(deriveUpdateKey(PAIR, A, B, EPOCH)), MAX_SEALS_PER_KEY);
+  await send(a, B, 'two');
+  await w.fetch(B, A);
+  await b.tick(0);
+  assert.deepEqual(await markerModes(w, A, B), [0], 'A re-keyed');
+  assert.deepEqual(restored, []);
+  assert.deepEqual(await markerModes(w, B, A), [], 'B did not answer');
+  assert.notEqual((await w.stores.get(B)!.getRow(R(A)))!.answerOwed, true);
+});
+
+test('P9 ANNOUNCE: a restored phone with nothing to send announces itself at once; the contact answers and its updates reach it', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  const { a2 } = restoreA(w, t);
+  assert.equal(await a2.announce(B, t.now), true);
+  assert.equal(await a2.announce(B, t.now), false, 'once: it holds an epoch now');
+  assert.deepEqual(await markerModes(w, A, B), [1, 1]);
+  await w.fetch(B, A);
+  await b.tick(t.now);
+  assert.deepEqual(restored, [A]);
+  await w.fetch(A, B);
+  await send(b, A, 'welcome back');
+  await w.fetch(A, B);
+  assert.deepEqual(w.delivered.get(A)!.map((m) => m.body), ['welcome back']);
+  const fresh = w.phone(C, () => t.now, () => 0);
+  assert.equal(await fresh.announce(A, t.now), false, 'a phone that kept its epoch sends nothing');
+  w.keySets.set(`${A}>${D}`, null);
+  assert.equal(await a2.announce(D, t.now), false, 'no key held: nothing');
+});
+
+test('P10 ANNOUNCE is safe: keys not readable yet = false and nothing sent (N2); a crash after the epoch but before the row re-announces (N3)', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  const { a2 } = restoreA(w, t);
+  const sentBefore = w.deposits.length;
+  w.keysLocked.add(A);
+  assert.equal(await a2.announce(B, t.now), false, 'unreadable keys: false, never a throw');
+  assert.equal(w.deposits.length, sentBefore, 'nothing sent');
+  w.keysLocked.delete(A);
+  assert.equal(await a2.announce(B, t.now), true);
+  await w.stores.get(A)!.deleteRow(R(B)); // crash: the epoch was saved, the row never was
+  assert.equal(await a2.announce(B, t.now), true, 'drawn again, so a marker leaves');
+  assert.equal(await a2.announce(B, t.now), false, 'and no third');
+  await w.fetch(B, A);
+  await b.tick(t.now);
+  // Here the first marker did leave before the row was dropped, so two fresh markers arrive before one answer: they wait
+  // together and are answered (and reported) once.
+  assert.deepEqual(restored, [A]);
+});
+
+test('P11 FIVE fresh markers in a day = two answers and two reports, not five (a contact cannot make every feature resend at will)', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  for (let i = 0; i < 5; i++) {
+    t.now += 1000;
+    const { a2 } = restoreA(w, t);
+    await send(a2, B, `r${i}`);
+    await w.fetch(B, A);
+    await b.tick(t.now);
+  }
+  assert.equal(restored.length, 2);
+  assert.equal((await markerModes(w, B, A)).filter((m) => m === 2).length, 2);
+});
+
+test('P12 an ended contact never gets a fresh marker after the owner restores: announce on an ended row = false, nothing deposited', async () => {
+  const t = { now: 0 };
+  const { w } = await talked(t);
+  const { a2 } = restoreA(w, t);
+  await w.stores.get(A)!.putRow(R(B), { nextSeq: '1', recvEpoch: null, seenEpochs: [], out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false });
+  await a2.endPeer(B);
+  assert.equal((await w.stores.get(A)!.getRow(R(B)))?.ended ?? true, true, 'the row is ended (or gone)');
+  await w.devices.get(A)!.deleteEpoch(R(B));
+  const before = w.deposits.length;
+  assert.equal(await a2.announce(B, t.now), false);
+  assert.equal(w.deposits.length, before, 'nothing deposited');
+});
+
+test('P13 MID KEY CHANGE: a restore that lands on my WAITING set is answered (and reported) once that set becomes current', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  // The contact restored onto a new key K2; I hold K2 only as a waiting set so far.
+  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), second: { key: K2, state: 'waiting', passId: PID(K2) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: null });
+  const { a2 } = restoreA(w, t);
+  // A has never talked under K2: give its K2 row an epoch history on my side by a first marker, then restore again.
+  await send(a2, B, 'k2-first');
+  await w.fetch(B, A);
+  const { a2: a3 } = restoreA(w, t);
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: null });
+  await send(a3, B, 'k2-restored');
+  await w.fetch(B, A);
+  await b.tick(t.now);
+  assert.deepEqual(restored, [], 'a waiting set sends nothing, so no answer yet');
+  assert.equal((await w.stores.get(B)!.getRow(R(A, K2)))!.answerOwed, true, 'the flag waits on that row');
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  await b.tick(t.now);
+  assert.deepEqual(restored, [A], 'answered and reported once the set is current');
+  assert.ok((await markerModes(w, B, A, K2)).includes(2), 'the answer is sealed under K2');
+});
+
+test('P14 a restore onto the key I am LEAVING (backup older than our last pass exchange): reported once as relink-needed, never answered', async () => {
+  const t = { now: 0 };
+  const { w, b, restored } = await talked(t);
+  const relink: string[] = [];
+  b.onRelinkNeeded(async (peer) => { relink.push(peer); });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  for (let i = 0; i < 2; i++) {
+    const { a2 } = restoreA(w, t); // its backup holds only PAIR
+    await send(a2, B, `old-key-${i}`);
+    await w.fetch(B, A);
+    await b.tick(t.now);
+  }
+  assert.deepEqual(relink, [A], 'once, however many such restores');
+  assert.notEqual((await w.stores.get(B)!.getRow(R(A, PAIR)))!.answerOwed, true, 'no answer left owed on the leaving row');
+  assert.deepEqual(restored, [], 'not a restore the features can serve');
+  assert.ok(!(await markerModes(w, B, A, PAIR)).slice(1).includes(2) && !(await markerModes(w, B, A, K2)).includes(2), 'no answer under either key');
+});
+
+test('P15 RELINK NEEDED is standing: survives a restart and the leaving set ending; an old-set proof never clears it; a proof under another key does; a failed read = true', async () => {
+  const t = { now: 0 };
+  const { w, b } = await talked(t);
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  assert.equal(await b.relinkNeeded(A), false);
+  const { a2 } = restoreA(w, t); // holds only PAIR
+  await send(a2, B, 'old-key'); // its marker AND an update under the old set
+  await w.fetch(B, A);
+  assert.equal(await b.relinkNeeded(A), true, 'set on arrival, before any tick');
+  await send(a2, B, 'old-key-2');
+  await w.fetch(B, A);
+  assert.equal(await b.relinkNeeded(A), true, 'more under the old set never clears it');
+  const b2 = w.phone(B, () => t.now, () => 0, false, true);
+  assert.equal(await b2.relinkNeeded(A), true, 'survives a restart');
+  await b2.endSet(A, pairKeyId(PAIR));
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: null });
+  assert.equal(await b2.relinkNeeded(A), true, 'survives the leaving set ending');
+  const store = w.stores.get(B)!;
+  const real = store.getRelink;
+  store.getRelink = async () => { throw new Error('unreadable'); };
+  assert.equal(await b2.relinkNeeded(A), true, 'a failed read = true (fail closed)');
+  store.getRelink = real;
+  // A new pass exchange: both now hold K3; the contact's first frame under it proves the new set.
+  const K3 = new Uint8Array(32).fill(0x0b); // distinct from PAIR (9) and K2 (7)
+  w.keySets.set(`${B}>${A}`, { current: cur(K3), second: null });
+  w.keySets.set(`${A}>${B}`, { current: cur(K3), second: null });
+  await send(a2, B, 'new-key');
+  await w.fetch(B, A);
+  assert.equal(await b2.relinkNeeded(A), false, 'cleared by a proof under another key');
+  assert.equal(w.delivered.get(B)!.at(-1)!.body, 'new-key');
+});
+
+test('P16 ending a contact clears its relink flag: nothing is left behind, and a later re-add starts clean', async () => {
+  const t = { now: 0 };
+  const { w, b } = await talked(t);
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  const { a2 } = restoreA(w, t);
+  await send(a2, B, 'old-key');
+  await w.fetch(B, A);
+  assert.equal(await b.relinkNeeded(A), true);
+  await b.endPeer(A);
+  assert.equal(await b.relinkNeeded(A), false);
+  assert.equal(await w.stores.get(B)!.getRelink(A), null, 'no stored flag for the ended contact');
+});
+
+test('P17 a subscriber that throws stops nothing: other contacts still get their updates in that tick, the answer goes once, and nothing is left owed', async () => {
+  const t = { now: 0 };
+  const { w, b } = await talked(t);
+  b.onPeerRestored(async () => { throw new Error('feature broken'); });
+  b.onRelinkNeeded(async () => { throw new Error('feature broken'); });
+  const { a2 } = restoreA(w, t);
+  await send(a2, B, 'r1');
+  await w.fetch(B, A);
+  w.setMailbox(false);
+  await send(b, C, 'to-c'); // another contact's update: the mailbox missed it, so it is due again in the same tick
+  w.setMailbox(true);
+  const toC = () => w.deposits.filter((d) => d.from === B && d.to === C).length;
+  const before = toC();
+  await b.tick(t.now + 60 * 60 * 1000);
+  assert.ok(toC() > before, 'the tick ran to the end: the other contact\'s resend went');
+  assert.equal((await markerModes(w, B, A)).filter((m) => m === 2).length, 1, 'the answer went');
+  const row = (await w.stores.get(B)!.getRow(R(A)))!;
+  assert.notEqual(row.answerOwed, true, 'nothing left owed');
+  assert.equal(row.out.filter((e) => e.marker === 'answer').length, 1, 'the stored row holds the answer marker (sealed from the device epoch)');
+  assert.equal(row.answersAt?.length, 1, 'the daily cap counted it');
+  const epoch = bytesToHex((await w.devices.get(B)!.getEpoch(R(A)))!);
+  await b.tick(t.now + 2 * 60 * 60 * 1000);
+  assert.equal(bytesToHex((await w.devices.get(B)!.getEpoch(R(A)))!), epoch, 'a second tick draws no new epoch');
+  assert.equal((await markerModes(w, B, A)).filter((m) => m === 2).length, 1, 'and sends no second answer');
+});
+
+test('P18 a relink read that throws during a proof does not lose the proof: it is noted on the next frame', async () => {
+  const t = { now: 0 };
+  const w = world();
+  const a = w.phone(A, () => t.now, () => 0, false);
+  w.phone(B, () => t.now, () => 0, false);
+  const store = w.stores.get(B)!;
+  const real = store.getRelink;
+  let fail = true;
+  store.getRelink = async (peer) => { if (fail) { fail = false; throw new Error('unreadable'); } return real(peer); };
+  await send(a, B, 'one');
+  await w.fetch(B, A).catch(() => undefined); // the first frame's proof read throws
+  await send(a, B, 'two');
+  await w.fetch(B, A);
+  assert.equal(w.proved.filter((p) => p.me === B && p.peer === A).length, 1, 'proved once, on the next frame');
+});
+
+test('P19 a restore stranded on a leaving key whose first proof was lost (read failed): the restore frame proves the key but never clears the flag', async () => {
+  const t = { now: 0 };
+  const w = world();
+  const a = w.phone(A, () => t.now, () => 0, false);
+  const b = w.phone(B, () => t.now, () => 0, false);
+  const store = w.stores.get(B)!;
+  const real = store.getRelink;
+  let fail = true;
+  store.getRelink = async (peer) => { if (fail) { fail = false; throw new Error('unreadable'); } return real(peer); };
+  await send(a, B, 'one');
+  await w.fetch(B, A).catch(() => undefined); // B holds A's epoch on PAIR, but the proof read threw: PAIR is not yet proved
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  const { a2 } = restoreA(w, t); // A's backup holds only PAIR
+  await send(a2, B, 'old-key');
+  await w.fetch(B, A);
+  await b.tick(t.now);
+  assert.equal(await b.relinkNeeded(A), true, 'the frame that stranded the contact proves PAIR, and must not clear the flag it set');
 });
