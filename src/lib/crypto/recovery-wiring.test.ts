@@ -249,3 +249,13 @@ test('W6 refusals carry no data and checkPieces names index + reason only; and n
   walk(SRC);
   assert.deepEqual(hits.sort(), ['lib/crypto/recovery.ts'], 'a new caller of recoverFromShards: give the new refusal codes a screen sentence (classifyRestoreFailure + a copy row) before this guard is updated');
 });
+
+test('P1 no split for explicit opt-out or seed-derived material, even with invalid split parameters', async () => {
+  for (const result of [
+    await createKeyVault(BUNDLE, 0, 0, FP, undefined, { createShards: false }),
+    await createKeyVault({ ...BUNDLE, seed_derived: true }, 0, 0, FP),
+  ]) {
+    assert.deepEqual(result.shards, []);
+    assert.deepEqual(result.vault.shamir, { threshold: 0, total_shares: 0 });
+  }
+});

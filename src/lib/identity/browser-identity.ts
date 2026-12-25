@@ -2,30 +2,22 @@
 // Browser-compatible identity manager — uses IndexedDB via client-store
 // Drop-in replacement for SoverentityIdentity (core.ts) without fs/homedir
 
-// Chunked btoa — avoids stack overflow for large Uint8Arrays (>~8KB spread limit)
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary);
-}
-
-import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { deriveNextAuthorityCommitment, mintCanonicalFingerprint } from './fingerprint';
+import { seedGenesis } from './seed-genesis';
+import { deriveNextAuthorityCommitment } from './fingerprint';
 import {
-  generatePQKeypairBundle,
-  serializeKeypairBundle,
   deserializeKeypairBundle,
-  publicKeyToBase64,
   type PQKeypairBundle,
 } from '@/lib/crypto/pq';
 import {
   createKeyVault,
+  generateMasterSecret,
   type KeyVault,
   type Shard,
-  type PrivateKeyBundle,
 } from '@/lib/crypto/recovery';
 import {
   storeIdentity,
+  renewInstall,
+  assertRestoreKeepsOwnerDomain,
   markDeliveryRestored,
   loadIdentity,
   storeKey,
@@ -34,7 +26,6 @@ import {
   loadPQKeys,
   storeVault,
   loadVault,
-  storeShards,
   initDeviceMailboxAtGenesis,
   storeMailboxAuthRoot,
   setActiveFingerprint,
@@ -66,6 +57,7 @@ interface UserID {
 }
 
 interface IdentityData {
+  seed_derived?: true;
   version: string;
   created_at: string;
   identity: {
@@ -114,7 +106,7 @@ export class BrowserIdentity {
   /**
    * Generate a new sovereign identity.
    * If unlockPassphrase is provided, private keys are encrypted at rest in IndexedDB.
-   * Without it, keys are stored unencrypted (legacy behavior).
+   * Without it, an unlocked session is required.
    */
   async generateIdentity({ name, email }: UserID, options?: {
     shamirThreshold?: number;
@@ -132,134 +124,58 @@ export class BrowserIdentity {
       await initSessionKey(options.unlockPassphrase);
     }
 
-    // Generate random passphrase for PGP key (internal, not user-facing)
-    const passphraseBytes = new Uint8Array(32);
-    crypto.getRandomValues(passphraseBytes);
-    const passphrase = btoa(String.fromCharCode(...passphraseBytes));
-
-    // Generate PGP key pair (classical)
-    const { privateKey, publicKey } = await generateKey({
-      type: 'ecc',
-      curve: 'ed25519',
-      userIDs: [{ name, email }],
-      passphrase,
-      format: 'armored'
-    });
-
-    // Generate post-quantum keys BEFORE minting the fingerprint — the identity id
-    // commits to all four public keys (sign ‖ enc ‖ kem ‖ sig).
-    const pqBundle = generatePQKeypairBundle();
-
-    const locked = await readPrivateKey({ armoredKey: privateKey });
-    const unlocked = locked.isDecrypted()
-      ? locked
-      : await decryptKey({ privateKey: locked, passphrase });
-    const { fingerprint } = await mintCanonicalFingerprint({
-      decryptedIdentityKey: unlocked,
-      kemPublicKey: pqBundle.kem.publicKey,
-      sigPublicKey: pqBundle.signing.publicKey,
-    });
-
-    const identity: IdentityData = {
-      version: '0.2.0',
-      created_at: new Date().toISOString(),
-      identity: {
-        name,
-        email,
-        fingerprint,
-        public_key: publicKey,
-      },
-      verification: {
-        status: 'unverified',
-        method: null,
-        verified_at: null
-      },
-      metadata: {
-        client_version: '0.2.0',
-        key_type: 'ED25519+ML-DSA-87+ML-KEM-1024',
-        key_usage: ['identity', 'signing', 'key-encapsulation']
-      },
-      post_quantum: {
-        sig_algorithm: 'ML-DSA-87',
-        sig_public_key: publicKeyToBase64(pqBundle.signing.publicKey),
-        kem_algorithm: 'ML-KEM-1024',
-        kem_public_key: publicKeyToBase64(pqBundle.kem.publicKey),
-      },
-    };
-
-    // Store everything in IndexedDB
-    await storeKey(fingerprint, privateKey, passphrase);
-    await storePQKeys(fingerprint, serializeKeypairBundle(pqBundle));
-
-    // Create key vault with Shamir shards
-    const threshold = options?.shamirThreshold ?? 3;
-    const totalShares = options?.shamirShares ?? 5;
-
-    const keyBundle: PrivateKeyBundle = {
-      classical_private_key: privateKey,
-      classical_passphrase: passphrase,
-      pq_signing_secret_key: uint8ToBase64(pqBundle.signing.secretKey),
-      pq_kem_secret_key: uint8ToBase64(pqBundle.kem.secretKey),
-      // Carry the PQ PUBLIC keys too, so seed/vault RESTORE can reconstruct the canonical fp
-      // SHA256(sign‖enc‖kem‖sig) — @noble exposes no ML-DSA secret→public, so the pub must be stored.
-      pq_signing_public_key: uint8ToBase64(pqBundle.signing.publicKey),
-      pq_kem_public_key: uint8ToBase64(pqBundle.kem.publicKey),
-      // Carried INSIDE the encrypted bundle (not the plaintext KeyVault) so SEED restore has a
-      // claim to check its recompute against — the recovery envelope stays identity-blind. (#110)
-      identity_fingerprint: fingerprint,
-      // #532 C1: a genesis bundle: epoch 0, and the durable id is this first fingerprint.
-      durable_epoch: 0,
-      durable_fingerprint: fingerprint,
-    };
-
-    const { vault, shards, seedPhrase, masterSecret } = await createKeyVault(
-      keyBundle, threshold, totalShares, fingerprint
-    );
-    // The master secret is zeroed in the finally below on EVERY path: a throw from a derive or a store must not leave it in memory.
-    // Nothing may sit between createKeyVault and this try.
+    const masterSecret = generateMasterSecret();
     try {
-      // ORDER INVARIANT: derive the next-epoch authority pin BEFORE masterSecret.fill(0).
+      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle } = await seedGenesis(masterSecret);
+      const threshold = options?.shamirThreshold ?? 3;
+      const totalShares = options?.shamirShares ?? 5;
+      const { vault, shards, seedPhrase } = await createKeyVault(
+        keyBundle, threshold, totalShares, fingerprint, masterSecret, { createShards: false },
+      );
+      const identity: IdentityData = {
+        seed_derived: true,
+        version: '0.2.0',
+        created_at: new Date().toISOString(),
+        identity: {
+          name,
+          email,
+          fingerprint,
+          public_key: publicKey,
+        },
+        verification: {
+          status: 'unverified',
+          method: null,
+          verified_at: null
+        },
+        metadata: {
+          client_version: '0.2.0',
+          key_type: 'ED25519+ML-DSA-87+ML-KEM-1024',
+          key_usage: ['identity', 'signing', 'key-encapsulation']
+        },
+        post_quantum: {
+          sig_algorithm: 'ML-DSA-87',
+          sig_public_key: pq.signing.publicKey,
+          kem_algorithm: 'ML-KEM-1024',
+          kem_public_key: pq.kem.publicKey,
+        },
+      };
       const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
       identity.next_authority_commitment = next_authority_commitment;
       identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
-
-      // Mailbox auth: derive the mailbox AUTH root for generation 0 BEFORE masterSecret.fill(0) below (the same ORDER INVARIANT), and persist it create-if-absent.
-      // The helper never throws and never touches masterSecret; a failed write is typed 'no-root', counted and quiet, and the mint continues on the v1 mailbox.
-      // The result is NOT stored on the identity wrapper (it is exported in the backup and feeds the signed card).
+      await storeKey(fingerprint, privateKey, passphrase);
+      await storePQKeys(fingerprint, pq);
       await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
-
-      // Store vault in IndexedDB
+      identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret);
       await storeVault(fingerprint, vault);
-
-      // Persist the shards so they can be torn off and given to contacts later.
-      // Previously these were returned and then discarded at the create call-site
-      // (SoverentityFrontend.tsx), so social recovery was minted-but-unusable.
-      await storeShards(fingerprint, { threshold, total: totalShares, shards });
+      await renewInstall(fingerprint);
+      await storeIdentity(fingerprint, identity);
+      await setActiveFingerprint(fingerprint);
+      await runGenesisHooks(fingerprint);
+      await writeVisibilityDefaultIfAbsent(fingerprint, { v: 1, value: 'on' }).catch(() => false);
+      return { identity, fingerprint, seedPhrase, shards, vault };
     } finally {
-      // Zero master secret
       masterSecret.fill(0);
     }
-
-    // piece-2: generate + vault-persist the long-lived device mailbox (onion receive keys) and cache its
-    // PUBLIC block on the identity wrapper so the signed card can carry the seal-target. ONCE, at genesis,
-    // session already unlocked (storeKey above would have thrown otherwise). Secrets stay in the encrypted
-    // device_mailbox store; only these public keys + content-fp are published (via the signed card).
-    identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint);
-
-    // Store identity
-    await storeIdentity(fingerprint, identity);
-    await setActiveFingerprint(fingerprint);
-
-    // piece-2: fire run-once genesis hooks SYNCHRONOUSLY in the mint flow (positive genesis EVENT, not a
-    // flag read). The spine hangs its empty-suppression-record init here; on `main` this is a no-op. Must
-    // run AFTER the identity is persisted so a hook keyed to the fingerprint sees a committed identity.
-    await runGenesisHooks(fingerprint);
-
-    // a NEW identity has nobody to protect yet and the default is ON. Only if absent, so it never undoes an answer, and a failed write is not a failed mint:
-    // an ABSENT default reads as private, which is the safe side. Nothing that brings an identity IN (importIdentity, importAll, a vault or seed restore) writes it.
-    await writeVisibilityDefaultIfAbsent(fingerprint, { v: 1, value: 'on' }).catch(() => false);
-
-    return { identity, fingerprint, seedPhrase, shards, vault };
   }
 
   async loadIdentityData(fingerprint: string): Promise<IdentityData | null> {
@@ -322,6 +238,8 @@ export class BrowserIdentity {
     const { identity } = importData;
     const fingerprint = identity.identity.fingerprint;
 
+    await assertRestoreKeepsOwnerDomain(fingerprint, '', 'keeps-open-session');
+    await renewInstall(fingerprint);
     await storeIdentity(fingerprint, identity);
     await markDeliveryRestored(fingerprint); // task #714 R2a: a restore: the Delivery-receipt choice is unknown here (asked once, none until answered)
 

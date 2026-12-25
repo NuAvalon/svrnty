@@ -49,6 +49,9 @@ export class RestoreMayHaveSaved extends Error {
 }
 
 export type RestoreFailureCode =
+  | 'mailbox-generation-mismatch'
+  | 'seed-backup-identity-mismatch'
+  | 'invalid-mailbox-index'
   | 'wrong-password'
   | 'envelope-refused'
   | 'needs-device-passphrase'
@@ -97,6 +100,9 @@ export const RESTORE_MESSAGES = Object.freeze({
   keyFileDoesNotMatch: "This file doesn't match the identity it names, so nothing was saved. If you have another backup, try that one.",
   keyFileDeviceRowDoesNotMatch: "This device already holds keys for this identity that don't match it, so nothing was saved. On a device that has never held this identity, this file can be restored.",
   // The recovery-code (seed) restore: decided by the thrower's code (coded-error.ts), copy rows 181-183.
+  mailboxGenerationMismatch: "This phone already holds a different mailbox for this identity. Restore on a fresh browser profile, or use the backup file from that mailbox.",
+  seedBackupIdentityMismatch: "These recovery words don't match this backup file. Check you have the file for this identity.",
+  invalidMailboxIndex: "This backup file is damaged. Try an older copy.",
   wrongRecoveryCode: "That recovery code doesn't match this backup.",
   malformedRecoveryCode: "That recovery code isn't in the right form. Check it and enter it again.",
   fileTruncated: "This file ends too early to be a complete backup, so it can't be restored. If you have another copy, try that one.",
@@ -142,6 +148,9 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
   if (codeOf(err) === 'key-file-does-not-match') return { code: 'key-file-does-not-match', message: RESTORE_MESSAGES.keyFileDoesNotMatch };
   if (codeOf(err) === 'key-file-device-row-does-not-match') return { code: 'key-file-device-row-does-not-match', message: RESTORE_MESSAGES.keyFileDeviceRowDoesNotMatch };
   const thrown = codeOf(err);
+  if (thrown === 'mailbox-generation-mismatch') return { code: thrown, message: RESTORE_MESSAGES.mailboxGenerationMismatch };
+  if (thrown === 'seed-backup-identity-mismatch') return { code: thrown, message: RESTORE_MESSAGES.seedBackupIdentityMismatch };
+  if (thrown === 'invalid-mailbox-index') return { code: thrown, message: RESTORE_MESSAGES.invalidMailboxIndex };
   if (thrown === 'recovery-code-wrong') return { code: 'wrong-recovery-code', message: RESTORE_MESSAGES.wrongRecoveryCode };
   if (thrown === 'recovery-code-malformed') return { code: 'malformed-recovery-code', message: RESTORE_MESSAGES.malformedRecoveryCode };
   if (thrown === 'vault-truncated') return { code: 'file-truncated', message: RESTORE_MESSAGES.fileTruncated };

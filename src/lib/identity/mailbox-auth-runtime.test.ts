@@ -185,8 +185,8 @@ test('R3 the root is in NO export: exportAll (with and without private keys), th
 });
 
 // ---- genesis zeroes the master on every path ----
-test('R4 genesis: when the vault store throws, or the shard store throws, the error propagates and the master secret is still all zero', async () => {
-  for (const store of ['vaults', 'shards']) {
+test('R4 genesis: when the vault store throws, or the device mailbox store throws, the error propagates and the master secret is still all zero', async () => {
+  for (const store of ['vaults', 'device_mailbox']) {
     failStore = store;
     masters.length = 0;
     await assert.rejects(() => mint(), new RegExp(`injected failure: \\w+ on ${store}`), `genesis fails when ${store} fails`);

@@ -170,3 +170,15 @@ test('R9 the choose-a-device-password lines are the copy owner\'s words, built f
   assert.deepEqual(defs, [], 'no second definition');
   assert.match(readFileSync(new URL('./device-password.ts', import.meta.url), 'utf8'), /export const DEVICE_PASSWORD_MIN = 12;/);
 });
+
+test('Q2 seed restore refusals give distinct next steps without echoing the error', () => {
+  for (const [code, message] of [
+    ['mailbox-generation-mismatch', 'This phone already holds a different mailbox for this identity. Restore on a fresh browser profile, or use the backup file from that mailbox.'],
+    ['seed-backup-identity-mismatch', "These recovery words don't match this backup file. Check you have the file for this identity."],
+    ['invalid-mailbox-index', 'This backup file is damaged. Try an older copy.'],
+  ]) {
+    const failure = classifyRestoreFailure(lookalike(code, 'private details'));
+    assert.notEqual(failure.message, RESTORE_MESSAGES.unknown);
+    assert.deepEqual(failure, { code, message });
+  }
+});

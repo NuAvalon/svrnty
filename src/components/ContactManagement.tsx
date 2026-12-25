@@ -1,5 +1,6 @@
 "use client";
 
+import { useHasShards } from '@/components/recovery/use-has-shards';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { UNPROTECTED_CONTACT_ROWS_LINE } from '@/lib/contacts/unprotected-rows-copy';
 import { blockedPersonIndex, derivedIdOfStoredRow } from '@/lib/trust/admit-person';
@@ -310,6 +311,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [exchangeResult, setExchangeResult] = useState<{ success: boolean; message: string } | null>(null);
 
   const fingerprint = identity?.identity?.fingerprint;
+  const canGive = useHasShards(fingerprint);
 
   // --- IndexedDB operations ---
 
@@ -2026,7 +2028,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                       }}
                     />
                   ) : null}
-                  {svrn ? (
+                  {svrn && canGive ? (
                     <CardMenuItem
                       label="Give a piece"
                       onClick={() => { setShowShardGiveDialog(true); closeMenu(); }}
@@ -2380,7 +2382,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
         {/* Give a piece of your recovery — "the tear" */}
         <ShardGiveDialog
-          open={showShardGiveDialog}
+          open={canGive && showShardGiveDialog}
           onClose={() => setShowShardGiveDialog(false)}
           ownerFingerprint={fingerprint || ''}
           ownerName={identity?.identity?.name || identity?.identity?.display_name || 'a keeper'}

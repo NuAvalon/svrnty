@@ -1,21 +1,22 @@
-import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { deriveNextAuthorityCommitment, mintCanonicalFingerprint } from './fingerprint';
-import { randomBytes } from 'crypto';
+import { deriveDeviceMailboxKeypair, serializeMailboxKeypair } from '../crypto/mailbox-keys';
+import { mailboxPublicOf, type DeviceMailboxPublic } from './device-mailbox';
+import { createMessage, encrypt, readKey, decrypt, readMessage, readPrivateKey, decryptKey } from 'openpgp';
+import { newInstall } from './install';
+
+import { seedGenesis } from './seed-genesis';
+import { deriveNextAuthorityCommitment } from './fingerprint';
 import { writeFile, readFile, mkdir } from 'fs/promises';
 import { join } from 'path';
 import { homedir } from 'os';
 import {
-  generatePQKeypairBundle,
-  serializeKeypairBundle,
   deserializeKeypairBundle,
-  publicKeyToBase64,
   type PQKeypairBundle,
 } from '@/lib/crypto/pq';
 import {
   createKeyVault,
+  generateMasterSecret,
   type KeyVault,
   type Shard,
-  type PrivateKeyBundle,
 } from '@/lib/crypto/recovery';
 
 interface IdentityOptions {
@@ -28,6 +29,8 @@ interface UserID {
 }
 
 interface IdentityData {
+  seed_derived?: true;
+  device_mailbox?: DeviceMailboxPublic;
   version: string;
   created_at: string;
   identity: {
@@ -89,50 +92,31 @@ export class SoverentityIdentity {
   }
 
   async generateIdentity({ name, email }: UserID, options?: {
-    /** Shamir threshold (default: 3) */
+    /** Legacy caller option, ignored for seed-derived identities. */
     shamirThreshold?: number;
-    /** Shamir total shares (default: 5) */
+    /** Legacy caller option, ignored for seed-derived identities. */
     shamirShares?: number;
   }): Promise<{
     identity: IdentityData;
     fingerprint: string;
     /** Recovery seed phrase — show ONCE, user writes down. Do NOT store. */
     seedPhrase: string;
-    /** Shamir shards — distribute to L3+ contacts */
+    /** Empty for seed-derived identities */
     shards: Shard[];
     /** Key vault — stored locally, encrypted */
     vault: KeyVault;
   }> {
     await this.initialized;
+    const masterSecret = generateMasterSecret();
     try {
-      // Generate random passphrase for classical key
-      const passphrase = randomBytes(32).toString('base64');
-
-      // Generate PGP key pair (classical)
-      const { privateKey, publicKey } = await generateKey({
-        type: 'ecc', // Curve25519
-        curve: 'ed25519',
-        userIDs: [{ name, email }],
-        passphrase,
-        format: 'armored'
-      });
-
-      // Generate post-quantum keys BEFORE minting the fingerprint — the identity id
-      // commits to all four public keys (sign ‖ enc ‖ kem ‖ sig).
-      const pqBundle = generatePQKeypairBundle();
-
-      const locked = await readPrivateKey({ armoredKey: privateKey });
-      const unlocked = locked.isDecrypted()
-        ? locked
-        : await decryptKey({ privateKey: locked, passphrase });
-      const { fingerprint } = await mintCanonicalFingerprint({
-        decryptedIdentityKey: unlocked,
-        kemPublicKey: pqBundle.kem.publicKey,
-        sigPublicKey: pqBundle.signing.publicKey,
-      });
-
-      // Create identity claim (v0.2.0 with PQ)
+      const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle } = await seedGenesis(masterSecret);
+      const threshold = options?.shamirThreshold ?? 3;
+      const totalShares = options?.shamirShares ?? 5;
+      const { vault, shards, seedPhrase } = await createKeyVault(
+        keyBundle, threshold, totalShares, fingerprint, masterSecret, { createShards: false },
+      );
       const identity: IdentityData = {
+        seed_derived: true,
         version: '0.2.0',
         created_at: new Date().toISOString(),
         identity: {
@@ -153,65 +137,44 @@ export class SoverentityIdentity {
         },
         post_quantum: {
           sig_algorithm: 'ML-DSA-87',
-          sig_public_key: publicKeyToBase64(pqBundle.signing.publicKey),
+          sig_public_key: pq.signing.publicKey,
           kem_algorithm: 'ML-KEM-1024',
-          kem_public_key: publicKeyToBase64(pqBundle.kem.publicKey),
+          kem_public_key: pq.kem.publicKey,
         },
       };
-
-      // Store classical private key (backward compat)
+      const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
+      identity.next_authority_commitment = next_authority_commitment;
+      identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
       await this.storeKey(fingerprint, { privateKey, passphrase });
-
-      // Store PQ private keys
-      await this.storePQKeys(fingerprint, pqBundle);
-
-      // Create key vault with Shamir shards for recovery
-      const threshold = options?.shamirThreshold ?? 3;
-      const totalShares = options?.shamirShares ?? 5;
-
-      const keyBundle: PrivateKeyBundle = {
-        classical_private_key: privateKey,
-        classical_passphrase: passphrase,
-        pq_signing_secret_key: Buffer.from(pqBundle.signing.secretKey).toString('base64'),
-        pq_kem_secret_key: Buffer.from(pqBundle.kem.secretKey).toString('base64'),
-        // Carry the PQ PUBLIC keys too, so seed/vault RESTORE can reconstruct the canonical fp
-        // SHA256(sign‖enc‖kem‖sig) — @noble exposes no ML-DSA secret→public, so the pub must be stored.
-        pq_signing_public_key: Buffer.from(pqBundle.signing.publicKey).toString('base64'),
-        pq_kem_public_key: Buffer.from(pqBundle.kem.publicKey).toString('base64'),
-        // Carried INSIDE the encrypted bundle (not the plaintext KeyVault) so SEED restore has a
-        // claim to check its recompute against — the recovery envelope stays identity-blind. (#110)
-        identity_fingerprint: fingerprint,
-        // #532 C1: a genesis bundle: epoch 0, and the durable id is this first fingerprint.
-        durable_epoch: 0,
-        durable_fingerprint: fingerprint,
-      };
-
-      const { vault, shards, seedPhrase, masterSecret } = await createKeyVault(
-        keyBundle, threshold, totalShares, fingerprint
-      );
-      // The master secret is zeroed in the finally below on EVERY path: a throw from the derive or the vault store must not leave it in memory.
-      // Nothing may sit between createKeyVault and this try.
-      try {
-        // ORDER INVARIANT: derive the next-epoch authority pin BEFORE masterSecret.fill(0).
-        const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
-        identity.next_authority_commitment = next_authority_commitment;
-        identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
-
-        // Store vault locally
-        await this.storeVault(fingerprint, vault);
-      } finally {
-        // Zero master secret — it must not persist in memory
-        masterSecret.fill(0);
-      }
-
-      // Store identity claim
+      await writeFile(join(this.storageDir, `${fingerprint}.pq.key`), JSON.stringify(pq));
+      await this.storeVault(fingerprint, vault);
+      const receive = deriveDeviceMailboxKeypair(masterSecret, 0);
+      identity.device_mailbox = mailboxPublicOf(receive);
+      const serialized = serializeMailboxKeypair(receive);
+      receive.x25519Sec.fill(0);
+      receive.mlkem1024Sec.fill(0);
+      await this.storeDevice(fingerprint, publicKey, serialized);
       await this.storeIdentity(fingerprint, identity);
-
       return { identity, fingerprint, seedPhrase, shards, vault };
-    } catch (error) {
-      console.error('Failed to generate identity:', error);
-      throw error;
+    } finally {
+      masterSecret.fill(0);
     }
+  }
+
+  // The filesystem adapter has no browser session. Seal device-local data
+  // to the identity, separately from the exportable identity and recovery vault.
+  private async storeDevice(fp: string, armoredKey: string, receive?: ReturnType<typeof serializeMailboxKeypair>) {
+    const message = await createMessage({ text: JSON.stringify({ install: newInstall(), receive }) });
+    const sealed = await encrypt({ message, encryptionKeys: await readKey({ armoredKey }) });
+    await writeFile(join(this.storageDir, `${fp}.device`), sealed, { mode: 0o600 });
+  }
+
+  async loadDevice(fp: string) {
+    const key = await this.loadKey(fp);
+    const privateKey = await readPrivateKey({ armoredKey: key.privateKey });
+    const message = await readMessage({ armoredMessage: await readFile(join(this.storageDir, `${fp}.device`), 'utf8') });
+    const { data } = await decrypt({ message, decryptionKeys: await decryptKey({ privateKey, passphrase: key.passphrase }) });
+    return JSON.parse(data) as { install: ReturnType<typeof newInstall>; receive?: ReturnType<typeof serializeMailboxKeypair> };
   }
 
   async verifyIdentifier({
@@ -277,6 +240,7 @@ export class SoverentityIdentity {
       const { identity } = importData;
       const fingerprint = identity.identity.fingerprint;
 
+      await this.storeDevice(fingerprint, identity.identity.public_key);
       await this.storeIdentity(fingerprint, identity);
 
       if (importData.private_key && importData.passphrase) {
@@ -313,11 +277,6 @@ async loadIdentityData(fingerprint: string): Promise<IdentityData> {
       console.error(`Failed to load key for fingerprint ${fingerprint}:`, error);
       throw new Error(`Failed to load key: ${error instanceof Error ? error.message : 'Unknown error'}`);
     }
-  }
-
-  private async storePQKeys(fingerprint: string, bundle: PQKeypairBundle): Promise<void> {
-    const pqKeyPath = join(this.storageDir, `${fingerprint}.pq.key`);
-    await writeFile(pqKeyPath, JSON.stringify(serializeKeypairBundle(bundle)));
   }
 
   async loadPQKeys(fingerprint: string): Promise<PQKeypairBundle | null> {

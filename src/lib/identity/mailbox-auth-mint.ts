@@ -1,11 +1,8 @@
 // src/lib/identity/mailbox-auth-mint.ts
 // Derive the mailbox AUTH root for generation 0 at MINT, while the master secret is still in hand, and hand it to a persist step.
 //
-// The helper NEVER throws and NEVER touches the master secret: the caller (browser-identity.ts, genesis) zeroes the master unconditionally, after this call. If the
-// root cannot be persisted (a locked store, a quota error), the mint CONTINUES, but visibly: the result is the typed 'no-root', the failure is COUNTED, and one warning
-// line is written with a fixed reason code and NOTHING from the error (no fingerprint, no key, no secret, no error text). An identity without a root stays on the
-// v1 mailbox until a phrase entry gives it one (a generation of 1 or more, by the floor in mailbox-auth-seed.ts). The typed result, and the loader's null,
-// ARE the "no mailbox root" state: it is deliberately NOT a field on the identity wrapper, which is exported in the backup and feeds the signed card.
+// A failure is counted and reported with a fixed warning. The caller continues
+// sign-up on the legacy mailbox when the root cannot be stored. No diagnostic carries user input.
 // One attempt, one record: no retry, no second write, no partial record (the persist step is ONE create-if-absent write of root, generation and counter together).
 
 import { mailboxRootFromMasterSecret } from '@/lib/crypto/mailbox-auth-seed';

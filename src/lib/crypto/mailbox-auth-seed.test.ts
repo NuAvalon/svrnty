@@ -182,8 +182,8 @@ test('N9 no forward derivation: from root_g alone no key of generation g+1 can b
 
 // ---- the generation rule (the pure half of N10; the persisted half is a later change) ----
 
-test('N10 (the generation-rule half) a phrase entry always makes a NEW generation, NEVER the mint generation 0: max(known) + 1, and 1 when none is known; invalid input refused', () => {
-  assert.equal(generationAfterPhraseEntry([]), 1, 'an empty or failed scan must not send a restore back to the mint root');
+test('N10 (the generation-rule half) an explicit rotation always makes a NEW generation, NEVER the mint generation 0: max(known) + 1, and 1 when none is known; invalid input refused', () => {
+  assert.equal(generationAfterPhraseEntry([]), 1, 'an empty or failed scan must not send a rotation back to the mint root');
   assert.equal(generationAfterPhraseEntry([0]), 1);
   assert.equal(generationAfterPhraseEntry([0, 1, 2]), 3);
   assert.equal(generationAfterPhraseEntry([5, 2]), 6);
@@ -191,27 +191,21 @@ test('N10 (the generation-rule half) a phrase entry always makes a NEW generatio
   assert.equal(generationAfterPhraseEntry([MAX_INDEX - 1]), MAX_INDEX);
   for (const bad of [[-1], [1.5], [NaN], [MAX_INDEX], [2 ** 40], ['1'], [null], [0, -1]]) assert.throws(() => generationAfterPhraseEntry(bad as never), JSON.stringify(bad));
   assert.throws(() => generationAfterPhraseEntry(null as never));
-  // 0 is MINT ONLY: whatever the input (an empty scan, a lying one), a phrase entry never lands on the generation a stolen phone holds
+  // 0 is excluded from rotation: whatever the input (an empty scan, a lying one), an explicit rotation never lands on the generation a stolen phone holds
   for (const known of [[], [0], [0, 0], [1], [5, 2], [MAX_INDEX - 2], Array.from({ length: 50 }, (_, i) => i)]) {
     const next = generationAfterPhraseEntry(known);
-    assert.ok(next >= 1, `a phrase entry never yields generation 0 (known ${JSON.stringify(known).slice(0, 40)})`);
+    assert.ok(next >= 1, `an explicit rotation never yields generation 0 (known ${JSON.stringify(known).slice(0, 40)})`);
     assert.notEqual(idOf(next, 0), idOf(0, 0), 'and never the mint mailbox id');
   }
   for (const known of [[0], [0, 1], [3]]) {
     const next = generationAfterPhraseEntry(known);
     assert.equal(known.includes(next), false, 'the new generation is never one already known');
-    assert.notEqual(idOf(next, 0), idOf(known[known.length - 1], 0), 'so the mailbox id differs from the pre-restore one at the same counter');
+    assert.notEqual(idOf(next, 0), idOf(known[known.length - 1], 0), 'so the mailbox id differs from the pre-rotation one at the same counter');
   }
 });
 
-// ---- N11: no restore path may produce a v2 mailbox key or root in 2A ----
-
+// N11: generation advancement belongs only to rotation.
 const REPO = join(__dirname, '..', '..', '..');
-const MENTIONS = /mailbox-auth-seed|mailboxRootFromMasterSecret|deriveMailboxAuthKeypairV2|generateMailboxAuthKeypair/;
-// A CLOSED list of the non-test files that import the module. The mint helper derives root_0 at mint. Since 2B-4b-1 (7204e145) the v2 client transport is the second: it derives
-// the owner's v2 mailbox keypair at POLL time, from the stored root, and never from a restore. The invite
-// formats are the third: they derive an invite's one-time mailbox from that invite's own random root, never from the identity's. The restore change replaces this whole test with "restore => g+1".
-const ALLOWED_NON_TEST_IMPORTERS: string[] = ['src/lib/identity/mailbox-auth-mint.ts', 'src/lib/invite/meeting.ts', 'src/lib/sync/mailbox-v2-transport.ts'];
 function walk(dir: string, out: string[] = []): string[] {
   for (const n of readdirSync(dir)) {
     if (n === 'node_modules' || n.startsWith('.')) continue;
@@ -222,27 +216,16 @@ function walk(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-test('N11 no restore entry point produces a v2 mailbox key or root: nothing outside tests imports the derivation, and the named restore files never mention it', () => {
-  // the scanner can find what it looks for (a check that found nothing must prove it could find something)
-  assert.equal(MENTIONS.test("import { mailboxRootFromMasterSecret } from '@/lib/crypto/mailbox-auth-seed';"), true);
-  assert.equal(MENTIONS.test("const _ms = seedPhraseToMasterSecret(phrase);"), false);
-  const files = ['src', 'app'].flatMap((d) => walk(join(REPO, d)));
-  assert.ok(files.length > 500, `the scan saw the tree (${files.length} files)`);
-  const importers = files.filter((p) => /mailbox-auth-seed/.test(readFileSync(p, 'utf8')) && !p.endsWith('mailbox-auth-seed.ts')).map((p) => p.slice(REPO.length + 1));
-  assert.deepEqual(importers, ALLOWED_NON_TEST_IMPORTERS, 'who imports the module outside tests');
-  const restoreEntryPoints = [
-    'src/components/recovery/seedVaultRestore.ts',
-    'src/components/SoverentityFrontend.tsx',
-    'src/lib/sync/vault.ts',
-    'src/lib/sync/vault.selftest.ts',
-    'src/lib/crypto/recovery.ts',
-    'src/lib/crypto/index.ts',
-  ];
-  for (const f of restoreEntryPoints) {
-    const src = readFileSync(join(REPO, f), 'utf8'); // throws if a file was renamed: the guard must never pass by looking at nothing
-    assert.ok(src.length > 200, `${f} was read`);
-    assert.equal(MENTIONS.test(src), false, `${f} must not produce a v2 mailbox key or root in 2A`);
-    // The transport is allowed to derive at poll time; it must not become a back door into a restore path.
-    assert.equal(/mailbox-v2-transport/.test(src), false, `${f} must not import the v2 transport`);
+test('N11 / T4 restore derives the current generation and cannot advance it', () => {
+  const files = ['src', 'app'].flatMap(d => walk(join(REPO, d)));
+  assert.ok(files.length > 500);
+  const restore = readFileSync(join(REPO, 'src/components/recovery/seedVaultRestore.ts'), 'utf8');
+  assert.match(restore, /const generation = bundle.mailbox_generation \?\? 0;/);
+  assert.match(restore, /mailboxRootFromMasterSecret\(_ms, generation\)/);
+  for (const file of files) {
+    if (!file.endsWith('/mailbox-auth-seed.ts')) {
+      assert.doesNotMatch(readFileSync(file, 'utf8'), /generationAfterPhraseEntry/, file);
+    }
   }
+  assert.equal(generationAfterPhraseEntry([]), 1);
 });

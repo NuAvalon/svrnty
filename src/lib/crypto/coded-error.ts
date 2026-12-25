@@ -4,6 +4,9 @@
 // modules throw these, and they must not pull in any UI code.
 
 export type RestoreThrowCode =
+  | 'mailbox-generation-mismatch'
+  | 'seed-backup-identity-mismatch'
+  | 'invalid-mailbox-index'
   | 'recovery-code-wrong'        // the recovery code opened nothing: the hash of its master secret is not the backup's
   | 'recovery-code-malformed'    // the recovery code is not in the form of 64 hex characters
   | 'vault-legacy-v2'            // an old format this app no longer opens
