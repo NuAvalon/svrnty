@@ -24,7 +24,7 @@ import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
-import { blockPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
+import { distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import '@/lib/trust/effective-trust-store'; // registers the trust mirror's own refresh on unlock (nothing else loads it)
@@ -918,9 +918,13 @@ export default function Home() {
                   // (the read side is fail-closed too: ownerEdges !blocked). See blockPatch. The caller words a failure by its class (applyTrustAction), so the
                   // original error is rethrown, not wrapped.
                   // Block sets the beacon latch FIRST, then this flag, then the AWAITED suppression write (see setContactBlocked); Unblock leaves the latch.
-                  const { setContactBlocked, BlockUnfinishedError } = await import('@/lib/trust/block-latch-wiring');
-                  const { finished } = await setContactBlocked(identity.identity.fingerprint, edge.peer_fingerprint, blocked, async () => {
-                    await withSafetyWrite(edge.id, () => (blocked ? updateContact(edge.id, (fresh) => blockPatch(fresh, true)) : unblockPerson(identity.identity.fingerprint, edge.id)));
+                  // The person's id comes from the row's KEYS, as on the contact screen, so a row stored as a short prefix or in colon form still latches and loses the PERSON's set.
+                  const { setContactBlocked, blockContactWithSets, BlockUnfinishedError } = await import('@/lib/trust/block-latch-wiring');
+                  const { derivedIdOfStoredRow } = await import('@/lib/trust/admit-person');
+                  const clickedRow = (await getContact(edge.id, identity.identity.fingerprint)) ?? { id: edge.id, fingerprint: edge.peer_fingerprint };
+                  const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? edge.peer_fingerprint;
+                  const { finished } = await setContactBlocked(identity.identity.fingerprint, durableId, blocked, async () => {
+                    await withSafetyWrite(edge.id, () => (blocked ? blockContactWithSets(identity.identity.fingerprint, edge.id, durableId) : unblockPerson(identity.identity.fingerprint, edge.id)));
                   });
                   // TrustMap path: block -> DELETE the allowed_senders row, so a blocked peer cannot keep discovering the owner through a stale row.
                   // Unblock does NOT re-add: trust + open-vis must be re-granted explicitly. The consent is read back from the stored record.
