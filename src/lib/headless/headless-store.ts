@@ -11,6 +11,7 @@
 import { readJsonStrict, writeFileAtomic } from './atomic-file';
 import type { DeliveryDefaultRead } from '@/lib/trust/delivery-receipt-setting';
 import { withWriterLock } from './writer-lock';
+import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 import { assertFingerprintUnchanged } from '@/lib/identity/contact-identity';
 
 /** The fields that make a row WHO it is; updateContact may repeat them, never change them (#724). */
@@ -65,12 +66,13 @@ interface AppliedEnvelope {
 
 /**
  * Age bound for entries NO listing covers (another relay's or mailbox's scope, or a commit without a listing). It is NOT a trust bound:
- * the relay's envelope TTL is configurable (RELAY_ENVELOPE_TTL_MS, mailbox-config.ts), so an envelope can still be listed after 7 days.
+ * it is the relay's hold, read BY NAME (relay-hold.ts), because until then an envelope can still be listed again; a relay can be set to hold
+ * longer (RELAY_ENVELOPE_TTL_MS, mailbox-config.ts).
  * Inside a listing's own scope, membership in that clean listing decides, never age (G-RO-5, #326 L1): an entry is written only by a
  * commit that holds its envelope's contents, so it is acked without a second open (for a ratchet frame, whose key the first open spent,
  * a second open fails and records a false loss).
  */
-const APPLIED_TTL_MS = 7 * 24 * 3600e3;
+const APPLIED_TTL_MS = RELAY_ENVELOPE_HOLD_MS;
 
 function freshEntry(e: AppliedEnvelope, nowMs: number): boolean {
   const at = Date.parse(e.at);

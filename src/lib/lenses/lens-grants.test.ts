@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  LENS_HELLO_RETRY_S,
   LENS_MAX_FUTURE_SEQ_S,
   acceptInSeq,
   lensForRecipient,
@@ -219,7 +220,7 @@ test('R3-C: a hello marker plus a capable peer is not due — no marker, or no c
   const fp = 'a'.repeat(64);
   const marked = markHelloSent({ v: 1, grants: {} }, fp, 7, 1000);
   const capableMarked = markPeerCapable(marked, fp);
-  const after = 1000 + 8 * 86400;
+  const after = 1000 + LENS_HELLO_RETRY_S + 86400; // past the envelope life (the relay's hold)
   assert.equal(helloDue(capableMarked, fp, 7, after), false, 'their hello came back — skip the retry');
   assert.equal(helloDue(marked, fp, 7, after), true, 'nothing came back — the one retry fires after the envelope life');
   assert.equal(helloDue(markPeerCapable({ v: 1, grants: {} }, fp), fp, 7, after), true, 'never announced ⇒ still due');

@@ -6588,7 +6588,8 @@ export function issuedCodeUsedSlots(e: IssuedCodeEntry | undefined | null): numb
  * Pure: drop entries once they are past acceptUntil + the relay's hold. Owners left empty are removed. EVERY row is KEPT that long, used or not, and is non-outstanding after its window (isCodeOutstanding still tests acceptUntil):
  * a reply can arrive for as long as the relay still holds the envelope, and without the row it would look like a stranger's reply (the false "couldn't be opened"), also for a link nobody had used.
  */
-/** A row that carries a failed-check notice nobody has dismissed is KEPT this long past its window (then pruned undismissed): the row is the only place the notice lives. */
+/** A row that carries a failed-check notice nobody has dismissed is KEPT at least this long past its window (then pruned undismissed): the row is the only place the notice lives. Every row is kept for the relay's hold
+ *  anyway, so what counts is the LONGER of the two; with a hold of 30 days they are the same. A reply from the last days of the hold is shown only until then, and after that in the count of notices that expired unseen. */
 export const ISSUED_NOTICE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** Pure: does this row carry a failed-check notice the owner has not seen? Flagged, and either never dismissed or failed again since the dismissal (a NEW failed reply; a spent or forged count never re-arms). */
@@ -6601,14 +6602,14 @@ export function isSpentNoticePending(e: IssuedCodeEntry | undefined | null): boo
   return !!e && e.noticedSpent === true && e.dismissedSpent !== true;
 }
 
-export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number): IssuedCodeMap {
+export function pruneIssuedCodes(map: IssuedCodeMap, nowMs: number, holdMs: number = RELAY_ENVELOPE_HOLD_MS): IssuedCodeMap {
   const out: IssuedCodeMap = {};
   for (const [fp, codes] of Object.entries(map || {})) {
     const kept: Record<string, IssuedCodeEntry> = {};
     for (const [code, raw] of Object.entries(codes || {})) {
       const entry = normalizeEntry(raw);
       const heldForNotice = !!entry && (isNoticePending(entry) || isSpentNoticePending(entry)) && entry.acceptUntil + ISSUED_NOTICE_KEEP_MS > nowMs;
-      if (entry && (entry.acceptUntil + RELAY_ENVELOPE_HOLD_MS > nowMs || heldForNotice)) kept[code] = entry;
+      if (entry && (entry.acceptUntil + holdMs > nowMs || heldForNotice)) kept[code] = entry;
     }
     if (Object.keys(kept).length > 0) out[fp] = kept;
   }

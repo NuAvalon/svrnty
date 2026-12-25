@@ -14,9 +14,10 @@ import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { depositEnvelope, pollMailbox, resetMailboxStore } from './mailbox-store';
 import { deriveMailboxId, signMailboxPollRequest } from './mailbox-auth';
+import { RELAY_ENVELOPE_HOLD_MS } from './relay-hold';
 
 const DAY = 24 * 60 * 60 * 1000;
-const TTL = 7 * DAY;
+const TTL = RELAY_ENVELOPE_HOLD_MS; // the relay's default hold (30 days)
 
 interface Canon { fp: string; pub: string; priv: string; pass: string; kemB64: string; sigB64: string }
 
@@ -63,9 +64,9 @@ test('E1 store: each polled envelope carries ITS OWN stored expiry (deposit time
   depositEnvelope('mbx', 'NEW', t0 + 3 * DAY);  // deposited at the poll
   const list = pollMailbox('mbx', t0 + 3 * DAY);
   assert.deepEqual(list.map((e) => e.blob), ['OLD', 'NEW']);
-  assert.equal(list[0].expires_at, t0 + TTL, 'OLD expires 4 days after the poll, not 7');
+  assert.equal(list[0].expires_at, t0 + TTL, 'OLD expires 3 days sooner than a poll-time guess would say');
   assert.equal(list[1].expires_at, t0 + 3 * DAY + TTL);
-  assert.equal(list[0].expires_at - (t0 + 3 * DAY), 4 * DAY);
+  assert.equal(list[0].expires_at - (t0 + 3 * DAY), TTL - 3 * DAY);
 });
 
 test('E2 store: the expiry follows the configured TTL', () => {
@@ -91,7 +92,8 @@ test('E4 route: the owner poll returns ISO expires_at equal to the stored value,
   const exp = Date.parse(list[0].expires_at);
   assert.equal(list[0].expires_at, new Date(before - 3 * DAY + TTL).toISOString(), 'exactly deposit + TTL');
   const daysOut = (exp - Date.now()) / DAY;
-  assert.ok(daysOut > 3.99 && daysOut < 4.01, `about 4 days out, not 7 (got ${daysOut})`);
+  const want = TTL / DAY - 3;
+  assert.ok(daysOut > want - 0.01 && daysOut < want + 0.01, `about ${want} days out, not ${TTL / DAY} (got ${daysOut})`);
 });
 
 test('E5 route: the wire item has exactly {envelope_id, blob, expires_at}: no separate deposit time, nothing else new', async () => {

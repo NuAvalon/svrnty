@@ -1,6 +1,6 @@
 // src/lib/relay/deposit-429-log.ts
 // Refused deposits (429) leave a log line naming WHY, so the operator can tell a per-IP rate-limit refusal from a
-// mailbox-at-cap one (the response body is the same shape for both on purpose). The line carries no IP, mailbox id or blob.
+// mailbox-at-cap one (the depositor gets the SAME response, status, body and headers, for every reason on purpose: route.ts refuseDeposit). The line carries no IP, mailbox id or blob.
 //
 // VOLUME IS BOUNDED: the first refusal of a reason logs at once, then at most ONE line per reason per LOG_EVERY_MS, however
 // many refusals arrive (a flood of the cheapest 429 path must not become a flood of log writes). `count` is the running total
