@@ -70,6 +70,14 @@ export interface OwnerIdentity {
   kemSecretKey?: string;
 }
 
+
+/** The store layer's typed accept refusal, read structurally here so consume-mailbox stays free of the IndexedDB module. */
+function isIssuedCodeAcceptRefused(err: unknown): err is { reason: 'missing' | 'full' } {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; reason?: unknown };
+  return e.name === 'IssuedCodeAcceptRefusedError' && (e.reason === 'missing' || e.reason === 'full');
+}
+
 /** Decrypt an opaque relay blob to a SignedContactUpdate, or null if it isn't for us / is corrupt. */
 export type EnvelopeDecryptor = (blob: string) => Promise<SignedContactUpdate | null>;
 
@@ -1218,6 +1226,14 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
           ? { kind: 'applied', event: { id: pj.fingerprint, fingerprint: pj.fingerprint, ignited: res.ignited } }
           : { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
       } catch (err) {
+        // The accept re-checks the cap inside its compare-and-commit. A reply that was outstanding when it VERIFIED but lost the race
+        // before the write is a genuine reply to a now-full link: count it as spent and ack it. Retrying it could never make a place.
+        if (isIssuedCodeAcceptRefused(err) && err.reason === 'full') {
+          return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: 'spent' } };
+        }
+        // A code that vanished between the oracle and the write is likewise a terminal verdict, not a store fault: nothing can be made
+        // to reappear by holding the reply. (No replay row is counted for a code the device no longer knows.)
+        if (isIssuedCodeAcceptRefused(err)) return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
         // A store failure while accepting a VERIFIED joiner → leave for retry (at-least-once). The accept
         // is idempotent (fingerprint-dedup), so a redelivered blob re-adds harmlessly on a later poll.
         console.error('[return-channel] joiner accept failed (left for retry):', err);

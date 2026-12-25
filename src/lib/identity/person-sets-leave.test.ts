@@ -161,11 +161,11 @@ test('S1 ONE commit: removeContact has one sealedCommit and the set rows join it
   const src = readFileSync('src/lib/identity/client-store.ts', 'utf8');
   const body = src.slice(src.indexOf('export async function removeContact('), src.indexOf('async function decryptContactIfNeeded('));
   assert.equal(body.match(/sealedCommit\(/g)?.length, 1, 'the sealed road has one commit');
-  assert.match(body, /const sets = await personSetsLeaveRows\(owner, opts\.personSetsOf\);\s*expected\.push\(\.\.\.sets\.expects\);\s*ops\.push\(\.\.\.sets\.ops\);/);
+  assert.match(body, /const sets = await personSetsLeaveRows\(owner, opts\.personSetsOf, undefined, snap\);\s*expected\.push\(\.\.\.sets\.expects\);\s*ops\.push\(\.\.\.sets\.ops\);/);
   const sealedRoad = body.slice(body.indexOf('await casRetry(id, async () => {'));
   assert.doesNotMatch(sealedRoad, /deletePairKey|removeGatePassesOfPeer|commitExtra/, 'never a second write on the sealed road (the road of a book that cannot be sealed has its own, L2)');
   const w = readFileSync('src/lib/trust/block-latch-wiring.ts', 'utf8');
-  assert.match(w, /updateContactIfWithin\(contactId, \(fresh\) => blockPatch\(fresh, true\), async \(\) => \{\s*const sets = await personSetsLeaveRows\(ownerFingerprint, durableId \?\? ''\);/);
+  assert.match(w, /updateContactIfWithin\(contactId, \(fresh\) => blockPatch\(fresh, true\), async \(snap\) => \{\s*const sets = await personSetsLeaveRows\(ownerFingerprint, durableId \?\? '', undefined, snap\);/);
   assert.match(w, /removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: person \?\? undefined \}\)/);
   assert.match(readFileSync('src/components/ContactManagement.tsx', 'utf8'), /blocked \? blockContactWithSets\(fingerprint, contact\.id, durableId\)/);
   assert.match(readFileSync('src/lib/contacts/own-file-blocks-wiring.ts', 'utf8'), /blockContactWithSets\(ownerFingerprint, row\.id, fingerprint\)/);
@@ -302,7 +302,7 @@ test('L2 Remove on a book that cannot be sealed: the set leaves in a second comm
   const s = readFileSync('src/lib/identity/client-store.ts', 'utf8');
   const i = s.indexOf("if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {");
   const lost = s.slice(i, s.indexOf('throw new Error(\'the contacts of this device could not be sealed just now', i));
-  assert.match(lost, /commitExtra\(\(\) => personSetsLeaveRows\(owner, opts\.personSetsOf!\)\)/);
+  assert.match(lost, /commitExtra\(\(snap\) => personSetsLeaveRows\(owner, opts\.personSetsOf!, undefined, snap\)\)/);
   assert.match(lost, /if \(ok\) fireTrustEvidenceChange\(owner\)/);
   assert.match(lost, /console\.warn\('\[contacts\] a Remove on a book that could not be sealed left the person\\'s set in place'\)/);
 });

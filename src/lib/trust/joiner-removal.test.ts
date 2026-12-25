@@ -552,6 +552,7 @@ test('D18 a corrupt issued-code row does not stop BLOCK: latch/flag/suppression 
 
   const r = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => blockContactWithSets(alice.fingerprint, contact.id, bob.fingerprint));
   assert.equal(r.finished, true, 'the Block itself finishes: only the row-local release is deferred');
+  assert.equal(r.inviteDeferred, true, 'and the screen can say that invite step is deferred, not silently call the whole act complete');
   assert.equal((await getContactByFingerprint(alice.fingerprint, bob.fingerprint))?.blocked, true, 'the block flag is in place');
   const held = await rawSettingValue(corrupt.key);
   assert.ok(held, 'the corrupt row is still present');
@@ -574,6 +575,7 @@ test('D19 a corrupt issued-code row does not stop REMOVE: the durable removal an
 
   const r = await removeContactWithLatch(alice.fingerprint, contact.id, bob.fingerprint);
   assert.equal(r.finished, true, 'the Remove itself finishes: only the row-local release is deferred');
+  assert.equal(r.inviteDeferred, true, 'and the screen can say that invite step is deferred, not silently call the whole act complete');
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null, 'the contact is gone');
   const held = await rawSettingValue(corrupt.key);
   assert.ok(held, 'the corrupt row is still present');

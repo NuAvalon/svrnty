@@ -21,6 +21,7 @@ import {
   AtRestLockedError,
   AtRestUnreadableError,
   describeAtRestError,
+  describeAtRestUnchangedError,
   enqueueGateArrival,
   getGateArrival,
   initSessionKey,
@@ -36,9 +37,11 @@ import {
   addContact,
   admitCleanupRows,
   commitExtra,
+  IssuedCodeAcceptRefusedError,
 } from './client-store';
 import { decryptContactRecord, encryptContactRecord } from './contact-crypto';
 import { dropCycleOnThrow, pollLiveBookOnce } from '../sync/live-book-poll';
+import { acceptJoinerAtGate } from '../trust/grow-gate';
 import type { UnlockCycle } from '../crypto/unlock-cycle';
 import { mintHybridRecipient, pqBundleOf } from '../sync/hybrid-test-fixture';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '../trust/joiner-response';
@@ -208,7 +211,7 @@ test('R2: concurrent issued-code writes both land, and the compare-and-commit in
   const at = src.indexOf('async function updateIssuedCodeMap(');
   const body = src.slice(at, src.indexOf('\n}\n', at));
   assert.match(body, /await casRetry\('issued-codes'/, 'a lost compare decides again on the newer rows');
-  const commit = body.slice(body.indexOf('return sealedCommit('));
+  const commit = body.slice(body.indexOf('const committed = await sealedCommit('));
   for (const pin of [
     /\{ store: 'settings', key, expected: sealedRow \}/,
     /key: ISSUED_GROW_CODES_KEY, expected: legacyRow/,
@@ -382,7 +385,87 @@ test('A7: after unlock migration a planted clear row cannot become an owner\'s f
   await recordIssuedGrowCode(PLANT, 'REALCD1', 1, 'remote');
   const sealed = await unseal('atrest:codes', PLANT);
   assert.ok(sealed.REALCD1, 'the owner\'s real write still lands');
-  assert.equal(sealed.PLANTED1, undefined, 'the planted legacy code never enters the sealed bag');
+  assert.ok(sealed.PLANTED1, 'a plaintext code written after migration is merged into the sealed bag before its plaintext slice dies');
+});
+
+
+test('S1/S2: migration merges post-migration plaintext and carries valid legacy entries while dropping malformed ones', async () => {
+  const FP = 'aa'.repeat(32);
+  await storeIdentity(FP, { identity: { fingerprint: FP, public_key: 'P' } } as never);
+  await storeKey(FP, 'PRIV', PASS);
+  lockSession();
+  await initSessionKey(PASS);
+  assert.deepEqual(await unseal('atrest:codes', FP), {}, 'control: the first migration seals an empty codes bag');
+  assert.deepEqual(await unseal('atrest:gate', FP), {}, 'control: and an empty Gate bag');
+
+  const goodCode = codeEntry();
+  const goodArrival = arrival('fp-s2-good');
+  const priorCodes = await legacySlices('issued_grow_codes');
+  const priorGate = await legacySlices('grow_gate_arrivals');
+  await rawPutSetting('issued_grow_codes', JSON.stringify({
+    ...priorCodes,
+    [FP]: {
+      POSTMINT: goodCode,
+      BADC0DE: { ...goodCode, unknownField: true },
+    },
+  }));
+  await rawPutSetting('grow_gate_arrivals', JSON.stringify({
+    ...priorGate,
+    [FP]: {
+      'fp-s2-good': goodArrival,
+      'fp-s2-bad': { ...arrival('fp-s2-bad'), publicKeyArmored: 7 },
+    },
+  }));
+
+  const warnings: unknown[][] = [];
+  const realWarn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args); };
+  try {
+    lockSession();
+    await initSessionKey(PASS);
+  } finally {
+    console.warn = realWarn;
+  }
+
+  const codes = await unseal<Record<string, { unknownField?: unknown }>>('atrest:codes', FP);
+  assert.deepEqual(codes.POSTMINT, goodCode, 'a plaintext code written after migration is merged, not dropped');
+  assert.equal(codes.BADC0DE, undefined, 'the malformed legacy code entry is dropped');
+  const gate = await unseal<Record<string, unknown>>('atrest:gate', FP);
+  assert.deepEqual(gate['fp-s2-good'], goodArrival, 'a plaintext Gate arrival written after migration is merged, not dropped');
+  assert.equal(gate['fp-s2-bad'], undefined, 'the malformed legacy Gate entry is dropped');
+  assert.equal(Object.hasOwn(await legacySlices('issued_grow_codes'), FP), false, 'no plaintext codes slice remains');
+  assert.equal(Object.hasOwn(await legacySlices('grow_gate_arrivals'), FP), false, 'no plaintext Gate slice remains');
+  const text = warnings.map((w) => w.join(' ')).join('\n');
+  assert.match(text, /legacy migration dropped 1 malformed atrest:codes entry/, 'the dropped codes count is logged');
+  assert.match(text, /legacy migration dropped 1 malformed atrest:gate entry/, 'the dropped Gate count is logged');
+  assert.doesNotMatch(text, /POSTMINT|BADC0DE|fp-s2-good|fp-s2-bad/, 'the log is a count only, never names');
+});
+
+test('S3: two accepts racing on a cap-1 code commit exactly one Gate arrival and exactly one used place', async () => {
+  const FP = 'ab'.repeat(32);
+  await storeKey(FP, 'PRIV', PASS);
+  await recordIssuedGrowCode(FP, 'CAP1AA', 1, 'remote');
+  const a = arrival('fp-race-a');
+  const b = arrival('fp-race-b');
+  const pending = (x: typeof a) => ({ fingerprint: x.fingerprint, epoch: 0, publicKeyArmored: x.publicKeyArmored, displayName: x.displayName, inviteNonce: 'CAP1AA', ts: '2026-11-11T00:00:00Z' });
+  const codes = await loadIssuedCodeMap(FP);
+  const ran = await Promise.allSettled([
+    acceptJoinerAtGate(FP, pending(a), codes),
+    acceptJoinerAtGate(FP, pending(b), codes),
+  ]);
+  assert.equal(ran.filter((r) => r.status === 'fulfilled').length, 1, 'exactly one accept commits');
+  const refused = ran.find((r) => r.status === 'rejected') as PromiseRejectedResult | undefined;
+  assert.ok(refused, 'the loser is refused');
+  assert.ok(refused.reason instanceof IssuedCodeAcceptRefusedError, `the refusal is typed, got ${refused.reason}`);
+  assert.equal(refused.reason.reason, 'full');
+
+  const map = await loadIssuedCodeMap(FP);
+  const accepted = map[FP]?.CAP1AA?.accepted ?? [];
+  assert.equal(accepted.length, 1, 'exactly one place is used');
+  const winner = accepted[0];
+  assert.ok(winner === a.fingerprint || winner === b.fingerprint);
+  const arrivals = await loadGateArrivals(FP);
+  assert.deepEqual(arrivals.map((x) => x.fingerprint), [winner], 'the same accept, and only that accept, is at the Gate');
 });
 
 test('A7: admit cleanup seals a legacy Gate removal and deletes that owner slice in the same commit', async () => {
@@ -395,7 +478,7 @@ test('A7: admit cleanup seals a legacy Gate removal and deletes that owner slice
   }));
   assert.equal((await loadGateArrivals(ADMIT))[0]?.fingerprint, 'fp-admit-legacy', 'control: the legacy row answers before the cleanup');
 
-  await commitExtra(() => admitCleanupRows(ADMIT, 'fp-admit-legacy'));
+  await commitExtra((snap) => admitCleanupRows(ADMIT, 'fp-admit-legacy', Date.now(), undefined, snap));
   assert.deepEqual(await unseal('atrest:gate', ADMIT), {}, 'the removal is persisted as a sealed empty Gate bag');
   assert.equal(Object.hasOwn(await legacySlices('grow_gate_arrivals'), ADMIT), false, 'the legacy owner slice dies in the cleanup commit');
 });
@@ -478,10 +561,31 @@ test('T5: unlock migration removes exactly the migrated owner slice and leaves o
 
 test('A9: describeAtRestError maps to exactly the two lines; unknown errors pass through', () => {
   assert.equal(describeAtRestError(new AtRestLockedError('x')), 'Unlock svrnty to continue.');
-  assert.equal(describeAtRestError(new AtRestUnreadableError('x')), "Your invite records couldn't be read on this device. Nothing was changed.");
+  assert.equal(describeAtRestError(new AtRestUnreadableError('x')), "Your invites couldn't be read on this device.");
+  assert.equal(describeAtRestUnchangedError(new AtRestUnreadableError('x')), "Your invites couldn't be read on this device. Nothing was changed.");
   assert.equal(describeAtRestError(new Error('decrypt failed record atrest:codes:fp')), null);
   assert.equal(describeAtRestError('nope'), null);
-  assert.equal(ATREST_COPY.lockedList, 'Unlock to see your invites');
+  assert.equal(ATREST_COPY.lockedList, "Unlock to see who's waiting at your Gate.");
+});
+
+test('L3 (static): admit cleanup is sealed under the attempt\'s own snapshot, never a fresh one', () => {
+  const src = clientStore();
+  const update = src.slice(src.indexOf('export async function updateContactIfWithin('), src.indexOf('export async function commitExtra('));
+  assert.match(update, /attemptSnap = sealSnapshot\(\)/, 'the compare attempt fixes one snapshot at the row seal');
+  assert.match(update, /extra\(attemptSnap as SessionSnapshot\)/, 'the same-attempt extra rows receive exactly that snapshot');
+  const add = src.slice(src.indexOf('export async function addContactWithin('), src.indexOf('async function forgetGateEntry('));
+  assert.match(add, /extra\(r, snap\)/, 'an add hands its attempt snapshot through');
+  const pending = readFileSync(new URL('../contacts/pending-visibility.ts', import.meta.url), 'utf8');
+  assert.match(pending, /admitCleanupRows\(owner, fp, Date\.now\(\), sameAsTapped, snap\)/, 'the existing-contact admit cleanup uses the attempt snapshot');
+  assert.match(pending, /\}, snap\), more\)\(attemptSnap\)/, 'the new-contact admit cleanup uses the add attempt snapshot');
+  const gate = readFileSync(new URL('../trust/grow-gate.ts', import.meta.url), 'utf8');
+  assert.match(gate, /commitExtra\(\(snap\) => admitCleanupRows\(ownerFp, peerFp, Date\.now\(\), undefined, snap\)\)/, 'dismiss cleanup uses the commit attempt snapshot too');
+  const cleanup = src.slice(src.indexOf('export async function admitCleanupRows('), src.indexOf('// ── The joiner\'s pending visibility choice'));
+  assert.match(cleanup, /pendingVisibilityPutOp\(ownerFp, kept, pending\.lostAt, snap\)/, 'the saved-choice cleanup row is sealed under that same snapshot');
+  const accept = readFileSync(new URL('../trust/joiner-accept.ts', import.meta.url), 'utf8');
+  assert.match(accept, /deps\.setRows\(owner, peer, fresh, \(d\) => \{ last = d; \}, snap\)/, 'the joiner set rows use the admit attempt snapshot');
+  const lens = readFileSync(new URL('../lenses/lens-grant-rows.ts', import.meta.url), 'utf8');
+  assert.match(lens, /lensBookRows\(ownerFingerprint, \(raw\) => lensBookAfterConfirm\(raw, bag, confirmed\), snap\)/, 'the lens rows use it too');
 });
 
 test('A9 (static): person-facing callers route at-rest errors through describeAtRestError, and the gate list never draws a failed read as empty', () => {
@@ -553,6 +657,15 @@ test('A5 (static): unlock migration runs with the other unlock heals, after mail
   assert.match(mig.slice(0, mig.indexOf('\n}')), /_unlockVerifiedOwners/, 'migration writes only for session-verified owners');
 });
 
+test('L1 (static): the joiner signature is verified before the issued-code oracle is consulted', () => {
+  const src = readFileSync(new URL('../trust/joiner-response.ts', import.meta.url), 'utf8');
+  const verifyAt = src.indexOf('authentic = await verifyWithEnvelope(');
+  const oracleAt = src.indexOf('gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);');
+  assert.ok(verifyAt >= 0 && oracleAt > verifyAt, 'the first oracle read happens after the signature verification');
+  assert.match(src, /if \(authentic\) throw e; \/\/ a verified reply is retryable/, 'only authenticated mail may be held on the row-local outage');
+  assert.match(src, /return null; \/\/ unauthenticated mail is never held on a store fault/, 'unauthenticated joiner-shaped mail is terminal on the same outage');
+});
+
 test('T6: a corrupt codes row holds only the joiner retryable while other mailbox work moves; after the row opens again the joiner is accepted once', async () => {
   const [alice, bob] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]);
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
@@ -572,6 +685,9 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
     joinerPqSigPublicKey: bob.pqSigPublicKey,
   } as never, bob.privateKeyArmored, bob.passphrase);
   const blob = await encryptJoinerResponseTo(signed, alice.publicKeyArmored, alice.pqKemPublicKey);
+  const badSigned = JSON.parse(JSON.stringify(signed)) as typeof signed;
+  badSigned.signature.classical = badSigned.signature.classical.replace(/[A-Za-z]/, (ch) => (ch === 'A' ? 'B' : 'A'));
+  const unsignedShapedBlob = await encryptJoinerResponseTo(badSigned, alice.publicKeyArmored, alice.pqKemPublicKey);
   const calls = { queue: 0, ack: 0 };
   const acks: string[][] = [];
   let includeNoise = true;
@@ -581,7 +697,7 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
       calls.queue++;
       return new Response(JSON.stringify([
         { envelope_id: 'env-atrest-poll', blob },
-        ...(includeNoise ? [{ envelope_id: 'env-atrest-noise', blob: 'not-a-sealed-envelope' }] : []),
+        ...(includeNoise ? [{ envelope_id: 'env-atrest-noise', blob: 'not-a-sealed-envelope' }, { envelope_id: 'env-atrest-unsigned-shaped', blob: unsignedShapedBlob }] : []),
       ]), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.includes('/ack')) {
@@ -606,7 +722,7 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
   assert.equal(await pollLiveBookOnce(identity, { fetchImpl }), 'checked-waiting');
   assert.equal(calls.queue, 1, 'the corrupt oracle does not stop the mailbox from being listed');
   assert.equal(calls.ack, 1, 'other mailbox work is still acked');
-  assert.deepEqual(acks, [['env-atrest-noise']], 'only the noise is acked; the held joiner stays unacked for retry');
+  assert.deepEqual(acks, [['env-atrest-noise', 'env-atrest-unsigned-shaped']], 'noise and unsigned joiner-shaped mail are terminal even while the codes row is unreadable; only the verified joiner stays unacked for retry');
   assert.equal(await rawSetting(`atrest:gate:${alice.fingerprint}`), null, 'the held joiner is not admitted while the oracle is corrupt');
   includeNoise = false;
   await rawPutSetting(sealedKey, goodRow.value);

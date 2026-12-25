@@ -32,7 +32,7 @@ test('no export or backup carries the consumed answers before the open-invite ba
   await recordIssuedGrowCode(fp, CODE, 1);
   await recordAcceptedJoiner(fp, CODE, peer);
   const set = { pass: 'a1'.repeat(32), passId: 'b2'.repeat(16), seq: 1, mailboxId: 'mbx2_' + 'c3'.repeat(32), pairKey: 'd4'.repeat(32) };
-  await casRetry('consumed-answers-test', () => commitExtra(() => giverSetRows(fp, { fingerprint: peer, inviteNonce: NONCE, publicKeyArmored: 'unused' }, set, () => {})));
+  await casRetry('consumed-answers-test', () => commitExtra((snap) => giverSetRows(fp, { fingerprint: peer, inviteNonce: NONCE, publicKeyArmored: 'unused' }, set, () => {}, undefined, snap)));
   // controls: both are really at rest on this device
   const keys = await rawSettingKeys();
   assert.ok(keys.includes(`atrest:codes:${fp}`), 'control: the sealed issued codes row exists');

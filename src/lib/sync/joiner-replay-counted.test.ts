@@ -101,6 +101,30 @@ test('P3 a stranger replaying a link that is SPENT (a real reply, but the code i
   assert.deepEqual(r.acks[0], ['env-3']);
 });
 
+test('P3b a reply that VERIFIED before the last place was taken, but loses the accept race, is counted spent and acked — never held forever', async () => {
+  await resetWorld();
+  await recordIssuedGrowCode(alice.fingerprint, 'RAC3xx', 1, 'remote');
+  const r = relay('race-3', await replyFromBob('RAC3xx'));
+  const fillAfterVerify = (async (id: unknown, o: { fetchImpl?: typeof fetch }) => {
+    const d = await buildConsumeDeps(id, o);
+    if (d?.joiner) {
+      const realVerify = d.joiner.verify;
+      d.joiner.verify = async (blob: string) => {
+        const out = await realVerify(blob);
+        if (out && !('replay' in out)) await recordAcceptedJoiner(alice.fingerprint, 'RAC3xx', 'cd'.repeat(32)); // another joiner commits in the verify/accept gap
+        return out;
+      };
+    }
+    return d;
+  }) as typeof buildConsumeDeps;
+  await pollLiveBookOnce(identity(), { fetchImpl: r.fetchImpl, buildDeps: fillAfterVerify });
+  assert.deepEqual(await listDeadLetters(), [], 'no dead-letter row');
+  assert.equal((await rowOf('RAC3xx'))?.replaySpent, 1, 'the losing reply is counted spent');
+  assert.equal(await getGateArrival(alice.fingerprint, bob.fingerprint), null, 'and the loser is not queued');
+  assert.deepEqual((await rowOf('RAC3xx'))?.accepted, ['cd'.repeat(32)], 'only the winner holds the one place');
+  assert.deepEqual(r.acks[0], ['race-3'], 'the reply is acked rather than retried forever');
+});
+
 test('P4 the persisted count SATURATES at a fixed ceiling, is ignored for a code with no row, and one cycle is ONE write however many codes it counted', async () => {
   await resetWorld();
   await recordIssuedGrowCode(alice.fingerprint, 'SATaxx', 1, 'remote');

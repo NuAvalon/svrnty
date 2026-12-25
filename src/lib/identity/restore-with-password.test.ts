@@ -42,7 +42,7 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
   assert.match(src, /const KEYLESS_MATCH_FIELDS = \['name', 'email', 'metadata'\] as const;/, 'the matched fields are named, not fuzzy');
   // both block fields, on a matched row and on an entry the add gave back (blockHere, one updateContactIf), and on a new row
   assert.match(s, /const blockHere = async \(id: string\) => \{[\s\S]{0,400}?const tightened = await updateContactIfWithin\(id, /);
-  assert.match(s, /const sets = await personSetsLeaveRows\(ownerFingerprint, here \? \(\(await idOfEntry\(here\)\) \?\? here\.fingerprint\) : ''\);/, 'the backup\'s Block takes the person\'s set in its commit (M4)');
+  assert.match(s, /const sets = await personSetsLeaveRows\(ownerFingerprint, here \? \(\(await idOfEntry\(here\)\) \?\? here\.fingerprint\) : '', undefined, snap\);/, 'the backup\'s Block takes the person\'s set in its commit (M4)');
   assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 1, 'the only plain update in the import is the one that hides');
   assert.equal((s.match(/updateContactIfWithin\(/g) ?? []).length, 1, 'and the one that blocks carries the set');
   // the answer about showing somebody only TIGHTENS: a row shown here is written private through applyVisibility, never given the file's value, never loosened

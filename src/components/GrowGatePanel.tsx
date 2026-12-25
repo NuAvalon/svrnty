@@ -15,7 +15,7 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { ATREST_COPY, AtRestLockedError, describeAtRestError, getActiveFingerprint, inviteRecordsUnreadable, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
@@ -139,8 +139,8 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   // only "some invite record for this owner will not open"; it never carries a fingerprint, nonce, record bytes or reason detail.
   useEffect(() => {
     const syncFault = () => {
-      if (inviteRecordsUnreadable(ownerFp)) setLoadError(ATREST_COPY.unreadable);
-      else setLoadError((cur) => (cur === ATREST_COPY.unreadable ? null : cur));
+      if (inviteRecordsUnreadable(ownerFp)) setLoadError(ATREST_COPY.unreadableUnchanged);
+      else setLoadError((cur) => (cur === ATREST_COPY.unreadableUnchanged ? null : cur));
     };
     syncFault();
     return subscribeInviteRecordFaults((owner) => {
@@ -156,7 +156,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       // The decrypt can finish after lock/unmount (IndexedDB and WebCrypto continuations are asynchronous). In that case the result is
       // already plaintext nobody may use: it is dropped here, never in state, never visible, and never reused by an animation diff.
       if (load !== loadTurn.current || askedTurn !== turn.current) return;
-      setLoadError(inviteRecordsUnreadable(ownerFp) ? ATREST_COPY.unreadable : null);
+      setLoadError(inviteRecordsUnreadable(ownerFp) ? ATREST_COPY.unreadableUnchanged : null);
       const ids = list.map((a) => a.fingerprint);
       if (bootedRef.current) {
         const fresh = ids.filter((id) => !seenRef.current.has(id));
@@ -172,7 +172,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       if (load !== loadTurn.current || askedTurn !== turn.current) return;
       // contacts-at-rest A9: a list that cannot be read never draws as empty. Locked shows the unlock line;
       // unreadable shows the one safe invite-records line. An unrelated failure keeps the last good list.
-      setLoadError(e instanceof AtRestLockedError ? ATREST_COPY.lockedList : (describeAtRestError(e) ?? ATREST_COPY.unreadable));
+      setLoadError(e instanceof AtRestLockedError ? ATREST_COPY.lockedList : (describeAtRestUnchangedError(e) ?? ATREST_COPY.unreadableUnchanged));
     }
   }, [ownerFp]);
 

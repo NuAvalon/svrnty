@@ -18,6 +18,7 @@ import {
   admitCleanupRows,
   commitExtra,
   enqueueGateArrival,
+  enqueueGateArrivalAndRecordAccepted,
   getContactByFingerprint,
   getGateArrival,
   issuedCodeChannel,
@@ -199,7 +200,7 @@ export async function dismissGateArrival(ownerFp: string, peerFp: string): Promi
   // other order could leave a declined person's fingerprint on the device with nothing left to retry. (admitGateArrival does NOT release: an admitted person is in the book and the row is how a redelivery is recognised.)
   await releaseAcceptedId(ownerFp, peerFp);
   // A No keeps nothing: the arrival AND the person's saved Gate switch leave in ONE commit (the same rows an Admit cleans up), so no entry outlives the decline for any other road to read.
-  await casRetry('dismiss-gate-arrival', () => commitExtra(() => admitCleanupRows(ownerFp, peerFp)));
+  await casRetry('dismiss-gate-arrival', () => commitExtra((snap) => admitCleanupRows(ownerFp, peerFp, Date.now(), undefined, snap)));
   emitContactChange({ ids: [], reason: 'ui-edit' });
 }
 
@@ -277,11 +278,13 @@ export async function acceptJoinerAtGate(
     getContactByFingerprint: typeof getContactByFingerprint;
     getGateArrival: typeof getGateArrival;
     enqueueGateArrival: typeof enqueueGateArrival;
+    enqueueGateArrivalAndRecordAccepted?: typeof enqueueGateArrivalAndRecordAccepted;
     recordAcceptedJoiner: typeof recordAcceptedJoiner;
   } = {
     getContactByFingerprint,
     getGateArrival,
     enqueueGateArrival,
+    enqueueGateArrivalAndRecordAccepted,
     recordAcceptedJoiner,
   },
   pass: CarriedPassDeps = carriedPassDepsFor(),
@@ -311,10 +314,16 @@ export async function acceptJoinerAtGate(
   }
   const mintChannel = issuedCodeChannel(codes, ownerFp, pj.inviteNonce);
   const arrival = arrivalFromPendingJoiner(pj, mintChannel);
-  await store.enqueueGateArrival(ownerFp, arrival);
+  if (store.enqueueGateArrivalAndRecordAccepted) {
+    const decision = await store.enqueueGateArrivalAndRecordAccepted(ownerFp, arrival, pj.inviteNonce, pj.fingerprint);
+    if (decision !== 'recorded') return null;
+  } else {
+    // Test-double seam only: production always carries the atomic writer above.
+    await store.enqueueGateArrival(ownerFp, arrival);
+    await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
+  }
   if (carried) holdForArrival(ownerFp, pj, carried, deps, atEpoch);
   markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
-  await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
   emitContactChange({ ids: [], reason: 'live-apply' });
   return { ignited: true };
 }
