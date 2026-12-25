@@ -15,7 +15,6 @@
 import type {
   ChangeId,
   CheckpointStatus,
-  SignedTimeStamp,
   EvaluatedGroupState,
   GroupChange,
   GroupGenesis,
@@ -44,6 +43,28 @@ export function leaveKnownT(leave: GroupChange, allChanges: readonly GroupChange
   return knownT;
 }
 
+function effectiveLeaveWithKnownT(
+  stayId: StayId,
+  leaves: readonly GroupChange[],
+  signed: ReadonlyArray<{ stampT: number }>,
+  knownTFor: (leave: GroupChange) => number,
+): number | null {
+  const mine = leaves.filter((l) => l.kind === 'leave' && l.authorStayId === stayId);
+  if (mine.length === 0) return null;
+  let best: number | null = null;
+  for (const l of mine) {
+    const leaveT = l.stamp ? l.stamp.t : 0;
+    const knownT = knownTFor(l);
+    let post = -1;
+    for (const s of signed) {
+      if (s.stampT > leaveT && s.stampT < knownT) post = Math.max(post, s.stampT); // only what they signed while the leave was hidden
+    }
+    const eff = post >= 0 ? Math.max(leaveT, post + 1) : leaveT;
+    best = best === null ? eff : Math.min(best, eff);
+  }
+  return best;
+}
+
 /** Rule 6 + v8 Q8 #1, bounded by v9: the leave time used for WITNESS VALIDITY. While the leave is still hidden, the
  *  leaver's own later signed material outranks it, so what they sign cannot be retroactively voided by that leave.
  *  Once another member names the leave in knownParents (leaveKnownT), nothing the leaver signs at or after that
@@ -54,20 +75,7 @@ export function effectiveLeaveForWitness(
   signed: ReadonlyArray<{ stampT: number }>,
   allChanges: readonly GroupChange[],
 ): number | null {
-  const mine = leaves.filter((l) => l.kind === 'leave' && l.authorStayId === stayId);
-  if (mine.length === 0) return null;
-  let best: number | null = null;
-  for (const l of mine) {
-    const leaveT = l.stamp ? l.stamp.t : 0;
-    const knownT = leaveKnownT(l, allChanges);
-    let post = -1;
-    for (const s of signed) {
-      if (s.stampT > leaveT && s.stampT < knownT) post = Math.max(post, s.stampT); // only what they signed while the leave was hidden
-    }
-    const eff = post >= 0 ? Math.max(leaveT, post + 1) : leaveT;
-    best = best === null ? eff : Math.min(best, eff);
-  }
-  return best;
+  return effectiveLeaveWithKnownT(stayId, leaves, signed, (l) => leaveKnownT(l, allChanges));
 }
 
 export function evaluateGroupState(input: {
@@ -122,76 +130,17 @@ export function evaluateGroupState(input: {
   for (const c of stamped) recordSigned(c.authorStayId, (c.stamp as { t: number }).t);
   for (const n of notes) recordSigned(n.witnessStayId, n.stamp.t);
   const leaves = stamped.filter((c) => c.kind === 'leave');
-  // leaveKnownBasis is computed ONCE, before the settlement pass, so effLeave never depends on voidIds or on
-  // input order. A key a switch-time-server brings verifies stamps ONLY at or after that switch's own stamp time
-  // (rule (b)), and the switch itself counts ONLY when it carries Section-2b authority — signed by whoever holds
-  // founder authority at its stamp time — and is validly witnessed within L. An unauthorized or unwitnessed
-  // switch adds nothing, so keys it names can never cut off hidden-period witnessing.
-  const keyValidFrom = new Map<string, number>([
-    [genesis.mainTimeKeyId, -Infinity],
-    [genesis.spareTimeKeyId, -Infinity],
-  ]);
-  const acceptedKeysAt = (t: number): Set<string> => {
-    const out = new Set<string>();
-    for (const [k, validFrom] of keyValidFrom) if (validFrom <= t) out.add(k);
-    return out;
-  };
-  const basisNoteValid = (x: GroupChange, keys: Set<string>): boolean => {
-    const xt = (x.stamp as SignedTimeStamp).t;
-    return notes.some((n) =>
-      n.changeId === x.id
-      && n.witnessFp !== x.authorFp
-      && !banished.has(n.witnessFp)
-      && n.stamp.t >= xt
-      && n.stamp.t <= xt + policy.L
-      && input.verifyTimeStamp(n.stamp, keys) === true);
-  };
-  // Walk everything in stamp order, tracking founder authority through witnessed handovers so a switch is judged
-  // against whoever held the founder seat at the switch's own stamp time. Conservative approximation: in
-  // after-wait mode any object-successor stamped inside the wait window cancels the transfer, and claim-successor
-  // takeovers are not tracked (an untracked transfer only ever shrinks the basis, never widens it).
-  const sortedForBasis = [...stamped].sort((a, b) =>
-    (a.stamp as SignedTimeStamp).t - (b.stamp as SignedTimeStamp).t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const transfers: Array<{ effectT: number; fp: MemberFp | null }> = [];
-  const basisFounderAt = (t: number): MemberFp | null => {
-    let fp: MemberFp | null = genesis.founderFp;
-    for (const tr of transfers) if (tr.effectT <= t) fp = tr.fp;
-    return fp;
-  };
-  for (const x of sortedForBasis) {
-    const xt = (x.stamp as SignedTimeStamp).t;
-    if (x.kind === 'switch-time-server' && x.switchData) {
-      const switchVerifyKeys = new Set([...acceptedKeysAt(xt), x.switchData.newMainKeyId, x.switchData.newSpareKeyId]);
-      const authoritative = x.authorFp === basisFounderAt(xt) && basisFounderAt(xt) !== null;
-      const stampOk = input.verifyTimeStamp(x.stamp as SignedTimeStamp, switchVerifyKeys) === true;
-      if (authoritative && stampOk && basisNoteValid(x, switchVerifyKeys)) {
-        const record = (k: string) => keyValidFrom.set(k, Math.min(keyValidFrom.get(k) ?? Infinity, xt));
-        record(x.switchData.newMainKeyId);
-        record(x.switchData.newSpareKeyId);
-      }
-    } else if (x.kind === 'handover-founder' && x.targetFp && x.authorFp === basisFounderAt(xt)) {
-      if (basisNoteValid(x, acceptedKeysAt(xt))) {
-        let effectT = xt;
-        let objected = false;
-        if (policy.successorTakeoverMode === 'after-wait') {
-          effectT = xt + policy.successorWaitDuration;
-          objected = sortedForBasis.some((o) =>
-            o.kind === 'object-successor'
-            && (o.stamp as SignedTimeStamp).t > xt
-            && (o.stamp as SignedTimeStamp).t <= xt + policy.successorWaitDuration);
-        }
-        if (!objected) transfers.push({ effectT, fp: x.targetFp });
-      }
-    }
-  }
-  const leaveKnownBasis = stamped.filter((c) =>
-    input.verifyTimeStamp(c.stamp as SignedTimeStamp, acceptedKeysAt((c.stamp as SignedTimeStamp).t)) === true);
+  // Rule 6 knowledge is assembled inside the chronological pass below. leaveKnownTimes holds only changes whose
+  // signature and stamp have already passed the same Section-2b key rules the main pass applies; it starts empty and
+  // is never recomputed from input order. Because events are ordered by stamp time, every naming change that can bear
+  // on a witness note at time t has already been considered when that note is read.
+  const leaveKnownTimes = new Map<ChangeId, number>();
   const effLeave = (stayId: StayId): number | null =>
-    effectiveLeaveForWitness(
+    effectiveLeaveWithKnownT(
       stayId,
       leaves,
       signedByStayId.get(stayId) ?? [],
-      leaveKnownBasis,
+      (leave) => leaveKnownTimes.get(leave.id) ?? Infinity,
     );
 
   // ---- Chronological settlement pass ----
@@ -236,7 +185,15 @@ export function evaluateGroupState(input: {
   function stampKeyValid(c: GroupChange): boolean {
     const stamp = c.stamp;
     if (!stamp) return false;
-    if (input.verifyTimeStamp(stamp, activeKeys) !== true) return false;
+    // A switch is stamped by the key it brings (the old servers are exactly what is being replaced). Offer those
+    // keys for the cryptographic check as well as the currently active set; the rules below still decide which
+    // key ids may count semantically.
+    const switchNewKeys = c.kind === 'switch-time-server' && c.switchData
+      ? new Set([c.switchData.newMainKeyId, c.switchData.newSpareKeyId])
+      : new Set<string>();
+    const verificationKeys = new Set([...baseKeys, ...activeKeys, ...switchNewKeys]);
+    if (input.verifyTimeStamp(stamp, verificationKeys) !== true) return false;
+    if (c.kind === 'switch-time-server') return switchNewKeys.has(stamp.keyId);
     const sw = activeSwitchId ? switchKeyMap.get(activeSwitchId) : undefined;
     if (!sw) return baseKeys.has(stamp.keyId);
     if (sw.newKeys.has(stamp.keyId)) {
@@ -251,10 +208,95 @@ export function evaluateGroupState(input: {
   }
 
   function noteKeyValid(n: WitnessNote): boolean {
-    if (input.verifyTimeStamp(n.stamp, activeKeys) !== true) return false;
+    const target = changes.get(n.changeId);
+    // A witness note for a not-yet-active switch is stamped by the replacement server too. Admit that key for this
+    // note only; once the switch settles, the ordinary activation rules take over.
+    const targetSwitchKeys = target?.kind === 'switch-time-server' && target.switchData
+      ? new Set([target.switchData.newMainKeyId, target.switchData.newSpareKeyId])
+      : new Set<string>();
+    const verificationKeys = new Set([...baseKeys, ...activeKeys, ...targetSwitchKeys]);
+    if (input.verifyTimeStamp(n.stamp, verificationKeys) !== true) return false;
+    if (targetSwitchKeys.has(n.stamp.keyId)) return true;
     const sw = activeSwitchId ? switchKeyMap.get(activeSwitchId) : undefined;
     if (!sw) return baseKeys.has(n.stamp.keyId);
     return sw.newKeys.has(n.stamp.keyId);
+  }
+
+  /** Rule 6 basis: a stamped change whose signature and stamp verify makes any leave it names known to the group.
+   *  This deliberately does not ask whether the naming change later settles: v9's basis condition is signature +
+   *  stamp validity, and using settlement here would make witness eligibility circular. */
+  function recordLeaveKnowledge(c: GroupChange): void {
+    if (!c.stamp) return;
+    for (const parentId of c.knownParents) {
+      const parent = changes.get(parentId);
+      if (!parent || parent.kind !== 'leave') continue;
+      if (parent.authorFp === c.authorFp) continue;
+      leaveKnownTimes.set(parent.id, Math.min(leaveKnownTimes.get(parent.id) ?? Infinity, c.stamp.t));
+    }
+  }
+
+  // The leave basis uses the switch's own stamp time, never the later activation/cooling-off time. A change naming
+  // a still-unwitnessed switch is therefore held pending; if that switch settles through the one main-pass witness
+  // rule, the pending change is reconsidered before any later event reads leave knowledge.
+  interface BasisSwitch {
+    id: ChangeId;
+    stampT: number;
+    newKeys: Set<string>;
+    carried: Map<ChangeId, number>;
+  }
+  const basisSwitches = new Map<ChangeId, BasisSwitch>();
+  const validBasisSwitchIds = new Set<ChangeId>();
+  const pendingBasisChanges = new Map<ChangeId, GroupChange>();
+
+  const namesForeignLeave = (c: GroupChange): boolean =>
+    c.knownParents.some((parentId) => {
+      const parent = changes.get(parentId);
+      return parent?.kind === 'leave' && parent.authorFp !== c.authorFp;
+    });
+
+  function currentValidBasisSwitch(): BasisSwitch | null {
+    const valid = [...validBasisSwitchIds]
+      .map((id) => basisSwitches.get(id))
+      .filter((sw): sw is BasisSwitch => sw !== undefined)
+      .sort((a, b) => a.stampT - b.stampT || a.id.localeCompare(b.id));
+    return valid.at(-1) ?? null;
+  }
+
+  function basisStampValid(c: GroupChange): boolean {
+    const stamp = c.stamp;
+    if (!stamp) return false;
+    const current = currentValidBasisSwitch();
+    // Carried old-key stamps still have to verify cryptographically under the old keys, so offer both sets to the
+    // verifier and then apply the Section-2b semantic rule ourselves.
+    const verificationKeys = current
+      ? new Set([...baseKeys, ...current.newKeys])
+      : new Set(baseKeys);
+    if (input.verifyTimeStamp(stamp, verificationKeys) !== true) return false;
+    if (!current) return baseKeys.has(stamp.keyId);
+    if (current.newKeys.has(stamp.keyId)) {
+      // Paper §2b: a stamp by a switch key counts only at/after that switch and only over a change naming THAT
+      // switch in knownParents.
+      return stamp.t >= current.stampT && c.knownParents.includes(current.id);
+    }
+    if (baseKeys.has(stamp.keyId)) {
+      return current.carried.get(c.id) === stamp.t;
+    }
+    return false;
+  }
+
+  function considerLeaveBasisChange(c: GroupChange): void {
+    if (!c.stamp || !namesForeignLeave(c)) return;
+    if (basisStampValid(c)) recordLeaveKnowledge(c);
+    else pendingBasisChanges.set(c.id, c);
+  }
+
+  function reprocessPendingBasisChanges(): void {
+    for (const [id, c] of [...pendingBasisChanges]) {
+      if (basisStampValid(c)) {
+        recordLeaveKnowledge(c);
+        pendingBasisChanges.delete(id);
+      }
+    }
   }
 
   /** A removal of this stay visible at or before t — read straight from the seen map, because effect application is
@@ -327,11 +369,57 @@ export function evaluateGroupState(input: {
     return true;
   }
 
-  // Founder / successor timeline state.
+  // Founder / successor timeline state. This is the ONE tracker used by the main pass, by switch authority, and by
+  // the leave basis: transfers are applied chronologically as their waits complete rather than reconstructed later.
   let founderFp: MemberFp | null = genesis.founderFp;
   let founderStayId: StayId | null = genesis.founderStayId;
+  let successorFpLive: MemberFp | null = null;
+  interface PendingFounderTransfer {
+    c: GroupChange;
+    next: MemberFp | null;
+    effectT: number;
+    seenT: number;
+    fromFp: MemberFp | null;
+    kinds: Array<'object-successor' | 'name-successor'>;
+  }
+  const pendingFounderTransfers: PendingFounderTransfer[] = [];
   function currentFounderFp(): MemberFp | null {
     return founderFp;
+  }
+
+  function founderTransferCancelled(seed: PendingFounderTransfer): boolean {
+    for (const o of changes.values()) {
+      if (!settledValid.has(o.id)) continue;
+      if (o.authorFp !== seed.fromFp) continue;
+      const oSeen = seen.get(o.id) ?? Infinity;
+      // Only a change of mind stamped AFTER the claim itself can cancel it — the original naming is not an objection.
+      const afterClaim = (o.stamp?.t ?? 0) > (seed.c.stamp?.t ?? 0);
+      const stampedBefore = (o.stamp?.t ?? 0) < seed.seenT + policy.successorWaitDuration;
+      const seenWithin = oSeen <= seed.effectT;
+      if (!afterClaim || !stampedBefore || !seenWithin) continue;
+      if (o.kind === 'object-successor' && seed.kinds.includes('object-successor') && (!o.claimId || o.claimId === seed.c.id)) return true;
+      if (o.kind === 'name-successor' && seed.kinds.includes('name-successor')) return true;
+    }
+    return false;
+  }
+
+  function applyDueFounderTransfers(t: number, inclusive: boolean): void {
+    pendingFounderTransfers.sort((a, b) => a.effectT - b.effectT || a.c.id.localeCompare(b.c.id));
+    for (let i = 0; i < pendingFounderTransfers.length;) {
+      const seed = pendingFounderTransfers[i];
+      const due = (inclusive ? seed.effectT <= t : seed.effectT < t) && seed.effectT <= nowT;
+      if (!due) {
+        i += 1;
+        continue;
+      }
+      pendingFounderTransfers.splice(i, 1);
+      const stillSuccessor = seed.c.kind !== 'claim-successor' || seed.next === successorFpLive;
+      if (!founderTransferCancelled(seed) && stillSuccessor) {
+        founderFp = seed.next;
+        founderStayId = activeStayOf(seed.next);
+        if (seed.c.kind === 'claim-successor') successorFpLive = null;
+      }
+    }
   }
 
   function activeStayOf(fp: MemberFp | null): StayId | null {
@@ -341,6 +429,19 @@ export function evaluateGroupState(input: {
   }
 
   const authorityCache = new Map<ChangeId, boolean>();
+  // Claims already running when a switch is STAMPED. The carry rule is judged then, not at the later moment the
+  // switch happens to settle; otherwise a later handover/claim outcome would retroactively change what the founder
+  // was required to carry.
+  const switchRequiredClaims = new Map<ChangeId, Set<ChangeId>>();
+  const cacheSwitchClaimRequirement = (c: GroupChange): void => {
+    const stampT = c.stamp?.t ?? 0;
+    const required = new Set<ChangeId>();
+    for (const cl of changes.values()) {
+      if (cl.kind !== 'claim-successor' || !settledValid.has(cl.id)) continue;
+      if ((seen.get(cl.id) ?? Infinity) < stampT) required.add(cl.id);
+    }
+    switchRequiredClaims.set(c.id, required);
+  };
   function authorAuthority(c: GroupChange): boolean {
     const cached = authorityCache.get(c.id);
     if (cached !== undefined) return cached;
@@ -406,18 +507,11 @@ export function evaluateGroupState(input: {
         return true;
       }
       case 'switch-time-server': {
-        // Section 2b: with a successor claim active, the switch must carry the claim or it is ignored.
+        // Section 2b: with a successor claim already running AT THE SWITCH'S STAMP, the switch must carry it.
         if (!c.switchData) return false;
-        const activeClaim = [...changes.values()].some((cl) =>
-          cl.kind === 'claim-successor'
-          && settledValid.has(cl.id)
-          && (seen.get(cl.id) ?? Infinity) < seenT);
-        if (activeClaim) {
-          const carried = new Set(c.switchData.carriedChanges.map((cc) => cc.changeId));
-          const missing = [...changes.values()].some((cl) =>
-            cl.kind === 'claim-successor' && settledValid.has(cl.id) && (seen.get(cl.id) ?? Infinity) < seenT && !carried.has(cl.id));
-          if (missing) return false;
-        }
+        const carried = new Set(c.switchData.carriedChanges.map((cc) => cc.changeId));
+        const required = switchRequiredClaims.get(c.id) ?? new Set<ChangeId>();
+        for (const claimId of required) if (!carried.has(claimId)) return false;
         return true;
       }
       default:
@@ -488,8 +582,23 @@ export function evaluateGroupState(input: {
         }
         break;
       }
+      case 'name-successor': {
+        if (c.authorFp === founderFp) successorFpLive = c.successorFp ?? null;
+        break;
+      }
+      case 'claim-successor': {
+        if (policy.successorTakeoverMode === 'after-wait' && c.authorFp === successorFpLive) {
+          pendingFounderTransfers.push({
+            c, next: c.authorFp, effectT: seenT + policy.successorWaitDuration + policy.L, seenT,
+            fromFp: founderFp, kinds: ['object-successor', 'name-successor'],
+          });
+        }
+        break;
+      }
       case 'switch-time-server': {
         if (c.switchData) {
+          validBasisSwitchIds.add(c.id);
+          reprocessPendingBasisChanges();
           const activationT = seenT + policy.timeServerSwitchCoolingOff;
           switchKeyMap.set(c.id, {
             newKeys: new Set([c.switchData.newMainKeyId, c.switchData.newSpareKeyId]),
@@ -503,11 +612,17 @@ export function evaluateGroupState(input: {
       }
       case 'handover-founder': {
         // Section 4b: in handover-only mode the handover applies once settled. In after-wait mode it waits like a
-        // claim, so a thief with the founder's phone cannot give the group away at once (see the takeover pass below).
-        if (policy.successorTakeoverMode === 'handover-only' && c.authorFp === founderFp) {
-          const next = c.targetFp ?? null;
+        // claim, so a thief with the founder's phone cannot give the group away at once.
+        if (c.authorFp !== founderFp) break;
+        const next = c.targetFp ?? null;
+        if (policy.successorTakeoverMode === 'handover-only') {
           founderFp = next;
           founderStayId = activeStayOf(next);
+        } else {
+          pendingFounderTransfers.push({
+            c, next, effectT: seenT + policy.successorWaitDuration + policy.L, seenT,
+            fromFp: founderFp, kinds: ['object-successor'],
+          });
         }
         break;
       }
@@ -568,20 +683,47 @@ export function evaluateGroupState(input: {
     buffer.push({ c, seenT });
   };
 
-  const AUTHORITY_KINDS = new Set(['invite', 'remove', 'demote', 'pause', 'promote']);
+  /** The one witness rule used everywhere in the settlement pass. A switch enters the key basis only by settling
+   *  through this same function (or Rule 7's explicit no-eligible-witness fallback), never through a copied test. */
+  function witnessNoteCounts(n: WitnessNote, x: GroupChange | undefined): boolean {
+    if (!x || x.stamp === null || voidIds.has(x.id) || seen.has(x.id)) return false;
+    if (!noteKeyValid(n)) return false;
+    if (n.changeStampT !== x.stamp.t) return false;
+    if (n.stamp.t < x.stamp.t) return false;
+    if (n.stamp.t - x.stamp.t > policy.L) return false;
+    if (n.witnessFp === x.authorFp || n.witnessFp === x.targetFp) return false;
+    const wStay = stays.get(n.witnessStayId);
+    if (!wStay || wStay.fp !== n.witnessFp) return false;
+    if (!stayWitnessEligible(wStay, n.stamp.t)) return false;
+    return true;
+  }
+
+  const AUTHORITY_KINDS = new Set(['invite', 'remove', 'demote', 'pause', 'promote', 'switch-time-server']);
 
   for (const ev of events) {
-    applyActivations(ev.t);
-    // Settlements buffered at an earlier timestamp must land before anything later reads them.
+    // Settlements buffered at an earlier timestamp must land before anything later reads them; in particular a
+    // switch settling then can activate keys in time for the next timestamp's changes.
     if (bufferT !== null && ev.t > bufferT) flushBuffer();
+    applyDueFounderTransfers(ev.t, false);
+    applyActivations(ev.t);
     if (ev.kind === 'change') {
       const c = ev.c as GroupChange;
+      if (c.kind === 'switch-time-server' && c.switchData && c.stamp) {
+        basisSwitches.set(c.id, {
+          id: c.id,
+          stampT: c.stamp.t,
+          newKeys: new Set([c.switchData.newMainKeyId, c.switchData.newSpareKeyId]),
+          carried: new Map(c.switchData.carriedChanges.map((cc) => [cc.changeId, cc.stampT])),
+        });
+      }
+      considerLeaveBasisChange(c);
       if (!stampKeyValid(c)) {
         voidIds.add(c.id);
         continue;
       }
       // Authority is evaluated at the change's own stamp time and cached for the settlement check.
       if (AUTHORITY_KINDS.has(c.kind)) authorAuthority(c);
+      if (c.kind === 'switch-time-server') cacheSwitchClaimRequirement(c);
       if (c.kind === 'leave') {
         settleAt(c, (c.stamp as { t: number }).t); // Rule 6: no witness, never expires
         continue;
@@ -595,66 +737,16 @@ export function evaluateGroupState(input: {
     } else {
       const n = ev.n as WitnessNote;
       const x = changes.get(n.changeId);
-      if (!x || x.stamp === null || seen.has(x.id)) continue;
-      if (!noteKeyValid(n)) continue;
-      if (n.changeStampT !== x.stamp.t) continue;
-      if (n.stamp.t < x.stamp.t) continue;
-      if (n.stamp.t - x.stamp.t > policy.L) continue;
-      if (n.witnessFp === x.authorFp || n.witnessFp === x.targetFp) continue;
-      const wStay = stays.get(n.witnessStayId);
-      if (!wStay || wStay.fp !== n.witnessFp) continue;
-      if (!stayWitnessEligible(wStay, n.stamp.t)) continue;
-      settleAt(x, n.stamp.t);
+      if (!witnessNoteCounts(n, x)) continue;
+      settleAt(x as GroupChange, n.stamp.t);
     }
   }
   flushBuffer();
+  applyDueFounderTransfers(nowT, true);
   applyActivations(nowT); // activations whose cooling-off ends after the last event still count at evaluation time
 
   // ---- Founder leave with no successor: the founder seat empties (Section 4b). ----
-  // Successor naming: the latest settled name-successor by the founder.
-  let successorFp: MemberFp | null = null;
-  const successorEvents = [...changes.values()]
-    .filter((c) => c.kind === 'name-successor' && settledValid.has(c.id) && c.authorFp === genesis.founderFp)
-    .sort((a, b) => (seen.get(a.id) ?? 0) - (seen.get(b.id) ?? 0));
-  for (const c of successorEvents) successorFp = c.successorFp ?? null;
-
-  // Section 4b takeover under 'after-wait': claims by the successor AND handovers by the founder both wait
-  // seen + successorWaitDuration + L, so a thief with the founder's phone cannot give the group away at once.
-  const takeoverSeeds: Array<{ c: GroupChange; next: MemberFp | null; kinds: Array<'object-successor' | 'name-successor'> }> = [];
-  if (policy.successorTakeoverMode === 'after-wait') {
-    for (const claim of [...changes.values()].filter((c) => c.kind === 'claim-successor' && settledValid.has(c.id))) {
-      if (claim.authorFp === successorFp) takeoverSeeds.push({ c: claim, next: claim.authorFp, kinds: ['object-successor', 'name-successor'] });
-    }
-    for (const handover of [...changes.values()].filter((c) => c.kind === 'handover-founder' && settledValid.has(c.id))) {
-      if (handover.authorFp === founderFp) takeoverSeeds.push({ c: handover, next: handover.targetFp ?? null, kinds: ['object-successor'] });
-    }
-    takeoverSeeds.sort((a, b) => (seen.get(a.c.id) ?? 0) - (seen.get(b.c.id) ?? 0));
-  }
-  for (const seed of takeoverSeeds) {
-    const claim = seed.c;
-    const claimSeen = seen.get(claim.id) ?? 0;
-    const completesAt = claimSeen + policy.successorWaitDuration + policy.L;
-    // Objection or withdrawal stamped before the wait ends, seen within L, cancels the takeover.
-    let cancelled = false;
-    for (const o of changes.values()) {
-      if (!settledValid.has(o.id)) continue;
-      if (o.authorFp !== founderFp && o.authorFp !== genesis.founderFp) continue;
-      const oSeen = seen.get(o.id) ?? 0;
-      // Only a change of mind stamped AFTER the claim itself can cancel it — the original naming is not an objection.
-      const afterClaim = (o.stamp?.t ?? 0) > (claim.stamp?.t ?? 0);
-      const stampedBefore = (o.stamp?.t ?? 0) < claimSeen + policy.successorWaitDuration;
-      const seenWithin = oSeen <= claimSeen + policy.successorWaitDuration + policy.L;
-      if (!afterClaim || !stampedBefore || !seenWithin) continue;
-      if (o.kind === 'object-successor' && seed.kinds.includes('object-successor') && (!o.claimId || o.claimId === claim.id)) cancelled = true;
-      if (o.kind === 'name-successor' && seed.kinds.includes('name-successor')) cancelled = true;
-    }
-    const stillSuccessor = seed.next !== claim.authorFp || seed.next === successorFp;
-    if (!cancelled && nowT >= completesAt && stillSuccessor) {
-      founderFp = seed.next;
-      founderStayId = activeStayOf(seed.next);
-      if (seed.next === claim.authorFp && claim.kind === 'claim-successor') successorFp = null;
-    }
-  }
+  const successorFp = successorFpLive;
   const founderLeave = leaves.find((l) => l.authorFp === founderFp && settledValid.has(l.id));
   if (founderLeave && !successorFp && founderFp !== null) {
     founderFp = null;

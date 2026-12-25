@@ -394,7 +394,7 @@ test('v8 Q8 #5: a removal seen exactly AT the witness note time disqualifies the
 test('§2b time-server switch: new keys need the switch named; old keys need carrying', () => {
   const world = bootstrap([{ fp: A, stay: SA }]);
   const sw = ch({
-    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200, keyId: 'main2',
     switchData: {
       newMainKeyId: 'main2', newSpareKeyId: 'spare2',
       carriedChanges: [],
@@ -411,13 +411,25 @@ test('§2b time-server switch: new keys need the switch named; old keys need car
   world.changes.push(x1, x2, x3, x4);
   // Witnesses use the new key after the switch; notes themselves must be valid under the active keys.
   for (const x of [x1, x2, x3, x4]) world.notes.push(note(x, A, SA, 220, 'main2'));
-  const st = evaluate(world);
+  const st = evaluate(world, { verifyTimeStamp: keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2'])) });
   assert.strictEqual(st.activeTimeKeys.has('main2'), true, 'the switch activates the new keys');
   assert.strictEqual(st.activeTimeKeys.has('main'), false);
   assert.strictEqual(st.statusLabelFor(x1.id), 'void', 'a forged old-key stamp is not carried');
   assert.strictEqual(st.statusLabelFor(x2.id), 'settled', 'the carried old-key change survives');
   assert.strictEqual(st.statusLabelFor(x3.id), 'void', 'a new-key stamp must name the switch');
   assert.strictEqual(st.statusLabelFor(x4.id), 'settled');
+
+  // A switch cannot itself be stamped by the server being replaced, even when founder-signed and witnessed.
+  const worldOldStamp = bootstrap([{ fp: A, stay: SA }]);
+  const oldStamped = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200, // keyId defaults to main
+    switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+  });
+  worldOldStamp.changes.push(oldStamped);
+  worldOldStamp.notes.push(note(oldStamped, A, SA, 205, 'main2'));
+  const oldSt = evaluate(worldOldStamp, { verifyTimeStamp: keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2'])) });
+  assert.strictEqual(oldSt.statusLabelFor(oldStamped.id), 'void');
+  assert.strictEqual(oldSt.activeTimeKeys.has('main2'), false);
 });
 
 test('§2b a switch during an active successor claim must carry the claim', () => {
@@ -428,7 +440,7 @@ test('§2b a switch during an active successor claim must carry the claim', () =
   world.notes.push(note(name, A, SA, 105), note(claim, F, FS, 115));
   // Switch that does not carry the claim: ignored.
   const badSw = ch({
-    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200, keyId: 'mX',
     switchData: { newMainKeyId: 'mX', newSpareKeyId: 'sX', carriedChanges: [] },
   });
   const worldBad: World = { changes: [...world.changes, badSw], notes: [...world.notes, note(badSw, A, SA, 205)] };
@@ -437,7 +449,7 @@ test('§2b a switch during an active successor claim must carry the claim', () =
   assert.strictEqual(bad.activeTimeKeys.has('main'), true);
   // Switch carrying the claim: activates.
   const goodSw = ch({
-    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200, keyId: 'mX',
     switchData: { newMainKeyId: 'mX', newSpareKeyId: 'sX', carriedChanges: [{ changeId: claim.id, stampT: 110 }] },
   });
   const worldGood: World = { changes: [...world.changes, goodSw], notes: [...world.notes, note(goodSw, A, SA, 205)] };
@@ -1047,7 +1059,7 @@ test('order-invariance: a reversed input ordering evaluates to the identical sta
     world.changes.push(pro2);
     // A valid witnessed switch and a post-switch naming change, so the leaveKnownBasis key walk is exercised too.
     const sw = ch({
-      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 250,
+      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 250, keyId: 'main2',
       switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
     });
     world.changes.push(sw);
@@ -1136,7 +1148,7 @@ test('leaveKnownBasis: an unauthorized switch-time-server never lends its keys a
   const { world, x, leaveD } = hiddenLeaveWorld();
   // B — a plain member with no founder authority — authors a switch, even validly witnessed.
   const sw = ch({
-    kind: 'switch-time-server', authorFp: B, authorStayId: SB, t: 105,
+    kind: 'switch-time-server', authorFp: B, authorStayId: SB, t: 105, keyId: 'main2',
     switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
   });
   world.changes.push(sw);
@@ -1151,28 +1163,209 @@ test('leaveKnownBasis: an unauthorized switch-time-server never lends its keys a
   assert.strictEqual(st.activeTimeKeys.has('main2'), false, 'the unauthorized switch never activates in the main pass either');
 });
 
-test('leaveKnownBasis: a valid switch key verifies stamps only at or after the switch stamp time', () => {
+test('leaveKnownBasis: a valid switch key counts only changes that NAME the switch', () => {
   const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
-  const build = (yT: number, yKey: string, noteT: number): { world: World; x: GroupChange } => {
+  const build = (yT: number, noteT: number, noteKey: string, namesSwitch: boolean): { world: World; x: GroupChange } => {
     const { world, x, leaveD } = hiddenLeaveWorld();
-    // The founder's own valid, witnessed switch at t=200 bringing main2.
+    // The founder's own valid, witnessed switch at t=200 bringing main2. It is itself stamped and witnessed under main2.
     const sw = ch({
-      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200,
+      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 200, keyId: 'main2',
+      switchData: {
+        newMainKeyId: 'main2', newSpareKeyId: 'spare2',
+        carriedChanges: [{ changeId: x.id, stampT: 140 }],
+      },
+    });
+    world.changes.push(sw);
+    world.notes.push(note(sw, A, SA, 205, 'main2'));
+    const y = ch({
+      kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: yT, keyId: 'main2',
+      knownParents: namesSwitch ? [leaveD.id, sw.id] : [leaveD.id],
+    });
+    world.changes.push(y);
+    world.notes.push(note(x, D, SD, noteT, noteKey));
+    return { world, x };
+  };
+  // main2 stamped at t=160 — before the switch can be known and without naming it: not in the basis.
+  const early = build(160, 180, 'main', false);
+  assert.strictEqual(evaluate(early.world, { verifyTimeStamp: verifier }).settledChangeIds.has(early.x.id), true,
+    'a pre-switch main2 stamp is not in the basis, so the hidden-period note at 180 still witnesses');
+  // Control: main2 at t=202 — after the switch stamp but BEFORE its witness settles — naming the switch. Once the
+  // switch is witnessed the stamp counts from the switch stamp, so the leave is already known at 202.
+  const late = build(202, 210, 'main2', true);
+  assert.strictEqual(evaluate(late.world, { verifyTimeStamp: verifier }).settledChangeIds.has(late.x.id), false,
+    'a post-switch main2 stamp naming its switch counts from the switch stamp and cuts off the later note');
+});
+
+// ---------- Archie/Flint pins: basis inside the main pass, switch authority at its own stamp ----------
+
+test('pin 1: a switch with no valid witness never puts its keys in the leave basis', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const { world, x, leaveD } = hiddenLeaveWorld();
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 105, keyId: 'main2',
+    switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+  });
+  world.changes.push(sw); // deliberately unwitnessed, while eligible witnesses exist
+  const y = ch({
+    kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 142, keyId: 'main2',
+    knownParents: [leaveD.id, sw.id],
+  });
+  world.changes.push(y);
+  world.notes.push(note(x, D, SD, 145, 'main'));
+  const st = evaluate(world, { verifyTimeStamp: verifier });
+  assert.strictEqual(st.activeTimeKeys.has('main2'), false, 'no valid witness: the switch never activates');
+  assert.strictEqual(st.settledChangeIds.has(x.id), true,
+    'the unwitnessed switch does not let main2 name the leave, so the hidden-period note still witnesses');
+});
+
+test('pin 2: a switch by a founder who had already handed over is not in the basis', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const { world, x, leaveD } = hiddenLeaveWorld();
+  const handover = ch({ kind: 'handover-founder', authorFp: F, authorStayId: FS, targetFp: B, t: 102 });
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 120, keyId: 'main2',
+    switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+  });
+  world.changes.push(handover, sw);
+  world.notes.push(note(handover, A, SA, 107, 'main'));
+  world.notes.push(note(sw, A, SA, 125, 'main2'));
+  const y = ch({
+    kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 142, keyId: 'main2',
+    knownParents: [leaveD.id, sw.id],
+  });
+  world.changes.push(y);
+  world.notes.push(note(x, D, SD, 145, 'main'));
+  const st = evaluate(world, { verifyTimeStamp: verifier });
+  assert.strictEqual(st.founderFp, B, 'control: the earlier handover did transfer the seat');
+  assert.strictEqual(st.settledChangeIds.has(sw.id), false, 'the former founder no longer holds switch authority');
+  assert.strictEqual(st.activeTimeKeys.has('main2'), false);
+  assert.strictEqual(st.settledChangeIds.has(x.id), true,
+    'the unauthorized switch cannot cut off hidden-period witnessing');
+});
+
+test('pin 3: a self-witnessed switch is not counted', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const { world, x, leaveD } = hiddenLeaveWorld();
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 105, keyId: 'main2',
+    switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+  });
+  world.changes.push(sw);
+  world.notes.push(note(sw, F, FS, 110, 'main2')); // the author can never witness their own change
+  const y = ch({
+    kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 142, keyId: 'main2',
+    knownParents: [leaveD.id, sw.id],
+  });
+  world.changes.push(y);
+  world.notes.push(note(x, D, SD, 145, 'main'));
+  const st = evaluate(world, { verifyTimeStamp: verifier });
+  assert.strictEqual(st.settledChangeIds.has(sw.id), false);
+  assert.strictEqual(st.activeTimeKeys.has('main2'), false);
+  assert.strictEqual(st.settledChangeIds.has(x.id), true,
+    'self-witnessing does not bring main2 into the basis');
+});
+
+test('pin 4: a valid new key does not count a change that omits the switch from knownParents', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const build = (namesSwitch: boolean): { world: World; x: GroupChange } => {
+    const { world, x, leaveD } = hiddenLeaveWorld();
+    const sw = ch({
+      kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 105, keyId: 'main2',
       switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
     });
     world.changes.push(sw);
-    world.notes.push(note(sw, A, SA, 205));
-    const y = ch({ kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: yT, keyId: yKey, knownParents: [leaveD.id] });
+    world.notes.push(note(sw, A, SA, 110, 'main2'));
+    // x is stamped after this switch, so it must itself use the replacement key and name the switch; otherwise it
+    // is void for the ordinary Section-2b reason before the leave-basis question is even reached.
+    x.knownParents.push(sw.id);
+    (x.stamp as { keyId: string }).keyId = 'main2';
+    const y = ch({
+      kind: 'name-successor', authorFp: A, authorStayId: SA, successorFp: null, t: 142, keyId: 'main2',
+      knownParents: namesSwitch ? [leaveD.id, sw.id] : [leaveD.id],
+    });
     world.changes.push(y);
-    world.notes.push(note(x, D, SD, noteT));
+    world.notes.push(note(x, D, SD, 145, 'main2'));
     return { world, x };
   };
-  // main2 stamped at t=160 — BEFORE the switch's own t=200: not yet a key anything may use.
-  const early = build(160, 'main2', 180);
-  assert.strictEqual(evaluate(early.world, { verifyTimeStamp: verifier }).settledChangeIds.has(early.x.id), true,
-    'a pre-switch main2 stamp is not in the basis, so the hidden-period note at 180 still witnesses');
-  // Control: main2 at t=205 (at/after the switch) — the leave is known at 205 and the later note at 210 extends nothing.
-  const late = build(205, 'main2', 210);
-  assert.strictEqual(evaluate(late.world, { verifyTimeStamp: verifier }).settledChangeIds.has(late.x.id), false,
-    'a post-switch main2 stamp names the leave for real and cuts off the later note');
+  const omitted = build(false);
+  assert.strictEqual(evaluate(omitted.world, { verifyTimeStamp: verifier }).settledChangeIds.has(omitted.x.id), true,
+    'without the switch in knownParents the new-key stamp is not in the basis');
+  const named = build(true);
+  assert.strictEqual(evaluate(named.world, { verifyTimeStamp: verifier }).settledChangeIds.has(named.x.id), false,
+    'control: naming the switch makes the same stamp count');
+});
+
+test('pin 5: a switch made before a handover still counts after the handover settles', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'main2', 'spare2']));
+  const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 100, keyId: 'main2',
+    switchData: { newMainKeyId: 'main2', newSpareKeyId: 'spare2', carriedChanges: [] },
+  });
+  const handover = ch({ kind: 'handover-founder', authorFp: F, authorStayId: FS, targetFp: B, t: 110 });
+  world.changes.push(sw, handover);
+  // The handover settles before the switch does, so only stamp-time authority lets the switch survive.
+  world.notes.push(note(handover, A, SA, 120, 'main'));
+  world.notes.push(note(sw, A, SA, 150, 'main2'));
+  const st = evaluate(world, { verifyTimeStamp: verifier });
+  assert.strictEqual(st.founderFp, B, 'control: the handover transferred the seat before the switch settled');
+  assert.strictEqual(st.settledChangeIds.has(sw.id), true,
+    'authority is judged against the founder at the switch stamp, not the founder at settlement');
+  assert.strictEqual(st.activeTimeKeys.has('main2'), true);
+});
+
+test('§2b carry rule is read at the switch stamp: a claim unseen then is not yet running', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'mX', 'sX']));
+  const world = bootstrap([{ fp: A, stay: SA }]);
+  const name = ch({ kind: 'name-successor', authorFp: F, authorStayId: FS, successorFp: A, t: 100 });
+  const claim = ch({ kind: 'claim-successor', authorFp: A, authorStayId: SA, t: 110, knownParents: [name.id] });
+  const sw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 120, keyId: 'mX',
+    switchData: { newMainKeyId: 'mX', newSpareKeyId: 'sX', carriedChanges: [] },
+  });
+  world.changes.push(name, claim, sw);
+  world.notes.push(note(name, A, SA, 105, 'main'));
+  // The claim settles only after the switch was stamped but before the switch settles. Because it was not running
+  // at the switch stamp, the empty carry list is enough.
+  world.notes.push(note(claim, F, FS, 130, 'main'));
+  world.notes.push(note(sw, A, SA, 150, 'mX'));
+  const st = evaluate(world, { verifyTimeStamp: verifier });
+  assert.strictEqual(st.settledChangeIds.has(sw.id), true);
+  assert.strictEqual(st.activeTimeKeys.has('mX'), true);
+});
+
+test('§2b/§4b after-wait: switch authority follows the founder timeline inside the main pass', () => {
+  const verifier = keyAwareVerifier(new Set(['main', 'spare', 'mX', 'sX', 'mY', 'sY']));
+  const p = pol({ successorTakeoverMode: 'after-wait' });
+  const build = (): World => {
+    const world = bootstrap([{ fp: A, stay: SA }, { fp: B, stay: SB }]);
+    const handover = ch({ kind: 'handover-founder', authorFp: F, authorStayId: FS, targetFp: A, t: 100 });
+    world.changes.push(handover);
+    world.notes.push(note(handover, B, SB, 105, 'main')); // transfer completes at 405
+    return world;
+  };
+  // Stamped before the transfer completes (400 < 405) but witnessed after it: still F's valid switch.
+  const before = build();
+  const goodSw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 400, keyId: 'mX',
+    switchData: { newMainKeyId: 'mX', newSpareKeyId: 'sX', carriedChanges: [] },
+  });
+  before.changes.push(goodSw);
+  before.notes.push(note(goodSw, B, SB, 450, 'mX'));
+  const good = evaluate(before, { policy: p, verifyTimeStamp: verifier, nowT: 500 });
+  assert.strictEqual(good.founderFp, A, 'control: the waiting handover completed');
+  assert.strictEqual(good.settledChangeIds.has(goodSw.id), true, 'stamp-time authority survives the later transfer');
+  assert.strictEqual(good.activeTimeKeys.has('mX'), true);
+  // Stamped after the same transfer completes: F is already the former founder, so the switch is void.
+  const after = build();
+  const badSw = ch({
+    kind: 'switch-time-server', authorFp: F, authorStayId: FS, t: 500, keyId: 'mY',
+    switchData: { newMainKeyId: 'mY', newSpareKeyId: 'sY', carriedChanges: [] },
+  });
+  after.changes.push(badSw);
+  after.notes.push(note(badSw, B, SB, 505, 'mY'));
+  const bad = evaluate(after, { policy: p, verifyTimeStamp: verifier, nowT: 600 });
+  assert.strictEqual(bad.founderFp, A);
+  assert.strictEqual(bad.settledChangeIds.has(badSw.id), false, 'the former founder cannot switch after the in-pass transfer');
+  assert.strictEqual(bad.activeTimeKeys.has('mY'), false);
 });
