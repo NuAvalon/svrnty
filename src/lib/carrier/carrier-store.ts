@@ -8,7 +8,7 @@
 //
 // Rules:
 //  - DEVICE ONLY: every row here stays on this phone. None is in the restore's held set, exportAll, the vault or a backup. A restore is "keys kept, rows
-//    gone" (the case the carrier's restore tests prove); an epoch must never come back from anywhere, or a (key, nonce) pair could repeat.
+//    gone" (the case the carrier's restore tests prove). A row holds its own sending epoch and row secret, so whatever loses a row loses both.
 //  - KEYS never name the peer: a contact's rows are keyed by tag = hex(HMAC-SHA256(k, peer)) with k the owner's own row-id key (the caller's peerTag),
 //    plus the pair key's id (already a labelled hash). The carrier's own row id (peer:keyId) lives INSIDE the sealed value, which is how rows() answers.
 //    BOUND: the NUMBER of rows is visible, and so is how many key sets each contact has (rows share the contact's tag).
@@ -16,20 +16,23 @@
 //    opened value must also name the id its key was made from.
 //  - FAIL-CLOSED reads: a row that is there but cannot be opened THROWS (CarrierRowUnreadableError for a carrier row). It is never read as absent, because
 //    a write decided on "absent" would replace it. A seal count that cannot be read throws RekeyRequiredError: read as exhausted, never as 0, so no seal is
-//    ever undercounted (the carrier re-keys an update key on that error). Nothing here deletes a count: the restore key's count spans every reset.
+//    ever undercounted (the carrier then seals nothing more under that key and flags the pair for a new pass exchange). Nothing here deletes a count:
+//    the restore key's count spans every reset.
 //  - Every change is ONE swap (or one swapAll); a lost swap re-reads and decides again. A row is never written over bytes that cannot be opened.
 //  - CANARY: one sealed constant per owner, written before the first carrier row. If it does not open, or is ABSENT while rows exist, the key (not a row)
 //    is in doubt and no reset may be decided (canaryOpens = false).
-//  - resetRow deletes a carrier row AND its device epoch in one swapAll on the exact bytes read, only while unlocked. Never the row alone: an old epoch
-//    with a fresh row would restart numbering under a key the contact already used.
+//  - resetRow deletes a carrier row on the exact bytes read, only while unlocked. The row's epoch and secret go with it, so the next send draws new
+//    ones: a fresh row never numbers under a key the contact already saw.
+//  - A ROW IS WHOLE OR UNREADABLE: a stored row whose take fields disagree (an epoch taken without its count or its order era, an epoch without its
+//    secret) does not parse, so it is held in doubt like any row that cannot be opened, never used half-written.
 //  - GENERATIONS: every key carries a generation, gen = 16 hex of HMAC(the tag key, NUL || "carrier-generation"), so a store sees only the rows of its own
 //    key (a passphrase change makes another; the re-key itself is the passphrase change's own work). A peer containing NUL is refused, so no contact's tag
 //    can equal it.
 //  - DUE INDEX: 16 sealed shards carrier_due:<owner>:<gen>:<hex digit>, by the first digit of a row's tag, each mapping tag:keyId -> { id, at }. A row
 //    and its shard entry are written in ONE swapAll (putRow with dueAt), so an entry is never later than its row. A shard is derived data: one that can't
 //    be opened is never written over by a row write (CarrierDueIndexUnreadableError); only rebuild() replaces it, on its exact bytes, while unlocked.
-import { RekeyRequiredError } from './update-seal';
-import { CarrierDueIndexUnreadableError, CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierDueIndex, type CarrierRepairPorts, type CarrierStore, type PeerState, type SentEntry } from './update-carrier';
+import { RekeyRequiredError, SLOT_BYTES } from './update-seal';
+import { ANSWERED_EPOCHS_KEPT, CarrierDueIndexUnreadableError, CarrierEraFloorUnreadableError, CarrierRowUnreadableError, MAX_ACKED_OWED, MAX_BATCHES_PER_ROW, MAX_PARTING, MAX_HELD_PER_PEER, MAX_REF_LEN, MAX_INBOX_PER_ROW, type CarrierDeviceStore, type CarrierDueIndex, type CarrierRepairPorts, type CarrierStore, type PartingCell, type PeerState, type SentEntry } from './update-carrier';
 
 export interface CarrierKV {
   /** undefined = absent. A read FAILURE throws; it is never reported as absent. */
@@ -72,7 +75,7 @@ export interface SealedCarrierStores {
   device: SealedCarrierDeviceStore;
   /** The carrier's repair side (CarrierRepairPorts): the canary, the reset, the reset log and the restore mark. */
   repairs: CarrierRepairPorts;
-  /** Delete one carrier row and its device epoch together, on the exact bytes read. 'absent' = nothing stored; 'locked' = nothing decided. */
+  /** Delete one carrier row on the exact bytes read (its epoch and secret live in it). 'absent' = nothing stored; 'locked' = nothing decided. */
   resetRow(row: string): Promise<'reset' | 'absent' | 'raced' | 'locked'>;
   /** Whether the owner's canary row opens (written before the first row). A false answer means the key, not a row, is in doubt. */
   canaryOpens(): Promise<boolean>;
@@ -82,7 +85,7 @@ export interface SealedCarrierStores {
 
 export interface CarrierStoreLayout {
   gen: string;
-  row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string; due: string; sent: string;
+  row: string; relink: string; count: string; resets: string; owner: string; canary: string; restored: string; due: string; sent: string; parting: string; era: string;
 }
 
 const CANONICAL = /^[0-9a-f]{64}$/;
@@ -96,6 +99,8 @@ const CANARY = 'svrnty:carrier:canary:v1';
 const RESETS_KEPT = 16;
 /** Deposit records kept (a rolling hour of batches; older ones are dropped on write). */
 const SENT_KEPT = 4096;
+/** The largest sealed cell a parting record may hold (a bulk cell with room to spare). */
+const MAX_PARTING_CELL_BYTES = 16384;
 const GEN = /^[0-9a-f]{16}$/;
 const SHARDS = 16;
 const ENTRY_KEY = /^[0-9a-f]{64}:[0-9a-f]{32}$/;
@@ -110,7 +115,6 @@ export function carrierStorePrefixes(owner: string, gen: string): CarrierStoreLa
     gen,
     row: `carrier_row:${owner}:${gen}:`,
     relink: `carrier_relink:${owner}:${gen}:`,
-    epoch: `carrier_epoch:${owner}:${gen}:`,
     count: `carrier_count:${owner}:${gen}:`,
     resets: `carrier_resets:${owner}:${gen}:`,
     owner: `carrier_owner:${owner}:${gen}`,
@@ -118,11 +122,13 @@ export function carrierStorePrefixes(owner: string, gen: string): CarrierStoreLa
     restored: `carrier_restored:${owner}:${gen}`,
     due: `carrier_due:${owner}:${gen}:`,
     sent: `carrier_sent:${owner}:${gen}`,
+    parting: `carrier_parting:${owner}:${gen}`,
+    era: `carrier_era:${owner}:${gen}:`,
   };
 }
 
 /** Every settings-key family this module writes (for the allow-list pins). */
-export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:', 'carrier_due:', 'carrier_sent:'] as const;
+export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:', 'carrier_due:', 'carrier_sent:', 'carrier_parting:', 'carrier_era:'] as const;
 
 // ── strict parsing: anything not recognised is unreadable, never repaired ─────────────────────────────────────────────────────────────────────────────────
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -132,31 +138,80 @@ const isDec = (x: unknown): x is string => typeof x === 'string' && /^(?:0|[1-9]
 const isHexStr = (x: unknown): x is string => typeof x === 'string' && HEX.test(x);
 const isBool = (x: unknown): x is boolean => typeof x === 'boolean';
 
+const isEpoch = (x: unknown): x is string => isHexStr(x) && x.length === 2 * EPOCH_BYTES;
+const isCount = (x: unknown): x is number => Number.isSafeInteger(x) && (x as number) >= 0;
+const MAX_REF_CHARS = 64;
+/** The version of a stored row's value: a row of any other version is unreadable (never converted). */
+const ROW_VALUE_VERSION = 2;
+/** How many of each rolling-day list a row may hold: well above what the carrier's own caps let it write. */
+const MAX_DAY_ENTRIES = 256;
+
 function parseOut(e: unknown): boolean {
-  if (!isObj(e) || !exactKeys(e, ['seq', 'marker', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'holdUntil', 'refusals', 'phoneAcked'],
-    ['seq', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'phoneAcked'])) return false;
-  if ('marker' in e && e.marker !== 'fresh' && e.marker !== 'rekey' && e.marker !== 'answer') return false;
-  const seqOk = 'marker' in e ? typeof e.seq === 'string' && isDec(e.seq.replace(/^marker:/, '')) && e.seq.startsWith('marker:') : isDec(e.seq);
-  if (!seqOk || !isHexStr(e.inner) || !isBool(e.breakKind) || !isTime(e.sentAt) || !isTime(e.lastDepositAt) || !isBool(e.mailboxAck) || !isBool(e.phoneAcked)) return false;
-  if ('refusals' in e && e.refusals !== undefined && !(Number.isSafeInteger(e.refusals) && (e.refusals as number) >= 0)) return false;
+  if (!isObj(e) || !exactKeys(e, ['seq', 'marker', 'ref', 'dueNow', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'holdUntil', 'refusals', 'waited'],
+    ['seq', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck'])) return false;
+  // The one marker entry carries no payload (it is rebuilt from the row at every seal); an update's number is a decimal and its payload is not empty.
+  if ('marker' in e) {
+    if (e.marker !== true || e.seq !== 'marker' || e.inner !== '' || 'waited' in e) return false;
+  } else if (!isDec(e.seq) || !isHexStr(e.inner) || e.inner.length === 0) return false;
+  if ('waited' in e && e.waited !== true) return false;
+  if (!isBool(e.breakKind) || !isTime(e.sentAt) || !isTime(e.lastDepositAt) || !isBool(e.mailboxAck)) return false;
+  if ('ref' in e && !(typeof e.ref === 'string' && e.ref.length > 0 && e.ref.length <= MAX_REF_CHARS)) return false;
+  if ('dueNow' in e && e.dueNow !== undefined && !isBool(e.dueNow)) return false;
+  if ('refusals' in e && e.refusals !== undefined && !isCount(e.refusals)) return false;
   return !('holdUntil' in e) || e.holdUntil === undefined || isTime(e.holdUntil);
 }
 
 function parseHeld(h: unknown): boolean {
-  return isObj(h) && exactKeys(h, ['seq', 'g', 'feature', 'body'], ['seq', 'g', 'feature', 'body'])
-    && isDec(h.seq) && Number.isInteger(h.g) && typeof h.feature === 'string' && isHexStr(h.body);
+  return isObj(h) && exactKeys(h, ['seq', 'g', 'feature', 'body', 'slot', 'cut'], ['seq', 'g', 'feature', 'body', 'slot'])
+    && isDec(h.seq) && Number.isInteger(h.g) && typeof h.feature === 'string' && isHexStr(h.body)
+    && isHexStr(h.slot) && h.slot.length === 2 * SLOT_BYTES && (!('cut' in h) || isBool(h.cut));
+}
+
+function parseInbox(h: unknown): boolean {
+  if (!isObj(h) || !('era' in h) || !isCount(h.era)) return false;
+  if ('hooked' in h && h.hooked !== true) return false;
+  const held: Record<string, unknown> = { ...h };
+  delete held.era;
+  delete held.hooked;
+  return parseHeld(held);
 }
 
 function parseState(x: unknown): PeerState | null {
-  if (!isObj(x) || !exactKeys(x, ['nextSeq', 'recvEpoch', 'seenEpochs', 'out', 'recvHighest', 'held', 'ackOwedAt', 'ended', 'answerOwed', 'answersAt', 'relinkOwed', 'proved'],
-    ['nextSeq', 'recvEpoch', 'seenEpochs', 'out', 'recvHighest', 'held', 'ackOwedAt', 'ended'])) return null;
+  if (!isObj(x) || !exactKeys(x, ['nextSeq', 'myEpoch', 'rowSecret', 'opened', 'recvEpoch', 'takes', 'takesAt', 'proofOwed', 'answered', 'answeredOnce', 'inbox', 'ackedOwed', 'batches', 'era', 'ackSeq', 'peerAckSeq', 'peerHas',
+    'ackAnswer', 'out', 'recvHighest', 'held', 'ackOwedAt', 'ended', 'restoredOwed', 'posOwed', 'relinkOwed', 'proved', 'gOwed', 'relinkEndOwed', 'resetOwed'],
+    ['nextSeq', 'recvEpoch', 'out', 'recvHighest', 'held', 'ackOwedAt', 'ended'])) return null;
   if (!isDec(x.nextSeq) || !isDec(x.recvHighest) || !isBool(x.ended)) return null;
-  if (x.recvEpoch !== null && !(isHexStr(x.recvEpoch) && x.recvEpoch.length === 2 * EPOCH_BYTES)) return null;
-  if (!Array.isArray(x.seenEpochs) || !x.seenEpochs.every((s) => isHexStr(s) && s.length === 2 * EPOCH_BYTES)) return null;
-  if (!Array.isArray(x.out) || !x.out.every(parseOut) || !Array.isArray(x.held) || !x.held.every(parseHeld)) return null;
+  if (x.recvEpoch !== null && !isEpoch(x.recvEpoch)) return null;
+  if (!Array.isArray(x.out) || !x.out.every(parseOut) || x.out.filter((e) => 'marker' in (e as object)).length > 1) return null;
+  if (!Array.isArray(x.held) || x.held.length > MAX_HELD_PER_PEER || !x.held.every(parseHeld)) return null;
   if (x.ackOwedAt !== null && !isTime(x.ackOwedAt)) return null;
-  if ('answersAt' in x && !(Array.isArray(x.answersAt) && x.answersAt.every(isTime))) return null;
-  for (const k of ['answerOwed', 'relinkOwed', 'proved'] as const) if (k in x && !isBool(x[k])) return null;
+  for (const k of ['myEpoch', 'rowSecret', 'proofOwed'] as const) if (k in x && !isEpoch(x[k])) return null;
+  if (('myEpoch' in x) !== ('rowSecret' in x)) return null; // drawn together, stored together
+  for (const k of ['takes', 'era'] as const) if (k in x && !isCount(x[k])) return null;
+  if ('restoredOwed' in x && !(isCount(x.restoredOwed) && x.restoredOwed >= 1)) return null;
+  for (const k of ['ackSeq', 'peerAckSeq', 'peerHas'] as const) if (k in x && !isDec(x[k])) return null;
+  if ('ackAnswer' in x && !(isHexStr(x.ackAnswer) && x.ackAnswer.length === 64)) return null;
+  if ('takesAt' in x && !(Array.isArray(x.takesAt) && x.takesAt.length <= MAX_DAY_ENTRIES && x.takesAt.every(isTime))) return null;
+  if ('answered' in x && !(Array.isArray(x.answered) && x.answered.length <= MAX_DAY_ENTRIES
+    && x.answered.every((a) => isObj(a) && exactKeys(a, ['epoch', 'at'], ['epoch', 'at']) && isEpoch(a.epoch) && isTime(a.at)))) return null;
+  if ('answeredOnce' in x && !(Array.isArray(x.answeredOnce) && x.answeredOnce.length <= ANSWERED_EPOCHS_KEPT && x.answeredOnce.every(isEpoch))) return null;
+  if ('inbox' in x && !(Array.isArray(x.inbox) && x.inbox.length >= 1 && x.inbox.length <= MAX_INBOX_PER_ROW && x.inbox.every(parseInbox))) return null;
+  if ('ackedOwed' in x && !(Array.isArray(x.ackedOwed) && x.ackedOwed.length >= 1 && x.ackedOwed.length <= MAX_ACKED_OWED && x.ackedOwed.every((v) => typeof v === 'string' && v.length >= 1 && v.length <= MAX_REF_LEN))) return null;
+  if ('batches' in x && !(Array.isArray(x.batches) && x.batches.length >= 1 && x.batches.length <= MAX_BATCHES_PER_ROW && x.batches.every((v) => typeof v === 'string' && v.length >= 1 && v.length <= MAX_REF_LEN))) return null;
+  for (const k of ['opened', 'posOwed', 'relinkOwed', 'proved'] as const) if (k in x && !isBool(x[k])) return null;
+  if ('relinkEndOwed' in x && x.relinkEndOwed !== true) return null; // an owed mark is set or absent
+  if ('resetOwed' in x && !(isCount(x.resetOwed) && x.resetOwed >= 1)) return null; // the mark of the reset that is owed
+  if ('gOwed' in x && !isCount(x.gOwed)) return null;
+  // A take is whole: an epoch is held exactly when the row has counted a take, and then it has its order era and its own epoch.
+  const taken = x.recvEpoch !== null;
+  if (taken !== (((x.takes as number | undefined) ?? 0) >= 1)) return null;
+  if (taken && !('era' in x && 'myEpoch' in x)) return null;
+  if (x.opened === true && !('myEpoch' in x)) return null;
+  // A marker announces this row's epoch, and a restore report is owed only by a take.
+  if (x.out.some((e) => 'marker' in (e as object)) && !('myEpoch' in x)) return null;
+  if ('restoredOwed' in x && !taken) return null;
+  // A taken marker's counter and a relink flag's end are owed only by a take.
+  if (('gOwed' in x || 'relinkEndOwed' in x) && !taken) return null;
   return x as unknown as PeerState;
 }
 
@@ -198,9 +253,9 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     return t;
   }
   const rowKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${(await L()).row}${await tagOf(peer)}:${keyId}`; };
-  const epochKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${(await L()).epoch}${await tagOf(peer)}:${keyId}`; };
   const resetsKey = async (row: string) => { const { peer, keyId } = splitRow(row); return `${(await L()).resets}${await tagOf(peer)}:${keyId}`; };
   const relinkKey = async (peer: string) => `${(await L()).relink}${await tagOf(peer)}`;
+  const eraKey = async (peer: string) => `${(await L()).era}${await tagOf(peer)}`;
   const countKey = async (keyId: string) => {
     if (typeof keyId !== 'string' || !KEY_ID.test(keyId)) throw new Error('carrier store: a malformed count id');
     return `${(await L()).count}${keyId}`;
@@ -263,21 +318,20 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
   }
 
   const plain = (msg: string) => () => new Error(`carrier store: ${msg} cannot be read`);
+  const floorUnreadable = () => new CarrierEraFloorUnreadableError();
 
   // value shapes
   const parseRowValue = (expectId: string) => (v: unknown): PeerState | null =>
-    isObj(v) && exactKeys(v, ['v', 'id', 'state'], ['v', 'id', 'state']) && v.v === 1 && v.id === expectId ? parseState(v.state) : null;
+    isObj(v) && exactKeys(v, ['v', 'id', 'state'], ['v', 'id', 'state']) && v.v === ROW_VALUE_VERSION && v.id === expectId ? parseState(v.state) : null;
   const parseRowAny = (v: unknown): { id: string; state: PeerState } | null => {
-    if (!isObj(v) || !exactKeys(v, ['v', 'id', 'state'], ['v', 'id', 'state']) || v.v !== 1 || typeof v.id !== 'string') return null;
+    if (!isObj(v) || !exactKeys(v, ['v', 'id', 'state'], ['v', 'id', 'state']) || v.v !== ROW_VALUE_VERSION || typeof v.id !== 'string') return null;
     const state = parseState(v.state);
     return state ? { id: v.id, state } : null;
   };
   const parseRelink = (expectPeer: string) => (v: unknown): string | null =>
     isObj(v) && exactKeys(v, ['v', 'peer', 'passId'], ['v', 'peer', 'passId']) && v.v === 1 && v.peer === expectPeer && typeof v.passId === 'string' && v.passId.length > 0 ? v.passId : null;
-  const parseEpoch = (expectId: string) => (v: unknown): Uint8Array | null => {
-    if (!isObj(v) || !exactKeys(v, ['v', 'id', 'epoch'], ['v', 'id', 'epoch']) || v.v !== 1 || v.id !== expectId || !isHexStr(v.epoch) || v.epoch.length !== 2 * EPOCH_BYTES) return null;
-    return Uint8Array.from(v.epoch.match(/../g)!.map((b) => parseInt(b, 16)));
-  };
+  const parseEra = (expectPeer: string) => (v: unknown): number | null =>
+    isObj(v) && exactKeys(v, ['v', 'peer', 'era'], ['v', 'peer', 'era']) && v.v === 1 && v.peer === expectPeer && Number.isSafeInteger(v.era) && (v.era as number) > 0 ? (v.era as number) : null;
   const parseCount = (expectId: string) => (v: unknown): bigint | null =>
     isObj(v) && exactKeys(v, ['v', 'keyId', 'n'], ['v', 'keyId', 'n']) && v.v === 1 && v.keyId === expectId && isDec(v.n) ? BigInt(v.n) : null;
   const parseTimeValue = (field: string) => (v: unknown): number | null =>
@@ -289,6 +343,11 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     v.sent.every((e) => isObj(e) && exactKeys(e, ['at', 'bytes'], ['at', 'bytes']) && isTime(e.at) && Number.isSafeInteger(e.bytes) && (e.bytes as number) >= 0)
       ? (v.sent as SentEntry[])
       : null;
+  const isParting = (e: unknown): e is PartingCell =>
+    isObj(e) && exactKeys(e, ['peer', 'sealed', 'at', 'tries', 'nextAt'], ['peer', 'sealed', 'at', 'tries', 'nextAt']) && typeof e.peer === 'string' && CANONICAL.test(e.peer) &&
+    typeof e.sealed === 'string' && e.sealed.length >= 2 && e.sealed.length <= 2 * MAX_PARTING_CELL_BYTES && HEX.test(e.sealed) && isTime(e.at) && isCount(e.tries) && isTime(e.nextAt);
+  const parseParting = (v: unknown): PartingCell[] | null =>
+    isObj(v) && exactKeys(v, ['v', 'cells'], ['v', 'cells']) && v.v === 1 && Array.isArray(v.cells) && v.cells.length <= MAX_PARTING && v.cells.every(isParting) ? (v.cells as PartingCell[]) : null;
   const parseCanary = (v: unknown): true | null => (isObj(v) && exactKeys(v, ['v', 'canary'], ['v', 'canary']) && v.v === 1 && v.canary === CANARY ? true : null);
   type DueMap = Record<string, { id: string; at: number }>;
   const parseShard = (expect: number) => (v: unknown): DueMap | null => {
@@ -298,7 +357,6 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     }
     return v.due as DueMap;
   };
-  const toHex = (u: Uint8Array) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');
 
   /**
    * Writes the canary only into a store with no carrier rows (the first row writes it first). Returns whether a canary now opens. A store that has rows
@@ -323,7 +381,7 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
       if (dueAt !== undefined && !(typeof dueAt === 'number' && !Number.isNaN(dueAt))) throw new Error('carrier store: a malformed due time');
       const key = await rowKey(row); // a malformed id is refused before anything is written
       await ensureCanary(); // before the first row exists, so a later absent canary can be told from a fresh store
-      if (dueAt === undefined) return write(key, parseRowValue(row), () => new CarrierRowUnreadableError(row), { v: 1, id: row, state });
+      if (dueAt === undefined) return write(key, parseRowValue(row), () => new CarrierRowUnreadableError(row), { v: ROW_VALUE_VERSION, id: row, state });
       // The row and its entry in ONE swapAll on the exact bytes of both: an entry is never later than the row it describes.
       const { ek, shard, sk } = await entryOf(row);
       for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
@@ -332,12 +390,12 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
         const next = { ...sh.map };
         if (Number.isFinite(dueAt)) next[ek] = { id: row, at: dueAt };
         else delete next[ek];
-        const rowBlob = await sealer.seal(aadOf(key), { v: 1, id: row, state });
+        const rowBlob = await sealer.seal(aadOf(key), { v: ROW_VALUE_VERSION, id: row, state });
         if (await kv.swapAll([{ key, expected: raw, next: rowBlob }, { key: sk, expected: sh.raw, next: await sealShard(shard, sk, next) }])) return;
       }
       throw new Error('carrier store: the row kept changing');
     },
-    async putRows(rows) {
+    async putRows(rows, oneStep = false) {
       for (const r of rows) {
         if (!parseState(JSON.parse(JSON.stringify(r.state)))) throw new Error('carrier store: refusing to store a malformed row');
         if (typeof r.dueAt !== 'number' || Number.isNaN(r.dueAt)) throw new Error('carrier store: a malformed due time');
@@ -353,13 +411,36 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
         g.items.push({ row: r.row, key, ek, state: r.state, dueAt: r.dueAt });
         groups.set(shard, g);
       }
+      if (oneStep) {
+        // Every row and every shard entry map of the whole list in ONE swapAll: all of it is stored, or none.
+        let done = false;
+        for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS && !done; attempt++) {
+          const ops: { key: string; expected: string | undefined; next: string | undefined }[] = [];
+          for (const [shard, g] of groups) {
+            for (const it of g.items) {
+              const { raw } = await readAt(it.key, parseRowValue(it.row), () => new CarrierRowUnreadableError(it.row));
+              ops.push({ key: it.key, expected: raw, next: await sealer.seal(aadOf(it.key), { v: ROW_VALUE_VERSION, id: it.row, state: it.state }) });
+            }
+            const sh = await readShard(shard, g.sk);
+            const next = { ...sh.map };
+            for (const it of g.items) {
+              if (Number.isFinite(it.dueAt)) next[it.ek] = { id: it.row, at: it.dueAt };
+              else delete next[it.ek];
+            }
+            ops.push({ key: g.sk, expected: sh.raw, next: await sealShard(shard, g.sk, next) });
+          }
+          done = await kv.swapAll(ops);
+        }
+        if (!done) throw new Error('carrier store: the rows kept changing');
+        return;
+      }
       for (const [shard, g] of groups) {
         let done = false;
         for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS && !done; attempt++) {
           const ops: { key: string; expected: string | undefined; next: string | undefined }[] = [];
           for (const it of g.items) {
             const { raw } = await readAt(it.key, parseRowValue(it.row), () => new CarrierRowUnreadableError(it.row));
-            ops.push({ key: it.key, expected: raw, next: await sealer.seal(aadOf(it.key), { v: 1, id: it.row, state: it.state }) });
+            ops.push({ key: it.key, expected: raw, next: await sealer.seal(aadOf(it.key), { v: ROW_VALUE_VERSION, id: it.row, state: it.state }) });
           }
           const sh = await readShard(shard, g.sk);
           const next = { ...sh.map };
@@ -406,6 +487,13 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
       if (!Array.isArray(sent) || !sent.every((e) => isTime(e.at) && Number.isSafeInteger(e.bytes) && e.bytes >= 0)) throw new Error('carrier store: a malformed send record');
       await write((await L()).sent, parseSent, plain('the send record'), { v: 1, sent: sent.slice(-SENT_KEPT).map((e) => ({ at: e.at, bytes: e.bytes })) });
     },
+    async getParting() {
+      return (await readAt((await L()).parting, parseParting, plain('the parting cells'))).value ?? [];
+    },
+    async putParting(cells) {
+      if (!Array.isArray(cells) || !cells.every(isParting)) throw new Error('carrier store: malformed parting cells');
+      await write((await L()).parting, parseParting, plain('the parting cells'), { v: 1, cells: cells.slice(-MAX_PARTING).map((c) => ({ peer: c.peer, sealed: c.sealed, at: c.at, tries: c.tries, nextAt: c.nextAt })) });
+    },
     async getLastPhoneAckAt() {
       return (await readAt((await L()).owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'))).value ?? null;
     },
@@ -420,19 +508,17 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
       if (passId !== null && (typeof passId !== 'string' || passId.length === 0)) throw new Error('carrier store: a malformed pass id');
       await write(await relinkKey(peer), parseRelink(peer), plain('a relink row'), passId === null ? undefined : { v: 1, peer, passId });
     },
+    async getEraFloor(peer) {
+      return (await readAt(await eraKey(peer), parseEra(peer), floorUnreadable)).value ?? 0;
+    },
+    async setEraFloor(peer, era) {
+      if (!Number.isSafeInteger(era) || era <= 0) throw new Error('carrier store: a malformed era');
+      // Only ever raised, decided again on each swap attempt (another tab may have raised it meanwhile).
+      await write(await eraKey(peer), parseEra(peer), floorUnreadable, (now: number | undefined) => ({ v: 1, peer, era: Math.max(now ?? 0, era) }));
+    },
   };
 
   const device: SealedCarrierDeviceStore = {
-    async getEpoch(row) {
-      return (await readAt(await epochKey(row), parseEpoch(row), plain('an epoch'))).value;
-    },
-    async setEpoch(row, epoch) {
-      if (!(epoch instanceof Uint8Array) || epoch.length !== EPOCH_BYTES) throw new Error('carrier store: a malformed epoch');
-      await write(await epochKey(row), parseEpoch(row), plain('an epoch'), { v: 1, id: row, epoch: toHex(epoch) });
-    },
-    async deleteEpoch(row) {
-      await write(await epochKey(row), parseEpoch(row), plain('an epoch'), undefined);
-    },
     async get(keyId) {
       // Unreadable = exhausted, never 0: the carrier re-keys an update key, and no seal is ever undercounted.
       const key = await countKey(keyId);
@@ -457,12 +543,12 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
 
   async function resetRow(row: string): Promise<'reset' | 'absent' | 'raced' | 'locked'> {
     if (!unlocked()) return 'locked';
-    const rk = await rowKey(row), ek = await epochKey(row);
-    const [rowRaw, epochRaw] = [await kv.get(rk), await kv.get(ek)];
-    if (rowRaw === undefined && epochRaw === undefined) return 'absent';
+    const rk = await rowKey(row);
+    const rowRaw = await kv.get(rk);
+    if (rowRaw === undefined) return 'absent';
     if (!unlocked()) return 'locked'; // decided on a locked read: every row would look unreadable
-    // The exact bytes read, so a row written since is never erased; row and epoch go together or not at all.
-    return (await kv.swapAll([{ key: rk, expected: rowRaw, next: undefined }, { key: ek, expected: epochRaw, next: undefined }])) ? 'reset' : 'raced';
+    // The exact bytes read, so a row written since is never erased. Its epoch and secret go with it.
+    return (await kv.swapAll([{ key: rk, expected: rowRaw, next: undefined }])) ? 'reset' : 'raced';
   }
   async function canaryOpens(): Promise<boolean> {
     const P = await L();
@@ -487,6 +573,14 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
       await write(await resetsKey(row), parseResets(row), plain('a reset log'), (at: number[] | undefined) => ({ v: 1, id: row, at: (at ?? []).map((x) => Math.min(x, now)) }));
     },
     restoredAt: () => device.getRestoredAt(),
+    async resetEraFloor(peer) {
+      if (!unlocked()) return;
+      const key = await eraKey(peer);
+      const raw = await kv.get(key);
+      if (raw === undefined || !unlocked()) return; // a locked read would make every floor look unreadable
+      if ((await openRaw(key, raw, parseEra(peer))) !== null) return; // a floor that opens is only ever raised
+      await kv.swapAll([{ key, expected: raw, next: undefined }]);
+    },
   };
 
   const dueIndex: CarrierDueIndex = {
