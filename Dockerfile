@@ -21,6 +21,11 @@ ENV NEXT_PUBLIC_SVRNTY_BASE_URL=${NEXT_PUBLIC_SVRNTY_BASE_URL}
 # anything but 'true' → isBiometricSeamLive() is false, so prod stays honest even post-merge.
 ARG NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE=
 ENV NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE=${NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE}
+# Trust pilot opt-in: empty = OFF in every build. It turns the pilot on only in a dev build (a domain that starts with "dev.")
+# and only for the exact value "true" (claim-gates.ts). Like every NEXT_PUBLIC_* it is inlined into the browser bundle here,
+# so it must come in as a build argument: set on a running container, the server would see it and the bundle would not.
+ARG NEXT_PUBLIC_TRUST_PILOT=
+ENV NEXT_PUBLIC_TRUST_PILOT=${NEXT_PUBLIC_TRUST_PILOT}
 # Build provenance (git commit / branch / build time). Unlike the NEXT_PUBLIC_* vars
 # above, these are NOT inlined into the bundle — /api/version reads them from
 # process.env at runtime (that route is force-dynamic). NuAvalon/svrnty is a PUBLIC
