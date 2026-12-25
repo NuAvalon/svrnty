@@ -247,6 +247,45 @@ test('L12/Section-2 alpha-beta truth table: all five rows use real class slots a
   assert.strictEqual(lineHolds(alpha.presenterSlot, P, randomBytes(24), Q), false); // 5 one half alone/unknown end draws nothing
 });
 
+test('dark pin: the publisher derives the line class from bond material and ignores caller-passed class flags', async () => {
+  const kAB = key32('bond-derived-class');
+  const contacts = [rel(B), rel(V)];
+  const cleanCarrier = new FakeCarrier();
+  const clean = makePublisher({ myFp: A, carrier: cleanCarrier, bonds: new FakeBonds([bondWith(B, kAB)]), getContacts: () => contacts });
+  await clean.publisher.publish();
+  const cleanAdds = payloadsFor(cleanCarrier.batches.at(-1) ?? [], V)[0].adds ?? [];
+
+  const [fpLo, fpHi] = A < B ? [A, B] : [B, A];
+  const kLine = deriveBondLineKey(kAB, fpLo, fpHi, 1, 0);
+  const roles = bondRoles(kLine, fpLo, fpHi);
+  const expectedRoles = rolesForClass(A === roles.presenter, 'know-trust', 'T');
+  const expected = expectedRoles.map((role) => bytesToHex(classSlotFor({ kAB, myFp: A, peerFp: B, g: 1, e: 0, role }))).sort();
+  assert.deepStrictEqual(itemKeys(cleanAdds), expected, 'control: the emitted halves are exactly the bond-derived class');
+
+  const poisons = [
+    { isPresenter: A !== roles.presenter },
+    { isPresenter: A === roles.presenter },
+    { role: 'alpha' },
+    { targetClass: 'K' },
+  ];
+  for (const poison of poisons) {
+    const carrier = new FakeCarrier();
+    const publisher = createLinePublisher({
+      myFp: A,
+      carrier,
+      bonds: new FakeBonds([bondWith(B, kAB)]),
+      getContacts: () => contacts,
+      settings: createVisibilitySettings(),
+      verifyLitStamp: (stamp) => verifyStamp(stamp),
+      nowMs: () => NOW,
+      isLinked: async () => true,
+      ...poison,
+    } as LinePublisherArgs);
+    await publisher.publish();
+    assert.deepStrictEqual(itemKeys(payloadsFor(carrier.batches.at(-1) ?? [], V)[0].adds), expected, `caller-passed ${Object.keys(poison)[0]} must not move the class`);
+  }
+});
+
 test('slot-v2 validates inputs, sorts the pair, and rolesForClass matches the exact visibility table', () => {
   const k = key32('validation');
   assert.deepStrictEqual(deriveBondLineKey(k, A, B, 1, 2), deriveBondLineKey(k, B, A, 1, 2));
