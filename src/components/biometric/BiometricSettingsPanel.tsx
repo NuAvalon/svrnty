@@ -8,7 +8,7 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { DeviceUnlockComingSoon } from './DeviceUnlockComingSoon';
-import { settingsDeviceUnlockLook } from './device-unlock-presentation';
+import { DEVICE_UNLOCK_SCREEN_LOCK_WARNING, settingsDeviceUnlockLook } from './device-unlock-presentation';
 import {
   biometricStatusLine,
   disableBiometric,
@@ -266,9 +266,23 @@ export function BiometricSettingsPanel({
                 }}
                 style={inputStyle}
               />
+              <p
+                id="biometric-screen-lock-warning"
+                data-testid="biometric-screen-lock-warning"
+                style={{
+                  margin: '4px 0 8px',
+                  fontFamily: E.fontSans,
+                  fontSize: 13,
+                  lineHeight: 1.45,
+                  color: E.text,
+                }}
+              >
+                {DEVICE_UNLOCK_SCREEN_LOCK_WARNING}
+              </p>
               <button
                 type="button"
                 data-testid="biometric-enroll-confirm"
+                aria-describedby="biometric-screen-lock-warning"
                 disabled={busy || !passphrase}
                 onClick={handleEnable}
                 style={{

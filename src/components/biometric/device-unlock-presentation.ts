@@ -9,6 +9,10 @@
 /** Visible, non-interactive label while the PRF seam is a stub. */
 export const DEVICE_UNLOCK_COMING_SOON = 'Device unlock — coming soon';
 
+/** Shown in the enable form, before the confirm button: the device's screen lock becomes a way into svrnty. */
+export const DEVICE_UNLOCK_SCREEN_LOCK_WARNING =
+  'After this, anyone who can unlock this device (including with its screen-lock PIN) can open svrnty on it.';
+
 export type LockScreenDeviceUnlockLook = 'hidden' | 'coming-soon' | 'action';
 
 export type SettingsDeviceUnlockLook = 'none' | 'coming-soon' | 'enable' | 'disable';

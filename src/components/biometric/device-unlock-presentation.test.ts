@@ -3,9 +3,11 @@
  */
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { isBiometricSeamLive } from './biometric-seam';
 import {
   DEVICE_UNLOCK_COMING_SOON,
+  DEVICE_UNLOCK_SCREEN_LOCK_WARNING,
   lockScreenDeviceUnlockLook,
   settingsDeviceUnlockLook,
 } from './device-unlock-presentation';
@@ -14,6 +16,26 @@ describe('device-unlock coming-soon copy', () => {
   it('does not claim the feature is live or on', () => {
     assert.equal(DEVICE_UNLOCK_COMING_SOON, 'Device unlock — coming soon');
     assert.doesNotMatch(DEVICE_UNLOCK_COMING_SOON, /\bon\b|unlock with device|enable/i);
+  });
+});
+
+describe('screen-lock warning in the enable form', () => {
+  it('says word for word that the screen lock opens svrnty', () => {
+    assert.equal(
+      DEVICE_UNLOCK_SCREEN_LOCK_WARNING,
+      'After this, anyone who can unlock this device (including with its screen-lock PIN) can open svrnty on it.'
+    );
+  });
+
+  it('is drawn once, always, between the passphrase field and the confirm button', () => {
+    const src = readFileSync(new URL('./BiometricSettingsPanel.tsx', import.meta.url), 'utf8');
+    const drawn = src.split('{DEVICE_UNLOCK_SCREEN_LOCK_WARNING}');
+    assert.equal(drawn.length, 2);
+    const field = src.indexOf('data-testid="biometric-enroll-passphrase"');
+    const confirm = src.indexOf('data-testid="biometric-enroll-confirm"');
+    assert.ok(field > 0 && field < drawn[0].length && drawn[0].length < confirm);
+    // nothing conditional between the field and the button: the line can't be hidden behind a state
+    assert.doesNotMatch(src.slice(src.indexOf('/>', field), src.lastIndexOf('<button', confirm)), /&&|\?/);
   });
 });
 
