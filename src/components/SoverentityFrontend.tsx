@@ -14,6 +14,7 @@ import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartwa
 import type { SovereignBackup } from '@/lib/identity/client-store';
 import { offersPqMigration } from '@/lib/identity/pq-migrate-gate';
 import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+import { RestoreThrow } from '@/lib/crypto/coded-error';
 import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
@@ -929,6 +930,8 @@ export function SoverentityFrontend({
           // Raw identity object — wrap and import
           const fp = data.fingerprint;
           const wrappedIdentity = data.identity ? { identity: data } : { identity: { fingerprint: fp, ...data } };
+          // Saving an identity record needs this device's session: on a locked device nothing is written, and the person is told to unlock first.
+          if (!isSessionUnlocked()) throw new RestoreThrow('import-needs-unlock', 'keyless identity import while locked');
           await assertRestoreKeepsOwnerDomain(fp, '', 'keeps-open-session');
           await renewInstall(fp);
           await storeIdentity(fp, wrappedIdentity);

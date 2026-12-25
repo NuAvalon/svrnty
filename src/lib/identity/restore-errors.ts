@@ -71,6 +71,7 @@ export type RestoreFailureCode =
   | 'v3-no-recovery'
   | 'no-recovery-vault'
   | 'db-upgrade-blocked'
+  | 'import-needs-unlock'
   | 'unknown';
 
 export interface RestoreFailure { code: RestoreFailureCode; message: string }
@@ -83,6 +84,7 @@ export const RESTORE_MESSAGES = Object.freeze({
   wrongPasswordVaultV4: "That passphrase didn't open this vault. Try again, or use your recovery code below.",
   wrongPassword: "That password didn't open this file. Use the password you set when you exported it.",
   needsDevicePassphrase: 'This backup opened, but this device has no password yet, so nothing was saved.',
+  importNeedsUnlock: 'Unlock svrnty first, then import this file again. Nothing was imported.',
   deviceUsesFilePassword: 'This device now unlocks with the same password as your backup file.',
   chooseDevicePasswordTitle: 'Choose a password for this device',
   chooseDevicePasswordWeakFile: "Your backup opened. Its password is shorter than 12 characters, so this device won't use it to unlock. Choose a new password of at least 12 characters. Your backup file keeps its old password.",
@@ -156,6 +158,7 @@ export function classifyRestoreFailure(err: unknown, ctx: { v4Vault?: boolean } 
   if (thrown === 'vault-truncated') return { code: 'file-truncated', message: RESTORE_MESSAGES.fileTruncated };
   if (thrown === 'vault-recovery-unreadable') return { code: 'backup-unreadable', message: RESTORE_MESSAGES.backupPartUnreadable };
   if (thrown === 'vault-not-a-vault') return { code: 'unrecognized-format', message: RESTORE_MESSAGES.unrecognizedFormat };
+  if (thrown === 'import-needs-unlock') return { code: thrown, message: RESTORE_MESSAGES.importNeedsUnlock };
   if (thrown === 'identity-older-format') return { code: 'older-identity-format', message: RESTORE_MESSAGES.olderIdentityFormat };
   if (thrown === 'vault-legacy-v2') return { code: 'legacy-v2', message: RESTORE_MESSAGES.legacyV2 };
   if (thrown === 'vault-v3-no-recovery') return { code: 'v3-no-recovery', message: RESTORE_MESSAGES.v3NoRecovery };

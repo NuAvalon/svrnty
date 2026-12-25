@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { RestoreThrow } from '../crypto/coded-error';
 import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartway, RestoreStoppedNothingSaved, RestoreMayHaveSaved, RESTORE_MESSAGES, contactsReportLines } from './restore-errors';
 import { EnvelopeRefused } from '../crypto/password-envelope';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -181,4 +182,16 @@ test('Q2 seed restore refusals give distinct next steps without echoing the erro
     assert.notEqual(failure.message, RESTORE_MESSAGES.unknown);
     assert.deepEqual(failure, { code, message });
   }
+});
+
+test('a keyless identity import on a locked device: its own sentence, and the screen refuses before any write', () => {
+  const f = classifyRestoreFailure(new RestoreThrow('import-needs-unlock', 'ZZ-OWN-TEXT-ZZ'));
+  assert.equal(f.code, 'import-needs-unlock');
+  assert.equal(f.message, RESTORE_MESSAGES.importNeedsUnlock);
+  assert.ok(!f.message.includes('ZZ-OWN-TEXT-ZZ'));
+  const src = readFileSync(new URL('../../components/SoverentityFrontend.tsx', import.meta.url), 'utf8');
+  const branch = src.slice(src.indexOf("// Raw identity object"), src.indexOf('throw new RestoreFormatUnrecognized();', src.indexOf("// Raw identity object")));
+  const guard = branch.indexOf("if (!isSessionUnlocked()) throw new RestoreThrow('import-needs-unlock'");
+  assert.ok(guard > 0, 'the keyless branch checks the session');
+  for (const write of ['renewInstall(', 'storeIdentity(', 'markDeliveryRestored(', 'setActiveFingerprint(']) assert.ok(guard < branch.indexOf(write), `${write} comes after the check`);
 });

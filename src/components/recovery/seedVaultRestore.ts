@@ -161,6 +161,7 @@ async function restoreSeed(
     }
     // Seed only: generation 0 is current ONLY until part B advances it.
     // Part B must supply current generation discovery or this mailbox will be dead.
+    // The same holds for the counter: the vault made at sign-up records counter 0, so the first change that moves the counter needs the same finder.
     const generation = bundle.mailbox_generation ?? 0;
     const counter = bundle.mailbox_counter ?? 0;
     if (![generation, counter].every(n => Number.isInteger(n) && n >= 0 && n <= MAX_MAILBOX_INDEX)) {
