@@ -410,7 +410,7 @@ export async function enrollBiometric(args: {
     return {
       ok: false,
       reason: 'unsupported',
-      message: 'Device unlock is not supported here — your passphrase remains your unlock.',
+      message: "This browser can't use device unlock. Your passphrase remains your unlock.",
     };
   }
 
