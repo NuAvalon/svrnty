@@ -6286,8 +6286,10 @@ export async function importAll(backup: SovereignBackup): Promise<PlaintextImpor
   const shardsUsable = !backup.shards || (!backup.identity.seed_derived && backup.vault?.shamir?.threshold !== 0 && backupShardsProblem(backup.shards, fingerprint) === null);
   await assertRestoreKeepsOwnerDomain(fingerprint, '', 'keeps-open-session');
 
-  await renewInstall(fingerprint);
   await storeIdentity(fingerprint, backup.identity);
+  // After the identity: a restore whose first owner write fails then leaves nothing of the owner's here, the install marker included,
+  // so its verdict stays 'none' and the person is never told part of it was saved (restore-with-password e2e (k)).
+  await renewInstall(fingerprint);
   // A restore: the choice is UNKNOWN on this device unless the file tightens it (a plaintext file may only say 'off').
   await writeDeliveryDefaultIfAbsent(fingerprint, restrictOnly(backup.delivery_receipts_default) === 'off' ? { v: 1, value: 'off' } : { v: 1, value: 'unknown' });
 
@@ -6440,8 +6442,11 @@ export async function importVaultContentsReport(
     );
   }
 
-  await renewInstall(fp);
+  // The session check that renewInstall made first stays first (the same error), so a locked phone still writes nothing; the install marker
+  // itself is renewed after the identity, so a restore whose first owner write fails leaves nothing of the owner's here.
+  if (!_sessionKey) throw new Error('Session locked');
   await storeIdentity(fp, contents.identity);
+  await renewInstall(fp);
   // A restore: keep what the passphrase-authenticated vault carries (any of the three), else the choice is unknown here. Never overwrites a
   // record this device already holds.
   const carried = (contents.trustGraph as unknown as { delivery_receipts_default?: unknown } | null)?.delivery_receipts_default;
