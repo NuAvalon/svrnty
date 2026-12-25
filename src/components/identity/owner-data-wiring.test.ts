@@ -41,11 +41,11 @@ test('W1 the revise dialog checks the sealed rows are open before it saves or se
   const send = body(d, 'const handleSend = async () => {');
   assert.match(send, /setStatus\(null\);[^\n]*\s*const history = ownerFingerprint \? historyForSend\(readOwnerRow\(METHOD_HISTORY_ROW, ownerFingerprint\)\.state\) : 'record';\s*if \(history === 'wait'\) \{\s*setLocalNote\(OWNER_DATA_COPY\.sendNotOpen\);\s*return;\s*\}\s*const blocked = ownerDataBlock\(true\);/, 'a history that is not open yet refuses the send in its own words, before anything else');
   assert.match(send, /const skipRecord = history === 'skip';\s*setNoRecord\(skipRecord\);/, 'a send without its record knows it');
-  assert.match(send, /const kept = skipRecord \? Promise\.resolve\(true\) : recordHistory\(recipients, cleaned\);/, 'the entry is skipped, never started fresh');
+  assert.match(send, /const kept = skipRecord \? Promise\.resolve\(true\) : recordHistory\(toldBy\(result\), cleaned\);/, 'the entry is skipped, never started fresh');
   assert.match(send, /if \(result\.ok\) \{\s*setStatus\(result\);[^\n]*\s*setBusy\(false\);\s*if \(!\(await kept\) && thisSend === sendCount\.current\) setNoRecord\(true\);/, 'the result shows first; then an entry the disk refused brings the line, for this send only');
   assert.match(send, /const thisSend = \+\+sendCount\.current;/, 'each send has its own number');
-  const record = body(d, 'const recordHistory = (recipients: string[], next: string): Promise<boolean> => {');
-  assert.match(record, /if \(!ownerFingerprint\) return Promise\.resolve\(true\);[\s\S]*if \(!next \|\| next === prev\) return Promise\.resolve\(true\);/, 'nothing to record is never called a lost record');
+  const record = body(d, 'const recordHistory = (told: string[], next: string): Promise<boolean> => {');
+  assert.match(record, /if \(!ownerFingerprint\) return Promise\.resolve\(true\);[\s\S]*if \(!entry\) return Promise\.resolve\(true\);/, 'nothing to record is never called a lost record');
   assert.match(record, /const kept = recordMethodRevision\(ownerFingerprint, \{[\s\S]*return kept;/, 'and an entry answers with what the disk said');
   assert.equal((send.match(/await sendFn\(/g) ?? []).length, 1, 'and the update is sent once');
   assert.match(d, /\{noRecord && status\?\.ok && status\.status === 'sent' \? \(\s*<span data-testid=\"record-not-kept\"[^>]*>\s*\{OWNER_DATA_COPY\.recordNotKept\}/, 'said under the result, and only when something was really sent');

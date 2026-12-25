@@ -29,6 +29,8 @@ import { methodSaveFailureMessage, methodSendFailureMessage } from './method-rev
 import { METHOD_SAVE_FAILED } from './method-revise-copy'; // a sealed draft write that did not commit: the same save sentence, with no error to classify
 import { METHOD_VALUE_TOO_LONG } from './method-revise-copy';
 import { cleanMethodValue, methodValueProblem } from '@/lib/contacts/method-send-delta';
+import { preselectedRecipients } from '@/lib/contacts/revise-preselection';
+import { revisionEntry, toldBy } from '@/lib/contacts/revise-record';
 import { solarEmber as E } from '../recovery/solar-ember';
 
 export type AudienceContact = {
@@ -36,6 +38,9 @@ export type AudienceContact = {
   name: string;
   /** Prefer contacts with a pubkey (encrypt targets when send is wired). */
   public_key?: string;
+  /** ML-KEM-1024 pubkey: the send skips anyone without it. */
+  pq_kem_public_key?: string;
+  /** Display only (sort and tag): never decides who is selected. */
   trusted?: boolean;
   /** Owner-local group labels (never on the wire). */
   tags?: string[];
@@ -107,19 +112,17 @@ export function ContactMethodReviseDialog({
     setValue(initialValue);
     setStatus(null);
     setLocalNote(null);
-    const preset = new Set<string>();
-    const seed = (preselectedFingerprints ?? []).filter((fp) => typeof fp === 'string' && fp.trim());
-    if (seed.length > 0) {
-      for (const fp of seed) preset.add(fp.trim());
-    } else {
-      // Default: trusted peers with a public key (honest encrypt targets later).
-      for (const c of contacts) {
-        const fp = (c.fingerprint || '').trim();
-        if (fp && c.trusted && c.public_key) preset.add(fp);
-      }
-    }
-    setSelected(preset);
-  }, [open, initialValue, preselectedFingerprints, contacts]);
+    const history = ownerFingerprint ? readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint) : null;
+    setSelected(
+      preselectedRecipients({
+        kind,
+        oldValue: initialValue,
+        contacts,
+        history: history?.state === 'ok' ? history.value : [], // not open: it can't say who was told, so nobody
+        asked: preselectedFingerprints,
+      }),
+    );
+  }, [open, kind, initialValue, ownerFingerprint, preselectedFingerprints, contacts]);
 
   const toggle = (fp: string) => {
     setSelected((prev) => {
@@ -128,14 +131,6 @@ export function ContactMethodReviseDialog({
       else next.add(fp);
       return next;
     });
-  };
-
-  const selectTrusted = () => {
-    const next = new Set<string>();
-    for (const c of contacts) {
-      if (c.trusted) next.add(c.fingerprint);
-    }
-    setSelected(next);
   };
 
   const clearAll = () => setSelected(new Set());
@@ -160,17 +155,11 @@ export function ContactMethodReviseDialog({
   };
 
   // Resolves to false only when there was something to record and the log does not keep it. Nothing to record counts as kept.
-  const recordHistory = (recipients: string[], next: string): Promise<boolean> => {
+  const recordHistory = (told: string[], next: string): Promise<boolean> => {
     if (!ownerFingerprint) return Promise.resolve(true);
-    const prev = (initialValue || '').trim();
-    if (!next || next === prev) return Promise.resolve(true);
-    const kept = recordMethodRevision(ownerFingerprint, {
-      kind: kind as 'email' | 'signal' | 'site',
-      value: next,
-      previousValue: prev || undefined,
-      recipientFingerprints: recipients,
-      note: recipients.length ? 'Sent update to selected contacts' : 'Saved locally',
-    });
+    const entry = revisionEntry({ saved: next, before: initialValue || '', told });
+    if (!entry) return Promise.resolve(true);
+    const kept = recordMethodRevision(ownerFingerprint, { kind: kind as 'email' | 'signal' | 'site', ...entry });
     onHistoryChange?.();
     return kept;
   };
@@ -248,16 +237,20 @@ export function ContactMethodReviseDialog({
       setBusy(false);
       return;
     }
+    let savedNotRecorded = false;
     try {
       // Always persist draft first so the card reflects the revise.
       await onLocalSave(kind, cleaned);
+      savedNotRecorded = !skipRecord;
       const recipients = [...selected];
-      const kept = skipRecord ? Promise.resolve(true) : recordHistory(recipients, cleaned);
       const result = await sendFn({
         kind,
         value: cleaned,
         recipientFingerprints: recipients,
       });
+      // After the send, from its result: the history ticks people for the next change, so it may name only those this one reached.
+      savedNotRecorded = false;
+      const kept = skipRecord ? Promise.resolve(true) : recordHistory(toldBy(result), cleaned);
       if (result.ok) {
         setStatus(result); // the result never waits for the disk
         setBusy(false);
@@ -267,6 +260,7 @@ export function ContactMethodReviseDialog({
       setStatus(result);
       setBusy(false);
     } catch (e) {
+      if (savedNotRecorded) void recordHistory([], cleaned); // the send threw: the value is saved, and nobody was told
       setStatus({ ok: false, reason: 'error', message: methodSendFailureMessage(e) });
       setBusy(false);
     }
@@ -357,13 +351,6 @@ export function ContactMethodReviseDialog({
                 Shared with · notify
               </span>
               <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                <button
-                  type="button"
-                  onClick={selectTrusted}
-                  style={ghostBtn}
-                >
-                  Trusted
-                </button>
                 <button type="button" onClick={clearAll} style={ghostBtn}>
                   Clear
                 </button>

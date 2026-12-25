@@ -26,6 +26,7 @@ export type ContactMethodSendResult =
       deposited: number; // relay accepted (E2E-encrypted deposit landed)
       skipped: number; // recipient had no usable key — never sent to in a downgraded form
       failed: number; // POST failed (retryable — re-send is version-floor idempotent)
+      reached: string[]; // the picked fingerprints behind `deposited`: the only people the history may call told
       message: string;
     }
   | { ok: false; reason: 'empty-value' | 'no-recipients' | 'stub' | string; message: string };

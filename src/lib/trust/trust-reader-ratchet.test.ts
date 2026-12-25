@@ -39,7 +39,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/components/contacts/sort-book.ts', 10],
   ['src/components/export/VaultExportDialog.tsx', 2],
   ['src/components/identity/CardAsSeenByDialog.tsx', 3],
-  ['src/components/identity/ContactMethodReviseDialog.tsx', 6],
+  ['src/components/identity/ContactMethodReviseDialog.tsx', 4],
   ['src/components/trust-actions/trust-actions.ts', 21],
   ['src/components/trust/trust-phase-visual.ts', 1],
   ['src/lib/claim-gates.ts', 1],
