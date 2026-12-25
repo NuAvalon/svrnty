@@ -16,7 +16,7 @@ import {
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
 import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
-import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
+import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
 import {
@@ -105,6 +105,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   const turn = useRef(0);
   // Generation of the decrypted queue load. Locking or unmounting invalidates every outstanding continuation before it can repopulate state.
   const loadTurn = useRef(0);
+  const lockInvalidatedSheet = useRef(false);
 
   // A locked book says nothing about anybody: the switch goes back to unavailable, also when its first read was still under way.
   // Lock hygiene is stronger than hiding the rows: every decrypted arrival, every open sheet and every remembered id leaves this
@@ -113,6 +114,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
     const clearDecrypted = () => {
       turn.current += 1;
       loadTurn.current += 1;
+      lockInvalidatedSheet.current = true;
       setArrivals([]);
       seenRef.current = new Set();
       bootedRef.current = false;
@@ -183,6 +185,12 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
     });
   }, [refresh]);
 
+  // The lock notice clears every decrypted row at once; unlocking is the road back. Without this the panel would keep
+  // showing only the locked line until some unrelated contact change happened to repoll it.
+  useEffect(() => subscribeSessionUnlock((owner) => {
+    if (owner === ownerFp) void refresh();
+  }), [ownerFp, refresh]);
+
   const visible = useMemo(
     () => arrivals.filter((a) => matchGateQuery(a, query)),
     [arrivals, query],
@@ -228,7 +236,8 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       setBusy('writing'); // after the lock, which frees the sheet: a reload isn't instant, and a second tap must not start another admit
       window.location.reload();
     };
-    const end = await settleVisibility(vis, {
+    const shownAtTap = !vis.touched && lockInvalidatedSheet.current ? VISIBILITY_UNKNOWN : vis;
+    const end = await settleVisibility(shownAtTap, {
       visibleAtOnce: true,
       read: () => {
         if (turn.current === mine) setBusy('reading'); // not after a lock: it has freed the sheet, and nothing would free it again
@@ -250,6 +259,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
     if (end.step !== 'done') {
       if (end.step === 'stopped' || turn.current !== mine) return;
       if (end.step === 'show') {
+        lockInvalidatedSheet.current = false;
         setVis(shownFrom(end.start));
         setCheckSwitch(end.line);
         setBusy('no');
@@ -371,6 +381,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           pending={isPendingStart(vis)}
           saveError={visSaveError}
           onToggle={(next) => {
+            lockInvalidatedSheet.current = false;
             setVis((v) => ({ ...v, on: next, touched: true }));
             setVisSaveError(false);
           }}

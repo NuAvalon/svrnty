@@ -5,6 +5,7 @@
  * Distress is silent on this phone. Fleet owns the envelope.
  */
 
+import { useHasShards } from '@/components/recovery/use-has-shards';
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
@@ -32,6 +33,7 @@ export function RecoverySheet({ open, onClose, identity, contacts }: Props) {
   const [giveTo, setGiveTo] = useState<TrustEdge | null>(null);
 
   const fp = identity?.identity?.fingerprint || '';
+  const canGive = useHasShards(open ? fp : undefined);
   const ownerName = identity?.identity?.name || 'you';
   const guardians = useMemo(
     () => contacts.filter((c) => c.trusted && !c.blocked),
@@ -128,7 +130,7 @@ export function RecoverySheet({ open, onClose, identity, contacts }: Props) {
                   ['password', TRUST_RECIPE_COPY.recoveryPassword],
                   ['distress', 'Distress — coming'],
                 ] as const
-              ).map(([id, label]) => (
+              ).filter(([id]) => id !== 'guardians' || canGive).map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
@@ -142,7 +144,7 @@ export function RecoverySheet({ open, onClose, identity, contacts }: Props) {
           </>
         )}
 
-        {panel === 'guardians' && (
+        {panel === 'guardians' && canGive && (
           <>
             <h2 style={{ margin: '8px 0 12px', fontSize: 20, fontWeight: 400, color: E.text }}>
               Select Guardians
@@ -319,7 +321,7 @@ export function RecoverySheet({ open, onClose, identity, contacts }: Props) {
       </div>
 
       <ShardGiveDialog
-        open={!!giveTo}
+        open={canGive && !!giveTo}
         onClose={() => setGiveTo(null)}
         ownerFingerprint={fp}
         ownerName={ownerName}

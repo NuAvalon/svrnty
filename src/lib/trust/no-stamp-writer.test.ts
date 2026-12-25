@@ -96,7 +96,7 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
   assert.match(wrapper('export async function addContact('), /^\{ return addContactChecked\(ownerFingerprint, contact, false\); \}$/);
   assert.match(wrapper('export async function addContactFromProvenRestore('), /^\{ return addContactChecked\(ownerFingerprint, contact, true, backAsKnown, blockTightened\); \}$/);
   const within = store.slice(store.indexOf('export async function addContactWithin('), store.indexOf('\n}\n', store.indexOf('export async function addContactWithin(')));
-  assert.match(within, /await addContactChecked\(ownerFingerprint, contact, false, undefined, undefined, \(r\) => \{ newId = r\.id; return extra\(r\); \}\);/, 'the add with extra rows never keeps a stamp either');
+  assert.match(within, /await addContactChecked\(ownerFingerprint, contact, false, undefined, undefined, \(r, snap\) => \{ newId = r\.id; return extra\(r, snap\); \}\);/, 'the add with extra rows never keeps a stamp either');
   assert.match(wrapper('export async function addContactFromFile('), /^\{ return addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withKnowOrigin\(withStartChoice\(contact\.metadata, 'pending'\), 'file'\) as ContactRecord\['metadata'\] \}, false\); \}$/, 'the file road is the plain add with the pending start and the file road marked, no stamp kept');
   // The hand-add dialog's entry: ONE call, never keeping a stamp (false), the person stamped pending and the road marked 'hand' before the start rule, so no default is read.
   const byHand = wrapper('export async function addContactByHand(');

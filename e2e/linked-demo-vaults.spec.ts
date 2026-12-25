@@ -84,7 +84,8 @@ test('A classical and a living contact: Chat and Actions match', async ({ page }
   await expect(galaxyCard.getByTestId('galaxy-open-note')).toBeVisible();
   await expect(galaxyCard.getByTestId('contact-send-update')).toBeVisible();
   await galaxyCard.getByTestId('card-actions-toggle').click();
-  await expect(page.getByRole('menuitem', { name: 'Give a piece' })).toBeVisible();
+  // No shards until the Spell (R-S18): "Give a piece" is hidden for every identity at launch.
+  await expect(page.getByRole('menuitem', { name: 'Give a piece' })).toHaveCount(0);
   await page.screenshot({
     path: '/opt/cursor/artifacts/screenshots/galaxy-river-living-verbs.png',
     fullPage: true,
@@ -102,10 +103,5 @@ test('A classical and a living contact: Chat and Actions match', async ({ page }
   await page.keyboard.press('Escape');
   await expect(page.getByRole('heading', { name: /revise /i })).toHaveCount(0);
 
-  const riverActions = await openStarCard(page, riverStar, 'River Vale');
-  await riverActions.getByTestId('card-actions-toggle').click();
-  await page.getByRole('menuitem', { name: 'Give a piece' }).click();
-  await expect(page.getByRole('heading', { name: /tear off a piece/i })).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(page.getByRole('heading', { name: /tear off a piece/i })).toHaveCount(0);
+  // "Give a piece" is hidden until the Spell (R-S18), so its handler is not fired here; the menu above asserts it is absent.
 });

@@ -191,7 +191,7 @@ test('vault restore: guard after the fingerprint is derived, before initSessionK
 });
 
 test('seed restore: guard before the unconditional initSessionKey and every write, using the derive-always rule', () => {
-  const s = fnBody(read('../../components/recovery/seedVaultRestore.ts'), 'export async function restoreIdentityFromSeedVault');
+  const s = fnBody(read('../../components/recovery/seedVaultRestore.ts'), 'async function restoreSeed');
   before(s, 'reconstructCanonicalIdentityForRestore(', GUARD, 'guard after the fingerprint is derived');
   before(s, GUARD, 'initSessionKey(newPassphrase)', 'guard before the session key is derived');
   before(s, GUARD, 'storeKey(', 'guard before anything is written');
@@ -243,8 +243,8 @@ test('the store helper computes facts without writing and fails closed', () => {
   const s = read('./client-store.ts');
   const heldFn = fnBody(s, 'export async function deviceHoldsOwner');
   const set = fnBody(s, 'async function readHeldSet(');
-  // The held set is the ONE definition of what a device holds: the five key stores, the contact rows by owner, the sealed records and the beacon rows (owner-sealed-settings.test.ts holds the last two).
-  assert.match(s, /const OWNER_KEY_STORES = \['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox'\];/, 'the five key stores');
+  // The held set is the ONE definition of what a device holds: the six key stores, the contact rows by owner, the sealed records and the beacon rows (owner-sealed-settings.test.ts holds the last two).
+  assert.match(s, /const OWNER_KEY_STORES = \['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox', 'mailbox_auth'\];/, 'the six key stores');
   assert.match(set, /for \(const store of OWNER_KEY_STORES\)/, 'the held set looks in every key store');
   assert.match(set, /txGetByIndex<any>\('contacts', 'owner', fingerprint\)/, 'contact rows count as holding the owner');
   assert.doesNotMatch(set, /txPut|txDelete|initSessionKey|deriveSessionKey/, 'the held set only reads');

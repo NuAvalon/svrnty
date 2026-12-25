@@ -73,3 +73,20 @@ test('W6 the snapshot covers every place importAll writes for the owner, and eve
   assert.match(body, /for \(const sealed of OWNER_SEALED_SETTINGS\) \{/, 'the sealed records are read from the one list');
   assert.match(body, /await put\(`sealed:\$\{sealed\.name\}`, row \? \[row\] : \[\]\)/, 'each is a place of its own in the snapshot');
 });
+
+test('W7 a restore renews the install marker only AFTER the identity is stored, so a failed first owner write reads as "none"; the vault path keeps its lock check before any write', () => {
+  const body = (name: string) => {
+    const a = src.indexOf(`export async function ${name}(`);
+    assert.ok(a >= 0, `${name} is found`);
+    return src.slice(a, src.indexOf('\n}\n', a));
+  };
+  for (const [name, fp] of [['importAll', 'fingerprint'], ['importVaultContentsReport', 'fp']] as const) {
+    const b = body(name);
+    const store = b.indexOf(`await storeIdentity(${fp},`), renew = b.indexOf(`await renewInstall(${fp});`);
+    assert.ok(store >= 0 && renew >= 0, `${name}: both writes are found`);
+    assert.ok(store < renew, `${name}: the install marker is renewed after the identity`);
+  }
+  const v = body('importVaultContentsReport');
+  assert.ok(v.indexOf("if (!_sessionKey) throw new Error('Session locked');") >= 0, 'the vault path checks the session itself');
+  assert.ok(v.indexOf("if (!_sessionKey) throw new Error('Session locked');") < v.indexOf('await storeIdentity(fp,'), 'and before its first write');
+});

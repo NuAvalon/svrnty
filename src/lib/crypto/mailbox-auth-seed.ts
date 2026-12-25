@@ -6,18 +6,16 @@
 //     -> root_g   = HKDF(master, 'svrnty:mailbox-root:v2:gen-' + g)         the ONLY secret a device keeps, one per generation
 //       -> keypair(counter) = Ed25519 + ML-DSA-87 from HKDF(root_g, 'svrnty:mailbox-key:v2:counter-' + n + ':ed' | ':dsa')
 //
-// Why generations: with ONE stored root, an abuser who takes an UNLOCKED phone could derive the
-// mailbox key the victim moves to after restoring with her phrase, and watch it or ACK-delete her mail. root_g is always derived from
-// the MASTER, never from another root, so a holder of root_g can derive nothing of generation g+1. The routine 30-day mailbox clock is
-// a counter bump UNDER root_g (no phrase); EVERY phrase entry moves to generation g+1.
-// STATED LIMIT: a stolen UNLOCKED device yields every mailbox key of ITS generation until the owner enters the phrase once.
+// Lost and locked restores keep the current generation. Generation zero is also
+// held by a stolen phone, so an unlocked or uncertain loss requires rotation
+// (until part B, start a new identity). Seed-only generation zero works ONLY
+// until generations advance. Part B must publish the current generation or
+// recover it from the contact index, or a restore will reach a dead mailbox.
 //
 // Conditions: the input is the SECRET only (never a fingerprint, card or public key); a separate HKDF domain from the
-// identity and the rotation authority ('svrnty:rotation-authority:v1'); the two legs (ed, dsa) differ so one seed never reveals the
+// identity keys and the rotation authority ('svrnty:rotation-authority:v1'); the two legs (ed, dsa) differ so one seed never reveals the
 // other key. The salt is absent, as in the repo's other HKDF uses. No function here keeps, returns or changes its input.
-//
-// PURE: no storage, no wiring. Persisting root_g and wiring mint are separate changes; NO restore path may call this until the restore change (a test pins it).
-// The restore rule below is a pure function so the restore change has one definition of "restore => a new generation".
+// A move of an identity onto a new root (part B) takes generation = held + 1, never 0 again: two roots must never share a generation.
 
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -62,14 +60,7 @@ export function deriveMailboxAuthKeypairV2(mailboxRoot: Uint8Array, counter: num
   return { edSecretKey, edPublicKey: ed25519.getPublicKey(edSecretKey), dsaSecretKey: dsa.secretKey, dsaPublicKey: dsa.publicKey };
 }
 
-/**
- * The generation a phrase entry (a restore, or an explicit "upgrade mailbox") moves to: one more than the highest generation known, and
- * NEVER 0. Generation 0 is the MINT generation, the root a stolen phone holds: a phrase entry is by definition not mint, so it must not
- * land there even when the known list is EMPTY (a scan that found nothing, a missing book, a scan error would otherwise hand the survivor
- * the abuser's root through the failure path). So an empty list gives 1, and a lying or empty scan cannot push a restore back onto root_0.
- * NEVER one already known, so the mailbox id always changes. Where the known generations come from (the book, or the seed-only scan) is
- * decided by later changes; this is only the rule.
- */
+/** Rotation only. A failed scan must never rotate onto the genesis root. */
 export function generationAfterPhraseEntry(knownGenerations: readonly number[]): number {
   if (!Array.isArray(knownGenerations)) throw new Error('known generations must be an array');
   let max = -1;
@@ -78,5 +69,5 @@ export function generationAfterPhraseEntry(knownGenerations: readonly number[]):
     if (g >= MAX_MAILBOX_INDEX) throw new Error('generation range exhausted');
     if (g > max) max = g;
   }
-  return Math.max(max + 1, 1); // the floor: 0 is mint only
+  return Math.max(max + 1, 1); // the floor: rotation never uses 0
 }

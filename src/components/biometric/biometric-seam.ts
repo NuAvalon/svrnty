@@ -410,7 +410,7 @@ export async function enrollBiometric(args: {
     return {
       ok: false,
       reason: 'unsupported',
-      message: 'Device unlock is not supported here — your passphrase remains your unlock.',
+      message: "This browser can't use device unlock. Your passphrase remains your unlock.",
     };
   }
 
@@ -432,7 +432,7 @@ export async function enrollBiometric(args: {
     return {
       ok: false,
       reason: 'error',
-      message: 'Device unlock needs encrypted-at-rest keys on this identity.',
+      message: "Device unlock needs this identity's keys to be encrypted on this device first.",
     };
   }
 
@@ -475,7 +475,7 @@ export async function enrollBiometric(args: {
     return {
       ok: false,
       reason: 'unsupported',
-      message: 'This device authenticator does not support PRF — your passphrase remains your unlock.',
+      message: "This device's unlock can't protect your keys in this browser. Your passphrase remains your unlock.",
     };
   }
 
@@ -632,7 +632,7 @@ export function biometricStatusLine(args: {
       case 'insecure-context':
         return 'Device unlock needs a secure (HTTPS) context.';
       case 'no-platform-authenticator':
-        return 'This device has no built-in unlock (Face ID / fingerprint / screen lock).';
+        return "This browser can't use a built-in unlock (Face ID, fingerprint or screen lock) on this device.";
       default:
         return 'Device unlock is not supported in this browser.';
     }

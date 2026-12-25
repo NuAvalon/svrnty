@@ -184,6 +184,9 @@ const writeFull = (testInfo: { outputPath: (n: string) => string }, name: string
   return file;
 };
 const noVault = () => { const b = { ...backup } as Record<string, unknown>; delete b.vault; return b; };
+// An identity made before seed-derived keys: the same backup without the seed_derived mark. Only such an identity carries recovery pieces;
+// a seed-derived one never stores them (no pieces until the Spell), so the pieces tests (p, q) run on this shape.
+const legacyNoVault = () => { const b = clean(noVault()) as Record<string, any>; delete b.identity.seed_derived; return b as Record<string, unknown>; };
 
 test('a. right password (>= 12) on a fresh device: restored, durable, and the screen says the device now unlocks with that password', async ({ browser }, testInfo) => {
   const { ctx, page } = await newPage(browser);
@@ -765,8 +768,9 @@ test('f. a restore that stops after ANY write, run again with the same file, end
     if (!reachable) { results.push(`${n}:${first}:rerun-NOT-REACHABLE`); console.log(`[restore-pw] f. stop at write ${n}/${writes}: ${first}; partial=${JSON.stringify(partial)}; the restore screen is NOT reachable from this state`); await ctx.close(); continue; }
     expect(await restoreWith(page, file, FILE_PW), `re-run after a stop at write ${n}`).toBe('restored');
     await expect(page.getByTestId('plaintext-import-note')).not.toContainText(/skipped/);
-    // contacts written before the stop are reported as already on the device (a stop at write 7 left one, 8 two, 9 three); none were left before that
-    if (n >= 7) await expect(page.getByTestId('plaintext-import-note')).toContainText(/already on this device/);
+    // contacts are the last writes, so a stop at the second contact's write left one, the next two, and so on; none were left before that
+    // (counted from this restore's own write count: a seed-derived identity carries no pieces record, so there is one write fewer than before)
+    if (n >= writes - reference.contacts.length + 2) await expect(page.getByTestId('plaintext-import-note')).toContainText(/already on this device/);
     else await expect(page.getByTestId('plaintext-import-note')).not.toContainText(/already on this device/);
     await page.reload(); await page.addScriptTag({ content: HARNESS });
     const after = clean(await rh(page, 'snapshot', fp, FILE_PW));
@@ -780,7 +784,7 @@ test('f. a restore that stops after ANY write, run again with the same file, end
 
 test('p. a recovery-pieces record that is not a usable set is left out and the rest of the backup restores, and the screen says so; a usable record restores and stores it', async ({ browser }, testInfo) => {
   const piece = (i: number, t: number, o: Record<string, unknown> = {}) => ({ index: i + 1, data: 'AAAA', identity_fingerprint: fp, threshold: t, ...o });
-  const withShards = (shards: unknown): Record<string, unknown> => { const b = clean(noVault()) as Record<string, unknown>; b.shards = shards; return b; };
+  const withShards = (shards: unknown): Record<string, unknown> => { const b = legacyNoVault(); b.shards = shards; return b; };
   const set = (threshold: number, total: number, n: number, edit: (p: Record<string, unknown>, i: number) => Record<string, unknown> = (x) => x) => ({ threshold, total, shards: Array.from({ length: n }, (_, i) => edit(piece(i, threshold), i)) });
   const bad: Array<[string, unknown]> = [
     ['a threshold of 1 (the give-a-piece screen would print "Any 1 of your keepers ... no single piece can")', set(1, 2, 2)],
@@ -805,12 +809,19 @@ test('p. a recovery-pieces record that is not a usable set is left out and the r
   console.log('[restore-pw] p. control restored, device state:', JSON.stringify(stored));
   expect(stored.keys).toBe(1); expect(stored.shards).toBe(1);
   await ok.ctx.close();
+  // a seed-derived identity never stores pieces (no pieces until the Spell): the same usable record in its backup is left out, the rest restores
+  const seeded = await newPage(browser);
+  const seededFile = writeFull(testInfo, 'full-p-seeded.json', { ...(clean(noVault()) as Record<string, unknown>), shards: set(3, 5, 5) }, FILE_PW);
+  expect(await restoreWith(seeded.page, seededFile, FILE_PW)).toBe('restored');
+  const st2 = await deviceState(seeded.page);
+  expect(st2.shards, 'a seed-derived identity stores no pieces record').toBe(0); expect(st2.keys).toBe(1); expect(st2.contacts).toBe(4);
+  await seeded.ctx.close();
 });
 
 test('q. a damaged pieces record in the backup, restored onto a device that already holds a good one: the device\'s record is kept byte for byte and the screen says nothing about pieces; with no record of its own the same restore says so', async ({ browser }, testInfo) => {
   const piece = (i: number, t: number) => ({ index: i + 1, data: 'AAAA', identity_fingerprint: fp, threshold: t });
   const set = (threshold: number, total: number, n: number) => ({ threshold, total, shards: Array.from({ length: n }, (_, i) => piece(i, threshold)) });
-  const damaged = (): Record<string, unknown> => { const b = clean(noVault()) as Record<string, unknown>; b.shards = set(1, 2, 2); return b; }; // a threshold of 1: not a usable set
+  const damaged = (): Record<string, unknown> => { const b = legacyNoVault(); b.shards = set(1, 2, 2); return b; }; // a threshold of 1: not a usable set
   const file = writeFull(testInfo, 'full-q.json', damaged(), UNLOCK_PW);
   // the device already holds the owner AND its own good 3-of-5 record
   const held = await newPage(browser);

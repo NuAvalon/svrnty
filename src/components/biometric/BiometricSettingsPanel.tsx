@@ -8,7 +8,12 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { DeviceUnlockComingSoon } from './DeviceUnlockComingSoon';
-import { settingsDeviceUnlockLook } from './device-unlock-presentation';
+import {
+  DEVICE_UNLOCK_NOT_YET,
+  DEVICE_UNLOCK_SCREEN_LOCK_WARNING,
+  deviceUnlockExplanation,
+  settingsDeviceUnlockLook,
+} from './device-unlock-presentation';
 import {
   biometricStatusLine,
   disableBiometric,
@@ -109,7 +114,7 @@ export function BiometricSettingsPanel({
       setError(
         result.message ||
           (result.reason === 'stub-not-live'
-            ? 'Device unlock is not live yet — passphrase remains your unlock.'
+            ? DEVICE_UNLOCK_NOT_YET
             : 'Could not enable device unlock.')
       );
     } catch {
@@ -186,9 +191,7 @@ export function BiometricSettingsPanel({
           color: E.dim,
         }}
       >
-        Keys stay on this device. Device unlock never sends your passphrase or keys to a server.
-        When the crypto seam is live, Android fingerprint and iOS Face ID / passcode will unlock
-        through WebAuthn on this device. That seam is not live yet — passphrase remains your unlock.
+        {deviceUnlockExplanation(seamLive)}
       </p>
 
       {look === 'disable' ? (
@@ -266,9 +269,23 @@ export function BiometricSettingsPanel({
                 }}
                 style={inputStyle}
               />
+              <p
+                id="biometric-screen-lock-warning"
+                data-testid="biometric-screen-lock-warning"
+                style={{
+                  margin: '4px 0 8px',
+                  fontFamily: E.fontSans,
+                  fontSize: 13,
+                  lineHeight: 1.45,
+                  color: E.text,
+                }}
+              >
+                {DEVICE_UNLOCK_SCREEN_LOCK_WARNING}
+              </p>
               <button
                 type="button"
                 data-testid="biometric-enroll-confirm"
+                aria-describedby="biometric-screen-lock-warning"
                 disabled={busy || !passphrase}
                 onClick={handleEnable}
                 style={{

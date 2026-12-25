@@ -177,10 +177,11 @@ async function sheetIsUp(page: Page) {
 }
 
 /** Nothing written, nothing sent: only the link was fetched, Cleo is no contact, nobody waits at the Gate, and no switch entry exists. */
-async function nothingHappened(page: Page, sent: string[]) {
+async function nothingHappened(page: Page, sent: string[], lockedGateRow?: unknown) {
   expect(sent, 'only the link itself was fetched').toEqual(['GET /api/relay/code-cleo']);
   expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
-  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
+  if (lockedGateRow === undefined) expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
+  else expect(await rawGateRow(page, ann.fingerprint)).toEqual(lockedGateRow); // locked: the sealed bytes cannot be opened here, so compare that no write landed
 }
 
 test.describe.configure({ timeout: 120_000 });
@@ -206,11 +207,12 @@ test('J1 locked: only the passphrase box; after the unlock the sheet shows the d
 
 test('J3 the book locks while the sheet waits: the sheet goes at once and the passphrase is asked again; nothing stored or sent', async ({ page }) => {
   const { sent } = await sheetIsUp(page);
+  const gateBefore = await rawGateRow(page, ann.fingerprint);
   await page.evaluate(() => (window as unknown as W).__join.lock());
   await expect(defaults(page)).toHaveCount(0);
   await expect(theSwitch(page)).toHaveCount(0);
   await expect(passphrase(page)).toBeVisible();
-  await nothingHappened(page, sent);
+  await nothingHappened(page, sent, gateBefore);
   await unlockOnScreen(page, PASS_A);
   await expect(defaults(page)).toBeVisible({ timeout: 20_000 });
   await nothingHappened(page, sent);
@@ -303,12 +305,13 @@ test('J10 the book is already open: the sheet is drawn at once with the default,
 
 test('J11 the book locks while the sheet\'s first read of the contacts is under way: the late answer does not draw the sheet', async ({ page }) => {
   const { sent } = await annIsUnlocked(page, { broken: { lockDuringNextRead: 'contacts' } });
+  const gateBefore = await rawGateRow(page, ann.fingerprint);
   await expect.poll(() => page.evaluate(() => (window as unknown as W).__join.broken.lockDuringNextRead)).toBe('');
   await page.waitForTimeout(500);
   await expect(defaults(page)).toHaveCount(0);
   await expect(theSwitch(page)).toHaveCount(0);
   await expect(passphrase(page)).toBeVisible();
-  await nothingHappened(page, sent);
+  await nothingHappened(page, sent, gateBefore);
 });
 
 test('J8 the contacts cannot be read at Accept: nothing written or sent, the line says so, the sheet stays; the fault passes and the next Accept adds Cleo', async ({ page }) => {
@@ -478,14 +481,20 @@ test('G6 Back, and somebody else is opened, while Admit still reads: the late an
   expect(await admitted(page)).toEqual([]);
 });
 
-test('G7 the book locks and opens again with the sheet open: an "off" from before is not saved as a choice', async ({ page, context }) => {
+test('G7 a lock closes the sheet; after the unlock it is read again, and an "off" from before is not saved as a choice', async ({ page, context }) => {
   await annsGate(page, [cleo], () => save(page, cleo, false));
   await arrival(page, 'Cleo').click();
   await expect(theSwitch(page)).toBeEnabled();
   await expect(theSwitch(page)).not.toBeChecked();
   await lock(page);
-  await expect(theSwitch(page)).toBeDisabled();
+  await expect(theSwitch(page)).toHaveCount(0);
+  await expect(arrival(page, 'Cleo')).toHaveCount(0);
+  await expect(page.getByText("Unlock to see who's waiting at your Gate.")).toBeVisible();
   await unlock(page, PASS_A);
+  await expect(arrival(page, 'Cleo')).toBeVisible({ timeout: 20_000 });
+  await arrival(page, 'Cleo').click();
+  await expect(theSwitch(page)).toBeEnabled();
+  await expect(theSwitch(page)).not.toBeChecked();
   const other = await context.newPage();
   await openTab(other);
   await unlock(other, PASS_A);
@@ -519,15 +528,18 @@ test('G8 another identity is opened in another tab: the tap admits nobody, write
   expect(await rawGateRow(other, ben.fingerprint)).toBeNull();
 });
 
-test('G9 a sheet opened on a locked book: somebody stored as private is not shown as ON, and the tap admits nobody', async ({ page }) => {
+test('G9 a locked Gate shows nobody and has no tap; after the unlock, somebody stored as private is not shown as ON', async ({ page }) => {
   await annsGate(page, [cleo], () => page.evaluate(([o, p]) => (window as unknown as W).__join.addContact(o, p, false), [ann.fingerprint, cleo] as const));
   await lock(page);
+  await expect(arrival(page, 'Cleo')).toHaveCount(0);
+  await expect(admit(page)).toHaveCount(0);
+  await expect(page.getByText("Unlock to see who's waiting at your Gate.")).toBeVisible();
+  expect(await admitted(page)).toEqual([]);
+  await unlock(page, PASS_A);
+  await expect(arrival(page, 'Cleo')).toBeVisible({ timeout: 20_000 });
   await arrival(page, 'Cleo').click();
   await expect(theSwitch(page)).toBeDisabled();
   await expect(theSwitch(page)).not.toBeChecked();
-  await admit(page).click();
-  await expect(notSaved(page)).toBeVisible();
-  expect(await admitted(page)).toEqual([]);
 });
 
 test('G10 the sheet shows ON, and the read at the tap fails: the sheet stops showing a value it cannot vouch for, and nobody is admitted', async ({ page }) => {
@@ -679,6 +691,7 @@ test('J22 Accept whose key check fails for another reason (the epoch row cannot 
 
 test('J20 the keys on this device changed in another tab: Accept locks and starts over, with nothing written and nothing sent', async ({ page, context }) => {
   const { sent } = await sheetIsUp(page);
+  const gateBefore = await rawGateRow(page, ann.fingerprint);
   const other = (await openTab(await context.newPage())).page;
   await moveKeyEpoch(other);
   expect(await saveCode(page, dov, false)).toBe('key-epoch-moved');
@@ -687,5 +700,5 @@ test('J20 the keys on this device changed in another tab: Accept locks and start
   await expect(passphrase(page)).toBeVisible();
   expect(await page.evaluate(() => (window as unknown as W).__join.isUnlocked())).toBe(false);
   expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
-  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
+  expect(await rawGateRow(page, ann.fingerprint)).toEqual(gateBefore);
 });

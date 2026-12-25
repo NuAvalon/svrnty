@@ -599,6 +599,7 @@ test('A9 (static): person-facing callers route at-rest errors through describeAt
   assert.match(gate, /loadTurn\.current \+= 1/, 'an in-flight decrypted load is generation-invalidated at lock/unmount');
   assert.match(gate, /askedTurn !== turn\.current/, 'a continuation finishing after a lock may not repopulate the list');
   assert.match(gate, /subscribeInviteRecordFaults\(/, 'a corrupt row found by another operation surfaces in the open panel');
+  assert.match(gate, /subscribeSessionUnlock\(\(owner\) => \{\s*if \(owner === ownerFp\) void refresh\(\);\s*\}\)/, 'an unlock reloads the queue the lock cleared');
   assert.match(read('GrowSheet.tsx'), /describeAtRestError\(/);
 });
 
@@ -759,4 +760,3 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
     assert.ok(!atRestText.includes(plain), `the sealed poll writes leak ${plain} readable at rest`);
   }
 });
-

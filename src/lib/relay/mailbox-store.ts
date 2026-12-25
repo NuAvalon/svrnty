@@ -55,6 +55,8 @@ function db(): DatabaseSync {
   d.exec('PRAGMA journal_mode = WAL;');
   d.exec('PRAGMA synchronous = NORMAL;');
   d.exec('PRAGMA wal_autocheckpoint = 1000;');
+  // A deleted letter is overwritten in the file, not only unlinked. Whether SQLite does this by default depends on how it was built.
+  d.exec('PRAGMA secure_delete = ON;');
   // custody I-1 schema: mailbox_id → opaque blobs. NO sender column, NO edge. Composite PK
   // (mailbox_id, envelope_id) so the same client id in two mailboxes never collides, and
   // retry-dedup is scoped to the recipient's mailbox (Apollo's upsert-by-envelope_id contract).
@@ -73,9 +75,27 @@ function db(): DatabaseSync {
   if (path !== ':memory:') {
     try { chmodSync(path, 0o600); } catch { /* best-effort; dir is 0700 */ }
   }
+  logHoldsDeleted = !emptyLog(d); // what was deleted just before the last stop may still be in the log
   _db = d;
   sweepLater(d, 0);
   return d;
+}
+
+/** True while the write-ahead log may still hold letters that were deleted. */
+let logHoldsDeleted = false;
+
+/** False if a reader held the log, so that it could not be emptied now. */
+function emptyLog(d: DatabaseSync): boolean {
+  return (d.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number }).busy === 0;
+}
+
+/** One clean-up step: remove what has expired, then empty the log if anything was deleted since the last time, by this step or by an ack.
+ *  Here and not in the ack itself: it waits for the disk, and a request must not. So a deleted letter can stay in the log for about a minute. */
+export function cleanUpStep(d: DatabaseSync, now: number): number {
+  const swept = sweepExpired(d, now);
+  if (swept > 0) logHoldsDeleted = true;
+  if (logHoldsDeleted) logHoldsDeleted = !emptyLog(d);
+  return swept;
 }
 
 /** Most envelopes one clean-up step removes: a step must stay short, because every request waits behind it on the one thread. */
@@ -103,7 +123,7 @@ function sweepLater(d: DatabaseSync, lastSwept: number): void {
     if (_db !== d) return;
     let swept = 0;
     try {
-      swept = sweepExpired(d, Date.now());
+      swept = cleanUpStep(d, Date.now());
     } catch (e) {
       console.error('mailbox store: clean-up failed, will try again:', e);
     }
@@ -233,6 +253,37 @@ export function pollMailbox(
   return rows.map((r) => ({ envelope_id: r.envelope_id, blob: r.blob, expires_at: r.expires_at }));
 }
 
+/** One page of {@link pollMailboxPage}: at most this many envelopes, and at most this many bytes unless the first one alone is larger. */
+export const POLL_PAGE_ROWS = 48;
+export const POLL_PAGE_BYTES = 1024 * 1024;
+
+/**
+ * One page of the same poll, for an owner who never acks and keeps a place instead: what came in after the envelope named by `after`, oldest
+ * first. An id this mailbox does not hold (empty, expired, never there) = from the start. An empty page = nothing more.
+ *
+ * In the order of arrival (rowid), not of `deposited_at`: when the server's clock is set back, a new envelope can carry an earlier time than the
+ * reader's place, and would never be handed out. While the envelope at that place is held, every later one gets a higher rowid.
+ * The rowid stays in here: it counts the deposits of the whole relay.
+ */
+export function pollMailboxPage(mailboxId: string, after: string, now: number): Array<{ envelope_id: string; blob: string; expires_at: number }> {
+  const d = db();
+  const place = d.prepare('SELECT rowid AS r FROM envelopes WHERE mailbox_id = ? AND envelope_id = ? AND expires_at > ?').get(mailboxId, after, now) as { r: number } | undefined;
+  // Sizes first (octet_length reads a header, not the letter), then only the letters that fit.
+  const next = d
+    .prepare('SELECT rowid AS r, octet_length(blob) AS b FROM envelopes WHERE mailbox_id = ? AND expires_at > ? AND rowid > ? ORDER BY rowid LIMIT ?')
+    .all(mailboxId, now, place?.r ?? 0, POLL_PAGE_ROWS) as Array<{ r: number; b: number }>;
+  const read = d.prepare('SELECT envelope_id, blob, expires_at FROM envelopes WHERE rowid = ?');
+  const page: Array<{ envelope_id: string; blob: string; expires_at: number }> = [];
+  let bytes = 0;
+  for (const { r, b } of next) {
+    bytes += b;
+    if (page.length > 0 && bytes > POLL_PAGE_BYTES) break;
+    const e = read.get(r) as { envelope_id: string; blob: string; expires_at: number };
+    page.push({ envelope_id: e.envelope_id, blob: e.blob, expires_at: e.expires_at });
+  }
+  return page;
+}
+
 /** Ack-delete (owner-only). Removes the listed ids from the mailbox. Returns the count removed. */
 export function ackDelete(mailboxId: string, envelopeIds: string[], now: number): number {
   const d = db();
@@ -243,5 +294,6 @@ export function ackDelete(mailboxId: string, envelopeIds: string[], now: number)
       `DELETE FROM envelopes WHERE mailbox_id = ? AND expires_at > ? AND envelope_id IN (${placeholders})`,
     )
     .run(mailboxId, now, ...envelopeIds);
+  if (Number(res.changes) > 0) logHoldsDeleted = true;
   return Number(res.changes);
 }

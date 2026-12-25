@@ -318,8 +318,10 @@ export async function acceptJoinerAtGate(
     const decision = await store.enqueueGateArrivalAndRecordAccepted(ownerFp, arrival, pj.inviteNonce, pj.fingerprint);
     if (decision !== 'recorded') return null;
   } else {
-    // Test-double seam only: production always carries the atomic writer above.
+    // Test-double seam only: production always carries the atomic writer above. The snapshot is marked BEFORE this seam's persist
+    // call, as it was before the atomic writer existed: file-backed seams merge the marked snapshot.
     await store.enqueueGateArrival(ownerFp, arrival);
+    markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
     await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
   }
   if (carried) holdForArrival(ownerFp, pj, carried, deps, atEpoch);
