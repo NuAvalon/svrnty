@@ -131,8 +131,8 @@ export function createLinePublisher(args: LinePublisherArgs) {
     return out;
   }
 
-  function baseClass(contact: ContactRelation): 'T' | 'K' {
-    return contact.mutualTrust ? 'T' : 'K';
+  function baseClass(contact: ContactRelation, trustedPeers: ReadonlySet<string>): 'T' | 'K' {
+    return trustedPeers.has(contact.fp) ? 'T' : 'K';
   }
 
   function hiddenByViewer(lit: LitBond[]): Map<string, string[]> {
@@ -147,8 +147,8 @@ export function createLinePublisher(args: LinePublisherArgs) {
     return new Map([...hidden.entries()].map(([viewer, peers]) => [viewer, [...peers].sort()]));
   }
 
-  function audienceKey(contact: ContactRelation, hidden: Map<string, string[]>): { key: string; targetClass: 'T' | 'K' } {
-    const targetClass = baseClass(contact);
+  function audienceKey(contact: ContactRelation, hidden: Map<string, string[]>, trustedPeers: ReadonlySet<string>): { key: string; targetClass: 'T' | 'K' } {
+    const targetClass = baseClass(contact, trustedPeers);
     const sig = bytesToHex(sha256(new TextEncoder().encode(`${targetClass}|${(hidden.get(contact.fp) ?? []).join(',')}`)));
     return { key: `${targetClass}:${sig}`, targetClass };
   }
@@ -228,11 +228,12 @@ export function createLinePublisher(args: LinePublisherArgs) {
       }
     }
     const hidden = hiddenByViewer(lit);
+    const trustedPeers = new Set(lit.map((bond) => bond.peer));
     const audienceByContact = new Map<string, { key: string; targetClass: 'T' | 'K' }>();
     const audiencePlans = new Map<string, { targetClass: 'T' | 'K'; contacts: ContactRelation[] }>();
     for (const contact of contacts) {
       if (!contact.knows || linkedByFp.get(contact.fp) !== true || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp)) continue;
-      const audience = audienceKey(contact, hidden);
+      const audience = audienceKey(contact, hidden, trustedPeers);
       audienceByContact.set(contact.fp, audience);
       const existing = audiencePlans.get(audience.key) ?? { targetClass: audience.targetClass, contacts: [] };
       existing.contacts.push(contact);
@@ -262,7 +263,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
         firstContactDraft.delete(contact.fp);
         continue;
       }
-      const audience = audienceByContact.get(contact.fp) ?? { key: '', targetClass: baseClass(contact) };
+      const audience = audienceByContact.get(contact.fp) ?? { key: '', targetClass: baseClass(contact, trustedPeers) };
       const classState = itemsByTargetClass.get(audience.targetClass) ?? { items: [], confirmPeers: new Set<string>() };
       const hiddenPeers = new Set(hidden.get(contact.fp) ?? []);
       const visibleItems = classState.items.filter((item) => item.bondPeer !== contact.fp && !hiddenPeers.has(item.bondPeer));

@@ -188,12 +188,20 @@ async function lineFixture(opts: {
   const carrierA = new FakeCarrier();
   const carrierB = new FakeCarrier();
   const carrierV = new FakeCarrier();
-  const bondsA = new FakeBonds([bondWith(B, kAB, { litStamp: opts.litA ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialA ?? false })]);
-  const bondsB = new FakeBonds([bondWith(A, kAB, { litStamp: opts.litB ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialB ?? false })]);
+  const bondsA = new FakeBonds([
+    bondWith(B, kAB, { litStamp: opts.litA ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialA ?? false }),
+    ...((opts.viewerTrustsA ?? true) ? [bondWith(V, key32('A-V'))] : []),
+  ]);
+  const bondsB = new FakeBonds([
+    bondWith(A, kAB, { litStamp: opts.litB ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialB ?? false }),
+    ...((opts.viewerTrustsB ?? true) ? [bondWith(V, key32('B-V'))] : []),
+  ]);
   const contactsA = [rel(B), rel(V, { mutualTrust: opts.viewerTrustsA ?? true })];
   const contactsB = [rel(A), rel(V, { mutualTrust: opts.viewerTrustsB ?? true })];
   const settingsA = createVisibilitySettings({ defaultTrustLevel: opts.defaultTrustLevel ?? 'know-trust' });
   const settingsB = createVisibilitySettings({ defaultTrustLevel: opts.defaultTrustLevel ?? 'know-trust' });
+  settingsA.setLevelFor(V, 'private');
+  settingsB.setLevelFor(V, 'private');
   const publisherA = createLinePublisher({ myFp: A, carrier: carrierA, bonds: bondsA, getContacts: () => contactsA, settings: settingsA, verifyLitStamp: (s) => verifyStamp(s), nowMs: () => now, isLinked: async () => true, trialInstantReleaseEnabled: opts.publisherFlag ?? false });
   const publisherB = createLinePublisher({ myFp: B, carrier: carrierB, bonds: bondsB, getContacts: () => contactsB, settings: settingsB, verifyLitStamp: (s) => verifyStamp(s), nowMs: () => now, isLinked: async () => true, trialInstantReleaseEnabled: opts.publisherFlag ?? false });
   const know = new FakeKnow();
@@ -247,43 +255,31 @@ test('L12/Section-2 alpha-beta truth table: all five rows use real class slots a
   assert.strictEqual(lineHolds(alpha.presenterSlot, P, randomBytes(24), Q), false); // 5 one half alone/unknown end draws nothing
 });
 
-test('dark pin: the publisher derives the line class from bond material and ignores caller-passed class flags', async () => {
+test('dark pin: the view class is derived from the bond store, never the caller-passed mutualTrust flag', async () => {
   const kAB = key32('bond-derived-class');
-  const contacts = [rel(B), rel(V)];
-  const cleanCarrier = new FakeCarrier();
-  const clean = makePublisher({ myFp: A, carrier: cleanCarrier, bonds: new FakeBonds([bondWith(B, kAB)]), getContacts: () => contacts });
-  await clean.publisher.publish();
-  const cleanAdds = payloadsFor(cleanCarrier.batches.at(-1) ?? [], V)[0].adds ?? [];
-
-  const [fpLo, fpHi] = A < B ? [A, B] : [B, A];
-  const kLine = deriveBondLineKey(kAB, fpLo, fpHi, 1, 0);
-  const roles = bondRoles(kLine, fpLo, fpHi);
-  const expectedRoles = rolesForClass(A === roles.presenter, 'know-trust', 'T');
-  const expected = expectedRoles.map((role) => bytesToHex(classSlotFor({ kAB, myFp: A, peerFp: B, g: 1, e: 0, role }))).sort();
-  assert.deepStrictEqual(itemKeys(cleanAdds), expected, 'control: the emitted halves are exactly the bond-derived class');
-
-  const poisons = [
-    { isPresenter: A !== roles.presenter },
-    { isPresenter: A === roles.presenter },
-    { role: 'alpha' },
-    { targetClass: 'K' },
-  ];
-  for (const poison of poisons) {
+  const expectedFor = (targetClass: 'T' | 'K') => {
+    const [fpLo, fpHi] = A < B ? [A, B] : [B, A];
+    const kLine = deriveBondLineKey(kAB, fpLo, fpHi, 1, 0);
+    const roles = bondRoles(kLine, fpLo, fpHi);
+    return rolesForClass(A === roles.presenter, 'know-trust', targetClass)
+      .map((role) => bytesToHex(classSlotFor({ kAB, myFp: A, peerFp: B, g: 1, e: 0, role })))
+      .sort();
+  };
+  const emitted = async (viewerBond: boolean, callerSaysTrust: boolean) => {
     const carrier = new FakeCarrier();
-    const publisher = createLinePublisher({
-      myFp: A,
-      carrier,
-      bonds: new FakeBonds([bondWith(B, kAB)]),
-      getContacts: () => contacts,
-      settings: createVisibilitySettings(),
-      verifyLitStamp: (stamp) => verifyStamp(stamp),
-      nowMs: () => NOW,
-      isLinked: async () => true,
-      ...poison,
-    } as LinePublisherArgs);
+    const bonds = new FakeBonds([
+      bondWith(B, kAB),
+      ...(viewerBond ? [bondWith(V, key32('A-V-class-pin'))] : []),
+    ]);
+    const contacts = [rel(B), rel(V, { mutualTrust: callerSaysTrust })];
+    const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
     await publisher.publish();
-    assert.deepStrictEqual(itemKeys(payloadsFor(carrier.batches.at(-1) ?? [], V)[0].adds), expected, `caller-passed ${Object.keys(poison)[0]} must not move the class`);
-  }
+    return itemKeys(payloadsFor(carrier.batches.at(-1) ?? [], V)[0].adds);
+  };
+
+  assert.deepStrictEqual(await emitted(false, true), expectedFor('K'), 'a caller-passed mutualTrust=true without a bond must not create T');
+  assert.deepStrictEqual(await emitted(true, false), expectedFor('T'), 'a bond must create T even when caller-passed mutualTrust=false');
+  assert.notDeepStrictEqual(expectedFor('T'), expectedFor('K'), 'control: the two classes emit different halves for this orientation');
 });
 
 test('slot-v2 validates inputs, sorts the pair, and rolesForClass matches the exact visibility table', () => {
@@ -445,7 +441,7 @@ test('S2 trust-trust confirmation: filler/empty set is published until the partn
   const s = createVisibilitySettings();
   s.setLevelFor(B, 'trust-trust');
   const carrier = new FakeCarrier();
-  const bonds = new FakeBonds([bondWith(B)]);
+  const bonds = new FakeBonds([bondWith(B), bondWith(V, key32('A-V-trust-trust'))]);
   const contacts = [rel(B), rel(V)];
   const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts, settings: s });
   await publisher.publish();
@@ -485,7 +481,7 @@ test('S5 fixed-size batching: three members plus two non-members produce five fi
 test('S3 one-way trust: a one-way-trusted contact and a merely-known contact receive identical item sets', async () => {
   const carrier = new FakeCarrier();
   const bonds = new FakeBonds([bondWith(B)]);
-  const contacts = [rel(B), rel(W, { mutualTrust: false }), rel(X, { mutualTrust: false })];
+  const contacts = [rel(B), rel(W, { mutualTrust: true }), rel(X, { mutualTrust: false })];
   const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
   await publisher.publish();
   const w = payloadsFor(carrier.batches[0], W)[0];
@@ -1048,6 +1044,10 @@ test('L10/L15 trust-break integration: once neither end is trusted, both publish
   for (const contact of [...f.contactsA, ...f.contactsB]) {
     if (contact.fp === V) contact.mutualTrust = false;
   }
+  for (const store of [f.bondsA.bonds, f.bondsB.bonds]) {
+    const at = store.findIndex((bond) => bond.peer === V);
+    if (at >= 0) store.splice(at, 1);
+  }
   await f.publisherA.onBreak(V);
   await f.publisherB.onBreak(V);
   assert.strictEqual(f.carrierA.batches.at(-1)?.every((out) => out.breakKind === true), true);
@@ -1454,7 +1454,7 @@ test('W2 sealed persistence: cutPeers, peerConfirmedTrustTrust, and adoptedE sur
 
 test('N2 wireClassIds pruning: repeated forceFull epochs leave only the live audience keys committed', async () => {
   const carrier = new FakeCarrier();
-  const bonds = new FakeBonds([bondWith(B)]);
+  const bonds = new FakeBonds([bondWith(B), bondWith(V, key32('A-V-audience'))]);
   const contacts = [rel(B), rel(V)];
   const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
   await publisher.publish();
