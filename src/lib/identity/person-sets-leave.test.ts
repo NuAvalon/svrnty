@@ -13,7 +13,7 @@ import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { casRetry } from '@/lib/identity/contact-cas';
-import { blockContactWithSets } from '@/lib/trust/block-latch-wiring';
+import { blockContactWithSets, removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
 
 const PASS = 'person-sets-leave-passphrase';
 type Keys = { fingerprint: string; public_key: string; pq_kem_public_key: string; pq_sig_public_key: string };
@@ -162,10 +162,11 @@ test('S1 ONE commit: removeContact has one sealedCommit and the set rows join it
   const body = src.slice(src.indexOf('export async function removeContact('), src.indexOf('async function decryptContactIfNeeded('));
   assert.equal(body.match(/sealedCommit\(/g)?.length, 1, 'the sealed road has one commit');
   assert.match(body, /const sets = await personSetsLeaveRows\(owner, opts\.personSetsOf\);\s*expected\.push\(\.\.\.sets\.expects\);\s*ops\.push\(\.\.\.sets\.ops\);/);
-  assert.doesNotMatch(body, /deletePairKey|removeGatePassesOfPeer|commitExtra/, 'never a second write');
+  const sealedRoad = body.slice(body.indexOf('await casRetry(id, async () => {'));
+  assert.doesNotMatch(sealedRoad, /deletePairKey|removeGatePassesOfPeer|commitExtra/, 'never a second write on the sealed road (the road of a book that cannot be sealed has its own, L2)');
   const w = readFileSync('src/lib/trust/block-latch-wiring.ts', 'utf8');
   assert.match(w, /updateContactIfWithin\(contactId, \(fresh\) => blockPatch\(fresh, true\), async \(\) => \{\s*const sets = await personSetsLeaveRows\(ownerFingerprint, durableId \?\? ''\);/);
-  assert.match(w, /removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: durableId \?\? undefined \}\)/);
+  assert.match(w, /removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: person \?\? undefined \}\)/);
   assert.match(readFileSync('src/components/ContactManagement.tsx', 'utf8'), /blocked \? blockContactWithSets\(fingerprint, contact\.id, durableId\)/);
   assert.match(readFileSync('src/lib/contacts/own-file-blocks-wiring.ts', 'utf8'), /blockContactWithSets\(ownerFingerprint, row\.id, fingerprint\)/);
 });
@@ -244,6 +245,14 @@ export function blockFlagWritesWithoutSets(files: Record<string, string>): strin
       if (!before.includes('updateContactIfWithin(') || !after.includes('personSetsLeaveRows(')) bad.push(`${f}: flag write without the set`);
     }
   }
+  // a hand-built flag in an updater (no blockPatch): updateContact / updateContactIf / updateContactIfWithin whose patch sets blocked: true must carry the set too
+  for (const [f, src] of Object.entries(files)) {
+    const calls = /updateContact(?:If|IfWithin)?\(/g;
+    for (let m = calls.exec(src); m !== null; m = calls.exec(src)) {
+      const call = src.slice(m.index, m.index + 320);
+      if (/blocked:\s*true/.test(call) && !src.slice(m.index, m.index + 700).includes('personSetsLeaveRows(')) bad.push(`${f}: updater sets blocked: true without the set`);
+    }
+  }
   return bad;
 }
 function sourceFiles(): Record<string, string> {
@@ -264,4 +273,36 @@ test('MAP1 the Trust Map\'s Block takes the set like the contact screen (blockCo
   const oldMap = page.replace('blockContactWithSets(identity.identity.fingerprint, edge.id, durableId)', 'updateContact(edge.id, (fresh) => blockPatch(fresh, true))');
   assert.ok(blockFlagWritesWithoutSets({ 'app/page.tsx': oldMap }).length > 0, 'CONTROL: the old map line is caught');
   assert.ok(blockFlagWritesWithoutSets({ x: 'await updateContactIfWithin(id, (fresh) => blockPatch(fresh, true), async () => ({ expects: [], ops: [] }));' }).length > 0, 'CONTROL: a flag write whose extra is not the set is caught');
+  assert.ok(blockFlagWritesWithoutSets({ x: "const t = await updateContactIf(id, (ex) => (ex.blocked ? null : { blocked: true, metadata: { ...ex.metadata, blocked: true } }));" }).length > 0, 'CONTROL: the old hand-built import Block is caught');
+});
+
+test('I1 a Block that comes from the owner\'s plaintext backup (importPlaintextContacts) takes the person\'s set in its commit', async () => {
+  const [ann, bob] = await keys; await fresh();
+  const a = await store.addContact(O, card('Ann', ann)) as { id: string; fingerprint: string }; await store.addContact(O, card('Bob', bob));
+  await plantSet(ann.fingerprint, 'a'); await plantSet(bob.fingerprint, 'b');
+  const fromBackup = { ...(await store.getContact(a.id, O) as object), blocked: true, metadata: { blocked: true } } as never;
+  const r = await store.importPlaintextContacts(O, [fromBackup]);
+  assert.equal(r.blockTightened, 1, 'CONTROL: the backup tightened Ann to blocked');
+  assert.deepEqual(await setOf(ann.fingerprint), NONE);
+  assert.deepEqual(await setOf(bob.fingerprint), { issued: 2, outbound: true, k: hex64('b'), second: true });
+});
+
+test('P3 a Remove of a row saved as a SHORT PREFIX (keys readable) takes the person\'s set: the person comes from the row\'s keys, not the saved string', async () => {
+  const [ann] = await keys; await fresh();
+  store.lockSession();
+  await write('contacts', (o) => { o.put({ id: 'c-ann-prefix', owner_fingerprint: O, name: 'Ann', email: '', ...ann, fingerprint: ann.fingerprint.slice(0, 16), trust_level: 'known', metadata: {}, added_at: '2026-01-01T00:00:00Z' }); });
+  await relock();
+  await plantSet(ann.fingerprint, 'a');
+  await removeContactWithLatch(O, 'c-ann-prefix', ann.fingerprint.slice(0, 16));
+  assert.equal(await store.getContact('c-ann-prefix', O), null, 'CONTROL: the row is gone');
+  assert.deepEqual(await setOf(ann.fingerprint), NONE);
+});
+
+test('L2 Remove on a book that cannot be sealed: the set leaves in a second commit right after the delete, and a set that stays is said in one console line', () => {
+  const s = readFileSync('src/lib/identity/client-store.ts', 'utf8');
+  const i = s.indexOf("if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {");
+  const lost = s.slice(i, s.indexOf('throw new Error(\'the contacts of this device could not be sealed just now', i));
+  assert.match(lost, /commitExtra\(\(\) => personSetsLeaveRows\(owner, opts\.personSetsOf!\)\)/);
+  assert.match(lost, /if \(ok\) fireTrustEvidenceChange\(owner\)/);
+  assert.match(lost, /console\.warn\('\[contacts\] a Remove on a book that could not be sealed left the person\\'s set in place'\)/);
 });

@@ -5414,7 +5414,15 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
   if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
     const old = await txGet<Record<string, unknown>>('contacts', id);
     if (!old) return;
-    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) return;
+    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) {
+      // M4 on a book that cannot be sealed: the person's set leaves in a SECOND commit right after the delete (the sealed lists are their own records; the plaintext row's
+      // commit cannot carry them). THE BOUND: not one commit on this road; if that commit cannot be made either, one console line says the set stayed (no id).
+      if (opts?.personSetsOf) {
+        const leftSet = await commitExtra(() => personSetsLeaveRows(owner, opts.personSetsOf!)).then((ok) => { if (ok) fireTrustEvidenceChange(owner); return !ok; }, () => true);
+        if (leftSet) console.warn('[contacts] a Remove on a book that could not be sealed left the person\'s set in place');
+      }
+      return;
+    }
     throw new Error('the contacts of this device could not be sealed just now; nothing was changed');
   }
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
@@ -6145,7 +6153,15 @@ export async function importPlaintextContacts(
   const existing: ContactRecord[] = incoming.length > 0 ? await getAllContacts(ownerFingerprint) : [];
   const hereBefore = new Set(existing.map((e) => e.id)); // somebody this same file brought a moment ago was not "already on this device"
   const blockHere = async (id: string) => {
-    const tightened = await updateContactIf(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }));
+    // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one (the flag alone would leave K and the passes behind).
+    const here = await getContact(id, ownerFingerprint);
+    let setsWrote = false;
+    const tightened = await updateContactIfWithin(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }), async () => {
+      const sets = await personSetsLeaveRows(ownerFingerprint, here ? ((await idOfEntry(here)) ?? here.fingerprint) : '');
+      setsWrote = sets.ops.length > 0;
+      return sets;
+    });
+    if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
     if (!tightened.applied) return;
     blockTightened++;
     if (hereBefore.has(id)) blockTightenedHere++;
