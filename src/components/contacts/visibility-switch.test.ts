@@ -172,10 +172,12 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
   assert.ok(from !== -1, 'the Admit function moved: look at this test again');
   const body = whole.slice(from, whole.indexOf('const onDismiss = async', from));
   const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
-  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more))')];
+  // A lock that emptied this sheet leaves no value to trust: unless the owner answered since, the decision starts from "not read" and shows the switch again.
+  const shownAtTap = 'const shownAtTap = !vis.touched && lockInvalidatedSheet.current ? VISIBILITY_UNKNOWN : vis;';
+  const order = [at(shownAtTap), at('await settleVisibility(shownAtTap, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more))')];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.ok(!body.includes('vis.on'), 'the value on the screen is admitted instead of the one the decision named');
-  assert.ok(!body.includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
+  assert.ok(!body.replace(shownAtTap, '').includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
   // Lock first; then busy again, because the lock itself frees the sheet; then the reload.
   const leaving = [at('lockSession();'), at("setBusy('writing'); // after the lock"), at('window.location.reload();')];
   assert.deepEqual(leaving, [...leaving].sort((a, b) => a - b));
