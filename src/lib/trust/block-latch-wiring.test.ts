@@ -121,7 +121,7 @@ test('S4 Unblock cannot clear a latch: unblockKeepingLatch has no latch port, an
 test('S7 the helpers keep their load-bearing lines: Remove records, Block awaits the suppression write and reports its result, and the export gate really refuses', () => {
   const w = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
   assert.match(w, /recordRemoved: \(id\) => recordRemovedContact\(ownerFingerprint, id\),/, 'Remove records the removal');
-  assert.match(w, /removeContactRecord: \(\) => removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: durableId \?\? undefined \}\),/, 'Remove deletes through the store, and takes the person off every issued-code row AND takes their whole set (passes, K, a waiting or leaving set) in the SAME commit');
+  assert.match(w, /removeContactRecord: \(\) => removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: person \?\? undefined \}\),/, 'Remove deletes through the store, and takes the person off every issued-code row AND takes their whole set (passes, K, a waiting or leaving set) in the SAME commit');
   assert.match(w, /const applySuppression = async \(\): Promise<BlockSuppressionResult> => \{\s*const r = await applyBlockSuppression\(ownerFingerprint, durableId, blocked\);/, 'the suppression write is handed over as a promise the orchestration AWAITS (the closure awaits it itself)');
   assert.match(w, /if \(blocked && durableId\) \{\s*try \{\s*await releaseAcceptedJoiner\(ownerFingerprint, durableId\);\s*\} catch \{\s*return \{ wrote: r\.wrote, outcome: 'skipped-error' \};/, 'Block takes the person off every issued-code row, and a release that fails is UNFINISHED (skipped-error), never thrown and never swallowed as done');
   assert.ok(!/void applyBlockSuppression/.test(w), 'never fire-and-forget again');
@@ -180,7 +180,7 @@ test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and R
   assert.match(dropFn, /deleteOutboundGatePass\(ownerFingerprint, durableId\)/, 'that function deletes the pass through the store function for THIS owner');
   assert.match(dropFn, /revokeTrust\(ownerFingerprint, durableId\)/, 'and takes the sealed grant of THIS owner away with it');
   const wiring = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
-  const rem = wiring.slice(wiring.indexOf('export function removeContactWithLatch('), wiring.indexOf('export async function setContactBlocked('));
+  const rem = wiring.slice(wiring.indexOf('export async function removeContactWithLatch('), wiring.indexOf('export async function setContactBlocked('));
   assert.match(rem, /\.\.\.blockLatchPortsFor\(ownerFingerprint\)/, 'Remove takes the ports');
   assert.match(rem, /return removeWithLatch\(/, 'and hands the result of removeWithLatch back');
   assert.doesNotMatch(wiring, /deleteOutboundGatePass|dropOutbound:/, 'the helper builds no drop of its own');
