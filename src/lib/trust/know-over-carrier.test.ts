@@ -276,6 +276,8 @@ function makeWorld(o: WorldOptions = {}) {
       isLinked: async (peer) => p.linked.includes(peer),
       inRevealSet: async () => true,
       knowInputFor: async () => ({ kind: 'real', contacts: p.book }),
+      // The same test token as the engine's own tests (32 bytes from the id), so the phones' tokens agree.
+      tokenFor: async (person) => sha256(new TextEncoder().encode(`test token of ${person}`)),
       bookSize: async () => p.book.length,
       send: async (peer, payloads) => {
         for (const body of payloads) {
