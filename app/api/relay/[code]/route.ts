@@ -6,7 +6,8 @@
 // or the same one when the page fetched twice. The card is the giver's own, shared on purpose, and opens only with the key in the link.
 
 import { NextResponse } from 'next/server';
-import { readGrowDrop } from '@/lib/relay/grow-store';
+import { readGrowDrop, revokeGrowDrop } from '@/lib/relay/grow-store';
+import { readJsonCapped } from '@/lib/relay/read-body-capped';
 
 export async function GET(
   _request: Request,
@@ -21,5 +22,24 @@ export async function GET(
   } catch (error) {
     console.error('Relay GET error:', error);
     return NextResponse.json({ error: 'Failed to retrieve relay.' }, { status: 500 });
+  }
+}
+
+const MAX_REVOKE_BYTES = 256;
+
+/** Take a link back: { "revoke": token }, in the body so that no log of addresses or headers holds it. The same answer whether or not there was such a link and whether or not the token was right. */
+export async function POST(
+  request: Request,
+  { params }: { params: Promise<{ code: string }> }
+) {
+  try {
+    const { code } = await params;
+    const token: unknown = (await readJsonCapped(request, MAX_REVOKE_BYTES))?.revoke;
+    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) return NextResponse.json({ error: 'Missing or invalid "revoke" field.' }, { status: 400 });
+    revokeGrowDrop(code, token);
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    console.error('Relay revoke error:', error);
+    return NextResponse.json({ error: 'Failed to revoke.' }, { status: 500 });
   }
 }

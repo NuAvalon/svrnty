@@ -1,10 +1,9 @@
 // src/lib/relay/owner-replay-cache.ts
-// One-time use of a signed v1 owner request (poll / ack / claim). v2 is NOT wired to this cache: v2 owner requests are refused by
-// the routes until RELAY_OWNER_V2_ENABLED is set, and turning that on needs this protection added to the v2 verifier first. Freshness alone let a captured or self-made request be
+// One-time use of a signed owner request (poll / ack / claim), v1 and v2 (mailbox-auth.ts, mailbox-auth-v2.ts). Freshness alone let a captured or self-made request be
 // re-sent for the whole window, each copy costing the relay a full signature verify. Every owner bundle carries a random nonce;
 // this remembers (mailbox_id, nonce) until the request's freshness window closes, so a second copy is refused like a non-owner.
 //
-// Only a request whose signature already checked out is recorded (after the full v1 check), so a
+// Only a request whose signature already checked out is recorded (after the full check), so a
 // stranger cannot fill the cache with nonces of mailboxes they don't own. Bounded: at replayCacheMax live entries a sweep runs; if it
 // is still full, the one-time check is SKIPPED for that request (fail OPEN, counted and logged), never an eviction (that would re-open
 // a recorded replay) and never a refusal (anyone can mint an identity and sign validly, so failing closed would hand any requester a
