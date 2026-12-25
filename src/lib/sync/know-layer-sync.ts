@@ -39,6 +39,7 @@ import { extractRawSign, signBind, signPsiAuthWrapped } from '@/lib/identity/raw
 import { contactRecordToEdge } from '@/lib/trust/contact-edge';
 import { inKnowRevealSet } from '@/lib/trust/know-reveal-set';
 import { runAllowedRevokeTick } from './reconcile-allowed-hook';
+import { isTrustPilotBuild } from '@/lib/claim-gates';
 import { isDecayed, type TrustEdge } from '@/lib/trust/types';
 import {
   syncMutualTrust,
@@ -631,6 +632,9 @@ export function startKnowLayerSync(
   options: PSISyncOptions,
   opts: { intervalMs?: number; store?: KnowOverlayStore; syncFn?: SyncMutualTrustFn; allowedRevoke?: (ownerFp: string) => Promise<void> } = {},
 ): KnowLayerSyncHandle {
+  // A trust pilot build never runs this loop, whoever starts it: no tick, no timer, so no pending read, no initiate and no completion read.
+  // startPsiDiscovery (the only caller) is already dark there through its gate; this is the loop's own stop, for a caller that does not ask the gate.
+  if (isTrustPilotBuild()) return { stop: () => {} };
   const intervalMs = opts.intervalMs ?? DEFAULT_KNOW_SYNC_INTERVAL_MS;
   const syncFn = opts.syncFn ?? syncMutualTrust;
   let stopped = false;

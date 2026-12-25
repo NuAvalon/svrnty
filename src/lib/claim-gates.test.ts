@@ -8,7 +8,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { isPQEncapLive, isPQSignLive, isPQWireLive, isBiometricSeamLive, isPSIDiscoveryLive, isPiece2MutualBlockLive, isMutualTrustWireLive, isRelayMigrateLive, isLensDeliveryLive, isPassExchangeLive, isBeaconWireLive, isTrustLinesLive } from './claim-gates';
+import { isPQEncapLive, isPQSignLive, isPQWireLive, isBiometricSeamLive, isPSIDiscoveryLive, isPiece2MutualBlockLive, isMutualTrustWireLive, isRelayMigrateLive, isLensDeliveryLive, isPassExchangeLive, isBeaconWireLive, isTrustLinesLive, isTrustDiscoveryLive, isTrustConfirmLive, isTrustPilotBuild } from './claim-gates';
 
 /** Runs fn with the build domain (NEXT_PUBLIC_SVRNTY_DOMAIN) set to `value`, or unset when undefined. */
 function withPsiEnv(value: string | undefined, fn: () => void): void {
@@ -165,5 +165,157 @@ describe('claim-gates — #822 (a) the beacon trust wire: dev build AND explicit
     assert.match(body, /isDevBuild\(process\.env\.NEXT_PUBLIC_SVRNTY_DOMAIN\)/);
     assert.doesNotMatch(body, /process\.env\[/, 'a computed env lookup is not inlined at build time');
     assert.equal((body.match(/process\.env/g) ?? []).length, 2, 'exactly the two env reads, nothing else decides this gate');
+  });
+});
+
+/** Runs fn with the build domain and the trust pilot opt-in set to the given values (undefined = unset), restoring both afterwards. */
+function withPilotEnv(domain: string | undefined, pilot: string | undefined, fn: () => void): void {
+  const prevD = process.env.NEXT_PUBLIC_SVRNTY_DOMAIN;
+  const prevP = process.env.NEXT_PUBLIC_TRUST_PILOT;
+  if (domain === undefined) delete process.env.NEXT_PUBLIC_SVRNTY_DOMAIN; else process.env.NEXT_PUBLIC_SVRNTY_DOMAIN = domain;
+  if (pilot === undefined) delete process.env.NEXT_PUBLIC_TRUST_PILOT; else process.env.NEXT_PUBLIC_TRUST_PILOT = pilot;
+  try {
+    fn();
+  } finally {
+    if (prevD === undefined) delete process.env.NEXT_PUBLIC_SVRNTY_DOMAIN; else process.env.NEXT_PUBLIC_SVRNTY_DOMAIN = prevD;
+    if (prevP === undefined) delete process.env.NEXT_PUBLIC_TRUST_PILOT; else process.env.NEXT_PUBLIC_TRUST_PILOT = prevP;
+  }
+}
+
+const PILOT_SWITCHES: ReadonlyArray<readonly [string, () => boolean]> = [
+  ['isTrustDiscoveryLive', isTrustDiscoveryLive],
+  ['isTrustConfirmLive', isTrustConfirmLive],
+  ['isTrustPilotBuild', isTrustPilotBuild],
+];
+const NOT_EXACTLY_TRUE = [undefined, 'false', 'TRUE', 'True', '1', 'yes', 'on', '', ' true', 'true ', 'true\n', 'truthy'];
+const NOT_A_DEV_BUILD = [undefined, '', 'svrnty.is', 'example.com', 'devsvrnty.is', 'notdev.svrnty.is', 'dev'];
+
+describe('claim-gates — the mutual Trust pilot: dev build AND explicit opt-in, dark otherwise', () => {
+  it('isTrustDiscoveryLive and isTrustConfirmLive are FALSE with the opt-in unset, in a dev build and in every other build', () => {
+    for (const domain of ['dev.svrnty.is', ...NOT_A_DEV_BUILD]) {
+      withPilotEnv(domain, undefined, () => {
+        for (const [name, gate] of PILOT_SWITCHES) assert.equal(gate(), false, `${name} with domain ${JSON.stringify(domain)} and no opt-in`);
+      });
+    }
+  });
+
+  it('they are live ONLY in a dev build with NEXT_PUBLIC_TRUST_PILOT === "true"', () => {
+    withPilotEnv('dev.svrnty.is', 'true', () => {
+      for (const [name, gate] of PILOT_SWITCHES) assert.equal(gate(), true, name);
+    });
+  });
+
+  it('a dev build WITHOUT the exact opt-in is dark: unset, "false", "TRUE", "1", "yes", empty, padded, any other truthy string', () => {
+    for (const pilot of NOT_EXACTLY_TRUE) {
+      withPilotEnv('dev.svrnty.is', pilot, () => {
+        for (const [name, gate] of PILOT_SWITCHES) assert.equal(gate(), false, `${name}: opt-in ${JSON.stringify(pilot)} must not turn it on`);
+      });
+    }
+  });
+
+  it('the opt-in WITHOUT a dev build is dark: prod, a self-hoster, an unset or empty domain all fail closed', () => {
+    for (const domain of NOT_A_DEV_BUILD) {
+      withPilotEnv(domain, 'true', () => {
+        for (const [name, gate] of PILOT_SWITCHES) assert.equal(gate(), false, `${name}: domain ${JSON.stringify(domain)} must stay dark even with the opt-in`);
+      });
+    }
+  });
+
+  it('ONE value feeds both switches: discovery, confirm and the pilot build agree for every domain and opt-in', () => {
+    for (const domain of ['dev.svrnty.is', 'dev.example.org', ...NOT_A_DEV_BUILD]) {
+      for (const pilot of ['true', ...NOT_EXACTLY_TRUE]) {
+        withPilotEnv(domain, pilot, () => {
+          assert.equal(isTrustDiscoveryLive(), isTrustPilotBuild(), `discovery, ${JSON.stringify(domain)} / ${JSON.stringify(pilot)}`);
+          assert.equal(isTrustConfirmLive(), isTrustPilotBuild(), `confirm, ${JSON.stringify(domain)} / ${JSON.stringify(pilot)}`);
+        });
+      }
+    }
+  });
+
+  it('THE OLD ROAD IS OFF in a pilot build: isPSIDiscoveryLive and isPQWireLive are false there, and unchanged in a dev build without the opt-in', () => {
+    withPilotEnv('dev.svrnty.is', 'true', () => {
+      assert.equal(isTrustPilotBuild(), true);
+      assert.equal(isPSIDiscoveryLive(), false, 'the old discovery road is off wherever the pilot is on');
+      assert.equal(isPQWireLive(), false, 'and its claim follows it');
+    });
+    for (const pilot of NOT_EXACTLY_TRUE) {
+      withPilotEnv('dev.svrnty.is', pilot, () => {
+        assert.equal(isPSIDiscoveryLive(), true, `a dev build with opt-in ${JSON.stringify(pilot)} keeps the old road as today`);
+        assert.equal(isPQWireLive(), true);
+      });
+    }
+    for (const domain of NOT_A_DEV_BUILD) {
+      for (const pilot of [undefined, 'true']) withPilotEnv(domain, pilot, () => assert.equal(isPSIDiscoveryLive(), false, `not a dev build: dark either way (${JSON.stringify(domain)})`));
+    }
+  });
+
+  it('the two roads are never on together: no domain and no opt-in value makes isPSIDiscoveryLive and the pilot build both true', () => {
+    for (const domain of ['dev.svrnty.is', 'dev.example.org', 'DEV.svrnty.is', ...NOT_A_DEV_BUILD]) {
+      for (const pilot of ['true', ...NOT_EXACTLY_TRUE]) {
+        withPilotEnv(domain, pilot, () => assert.equal(isPSIDiscoveryLive() && isTrustPilotBuild(), false, `${JSON.stringify(domain)} / ${JSON.stringify(pilot)}`));
+      }
+    }
+  });
+
+  it('turning it on does NOT turn on the mutual-trust copy switch, the beacon wire or the other dark gates', () => {
+    withPilotEnv('dev.svrnty.is', 'true', () => {
+      assert.equal(isTrustPilotBuild(), true);
+      assert.equal(isMutualTrustWireLive(), false, 'the copy switch stays false: it needs reviewed evidence, not an env var');
+      assert.equal(isBeaconWireLive(), false, 'the beacon wire has its own opt-in');
+      assert.equal(isPiece2MutualBlockLive(), false);
+      assert.equal(isLensDeliveryLive(), false);
+      assert.equal(isPassExchangeLive(), false);
+      assert.equal(isTrustLinesLive(), false);
+    });
+  });
+
+  // PLANT: drop `&& !isTrustPilotBuild()` from isBeaconWireLive; the first block goes red. The second block is the other side: over-blocking goes red there.
+  it('THE BEACON WIRE IS OFF in a pilot build even with its own opt-in set, and unchanged in a dev build without the pilot opt-in', () => {
+    for (const domain of ['dev.svrnty.is', 'dev.example.org', 'DEV.svrnty.is']) {
+      withPilotEnv(domain, 'true', () => withBeaconEnv(domain, 'true', () => {
+        assert.equal(isTrustPilotBuild(), true, `${domain}: both opt-ins set, this is a pilot build`);
+        assert.equal(isBeaconWireLive(), false, `${domain}: and the old beacon wire stays off in it`);
+      }));
+    }
+    for (const pilot of NOT_EXACTLY_TRUE) {
+      withPilotEnv('dev.svrnty.is', pilot, () => {
+        withBeaconEnv('dev.svrnty.is', 'true', () => assert.equal(isBeaconWireLive(), true, `pilot opt-in ${JSON.stringify(pilot)}: the beacon opt-in works as today`));
+        withBeaconEnv('dev.svrnty.is', undefined, () => assert.equal(isBeaconWireLive(), false, `pilot opt-in ${JSON.stringify(pilot)}: dark without the beacon opt-in, as today`));
+      });
+    }
+  });
+
+  it('[static] ONE env read: isTrustPilotBuild reads NEXT_PUBLIC_TRUST_PILOT as a plain process.env reference compared to the string true, the two switches return exactly it, and no other function reads that name', () => {
+    const src = readFileSync(join(process.cwd(), 'src/lib/claim-gates.ts'), 'utf8');
+    const bodyOf = (name: string): string => {
+      const start = src.indexOf(`export function ${name}`);
+      assert.ok(start >= 0, `${name} is exported`);
+      return src.slice(start, src.indexOf('\n}\n', start));
+    };
+    const pilot = bodyOf('isTrustPilotBuild');
+    assert.match(pilot, /process\.env\.NEXT_PUBLIC_TRUST_PILOT\s*===\s*'true'/);
+    assert.match(pilot, /isDevBuild\(process\.env\.NEXT_PUBLIC_SVRNTY_DOMAIN\)\s*&&/);
+    assert.doesNotMatch(pilot, /process\.env\[/, 'a computed env lookup is not inlined at build time');
+    assert.equal((pilot.match(/process\.env/g) ?? []).length, 2, 'exactly the two env reads, nothing else decides the pilot build');
+    for (const name of ['isTrustDiscoveryLive', 'isTrustConfirmLive']) {
+      assert.match(bodyOf(name), /^export function \w+\(\): boolean \{\s*return isTrustPilotBuild\(\);$/, `${name} is exactly the pilot build`);
+    }
+    const code = src.split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    assert.equal((code.match(/NEXT_PUBLIC_TRUST_PILOT/g) ?? []).length, 1, 'one read of the opt-in in the whole file');
+    assert.match(bodyOf('isPSIDiscoveryLive'), /return isDevBuild\(process\.env\.NEXT_PUBLIC_SVRNTY_DOMAIN\) && !isTrustPilotBuild\(\);$/, 'the old road reads the pilot build, negated');
+  });
+
+  // The test above looks for the two terms, so a third one beside them (a host name, a query string, a stored value) would pass it. This one compares everything.
+  // PLANT: add `|| location.hostname === '...'` or any other term, either way round; this goes red.
+  it('[static] the WHOLE body of isTrustPilotBuild is the two terms and nothing else', () => {
+    const src = readFileSync(join(process.cwd(), 'src/lib/claim-gates.ts'), 'utf8');
+    const start = src.indexOf('export function isTrustPilotBuild(');
+    const end = src.indexOf('\n}\n', start);
+    assert.ok(start >= 0 && end > start, 'the function is found, from its signature line to its closing brace');
+    assert.equal(
+      src.slice(start, end + 2).replace(/\s+/g, ' '),
+      "export function isTrustPilotBuild(): boolean { return isDevBuild(process.env.NEXT_PUBLIC_SVRNTY_DOMAIN) && process.env.NEXT_PUBLIC_TRUST_PILOT === 'true'; }",
+      'nothing but the dev build and the exact opt-in may decide what a pilot build is',
+    );
   });
 });
