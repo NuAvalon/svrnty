@@ -119,15 +119,24 @@ test('PIN: the restore loop hands addContact the vault contact itself, and impor
   assert.doesNotMatch(rep, /=> addContact\(fp, contact\)/, 'the restore never uses the general add (it would refuse a stamp the vault carries)');
   assert.doesNotMatch(rep, /addContact\(fp, \{/);
   assert.match(clientStore, /return \(await importVaultContentsReport\(contents, fingerprint\)\)\.fingerprint;/);
-  assert.match(rep, /setActiveFingerprint\(fp\);\s*return \{ fingerprint: fp, contacts: contactsReport, latches, \.\.\.\(outbound \? \{ outbound \} : \{\}\) \};/, 'the return stays directly after setActiveFingerprint; the outbound-passes report rides along only when there is one');
+  assert.match(rep, /setActiveFingerprint\(fp\);\s*return \{ fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile\(carriedKeys, links\.state\), mailboxRoot, \.\.\.\(outbound \? \{ outbound \} : \{\}\) \};/, 'the return stays directly after setActiveFingerprint; the links, what the file said about them and the mailbox root are always reported, the outbound-passes report only when there is one');
   assert.match(rep, /const latches = await relatchBlocksForOwner\(fp\)\.then\(relatchReport, \(\) => RELATCH_ERROR\);/, 'the re-latch outcome is REPORTED (counts only), never dropped');
+});
+
+test('people already linked here under another key are counted, with what to do; one and several', () => {
+  const r = { total: 0, restored: 0, skipped: [], backAsKnown: [], blockTightened: 0 };
+  assert.equal(formatVaultRestoreReport(r, 'restored', { state: 'restored', conflicts: 0 }), null);
+  assert.equal(formatVaultRestoreReport(r, 'restored', { state: 'restored', conflicts: 1 }),
+    "1 person was already linked on this phone, so that link was kept and the backup's wasn't used. If messages from them stop, link with them again.");
+  assert.equal(formatVaultRestoreReport(r, 'restored', { state: 'restored', conflicts: 3 }),
+    "3 people were already linked on this phone, so those links were kept and the backup's weren't used. If messages from any of them stop, link with them again.");
 });
 
 test('PIN: the restore adapter and the frontend use the report variant, and the owner is told through the same note as the plain-backup import', () => {
   assert.match(restore, /return importVaultContentsReport\(contents, derivedFp\);/);
   assert.match(restore, /return \(await restoreIdentityFromVaultReport\(contents, vaultPassphrase\)\)\.fingerprint;/);
   assert.match(frontend, /restoreIdentityFromVaultReport\(contents, vaultPassphrase\)/);
-  assert.match(frontend, /formatVaultRestoreReport\(restored\.contacts\)/);
+  assert.match(frontend, /formatVaultRestoreReport\(restored\.contacts, restored\.linksInFile, restored\.links\)/, 'links that did not come back are said in the same note');
   assert.match(frontend, /if \(skippedNote\) setPlaintextImportNote\(skippedNote\);/);
 });
 

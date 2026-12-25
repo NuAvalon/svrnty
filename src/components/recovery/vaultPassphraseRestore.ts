@@ -43,7 +43,7 @@ export async function restoreIdentityFromVault(
 export async function restoreIdentityFromVaultReport(
   contents: VaultContents,
   vaultPassphrase: string,
-): Promise<{ fingerprint: string; contacts: VaultContactsReport }> {
+): ReturnType<typeof importVaultContentsReport> {
   const classical = contents.keys?.classical;
   if (!classical?.privateKey) {
     throw new Error('This backup is missing its identity key and cannot be restored.');
