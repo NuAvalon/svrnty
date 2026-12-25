@@ -127,6 +127,9 @@ export class BrowserIdentity {
     const masterSecret = generateMasterSecret();
     try {
       const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle } = await seedGenesis(masterSecret);
+      // The typed name and email travel inside the encrypted bundle, so a restore from the words and the file gives them back.
+      keyBundle.display_name = name;
+      keyBundle.display_email = email;
       const threshold = options?.shamirThreshold ?? 3;
       const totalShares = options?.shamirShares ?? 5;
       const { vault, shards, seedPhrase } = await createKeyVault(

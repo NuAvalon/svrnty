@@ -69,6 +69,10 @@ export interface Shard {
 export interface PrivateKeyBundle {
   // Authenticated inside the recovery envelope. Legacy random-key bundles omit these.
   seed_derived?: true;
+  /** The name and email the owner typed at sign-up. New keys carry only a neutral OpenPGP user id, so a restore from the words and
+   *  this file reads the owner's own name from here. Inside the encrypted bundle, never the plaintext outer. Absent on legacy files. */
+  display_name?: string;
+  display_email?: string;
   mailbox_generation?: number;
   mailbox_counter?: number;
   /** PGP armored private key (ED25519) */

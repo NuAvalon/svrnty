@@ -9,6 +9,7 @@ import { RestoreThrow } from '@/lib/crypto/coded-error';
 import { extractRecoveryVault } from '@/lib/sync/vault';
 import { createKeyVault, decryptVault, isLegacyHexPhrase, seedPhraseToMasterSecret, type KeyVault, type PrivateKeyBundle } from '@/lib/crypto/recovery';
 import { durableFromSeedBundle } from '@/lib/identity/restore-durable';
+import { RELAY_NEUTRAL_USER_ID } from '@/lib/relay/relay-public-key';
 import {
   storeIdentity,
   storePQKeys,
@@ -123,8 +124,11 @@ async function restoreSeed(
     const publicKeyObj = unlocked.toPublic();
     const publicKey = publicKeyObj.armor();
     const primary = await unlocked.getPrimaryUser();
-    const name = primary.user?.userID?.name?.trim() || 'Recovered identity';
-    const email = primary.user?.userID?.email?.trim() || '';
+    // A seed bundle carries the owner's typed name; a legacy file carries it in the key's user id. The neutral id is never a name.
+    const keyName = primary.user?.userID?.name?.trim();
+    const fromKey = keyName && keyName !== RELAY_NEUTRAL_USER_ID.name ? keyName : '';
+    const name = (typeof bundle.display_name === 'string' ? bundle.display_name.trim() : '') || fromKey || 'Recovered identity';
+    const email = (typeof bundle.display_email === 'string' ? bundle.display_email.trim() : '') || (fromKey ? primary.user?.userID?.email?.trim() || '' : '');
 
     if (!bundle.pq_kem_secret_key || !bundle.pq_signing_secret_key) {
       throw new RestoreThrow('identity-older-format', 'This backup uses an older identity format from before post-quantum identities and cannot be restored on this version yet.');

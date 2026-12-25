@@ -502,3 +502,19 @@ test('Q2 an authenticated file with an invalid mailbox counter refuses before wr
   await assert.rejects(restoreIdentityFromSeedVault(file, seedPhrase, password, answer), { code: 'invalid-mailbox-index' });
   assert.deepEqual(await persisted(), before);
 });
+
+test('T12 a restore from the words and the file gives back the name and email typed at sign-up; the words alone never give the neutral id as a name', async () => {
+  const { fingerprint, seedPhrase, vault } = await mint();
+  assert.ok(!JSON.stringify(vault).includes('Local Ada'), 'the name lives only inside the encrypted bundle');
+  const { file } = await backup(fingerprint);
+  await fresh();
+  await restoreIdentityFromSeedVault(file, seedPhrase, password, answer);
+  const restored = await store.loadIdentity(fingerprint);
+  assert.equal(restored.identity.name, 'Local Ada');
+  assert.equal(restored.identity.email, 'local@example.test');
+  await fresh();
+  await restoreIdentityFromSeed(seedPhrase, password, answer);
+  const wordsOnly = await store.loadIdentity(fingerprint);
+  assert.notEqual(wordsOnly.identity.name, 'svrnty');
+  assert.equal(wordsOnly.identity.name, 'Recovered identity');
+});
