@@ -8,6 +8,7 @@
  * Pending SVRNTY = they haven't added you yet (no pulse).
  */
 
+import { useHasShards } from '@/components/recovery/use-has-shards';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   Dialog,
@@ -109,6 +110,7 @@ export type ContactDetailDialogProps = {
   isBlocked: boolean;
   onTrustToggle: () => void;
   onEdit: () => void;
+  ownerFingerprint?: string;
   onGivePiece: () => void;
   onBlockToggle: () => void;
   onRemove: () => void;
@@ -160,6 +162,7 @@ export function ContactDetailDialog({
   isBlocked,
   onTrustToggle,
   onEdit,
+  ownerFingerprint,
   onGivePiece,
   onBlockToggle,
   onRemove,
@@ -171,6 +174,7 @@ export function ContactDetailDialog({
   ownerVerified,
   onOwnerVerify,
 }: ContactDetailDialogProps) {
+  const canGive = useHasShards(open ? ownerFingerprint : undefined);
   const [tab, setTab] = useState('reach');
   const [verifyOpen, setVerifyOpen] = useState(false);
 
@@ -806,7 +810,7 @@ export function ContactDetailDialog({
                       <Edit className="mr-2 h-4 w-4" /> Edit methods
                     </DropdownMenuItem>
                   )}
-                  {svrn ? (
+                  {svrn && canGive ? (
                     <DropdownMenuItem
                       onClick={onGivePiece}
                       style={{ fontFamily: E.fontSans, cursor: 'pointer' }}

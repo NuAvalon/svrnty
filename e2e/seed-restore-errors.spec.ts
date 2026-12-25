@@ -24,7 +24,7 @@ async function mint(page: Page): Promise<string> {
   const seed = page.getByTestId('seed-phrase-display');
   await expect(seed).toBeVisible({ timeout: 60_000 });
   const code = ((await seed.textContent()) ?? '').trim();
-  expect(code).toMatch(/^[0-9a-f]{8}( [0-9a-f]{8}){7}$/);
+  expect(code).toMatch(/^[a-z]+( [a-z]+){23}$/); // the 24 recovery words (BIP-39 English)
   await page.getByRole('checkbox', { name: /written this down offline/i }).check();
   await page.getByRole('button', { name: /i have it/i }).click();
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 30_000 });

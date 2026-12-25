@@ -14,7 +14,8 @@ import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartwa
 import type { SovereignBackup } from '@/lib/identity/client-store';
 import { offersPqMigration } from '@/lib/identity/pq-migrate-gate';
 import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
-import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
+import { RestoreThrow } from '@/lib/crypto/coded-error';
+import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
 import { frontendFailureMessage } from './soverentity-frontend-copy';
@@ -340,7 +341,6 @@ export function SoverentityFrontend({
   const [seedRestoreInterstitial, setSeedRestoreInterstitial] = useState<{
     identity: any;
     fingerprint: string;
-    pqSecretsRecovered: boolean;
   } | null>(null);
 
   // PQ migration state (shown after v1 import)
@@ -698,13 +698,13 @@ export function SoverentityFrontend({
       }
       const arrayBuffer = await vaultFile.arrayBuffer();
       const { restoreIdentityFromSeedVault } = await import('@/components/recovery/seedVaultRestore');
-      const result = await restoreIdentityFromSeedVault(arrayBuffer, soulSeedPhrase, seedNewPassphrase);
+      // Copy seat: replace this explicit current behavior when the loss question ships.
+      const result = await restoreIdentityFromSeedVault(arrayBuffer, soulSeedPhrase, seedNewPassphrase, 'lost_locked');
       // Keys are persisted; hold identity out of the main surface until the
       // contacts-honesty interstitial is acknowledged (queue: UNMISSABLE, no CTA).
       setSeedRestoreInterstitial({
         identity: result.identity,
         fingerprint: result.fingerprint,
-        pqSecretsRecovered: result.pqSecretsRecovered,
       });
       setSoulSeedPhrase('');
       setSeedNewPassphrase('');
@@ -911,6 +911,7 @@ export function SoverentityFrontend({
           if (!isSessionUnlocked()) {
             await initSessionKey(vaultPassphrase);
           }
+          await renewInstall(fp);
           await storeKey(fp, keyData.privateKey, typeof keyData.passphrase === 'string' ? keyData.passphrase : ''); // the same material checkKeyFileRestore verified
           // The file's post-quantum keys, checked above: saved only when this device holds none for this identity (a row already here is never overwritten).
           if (plan.storePQ) await storePQKeys(fp, keyData.pq_keys);
@@ -929,6 +930,10 @@ export function SoverentityFrontend({
           // Raw identity object — wrap and import
           const fp = data.fingerprint;
           const wrappedIdentity = data.identity ? { identity: data } : { identity: { fingerprint: fp, ...data } };
+          // Saving an identity record needs this device's session: on a locked device nothing is written, and the person is told to unlock first.
+          if (!isSessionUnlocked()) throw new RestoreThrow('import-needs-unlock', 'keyless identity import while locked');
+          await assertRestoreKeepsOwnerDomain(fp, '', 'keeps-open-session');
+          await renewInstall(fp);
           await storeIdentity(fp, wrappedIdentity);
           await markDeliveryRestored(fp); // task #714 R2a: a restore, the Delivery-receipt choice is unknown here
           await setActiveFingerprint(fp);
@@ -1001,7 +1006,6 @@ export function SoverentityFrontend({
     return (
       <SeedRestoreInterstitial
         fingerprint={seedRestoreInterstitial.fingerprint}
-        pqSecretsRecovered={seedRestoreInterstitial.pqSecretsRecovered}
         onContinue={() => {
           const pending = seedRestoreInterstitial;
           setIdentity(pending.identity);
@@ -1606,6 +1610,9 @@ export function SoverentityFrontend({
                 {seedNewPassphrase.length > 0 && seedNewPassphrase.length < 12
                   ? 'At least 12 characters.'
                   : 'New device passphrase — keeps your recovered keys encrypted at rest.'}
+              </p>
+              <p style={s.hint}>
+                If your phone was stolen while it was unlocked, restoring here doesn&apos;t lock the thief out. svrnty can&apos;t do that yet.
               </p>
             </div>
           )}

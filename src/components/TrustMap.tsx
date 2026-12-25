@@ -11,6 +11,7 @@
 
 "use client";
 
+import { useHasShards } from '@/components/recovery/use-has-shards';
 import React, { useMemo, useState, useCallback, useEffect, useRef } from 'react';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { Maximize2, Minimize2, Search, ZoomIn, ZoomOut, RotateCw } from 'lucide-react';
@@ -559,6 +560,7 @@ export function TrustMap({
   const verifiedForTrust = useRef(false);
   const [sheetExpanded, setSheetExpanded] = useState(true);
   const [shardGiveOpen, setShardGiveOpen] = useState(false);
+  const canGive = useHasShards(ownerFingerprint);
 
   const focusNode = layout.nodes.find((n) => n.id === focusId) ?? null;
   const focusEdge = useMemo(
@@ -1555,7 +1557,7 @@ export function TrustMap({
                       }}
                     />
                   )}
-                  {living ? (
+                  {living && canGive ? (
                     <CardMenuItem
                       label="Give a piece"
                       onClick={() => {
@@ -1751,7 +1753,7 @@ export function TrustMap({
 
       <ShardGiveDialog
         open={
-          shardGiveOpen &&
+          canGive && shardGiveOpen &&
           !!focusEdge &&
           isSvrnNetworkContact({
             fingerprint: focusEdge.peer_fingerprint,
