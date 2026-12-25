@@ -212,18 +212,25 @@ test('sweepAtomicTmpOrphans real pid path: suffix names, non-files, and unsignal
   const suffixOnly = `xstore.json.tmp.${dead}`;
   const directory = `store.json.tmp.${dead}`;
   const fifo = `gate.json.tmp.${dead}`;
+  const futureDead = `decrypt-attempts.json.tmp.${dead}`;
   const unsignalable = 'ratchet-sessions.json.tmp.1';
   const live = `issued-codes.json.tmp.${process.pid}`;
   plantFile(suffixOnly);
   mkdirSync(join(d, directory));
+  utimesSync(join(d, directory), old, old);
   const mk = spawnSync('mkfifo', [join(d, fifo)], { env: cliTestEnv() });
   assert.equal(mk.status, 0, mk.stderr?.toString());
+  utimesSync(join(d, fifo), old, old);
+  plantFile(futureDead);
+  utimesSync(join(d, futureDead), new Date(Date.now() + 60_000), new Date(Date.now() + 60_000));
   plantFile(unsignalable);
   plantFile(live);
 
-  const removed = sweepAtomicTmpOrphans(d, { log: () => {} });
+  const logs: string[] = [];
+  const removed = sweepAtomicTmpOrphans(d, { log: (line) => logs.push(line) });
   assert.deepEqual(removed, []);
-  assert.deepEqual(readdirSync(d).sort(), [directory, fifo, live, suffixOnly, unsignalable].sort());
+  assert.deepEqual(logs, []);
+  assert.deepEqual(readdirSync(d).sort(), [directory, fifo, futureDead, live, suffixOnly, unsignalable].sort());
 });
 
 test('sweepAtomicTmpOrphans real pid path: a dead-pid orphan symlink is removed as a link, target intact', () => {
