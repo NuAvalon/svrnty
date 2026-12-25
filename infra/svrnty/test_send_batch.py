@@ -610,6 +610,38 @@ def test_b5_plain_send_also_enforces_the_hourly_budget(world, monkeypatch):
     assert len(rows(db, "send_sink")) == 2, "the refused send lands nothing"
 
 
+def test_b5_delivered_messages_count_toward_the_hourly_budget(world, monkeypatch):
+    client, db = world
+    sender, sk = make_sender(db)
+    recip = fp()
+    register(db, recip)
+    allow(db, recip, sender)
+    monkeypatch.setattr(satellite, "verify_request_signature", lambda *a, **k: True)
+    monkeypatch.setattr(satellite, "SENDER_HOURLY_BYTES_BUDGET", 2 * BLOB_LEN)
+
+    # Two already-delivered rows exactly fill the sender's hourly budget. They are in messages,
+    # not send_sink; a budget that ignores delivered rows must fail this pin.
+    now = satellite.now_iso()
+    for _ in range(2):
+        db.execute("INSERT INTO messages (recipient, sender_fingerprint, encrypted_blob, created_at, retrieved, retrieved_at) VALUES (?, ?, ?, ?, 1, ?)",
+                   (recip, sender, BLOB, now, now))
+    db.commit()
+    assert count_all(db) == (2, 0)
+
+    satellite._rate_limiter._hits.clear()
+    satellite._identity_send_hits.clear()
+    plain = client.post("/send", json={
+        "recipient": recip, "sender_fingerprint": sender, "encrypted_blob": BLOB, "signature": "1:x"})
+    assert plain.status_code == 429 and plain.json()["detail"] == "Per-sender hourly byte budget exceeded"
+    assert count_all(db) == (2, 0), "the refused plain /send lands nothing"
+
+    satellite._rate_limiter._hits.clear()
+    satellite._identity_send_hits.clear()
+    batch = post_batch(client, sender, [(recip, BLOB)], sk)
+    assert batch.status_code == 429 and batch.json()["detail"] == "Per-sender hourly byte budget exceeded"
+    assert count_all(db) == (2, 0), "the refused batch lands nothing"
+
+
 def test_b5_global_send_sink_cap_purges_oldest_first_without_error(world, monkeypatch):
     client, db = world
     monkeypatch.setattr(satellite, "verify_request_signature", lambda *a, **k: True)
