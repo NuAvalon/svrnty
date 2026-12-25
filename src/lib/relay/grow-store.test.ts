@@ -646,25 +646,26 @@ test('21 addresses with the largest uploads do not fill memory, so a recovery pi
   assert.equal((await inMemory(CARD, '203.0.113.61')).status, 200);
 });
 
+const K = 256; // the limits count a link's size in steps of 256 bytes (grow-limits.ts)
 test('an expired link gives its bytes back to the share', async () => {
-  process.env.GROW_MAX_BYTES = '100';
-  process.env.GROW_MAX_BYTES_PER_IP = '50';
+  process.env.GROW_MAX_BYTES = String(100 * K);
+  process.env.GROW_MAX_BYTES_PER_IP = String(50 * K);
   const ip = '203.0.113.62';
-  assert.equal((await create({ encrypted: 'x'.repeat(50) }, ip)).status, 200);
+  assert.equal((await create({ encrypted: 'x'.repeat(50 * K) }, ip)).status, 200);
   clock = START + DAY;
-  assert.equal((await create({ encrypted: 'x'.repeat(30) }, '198.51.100.1')).status, 200);
-  assert.equal((await create({ encrypted: 'x'.repeat(10) }, ip)).status, 429);
+  assert.equal((await create({ encrypted: 'x'.repeat(30 * K) }, '198.51.100.1')).status, 200);
+  assert.equal((await create({ encrypted: 'x'.repeat(10 * K) }, ip)).status, 429);
   clock = START + WEEK;
-  assert.equal((await create({ encrypted: 'x'.repeat(25) }, ip)).status, 200);
+  assert.equal((await create({ encrypted: 'x'.repeat(25 * K) }, ip)).status, 200);
 });
 
 test('the relay counts bytes, not characters, against the share', async () => {
-  process.env.GROW_MAX_BYTES = '100';
-  process.env.GROW_MAX_BYTES_PER_IP = '59';
+  process.env.GROW_MAX_BYTES = String(100 * K);
+  process.env.GROW_MAX_BYTES_PER_IP = String(59 * K);
   const ip = '203.0.113.65';
-  assert.equal((await create({ encrypted: '\u20ac'.repeat(10) }, ip)).status, 200, '30 bytes');
-  assert.equal((await create({ encrypted: '\u20ac'.repeat(10) }, ip)).status, 429, '60 bytes would be one too many');
-  assert.equal((await create({ encrypted: 'x'.repeat(29) }, ip)).status, 200, '59 are not');
+  assert.equal((await create({ encrypted: '\u20ac'.repeat(10 * K) }, ip)).status, 200, '30 K bytes');
+  assert.equal((await create({ encrypted: '\u20ac'.repeat(10 * K) }, ip)).status, 429, '60 K bytes would be too many');
+  assert.equal((await create({ encrypted: 'x'.repeat(29 * K) }, ip)).status, 200, '59 K are not');
 });
 
 test('the share of an address and the share of its network give the same answer, and the log names no address and no place', async () => {

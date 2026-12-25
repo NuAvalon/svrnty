@@ -27,6 +27,7 @@ from fastapi.testclient import TestClient
 
 os.environ["SATELLITE_DATA"] = tempfile.mkdtemp(prefix="satellite-audit-test-")
 os.environ.setdefault("SATELLITE_MODE", "full")
+os.environ["SVRNTY_TRUST_ROUTES"] = "1"  # the discovery routes are off by default (test_relay_keeps_less.py)
 import satellite  # noqa: E402
 
 HERE = Path(__file__).resolve().parent

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { NextRequest } from 'next/server';
 import { POST } from '../../../app/api/satellite/trust/psi/[...path]/route';
 
+process.env.SVRNTY_TRUST_ROUTES = '1'; // this file is about what the proxy passes on; the setting itself: src/lib/satellite/trust-routes.test.ts
 const params = { params: Promise.resolve({ path: ['sync'] }) };
 
 test('empty PSI POST body → 400', async () => {
