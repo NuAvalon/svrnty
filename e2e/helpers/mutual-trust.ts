@@ -1,3 +1,4 @@
+import { confirmRecovery } from '../fixtures/confirm-recovery';
 // Test helpers for a KEYED contact with the evidence the Trust tap reads, and the Verify sheet path, shared by the specs that need a real trusted or verified contact.
 // Everything here goes through the app's own screens and the store's own functions (see mutual-contact-harness.ts); nothing is written to the app from outside.
 import { expect, type Page } from '@playwright/test';
@@ -49,8 +50,7 @@ export async function genesis(page: Page, name: string) {
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   const welcome = page.getByRole('heading', { name: /welcome back/i });
   try {
     await welcome.waitFor({ state: 'visible', timeout: 3_000 });

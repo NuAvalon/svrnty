@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, devices, type Page, type Request } from '@playwright/test';
 import { makeE2EIdentity, seedAliceWithBob, buildSealedNote, depositRawBlob } from './fixtures/deposit-note';
 import { deriveMailboxId } from '../src/lib/relay/mailbox-auth';
@@ -27,8 +28,7 @@ async function genesis(page: Page, name: string) {
   await page.getByPlaceholder('Encrypts your keys at rest').fill(PW);
   await page.getByPlaceholder('Confirm passphrase').fill(PW);
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
 }
 async function reloadAndUnlock(page: Page) {

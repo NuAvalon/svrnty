@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect } from '@playwright/test';
 import { importKeyedContacts } from './helpers/real-card';
 
@@ -17,8 +18,7 @@ test('notes inbox is over-wire glass with honest send status', async ({ page }) 
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
 
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
 
@@ -56,8 +56,7 @@ test('galaxy star Chat opens that conversation in the Thread Field', async ({ pa
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
 
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
   await importKeyedContacts(page, ['River Vale']);

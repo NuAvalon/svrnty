@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect } from '@playwright/test';
 
 /**
@@ -29,8 +30,7 @@ test('device unlock is coming-soon, not a live action, while the seam is stubbed
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
 
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({
     timeout: 20_000,
