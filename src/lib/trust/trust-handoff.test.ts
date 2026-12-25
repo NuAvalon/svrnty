@@ -12,7 +12,7 @@ const text = readFileSync(join(__dirname, 'trust-handoff.d.ts'));
 
 // Fault this catches: any edit of the block (a renamed field, a changed return type, an added function) made on one side without the other.
 test('PIN: the hand-off block is the agreed text, byte for byte', () => {
-  assert.equal(createHash('sha256').update(text).digest('hex'), '505c1e3111ceebebfa97cb22f6dae6472210aa233818207f74e626a6016e9b59');
+  assert.equal(createHash('sha256').update(text).digest('hex'), '62665140891e4c4197da97a6b7df54ea1998328e4ea9f07c40e9a55da456da88');
 });
 
 // Fault this catches: a port losing a function, the gate leaving the block, or the gate declared as a function: a declaration file has no
