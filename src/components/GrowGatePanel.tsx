@@ -15,7 +15,8 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { isPassExchangeLive } from '@/lib/claim-gates';
 import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
@@ -75,6 +76,17 @@ const LINES: Record<VisibilityLine, string> = {
   CHOICE_CHANGED: VISIBILITY_SWITCH_COPY.CHOICE_CHANGED_ADMIT,
   CONTACT_REMOVED: VISIBILITY_SWITCH_COPY.CONTACT_REMOVED_ADMIT,
 };
+
+/** For a while after a restore: links made after the backup are not in it, and only this line tells the owner. */
+function RestoredLinksLine({ ownerFp }: { ownerFp: string }) {
+  const [line, setLine] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    readRestoredLinksLine(ownerFp, isPassExchangeLive()).then((l) => { if (live) setLine(l); }, () => { if (live) setLine(null); });
+    return () => { live = false; };
+  }, [ownerFp]);
+  return line ? <p data-testid="restored-links-line" style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{line}</p> : null;
+}
 
 /** Another owner is another Gate: nothing opened or chosen by one is carried over to the next. */
 export function GrowGatePanel(props: Props) {
@@ -439,6 +451,10 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           style={{ ...fieldStyle, marginTop: 10 }}
         />
       )}
+      <RestoredLinksLine ownerFp={ownerFp} />
+      {mailboxRootLost(ownerFp) ? (
+        <p role="alert" style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{MAILBOX_ROOT_LOST_COPY}</p>
+      ) : null}
       {loadError ? (
         <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{loadError}</p>
       ) : arrivals.length === 0 ? (

@@ -146,11 +146,19 @@ test('S5 the unlock repair runs after the mailbox step, only for verified owners
   // record applied, THEN the contacts restored, THEN the re-latch, THEN the function returns.
   const [iRestore, iContacts, iRelatch, iActive, iReturn] = [
     store.indexOf('await restoreCarriedSuppression(fp,'), store.indexOf('await restoreVaultContacts('),
-    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches, ...(outbound ? { outbound } : {}) };'),
-    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches, ...(outbound ? { outbound } : {}) };'),
+    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, ...(outbound ? { outbound } : {}) };'),
+    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, ...(outbound ? { outbound } : {}) };'),
   ];
   assert.ok(iRestore > 0 && iContacts > iRestore && iRelatch > iContacts && iActive > iRelatch && iReturn > iActive, 'order: carried record, restored contacts, re-latch, set active, return');
-  assert.ok(iActive - iRelatch < 700, 'the re-latch is the last real step before the restore returns (restore-report.test.ts pins setActiveFingerprint directly before the return)');
+  // One step comes after the re-latch, on purpose: the mailbox root, last, and only when the links are back. Nothing collects mail before it, and blocked people are latched by then.
+  const iRoot = store.indexOf('await restoreCarriedMailboxRoot(fp,');
+  assert.ok(iRoot > iRelatch && iRoot < iActive, 'the root comes after the re-latch');
+  // The one root that comes earlier takes the place of an unused one, in the links' own commit. Who will be blocked is known by then, gets no pass back (their letter is then under an
+  // unknown pass: held, never opened), and when it cannot be known nothing is written at all.
+  const iLatched = store.indexOf('await latchedPeersForRestore(fp, (contents.trustGraph'), iLinks = store.indexOf('await restoreCarriedLinks(fp,');
+  assert.ok(iLatched > iContacts && iLinks > iLatched && iLinks < iRelatch, 'who will be blocked is known before a link, or that root, goes in');
+  assert.match(codeOnly(store), /if \(!links \|\| !outbound \|\| latched === null\) return \{ state: 'refused'/, 'not known: nothing goes in');
+  assert.doesNotMatch(codeOnly(store.slice(iRelatch, iActive)), /restoreVaultContacts|restoreCarriedLinks|restoreCarriedOutboundPasses|restoreCarriedSuppression/, 'no contact, pass or block is written after the re-latch');
 });
 
 test('S6 the export gate: the dialog repairs before it reads or exports the record, and the refusal maps to its own sentence', () => {

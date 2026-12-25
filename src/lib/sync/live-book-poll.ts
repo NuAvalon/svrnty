@@ -47,6 +47,7 @@ import {
   recordJoinerReplays,
   type JoinerReplayCounts,
   listLiveGatePasses,
+  restoreIsRecent,
   isCodeOutstanding,
   codeUnderCap,
   alreadyAccepted,
@@ -695,6 +696,8 @@ export async function buildConsumeDeps(
   const gate: GateSession | undefined = opts.v2
     ? createGateSession({ mailboxId: opts.v2.own.mailboxId, config: opts.v2.gate, book: () => listLiveGatePasses(fingerprint), ...(opts.v2.state.persisted ? { persisted: getGateClaimStore(fingerprint) } : { dedupe: opts.v2.state.dedupe }) })
     : undefined;
+  // v2: for a while after a restore, a letter under a pass this book does not have waits at the relay instead of being refused there.
+  const holdUnknownPass = opts.v2 ? await restoreIsRecent(fingerprint) : false;
   return {
     owner,
     openLegs: legs,
@@ -709,7 +712,7 @@ export async function buildConsumeDeps(
       await emitDeliveredReceipt(wire, { fetchImpl: opts.fetchImpl });
     }, legs, adoptCounts, gate),
     receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
-    ...(gate && opts.v2 ? { v2: toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution) } : {}),
+    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution), holdUnknownPass } } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but
     // the ML-KEM secret did NOT derive (loadPQKeys failed / transiently locked) ⇒ a hybrid blob is LEFT FOR
     // RETRY by consumeOne, never silently acked+dropped. Keyed on ACTUAL derivability (re-evaluated every

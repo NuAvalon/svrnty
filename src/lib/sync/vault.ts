@@ -86,6 +86,7 @@
 // extractRecoveryVault refuses it with an actionable "re-export to enable seed
 // recovery" message. Users must re-export once to gain passphrase-free recovery.
 
+import type { CarriedLinks } from '../identity/links-backup';
 import { RestoreThrow } from '../crypto/coded-error';
 import {
   type Argon2Params,
@@ -181,6 +182,14 @@ export interface VaultKeys {
   beacon?: BeaconKeyRecord;
   /** The passes other people issued TO this identity (one per person). OPTIONAL and additive: an old backup has none, an old client ignores it. Strictly validated on restore. */
   gate_outbound?: Array<{ peer: string; passId: string; pass: string; peerMailboxId: string; seq: number }>;
+  /** The rest of every link, as ONE member (identity/links-backup.ts). OPTIONAL and additive; strictly validated on restore. */
+  links?: CarriedLinks;
+  /** Set when the links could not all be read, so neither they nor the root are here: "no links in this file" is then not "never linked". */
+  links_left_out?: true;
+  /** The mailbox auth root. Restored last, and never without the links. */
+  mailbox_auth?: { generation: number; counter: number; root: string };
+  /** The device mailbox, so a restored card names the mailbox contacts already know. */
+  device_mailbox?: { x25519_pk: string; x25519_sk: string; mlkem1024_pk: string; mlkem1024_sk: string };
 }
 
 export interface VaultSettings {
