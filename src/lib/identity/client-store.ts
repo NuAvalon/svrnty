@@ -17,6 +17,7 @@ import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDom
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
 import { createSealedCarrierStores, type CarrierKV, type CarrierSealer, type SealedCarrierStores } from '../carrier/carrier-store';
+import type { CarrierKeyDeps } from '../carrier/carrier-keys';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
 import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
@@ -396,6 +397,10 @@ export async function initSessionKey(passphrase: string): Promise<void> {
  * these owners. An owner with no encrypted rows can't be verified and stays as it was; a key lost under a typo can't be recovered.
  */
 let _unlockVerifiedOwners: Set<string> = new Set();
+/** Did this session's unlock verify the owner (their encrypted records open under the key)? Read-only; the update carrier starts only for these (#1340 A3). */
+export function isOwnerVerifiedBySession(owner: string): boolean {
+  return _sessionKey !== null && _unlockVerifiedOwners.has(owner);
+}
 
 const OWNER_KEY_STORES = ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox'];
 const MAX_CONTACT_SAMPLES = 3;
@@ -7570,6 +7575,20 @@ export function createCarrierStorePorts(ownerFingerprint: string): SealedCarrier
     peerTag: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await carrierRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
     unlocked: () => _sessionKey !== null,
   });
+}
+
+/** The update carrier's key provider readers for one owner (#1340 A1, carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
+export function createCarrierKeyPorts(ownerFingerprint: string): CarrierKeyDeps {
+  return {
+    pairKey: (peer) => getPairKey(ownerFingerprint, peer),
+    second: (peer) => secondSetFor(ownerFingerprint, peer),
+    async issuedPassIds(peer) {
+      requireUnlockedBook();
+      const r = await readIssuedGatePasses(ownerFingerprint);
+      if (r.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
+      return r.state === 'ok' ? r.value.filter((e) => e.peer === peer).map((e) => e.passId) : [];
+    },
+  };
 }
 
 // ── the one-time move of an owner's rows from the shared index key to the owner's own ─────────────────────
