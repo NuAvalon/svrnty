@@ -7,10 +7,12 @@ import assert from 'node:assert/strict';
 import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
 import {
   enqueueGateArrival, initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, getContactByFingerprint,
-  readSecondSets, readIssuedGatePasses, joinerSetRows, joinerSetIsStored, makeFreshJoinerSet, type JoinerSetDecision,
+  readSecondSets, readIssuedGatePasses, joinerSetRows, joinerSetIsStored, makeFreshJoinerSet, commitExtra, type JoinerSetDecision,
 } from '@/lib/identity/client-store';
 import { admitWithVisibility } from './pending-visibility';
 import { visibilityStart } from './visibility-start';
+import { applyVisibility } from './contact-visibility';
+import { blockContactWithSets } from '@/lib/trust/block-latch-wiring';
 
 let alice: HybridRecipient;
 let bob: HybridRecipient;
@@ -27,10 +29,11 @@ const arrival = () => ({
   fingerprint: bob.fingerprint, displayName: 'Bob', publicKeyArmored: bob.publicKeyArmored, pqKemPublicKey: bob.pqKemPublicKey, pqSigPublicKey: bob.pqSigPublicKey,
   epoch: 0, inviteNonce: 'nonce-1', mintChannel: 'remote', arrivedAt: new Date().toISOString(), direction: 'scanned_giver',
 }) as never;
-const rec = () => ({
+const recFields = () => ({
   name: 'Bob', email: '', fingerprint: bob.fingerprint, public_key: bob.publicKeyArmored, pq_kem_public_key: bob.pqKemPublicKey,
   pq_sig_public_key: bob.pqSigPublicKey, trust_level: 'known', epoch: 0, version: 0, metadata: {},
-}) as never;
+});
+const rec = () => recFields() as never;
 const fields = { name: 'Bob', tags: [], notes: '' };
 
 async function settingsKeys(): Promise<string[]> {
@@ -93,4 +96,28 @@ test('AS4 with `more` absent the admit writes exactly its old rows; the set adds
   const added = withSet.filter((k) => !without.includes(k));
   assert.ok(added.length > 0, 'the set adds rows');
   assert.ok(added.every((k) => /^(second_sets|gate_passes|gate_high_water|pair_keys?):/.test(k)), `only the set's own rows are added: ${added.join(', ')}`);
+});
+test('AS5 an already blocked person: the set builder refuses, and nothing is written', async () => {
+  const contact = await addContact(alice.fingerprint, { ...recFields(), metadata: applyVisibility({}, false) } as never);
+  await blockContactWithSets(alice.fingerprint, contact.id, bob.fingerprint);
+  await assert.rejects(
+    joinerSetRows(alice.fingerprint, bob.fingerprint, makeFreshJoinerSet(), () => {}),
+    /joiner-set-blocked/,
+  );
+  const sets = await readSecondSets(alice.fingerprint);
+  assert.ok(sets.state !== 'ok' || sets.value.length === 0, 'no set row');
+  const passes = await readIssuedGatePasses(alice.fingerprint);
+  assert.ok(passes.state !== 'ok' || passes.value.length === 0, 'no pass row');
+});
+
+test('AS6 the contact row is in the compare set: a Block after the read loses the commit', async () => {
+  const contact = await addContact(alice.fingerprint, { ...recFields(), metadata: applyVisibility({}, false) } as never);
+  const rows = await joinerSetRows(alice.fingerprint, bob.fingerprint, makeFreshJoinerSet(), () => {});
+  assert.ok(rows.expects.some((e) => e.store === 'contacts' && e.key === contact.id), 'CONTROL: the contact row is pinned');
+  await blockContactWithSets(alice.fingerprint, contact.id, bob.fingerprint);
+  assert.equal(await commitExtra(async () => rows), false, 'the pre-block rows must not commit');
+  const sets = await readSecondSets(alice.fingerprint);
+  assert.ok(sets.state !== 'ok' || sets.value.length === 0, 'no set row');
+  const passes = await readIssuedGatePasses(alice.fingerprint);
+  assert.ok(passes.state !== 'ok' || passes.value.length === 0, 'no pass row');
 });

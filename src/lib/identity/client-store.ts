@@ -2736,8 +2736,8 @@ export interface JoinerSetDecision {
 }
 
 /**
- * The rows of the joiner's set for ONE person, to be committed in the same transaction as the contact (admitWithVisibility's `more`). Both rows read here are pinned:
- * the commit lands only if neither changed since.
+ * The rows of the joiner's set for ONE person, to be committed in the same transaction as the contact (admitWithVisibility's `more`). The settings rows read here are pinned,
+ * as is the contact row when this person is already in the book: the commit lands only if none changed since. A blocked person is refused.
  * - A set already WAITING for this person, whose pass is still in the book: that set is the answer again, and nothing is written (plan v8: while a set waits, another Grow
  *   sends that same set; two taps and two tabs make one set the same way).
  * - Otherwise the fresh pass goes into the book (a fresh id, the book's next seq) and K into the second-set record as 'waiting'. A waiting entry whose pass is gone from
@@ -2759,9 +2759,17 @@ export async function joinerSetRows(ownerFingerprint: string, peer: string, fres
   const sets = await decodeSealed(setsRow, ownerFingerprint, SECOND_SETS_RECORD_ID, parseSecondSets);
   if (book.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
   if (sets.state === 'unreadable') throw new Error('the second sets are unreadable; refusing to write over them');
+  const contact = await getContactByFingerprint(ownerFingerprint, peer);
+  const contactRow = contact ? ((await txGet<Record<string, unknown>>('contacts', contact.id)) ?? null) : null;
+  if (contact && !contactRow) throw new Error('the contact moved while the joiner set was read; nothing was written');
+  const contactNow = contactRow ? await decryptContactIfNeeded(contactRow) : null;
+  if ((contact && isBlockedEither(contact as unknown as Record<string, unknown>)) || (contactNow && isBlockedEither(contactNow as unknown as Record<string, unknown>))) {
+    throw new Error('joiner-set-blocked: refusing to write a set for a blocked person');
+  }
   const expects: Expect[] = [
     { store: 'settings', key: bookKey, expected: bookRow as StoredRow },
     { store: 'settings', key: setsKey, expected: setsRow as StoredRow },
+    ...(contact && contactRow ? [{ store: 'contacts', key: contact.id, expected: contactRow as StoredRow }] : []),
   ];
   const passes = book.state === 'ok' ? book.value.passes : [];
   const list = sets.state === 'ok' ? sets.value : [];
