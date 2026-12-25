@@ -24,8 +24,8 @@ def main() -> None:
     prk = mac(bytes(32), key)
     know = mac(prk, info + b"\x01")
 
-    t = mac(know, lp(b"t") + lp(viewer))[:8]
-    k = mac(know, lp(b"k") + lp(viewer))[:8]
+    t = mac(know, lp(b"t") + lp(viewer))[:16]
+    k = mac(know, lp(b"k") + lp(viewer))[:16]
     c = hashlib.sha256(lp(b"svrnty:know-slot-c:v1") + lp(k) + lp(v)).digest()[:16]
     z = hashlib.sha256(lp(b"svrnty:know-slot-z:v1") + lp(t) + lp(p)).digest()[:16]
     print(json.dumps({

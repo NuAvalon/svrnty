@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { bytesToHex, hexToBytes, randomBytes } from '@noble/hashes/utils.js';
-import { classSlotFor } from './line-visibility/slot-v2';
-import { classPairSlots, lineHolds, mySlotFor, pairSlots } from './trust-line-slot';
+import { classSlotFor, deriveBondLineKey } from './line-visibility/slot-v2';
+import { classPairSlots, lineHolds, mySlotFor, pairSlots, trustLineKey } from './trust-line-slot';
 import {
   KNOW_SLOT_BYTES, KnowSlotError, type KnowSlotErrorCode,
   knowSlotKey, myKnowSlot, knowLookupKey, knowTieHolds,
@@ -34,11 +34,11 @@ function refuses(code: KnowSlotErrorCode, call: () => unknown) {
 
 test('know slot: independent known answers for key, both slots and lookup', () => {
   const { p, v } = halves();
-  assert.equal(KNOW_SLOT_BYTES, 24);
+  assert.equal(KNOW_SLOT_BYTES, 32);
   assert.equal(bytesToHex(knowSlotKey(K, P, V)), '3141dab73d1f20926374cadd98235b71875a2248996e7308657e48758456dd49');
-  assert.equal(bytesToHex(p), '80ce77ae46a0aaa6d2f991049d11dd946013ecb645ac36ae');
-  assert.equal(bytesToHex(v), '27b623d01446dc7050176547012fec6637000ca70244dd97');
-  assert.equal(bytesToHex(knowLookupKey(p, P)), '27b623d01446dc7050176547012fec66');
+  assert.equal(bytesToHex(p), '80ce77ae46a0aaa6bbdaf997b386f42db5b2ee1a3ca86b24a12245b0347dc89b');
+  assert.equal(bytesToHex(v), '2421559eadedf593cf4cbd4c9013820037000ca70244dd9785145058b5e2f6b0');
+  assert.equal(bytesToHex(knowLookupKey(p, P)), '2421559eadedf593cf4cbd4c90138200');
 });
 
 test('know slot: the right senders match in either order', () => {
@@ -84,19 +84,24 @@ test('know slot: halves addressed to different viewers do not combine', () => {
 
 test('know slot: Know and trust-line slots stay separate in both directions, v1 and class', () => {
   const { p, v } = halves();
+  // A trust-line slot has another size today, so each side refuses the other's. The keys differ too, so equal sizes later would not make them fit.
   function check({ presenterSlot: x, voucherSlot: y }: ReturnType<typeof pairSlots>) {
-    assert.equal(knowTieHolds(p, P, y, V), false);
-    assert.equal(knowTieHolds(x, P, v, V), false);
-    assert.equal(knowTieHolds(x, P, y, V), false);
+    for (const line of [x, y]) {
+      refuses('bad-slot', () => knowTieHolds(line, P, v, V));
+      refuses('bad-slot', () => knowTieHolds(p, P, line, V));
+      refuses('bad-slot', () => knowLookupKey(line, P));
+    }
     for (const [left, right] of [[p, y], [x, v], [p, v]]) {
-      assert.equal(lineHolds(left, P, right, V), false);
-      assert.equal(lineHolds(right, V, left, P), false);
+      assert.throws(() => lineHolds(left, P, right, V));
+      assert.throws(() => lineHolds(right, V, left, P));
     }
   }
   // Exercise both raw primitives and the actual senders with the same input key.
   check(pairSlots(K, P, V, A, 7));
   check(classPairSlots(K, P, V));
+  assert.notDeepEqual(knowSlotKey(K, P, V), deriveBondLineKey(K, P, V, 1, 2));
   for (const role of ['alpha', 'beta'] as const) {
+    assert.notDeepEqual(knowSlotKey(K, P, V), trustLineKey(K, P, V, role));
     const v1 = { kBS: K, viewerFp: A, roll: 7, role };
     const v2 = { kAB: K, g: 1, e: 2, role };
     check({
@@ -126,7 +131,7 @@ test('know slot: typed refusals do not disclose key, fingerprint or slot data', 
     refuses('bad-key', () => knowSlotKey(bad, P, V));
     refuses('bad-key', () => myKnowSlot({ ...args, K: bad }));
   }
-  for (const bad of [p.slice(1), randomBytes(25), new Uint8Array(), undefined as unknown as Uint8Array]) {
+  for (const bad of [p.slice(1), randomBytes(24), randomBytes(33), new Uint8Array(), undefined as unknown as Uint8Array]) {
     refuses('bad-slot', () => knowLookupKey(bad, P));
     refuses('bad-slot', () => knowTieHolds(bad, P, v, V));
     refuses('bad-slot', () => knowTieHolds(p, P, bad, V));

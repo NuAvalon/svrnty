@@ -7,7 +7,9 @@ import { concatBytes, hexToBytes } from '@noble/hashes/utils.js';
 import { ctEqual } from '../crypto/ct-equal';
 import { lpBin, lpStr } from '../crypto/lp-tlv';
 
-const PART = 8;
+// The secret part. Whoever holds ONE half can test a guessed other end offline by trying every value of this part, and people keep halves for
+// years. 16 bytes: 2^128 tries, about 2^64 steps for a quantum search (the AES-128 level). 8 bytes would be 2^64 and 2^32: too little.
+const PART = 16;
 const BIND = 16;
 export const KNOW_SLOT_BYTES = PART + BIND;
 
