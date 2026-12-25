@@ -242,7 +242,8 @@ test('R11 the doorbell listener never reads the message: any message, even one s
   const sender = new BroadcastChannel('svrnty-carrier-test');
   sender.postMessage({ send: 'X', to: 'everyone' });
   sender.postMessage('anything');
-  await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 100 && rings.length < 2; i++) await new Promise((r) => setTimeout(r, 20)); // a busy machine delivers late
+  await new Promise((r) => setTimeout(r, 50)); // and a third ring would still be seen
   sender.close(); close();
   assert.deepEqual(rings, [0, 0], 'rung twice, with nothing passed on');
 });
