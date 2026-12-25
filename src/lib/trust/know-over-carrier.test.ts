@@ -43,7 +43,7 @@ import {
 import { SEALED } from '../carrier/update-carrier-test-kit';
 import { decodeInner, deriveRestoreKey, openBlob, pairKeyId } from '../carrier/update-seal';
 import { KNOW_CELL_PAYLOAD_MAX, KNOW_POINTS_PER_CELL } from './know-batch';
-import { DAY_MS, HOUR_MS, RUN_EXPIRY_MS, bucketFor, createKnowEngine, knowCandidates, memoryKnowRunStore, type KnowEngine, type OverlapKind } from './know-engine';
+import { DAY_MS, HOUR_MS, bucketFor, createKnowEngine, knowCandidates, memoryKnowRunStore, type KnowEngine, type OverlapKind } from './know-engine';
 import { dhPsiX25519 } from './know-scheme';
 
 const A = 'a1'.repeat(32);
@@ -279,13 +279,22 @@ function makeWorld(o: WorldOptions = {}) {
       // The same test token as the engine's own tests (32 bytes from the id), so the phones' tokens agree.
       tokenFor: async (person) => sha256(new TextEncoder().encode(`test token of ${person}`)),
       bookSize: async () => p.book.length,
-      send: async (peer, payloads) => {
-        for (const body of payloads) {
-          if (p.faults.send > 0 && --p.faults.send === 0) throw new Error('the carrier could not record the send (test)');
-          p.refs += 1;
-          await p.carrier.send({ peer, kind: 'bulk', feature: KNOW_TAG, body, ...(opt.refs ? { ref: `know-${p.refs}` } : {}) });
-          p.sent += 1;
+      // One call per run or answer; it says which cells the carrier recorded (a refusal part way leaves the rest unrecorded).
+      send: async (peer, payloads, onRecorded) => {
+        const rec = payloads.map(() => false);
+        try {
+          for (const [i, body] of payloads.entries()) {
+            if (p.faults.send > 0 && --p.faults.send === 0) throw new Error('the carrier could not record the send (test)');
+            p.refs += 1;
+            await p.carrier.send({ peer, kind: 'bulk', feature: KNOW_TAG, body, ...(opt.refs ? { ref: `know-${p.refs}` } : {}) });
+            rec[i] = true;
+            p.sent += 1;
+          }
+        } catch (e) {
+          onRecorded?.(rec);
+          throw e;
         }
+        onRecorded?.(rec);
       },
       store: p.runs,
       orderKey: rng(32),
@@ -738,27 +747,22 @@ test('FAULT, the initiator restores and its run rows are lost too: it runs again
   await assertEndState(w, [[a, b]]);
 });
 
-test('FAULT, the initiator restores while one initiate cell the relay refused still waits in its row (run rows kept): that cell is gone with the row, and the run stays open until it expires', async () => {
+test('FAULT, the initiator restores while one initiate cell the relay refused still waits in its row (run rows kept): restored() withdraws the open run, and a new run completes the same day', async () => {
   const { w, a, b } = await met(300);
   w.opt.perMinute = 2; // three initiate cells: the relay takes two and refuses the third for a minute
   await w.round(w.t.now + 2 * MINUTE_MS);
-  const m = await w.phase('restore with a refused cell waiting', () => done(a, b, 'full') === 1, 2 * HOUR_MS, async () => {
+  const m = await w.phase('restore with a refused cell waiting, then restored() and a new run', () => done(a, b, 'full') === 1, 2 * HOUR_MS, async () => {
     assert.equal(await a.engine.start(B, 'full'), 'started');
     assert.equal(w.relay.count.refusedBulk, 1);
     await w.restore(a, 'kept');
+    assert.equal(await a.engine.restored([B]), 1, 'the open run is withdrawn');
+    assert.notEqual(await a.engine.runState(B, false), 'running');
+    assert.equal(await a.engine.start(B, 'full'), 'started', 'a new session');
   });
-  fault('restore: initiator, one refused cell still in its row', w, m, { book: 300 });
-  // MEASURED TODAY: the responder holds two of three cells and never answers; the initiator's engine still counts the run as open.
-  assert.equal(m.reached, false);
-  assert.equal(await a.engine.runState(B, false), 'running');
-  assert.equal(await a.engine.start(B, 'full'), 'busy');
-  // The engine's own backstop: the run expires 14 days after its last phone ack, and a new run finishes.
-  w.opt.perMinute = null;
-  await w.round(w.t.now + RUN_EXPIRY_MS + HOUR_MS);
-  assert.equal(await a.engine.expire(B), true);
-  const again = await fullRun(w, a, b, 'after the run expired');
-  fault('restore: initiator, one refused cell: after expiry, a new run', w, again, { book: 300 });
-  assert.ok(again.reached, again.left);
+  fault('restore: initiator, one refused cell still in its row, then restored()', w, m, { book: 300 });
+  assert.ok(m.reached, m.left);
+  assert.ok(m.msToGoal! < DAY_MS, 'the same day');
+  assert.equal(done(a, b, 'withdrawn'), 1, 'the withdrawn run was reported once');
   assert.deepEqual(held(a, b), shared(a, b));
 });
 
@@ -798,24 +802,17 @@ test('FAULT, the handler throws once before the engine sees a cell (the last ini
   }
 });
 
-test('FAULT, the send port fails once while the responder answers a run of two initiate cells: the answer is stored and charged, never sent, and the run stays open until it expires', async () => {
+test('FAULT, the send port fails once while the responder answers a run of two initiate cells: the answer is stored unsent, the last cell handed over again sends it, and the run completes', async () => {
   const { w, a, b } = await met(150);
   b.faults.send = 1;
-  const m = await fullRun(w, a, b, 'the answer is never sent');
+  const m = await fullRun(w, a, b, 'the stored answer goes out when the last cell comes again');
   fault('send fails once while answering (2 initiate cells)', w, m, { book: 150, results: b.results.join(',') });
-  // MEASURED TODAY: the carrier hands the LAST initiate cell over again; the engine has dropped the other one and holds it as a new, incomplete run.
-  assert.equal(m.reached, false);
-  assert.equal(await w.unsettled(), '', 'the carrier itself is settled: every cell was handed over and acked');
+  assert.ok(m.reached && m.clean, m.left);
   const row = (await b.runs.get(A))!;
-  assert.equal(row.answered.length, 1, 'the answer was stored');
-  assert.notEqual(row.caps.lastFullAt, null, 'and the 14-day full-run cap was charged for it');
-  assert.equal(await a.engine.runState(B, false), 'running');
-  // The backstop: 14 days after its last phone ack the run expires; by then the responder's cap is free again.
-  await w.round(w.t.now + RUN_EXPIRY_MS + HOUR_MS);
-  assert.equal(await a.engine.expire(B), true);
-  const again = await fullRun(w, a, b, 'after the run expired');
-  fault('send fails once while answering: after expiry, a new run', w, again, { book: 150 });
-  assert.ok(again.reached && again.clean, again.left);
+  assert.equal(row.answered.length, 1, 'one answer, stored once');
+  assert.equal(row.answered[0].unsent, undefined, 'and marked recorded');
+  assert.notEqual(row.caps.lastFullAt, null, 'the 14-day cap charged once, for that answer');
+  await assertEndState(w, [[a, b]], 1);
   assert.deepEqual(held(a, b), shared(a, b));
 });
 
@@ -828,23 +825,22 @@ test('FAULT, the send port fails once while the responder answers a run of ONE i
   await assertEndState(w, [[a, b]], 1);
 });
 
-test('FAULT, the overlap consumer throws once when the run completes: the cell handed over again is ignored, the run counts as done, and the result is never reported', async () => {
+test('FAULT, the overlap consumer throws once when the run completes: the result stays owed in the run row and arrives on the next call into the engine (the cell handed over again), once', async () => {
   const { w, a, b } = await met(150);
   a.faults.overlap = 1;
-  const m = await w.phase('the result is lost', () => a.learned.has(B), 2 * HOUR_MS, async () => {
+  const m = await w.phase('the result arrives', () => a.learned.has(B), 2 * HOUR_MS, async () => {
     assert.equal(await a.engine.start(B, 'full'), 'started');
   });
   fault('overlap consumer throws once', w, m, { book: 150, results: a.results.join(',') });
-  // MEASURED TODAY: the engine closed the run before it told its consumer, so the second hand-over finds no open run.
-  assert.equal(m.reached, false);
-  assert.equal(a.results[a.results.length - 1], 'ignored');
+  assert.equal(m.reached, true);
+  assert.equal(a.overlaps.filter((o) => o.peer === B && o.kind === 'full').length, 2, 'handed over twice: the throw, then the owed report');
+  assert.deepEqual([...a.learned.get(B)!].sort(), shared(a, b).sort());
+  assert.equal((await a.runs.get(B))?.reportsOwed?.length ?? 0, 0, 'nothing owed once the handler returned');
   assert.equal(await a.engine.runState(B, false), 'done');
-  assert.deepEqual(held(a, b), []);
-  assert.ok(shared(a, b).length > 0);
   assert.equal(await w.unsettled(), '');
 });
 
-test('FAULT, a nudge whose phone ack the relay refused is still tracked when the pair\'s key set changes: it is handed over a second time on the new set, after the rerun it asked for has finished', async () => {
+test('FAULT, a nudge whose phone ack the relay refused is still tracked when the pair\'s key set changes: handed over a second time on the new set, it is ignored as one already run under, and the rerun stands', async () => {
   const { w, a, b } = await met(150);
   await fullRun(w, a, b, 'first way');
   await fullRun(w, b, a, 'second way');
@@ -859,17 +855,17 @@ test('FAULT, a nudge whose phone ack the relay refused is still tracked when the
   assert.ok(first.reached, first.left);
   assert.deepEqual(held(b, a), shared(b, a));
   assert.match(first.left, /^a1>b2: 5 unacked; b2>a1: ack owed$/, 'the nudge and the four answer cells are still tracked by their sender, and the refused ack is owed again');
-  const m = await w.phase('then a key-set change', () => done(b, a, 'full') === 3, 2 * HOUR_MS, async () => {
+  const m = await w.phase('then a key-set change', async () => (await w.unsettled()) === '', 2 * HOUR_MS, async () => {
     await w.rekey(a, b);
   });
   fault('nudge twice: then a key-set change', w, m, { book: 150, results: [a.results.slice(-4).join(','), b.results.slice(-6).join(',')] });
-  // MEASURED TODAY: the five tracked cells move to the new set and are handed over again. The nudge withdraws the finished rerun; the next
-  // rerun carries the same session id with new points, which the nudger's stored answer for that id refuses.
-  assert.equal(done(b, a, 'withdrawn'), 2);
-  assert.equal(m.reached, false);
-  assert.deepEqual(held(b, a), []);
-  assert.ok(shared(b, a).length > 0);
-  assert.equal(await b.engine.runState(A, false), 'running');
+  // The five tracked cells move to the new set and are handed over again. The nudge comes a second time with an id its receiver already
+  // ran under: it is ignored, so the finished rerun stands, nothing is withdrawn again and no run is left open.
+  assert.ok(m.reached, m.left);
+  assert.equal(done(b, a, 'withdrawn'), 1, 'withdrawn once, by the first nudge');
+  assert.equal(done(b, a, 'full'), 2, 'no third run');
+  assert.deepEqual(held(b, a), shared(b, a));
+  assert.notEqual(await b.engine.runState(A, false), 'running');
 });
 
 test('FAULT, a phone ack the relay refuses (the acker had just used its minute): it is owed again and goes when the minute frees, so the cells it acks are never sent again and the rows settle within the run', async () => {
@@ -908,7 +904,7 @@ for (const perMinute of [null, 8]) {
 
 // ── 4: what the engine is told ───────────────────────────────────────────────────────────────────────────────────────────────
 
-test('SIGNALS: a phone ack reaches the engine only for a cell sent with a ref; a send the carrier refuses leaves the run open with nothing sent', async () => {
+test('SIGNALS: a phone ack reaches the engine only for a cell sent with a ref; a send the carrier refuses keeps the run unsent, and a later start sends the same cells', async () => {
   const { w, a, b } = await met(60);
   await fullRun(w, a, b, 'run');
   assert.deepEqual([a.signals.phoneAcked, b.signals.phoneAcked], [a.sent, b.sent], 'one report per cell sent with a ref');
@@ -919,11 +915,17 @@ test('SIGNALS: a phone ack reaches the engine only for a cell sent with a ref; a
   assert.deepEqual([plain.a.signals.phoneAcked, plain.b.signals.phoneAcked], [0, 0], 'the engine\'s send port names no ref, so without one the carrier has nothing to report');
 
   // The carrier refuses a send for a contact whose pair key this phone does not hold (its keys are not back yet).
+  const key = w.keys.get(`${B}>${A}`);
   w.keys.set(`${B}>${A}`, null);
   const offered = w.relay.count.offered;
-  await assert.rejects(b.engine.start(A, 'full'), /no pair key/);
+  assert.equal(await b.engine.start(A, 'full'), 'not-eligible', 'a refused send is a refused start');
   assert.equal(w.relay.count.offered, offered, 'nothing left the phone');
-  // MEASURED TODAY: the run row was written before the send, so the engine counts a run nothing was sent for as open.
-  assert.equal(await b.engine.runState(A, false), 'running');
-  assert.equal(await b.engine.start(A, 'full'), 'busy');
+  const kept = (await b.runs.get(A))?.out;
+  assert.ok(kept && kept.unsent?.length === kept.cells?.length, 'the run is kept, every cell unsent');
+  w.keys.set(`${B}>${A}`, key!);
+  assert.equal(await b.engine.start(A, 'full'), 'started', 'once the key is back, the next start sends the kept run');
+  const sent = (await b.runs.get(A))?.out;
+  assert.equal(sent?.session, kept!.session, 'the same run, the same id');
+  assert.equal(sent?.secret, kept!.secret, 'the same secret: nothing blinded twice');
+  assert.equal(sent?.unsent, undefined, 'all of it recorded now');
 });

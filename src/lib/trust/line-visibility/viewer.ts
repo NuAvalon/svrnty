@@ -23,6 +23,8 @@ interface PendingChunk {
 }
 
 interface SenderState {
+  /** The carrier's order for this sender is (era, seq), compared in that order: seq starts again in a new era (a new key set's row). */
+  lastEra: number;
   lastSeq: bigint;
   fullEpoch: number;
   pendingChunks: Map<number, PendingChunk>;
@@ -35,6 +37,7 @@ export type GetContacts = () => ContactRelation[] | Promise<ContactRelation[]>;
 
 function emptyState(): SenderState {
   return {
+    lastEra: 0,
     lastSeq: BigInt(0),
     fullEpoch: 0,
     pendingChunks: new Map(),
@@ -136,6 +139,14 @@ export function createLineViewer(args: {
       return;
     }
     const state = stateFor(msg.peer);
+    const era = typeof msg.era === 'number' ? msg.era : 0; // a message without an era reads as era 0
+    if (era < state.lastEra) return; // an older era: stale, draws nothing
+    if (era > state.lastEra) {
+      // A new era: its seq starts again. Its first update is taken as the era's start, as the very first update ever is; the gap rule runs from it.
+      state.lastEra = era;
+      state.lastSeq = BigInt(0);
+      state.pendingChunks.clear(); // a chunk held from the old era never joins one of the new (a set number can come again after a restore)
+    }
     if (msg.seq <= state.lastSeq) return; // replay or stale data draws nothing
     const selfContained = (cell.kind === 'full-chunk' && cell.chunkCount === 1) || cell.kind === 'filler' || cell.cut === true;
     if (state.lastSeq > BigInt(0) && msg.seq > state.lastSeq + BigInt(1)) {
