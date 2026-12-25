@@ -1,8 +1,8 @@
 // src/lib/contacts/own-file-blocks-wiring.ts
 // Binds own-file-blocks.ts to the real store and to the ONE Block the screens use (block-latch-wiring.ts), so a Block that comes out of a file is the same Block as a tap.
-import { addContactFromFile, getAllContacts, getContactByFingerprint, updateContact } from '@/lib/identity/client-store';
+import { addContactFromFile, getAllContacts, getContactByFingerprint } from '@/lib/identity/client-store';
 import { personRows } from '@/lib/trust/admit-person';
-import { setContactBlocked } from '@/lib/trust/block-latch-wiring';
+import { blockContactWithSets, setContactBlocked } from '@/lib/trust/block-latch-wiring';
 import { withSafetyWrite } from './safety-write';
 import { blockPatch } from './metadata-patches';
 import { importBlocked, type BlockedImport, type BlockedPorts } from './own-file-blocks';
@@ -18,7 +18,7 @@ export function blockedPortsFor(ownerFingerprint: string): BlockedPorts {
       return addContactFromFile(ownerFingerprint, { ...fresh, ...blockPatch(fresh, true) });
     },
     finishBlock: async (row, fingerprint) =>
-      (await setContactBlocked(ownerFingerprint, fingerprint, true, () => withSafetyWrite(row.id, () => updateContact(row.id, (held) => blockPatch(held, true))))).finished,
+      (await setContactBlocked(ownerFingerprint, fingerprint, true, () => withSafetyWrite(row.id, () => blockContactWithSets(ownerFingerprint, row.id, fingerprint)))).finished,
   };
 }
 

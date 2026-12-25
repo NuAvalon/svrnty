@@ -2761,6 +2761,62 @@ export async function secondSetFor(ownerFingerprint: string, peer: string): Prom
   return e ? { passId: e.passId, key: e.key, state: e.state } : null;
 }
 
+// ── M4: a Remove or a Block takes the person's WHOLE set in the SAME commit (plan v8:142 "Both passes, the pair key and a waiting or leaving set go with the person. A new Grow
+// afterwards makes a new key."). One builder for both: removeContact adds it to its delete, the Block adds it to its flag write (blockContactWithSets), so a stale K can never meet
+// a pass issued after an Unblock (K-2): the K, every pass this owner issued to them, the pass they issued to this owner, and any waiting or leaving set leave together or not at all.
+
+/**
+ * The rows that take ONE person's set out, to be committed in the same transaction as the Remove's delete or the Block's flag (`ContactWriteExtra`). Each of the four records is
+ * read once here and pinned, ALSO when it is absent or does not hold the person (compared, nothing written): the commit lands only if none changed since, so a pass issued or a set
+ * started for this person between the read and the commit makes the commit retry and take it too. Locked THROWS before anything is decided (a locked session reads every record as
+ * unreadable). The id is cleaned by canonicalPersonId first (capitals, colons, spaces); one that is still not a person id (a keyless contact) gives no rows.
+ * An UNREADABLE record is RESET (its exact row deleted in the same commit), never a refusal: a Remove or a Block must never be stoppable by our own storage fault (as
+ * deletePairKey). Every one of these records fails closed when lost (no K: the line stays dark until a re-Grow; no pass: nobody gets in on it). THE BOUND: such a record is deleted WHOLE,
+ * so every OTHER person's entries in it go too (they re-pair or are issued a new pass); a record this build cannot read includes one written by a newer build, so an OLDER
+ * build meeting a newer format of these four records resets them at its first Block or Remove. `reset` names the lost
+ * records; with no `reset`, one console line counts them (record kinds only, never a person id or a key).
+ */
+export async function personSetsLeaveRows(ownerFingerprint: string, peer: string, reset?: (records: string[]) => void): Promise<ContactWriteExtra> {
+  requireUnlockedBook();
+  const person = canonicalPersonId(peer); // the same person however the contact was saved (capitals, colons, spaced groups)
+  if (person === null) return { expects: [], ops: [] };
+  const snap = sealSnapshot(); // BEFORE any read: the reads, the decisions and the sealing are judged by one session
+  const expects: Expect[] = [];
+  const ops: TxOp[] = [];
+  const lost: string[] = [];
+  const one = async <T>(name: string, key: string, recordId: string, parse: (x: unknown) => T | null, without: (v: T) => T | null, seal: (v: T) => Promise<unknown>): Promise<void> => {
+    const row = (await txGet<SealedRow>('settings', key)) ?? null;
+    const held = await decodeSealed(row, ownerFingerprint, recordId, parse);
+    if (held.state === 'absent') { expects.push({ store: 'settings', key, expected: null }); return; } // pinned absent: one written meanwhile makes the commit retry
+    if (held.state === 'unreadable') {
+      expects.push({ store: 'settings', key, expected: row as StoredRow });
+      ops.push({ store: 'settings', delete: key });
+      lost.push(name);
+      return;
+    }
+    const next = without(held.value);
+    if (next === null) { expects.push({ store: 'settings', key, expected: row as StoredRow }); return; } // the person is not in it: nothing written, but pinned
+    expects.push({ store: 'settings', key, expected: row as StoredRow });
+    ops.push({ store: 'settings', value: { key, value: await seal(next) } });
+  };
+  await one('pass-book', gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook,
+    (b) => (b.passes.some((e) => e.peer === person) ? { hwm: b.hwm, passes: b.passes.filter((e) => e.peer !== person) } : null), // the mark stays: a later issue never goes lower
+    (b) => sealGatePasses(ownerFingerprint, b, snap));
+  await one('outbound-passes', gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealOutboundGatePasses(ownerFingerprint, l, snap));
+  await one('pair-keys', pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealPairKeys(ownerFingerprint, l, snap));
+  await one('second-sets', secondSetsSettingKey(ownerFingerprint), SECOND_SETS_RECORD_ID, parseSecondSets,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealSecondSets(ownerFingerprint, l, snap));
+  expects.push(epochExpectOf(snap)); // the reads above, pinned or not, were judged by this session
+  if (reset) reset(lost);
+  else if (lost.length > 0) console.warn(`[contacts] a Remove or Block reset ${lost.length} unreadable record(s): ${lost.join(', ')}`);
+  return { expects, ops };
+}
+
 // ── M2: the GIVER's Admit commits the joiner's carried set (plan v8 "M2" + "A second Grow") ────────────────────────────────────────────────────────────────
 // CONSUMED ANSWERS: which (invite nonce, joiner) answers this owner has already admitted a set from. ONE owner-sealed record, a few entries per person, listed in
 // OWNER_SEALED_SETTINGS; like the second sets, never in exportAll, a backup, an import or the vault (a restored device has no issued code for an old answer either, so the
@@ -4755,7 +4811,13 @@ export async function addContactFromProvenRestore(ownerFingerprint: string, cont
 async function withBlockOfBackup(ownerFingerprint: string, here: ContactRecord, fromBackup: ContactRecord): Promise<ContactRecord | null> {
   if (admitContact(fromBackup) || !admitContact(here)) return here;
   try {
-    await updateContact(here.id, (fresh) => blockPatch(fresh, true));
+    let setsWrote = false; // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one
+    await updateContactIfWithin(here.id, (fresh) => blockPatch(fresh, true), async () => {
+      const sets = await personSetsLeaveRows(ownerFingerprint, (await idOfEntry(here)) ?? here.fingerprint);
+      setsWrote = sets.ops.length > 0;
+      return sets;
+    });
+    if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
   } catch (e) {
     if (await getContact(here.id, ownerFingerprint)) throw e;
     return null;
@@ -5339,7 +5401,9 @@ export async function updateContactsWithin(
   });
 }
 
-type RemoveContactOpts = { releaseJoinerFp?: string };
+/** releaseJoinerFp: the person also leaves every issued-code row. personSetsOf: the person's whole set (both passes, K, a waiting or leaving set) leaves in the same commit (M4,
+ *  personSetsLeaveRows). Both are skipped while ANOTHER entry of the same person stays: an entry was removed, not the person. */
+type RemoveContactOpts = { releaseJoinerFp?: string; personSetsOf?: string };
 export async function removeContact(id: string, opts?: RemoveContactOpts): Promise<void> {
   // enc-b B4: delete the record AND rewrite the book manifest over the post-remove set in ONE tx, so a
   // removal can't leave a stale manifest that would false-alarm as corruption on the next unlock.
@@ -5356,11 +5420,21 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
   if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
     const old = await txGet<Record<string, unknown>>('contacts', id);
     if (!old) return;
-    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) return;
+    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) {
+      // M4 on a book that cannot be sealed: the person's set leaves in a SECOND commit right after the delete (the sealed lists are their own records; the plaintext row's
+      // commit cannot carry them). THE BOUND: not one commit on this road; if that commit cannot be made either, one console line says the set stayed (no id).
+      if (opts?.personSetsOf) {
+        const leftSet = await commitExtra(() => personSetsLeaveRows(owner, opts.personSetsOf!)).then((ok) => { if (ok) fireTrustEvidenceChange(owner); return !ok; }, () => true);
+        if (leftSet) console.warn('[contacts] a Remove on a book that could not be sealed left the person\'s set in place');
+      }
+      return;
+    }
     throw new Error('the contacts of this device could not be sealed just now; nothing was changed');
   }
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
+  let setsWrote = false; // M4: the attempt that commits says whether the person's sealed lists changed; the mirror hears of it after the commit
   await casRetry(id, async () => {
+    setsWrote = false;
     const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
@@ -5371,13 +5445,20 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
     const expected: Expect[] = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
     const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
+    const keepPerson = goneContact !== undefined && (opts?.releaseJoinerFp || opts?.personSetsOf) ? await anotherEntryOfSamePerson(bookNow, goneContact) : false;
+    // M4: the person's whole set leaves in this commit (all or nothing with the delete; every record pinned, so a concurrent Grow or issue makes this retry, never lose).
+    if (opts?.personSetsOf && !keepPerson) {
+      const sets = await personSetsLeaveRows(owner, opts.personSetsOf);
+      expected.push(...sets.expects);
+      ops.push(...sets.ops);
+      setsWrote = sets.ops.length > 0;
+    }
     // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
     if (opts?.releaseJoinerFp) {
       const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
       // The row names a person by the id their keys give; the caller hands over the spelling the contact was saved under. Both go, so a contact saved in capitals or with colons leaves nothing behind. But while ANOTHER
       // entry of the same person (the same id from readable keys) stays in the book, nothing is released: they removed an entry, not the person, and their reply again must still be a redelivery. An entry whose keys can't be read is not another entry.
-      const keep = goneContact !== undefined && (await anotherEntryOfSamePerson(bookNow, goneContact));
-      const released = keep ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
+      const released = keepPerson ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
       if (released !== null) {
         expected.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: issuedBefore });
         ops.push({ store: 'settings', value: { key: ISSUED_GROW_CODES_KEY, value: released } });
@@ -5385,6 +5466,7 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     }
     return sealedCommit(await openDB(), expected, ops);
   });
+  if (setsWrote) fireTrustEvidenceChange(owner); // a pass or the outbound list left in that commit: the trust-evidence mirror reads them again
 }
 
 /**
@@ -6077,7 +6159,15 @@ export async function importPlaintextContacts(
   const existing: ContactRecord[] = incoming.length > 0 ? await getAllContacts(ownerFingerprint) : [];
   const hereBefore = new Set(existing.map((e) => e.id)); // somebody this same file brought a moment ago was not "already on this device"
   const blockHere = async (id: string) => {
-    const tightened = await updateContactIf(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }));
+    // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one (the flag alone would leave K and the passes behind).
+    const here = await getContact(id, ownerFingerprint);
+    let setsWrote = false;
+    const tightened = await updateContactIfWithin(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }), async () => {
+      const sets = await personSetsLeaveRows(ownerFingerprint, here ? ((await idOfEntry(here)) ?? here.fingerprint) : '');
+      setsWrote = sets.ops.length > 0;
+      return sets;
+    });
+    if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
     if (!tightened.applied) return;
     blockTightened++;
     if (hereBefore.has(id)) blockTightenedHere++;
