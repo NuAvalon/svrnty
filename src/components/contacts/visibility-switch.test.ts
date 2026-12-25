@@ -183,6 +183,19 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
   assert.deepEqual(leaving, [...leaving].sort((a, b) => a - b));
 });
 
+test('screen 2: only a real lock invalidates the sheet — effect cleanup cannot make a first Admit tap a no-op', () => {
+  const body = read('components/GrowGatePanel.tsx');
+  const from = body.indexOf('const stop = subscribeSessionLock(clearDecrypted);');
+  assert.ok(from !== -1, 'the lock subscription moved: look at this test again');
+  const tail = body.slice(from, body.indexOf('}, []);', from));
+  const r = tail.indexOf('return () => {');
+  assert.ok(r !== -1, 'the lock effect cleanup moved: look at this test again');
+  const cleanup = tail.slice(r);
+  assert.ok(cleanup.includes('invalidateContinuations();'), 'cleanup still invalidates sheet and decrypted-queue continuations');
+  assert.ok(!cleanup.includes('clearDecrypted();'), 'cleanup is not a lock: it must not run the lock wipe');
+  assert.ok(!cleanup.includes('lockInvalidatedSheet.current = true'), "React StrictMode's mount cleanup is not a lock; only the lock listener may invalidate the shown value");
+});
+
 test('screen 2: the sentence under the switch is the one for this sheet, between the switch and the button', () => {
   const body = read('components/GrowGatePanel.tsx');
   assert.ok(body.includes('{LINES[checkSwitch]}</p>}'));

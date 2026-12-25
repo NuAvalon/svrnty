@@ -111,9 +111,12 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   // Lock hygiene is stronger than hiding the rows: every decrypted arrival, every open sheet and every remembered id leaves this
   // component at once, and an async load that was already in flight is generation-invalid before its continuation can put it back.
   useEffect(() => {
-    const clearDecrypted = () => {
+    const invalidateContinuations = () => {
       turn.current += 1;
       loadTurn.current += 1;
+    };
+    const clearDecrypted = () => {
+      invalidateContinuations();
       lockInvalidatedSheet.current = true;
       setArrivals([]);
       seenRef.current = new Set();
@@ -132,7 +135,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
     };
     const stop = subscribeSessionLock(clearDecrypted);
     return () => {
-      clearDecrypted();
+      invalidateContinuations();
       stop();
     };
   }, []);
