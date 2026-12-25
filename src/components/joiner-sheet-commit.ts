@@ -4,7 +4,7 @@
 // at the Gate first and nothing is saved for later: the tap that used to do that is gone from this screen.
 //
 // Every outside call is injected, so a test can see exactly which arguments reach the store.
-import type { ContactWriteExtra, GateArrival } from '@/lib/identity/client-store';
+import type { ContactWriteExtra, GateArrival, SessionSnapshot } from '@/lib/identity/client-store';
 import type { AdmitAnswer, AdmitVisibilityFields, ExpectedVisibility } from '@/lib/contacts/pending-visibility';
 import type { JoinerAcceptDeps, JoinerAcceptResult } from '@/lib/trust/joiner-accept';
 import type { LensReassignPlan } from '@/lib/lenses/lens-plan';
@@ -46,10 +46,10 @@ export interface SheetLensChoice {
 }
 
 export interface SheetCommitDeps {
-  accept(owner: string, peer: string, deps: JoinerAcceptDeps, lensRows?: () => Promise<ContactWriteExtra>): Promise<JoinerAcceptResult>;
+  accept(owner: string, peer: string, deps: JoinerAcceptDeps, lensRows?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<JoinerAcceptResult>;
   acceptDeps(admit: JoinerAcceptDeps['admit']): JoinerAcceptDeps;
-  admit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: () => Promise<ContactWriteExtra>): Promise<void>;
-  lensRows(owner: string, bag: OwnerCardBag, plan: LensReassignPlan, defaultShown?: string): () => Promise<ContactWriteExtra>;
+  admit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<void>;
+  lensRows(owner: string, bag: OwnerCardBag, plan: LensReassignPlan, defaultShown?: string): (snap?: SessionSnapshot) => Promise<ContactWriteExtra>;
 }
 
 /**

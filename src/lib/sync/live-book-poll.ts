@@ -53,6 +53,7 @@ import {
   issuedCodeEntry,
   type ContactRecord,
   type IssuedCodeMap,
+  AtRestUnreadableError,
   getGateClaimStore,
 } from '@/lib/identity/client-store';
 import { resolveHybrid, type HybridSecretsSource, type LivingBookHybridSecrets } from '@/lib/crypto/living-book-sleeve';
@@ -71,12 +72,12 @@ import { pollWriteUnlessSafety } from '@/lib/contacts/safety-write';
 import { createAdoptCounter, type AdoptCounter } from '@/lib/messaging/session-adopt-policy';
 import { openMailboxEnvelope } from '@/lib/crypto/mailbox-envelope';
 import type { KnownContactIdentity } from '@/lib/trust/contact-update';
-import { admitContact, isFrozenContact } from '@/lib/trust/admit-contact';
+import { admitContact } from '@/lib/trust/admit-contact';
 import { admitPerson, admitsPersonOfRow, isFrozenPerson } from '@/lib/trust/admit-person';
 import { verifiedNoteSenderId } from '@/lib/messaging/note-auth';
 import { isHeldNote } from '@/lib/messaging/held-note';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
-import { verifyJoinerResponse, type PendingJoiner, type JoinerReplay, type JoinerOracle } from '@/lib/trust/joiner-response';
+import { JoinerOracleUnavailableError, verifyJoinerResponse, type PendingJoiner, type JoinerReplay, type JoinerOracle } from '@/lib/trust/joiner-response';
 import { acceptJoinerAtGate } from '@/lib/trust/grow-gate';
 import type { ConsumeSummary, JoinerResponseSeam, NoteResponseSeam, ReceiptResponseSeam } from './consume-mailbox';
 import { acceptInboundNote } from '@/lib/messaging/transport';
@@ -193,10 +194,15 @@ function tabCountedDigests(ownerFp: string): { has(d: string): boolean; add(d: s
  * markAcceptedInMap mutates it in place so a same-poll duplicate joiner is dropped, and
  * recordAcceptedJoiner persists the accept across polls.
  */
-export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybrid?: HybridSecretsSource, legs?: OpenLegCounter): JoinerResponseSeam {
+export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybrid?: HybridSecretsSource, legs?: OpenLegCounter, opts: { codesUnavailable?: boolean } = {}): JoinerResponseSeam {
   const ownFp = owner.fingerprint;
 
-  const acceptNonce = buildJoinerOracle(codes, ownFp); // exported below so the own-key read is testable on its own
+  const openOracle = buildJoinerOracle(codes, ownFp); // exported below so the own-key read is testable on its own
+  // Only a blob that opened as a joiner response reaches this oracle. Noise/contact-updates still classify normally; a genuine reply
+  // hits the row-local outage and is held retryable instead of being misclassified as noise and ack-deleted.
+  const acceptNonce: JoinerOracle = opts.codesUnavailable
+    ? () => { throw new JoinerOracleUnavailableError(); }
+    : openOracle;
 
   // Replies are COUNTED per code and per CLASS (a spent link replayed, a forged claim on an accepted pair, an outstanding link whose reply failed a check) by the consume loop, in ONE write per ack chunk and BEFORE that chunk is
   // acked (saveReplayCounts below); this seam only says what each reply is. What was already counted is remembered for the life of the tab (a digest of each blob), so a refused ack cannot count a reply twice.
@@ -648,7 +654,20 @@ export async function buildConsumeDeps(
   // both pollLiveBookOnce and startLiveBookPolling.tick) so the joiner accept-oracle is sync + reflects
   // codes minted since the last poll. loadIssuedCodeMap prunes expired entries.
   // If this throws, the poll never receives deps and so never runs its cycle.drop(): end the cycle here (R1).
-  const codes: IssuedCodeMap = await dropCycleOnThrow(cycle, () => loadIssuedCodeMap());
+  let codes: IssuedCodeMap;
+  let codesUnavailable = false;
+  try {
+    codes = await loadIssuedCodeMap(fingerprint);
+  } catch (e) {
+    // Row-local containment (#828): the issued-code bag is the accept oracle, not the mailbox itself. A corrupt one holds only
+    // joiner-acceptance work retryable; contact updates, notes, receipts and noise must keep moving and must not be misclassified.
+    if (!(e instanceof AtRestUnreadableError)) {
+      cycle.drop(); // same contract as dropCycleOnThrow: a build fault never leaks this poll's unlocked-key reference
+      throw e;
+    }
+    codes = Object.create(null);
+    codesUnavailable = true;
+  }
   // Unlock the notes store so received over-wire notes PERSIST on arrival (not just once /msg is open).
   // Same unlock passphrase the vault uses (store.ts initNotesStore, separate salt); the poll only runs
   // for an UNLOCKED identity, so the credential is already in memory — no new trust boundary crossed.
@@ -683,7 +702,7 @@ export async function buildConsumeDeps(
     decrypt: buildContactUpdateDecrypt(owner, hybrid, classicalCU, legs, gate),
     store: buildContactStore(fingerprint),
     // v2: NO joiner seam (it verifies through its own open, outside the gate, until first contact exists); consume skips it on v2 as well
-    joiner: gate ? undefined : buildJoinerSeam(owner, codes, hybrid, legs),
+    joiner: gate ? undefined : buildJoinerSeam(owner, codes, hybrid, legs, { codesUnavailable }),
     // S62: after a note is durably stored (acceptInboundNote returned), answer its sender with the hybrid MAC receipt. Best-effort:
     // the send is QUEUED (receipt-outbox.ts), never awaited, so a failed or slow receipt cannot fail or delay the note.
     note: buildNoteSeam(owner, undefined, hybrid, async (wire) => {

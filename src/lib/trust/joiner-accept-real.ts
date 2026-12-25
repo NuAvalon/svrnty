@@ -13,7 +13,7 @@ export function realJoinerAcceptDeps(admit: JoinerAcceptDeps['admit']): JoinerAc
     // The mailbox's secret keys are zeroed in withOwnMailboxV2's finally; only the id leaves. Null when no root is stored.
     mailboxId: (owner) => withOwnMailboxV2(owner, async (own) => own.mailboxId),
     fresh: makeFreshJoinerSet,
-    setRows: (owner, peer, fresh, decided) => joinerSetRows(owner, peer, fresh, decided),
+    setRows: (owner, peer, fresh, decided, snap) => joinerSetRows(owner, peer, fresh, decided, undefined, snap),
     admit,
     stored: (owner, peer, d) => joinerSetIsStored(owner, peer, d),
     evidenceChanged: fireTrustEvidenceChange,

@@ -3,7 +3,7 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
+import { AtRestUnreadableError, blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
 import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
@@ -17,14 +17,16 @@ export async function removeContactWithLatch(ownerFingerprint: string, contactId
   // saved string is the fallback when the keys can't be read (a keyless contact: simply deleted).
   const row = await getContact(contactId, ownerFingerprint);
   const person = (row ? await derivedIdOfStoredRow(row) : null) ?? durableId ?? null;
-  return removeWithLatch({
+  let inviteDeferred = false;
+  const result = await removeWithLatch({
     durableId: person ?? '',
     ...blockLatchPortsFor(ownerFingerprint),
     recordRemoved: (id) => recordRemovedContact(ownerFingerprint, id),
     // The person also leaves every issued-code row in the SAME commit as the delete: nothing the user removed outlives the removal. A keyless contact has no fingerprint to release.
     // M4: their whole set (both passes, K, a waiting or leaving set) leaves in that same commit too (personSetsLeaveRows).
-    removeContactRecord: () => removeContact(contactId, { releaseJoinerFp: durableId ?? undefined, personSetsOf: person ?? undefined }),
+    removeContactRecord: async () => { inviteDeferred = (await removeContact(contactId, { releaseJoinerFp: durableId ?? undefined, personSetsOf: person ?? undefined })).inviteDeferred; },
   });
+  return inviteDeferred ? { ...result, inviteDeferred: true } : result;
 }
 
 /**
@@ -33,8 +35,8 @@ export async function removeContactWithLatch(ownerFingerprint: string, contactId
  */
 export async function blockContactWithSets(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<void> {
   let setsWrote = false; // the attempt that commits says whether the person's sealed lists changed; the trust-evidence mirror hears of it after the commit
-  await updateContactIfWithin(contactId, (fresh) => blockPatch(fresh, true), async () => {
-    const sets = await personSetsLeaveRows(ownerFingerprint, durableId ?? '');
+  await updateContactIfWithin(contactId, (fresh) => blockPatch(fresh, true), async (snap) => {
+    const sets = await personSetsLeaveRows(ownerFingerprint, durableId ?? '', undefined, snap);
     setsWrote = sets.ops.length > 0;
     return sets;
   });
@@ -50,7 +52,8 @@ export async function setContactBlocked(
   durableId: string | null | undefined,
   blocked: boolean,
   writeBlockFlag: () => Promise<void>,
-): Promise<{ finished: boolean }> {
+): Promise<{ finished: boolean; inviteDeferred?: boolean }> {
+  let inviteDeferred = false;
   const applySuppression = async (): Promise<BlockSuppressionResult> => {
     const r = await applyBlockSuppression(ownerFingerprint, durableId, blocked);
     // Block also takes the person off every issued-code row, idempotently. blockWithLatch needs this step to NEVER throw and to say whether it finished: a release that fails is 'unfinished' (the
@@ -58,7 +61,11 @@ export async function setContactBlocked(
     if (blocked && durableId) {
       try {
         await releaseAcceptedJoiner(ownerFingerprint, durableId);
-      } catch {
+      } catch (e) {
+        // Row-local containment (#828): an unopenable issued-code row cannot be rewritten, but the Block's latch, flag and suppression
+        // are already durable and the blocked contact staying in the book closes the Gate retry path. Defer only this row's release;
+        // the unlock repair retries it when the row opens. Other store faults still make the Block honestly unfinished.
+        if (e instanceof AtRestUnreadableError) { inviteDeferred = true; return r; }
         return { wrote: r.wrote, outcome: 'skipped-error' };
       }
     }
@@ -69,5 +76,5 @@ export async function setContactBlocked(
     return { finished: true };
   }
   const r = await blockWithLatch({ peerDurableId: durableId, ...blockLatchPortsFor(ownerFingerprint), writeBlockFlag, applySuppression });
-  return { finished: r.finished };
+  return { finished: r.finished, ...(inviteDeferred ? { inviteDeferred: true } : {}) };
 }

@@ -42,7 +42,7 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
   assert.match(src, /const KEYLESS_MATCH_FIELDS = \['name', 'email', 'metadata'\] as const;/, 'the matched fields are named, not fuzzy');
   // both block fields, on a matched row and on an entry the add gave back (blockHere, one updateContactIf), and on a new row
   assert.match(s, /const blockHere = async \(id: string\) => \{[\s\S]{0,400}?const tightened = await updateContactIfWithin\(id, /);
-  assert.match(s, /const sets = await personSetsLeaveRows\(ownerFingerprint, here \? \(\(await idOfEntry\(here\)\) \?\? here\.fingerprint\) : ''\);/, 'the backup\'s Block takes the person\'s set in its commit (M4)');
+  assert.match(s, /const sets = await personSetsLeaveRows\(ownerFingerprint, here \? \(\(await idOfEntry\(here\)\) \?\? here\.fingerprint\) : '', undefined, snap\);/, 'the backup\'s Block takes the person\'s set in its commit (M4)');
   assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 1, 'the only plain update in the import is the one that hides');
   assert.equal((s.match(/updateContactIfWithin\(/g) ?? []).length, 1, 'and the one that blocks carries the set');
   // the answer about showing somebody only TIGHTENS: a row shown here is written private through applyVisibility, never given the file's value, never loosened
@@ -100,7 +100,7 @@ test('passphraseOpensEveryHeldKeyRecord: the contact rows are in the check, open
   assert.match(set, /kind: 'sealed', keySource: 'settings-salt'/, 'a sealed record is a member of the held set with no condition on contacts: the check runs when ONLY a sealed record is held');
   assert.match(set, /kind: 'beacon', keySource: 'settings-salt'/, 'and so is a beacon row');
   assert.match(set, /decryptContactRecord\(key, sealed\.recordId, fingerprint,/, 'each sealed record is decrypted under the settings salt with its reserved id and the owner as AAD');
-  assert.match(set, /kind: 'sealed', keySource: 'settings-salt', form: sealedPayloadForm\(value\)/, 'a sealed record is classified: encrypted, or malformed (no old plaintext form exists for it)...');
-  assert.match(loop, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy'\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, '...and a malformed one refuses the restore');
-  assert.match(loop, /for \(const rec of held\) \{\s*if \(rec\.form === 'legacy'\) continue;/, 'every held record is visited unconditionally (a positively identified old unencrypted one is skipped, not failed)');
+  assert.match(set, /kind: 'sealed', keySource: 'settings-salt', form: sealedPayloadForm\(value\)[\s\S]{0,90}rowLocal/, 'a sealed record is classified: encrypted, or malformed (no old plaintext form exists for it)...');
+  assert.match(loop, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy' \|\| rec\.rowLocal === true\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, '...and a malformed key-domain one refuses the restore, while row-local invite rows are skipped');
+  assert.match(loop, /for \(const rec of held\) \{\s*if \(rec\.form === 'legacy' \|\| rec\.rowLocal === true\) continue;/, 'every held record is visited; legacy rows and row-local invite rows are skipped by rule, never guessed open');
 });

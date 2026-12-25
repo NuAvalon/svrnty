@@ -22,6 +22,8 @@ import {
 } from './client-store';
 
 const NOW = 1_000_000_000_000; // fixed "now" in ms
+/** pruneIssuedCodes returns null-prototype MAPS on purpose; compare their portable value here and pin the prototypes separately. */
+const portable = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 const future = NOW + 60_000;
 const past = NOW - 60_000;
 const gone = NOW - RELAY_ENVELOPE_HOLD_MS - 60_000; // past the window AND the relay's hold
@@ -34,22 +36,25 @@ const entry = (acceptUntil: number, accepted: string[] = [], cap = 1, channel: '
 
 test('pruneIssuedCodes keeps in-window entries, keeps expired ones until the relay hold is over (used or not), then drops them', () => {
   const map: IssuedCodeMap = { alice: { live: entry(future, ['j1']), expired: entry(past), dead: entry(gone) } };
-  assert.deepEqual(pruneIssuedCodes(map, NOW), { alice: { live: entry(future, ['j1']), expired: entry(past) } });
+  const pruned = pruneIssuedCodes(map, NOW);
+  assert.equal(Object.getPrototypeOf(pruned), null, 'the owner map itself is null-prototype');
+  assert.equal(Object.getPrototypeOf(pruned.alice), null, 'and each code bag');
+  assert.deepEqual(portable(pruned), { alice: { live: entry(future, ['j1']), expired: entry(past) } });
 });
 
 test('pruneIssuedCodes removes owners left with no live entries', () => {
   const map: IssuedCodeMap = { alice: { dead: entry(gone) }, bob: { live: entry(future) } };
-  assert.deepEqual(pruneIssuedCodes(map, NOW), { bob: { live: entry(future) } });
+  assert.deepEqual(portable(pruneIssuedCodes(map, NOW)), { bob: { live: entry(future) } });
 });
 
 test('pruneIssuedCodes normalizes malformed entries (fail-closed)', () => {
   const map = { alice: { bad: { acceptUntil: 'nope' } as any, live: entry(future) } } as IssuedCodeMap;
-  assert.deepEqual(pruneIssuedCodes(map, NOW), { alice: { live: entry(future) } });
+  assert.deepEqual(portable(pruneIssuedCodes(map, NOW)), { alice: { live: entry(future) } });
 });
 
 test('pruneIssuedCodes defaults a missing accepted[] to []', () => {
   const map = { alice: { c: { acceptUntil: future } as any } } as IssuedCodeMap;
-  assert.deepEqual(pruneIssuedCodes(map, NOW), { alice: { c: entry(future, []) } });
+  assert.deepEqual(portable(pruneIssuedCodes(map, NOW)), { alice: { c: entry(future, []) } });
 });
 
 test('isCodeOutstanding: in-window true; expired / missing code / wrong owner false', () => {

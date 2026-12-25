@@ -84,6 +84,17 @@ test('a MALFORMED record is never skipped: with everything else opening, it alon
   for (const use of USES) assert.equal((await refusal(a.fingerprint, PASS, use)).partial, 'typed', use);
 });
 
+test('a corrupt row-local invite record is outside the restore key-domain check: it neither refuses nor is rewritten', async () => {
+  const a = await device('p8');
+  const bad = await sealedElsewhere();
+  await rows('settings', (s) => {
+    s.put({ key: `atrest:codes:${a.fingerprint}`, value: bad });
+    s.put({ key: `atrest:gate:${a.fingerprint}`, value: { enc_version: 99, iv: 'x', ciphertext: 'y' } });
+  });
+  for (const use of USES) await store.assertRestoreKeepsOwnerDomain(a.fingerprint, PASS, use);
+  assert.deepEqual(await getRow('settings', `atrest:codes:${a.fingerprint}`), { key: `atrest:codes:${a.fingerprint}`, value: bad }, 'the corrupt row itself is left exactly as evidence');
+});
+
 test('the same with another KEY store as the record that does not open: the answer is about the identity\'s own key row, not about "some key"', async () => {
   const a = await device('p2'); await changeRow('pq_keys', a.fingerprint, await sealedElsewhere());
   for (const use of USES) assert.equal((await refusal(a.fingerprint, PASS, use)).partial, 'typed', use);

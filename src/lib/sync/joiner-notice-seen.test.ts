@@ -68,7 +68,7 @@ test('S1 a NEW failed reply on a shown link, landing after the read and before t
   assert.deepEqual(composeJoinerReplyNotices(r1.pending, r1.expired, DAY), [ONE], 'the screen showed one line');
   await failed('SEEbxx', 3); // 3 more failed replies, after the screen read
   assert.equal(await dismissJoinerNotices(owner(), r1.seen), 1, 'the one shown link is dismissed');
-  const row = (await loadIssuedCodeMap())[owner()]?.SEEbxx as { dismissedAtFailed?: number; replayFailed?: number };
+  const row = (await loadIssuedCodeMap(owner()))[owner()]?.SEEbxx as { dismissedAtFailed?: number; replayFailed?: number };
   assert.equal(row.dismissedAtFailed, 1, 'the dismissal covers the ONE failure the screen showed, not the four now stored');
   assert.equal(row.replayFailed, 4);
   assert.deepEqual(await shown(), [AGAIN], 'and the failures nobody saw bring ONE line back, in the again form');
@@ -83,7 +83,7 @@ test('S2 a link that was not pending when the screen was read, and becomes pendi
   assert.equal(r1.pending.length, 1, 'only the first link was shown');
   await failed('SEEdxx', 1); // the second link fails its first check after the read
   assert.equal(await dismissJoinerNotices(owner(), r1.seen), 1, 'only the shown link is dismissed');
-  const rows = (await loadIssuedCodeMap())[owner()] as Record<string, { dismissedAtFailed?: number }>;
+  const rows = (await loadIssuedCodeMap(owner()))[owner()] as Record<string, { dismissedAtFailed?: number }>;
   assert.equal(rows.SEEcxx.dismissedAtFailed, 1);
   assert.equal(rows.SEEdxx.dismissedAtFailed, undefined, 'the link nobody saw carries no dismissal');
   assert.deepEqual(await shown(), [ONE], 'its line is on the next read');
@@ -117,6 +117,7 @@ test('S4 controls: a token from another owner, no token and a made-up token chan
   await failed('SEEgxx', 1);
   // another owner with a link of the SAME code text and a pending notice: its token names a code this owner has too
   const OTHER = 'ef'.repeat(32);
+  await storeKey(OTHER, 'private-key-material', 'p');
   await recordIssuedGrowCode(OTHER, 'SEEfxx', 3, 'remote');
   await recordJoinerReplays(OTHER, { SEEfxx: { failed: 1 } });
   const other = await readJoinerNotices(OTHER);
@@ -185,7 +186,7 @@ test('S6 a made-up token cannot hide a later failure or move the expired count t
   await failed('SEEqxx', 2);
   const forged = { owner: owner(), failed: new Map([['SEEqxx', 999_999_999]]), spent: new Set<string>(), expired: -5 } as never;
   assert.equal(await dismissJoinerNotices(owner(), forged), 1, 'the listed link is dismissed');
-  const row = (await loadIssuedCodeMap())[owner()]?.SEEqxx as { dismissedAtFailed?: number };
+  const row = (await loadIssuedCodeMap(owner()))[owner()]?.SEEqxx as { dismissedAtFailed?: number };
   assert.equal(row.dismissedAtFailed, 2, 'the dismissal covers the count stored now, never a larger number a token claims');
   await failed('SEEqxx', 1);
   assert.deepEqual(await shown(), [AGAIN], 'so a failure after it still brings the line back');

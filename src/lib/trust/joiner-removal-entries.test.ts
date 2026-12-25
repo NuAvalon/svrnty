@@ -28,9 +28,9 @@ import { buildJoinerSeam } from '../sync/live-book-poll';
 import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
 import { base64ToUint8 } from '../crypto/pq';
 import { isMintedInviteCode } from '@/lib/invite/minted-code';
+import { atRestPayloadText } from '../identity/atrest-test-fixture';
 
 const PASS = 'pw-entries-test';
-const ISSUED_KEY = 'issued_grow_codes';
 let alice: HybridRecipient;
 let bob: HybridRecipient;
 let carol: HybridRecipient;
@@ -63,12 +63,11 @@ async function rawRows(): Promise<Array<Record<string, unknown> & { id: string }
   }
 }
 async function rawIssued(): Promise<string> {
-  const d = await openDb();
+  const db = await openDb();
   try {
-    const rec = await new Promise<{ value?: string } | undefined>((res, rej) => { const r = d.transaction('settings', 'readonly').objectStore('settings').get(ISSUED_KEY); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
-    return rec?.value ?? '';
+    return await atRestPayloadText(db, PASS, 'atrest:codes', O());
   } finally {
-    d.close();
+    db.close();
   }
 }
 async function relock(): Promise<void> {
@@ -94,8 +93,8 @@ const oldRow = (id: string, name: string, fingerprint: string, k: object) => ({ 
 /** Keys that give no id: one of the post-quantum halves is damaged. */
 const damaged = (who: HybridRecipient) => ({ ...keysOf(who), pq_kem_public_key: 'AAAA' });
 
-const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap())[O()]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
-const consumedOn = async (code: string): Promise<number> => ((await loadIssuedCodeMap())[O()]?.[code] as { consumed?: number } | undefined)?.consumed ?? 0;
+const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap(O()))[O()]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
+const consumedOn = async (code: string): Promise<number> => ((await loadIssuedCodeMap(O()))[O()]?.[code] as { consumed?: number } | undefined)?.consumed ?? 0;
 
 /** who's genuine reply to `code`, sealed to alice. */
 async function replyFrom(who: HybridRecipient, code: string): Promise<string> {
@@ -109,7 +108,7 @@ async function replyFrom(who: HybridRecipient, code: string): Promise<string> {
 }
 /** What the poll does with one reply (the shipped seam over the REAL loader's map): what it was classed as. */
 async function classOf(blob: string): Promise<string> {
-  const seam = buildJoinerSeam(owner() as never, await loadIssuedCodeMap());
+  const seam = buildJoinerSeam(owner() as never, await loadIssuedCodeMap(O()));
   const r = await seam.verify(blob);
   if (r === null) return 'refused';
   return isPendingJoiner(r) ? 'new-joiner' : r.replay;
@@ -192,7 +191,7 @@ test('E6 a DAMAGED saved id is not another person: the removed entry has unreada
 test('E5 DECLINE does not read the contact book: with one contact whose sealed row is damaged, declining a stranger at the Gate still goes through and takes them off the row', async () => {
   await book(oldRow('1-bob', 'Bob', bob.fingerprint, keysOf(bob)));
   await recordIssuedGrowCode(O(), 'DECaxx', 1, 'remote');
-  const codes = await loadIssuedCodeMap();
+  const codes = await loadIssuedCodeMap(O());
   assert.deepEqual(await acceptJoinerAtGate(O(), pendingFor(carol, 'DECaxx'), codes), { ignited: true }, 'control: carol is at the Gate');
   assert.ok(await getGateArrival(O(), carol.fingerprint), 'control: the arrival exists');
   const sealed = (await rawRows()).find((r) => r.id === '1-bob')!;

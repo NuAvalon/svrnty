@@ -6,7 +6,7 @@
  * Arrivals are not Galaxy stars until Admit.
  */
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   GATE_COPY,
@@ -15,8 +15,8 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { getActiveFingerprint, loadGateArrivals, lockSession, type GateArrival } from '@/lib/identity/client-store';
-import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
+import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
 import {
@@ -94,6 +94,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   // Reading can be left with Back. Writing can't: by then somebody is being admitted or dismissed.
   const [busy, setBusy] = useState<'no' | 'reading' | 'writing'>('no');
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   // The visibility switch: absent until its first read has answered. Somebody who already is a contact shows the STORED value; otherwise the saved choice, or ON when
   // there is none. A failed read shows it OFF and unchangeable.
   const [vis, setVis] = useState<ShownVisibility>(VISIBILITY_UNKNOWN);
@@ -102,25 +103,62 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   const [checkSwitch, setCheckSwitch] = useState<VisibilityLine | null>(null);
   // Raised when a sheet is opened or left, and by a lock. An answer that was asked for under an older number admits nobody and changes nothing on the screen.
   const turn = useRef(0);
+  // Generation of the decrypted queue load. Locking or unmounting invalidates every outstanding continuation before it can repopulate state.
+  const loadTurn = useRef(0);
+  const lockInvalidatedSheet = useRef(false);
 
   // A locked book says nothing about anybody: the switch goes back to unavailable, also when its first read was still under way.
+  // Lock hygiene is stronger than hiding the rows: every decrypted arrival, every open sheet and every remembered id leaves this
+  // component at once, and an async load that was already in flight is generation-invalid before its continuation can put it back.
   useEffect(() => {
-    const stop = subscribeSessionLock(() => {
+    const clearDecrypted = () => {
       turn.current += 1;
+      loadTurn.current += 1;
+      lockInvalidatedSheet.current = true;
+      setArrivals([]);
+      seenRef.current = new Set();
+      bootedRef.current = false;
+      setEntering(new Set());
+      setFocus(null);
+      setName('');
+      setTags('');
+      setNotes('');
       setVis(VISIBILITY_UNKNOWN);
       setVisAnswered(true);
       setCheckSwitch(null);
+      setError(null);
+      setLoadError(ATREST_COPY.lockedList);
       setBusy('no');
-    });
+    };
+    const stop = subscribeSessionLock(clearDecrypted);
     return () => {
-      turn.current += 1;
+      clearDecrypted();
       stop();
     };
   }, []);
 
-  const refresh = async () => {
+  // A corrupt row can be discovered by the poll, Remove or Block while this panel is already open. The in-memory fault bit carries
+  // only "some invite record for this owner will not open"; it never carries a fingerprint, nonce, record bytes or reason detail.
+  useEffect(() => {
+    const syncFault = () => {
+      if (inviteRecordsUnreadable(ownerFp)) setLoadError(ATREST_COPY.unreadableUnchanged);
+      else setLoadError((cur) => (cur === ATREST_COPY.unreadableUnchanged ? null : cur));
+    };
+    syncFault();
+    return subscribeInviteRecordFaults((owner) => {
+      if (owner === ownerFp) syncFault();
+    });
+  }, [ownerFp]);
+
+  const refresh = useCallback(async () => {
+    const load = (loadTurn.current += 1);
+    const askedTurn = turn.current;
     try {
       const list = await loadGateArrivals(ownerFp);
+      // The decrypt can finish after lock/unmount (IndexedDB and WebCrypto continuations are asynchronous). In that case the result is
+      // already plaintext nobody may use: it is dropped here, never in state, never visible, and never reused by an animation diff.
+      if (load !== loadTurn.current || askedTurn !== turn.current) return;
+      setLoadError(inviteRecordsUnreadable(ownerFp) ? ATREST_COPY.unreadableUnchanged : null);
       const ids = list.map((a) => a.fingerprint);
       if (bootedRef.current) {
         const fresh = ids.filter((id) => !seenRef.current.has(id));
@@ -132,17 +170,26 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       bootedRef.current = true;
       seenRef.current = new Set(ids);
       setArrivals(list);
-    } catch {
-      /* non-fatal */
+    } catch (e) {
+      if (load !== loadTurn.current || askedTurn !== turn.current) return;
+      // contacts-at-rest A9: a list that cannot be read never draws as empty. Locked shows the unlock line;
+      // unreadable shows the one safe invite-records line. An unrelated failure keeps the last good list.
+      setLoadError(e instanceof AtRestLockedError ? ATREST_COPY.lockedList : (describeAtRestUnchangedError(e) ?? ATREST_COPY.unreadableUnchanged));
     }
-  };
+  }, [ownerFp]);
 
   useEffect(() => {
     void refresh();
     return subscribeContactChanges(() => {
       void refresh();
     });
-  }, [ownerFp]);
+  }, [refresh]);
+
+  // The lock notice clears every decrypted row at once; unlocking is the road back. Without this the panel would keep
+  // showing only the locked line until some unrelated contact change happened to repoll it.
+  useEffect(() => subscribeSessionUnlock((owner) => {
+    if (owner === ownerFp) void refresh();
+  }), [ownerFp, refresh]);
 
   const visible = useMemo(
     () => arrivals.filter((a) => matchGateQuery(a, query)),
@@ -189,7 +236,8 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       setBusy('writing'); // after the lock, which frees the sheet: a reload isn't instant, and a second tap must not start another admit
       window.location.reload();
     };
-    const end = await settleVisibility(vis, {
+    const shownAtTap = !vis.touched && lockInvalidatedSheet.current ? VISIBILITY_UNKNOWN : vis;
+    const end = await settleVisibility(shownAtTap, {
       visibleAtOnce: true,
       read: () => {
         if (turn.current === mine) setBusy('reading'); // not after a lock: it has freed the sheet, and nothing would free it again
@@ -211,6 +259,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
     if (end.step !== 'done') {
       if (end.step === 'stopped' || turn.current !== mine) return;
       if (end.step === 'show') {
+        lockInvalidatedSheet.current = false;
         setVis(shownFrom(end.start));
         setCheckSwitch(end.line);
         setBusy('no');
@@ -219,7 +268,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       if (isStaleTab(end.error)) return startAgain();
       // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays. Nobody was admitted either way.
       if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
-      const own = visibilityStopMessage(end.error);
+      const own = describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
       setError(own);
       setVisSaveError(own === null);
       setBusy('no');
@@ -241,7 +290,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       await dismissGateArrival(ownerFp, focus.fingerprint);
     } catch (e) {
       if (turn.current !== mine) return;
-      setError(growGateFailureMessage(e, 'dismiss'));
+      setError(describeAtRestError(e) ?? growGateFailureMessage(e, 'dismiss'));
       setBusy('no');
       return;
     }
@@ -332,6 +381,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           pending={isPendingStart(vis)}
           saveError={visSaveError}
           onToggle={(next) => {
+            lockInvalidatedSheet.current = false;
             setVis((v) => ({ ...v, on: next, touched: true }));
             setVisSaveError(false);
           }}
@@ -386,7 +436,9 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           style={{ ...fieldStyle, marginTop: 10 }}
         />
       )}
-      {arrivals.length === 0 ? (
+      {loadError ? (
+        <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{loadError}</p>
+      ) : arrivals.length === 0 ? (
         <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{GATE_COPY.empty}</p>
       ) : visible.length === 0 ? (
         <p style={{ margin: '8px 0 0', fontSize: 12, color: E.dim }}>No matches.</p>

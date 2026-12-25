@@ -121,11 +121,13 @@ test('S4 Unblock cannot clear a latch: unblockKeepingLatch has no latch port, an
 test('S7 the helpers keep their load-bearing lines: Remove records, Block awaits the suppression write and reports its result, and the export gate really refuses', () => {
   const w = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
   assert.match(w, /recordRemoved: \(id\) => recordRemovedContact\(ownerFingerprint, id\),/, 'Remove records the removal');
-  assert.match(w, /removeContactRecord: \(\) => removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: person \?\? undefined \}\),/, 'Remove deletes through the store, and takes the person off every issued-code row AND takes their whole set (passes, K, a waiting or leaving set) in the SAME commit');
+  assert.match(w, /removeContactRecord: async \(\) => \{ inviteDeferred = \(await removeContact\(contactId, \{ releaseJoinerFp: durableId \?\? undefined, personSetsOf: person \?\? undefined \}\)\)\.inviteDeferred; \},/, 'Remove deletes through the store, takes the person off every issued-code row AND takes their whole set (passes, K, a waiting or leaving set) in the SAME commit, and carries the row-local deferral back');
   assert.match(w, /const applySuppression = async \(\): Promise<BlockSuppressionResult> => \{\s*const r = await applyBlockSuppression\(ownerFingerprint, durableId, blocked\);/, 'the suppression write is handed over as a promise the orchestration AWAITS (the closure awaits it itself)');
-  assert.match(w, /if \(blocked && durableId\) \{\s*try \{\s*await releaseAcceptedJoiner\(ownerFingerprint, durableId\);\s*\} catch \{\s*return \{ wrote: r\.wrote, outcome: 'skipped-error' \};/, 'Block takes the person off every issued-code row, and a release that fails is UNFINISHED (skipped-error), never thrown and never swallowed as done');
+  assert.match(w, /if \(blocked && durableId\) \{\s*try \{\s*await releaseAcceptedJoiner\(ownerFingerprint, durableId\);\s*\} catch \(e\) \{/, 'Block takes the person off every issued-code row inside the suppression step');
+  assert.match(w, /if \(e instanceof AtRestUnreadableError\) \{ inviteDeferred = true; return r; \}/, 'a row-local unreadable invite row is the one contained deferral');
+  assert.match(w, /return \{ wrote: r\.wrote, outcome: 'skipped-error' \};/, 'any other release failure is UNFINISHED (skipped-error), never thrown and never swallowed as done');
   assert.ok(!/void applyBlockSuppression/.test(w), 'never fire-and-forget again');
-  assert.match(w, /return \{ finished: r\.finished \};/, 'a Block reports whether the record write finished');
+  assert.match(w, /return \{ finished: r\.finished, \.\.\.\(inviteDeferred \? \{ inviteDeferred: true \} : \{\}\) \};/, 'a Block reports whether the record write finished and carries the invite deferral');
   assert.match(w, /await unblockKeepingLatch\(\{ writeBlockFlag, applySuppression \}\);/, 'Unblock goes through the latch-free path');
   const store = read('src/lib/identity/client-store.ts');
   const a = store.indexOf('export async function repairSuppressionOrRefuse(');
@@ -182,8 +184,9 @@ test('WD1 the outbound drop is wired ONCE, in blockLatchPortsFor, so Block and R
   const wiring = codeOnly(read('src/lib/trust/block-latch-wiring.ts'));
   const rem = wiring.slice(wiring.indexOf('export async function removeContactWithLatch('), wiring.indexOf('export async function setContactBlocked('));
   assert.match(rem, /\.\.\.blockLatchPortsFor\(ownerFingerprint\)/, 'Remove takes the ports');
-  assert.match(rem, /return removeWithLatch\(/, 'and hands the result of removeWithLatch back');
+  assert.match(rem, /const result = await removeWithLatch\(/, 'and keeps the result of removeWithLatch');
+  assert.match(rem, /return inviteDeferred \? \{ \.\.\.result, inviteDeferred: true \} : result;/, 'and hands that result back with the invite deferral when one was contained');
   assert.doesNotMatch(wiring, /deleteOutboundGatePass|dropOutbound:/, 'the helper builds no drop of its own');
   assert.match(wiring.slice(wiring.indexOf('export async function setContactBlocked(')), /blockWithLatch\(\{ peerDurableId: durableId, \.\.\.blockLatchPortsFor\(ownerFingerprint\), writeBlockFlag, applySuppression \}\)/, 'Block takes the same ports');
-  assert.match(wiring, /return \{ finished: r\.finished \};/, 'a failed drop (finished:false) reaches the screen\'s existing "the block did not finish" path');
+  assert.match(wiring, /return \{ finished: r\.finished, \.\.\.\(inviteDeferred \? \{ inviteDeferred: true \} : \{\}\) \};/, 'a failed drop (finished:false) reaches the screen\'s existing "the block did not finish" path, while a row-local deferral is told apart');
 });

@@ -1,12 +1,12 @@
 // src/lib/identity/gate-arrival-proto-keys.test.ts
-// The Gate arrival map is a plain object keyed by a fingerprint (owner -> peer -> arrival), stored as JSON. A key that names something every object has ("__proto__", "constructor", ...) must be an ordinary, unknown fingerprint:
-// not found by a read, not able to drop a real row, and a row that IS written under such a name must come back from the stored JSON as itself.
+// The Gate arrival bag is keyed by a fingerprint and stored as one sealed per-owner record. A key that names something every object has ("__proto__", "constructor", ...) must be an ordinary, unknown fingerprint:
+// not found by a read, not able to drop a real row, and a row that IS written under such a name must come back from the stored record as itself.
 // Run: npx tsx --test src/lib/identity/gate-arrival-proto-keys.test.ts
 
 import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { initSessionKey, lockSession, enqueueGateArrival, getGateArrival, removeGateArrival, loadGateArrivals, type GateArrival } from './client-store';
+import { initSessionKey, lockSession, storeKey, enqueueGateArrival, getGateArrival, removeGateArrival, loadGateArrivals, type GateArrival } from './client-store';
 
 const OWNER = 'ab'.repeat(32);
 const REAL = 'cd'.repeat(32);
@@ -30,6 +30,7 @@ async function resetWorld(): Promise<void> {
   lockSession();
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('session-pass-gate-proto');
+  await storeKey(OWNER, 'private-key-material', 'p');
 }
 const protoNames = () => Object.getOwnPropertyNames(Object.prototype).sort().join(',');
 
@@ -47,7 +48,7 @@ for (const key of KEYS) {
     assert.equal(({} as Record<string, unknown>).fingerprint, undefined, 'no row leaked onto every object');
   });
 
-  test(`G2 an arrival whose fingerprint is "${key}" is stored as its own row and comes back from the stored JSON as itself; it does not displace the real row; removing it removes only it`, async () => {
+  test(`G2 an arrival whose fingerprint is "${key}" is stored as its own row and comes back from the stored record as itself; it does not displace the real row; removing it removes only it`, async () => {
     await resetWorld();
     const protoBefore = protoNames();
     await enqueueGateArrival(OWNER, arrival(REAL));
