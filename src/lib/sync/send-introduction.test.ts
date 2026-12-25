@@ -32,12 +32,15 @@ const target = (over: Partial<{ pqKemPublicKey: string | undefined }> = {}) => (
 const SHOWN = { newcomer: { metadata: { share_settings: { know_choice: 'shown' } } }, recipient: { metadata: { share_settings: { know_choice: 'shown' } } } };
 const knowsIvan = (fp: string) => (fp === ivan.fingerprint ? { publicKeyArmored: ivan.publicKeyArmored } : null);
 
+// A name the sealed blob cannot hold by chance: the blob's ciphertext is base64 text, which can spell a short word such as a four-letter name
+// about once in a few thousand runs (it did, in CI) but never a space. A leak of the real name would still be found.
+const D1_NAME = 'Newt Scamander-Example';
 test('D1 the deposit is a HYBRID package addressed to the recipient mailbox, and the relay-visible blob contains no name or fingerprint', async () => {
-  const dep = await buildIntroductionDeposit(introducer(), await card(), target(), 'met at the conference', SHOWN);
+  const dep = await buildIntroductionDeposit(introducer(), await card({ displayName: D1_NAME, consentName: D1_NAME }), target(), 'met at the conference', SHOWN);
   assert.ok(dep);
   assert.equal(dep.mailbox_id, deriveMailboxId(rachel.fingerprint));
   assert.ok(asMailboxEnvelopePackage(dep.blob), 'a MailboxEnvelopePackage, not armored OpenPGP');
-  for (const leak of ['Newt', 'conference', newt.fingerprint, ivan.fingerprint]) assert.equal(dep.blob.includes(leak), false, `blob must not contain ${leak.slice(0, 12)}`);
+  for (const leak of [D1_NAME, 'Scamander-Example', 'met at the conference', newt.fingerprint, ivan.fingerprint]) assert.equal(dep.blob.includes(leak), false, `blob must not contain ${leak.slice(0, 12)}`);
 });
 
 test('D2 ROUND TRIP: Rachel opens it with her mailbox secrets and verifyIntroduction surfaces Newt as KNOWN, introduced by Ivan', async () => {
