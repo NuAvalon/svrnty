@@ -965,7 +965,7 @@ export function SoverentityFrontend({
         const { restoreIdentityFromVaultReport } = await import('@/components/recovery/vaultPassphraseRestore');
         const restored = await restoreIdentityFromVaultReport(contents, vaultPassphrase);
         // A contact the store refused is skipped, not fatal; the owner is told how many and which (same note as the plain-backup import).
-        const skippedNote = formatVaultRestoreReport(restored.contacts);
+        const skippedNote = formatVaultRestoreReport(restored.contacts, restored.linksInFile, restored.links);
         if (skippedNote) setPlaintextImportNote(skippedNote);
 
         // An older-format file: leave the owner's reminder to make a new backup (a sealed marker; restored-from-old-backup.ts has the rules, including "only when the restore stored a

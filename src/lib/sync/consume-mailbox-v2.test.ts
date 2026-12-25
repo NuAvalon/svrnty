@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { generateKey, readKey } from 'openpgp';
 import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
-import { consumeInboundContactUpdates, envelopeDedupeKey, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type DeadLetterSink, type NoteResponseSeam } from './consume-mailbox';
+import { consumeInboundContactUpdates, HELD_UNKNOWN_MAX, heldUnknownOverflow, envelopeDedupeKey, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type DeadLetterSink, type NoteResponseSeam } from './consume-mailbox';
 import { createAttributionBook, type AttributionBook } from './attribution-book';
 import type { DeadLetterRow } from './dead-letter';
 
@@ -592,4 +592,32 @@ test('V2-W5 when EVERY settle fails nothing is acked; a fault envelope (never de
   const plain = fakeV2(() => accepted);
   const s2 = await consumeInboundContactUpdates(deps({ v2: plain.v2, fetchImpl: w2.fetchImpl, deadLetter: w2.sink, note: acceptsNotes(['blob-a']) }));
   assert.equal(s2.acked, 1, 'a seam without bind/settle behaves as before');
+});
+
+test('V2-R1 after a restore a letter under an unknown pass stays at the relay, poll after poll, is counted, and leaves no record; every other refusal is acked as before', async () => {
+  const w = world([E('u1'), E('d1'), E('u2')]);
+  const f = fakeV2((b) => policy(b.startsWith('u') ? 'unknown-pass' : 'no-match'));
+  for (let i = 0; i < 3; i += 1) {
+    const s = await consumeInboundContactUpdates(deps({ v2: { ...f.v2, holdUnknownPass: true }, fetchImpl: w.fetchImpl, deadLetter: w.sink }));
+    assert.equal(s.heldUnknownPass, 2);
+    assert.deepEqual(s.lost, {});
+  }
+  const acked = w.events.flatMap((e) => (e.t === 'ack' ? e.ids : []));
+  assert.equal(acked.some((id) => id.startsWith('u')), false);
+  assert.ok(acked.includes('d1'));
+  // the time is over, or there was no restore: acked as before
+  const s = await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink }));
+  assert.equal(s.heldUnknownPass, undefined);
+  assert.ok(w.events.flatMap((e) => (e.t === 'ack' ? e.ids : [])).includes('u1'));
+});
+
+test('V2-R2 the held letters never take more than half the box: over the bound the OLDEST are acked, and a letter under a known pass still lands', async () => {
+  const w = world([...Array.from({ length: HELD_UNKNOWN_MAX + 2 }, (_, i) => E(`u${i}`)), E('good')]);
+  const f = fakeV2((b) => (b === 'good' ? accepted : policy('unknown-pass')));
+  const s = await consumeInboundContactUpdates(deps({ v2: { ...f.v2, holdUnknownPass: true }, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(['good']) }));
+  assert.equal(s.notes, 1);
+  assert.equal(s.heldUnknownPass, HELD_UNKNOWN_MAX);
+  assert.deepEqual(w.events.flatMap((e) => (e.t === 'ack' ? e.ids : [])).sort(), ['good', 'u0', 'u1']);
+  assert.deepEqual(heldUnknownOverflow([{ bytes: 5 }, { bytes: 3 }, { bytes: 3 }], 10, 6), [{ bytes: 5 }], 'the bound in bytes: the oldest goes, the rest fits');
+  assert.deepEqual(heldUnknownOverflow([{ bytes: 5 }], 10, 6), []);
 });

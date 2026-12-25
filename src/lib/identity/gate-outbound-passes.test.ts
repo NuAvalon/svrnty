@@ -416,11 +416,14 @@ test('O10 wiring: the vault member is read for export (an unreadable one is NOT 
   assert.match(imp, /restoreCarriedOutboundPasses\(fp, [^;]*, latched\)/, 'and hands that set to the outbound restore (never a default)');
   const dlg = noComments(readFileSync(join(REPO, 'src/components/export/VaultExportDialog.tsx'), 'utf8'));
   assert.match(dlg, /readOutboundGatePasses\(/, 'the export dialog reads the list');
-  assert.match(dlg, /gate_outbound/, 'and carries it next to the beacon');
-  assert.match(dlg, /readOutboundGatePasses\(fingerprint\)\)[\s\S]{0,160}?setOutboundUnreadable\(r\.state === 'unreadable'\)/, 'an unreadable list sets the notice (this effect, not the beacon one next to it)');
-  assert.match(dlg, /\{outboundUnreadable && \(/, 'and the notice is rendered when it is set');
+  assert.match(dlg, /\.\.\.linkMembers,/, 'and carries the link members next to the beacon');
+  assert.match(dlg, /readOutboundGatePasses\(fingerprint\)[\s\S]{0,200}?setOutboundUnreadable\(r\.state === 'unreadable'\); setLinksLeftOut\(l\.links_left_out === true\);/, 'an unreadable list sets the notice (this effect, not the beacon one next to it)');
+  assert.match(dlg, /\{outboundUnreadable && !linksLeftOut && \(/, 'and the notice is rendered when it is set, unless the wider one says more');
+  assert.match(dlg, /\{linksLeftOut && \([\s\S]{0,300}?\{LINKS_LEFT_OUT_NOTICE\}/, 'links left out: the wider notice');
   assert.match(dlg, /\{OUTBOUND_PASSES_UNREADABLE_NOTICE\}/, 'with its text');
-  assert.match(dlg, /outboundPasses\.state === 'ok' && outboundPasses\.value\.length > 0 \? \{ gate_outbound: outboundPasses\.value \}/, 'only a readable, non-empty list is carried');
+  const members = /export async function readLinksForVault\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
+  assert.match(members, /if \(!readable\) return \{ \.\.\.members, links_left_out: true \};\s*if \(out\.state === 'ok' && out\.value\.length > 0\) members\.gate_outbound = out\.value;/, 'only a readable, non-empty list is carried, and never when the rest of the links is left out');
+  assert.equal(members.match(/gate_outbound/g)?.length, 1, 'and it is set in that one place');
   const exportBody = /export async function exportAll\([\s\S]*?\n\}\n/.exec(code)?.[0] ?? '';
   assert.doesNotMatch(exportBody, /Outbound|gate_outbound/, 'exportAll never names the outbound passes');
   const vaultSrc = noComments(readFileSync(join(REPO, 'src/lib/sync/vault.ts'), 'utf8'));

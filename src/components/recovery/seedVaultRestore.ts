@@ -14,7 +14,8 @@ import {
   storeIdentity,
   storePQKeys,
   renewInstall,
-  storeMailboxAuthRoot,
+  loadIdentity,
+  storeMailboxAuthRootFromWords,
   loadMailboxAuthRoot,
   assertMailboxRootBeforeRestore,
   initDeviceMailboxAtGenesis,
@@ -73,6 +74,29 @@ export class NeedsBackupFile extends Error {
   constructor() {
     super('This recovery code needs your backup file.');
     this.name = 'NeedsBackupFile';
+  }
+}
+
+/**
+ * Is the identity this device holds one from before the seed release? Decided from what is stored here and from the typed words, never from the backup file:
+ * stored, readable and without the seed mark, and the words do not derive this very fingerprint. Not stored or unreadable is "no": a different mailbox root is then refused.
+ */
+async function isOlderIdentityHere(fingerprint: string, masterSecret: Uint8Array): Promise<boolean> {
+  let stored: { seed_derived?: unknown } | null;
+  try {
+    stored = await loadIdentity(fingerprint);
+  } catch {
+    return false;
+  }
+  if (!stored || stored.seed_derived) return false;
+  const m = deriveIdentityKeyMaterial(masterSecret, 0);
+  try {
+    return m.fingerprint !== fingerprint;
+  } finally {
+    m.sign.secret.fill(0);
+    m.enc.secret.fill(0);
+    m.kem.secretKey.fill(0);
+    m.sig.secretKey.fill(0);
   }
 }
 
@@ -199,17 +223,19 @@ async function restoreSeed(
     // so the typed passphrase is the only one that counts.
     await assertRestoreKeepsOwnerDomain(fingerprint, newPassphrase, 'always-derives');
 
+    const older = await isOlderIdentityHere(fingerprint, _ms);
     const root = mailboxRootFromMasterSecret(_ms, generation);
     try {
-      await assertMailboxRootBeforeRestore(fingerprint, newPassphrase, generation, root);
+      // An identity from before the seed release may hold a random root (client-store: ensureMailboxAuthRootsOnUnlock). Its contacts write to that mailbox, so the held root stays.
+      await assertMailboxRootBeforeRestore(fingerprint, newPassphrase, generation, root, older);
       await initSessionKey(newPassphrase);
 
       // Keep the current counter and recheck in case another tab inserted a root during unlock.
-      const added = await storeMailboxAuthRoot(fingerprint, { root, generation, counter });
+      const added = await storeMailboxAuthRootFromWords(fingerprint, { root, generation, counter });
       if (added === 'exists') {
         const held = await loadMailboxAuthRoot(fingerprint);
         try {
-          if (!held || held.generation !== generation || !equalBytes(held.root, root)) {
+          if (!held || (!older && (held.generation !== generation || !equalBytes(held.root, root)))) {
             throw new RestoreThrow('mailbox-generation-mismatch', 'Mailbox generation mismatch');
           }
         } finally {
