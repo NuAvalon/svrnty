@@ -180,8 +180,8 @@ test('W4 a REPLAYED first frame (signed time not newer than a stored note from t
   assert.deepEqual(bob.hooks, []);
 });
 
-test('W5 with NOTHING stored from that contact the 7-day relay window decides: fresh adopts, older than the window does not', async () => {
-  for (const [offset, adopted] of [[-1000, true], [-RELAY_WINDOW_MS - 60_000, false]] as const) {
+test('W5 with NOTHING stored from that contact the relay window decides: fresh adopts, a frame the relay held for 29 days adopts, older than the window does not', async () => {
+  for (const [offset, adopted] of [[-1000, true], [-29 * 24 * 3_600_000, true], [-RELAY_WINDOW_MS - 60_000, false]] as const) {
     const alice = await party(), bob = await party();
     const aliceOld = memIO(), aliceNew = memIO();
     const f1 = (await sealFrom(alice, bob, 'seed', aliceOld))!;
@@ -192,6 +192,25 @@ test('W5 with NOTHING stored from that contact the 7-day relay window decides: f
     assert.equal(!!r.r, adopted, `offset ${offset}`);
     assert.equal(bob.hooks.length, adopted ? 1 : 0);
   }
+});
+
+test('W5b the wider window opens no replay and costs one time per contact: with no stored note, a 29-day-old first frame is refused when the remembered start is newer or the same, and that one time is all that is asked for', async () => {
+  const NOW_MS = Date.UTC(2026, 11, 25);
+  const iso = (daysAgo: number) => new Date(NOW_MS - daysAgo * 24 * 3_600_000).toISOString();
+  const ask = async (floor: string | undefined, sentDaysAgo: number) => {
+    let floorReads = 0;
+    const adopt = buildAdoptFirstFrame({
+      ownFingerprint: 'b'.repeat(64), peerFingerprint: 'a'.repeat(64), sentAt: iso(sentDaysAgo),
+      storedSentAts: async () => [], adoptedFloorAt: async () => { floorReads++; return floor; }, now: () => NOW_MS,
+    });
+    const yes = await adopt({ unconfirmed: false });
+    assert.equal(floorReads, 1);
+    return yes;
+  };
+  assert.equal(await ask(iso(29), 29), false, 'the same first frame again: refused');
+  assert.equal(await ask(iso(3), 29), false, 'an older one than the start we remember: refused');
+  assert.equal(await ask(iso(29), 28), true, 'a newer genuine one, held 28 days: adopted');
+  assert.equal(await ask(undefined, 29), true, 'nothing remembered, inside the window: adopted');
 });
 
 test('W6 a missing, non-ISO or zone-less signed time never adopts (Date.parse would have accepted some of these)', async () => {

@@ -139,9 +139,13 @@ test('N-R5a policy (Flint #2352/#2360) UPPER BOUND: a first frame dated beyond n
   assert.equal(mayAdoptFirstFrame(facts({ newestStoredAtMs: null, sentAtMs: NOW + 30 * 24 * 3_600_000 })), false, 'none stored, a month ahead: refused (the relay-window check only looks backwards)');
 });
 
-test('N-R5a policy: with NO stored note from that contact the frame must be within the 7-day relay window of now', () => {
+test('N-R5a policy: with NO stored note from that contact the frame must be within the relay window (30 days, the relay\'s hold) of now', () => {
   assert.equal(mayAdoptFirstFrame(facts({ newestStoredAtMs: null, sentAtMs: NOW - RELAY_WINDOW_MS + 1 })), true);
   assert.equal(mayAdoptFirstFrame(facts({ newestStoredAtMs: null, sentAtMs: NOW - RELAY_WINDOW_MS - 1 })), false);
+  const DAY = 24 * 3_600_000;
+  assert.equal(mayAdoptFirstFrame(facts({ newestStoredAtMs: null, sentAtMs: NOW - 29 * DAY })), true, 'a genuine first frame the relay held for 29 days still opens');
+  assert.equal(mayAdoptFirstFrame(facts({ newestStoredAtMs: null, sentAtMs: NOW - 31 * DAY })), false, 'older than the relay can hold: nobody honest delivers it');
+  assert.equal(mayAdoptFirstFrame(facts({ newestStoredAtMs: NOW - 28 * DAY, sentAtMs: NOW - 29 * DAY })), false, 'inside the window but older than what is known from that contact: a replay');
 });
 
 test('N-R5a policy: a sent_at or clock that is not a finite number refuses; so does a stored time that is not', () => {

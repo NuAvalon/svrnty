@@ -25,8 +25,11 @@
 //  - GENERATIONS: every key carries a generation, gen = 16 hex of HMAC(the tag key, NUL || "carrier-generation"), so a store sees only the rows of its own
 //    key (a passphrase change makes another; the re-key itself is the passphrase change's own work). A peer containing NUL is refused, so no contact's tag
 //    can equal it.
+//  - DUE INDEX: 16 sealed shards carrier_due:<owner>:<gen>:<hex digit>, by the first digit of a row's tag, each mapping tag:keyId -> { id, at }. A row
+//    and its shard entry are written in ONE swapAll (putRow with dueAt), so an entry is never later than its row. A shard is derived data: one that can't
+//    be opened is never written over by a row write (CarrierDueIndexUnreadableError); only rebuild() replaces it, on its exact bytes, while unlocked.
 import { RekeyRequiredError } from './update-seal';
-import { CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierRepairPorts, type CarrierStore, type PeerState } from './update-carrier';
+import { CarrierDueIndexUnreadableError, CarrierRowUnreadableError, type CarrierDeviceStore, type CarrierDueIndex, type CarrierRepairPorts, type CarrierStore, type PeerState, type SentEntry } from './update-carrier';
 
 export interface CarrierKV {
   /** undefined = absent. A read FAILURE throws; it is never reported as absent. */
@@ -55,7 +58,7 @@ export interface CarrierStoreDeps {
   unlocked: () => boolean;
 }
 
-export { CarrierRowUnreadableError };
+export { CarrierDueIndexUnreadableError, CarrierRowUnreadableError };
 
 /** The device store plus the restore mark: when this phone was last restored, written only by the restore flow. */
 export interface SealedCarrierDeviceStore extends CarrierDeviceStore {
@@ -79,7 +82,7 @@ export interface SealedCarrierStores {
 
 export interface CarrierStoreLayout {
   gen: string;
-  row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string;
+  row: string; relink: string; epoch: string; count: string; resets: string; owner: string; canary: string; restored: string; due: string; sent: string;
 }
 
 const CANONICAL = /^[0-9a-f]{64}$/;
@@ -91,7 +94,11 @@ const EPOCH_BYTES = 16;
 const CANARY = 'svrnty:carrier:canary:v1';
 /** Reset times kept per row (newest last); the carrier's cap reads a rolling day of them. */
 const RESETS_KEPT = 16;
+/** Deposit records kept (a rolling hour of batches; older ones are dropped on write). */
+const SENT_KEPT = 4096;
 const GEN = /^[0-9a-f]{16}$/;
+const SHARDS = 16;
+const ENTRY_KEY = /^[0-9a-f]{64}:[0-9a-f]{32}$/;
 /** What the generation is the tag of: no peer can be it (peers never contain NUL). */
 const GEN_INPUT = '\u0000carrier-generation';
 
@@ -109,11 +116,13 @@ export function carrierStorePrefixes(owner: string, gen: string): CarrierStoreLa
     owner: `carrier_owner:${owner}:${gen}`,
     canary: `carrier_canary:${owner}:${gen}`,
     restored: `carrier_restored:${owner}:${gen}`,
+    due: `carrier_due:${owner}:${gen}:`,
+    sent: `carrier_sent:${owner}:${gen}`,
   };
 }
 
 /** Every settings-key family this module writes (for the allow-list pins). */
-export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:'] as const;
+export const CARRIER_STORE_KEY_FAMILIES = ['carrier_row:', 'carrier_relink:', 'carrier_epoch:', 'carrier_count:', 'carrier_resets:', 'carrier_owner:', 'carrier_canary:', 'carrier_restored:', 'carrier_due:', 'carrier_sent:'] as const;
 
 // ── strict parsing: anything not recognised is unreadable, never repaired ─────────────────────────────────────────────────────────────────────────────────
 const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === 'object' && !Array.isArray(x);
@@ -124,11 +133,12 @@ const isHexStr = (x: unknown): x is string => typeof x === 'string' && HEX.test(
 const isBool = (x: unknown): x is boolean => typeof x === 'boolean';
 
 function parseOut(e: unknown): boolean {
-  if (!isObj(e) || !exactKeys(e, ['seq', 'marker', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'holdUntil', 'phoneAcked'],
+  if (!isObj(e) || !exactKeys(e, ['seq', 'marker', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'holdUntil', 'refusals', 'phoneAcked'],
     ['seq', 'inner', 'breakKind', 'sentAt', 'lastDepositAt', 'mailboxAck', 'phoneAcked'])) return false;
   if ('marker' in e && e.marker !== 'fresh' && e.marker !== 'rekey' && e.marker !== 'answer') return false;
   const seqOk = 'marker' in e ? typeof e.seq === 'string' && isDec(e.seq.replace(/^marker:/, '')) && e.seq.startsWith('marker:') : isDec(e.seq);
   if (!seqOk || !isHexStr(e.inner) || !isBool(e.breakKind) || !isTime(e.sentAt) || !isTime(e.lastDepositAt) || !isBool(e.mailboxAck) || !isBool(e.phoneAcked)) return false;
+  if ('refusals' in e && e.refusals !== undefined && !(Number.isSafeInteger(e.refusals) && (e.refusals as number) >= 0)) return false;
   return !('holdUntil' in e) || e.holdUntil === undefined || isTime(e.holdUntil);
 }
 
@@ -195,6 +205,34 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     if (typeof keyId !== 'string' || !KEY_ID.test(keyId)) throw new Error('carrier store: a malformed count id');
     return `${(await L()).count}${keyId}`;
   };
+  /** A row's due-index entry: its tag and key id, the shard from the tag's first digit. */
+  async function entryOf(row: string): Promise<{ ek: string; shard: number; sk: string }> {
+    const { peer, keyId } = splitRow(row);
+    const tag = await tagOf(peer);
+    const shard = parseInt(tag[0], 16);
+    return { ek: `${tag}:${keyId}`, shard, sk: `${(await L()).due}${shard.toString(16)}` };
+  }
+  /** A shard's stored bytes and its map (absent = empty). THROWS CarrierDueIndexUnreadableError when bytes are there and don't open. */
+  async function readShard(shard: number, sk: string): Promise<{ raw?: string; map: DueMap }> {
+    const raw = await kv.get(sk);
+    if (raw === undefined) return { map: {} };
+    const map = await openRaw(sk, raw, parseShard(shard));
+    if (map === null) throw new CarrierDueIndexUnreadableError(shard);
+    return { raw, map };
+  }
+  const sealShard = async (shard: number, sk: string, map: DueMap) =>
+    Object.keys(map).length === 0 ? undefined : sealer.seal(aadOf(sk), { v: 1, shard, due: map });
+  /** ONE swap on a shard, the map computed from what is there on each attempt. */
+  async function editShard(shard: number, sk: string, edit: (map: DueMap) => DueMap | null): Promise<void> {
+    for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
+      const { raw, map } = await readShard(shard, sk);
+      const next = edit({ ...map });
+      if (next === null) return;
+      if (await kv.swap(sk, raw, await sealShard(shard, sk, next))) return;
+    }
+    throw new Error('carrier store: a due-index shard kept changing');
+  }
+
   /** These exact bytes opened and checked by `parse`, or null when they cannot be read. */
   async function openRaw<T>(key: string, raw: string, parse: (v: unknown) => T | null): Promise<T | null> {
     try { return parse(await sealer.open(aadOf(key), raw)); } catch { return null; }
@@ -246,7 +284,20 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     isObj(v) && exactKeys(v, ['v', field], ['v', field]) && v.v === 1 && isTime(v[field]) ? (v[field] as number) : null;
   const parseResets = (expectId: string) => (v: unknown): number[] | null =>
     isObj(v) && exactKeys(v, ['v', 'id', 'at'], ['v', 'id', 'at']) && v.v === 1 && v.id === expectId && Array.isArray(v.at) && v.at.length <= RESETS_KEPT && v.at.every(isTime) ? (v.at as number[]) : null;
+  const parseSent = (v: unknown): SentEntry[] | null =>
+    isObj(v) && exactKeys(v, ['v', 'sent'], ['v', 'sent']) && v.v === 1 && Array.isArray(v.sent) && v.sent.length <= SENT_KEPT &&
+    v.sent.every((e) => isObj(e) && exactKeys(e, ['at', 'bytes'], ['at', 'bytes']) && isTime(e.at) && Number.isSafeInteger(e.bytes) && (e.bytes as number) >= 0)
+      ? (v.sent as SentEntry[])
+      : null;
   const parseCanary = (v: unknown): true | null => (isObj(v) && exactKeys(v, ['v', 'canary'], ['v', 'canary']) && v.v === 1 && v.canary === CANARY ? true : null);
+  type DueMap = Record<string, { id: string; at: number }>;
+  const parseShard = (expect: number) => (v: unknown): DueMap | null => {
+    if (!isObj(v) || !exactKeys(v, ['v', 'shard', 'due'], ['v', 'shard', 'due']) || v.v !== 1 || v.shard !== expect || !isObj(v.due)) return null;
+    for (const [k, e] of Object.entries(v.due)) {
+      if (!ENTRY_KEY.test(k) || !isObj(e) || !exactKeys(e, ['id', 'at'], ['id', 'at']) || typeof e.id !== 'string' || !isTime(e.at)) return null;
+    }
+    return v.due as DueMap;
+  };
   const toHex = (u: Uint8Array) => Array.from(u, (b) => b.toString(16).padStart(2, '0')).join('');
 
   /**
@@ -267,11 +318,60 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     async getRow(row) {
       return (await readAt(await rowKey(row), parseRowValue(row), () => new CarrierRowUnreadableError(row))).value;
     },
-    async putRow(row, state) {
+    async putRow(row, state, dueAt) {
       if (!parseState(JSON.parse(JSON.stringify(state)))) throw new Error('carrier store: refusing to store a malformed row');
+      if (dueAt !== undefined && !(typeof dueAt === 'number' && !Number.isNaN(dueAt))) throw new Error('carrier store: a malformed due time');
       const key = await rowKey(row); // a malformed id is refused before anything is written
       await ensureCanary(); // before the first row exists, so a later absent canary can be told from a fresh store
-      await write(key, parseRowValue(row), () => new CarrierRowUnreadableError(row), { v: 1, id: row, state });
+      if (dueAt === undefined) return write(key, parseRowValue(row), () => new CarrierRowUnreadableError(row), { v: 1, id: row, state });
+      // The row and its entry in ONE swapAll on the exact bytes of both: an entry is never later than the row it describes.
+      const { ek, shard, sk } = await entryOf(row);
+      for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
+        const { raw } = await readAt(key, parseRowValue(row), () => new CarrierRowUnreadableError(row));
+        const sh = await readShard(shard, sk);
+        const next = { ...sh.map };
+        if (Number.isFinite(dueAt)) next[ek] = { id: row, at: dueAt };
+        else delete next[ek];
+        const rowBlob = await sealer.seal(aadOf(key), { v: 1, id: row, state });
+        if (await kv.swapAll([{ key, expected: raw, next: rowBlob }, { key: sk, expected: sh.raw, next: await sealShard(shard, sk, next) }])) return;
+      }
+      throw new Error('carrier store: the row kept changing');
+    },
+    async putRows(rows) {
+      for (const r of rows) {
+        if (!parseState(JSON.parse(JSON.stringify(r.state)))) throw new Error('carrier store: refusing to store a malformed row');
+        if (typeof r.dueAt !== 'number' || Number.isNaN(r.dueAt)) throw new Error('carrier store: a malformed due time');
+      }
+      if (rows.length === 0) return;
+      await ensureCanary();
+      // Grouped by shard: each group's rows and its ONE shard entry map in one swapAll on the exact bytes of all of them.
+      const groups = new Map<number, { sk: string; items: { row: string; key: string; ek: string; state: PeerState; dueAt: number }[] }>();
+      for (const r of rows) {
+        const key = await rowKey(r.row);
+        const { ek, shard, sk } = await entryOf(r.row);
+        const g = groups.get(shard) ?? { sk, items: [] };
+        g.items.push({ row: r.row, key, ek, state: r.state, dueAt: r.dueAt });
+        groups.set(shard, g);
+      }
+      for (const [shard, g] of groups) {
+        let done = false;
+        for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS && !done; attempt++) {
+          const ops: { key: string; expected: string | undefined; next: string | undefined }[] = [];
+          for (const it of g.items) {
+            const { raw } = await readAt(it.key, parseRowValue(it.row), () => new CarrierRowUnreadableError(it.row));
+            ops.push({ key: it.key, expected: raw, next: await sealer.seal(aadOf(it.key), { v: 1, id: it.row, state: it.state }) });
+          }
+          const sh = await readShard(shard, g.sk);
+          const next = { ...sh.map };
+          for (const it of g.items) {
+            if (Number.isFinite(it.dueAt)) next[it.ek] = { id: it.row, at: it.dueAt };
+            else delete next[it.ek];
+          }
+          ops.push({ key: g.sk, expected: sh.raw, next: await sealShard(shard, g.sk, next) });
+          done = await kv.swapAll(ops);
+        }
+        if (!done) throw new Error('carrier store: the rows kept changing');
+      }
     },
     async deleteRow(row) {
       await write(await rowKey(row), parseRowValue(row), () => new CarrierRowUnreadableError(row), undefined);
@@ -298,6 +398,13 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
         if (v && (await rowKey(v.id).catch(() => null)) === key) out.push(v.id);
       }
       return out;
+    },
+    async getSent() {
+      return (await readAt((await L()).sent, parseSent, plain('the send record'))).value ?? [];
+    },
+    async putSent(sent) {
+      if (!Array.isArray(sent) || !sent.every((e) => isTime(e.at) && Number.isSafeInteger(e.bytes) && e.bytes >= 0)) throw new Error('carrier store: a malformed send record');
+      await write((await L()).sent, parseSent, plain('the send record'), { v: 1, sent: sent.slice(-SENT_KEPT).map((e) => ({ at: e.at, bytes: e.bytes })) });
     },
     async getLastPhoneAckAt() {
       return (await readAt((await L()).owner, parseTimeValue('lastPhoneAckAt'), plain('the owner row'))).value ?? null;
@@ -373,10 +480,74 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     },
     async noteReset(row, t) {
       if (!isTime(t)) throw new Error('carrier store: a malformed time');
-      await write(await resetsKey(row), parseResets(row), plain('a reset log'), (now: number[] | undefined) => ({ v: 1, id: row, at: [...(now ?? []), t].slice(-RESETS_KEPT) }));
+      await write(await resetsKey(row), parseResets(row), plain('a reset log'), (now: number[] | undefined) => ({ v: 1, id: row, at: [...(now ?? []).map((x) => Math.min(x, t)), t].slice(-RESETS_KEPT) }));
+    },
+    async rebaseResets(row, now) {
+      if (!isTime(now)) throw new Error('carrier store: a malformed time');
+      await write(await resetsKey(row), parseResets(row), plain('a reset log'), (at: number[] | undefined) => ({ v: 1, id: row, at: (at ?? []).map((x) => Math.min(x, now)) }));
     },
     restoredAt: () => device.getRestoredAt(),
   };
+
+  const dueIndex: CarrierDueIndex = {
+    async due(now) {
+      const P = await L();
+      const rows: string[] = [];
+      const unreadable: number[] = [];
+      for (let shard = 0; shard < SHARDS; shard++) {
+        try {
+          const { map } = await readShard(shard, `${P.due}${shard.toString(16)}`);
+          for (const e of Object.values(map)) if (e.at <= now) rows.push(e.id);
+        } catch (e) {
+          if (!(e instanceof CarrierDueIndexUnreadableError)) throw e;
+          unreadable.push(shard);
+        }
+      }
+      return { rows, unreadable };
+    },
+    async shardOf(row) {
+      return (await entryOf(row)).shard;
+    },
+    async touch(ids) {
+      const byShard = new Map<number, { sk: string; entries: [string, string][] }>();
+      for (const id of ids) {
+        const { ek, shard, sk } = await entryOf(id);
+        const g = byShard.get(shard) ?? { sk, entries: [] };
+        g.entries.push([ek, id]);
+        byShard.set(shard, g);
+      }
+      for (const [shard, g] of byShard) {
+        await editShard(shard, g.sk, (map) => {
+          for (const [ek, id] of g.entries) map[ek] = { id, at: 0 };
+          return map;
+        });
+      }
+    },
+    async clear(id) {
+      const { ek, shard, sk } = await entryOf(id);
+      await editShard(shard, sk, (map) => {
+        if (!(ek in map)) return null;
+        delete map[ek];
+        return map;
+      });
+    },
+    async rebuild(shard, entries) {
+      if (!unlocked()) return 'locked';
+      if (!Number.isInteger(shard) || shard < 0 || shard >= SHARDS) throw new Error('carrier store: a malformed shard');
+      const sk = `${(await L()).due}${shard.toString(16)}`;
+      const raw = await kv.get(sk);
+      if (raw === undefined || (await openRaw(sk, raw, parseShard(shard))) !== null) return 'raced'; // not unreadable (any more): never rebuilt
+      const map: DueMap = {};
+      for (const e of entries) {
+        const at = await entryOf(e.row);
+        if (at.shard !== shard) throw new Error('carrier store: an entry for another shard');
+        if (Number.isFinite(e.dueAt)) map[at.ek] = { id: e.row, at: e.dueAt };
+      }
+      if (!unlocked()) return 'locked'; // decided on a locked read: every shard would look unreadable
+      return (await kv.swap(sk, raw, await sealShard(shard, sk, map))) ? 'rebuilt' : 'raced';
+    },
+  };
+  store.dueIndex = dueIndex;
 
   return { store, device, repairs, resetRow, canaryOpens, layout: L };
 }

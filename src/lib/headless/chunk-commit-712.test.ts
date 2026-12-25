@@ -16,6 +16,7 @@ import { mintHeadlessAgent } from '@/lib/identity/headless-mint';
 import { uint8ToBase64 } from '@/lib/crypto/pq';
 import { consumeInboundContactUpdates, envelopeDedupeKey, envelopeDedupeScope } from '@/lib/sync/consume-mailbox';
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
+import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 import { HeadlessStore, type HeadlessContact } from './headless-store';
 import { type HeadlessOwner, buildHeadlessConsumeDeps, pollHeadlessOnce } from './headless-client';
 import { sendNoteFromHeadless } from './headless-test-send';
@@ -302,20 +303,26 @@ test('#712 C1 bound (Flint #2417): a listing prunes only ITS relay + mailbox; an
   }
 });
 
-test('#712 C1 bound: an entry older than 7 days in a scope NO listing covers is gone after the next real commit (Apollo #2429)', async () => {
+/** The relay's hold in days: ages below are counted from it, so a test about "too old" stays one when the hold changes. */
+const HOLD_DAYS = RELAY_ENVELOPE_HOLD_MS / 864e5;
+
+test('C1 bound: in a scope NO listing covers, an entry is kept as long as the relay can still hold its envelope, and is gone after that at the next real commit', async () => {
   const [A, B] = [await mint(), await mint()];
   const relay = mockRelay();
   const book = tmpBook();
   try {
     book.open().upsertContact(asContact(A));
-    const old = new Date(Date.now() - 8 * 864e5).toISOString();
+    const old = new Date(Date.now() - (HOLD_DAYS + 1) * 864e5).toISOString();
+    const nearlyOld = new Date(Date.now() - (HOLD_DAYS - 1) * 864e5).toISOString();
     const staleElsewhere = envelopeDedupeKey('http://other.test/api/relay', deriveMailboxId(B.fp), 'env_old', 'blob-of-env_old')!;
     const freshElsewhere = envelopeDedupeKey('http://other.test/api/relay', deriveMailboxId(B.fp), 'env_new', 'blob-of-env_new')!;
-    plant(book.path, [{ key: staleElsewhere, at: old }, { key: freshElsewhere }]);
+    const heldElsewhere = envelopeDedupeKey('http://other.test/api/relay', deriveMailboxId(B.fp), 'env_held', 'blob-of-env_held')!;
+    plant(book.path, [{ key: staleElsewhere, at: old }, { key: heldElsewhere, at: nearlyOld }, { key: freshElsewhere }]);
     await sendN(A, B, 1, relay.fetchImpl);
     await pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl });
     const keys = keysOnDisk(book.path);
     assert.ok(!keys.includes(staleElsewhere), 'past the TTL: gone, whatever its scope');
+    assert.ok(keys.includes(heldElsewhere), 'the relay can still list it again: kept');
     assert.ok(keys.includes(freshElsewhere), 'control: a fresh entry of another scope stays');
   } finally {
     book.done();
@@ -344,7 +351,7 @@ function ageEntries(path: string, days: number): void {
 // opened again (counted as a new note). For a ratchet frame, whose key the first open spent, that second open fails and records a loss
 // for a message that is safely stored (consume-mailbox.ts C1 comment). The pin is the mechanism: never opened a second time. (Replaces "#712 C1 TTL: an entry older than 7 days never
 // suppresses an open": that test planted an entry for a note no commit held, a state commitChunk never writes.)
-test('G-RO-5 NEG: kill between commit and ack, the entry 10 DAYS old, the envelope still listed -> acked WITHOUT opening it a second time; stored once', async () => {
+test('G-RO-5 NEG: kill between commit and ack, the entry OLDER THAN THE HOLD, the envelope still listed -> acked WITHOUT opening it a second time; stored once', async () => {
   const [A, B] = [await mint(), await mint()];
   const relay = mockRelay();
   const book = tmpBook();
@@ -354,7 +361,7 @@ test('G-RO-5 NEG: kill between commit and ack, the entry 10 DAYS old, the envelo
     relay.failAck(1);
     await assert.rejects(pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl }), /killed between commit and ack/);
     assert.equal(book.open().appliedEnvelopeCount(), 1, 'the commit wrote the entry');
-    ageEntries(book.path, 10);
+    ageEntries(book.path, HOLD_DAYS + 3);
     assert.equal(relay.queued(), 1, 'a relay TTL > 7 d still lists it');
 
     const s = await pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl });
@@ -371,14 +378,14 @@ test('G-RO-5 NEG: kill between commit and ack, the entry 10 DAYS old, the envelo
   }
 });
 
-test('G-RO-5 bound: in the listing\'s OWN scope a 10-day-old entry is KEPT while listed and PRUNED once absent; another scope\'s 10-day-old entry is pruned by age', async () => {
+test('G-RO-5 bound: in the listing\'s OWN scope an entry older than the hold is KEPT while listed and PRUNED once absent; another scope\'s entry of that age is pruned by age', async () => {
   const [A, B] = [await mint(), await mint()];
   const relay = mockRelay();
   const book = tmpBook();
   try {
     book.open().upsertContact(asContact(A));
     await sendN(A, B, 1, relay.fetchImpl, 'already-stored');
-    const old = new Date(Date.now() - 10 * 864e5).toISOString();
+    const old = new Date(Date.now() - (HOLD_DAYS + 3) * 864e5).toISOString();
     const listedOld = envelopeDedupeKey(RELAY, deriveMailboxId(B.fp), relay.listIds()[0], relay.blobOf(relay.listIds()[0]))!;
     const goneOld = envelopeDedupeKey(RELAY, deriveMailboxId(B.fp), 'env_long_gone', 'blob-of-env_long_gone')!;
     const elsewhereOld = envelopeDedupeKey('http://other.test/api/relay', deriveMailboxId(B.fp), 'env_old', 'blob-of-env_old')!;
@@ -387,7 +394,7 @@ test('G-RO-5 bound: in the listing\'s OWN scope a 10-day-old entry is KEPT while
     relay.failAck(1); // keep the state as the commit wrote it: the ack after it dies
     await assert.rejects(pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl }), /killed/);
     const keys = keysOnDisk(book.path);
-    assert.ok(keys.includes(listedOld), 'own scope, still listed, 10 days old: kept (membership beats age)');
+    assert.ok(keys.includes(listedOld), 'own scope, still listed, older than the hold: kept (membership beats age)');
     assert.ok(!keys.includes(goneOld), 'own scope, absent from the whole listing: pruned');
     assert.ok(!keys.includes(elsewhereOld), 'another scope, past the age bound: pruned (no listing speaks for it)');
     assert.equal(keys.length, 2, 'the listed old entry + the note stored now');

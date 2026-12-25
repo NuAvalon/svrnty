@@ -121,8 +121,8 @@ test('K2 a row that holds NOBODY is kept past the window too, until acceptUntil 
   assert.equal(justPast[owner]?.EMPTY1, undefined, 'gone a minute after the bound: bounded, as before');
 });
 
-test('K3 the shared hold: the relay\'s own envelope default and the client retention read the SAME constant, and it is the 7 days the relay actually holds today', () => {
-  assert.equal(RELAY_ENVELOPE_HOLD_MS, 7 * DAY);
+test('K3 the shared hold: the relay\'s own envelope default and the client retention read the SAME constant, and it is the 30 days the relay holds (the owner\'s rule)', () => {
+  assert.equal(RELAY_ENVELOPE_HOLD_MS, 30 * DAY);
   const saved = process.env.RELAY_ENVELOPE_TTL_MS;
   delete process.env.RELAY_ENVELOPE_TTL_MS;
   try {

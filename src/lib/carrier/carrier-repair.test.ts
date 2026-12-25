@@ -56,7 +56,8 @@ function world() {
           });
         },
       },
-      store: side.store,
+      // The guard is tested on full passes (every row visited, as before the due index); the index has its own tests (carrier-due.test.ts).
+      store: new Proxy(side.store, { get: (t, k) => (k === 'dueIndex' ? undefined : Reflect.get(t, k)) }), // read at call time: a test's later stub still applies
       device: side.device,
       ...(opts.repairs === false ? {} : { repairs: side.repairs }),
       gOf: async () => 0,
@@ -336,3 +337,30 @@ test('Q18 ONE notice per held episode: three held ticks = one; a clean pass, the
   assert.deepEqual(a.helds, ['many', 'many']);
 });
 
+
+test('Q19 a backward clock never frees the reset cap: clock back 30 days with RESETS_PER_DAY logged -> held now, held a day minus a minute later, reset a day later (not 30)', async () => {
+  const w = world();
+  const [a] = await linked(w, A, B);
+  for (let i = 0; i < RESETS_PER_DAY; i++) {
+    await a.c.send({ peer: B, kind: 'update', feature: 'know', body: enc(`n${i}`) });
+    await tamperRow(a, B);
+    await a.c.tick(w.t.now);
+    await w.pump();
+  }
+  assert.equal(a.resets.length, RESETS_PER_DAY);
+  w.t.now -= 30 * DAY;
+  await a.c.send({ peer: B, kind: 'update', feature: 'know', body: enc('after the jump') }).catch(() => undefined);
+  await tamperRow(a, B);
+  await a.c.tick(w.t.now);
+  assert.equal(a.resets.length, RESETS_PER_DAY, 'future-dated resets still count: nothing reset at the jump');
+  assert.deepEqual(a.helds, ['cap']);
+  const row = carrierRowId(B, pairKeyId(PAIR));
+  const log = await a.side.repairs.resetsAt(row);
+  assert.ok(log.length === RESETS_PER_DAY && log.every((t) => t <= w.t.now), `the log was rebased to now, not dropped: ${log}`);
+  w.t.now += DAY - 60_000;
+  await a.c.tick(w.t.now);
+  assert.equal(a.resets.length, RESETS_PER_DAY, 'still within a real day of the jump');
+  w.t.now += 120_000;
+  await a.c.tick(w.t.now);
+  assert.equal(a.resets.length, RESETS_PER_DAY + 1, 'a real day after the jump the cap frees');
+});

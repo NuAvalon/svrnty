@@ -79,8 +79,8 @@ import { shareSettingsPatch, consentFromRecord, NO_CONSENT } from '@/lib/contact
 import { withSafetyWrite, describeSafetyWriteFailure } from '@/lib/contacts/safety-write';
 import { blockedImportNote, countBlocked, joinSummaries, splitBlocked } from '@/lib/contacts/own-file-blocks';
 import { importBlockedInto } from '@/lib/contacts/own-file-blocks-wiring';
-import { editFormPatch, blockPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
-import { removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
+import { editFormPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
+import { blockContactWithSets, removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { buildOwnCard } from '@/lib/identity/own-card';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
@@ -678,7 +678,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // the PERSON (the stored string alone would be 'no-durable-id': flag only). Falls back to the stored string when the keys can't be read.
       const clickedRow = (await getContact(contact.id, fingerprint)) ?? { id: contact.id, fingerprint: contact.fingerprint };
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
-      const writeBlockFlag = () => withSafetyWrite(contact.id, () => (blocked ? updateContact(contact.id, (fresh) => blockPatch(fresh, true)) : unblockPerson(fingerprint, contact.id)));
+      const writeBlockFlag = () => withSafetyWrite(contact.id, () => (blocked ? blockContactWithSets(fingerprint, contact.id, durableId) : unblockPerson(fingerprint, contact.id)));
       const { finished } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
       const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);

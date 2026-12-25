@@ -45,6 +45,7 @@ class FakeUpdateCarrier implements UpdateCarrier {
     this.handlers.set(feature, list);
   }
   async tick(): Promise<void> {}
+  async keysChanged(): Promise<void> {}
   async hop(): Promise<Hop> { return 'stopped'; }
   async relayHealthNotice(): Promise<boolean> { return false; }
   async endPeer(): Promise<void> {}
