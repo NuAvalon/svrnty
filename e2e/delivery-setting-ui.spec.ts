@@ -1,13 +1,16 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 import { realCard, importCard } from './helpers/real-card';
 
 /**
  * R2b: the Delivery setting, in the real app. Settings (Identity tab): the one-time upgrade notice, the global On/Off, the one-time ask after a
  * restore; the contact card: the per-contact choice. The send-time rule has its own tests (R2a); these assert what the OWNER sees and can change.
- * The restore ask is reached by planting the documented plaintext "restored here" marker before the panel first reads (the same marker the
- * restore paths that have no session key leave), not by running a full restore: that path is covered by delivery-restore-marks.test.ts.
+ * The restore ask is reached by leaving, on the LOCKED screen, what a restore path with no session key leaves (the documented plaintext "restored
+ * here" marker and no stored choice), then unlocking; not by running a full restore: that path is covered by delivery-restore-marks.test.ts.
  */
 test.use({ serviceWorkers: 'block' });
+
+const PASS = 'delivery-e2e-passphrase';
 
 const NOTICE =
   'Delivery receipts are on. They let people see that your device received their notes, and roughly when you were online. You can turn them off in Settings.';
@@ -16,18 +19,16 @@ const ASK =
 const GLOBAL_LINE = 'Lets people see that your device received their notes, and roughly when you were online.';
 const CONTACT_LINE = 'Lets this person see that your device received their note, and roughly when you were online.';
 
-async function genesis(page: Page, name: string, beforeEnter?: () => Promise<void>) {
+async function genesis(page: Page, name: string) {
   await page.goto('/');
   await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
   await page.getByPlaceholder('Your name').fill(name);
   const email = page.getByPlaceholder('your@email.com');
   if (await email.count()) await email.fill('delivery-ui@example.test');
-  await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
-  await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
+  await page.getByPlaceholder('Encrypts your keys at rest').fill(PASS);
+  await page.getByPlaceholder('Confirm passphrase').fill(PASS);
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  if (beforeEnter) await beforeEnter(); // the identity is stored, the app (and the Delivery panel) is not mounted yet
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
 }
 
@@ -50,14 +51,18 @@ async function activeFingerprint(page: Page): Promise<string> {
   return fp as string;
 }
 
-/** The documented plaintext "restored on this device" marker (what a restore path with no session key leaves). */
-async function plantRestoredMarker(page: Page, fp: string) {
+/**
+ * The state a restore path with no session key leaves: the documented plaintext "restored on this device" marker, and no stored choice. The first
+ * read after a sign-up stores "on", so that record goes in the same transaction as the marker is written.
+ */
+async function plantRestoredState(page: Page, fp: string) {
   await page.evaluate(
     (f) =>
       new Promise<void>((resolve, reject) => {
         const req = indexedDB.open('svrnty');
         req.onsuccess = () => {
           const tx = req.result.transaction('settings', 'readwrite');
+          tx.objectStore('settings').delete(`delivery_receipts:${f}`);
           tx.objectStore('settings').put({ key: `delivery_receipts_restored:${f}`, value: '1' });
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
@@ -66,6 +71,16 @@ async function plantRestoredMarker(page: Page, fp: string) {
       }),
     fp,
   );
+}
+
+/** Locked first (nothing in the app reads or writes the setting then), the restored state, then the owner's unlock. */
+async function reopenAsRestored(page: Page) {
+  await page.reload();
+  await expect(page.getByPlaceholder('Enter passphrase')).toBeVisible({ timeout: 30_000 });
+  await plantRestoredState(page, await activeFingerprint(page));
+  await page.getByPlaceholder('Enter passphrase').fill(PASS);
+  await page.getByRole('button', { name: /^unlock$/i }).click();
+  await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 60_000 });
 }
 
 const panel = (page: Page) => page.getByTestId('delivery-settings');
@@ -110,7 +125,8 @@ for (const [vpName, viewport] of VIEWPORTS) {
     });
 
     test('NEG: after a restore the owner is asked, nothing is chosen for them, and No is kept across a tab switch', async ({ page }) => {
-      await genesis(page, 'Delivery Restored', async () => plantRestoredMarker(page, await activeFingerprint(page)));
+      await genesis(page, 'Delivery Restored');
+      await reopenAsRestored(page);
       await openIdentity(page);
 
       await expect(panel(page)).toHaveAttribute('data-state', 'ask');
@@ -130,7 +146,8 @@ for (const [vpName, viewport] of VIEWPORTS) {
     });
 
     test('restore ask: Yes turns it on', async ({ page }) => {
-      await genesis(page, 'Delivery Yes', async () => plantRestoredMarker(page, await activeFingerprint(page)));
+      await genesis(page, 'Delivery Yes');
+      await reopenAsRestored(page);
       await openIdentity(page);
       await expect(panel(page)).toHaveAttribute('data-state', 'ask');
       await page.getByTestId('delivery-restore-yes').click();

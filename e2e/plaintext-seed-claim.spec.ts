@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { seedAliceWithBob } from './fixtures/deposit-note';
@@ -21,8 +22,7 @@ async function genesis(page: Page, name: string) {
   await page.getByPlaceholder('Encrypts your keys at rest').fill(PASS);
   await page.getByPlaceholder('Confirm passphrase').fill(PASS);
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
 }
 

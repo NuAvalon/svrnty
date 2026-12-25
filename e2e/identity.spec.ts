@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 
@@ -24,8 +25,7 @@ test('create an identity → land in the unlocked app', async ({ page }) => {
   // After keygen, a one-time recovery-phrase screen appears (the phrase reconstructs the master
   // secret). Acknowledge it — "Continue" stays disabled until the checkbox is ticked. The check()
   // timeout absorbs the in-browser keygen.
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
 
   // Now the unlocked app: the tab strip only renders with an unlocked identity, so a visible
   // Contacts tab is a reliable "we're in" signal.

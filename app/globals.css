@@ -601,3 +601,19 @@ button.notes-field-peer-hop:hover {
     box-shadow: none;
   }
 }
+
+/* Keep each number with its word and out of the selected recovery phrase. */
+.seed-word {
+  display: inline-block;
+  min-width: 11ch;
+  white-space: nowrap;
+}
+.seed-word::before {
+  content: attr(data-n) ".";
+  display: inline-block;
+  width: 3ch;
+  margin-right: 0.5ch;
+  text-align: right;
+  color: var(--se-accent);
+  user-select: none;
+}

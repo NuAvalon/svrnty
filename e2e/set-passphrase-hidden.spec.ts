@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect } from '@playwright/test';
 
 // "Set Passphrase" is switched off until the re-key fix ships. Changing the passphrase of an identity that is already encrypted at rest re-stores only its
@@ -13,9 +14,7 @@ test('the identity card menu does not offer Set Passphrase', async ({ page }) =>
   await page.getByPlaceholder('Encrypts your keys at rest').fill(UNLOCK_PW);
   await page.getByPlaceholder('Confirm passphrase').fill(UNLOCK_PW);
   await page.getByRole('button', { name: /^start$/i }).click();
-  await expect(page.getByTestId('seed-phrase-display')).toBeVisible({ timeout: 45_000 });
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check();
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 15_000 });
 
   await page.getByRole('tab', { name: 'Identity' }).click();

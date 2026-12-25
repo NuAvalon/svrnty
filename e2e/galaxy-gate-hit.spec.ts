@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 /**
  * The Gate's hit area is its drawn membrane, not its 248 x 96 box, and the camera fit keeps stars out of the
  * box. A star under the box's empty corners is clickable, and clicking it selects the star, not the Gate.
@@ -13,8 +14,7 @@ async function genesisWithStars(page: Page, name: string) {
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
   const names = ['Gate Star 1', 'Gate Star 2', 'Gate Star 3', 'Gate Star 4', 'Gate Star 5', 'Gate Star 6'];
   await importKeyedContacts(page, names);

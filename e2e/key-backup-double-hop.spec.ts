@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import type { KeyProbe } from './helpers/key-unlock-harness';
@@ -43,9 +44,7 @@ async function mint(page: Page, name: string) {
   await page.getByPlaceholder('Encrypts your keys at rest').fill(UNLOCK_PW);
   await page.getByPlaceholder('Confirm passphrase').fill(UNLOCK_PW);
   await page.getByRole('button', { name: /^start$/i }).click();
-  await expect(page.getByTestId('seed-phrase-display')).toBeVisible({ timeout: 90_000 });
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check();
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 60_000 });
 }
 

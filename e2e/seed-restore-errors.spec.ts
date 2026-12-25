@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { RESTORE_MESSAGES } from '../src/lib/identity/restore-errors';
@@ -21,12 +22,8 @@ async function mint(page: Page): Promise<string> {
   await page.getByPlaceholder('Encrypts your keys at rest').fill(UNLOCK_PW);
   await page.getByPlaceholder('Confirm passphrase').fill(UNLOCK_PW);
   await page.getByRole('button', { name: /^start$/i }).click();
-  const seed = page.getByTestId('seed-phrase-display');
-  await expect(seed).toBeVisible({ timeout: 60_000 });
-  const code = ((await seed.textContent()) ?? '').trim();
+  const code = await confirmRecovery(page);
   expect(code).toMatch(/^[a-z]+( [a-z]+){23}$/); // the 24 recovery words (BIP-39 English)
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check();
-  await page.getByRole('button', { name: /i have it/i }).click();
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 30_000 });
   return code;
 }
