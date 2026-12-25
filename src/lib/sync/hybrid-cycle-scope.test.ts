@@ -125,7 +125,7 @@ async function setup(lockDuringLookup: boolean) {
   const blob = await sealFor(alice);
   const persisted: StoredContact[] = [];
   const ackLog: string[][] = [];
-  const cycle = cycleDroppingHybrid(freshCycle(), () => alice.hybrid);
+  const cycle = cycleDroppingHybrid(makeUnlockCycle(alice.privateKeyArmored, alice.passphrase), () => alice.hybrid);
   const owner = { cycle };
   const deps: ConsumeDeps = {
     owner: {

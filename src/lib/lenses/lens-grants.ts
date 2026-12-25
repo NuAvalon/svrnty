@@ -33,6 +33,8 @@
  * record is the only empty book. A store that is LOCKED still throws on WRITE — never plaintext.
  */
 
+import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
+
 export interface LensGrant {
   /** The lens id this recipient holds (an id in the owner-card bag). Absent ⇒ no record: zero methods go. */
   lens?: string;
@@ -238,8 +240,8 @@ export function peerIsCapable(book: LensGrantBook, peerFingerprint: string): boo
   return !!fp && book.grants[fp]?.capable === true;
 }
 
-/** R7a: the hello retry window — one retry at most, after the envelope life (7 days). */
-export const LENS_HELLO_RETRY_S = 7 * 86400;
+/** R7a: the hello retry window — one retry at most, after the envelope life (the relay's hold, read BY NAME from relay-hold.ts). */
+export const LENS_HELLO_RETRY_S = RELAY_ENVELOPE_HOLD_MS / 1000;
 
 /**
  * R7a: may a hello go to this contact now? True when no marker exists for this capability

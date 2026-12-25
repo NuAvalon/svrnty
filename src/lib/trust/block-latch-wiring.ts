@@ -3,21 +3,42 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { blockLatchPortsFor, recordRemovedContact, releaseAcceptedJoiner, removeContact } from '@/lib/identity/client-store';
+import { blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
+import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
+import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
 import { blockWithLatch, removeWithLatch, unblockKeepingLatch, type RemoveLatchResult } from '@/lib/trust/block-latch';
 
 export { BlockUnfinishedError } from '@/lib/trust/block-latch';
 
 /** Remove a contact: record the removal, set the latch, then delete, then drop their outbound pass (a keyless contact is simply deleted). The caller wraps this in withSafetyWrite; the result says whether the drop finished (no screen reads it yet: the unlock sweep is the guarantee). */
-export function removeContactWithLatch(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<RemoveLatchResult> {
+export async function removeContactWithLatch(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<RemoveLatchResult> {
+  // The PERSON comes from the row's KEYS, as a Block's does, so a row saved as a short prefix or in another spelling still latches and loses the person's set; the
+  // saved string is the fallback when the keys can't be read (a keyless contact: simply deleted).
+  const row = await getContact(contactId, ownerFingerprint);
+  const person = (row ? await derivedIdOfStoredRow(row) : null) ?? durableId ?? null;
   return removeWithLatch({
-    durableId: durableId ?? '',
+    durableId: person ?? '',
     ...blockLatchPortsFor(ownerFingerprint),
     recordRemoved: (id) => recordRemovedContact(ownerFingerprint, id),
     // The person also leaves every issued-code row in the SAME commit as the delete: nothing the user removed outlives the removal. A keyless contact has no fingerprint to release.
-    removeContactRecord: () => removeContact(contactId, { releaseJoinerFp: durableId ?? undefined }),
+    // M4: their whole set (both passes, K, a waiting or leaving set) leaves in that same commit too (personSetsLeaveRows).
+    removeContactRecord: () => removeContact(contactId, { releaseJoinerFp: durableId ?? undefined, personSetsOf: person ?? undefined }),
   });
+}
+
+/**
+ * The Block's FLAG write, with the person's whole set in the SAME commit: the flag, both passes, K and a waiting or leaving set land together or not at
+ * all, so a stale K can never meet a pass issued after an Unblock. A keyless contact has no set: the flag alone. The screens pass this as `writeBlockFlag` (inside their safety write).
+ */
+export async function blockContactWithSets(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<void> {
+  let setsWrote = false; // the attempt that commits says whether the person's sealed lists changed; the trust-evidence mirror hears of it after the commit
+  await updateContactIfWithin(contactId, (fresh) => blockPatch(fresh, true), async () => {
+    const sets = await personSetsLeaveRows(ownerFingerprint, durableId ?? '');
+    setsWrote = sets.ops.length > 0;
+    return sets;
+  });
+  if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
 }
 
 /**

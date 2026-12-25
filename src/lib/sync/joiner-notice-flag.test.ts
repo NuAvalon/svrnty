@@ -314,7 +314,7 @@ test('N9 the expiry is right for EVERY channel: a remote link and an in-person c
 
 // ---- RETENTION: a row that carries an UNDISMISSED notice outlives its window, up to ISSUED_NOTICE_KEEP_MS (30 days) past expiry ----
 const DAY_MS = 24 * 60 * 60 * 1000;
-test('R0 pruneIssuedCodes at the boundary: EVERY row is kept until its expiry plus the relay hold; a PENDING notice (failed or spent) is kept until the ceiling, pruned AT it; a dismissed one (count covered) or no notice is pruned at the hold; a RE-ARMED one is pending again; the kept row holds counts, the flag and dates and no fingerprint', () => {
+test('R0 pruneIssuedCodes at the boundary: EVERY row is kept until its expiry plus the relay hold; a PENDING notice (failed or spent) is kept until the LONGER of the hold and its own keep time, pruned AT it (a short, an equal and a longer hold); a dismissed one (count covered) or no notice is pruned at the hold; a RE-ARMED one is pending again; the kept row holds counts, the flag and dates and no fingerprint', () => {
   const T0 = 1_000_000_000_000;
   const row = (extra: Record<string, unknown>) => ({ acceptUntil: T0, accepted: [], cap: 1, channel: 'remote', ...extra }) as never;
   const map = (): IssuedCodeMap => ({ own: {
@@ -326,15 +326,23 @@ test('R0 pruneIssuedCodes at the boundary: EVERY row is kept until its expiry pl
     SPDISM: row({ replaySpent: 2, noticedSpent: true, dismissedSpent: true }),
     FUTURE: { ...(row({ noticedFailed: true }) as object), acceptUntil: T0 + 10 * DAY_MS } as never,
   } });
-  const at = (now: number) => Object.keys(pruneIssuedCodes(map(), now).own ?? {}).sort();
+  const at = (now: number, hold?: number) => Object.keys(pruneIssuedCodes(map(), now, hold).own ?? {}).sort();
   const ALL = ['DISMIS', 'FUTURE', 'NOTICE', 'PLAINX', 'REARMD', 'SPDISM', 'SPENTP'];
   assert.deepEqual(at(T0 - 1), ALL, 'inside the window everything is kept');
   assert.deepEqual(at(T0 + 1), ALL, 'past the window, within the relay hold: EVERY row is kept (a reply can still arrive for it), used or not');
-  assert.deepEqual(at(T0 + RELAY_ENVELOPE_HOLD_MS - 1), ALL, 'one millisecond before the hold is over: kept');
-  assert.deepEqual(at(T0 + RELAY_ENVELOPE_HOLD_MS), ['FUTURE', 'NOTICE', 'REARMD', 'SPENTP'], 'AT the hold: rows with no pending notice go (dismissed, or none); pending notices and the still-open link stay');
-  assert.deepEqual(at(T0 + ISSUED_NOTICE_KEEP_MS - 1), ['FUTURE', 'NOTICE', 'REARMD', 'SPENTP'], 'one millisecond before the ceiling: kept');
-  assert.deepEqual(at(T0 + ISSUED_NOTICE_KEEP_MS), ['FUTURE'], 'AT the ceiling: pruned (and the still-open link is untouched)');
-  assert.deepEqual(at(T0 + ISSUED_NOTICE_KEEP_MS + 1), ['FUTURE']);
+  const FAR = 90 * DAY_MS;
+  for (const hold of [7 * DAY_MS, ISSUED_NOTICE_KEEP_MS, FAR]) {
+    const m2 = (now: number) => at(now, hold).filter((k) => k !== 'FUTURE'); // FUTURE has its own later window; it is checked below
+    const ceiling = Math.max(hold, ISSUED_NOTICE_KEEP_MS);
+    const name = `hold ${hold / DAY_MS} days`;
+    assert.deepEqual(m2(T0 + hold - 1), ALL.filter((k) => k !== 'FUTURE'), `${name}: one millisecond before the hold is over, every row is kept`);
+    assert.deepEqual(m2(T0 + hold), hold < ceiling ? ['NOTICE', 'REARMD', 'SPENTP'] : [], `${name}: AT the hold, rows with no pending notice go; a pending one stays while its keep time runs`);
+    assert.deepEqual(m2(T0 + ceiling - 1).filter((k) => ['NOTICE', 'REARMD', 'SPENTP'].includes(k)), ['NOTICE', 'REARMD', 'SPENTP'], `${name}: one millisecond before the ceiling, a pending notice is kept`);
+    assert.deepEqual(m2(T0 + ceiling), [], `${name}: AT the ceiling, pruned`);
+    assert.ok(at(T0 + hold + 10 * DAY_MS - 1, hold).includes('FUTURE'), `${name}: the later link has its own hold`);
+  }
+  assert.deepEqual(at(T0 + RELAY_ENVELOPE_HOLD_MS - 1), ALL, 'the default is the relay\'s own hold');
+  assert.equal(at(T0 + RELAY_ENVELOPE_HOLD_MS).includes('PLAINX'), false, 'the default is the relay\'s own hold, to the millisecond');
   const kept = pruneIssuedCodes(map(), T0 + 1).own.NOTICE as unknown as Record<string, unknown>;
   assert.deepEqual(Object.keys(kept).sort(), ['accepted', 'acceptUntil', 'cap', 'channel', 'noticedFailed', 'replayFailed'].sort(), 'the kept row holds the counts, the flag and the dates, nothing else');
   assert.deepEqual(kept.accepted, [], 'no fingerprint');
@@ -363,18 +371,23 @@ test('R1 on the real store: a used link whose reply failed and which EXPIRED bef
   });
 });
 
-test('R2 dismissing releases it: once dismissed, an expired row is no longer kept (a read prunes it at once; the stored bytes go on the next write), and it stays gone', async () => {
+test('R2 dismissing releases it: the line is gone at once and stays gone; the row itself stays for the relay hold (a late reply must still find it), then goes like any other and is never counted as a notice that expired unseen', async () => {
   await resetWorld();
   await recordIssuedGrowCode(alice.fingerprint, 'RETcxx', 3, 'remote');
   await poll(relay('r-2', await failedReply('RETcxx')).fetchImpl);
   await atOffset(15, async () => {
     await touch('RETdxx');
-    assert.ok(await rowOf('RETcxx'), 'control: undismissed, 15 days on, it is kept');
+    assert.equal((await lines()).length, 1, 'control: undismissed, 15 days on, it shows');
     assert.equal(await dismissAll(alice.fingerprint), 1);
-    assert.equal(await rowOf('RETcxx'), undefined, 'dismissed: no longer kept');
-    assert.deepEqual(await lines(), []);
+    assert.deepEqual(await lines(), [], 'dismissed: nothing to show');
+    assert.ok(await rowOf('RETcxx'), 'the relay can still hand over a reply to this link: the row is kept');
     await touch('RETexx');
-    assert.equal(await rowOf('RETcxx'), undefined, 'and a later write does not bring it back');
+    assert.deepEqual(await lines(), [], 'and a later write does not bring the line back');
+  });
+  await atOffset(7 + 31, async () => {
+    await touch('RETjxx');
+    assert.equal(await rowOf('RETcxx'), undefined, 'past the hold: gone');
+    assert.deepEqual(await lines(), [], 'and not reported as expired unseen: the owner had seen it');
   });
 });
 

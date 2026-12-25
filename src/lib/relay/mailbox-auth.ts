@@ -24,6 +24,7 @@ import { signWithEnvelope, verifyWithEnvelope, envelopeSignatureOf, type Envelop
 import { fingerprintMatchesKey, KEM_PUB_LEN, SIG_PUB_LEN } from '@/lib/identity/fingerprint';
 import { mailboxConfig } from './mailbox-config';
 import { claimOwnerNonce, isOwnerNonceSeen } from './owner-replay-cache';
+import { relayPublicKeyFor } from './relay-public-key';
 
 // Domain-separation tags for the two owner-authenticated mailbox ops. A poll signature can never be
 // replayed as an ack (or vice-versa): different domain → different signed bytes (sign-envelope LP).
@@ -164,7 +165,9 @@ export async function signMailboxPollRequest(args: {
     undefined,
     args.cycle,
   );
-  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom(args, nonce, sig)) };
+  // The relay gets the same key under a neutral user id, never the stored one with the owner's name and email.
+  const publicKeyArmored = await relayPublicKeyFor(args);
+  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom({ ...args, publicKeyArmored }, nonce, sig)) };
 }
 
 /** Build the owner-auth header for an ack-delete of `envelopeIds` from `mailboxId`. */
@@ -189,7 +192,9 @@ export async function signMailboxAckRequest(args: {
     undefined,
     args.cycle,
   );
-  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom(args, nonce, sig)) };
+  // The relay gets the same key under a neutral user id, never the stored one with the owner's name and email.
+  const publicKeyArmored = await relayPublicKeyFor(args);
+  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom({ ...args, publicKeyArmored }, nonce, sig)) };
 }
 
 function bundleFrom(
@@ -241,7 +246,9 @@ export async function signMailboxClaimRequest(args: {
     undefined,
     args.cycle,
   );
-  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom(args, nonce, sig)) };
+  // The relay gets the same key under a neutral user id, never the stored one with the owner's name and email.
+  const publicKeyArmored = await relayPublicKeyFor(args);
+  return { [OWNER_AUTH_HEADER]: encodeBundle(bundleFrom({ ...args, publicKeyArmored }, nonce, sig)) };
 }
 
 // ── SERVER (Next API route): verify a poll / ack request is from the mailbox owner ──

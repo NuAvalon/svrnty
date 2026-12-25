@@ -169,7 +169,9 @@ test('GUARD: every updateContact in ContactManagement writes a helper patch of t
   assert.doesNotMatch(ui, /metadata:\s*\{\s*\.\.\.(selectedContact|c|contact)\??\.metadata/, 'a captured metadata is spread into an update');
   const calls = callsOf(ui, 'updateContact');
   const fn = calls.filter((c) => /\(fresh\)\s*=>/.test(c));
-  assert.equal(fn.length >= 9, true, 'groups, share settings, the three bulk loops, the edit form, owner verification, block and link use the function form');
+  assert.equal(fn.length >= 8, true, 'groups, share settings, the three bulk loops, the edit form, owner verification and link use the function form');
+  // M4: Block's write moved into blockContactWithSets (block-latch-wiring.ts), the same blockPatch on the HELD record through updateContactIfWithin (pinned in safety-write-wiring.test.ts).
+  assert.match(ui, /blockContactWithSets\(fingerprint, contact\.id, durableId\)/, 'Block writes through blockContactWithSets');
   // The only object-form write left is the key-material back-fill: top-level keys, no nested metadata.
   const objectForm = calls.filter((c) => !/\(fresh\)\s*=>/.test(c));
   for (const c of objectForm) assert.doesNotMatch(c, /metadata/, `an object-form write carries metadata: ${c.replace(/\s+/g, ' ').slice(0, 140)}`);

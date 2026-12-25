@@ -195,10 +195,12 @@ test('every look-up by id says whose book it means, and never takes the owner fr
     for (const m of readFileSync(f, 'utf8').matchAll(/(?<!function )\bgetContact\(([^()]*)\)/g)) calls.push(`${f}: ${m[1]}`);
   }
   assert.deepEqual(calls.sort(), [
-    'app/page.tsx: edge.id, identity.identity.fingerprint', // the open identity
+    'app/page.tsx: edge.id, identity.identity.fingerprint', 'app/page.tsx: edge.id, identity.identity.fingerprint', // the open identity (the map's Block: the clicked row, then the consent read back)
     'src/components/ContactManagement.tsx: contact.id, fingerprint', 'src/components/ContactManagement.tsx: contact.id, fingerprint', // the screen's own identity
     'src/components/ContactManagement.tsx: selectedContact.id, fingerprint', 'src/components/ContactManagement.tsx: selectedContact.id, fingerprint',
     'src/lib/identity/client-store.ts: here.id, ownerFingerprint', 'src/lib/identity/client-store.ts: here.id, ownerFingerprint', // withBlockOfBackup: the owner whose backup is being restored
+    'src/lib/identity/client-store.ts: id, ownerFingerprint', // the plaintext import's Block (M4): the owner whose backup is imported
+    'src/lib/trust/block-latch-wiring.ts: contactId, ownerFingerprint', // Remove finds the person by the row's keys (M4): the owner who taps Remove
     'src/lib/sync/receipt-allowed.ts: ownerFingerprint, senderFingerprint', // its own port of this name: a look-up by fingerprint, the owner comes first
     'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', 'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', // the owner who taps Trust
   ].sort());

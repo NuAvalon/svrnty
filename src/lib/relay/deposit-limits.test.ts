@@ -200,7 +200,7 @@ test('what several networks can still do together: one for the first half, 1/16 
     taken.push(mine);
   }
   assert.deepEqual(taken, [16, 2, 2, 2, 2, 2, 2, 2, 2, 0]);
-  assert.deepEqual([...answers], ['429 {"error":"Relay busy."}'], 'one answer, whether the network or the whole budget is the reason');
+  assert.deepEqual([...answers], ['429 {"error":"Rate limit exceeded."}'], 'one answer, whether the network or the whole budget is the reason');
   clock += 60_001;
   for (let i = 0; i < 16; i++) assert.equal((await deposit(MB, blob, '10.0.2.1')).status, 200);
   assert.equal((await deposit(MB, blob, '10.0.1.1')).status, 200, 'a new minute is a new share, also when somebody else has used the first half of it');
@@ -271,6 +271,7 @@ const DAY = 24 * 60 * 60 * 1000;
 test('budget default: a big disk is held at the ceiling, at 7 days and at 30', async () => {
   const { depositBudgetBytes, resetDepositBudget, DERIVED_BUDGET_MAX } = await import('./deposit-budget');
   const prod = disk(2127283216384, 1565872836608);
+  process.env.RELAY_ENVELOPE_TTL_MS = String(7 * DAY); // the old default, set explicitly now that the default hold is 30 days
   assert.equal(depositBudgetBytes(PATH, 1, prod), DERIVED_BUDGET_MAX);
   resetDepositBudget();
   process.env.RELAY_ENVELOPE_TTL_MS = String(30 * DAY);
@@ -281,6 +282,7 @@ test('budget default: a big disk is held at the ceiling, at 7 days and at 30', a
 test('budget default: a small VPS gets what its own disk can hold for one retention', async () => {
   const { depositBudgetBytes, resetDepositBudget } = await import('./deposit-budget');
   const vps = disk(20 * GiB, 10 * GiB); // 50% used, watermark 80% -> 6 GiB of room
+  process.env.RELAY_ENVELOPE_TTL_MS = String(7 * DAY); // the old default, set explicitly now that the default hold is 30 days
   const sevenDays = depositBudgetBytes(PATH, 1, vps);
   assert.equal(sevenDays, Math.floor(6 * GiB / (7 * 24 * 60)));
   resetDepositBudget();
