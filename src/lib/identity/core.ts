@@ -5,7 +5,8 @@ import { newInstall } from './install';
 
 import { seedGenesis } from './seed-genesis';
 import { deriveNextAuthorityCommitment } from './fingerprint';
-import { writeFile, readFile, mkdir } from 'fs/promises';
+import { readFile } from 'fs/promises';
+import { ensurePrivateDir, writePrivateFile } from './private-files';
 import { join } from 'path';
 import { homedir } from 'os';
 import {
@@ -88,7 +89,7 @@ export class SoverentityIdentity {
   }
 
   private async initialize(): Promise<void> {
-    await mkdir(this.storageDir, { recursive: true });
+    await ensurePrivateDir(this.storageDir);
   }
 
   async generateIdentity({ name, email }: UserID, options?: {
@@ -149,7 +150,7 @@ export class SoverentityIdentity {
       identity.next_authority_commitment = next_authority_commitment;
       identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
       await this.storeKey(fingerprint, { privateKey, passphrase });
-      await writeFile(join(this.storageDir, `${fingerprint}.pq.key`), JSON.stringify(pq));
+      await writePrivateFile(join(this.storageDir, `${fingerprint}.pq.key`), JSON.stringify(pq));
       await this.storeVault(fingerprint, vault);
       const receive = deriveDeviceMailboxKeypair(masterSecret, 0);
       identity.device_mailbox = mailboxPublicOf(receive);
@@ -169,7 +170,7 @@ export class SoverentityIdentity {
   private async storeDevice(fp: string, armoredKey: string, receive?: ReturnType<typeof serializeMailboxKeypair>) {
     const message = await createMessage({ text: JSON.stringify({ install: newInstall(), receive }) });
     const sealed = await encrypt({ message, encryptionKeys: await readKey({ armoredKey }) });
-    await writeFile(join(this.storageDir, `${fp}.device`), sealed, { mode: 0o600 });
+    await writePrivateFile(join(this.storageDir, `${fp}.device`), sealed);
   }
 
   async loadDevice(fp: string) {
@@ -268,7 +269,7 @@ async loadIdentityData(fingerprint: string): Promise<IdentityData> {
   // Private helper methods
   private async storeKey(fingerprint: string, { privateKey, passphrase }: KeyData): Promise<void> {
     const keyPath = join(this.storageDir, `${fingerprint}.key`);
-    await writeFile(keyPath, JSON.stringify({ privateKey, passphrase }));
+    await writePrivateFile(keyPath, JSON.stringify({ privateKey, passphrase }));
   }
 
   async loadKey(fingerprint: string): Promise<KeyData> {
@@ -295,7 +296,7 @@ async loadIdentityData(fingerprint: string): Promise<IdentityData> {
 
   private async storeVault(fingerprint: string, vault: KeyVault): Promise<void> {
     const vaultPath = join(this.storageDir, `${fingerprint}.vault`);
-    await writeFile(vaultPath, JSON.stringify(vault, null, 2));
+    await writePrivateFile(vaultPath, JSON.stringify(vault, null, 2));
   }
 
   async loadVault(fingerprint: string): Promise<KeyVault | null> {
@@ -310,7 +311,7 @@ async loadIdentityData(fingerprint: string): Promise<IdentityData> {
 
   private async storeIdentity(fingerprint: string, identity: IdentityData): Promise<void> {
     const identityPath = join(this.storageDir, `${fingerprint}.json`);
-    await writeFile(identityPath, JSON.stringify(identity, null, 2));
+    await writePrivateFile(identityPath, JSON.stringify(identity, null, 2));
   }
 
   private async loadIdentity(fingerprint: string): Promise<IdentityData> {
