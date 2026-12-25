@@ -155,3 +155,21 @@ test('R5 the row carries what keeps an id to one direction, so it holds across a
   assert.equal(three.sent.length, 0);
   assert.equal((await three.store.get(other))!.out, null);
 });
+
+test('R-SEC2 a result still owed names who we share, so it is stored only inside the sealed row: the key and the blob hold no contact id in clear', async () => {
+  const kv = memKV(), { sealer } = await aesSealer();
+  const s = createSealedKnowRunStore({ kv, sealer, owner: OWNER, rowIdOf });
+  const shared = [fp(0x51), fp(0x52)];
+  const row = emptyRow();
+  row.reportsOwed = [{ session: 'ee'.repeat(16), overlap: shared, kind: 'full' }];
+  assert.equal(await s.swap(PEER, null, row), true);
+  assert.deepEqual((await s.get(PEER))?.reportsOwed, row.reportsOwed);
+  assert.equal(kv.m.size, 1); // one row: the owed result is in it, never under a key of its own
+  const [[key, blob]] = [...kv.m.entries()];
+  for (const id of [...shared, PEER]) {
+    assert.ok(!key.includes(id), 'the key names no contact');
+    assert.ok(!blob.includes(id), 'the blob holds no contact id');
+    const raw = Buffer.from(blob, 'base64');
+    assert.ok(!raw.toString('latin1').includes(id) && !raw.toString('hex').includes(id), 'not in the decoded bytes either');
+  }
+});

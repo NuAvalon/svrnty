@@ -8,6 +8,8 @@ export interface CarrierOutgoing {
 
 export interface CarrierIncoming {
   peer: string;
+  /** The carrier's era for this contact: the order is (era, seq), and seq starts again in a new era. Missing reads as 0. */
+  era?: number;
   seq: bigint;
   g: number;
   feature: string;
