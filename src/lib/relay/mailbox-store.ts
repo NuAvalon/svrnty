@@ -67,16 +67,54 @@ function db(): DatabaseSync {
     PRIMARY KEY (mailbox_id, envelope_id)
   );`);
   d.exec('CREATE INDEX IF NOT EXISTS idx_mailbox_exp ON envelopes(mailbox_id, expires_at);');
+  // For the clean-up, which asks by time alone: the index above starts with the mailbox and can't answer it, so without this one
+  // every sweep read the whole table.
+  d.exec('CREATE INDEX IF NOT EXISTS idx_envelopes_exp ON envelopes(expires_at);');
   if (path !== ':memory:') {
     try { chmodSync(path, 0o600); } catch { /* best-effort; dir is 0700 */ }
   }
   _db = d;
+  sweepLater(d, 0);
   return d;
 }
 
-/** Backstop TTL GC (ack-delete is primary): drop expired envelopes. Swept lazily on every access. */
-function sweepExpired(now: number): void {
-  db().prepare('DELETE FROM envelopes WHERE expires_at <= ?').run(now);
+/** Most envelopes one clean-up step removes: a step must stay short, because every request waits behind it on the one thread. */
+export const SWEEP_MAX = 500;
+/** The wait after a step that found less than a full batch, and after a full one. */
+const SWEEP_EVERY_MS = 60_000;
+const SWEEP_AGAIN_MS = 1_000;
+
+/**
+ * Backstop TTL GC (ack-delete is primary): remove the oldest expired envelopes, at most SWEEP_MAX, and say how many.
+ * NEVER called by a request: what a request costs must not depend on how much mail the relay holds for others. An expired envelope
+ * can therefore stay on disk about a minute longer; every read below asks for `expires_at > now`, so nobody is handed one.
+ */
+export function sweepExpired(d: DatabaseSync, now: number): number {
+  const swept = d
+    .prepare('DELETE FROM envelopes WHERE rowid IN (SELECT rowid FROM envelopes WHERE expires_at <= ? ORDER BY expires_at LIMIT ?)')
+    .run(now, SWEEP_MAX);
+  return Number(swept.changes);
+}
+
+/** The next step: soon while the last one was full. It never keeps the process alive, it ends with its connection, and a step that
+ *  fails is logged and tried again: an error in a timer would end the relay. */
+function sweepLater(d: DatabaseSync, lastSwept: number): void {
+  const timer = setTimeout(() => {
+    if (_db !== d) return;
+    let swept = 0;
+    try {
+      swept = sweepExpired(d, Date.now());
+    } catch (e) {
+      console.error('mailbox store: clean-up failed, will try again:', e);
+    }
+    sweepLater(d, swept);
+  }, lastSwept === SWEEP_MAX ? SWEEP_AGAIN_MS : SWEEP_EVERY_MS);
+  timer.unref();
+}
+
+/** Test-only: the open connection, to run a clean-up step by hand and to read query plans. */
+export function __dbForTests(): DatabaseSync {
+  return db();
 }
 
 /** Test-only reset (replaces the old getMailboxStore().clear()). Truncates all mailboxes. */
@@ -115,7 +153,7 @@ export type DepositResult = { ok: true } | { ok: false; status: 400 | 413 | 429 
  * a retry with the same (mailbox, id) is IDEMPOTENT — returns ok:true without a second row and
  * without re-counting against cap. Absent → the relay assigns a random id (every HTTP deposit today). The
  * idempotent-OK is uniform with a fresh OK (no read-state leak). [Flint co-verified GREEN: the only
- * residual is AT-CAP + OWN-MESSAGE — sweepExpired runs before the dedup SELECT, so re-depositing a
+ * residual is AT-CAP + OWN-MESSAGE — the dedup SELECT ignores expired rows, so re-depositing a
  * still-PENDING X returns ok (dedup, pre-cap) while a consumed/expired X returns 429, letting a
  * sender learn ONLY whether their OWN X is still-pending (vs gone — consumed-vs-expired ambiguous),
  * and ONLY when the mailbox is at cap. A sub-case of the already-accepted cap-429 residual; moving
@@ -143,7 +181,6 @@ export function depositEnvelope(
   void cfg.inviteRequired;
 
   const d = db();
-  sweepExpired(now); // lazy GC on write
 
   // A client-chosen id must pass the SAME rule the consumer applies (#720 v5.2 E1: hardening; the consume side's check is the
   // real guard, since any relay can hand back any id). No route passes one today; whoever wires it inherits this. Absent → ours.
@@ -153,9 +190,9 @@ export function depositEnvelope(
   // Retry-dedup (Apollo): a re-deposit of the same (mailbox, envelope_id) is idempotent — already
   // stored + already counted, so return OK without a duplicate row (uniform with a fresh OK).
   const existing = d
-    .prepare('SELECT 1 FROM envelopes WHERE mailbox_id = ? AND envelope_id = ?')
-    .get(mailboxId, envId);
-  if (existing) return { ok: true };
+    .prepare('SELECT expires_at FROM envelopes WHERE mailbox_id = ? AND envelope_id = ?')
+    .get(mailboxId, envId) as { expires_at: number } | undefined;
+  if (existing && existing.expires_at > now) return { ok: true };
 
   // Per-mailbox cap → 429 at-cap (documented bounded I-4 residual). Count only the non-expired.
   const row = d
@@ -168,6 +205,8 @@ export function depositEnvelope(
     .get(mailboxId, now) as { b: number };
   if (held.b + Buffer.byteLength(blob) > cfg.mailboxBytesCap) return { ok: false, status: 429 };
 
+  // The same id, expired but not cleaned up yet, is gone for everybody: it makes room for the new one.
+  if (existing) d.prepare('DELETE FROM envelopes WHERE mailbox_id = ? AND envelope_id = ? AND expires_at <= ?').run(mailboxId, envId, now);
   d.prepare(
     'INSERT INTO envelopes (mailbox_id, envelope_id, blob, deposited_at, expires_at) VALUES (?, ?, ?, ?, ?)',
   ).run(mailboxId, envId, blob, now, now + cfg.envelopeTtlMs);
@@ -176,8 +215,8 @@ export function depositEnvelope(
 
 /**
  * Non-destructive poll (owner-only — the route enforces owner-auth BEFORE calling this).
- * Returns the pending envelopes as `{envelope_id, blob, expires_at}` (oldest first). `expires_at` (ms) is the stored column the
- * sweep deletes on, so it IS the moment the relay drops the envelope; a client must show this, never its own first-poll time + TTL
+ * Returns the pending envelopes as `{envelope_id, blob, expires_at}` (oldest first). `expires_at` (ms) is the stored column every
+ * read and the clean-up go by, so it IS the moment the relay stops handing the envelope out; a client must show this, never its own first-poll time + TTL
  * (the TTL runs from deposit). A never-used mailbox reads as empty (`[]`), indistinguishable to the owner from a drained one —
  * and never reachable by a non-owner at all.
  */
@@ -186,7 +225,6 @@ export function pollMailbox(
   now: number,
 ): Array<{ envelope_id: string; blob: string; expires_at: number }> {
   const d = db();
-  sweepExpired(now);
   const rows = d
     .prepare(
       'SELECT envelope_id, blob, expires_at FROM envelopes WHERE mailbox_id = ? AND expires_at > ? ORDER BY deposited_at ASC, rowid ASC',
@@ -198,13 +236,12 @@ export function pollMailbox(
 /** Ack-delete (owner-only). Removes the listed ids from the mailbox. Returns the count removed. */
 export function ackDelete(mailboxId: string, envelopeIds: string[], now: number): number {
   const d = db();
-  sweepExpired(now);
   if (!Array.isArray(envelopeIds) || envelopeIds.length === 0) return 0;
   const placeholders = envelopeIds.map(() => '?').join(',');
   const res = d
     .prepare(
-      `DELETE FROM envelopes WHERE mailbox_id = ? AND envelope_id IN (${placeholders})`,
+      `DELETE FROM envelopes WHERE mailbox_id = ? AND expires_at > ? AND envelope_id IN (${placeholders})`,
     )
-    .run(mailboxId, ...envelopeIds);
+    .run(mailboxId, now, ...envelopeIds);
   return Number(res.changes);
 }
