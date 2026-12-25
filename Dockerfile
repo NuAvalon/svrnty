@@ -26,6 +26,12 @@ ENV NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE=${NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE}
 # so it must come in as a build argument: set on a running container, the server would see it and the bundle would not.
 ARG NEXT_PUBLIC_TRUST_PILOT=
 ENV NEXT_PUBLIC_TRUST_PILOT=${NEXT_PUBLIC_TRUST_PILOT}
+# Two more flags the app reads at build time, both OFF when empty: the dev beacon wire (claim-gates.ts) and the beta redeem gate
+# (is-beta-gate-on.ts). They used to be settable only by an env file in the build folder, which .dockerignore now keeps out.
+ARG NEXT_PUBLIC_BEACON_LIVE=
+ENV NEXT_PUBLIC_BEACON_LIVE=${NEXT_PUBLIC_BEACON_LIVE}
+ARG NEXT_PUBLIC_SVRNTY_BETA_GATE=
+ENV NEXT_PUBLIC_SVRNTY_BETA_GATE=${NEXT_PUBLIC_SVRNTY_BETA_GATE}
 # Build provenance (git commit / branch / build time). Unlike the NEXT_PUBLIC_* vars
 # above, these are NOT inlined into the bundle — /api/version reads them from
 # process.env at runtime (that route is force-dynamic). NuAvalon/svrnty is a PUBLIC

@@ -5,7 +5,8 @@
 // an ARG and copied to an ENV before the build runs, and the trust pilot opt-in is off unless a deployment sets it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 
 const dockerfile = readFileSync('Dockerfile', 'utf8');
 const compose = readFileSync('docker-compose.yml', 'utf8');
@@ -57,5 +58,36 @@ test('env files never enter the build context, so only a build argument can set 
   assert.ok(lines.includes('.env.*'), '.dockerignore excludes .env.* (.env.local, .env.production, ...)');
   for (const l of lines.filter((x) => x.startsWith('!'))) {
     assert.equal(l, '!.env.example', `the only re-included env file is the example (found ${l})`);
+  }
+});
+
+/** Every source file under src/ and app/ that is not a test. */
+function sourceFiles(dir: string, out: string[] = []): string[] {
+  for (const name of readdirSync(dir)) {
+    const p = join(dir, name);
+    if (statSync(p).isDirectory()) { if (name !== 'node_modules') sourceFiles(p, out); continue; }
+    if (/\.(ts|tsx|js|mjs)$/.test(name) && !/\.test\.|\.spec\./.test(name)) out.push(p);
+  }
+  return out;
+}
+
+test('every NEXT_PUBLIC_* value the app reads is a compose build argument or defined in next.config.ts', () => {
+  const read = new Set<string>();
+  for (const f of [...sourceFiles('src'), ...sourceFiles('app')]) {
+    for (const m of readFileSync(f, 'utf8').matchAll(/\b(?:process\.env\??|env)\.(NEXT_PUBLIC_[A-Z0-9_]+)/g)) read.add(m[1]);
+  }
+  const config = readFileSync('next.config.ts', 'utf8');
+  const defined = new Set([...config.matchAll(/^\s*(NEXT_PUBLIC_[A-Z0-9_]+)\s*:/gm)].map((m) => m[1]));
+  const args = composeBuildArgs(compose);
+  assert.ok(read.size >= 4, `found ${read.size} NEXT_PUBLIC_* reads`);
+  for (const name of read) {
+    assert.ok(args.has(name) || defined.has(name), `${name} is read by the app but is neither a compose build argument nor defined in next.config.ts`);
+  }
+});
+
+test('the beacon wire and the beta gate stay OFF unless a deployment sets them', () => {
+  for (const name of ['NEXT_PUBLIC_BEACON_LIVE', 'NEXT_PUBLIC_SVRNTY_BETA_GATE']) {
+    assert.match(buildStage(dockerfile), new RegExp(`^ARG ${name}=\\s*$`, 'm'), `${name}: Dockerfile default is empty`);
+    assert.equal(composeBuildArgs(compose).get(name), `\${${name}:-}`, `${name}: compose passes it, empty when unset`);
   }
 });
