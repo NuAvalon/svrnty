@@ -1,7 +1,7 @@
 // app/api/relay/route.ts
 // Create a share link: what it opens, encrypted on the sender's device (AES-256-GCM, the key stays in the link's #fragment), is held under a
 // short code for 7 days. With "keep": true it goes to the file and survives a restart, else it stays in memory. The server holds the
-// ciphertext, the code and the expiry, nothing else (src/lib/relay/grow-store.ts).
+// ciphertext, the code and the expiry, and with "revoke_hash" the hash of the token that takes the link back; nothing else (src/lib/relay/grow-store.ts).
 
 import { NextResponse } from 'next/server';
 import { getClientIP } from '@/lib/relay/client-ip'; // #707: only the Caddy-set header, never the leftmost XFF
@@ -41,11 +41,15 @@ export async function POST(request: Request) {
 
     if (!encrypted || typeof encrypted !== 'string') return refused('Missing or invalid "encrypted" field.', 400);
 
+    // Refused, not ignored: a link its maker believes they can revoke must be one.
+    const revokeHash = body.revoke_hash ?? null;
+    if (revokeHash !== null && !(typeof revokeHash === 'string' && /^[0-9a-f]{64}$/.test(revokeHash))) return refused('Invalid "revoke_hash" field.', 400);
+
     // One reason for "the disk is full", "the file is full" and "memory is full": a log line has a time, and must not say what kind of link was made then.
     if (keep && relayDiskFull(growDbPath(), now)) return tooMany('grow_full', NONE_NOW, now);
 
     const bytes = Buffer.byteLength(encrypted);
-    const made = createGrowDrop(encrypted, keep, now, undefined, () => growShareAllows(ip, keep, bytes, now));
+    const made = createGrowDrop(encrypted, keep, now, undefined, () => growShareAllows(ip, keep, bytes, now), revokeHash);
     // The same answer and the same reason for the address's share and the network's: nobody learns what a neighbour does.
     if (!made.ok) return made.reason === 'full' ? tooMany('grow_full', NONE_NOW, now) : tooMany('grow_ip_links', NONE_FROM_HERE, now);
     noteGrowLink(ip, keep, bytes, made.expiresAt, now);

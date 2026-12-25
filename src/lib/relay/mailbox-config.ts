@@ -51,7 +51,7 @@ export interface MailboxConfig {
   /**
    * Whether the owner routes (queue / ack) accept v2 (mbx2_) mailboxes. Default false: no client signs v2 yet, and a v2 owner verify
    * is the costliest request an attacker can send, so until clients move to it these routes refuse v2 with the uniform non-owner 401,
-   * before any decode or signature check. Deposits to a v2 id are unaffected. Turning this on needs replay protection in the v2 verifier first.
+   * before any decode or signature check. Deposits to a v2 id are unaffected. A v2 request that verifies is used up, as in v1 (owner-replay-cache.ts).
    */
   ownerV2Enabled: boolean;
   /**

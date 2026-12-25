@@ -108,7 +108,7 @@ const before = (s: string, a: string, b: string, why: string) => {
 };
 
 test('G1 seed restore reads the durable record from the bundle, after the fp is derived and before anything is written', () => {
-  const s = code(fnBody(read('../../components/recovery/seedVaultRestore.ts'), 'export async function restoreIdentityFromSeedVault'));
+  const s = code(fnBody(read('../../components/recovery/seedVaultRestore.ts'), 'async function restoreSeed'));
   before(s, 'reconstructCanonicalIdentityForRestore(', 'durableFromSeedBundle(bundle, fingerprint)', 'needs the derived fp');
   before(s, 'durableFromSeedBundle(bundle, fingerprint)', 'initSessionKey(', 'refuse before the session key');
   before(s, 'durableFromSeedBundle(bundle, fingerprint)', 'storeKey(', 'refuse before any write');
@@ -119,7 +119,7 @@ test('G1 seed restore reads the durable record from the bundle, after the fp is 
 });
 
 test('G2 seed restore still pins the claimed fp from INSIDE the bundle (omit/tamper -> the recompute check refuses)', () => {
-  const s = code(fnBody(read('../../components/recovery/seedVaultRestore.ts'), 'export async function restoreIdentityFromSeedVault'));
+  const s = code(fnBody(read('../../components/recovery/seedVaultRestore.ts'), 'async function restoreSeed'));
   assert.match(s, /claimedFingerprint: bundle\.identity_fingerprint \?\? ''/);
   const f = code(fnBody(read('./fingerprint.ts'), 'export async function reconstructCanonicalIdentityForRestore'));
   assert.match(f, /if \(fingerprint !== normalizeFingerprintHex\(args\.claimedFingerprint\)\) \{\s*throw/);
@@ -127,7 +127,8 @@ test('G2 seed restore still pins the claimed fp from INSIDE the bundle (omit/tam
 
 test('G3 both mint paths seal a genesis durable record into the seed bundle', () => {
   for (const p of ['./browser-identity.ts', './core.ts']) {
-    const s = code(read(p));
+    assert.match(code(read(p)), /await seedGenesis\(masterSecret\)/);
+    const s = code(read('./seed-genesis.ts'));
     const i = s.indexOf('const keyBundle: PrivateKeyBundle = {');
     assert.ok(i >= 0, p);
     const lit = s.slice(i, s.indexOf('};', i));

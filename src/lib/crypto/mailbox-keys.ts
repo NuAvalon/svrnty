@@ -14,7 +14,10 @@
  * only the public keys + mailbox_fp are registered/published.
  */
 import { x25519 } from '@noble/curves/ed25519.js';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
+import { extract, expand } from '@noble/hashes/hkdf.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { generateKEMKeypair } from './pq.js';
 import {
   deriveMailboxFp,
@@ -32,6 +35,26 @@ export interface MailboxKeypair {
   x25519Sec: Uint8Array; // 32
   mlkem1024Pub: Uint8Array; // 1568 (ek)
   mlkem1024Sec: Uint8Array; // 3168 (dk)
+}
+
+/** Device receive keys only. Pairwise and PSI mailboxes still use independent random keys. */
+export function deriveDeviceMailboxKeypair(ms: Uint8Array, epoch: number): MailboxKeypair {
+  if (!(ms instanceof Uint8Array) || ms.length !== 32) throw new TypeError('Invalid master secret');
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch >= 2 ** 32) throw new RangeError('Invalid mailbox epoch');
+  const prk = extract(sha256, ms);
+  let x: Uint8Array | undefined;
+  let seed: Uint8Array | undefined;
+  try {
+    x = expand(sha256, prk, utf8ToBytes(`svrnty:mailbox-enc:v1:epoch-${epoch}:x25519`), 32);
+    seed = expand(sha256, prk, utf8ToBytes(`svrnty:mailbox-enc:v1:epoch-${epoch}:mlkem`), 64);
+    const x25519Pub = x25519.getPublicKey(x);
+    const kem = ml_kem1024.keygen(seed);
+    return { x25519Pub, x25519Sec: x.slice(), mlkem1024Pub: kem.publicKey, mlkem1024Sec: kem.secretKey };
+  } finally {
+    prk.fill(0);
+    x?.fill(0);
+    seed?.fill(0);
+  }
 }
 
 /** Generate a fresh random mailbox keypair (native CSPRNG; no seed, no derivation). */

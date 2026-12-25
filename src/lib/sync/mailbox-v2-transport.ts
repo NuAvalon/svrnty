@@ -112,7 +112,7 @@ export async function withOwnMailboxV2<T>(fingerprint: string, cycle: (own: OwnM
 
 export const MIN_EPOCH_MS = 1000;
 export const MAX_EPOCH_MS = 31 * 24 * 60 * 60 * 1000;
-/** The relay's own default is 7 days (RELAY_ENVELOPE_TTL_MS); this is the stated ceiling the client will accept for it. */
+/** The relay's own default is RELAY_ENVELOPE_HOLD_MS (relay-hold.ts, 30 days; RELAY_ENVELOPE_TTL_MS overrides it); this is the stated ceiling the client will accept for it. */
 export const MAX_ENVELOPE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 /** The gate's two lengths. REQUIRED, no defaults: validated strictly when a session is made. */

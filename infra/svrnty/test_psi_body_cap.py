@@ -4,6 +4,7 @@ called and the PSI envelope opener never runs."""
 import asyncio, os, tempfile
 os.environ["SATELLITE_DATA"] = tempfile.mkdtemp(prefix="satellite-bodycap-test-")
 os.environ.setdefault("SATELLITE_MODE", "full")
+os.environ["SVRNTY_TRUST_ROUTES"] = "1"  # the discovery routes are off by default (test_relay_keeps_less.py)
 import pytest
 import satellite  # noqa: E402
 from fastapi.testclient import TestClient

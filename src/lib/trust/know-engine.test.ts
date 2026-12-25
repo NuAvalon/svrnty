@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { dhPsiX25519 } from './know-scheme';
 import { decodeKnowCell, encodeKnowCell, KNOW_POINTS_PER_CELL } from './know-batch';
 import { BUCKET_MAX, bucketFor, createKnowEngine, knowCandidates, DAY_MS, DELTA_BURST, DELTA_POINT_CAP, emptyRow, HOUR_MS, MAX_DEFERRED, memoryKnowRunStore, NUDGE_BURST, POINT_WINDOW_MS, RUN_EXPIRY_MS, type KnowEngineDeps, type OverlapKind } from './know-engine';
@@ -10,6 +11,8 @@ import { BUCKET_MAX, bucketFor, createKnowEngine, knowCandidates, DAY_MS, DELTA_
 const rng = (n: number) => crypto.getRandomValues(new Uint8Array(n));
 const fp = (i: number) => i.toString(16).padStart(64, '0');
 const A = fp(0xa), B = fp(0xb);
+/** A test token for a person: 32 fixed bytes derived from the id, so two test phones hold the same one unless a test says otherwise. */
+const tok = (id: string) => new Uint8Array(createHash('sha256').update(`test token of ${id}`).digest());
 
 type Side = ReturnType<typeof side>;
 function side(owner: string, book: string[], o: Partial<KnowEngineDeps> = {}) {
@@ -24,6 +27,7 @@ function side(owner: string, book: string[], o: Partial<KnowEngineDeps> = {}) {
     isLinked: async () => { calls.push('linked'); return true; },
     inRevealSet: async () => { calls.push('reveal'); return true; },
     knowInputFor: async () => ({ kind: 'real', contacts: book }),
+    tokenFor: async (person) => tok(person),
     bookSize: async () => book.length,
     send: async (peer, payloads) => { sent.push({ peer, payloads }); },
     store, orderKey: rng(32), firstWavePairsPerDay: Infinity, fullRefreshMs: 30 * DAY_MS,

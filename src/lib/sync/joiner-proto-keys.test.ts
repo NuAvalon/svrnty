@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
-import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, loadIssuedCodeMap, recordJoinerReplays, isCodeOutstanding, codeUnderCap, alreadyAccepted, issuedCodeChannel, issuedCodeSpent, markAcceptedInMap, type IssuedCodeMap } from '@/lib/identity/client-store';
+import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, loadIssuedCodeMap, recordJoinerReplays, isCodeOutstanding, codeUnderCap, alreadyAccepted, issuedCodeChannel, issuedCodeSpent, markAcceptedInMap, pruneIssuedCodes, type IssuedCodeMap } from '@/lib/identity/client-store';
 import { pollLiveBookOnce, buildJoinerSeam } from './live-book-poll';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
@@ -77,14 +77,14 @@ for (const key of KEYS) {
     try {
       await resetWorld();
       await recordIssuedGrowCode(alice.fingerprint, 'RPL-Q1', 1, 'remote');
-      const before = JSON.stringify((await loadIssuedCodeMap())[alice.fingerprint]);
+      const before = JSON.stringify((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]);
       const r = relay('env-q1', await replyFromBob(key));
       await pollLiveBookOnce(identity(), { fetchImpl: r.fetchImpl });
       await pollLiveBookOnce(identity(), { fetchImpl: r.fetchImpl });
       assert.deepEqual(polluted(), [], `a stranger's "${key}" planted names on a shared prototype`);
       const rows = await listDeadLetters();
       assert.ok(rows.length >= 1 && rows.every((x) => x.reason === 'decrypt-failed'), 'UNKNOWN keeps the generic dead-letter path, exactly as for a code never issued');
-      assert.equal(JSON.stringify((await loadIssuedCodeMap())[alice.fingerprint]), before, 'the real code row is untouched');
+      assert.equal(JSON.stringify((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]), before, 'the real code row is untouched');
     } finally {
       cleanUp();
     }
@@ -113,14 +113,14 @@ test('Q3 recordJoinerReplays with a prototype key writes nothing and touches no 
   try {
     await resetWorld();
     await recordIssuedGrowCode(alice.fingerprint, 'RPL-Q3', 1, 'remote');
-    const before = JSON.stringify(await loadIssuedCodeMap());
+    const before = JSON.stringify(await loadIssuedCodeMap(alice.fingerprint));
     for (const key of KEYS) {
       const counts = Object.create(null) as Record<string, { spent?: number }>;
       counts[key] = { spent: 3 };
       await recordJoinerReplays(alice.fingerprint, counts);
     }
     assert.deepEqual(polluted(), [], 'no prototype touched');
-    assert.equal(JSON.stringify(await loadIssuedCodeMap()), before, 'nothing written');
+    assert.equal(JSON.stringify(await loadIssuedCodeMap(alice.fingerprint)), before, 'nothing written');
   } finally {
     cleanUp();
   }
@@ -141,6 +141,8 @@ test('Q5 a "__proto__" nonce is stopped by the SHAPE check before the oracle eve
   try {
     const codes = JSON.parse(`{"${alice.fingerprint}":{"__proto__":{"acceptUntil":1,"cap":1,"accepted":[],"channel":"remote"}}}`) as IssuedCodeMap;
     assert.ok(Object.hasOwn(codes[alice.fingerprint], '__proto__'), 'control: the row is an OWN key, not a prototype');
+    const pruned = pruneIssuedCodes(codes, 0);
+    assert.ok(Object.hasOwn(pruned[alice.fingerprint], '__proto__'), 'a prototype-named OWN row is never dropped by pruning');
     const signed = await buildJoinerResponse(
       { joinerFp: bob.fingerprint, joinerEpoch: 0, joinerPubKeyArmored: bob.publicKeyArmored, joinerName: 'Bob', giverFp: alice.fingerprint, inviteNonce: '__proto__', ts: '2026-12-01T00:00:00Z', joinerPqKemPublicKey: bob.pqKemPublicKey, joinerPqSigPublicKey: bob.pqSigPublicKey },
       bob.privateKeyArmored,

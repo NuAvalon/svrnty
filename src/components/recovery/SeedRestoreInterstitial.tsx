@@ -8,12 +8,9 @@ import { IdentitySeal } from '@/components/identity/IdentitySeal';
 
 export function SeedRestoreInterstitial({
   fingerprint,
-  pqSecretsRecovered,
   onContinue,
 }: {
   fingerprint: string;
-  /** When true, show one-line PQ honesty note (secrets restored; publics re-derive later). */
-  pqSecretsRecovered: boolean;
   onContinue: () => void;
 }) {
   return (
@@ -66,20 +63,6 @@ export function SeedRestoreInterstitial({
           your recovery code can&apos;t unlock them. You&apos;ll rebuild your
           connections as you reconnect with people.
         </p>
-
-        {pqSecretsRecovered && (
-          <p
-            style={{
-              margin: '0 0 18px',
-              fontSize: 12,
-              lineHeight: 1.5,
-              color: E.dim,
-              textAlign: 'center',
-            }}
-          >
-            Post-quantum keys re-derive on next card publish.
-          </p>
-        )}
 
         <button
           type="button"

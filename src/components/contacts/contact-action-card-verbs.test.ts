@@ -47,7 +47,7 @@ describe('galaxy-card verbs — disclosed living contacts only (Hypatia #198)', 
     assert.match(galaxy, /onSendUpdate=\{\(\) => onSendMethodUpdate\?\.\(focusEdge\)\}/);
     assert.match(galaxy, /setShardGiveOpen\(true\)/);
     // Give a piece is living-only (disclosed SVRNTY contact with a key).
-    assert.match(galaxy, /\{living \? \([\s\S]*label="Give a piece"/);
+    assert.match(galaxy, /\{living && canGive \? \(\s*<CardMenuItem\s+label="Give a piece"/);
     // Consent legend stays load-bearing — no inferred-edge render.
     assert.match(galaxy, /Every visible line consented — none inferred/);
     assert.doesNotMatch(galaxy, /friends-of-friends|auto-trust|inferred edge/i);

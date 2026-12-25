@@ -1,5 +1,6 @@
 "use client";
 
+import { useHasShards } from '@/components/recovery/use-has-shards';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { UNPROTECTED_CONTACT_ROWS_LINE } from '@/lib/contacts/unprotected-rows-copy';
 import { blockedPersonIndex, derivedIdOfStoredRow } from '@/lib/trust/admit-person';
@@ -91,7 +92,7 @@ import { toContactBookJson } from '@/lib/contacts/book-export';
 import { exportable, exportCountLine, vcfEdge } from '@/lib/contacts/exportable';
 import { ContactBookTooLarge, contactBookEntries, contactBookFile, importContactBook, importMessage } from '@/lib/contacts/book-import';
 import { errorTag, plainPasteFailureMessage } from '@/lib/contacts/contact-io-errors';
-import { ContactInputError, contactFailureMessage, UNREADABLE_BOOK_LINE, UNREADABLE_REFUSAL_LINE, type ContactFailureSite } from './contact-management-copy';
+import { ContactInputError, contactFailureMessage, INVITE_STEP_DEFERRED_MESSAGES, UNREADABLE_BOOK_LINE, UNREADABLE_REFUSAL_LINE, type ContactFailureSite } from './contact-management-copy';
 import { CONTACT_REFUSAL_MESSAGES } from '@/lib/contacts/contact-refusal';
 import { SEALED_BOOK_MESSAGES, looksSealed, namesDifferentOwner, openSealedBook, sealedFailureMessage, splitMissingKeys, splitUnbindable } from '@/lib/contacts/sealed-book-import';
 import {
@@ -310,6 +311,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   const [exchangeResult, setExchangeResult] = useState<{ success: boolean; message: string } | null>(null);
 
   const fingerprint = identity?.identity?.fingerprint;
+  const canGive = useHasShards(fingerprint);
 
   // --- IndexedDB operations ---
 
@@ -588,7 +590,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // canonical fingerprint has no pair to latch and is simply deleted (see removeWithLatch).
       // The satellite's row for this person is revoked from the owner's allowed set (see reconcileAllowedOnRemove): a contact that was never added sends nothing, and a revoke that
       // does not go out is still owed at the next change or tick. No consent is read here: the set, not a read made before the removal, says whether a row may exist.
-      await withSafetyWrite(contactId, () => removeContactWithLatch(fingerprint, contactId, removedFp));
+      const removed = await withSafetyWrite(contactId, () => removeContactWithLatch(fingerprint, contactId, removedFp));
       if (removedFp) {
         void reconcileAllowedOnRemove({ ownerFp: fingerprint, senderFp: removedFp });
       }
@@ -596,6 +598,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setShowEditDialog(false);
       await loadContacts();
       onContactsChange?.();
+      if (removed.inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.remove);
     } catch (err) {
       setError(describeSafetyWriteFailure(err, 'Remove') ?? contactFailureMessage(err, 'remove'));
     } finally {
@@ -679,7 +682,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       const clickedRow = (await getContact(contact.id, fingerprint)) ?? { id: contact.id, fingerprint: contact.fingerprint };
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
       const writeBlockFlag = () => withSafetyWrite(contact.id, () => (blocked ? blockContactWithSets(fingerprint, contact.id, durableId) : unblockPerson(fingerprint, contact.id)));
-      const { finished } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
+      const { finished, inviteDeferred } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
       const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);
       // #572 part 2 (flip-blocker b + #111 satellite-completeness): block → DELETE the allowed_senders
@@ -696,6 +699,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       onContactsChange?.();
       // The suppression write did not finish (the latch and the flag are in place): the existing catch words it as a failed Block, after the screen above has refreshed.
       if (!finished) throw new BlockUnfinishedError();
+      if (blocked && inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.block);
     } catch (err) {
       setError(describeSafetyWriteFailure(err, blocked ? 'Block' : 'Unblock') ?? contactFailureMessage(err, blocked ? 'block' : 'unblock'));
     } finally {
@@ -2026,7 +2030,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                       }}
                     />
                   ) : null}
-                  {svrn ? (
+                  {svrn && canGive ? (
                     <CardMenuItem
                       label="Give a piece"
                       onClick={() => { setShowShardGiveDialog(true); closeMenu(); }}
@@ -2380,7 +2384,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
         {/* Give a piece of your recovery — "the tear" */}
         <ShardGiveDialog
-          open={showShardGiveDialog}
+          open={canGive && showShardGiveDialog}
           onClose={() => setShowShardGiveDialog(false)}
           ownerFingerprint={fingerprint || ''}
           ownerName={identity?.identity?.name || identity?.identity?.display_name || 'a keeper'}

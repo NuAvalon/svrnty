@@ -27,6 +27,10 @@ export const DOMAIN_ROTATION = 'svrnty:rotation:v1';
 // STRINGS live here as single-source so a signer/verifier drift can't cause domain confusion — a
 // joiner-response signature can never verify as a contact-update / identity-card, and vice-versa.
 export const DOMAIN_JOINER_RESPONSE = 'svrnty:joiner-response:v1';
+// The signed block of an invite that names its one-time meeting mailbox (src/lib/invite/meeting.ts). Its own tag: it can't stand in for a card or an answer.
+export const DOMAIN_INVITE_MEET = 'svrnty:invite-meet:v1';
+/** The joiner's answer to such an invite (src/lib/invite/meeting-answer.ts). Always signed with both halves. */
+export const DOMAIN_MEET_ANSWER = 'svrnty:meet-answer:v1';
 /**
  * Domain tags that were once signed under and are not any more. The STRING stays so the separation tests keep proving that a signature made under it is refused
  * everywhere else, and so it is never reused for another meaning. Nothing signs or verifies under an entry here.

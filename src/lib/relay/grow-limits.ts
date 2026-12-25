@@ -13,12 +13,18 @@ interface Bucket { count: number; resetAt: number }
 const OVERFLOW = '\u0000overflow';
 const SWEEP_EVERY_MS = 1_000;
 
-interface LiveLink { expiresAt: number; bytes: number }
+/** The links of one address or network that end in the same hour, as one count. Never one entry per link: a link's exact end and size also stand in its
+ *  row in the table, and its place in a list tells the order, so one entry per link would say which address made which link. A total that covers a
+ *  single link still gives its hour and its size to 256 bytes. */
+interface LiveLinks { expiresAt: number; links: number; bytes: number }
+const HOUR_MS = 3_600_000;
+const SIZE_STEP = 256; // small enough that no default share holds fewer of the largest links than before (grow-store.test.ts)
+const upTo = (n: number, step: number) => Math.ceil(n / step) * step;
 interface GrowLimits {
   rate: Map<string, Bucket>;
   rateSweptAt: number;
-  /** place and address, and place and network -> the live links created from there. */
-  live: Map<string, LiveLink[]>;
+  /** place and address, and place and network -> the live links created from there, counted by the hour they end in. */
+  live: Map<string, LiveLinks[]>;
 }
 
 declare global {
@@ -54,7 +60,7 @@ export function growRateAllows(ip: string, now: number): boolean {
   return true;
 }
 
-function liveOf(key: string, now: number): LiveLink[] {
+function liveOf(key: string, now: number): LiveLinks[] {
   const s = state();
   const left = (s.live.get(key) ?? []).filter((l) => l.expiresAt > now);
   if (left.length > 0) s.live.set(key, left);
@@ -71,7 +77,7 @@ export function growShareAllows(ip: string, keep: boolean, bytes: number, now: n
   const c = growConfig();
   const fits = (key: string, maxLinks: number, maxBytes: number) => {
     const held = liveOf(key, now);
-    return held.length < maxLinks && held.reduce((sum, l) => sum + l.bytes, bytes) <= maxBytes;
+    return held.reduce((sum, l) => sum + l.links, 0) < maxLinks && held.reduce((sum, l) => sum + l.bytes, upTo(bytes, SIZE_STEP)) <= maxBytes;
   };
   return fits(addressKey(ip, keep), c.maxLinksPerIp, keep ? c.maxBytesPerIp : c.maxMemoryBytesPerIp)
     && fits(networkKey(ip, keep), c.maxLinksPerNetwork, keep ? c.maxBytesPerNetwork : c.maxMemoryBytesPerNetwork);
@@ -84,7 +90,12 @@ export function noteGrowLink(ip: string, keep: boolean, bytes: number, expiresAt
     // Every link in the file or in memory stands under two keys, so after dropping the expired ones the map can't be larger than that.
     if (!s.live.has(key) && s.live.size >= 4 * growConfig().maxLinks) for (const k of [...s.live.keys()]) liveOf(k, now);
     const held = liveOf(key, now);
-    held.push({ expiresAt, bytes });
+    const end = upTo(expiresAt, HOUR_MS);
+    const same = held.find((l) => l.expiresAt === end);
+    if (same) {
+      same.links++;
+      same.bytes += upTo(bytes, SIZE_STEP);
+    } else held.push({ expiresAt: end, links: 1, bytes: upTo(bytes, SIZE_STEP) });
     s.live.set(key, held);
   }
 }

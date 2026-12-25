@@ -8,6 +8,8 @@
 //
 // Browser-compatible: uses Web Crypto API (no Node.js crypto/Buffer)
 
+import { entropyToMnemonic, mnemonicToEntropy } from '@scure/bip39';
+import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { RestoreThrow } from './coded-error';
 import { newSetId, commitSet, sortPieces, parseCommitments, type PieceCommitments, type BadPieceReason } from './recovery-commit';
 import { split, combine } from 'shamir-secret-sharing';
@@ -65,6 +67,14 @@ export interface Shard {
 }
 
 export interface PrivateKeyBundle {
+  // Authenticated inside the recovery envelope. Legacy random-key bundles omit these.
+  seed_derived?: true;
+  /** The name and email the owner typed at sign-up. New keys carry only a neutral OpenPGP user id, so a restore from the words and
+   *  this file reads the owner's own name from here. Inside the encrypted bundle, never the plaintext outer. Absent on legacy files. */
+  display_name?: string;
+  display_email?: string;
+  mailbox_generation?: number;
+  mailbox_counter?: number;
   /** PGP armored private key (ED25519) */
   classical_private_key: string;
   /** Passphrase for PGP key */
@@ -219,57 +229,70 @@ export async function reconstructFromShards(
   return combine(rawShards);
 }
 
-// --- Seed Phrase (BIP39-style) ---
-
-/**
- * Encode a master secret as a human-readable seed phrase.
- * Uses hex encoding split into 8 groups of 8 chars (32 bytes = 64 hex chars).
- */
-export function masterSecretToSeedPhrase(secret: Uint8Array): string {
-  const hex = bytesToHex(secret);
-  const groups: string[] = [];
-  for (let i = 0; i < hex.length; i += 8) {
-    groups.push(hex.slice(i, i + 8));
-  }
-  return groups.join(' ');
+// BIP-39 is only the encoding. Never use the wallet PBKDF2 seed.
+class MalformedPhrase extends RestoreThrow {
+  constructor() { super('recovery-code-malformed', 'Invalid recovery code.'); }
 }
 
-/**
- * Decode a seed phrase back to the master secret.
- */
-export function seedPhraseToMasterSecret(phrase: string): Uint8Array {
-  const hex = phrase.replace(/\s+/g, '');
-  if (hex.length !== 64) {
-    throw new RestoreThrow('recovery-code-malformed', 'Invalid seed phrase — expected 64 hex characters (32 bytes)');
+export function masterSecretToSeedPhrase(secret: Uint8Array): string {
+  if (secret.length !== 32) throw new MalformedPhrase();
+  try {
+    return entropyToMnemonic(secret, wordlist);
+  } catch {
+    throw new MalformedPhrase();
   }
-  return hexToBytes(hex);
+}
+
+function normalized(phrase: string): string {
+  return phrase.normalize('NFKD').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function isLegacyHexPhrase(phrase: string): boolean {
+  return /^[0-9a-f]{64}$/.test(normalized(phrase).replaceAll(' ', ''));
+}
+
+export function seedPhraseToMasterSecret(phrase: string): Uint8Array {
+  const text = normalized(phrase);
+  if (isLegacyHexPhrase(text)) return hexToBytes(text.replaceAll(' ', ''));
+  if (text.split(' ').length !== 24) throw new MalformedPhrase();
+  try {
+    return mnemonicToEntropy(text, wordlist);
+  } catch {
+    // The library error includes user input. Never attach its message or cause.
+    throw new MalformedPhrase();
+  }
 }
 
 // --- Full Flow ---
 
 /**
- * Create a complete key vault with Shamir shards.
+ * Only legacy random-key vaults may split their master secret.
  * Call this during identity creation.
  */
 export async function createKeyVault(
   bundle: PrivateKeyBundle,
   threshold: number,
   totalShares: number,
-  identityFingerprint: string
+  identityFingerprint: string,
+  masterSecret = generateMasterSecret(),
+  options: { createShards?: boolean } = {},
 ): Promise<{
   vault: KeyVault;
   shards: Shard[];
   seedPhrase: string;
   masterSecret: Uint8Array;
 }> {
-  const masterSecret = generateMasterSecret();
   const encryptedVault = await encryptVault(bundle, masterSecret);
-  const shards = await createShards(masterSecret, threshold, totalShares, identityFingerprint);
+  const shards = bundle.seed_derived || options.createShards === false
+    ? []
+    : await createShards(masterSecret, threshold, totalShares, identityFingerprint);
   const seedPhrase = masterSecretToSeedPhrase(masterSecret);
 
   const vault: KeyVault = {
     ...encryptedVault,
-    shamir: { threshold, total_shares: totalShares, pieces: commitSet(newSetId(), shards) },
+    shamir: shards.length
+      ? { threshold, total_shares: totalShares, pieces: commitSet(newSetId(), shards) }
+      : { threshold: 0, total_shares: 0 },
   };
 
   return { vault, shards, seedPhrase, masterSecret };
@@ -437,5 +460,9 @@ export async function recoverFromSeedPhrase(
   seedPhrase: string
 ): Promise<PrivateKeyBundle> {
   const masterSecret = seedPhraseToMasterSecret(seedPhrase);
-  return decryptVault(vault, masterSecret);
+  try {
+    return await decryptVault(vault, masterSecret);
+  } finally {
+    masterSecret.fill(0);
+  }
 }

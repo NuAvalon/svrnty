@@ -7,7 +7,7 @@
 // Every outside call is injected (the real ones are in realJoinerAcceptDeps) so a test can plant a failure at each step.
 //
 // K and the pass never appear in a log, an error message or a returned report: only in the returned `carried`, which goes straight into the signed, sealed answer.
-import type { ContactWriteExtra, FreshJoinerSet, JoinerSetDecision } from '@/lib/identity/client-store';
+import type { ContactWriteExtra, FreshJoinerSet, JoinerSetDecision, SessionSnapshot } from '@/lib/identity/client-store';
 import type { JoinerCarriedPass } from './joiner-response';
 
 export interface JoinerAcceptDeps {
@@ -18,9 +18,9 @@ export interface JoinerAcceptDeps {
   /** A fresh pass and K, made BEFORE the commit (plan v8 R3). */
   fresh(): FreshJoinerSet;
   /** The set rows for one person (the store's set-rows function, given by joiner-accept-real.ts). */
-  setRows(owner: string, peer: string, fresh: FreshJoinerSet, decided: (d: JoinerSetDecision | 'leaving') => void): Promise<ContactWriteExtra>;
+  setRows(owner: string, peer: string, fresh: FreshJoinerSet, decided: (d: JoinerSetDecision | 'leaving') => void, snap?: SessionSnapshot): Promise<ContactWriteExtra>;
   /** The ONE commit: admitWithVisibility with the sheet's arguments and `more` (undefined = no set). Throws = nothing was written. */
-  admit(more: (() => Promise<ContactWriteExtra>) | undefined): Promise<void>;
+  admit(more: ((snap?: SessionSnapshot) => Promise<ContactWriteExtra>) | undefined): Promise<void>;
   /** Read back: is exactly this set stored, waiting, for this person (the store's read-back, given by joiner-accept-real.ts)? */
   stored(owner: string, peer: string, d: JoinerSetDecision): Promise<boolean>;
   /** Tell the trust-evidence listeners that the pass book changed (client-store fireTrustEvidenceChange). */
@@ -36,9 +36,9 @@ export type JoinerAcceptResult =
  * Accept the sheet. Throws when the commit throws (nothing was written, nothing is to be sent). On success the contact (and the set, when one was made) is
  * committed, and the result says what the answer may carry.
  */
-export async function acceptJoinerSheet(owner: string, peer: string, deps: JoinerAcceptDeps, lensRows?: () => Promise<ContactWriteExtra>): Promise<JoinerAcceptResult> {
+export async function acceptJoinerSheet(owner: string, peer: string, deps: JoinerAcceptDeps, lensRows?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<JoinerAcceptResult> {
   // The confirmed lens change (lens-grant-rows.ts) rides the SAME commit on every road below, with or without a set. Absent = no lens is given.
-  const withLens = (setMore?: () => Promise<ContactWriteExtra>): (() => Promise<ContactWriteExtra>) | undefined => joinRows(setMore, lensRows);
+  const withLens = (setMore?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): ((snap?: SessionSnapshot) => Promise<ContactWriteExtra>) | undefined => joinRows(setMore, lensRows);
   if (!deps.live()) {
     await deps.admit(withLens());
     return { carried: null, why: 'not-live' };
@@ -51,7 +51,7 @@ export async function acceptJoinerSheet(owner: string, peer: string, deps: Joine
   }
   const fresh = deps.fresh();
   let last: JoinerSetDecision | 'leaving' | null = null;
-  await deps.admit(withLens(() => deps.setRows(owner, peer, fresh, (d) => { last = d; })));
+  await deps.admit(withLens((snap) => deps.setRows(owner, peer, fresh, (d) => { last = d; }, snap)));
   // I hold a leaving set for them (I am their giver too): the no-root road. The contact committed with no set; the answer carries none.
   if (last === 'leaving') return { carried: null, why: 'leaving-set' };
   const d = last as JoinerSetDecision | null;
@@ -62,12 +62,12 @@ export async function acceptJoinerSheet(owner: string, peer: string, deps: Joine
 }
 
 /** Two sets of rows as one: every Expect and every op of both, judged and committed together. Either absent = the other alone; both absent = none. */
-export function joinRows(a?: () => Promise<ContactWriteExtra>, b?: () => Promise<ContactWriteExtra>): (() => Promise<ContactWriteExtra>) | undefined {
+export function joinRows(a?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>, b?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): ((snap?: SessionSnapshot) => Promise<ContactWriteExtra>) | undefined {
   if (!a) return b;
   if (!b) return a;
-  return async () => {
-    const x = await a();
-    const y = await b();
+  return async (snap) => {
+    const x = await a(snap);
+    const y = await b(snap);
     return { expects: [...x.expects, ...y.expects], ops: [...x.ops, ...y.ops] };
   };
 }

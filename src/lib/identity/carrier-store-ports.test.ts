@@ -1,7 +1,8 @@
 // src/lib/identity/carrier-store-ports.test.ts — the update carrier's sealed store over the app's IndexedDB (createCarrierStorePorts), and its tag key.
 // What is pinned: the tag key is HKDF(master, info = label || 0x00 || owner) under its OWN label (never the Know row-id key or the index key); a contact's
-// rows live under carrier_<kind>:<owner>:<hex HMAC(tag key, peer)>... and hold nothing readable; a row and its epoch are reset in ONE transaction;
-// locked, every read throws and no reset is decided; under another passphrase the same contact gets another tag. That no export or held set reads a row
+// rows live under carrier_<kind>:<owner>:<hex HMAC(tag key, peer)>... and hold nothing readable; a row's epoch and secret are in the row, under no key
+// of their own; a reset deletes that row alone; locked, every read throws and no reset is decided; under another passphrase the same contact gets
+// another tag. That no export or held set reads a row
 // is pinned by NAME in owner-sealed-settings.test.ts S1b/S3 and legacy-key-device.test.ts P2.
 // Runs the real client-store against fake-indexeddb (a test double: the real browser is the e2e specs' job).
 // Run: npx tsx --test src/lib/identity/carrier-store-ports.test.ts
@@ -19,11 +20,12 @@ const OWNER = 'a1'.repeat(32);
 const PEER = 'b2'.repeat(32);
 const KEY_ID = '11'.repeat(16);
 const ROW = carrierRowId(PEER, KEY_ID);
-const EPOCH = new Uint8Array(16).fill(0x5a);
+const EPOCH = '5a'.repeat(16);
+const SECRET = 'c7'.repeat(16);
 /** OWNER's layout under PASS (its generation comes from the tag key, so it is read from a store once unlocked). */
 let P!: CarrierStoreLayout;
 before(async () => { await store.initSessionKey(PASS); P = await store.createCarrierStorePorts(OWNER).layout(); });
-const state = (): PeerState => ({ nextSeq: '2', recvEpoch: null, seenEpochs: [], out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false });
+const state = (): PeerState => ({ nextSeq: '2', myEpoch: EPOCH, rowSecret: SECRET, recvEpoch: null, out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false });
 
 /** Every raw row of the settings store, read straight from IndexedDB (as know-session-ports.test.ts does). */
 async function rawSettings(): Promise<Array<{ key: string; value: unknown }>> {
@@ -31,6 +33,9 @@ async function rawSettings(): Promise<Array<{ key: string; value: unknown }>> {
   try { return await new Promise((res, rej) => { const q = d.transaction('settings', 'readonly').objectStore('settings').getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } finally { d.close(); }
 }
 const carrierKeys = async (): Promise<string[]> => (await rawSettings()).map((r) => r.key).filter((k) => CARRIER_STORE_KEY_FAMILIES.some((f) => k.startsWith(f))).sort();
+/** Every stored carrier row as key -> its stored value, as text. */
+const carrierRows = async (): Promise<Record<string, string>> =>
+  Object.fromEntries((await rawSettings()).filter((r) => CARRIER_STORE_KEY_FAMILIES.some((f) => r.key.startsWith(f))).map((r) => [r.key, JSON.stringify(r.value)]));
 const hmacHex = async (k: CryptoKey, msg: string): Promise<string> => Buffer.from(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg))).toString('hex');
 
 test('C1 known answer: tag key = HKDF(master, info = CARRIER_ROW_ID_INFO || 0x00 || owner); not the Know row-id key, not the index key', { timeout: 60_000 }, async () => {
@@ -50,33 +55,36 @@ test('C2 over the real store: a round trip, keys that never name the contact, va
   await store.initSessionKey(PASS);
   const s = store.createCarrierStorePorts(OWNER);
   await s.store.putRow(ROW, state());
-  await s.device.setEpoch(ROW, EPOCH);
+  await s.device.set(KEY_ID, BigInt(7));
   await s.store.setRelink(PEER, 'pass-1');
   const again = store.createCarrierStorePorts(OWNER);
-  assert.deepEqual(await again.store.getRow(ROW), state(), 'a fresh port reads the same row');
-  assert.deepEqual(await again.device.getEpoch(ROW), EPOCH);
+  assert.deepEqual(await again.store.getRow(ROW), state(), 'a fresh port reads the same row, its epoch and secret in it');
+  assert.equal(await again.device.get(KEY_ID), BigInt(7));
   assert.equal(await again.store.getRelink(PEER), 'pass-1');
   assert.deepEqual(await again.store.rows(), [ROW]);
   assert.equal(await again.canaryOpens(), true);
   const keys = await carrierKeys();
-  assert.ok(keys.some((k) => k.startsWith(P.row)) && keys.some((k) => k.startsWith(P.epoch)) && keys.some((k) => k.startsWith(P.relink)) && keys.includes(P.canary));
+  assert.ok(keys.some((k) => k.startsWith(P.row)) && keys.some((k) => k.startsWith(P.count)) && keys.some((k) => k.startsWith(P.relink)) && keys.includes(P.canary));
+  assert.equal((await rawSettings()).some((r) => r.key.startsWith('carrier_epoch:')), false, 'an epoch has no key of its own');
   for (const k of keys) assert.equal(k.includes(PEER.slice(0, 16)), false, `a key names the contact: ${k}`);
   const raw = JSON.stringify((await rawSettings()).filter((r) => keys.includes(r.key)));
-  for (const n of [PEER, ROW, 'pass-1', Buffer.from(EPOCH).toString('hex')]) assert.equal(raw.includes(n), false, `readable in a stored value: ${n}`);
+  for (const n of [PEER, ROW, 'pass-1', EPOCH, SECRET]) assert.equal(raw.includes(n), false, `readable in a stored value: ${n}`);
 });
 
-test('C3 a row and its epoch are reset in ONE transaction; nothing else goes', { timeout: 60_000 }, async () => {
+test('C3 a reset deletes the row alone (its epoch and secret are in it); nothing else goes or changes', { timeout: 60_000 }, async () => {
   await store.initSessionKey(PASS);
   const s = store.createCarrierStorePorts(OWNER);
-  const before = await carrierKeys();
+  const before = await carrierRows();
   assert.equal(await s.resetRow(ROW), 'reset');
-  const after = await carrierKeys();
-  assert.deepEqual(before.filter((k) => !after.includes(k)).map((k) => k.slice(0, k.indexOf(':') + 1)).sort(), ['carrier_epoch:', 'carrier_row:']);
+  const after = await carrierRows();
+  const gone = Object.keys(before).filter((k) => !(k in after));
+  assert.deepEqual(gone.map((k) => k.slice(0, k.indexOf(':') + 1)), ['carrier_row:']);
+  assert.deepEqual(after, Object.fromEntries(Object.entries(before).filter(([k]) => !gone.includes(k))), 'every other stored row is what it was');
   assert.equal(await s.store.getRow(ROW), undefined);
-  assert.equal(await s.device.getEpoch(ROW), undefined);
+  assert.equal(await s.device.get(KEY_ID), BigInt(7), 'the seal count stays');
   assert.equal(await s.store.getRelink(PEER), 'pass-1', 'the relink flag stays');
+  assert.equal(await s.resetRow(ROW), 'absent', 'no row is stored now');
   await s.store.putRow(ROW, state());
-  await s.device.setEpoch(ROW, EPOCH);
 });
 
 test('C4 LOCKED: every read throws (never "absent"), no reset is decided, nothing is written', { timeout: 60_000 }, async () => {
@@ -86,7 +94,7 @@ test('C4 LOCKED: every read throws (never "absent"), no reset is decided, nothin
   store.lockSession();
   await assert.rejects(s.store.getRow(ROW));
   await assert.rejects(s.store.getRelink(PEER));
-  await assert.rejects(s.device.getEpoch(ROW));
+  await assert.rejects(s.device.get(KEY_ID));
   await assert.rejects(s.store.putRow(ROW, state()));
   assert.equal(await s.resetRow(ROW), 'locked');
   assert.deepEqual(await carrierKeys(), before, 'nothing deleted or written');

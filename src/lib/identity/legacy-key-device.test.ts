@@ -3,7 +3,7 @@
 //  - deviceKeyState(fp) says what the device holds for the owner: 'sealed' | 'legacy-only' (the key is plaintext and NOTHING of the owner depends on any passphrase) |
 //    'mixed' (the key is plaintext but something of the owner is already sealed, or can't be classified) | 'none'. Any doubt is 'mixed': a passphrase may already exist.
 //  - sealLegacyDevice(fp, newPassphrase) is the one-time way out. It refuses unless 'legacy-only', so nothing sealed under another passphrase can ever be orphaned.
-// The set of places an owner's sealed data lives is the code's own one definition (readHeldSet) plus the few places it doesn't cover (held pieces, the mailbox auth root,
+// The set of places an owner's sealed data lives is the code's own one definition (readHeldSet) plus the few places it doesn't cover (held pieces,
 // the per-identity notes database, a biometric blob). The contact manifest is NOT one of them: it is a MAC that the set step rebuilds over the book as found.
 // Runs the real client-store against fake-indexeddb (a test double). Run: npx tsx --test src/lib/identity/legacy-key-device.test.ts
 import 'fake-indexeddb/auto';
@@ -159,8 +159,7 @@ test('T6 a key row that is neither the sealed form nor the old plaintext form is
 
 // ── mixed: a passphrase already exists somewhere for this owner ──
 
-/** Whether the row a case added still opens under the open session, read by ITS OWN reader (a held piece and the mailbox auth root are outside the held set, so
- *  sessionOpensOwner cannot see them: that is the stated bound, an owner held only there cannot be opened by the mixed unlock). */
+/** Check the added row with its own reader where supplied. Held pieces are outside the owner held set. */
 const MIXED_CASES: Array<[string, (f: string) => Promise<void>, ((f: string) => Promise<boolean>)?]> = [
   ['a sealed contact', async (f) => {
     store.lockSession();
@@ -229,11 +228,27 @@ test('T7c EVERY member of OWNER_SEALED_SETTINGS (iterated from the exported list
   for (const member of list) {
     const f = await legacyOnlyOwner(0);
     await putRaw('settings', { key: member.settingKey(f), value: payload });
-    assert.equal(await stateOf(f), 'mixed', `${member.name}: a sealed ${member.name} row means a passphrase exists`);
+    const rowLocalInvite = member.name === 'atrest-codes' || member.name === 'atrest-gate';
+    assert.equal(await stateOf(f), rowLocalInvite ? 'legacy-only' : 'mixed', rowLocalInvite
+      ? `${member.name}: row-local invite state is not the owner's key domain`
+      : `${member.name}: a sealed ${member.name} row means a passphrase exists`);
+    if (rowLocalInvite) {
+      store.lockSession();
+      continue; // legacy-only is allowed to set a first passphrase; this test is the refusal pin for key-domain records only
+    }
     const before = await dumpEverything();
     await refuses(f, PASS_NEW, `${member.name}: refused`);
     store.lockSession();
     assert.equal(await dumpEverything(), before, `${member.name}: nothing written`);
+  }
+});
+
+test('T7d a malformed row-local invite record does not turn a legacy device mixed or unreadable; key-domain malformed records still do', async () => {
+  for (const key of ['atrest:codes', 'atrest:gate']) {
+    const f = await legacyOnlyOwner(0);
+    await putRaw('settings', { key: `${key}:${f}`, value: { enc_version: 99, iv: 'AA==', ciphertext: 'AA==' } });
+    assert.equal(await stateOf(f), 'legacy-only', `${key}: operational invite state never decides the key domain`);
+    store.lockSession();
   }
 });
 
@@ -473,7 +488,7 @@ async function settingsOnlyMixed(pass: string): Promise<string> {
   await deleteRaw('device_mailbox', f); // sealedOwner's unlock made one (sealed): with it the unlock's own verify would see the owner
   return f;
 }
-/** Every row this owner has anywhere the store keeps owner data (the restore's own snapshot, plus held pieces and the mailbox auth root), for a scoped "nothing written". */
+/** Every row this owner has anywhere the store keeps owner data (the restore's own snapshot, plus held pieces and an independent read of the mailbox auth root), for a scoped "nothing written". */
 async function ownerRows(f: string): Promise<unknown> {
   return { snap: await store.snapshotOwnerRows(f), held: (await all<Record<string, unknown>>('held_shards')).filter((r) => r.holder_fingerprint === f), auth: await getRaw('mailbox_auth', f) };
 }
@@ -616,7 +631,7 @@ test('P3 every IndexedDB database the app opens is accounted for: the app databa
   assert.match(notes, /const DB_NAME = 'svrnty-notes';/);
   assert.match(notes, /`\$\{DB_NAME\}-\$\{[a-zA-Z]+\}`/, 'the per-identity name is svrnty-notes-<fingerprint>');
   assert.match(code(SRC), /const notesDbNameOf = \(fingerprint: string\) => `svrnty-notes-\$\{fingerprint\}`;/);
-  assert.deepEqual(store.LEGACY_DEVICE_EXTRAS.map((e) => e.name), ['held_shards', 'mailbox_auth', 'notes-db', 'biometric']);
+  assert.deepEqual(store.LEGACY_DEVICE_EXTRAS.map((e) => e.name), ['held_shards', 'notes-db', 'biometric']);
 });
 
 test('P4 the verified mark is set in ONE place, not exported, and reached only after a proof (the read-back + the unlock\'s own verify, or sessionOpensOwner)', () => {

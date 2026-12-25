@@ -532,7 +532,8 @@ RATE_LIMITS = {
     # Onion blind-router (K0/K1). deposit (peel+route) is stricter than poll (burst-y on a
     # route-window rehydrate). Keys are the REAL route prefixes (startswith match).
     "/onion": 60,             # POST outer-onion deposits per min per IP
-    "/route": 180,            # GET route_id polls per min per IP
+    "/route": 180,            # GET route_id polls per min per IP, ALL routes together. A client that polls routes for each contact
+                              # passes this quickly: size it before such a client is switched on.
     "/satellite/key": 30,     # GET satellite routing pubkey (clients cache it)
 }
 RATE_WINDOW = 60  # seconds
@@ -542,27 +543,25 @@ class RateLimiter:
     """In-memory sliding window rate limiter. No external dependencies."""
 
     def __init__(self):
-        # {ip: {path: [timestamps]}}
+        # {ip: {limited prefix: [timestamps]}}. The PREFIX, never the full path: a path can hold a route_id or a mailbox
+        # id, and this map would then say which address asked for which one. It also makes every limit per address.
         self._hits: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
 
     def check(self, ip: str, path: str) -> tuple[bool, int]:
         """Check if request is allowed. Returns (allowed, remaining)."""
         # Find matching rate limit (prefix match for parameterized routes)
-        limit = None
+        limit = key = None
         for prefix, lim in RATE_LIMITS.items():
             if path.startswith(prefix):
-                limit = lim
+                limit, key = lim, prefix
                 break
         if limit is None:
             return True, -1  # No rate limit for this path
 
         now = time.time()
         cutoff = now - RATE_WINDOW
-        hits = self._hits[ip][path]
-
         # Prune old entries
-        self._hits[ip][path] = [t for t in hits if t > cutoff]
-        hits = self._hits[ip][path]
+        hits = self._hits[ip][key] = [t for t in self._hits[ip][key] if t > cutoff]
 
         if len(hits) >= limit:
             return False, 0
@@ -761,6 +760,21 @@ def require_full_mode():
             status_code=403,
             detail=f"Endpoint disabled in {SATELLITE_MODE} mode. Self-host a satellite for full messaging."
         )
+
+
+TRUST_ROUTES_OFF = "Discovery is not enabled on this server."
+
+
+def trust_routes_on() -> bool:
+    return os.environ.get("SVRNTY_TRUST_ROUTES") == "1"
+
+
+def require_trust_routes():
+    """Blocks the discovery routes, and the list of who added me, unless the operator turned them on (SVRNTY_TRUST_ROUTES=1). They keep rows that name two
+    people. The app hides them outside dev builds; this holds whatever a client sends. Not on deleting a session: taking a row
+    away is never refused. Additions to /allowed ask the same setting themselves (add_allowed_sender)."""
+    if not trust_routes_on():
+        raise HTTPException(status_code=403, detail=TRUST_ROUTES_OFF)
 
 
 # ── Helpers ───────────────────────────────────────────────
@@ -1893,6 +1907,13 @@ async def add_allowed_sender(owner_fingerprint: str, req: AllowedSenderRequest):
         if owner_fingerprint == req.sender_fingerprint:
             raise HTTPException(status_code=400, detail="Cannot add yourself to allowed list")
 
+        # An agent's list says who may /send to it, and it needs one. A person's list would be who they trust: kept only where
+        # the operator turned discovery on, whichever road the request came by. The type is what the owner registered as.
+        if not trust_routes_on():
+            owner = db.execute("SELECT identity_type FROM identities WHERE fingerprint = ?", (owner_fingerprint,)).fetchone()
+            if owner is None or owner["identity_type"] != "agent":
+                raise HTTPException(status_code=403, detail=TRUST_ROUTES_OFF)
+
         # Check the order and apply in one transaction: an add signed at or before the last removal of this pair is refused.
         db.execute("BEGIN IMMEDIATE")
         _prune_allowed_clock(db, int(time.time()))
@@ -2021,7 +2042,7 @@ async def list_allowed_senders(
         db.close()
 
 
-@app.get("/allowed/{fingerprint}/inbound")
+@app.get("/allowed/{fingerprint}/inbound", dependencies=[Depends(require_trust_routes)])
 async def list_inbound_adds(
     fingerprint: str,
     x_signature: Optional[str] = Header(None, alias="X-Signature"),
@@ -3618,7 +3639,7 @@ async def psi_satellite_key():
             "mlkem1024_pk": pub["mlkem1024_pk"], "mailbox_fp": fp}
 
 
-@app.post("/trust/psi/initiate")
+@app.post("/trust/psi/initiate", dependencies=[Depends(require_trust_routes)])
 async def psi_initiate(body: dict):
     """Start a DH-PSI session (PQ-wrapped). The request body is a MailboxEnvelope sealed to THIS
     satellite's key; we open it and the inner carries the existing PSI fields + the initiator's
@@ -3740,7 +3761,7 @@ async def psi_initiate(body: dict):
         db.close()
 
 
-@app.get("/trust/psi/pending/{fingerprint}")
+@app.get("/trust/psi/pending/{fingerprint}", dependencies=[Depends(require_trust_routes)])
 async def psi_pending(
     fingerprint: str,
     x_signature: Optional[str] = Header(None, alias="X-Signature"),
@@ -3784,7 +3805,7 @@ async def psi_pending(
         db.close()
 
 
-@app.post("/trust/psi/session/{session_id}/blinded")
+@app.post("/trust/psi/session/{session_id}/blinded", dependencies=[Depends(require_trust_routes)])
 async def psi_get_blinded(session_id: str, body: dict):
     """Fetch the initiator's blinded set for re-blinding (PQ-wrapped). POST (not GET) because the
     responder registers their ephemeral response_pub HERE — a 1568B ML-KEM pub can't ride a GET
@@ -3831,7 +3852,7 @@ async def psi_get_blinded(session_id: str, body: dict):
         db.close()
 
 
-@app.post("/trust/psi/session/{session_id}/respond")
+@app.post("/trust/psi/session/{session_id}/respond", dependencies=[Depends(require_trust_routes)])
 async def psi_respond(session_id: str, body: dict):
     """Submit responder's blinded set + re-blinded initiator set (PQ-wrapped: body is a
     MailboxEnvelope sealed to this satellite; inner carries responder_blinded_set + the
@@ -3903,7 +3924,7 @@ async def psi_respond(session_id: str, body: dict):
         db.close()
 
 
-@app.get("/trust/psi/session/{session_id}/result")
+@app.get("/trust/psi/session/{session_id}/result", dependencies=[Depends(require_trust_routes)])
 async def psi_get_result(
     session_id: str,
     fingerprint: str,
@@ -4098,6 +4119,12 @@ def _purge_retained(db, now: Optional[datetime] = None) -> tuple:
     try:
         psi_deleted = db.execute(
             "DELETE FROM psi_sessions WHERE status IN ('complete', 'pending') AND created_at < ?",
+            (psi_cutoff_iso,)
+        ).rowcount
+        # Answered, but the asker never fetched the result: nothing else ends such a row, and it names both people. Its
+        # time runs from the answer, so a late answer can still be fetched.
+        psi_deleted += db.execute(
+            "DELETE FROM psi_sessions WHERE status = 'responded' AND COALESCE(completed_at, created_at) < ?",
             (psi_cutoff_iso,)
         ).rowcount
     except sqlite3.OperationalError:

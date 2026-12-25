@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 
 os.environ["SATELLITE_DATA"] = tempfile.mkdtemp(prefix="satellite-clock-test-")
 os.environ.setdefault("SATELLITE_MODE", "full")
+os.environ["SVRNTY_TRUST_ROUTES"] = "1"  # its owners are people; the setting itself: test_relay_keeps_less.py
 import satellite  # noqa: E402
 
 

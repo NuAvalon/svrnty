@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONTACT_IO_MESSAGES, errorTag } from '@/lib/contacts/contact-io-errors';
 import {
-  CONTACT_FAILURE_MESSAGES, CONTACT_INPUT_MESSAGES, ContactInputError, contactFailureMessage,
+  CONTACT_FAILURE_MESSAGES, CONTACT_INPUT_MESSAGES, ContactInputError, INVITE_STEP_DEFERRED_MESSAGES, contactFailureMessage,
   type ContactFailureSite, type ContactInputCode,
 } from './contact-management-copy';
 
@@ -61,6 +61,9 @@ test('CM2 the sixteen fixed sentences are the copy owner\'s words, byte for byte
   assert.ok(code('contact-management-copy.ts').includes('export: CONTACT_IO_MESSAGES.exportUnknown,'), 'the module takes it from the shared constant, it does not retype it');
   assert.match(CONTACT_FAILURE_MESSAGES.block, /might not be blocked yet\./);
   assert.notEqual(CONTACT_FAILURE_MESSAGES.block, CONTACT_FAILURE_MESSAGES.unblock, 'Block and Unblock are two sentences');
+  assert.equal(INVITE_STEP_DEFERRED_MESSAGES.block, "Blocked. One invite step couldn't finish here; svrnty will try again each time you unlock.");
+  assert.equal(INVITE_STEP_DEFERRED_MESSAGES.remove, "Removed. One invite step couldn't finish here; svrnty will try again each time you unlock.");
+  assert.ok(Object.isFrozen(INVITE_STEP_DEFERRED_MESSAGES));
   assert.ok(Object.isFrozen(CONTACT_FAILURE_MESSAGES));
   for (const s of [...Object.values(CONTACT_INPUT_MESSAGES), ...Object.values(CONTACT_FAILURE_MESSAGES)]) assert.ok([...s].every((c) => c.charCodeAt(0) < 128), 'plain ASCII');
 });
@@ -120,5 +123,7 @@ test('CM6 THE COMPONENT: no error text is read, the nine refusals are typed, the
     "setError(contactFailureMessage(err, site))", // bookRefused: a write refused while a row of the book doesn't open (the trust action and the tag toggle use it)
   ];
   for (const e of expected) assert.equal(cm.split(e).length - 1, 1, e);
+  assert.equal(cm.split("if (removed.inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.remove);").length - 1, 1, 'Remove uses the deferred invite copy');
+  assert.equal(cm.split("if (blocked && inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.block);").length - 1, 1, 'Block uses the deferred invite copy');
   assert.equal((cm.match(/contactFailureMessage\(/g) ?? []).length, 16, 'fifteen catches + the book refusal, one call each (Block/Unblock is one call, the site chosen by `blocked`)');
 });

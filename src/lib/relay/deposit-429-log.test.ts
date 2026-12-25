@@ -1,6 +1,6 @@
 // src/lib/relay/deposit-429-log.test.ts
-// The deposit route says "429" for two different reasons (per-IP rate limit, mailbox at cap) and the response is the
-// same either way. This pins what the OPERATOR sees: a log line naming the reason and a running count for that reason, so a
+// The deposit route says "429" for several reasons (per-IP rate limit, mailbox at cap, ...) and the response is identical
+// whatever the reason (deposit-refusal-uniform.test.ts pins status+body+headers for every reason). This pins what the OPERATOR sees: a log line naming the reason and a running count for that reason, so a
 // rate-limit measurement can tell the two apart. The line carries NO IP, mailbox id or blob. Volume is bounded: the first
 // refusal of a reason logs at once, then at most one line per reason per 60 s (T7, T8).
 // Run: npx tsx --test src/lib/relay/deposit-429-log.test.ts
@@ -115,7 +115,7 @@ test('T5 non-429 refusals (400 bad field, 413 too large) log nothing', async () 
   assert.deepEqual(lines, []);
 });
 
-test('T6 the 429 bodies are unchanged (each reason keeps its own existing body)', async () => {
+test('T6 the 429 response is the SAME for both reasons (status, body); only the log tells them apart', async () => {
   const { POST } = await import('../../../app/api/relay/envelope/route');
   const mk = (ip: string, mbx: string) => new Request('http://r.test/api/relay/envelope', {
     method: 'POST', headers: { 'content-type': 'application/json', [CLIENT_IP_HEADER]: ip }, body: JSON.stringify({ mailbox_id: mbx, blob: BLOB }),
@@ -124,13 +124,14 @@ test('T6 the 429 bodies are unchanged (each reason keeps its own existing body)'
   await POST(mk(IP, MBX));
   const rl = await POST(mk(IP, MBX));
   assert.equal(rl.status, 429);
-  assert.deepEqual(await rl.json(), { error: 'Rate limit exceeded.' });
+  const rlBody = await rl.text();
+  assert.deepEqual(JSON.parse(rlBody), { error: 'Rate limit exceeded.' });
   process.env.RELAY_RATE_LIMIT_MAX = '100';
   process.env.RELAY_MAILBOX_CAP = '1';
   await POST(mk('198.51.100.20', deriveMailboxId('D'.repeat(64))));
   const cap = await POST(mk('198.51.100.20', deriveMailboxId('D'.repeat(64))));
   assert.equal(cap.status, 429);
-  assert.deepEqual(await cap.json(), { error: 'Mailbox at capacity.' });
+  assert.equal(await cap.text(), rlBody, 'a mailbox at cap answers exactly like a rate-limited sender');
 });
 
 test('T7 a flood inside one window writes ONE line per reason, and the next window folds the flood into the total', async () => {

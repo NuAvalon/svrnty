@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BETA_COPY, BETA_SEND_STATUS } from './beta-messaging-copy';
+import { RELAY_ENVELOPE_HOLD_MS } from '../../lib/relay/relay-hold';
 
 const dir = dirname(fileURLToPath(import.meta.url));
 
@@ -40,9 +41,11 @@ describe('beta-messaging copy — claim-honesty', () => {
     // nothing can confirm delivery yet. Promising "Delivered if their app confirms" would be a false capability (Hypatia #1834).
     assert.match(BETA_COPY.sending, /A Delivered confirmation is coming/);
     assert.doesNotMatch(BETA_COPY.sending, /if their app confirms/);
-    // Hypatia #786/#791 + Flint #788: a hard 7-day relay hold, loss is silent, no delivery assertion.
+    // A hard relay hold (30 days), loss is silent, no delivery assertion.
     // Verified for DEV's durable relay only; a PROD line needs "A relay restart can also lose it."
-    assert.match(BETA_COPY.sendingWait, /the relay holds your message for up to 7 days/);
+    assert.match(BETA_COPY.sendingWait, /the relay holds your message for up to 30 days/);
+    // The number a person reads is the relay's own hold: raise one without the other and this fails.
+    assert.equal(Number(/for up to (\d+) days/.exec(BETA_COPY.sendingWait)?.[1]), RELAY_ENVELOPE_HOLD_MS / 86_400_000);
     assert.match(BETA_COPY.sendingWait, /it's lost, and you won't be told/);
     assert.doesNotMatch(BETA_COPY.sendingWait, /waits for them|it delivers|eventually/);
     assert.doesNotMatch(BETA_COPY.sendingWait, /you'll be notified it expired/);

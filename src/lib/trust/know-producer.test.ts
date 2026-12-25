@@ -7,8 +7,8 @@
 // Run: npx --no-install tsx --test src/lib/trust/know-producer.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { randomBytes } from '@noble/hashes/utils.js';
 import { decodeKnowRegion, isAcceptablePoint, KNOW_REGION_BYTES, EXPIRY_MAX_AHEAD_ROLLS, PSI_N, dummyPoint } from './psi-section';
 import { hashFingerprintToPoint } from './mutual-trust-sync';
@@ -418,4 +418,44 @@ test('B17 the build stores the deduped candidate list it blinded (initiate and r
   const rec = r.store.get(`${PEER}|${ROLL}`)!;
   assert.equal(rec.kind, 'respond');
   assert.deepEqual(rec.candidates, [fp(4), fp(5)]);
+});
+
+test('RETIRED this producer is the roll-era one and nothing shipped may reach it: no caller of the builder or of the session ports, one importer', () => {
+  // The same walk as for-tests-helpers-pin.test.ts: every non-test source file under src/, app/ and the repo root.
+  const REPO = join(__dirname, '..', '..', '..');
+  const SOURCE_EXT = /\.(ts|tsx|mjs|js)$/;
+  const TEST_NAME = /\.(test|selftest)\.(ts|tsx|mjs|js)$/;
+  const walk = (dir: string, out: string[] = []): string[] => {
+    for (const name of readdirSync(dir)) {
+      if (name === 'node_modules' || name.startsWith('.')) continue;
+      const p = join(dir, name);
+      if (statSync(p).isDirectory()) walk(p, out);
+      else if (SOURCE_EXT.test(name) && !TEST_NAME.test(name)) out.push(relative(REPO, p));
+    }
+    return out;
+  };
+  const rootFiles = readdirSync(REPO).filter((n) => !n.startsWith('.') && !statSync(join(REPO, n)).isDirectory() && SOURCE_EXT.test(n) && !TEST_NAME.test(n));
+  const files = [...walk(join(REPO, 'src')), ...walk(join(REPO, 'app')), ...rootFiles];
+  const code = (f: string): string => noComments(readFileSync(join(REPO, f), 'utf8'));
+  const importsModule = (name: string) => new RegExp(`(?:\\bfrom\\s*|\\bimport\\s*\\(\\s*|\\bimport\\s+|\\brequire\\s*\\(\\s*)['"\`][^'"\`]*\\b${name}['"\`]`);
+  const importers = (name: string) => files.filter((f) => importsModule(name).test(code(f))).sort();
+  const uses = (name: string) => files.filter((f) => new RegExp(`\\b${name}\\b`).test(code(f))).sort();
+
+  assert.deepEqual(importers('know-producer'), ['src/lib/trust/know-session-store.ts'], 'only its own session store imports the producer');
+  assert.deepEqual(uses('buildKnowRegion'), ['src/lib/trust/know-producer.ts'], 'the builder is named nowhere but in its own file');
+  const typeOnly = ['src/lib/trust/know-held-store.ts', 'src/lib/trust/know-run-store.ts', 'src/lib/trust/know-token.ts'];
+  assert.deepEqual(importers('know-session-store'), ['src/lib/identity/client-store.ts', ...typeOnly], 'the session store is imported by the client store and (two interface types) by the run store, the token module and the held store');
+  for (const f of typeOnly) {
+    assert.match(code(f), /import type \{ KnowKV, KnowSealer \} from '\.\/know-session-store';/, `${f} takes types only`);
+    assert.doesNotMatch(code(f).replace(/import type [^;]*;/g, ''), /know-session-store/);
+  }
+  assert.deepEqual(uses('createKnowSessionPorts'), ['src/lib/identity/client-store.ts'], 'the session ports are named nowhere but where they are defined');
+  const store = code('src/lib/identity/client-store.ts');
+  assert.equal(store.match(/\bcreateKnowSessionPorts\b/g)?.length, 1, 'defined, never called');
+  assert.equal(store.match(/\bcreateKnowSessionStore\b/g)?.length, 2, 'the store constructor: imported, and called once (inside the ports nobody calls)');
+  const ports = store.indexOf('export function createKnowSessionPorts(');
+  assert.match(store.slice(ports, store.indexOf('\n}\n', ports)), /\breturn createKnowSessionStore\(/, 'that one call is in the ports');
+  // The pin is not empty: the walk sees the files it reasons about and no test file.
+  for (const f of ['src/lib/trust/know-producer.ts', 'src/lib/trust/know-session-store.ts', 'src/lib/identity/client-store.ts', 'src/lib/trust/know-engine.ts']) assert.ok(files.includes(f), `${f} is scanned`);
+  assert.ok(!files.some((f) => TEST_NAME.test(f) || f.includes('node_modules')), 'no test file and no installed package is scanned');
 });

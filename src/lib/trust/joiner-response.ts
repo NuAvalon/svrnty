@@ -50,12 +50,14 @@
 // E2E envelope mirrors contact-update-envelope.ts (classical openpgp, opaque to the relay, recipient-
 // only decrypt). fingerprintMatchesKey is the shared Invariant-1 check (case-robust, never throws).
 //
-// FAIL-CLOSED / SILENT-DROP (I-1/I-2). verifyJoinerResponse returns PendingJoiner | null and NEVER
-// throws: the mailbox is an OPEN channel that also carries contact-updates and outright noise, so a
-// non-matching or malformed blob must drop silently (no reason leak to a depositor, no crash on
-// garbage) — exactly the null-on-any-failure contract of openpgpEnvelopeDecryptor. There is no way to
-// obtain a PendingJoiner except through the full check, and `acceptNonce` is a REQUIRED argument, so
-// the solicited-gate cannot be skipped by an eager caller.
+// FAIL-CLOSED / SILENT-DROP (I-1/I-2). verifyJoinerResponse returns PendingJoiner | JoinerReplay | null
+// for every verdict about the mail itself: the mailbox is an OPEN channel that also carries contact-updates
+// and outright noise, so a non-matching or malformed blob must drop silently (no reason leak to a depositor,
+// no crash on garbage) — exactly the null-on-any-failure contract of openpgpEnvelopeDecryptor. The one deliberate
+// throw is JoinerOracleUnavailableError AFTER authenticity has been proven: a genuine reply is held for retry when
+// the local code oracle cannot open, while unauthenticated mail is still dropped. There is no way to obtain a
+// PendingJoiner except through the full check, and `acceptNonce` is a REQUIRED argument, so the solicited-gate
+// cannot be skipped by an eager caller.
 
 import { isMintedInviteCode } from '@/lib/invite/minted-code';
 import {
@@ -150,11 +152,23 @@ function carriedPassProblem(c: unknown): string | null {
 }
 
 /** The five envelope fields as a carried pass: 'none' (all absent), the pass (all five present and valid), or 'bad' (a partial set or any bad value). */
-function carriedFromEnvelope(e: Record<string, unknown>): 'none' | 'bad' | JoinerCarriedPass {
+export function carriedFromEnvelope(e: Record<string, unknown>): 'none' | 'bad' | JoinerCarriedPass {
   if (CARRIED_ENVELOPE_FIELDS.every((k) => e[k] === undefined)) return 'none';
   // Any one present: all five must be, each exact. A missing one reads as undefined and fails its own check below.
   const c = { pass: e.joiner_gate_pass, passId: e.joiner_pass_id, seq: e.joiner_pass_seq, mailboxId: e.joiner_mailbox_id, pairKey: e.pair_key };
   return carriedPassProblem(c) === null ? (c as JoinerCarriedPass) : 'bad';
+}
+
+/**
+ * Row-local oracle outage: the issued-code store that decides whether this reply was solicited could not be opened on this device.
+ * This is deliberately distinct from a bad or unsolicited reply, which is terminal. The consume loop treats it as retryable so the
+ * envelope waits while the rest of the mailbox keeps moving.
+ */
+export class JoinerOracleUnavailableError extends Error {
+  constructor() {
+    super('joiner accept oracle unavailable');
+    this.name = 'JoinerOracleUnavailableError';
+  }
 }
 
 /** Thrown at BUILD time (send side) when a caller tries to build a structurally invalid response —
@@ -291,7 +305,8 @@ const UTF8 = new TextEncoder();
 /** How many bytes a string takes in UTF-8: what a sealed blob carries. */
 function utf8Bytes(x: string): number { return UTF8.encode(x).length; }
 
-function padFor(env: JoinerResponseEnvelope): string {
+/** Exported for the meeting-mailbox answer, which adds fields to this envelope and pads it again. */
+export function padFor(env: JoinerResponseEnvelope): string {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- dropping the old pad is the point: the new one is computed without it
   const { pad: _ignored, ...rest } = env;
   const carriedKeys = new Set<string>(CARRIED_ENVELOPE_FIELDS);
@@ -369,7 +384,7 @@ export async function encryptJoinerResponseTo(
 /** Narrow structural check on a decrypted candidate — must have the shape of a joiner-response
  *  BEFORE any field logic. A contact-update blob (or noise) fails here → the caller's null (this is
  *  also how a mixed mailbox is demultiplexed: the wrong type structurally mismatches). */
-function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
+export function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
   if (!isPlainObject(signed)) return false;
   const { envelope, signature } = signed as Record<string, unknown>;
   if (!isPlainObject(envelope)) return false;
@@ -482,7 +497,7 @@ export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'alrea
 
 /**
  * A reply that was not a new, accepted joiner but is not nothing either. `duplicate`: AUTHENTICATED (fingerprint-to-key binding and signature passed) redelivery of a reply already accepted: names the joiner. `forged`: it claimed an
- * already-accepted pair but failed step 5 or 6. `failed-check`: the code was outstanding but step 5 or 6 failed. The last two name ONLY the code: nothing about the claimed joiner was authenticated.
+ * already-accepted pair but failed the key binding or signature. `failed-check`: the code was outstanding but the key binding or signature failed. The last two name ONLY the code: nothing about the claimed joiner was authenticated.
  */
 export type JoinerReplay =
   | { replay: 'duplicate'; fingerprint: string; inviteNonce: string }
@@ -495,27 +510,27 @@ export const isPendingJoiner = (r: PendingJoiner | JoinerReplay | null | undefin
 
 /**
  * CONSUME side: verify an inbound joiner-response and return the KNOWN joiner — or null (silent drop).
- * THIS IS THE ONLY WAY to obtain a {@link PendingJoiner}; every gate must pass. Order is cheap→crypto
- * for DoS resistance (a mailbox is open — garbage must not burn signature CPU):
+ * THIS IS THE ONLY WAY to obtain a {@link PendingJoiner}; every gate must pass. Order:
  *   1. decrypt to our key (unavoidably first — the blob is E2E to the giver); wrong-recipient → null
  *   2. structural well-formedness (in decrypt); a contact-update/noise blob → null
- *   3. giver-binding: envelope.giver_fingerprint === our own fp (no cross-giver replay)  [cheap]
- *   4. solicited-gate: acceptNonce(invite_nonce) — the caller's issued+unconsumed oracle             [cheap]
- *   5. Invariant-1: fingerprintMatchesKey(joiner_fp, joiner_public_key)                              [medium]
- *   6. suite floor (opts.requirePq) then the envelope SIGNATURE against joiner_public_key (TOFU)      [expensive, last]
- * Steps 3–4 read the not-yet-sig-verified envelope as a cheap pre-filter; step 6 then confirms every
- * one of those fields was bound by the signature, so a tampered giver_fingerprint/invite_nonce fails.
+ *   3. giver-binding: envelope.giver_fingerprint === our own fp (no cross-giver replay)
+ *   4. Invariant-1: fingerprintMatchesKey(joiner_fp, joiner_public_key)
+ *   5. suite floor (opts.requirePq) then the envelope SIGNATURE against joiner_public_key (TOFU)
+ *   6. solicited-gate: acceptNonce(invite_nonce) — the caller's issued+unconsumed oracle
+ * The signature runs before the oracle because the oracle's failure mode is security-significant: only a reply already
+ * proven to be the joiner's own signed reply may be held for retry when the local code row cannot be read. The signature
+ * also confirms the giver_fingerprint/invite_nonce fields the gate then uses, so a tampered field fails.
  *
  * ANTI-REPLAY / MULTI-USE is the caller's to complete: after a NON-null return, record the pair
  * (result.inviteNonce, result.fingerprint) as accepted in the issued-code store (do the acceptNonce
  * check + record atomically to close the TOCTOU). The CODE is NEVER consumed (a Grow link is multi-use);
  * only the (code, joiner) pair is — so joiners #2..N on a shared link still connect, while a replayed
- * blob from an already-accepted joiner is dropped at step 4 next time.
+ * blob from an already-accepted joiner is dropped at the solicited-gate next time.
  *
- * @param acceptNonce REQUIRED. `(nonce, joinerFp) => boolean`: true iff `nonce` is one of OUR
+ * @param acceptNonce REQUIRED. `(nonce, joinerFp) => boolean | 'already-accepted' | 'spent'`: true iff `nonce` is one of OUR
  *   outstanding (issued, unexpired, under GROW_INVITE_CAP) relay codes AND this `joinerFp` has not
- *   already been accepted on it. Receives the CLAIMED joiner fingerprint (pre-signature — a false claim
- *   only hurts the claimant, since steps 5/6 then require a self-consistent, validly-signed identity).
+ *   already been accepted on it. Receives the CLAIMED joiner fingerprint; a false claim only hurts the claimant,
+ *   because the key binding and signature have already required a self-consistent, validly-signed identity.
  *   Required (not optional) so the solicited-gate can never be skipped by an eager caller.
  */
 export async function verifyJoinerResponse(
@@ -537,78 +552,86 @@ export async function verifyJoinerResponse(
   // 3) Giver-binding — the response must be addressed to US. Case-insensitive like fingerprintMatchesKey.
   if (envelope.giver_fingerprint.toUpperCase() !== giver.fingerprint.toUpperCase()) return null;
 
-  // 4) Solicited-gate — the invite_nonce must be one of our outstanding codes AND this (claimed) joiner
-  //    must not already be accepted on it (multi-use per code, once per joiner). Cheap pre-filter.
-  //    The oracle is THREE-way: true (outstanding, under cap, not accepted yet), 'already-accepted' (this claimed joiner was accepted on this code before: a redelivery, or a forgery of one) or false
-  //    (spent, expired, never issued, or anything else). Only 'already-accepted', 'spent' and true go on; the verdict on 'already-accepted' and on 'spent' is made AFTER steps 5 and 6, never from this unauthenticated claim.
-  let gate: boolean | 'already-accepted' | 'spent' = false;
-  try {
-    gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
-  } catch {
-    return null; // a throwing oracle is treated as reject (fail-closed)
-  }
-  // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent (used up, or past its window) goes through steps 5 and 6 like any other. It is classed 'spent' (naming only the code) ONLY
-  // once both pass: a reply nobody signed must not raise the count on a link or set off a notice. A reply that fails them is dropped like one for a code that was never issued (null).
-  if (gate !== true && gate !== 'already-accepted' && gate !== 'spent') return null;
-  let replayed = gate === 'already-accepted';
-  let spent = gate === 'spent';
-  // From here the reply OPENED, is addressed to us, is joiner-shaped and names a code the oracle did not refuse: a failure below is CLASSED (it names only the code, never a person: nothing about the claimed joiner is authenticated yet). Only a spent link has no class for a failure: junk there is null.
-  const failed = (): JoinerReplay | null => (spent ? null : replayed ? { replay: 'forged', inviteNonce: envelope.invite_nonce } : { replay: 'failed-check', inviteNonce: envelope.invite_nonce });
-
-  // 5) Invariant-1 — the self-asserted fingerprint must actually hash to the presented key. §5: thread
-  //    the joiner's PQ pubkeys so a 64-hex CANONICAL id recomputes SHA256(sign‖enc‖kem‖sig) and matches;
-  //    a classical (40-hex OpenPGP) joiner omits them → fingerprintMatchesKey falls back to the PGP path.
-  //    Runs BEFORE the signature (step 6): the PQ pubkeys are SELF-PROTECTED by this fp-match (they must
-  //    hash to the claimed fp), so signing them is optional and swapping them fails the canonical recompute.
-  //    The claim may be any spelling the fp-match accepts (capitals, separators, a 16+ hex prefix). The person is named by the id derived from the keys, never by the string the sender typed.
+  // 4) Authenticity BEFORE the solicited-gate may affect the verdict. Recompute the key binding and verify the signature
+  //    first: until both pass, this is only joiner-shaped mail, and a local code-row outage must never make it retryable.
+  //    The oracle is consulted after that check. It is THREE-way: true (outstanding, under cap, not accepted yet),
+  //    'already-accepted' (this claimed joiner was accepted on this code before: a redelivery, or a forgery of one) or false
+  //    (spent, expired, never issued, or anything else). Only 'already-accepted', 'spent' and true go on; the verdict on
+  //    'already-accepted' and on 'spent' is made only after authenticity is known, never from the unauthenticated claim.
   const derivedId = await derivedIdIfKeyMatches(envelope.joiner_fingerprint, envelope.joiner_public_key, {
     kem_public_key: envelope.joiner_pq_kem_public_key,
     sig_public_key: envelope.joiner_pq_sig_public_key,
   });
-  if (derivedId === null) return failed();
+  let authentic = derivedId !== null;
 
-  // 6) Suite floor + signature (TOFU: verified against the key IN the envelope). requirePq rejects a
-  //    classical-only response; otherwise classical-only is accepted (transition-era v1 joiners).
-  if (opts.requirePq && !signature.pq_signature) return failed();
+  // Suite floor + signature (TOFU: verified against the key IN the envelope). requirePq rejects a
+  // classical-only response; otherwise classical-only is accepted (transition-era v1 joiners).
+  if (opts.requirePq && !signature.pq_signature) authentic = false;
 
   let pqSigningPublicKey: Uint8Array | undefined;
   if (envelope.joiner_pq_sig_public_key !== undefined) {
     try {
       pqSigningPublicKey = base64ToUint8(envelope.joiner_pq_sig_public_key);
     } catch {
-      return failed(); // malformed PQ key → cannot verify → drop
+      authentic = false; // malformed PQ key → cannot verify → drop
     }
   }
   // A hybrid signature with NO PQ key in the envelope cannot be verified — fail closed.
-  if (signature.pq_signature && !pqSigningPublicKey) return failed();
+  if (signature.pq_signature && !pqSigningPublicKey) authentic = false;
 
-  // §5: surface the KEM pubkey too. It's bound into the canonical fingerprint (step 5's
-  // fingerprintMatchesKey required it) and the GIVER's Gate-admit re-checks the SAME canonical binding
-  // via addContact — which needs BOTH PQ legs, else a canonical joiner is refused. It reached here valid.
+  // §5: surface the KEM pubkey too. It's bound into the canonical fingerprint (the recompute above required it) and the
+  // GIVER's Gate-admit re-checks the SAME canonical binding via addContact — which needs BOTH PQ legs, else a canonical
+  // joiner is refused.
   let pqKemPublicKey: Uint8Array | undefined;
   if (envelope.joiner_pq_kem_public_key !== undefined) {
     try {
       pqKemPublicKey = base64ToUint8(envelope.joiner_pq_kem_public_key);
     } catch {
-      return failed(); // malformed KEM → drop (defensive; step 5 already length-gated it)
+      authentic = false; // malformed KEM → cannot verify the binding it claims → drop
     }
   }
 
-  let ok = false;
-  try {
-    ok = await verifyWithEnvelope(
-      DOMAIN_JOINER_RESPONSE,
-      joinerResponseSigningInput(envelope),
-      signature,
-      envelope.joiner_public_key,
-      pqSigningPublicKey,
-    );
-  } catch {
-    return failed();
+  if (authentic) {
+    try {
+      authentic = await verifyWithEnvelope(
+        DOMAIN_JOINER_RESPONSE,
+        joinerResponseSigningInput(envelope),
+        signature,
+        envelope.joiner_public_key,
+        pqSigningPublicKey,
+      );
+    } catch {
+      authentic = false;
+    }
   }
-  if (!ok) return failed();
 
-  // Authenticated (steps 5 and 6 passed). On 'spent' the reply is genuine and the link has no room or has expired: counted on the link, nobody is brought to the Gate. On 'already-accepted' this is a genuine REDELIVERY: say so, and hand back nothing to accept again.
+  // 5) Solicited-gate — only after the authenticity check above. A row-local outage is retryable ONLY for mail already
+  //    proven to be the joiner's signed reply. For unsigned or wrongly-signed mail the same outage is nothing: drop it,
+  //    never hold attacker-shaped bytes in the mailbox because a local row failed to open.
+  let gate: boolean | 'already-accepted' | 'spent' = false;
+  try {
+    gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
+  } catch (e) {
+    if (e instanceof JoinerOracleUnavailableError) {
+      if (authentic) throw e; // a verified reply is retryable, not a verdict
+      return null; // unauthenticated mail is never held on a store fault it did not cause
+    }
+    return null; // any other throwing oracle is treated as reject (fail-closed)
+  }
+
+  if (!authentic) {
+    // A failure is CLASSED only where the oracle says the reply names a live or previously-accepted code. It names only the
+    // code, never a person: nothing about the claimed joiner is authenticated. On a spent link junk stays null.
+    if (gate === true) return { replay: 'failed-check', inviteNonce: envelope.invite_nonce };
+    if (gate === 'already-accepted') return { replay: 'forged', inviteNonce: envelope.invite_nonce };
+    return null;
+  }
+  if (derivedId === null) return null; // unreachable once authentic is true; keeps the type exact
+  if (gate !== true && gate !== 'already-accepted' && gate !== 'spent') return null;
+  let replayed = gate === 'already-accepted';
+  let spent = gate === 'spent';
+
+  // On 'spent' the reply is genuine and the link has no room or has expired: counted on the link, nobody is brought to the Gate. On 'already-accepted' this is a genuine REDELIVERY: say so, and hand back nothing to accept again.
   // The oracle was asked with the claimed spelling. Ask it again with the derived id (only when the two differ): the same person under another spelling is a redelivery, not a second place and not a reply to a full link.
   if (derivedId !== envelope.joiner_fingerprint) {
     try {
@@ -616,8 +639,9 @@ export async function verifyJoinerResponse(
         replayed = true;
         spent = false;
       }
-    } catch {
-      return null; // a throwing oracle is treated as reject (fail-closed)
+    } catch (e) {
+      if (e instanceof JoinerOracleUnavailableError) throw e; // same row-local outage on the canonical-id recheck
+      return null; // any other throwing oracle is treated as reject (fail-closed)
     }
   }
   if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };

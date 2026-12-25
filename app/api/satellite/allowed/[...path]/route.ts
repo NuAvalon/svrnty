@@ -20,6 +20,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { satelliteBaseUrl } from '@/lib/satellite/satellite-base-url';
 import { forwardedClientIp } from '@/lib/satellite/forward-client-ip';
+import { trustRoutesOff, trustRoutesOn } from '@/lib/satellite/trust-routes';
 
 const PATH_RE = /^[A-Za-z0-9_./-]+$/;
 
@@ -45,6 +46,7 @@ export async function POST(
     const { path } = await params;
     const p = joinPath(path);
     if (!p) return NextResponse.json({ error: 'Invalid path' }, { status: 400 });
+    if (!trustRoutesOn()) return trustRoutesOff();
 
     let raw: unknown;
     try {
@@ -107,6 +109,8 @@ export async function GET(
     const { path } = await params;
     const p = joinPath(path);
     if (!p) return NextResponse.json({ error: 'Invalid path' }, { status: 400 });
+    // One's own list always passes. '/inbound' (who added me) doesn't. Asked of the joined path: an encoded slash arrives inside ONE segment.
+    if (p.includes('/') && !trustRoutesOn()) return trustRoutesOff();
 
     const headers: Record<string, string> = { ...forwardedClientIp(request) };
     const sig = request.headers.get('X-Signature');

@@ -81,7 +81,7 @@ describe('biometricStatusLine claim-honesty', () => {
       enrollment: { enrolled: false },
       seamLive: false,
     });
-    assert.match(line, /no built-in unlock/i);
+    assert.match(line, /^This browser can't use a built-in unlock \(Face ID, fingerprint or screen lock\) on this device\.$/);
   });
 
   it('available + seam not live — passphrase remains', () => {

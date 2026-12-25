@@ -2,7 +2,8 @@
 // The Know BATCH codec: one Know cell's payload, carried in a 'bulk' carrier cell end to end through the relay mailboxes (sealed under the pair key).
 //
 //   payload (KNOW_CELL_HEADER_BYTES + count * 32)
-//     version u8: the comparison scheme (KNOW_SCHEME_V1 = DH-PSI over x25519). FIRST, so a later scheme swaps in behind it; an unknown version is refused
+//     version u8: the comparison scheme (KNOW_SCHEME_V2 = DH-PSI over x25519, elements bound to each side's role in the run). FIRST, so a later
+//                 scheme swaps in behind it; an unknown version is refused, and so is the retired version 1 (its elements were the same in both roles)
 //     stream u8:  1 initiate (the initiator's blinded points) | 2 reblinded (the initiator's points raised by the responder, in the order received)
 //                 | 3 answer (the responder's own blinded points) | 4 nudge ("my book or choices changed: drop what you learned from me and run
 //                 again"; one filler point, no reason field, so an addition, a widening and a narrowing look the same; its session id is the nudge id)
@@ -18,8 +19,10 @@
 // ENCODE throws on bad input, because the sender controls its own inputs.
 import { isAcceptablePoint, POINT_BYTES, SESSION_ID_BYTES } from './psi-section';
 
+/** RETIRED, never sent and never accepted: kept so the number is not given to another scheme. */
 export const KNOW_SCHEME_V1 = 1;
-export const KNOWN_SCHEMES: ReadonlySet<number> = new Set([KNOW_SCHEME_V1]);
+export const KNOW_SCHEME_V2 = 2;
+export const KNOWN_SCHEMES: ReadonlySet<number> = new Set([KNOW_SCHEME_V2]);
 export type KnowStream = 'initiate' | 'reblinded' | 'answer' | 'nudge';
 const STREAM_CODE: Record<KnowStream, number> = { initiate: 1, reblinded: 2, answer: 3, nudge: 4 };
 const CODE_STREAM: Record<number, KnowStream> = { 1: 'initiate', 2: 'reblinded', 3: 'answer', 4: 'nudge' };
