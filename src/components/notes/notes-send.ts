@@ -8,7 +8,7 @@ import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import type { OwnerNoteSender } from './notes-keys';
 
 export type SendNoteResult =
-  | { ok: true; note_id: string; thread_id: string; deposited: boolean }
+  | { ok: true; note_id: string; thread_id: string; deposited: boolean; refusedStatus?: number }
   // `kind` says WHERE it failed: 'not-sent' (nothing left this device, keep the draft), 'refused' (the relay turned it down, keep the draft), 'unconfirmed' (the relay MAY have it), or
   // 'sent-not-saved' (the relay has it, this device has no copy: the text must stay visible, and must not be sent again).
   | { ok: false; kind: NoteSendFailureKind; error: string };
@@ -70,6 +70,7 @@ export async function sendNoteFromInbox(args: {
       note_id: result.note_id,
       thread_id: result.thread_id,
       deposited: result.deposited,
+      refusedStatus: result.refusedStatus,
     };
   } catch (e) {
     // a key row that does not belong to this identity, or can't be checked, was refused at its first use, before anything was signed, sealed or posted.
