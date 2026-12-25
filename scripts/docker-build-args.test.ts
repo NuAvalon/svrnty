@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 
 const dockerfile = readFileSync('Dockerfile', 'utf8');
 const compose = readFileSync('docker-compose.yml', 'utf8');
+const dockerignore = readFileSync('.dockerignore', 'utf8');
 
 /** The stage named `builder`, where `next build` runs: from its FROM to the next FROM (ARGs are stage-scoped). */
 function buildStage(src: string): string {
@@ -48,4 +49,13 @@ test('every NEXT_PUBLIC_* build argument compose passes is an ARG and an ENV in 
 test('the trust pilot opt-in is OFF unless a deployment sets it: empty default in both files', () => {
   assert.match(buildStage(dockerfile), /^ARG NEXT_PUBLIC_TRUST_PILOT=\s*$/m, 'Dockerfile default is empty');
   assert.equal(composeBuildArgs(compose).get('NEXT_PUBLIC_TRUST_PILOT'), '${NEXT_PUBLIC_TRUST_PILOT:-}', 'compose passes it, empty when unset');
+});
+
+test('env files never enter the build context, so only a build argument can set a NEXT_PUBLIC_* flag', () => {
+  const lines = dockerignore.split('\n').map((l) => l.trim());
+  assert.ok(lines.includes('.env'), '.dockerignore excludes .env');
+  assert.ok(lines.includes('.env.*'), '.dockerignore excludes .env.* (.env.local, .env.production, ...)');
+  for (const l of lines.filter((x) => x.startsWith('!'))) {
+    assert.equal(l, '!.env.example', `the only re-included env file is the example (found ${l})`);
+  }
 });
