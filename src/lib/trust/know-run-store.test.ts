@@ -1,15 +1,18 @@
 // Run: npx tsx --test src/lib/trust/know-run-store.test.ts
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { createSealedKnowRunStore } from './know-run-store';
 import { createKnowEngine, emptyRow, type KnowEngineDeps } from './know-engine';
 import { dhPsiX25519 } from './know-scheme';
+import { encodeKnowCell } from './know-batch';
 import type { KnowKV, KnowSealer } from './know-session-store';
 
 const fp = (i: number) => i.toString(16).padStart(64, '0');
 const OWNER = fp(0xa), PEER = fp(0xb);
 const rng = (n: number) => crypto.getRandomValues(new Uint8Array(n));
+/** A test token for a person: 32 fixed bytes derived from the id, so two test phones hold the same one. */
+const tok = (id: string) => new Uint8Array(createHash('sha256').update(`test token of ${id}`).digest());
 
 function memKV(): KnowKV & { m: Map<string, string> } {
   const m = new Map<string, string>();
@@ -101,7 +104,7 @@ test('R4 the engine runs end to end over two sealed stores', async () => {
     const deps: KnowEngineDeps = {
       owner, scheme: dhPsiX25519, rng, now: () => 1e12,
       isLatched: async () => false, isLinked: async () => true, inRevealSet: async () => true,
-      knowInputFor: async () => ({ kind: 'real', contacts: book }), bookSize: async () => book.length,
+      knowInputFor: async () => ({ kind: 'real', contacts: book }), tokenFor: async (person) => tok(person), bookSize: async () => book.length,
       send: async (_p, ps) => { sent.push(...ps); },
       store: createSealedKnowRunStore({ kv: memKV(), sealer, owner, rowIdOf }),
       orderKey: rng(32), firstWavePairsPerDay: 10, fullRefreshMs: 30 * 86_400_000,
@@ -115,4 +118,40 @@ test('R4 the engine runs end to end over two sealed stores', async () => {
   for (const p of a.sent.splice(0)) await b.e.receive(OWNER, p);
   for (const p of b.sent.splice(0)) await a.e.receive(PEER, p);
   assert.deepEqual(a.overlaps, [[fp(2), fp(3)]]);
+});
+
+test('R5 the row carries what keeps an id to one direction, so it holds across a restart: my open run\'s id is not answered, and an id I answered is not started', async () => {
+  const kv = memKV(), { sealer } = await aesSealer();
+  const book = Array.from({ length: 100 }, (_, i) => fp(0x7000 + i));
+  // Each call is the app starting again: a new store object and a new engine over the same sealed rows.
+  const boot = () => {
+    const sent: Uint8Array[] = [];
+    const overlaps: string[][] = [];
+    const store = createSealedKnowRunStore({ kv, sealer, owner: OWNER, rowIdOf });
+    const e = createKnowEngine({
+      owner: OWNER, scheme: dhPsiX25519, rng, now: () => 1e12,
+      isLatched: async () => false, isLinked: async () => true, inRevealSet: async () => true,
+      knowInputFor: async () => ({ kind: 'real', contacts: book }), tokenFor: async (person) => tok(person), bookSize: async () => book.length,
+      send: async (_p, ps) => { sent.push(...ps); },
+      store, orderKey: rng(32), firstWavePairsPerDay: 10, fullRefreshMs: 30 * 86_400_000,
+    });
+    e.onOverlap(async (_p, o) => { overlaps.push(o); });
+    return { e, sent, overlaps, store };
+  };
+  const one = boot();
+  assert.equal(await one.e.start(PEER, 'full'), 'started');
+  const mine = one.sent.splice(0);
+  const two = boot();
+  for (const cell of mine) assert.equal(await two.e.receive(PEER, cell), 'ignored', 'my own cells sent back after the restart');
+  assert.equal(two.sent.length, 0);
+  assert.equal((await two.store.get(PEER))!.inbound, null);
+
+  const other = fp(0xc), id = rng(16);
+  const points = Array.from({ length: 100 }, () => dhPsiX25519.filler(rng));
+  assert.equal(await two.e.receive(other, encodeKnowCell({ version: dhPsiX25519.version, stream: 'initiate', sessionId: id, index: 0, total: 1, points })), 'answered');
+  const three = boot();
+  assert.equal(await three.e.receive(other, encodeKnowCell({ version: dhPsiX25519.version, stream: 'nudge', sessionId: id, index: 0, total: 1, points: [dhPsiX25519.filler(rng)] })), 'nudged');
+  assert.equal(await three.e.start(other, 'full'), 'busy');
+  assert.equal(three.sent.length, 0);
+  assert.equal((await three.store.get(other))!.out, null);
 });

@@ -11,12 +11,13 @@ import {
   KNOW_MAX_STREAM_CELLS,
   KNOW_POINTS_PER_CELL,
   KNOW_SCHEME_V1,
+  KNOW_SCHEME_V2,
   type KnowCell,
 } from './know-batch';
 
 const sid = () => crypto.getRandomValues(new Uint8Array(16));
 const pts = (n: number) => Array.from({ length: n }, () => dummyPoint());
-const cell = (o: Partial<KnowCell> = {}): KnowCell => ({ version: KNOW_SCHEME_V1, stream: 'initiate', sessionId: sid(), index: 0, total: 1, points: pts(3), ...o });
+const cell = (o: Partial<KnowCell> = {}): KnowCell => ({ version: KNOW_SCHEME_V2, stream: 'initiate', sessionId: sid(), index: 0, total: 1, points: pts(3), ...o });
 
 test('B1 a cell fills the bulk class: 255 points per cell, header 28 bytes, a full cell within the payload limit', () => {
   assert.equal(KNOW_CELL_HEADER_BYTES, 28);
@@ -30,7 +31,7 @@ test('B2 round trip for every stream, and the version is byte 0 (E2)', () => {
   for (const stream of ['initiate', 'reblinded', 'answer', 'nudge'] as const) {
     const c = cell({ stream, index: 2, total: 5, points: pts(KNOW_POINTS_PER_CELL) });
     const bytes = encodeKnowCell(c);
-    assert.equal(bytes[0], KNOW_SCHEME_V1);
+    assert.equal(bytes[0], KNOW_SCHEME_V2);
     const d = decodeKnowCell(bytes);
     assert.equal(d.kind, 'cell');
     if (d.kind !== 'cell') return;
@@ -42,10 +43,11 @@ test('B2 round trip for every stream, and the version is byte 0 (E2)', () => {
   }
 });
 
-test('B3 decode refuses, never throws: unknown version, unknown stream, a set flag, index past total, total 0 or too big', () => {
+test('B3 decode refuses, never throws: unknown version (the retired version 1 among them), unknown stream, a set flag, index past total, total 0 or too big', () => {
   const good = encodeKnowCell(cell());
   const tweak = (at: number, val: number) => { const b = good.slice(); b[at] = val; return b; };
-  assert.deepEqual(decodeKnowCell(tweak(0, 2)), { kind: 'refused', reason: 'version' });
+  assert.deepEqual(decodeKnowCell(tweak(0, 3)), { kind: 'refused', reason: 'version' });
+  assert.deepEqual(decodeKnowCell(tweak(0, KNOW_SCHEME_V1)), { kind: 'refused', reason: 'version' }, 'version 1 hashed both roles alike: refused, never read as today\'s');
   assert.deepEqual(decodeKnowCell(tweak(0, 0)), { kind: 'refused', reason: 'version' });
   assert.deepEqual(decodeKnowCell(tweak(1, 0)), { kind: 'refused', reason: 'stream' });
   assert.deepEqual(decodeKnowCell(tweak(1, 5)), { kind: 'refused', reason: 'stream' });
@@ -87,6 +89,7 @@ test('B5 points: the identity (all zero), the other small-order points and a non
 
 test('B6 encode throws on bad input: unknown version, a short session id, index/total/count out of range', () => {
   assert.throws(() => encodeKnowCell(cell({ version: 9 })), /unknown scheme/);
+  assert.throws(() => encodeKnowCell(cell({ version: KNOW_SCHEME_V1 })), /unknown scheme/, 'the retired version is never sent');
   assert.throws(() => encodeKnowCell(cell({ sessionId: new Uint8Array(15) })), /16 bytes/);
   assert.throws(() => encodeKnowCell(cell({ index: 1, total: 1 })), /index/);
   assert.throws(() => encodeKnowCell(cell({ total: KNOW_MAX_STREAM_CELLS + 1 })), /total/);

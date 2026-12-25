@@ -1,32 +1,46 @@
 // The carrier's BACKOFF on refused deposits and its HEADROOM in the relay's hourly budget: a refusal waits longer each time (capped), a
-// relay's come-back time is honoured only up to its budget window, and a bulk sync never crowds out a Block.
+// relay's come-back time is honoured only up to its budget window, and a bulk sync never crowds out a Block. The contacts are seeded as
+// linked already (each side holds the other's epoch), so an update is deposited at once; the one test about a first contact's hello says so.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BACKOFF_CAP_MS,
   BUDGET_WINDOW_MS,
   RETRY_MS,
+  carrierRowId,
   createUpdateCarrier,
   memoryCarrierStore,
   memoryDeviceStore,
   resendDueOf,
   storedBytes,
   type CarrierKind,
+  type PeerState,
 } from './update-carrier';
 import { ownerOf, sealedSide } from './carrier-store-test-fixture';
 import { CARRIER_STORE_KEY_FAMILIES, carrierStorePrefixes } from './carrier-store';
+import { decodeInner, deriveRestoreKey, openBlob, pairKeyId } from './update-seal';
 
 const PAIR = new Uint8Array(32).fill(9);
 const ME = 'a1'.repeat(32);
 const peerN = (i: number) => (i + 1).toString(16).padStart(4, '0').padStart(64, 'c');
 const enc = (t: string) => new TextEncoder().encode(t);
+const ROW = (peer: string) => carrierRowId(peer, pairKeyId(PAIR));
+const MY_EPOCH = 'e1'.repeat(16);
+const PEER_EPOCH = 'e2'.repeat(16);
+/** A row as a first contact leaves it, with nothing waiting: `mine` is this side's epoch, `theirs` the contact's, which this side holds. */
+const linkedRow = (mine = MY_EPOCH, theirs = PEER_EPOCH): PeerState => ({
+  nextSeq: '1', myEpoch: mine, rowSecret: '5c'.repeat(16), opened: true, recvEpoch: theirs, takes: 1, era: 1, ackSeq: '0', peerAckSeq: '0',
+  out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false,
+});
+/** The sealed length of a bulk cell carrying the 8000-byte body these tests send (the budget tests size their budget in such cells). */
+const BULK_SEALED = 8348;
 type Reply = { mailboxAck: boolean; holdUntil?: number; remaining?: number };
 
 /** One phone over the memory store; `policy` answers each deposited cell. Records every deposit with its time and size. */
 function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number) => Reply, opts: { budget?: number; sealed?: boolean } = {}) {
   const t = { now: 1_000_000_000, mono: 0 };
-  const deposits: { at: number; peer: string; bytes: number }[] = [];
-  const batches: number[] = []; // one entry per upload (a first contact's marker rides with its update)
+  const deposits: { at: number; peer: string; bytes: number; sealed: Uint8Array }[] = [];
+  const batches: number[] = []; // one entry per upload
   const side = opts.sealed ? sealedSide(ownerOf(ME)) : null;
   const store = side ? side.store : memoryCarrierStore();
   const c = createUpdateCarrier({
@@ -36,7 +50,7 @@ function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number)
       async depositBatch(cells) {
         batches.push(t.now);
         return cells.map((x) => {
-          deposits.push({ at: t.now, peer: x.peer, bytes: x.sealed.length });
+          deposits.push({ at: t.now, peer: x.peer, bytes: x.sealed.length, sealed: x.sealed });
           return { peer: x.peer, ...policy(x, t.now) };
         });
       },
@@ -60,21 +74,33 @@ function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number)
   };
   return { t, c, store, side, deposits, batches, run };
 }
+/** Seeds the phone's first `n` contacts as linked already, so what it sends them is deposited at once (no hello first). */
+async function linked<T extends ReturnType<typeof phone>>(p: T, n = 1): Promise<T> {
+  for (let i = 0; i < n; i++) await p.store.putRow(ROW(peerN(i)), linkedRow(), Infinity);
+  return p;
+}
+/** Whether a cell this phone uploaded for a contact is a marker (opened as that contact can, under the pair's restore key). */
+async function isMarker(peer: string, sealed: Uint8Array): Promise<boolean> {
+  const pt = await openBlob(deriveRestoreKey(PAIR, ME, peer), sealed);
+  return !!pt && decodeInner(pt)?.type === 'restore';
+}
 const send = (p: ReturnType<typeof phone>, peer: string, kind: CarrierKind, body: Uint8Array, breakKind = false) =>
   p.c.send({ peer, kind, feature: 'know', body, ...(breakKind ? { breakKind: true } : {}) });
 const gaps = (ts: number[]) => ts.slice(1).map((x, i) => x - ts[i]);
 
 // ── NEG first ──────────────────────────────────────────────────────────────────────────────────────────────────────────────
 test('B1 a refused deposit waits longer each time: 60 s, 2, 4, 8, then 15 min, 15 min (never fixed 60 s)', async () => {
-  const p = phone(() => ({ mailboxAck: false }));
+  const p = await linked(phone(() => ({ mailboxAck: false })));
   const peer = peerN(0);
   await send(p, peer, 'update', enc('x'));
   await p.run(65 * 60_000);
   assert.deepEqual(gaps(p.batches).slice(0, 6), [RETRY_MS, 2 * RETRY_MS, 4 * RETRY_MS, 8 * RETRY_MS, BACKOFF_CAP_MS, BACKOFF_CAP_MS]);
+  for (const d of p.deposits) assert.equal(await isMarker(peer, d.sealed), false, 'every deposit was the update');
+  assert.equal((await p.store.getRow(ROW(peer)))!.out[0].refusals, p.batches.length, 'each refusal is counted on its entry');
 });
 
 test('B2 MAILBOX DOWN an hour: about 8 deposits of one update, not 60', async () => {
-  const p = phone(() => ({ mailboxAck: false }));
+  const p = await linked(phone(() => ({ mailboxAck: false })));
   await send(p, peerN(0), 'update', enc('x'));
   await p.run(BUDGET_WINDOW_MS);
   assert.equal(p.batches.length, 8, 'at 0, 1, 3, 7, 15, 30, 45 and 60 min');
@@ -82,7 +108,7 @@ test('B2 MAILBOX DOWN an hour: about 8 deposits of one update, not 60', async ()
 
 test('B3 any ack for the row starts the backoff over: an update refused 4 times waits 60 s again once the mailbox takes another', async () => {
   let accept = false;
-  const p = phone((cell) => ({ mailboxAck: accept && cell.sealed.length > 0 }));
+  const p = await linked(phone((cell) => ({ mailboxAck: accept && cell.sealed.length > 0 })));
   const peer = peerN(0);
   await send(p, peer, 'update', enc('first'));
   await p.run(16 * 60_000); // refused at 0, 1, 3, 7, 15 min
@@ -106,11 +132,11 @@ test('B4 a phone ack also starts it over (receive path clears every refusal on t
 });
 
 test('B5 C1 a relay come-back time is honoured up to the budget window: 20 min waits 20 min; 30 days is retried within 1 h', async () => {
-  const p = phone((_, now) => ({ mailboxAck: false, holdUntil: now + 20 * 60_000 }));
+  const p = await linked(phone((_, now) => ({ mailboxAck: false, holdUntil: now + 20 * 60_000 })));
   await send(p, peerN(0), 'update', enc('x'));
   await p.run(21 * 60_000);
   assert.deepEqual(gaps(p.batches), [20 * 60_000]);
-  const q = phone((_, now) => ({ mailboxAck: false, holdUntil: now + 30 * 86_400_000 }));
+  const q = await linked(phone((_, now) => ({ mailboxAck: false, holdUntil: now + 30 * 86_400_000 })));
   await send(q, peerN(0), 'update', enc('block'), true);
   await q.run(BUDGET_WINDOW_MS + 60_000);
   assert.deepEqual(gaps(q.batches), [BUDGET_WINDOW_MS], 'a hostile relay cannot park a Block past its own window');
@@ -118,13 +144,14 @@ test('B5 C1 a relay come-back time is honoured up to the budget window: 20 min w
 
 test('B6 C2 HEADROOM: a bulk sync stops short of the budget, and a Block still goes out the same hour', async () => {
   const bulk = new Uint8Array(8000).fill(1);
-  const cell = storedBytes(8267);
+  const cell = storedBytes(BULK_SEALED);
   const budget = 10 * cell; // floor = one cell's worth
-  const p = phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER }), { budget });
-  // link all 12 first, so no first-contact marker (acked, which would reset the row) rides with a held bulk cell
+  // all 12 linked already, so no hello rides with a held bulk cell (and nothing waits behind one)
+  const p = await linked(phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER }), { budget }), 12);
   await p.c.sendBatch(Array.from({ length: 12 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
   await p.c.sendBatch(Array.from({ length: 12 }, (_, i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk })));
   const bulkGone = p.deposits.filter((d) => d.bytes > 1024).length;
+  assert.ok(p.deposits.filter((d) => d.bytes > 1024).every((d) => d.bytes === BULK_SEALED), 'a bulk cell is the size the budget was counted in');
   assert.ok(bulkGone <= 9 && bulkGone >= 1, `bulk stopped short of the last 10% (${bulkGone} of 12 went)`);
   const before = p.deposits.length;
   await send(p, peerN(0), 'update', enc('block'), true);
@@ -139,25 +166,26 @@ test('B6 C2 HEADROOM: a bulk sync stops short of the budget, and a Block still g
 
 test('B7 C3 the relay\'s remaining figure wins: a report of 5% left holds the next bulk batch although the local count is low', async () => {
   const bulk = new Uint8Array(8000).fill(1);
-  const budget = 100 * storedBytes(8267);
+  const budget = 100 * storedBytes(BULK_SEALED);
   let report: number | undefined = Math.floor(budget * 0.05);
-  const p = phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER, ...(report !== undefined ? { remaining: report } : {}) }), { budget });
+  const p = await linked(phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER, ...(report !== undefined ? { remaining: report } : {}) }), { budget }), 3);
   await send(p, peerN(0), 'update', enc('hi')); // a small deposit carries the relay's report
   report = undefined;
   const before = p.deposits.length;
   await p.c.sendBatch([0, 1, 2].map((i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk })));
   assert.equal(p.deposits.slice(before).filter((d) => d.bytes > 1024).length, 0, 'held on the relay\'s figure (local count alone would send all 3)');
   // with no relay report, the local count decides
-  const q = phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER }), { budget });
+  const q = await linked(phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER }), { budget }), 3);
   await q.c.sendBatch([0, 1, 2].map((i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk })));
   assert.equal(q.deposits.filter((d) => d.bytes > 1024).length, 3);
 });
 
 test('B8 C4 the clock moved back an hour with a full hour logged: update-class still deposits; bulk waits at most one REAL hour', async () => {
   const bulk = new Uint8Array(8000).fill(1);
-  const budget = 4 * storedBytes(8267);
-  const p = phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER }), { budget });
+  const budget = 4 * storedBytes(BULK_SEALED);
+  const p = await linked(phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER }), { budget }), 7);
   await p.c.sendBatch([0, 1, 2].map((i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk }))); // fills to the floor
+  assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 3);
   p.t.now -= BUDGET_WINDOW_MS;
   p.t.mono += 1_000;
   await p.c.tick(p.t.now); // a full pass on the moved-back clock pulls the record to now
@@ -165,7 +193,7 @@ test('B8 C4 the clock moved back an hour with a full hour logged: update-class s
   assert.ok(sent.every((e) => e.at <= p.t.now), 'every send time pulled back to now');
   const before = p.deposits.length;
   await send(p, peerN(5), 'update', enc('block'), true);
-  assert.equal(p.deposits.length, before + 2, 'a Block (and its first-contact marker) still goes');
+  assert.equal(p.deposits.length, before + 1, 'a Block still goes');
   await p.c.sendBatch([{ peer: peerN(6), kind: 'bulk', feature: 'know', body: bulk }]);
   assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 3, 'bulk waits');
   await p.run(BUDGET_WINDOW_MS + 5 * 60_000);
@@ -173,12 +201,12 @@ test('B8 C4 the clock moved back an hour with a full hour logged: update-class s
 });
 
 test('B9 the sealed store keeps refusals and the send record, under carrier_sent, and refuses a malformed one', async () => {
-  const p = phone(() => ({ mailboxAck: false }), { sealed: true });
+  const p = await linked(phone(() => ({ mailboxAck: false }), { sealed: true }));
   await send(p, peerN(0), 'update', enc('x'));
   await p.run(70_000);
   const rows = await p.store.rows();
   const st = await p.store.getRow(rows[0]);
-  assert.equal(st!.out.find((e) => !e.marker)!.refusals, 2, 'two refusals stored in the sealed row');
+  assert.deepEqual(st!.out.map((e) => e.refusals), [2], 'two refusals stored in the sealed row');
   assert.ok((await p.store.getSent!()).length >= 2, 'the send record round-trips sealed');
   const P = await p.side!.layout();
   assert.ok([...p.side!.kv.map.keys()].some((k) => k === P.sent), 'stored under the carrier_sent family');
@@ -188,7 +216,7 @@ test('B9 the sealed store keeps refusals and the send record, under carrier_sent
 test('B10 a relay reporting 0 remaining holds bulk, never an update-class cell: the Block still deposits', async () => {
   const bulk = new Uint8Array(8000).fill(1);
   let report: number | undefined = 0;
-  const p = phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER, ...(report !== undefined ? { remaining: report } : {}) }));
+  const p = await linked(phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER, ...(report !== undefined ? { remaining: report } : {}) })), 2);
   await send(p, peerN(0), 'update', enc('hi')); // carries "0 remaining"
   report = undefined;
   const before = p.deposits.length;
@@ -200,59 +228,52 @@ test('B10 a relay reporting 0 remaining holds bulk, never an update-class cell: 
 
 test('B11 the relay figure already counts the batch it answered: exactly one bulk cell of room above the floor sends exactly one', async () => {
   const bulk = new Uint8Array(8000).fill(1);
-  const budget = 100 * storedBytes(8267);
-  const room = budget * 0.1 + storedBytes(8267); // the floor plus one bulk cell
+  const budget = 100 * storedBytes(BULK_SEALED);
+  const room = budget * 0.1 + storedBytes(BULK_SEALED); // the floor plus one bulk cell
   let report: number | undefined = room;
-  const p = phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER, ...(report !== undefined ? { remaining: report } : {}) }), { budget });
+  const p = await linked(phone(() => ({ mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER, ...(report !== undefined ? { remaining: report } : {}) }), { budget }));
   await send(p, peerN(0), 'update', enc('hi'));
   report = undefined;
-  // both to the contact already linked, so no first-contact marker takes room
+  // both to the same linked contact
   await p.c.sendBatch([0, 0].map((i) => ({ peer: peerN(i), kind: 'bulk' as const, feature: 'know', body: bulk })));
   assert.equal(p.deposits.filter((d) => d.bytes > 1024).length, 1, 'one fits, the second waits (counting the answered batch again would send none)');
 });
 
 test('B12 a PHONE ack starts the backoff over: an update refused 4 times waits 60 s again once the contact\'s phone acks the row', async () => {
   const B = peerN(0);
-  const boxA: Uint8Array[] = [];
   let acceptA = true;
-  const a = phone(() => ({ mailboxAck: acceptA }));
+  const a = await linked(phone(() => ({ mailboxAck: acceptA })));
   const t = a.t;
-  // the contact's phone, depositing straight into A's mailbox
+  // the contact's phone, linked the other way round, depositing straight into A's mailbox
+  const boxA: Uint8Array[] = [];
+  const storeB = memoryCarrierStore();
+  await storeB.putRow(ROW(ME), linkedRow(PEER_EPOCH, MY_EPOCH));
   const b = createUpdateCarrier({
     me: B,
     keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
     transport: { async depositBatch(cells) { for (const c of cells) boxA.push(c.sealed); return cells.map((x) => ({ peer: x.peer, mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER })); } },
-    store: memoryCarrierStore(),
+    store: storeB,
     device: memoryDeviceStore(),
     gOf: async () => 0,
     now: () => t.now,
     mono: () => t.mono,
   });
-  // A's first batch (marker + u1) is accepted; capture it for B
-  const capture: Uint8Array[] = [];
-  const a2 = createUpdateCarrier({
-    me: ME,
-    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
-    transport: { async depositBatch(cells) { a.batches.push(t.now); if (acceptA) capture.push(...cells.map((c) => c.sealed)); return cells.map((x) => ({ peer: x.peer, mailboxAck: acceptA })); } },
-    store: a.store,
-    device: memoryDeviceStore(),
-    gOf: async () => 0,
-    now: () => t.now,
-    mono: () => t.mono,
-  });
-  await a2.send({ peer: B, kind: 'update', feature: 'know', body: enc('u1') });
-  const firstCells = capture.splice(0);
+  await send(a, B, 'update', enc('u1')); // the mailbox takes it
+  const first = a.deposits.map((d) => d.sealed);
   acceptA = false;
-  await a2.send({ peer: B, kind: 'update', feature: 'know', body: enc('u2') }); // refused
-  for (let i = 0; i < 16 * 12; i++) { t.now += 5_000; t.mono += 5_000; await a2.tick(t.now); } // refused at 1, 3, 7, 15 min
+  await send(a, B, 'update', enc('u2')); // refused
+  await a.run(16 * 60_000); // refused again at 1, 3, 7, 15 min
+  assert.equal(a.batches.length, 6, 'u1 once, u2 five times');
   // B receives u1 and acks it; the ack lands in A's mailbox and A receives it
-  for (const cell of firstCells) await b.receive(ME, cell, t.now);
-  await b.tick(t.now + 20_000);
-  t.now += 20_000; t.mono += 20_000;
-  for (const cell of boxA.splice(0)) await a2.receive(B, cell, t.now);
+  for (const cell of first) assert.equal(await b.receive(ME, cell, t.now), 'delivered');
+  t.now += 20_000;
+  t.mono += 20_000;
+  await b.tick(t.now);
+  for (const cell of boxA.splice(0)) assert.equal(await a.c.receive(B, cell, t.now), 'ack');
   const before = a.batches.length;
-  for (let i = 0; i < 14; i++) { t.now += 5_000; t.mono += 5_000; await a2.tick(t.now); }
+  await a.run(70_000);
   assert.equal(a.batches.length - before, 2, 'u2 due at once, then 60 s later again (the phone ack reset its backoff; else it would wait 15 min)');
+  assert.deepEqual(gaps(a.batches.slice(before)), [RETRY_MS]);
 });
 
 test('B13 every key family the store writes is in CARRIER_STORE_KEY_FAMILIES (a missing family is skipped silently by store-wide reads)', () => {
@@ -265,7 +286,7 @@ test('B13 every key family the store writes is in CARRIER_STORE_KEY_FAMILIES (a 
 
 test('B14 F-D an UNREADABLE send record never reads as "nothing sent": bulk waits, a Block still goes, and bulk goes once it reads again', async () => {
   const bulk = new Uint8Array(8000).fill(1);
-  const p = phone(() => ({ mailboxAck: true }));
+  const p = await linked(phone(() => ({ mailboxAck: true })), 3);
   await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
   const getSent = p.store.getSent!.bind(p.store);
   p.store.getSent = async () => { throw new Error('unreadable'); };
@@ -284,7 +305,7 @@ test('B14 F-D an UNREADABLE send record never reads as "nothing sent": bulk wait
 
 test('B15 F-D a FAILED send-record write holds that batch\'s bulk and the next, a Block still goes, and bulk goes once a write lands', async () => {
   const bulk = new Uint8Array(8000).fill(1);
-  const p = phone(() => ({ mailboxAck: true }));
+  const p = await linked(phone(() => ({ mailboxAck: true })), 3);
   await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
   const putSent = p.store.putSent!.bind(p.store);
   p.store.putSent = async () => { throw new Error('write failed'); };
@@ -304,7 +325,7 @@ test('B15 F-D a FAILED send-record write holds that batch\'s bulk and the next, 
 });
 
 test('B16 updates sent while the record was in doubt are counted when it heals (the record is never left low)', async () => {
-  const p = phone(() => ({ mailboxAck: true }));
+  const p = await linked(phone(() => ({ mailboxAck: true })), 3);
   await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
   const getSent = p.store.getSent!.bind(p.store);
   const total = async () => (await getSent()).reduce((n, e) => n + e.bytes, 0);
@@ -320,3 +341,23 @@ test('B16 updates sent while the record was in doubt are counted when it heals (
   const after = p.deposits.slice(before).reduce((n, d) => n + storedBytes(d.bytes), 0);
   assert.equal(await total(), base + after, 'the heal wrote what went while it was in doubt, then the new upload');
 });
+
+for (const sealed of [false, true]) {
+  test(`B17 a refused HELLO backs off like any other cell (${sealed ? 'sealed' : 'in-memory'} store): 60 s, 2, 4, 8, then 15 min; the update behind it never leaves; a come-back time is honoured only up to the budget window`, async () => {
+    const peer = peerN(0);
+    const p = phone(() => ({ mailboxAck: false }), { sealed });
+    await send(p, peer, 'update', enc('x')); // a first contact: the hello leaves, the update waits behind it
+    await p.run(65 * 60_000);
+    assert.deepEqual(gaps(p.batches).slice(0, 6), [RETRY_MS, 2 * RETRY_MS, 4 * RETRY_MS, 8 * RETRY_MS, BACKOFF_CAP_MS, BACKOFF_CAP_MS]);
+    assert.equal(p.deposits.length, p.batches.length, 'one cell per upload');
+    for (const d of p.deposits) assert.equal(await isMarker(peer, d.sealed), true, 'every one of them the hello');
+    const st = (await p.store.getRow(ROW(peer)))!;
+    assert.equal(st.out.find((e) => e.marker)!.refusals, p.batches.length, 'each refusal is counted on the marker entry');
+    assert.deepEqual(st.out.filter((e) => !e.marker).map((e) => e.refusals), [undefined], 'the update behind it was never deposited');
+    const q = phone((_, now) => ({ mailboxAck: false, holdUntil: now + 30 * 86_400_000 }), { sealed });
+    await send(q, peer, 'update', enc('x'));
+    await q.run(BUDGET_WINDOW_MS + 60_000);
+    assert.deepEqual(gaps(q.batches), [BUDGET_WINDOW_MS], 'a relay cannot park a hello past its own window');
+    assert.equal(q.deposits.length, 2);
+  });
+}
