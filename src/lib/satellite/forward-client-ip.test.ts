@@ -76,6 +76,7 @@ test('F4 FENCE: every satellite fetch passes forwardedClientIp (inline, or via a
 
 test('F5 end to end: the PSI proxy sends the client IP to the satellite', async () => {
   const { GET } = await import('../../../app/api/satellite/trust/psi/[...path]/route');
+  process.env.SVRNTY_TRUST_ROUTES = '1'; // off by default: src/lib/satellite/trust-routes.test.ts
   const seen: Record<string, string>[] = [];
   const orig = globalThis.fetch;
   globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
