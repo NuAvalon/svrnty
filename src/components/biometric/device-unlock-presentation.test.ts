@@ -8,6 +8,7 @@ import { isBiometricSeamLive } from './biometric-seam';
 import {
   DEVICE_UNLOCK_COMING_SOON,
   DEVICE_UNLOCK_SCREEN_LOCK_WARNING,
+  deviceUnlockExplanation,
   lockScreenDeviceUnlockLook,
   settingsDeviceUnlockLook,
 } from './device-unlock-presentation';
@@ -16,6 +17,22 @@ describe('device-unlock coming-soon copy', () => {
   it('does not claim the feature is live or on', () => {
     assert.equal(DEVICE_UNLOCK_COMING_SOON, 'Device unlock — coming soon');
     assert.doesNotMatch(DEVICE_UNLOCK_COMING_SOON, /\bon\b|unlock with device|enable/i);
+  });
+});
+
+describe('the settings panel explanation', () => {
+  const KEYS = 'Keys stay on this device. Device unlock never sends your passphrase or keys to a server.';
+
+  it('says it is not available yet only while it is off', () => {
+    assert.equal(deviceUnlockExplanation(false), `${KEYS} Device unlock isn't available yet. Your passphrase is your unlock.`);
+    assert.equal(deviceUnlockExplanation(true), KEYS);
+  });
+
+  it('is what the panel draws, and the old text is gone from it', () => {
+    const src = readFileSync(new URL('./BiometricSettingsPanel.tsx', import.meta.url), 'utf8');
+    assert.equal(src.split('{deviceUnlockExplanation(seamLive)}').length, 2);
+    assert.doesNotMatch(src, /When the crypto seam|That seam is not live yet|through WebAuthn/);
+    assert.doesNotMatch(src, /isn't available yet/, 'the line comes from the function only, so it cannot be drawn in the on state');
   });
 });
 

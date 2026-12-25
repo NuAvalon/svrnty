@@ -8,7 +8,7 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { DeviceUnlockComingSoon } from './DeviceUnlockComingSoon';
-import { DEVICE_UNLOCK_SCREEN_LOCK_WARNING, settingsDeviceUnlockLook } from './device-unlock-presentation';
+import { DEVICE_UNLOCK_SCREEN_LOCK_WARNING, deviceUnlockExplanation, settingsDeviceUnlockLook } from './device-unlock-presentation';
 import {
   biometricStatusLine,
   disableBiometric,
@@ -186,9 +186,7 @@ export function BiometricSettingsPanel({
           color: E.dim,
         }}
       >
-        Keys stay on this device. Device unlock never sends your passphrase or keys to a server.
-        When the crypto seam is live, Android fingerprint and iOS Face ID / passcode will unlock
-        through WebAuthn on this device. That seam is not live yet — passphrase remains your unlock.
+        {deviceUnlockExplanation(seamLive)}
       </p>
 
       {look === 'disable' ? (

@@ -13,6 +13,14 @@ export const DEVICE_UNLOCK_COMING_SOON = 'Device unlock — coming soon';
 export const DEVICE_UNLOCK_SCREEN_LOCK_WARNING =
   'After this, anyone who can unlock this device (including with its screen-lock PIN) can open svrnty on it.';
 
+const DEVICE_UNLOCK_KEYS_STAY = 'Keys stay on this device. Device unlock never sends your passphrase or keys to a server.';
+const DEVICE_UNLOCK_NOT_YET = "Device unlock isn't available yet. Your passphrase is your unlock.";
+
+/** The settings panel's explanation. "Not available yet" is said only while that is true. */
+export function deviceUnlockExplanation(seamLive: boolean): string {
+  return seamLive ? DEVICE_UNLOCK_KEYS_STAY : `${DEVICE_UNLOCK_KEYS_STAY} ${DEVICE_UNLOCK_NOT_YET}`;
+}
+
 export type LockScreenDeviceUnlockLook = 'hidden' | 'coming-soon' | 'action';
 
 export type SettingsDeviceUnlockLook = 'none' | 'coming-soon' | 'enable' | 'disable';
