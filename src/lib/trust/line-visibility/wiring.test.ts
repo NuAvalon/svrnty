@@ -58,6 +58,13 @@ class FakeUpdateCarrier implements UpdateCarrier {
   onRowReset(): void {}
   onResetHeld(): void {}
   async repair(): Promise<'none' | 'reset' | 'held'> { return 'none'; }
+  onPhoneAcked(): void {}
+  slotFaults(): number { return 0; }
+  deliveryFaults(): { thrown: number; unknownTag: number; hooks: number } { return { thrown: 0, unknownTag: 0, hooks: 0 }; }
+  partingFaults(): number { return 0; }
+  eraFloorFaults(): number { return 0; }
+  sendEach(outs: Parameters<UpdateCarrier['sendEach']>[0]): ReturnType<UpdateCarrier['sendEach']> { return this.sendBatch(outs); }
+  batchRecorded(): ReturnType<UpdateCarrier['batchRecorded']> { return Promise.resolve(false); }
 }
 
 class MemoryStateStore {
