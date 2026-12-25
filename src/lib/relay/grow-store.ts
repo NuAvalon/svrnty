@@ -9,7 +9,8 @@
 //    Gone at the next restart, as before this module existed.
 // Memory is the default: an older app or a forgotten mark never puts anything on disk.
 //
-// What either one holds: code, ciphertext, expiry. No address, no creation time, no reader.
+// What either one holds: code, ciphertext, expiry, and for a link that can be revoked the hash of its revoke token. No address, no creation time, no
+// reader. The token is random for each link, so its hash ties the link to nobody and to no other link.
 //
 // Rules, each pinned in grow-store.test.ts:
 //  - The expiry is set here and checked on every READ. The sweep is housekeeping, not the guard: every call removes a few expired links,
@@ -23,8 +24,9 @@
 //  - No quiet fallback: if the file can't be opened, creating a link that asks to be kept fails. The others don't need the file.
 //  - A code is in use once, in either place.
 
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { chmodSync, closeSync, mkdirSync, openSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { growConfig } from './mailbox-config';
 import { dbPath } from './mailbox-store';
@@ -78,8 +80,12 @@ function db(place: Place): DatabaseSync {
     d.exec(`CREATE TABLE IF NOT EXISTS grow_drops (
       code       TEXT    PRIMARY KEY,
       encrypted  TEXT    NOT NULL,
-      expires_at INTEGER NOT NULL
+      expires_at INTEGER NOT NULL,
+      revoke_hash TEXT
     );`);
+    // A file from before links could be revoked: its links keep a NULL there, and nothing revokes them.
+    const columns = d.prepare('PRAGMA table_info(grow_drops)').all() as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === 'revoke_hash')) d.exec('ALTER TABLE grow_drops ADD COLUMN revoke_hash TEXT;');
     d.exec('CREATE INDEX IF NOT EXISTS idx_grow_exp ON grow_drops(expires_at);');
     // What was deleted just before the last stop may still be in the log.
     emptyLog(d);
@@ -157,8 +163,9 @@ function otherPlace(keep: boolean): DatabaseSync | undefined {
 }
 
 /** Hold one encrypted card and return its code: in the file with `keep`, else in memory. `full` = over the number or the bytes this place may hold; nothing is removed to make room.
+ *  `revokeHash` = revokeHashOf(token), for a link its maker can take back.
  *  `share` = the place would be more than half full, and `shareAllows`, which is asked only then, said no. */
-export function createGrowDrop(encrypted: string, keep: boolean, now: number, code: () => string = newCode, shareAllows: () => boolean = () => true): GrowCreate {
+export function createGrowDrop(encrypted: string, keep: boolean, now: number, code: () => string = newCode, shareAllows: () => boolean = () => true, revokeHash: string | null = null): GrowCreate {
   const cfg = growConfig();
   const d = db(keep ? 'file' : 'memory');
   const other = otherPlace(keep)?.prepare(FIND);
@@ -169,11 +176,11 @@ export function createGrowDrop(encrypted: string, keep: boolean, now: number, co
   if (links > cfg.maxLinks || bytes > maxBytes) return { ok: false, reason: 'full' };
   if ((links * 2 > cfg.maxLinks || bytes * 2 > maxBytes) && !shareAllows()) return { ok: false, reason: 'share' };
   const expiresAt = now + GROW_TTL_MS;
-  const insert = d.prepare('INSERT INTO grow_drops (code, encrypted, expires_at) VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING');
+  const insert = d.prepare('INSERT INTO grow_drops (code, encrypted, expires_at, revoke_hash) VALUES (?, ?, ?, ?) ON CONFLICT(code) DO NOTHING');
   for (let i = 0; i < CODE_TRIES; i++) {
     const c = code();
     if (other?.get(c)) continue;
-    if (Number(insert.run(c, encrypted, expiresAt).changes) === 1) return { ok: true, code: c, expiresAt };
+    if (Number(insert.run(c, encrypted, expiresAt, revokeHash).changes) === 1) return { ok: true, code: c, expiresAt };
   }
   throw new Error('grow store: no free code');
 }
@@ -188,6 +195,19 @@ function readFrom(d: DatabaseSync, code: string, now: number): string | null {
   const row = d.prepare(FIND).get(code) as { encrypted: string; expires_at: number } | undefined;
   sweepExpired(d, now);
   return row && row.expires_at > now ? row.encrypted : null;
+}
+
+/** What the relay keeps of a revoke token: SHA-256 of its text, in hex. The device sends this at creation and the token itself only to revoke. */
+export const revokeHashOf = (token: string): string => createHash('sha256').update(token).digest('hex');
+
+/** Delete the link with this code if `token` is the one whose hash came with it. Says nothing about whether there was such a link, and the route must not either. */
+export function revokeGrowDrop(code: string, token: string): void {
+  const hash = revokeHashOf(token);
+  // A request without a proof must not be what puts the file on the disk: no file = no link in it.
+  const file = shared().file || existsSync(growDbPath()) ? db('file') : undefined;
+  for (const d of [shared().memory?.db, file]) {
+    if (d && Number(d.prepare('DELETE FROM grow_drops WHERE code = ? AND revoke_hash = ?').run(code, hash).changes) > 0) emptyLog(d);
+  }
 }
 
 /** Tests only: close both, so the next call opens the file again, and memory is empty, as after a restart. */
