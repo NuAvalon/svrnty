@@ -4,6 +4,7 @@ import { pickPsiBody } from '@/lib/sync/psi-proxy-body';
 import { NextRequest, NextResponse } from 'next/server';
 import { satelliteBaseUrl } from '@/lib/satellite/satellite-base-url';
 import { forwardedClientIp } from '@/lib/satellite/forward-client-ip';
+import { trustRoutesOff, trustRoutesOn } from '@/lib/satellite/trust-routes';
 
 const PATH_RE = /^[A-Za-z0-9_./-]+$/;
 
@@ -11,6 +12,8 @@ async function proxy(request: NextRequest, path: string, method: 'GET' | 'POST')
   if (!PATH_RE.test(path) || path.includes('..')) {
     return NextResponse.json({ error: 'Invalid path' }, { status: 400 });
   }
+  // The satellite's public key names nobody, and the self-host check asks for it.
+  if (!(method === 'GET' && path === 'satellite-key') && !trustRoutesOn()) return trustRoutesOff();
   const search = request.nextUrl.search;
   const url = `${satelliteBaseUrl()}/trust/psi/${path}${search}`;
   const headers: Record<string, string> = { ...forwardedClientIp(request) };

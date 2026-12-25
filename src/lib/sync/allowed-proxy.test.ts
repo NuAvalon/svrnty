@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { NextRequest } from 'next/server';
 import { POST, DELETE, GET } from '../../../app/api/satellite/allowed/[...path]/route';
 
+process.env.SVRNTY_TRUST_ROUTES = '1'; // this file is about what the proxy passes on; the setting itself: src/lib/satellite/trust-routes.test.ts
 const SAT = 'http://registration:8101';
 const OWNER = 'o'.repeat(64);
 const SENDER = 's'.repeat(64);
