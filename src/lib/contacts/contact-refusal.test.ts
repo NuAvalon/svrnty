@@ -105,6 +105,7 @@ const REGISTRY: Record<string, string> = {
   ArtifactRefused: 'no screen catch: no user outside its own file',
   ProverRefused: 'no screen catch: no user outside its own file',
   SatelliteEnvRefused: 'no screen catch: no user outside its own file',
+  PrivateDirRefusedError: 'no screen: the Node adapter (identity/core) only, its message names the folder',
   LegacyDeviceRefused: "unlock screens: classifyUnlockFailure (reason does-not-open = the screen's own wrong-passphrase line); the set step: LEGACY_DEVICE_COPY.setRefused",
 };
 function walk(dir: string, out: string[] = []): string[] {
