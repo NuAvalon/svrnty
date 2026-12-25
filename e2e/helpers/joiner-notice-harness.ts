@@ -39,7 +39,7 @@ window.__jn = {
     Date.now = () => real() + days * 24 * 60 * 60 * 1000;
     try { await recordIssuedGrowCode(owner, code, 1, 'remote'); } finally { Date.now = real; }
   },
-  row: async (owner, code) => ((await loadIssuedCodeMap())[owner]?.[code] as unknown as Record<string, unknown> | undefined) ?? null,
+  row: async (owner, code) => ((await loadIssuedCodeMap(owner))[owner]?.[code] as unknown as Record<string, unknown> | undefined) ?? null,
   expectedOne: async (owner) => { const n = (await listPendingJoinerNotices(owner))[0]; return joinerNoticeForOneLink(formatNoticeDay(n.expiresAt), expiryTense(n.expiresAt, Date.now())); },
   expectedAgain: async (owner) => { const n = (await listPendingJoinerNotices(owner))[0]; return joinerNoticeForOneLinkAgain(formatNoticeDay(n.expiresAt), expiryTense(n.expiresAt, Date.now())); },
   expectedExpiredOnly: (n) => expiredOnlyNotice(n),

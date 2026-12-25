@@ -64,7 +64,7 @@ test('S2 the list has no duplicate name, id or key, and its ids are the reserved
   assert.equal(new Set(listed.map((l) => l.name)).size, listed.length, 'names are unique');
   assert.equal(new Set(listed.map((l) => l.recordId)).size, listed.length, 'record ids are unique');
   assert.equal(new Set(listed.map((l) => l.settingKey)).size, listed.length, 'setting keys are unique');
-  assert.deepEqual(listed.map((l) => l.name), ['install', 'suppression', 'held-affirms', 'delivery-default', 'lens-book', 'beacon-seeds', 'beacon-key', 'beacon-confirmed', 'removed-contacts', 'suppression-pending', 'restored-from-old-backup', 'gate-passes', 'gate-outbound-passes', 'pair-keys', 'second-sets', 'consumed-answers', 'trust-grants', 'method-history', 'owner-card', 'local-methods', 'pending-visibility', 'visibility-default']);
+  assert.deepEqual(listed.map((l) => l.name), ['install', 'suppression', 'held-affirms', 'delivery-default', 'lens-book', 'beacon-seeds', 'beacon-key', 'beacon-confirmed', 'removed-contacts', 'suppression-pending', 'restored-from-old-backup', 'gate-passes', 'gate-outbound-passes', 'pair-keys', 'second-sets', 'consumed-answers', 'trust-grants', 'method-history', 'owner-card', 'local-methods', 'pending-visibility', 'visibility-default', 'atrest-codes', 'atrest-gate']);
   for (const l of listed) assert.match(store, new RegExp(`const ${l.recordId} = '[a-z0-9]+:[a-z-]+';`), `${l.recordId} is a reserved id constant`);
 });
 
@@ -132,7 +132,8 @@ test('S5 the held set has EVERY row of both beacon collections, mapped with the 
   assert.match(heldSetBody, /const form: HeldForm = aad === null \? 'malformed' : sealedPayloadForm\(payload\);/, 'an unmappable row is malformed, and so is one whose payload is not in the current shape');
   assert.match(heldSetBody, /kind: 'beacon', keySource: 'settings-salt', form, open:/, 'a beacon row has no legacy form: it is encrypted or malformed, never skipped');
   assert.match(heldSetBody, /decryptContactRecord\(k, aad!, fingerprint,/, 'each row is opened with its own AAD');
-  assert.match(openLoopBody, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy'\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'a malformed record refuses the restore');
+  assert.match(heldSetBody, /sealed\.recordId === ATREST_CODES_RECORD_ID \|\| sealed\.recordId === ATREST_GATE_RECORD_ID/, 'only the two invite rows may be row-local');
+  assert.match(openLoopBody, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy' \|\| rec\.rowLocal === true\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'a malformed non-row-local record refuses the restore');
   assert.match(openLoopBody, /for \(const rec of held\) \{[\s\S]*?if \(!\(await opens\(rec\)\)\) \{/, 'EVERY member is opened (not one per collection)');
 });
 
@@ -149,7 +150,7 @@ test('S6 the beacon row AAD has ONE definition, in beacon-ports.ts: client-store
 const fnBody = (head: string) => fnOf(head);
 
 test('S7 deviceHoldsOwner is "the held set has a member that is not legacy", the held set counts every owner-sealed settings record and every beacon row, and NOT the contact manifest (stated in its definition)', () => {
-  assert.match(fnBody('export async function deviceHoldsOwner'), /return \(await readHeldSet\(fingerprint\)\)\.some\(\(r\) => r\.form !== 'legacy'\);/, 'holding = the held set has a member that is not legacy');
+  assert.match(fnBody('export async function deviceHoldsOwner'), /return \(await readHeldSet\(fingerprint\)\)\.some\(\(r\) => r\.form !== 'legacy' && r\.rowLocal !== true\);/, 'holding = the held set has a member that is not legacy');
   assert.match(heldSetBody, /for \(const sealed of OWNER_SEALED_SETTINGS\) \{\s*const row = await txGet<[^\n]*>\('settings', sealed\.settingKey\(fingerprint\)\);\s*if \(!row\) continue;/, 'every listed record');
   assert.match(heldSetBody, /for \(const prefix of beaconRowPrefixes\(fingerprint\)\)/, 'every beacon pair and latch row');
   assert.doesNotMatch(heldSetBody + fnBody('export async function deviceHoldsOwner'), /contactManifestSettingKey|contact_manifest/, 'the manifest holds nothing that can be opened: counting it would refuse every restore on such a device');

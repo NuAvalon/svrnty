@@ -12,7 +12,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { buildJoinerResponse, verifyJoinerResponse, isPendingJoiner, type PendingJoiner } from './joiner-response';
+import { buildJoinerResponse, verifyJoinerResponse, isPendingJoiner, JoinerOracleUnavailableError, type PendingJoiner } from './joiner-response';
 import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint } from '../identity/fingerprint';
@@ -172,6 +172,18 @@ test('S5 the shipped oracle reads, never writes: after every case above the code
   await seam.verify(await replyWithWrongKey());
   await seam.verify(await replyClaimingBob(carol));
   assert.equal(JSON.stringify(codes), before, 'a duplicate, a forgery and a failed check write nothing to the issued codes');
+});
+
+
+test('R8 a row-local oracle outage is retryable ONLY after authenticity: a genuine reply rethrows the typed outage; a wrong key or bad signature is still dropped', async () => {
+  const outage = () => { throw new JoinerOracleUnavailableError(); };
+  await assert.rejects(
+    verify(await replyClaimingBob(), outage),
+    (err: unknown) => err instanceof JoinerOracleUnavailableError,
+    'the genuine signed reply is held for retry when the code row cannot be read',
+  );
+  assert.equal(await verify(await replyWithWrongKey(), outage), null, 'a wrong key is not held on the outage');
+  assert.equal(await verify(await replyClaimingBob(carol), outage), null, 'a bad signature is not held on the outage');
 });
 
 test('R7 an oracle that says SPENT (the code exists but is used up or past its window) classes a GENUINE reply as spent, naming only the code; a forged one (wrong key) and a bad signature are null: only a signed reply raises the count on a link', async () => {

@@ -1,22 +1,27 @@
 // src/lib/trust/know-token.ts
-// The owner's Know token: the GENERATION RECORD (one secret token, a local serial and the kind each contact was given, or the mark that a new
-// generation is owed) and the 33-byte CELL that tells one contact either the token or "none". DARK: nothing ships that calls it.
+// The owner's Know token: the GENERATION RECORD (one secret token, a random generation id and the kind each contact was given, or the mark that
+// a new generation is owed) and the 33-byte CELL that tells one contact either the token or "none". DARK: nothing ships that calls it.
 //
 // Storage (KnowKV), sealing (KnowSealer) and the random source are INJECTED, as in know-run-store.ts, so the rules are tested without a browser store.
 //  - ONE sealed record per owner, DEVICE ONLY: key `know_token:<owner>`, AAD `know-token:<owner>`. It belongs in no export, vault or backup; a record
-//    that is gone is a new generation (serial 1 again), issued to every contact.
-//  - TOKEN: 32 bytes from the injected random source, never 32 zero bytes (such a draw is drawn again). One token = one GENERATION. The serial counts
-//    generations on this phone and is never sent.
+//    that is gone is a new generation (a new random id), issued to every contact.
+//  - TOKEN: 32 bytes from the injected random source, never 32 zero bytes (such a draw is drawn again). One token = one GENERATION. Each generation
+//    has a random 16-byte id, drawn with it and never equal to the one it replaces; it is never sent. A count would start at 1 again after a lost
+//    record, and a cell or mark named under an old generation could then pass for the new one; a random id cannot.
 //  - FAIL-CLOSED: a record that is stored but does not open, or is not a v1 record, makes every call THROW KnowTokenUnreadableError. It is never read
-//    as "no token" and never written over; while it does not open, no cell is built.
+//    as "no token"; while it does not open, no cell is built. ONE write may replace it: oweOp, once a fresh seal works (the store is unlocked), so a
+//    changed answer (a withdrawal) still lands and owes a new generation; while locked, oweOp throws too.
 //  - OWED: a change of any stored answer makes a new generation owed. The caller puts oweOp() into the SAME atomic write as its answer, so a stop
 //    between the two cannot leave a new answer beside the old token. An owed record holds NO token: until drawIfOwed has stored the next one, cells()
 //    builds nothing, "none" included. drawIfOwed runs at every start and before anything is sent or sent again.
 //  - KIND: token or "none" for one contact is decided ONCE per generation and RECORDED in the generation record, in the write that comes before
 //    that contact's first cell is handed out. The caller reads the kind from the contact's STORED answer, after that write committed, and names the
-//    serial it read under; cells() refuses when the stored generation is not that one, so a kind read under one generation is never put beside
+//    generation id it read under; cells() refuses when the stored generation is not that one, so a kind read under one generation is never put beside
 //    another generation's token. A later ask with the other kind is refused, in the same session or after a restart: a change of kind is a change
 //    of a stored answer, and that owes a new generation. The kinds are gone with the generation they were given in.
+//  - GUARD: what the carrier records for a generation's cells, it records in ONE write with guardOp(id): that write holds only while the stored
+//    generation is still `id`, so cells built under a generation that has since been owed or replaced are never recorded. (Ids are random, so a
+//    generation that moved on cannot come back under the same id.)
 //  - ISSUED: a drawn generation is stored with issued = false. Only markIssued sets it, after the carrier has RECORDED every contact's cell, so a stop
 //    between the draw and the hand-off is seen at the next start (drawIfOwed says issueOwed) and every contact is issued again; the cells are the
 //    same bytes. A changed answer owes a new generation whatever issued says.
@@ -29,6 +34,8 @@ import type { KnowKV, KnowSealer } from './know-session-store';
 import type { Rng } from './psi-section';
 
 export const KNOW_TOKEN_BYTES = 32;
+/** A generation id: 16 random bytes, lowercase hex in the record. */
+export const GENERATION_ID_BYTES = 16;
 export const KNOW_TOKEN_CELL_FORMAT = 0x01;
 /** One format byte, then 32 bytes: the token, or zero bytes for "none". */
 export const KNOW_TOKEN_CELL_BYTES = 1 + KNOW_TOKEN_BYTES;
@@ -38,6 +45,7 @@ export const KNOW_TOKEN_KEY_FAMILY = 'know_token:';
 const AAD_PREFIX = 'know-token:';
 const CANONICAL = /^[0-9a-f]{64}$/;
 const TOKEN_HEX = /^[0-9a-f]{64}$/;
+const ID_HEX = /^[0-9a-f]{32}$/;
 const MAX_SWAP_ATTEMPTS = 8;
 /** Draws tried before the random source is called broken (an honest source returns 32 zero bytes once in 2^256 draws). */
 const MAX_DRAWS = 8;
@@ -51,8 +59,8 @@ export type KnowCell = { kind: 'token'; token: Uint8Array } | { kind: 'none' };
  * contact that was handed a cell in this generation.
  */
 export type KnowGeneration =
-  | { state: 'drawn'; serial: number; token: Uint8Array; given: ReadonlyMap<string, KnowCellKind>; issued: boolean }
-  | { state: 'owed'; serial: number };
+  | { state: 'drawn'; id: string; token: Uint8Array; given: ReadonlyMap<string, KnowCellKind>; issued: boolean }
+  | { state: 'owed' };
 export type DrawnKnowGeneration = Extract<KnowGeneration, { state: 'drawn' }>;
 export type OwedKnowGeneration = Extract<KnowGeneration, { state: 'owed' }>;
 
@@ -112,22 +120,29 @@ export function readTokenCell(body: Uint8Array): KnowCell | null {
 }
 
 // ── the generation ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-/**
- * The record to store beside a changed answer: a new generation is owed; the old token and the kinds given under it are gone from the record.
- * Absent counts from 0.
- */
-export function oweGeneration(current: KnowGeneration | null): OwedKnowGeneration {
-  return { state: 'owed', serial: current ? current.serial : 0 };
+/** The record to store beside a changed answer: a new generation is owed; the old token, its id and the kinds given under it are gone from the record. */
+export function oweGeneration(): OwedKnowGeneration {
+  return { state: 'owed' };
 }
 
-/** The next generation: the serial after `current`, a fresh token and no kind recorded yet. A draw of 32 zero bytes is drawn again. */
+/**
+ * The next generation: a fresh random id (never the id of `current`), a fresh token and no kind recorded yet. A draw of 32 zero bytes is drawn
+ * again, and so is an id equal to the one it replaces.
+ */
 export function drawGeneration(current: KnowGeneration | null, rng: Rng): DrawnKnowGeneration {
-  const serial = (current ? current.serial : 0) + 1;
-  if (!Number.isSafeInteger(serial)) throw new Error('know token: the serial is out of range');
+  const old = current && current.state === 'drawn' ? current.id : null;
+  let id: string | null = null;
+  for (let i = 0; i < MAX_DRAWS && id === null; i++) {
+    const drawn = rng(GENERATION_ID_BYTES);
+    if (!(drawn instanceof Uint8Array) || drawn.length !== GENERATION_ID_BYTES) throw new Error('know token: the random source did not return 16 bytes');
+    const h = bytesToHex(drawn);
+    if (h !== old) id = h;
+  }
+  if (id === null) throw new Error('know token: the random source keeps returning the old generation id');
   for (let i = 0; i < MAX_DRAWS; i++) {
     const drawn = rng(KNOW_TOKEN_BYTES);
     if (!(drawn instanceof Uint8Array) || drawn.length !== KNOW_TOKEN_BYTES) throw new Error('know token: the random source did not return 32 bytes');
-    if (!isZero(drawn)) return { state: 'drawn', serial, token: Uint8Array.from(drawn), given: new Map(), issued: false };
+    if (!isZero(drawn)) return { state: 'drawn', id, token: Uint8Array.from(drawn), given: new Map(), issued: false };
   }
   throw new Error('know token: the random source keeps returning zero bytes');
 }
@@ -172,19 +187,19 @@ function parseGiven(x: unknown): Map<string, KnowCellKind> | null {
 }
 
 function parseGeneration(v: unknown): KnowGeneration | null {
-  if (!isObj(v) || v.v !== 1 || !Number.isSafeInteger(v.serial)) return null;
-  const serial = v.serial as number;
-  if (exactKeys(v, ['v', 'serial', 'token', 'given', 'issued'])) {
-    if (serial < 1 || typeof v.token !== 'string' || !TOKEN_HEX.test(v.token) || typeof v.issued !== 'boolean') return null;
+  if (!isObj(v) || v.v !== 1) return null;
+  if (exactKeys(v, ['v', 'id', 'token', 'given', 'issued'])) {
+    if (typeof v.id !== 'string' || !ID_HEX.test(v.id) || typeof v.token !== 'string' || !TOKEN_HEX.test(v.token) || typeof v.issued !== 'boolean') return null;
+    const id = v.id;
     const token = hexToBytes(v.token), given = parseGiven(v.given);
-    return isZero(token) || !given ? null : { state: 'drawn', serial, token, given, issued: v.issued };
+    return isZero(token) || !given ? null : { state: 'drawn', id, token, given, issued: v.issued };
   }
-  if (exactKeys(v, ['v', 'serial', 'owed'])) return serial >= 0 && v.owed === true ? { state: 'owed', serial } : null;
+  if (exactKeys(v, ['v', 'owed'])) return v.owed === true ? { state: 'owed' } : null;
   return null;
 }
 
 const toStored = (g: KnowGeneration): unknown =>
-  g.state === 'drawn' ? { v: 1, serial: g.serial, token: bytesToHex(g.token), given: Object.fromEntries(g.given), issued: g.issued } : { v: 1, serial: g.serial, owed: true };
+  g.state === 'drawn' ? { v: 1, id: g.id, token: bytesToHex(g.token), given: Object.fromEntries(g.given), issued: g.issued } : { v: 1, owed: true };
 
 // ── the sealed store ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 export interface SealedKnowTokenStoreDeps {
@@ -214,19 +229,25 @@ export interface KnowTokenStore {
    * is sent or sent again. `drew` = a new generation now exists. `issueOwed` = the stored generation was never marked issued: every contact is
    * owed its cell (true whenever `drew` is).
    */
-  drawIfOwed(): Promise<{ serial: number; drew: boolean; issueOwed: boolean }>;
+  drawIfOwed(): Promise<{ id: string; drew: boolean; issueOwed: boolean }>;
   /**
-   * Marks generation `serial` issued, in one swap. Call it only after the carrier has RECORDED every contact's cell of that generation, never after
-   * a deposit ack. Throws KnowGenerationOwedError while no generation is drawn and KnowGenerationChangedError when the stored one is not `serial`.
+   * Marks generation `id` issued, in one swap. Call it only after the carrier has RECORDED every contact's cell of that generation, never after
+   * a deposit ack. Throws KnowGenerationOwedError while no generation is drawn and KnowGenerationChangedError when the stored one is not `id`.
    */
-  markIssued(serial: number): Promise<void>;
+  markIssued(id: string): Promise<void>;
   /**
-   * The cells of generation `serial`, in the order asked. A contact's first kind in the generation is recorded in the record BEFORE any cell of the
+   * The cells of generation `id`, in the order asked. A contact's first kind in the generation is recorded in the record BEFORE any cell of the
    * batch is handed out; a build that repeats recorded kinds writes nothing. Throws KnowGenerationOwedError while no generation is drawn,
-   * KnowGenerationChangedError when the stored one is not `serial`, KnowKindChangedError when the other kind than the recorded one is asked for a
+   * KnowGenerationChangedError when the stored one is not `id`, KnowKindChangedError when the other kind than the recorded one is asked for a
    * contact (then no cell of the batch is built and nothing is recorded). Nothing is drawn here.
    */
-  cells(serial: number, wants: readonly KnowCellWant[]): Promise<Uint8Array[]>;
+  cells(id: string, wants: readonly KnowCellWant[]): Promise<Uint8Array[]>;
+  /**
+   * The write the carrier commits TOGETHER with what it records for generation `id`'s cells (one atomic write): it holds only while the stored
+   * generation is still `id`. Throws KnowGenerationOwedError / KnowGenerationChangedError when it is not, now. If the write loses, nothing of it is
+   * recorded: read again and decide again (a lost write can also mean only that new kinds were recorded meanwhile).
+   */
+  guardOp(id: string): Promise<KnowTokenWrite>;
   /**
    * The write that marks a new generation owed, for the caller to commit TOGETHER with its changed answer (one atomic write, both or neither). If
    * that write loses (the record moved), the answer is not stored either: read again and decide again.
@@ -258,17 +279,17 @@ export function createSealedKnowTokenStore(d: SealedKnowTokenStoreDeps): KnowTok
     async drawIfOwed() {
       for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
         const { raw, generation } = await read();
-        if (generation && generation.state === 'drawn') return { serial: generation.serial, drew: false, issueOwed: !generation.issued };
+        if (generation && generation.state === 'drawn') return { id: generation.id, drew: false, issueOwed: !generation.issued };
         const next = drawGeneration(generation, d.rng);
-        if (await d.kv.swap(key, raw, await d.sealer.seal(aad, toStored(next)))) return { serial: next.serial, drew: true, issueOwed: true };
+        if (await d.kv.swap(key, raw, await d.sealer.seal(aad, toStored(next)))) return { id: next.id, drew: true, issueOwed: true };
       }
       throw new Error('know token: the generation record kept changing');
     },
-    async cells(serial, wants) {
+    async cells(id, wants) {
       for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
         const { raw, generation } = await read();
         if (!generation || generation.state !== 'drawn') throw new KnowGenerationOwedError();
-        if (generation.serial !== serial) throw new KnowGenerationChangedError();
+        if (generation.id !== id) throw new KnowGenerationChangedError();
         const recorded = recordKinds(generation, wants);
         // New kinds are stored first, on the exact record read; a lost swap reads again and decides again on what is recorded there.
         if (recorded !== generation && !(await d.kv.swap(key, raw, await d.sealer.seal(aad, toStored(recorded))))) continue;
@@ -276,20 +297,41 @@ export function createSealedKnowTokenStore(d: SealedKnowTokenStoreDeps): KnowTok
       }
       throw new Error('know token: the generation record kept changing');
     },
-    async markIssued(serial) {
+    async markIssued(id) {
       for (let attempt = 0; attempt < MAX_SWAP_ATTEMPTS; attempt++) {
         const { raw, generation } = await read();
         if (!generation || generation.state !== 'drawn') throw new KnowGenerationOwedError();
-        if (generation.serial !== serial) throw new KnowGenerationChangedError();
+        if (generation.id !== id) throw new KnowGenerationChangedError();
         if (generation.issued) return;
         if (await d.kv.swap(key, raw, await d.sealer.seal(aad, toStored({ ...generation, issued: true })))) return;
       }
       throw new Error('know token: the generation record kept changing');
     },
-    async oweOp() {
+    async guardOp(id) {
       const { raw, generation } = await read();
+      if (!generation || generation.state !== 'drawn') throw new KnowGenerationOwedError();
+      if (generation.id !== id) throw new KnowGenerationChangedError();
+      return { key, expected: raw, next: raw as string };
+    },
+    async oweOp() {
+      let got: { raw: string | undefined; generation: KnowGeneration | null };
+      try {
+        got = await read();
+      } catch (e) {
+        if (!(e instanceof KnowTokenUnreadableError)) throw e;
+        // The one write over a record that does not open: only with a fresh seal that works (unlocked), and only on the exact bytes read.
+        const raw = await d.kv.get(key);
+        let next: string;
+        try {
+          next = await d.sealer.seal(aad, toStored(oweGeneration()));
+        } catch {
+          throw new KnowTokenUnreadableError();
+        }
+        return { key, expected: raw, next };
+      }
+      const { raw, generation } = got;
       if (raw !== undefined && generation && generation.state === 'owed') return { key, expected: raw, next: raw };
-      return { key, expected: raw, next: await d.sealer.seal(aad, toStored(oweGeneration(generation))) };
+      return { key, expected: raw, next: await d.sealer.seal(aad, toStored(oweGeneration())) };
     },
   };
 }

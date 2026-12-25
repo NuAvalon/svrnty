@@ -26,7 +26,7 @@ test('block / unblock takes the contact lock around its write', () => {
   assert.match(h, /const durableId = \(await derivedIdOfStoredRow\(clickedRow\)\) \?\? contact\.fingerprint;/);
   assert.match(h, /await setContactBlocked\(fingerprint, durableId, blocked, writeBlockFlag\)/);
   // and the helper still writes the block patch of the HELD record, compared at commit time (the same patch the screen wrote before M4).
-  assert.match(src('../trust/block-latch-wiring.ts'), /await updateContactIfWithin\(contactId, \(fresh\) => blockPatch\(fresh, true\), async \(\) => \{/);
+  assert.match(src('../trust/block-latch-wiring.ts'), /await updateContactIfWithin\(contactId, \(fresh\) => blockPatch\(fresh, true\), async \(snap\) => \{/);
 });
 
 test('a share-settings change (go-private among them) takes the contact lock around its write', () => {

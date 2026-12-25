@@ -86,7 +86,7 @@ async function semantic(): Promise<Record<string, string>> {
   for (const t of threads) notes.push(...(await listNotesIncludingHeld(t.thread_id)));
   out['notes(listed via threads)'] = JSON.stringify(notes.map((n) => ({ id: n.note_id, dir: n.direction, body: n.body, delivered: (n as NoteRecord & { delivered?: boolean }).delivered ?? false, has_receipt_key: !!n.receipt_key })));
   out['deadLetters'] = JSON.stringify((await listDeadLetters().catch(() => [])).map((r) => ({ reason: r.reason, kind: r.blob_kind, first_seen: r.first_seen, id: r.envelope_id })));
-  out['issued_codes'] = JSON.stringify(await loadIssuedCodeMap());
+  out['issued_codes'] = JSON.stringify(await loadIssuedCodeMap(alice.fingerprint));
   out['gate_arrival(bob)'] = JSON.stringify(await getGateArrival(alice.fingerprint, bob.fingerprint));
   return out;
 }

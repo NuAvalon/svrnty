@@ -228,11 +228,27 @@ test('T7c EVERY member of OWNER_SEALED_SETTINGS (iterated from the exported list
   for (const member of list) {
     const f = await legacyOnlyOwner(0);
     await putRaw('settings', { key: member.settingKey(f), value: payload });
-    assert.equal(await stateOf(f), 'mixed', `${member.name}: a sealed ${member.name} row means a passphrase exists`);
+    const rowLocalInvite = member.name === 'atrest-codes' || member.name === 'atrest-gate';
+    assert.equal(await stateOf(f), rowLocalInvite ? 'legacy-only' : 'mixed', rowLocalInvite
+      ? `${member.name}: row-local invite state is not the owner's key domain`
+      : `${member.name}: a sealed ${member.name} row means a passphrase exists`);
+    if (rowLocalInvite) {
+      store.lockSession();
+      continue; // legacy-only is allowed to set a first passphrase; this test is the refusal pin for key-domain records only
+    }
     const before = await dumpEverything();
     await refuses(f, PASS_NEW, `${member.name}: refused`);
     store.lockSession();
     assert.equal(await dumpEverything(), before, `${member.name}: nothing written`);
+  }
+});
+
+test('T7d a malformed row-local invite record does not turn a legacy device mixed or unreadable; key-domain malformed records still do', async () => {
+  for (const key of ['atrest:codes', 'atrest:gate']) {
+    const f = await legacyOnlyOwner(0);
+    await putRaw('settings', { key: `${key}:${f}`, value: { enc_version: 99, iv: 'AA==', ciphertext: 'AA==' } });
+    assert.equal(await stateOf(f), 'legacy-only', `${key}: operational invite state never decides the key domain`);
+    store.lockSession();
   }
 });
 

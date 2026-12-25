@@ -7,7 +7,7 @@
 // - Nothing here reads or reports the set's contents: the pass, ids and K stay inside the hold and the store.
 import { holdCarried, holdEpoch, takeHeld } from './carried-pass-hold';
 import type { JoinerCarriedPass } from './joiner-response';
-import { AnswerAlreadyUsed, fireTrustEvidenceChange, giverSetRows, type ContactWriteExtra, type GiverSetDecision } from '@/lib/identity/client-store';
+import { AnswerAlreadyUsed, fireTrustEvidenceChange, giverSetRows, type ContactWriteExtra, type GiverSetDecision, type SessionSnapshot } from '@/lib/identity/client-store';
 
 export interface GiverAdmitPerson { fingerprint: string; inviteNonce: string; publicKeyArmored: string }
 
@@ -15,7 +15,7 @@ export interface GiverAdmitDeps {
   holdEpoch: () => number;
   takeHeld: (owner: string, nonce: string, fp: string) => JoinerCarriedPass | null;
   holdCarried: (owner: string, nonce: string, fp: string, set: JoinerCarriedPass, atEpoch: number) => unknown;
-  rows: (owner: string, person: GiverAdmitPerson, set: JoinerCarriedPass | null, decided: (d: GiverSetDecision) => void) => Promise<ContactWriteExtra>;
+  rows: (owner: string, person: GiverAdmitPerson, set: JoinerCarriedPass | null, decided: (d: GiverSetDecision) => void, nowSeconds?: number, snap?: SessionSnapshot) => Promise<ContactWriteExtra>;
   /** Tells the trust mirror the pass lists changed (trust-grants G17: every writer of the book or the outbound list tells it). */
   evidenceChanged: (owner: string) => void;
 }
@@ -29,14 +29,14 @@ const realDeps: GiverAdmitDeps = { holdEpoch, takeHeld, holdCarried, rows: giver
 export async function admitWithGiverSet(
   owner: string,
   person: GiverAdmitPerson,
-  write: (more: () => Promise<ContactWriteExtra>) => Promise<void>,
+  write: (more: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>) => Promise<void>,
   deps: GiverAdmitDeps = realDeps,
 ): Promise<GiverSetDecision | null> {
   const epoch = deps.holdEpoch();
   const set = deps.takeHeld(owner, person.inviteNonce, person.fingerprint);
   let last: GiverSetDecision | null = null;
   try {
-    await write(() => deps.rows(owner, person, set, (d) => { last = d; }));
+    await write((snap) => deps.rows(owner, person, set, (d) => { last = d; }, undefined, snap));
     const road = last as GiverSetDecision | null;
     if (road === 'new' || road === 'new-leaving') deps.evidenceChanged(owner); // the book and the outbound list changed ('same' and 'no-set' wrote neither)
     return road;

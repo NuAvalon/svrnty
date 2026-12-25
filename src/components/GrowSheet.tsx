@@ -11,6 +11,8 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRelay } from '@/lib/sync/relay';
 import {
+  describeAtRestError,
+  describeAtRestUnchangedError,
   issuedCodeSpent,
   loadIssuedCodeMap,
   recordIssuedGrowCode,
@@ -29,7 +31,7 @@ import {
   type OwnerCardBag,
 } from '@/components/identity/owner-card';
 import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
-import { ContactInputError, contactFailureMessage } from './contact-management-copy';
+import { ContactInputError, INVITE_RECORD_MESSAGES, contactFailureMessage, inviteCapFailureLine } from './contact-management-copy';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 
 type Props = {
@@ -60,11 +62,13 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
   const [channel, setChannel] = useState<GrowMintChannel>('remote');
   const [spent, setSpent] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [capWriting, setCapWriting] = useState(false);
   const [mintNonce, setMintNonce] = useState(0);
   const [lensBag, setLensBag] = useState<OwnerCardBag | null>(null);
   const [lensId, setLensId] = useState<string | undefined>(undefined);
   const usesRef = useRef(uses);
   const channelRef = useRef(channel);
+  const recordedUsesRef = useRef(uses);
   usesRef.current = uses;
   channelRef.current = channel;
 
@@ -72,6 +76,7 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     if (!identity?.identity?.fingerprint) return;
     setBusy(true);
     setError(null);
+    setRelay(null);
     setSpent(false);
     setCopied(false);
     try {
@@ -81,11 +86,14 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
       const result = await createRelay(JSON.stringify(signed), { keep: true });
       const ch = channelRef.current;
       const cap = ch === 'in_person' ? 1 : usesRef.current;
-      setRelay({ url: result.url, code: result.code });
       try {
         await recordIssuedGrowCode(fp, result.code, cap, ch);
-      } catch {
-        /* non-fatal */
+        recordedUsesRef.current = cap;
+        setRelay({ url: result.url, code: result.code });
+      } catch (e) {
+        // contacts-at-rest A3/A9: this failure must surface. A code the device cannot record is one every joiner is refused on,
+        // so the relay link it would refuse is never shown.
+        setError(describeAtRestError(e) ?? INVITE_RECORD_MESSAGES.write);
       }
     } catch (e: any) {
       setError(contactFailureMessage(e, 'invite'));
@@ -130,9 +138,18 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     const fp = identity?.identity?.fingerprint;
     if (!fp || !relay?.code) return;
     if (channel === 'in_person') return; // cap locked at mint
-    void recordIssuedGrowCode(fp, relay.code, uses).catch(() => {
-      /* non-fatal — preserves prior channel */
-    });
+    if (uses === recordedUsesRef.current) return;
+    const requested = uses;
+    const previous = recordedUsesRef.current;
+    setCapWriting(true); // serialized by the disabled input: one cap write at a time, so the rollback below cannot overwrite a newer success
+    void recordIssuedGrowCode(fp, relay.code, requested).then(() => {
+      recordedUsesRef.current = requested;
+    }).catch((e) => {
+      // Same failure shape as the mint write: never a silent drop. The input returns to the limit still recorded.
+      setUses(previous);
+      const line = describeAtRestUnchangedError(e);
+      setError(inviteCapFailureLine(line, previous));
+    }).finally(() => setCapWriting(false));
   }, [uses, relay?.code, identity, channel]);
 
   useEffect(() => {
@@ -141,10 +158,12 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     let cancelled = false;
     const tick = async () => {
       try {
-        const map = await loadIssuedCodeMap();
+        const map = await loadIssuedCodeMap(fp);
         if (!cancelled && issuedCodeSpent(map, fp, relay.code)) setSpent(true);
-      } catch {
-        /* non-fatal */
+      } catch (e) {
+        // A corrupt or locked invite record is not "still usable": show the one safe line instead of silently treating the link as unspent.
+        const line = describeAtRestUnchangedError(e);
+        if (!cancelled && line) setError(line);
       }
     };
     void tick();
@@ -295,6 +314,7 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
               min={1}
               max={GROW_INVITE_MAX}
               value={uses}
+              disabled={capWriting}
               onChange={(e) => setUses(clampGrowCap(e.target.value))}
               aria-label="Number of people who can join with this link"
               style={{
