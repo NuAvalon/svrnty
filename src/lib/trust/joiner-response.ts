@@ -150,7 +150,7 @@ function carriedPassProblem(c: unknown): string | null {
 }
 
 /** The five envelope fields as a carried pass: 'none' (all absent), the pass (all five present and valid), or 'bad' (a partial set or any bad value). */
-function carriedFromEnvelope(e: Record<string, unknown>): 'none' | 'bad' | JoinerCarriedPass {
+export function carriedFromEnvelope(e: Record<string, unknown>): 'none' | 'bad' | JoinerCarriedPass {
   if (CARRIED_ENVELOPE_FIELDS.every((k) => e[k] === undefined)) return 'none';
   // Any one present: all five must be, each exact. A missing one reads as undefined and fails its own check below.
   const c = { pass: e.joiner_gate_pass, passId: e.joiner_pass_id, seq: e.joiner_pass_seq, mailboxId: e.joiner_mailbox_id, pairKey: e.pair_key };
@@ -291,7 +291,8 @@ const UTF8 = new TextEncoder();
 /** How many bytes a string takes in UTF-8: what a sealed blob carries. */
 function utf8Bytes(x: string): number { return UTF8.encode(x).length; }
 
-function padFor(env: JoinerResponseEnvelope): string {
+/** Exported for the meeting-mailbox answer, which adds fields to this envelope and pads it again. */
+export function padFor(env: JoinerResponseEnvelope): string {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- dropping the old pad is the point: the new one is computed without it
   const { pad: _ignored, ...rest } = env;
   const carriedKeys = new Set<string>(CARRIED_ENVELOPE_FIELDS);
@@ -369,7 +370,7 @@ export async function encryptJoinerResponseTo(
 /** Narrow structural check on a decrypted candidate — must have the shape of a joiner-response
  *  BEFORE any field logic. A contact-update blob (or noise) fails here → the caller's null (this is
  *  also how a mixed mailbox is demultiplexed: the wrong type structurally mismatches). */
-function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
+export function isWellFormed(signed: unknown): signed is SignedJoinerResponse {
   if (!isPlainObject(signed)) return false;
   const { envelope, signature } = signed as Record<string, unknown>;
   if (!isPlainObject(envelope)) return false;
