@@ -1,0 +1,69 @@
+// src/lib/carrier/carrier-keys.test.ts — the carrier's key provider over injected readers: which set is current, when a second set
+// counts, and that nothing unreadable or ambiguous is ever read as "no key". The same readers over the real store: identity/carrier-key-ports.test.ts.
+// Run: npx tsx --test src/lib/carrier/carrier-keys.test.ts
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { bytesToHex } from '@noble/hashes/utils.js';
+import { CarrierKeysAmbiguousError, createCarrierKeys, type CarrierKeyDeps } from './carrier-keys';
+
+const PEER = 'b2'.repeat(32);
+const K = '11'.repeat(32);
+const K2 = '22'.repeat(32);
+const P1 = 'aa'.repeat(16);
+const P2 = 'bb'.repeat(16);
+const P3 = 'cc'.repeat(16);
+
+function deps(o: { k?: string | null; second?: Awaited<ReturnType<CarrierKeyDeps['second']>>; issued?: string[] }): CarrierKeyDeps {
+  return {
+    pairKey: async () => o.k ?? null,
+    second: async () => o.second ?? null,
+    issuedPassIds: async () => o.issued ?? [],
+  };
+}
+const hex = (s: { key: Uint8Array } | null | undefined) => (s ? bytesToHex(s.key) : null);
+
+test('K1 K held and one pass in the book: that is the current set; nothing second', async () => {
+  const ks = await createCarrierKeys(deps({ k: K, issued: [P1] }))(PEER);
+  assert.equal(hex(ks!.current), K);
+  assert.equal(ks!.current!.passId, P1);
+  assert.equal(ks!.second, null);
+});
+
+test('K2 a WAITING second set (my Accept, not yet proved) and no K: current is null, the second set is waiting with its own pass id', async () => {
+  const ks = await createCarrierKeys(deps({ second: { passId: P1, key: K2, state: 'waiting' }, issued: [P1] }))(PEER);
+  assert.equal(ks!.current, null);
+  assert.deepEqual([hex(ks!.second), ks!.second!.state, ks!.second!.passId], [K2, 'waiting', P1]);
+});
+
+test('K3 a LEAVING second set beside the current one: current takes the OTHER pass, never the leaving set\'s', async () => {
+  const ks = await createCarrierKeys(deps({ k: K, second: { passId: P1, key: K2, state: 'leaving' }, issued: [P1, P2] }))(PEER);
+  assert.equal(ks!.current!.passId, P2);
+  assert.equal(hex(ks!.current), K);
+  assert.deepEqual([hex(ks!.second), ks!.second!.state], [K2, 'leaving']);
+});
+
+test('K4 a second set whose pass is gone from the book (a Block took the passes) is never used', async () => {
+  assert.equal(await createCarrierKeys(deps({ second: { passId: P1, key: K2, state: 'waiting' }, issued: [] }))(PEER), null);
+  const ks = await createCarrierKeys(deps({ k: K, second: { passId: P3, key: K2, state: 'leaving' }, issued: [P1] }))(PEER);
+  assert.equal(ks!.second, null);
+  assert.equal(ks!.current!.passId, P1);
+});
+
+test('K5 two current-looking passes: THROWS, never a guess (the error names no key)', async () => {
+  await assert.rejects(createCarrierKeys(deps({ k: K, issued: [P1, P2] }))(PEER), (e: Error) => e instanceof CarrierKeysAmbiguousError && !e.message.includes(K));
+  await assert.rejects(createCarrierKeys(deps({ k: K, second: { passId: P3, key: K2, state: 'leaving' }, issued: [P1, P2, P3] }))(PEER), CarrierKeysAmbiguousError);
+});
+
+test('K6 K held but no pass for the person: no current set (nothing to name it by); with nothing at all: null', async () => {
+  assert.equal(await createCarrierKeys(deps({ k: K, issued: [] }))(PEER), null);
+  assert.equal(await createCarrierKeys(deps({}))(PEER), null);
+  assert.equal(await createCarrierKeys(deps({ issued: [P1] }))(PEER), null, 'a pass but no K: no set');
+});
+
+test('K7 any reader that throws (locked, unreadable) makes the provider throw: never "no key"', async () => {
+  const boom = async () => { throw new Error('unreadable'); };
+  for (const bad of ['pairKey', 'second', 'issuedPassIds'] as const) {
+    const d = { ...deps({ k: K, issued: [P1] }), [bad]: boom } as CarrierKeyDeps;
+    await assert.rejects(createCarrierKeys(d)(PEER), /unreadable/, bad);
+  }
+});

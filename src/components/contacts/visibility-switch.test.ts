@@ -172,13 +172,28 @@ test('screen 2: the decision names the value that is admitted, and a tab that ha
   assert.ok(from !== -1, 'the Admit function moved: look at this test again');
   const body = whole.slice(from, whole.indexOf('const onDismiss = async', from));
   const at = (text: string) => { const i = body.indexOf(text); assert.ok(i !== -1, `missing: ${text}`); return i; };
-  const order = [at('await settleVisibility(vis, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more))')];
+  // A lock that emptied this sheet leaves no value to trust: unless the owner answered since, the decision starts from "not read" and shows the switch again.
+  const shownAtTap = 'const shownAtTap = !vis.touched && lockInvalidatedSheet.current ? VISIBILITY_UNKNOWN : vis;';
+  const order = [at(shownAtTap), at('await settleVisibility(shownAtTap, {'), at('visibleAtOnce: true'), at('(await getActiveFingerprint()) === ownerFp'), at('write: ({ on, expected, answered, defaultState, kind, savedNo }) =>'), at('return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more))')];
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   assert.ok(!body.includes('vis.on'), 'the value on the screen is admitted instead of the one the decision named');
-  assert.ok(!body.includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
+  assert.ok(!body.replace(shownAtTap, '').includes('vis.touched'), 'whether the owner answered comes from the decision (the one place that knows), never from the screen\'s own flag');
   // Lock first; then busy again, because the lock itself frees the sheet; then the reload.
   const leaving = [at('lockSession();'), at("setBusy('writing'); // after the lock"), at('window.location.reload();')];
   assert.deepEqual(leaving, [...leaving].sort((a, b) => a - b));
+});
+
+test('screen 2: only a real lock invalidates the sheet — effect cleanup cannot make a first Admit tap a no-op', () => {
+  const body = read('components/GrowGatePanel.tsx');
+  const from = body.indexOf('const stop = subscribeSessionLock(clearDecrypted);');
+  assert.ok(from !== -1, 'the lock subscription moved: look at this test again');
+  const tail = body.slice(from, body.indexOf('}, []);', from));
+  const r = tail.indexOf('return () => {');
+  assert.ok(r !== -1, 'the lock effect cleanup moved: look at this test again');
+  const cleanup = tail.slice(r);
+  assert.ok(cleanup.includes('invalidateContinuations();'), 'cleanup still invalidates sheet and decrypted-queue continuations');
+  assert.ok(!cleanup.includes('clearDecrypted();'), 'cleanup is not a lock: it must not run the lock wipe');
+  assert.ok(!cleanup.includes('lockInvalidatedSheet.current = true'), "React StrictMode's mount cleanup is not a lock; only the lock listener may invalidate the shown value");
 });
 
 test('screen 2: the sentence under the switch is the one for this sheet, between the switch and the button', () => {
@@ -294,7 +309,7 @@ test('screens 2 and 3: a private contact cannot be moved there, and the sentence
 test('screens 2 and 3: a stop shows its own sentence or "couldn\'t save", never both, and only a failed read takes the value off the screen', () => {
   for (const rel of ['components/GrowGatePanel.tsx']) {
     const body = read(rel);
-    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
+    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = describeAtRestError\(end\.error\) \?\? visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
     assert.equal((body.match(/setVisSaveError\(true\)/g) ?? []).length, 0, rel);
   }
   // The joiner's sheet: one sentence per stop, its own or the joiner's failure line; the start shown stays, because every Accept reads again and redraws when it differs.

@@ -73,6 +73,8 @@ export interface BlockLatchResult {
 export interface RemoveLatchResult {
   finished: boolean;
   reason?: OutboundDropFailure;
+  /** The remove itself committed, but an unreadable invite-code row kept the release for the unlock repair. */
+  inviteDeferred?: boolean;
 }
 
 export async function blockWithLatch(a: {

@@ -85,6 +85,23 @@ export const UNREADABLE_BOOK_LINE = "Some contacts on this device can't be opene
 export const UNREADABLE_REFUSAL_LINE = "This can't be done while some contacts can't be opened.";
 export const LINES_HIDDEN_LINE = "Lines are hidden while some contacts can't be opened.";
 
+/** The Grow sheet's record-write failures (kept here with the other contact-book failure lines). */
+export const INVITE_RECORD_MESSAGES = Object.freeze({
+  write: 'Could not record the invite on this device.',
+  capWrite: 'Could not record the new invite limit on this device.',
+} as const);
+
+/** A failed cap write means the previously recorded cap is still the one the device enforces. */
+export function inviteCapFailureLine(atRestLine: string | null, previous: number): string {
+  return `${atRestLine ?? INVITE_RECORD_MESSAGES.capWrite} The invite limit is still ${previous}.`;
+}
+
+/** A Block/Remove itself completed, but row-local invite cleanup is deferred to the unlock repair. */
+export const INVITE_STEP_DEFERRED_MESSAGES = Object.freeze({
+  block: "Blocked. One invite step couldn't finish here; svrnty will try again each time you unlock.",
+  remove: "Removed. One invite step couldn't finish here; svrnty will try again each time you unlock.",
+} as const);
+
 export function contactFailureMessage(err: unknown, site: ContactFailureSite): string {
   if (err instanceof UnreadableContactRows) return UNREADABLE_REFUSAL_LINE; // a book screen's write refused while a row does not open: the neutral line, never err.message
   if (err instanceof ContactInputError) return CONTACT_INPUT_MESSAGES[err.code];

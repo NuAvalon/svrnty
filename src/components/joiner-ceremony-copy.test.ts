@@ -51,9 +51,10 @@ test('JC3 THE COMPONENT: no error text is read, the three catches and the key ch
   assert.ok(!/\.message\b/.test(jc), 'no .message left in the link-landing screen');
   assert.equal(jc.split("setError(joinerFailureMessage(err, 'openLink'))").length - 1, 1);
   // Accept and the blocked giver's Continue: one catch each; the sheet's read and the Accept's stop give the visibility stop's own sentence first.
-  assert.equal(jc.split("setError(joinerFailureMessage(err, 'accept'))").length - 1, 2);
-  assert.equal(jc.split("setError(visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'))").length - 1, 1);
+  assert.equal(jc.split("setError(joinerFailureMessage(err, 'accept'))").length - 1, 0);
+  assert.equal(jc.split("setError(describeAtRestError(err) ?? visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'))").length - 1, 1);
   assert.equal(jc.split("setError(visibilityStopMessage(end.error) ?? joinerFailureMessage(end.error, 'accept'))").length - 1, 1);
+  assert.equal(jc.split("setError(describeAtRestError(err) ?? joinerFailureMessage(err, 'accept'))").length - 1, 2);
   assert.equal(jc.split("setShardMsg(joinerFailureMessage(err, 'keepPiece'))").length - 1, 1);
   assert.equal((jc.match(/joinerFailureMessage\(/g) ?? []).length, 6);
   assert.ok(!/Could not add them to your Gate\./.test(jc) && !/Could not accept the piece\./.test(jc), 'the old fallbacks are gone');

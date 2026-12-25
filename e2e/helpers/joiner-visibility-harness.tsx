@@ -7,6 +7,7 @@ import { JoinerCeremony } from '@/components/JoinerCeremony';
 import * as store from '@/lib/identity/client-store';
 import { pendingVisibilityFor, recordPendingVisibility } from '@/lib/contacts/pending-visibility';
 import { setContactVisibility, storedContactVisibility } from '@/lib/contacts/set-contact-visibility';
+import { atrestRowKey } from '@/lib/identity/atrest-test-fixture';
 
 export interface OwnerKeys {
   fingerprint: string;
@@ -111,10 +112,9 @@ async function saveRightAfterNextRead(ownerFp: string): Promise<void> {
 }
 /** Somebody's card in which the keys are another person's: the id no longer matches them. */
 async function forgeArrival(ownerFp: string, fingerprint: string, other: OwnerKeys): Promise<void> {
-  const row = await rawGet('grow_gate_arrivals');
-  const map = JSON.parse(String(row?.value)) as Record<string, Record<string, { publicKeyArmored: string }>>;
-  map[ownerFp][fingerprint].publicKeyArmored = other.publicKey;
-  await rawPut({ key: 'grow_gate_arrivals', value: JSON.stringify(map) });
+  const arrival = await store.getGateArrival(ownerFp, fingerprint);
+  if (!arrival) throw new Error('harness: no such arrival to forge');
+  await store.enqueueGateArrival(ownerFp, { ...arrival, publicKeyArmored: other.publicKey });
 }
 const cardOf = (p: OwnerKeys) => ({ fingerprint: p.fingerprint, publicKey: p.publicKey, pq: { pq_kem_public_key: p.pq.kemPublic, pq_sig_public_key: p.pq.sigPublic } });
 /** Saves a choice the way a screen does that has just shown what is stored. */
@@ -168,6 +168,7 @@ const harness = {
   lock: () => store.lockSession(),
   isUnlocked: () => store.isSessionUnlocked(),
   atTheGate: async (ownerFp: string, fingerprint: string) => (await store.getGateArrival(ownerFp, fingerprint)) !== null,
+  rawGateRow: async (ownerFp: string) => (await rawGet(atrestRowKey('atrest:gate', ownerFp))) ?? null,
   /** Is this person a contact of this owner (the joiner's Accept makes one; nothing waits at the joiner's Gate)? */
   isContact: async (ownerFp: string, fingerprint: string) => (await store.getContactByFingerprint(ownerFp, fingerprint)) !== null,
   saved: (p: OwnerKeys) => pendingVisibilityFor(cardOf(p)),

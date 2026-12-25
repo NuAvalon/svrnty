@@ -1603,3 +1603,32 @@ test('screenRunState: copy only while running, and the queued flag reflects the 
   await viewer.screenRunState(A);
   assert.deepStrictEqual(know.runStateCalls.at(-1), { peer: A, queued: false }, 'flushing clears the queued flag');
 });
+
+test('V the order is (era, seq): after a key-set change the new era starts its seq again and is applied; an older era and a replay inside the era draw nothing', async () => {
+  const f = await lineFixture();
+  assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1);
+  const oldBody = (f.carrierA.batches[0].find((out) => out.peer === V) as CarrierOutgoing).body;
+  const lastSeq = (f.seqs.get(A) ?? BigInt(0)) + BigInt(40); // the old era got far ahead
+  await f.viewer.handleIncoming({ peer: A, era: 0, seq: lastSeq, g: 0, feature: 'line', body: encodeFillerCell() });
+  assert.deepStrictEqual((await f.viewer.litTrustLines(f.now)), []);
+  // a new key set: era 1, seq 1 again. It is applied, though its seq is far below the old era's.
+  await f.viewer.handleIncoming({ peer: A, era: 1, seq: BigInt(1), g: 0, feature: 'line', body: oldBody });
+  assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1, 'era 1 seq 1 comes after era 0 seq 40+');
+  // the old era, whatever its seq, is stale now; so is a replay inside era 1
+  await f.viewer.handleIncoming({ peer: A, era: 0, seq: lastSeq + BigInt(1), g: 0, feature: 'line', body: encodeFillerCell() });
+  await f.viewer.handleIncoming({ peer: A, era: 1, seq: BigInt(1), g: 0, feature: 'line', body: encodeFillerCell() });
+  assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1);
+});
+
+test('V2 a new era drops a chunk held from the old era: a chunk of the new era with the same set number never joins it', async () => {
+  const f = await lineFixture();
+  assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1);
+  const oldBody = (f.carrierA.batches[0].find((out) => out.peer === V) as CarrierOutgoing).body;
+  const shape = decodeLineCell(oldBody);
+  assert.ok(shape);
+  const half = (chunkIndex: number) => encodeLineCell({ v: 2, kind: 'full-chunk', classId: shape!.classId, fullEpoch: 77, chunkIndex, chunkCount: 2, adds: [] });
+  const next = (f.seqs.get(A) ?? BigInt(0)) + BigInt(1);
+  await f.viewer.handleIncoming({ peer: A, era: 0, seq: next, g: 0, feature: 'line', body: half(0) }); // held, waiting for chunk 1
+  await f.viewer.handleIncoming({ peer: A, era: 1, seq: BigInt(1), g: 0, feature: 'line', body: half(1) }); // the new era's chunk 1
+  assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1, 'no set assembled across eras: what was drawn stays');
+});
