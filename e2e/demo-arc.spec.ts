@@ -43,14 +43,42 @@ const VCF = path.join(__dirname, 'fixtures', 'contacts.vcf'); // 3 grays: Grace 
 
 // Beat 2 — genesis, as a reusable helper (mirrors identity.spec.ts / import.spec.ts). Each call runs
 // in a fresh context ⇒ empty IndexedDB, a real on-device identity built from scratch.
-/** Whether this page's database holds the Gate's arrivals row at all (a new identity has none until somebody is put at its Gate). */
-const gateRowPresent = (page: Page) =>
-  page.evaluate(async () => {
+/** Whether this page's database holds a real Gate ARRIVAL. The sealed empty bag written by unlock migration is not an arrival. */
+const gateArrivalPresent = (page: Page, passphrase: string) =>
+  page.evaluate(async (pw) => {
+    const fromB64 = (x: string) => { const bin = atob(x); const out = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i); return out; };
+    const aad = (version: number, id: string, owner: string) => {
+      const enc = new TextEncoder();
+      const fields = [enc.encode(String(version)), enc.encode('svrnty/contacts/v1'), enc.encode(id), enc.encode(owner)];
+      const out = new Uint8Array(fields.reduce((n, f) => n + 4 + f.length, 0));
+      const dv = new DataView(out.buffer);
+      let off = 0;
+      for (const f of fields) { dv.setUint32(off, f.length, false); off += 4; out.set(f, off); off += f.length; }
+      return out;
+    };
     const db = await new Promise<IDBDatabase>((ok, no) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
     try {
-      return await new Promise<boolean>((ok, no) => { const q = db.transaction('settings', 'readonly').objectStore('settings').get('grow_gate_arrivals'); q.onsuccess = () => ok(q.result !== undefined); q.onerror = () => no(q.error); });
+      const rows = await new Promise<Array<{ key: string; value: unknown }>>((ok, no) => { const q = db.transaction('settings', 'readonly').objectStore('settings').getAll() as IDBRequest<Array<{ key: string; value: unknown }>>; q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); });
+      const saltRow = rows.find((r) => r.key === 'key_encryption_salt');
+      if (!saltRow || typeof saltRow.value !== 'string') throw new Error('missing key_encryption_salt');
+      const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveKey']);
+      const session = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: fromB64(saltRow.value), iterations: 600_000, hash: 'SHA-256' }, km, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+      for (const row of rows) {
+        if (row.key === 'grow_gate_arrivals') {
+          if (typeof row.value !== 'string') throw new Error('malformed legacy gate row');
+          const legacy = JSON.parse(row.value) as Record<string, unknown>;
+          if (Object.values(legacy).some((slice) => !!slice && typeof slice === 'object' && Object.keys(slice as Record<string, unknown>).length > 0)) return true;
+        } else if (row.key.startsWith('atrest:gate:')) {
+          const owner = row.key.slice('atrest:gate:'.length);
+          const payload = row.value as { iv: string; ciphertext: string; enc_version?: number };
+          const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(payload.iv), additionalData: aad(payload.enc_version ?? 1, 'atrest:gate', owner) }, session, fromB64(payload.ciphertext));
+          const bag = JSON.parse(new TextDecoder().decode(pt)) as Record<string, unknown>;
+          if (Object.keys(bag).length > 0) return true;
+        }
+      }
+      return false;
     } finally { db.close(); }
-  });
+  }, passphrase);
 
 async function genesis(page: Page, name: string, email: string) {
   await page.goto('/');
@@ -121,12 +149,12 @@ test.describe('svrnty 9/10 demo arc (§9.7)', () => {
     await expect(bob.getByTestId('join-sheet-lead')).toHaveText('Alice E2E has invited you to join them. Accepting lets Alice E2E in at your side too.');
     // Bob sees the value before Accept: a new identity starts with the default "on", so the switch reads on (and can't move until "Change what they see").
     await expect(bob.getByRole('switch', { name: 'Show "Alice E2E" as someone I know' })).toBeChecked();
-    expect(await gateRowPresent(bob), 'nothing at the Gate: the sheet is the Admit').toBe(false);
+    expect(await gateArrivalPresent(bob, 'e2e-passphrase-1234'), 'nothing at the Gate: the sheet is the Admit').toBe(false);
     await bob.waitForTimeout(2_000); // a write the unlock started would have left by now
     bob.off('request', onRequest);
     expect(leftAfterUnlock, 'nothing was written or sent between the unlock and Accept').toEqual([]);
     await acceptDefaults(bob);
-    expect(await gateRowPresent(bob), 'still nothing at the Gate: Accept made Alice a contact directly').toBe(false);
+    expect(await gateArrivalPresent(bob, 'e2e-passphrase-1234'), 'still nothing at the Gate: Accept made Alice a contact directly').toBe(false);
 
     // Alice is in Bob's contacts now. The done screen's only way out reloads the app, which locks it: unlock, then look.
     await bob.goto('/');

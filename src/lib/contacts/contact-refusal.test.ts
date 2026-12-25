@@ -107,6 +107,7 @@ const REGISTRY: Record<string, string> = {
   SatelliteEnvRefused: 'no screen catch: no user outside its own file',
   PrivateDirRefusedError: 'no screen: the Node adapter (identity/core) only, its message names the folder',
   LegacyDeviceRefused: "unlock screens: classifyUnlockFailure (reason does-not-open = the screen's own wrong-passphrase line); the set step: LEGACY_DEVICE_COPY.setRefused",
+  IssuedCodeAcceptRefusedError: 'no screen catch: the joiner accept path classes it as missing/full inside the poll seam',
 };
 function walk(dir: string, out: string[] = []): string[] {
   for (const n of readdirSync(dir)) {

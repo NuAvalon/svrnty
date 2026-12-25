@@ -282,8 +282,8 @@ test('addContactWithin: an arrival enqueued after the extra read is not lost (th
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   let first = true;
   const { buildAdmitRecord } = await import('@/lib/trust/grow-gate');
-  await addContactWithin(alice.fingerprint, buildAdmitRecord(arrivalOf(bob)), async (rec) => {
-    const x = await admitCleanupRows(alice.fingerprint, rec.fingerprint);
+  await addContactWithin(alice.fingerprint, buildAdmitRecord(arrivalOf(bob)), async (rec, snap) => {
+    const x = await admitCleanupRows(alice.fingerprint, rec.fingerprint, Date.now(), undefined, snap);
     if (first) { first = false; await enqueueGateArrival(alice.fingerprint, arrivalOf(carol)); }
     return x;
   });
@@ -294,8 +294,8 @@ test('updateContactIfWithin: the same holds on the existing-contact path', async
   const c = await addAsContact(bob, true);
   await enqueueGateArrival(alice.fingerprint, arrivalOf(bob));
   let first = true;
-  await updateContactIfWithin(c.id, (e) => ({ metadata: applyVisibility(e.metadata, false) }), async () => {
-    const x = await admitCleanupRows(alice.fingerprint, bob.fingerprint);
+  await updateContactIfWithin(c.id, (e) => ({ metadata: applyVisibility(e.metadata, false) }), async (snap) => {
+    const x = await admitCleanupRows(alice.fingerprint, bob.fingerprint, Date.now(), undefined, snap);
     if (first) { first = false; await enqueueGateArrival(alice.fingerprint, arrivalOf(carol)); }
     return x;
   });

@@ -38,7 +38,7 @@ const ok = <T>(r: { state: string; value?: T }): T | [] => (r.state === 'ok' ? (
 async function admit(set: JoinerCarriedPass | null, nonce = 'nonce-1'): Promise<GiverSetDecision[]> {
   const seen: GiverSetDecision[] = [];
   const a = arrival(nonce);
-  await admitWithVisibility(a, true, fields, 'none', answered, () => giverSetRows(alice.fingerprint, a, set, (d) => seen.push(d)));
+  await admitWithVisibility(a, true, fields, 'none', answered, (snap) => giverSetRows(alice.fingerprint, a, set, (d) => seen.push(d), undefined, snap));
   return seen;
 }
 async function issuedTo(peer: string) { return (ok(await readIssuedGatePasses(alice.fingerprint)) as Array<{ peer: string; passId: string }>).filter((p) => p.peer === peer); }
@@ -258,7 +258,7 @@ test('RACE: another Admit marking ONLY a used answer between the read and the co
   const carolArrival = (nonce: string) => ({ fingerprint: carol.fingerprint, displayName: 'Carol', publicKeyArmored: carol.publicKeyArmored, pqKemPublicKey: carol.pqKemPublicKey,
     pqSigPublicKey: carol.pqSigPublicKey, epoch: 0, inviteNonce: nonce, mintChannel: 'remote', arrivedAt: new Date().toISOString(), direction: 'inbound_joiner' }) as never;
   const carolSet = carried('e');
-  await admitWithVisibility(carolArrival('nonce-carol1'), true, { name: 'Carol', tags: [], notes: '' }, 'none', answered, () => giverSetRows(alice.fingerprint, carolArrival('nonce-carol1'), carolSet, () => {}));
+  await admitWithVisibility(carolArrival('nonce-carol1'), true, { name: 'Carol', tags: [], notes: '' }, 'none', answered, (snap) => giverSetRows(alice.fingerprint, carolArrival('nonce-carol1'), carolSet, () => {}, undefined, snap));
   let road: string | null = null;
   const sameAgain = async () => {
     const x = await giverSetRows(alice.fingerprint, carolArrival('nonce-carol2'), carolSet, (d) => { road = d; });

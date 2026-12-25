@@ -73,7 +73,7 @@ function relay(id: string, blob: string) {
 }
 const poll = (fetchImpl: typeof fetch) => pollLiveBookOnce(identity(), { fetchImpl });
 type Row = { replaySpent?: number; replayForged?: number; replayFailed?: number; noticedFailed?: boolean; dismissedAtFailed?: number; noticedSpent?: boolean; dismissedSpent?: boolean; acceptUntil: number; accepted: string[]; consumed?: number };
-const rowOf = async (code: string) => (await loadIssuedCodeMap())[alice.fingerprint]?.[code] as Row | undefined;
+const rowOf = async (code: string) => (await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as Row | undefined;
 const DAY = () => 'Dec 1';
 const ONE = joinerNoticeForOneLink('Dec 1', 'expires'); // the links in the store tests are fresh: their expiry is ahead
 const AGAIN = joinerNoticeForOneLinkAgain('Dec 1', 'expires');
