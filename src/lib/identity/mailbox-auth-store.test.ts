@@ -4,7 +4,7 @@
 // upgrade is e2e/mailbox-auth-upgrade.spec.ts. The helper (mailbox-auth-mint.ts) is pure and IS tested at runtime here.
 //
 // What is pinned: the new store and the 4-to-5 upgrade; create-if-absent, fail-closed when locked, null only on absence; the stored record holds the
-// root, the generation and the counter and NOTHING else; the root reaches NO export, NO import, NO healer and NO restore; clearAll stays generic;
+// root, the generation and the counter and NOTHING else; the root reaches NO export, NO import, NO healer or seedless import; clearAll stays generic;
 // the mint derives BEFORE the master secret is zeroed and a failed write is typed, counted and quiet.
 // Run: npx tsx --test src/lib/identity/mailbox-auth-store.test.ts
 
@@ -150,22 +150,22 @@ const rel = (p: string) => p.slice(REPO.length + 1);
 const filesMatching = (re: RegExp, skip: string[] = []): string[] =>
   SRC_FILES().filter((p) => re.test(readFileSync(p, 'utf8')) && !skip.some((s) => p.endsWith(s))).map(rel).sort();
 
-test('S5 who may touch the root: the mint helper has ONE non-test importer, the seed derivation has THREE (the mint helper, the v2 transport and the invite formats), and ONLY the v2 transport reads the root', () => {
+test('S5 who may touch the root: the mint helper has ONE non-test importer; the seed derivation is imported by mint, seed recovery, the v2 transport and the invite formats', () => {
   assert.ok(SRC_FILES().length > 500, 'the scan saw the tree');
   // by real import statements (a static import, a dynamic import or a require), NOT by any mention of the name in a comment
   const importOf = (name: string) => new RegExp(`(?:from\\s*|import\\(\\s*|require\\(\\s*)['"][^'"]*${name}['"]`);
   assert.deepEqual(filesMatching(importOf('mailbox-auth-mint'), ['mailbox-auth-mint.ts']), ['src/lib/identity/browser-identity.ts'], 'the mint helper is imported by the genesis code only');
-  assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/lib/identity/mailbox-auth-mint.ts', 'src/lib/invite/meeting.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'the derivation is imported by the mint helper, by the v2 transport (the one sanctioned reader of the root) and by the invite formats, which derive an invite\'s one-time mailbox from that invite\'s own random root and never read the identity\'s: the next line holds that');
-  assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/lib/identity/client-store.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'the root is READ by the v2 transport only (the poll builder imports the transport but never touches the root, its loader or its seed derivation); no other non-test caller');
-  assert.deepEqual(filesMatching(/storeMailboxAuthRoot/), ['src/lib/identity/browser-identity.ts', 'src/lib/identity/client-store.ts'], 'the store function is defined in client-store and called by the genesis wiring only');
+  assert.deepEqual(filesMatching(importOf('mailbox-auth-seed'), ['mailbox-auth-seed.ts']), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/mailbox-auth-mint.ts', 'src/lib/invite/meeting.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'seed restore, mint, the v2 transport and the invite formats import the derivation; the invite formats derive an invite\'s one-time mailbox from that invite\'s own random root and never read the identity\'s');
+  assert.deepEqual(filesMatching(/loadMailboxAuthRoot/), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/client-store.ts', 'src/lib/sync/mailbox-v2-transport.ts'], 'only restore checks an existing root outside the transport');
+  assert.deepEqual(filesMatching(/storeMailboxAuthRoot/), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/browser-identity.ts', 'src/lib/identity/client-store.ts'], 'the store function is defined in client-store and called by genesis and seed recovery only');
 });
 
-test('S6 the unlock healer, every import path and the phrase restore never write or create a root', () => {
+test('S6 only phrase recovery can rederive a root, never the unlock healer or a seedless import', () => {
   const store = clientStore();
   for (const sig of ['async function ensureDeviceMailboxesOnUnlock(', 'export async function importAll(', 'export async function importAllWithPassword(', 'export async function importVaultContentsReport(']) {
     assert.doesNotMatch(fnBody(store, sig), FORBID, sig);
   }
-  assert.doesNotMatch(read('src/components/recovery/seedVaultRestore.ts'), FORBID, 'the phrase restore');
+  assert.match(read('src/components/recovery/seedVaultRestore.ts'), /mailboxRootFromMasterSecret\(_ms, generation\)/, 'the phrase restore');
   const bi = browserIdentity();
   for (const m of ['importSovereignBackup', 'importEncryptedBackup']) assert.doesNotMatch(methodBody(bi, m), FORBID, `browser-identity.ts ${m}`);
 });
@@ -188,23 +188,29 @@ test('S8a the genesis code derives BEFORE the master secret is zeroed, as an unc
 
 test('S13 genesis zeroes the master secret in a FINALLY, in BOTH genesis functions: every other use of it sits inside the try that finally closes, so a throw from a derive or a store cannot skip the fill', () => {
   const targets: Array<{ file: string; needles: string[] }> = [
-    { file: 'src/lib/identity/browser-identity.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await mintMailboxAuth(masterSecret', 'await storeVault(', 'await storeShards('] },
+    { file: 'src/lib/identity/browser-identity.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await mintMailboxAuth(masterSecret', 'await storeVault(', 'await initDeviceMailboxAtGenesis('] },
     { file: 'src/lib/identity/core.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await this.storeVault('] },
   ];
   for (const { file, needles } of targets) {
     const code = noComments(methodBody(read(file), 'generateIdentity'));
-    const open = /await createKeyVault\([^)]*\);\s*try \{/.exec(code);
+    const open = /const masterSecret = generateMasterSecret\(\);\s*try \{/.exec(code);
     assert.ok(open, `${file}: the try opens IMMEDIATELY after the statement that creates the master secret (no statement, and so no throw, between them)`);
     const tryAt = open.index + open[0].length;
     const fin = /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/.exec(code);
     assert.ok(fin, `${file}: a finally whose whole body is the zeroing`);
     assert.ok(fin.index > tryAt, `${file}: the finally closes the try that was opened above`);
     const body = code.slice(tryAt, fin.index);
-    assert.doesNotMatch(body, /\bcatch\b|\bfinally\b|\breturn\b/, `${file}: no catch (it could swallow a failure), no inner finally and no return between the try and its finally`);
+    assert.doesNotMatch(body, /\bcatch\s*\{|\bfinally\b/, `${file}: no catch (it could swallow a failure), no inner finally`);
+    assert.ok(body.includes('await seedGenesis(masterSecret)'));
+    assert.ok(body.indexOf('await seedGenesis(masterSecret)') < body.indexOf('await createKeyVault('));
+    assert.match(body, /await createKeyVault\(\s*keyBundle, threshold, totalShares, fingerprint, masterSecret, \{ createShards: false \}/);
+    assert.doesNotMatch(body, /storeShards\(/);
+    assert.equal(body.match(/\breturn\b/g)?.length, 1);
+    assert.match(body, /return \{ identity, fingerprint, seedPhrase, shards, vault \};\s*$/);
     const uses = [...code.matchAll(/\bmasterSecret\b/g)].map((m) => m.index as number);
     const outside = uses.filter((i) => !(i > tryAt && i < fin.index + fin[0].length) && i > open.index + open[0].length);
     assert.deepEqual(outside, [], `${file}: no use of the master secret AFTER the finally`);
-    assert.equal(uses.filter((i) => i < tryAt).length, 1, `${file}: before the try the master secret only appears in the destructuring of createKeyVault`);
+    assert.equal(uses.filter((i) => i < tryAt).length, 1, `${file}: before the try the master secret only appears in the generation statement`);
     for (const needle of needles) {
       assert.ok(body.indexOf(needle) >= 0, `${file}: ${needle} sits inside the protected window`);
     }

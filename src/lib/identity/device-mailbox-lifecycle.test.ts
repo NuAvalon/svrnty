@@ -76,7 +76,7 @@ test('client-store: getMyDeviceMailbox returns secrets+publicKeys+fp for the act
 
 test('browser-identity: genesis generates the mailbox BEFORE storeIdentity and fires genesis hooks AFTER', () => {
   const src = browserIdentity();
-  const genAt = src.indexOf('initDeviceMailboxAtGenesis(fingerprint)');
+  const genAt = src.indexOf('initDeviceMailboxAtGenesis(fingerprint, masterSecret)');
   const storeAt = src.indexOf('storeIdentity(fingerprint, identity)');
   const hooksAt = src.indexOf('runGenesisHooks(fingerprint)');
   assert.ok(genAt >= 0, 'genesis must generate the device mailbox');

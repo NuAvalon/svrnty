@@ -13,6 +13,7 @@ import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
 import { KeyFileDoesNotMatch, KeyFileDeviceRowDoesNotMatch, RestoreFormatUnrecognized } from './restore-errors';
 import { restoreVaultContacts, type VaultContactsReport } from '../contacts/restore-report';
+import { RestoreThrow } from '../crypto/coded-error';
 import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
@@ -54,6 +55,7 @@ import { answersBefore, beforeAdd, idFromKeys, personRowOf, spellingOf, whoAnswe
 import { removeAllOwnerDataPlaintext } from './owner-data-legacy';
 import { blockPatch } from '../contacts/metadata-patches';
 import { admitContact } from '../trust/admit-contact';
+import { newInstall } from './install';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
 import { newGatePass } from '../crypto/gate-token';
 // ★★ TRUSTED-DEFINITION CONSISTENCY (#158853): the §G sweep derives "trusted" from the ONE shared
@@ -67,6 +69,7 @@ import { scrubAffirmWireMutual } from '../trust/affirm-wire-purge';
 // we take only its public-block builder (runtime) + its public-block type (erased).
 import {
   generateMailboxKeypair,
+  deriveDeviceMailboxKeypair,
   serializeMailboxKeypair,
   deserializeMailboxKeypair,
   toPublicKeys,
@@ -76,6 +79,7 @@ import {
 import { deriveMailboxFp, type MailboxPublicKeys, type MailboxSecretKeys } from '../crypto/mailbox-envelope';
 import { mailboxPublicOf, validateMailboxPublic, type DeviceMailboxPublic, type StoredMailbox } from './device-mailbox';
 import { backupShardsProblem } from './backup-shards-shape';
+import { equalBytes } from '@noble/curves/utils.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
@@ -397,7 +401,7 @@ export async function initSessionKey(passphrase: string): Promise<void> {
  */
 let _unlockVerifiedOwners: Set<string> = new Set();
 
-const OWNER_KEY_STORES = ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox'];
+const OWNER_KEY_STORES = ['keys', 'pq_keys', 'vaults', 'shards', 'device_mailbox', 'mailbox_auth'];
 const MAX_CONTACT_SAMPLES = 3;
 
 /** A recovery kit row (vault, own shards) in the owner-bound form: sealed with its store and its owner in the AAD. Only these two stores have it. Read here, written by a later release. */
@@ -427,6 +431,8 @@ async function ownerRowOpens(store: string, owner: string, record: unknown, key:
 function ownerVerifyChecks(owner: string, contactRows: Array<Record<string, unknown>>, key: CryptoKey): Array<{ tryable(): Promise<boolean>; opens(): Promise<boolean> }> {
   const sources: Array<{ tryable(): Promise<boolean>; opens(): Promise<boolean> }> = [];
   for (const store of OWNER_KEY_STORES) {
+    // A root left by an interrupted restore binds the passphrase but cannot by itself verify an unlock.
+    if (store === 'mailbox_auth') continue;
     let row: Promise<unknown> | null = null;
     const read = () => (row ??= txGet<unknown>(store, owner));
     sources.push({
@@ -558,13 +564,13 @@ export class KeyRecordWrongPassphrase extends Error {
   }
 }
 
-async function decryptKeyData(record: EncryptedKeyRecord): Promise<{ privateKey: string; passphrase: string }> {
-  if (!_sessionKey) throw new Error('Session locked — call initSessionKey() first');
+async function decryptKeyData(record: EncryptedKeyRecord, key = _sessionKey): Promise<{ privateKey: string; passphrase: string }> {
+  if (!key) throw new Error('Session locked — call initSessionKey() first');
   const iv = fromBase64(record.iv);
   const ciphertext = fromBase64(record.ciphertext);
   let decrypted: Uint8Array;
   try {
-    decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, _sessionKey, ciphertext));
+    decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext));
   } catch {
     throw new KeyRecordWrongPassphrase();
   }
@@ -1498,6 +1504,34 @@ export async function markDeliveryRestored(ownerFingerprint: string): Promise<vo
 /** A restore's marker: the choice is not known on this device, so the owner is asked once and nothing is sent until they answer. */
 export async function markDeliveryDefaultUnknown(ownerFingerprint: string): Promise<void> {
   await writeDeliveryDefaultIfAbsent(ownerFingerprint, { v: 1, value: 'unknown' });
+}
+
+// An install belongs to the owner on THIS device only. Keep it off the
+// plaintext identity wrapper and out of every export, including the vault.
+const INSTALL_RECORD_ID = 'piece2:install';
+function installSettingKey(fp: string): string {
+  return `install:${fp}`;
+}
+
+export async function renewInstall(fp: string): Promise<void> {
+  if (!_sessionKey) throw new Error('Session locked');
+  const snap = sealSnapshot();
+  const value = await encryptContactRecord(snap.key, INSTALL_RECORD_ID, fp, newInstall());
+  await txPut('settings', { key: installSettingKey(fp), value }, { snap });
+}
+
+export async function getInstall(fp: string): Promise<ReturnType<typeof newInstall> | null> {
+  if (!_sessionKey) throw new Error('Session locked');
+  const snap = sealSnapshot();
+  const row = await txGet<{ value: { iv: string; ciphertext: string; enc_version: number } }>('settings', installSettingKey(fp));
+  if (!row) return null;
+  const rec = await decryptContactRecord<ReturnType<typeof newInstall>>(snap.key, INSTALL_RECORD_ID, fp, row.value);
+  if (snap.revoked) throw new Error('Session locked');
+  if (typeof rec.id !== 'string' || !/^[0-9a-f]{32}$/.test(rec.id) ||
+      typeof rec.installedAt !== 'string' || !Number.isFinite(Date.parse(rec.installedAt))) {
+    throw new Error('Invalid install');
+  }
+  return rec;
 }
 
 // ── Visibility default: the GLOBAL default a person added from now on starts with, a sealed per-owner record ───────────────────
@@ -3265,6 +3299,7 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
  */
 const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
+  { name: 'install', recordId: INSTALL_RECORD_ID, settingKey: installSettingKey },
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
   { name: 'held-affirms', recordId: HELD_AFFIRMS_RECORD_ID, settingKey: heldAffirmsSettingKey },
   { name: 'delivery-default', recordId: DELIVERY_RECORD_ID, settingKey: deliverySettingKey },
@@ -3792,12 +3827,6 @@ async function heldPieceForms(holderFingerprint: string): Promise<HeldForm[]> {
 export const LEGACY_DEVICE_EXTRAS: ReadonlyArray<{ name: string; forms: (fingerprint: string, databases: Set<string>) => Promise<HeldForm[]> }> = [
   // Held pieces: sealed -> a passphrase exists; the pre-sealing plaintext shape -> legacy (healed by the set step); anything else -> malformed.
   { name: 'held_shards', forms: (fp) => heldPieceForms(fp) },
-  // The mailbox auth root was born sealed (Blocker-C): ANY row is under a passphrase, or malformed. Never legacy.
-  { name: 'mailbox_auth', forms: async (fp) => {
-    const r = await txGet<Record<string, unknown>>('mailbox_auth', fp);
-    if (!r) return [];
-    return [r.enc_version !== undefined && typeof r.iv === 'string' && typeof r.ciphertext === 'string' ? 'encrypted' : 'malformed'];
-  } },
   // The per-identity notes database: its key is derived from a passphrase, so its existence alone means one exists.
   { name: 'notes-db', forms: async (fp, databases) => (databases.has(notesDbNameOf(fp)) ? ['encrypted'] : []) },
   // A biometric blob wraps a passphrase that must keep working.
@@ -4086,6 +4115,7 @@ const LEGACY_KEY_SHAPE: Record<string, ((r: Record<string, unknown>) => boolean)
   vaults: (r) => typeof r.vault === 'object' && r.vault !== null,
   shards: (r) => typeof r.shards_data === 'object' && r.shards_data !== null,
   device_mailbox: undefined,
+  mailbox_auth: undefined,
 };
 
 function keyRecordForm(store: string, r: Record<string, unknown>): HeldForm {
@@ -4408,17 +4438,16 @@ export async function getMyDeviceMailbox(
   };
 }
 
-/**
- * Generate + persist a fresh device mailbox at identity GENESIS and return its PUBLIC block for the
- * caller to stamp onto the IdentityData wrapper (so the card builder can read it later). Called ONCE,
- * synchronously inside browser-identity.generateIdentity, after the session is unlocked. Fail-closed via
- * storeDeviceMailbox. The keypair is random (NO derivation from any identity/pair secret) — a device-
- * mailbox compromise reads only inbound mail, never the identity key.
- */
-export async function initDeviceMailboxAtGenesis(fingerprint: string): Promise<DeviceMailboxPublic> {
-  const kp = generateMailboxKeypair();
-  await storeDeviceMailbox(fingerprint, serializeMailboxKeypair(kp));
-  return mailboxPublicOf(toPublicKeys(kp));
+/** Only legacy, absent-row healing lacks the master secret and uses random keys. */
+export async function initDeviceMailboxAtGenesis(fingerprint: string, masterSecret?: Uint8Array): Promise<DeviceMailboxPublic> {
+  const kp = masterSecret ? deriveDeviceMailboxKeypair(masterSecret, 0) : generateMailboxKeypair();
+  try {
+    await storeDeviceMailbox(fingerprint, serializeMailboxKeypair(kp));
+    return mailboxPublicOf(toPublicKeys(kp));
+  } finally {
+    kp.x25519Sec.fill(0);
+    kp.mlkem1024Sec.fill(0);
+  }
 }
 
 // ── mailbox_auth: the mailbox AUTH root at rest ──
@@ -4454,7 +4483,32 @@ export async function loadMailboxAuthRoot(fingerprint: string): Promise<MailboxA
     throw new Error('mailbox_auth record malformed (missing enc_version) — refusing to treat as absent');
   }
   const decrypted = await decryptKeyData(record as unknown as EncryptedKeyRecord); // throws on decrypt-fail
-  const p = JSON.parse(decrypted.privateKey);
+  return parseMailboxAuthRoot(decrypted.privateKey);
+}
+
+// Restore can inspect an existing row without publishing a session or creating a device salt.
+export async function assertMailboxRootBeforeRestore(
+  fingerprint: string, passphrase: string, generation: number, root: Uint8Array,
+): Promise<void> {
+  const record = await txGet<EncryptedKeyRecord>('mailbox_auth', fingerprint);
+  if (!record) return;
+  const salt = (await txGet<{ value: string }>('settings', 'key_encryption_salt'))?.value;
+  if (!salt || record.salt !== salt || record.enc_version !== ENC_VERSION) {
+    throw new RestoreThrow('mailbox-generation-mismatch', 'Mailbox generation mismatch');
+  }
+  const key = await deriveSessionKey(passphrase, fromBase64(salt));
+  const held = parseMailboxAuthRoot((await decryptKeyData(record, key)).privateKey);
+  try {
+    if (held.generation !== generation || !equalBytes(held.root, root)) {
+      throw new RestoreThrow('mailbox-generation-mismatch', 'Mailbox generation mismatch');
+    }
+  } finally {
+    held.root.fill(0);
+  }
+}
+
+function parseMailboxAuthRoot(privateKey: string): MailboxAuthRootRecord {
+  const p = JSON.parse(privateKey);
   const isIndex = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 2147483647;
   if (!p || !isIndex(p.generation) || !isIndex(p.counter) || typeof p.root !== 'string' || !/^[0-9a-f]{64}$/.test(p.root)) {
     throw new Error('mailbox_auth record malformed — refusing to use it');
@@ -5949,7 +6003,10 @@ export async function exportAll(fingerprint: string, includePrivateKeys: boolean
     backup.keys = await loadKey(fingerprint) ?? undefined;
     backup.pq_keys = await loadPQKeys(fingerprint) ?? undefined;
     backup.vault = await loadVault(fingerprint) ?? undefined;
-    backup.shards = await loadShards(fingerprint) ?? undefined;
+    if (!identity.seed_derived && backup.vault?.shamir?.threshold !== 0) {
+      const shards = await loadShards(fingerprint);
+      if (shards) backup.shards = shards;
+    }
     // Device mailbox is a liveness nicety, not a launch-blocker — a corrupt one must NOT fail the
     // whole (critical-key) backup, so guard the read rather than letting a decrypt-fail throw propagate.
     try {
@@ -6226,10 +6283,13 @@ export async function importAll(backup: SovereignBackup): Promise<PlaintextImpor
   const fingerprint = await assertPlaintextBackupIdentityBinds(backup);
   // The pieces record is stored as the file has it, so it is judged here with the other reads, before anything is written. One that is not a usable set is NOT stored, and the rest of the
   // backup still restores: the identity and keys matter more than a record of who holds the pieces. It is never silent when the device is left with no record: the report says so and the screen tells the person.
-  const shardsUsable = !backup.shards || backupShardsProblem(backup.shards, fingerprint) === null;
+  const shardsUsable = !backup.shards || (!backup.identity.seed_derived && backup.vault?.shamir?.threshold !== 0 && backupShardsProblem(backup.shards, fingerprint) === null);
   await assertRestoreKeepsOwnerDomain(fingerprint, '', 'keeps-open-session');
 
   await storeIdentity(fingerprint, backup.identity);
+  // After the identity: a restore whose first owner write fails then leaves nothing of the owner's here, the install marker included,
+  // so its verdict stays 'none' and the person is never told part of it was saved (restore-with-password e2e (k)).
+  await renewInstall(fingerprint);
   // A restore: the choice is UNKNOWN on this device unless the file tightens it (a plaintext file may only say 'off').
   await writeDeliveryDefaultIfAbsent(fingerprint, restrictOnly(backup.delivery_receipts_default) === 'off' ? { v: 1, value: 'off' } : { v: 1, value: 'unknown' });
 
@@ -6382,7 +6442,11 @@ export async function importVaultContentsReport(
     );
   }
 
+  // The session check that renewInstall made first stays first (the same error), so a locked phone still writes nothing; the install marker
+  // itself is renewed after the identity, so a restore whose first owner write fails leaves nothing of the owner's here.
+  if (!_sessionKey) throw new Error('Session locked');
   await storeIdentity(fp, contents.identity);
+  await renewInstall(fp);
   // A restore: keep what the passphrase-authenticated vault carries (any of the three), else the choice is unknown here. Never overwrites a
   // record this device already holds.
   const carried = (contents.trustGraph as unknown as { delivery_receipts_default?: unknown } | null)?.delivery_receipts_default;

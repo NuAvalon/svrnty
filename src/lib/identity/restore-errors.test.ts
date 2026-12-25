@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { RestoreThrow } from '../crypto/coded-error';
 import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartway, RestoreStoppedNothingSaved, RestoreMayHaveSaved, RESTORE_MESSAGES, contactsReportLines } from './restore-errors';
 import { EnvelopeRefused } from '../crypto/password-envelope';
 import { DEVICE_PASSWORD_MIN } from './device-password';
@@ -169,4 +170,28 @@ test('R9 the choose-a-device-password lines are the copy owner\'s words, built f
   const defs = ['restore-errors.ts', 'client-store.ts'].filter((f) => /export const DEVICE_PASSWORD_MIN\s*=/.test(readFileSync(new URL('./' + f, import.meta.url), 'utf8')));
   assert.deepEqual(defs, [], 'no second definition');
   assert.match(readFileSync(new URL('./device-password.ts', import.meta.url), 'utf8'), /export const DEVICE_PASSWORD_MIN = 12;/);
+});
+
+test('Q2 seed restore refusals give distinct next steps without echoing the error', () => {
+  for (const [code, message] of [
+    ['mailbox-generation-mismatch', 'This phone already holds a different mailbox for this identity. Restore on a fresh browser profile, or use the backup file from that mailbox.'],
+    ['seed-backup-identity-mismatch', "These recovery words don't match this backup file. Check you have the file for this identity."],
+    ['invalid-mailbox-index', 'This backup file is damaged. Try an older copy.'],
+  ]) {
+    const failure = classifyRestoreFailure(lookalike(code, 'private details'));
+    assert.notEqual(failure.message, RESTORE_MESSAGES.unknown);
+    assert.deepEqual(failure, { code, message });
+  }
+});
+
+test('a keyless identity import on a locked device: its own sentence, and the screen refuses before any write', () => {
+  const f = classifyRestoreFailure(new RestoreThrow('import-needs-unlock', 'ZZ-OWN-TEXT-ZZ'));
+  assert.equal(f.code, 'import-needs-unlock');
+  assert.equal(f.message, RESTORE_MESSAGES.importNeedsUnlock);
+  assert.ok(!f.message.includes('ZZ-OWN-TEXT-ZZ'));
+  const src = readFileSync(new URL('../../components/SoverentityFrontend.tsx', import.meta.url), 'utf8');
+  const branch = src.slice(src.indexOf("// Raw identity object"), src.indexOf('throw new RestoreFormatUnrecognized();', src.indexOf("// Raw identity object")));
+  const guard = branch.indexOf("if (!isSessionUnlocked()) throw new RestoreThrow('import-needs-unlock'");
+  assert.ok(guard > 0, 'the keyless branch checks the session');
+  for (const write of ['renewInstall(', 'storeIdentity(', 'markDeliveryRestored(', 'setActiveFingerprint(']) assert.ok(guard < branch.indexOf(write), `${write} comes after the check`);
 });

@@ -18,6 +18,7 @@
 // full live 2-device auto-advance (needs a live relay channel back — the current relay is a
 // single-use dead-drop), and real-device e2e. Nothing here touches prod.
 
+import { useHasShards } from '@/components/recovery/use-has-shards';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createRelay } from '@/lib/sync/relay';
 import { buildOwnCard } from '@/lib/identity/own-card';
@@ -100,6 +101,7 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
 
   // Step 5 — the tear.
   const [showTear, setShowTear] = useState(false);
+  const canGive = useHasShards(state.step === 'tear' ? ownerFingerprint : undefined);
   const firstContact = contacts[0]; // demo target; a fuller build lets the giver choose
   const tearTarget = firstContact
     ? { id: firstContact.id, name: firstContact.peer_name, fingerprint: firstContact.peer_fingerprint }
@@ -284,7 +286,7 @@ export function Ceremony({ identity, contacts = [], onClose }: CeremonyProps) {
         )}
 
         {/* STEP 5 — the tear */}
-        {state.step === 'tear' && (
+        {state.step === 'tear' && canGive && (
           <div>
             <h2 style={headingStyle}>Tear off a piece</h2>
             <p style={subStyle}>

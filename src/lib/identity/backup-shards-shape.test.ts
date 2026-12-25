@@ -113,7 +113,7 @@ test('BS5 THE POLICY AND THE ORDER: judged after the identity binding and before
   const plain = s.slice(a, b);
   const withPw = s.slice(b, end);
   assert.equal(s.split('backupShardsProblem(').length - 1, 1, 'exactly one call site');
-  const judge = 'const shardsUsable = !backup.shards || backupShardsProblem(backup.shards, fingerprint) === null;';
+  const judge = 'const shardsUsable = !backup.shards || (!backup.identity.seed_derived && backup.vault?.shamir?.threshold !== 0 && backupShardsProblem(backup.shards, fingerprint) === null);';
   assert.equal(plain.split(judge).length - 1, 1, 'importAll judges the record once, against the bound fingerprint');
   const bind = 'await assertPlaintextBackupIdentityBinds(backup);';
   assert.ok(plain.indexOf(bind) >= 0 && plain.indexOf(bind) < plain.indexOf(judge), 'after the identity binding');

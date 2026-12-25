@@ -8,6 +8,8 @@ import { join } from 'path';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { randomBytes } from '@noble/hashes/utils.js';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
+import { deriveDeviceMailboxKeypair, serializeMailboxKeypair } from '../crypto/mailbox-keys';
+import { seedGenesis } from './seed-genesis';
 import { seedPhraseToMasterSecret } from '../crypto/recovery';
 import {
   DOMAIN_ROTATION,
@@ -248,10 +250,12 @@ test('genesis path (core.ts): pin is minted before fill(0) and re-derives from t
   const dir = await mkdtemp(join(tmpdir(), 'svrnty-mint-'));
   try {
     const id = new SoverentityIdentity({ storageDir: dir });
-    const { identity, seedPhrase } = await id.generateIdentity(
+    const { identity, seedPhrase, shards, vault } = await id.generateIdentity(
       { name: 'Mint', email: 'mint@x.test' },
       { shamirThreshold: 2, shamirShares: 3 },
     );
+    assert.deepEqual(shards, []);
+    assert.deepEqual(vault.shamir, { threshold: 0, total_shares: 0 });
     const pin = identity.next_authority_commitment;
     assert.ok(pin);
     assert.match(pin, /^[0-9a-f]{64}$/);
@@ -260,6 +264,13 @@ test('genesis path (core.ts): pin is minted before fill(0) and re-derives from t
     assert.equal(identity.durable?.fingerprint, identity.identity.fingerprint);
     const masterSecret = seedPhraseToMasterSecret(seedPhrase);
     assert.equal(deriveNextAuthorityCommitment(masterSecret, 1), pin);
+    const genesis = await seedGenesis(masterSecret);
+    assert.equal(genesis.fingerprint, identity.identity.fingerprint);
+    assert.equal(genesis.publicKey, identity.identity.public_key);
+    const device = await id.loadDevice(genesis.fingerprint);
+    assert.match(device.install.id, /^[0-9a-f]{32}$/);
+    assert.deepEqual(device.receive, serializeMailboxKeypair(deriveDeviceMailboxKeypair(masterSecret, 0)));
+    assert.ok(!JSON.stringify(await id.exportIdentity(genesis.fingerprint, true)).includes(device.install.id));
     masterSecret.fill(0);
   } finally {
     await rm(dir, { recursive: true, force: true });

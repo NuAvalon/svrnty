@@ -1,11 +1,25 @@
 'use client';
 
 // One-time soul-seed / recovery-phrase reveal after forge.
-// Shows the phrase produced by createKeyVault (hex groups today) — does not invent crypto.
+// Shows the phrase produced by createKeyVault — does not invent crypto.
 
 import { useState } from 'react';
 import { solarEmber as E, solarGlass } from './solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
+
+async function clearClipboard(clipboard: Pick<Clipboard, 'writeText'>) {
+  try {
+    await clipboard.writeText('');
+  } catch {
+    // Best effort. The browser may deny a delayed write.
+  }
+}
+
+export async function copyRecoveryWords(words: string, clipboard: Pick<Clipboard, 'writeText'> = navigator.clipboard) {
+  await clipboard.writeText(words);
+  // Keep the timer alive after the reveal closes, without retaining the words.
+  setTimeout(clearClipboard, 60_000, clipboard);
+}
 
 export function SoulSeedReveal({
   seedPhrase,
@@ -28,7 +42,7 @@ export function SoulSeedReveal({
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(seedPhrase);
+      await copyRecoveryWords(seedPhrase);
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -83,11 +97,13 @@ export function SoulSeedReveal({
           Write this down.
         </h1>
         <p style={{ color: E.muted, fontSize: 13, lineHeight: 1.5, margin: '0 0 16px', textAlign: 'center' }}>
-          Your recovery code. Write it down and keep it somewhere safe you&apos;ll still have if you lose your passphrase. If you lose your passphrase, the recovery code restores your identity without it. Keep your .svrnty backup file safe too — this recovery code opens that file, it can&apos;t rebuild you alone. Shown once — this is <strong style={{ color: E.text }}>not</strong> your everyday passphrase.
+          Anyone who has these words can rebuild your keys, act as you and read messages waiting for you, without your phone. Keep them on paper, somewhere only you can reach. To restore on this app today you also need your .svrnty backup file. Shown once — this is <strong style={{ color: E.text }}>not</strong> your everyday passphrase.
         </p>
-        <p style={{ color: E.dim, fontSize: 12, lineHeight: 1.45, margin: '0 0 16px', textAlign: 'center' }}>
-          Social-recovery shards ({threshold}-of-{shardCount}) stay local for the tear ceremony.
-        </p>
+        {shardCount > 0 && (
+          <p style={{ color: E.dim, fontSize: 12, lineHeight: 1.45, margin: '0 0 16px', textAlign: 'center' }}>
+            Social-recovery shards ({threshold}-of-{shardCount}) stay local for the tear ceremony.
+          </p>
+        )}
 
         <div
           data-testid="seed-phrase-display"
@@ -129,7 +145,7 @@ export function SoulSeedReveal({
             cursor: 'pointer',
           }}
         >
-          {copied ? 'Copied' : 'Copy code'}
+          {copied ? 'Copied. This app clears the clipboard after 60 seconds if it can, so paste it somewhere safe now.' : 'Copy code'}
         </button>
 
         <label
