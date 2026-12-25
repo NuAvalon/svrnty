@@ -115,7 +115,7 @@ test('S7 clearAll stays GENERIC: it clears every store it finds, with no fixed l
 
 // ---- the root reaches no export, no import, no healer, no restore ----
 
-test('S4 the root reaches NO export: exportAll, the vault payload block and every other exit name none of the mailbox-auth symbols', () => {
+test('S4 the root leaves in ONE place, the passphrase-sealed vault (readLinksForVault, with the links): exportAll and every other exit name none of the mailbox-auth symbols', () => {
   const store = clientStore();
   const a = store.indexOf('export async function exportAll(');
   const exportAll = store.slice(a, store.indexOf('\n}\n', a));
@@ -133,7 +133,8 @@ test('S4 the root reaches NO export: exportAll, the vault payload block and ever
   assert.doesNotMatch(read('src/lib/contacts/book-export.ts'), FORBID, 'E7 the contacts book export');
   assert.doesNotMatch(read('src/components/ContactManagement.tsx'), FORBID, 'E7 the contacts screen');
   assert.doesNotMatch(read('src/lib/crypto/encrypted-backup.ts'), FORBID, 'E4 encryptBackup');
-  assert.doesNotMatch(read('src/lib/sync/vault.ts'), FORBID, 'vault.ts');
+  assert.equal(read('src/lib/sync/vault.ts').match(/mailbox_auth/g)?.length, 1, 'vault.ts names it once: the optional member');
+  assert.deepEqual(filesMatching(/\breadLinksForVault\(/, ['client-store.ts']), ['src/components/export/VaultExportDialog.tsx'], 'one caller: the sealed vault export');
 });
 
 function walk(dir: string, out: string[] = []): string[] {
@@ -160,11 +161,15 @@ test('S5 who may touch the root: the mint helper has ONE non-test importer; the 
   assert.deepEqual(filesMatching(/storeMailboxAuthRoot/), ['src/components/recovery/seedVaultRestore.ts', 'src/lib/identity/browser-identity.ts', 'src/lib/identity/client-store.ts'], 'the store function is defined in client-store and called by genesis and seed recovery only');
 });
 
-test('S6 only phrase recovery can rederive a root, never the unlock healer or a seedless import', () => {
+test('S6 only phrase recovery can rederive a root, never the unlock healer or a seedless import; the sealed vault brings the root itself back, last and only with the links', () => {
   const store = clientStore();
-  for (const sig of ['async function ensureDeviceMailboxesOnUnlock(', 'export async function importAll(', 'export async function importAllWithPassword(', 'export async function importVaultContentsReport(']) {
+  for (const sig of ['async function ensureDeviceMailboxesOnUnlock(', 'export async function importAll(', 'export async function importAllWithPassword(']) {
     assert.doesNotMatch(fnBody(store, sig), FORBID, sig);
   }
+  const vault = fnBody(store, 'export async function importVaultContentsReport(');
+  assert.doesNotMatch(vault, /mailboxRootFromMasterSecret|mailbox-auth-seed|mailbox-auth-mint|storeMailboxAuthRoot/, 'the vault restore derives and mints nothing');
+  assert.match(vault, /links\.state === 'restored' \? await restoreCarriedMailboxRoot\(fp, carriedKeys\?\.mailbox_auth, madeAt\)/, 'the root only with the links');
+  assert.equal((store.match(/\brestoreCarriedMailboxRoot\(/g) ?? []).length, 2, 'its definition and that one call');
   assert.match(read('src/components/recovery/seedVaultRestore.ts'), /mailboxRootFromMasterSecret\(_ms, generation\)/, 'the phrase restore');
   const bi = browserIdentity();
   for (const m of ['importSovereignBackup', 'importEncryptedBackup']) assert.doesNotMatch(methodBody(bi, m), FORBID, `browser-identity.ts ${m}`);

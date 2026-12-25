@@ -206,13 +206,11 @@ test('K7 NO export carries K, in any form (S2): exportAll with and without keys,
   }
 });
 
-test('K8 static: K is in NO vault or export path yet (M6 adds the vault, under its own review), and no console call touches the record', () => {
+test('K8 static: exportAll never names K (only the passphrase-sealed vault carries it, links-backup.ts), and no console call touches the record', () => {
   const src = clientStore();
   const exportBody = src.slice(src.indexOf('export async function exportAll('), src.indexOf('\n}\n', src.indexOf('export async function exportAll(')));
   assert.ok(exportBody.length > 0);
   assert.doesNotMatch(exportBody, /pair_?key|PAIR_KEYS/i);
-  const vault = readFileSync(join(REPO, 'src/lib/sync/vault.ts'), 'utf8');
-  assert.doesNotMatch(vault, /pair_?key/i, 'the vault does not carry K in M1 (Archie 610: M6)');
   const block = src.slice(src.indexOf('const PAIR_KEYS_RECORD_ID'), src.indexOf('export async function deletePairKey('));
   assert.ok(block.length > 0, 'the record block exists');
   assert.doesNotMatch(block, /\bconsole\./);

@@ -393,12 +393,35 @@ export interface ConsumeV2 {
   /** Created ONCE per poller, outlives a cycle (the session does not). */
   readonly attribution: AttributionBook;
   /**
+   * True for a while after a restore (identity/client-store.ts readRestoreMark): a letter under a pass this book does not have is HELD, not acked. The backup may be older than the
+   * link it came through, and a newer backup restored on top brings the pass. Bounded by HELD_UNKNOWN_MAX / HELD_UNKNOWN_MAX_BYTES, oldest first.
+   */
+  readonly holdUnknownPass?: boolean;
+  /**
    * The persisted replay claim (optional: absent = the in-memory store, nothing to bind or settle). bind tells the session which APPLIED-ENVELOPE id (relay, mailbox, relay envelope id, blob hash) a blob
    * has, BEFORE the verdict is asked: the claim's env. settle turns the claim pending -> done for a blob, called AFTER the envelope's apply is durable and BEFORE its ack; it REJECTS on failure, and
    * then the id is not acked (it stays on the relay and is retried). A blob the session did not claim is a no-op.
    */
   bind?(blob: string, env: string): void;
   settle?(blob: string): Promise<void>;
+}
+
+/** At most half of a mailbox (1000 letters, 16 MiB) may be letters held under an unknown pass, so letters under a known pass always have room. */
+export const HELD_UNKNOWN_MAX = 500;
+export const HELD_UNKNOWN_MAX_BYTES = 8 * 1024 * 1024;
+
+/** Which held letters are over the bound: the oldest first (the relay lists a mailbox oldest first), until the rest fits. Pure. */
+export function heldUnknownOverflow<T extends { bytes: number }>(oldestFirst: readonly T[], max: number = HELD_UNKNOWN_MAX, maxBytes: number = HELD_UNKNOWN_MAX_BYTES): T[] {
+  let count = oldestFirst.length;
+  let bytes = oldestFirst.reduce((n, e) => n + e.bytes, 0);
+  const out: T[] = [];
+  for (const e of oldestFirst) {
+    if (count <= max && bytes <= maxBytes) break;
+    out.push(e);
+    count -= 1;
+    bytes -= e.bytes;
+  }
+  return out;
 }
 
 export interface ConsumeSummary {
@@ -432,6 +455,7 @@ export interface ConsumeSummary {
   deferred?: number; // #712: envelopes left on the relay because the pass ran out of time (present when outOfTime is wired)
   gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'undecodable' = dropped after K attributed throws)
   gateFaults?: Record<string, number>; // v2 only: envelopes this device could not decide this poll, by cause (numbers only; never acked)
+  heldUnknownPass?: number; // v2 only, after a restore: letters left on the relay because this backup has no pass for them (a number only)
   rejected?: number; // HTTP status when the poll request itself was refused (e.g. 401 owner-auth), or a 2xx whose body was not a list; absent on a clean poll — a rejected poll is NOT an empty mailbox
 }
 
@@ -457,7 +481,7 @@ type Outcome =
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
   | { kind: 'terminal'; cls: TerminalClass; replay?: { code: string; key: 'spent' | 'forged' | 'failed' } } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
-  | { kind: 'retryable'; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
+  | { kind: 'retryable'; unknownPass?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
 /** Layer 3: tell the optional hop-trail hook. Fail-open: it can never affect consume. */
@@ -808,6 +832,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       /* best effort: the frames stay held and are released on a later poll */
     }
   }
+  const heldUnknown = new Map<string, { id: string; blob: string; bytes: number }>(); // v2, after a restore: letters under a pass this book does not have, in the relay's order (oldest first)
   const handle = async (env: (typeof envelopes)[number], forced: boolean): Promise<'ended' | 'skipped' | Outcome['kind']> => {
     // N10: the poll-cycle unlock ended (identity locked/switched mid-tick). Everything left is UNDECIDED, not
     // undecryptable: stop and leave it in the mailbox; never decrypt/persist the rest under another identity.
@@ -865,6 +890,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (v2c) {
       if (outcome.kind !== 'retryable' && outcome.kind !== 'held') resolvedIds.add(env.envelope_id);
       else if (outcome.kind === 'retryable' && outcome.v2fault) deps.v2!.attribution.note(env.envelope_id, outcome.v2fault);
+      if (outcome.kind === 'retryable' && outcome.unknownPass) heldUnknown.set(env.envelope_id, { id: env.envelope_id, blob: env.blob, bytes: env.blob.length });
     }
     if (txn && key && (outcome.kind === 'applied' || outcome.kind === 'note' || outcome.kind === 'receipt')) txn.stored(key);
     if (txn && key && outcome.kind === 'note') notesByKey.set(key, { id: env.envelope_id, blob: env.blob, fp: outcome.event.from_fingerprint });
@@ -961,6 +987,12 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       await door({ id, blob: env.blob, need: 'none' });
       undecodable++;
     }
+    // Held after a restore, but never more than half the box: over the bound the oldest go, as a refused letter always did.
+    for (const over of heldUnknownOverflow([...heldUnknown.values()])) {
+      await door({ id: over.id, blob: over.blob, need: 'none' });
+      heldUnknown.delete(over.id);
+    }
+    if (heldUnknown.size > 0) summary.heldUnknownPass = heldUnknown.size;
   }
 
   // Held envelopes (kept on the relay for retry): each gets a record so its FIRST-SEEN time survives across polls, then the keep bound
@@ -1116,9 +1148,9 @@ interface V2Cycle {
  * ACCEPTED blob (a live, unblocked pass holder whose body is malformed: its row is the v1 behavior). A blob the gate never SAW (verdict null) is never cleared:
  * it writes no row (it may be a blocked sender's), is not attributed to the envelope, and does not prove the opener healthy.
  * POLICY => benign 'gate-refused' (acked, counted by the session, NO row), except 'epoch-window': counted, NOT acked (a receiver clock that is wrong in
- * either direction must not destroy mail; the relay deletes it at its own TTL). FAULT => retryable, never acked.
+ * either direction must not destroy mail; the relay deletes it at its own TTL), and 'unknown-pass' while a restore is recent (ConsumeV2.holdUnknownPass). FAULT => retryable, never acked.
  */
-function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle): Outcome | null {
+function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle, holdUnknownPass = false): Outcome | null {
   if (v === null) {
     // UNSEEN: not a package => refused as not-hybrid (acked, no row; counted here, the session never saw it); a package the gate never decided => a LOCAL fault
     if (asMailboxEnvelopePackage(blob) === null) {
@@ -1134,6 +1166,7 @@ function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle): Ou
   }
   if (v.kind === 'policy') {
     if (v.reason !== 'not-hybrid') cycle.healthy = true; // anything but "not even a package" means the opener ran
+    if (v.reason === 'unknown-pass' && holdUnknownPass) return { kind: 'retryable', unknownPass: true };
     return v.reason === 'epoch-window' ? { kind: 'retryable' } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
   }
   cycle.faults[v.cause] = (cycle.faults[v.cause] ?? 0) + 1;
@@ -1373,12 +1406,12 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
   try {
     signed = await deps.decrypt(blob);
   } catch {
-    const gated = deps.v2 && v2c ? v2Outcome(v2verdict(), blob, v2c) : null; // v2: a refusal or a local fault is not a loss: it must not write a row
+    const gated = deps.v2 && v2c ? v2Outcome(v2verdict(), blob, v2c, deps.v2?.holdUnknownPass === true) : null; // v2: a refusal or a local fault is not a loss: it must not write a row
     if (gated) return gated;
     return { kind: 'terminal', cls: { reason: classifyBlob(blob) === 'other' ? 'unknown-format' : 'decrypt-failed' } };
   }
   if (!signed && deps.v2 && v2c) {
-    const gated = v2Outcome(v2verdict(), blob, v2c); // v2: asked BEFORE the loss below, once, after the wrapped opener has decided
+    const gated = v2Outcome(v2verdict(), blob, v2c, deps.v2?.holdUnknownPass === true); // v2: asked BEFORE the loss below, once, after the wrapped opener has decided
     if (gated) return gated;
   }
   if (signed && deps.v2 && v2c) {

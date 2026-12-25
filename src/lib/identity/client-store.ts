@@ -12,7 +12,7 @@ import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './re
 import { canonicalAuthorityPin } from './authority-pin';
 import { DEVICE_PASSWORD_MIN } from './device-password';
 import { KeyFileDoesNotMatch, KeyFileDeviceRowDoesNotMatch, RestoreFormatUnrecognized } from './restore-errors';
-import { restoreVaultContacts, type VaultContactsReport } from '../contacts/restore-report';
+import { LINKS_NOT_BACK_LINE, restoreVaultContacts, type VaultContactsReport } from '../contacts/restore-report';
 import { RestoreThrow } from '../crypto/coded-error';
 import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
@@ -32,6 +32,7 @@ import { parseVisibilityDefault, startKnowChoice, type KnowChoice, type Visibili
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
+import { mergeCarriedLinks, NO_LINKS, type CarriedLinks, type LinkLists, type LinksMergeReport } from './links-backup';
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
@@ -388,6 +389,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // piece-2: lazily ensure every identity has a device mailbox (heals pre-v4 identities). Best-effort,
   // never throws into unlock; regenerates only on genuine absence, never on a decrypt-fail (see fn).
   await ensureDeviceMailboxesOnUnlock();
+  // Give an identity made before the seed release its mailbox auth root, once. Best-effort, never throws into unlock.
+  await ensureMailboxAuthRootsOnUnlock();
   // Complete a Block whose record write did not finish, and latch every person the record or the removed list names that has no latch yet (a crash between a restore and its
   // rebuild leaves exactly that). Best-effort, never throws into unlock.
   await repairBlocksOnUnlock();
@@ -2065,8 +2068,8 @@ export async function importBeaconKeyRecord(ownerFingerprint: string, candidate:
 
 // ── The owner's BOOK of issued passes (the blinded mailbox gate) ──────────────────────────────────────────────────────────────────────────────────────────
 // A pass is a secret that lets one person write to the owner, so the whole list is ONE sealed owner record in the settings store, the same pattern as the removed list: a reserved AAD
-// id, the owner as authenticated data, fail-closed when locked, listed in OWNER_SEALED_SETTINGS, never read by exportAll and in NO backup (a restore that can receive gated mail has
-// entered the recovery phrase, which re-issues every pass; the vault cannot carry the mailbox root, so it carries no pass either). Every change is ONE compare-and-swap (updateSealed),
+// id, the owner as authenticated data, fail-closed when locked, listed in OWNER_SEALED_SETTINGS, never read by exportAll. The passphrase-sealed vault
+// carries it with the pair keys (links-backup.ts), so a restore keeps every link. Every change is ONE compare-and-swap (updateSealed),
 // so a pass id is unique by construction and a re-issue of everything is atomic. These are the INBOUND passes: the ones the owner ISSUED. Nothing calls them yet.
 const GATE_PASSES_RECORD_ID = 'gate:issued-passes'; // reserved AAD id
 function gatePassesSettingKey(ownerFingerprint: string): string {
@@ -2541,8 +2544,8 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
 
 // ── The owner's PAIR KEYS (K: one secret per person, made at the joiner's Admit, carried once in the joiner-response) ───────────────────────────────────
 // #1105 M1b. ONE owner-sealed record, ONE entry per person, listed in OWNER_SEALED_SETTINGS. K is a long-lived pair secret, so: never in exportAll, the plaintext
-// or encrypted backup, an import or a contact.update; NOT in the vault yet (M6 adds the passphrase vault, under its own review: until then a restore has no K and
-// that person's trust lines stay dark until a re-Grow). FIRST K WINS per person (Flint 607 S3): a different K for a person who already has one is a CONFLICT that
+// or encrypted backup, an import or a contact.update; only the passphrase-sealed vault carries it, together with the passes of the same
+// link (links-backup.ts). FIRST K WINS per person: a different K for a person who already has one is a CONFLICT that
 // writes nothing and is returned for the caller to report; the same K again writes nothing. A Remove / Block deletes the person's K in the same commit as both
 // passes (Flint 611, M4), so a re-Grow can store a fresh one. Every change is ONE compare-and-swap (updateSealed). Nothing calls these yet.
 const PAIR_KEYS_RECORD_ID = 'trust:pair-keys'; // reserved AAD id
@@ -2664,8 +2667,8 @@ export async function deletePairKey(ownerFingerprint: string, peer: string): Pro
 // A set is one unit: a pass the owner issued to a person, its id, and the pair key K that goes with it. The pass book can hold two passes for one person; the pair-key list
 // can't (FIRST K WINS, setPairKey stays as it is). So a set that isn't the person's current one lives here: ONE owner-sealed record, AT MOST ONE entry per person, with the
 // set's pass id (its pass and seq are in the pass book), its K, and 'waiting' (made at this owner's own Accept, not yet proved by a frame from the other side) or 'leaving'
-// (kept until the other side has proved the new set: M2). Listed in OWNER_SEALED_SETTINGS; never in exportAll, a backup, an import or the vault: losing it fails closed (the
-// pair isn't mutual until a new Grow). K is never logged and never put in an error message.
+// (kept until the other side has proved the new set: M2). Listed in OWNER_SEALED_SETTINGS; never in exportAll, a plain backup or an import; the passphrase-sealed vault
+// carries it with the rest of the link (links-backup.ts). K is never logged and never put in an error message.
 const SECOND_SETS_RECORD_ID = 'trust:second-sets'; // reserved AAD id
 function secondSetsSettingKey(ownerFingerprint: string): string {
   return `second_sets:${ownerFingerprint}`;
@@ -3033,6 +3036,341 @@ export async function giverSetRows(
   return { expects, ops };
 }
 
+// ── The links in the backup ───────────────────────────────────────────────────────────────────────────────────────
+// The passphrase-sealed vault carries every link whole: the issued passes and their mark, the pair keys and the second sets as ONE member (`links`), beside `gate_outbound`, and the
+// mailbox auth root. Never in exportAll, never in the vault's header, never in the recovery envelope. The rule for putting a person's set back is links-backup.ts.
+
+/** The strict reader of the `links` member. Exact fields, each list by its own strict reader; anything else is null and the whole member is refused. */
+export function parseCarriedLinks(x: unknown): CarriedLinks | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const r = x as Record<string, unknown>;
+  if (Object.keys(r).length !== 5 || r.v !== 1) return null;
+  const book = parseGateBook({ hwm: r.hwm, passes: r.issued });
+  const pair = parsePairKeys(r.pair);
+  const second = parseSecondSets(r.second);
+  if (!book || !pair || !second) return null;
+  return { v: 1, hwm: book.hwm, issued: book.passes, pair, second };
+}
+
+/** Several rows of several stores as of ONE moment: one read transaction, so a write that lands meanwhile is in all of them or in none. */
+async function txGetTogether(wanted: ReadonlyArray<{ store: string; key: string }>): Promise<unknown[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const out: unknown[] = wanted.map(() => null);
+    const tx = db.transaction([...new Set(wanted.map((w) => w.store))], 'readonly');
+    wanted.forEach((w, i) => {
+      const req = tx.objectStore(w.store).get(w.key);
+      req.onsuccess = () => { out[i] = req.result ?? null; };
+    });
+    tx.oncomplete = () => { db.close(); resolve(out); };
+    tx.onerror = () => { db.close(); reject(tx.error); };
+    tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+  });
+}
+
+/** The mailbox auth root as the vault carries it. */
+export interface CarriedMailboxAuth { generation: number; counter: number; root: string }
+
+/** The link members of the vault's keys. `links_left_out` = this device could not read them all, so none of them is in this backup; a restore must then not read "no links" out of it. */
+export interface VaultLinkMembers {
+  links?: CarriedLinks;
+  links_left_out?: true;
+  gate_outbound?: OutboundGatePass[];
+  mailbox_auth?: CarriedMailboxAuth;
+  device_mailbox?: ReturnType<typeof serializeMailboxKeypair>;
+}
+
+/**
+ * What the passphrase-sealed vault carries of this owner's links, read as of one moment. One unreadable record leaves out the links AND the root: a root without its passes would
+ * let the restored phone collect mail it can only destroy. For the vault export alone; every value in here is a secret.
+ */
+export async function readLinksForVault(ownerFingerprint: string): Promise<VaultLinkMembers> {
+  requireUnlockedBook();
+  const [bookRow, outRow, pairRow, setsRow, rootRow] = await txGetTogether([
+    { store: 'settings', key: gatePassesSettingKey(ownerFingerprint) }, { store: 'settings', key: gateOutboundSettingKey(ownerFingerprint) },
+    { store: 'settings', key: pairKeysSettingKey(ownerFingerprint) }, { store: 'settings', key: secondSetsSettingKey(ownerFingerprint) },
+    { store: 'mailbox_auth', key: ownerFingerprint },
+  ]) as [SealedRow | null, SealedRow | null, SealedRow | null, SealedRow | null, EncryptedKeyRecord | null];
+  const book = await decodeSealed(bookRow, ownerFingerprint, GATE_PASSES_RECORD_ID, parseGateBook);
+  const out = await decodeSealed(outRow, ownerFingerprint, GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
+  const pair = await decodeSealed(pairRow, ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
+  const sets = await decodeSealed(setsRow, ownerFingerprint, SECOND_SETS_RECORD_ID, parseSecondSets);
+  let root: CarriedMailboxAuth | null = null;
+  let readable = [book, out, pair, sets].every((r) => r.state !== 'unreadable');
+  if (rootRow) {
+    try {
+      if (rootRow.enc_version !== ENC_VERSION) throw new Error('mailbox_auth record malformed');
+      const held = parseMailboxAuthRoot((await decryptKeyData(rootRow)).privateKey);
+      root = { generation: held.generation, counter: held.counter, root: bytesToHex(held.root) };
+      held.root.fill(0);
+    } catch { readable = false; }
+  }
+  const members: VaultLinkMembers = {};
+  const mailbox = await loadDeviceMailbox(ownerFingerprint).catch(() => null); // unreadable = left out; a restore then makes a new one, as before
+  if (mailbox) members.device_mailbox = serializeMailboxKeypair(mailbox);
+  if (!readable) return { ...members, links_left_out: true }; // the passes from other people too: without the key and my own passes they are half a link
+  if (out.state === 'ok' && out.value.length > 0) members.gate_outbound = out.value;
+  const passes = book.state === 'ok' ? book.value : { hwm: 0, passes: [] };
+  return {
+    ...members,
+    links: { v: 1, hwm: passes.hwm, issued: passes.passes, pair: pair.state === 'ok' ? pair.value : [], second: sets.state === 'ok' ? sets.value : [] },
+    ...(root ? { mailbox_auth: root } : {}),
+  };
+}
+
+/** 'other-mailbox' = this phone uses another mailbox than the backup's, so no link went in: its people write to the backup's. `rootReplaced` = the unused root here gave way to the backup's. */
+export type LinksRestoreReport = { state: 'restored' | 'missing' | 'refused' | 'other-mailbox'; rootReplaced?: true } & LinksMergeReport;
+const NO_LINKS_CHANGE: LinksMergeReport = { restored: 0, same: 0, conflicts: 0, latched: 0, noContact: 0 };
+
+/**
+ * Put the vault's links back: ONE commit over the four records for all people, each person's set whole or not at all (mergeCarriedLinks). STRICT: one bad entry in either member
+ * refuses both; so does a `latched` of null (who is blocked cannot be known). What this device holds for a person the restore will latch is dropped from the outbound list, as
+ * before. An unreadable record here THROWS: it is never written over.
+ * `mailbox` = the backup's root. When this phone holds ANOTHER one, the links would come back under a mailbox their people don't write to. If the held one never gave out a pass and
+ * the identity is not seed-derived (the unlock step made it: ensureMailboxAuthRootsOnUnlock), the backup's replaces it, with the mark, in this same commit; else no link goes in.
+ */
+export async function restoreCarriedLinks(
+  ownerFingerprint: string, carried: unknown, carriedOutbound: unknown, latched: ReadonlySet<string> | null,
+  mailbox?: { root: unknown; madeAt: string | null; seedDerived: boolean },
+): Promise<LinksRestoreReport> {
+  requireUnlockedBook();
+  if (carried === undefined) return { state: 'missing', ...NO_LINKS_CHANGE };
+  const links = parseCarriedLinks(carried);
+  const outbound = carriedOutbound === undefined ? [] : parseOutboundGatePasses(carriedOutbound);
+  if (!links || !outbound || latched === null) return { state: 'refused', ...NO_LINKS_CHANGE };
+  const back: LinkLists = { book: { hwm: links.hwm, passes: links.issued }, outbound, pair: links.pair, second: links.second };
+  const keys = [gatePassesSettingKey(ownerFingerprint), gateOutboundSettingKey(ownerFingerprint), pairKeysSettingKey(ownerFingerprint), secondSetsSettingKey(ownerFingerprint)];
+  const backRoot = parseCarriedMailboxAuth(mailbox?.root); // malformed or none = nothing to compare; restoreCarriedMailboxRoot reports it
+  try {
+    for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+      const snap = sealSnapshot();
+      const known = new Set((await getAllContacts(ownerFingerprint)).map((c) => String((c as { fingerprint?: unknown }).fingerprint ?? '')));
+      const markKey = restoreMarkSettingKey(ownerFingerprint);
+      const read = await txGetTogether([...keys, markKey].map((key) => ({ store: 'settings', key })).concat({ store: 'mailbox_auth', key: ownerFingerprint }));
+      const rows = read.slice(0, 4) as Array<SealedRow | null>;
+      const rootRow = read[5] as EncryptedKeyRecord | null;
+      const book = await decodeSealed(rows[0], ownerFingerprint, GATE_PASSES_RECORD_ID, parseGateBook);
+      const out = await decodeSealed(rows[1], ownerFingerprint, GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
+      const pair = await decodeSealed(rows[2], ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
+      const sets = await decodeSealed(rows[3], ownerFingerprint, SECOND_SETS_RECORD_ID, parseSecondSets);
+      for (const r of [book, out, pair, sets]) if (r.state === 'unreadable') throw new Error('a link record is unreadable; refusing to write over it');
+      const stored: LinkLists = {
+        book: book.state === 'ok' ? book.value : NO_LINKS.book, outbound: out.state === 'ok' ? out.value : [],
+        pair: pair.state === 'ok' ? pair.value : [], second: sets.state === 'ok' ? sets.value : [],
+      };
+      const anotherRoot = backRoot !== null && rootRow !== null && !(await isSameRoot(rootRow, backRoot)); // an unreadable root THROWS
+      const replace = anotherRoot && !mailbox!.seedDerived && stored.book.hwm === 0 && stored.book.passes.length === 0;
+      const kept = anotherRoot && !replace;
+      const { next, report } = mergeCarriedLinks({ ...stored, outbound: withoutLatched(stored.outbound, latched).kept }, kept ? NO_LINKS : back, latched, known);
+      // A backup without a single link loses nothing under another mailbox.
+      const done: LinksRestoreReport = {
+        state: kept && back.book.passes.length + back.outbound.length + back.pair.length + back.second.length > 0 ? 'other-mailbox' : 'restored', ...(replace ? { rootReplaced: true as const } : {}), ...report,
+      };
+      const changed = (a: unknown, b: unknown): boolean => JSON.stringify(a) !== JSON.stringify(b);
+      const ops: TxOp[] = [];
+      if (changed(stored.book, next.book)) ops.push({ store: 'settings', value: { key: keys[0], value: await sealGatePasses(ownerFingerprint, next.book, snap) } });
+      if (changed(stored.outbound, next.outbound)) ops.push({ store: 'settings', value: { key: keys[1], value: await sealOutboundGatePasses(ownerFingerprint, next.outbound, snap) } });
+      if (changed(stored.pair, next.pair)) ops.push({ store: 'settings', value: { key: keys[2], value: await sealPairKeys(ownerFingerprint, next.pair, snap) } });
+      if (changed(stored.second, next.second)) ops.push({ store: 'settings', value: { key: keys[3], value: await sealSecondSets(ownerFingerprint, next.second, snap) } });
+      const expects: Expect[] = keys.map((key, i) => ({ store: 'settings', key, expected: rows[i] as unknown as StoredRow }));
+      if (backRoot) expects.push({ store: 'mailbox_auth', key: ownerFingerprint, expected: rootRow as unknown as StoredRow }); // the root this was decided on
+      if (replace) {
+        ops.push(await sealedRootOp(ownerFingerprint, backRoot, snap), await sealedMarkOp(ownerFingerprint, { v: 1, restored_at: realNowSeconds(), made_at: mailbox!.madeAt, links: 'restored' }, true, snap));
+        expects.push({ store: 'settings', key: markKey, expected: read[4] as StoredRow });
+      }
+      if (ops.length === 0) return done;
+      if (await sealedCommit(await openDB(), [...expects, epochExpectOf(snap)], ops)) {
+        fireTrustEvidenceChange(ownerFingerprint);
+        return done;
+      }
+    }
+    throw new Error('The link records changed too often during the restore; nothing was written');
+  } finally {
+    backRoot?.root.fill(0);
+  }
+}
+
+async function isSameRoot(row: EncryptedKeyRecord, other: MailboxAuthRootRecord): Promise<boolean> {
+  if (row.enc_version !== ENC_VERSION) throw new Error('mailbox_auth record malformed (missing enc_version)');
+  const held = parseMailboxAuthRoot((await decryptKeyData(row)).privateKey);
+  try { return held.generation === other.generation && equalBytes(held.root, other.root); } finally { held.root.fill(0); }
+}
+/** The write of a root, for a commit that has decided it may go in. */
+async function sealedRootOp(ownerFingerprint: string, rec: MailboxAuthRootRecord, snap: SessionSnapshot): Promise<TxOp> {
+  const sealed = await encryptKeyData({ privateKey: JSON.stringify({ generation: rec.generation, counter: rec.counter, root: bytesToHex(rec.root) }), passphrase: '' }, snap);
+  return { store: 'mailbox_auth', value: { fingerprint: ownerFingerprint, ...sealed } };
+}
+/** The write of a mark beside the one held now (nextRestoreMark); an unreadable one is replaced. The caller's commit expects the row it read before. */
+async function sealedMarkOp(ownerFingerprint: string, mark: RestoreMark, rootHere: boolean, snap: SessionSnapshot): Promise<TxOp> {
+  const prev = await readRestoreMark(ownerFingerprint);
+  const next = nextRestoreMark(prev.state === 'ok' ? prev.value : null, mark, rootHere);
+  return { store: 'settings', value: { key: restoreMarkSettingKey(ownerFingerprint), value: await encryptContactRecord(snap.key, RESTORE_MARK_RECORD_ID, ownerFingerprint, next) } };
+}
+
+// The restore mark: when this device last took an identity from a backup, when that backup was made, and what it said about links. The Gate panel shows it for a while: links made
+// after ANY backup are not in it, and nobody else can tell the owner.
+const RESTORE_MARK_RECORD_ID = 'links:restore-mark'; // reserved AAD id
+function restoreMarkSettingKey(ownerFingerprint: string): string {
+  return `restore_mark:${ownerFingerprint}`;
+}
+/**
+ * `links`: 'restored' = they came back; 'missing' = the backup says there were some, but they are not in it or could not be used; 'old-file' = a file from before backups carried links,
+ * which cannot say; 'words-only' = the recovery phrase alone brought the mailbox back, and no file yet. `made_at` = the backup's own date (ISO), null when there is none.
+ */
+export interface RestoreMark { v: 1; restored_at: number; made_at: string | null; links: 'restored' | 'missing' | 'old-file' | 'words-only' }
+const MARK_ORDER: ReadonlyArray<RestoreMark['links']> = ['words-only', 'old-file', 'missing', 'restored'];
+/**
+ * The mark after one more restore. The one that says more stays, and between two alike the later backup date, because what both files held is here now. While no mailbox root is
+ * here a loss is not forgotten: the unlock step reads it before it makes a new one.
+ */
+export function nextRestoreMark(prev: RestoreMark | null, next: RestoreMark, rootHere: boolean): RestoreMark {
+  if (!prev) return next;
+  const by = MARK_ORDER.indexOf(next.links) - MARK_ORDER.indexOf(prev.links);
+  const keepPrev = by < 0 || (prev.links === 'missing' && !rootHere) || (by === 0 && Date.parse(prev.made_at ?? '') > (next.made_at === null ? -Infinity : Date.parse(next.made_at)));
+  return keepPrev ? { ...prev, restored_at: next.restored_at } : next;
+}
+export function parseRestoreMark(x: unknown): RestoreMark | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const r = x as Record<string, unknown>;
+  if (Object.keys(r).length !== 4 || r.v !== 1 || (r.links !== 'restored' && r.links !== 'missing' && r.links !== 'old-file' && r.links !== 'words-only')) return null;
+  if (r.made_at !== null && !(typeof r.made_at === 'string' && Number.isFinite(Date.parse(r.made_at)))) return null;
+  if (typeof r.restored_at !== 'number' || !Number.isInteger(r.restored_at) || r.restored_at < 0) return null;
+  return { v: 1, restored_at: r.restored_at, made_at: r.made_at as string | null, links: r.links };
+}
+export const readRestoreMark = (ownerFingerprint: string): Promise<SealedRead<RestoreMark>> =>
+  readSealed(ownerFingerprint, restoreMarkSettingKey(ownerFingerprint), RESTORE_MARK_RECORD_ID, parseRestoreMark);
+
+/**
+ * Is this phone still inside the time in which mail sent before its restore can be waiting at the relay (the relay's own hold)? Then a letter under a pass this book does not have
+ * is held, not refused. A mark that cannot be read counts as recent, with no
+ * end: holding loses nothing, the poll bounds what is held (HELD_UNKNOWN_MAX, HELD_UNKNOWN_MAX_BYTES), and the relay's own expiry ends each letter. The next restore writes a new mark.
+ */
+export async function restoreIsRecent(ownerFingerprint: string, nowMs: number = Date.now()): Promise<boolean> {
+  const mark = await readRestoreMark(ownerFingerprint);
+  if (mark.state === 'absent') return false;
+  return mark.state === 'unreadable' || nowMs < mark.value.restored_at * 1000 + RELAY_ENVELOPE_HOLD_MS;
+}
+
+function parseCarriedMailboxAuth(x: unknown): MailboxAuthRootRecord | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).length !== 3) return null;
+  try { return parseMailboxAuthRoot(JSON.stringify(x)); } catch { return null; }
+}
+
+/**
+ * THE LAST STEP of a restore: the mailbox auth root, create-if-absent, with the restore mark in the same commit. The caller runs it only after the links are back: a phone that can
+ * collect mail but has no passes would have each letter refused and deleted at the relay. 'kept' = this device already holds this very root; 'refused' = it holds another one, or the
+ * member is malformed: nothing is written and the held root stays.
+ */
+export async function restoreCarriedMailboxRoot(ownerFingerprint: string, carried: unknown, madeAt: string | null, nowSeconds: number = realNowSeconds()): Promise<'restored' | 'kept' | 'refused' | 'missing'> {
+  requireUnlockedBook();
+  if (carried === undefined) return 'missing';
+  const back = parseCarriedMailboxAuth(carried);
+  if (!back) return 'refused';
+  try {
+    for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+      const snap = sealSnapshot();
+      const held = await loadMailboxAuthRoot(ownerFingerprint); // present but unreadable THROWS
+      if (held) {
+        const same = held.generation === back.generation && equalBytes(held.root, back.root);
+        held.root.fill(0);
+        return same ? 'kept' : 'refused';
+      }
+      const markKey = restoreMarkSettingKey(ownerFingerprint);
+      const markRow = (await txGet<StoredRow>('settings', markKey)) ?? null;
+      const won = await sealedCommit(await openDB(), [
+        { store: 'mailbox_auth', key: ownerFingerprint, expected: null as unknown as StoredRow }, { store: 'settings', key: markKey, expected: markRow as StoredRow }, epochExpectOf(snap),
+      ], [
+        await sealedRootOp(ownerFingerprint, back, snap),
+        await sealedMarkOp(ownerFingerprint, { v: 1, restored_at: nowSeconds, made_at: madeAt, links: 'restored' }, true, snap),
+      ]);
+      if (won) return 'restored';
+    }
+    throw new Error('The mailbox root changed too often during the restore; nothing was written');
+  } finally {
+    back.root.fill(0);
+  }
+}
+
+/**
+ * The recovery phrase brought the mailbox root back: add it, create-if-absent. On a phone that did not have this identity the mark 'words-only' goes in with it, in ONE commit: the mailbox
+ * is live again, but no pass is here, so its letters must be held and the owner told. Where the identity is already here, its contacts and links are too, and there is nothing to say.
+ */
+export async function storeMailboxAuthRootFromWords(ownerFingerprint: string, rec: MailboxAuthRootRecord): Promise<'added' | 'exists'> {
+  if (await loadIdentity(ownerFingerprint)) return storeMailboxAuthRoot(ownerFingerprint, rec);
+  const snap = sealSnapshot(); // throws when locked
+  const markKey = restoreMarkSettingKey(ownerFingerprint);
+  for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    const [markRow, rootRow] = await txGetTogether([{ store: 'settings', key: markKey }, { store: 'mailbox_auth', key: ownerFingerprint }]);
+    if (rootRow) return 'exists';
+    const won = await sealedCommit(await openDB(), [
+      { store: 'mailbox_auth', key: ownerFingerprint, expected: null as unknown as StoredRow }, { store: 'settings', key: markKey, expected: markRow as StoredRow }, epochExpectOf(snap),
+    ], [
+      await sealedRootOp(ownerFingerprint, rec, snap),
+      await sealedMarkOp(ownerFingerprint, { v: 1, restored_at: realNowSeconds(), made_at: null, links: 'words-only' }, true, snap),
+    ]);
+    if (won) return 'added';
+  }
+  throw new Error('The mailbox root changed too often during the restore; nothing was written');
+}
+
+/**
+ * The mark of a file restore whose root did not go in with one: none was in the file, or it is here already (the words brought it). Written when somebody's links came back, when an
+ * earlier restore left a mark, or when no root is here. A phone that lost nothing gets none from its own backup.
+ */
+async function markFileRestore(ownerFingerprint: string, links: RestoreMark['links'], madeAt: string | null, cameBack: boolean): Promise<void> {
+  const rootHere = (await loadMailboxAuthRoot(ownerFingerprint).then((r) => { r?.root.fill(0); return r !== null; }, () => true)); // unreadable = here
+  if (!cameBack && rootHere && (await readRestoreMark(ownerFingerprint)).state === 'absent') return;
+  const snap = sealSnapshot();
+  const markKey = restoreMarkSettingKey(ownerFingerprint);
+  for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    const row = ((await txGet<StoredRow>('settings', markKey)) ?? null) as StoredRow;
+    const op = await sealedMarkOp(ownerFingerprint, { v: 1, restored_at: realNowSeconds(), made_at: madeAt, links }, rootHere, snap);
+    if (await sealedCommit(await openDB(), [{ store: 'settings', key: markKey, expected: row }, epochExpectOf(snap)], [op])) return;
+  }
+  throw new Error('The restore mark changed too often; nothing was written');
+}
+
+/** What a vault says about links. Every backup since this rule writes the `links` field, empty or not, so no field means an older app made the file; a root without the field, or passes from others without it, is a loss. */
+function linksInFile(keys: { links?: unknown; links_left_out?: unknown; mailbox_auth?: unknown; gate_outbound?: unknown[] } | undefined, state: LinksRestoreReport['state']): RestoreMark['links'] {
+  if (state === 'restored' || state === 'other-mailbox') return 'restored'; // the file had them; the screen says why they are not here
+  if (state === 'refused' || keys?.links_left_out !== undefined || keys?.mailbox_auth !== undefined || (keys?.gate_outbound?.length ?? 0) > 0) return 'missing';
+  return 'old-file';
+}
+
+const WORDS_ONLY_LINE = 'Your 24 words brought back your identity, but not your contacts or links. Restoring your most recent backup file can bring those back. '
+  + 'Without one, people will need to link with you again.';
+
+/** The line a person sees for a while after a restore. */
+export function restoredLinksLine(mark: RestoreMark): string {
+  if (mark.links === 'words-only') return WORDS_ONLY_LINE;
+  if (mark.links === 'missing') return LINKS_NOT_BACK_LINE;
+  if (mark.made_at === null) return 'This backup is from an older version of svrnty. Anyone you linked with after you made it will need to link with you again.';
+  const day = new Date(mark.made_at).toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+  return `This backup was made on ${day}. Anyone you linked with after that will need to link with you again.`;
+}
+
+/** The line for this owner now, or null: only while the restore is recent (restoreIsRecent). Locked reads as nothing to show. `live` = isPassExchangeLive(). */
+export async function readRestoredLinksLine(ownerFingerprint: string, live: boolean): Promise<string | null> {
+  if (!live) return null; // nobody can be linked yet; the mark is written all the same, so the line is there from the first day links exist
+  const mark = await readRestoreMark(ownerFingerprint);
+  if (mark.state !== 'ok' || !(await restoreIsRecent(ownerFingerprint))) return null;
+  return mark.value.links === 'missing' && mailboxRootLost(ownerFingerprint) ? null : restoredLinksLine(mark.value); // a lost mailbox has its own line, MAILBOX_ROOT_LOST_COPY
+}
+
+/**
+ * The device mailbox, create-if-absent: on an empty phone the restored card then names the mailbox the owner's contacts already know. A malformed one is refused.
+ * NOT HERE YET: a phone that was unlocked before this restore has made its own, and keeps it, also where the unused auth root gives way to the backup's. It may be on a card somebody
+ * already has, and no record tells. Nothing opens mail with this key today: the letters of the Gate do not use it, and the one
+ * reader that would (affirm-sync.ts startAffirmSync, the onion receive) is not started anywhere. Before it goes on, this needs its own rule.
+ */
+async function restoreCarriedDeviceMailbox(ownerFingerprint: string, carried: unknown): Promise<void> {
+  if (carried === undefined) return;
+  const kp = deserializeMailboxKeypair(carried as Parameters<typeof deserializeMailboxKeypair>[0]); // throws on a wrong length
+  const snap = sealSnapshot();
+  const encrypted = await encryptKeyData({ privateKey: JSON.stringify(serializeMailboxKeypair(kp)), passphrase: '' }, snap);
+  await txAdd('device_mailbox', { fingerprint: ownerFingerprint, ...encrypted }, { snap });
+}
+
 // ── Trust grants: the owner's own "I trust this person", and who holds a pass ────────────────────────────────────────────────────────────────────────────────
 // Trust only for mutual contacts. A person counts as trusted only when THREE sealed facts all name them (trust/effective-trust.ts holds the one decision): this record, a pass
 // FROM them, and a pass issued TO them. This record is ONE owner-sealed list of canonical person ids (AAD id reserved, owner as authenticated data, fail-closed when locked, listed in
@@ -3372,6 +3710,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
   { name: 'second-sets', recordId: SECOND_SETS_RECORD_ID, settingKey: secondSetsSettingKey },
   { name: 'consumed-answers', recordId: CONSUMED_ANSWERS_RECORD_ID, settingKey: consumedAnswersSettingKey },
+  { name: 'restore-mark', recordId: RESTORE_MARK_RECORD_ID, settingKey: restoreMarkSettingKey },
   { name: 'trust-grants', recordId: TRUST_GRANTS_RECORD_ID, settingKey: trustGrantsSettingKey },
   { name: 'method-history', recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey },
   { name: 'owner-card', recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey },
@@ -4516,7 +4855,7 @@ export async function initDeviceMailboxAtGenesis(fingerprint: string, masterSecr
 // ── mailbox_auth: the mailbox AUTH root at rest ──
 // The root of the CURRENT generation, with the generation and the counter. It is a SECRET: sealed at rest exactly like the vault (fail-closed when locked), written
 // CREATE-IF-ABSENT (a second write can never overwrite a root: a blind put at generation 0 over a record already moved to a later generation would hand back the
-// root a stolen phone holds), never repaired or regenerated on unlock, and read by nobody in this slice. The move to a later generation is a SEPARATE explicit,
+// root a stolen phone holds), never repaired or replaced on unlock (an identity from before the seed release gets its first one there: ensureMailboxAuthRootsOnUnlock). The move to a later generation is a SEPARATE explicit,
 // monotonic function (a later change), not built here. Same shape as MailboxAuthRecord in mailbox-auth-mint.ts, kept apart so this file does not import the mint helper.
 export interface MailboxAuthRootRecord {
   generation: number;
@@ -4550,8 +4889,9 @@ export async function loadMailboxAuthRoot(fingerprint: string): Promise<MailboxA
 }
 
 // Restore can inspect an existing row without publishing a session or creating a device salt.
+// `keepHeld` (an identity that is not seed-derived): the held root must still open, but it may differ from the one the words give. Unlock may have given it a random one.
 export async function assertMailboxRootBeforeRestore(
-  fingerprint: string, passphrase: string, generation: number, root: Uint8Array,
+  fingerprint: string, passphrase: string, generation: number, root: Uint8Array, keepHeld = false,
 ): Promise<void> {
   const record = await txGet<EncryptedKeyRecord>('mailbox_auth', fingerprint);
   if (!record) return;
@@ -4562,7 +4902,7 @@ export async function assertMailboxRootBeforeRestore(
   const key = await deriveSessionKey(passphrase, fromBase64(salt));
   const held = parseMailboxAuthRoot((await decryptKeyData(record, key)).privateKey);
   try {
-    if (held.generation !== generation || !equalBytes(held.root, root)) {
+    if (!keepHeld && (held.generation !== generation || !equalBytes(held.root, root))) {
       throw new RestoreThrow('mailbox-generation-mismatch', 'Mailbox generation mismatch');
     }
   } finally {
@@ -4619,6 +4959,64 @@ async function ensureDeviceMailboxesOnUnlock(): Promise<void> {
     } catch (e) {
       // present-but-unreadable (decrypt-fail/malformed) → do NOT overwrite; surface for recovery.
       console.warn('[device-mailbox] ensure skipped (present but unreadable — not overwriting)', fp, e);
+    }
+  }
+}
+
+// Owners whose mailbox auth root is gone although they have already given passes out. In memory only; every unlock decides it again.
+const _mailboxRootLost = new Set<string>();
+
+/** The line a person sees when their mailbox root is gone. */
+export const MAILBOX_ROOT_LOST_COPY =
+  "This device lost the key to the mailbox your linked contacts write to, so their messages can't be collected here. Restoring your most recent backup file may bring it back. If it doesn't, your contacts will need to link with you again.";
+
+/** True when the last unlock found that this owner has given passes out but holds no mailbox auth root. */
+export function mailboxRootLost(ownerFingerprint: string): boolean {
+  return _mailboxRootLost.has(ownerFingerprint);
+}
+
+/**
+ * An identity made before the seed release has no mailbox auth root. At unlock it gets a random one, once, at generation 0 and counter 0. Random, not derived from the identity key:
+ * a leaked identity key must not open the mailbox. Never touched here:
+ *  - a root that is held, readable or not (loadMailboxAuthRoot throws on an unreadable one, and the write below only ever adds);
+ *  - an owner who has already given passes out, or who was restored from a backup its links were missing from: their root was LOST. A new one would hide that their contacts write to the old mailbox, so it is reported instead;
+ *  - a seed-derived identity: its root comes from its words, and a random one here would make the restore from those words refuse.
+ * Two tabs unlocking at once may both draw a root; the store keeps the first, and nobody uses the drawn copy: readers load the stored one.
+ */
+async function ensureMailboxAuthRootsOnUnlock(): Promise<void> {
+  if (!_sessionKey) return; // guard; never called locked
+  let identities: IdentityRecord[];
+  try {
+    identities = await listIdentities();
+  } catch {
+    return;
+  }
+  for (const { fingerprint: fp } of identities) {
+    if (!_unlockVerifiedOwners.has(fp)) continue;
+    try {
+      const held = await loadMailboxAuthRoot(fp); // null = absent; throw = present but unreadable
+      if (held) {
+        held.root.fill(0);
+        _mailboxRootLost.delete(fp);
+        continue;
+      }
+      const mark = await readRestoreMark(fp);
+      if ((await readGateHighWater(fp)) > 0 || (mark.state !== 'absent' && !(mark.state === 'ok' && mark.value.links !== 'missing'))) {
+        _mailboxRootLost.add(fp);
+        console.warn('[mailbox-auth] this identity has had links but no mailbox root is held; none was made');
+        continue;
+      }
+      _mailboxRootLost.delete(fp);
+      const data = await loadIdentity(fp);
+      if (!data || data.seed_derived) continue;
+      const root = crypto.getRandomValues(new Uint8Array(32));
+      try {
+        await storeMailboxAuthRoot(fp, { generation: 0, counter: 0, root });
+      } finally {
+        root.fill(0);
+      }
+    } catch (e) {
+      console.warn('[mailbox-auth] the unlock step was skipped for one identity; nothing was overwritten', e);
     }
   }
 }
@@ -6509,7 +6907,7 @@ export async function importVaultContents(
 export async function importVaultContentsReport(
   contents: VaultContents,
   fingerprint: string,
-): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport; outbound?: OutboundRestoreReport }> {
+): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport; links: LinksRestoreReport; linksInFile: RestoreMark['links']; mailboxRoot: 'restored' | 'kept' | 'refused' | 'missing'; outbound?: OutboundRestoreReport }> {
   const fp = (fingerprint || contents.identity?.identity?.fingerprint || '').trim();
   if (!fp) throw new Error('Invalid vault: no fingerprint');
 
@@ -6529,6 +6927,9 @@ export async function importVaultContentsReport(
   // The session check that renewInstall made first stays first (the same error), so a locked phone still writes nothing; the install marker
   // itself is renewed after the identity, so a restore whose first owner write fails leaves nothing of the owner's here.
   if (!_sessionKey) throw new Error('Session locked');
+  // Read before the write below. Either one says it; a record here that can't be read counts as seed-derived, so its file alone never lets a held root be replaced.
+  const seedDerived = Boolean((contents.identity as { seed_derived?: unknown }).seed_derived) || await txGet<IdentityRecord>('identities', fp)
+    .then((row) => Boolean(row) && (!row?.data?.identity?.fingerprint || Boolean((row.data as { seed_derived?: unknown }).seed_derived)), () => true);
   await storeIdentity(fp, contents.identity);
   await renewInstall(fp);
   // A restore: keep what the passphrase-authenticated vault carries (any of the three), else the choice is unknown here. Never overwrites a
@@ -6569,16 +6970,27 @@ export async function importVaultContentsReport(
 
   // The outbound passes ride the passphrase-authenticated vault only (keys.gate_outbound, optional and additive). Strict, never lowering a pass held here, NONE stored for a person the re-latch
   // below will latch (a block means vanish), REPORTED either way; a throw (locked, or an unreadable record that is never written over) leaves the field out and must not fail the restore.
-  const carriedOutbound = contents.keys?.gate_outbound;
-  const latched = carriedOutbound === undefined ? new Set<string>() : await latchedPeersForRestore(fp, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression).catch(() => null);
-  const outbound = await restoreCarriedOutboundPasses(fp, carriedOutbound, contactsReport.restored, latched).catch(() => undefined);
+  const carriedKeys = contents.keys;
+  const carriedOutbound = carriedKeys?.gate_outbound;
+  const madeAt = typeof contents.sync?.lastModified === 'string' && Number.isFinite(Date.parse(contents.sync.lastModified)) ? contents.sync.lastModified : null;
+  const carriesLinks = carriedKeys?.links !== undefined || carriedKeys?.links_left_out !== undefined; // a file that knows about links never restores a pass alone
+  const latched = carriedOutbound === undefined && !carriesLinks ? new Set<string>() : await latchedPeersForRestore(fp, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression).catch(() => null);
+  // With the links in the backup, each person's set goes back whole, outbound pass included. A backup from before that has the outbound passes alone and restores as it always did.
+  const links: LinksRestoreReport = await restoreCarriedLinks(fp, carriedKeys?.links, carriedOutbound, latched, { root: carriedKeys?.mailbox_auth, madeAt, seedDerived }).catch(() => ({ state: 'refused' as const, ...NO_LINKS_CHANGE }));
+  const outbound = carriesLinks ? undefined : await restoreCarriedOutboundPasses(fp, carriedOutbound, contactsReport.restored, latched).catch(() => undefined);
+  await restoreCarriedDeviceMailbox(fp, carriedKeys?.device_mailbox).catch(() => undefined); // best-effort: without it the next unlock makes one, as before
 
   // The record, the removed list AND the book are now on this device; latch every person the record names and every removed id whose contact is NOT back in the book, BEFORE any
   // depositing path can run (a removed contact who is in the restored book follows Block / Trust, not the append-only list). Best-effort, but the outcome is REPORTED (counts only; not ok when
   // partial, unreadable or failed) and a failure is repaired at the next unlock.
   const latches = await relatchBlocksForOwner(fp).then(relatchReport, () => RELATCH_ERROR);
+  // THE ROOT LAST, and only when the links are back (restoreCarriedMailboxRoot says why). A failure leaves no root, which is reported.
+  const mailboxRoot = links.state === 'other-mailbox' ? 'refused' : links.rootReplaced ? 'restored'
+    : links.state === 'restored' ? await restoreCarriedMailboxRoot(fp, carriedKeys?.mailbox_auth, madeAt).catch(() => 'refused' as const) : 'missing';
+  // The root's own commit wrote the mark; every other way to end here says it now (markFileRestore). Links kept out for another mailbox leave the mark as it was.
+  if (mailboxRoot !== 'restored' && links.state !== 'other-mailbox') await markFileRestore(fp, linksInFile(carriedKeys, links.state), madeAt, links.restored > 0).catch(() => undefined);
   await setActiveFingerprint(fp);
-  return { fingerprint: fp, contacts: contactsReport, latches, ...(outbound ? { outbound } : {}) };
+  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, ...(outbound ? { outbound } : {}) };
 }
 
 // ── Check if identity exists (for UI flow) ──────────────────────

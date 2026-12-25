@@ -37,6 +37,11 @@ export const BEACON_KEY_UNREADABLE_NOTICE =
 export const OUTBOUND_PASSES_UNREADABLE_NOTICE =
   "This backup doesn't include the access passes other people gave you, because they couldn't be read on this device. Your contacts are included.";
 
+// Shown BEFORE the file is saved, when one of the link records cannot be read: then none of them goes in (client-store.ts readLinksForVault). It says more than the notice above and replaces it.
+export const LINKS_LEFT_OUT_NOTICE =
+  "This backup doesn't include your links with other people, because part of them couldn't be read on this device. Your contacts are included. "
+  + "If you restore from this file on a new phone, anyone you're linked with will need to link with you again.";
+
 // Shown BEFORE the file is saved, only when the owner's blocks and removed contacts cannot be put in it (an unreadable record or list, or one too large to carry), because then the backup
 // silently lacks them. It does not appear when there is nothing to carry and it does not block the export. The words are the reviewed copy: they name neither cause (it can be either), name
 // both lists, and say that a restored device starts private, so nothing here implies exposure.
@@ -82,6 +87,7 @@ export function VaultExportDialog({
   const [error, setError] = useState<string | null>(null);
   const [beaconUnreadable, setBeaconUnreadable] = useState(false);
   const [outboundUnreadable, setOutboundUnreadable] = useState(false);
+  const [linksLeftOut, setLinksLeftOut] = useState(false);
   const [suppressionLeftOut, setSuppressionLeftOut] = useState(false);
   const [refusedBlocks, setRefusedBlocks] = useState(0);
 
@@ -98,6 +104,7 @@ export function VaultExportDialog({
     setError(null);
     setBeaconUnreadable(false);
     setOutboundUnreadable(false);
+    setLinksLeftOut(false);
     setSuppressionLeftOut(false);
     setRefusedBlocks(0);
   };
@@ -123,9 +130,9 @@ export function VaultExportDialog({
     if (step !== 'passphrase' || !fingerprint) return;
     let cancelled = false;
     import('@/lib/identity/client-store')
-      .then((m) => m.readOutboundGatePasses(fingerprint))
-      .then((r) => { if (!cancelled) setOutboundUnreadable(r.state === 'unreadable'); })
-      .catch(() => { if (!cancelled) setOutboundUnreadable(true); });
+      .then(async (m) => [await m.readOutboundGatePasses(fingerprint), await m.readLinksForVault(fingerprint)] as const)
+      .then(([r, l]) => { if (cancelled) return; setOutboundUnreadable(r.state === 'unreadable'); setLinksLeftOut(l.links_left_out === true); })
+      .catch(() => { if (!cancelled) setLinksLeftOut(true); });
     return () => { cancelled = true; };
   }, [step, fingerprint]);
 
@@ -147,7 +154,7 @@ export function VaultExportDialog({
     setError(null);
     const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
     try {
-      const { exportAll, loadPQKeys, loadVault, getBeaconKeyRecord, readOutboundGatePasses, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
+      const { exportAll, loadPQKeys, loadVault, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
         '@/lib/identity/client-store'
       );
       // A blocked contact missing from the suppression record is added BEFORE the sealed export reads it. If that repair itself fails the export REFUSES: a backup that silently
@@ -162,12 +169,13 @@ export function VaultExportDialog({
       // #588: carry the beacon key record when the identity has one (none exists until trust is first needed, so today this adds nothing).
       const beaconKey = await getBeaconKeyRecord(fingerprint);
       // The passes other people issued to this owner ride this passphrase-sealed vault only (never exportAll). An unreadable list is left out and the notice above says so; none held adds nothing.
-      const outboundPasses = await readOutboundGatePasses(fingerprint);
+      // The links (passes both ways, pair keys, second sets) and the mailbox root are read as of one moment; if one cannot be read, none of them goes in.
+      const linkMembers = await readLinksForVault(fingerprint);
       const vaultKeys = {
         classical: backup.keys || { privateKey: '', passphrase: '' },
         pq: pqKeys || null,
         ...(beaconKey ? { beacon: beaconKey } : {}),
-        ...(outboundPasses.state === 'ok' && outboundPasses.value.length > 0 ? { gate_outbound: outboundPasses.value } : {}),
+        ...linkMembers,
       };
 
       // Same loose graph shape ContactManagement already packs — fleet packVault
@@ -282,7 +290,14 @@ export function VaultExportDialog({
                 </AlertDescription>
               </Alert>
             )}
-            {outboundUnreadable && (
+            {linksLeftOut && (
+              <Alert data-testid="links-left-out-notice" style={{ borderColor: E.borderLit }}>
+                <AlertDescription className="text-sm" style={{ color: E.text }}>
+                  {LINKS_LEFT_OUT_NOTICE}
+                </AlertDescription>
+              </Alert>
+            )}
+            {outboundUnreadable && !linksLeftOut && (
               <Alert data-testid="outbound-passes-unreadable-notice" style={{ borderColor: E.borderLit }}>
                 <AlertDescription className="text-sm" style={{ color: E.text }}>
                   {OUTBOUND_PASSES_UNREADABLE_NOTICE}

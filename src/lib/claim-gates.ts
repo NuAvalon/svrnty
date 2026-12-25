@@ -170,7 +170,7 @@ export function isRelayMigrateLive(): boolean {
  *
  * FALSE today: M1j builds the joiner's side, but the giver's side (M2: store the carried set at Admit) and the frame side (M3: take the giver's pass from a frame) are
  * not built, so a set made now would be stored on one side only. While false, the Accept makes NO set, writes no pass and carries none: the sheet and the
- * contact work as approved, and the answer leaves without a set (plan v8, the "old joiner" row). Flip to true ONLY with M5 (two devices,
+ * contact work as approved, and the answer leaves without a set (plan v8, the "old joiner" row). Not before backups carry the links (identity/links-backup.ts). Flip to true ONLY with M5 (two devices,
  * headless, mutual both ways) under its own review, and update claim-gates.test.ts in the same change.
  */
 export function isPassExchangeLive(): boolean {

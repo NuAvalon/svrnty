@@ -57,8 +57,22 @@ function backAsKnownLine(r: VaultContactsReport): string | null {
     + `To trust them again, tap Verify on ${one ? 'their' : 'each'} card, check the code with them, then Trust.`;
 }
 
-/** What the owner reads after a restore, or null when everybody came back as they were. */
-export function formatVaultRestoreReport(r: VaultContactsReport): string | null {
-  const lines = [notRestoredLine(r), backAsKnownLine(r), ...contactsReportLines({ blockTightened: r.blockTightened })].filter((l): l is string => l !== null);
+/** The backup says there were links, but they were left out of it or could not be used. */
+export const LINKS_NOT_BACK_LINE = "This backup's links weren't saved or can't be read, so none came back. Anyone you were linked with will need to link with you again.";
+
+/** This phone uses another mailbox than the backup's, and it is in use: no link of the backup went in. */
+const OTHER_MAILBOX_LINE = 'This phone already uses a different mailbox for you, so it kept its own. Anyone who linked with you on the phone this backup came from will need to link with you again.';
+
+/** People linked here under another key than the backup's. Which of the two links they use now, this phone cannot know. */
+function linkedHereLine(n: number): string | null {
+  if (n === 0) return null;
+  if (n === 1) return "1 person was already linked on this phone, so that link was kept and the backup's wasn't used. If messages from them stop, link with them again.";
+  return `${n} people were already linked on this phone, so those links were kept and the backup's weren't used. If messages from any of them stop, link with them again.`;
+}
+
+/** What the owner reads after a restore, or null when everybody came back as they were. `linksInFile` = what the backup said about links, `links` = what became of them (client-store.ts). */
+export function formatVaultRestoreReport(r: VaultContactsReport, linksInFile?: 'restored' | 'missing' | 'old-file' | 'words-only', links?: { state: string; conflicts: number }): string | null {
+  const lines = [notRestoredLine(r), backAsKnownLine(r), linksInFile === 'missing' ? LINKS_NOT_BACK_LINE : null, links?.state === 'other-mailbox' ? OTHER_MAILBOX_LINE : null,
+    linkedHereLine(links?.conflicts ?? 0), ...contactsReportLines({ blockTightened: r.blockTightened })].filter((l): l is string => l !== null);
   return lines.length > 0 ? lines.join(' ') : null;
 }

@@ -178,6 +178,7 @@ const MIXED_CASES: Array<[string, (f: string) => Promise<void>, ((f: string) => 
 for (const [what, make, opensUnderSession] of MIXED_CASES) {
   test(`T3/T7 a plaintext key beside ${what} under another passphrase is "mixed"; the set step refuses and writes nothing; the sealed row still opens under its passphrase`, async () => {
     const f = await sealedOwner(PASS_A);
+    await deleteRaw('mailbox_auth', f); // the unlock's own mailbox root is sealed too: gone BEFORE the case adds its row, which can be a root itself
     await make(f);
     await makeKeyLegacy(f);
     await deleteRaw('device_mailbox', f); // sealedOwner's unlock made one: without this, every case here would be "mixed" because of the mailbox, not because of ${what}
@@ -196,6 +197,7 @@ test('T3c fixture control: the mixed cases above are isolated: the same owner wi
   const f = await sealedOwner(PASS_A);
   await makeKeyLegacy(f);
   await deleteRaw('device_mailbox', f);
+  await deleteRaw('mailbox_auth', f); // and the unlock's mailbox root, sealed for the same reason
   assert.equal(await stateOf(f), 'legacy-only', 'so in each case above, the one row it adds is what makes the owner mixed');
   store.lockSession();
 });
@@ -486,6 +488,7 @@ async function settingsOnlyMixed(pass: string): Promise<string> {
   await store.setHeldAffirmatives(f, {});
   await makeKeyLegacy(f);
   await deleteRaw('device_mailbox', f); // sealedOwner's unlock made one (sealed): with it the unlock's own verify would see the owner
+  await deleteRaw('mailbox_auth', f); // and the unlock's mailbox root, sealed for the same reason
   return f;
 }
 /** Every row this owner has anywhere the store keeps owner data (the restore's own snapshot, plus held pieces and an independent read of the mailbox auth root), for a scoped "nothing written". */
