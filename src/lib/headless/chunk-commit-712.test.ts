@@ -329,14 +329,25 @@ test('C1 bound: in a scope NO listing covers, an entry is kept as long as the re
   }
 });
 
-test('#712 C1 PIN: the relay lists a mailbox WHOLE (no LIMIT/OFFSET, no slice in /queue). If this goes red, C1 must switch to a per-poll write (Flint #2417 binding)', () => {
+test('C1 PIN: a poll without `after` lists a mailbox WHOLE (no LIMIT/OFFSET, no slice in /queue), and the client that prunes on absence never sends `after`. If this goes red, C1 must switch to a per-poll write', () => {
   const store = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-store.ts'), 'utf8');
-  const fn = store.slice(store.indexOf('export function pollMailbox('), store.indexOf('export function ackDelete('));
+  const from = store.indexOf('export function pollMailbox(');
+  const to = store.indexOf('export const POLL_PAGE_ROWS');
+  assert.ok(from >= 0 && to > from, 'found the plain listing, which ends where the paged one starts');
+  const fn = store.slice(from, to).split('\n').filter((l) => !/^\s*(\/?\*|\/\/)/.test(l)).join('\n');
   assert.ok(fn.includes('SELECT envelope_id, blob, expires_at FROM envelopes WHERE mailbox_id = ?'), 'found the listing query');
   assert.doesNotMatch(fn, /\bLIMIT\b|\bOFFSET\b/i, 'pollMailbox must not page or cap: #712 C1 prunes on absence from this listing');
-  const route = readFileSync(join(process.cwd(), 'app/api/relay/queue/route.ts'), 'utf8');
-  assert.match(route, /const list = pollMailbox\(mailboxId, Date\.now\(\)\)\.map\(/, 'the route returns the whole listing');
-  assert.doesNotMatch(route, /\.slice\(|\.splice\(|\.filter\(|limit|cursor|page/i, 'the route must not page, cap or filter the listing: #712 C1');
+
+  const choice = '(after === null ? pollMailbox(mailboxId, now) : pollMailboxPage(mailboxId, after, now)).map(';
+  const route = readFileSync(join(process.cwd(), 'app/api/relay/queue/route.ts'), 'utf8').split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+  assert.ok(route.includes(`const list = ${choice}`), 'without `after` the route returns the whole listing');
+  assert.ok(route.includes("const after = searchParams.get('after');"), 'a page only when the request asks for one: no default');
+  const rest = route.replace(choice, '').replace('pollMailbox, pollMailboxPage', '');
+  assert.doesNotMatch(rest, /\.slice\(|\.splice\(|\.filter\(|limit|cursor|page/i, 'nothing else in the route may page, cap or filter the listing (C1)');
+
+  const client = readFileSync(join(process.cwd(), 'src/lib/sync/consume-mailbox.ts'), 'utf8');
+  assert.equal(client.split('/queue?').length - 1, 1, 'one poll in the client that prunes');
+  assert.ok(client.includes('doFetch(`${relayBase}/queue?mailbox_id=${encodeURIComponent(mailboxId)}`, {'), 'it asks for the whole mailbox: a page would read as "everything else is gone", and C1 would forget envelopes it already applied');
 });
 
 /** Age every dedupe entry on disk by `days` (as if the book had sat that long since the commit that wrote them). */

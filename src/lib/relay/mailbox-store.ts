@@ -253,6 +253,37 @@ export function pollMailbox(
   return rows.map((r) => ({ envelope_id: r.envelope_id, blob: r.blob, expires_at: r.expires_at }));
 }
 
+/** One page of {@link pollMailboxPage}: at most this many envelopes, and at most this many bytes unless the first one alone is larger. */
+export const POLL_PAGE_ROWS = 48;
+export const POLL_PAGE_BYTES = 1024 * 1024;
+
+/**
+ * One page of the same poll, for an owner who never acks and keeps a place instead: what came in after the envelope named by `after`, oldest
+ * first. An id this mailbox does not hold (empty, expired, never there) = from the start. An empty page = nothing more.
+ *
+ * In the order of arrival (rowid), not of `deposited_at`: when the server's clock is set back, a new envelope can carry an earlier time than the
+ * reader's place, and would never be handed out. While the envelope at that place is held, every later one gets a higher rowid.
+ * The rowid stays in here: it counts the deposits of the whole relay.
+ */
+export function pollMailboxPage(mailboxId: string, after: string, now: number): Array<{ envelope_id: string; blob: string; expires_at: number }> {
+  const d = db();
+  const place = d.prepare('SELECT rowid AS r FROM envelopes WHERE mailbox_id = ? AND envelope_id = ? AND expires_at > ?').get(mailboxId, after, now) as { r: number } | undefined;
+  // Sizes first (octet_length reads a header, not the letter), then only the letters that fit.
+  const next = d
+    .prepare('SELECT rowid AS r, octet_length(blob) AS b FROM envelopes WHERE mailbox_id = ? AND expires_at > ? AND rowid > ? ORDER BY rowid LIMIT ?')
+    .all(mailboxId, now, place?.r ?? 0, POLL_PAGE_ROWS) as Array<{ r: number; b: number }>;
+  const read = d.prepare('SELECT envelope_id, blob, expires_at FROM envelopes WHERE rowid = ?');
+  const page: Array<{ envelope_id: string; blob: string; expires_at: number }> = [];
+  let bytes = 0;
+  for (const { r, b } of next) {
+    bytes += b;
+    if (page.length > 0 && bytes > POLL_PAGE_BYTES) break;
+    const e = read.get(r) as { envelope_id: string; blob: string; expires_at: number };
+    page.push({ envelope_id: e.envelope_id, blob: e.blob, expires_at: e.expires_at });
+  }
+  return page;
+}
+
 /** Ack-delete (owner-only). Removes the listed ids from the mailbox. Returns the count removed. */
 export function ackDelete(mailboxId: string, envelopeIds: string[], now: number): number {
   const d = db();

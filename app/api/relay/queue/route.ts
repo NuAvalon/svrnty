@@ -1,5 +1,6 @@
 // app/api/relay/queue/route.ts
 // Return-channel POLL. GET ?mailbox_id=… → owner-only, NON-destructive list [{envelope_id, blob, expires_at}] (expires_at = ISO time the relay deletes it).
+// With &after=<envelope_id> (or an empty one, for the start): one page of what came in after that envelope. Without it: the whole mailbox.
 //
 // I-4 ANTI-EXISTENCE-ORACLE (the load-bearing gate): owner-auth is verified FIRST, before any store
 // access, so a non-owner never reaches the store and the response cannot depend on the mailbox's
@@ -8,7 +9,7 @@
 
 import { NextResponse } from 'next/server';
 import { ownerRouteGate } from '@/lib/relay/owner-route-budget';
-import { pollMailbox } from '@/lib/relay/mailbox-store';
+import { pollMailbox, pollMailboxPage } from '@/lib/relay/mailbox-store';
 import { verifyMailboxPollAuth } from '@/lib/relay/mailbox-auth';
 import { isMailboxIdV2, verifyOwnerRequestV2 } from '@/lib/relay/mailbox-auth-v2';
 import { mailboxConfig } from '@/lib/relay/mailbox-config';
@@ -34,7 +35,7 @@ export async function GET(request: Request) {
     // #721: a v2 (mbx2_) id is verified ONLY by its own auth key (no fingerprint, no identity key); a v1 id ONLY by v1. A bundle of the
     // other version fails here, on the same uniform path.
     const isOwner = isMailboxIdV2(mailboxId)
-      ? mailboxConfig().ownerV2Enabled && (await verifyOwnerRequestV2(request, 'poll', mailboxId, Date.now())) // refused unless enabled: no client signs v2 yet, see mailbox-config.ts
+      ? mailboxConfig().ownerV2Enabled && (await verifyOwnerRequestV2(request, 'poll', mailboxId, Date.now())) // refused unless enabled, see mailbox-config.ts
       : await verifyMailboxPollAuth(request, mailboxId, Date.now());
     if (!isOwner) return nonOwner();
 
@@ -51,7 +52,9 @@ export async function GET(request: Request) {
     // Authenticated owner only: an absent mailbox reads as empty ([]), which the owner already knows.
     // expires_at goes out as ISO. It is the stored sweep column, so it can't drift from when the envelope is really deleted. Additive:
     // an older client ignores the field.
-    const list = pollMailbox(mailboxId, Date.now()).map((e) => ({ ...e, expires_at: new Date(e.expires_at).toISOString() }));
+    const after = searchParams.get('after');
+    const now = Date.now();
+    const list = (after === null ? pollMailbox(mailboxId, now) : pollMailboxPage(mailboxId, after, now)).map((e) => ({ ...e, expires_at: new Date(e.expires_at).toISOString() }));
     return NextResponse.json(list);
   } catch {
     // Even on error, return the uniform non-owner shape — never leak state via an error path.
