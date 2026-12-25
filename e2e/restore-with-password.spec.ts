@@ -809,6 +809,13 @@ test('p. a recovery-pieces record that is not a usable set is left out and the r
   console.log('[restore-pw] p. control restored, device state:', JSON.stringify(stored));
   expect(stored.keys).toBe(1); expect(stored.shards).toBe(1);
   await ok.ctx.close();
+  // a seed-derived identity never stores pieces (no pieces until the Spell): the same usable record in its backup is left out, the rest restores
+  const seeded = await newPage(browser);
+  const seededFile = writeFull(testInfo, 'full-p-seeded.json', { ...(clean(noVault()) as Record<string, unknown>), shards: set(3, 5, 5) }, FILE_PW);
+  expect(await restoreWith(seeded.page, seededFile, FILE_PW)).toBe('restored');
+  const st2 = await deviceState(seeded.page);
+  expect(st2.shards, 'a seed-derived identity stores no pieces record').toBe(0); expect(st2.keys).toBe(1); expect(st2.contacts).toBe(4);
+  await seeded.ctx.close();
 });
 
 test('q. a damaged pieces record in the backup, restored onto a device that already holds a good one: the device\'s record is kept byte for byte and the screen says nothing about pieces; with no record of its own the same restore says so', async ({ browser }, testInfo) => {
