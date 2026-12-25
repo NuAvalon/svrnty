@@ -2767,7 +2767,8 @@ export async function secondSetFor(ownerFingerprint: string, peer: string): Prom
  * unreadable). The id is cleaned by canonicalPersonId first (capitals, colons, spaces); one that is still not a person id (a keyless contact) gives no rows.
  * An UNREADABLE record is RESET (its exact row deleted in the same commit), never a refusal: a Remove or a Block must never be stoppable by our own storage fault (as
  * deletePairKey). Every one of these records fails closed when lost (no K: the line stays dark until a re-Grow; no pass: nobody gets in on it). THE BOUND: such a record is deleted WHOLE,
- * so every OTHER person's entries in it go too (they re-pair or are issued a new pass); a record this build cannot read includes one written by a newer build. `reset` names the lost
+ * so every OTHER person's entries in it go too (they re-pair or are issued a new pass); a record this build cannot read includes one written by a newer build, so an OLDER
+ * build meeting a newer format of these four records resets them at its first Block or Remove. `reset` names the lost
  * records; with no `reset`, one console line counts them (record kinds only, never a person id or a key).
  */
 export async function personSetsLeaveRows(ownerFingerprint: string, peer: string, reset?: (records: string[]) => void): Promise<ContactWriteExtra> {
