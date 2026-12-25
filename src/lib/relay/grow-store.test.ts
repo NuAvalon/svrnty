@@ -6,6 +6,7 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -252,9 +253,9 @@ test('a clean-up that fails does not throw out of the timer, leaves a log line, 
   assert.deepEqual(rows(), []);
 });
 
-test('the table holds code, ciphertext and expiry, and nothing else', async () => {
+test('the table holds code, ciphertext, expiry and the revoke hash if one came, and nothing else', async () => {
   const code = await codeOf(await create({ encrypted: 'card' }));
-  assert.deepEqual(rows().map((r) => ({ ...r })), [{ code, encrypted: 'card', expires_at: START + WEEK }]);
+  assert.deepEqual(rows().map((r) => ({ ...r })), [{ code, encrypted: 'card', expires_at: START + WEEK, revoke_hash: null }]);
   const d = new DatabaseSync(file, { readOnly: true });
   const tables = d.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((t) => (t as { name: string }).name);
   d.close();
@@ -684,4 +685,81 @@ test('the share of an address and the share of its network give the same answer,
   assert.deepEqual(answers, [one, one, one, one]);
   assert.deepEqual(lines.filter((x) => x.includes('reason=')), ['relay grow link 429 reason=grow_ip_links count=1 since_last=1']);
   for (const x of lines) assert.ok(!x.includes('203.0.113'), x);
+});
+
+// ── Taking a link back ──
+const TOKEN = 'a1'.repeat(32);
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+async function revoke(code: string, body: unknown = { revoke: TOKEN }): Promise<{ status: number; text: string }> {
+  const { POST } = await import('../../../app/api/relay/[code]/route');
+  const r = await POST(new Request(`http://r.test/api/relay/${code}`, { method: 'POST', body: typeof body === 'string' ? body : JSON.stringify(body) }), { params: Promise.resolve({ code }) });
+  return { status: r.status, text: await r.text() };
+}
+
+for (const keep of [true, undefined]) {
+  const place = keep ? 'in the file' : 'in memory';
+  test(`${place}: the token takes the link back, and only that link`, async () => {
+    const mine = await codeOf(await create({ encrypted: 'mine', keep, revoke_hash: sha(TOKEN) }));
+    const other = await codeOf(await create({ encrypted: 'other', keep, revoke_hash: sha('b2'.repeat(32)) }));
+    assert.equal((await read(mine)).status, 200);
+    assert.equal((await revoke(mine)).status, 200);
+    assert.equal((await read(mine)).status, 404);
+    assert.equal((await read(other)).status, 200);
+  });
+
+  test(`${place}: a wrong token deletes nothing, and right, wrong, no such link and a link without a token all get the same answer`, async () => {
+    const wrong = await codeOf(await create({ encrypted: 'a', keep, revoke_hash: sha('b2'.repeat(32)) }));
+    const plain = await codeOf(await create({ encrypted: 'b', keep }));
+    const right = await codeOf(await create({ encrypted: 'c', keep, revoke_hash: sha(TOKEN) }));
+    const answers = [await revoke(wrong), await revoke(plain), await revoke('nosuch'), await revoke(right), await revoke(right)];
+    for (const a of answers) assert.deepEqual(a, { status: 200, text: '{"ok":true}' });
+    assert.equal((await read(wrong)).status, 200);
+    assert.equal((await read(plain)).status, 200);
+  });
+}
+
+test('the hash the relay holds is not the token: sending it back revokes nothing', async () => {
+  const code = await codeOf(await create({ encrypted: 'card', revoke_hash: sha(TOKEN) }));
+  assert.deepEqual(rows().map((r) => r.revoke_hash), [sha(TOKEN)]);
+  assert.equal((await revoke(code, { revoke: sha(TOKEN) })).status, 200);
+  assert.equal((await read(code)).status, 200);
+});
+
+test('a malformed hash is refused and makes no link, a malformed token is refused', async () => {
+  for (const revoke_hash of ['', 'x', 1, true, {}, sha(TOKEN).toUpperCase(), sha(TOKEN) + '0']) assert.equal((await create({ encrypted: 'card', revoke_hash })).status, 400, JSON.stringify(revoke_hash));
+  assert.equal((await create({ encrypted: 'card', revoke_hash: null })).status, 200);
+  assert.equal(rows().length, 1);
+  for (const body of ['', 'nope', 'null', {}, { revoke: 1 }, { revoke: TOKEN.toUpperCase() }, { revoke: TOKEN, more: 'x'.repeat(300) }]) assert.equal((await revoke('aaaaaa', body)).status, 400, JSON.stringify(body));
+});
+
+test('a revoked card is in none of the files any more', async () => {
+  const code = await codeOf(await create({ encrypted: 'REVOKED-CARD-BYTES', revoke_hash: sha(TOKEN) }));
+  const holds = () => readdirSync(dirname(file)).some((f) => readFileSync(join(dirname(file), f)).includes('REVOKED-CARD-BYTES'));
+  assert.ok(holds(), 'control: it was there');
+  await revoke(code);
+  assert.ok(!holds());
+});
+
+test('a file from before links could be revoked: its links still open, nothing revokes them, and new ones can be', async () => {
+  mkdirSync(dirname(file), { recursive: true });
+  const d = new DatabaseSync(file);
+  d.exec('CREATE TABLE grow_drops (code TEXT PRIMARY KEY, encrypted TEXT NOT NULL, expires_at INTEGER NOT NULL);');
+  d.prepare('INSERT INTO grow_drops VALUES (?, ?, ?)').run('oldold', 'old-card', START + DAY);
+  d.close();
+  assert.equal((await read('oldold')).status, 200);
+  await revoke('oldold');
+  assert.equal((await read('oldold')).status, 200);
+  const code = await codeOf(await create({ encrypted: 'new', revoke_hash: sha(TOKEN) }));
+  (await store()).__closeGrowDbForTests(); // and it opens a second time
+  await revoke(code);
+  assert.equal((await read(code)).status, 404);
+});
+
+test('a revoke does not put the file on the disk, but finds a link in a file nobody has opened yet', async () => {
+  assert.equal((await revoke('nosuch')).status, 200);
+  assert.ok(!existsSync(file));
+  const code = await codeOf(await create({ encrypted: 'card', revoke_hash: sha(TOKEN) }));
+  (await store()).__closeGrowDbForTests(); // as after a restart
+  await revoke(code);
+  assert.deepEqual(rows(), []);
 });
