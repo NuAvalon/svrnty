@@ -21,7 +21,7 @@ import socket
 import sqlite3
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -44,7 +44,14 @@ from satellite_keys import ensure_satellite_keypair, load_satellite_keypair, ver
 DATA_DIR = Path(os.environ.get("SATELLITE_DATA", "/data"))
 DB_PATH = DATA_DIR / "satellite.db"
 MAX_MESSAGE_SIZE = 64 * 1024  # 64KB per encrypted blob
-MAX_QUEUE_PER_IDENTITY = 1000
+# A mailbox is bounded by BYTES, not by a message count. At 500-1,500 contacts a phone receives 200-650 small cells a
+# day, so a 1,000-message cap filled after 1.6-4.7 days offline while the bytes stayed tiny. Pending (unretrieved) bytes only.
+# A starting value, meant to be changed.
+MAILBOX_BYTES_CAP = 128 * 1024 * 1024
+# One sender's pending bytes in one mailbox, so a single allowed sender can't fill it: a hundredth of the mailbox
+# for now (~1.3 MiB: ~6,700 tiny updates or ~20 64 KB notes; 100 senders to fill a mailbox).
+SENDER_BYTES_SHARE = MAILBOX_BYTES_CAP // 100
+RETRIEVE_LIMIT_MAX = 200     # /retrieve pages (fetch, ack, fetch); one page is never the whole mailbox
 MAX_BLOBS_PER_RENDEZVOUS = 64  # Track C: cap blobs per rendezvous tag R (ring-buffer, evict oldest). Only the two peers who share S_pair can derive R, so this bounds re-deposit churn / self-DoS without ever dropping the newest beacon.
 # Track C: TTL is the PRIMARY bound on cumulative table growth for the unauthed rendezvous
 # relay (size/per-R/rate-limit bound the shape, not the total). Sized to the
@@ -181,6 +188,29 @@ def init_db():
 
         CREATE INDEX IF NOT EXISTS idx_messages_recipient
             ON messages(recipient, retrieved, created_at);
+
+        -- Where a /send that may NOT reach the recipient goes (blocked, removed, unknown recipient, queue full),
+        -- so it costs the satellite the same work as a real deposit and the sender can't tell the two apart. Never read,
+        -- never delivered; each /send deletes rows older than SEND_SINK_TTL_SECONDS. No foreign key: the recipient may not exist.
+        CREATE TABLE IF NOT EXISTS send_sink (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recipient TEXT NOT NULL,
+            sender_fingerprint TEXT,
+            encrypted_blob TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_send_sink_created ON send_sink(created_at);
+
+        -- /contact-card/store's twin of send_sink, so a card for a recipient who blocked you (or
+        -- that you blocked, or who doesn't exist) costs the same upsert as a real one. Never read; purged like send_sink.
+        CREATE TABLE IF NOT EXISTS card_sink (
+            owner_fingerprint TEXT NOT NULL,
+            recipient_fingerprint TEXT NOT NULL,
+            encrypted_card TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (owner_fingerprint, recipient_fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_card_sink_updated ON card_sink(updated_at);
 
         -- Mailbox registry (spec §4.1 owner_sig pin). Stores ONLY the
         -- mailbox pubkeys + owner-proof epoch — NO durable user content (I-E / §4.1:
@@ -1670,7 +1700,6 @@ async def export_satellite(fingerprint: str, x_signature: Optional[str] = Header
             zf.writestr('crypto_utils.py', crypto_src)
             zf.writestr('registration.py', registration_src)
             # registration UI (COPY'd by Dockerfile.registration)
-            zf.writestr('landing.html', (src_dir / "landing.html").read_text())
             zf.writestr('profile.html', (src_dir / "profile.html").read_text())
             zf.writestr('about.html', (src_dir / "about.html").read_text())
 
@@ -2240,16 +2269,43 @@ async def route_poll(route_id: str):
 
 # ── Messaging ─────────────────────────────────────────────
 
+# A cut person's resync fails like an offline contact: after the sender's OWN checks (signature,
+# per-identity rate, plaintext), every /send gets this one reply, whether it was delivered, blocked, removed, sent to an
+# unknown recipient or to a full queue. No message id, no pending count (that count told every allowed sender when the
+# recipient was online).
+SEND_ACK = {"status": "queued"}
+SEND_SINK_TTL_SECONDS = 3600   # undelivered bodies are kept only to cost the same as a deposit; nobody reads them
+
+
+def _send_deliverable(db: sqlite3.Connection, sender: str, recipient: str, blob_bytes: int) -> bool:
+    """Whether this /send may reach the recipient's queue. All five reads run on EVERY call, in this order, so a cut
+    sender costs the same work as an allowed one (no early return that a stopwatch could see).
+    The queue is bounded by pending BYTES (MAILBOX_BYTES_CAP) and by this sender's pending bytes in it
+    (SENDER_BYTES_SHARE), never by a message count. Over either, the send sinks like any other undeliverable one."""
+    registered = db.execute("SELECT 1 FROM identities WHERE fingerprint = ?", (recipient,)).fetchone() is not None
+    blocked = is_blocked(db, sender, recipient)
+    allowed = db.execute("SELECT 1 FROM allowed_senders WHERE owner_fingerprint = ? AND sender_fingerprint = ?",
+                         (recipient, sender)).fetchone() is not None
+    held = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM messages"
+                      " WHERE recipient = ? AND retrieved = 0", (recipient,)).fetchone()[0]
+    from_sender = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM messages"
+                             " WHERE recipient = ? AND retrieved = 0 AND sender_fingerprint = ?", (recipient, sender)).fetchone()[0]
+    fits = held + blob_bytes <= MAILBOX_BYTES_CAP and from_sender + blob_bytes <= SENDER_BYTES_SHARE
+    return registered and not blocked and allowed and fits
+
+
 @app.post("/send", dependencies=[Depends(require_full_mode)])
 async def send_message(req: SendMessageRequest):
     """Queue an encrypted message for a registered identity.
 
     Messages are stored as opaque encrypted blobs — the satellite
     cannot read them. Only the planet with the private key can decrypt.
-    Sender must be in recipient's allowed list.
+    Sender must be in recipient's allowed list, and the recipient must not have blocked it (either way).
+    A sender who may not deliver gets the SAME reply, after the same work, as one who did (SEND_ACK).
     """
     db = get_db()
     try:
+        # The sender's OWN checks: they say nothing about the recipient, so they keep their own answers.
         # Verify sender owns the key (prevent impersonation)
         if not verify_request_signature(req.sender_fingerprint, req.signature, db):
             raise HTTPException(status_code=403, detail="Invalid signature — prove you own the sender key")
@@ -2258,52 +2314,29 @@ async def send_message(req: SendMessageRequest):
         if not check_identity_send_rate(req.sender_fingerprint):
             raise HTTPException(status_code=429, detail="Per-identity send rate limit exceeded (10/min)")
 
-        # Verify recipient exists
-        recipient = db.execute(
-            "SELECT fingerprint FROM identities WHERE fingerprint = ?",
-            (req.recipient,)
-        ).fetchone()
-        if not recipient:
-            raise HTTPException(status_code=404, detail="Recipient not registered")
-
-        # Block check — silently reject if blocked
-        init_block_table()
-        if is_blocked(db, req.sender_fingerprint, req.recipient):
-            # Return success to sender (silent block — don't reveal block status)
-            return {"status": "queued", "message_id": -1, "pending": 0}
-
-        # Allowed senders check — sender must be in recipient's allowed list
-        allowed = db.execute(
-            "SELECT 1 FROM allowed_senders WHERE owner_fingerprint = ? AND sender_fingerprint = ?",
-            (req.recipient, req.sender_fingerprint)
-        ).fetchone()
-        if not allowed:
-            raise HTTPException(status_code=403, detail="Not in recipient's allowed senders list")
-
-        # Encryption enforcement — reject plaintext
+        # Encryption enforcement — reject plaintext. Before any standing check: the same answer whoever the recipient is.
         plaintext_err = reject_plaintext(req.encrypted_blob)
         if plaintext_err:
             audit(db, "plaintext_rejected", req.recipient)   # audit: never the sender
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
-        # Check queue limits
-        pending = db.execute(
-            "SELECT COUNT(*) FROM messages WHERE recipient = ? AND retrieved = 0",
-            (req.recipient,)
-        ).fetchone()[0]
-        if pending >= MAX_QUEUE_PER_IDENTITY:
-            raise HTTPException(status_code=429, detail="Message queue full")
-
-        cursor = db.execute(
-            "INSERT INTO messages (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
-            (req.recipient, req.sender_fingerprint, req.encrypted_blob, now_iso())
+        # Standing: registered, not blocked either way, allowed, room in bytes. All read every time; one reply.
+        init_block_table()
+        deliver = _send_deliverable(db, req.sender_fingerprint, req.recipient, len(req.encrypted_blob.encode()))
+        now = datetime.now(timezone.utc)
+        db.execute("DELETE FROM send_sink WHERE created_at < ?",
+                   ((now - timedelta(seconds=SEND_SINK_TTL_SECONDS)).isoformat(),))
+        table = "messages" if deliver else "send_sink"
+        db.execute(
+            f"INSERT INTO {table} (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
+            (req.recipient, req.sender_fingerprint, req.encrypted_blob, now.isoformat())
         )
-        msg_id = cursor.lastrowid
-        audit(db, "message_queued", req.recipient)   # audit: no sender, no message id (a join key to who sent it)
+        # audit: no sender, no message id (a join key to who sent it). The owner's trail may say a send was sunk, not by whom.
+        audit(db, "message_queued" if deliver else "send_sunk", req.recipient)
         db.commit()
 
-        return {"status": "queued", "message_id": msg_id, "pending": pending + 1}
+        return dict(SEND_ACK)
     finally:
         db.close()
 
@@ -2337,10 +2370,11 @@ async def retrieve_messages(
         if not verify_request_signature(fingerprint, x_signature, db):
             raise HTTPException(status_code=403, detail="Invalid or missing signature. Sign: Ed25519(sk, fingerprint:timestamp_minute)")
 
-        # Get pending messages
+        # Get pending messages: one page. The client acks what it saved and asks again until a page comes back short.
+        page = max(1, min(int(limit), RETRIEVE_LIMIT_MAX))
         messages = db.execute(
-            "SELECT id, sender_fingerprint, encrypted_blob, created_at FROM messages WHERE recipient = ? AND retrieved = 0 ORDER BY created_at ASC LIMIT ?",
-            (fingerprint, limit)
+            "SELECT id, sender_fingerprint, encrypted_blob, created_at FROM messages WHERE recipient = ? AND retrieved = 0 ORDER BY created_at ASC, id ASC LIMIT ?",
+            (fingerprint, page)
         ).fetchall()
 
         # NOTE: Messages are NOT marked as retrieved here.
@@ -2420,13 +2454,11 @@ async def message_status(
     fingerprint: str = "",
     x_signature: Optional[str] = Header(None, alias="X-Signature"),
 ):
-    """Check delivery status of a sent message.
+    """Check the status of a message in your own queue: queued, delivered (retrieved) or expired (TTL exceeded).
 
-    Returns: queued (waiting), delivered (retrieved by recipient), expired (TTL exceeded).
-    Sender can poll this to confirm delivery.
-
-    Requires fingerprint query param + X-Signature header.
-    Only the sender can check their own message status.
+    Requires fingerprint query param + X-Signature header. Only the RECIPIENT gets an answer:
+    a sender or a stranger gets the same 404 as an id that doesn't exist. Answering the sender let a cut sender scan for
+    its message (a sunk one never appears) and made "retrieved" a read receipt and online signal.
     """
     db = get_db()
     try:
@@ -2437,12 +2469,9 @@ async def message_status(
             "SELECT id, sender_fingerprint, recipient, retrieved, retrieved_at, created_at FROM messages WHERE id = ?",
             (message_id,)
         ).fetchone()
-        if not msg:
+        # Only the recipient: anyone else gets exactly the answer for a missing id
+        if not msg or msg["recipient"] != fingerprint:
             raise HTTPException(status_code=404, detail="Message not found")
-
-        # Only the sender or recipient can check status
-        if msg["sender_fingerprint"] != fingerprint and msg["recipient"] != fingerprint:
-            raise HTTPException(status_code=403, detail="Not your message")
 
         # Check TTL (UNDELIVERED_MSG_TTL_DAYS, default 30)
         from datetime import timedelta
@@ -2559,20 +2588,6 @@ async def get_audit_log(
 
 # ── Trust Handshake Relay ────────────────────────────────
 
-class HandshakeInitRequest(BaseModel):
-    initiator_fingerprint: str = Field(..., min_length=8, max_length=128)
-    target_fingerprint: str = Field(..., min_length=8, max_length=128)
-    hello_message: str  # JSON-encoded HELLO message
-    signature: str  # Ed25519(sk, initiator_fingerprint:timestamp_minute)
-
-
-class HandshakeRespondRequest(BaseModel):
-    handshake_id: int
-    responder_fingerprint: str = Field(..., min_length=8, max_length=128)
-    response_message: str  # JSON-encoded HELLO_RESPONSE or VERIFY
-    signature: str  # Ed25519(sk, responder_fingerprint:timestamp_minute)
-
-
 def init_handshake_table():
     db = get_db()
     try:
@@ -2596,114 +2611,9 @@ def init_handshake_table():
         db.close()
 
 
-@app.post("/handshake/initiate")
-async def initiate_handshake(req: HandshakeInitRequest):
-    """Step 1: Initiator sends HELLO via satellite to target."""
-    init_handshake_table()
-    db = get_db()
-    try:
-        # Verify initiator holds the private key
-        if not verify_request_signature(req.initiator_fingerprint, req.signature, db):
-            raise HTTPException(status_code=403, detail="Invalid signature — prove you hold the initiator's private key")
-
-        # Verify both identities exist
-        for fp in (req.initiator_fingerprint, req.target_fingerprint):
-            if not db.execute("SELECT 1 FROM identities WHERE fingerprint = ?", (fp,)).fetchone():
-                raise HTTPException(status_code=404, detail=f"Identity {fp} not registered")
-
-        messages = json.dumps([{"step": "HELLO", "from": req.initiator_fingerprint, "payload": req.hello_message, "at": now_iso()}])
-        cursor = db.execute(
-            "INSERT INTO handshakes (initiator, target, state, messages, created_at, updated_at) VALUES (?, ?, 'hello_sent', ?, ?, ?)",
-            (req.initiator_fingerprint, req.target_fingerprint, messages, now_iso(), now_iso())
-        )
-        handshake_id = cursor.lastrowid
-        audit(db, "handshake_initiated", req.initiator_fingerprint)   # audit: no target, no handshake id (handshakes rows are kept)
-        db.commit()
-        return {"status": "hello_sent", "handshake_id": handshake_id}
-    finally:
-        db.close()
-
-
-@app.get("/handshake/pending/{fingerprint}")
-async def get_pending_handshakes(
-    fingerprint: str,
-    x_signature: Optional[str] = Header(None, alias="X-Signature"),
-):
-    """Check for pending handshake requests (as target or initiator)."""
-    init_handshake_table()
-    db = get_db()
-    try:
-        if not verify_request_signature(fingerprint, x_signature, db):
-            raise HTTPException(status_code=403, detail="Invalid or missing X-Signature header")
-        # Handshakes where I'm the target and need to respond
-        incoming = db.execute(
-            "SELECT id, initiator, state, messages, created_at FROM handshakes WHERE target = ? AND state IN ('hello_sent', 'verify_sent') ORDER BY created_at DESC",
-            (fingerprint,)
-        ).fetchall()
-
-        # Handshakes where I'm the initiator and waiting for response
-        outgoing = db.execute(
-            "SELECT id, target, state, messages, created_at FROM handshakes WHERE initiator = ? AND state IN ('hello_response_sent', 'hello_sent') ORDER BY created_at DESC",
-            (fingerprint,)
-        ).fetchall()
-
-        return {
-            "fingerprint": fingerprint,
-            "incoming": [{"id": h["id"], "from": h["initiator"], "state": h["state"], "messages": json.loads(h["messages"]), "created_at": h["created_at"]} for h in incoming],
-            "outgoing": [{"id": h["id"], "to": h["target"], "state": h["state"], "messages": json.loads(h["messages"]), "created_at": h["created_at"]} for h in outgoing],
-        }
-    finally:
-        db.close()
-
-
-@app.post("/handshake/respond")
-async def respond_to_handshake(req: HandshakeRespondRequest):
-    """Steps 2-4: Respond to a handshake (HELLO_RESPONSE, VERIFY, or TRUST_ESTABLISHED)."""
-    init_handshake_table()
-    db = get_db()
-    try:
-        # Verify responder holds the private key
-        if not verify_request_signature(req.responder_fingerprint, req.signature, db):
-            raise HTTPException(status_code=403, detail="Invalid signature — prove you hold the responder's private key")
-
-        handshake = db.execute(
-            "SELECT * FROM handshakes WHERE id = ?", (req.handshake_id,)
-        ).fetchone()
-        if not handshake:
-            raise HTTPException(status_code=404, detail="Handshake not found")
-
-        state = handshake["state"]
-        messages = json.loads(handshake["messages"])
-
-        # Determine next state based on current state and responder
-        if state == "hello_sent" and req.responder_fingerprint == handshake["target"]:
-            next_state = "hello_response_sent"
-            step = "HELLO_RESPONSE"
-        elif state == "hello_response_sent" and req.responder_fingerprint == handshake["initiator"]:
-            next_state = "verify_sent"
-            step = "VERIFY"
-        elif state == "verify_sent" and req.responder_fingerprint == handshake["target"]:
-            next_state = "trust_established"
-            step = "TRUST_ESTABLISHED"
-        else:
-            raise HTTPException(status_code=400, detail=f"Invalid handshake state transition: {state} by {req.responder_fingerprint}")
-
-        messages.append({"step": step, "from": req.responder_fingerprint, "payload": req.response_message, "at": now_iso()})
-
-        if next_state == "trust_established":
-            # Done: the row (both fingerprints and every step's payload) is not kept. Nothing reads a finished handshake.
-            db.execute("DELETE FROM handshakes WHERE id = ?", (req.handshake_id,))
-        else:
-            db.execute(
-                "UPDATE handshakes SET state = ?, messages = ?, updated_at = ? WHERE id = ?",
-                (next_state, json.dumps(messages), now_iso(), req.handshake_id)
-            )
-        audit(db, f"handshake_{step.lower()}", req.responder_fingerprint)   # audit: no handshake id
-        db.commit()
-
-        return {"status": next_state, "handshake_id": req.handshake_id, "step": step}
-    finally:
-        db.close()
+# The handshake routes (/handshake/initiate, /handshake/pending/{fp}, /handshake/respond) are removed: initiate
+# checked neither the target's blocks nor their allow-list, and no client calls them (trust grows through the Gate and the pass
+# exchange). The table and its sweep in _purge_audit stay, so rows from before are still purged.
 
 
 # ── Block ────────────────────────────────────────────────
@@ -2938,43 +2848,48 @@ async def store_contact_card(req: ContactCardStoreRequest):
     init_block_table()
     db = get_db()
     try:
+        # The owner's OWN checks keep their answers: they say nothing about the recipient.
         if not verify_request_signature(req.owner_fingerprint, req.signature, db):
             raise HTTPException(status_code=403, detail="Invalid signature")
+        if not db.execute("SELECT 1 FROM identities WHERE fingerprint = ?", (req.owner_fingerprint,)).fetchone():
+            raise HTTPException(status_code=404, detail="Identity not registered")
 
-        # Check block
-        if is_blocked(db, req.owner_fingerprint, req.recipient_fingerprint):
-            raise HTTPException(status_code=403, detail="Cannot share with blocked identity")
-
-        # Verify both exist
-        for fp in [req.owner_fingerprint, req.recipient_fingerprint]:
-            if not db.execute("SELECT 1 FROM identities WHERE fingerprint = ?", (fp,)).fetchone():
-                raise HTTPException(status_code=404, detail=f"Identity {fp} not registered")
-
-        # Check plaintext
+        # Check plaintext. Before any standing check: the same answer whoever the recipient is.
         plaintext_err = reject_plaintext(req.encrypted_card)
         if plaintext_err:
             raise HTTPException(status_code=400, detail=plaintext_err)
 
-        now = now_iso()
-        db.execute("""
-            INSERT INTO contact_cards (owner_fingerprint, recipient_fingerprint, encrypted_card, updated_at)
+        # Standing: recipient registered and not blocked either way. Both read every time; a
+        # card that may not reach the recipient lands in card_sink with the same upsert and notification work; one reply.
+        registered = db.execute("SELECT 1 FROM identities WHERE fingerprint = ?", (req.recipient_fingerprint,)).fetchone() is not None
+        blocked = is_blocked(db, req.owner_fingerprint, req.recipient_fingerprint)
+        deliver = registered and not blocked
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.isoformat()
+        old = (now_dt - timedelta(seconds=SEND_SINK_TTL_SECONDS)).isoformat()
+        db.execute("DELETE FROM card_sink WHERE updated_at < ?", (old,))
+        db.execute("DELETE FROM send_sink WHERE created_at < ?", (old,))
+        cards = "contact_cards" if deliver else "card_sink"
+        db.execute(f"""
+            INSERT INTO {cards} (owner_fingerprint, recipient_fingerprint, encrypted_card, updated_at)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(owner_fingerprint, recipient_fingerprint)
             DO UPDATE SET encrypted_card = excluded.encrypted_card, updated_at = excluded.updated_at
         """, (req.owner_fingerprint, req.recipient_fingerprint, req.encrypted_card, now))
 
-        # Notify recipient
+        # Notify recipient (a sunk card's notice goes to send_sink: nobody reads it)
         notification = json.dumps({
             "type": "contact_card_shared",
             "from": req.owner_fingerprint,
             "updated_at": now,
         })
+        queue = "messages" if deliver else "send_sink"
         db.execute(
-            "INSERT INTO messages (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
+            f"INSERT INTO {queue} (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
             (req.recipient_fingerprint, "satellite:contact", notification, now)
         )
 
-        audit(db, "contact_card_stored", req.owner_fingerprint)   # audit: never the recipient
+        audit(db, "contact_card_stored" if deliver else "contact_card_sunk", req.owner_fingerprint)   # audit: never the recipient
         db.commit()
 
         return {"status": "stored", "updated_at": now}
@@ -3013,19 +2928,21 @@ async def get_contact_cards(fingerprint: str, signature: str = ""):
 
 @app.delete("/contact-card/{owner_fingerprint}/{recipient_fingerprint}")
 async def revoke_contact_card(owner_fingerprint: str, recipient_fingerprint: str, signature: str = ""):
-    """Revoke a shared contact card. Only the owner can revoke."""
+    """Revoke a shared contact card. Only the owner can revoke.
+    A card stored for someone who blocked you (or who doesn't exist) sits in card_sink, so a
+    "not found" here would tell you so. Both tables are cleared every time and the answer is always {"status": "revoked"}
+    (idempotent; revoking a card that was never stored answers the same)."""
     init_contact_card_table()
     db = get_db()
     try:
         if not verify_request_signature(owner_fingerprint, signature, db):
             raise HTTPException(status_code=403, detail="Invalid signature")
 
-        result = db.execute(
-            "DELETE FROM contact_cards WHERE owner_fingerprint = ? AND recipient_fingerprint = ?",
-            (owner_fingerprint, recipient_fingerprint)
-        )
-        if result.rowcount == 0:
-            raise HTTPException(status_code=404, detail="Contact card not found")
+        for table in ("contact_cards", "card_sink"):
+            db.execute(
+                f"DELETE FROM {table} WHERE owner_fingerprint = ? AND recipient_fingerprint = ?",
+                (owner_fingerprint, recipient_fingerprint)
+            )
 
         audit(db, "contact_card_revoked", owner_fingerprint)   # audit: never the recipient
         db.commit()

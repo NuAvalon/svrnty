@@ -29,6 +29,8 @@ export const book = {
   /** The next read takes its answer now and gives it only when released. */
   holdNextRead: false,
   held: [] as Array<() => void>,
+  /** People whose phone is linked to the owner's (isLinked answers true for them). */
+  linked: [] as string[],
 };
 
 export function releaseHeldReads(): void {
@@ -44,6 +46,10 @@ export async function getContactByFingerprint(owner: string, fingerprint: string
     await new Promise<void>((go) => { book.held.push(go); });
   }
   return answer;
+}
+
+export async function isLinked(_owner: string, peer: string): Promise<boolean> {
+  return book.linked.includes(peer);
 }
 
 export async function updateContactIf(id: string, decide: (held: FakeRow) => Partial<FakeRow> | null): Promise<{ applied: boolean }> {

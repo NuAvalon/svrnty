@@ -20,6 +20,10 @@ export interface VisibilitySwitchProps {
   gateLine?: boolean;
   /** A failed write: the switch keeps the stored value and this line shows. */
   saveError?: boolean;
+  /** The person would start pending (no default saved or it can't be read, and no tap): off shows PENDING_START, never OFF_STATE. */
+  pending?: boolean;
+  /** Added by hand or from a card, and the phones aren't linked yet: the switch is held shut and HAND_LOCKED shows in place of OFF_STATE. */
+  lockedUntilLinked?: boolean;
 }
 
 export function VisibilitySwitch({
@@ -30,6 +34,8 @@ export function VisibilitySwitch({
   showOffState = false,
   gateLine = false,
   saveError = false,
+  pending = false,
+  lockedUntilLinked = false,
 }: VisibilitySwitchProps) {
   const helpId = useId();
   const label = visibilitySwitchFill(VISIBILITY_SWITCH_COPY.SWITCH_LABEL, name);
@@ -47,7 +53,7 @@ export function VisibilitySwitch({
           aria-checked={checked}
           aria-label={label}
           aria-describedby={helpId}
-          disabled={disabled}
+          disabled={disabled || lockedUntilLinked}
           onClick={() => onToggle(!checked)}
           style={{
             position: 'relative',
@@ -57,8 +63,8 @@ export function VisibilitySwitch({
             borderRadius: 10,
             border: `1px solid ${checked ? E.accent : E.border}`,
             background: checked ? 'rgba(249,168,37,0.18)' : 'rgba(251,234,210,0.06)',
-            cursor: disabled ? 'default' : 'pointer',
-            opacity: disabled ? 0.5 : 1,
+            cursor: disabled || lockedUntilLinked ? 'default' : 'pointer',
+            opacity: disabled || lockedUntilLinked ? 0.5 : 1,
             padding: 0,
           }}
         >
@@ -80,7 +86,15 @@ export function VisibilitySwitch({
       <p id={helpId} style={{ margin: '6px 0 0', fontSize: 11, color: E.muted, lineHeight: 1.5 }}>
         {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.SWITCH_HELP, name)}
       </p>
-      {showOffState && !checked ? (
+      {lockedUntilLinked && !checked ? (
+        <p data-testid="visibility-hand-locked" style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
+          {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.HAND_LOCKED, name)}
+        </p>
+      ) : pending && !checked ? (
+        <p data-testid="visibility-pending-start" style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
+          {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.PENDING_START, name)}
+        </p>
+      ) : showOffState && !checked ? (
         <p style={{ margin: '6px 0 0', fontSize: 11, color: E.dim, lineHeight: 1.5 }}>
           {visibilitySwitchFill(VISIBILITY_SWITCH_COPY.OFF_STATE, name)}
         </p>

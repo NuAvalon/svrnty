@@ -1,6 +1,8 @@
 import { test, expect, type Page, type BrowserContext } from '@playwright/test';
 import path from 'path';
 import { seedAliceWithBob, depositContactUpdate, depositRawBlob } from './fixtures/deposit-contact-update';
+import { acceptDefaults } from './helpers/joiner-sheet';
+
 
 // ─────────────────────────────────────────────────────────────────────────────────────
 // svrnty 9/10 DEMO ARC (§9.7) — the whole story as one end-to-end journey.
@@ -107,50 +109,29 @@ test.describe('svrnty 9/10 demo arc (§9.7)', () => {
     await alice.getByTestId('nav-grow').click();
     const joinPath = await extractJoinPath(aliceCtx, alice);
 
-    // Bob: open the link → ONE tap adds Alice to his Gate (scan → GATE, never auto-Galaxy — Flint #170073).
+    // Bob: open the link. The /c/ navigation drops the in-memory session key, so the sheet asks for the passphrase first: it can't say who Alice is to
+    // Bob from a locked book. The unlock adds nobody: it draws the sheet, with the visibility switch showing Bob's default, and waits for Accept.
     await bob.goto(joinPath);
-    await bob.getByTestId('join-add-to-gate').click();
-    // Joiner /c/ navigation drops the in-memory session key — the add prompts to unlock so the gate write +
-    // the R1 return-channel deposit can be signed. The unlock adds nobody: the screen now shows the visibility
-    // switch with its real value and waits, and the second tap on Add is the one that adds. Then the "at your Gate" done screen.
     await bob.getByPlaceholder('Your passphrase').fill('e2e-passphrase-1234');
-    // Every write or send that leaves Bob's page from the unlock until the second tap. The dev overlay's own requests are not the app's.
+    // Every write or send that leaves Bob's page from the unlock until Accept. The dev overlay's own requests are not the app's.
     const leftAfterUnlock: string[] = [];
     const onRequest = (r: { method(): string; url(): string }) => { if (r.method() !== 'GET' && !new URL(r.url()).pathname.startsWith('/__nextjs')) leftAfterUnlock.push(`${r.method()} ${new URL(r.url()).pathname}`); };
     bob.on('request', onRequest);
     await bob.getByRole('button', { name: /^unlock/i }).click();
-    await expect(bob.getByText('Unlocked. Nothing has been added yet. Check the switch above, then tap Add to my Gate.')).toBeVisible();
-    // Bob sees the value before he is asked to tap again: a new identity starts with the default "on", so the switch reads on.
+    await expect(bob.getByTestId('join-sheet-lead')).toHaveText('Alice E2E has invited you to join them. Accepting lets Alice E2E in at your side too.');
+    // Bob sees the value before Accept: a new identity starts with the default "on", so the switch reads on (and can't move until "Change what they see").
     await expect(bob.getByRole('switch', { name: 'Show "Alice E2E" as someone I know' })).toBeChecked();
-    // "Nothing has been added yet" is true: Bob's Gate holds nobody before the second tap.
-    expect(await gateRowPresent(bob), 'no Gate entry before the second tap').toBe(false);
+    expect(await gateRowPresent(bob), 'nothing at the Gate: the sheet is the Admit').toBe(false);
     await bob.waitForTimeout(2_000); // a write the unlock started would have left by now
     bob.off('request', onRequest);
-    expect(leftAfterUnlock, 'nothing was written or sent between the unlock and the second tap').toEqual([]);
-    await bob.getByTestId('join-add-to-gate').click();
-    await expect(bob.getByText(/at your Gate/i)).toBeVisible();
-    expect(await gateRowPresent(bob), 'the second tap put Alice at the Gate').toBe(true);
+    expect(leftAfterUnlock, 'nothing was written or sent between the unlock and Accept').toEqual([]);
+    await acceptDefaults(bob);
+    expect(await gateRowPresent(bob), 'still nothing at the Gate: Accept made Alice a contact directly').toBe(false);
 
-    // Alice now WAITS at Bob's Gate — not a star yet. The bloom is the deliberate admit: go home, unlock,
-    // open Galaxy → tap the Gate → admit Alice as Known. Only then does she appear in his constellation.
+    // Alice is in Bob's contacts now. The done screen's only way out reloads the app, which locks it: unlock, then look.
     await bob.goto('/');
     await bob.getByPlaceholder('Enter passphrase').fill('e2e-passphrase-1234');
     await bob.getByRole('button', { name: /unlock/i }).click();
-    // The Galaxy tab carries an activity dot once something arrives (its accessible name then reads "Galaxy, new activity"), so
-    // match the name by prefix instead of exactly.
-    await bob.getByRole('tab', { name: /^Galaxy\b/ }).click();
-    // Galaxy elements animate (tm-ignite entrance + infinite tm-pulse/breathe/spoke-live + the gate's
-    // own spark SVG), so Playwright's click actionability wait for a "stable" element flakes under
-    // e2e-prod CI load — test-geometry, NOT a render regression (the galaxy renders fast; only the
-    // geometric click on a moving target times out). Same root + fix as the trust-visual flaky-fix
-    // (#254): freeze animations for the interaction, then dispatchEvent the gate's own onClick handler
-    // (GalaxyGateMembrane: <button onClick={…onOpen()}> → dispatchEvent fires the REAL handler).
-    await bob.addStyleTag({
-      content: '*, *::before, *::after { animation: none !important; transition: none !important; }',
-    });
-    await bob.getByTestId('galaxy-gate').dispatchEvent('click');
-    await bob.getByTestId('grow-gate-arrival').click();
-    await bob.getByTestId('grow-gate-admit-confirm').click();
     await bob.getByRole('tab', { name: 'Contacts', exact: true }).click();
     await expect(bob.getByText('Alice E2E')).toBeVisible();
 

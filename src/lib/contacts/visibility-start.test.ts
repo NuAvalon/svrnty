@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { KeyEpochMoved } from '../identity/client-store';
 import { PendingVisibilityUnreadable, VisibilityChoiceChanged } from './pending-visibility';
 import {
-  canMove, confirmVisibility, isStaleTab, settleVisibility, shownFrom, standingLine, visibilityStart, VISIBILITY_UNKNOWN,
+  canMove, confirmVisibility, isPendingStart, isStaleTab, settleVisibility, shownFrom, standingLine, visibilityStart, VISIBILITY_UNKNOWN,
   type SettledVisibility, type SettleSteps, type VisibilityStart, type VisibilityStartDeps,
 } from './visibility-start';
 
@@ -348,4 +348,22 @@ test('R11 (source) settleVisibility has ONE "done", and it comes straight after 
   const body = src.slice(start, src.indexOf('\n}\n', start));
   assert.equal((body.match(/step: 'done'/g) ?? []).length, 1, "one 'done' in settleVisibility");
   assert.match(body, /await steps\.write\(next\);\s*return \{ step: 'done' \};/, "the 'done' follows the write");
+});
+
+// ---- the pending start: the switch says so instead of "Private:" ----
+
+test('R12 a person nobody has an answer for, with no default saved (or one that can\'t be read), starts pending until the owner taps; every other start is not pending', async () => {
+  const none = (defaultState: 'on' | 'off' | 'not-set' | 'unreadable'): VisibilityStart => ({ visible: defaultState === 'on', stored: false, expected: 'none', defaultState });
+  for (const d of ['not-set', 'unreadable'] as const) {
+    assert.equal(isPendingStart(shownFrom(none(d))), true, `default ${d}, untouched`);
+    assert.equal(isPendingStart(tapped(none(d))), false, `default ${d}, tapped: the owner answered`);
+    assert.equal(isPendingStart({ ...shownFrom(none(d)), touched: true }), false, `default ${d}, tapped back: still an answer`);
+  }
+  for (const start of [none('on'), none('off'), st(false, true), st(true, true), DAMAGED, PRIVATE_CONTACT, { visible: false, stored: false, expected: 'off-default' } as VisibilityStart]) {
+    assert.equal(isPendingStart(shownFrom(start)), false, JSON.stringify(start));
+  }
+  assert.equal(isPendingStart(VISIBILITY_UNKNOWN), false, 'nothing read yet: no state at all, so not pending either');
+  // CONTROL: the matrix agrees with what the start rule saves for an untouched add of each default.
+  const { knowChoiceFor } = await import('./visibility-default');
+  for (const d of ['on', 'off', 'not-set', 'unreadable'] as const) assert.equal(isPendingStart(shownFrom(none(d))), knowChoiceFor(d) === 'pending', d);
 });

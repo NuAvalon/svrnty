@@ -1,0 +1,84 @@
+# svrnty Self-Hosted Satellite
+#
+# Your own zero-knowledge relay. Messages are E2E encrypted —
+# the relay stores blobs and public keys, nothing else.
+#
+# Quick start:
+#   docker compose up -d
+#
+# Your identity lives in your .svrnty file, not on any server.
+# The tree is contained in the seed.
+#
+# Backup:
+#   docker run --rm -v satellite_data:/data -v $(pwd):/backup alpine \
+#     tar czf /backup/satellite-backup.tar.gz /data
+
+services:
+  satellite:
+    build:
+      context: .
+      dockerfile: Dockerfile.satellite
+    container_name: svrnty-satellite
+    restart: unless-stopped
+    ports:
+      - "${SATELLITE_PORT:-8100}:8100"
+    volumes:
+      - satellite_data:/data
+    environment:
+      - SATELLITE_MODE=full
+      - SATELLITE_DATA=/data
+      - SATELLITE_RETENTION_DAYS=${RETENTION_DAYS:-30}
+      - PORT=${SATELLITE_PORT:-8100}
+      # Relay FAIL-CLOSES without this (>=20 chars). The /export kit auto-generates it into
+      # .env (docker compose auto-loads it); for a direct `docker compose up` put it in .env.
+      - SATELLITE_ADMIN_KEY=${SATELLITE_ADMIN_KEY:?set SATELLITE_ADMIN_KEY in .env (>=20 chars)}
+    # Security hardening
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8100/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  registration:
+    build:
+      context: .
+      dockerfile: Dockerfile.registration
+    container_name: svrnty-registration
+    restart: unless-stopped
+    ports:
+      - "${REGISTRATION_PORT:-8101}:8101"
+    volumes:
+      - registration_data:/data
+    environment:
+      - PORT=8101
+      - SATELLITE_URL=http://satellite:8100
+      - REGISTRATION_DATA=/data
+    depends_on:
+      satellite:
+        condition: service_healthy
+    # Security hardening
+    read_only: true
+    tmpfs:
+      - /tmp:size=64M
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8101/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+volumes:
+  satellite_data:
+  registration_data:

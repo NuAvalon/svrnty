@@ -120,14 +120,15 @@ const cardOf = (p: OwnerKeys) => ({ fingerprint: p.fingerprint, publicKey: p.pub
 /** Saves a choice the way a screen does that has just shown what is stored. */
 const save = async (p: OwnerKeys, visible: boolean) => recordPendingVisibility(cardOf(p), visible, await pendingVisibilityFor(cardOf(p)));
 
-/** Reads or writes of contacts fail, or saving the choice fails, until switched off again: a fault that passes. Or the book locks while the next read of contacts, or of the saved choices, is under way. Or buttons are clicked while the next read of contacts is. */
-const broken = { contactReads: false, contactWrites: false, saves: false, lockDuringNextRead: '' as '' | 'contacts' | 'choices', clickDuringNextRead: [] as string[], saveAfterNextRead: null as Row | null };
+/** Reads or writes of contacts fail, or saving the choice fails, or reading the device key epoch fails, until switched off again: a fault that passes. Or the book locks while the next read of contacts, or of the saved choices, is under way. Or buttons are clicked while the next read of contacts is. */
+const broken = { contactReads: false, contactWrites: false, saves: false, epochReads: false, lockDuringNextRead: '' as '' | 'contacts' | 'choices', clickDuringNextRead: [] as string[], saveAfterNextRead: null as Row | null };
 for (const proto of [IDBObjectStore.prototype, IDBIndex.prototype] as const) {
   for (const name of ['get', 'getAll'] as const) {
     const real = proto[name] as (...a: unknown[]) => IDBRequest;
     (proto as unknown as Record<string, unknown>)[name] = function (this: IDBObjectStore | IDBIndex, ...a: unknown[]) {
       const where = this instanceof IDBIndex ? this.objectStore.name : this.name;
       if (broken.contactReads && where === 'contacts') throw new Error('harness: contacts cannot be read');
+      if (broken.epochReads && where === 'settings' && a[0] === 'key_epoch') throw new Error('harness: the key epoch cannot be read');
       const answer = real.apply(this, a);
       const late = broken.saveAfterNextRead;
       if (late && where === 'settings' && a[0] === late.key) {
@@ -167,6 +168,8 @@ const harness = {
   lock: () => store.lockSession(),
   isUnlocked: () => store.isSessionUnlocked(),
   atTheGate: async (ownerFp: string, fingerprint: string) => (await store.getGateArrival(ownerFp, fingerprint)) !== null,
+  /** Is this person a contact of this owner (the joiner's Accept makes one; nothing waits at the joiner's Gate)? */
+  isContact: async (ownerFp: string, fingerprint: string) => (await store.getContactByFingerprint(ownerFp, fingerprint)) !== null,
   saved: (p: OwnerKeys) => pendingVisibilityFor(cardOf(p)),
   save,
   /** The code a save is refused with in this tab, or null when it is stored. */

@@ -228,9 +228,13 @@ test('R-RATCHET plain addContact (the add that takes the DEFAULT) has exactly th
   const code = (src: string) => src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
   const seen: Record<string, number> = {};
   for (const f of files) { const n = code(readFileSync(f, 'utf8')).match(/\baddContact\b/g)?.length ?? 0; if (n > 0) seen[f.slice(root.length + 1)] = n; }
-  assert.deepEqual(Object.keys(seen).sort(), ['components/ContactManagement.tsx', 'lib/identity/client-store.ts', 'lib/trust/grow-gate.ts'], JSON.stringify(seen));
+  assert.deepEqual(Object.keys(seen).sort(), ['lib/identity/client-store.ts', 'lib/trust/grow-gate.ts'], JSON.stringify(seen));
   assert.equal(seen['lib/trust/grow-gate.ts'], 2, 'import + the one Gate call');
-  assert.equal(seen['components/ContactManagement.tsx'], 3, 'import + the hand-typed add + the card exchange');
+  // The card exchange is a straight-to-book add too: it goes through addContactByHand (pending, road 'hand', private until the phones are linked) and reads no default.
+  // The hand-add's own entry: one screen calls it, the Add Contact dialog.
+  const byHand: Record<string, number> = {};
+  for (const f of files) { const n = code(readFileSync(f, 'utf8')).match(/\baddContactByHand\b/g)?.length ?? 0; if (n > 0) byHand[f.slice(root.length + 1)] = n; }
+  assert.deepEqual(byHand, { 'components/ContactManagement.tsx': 3, 'lib/identity/client-store.ts': 1 }, 'import + the Add Contact dialog + the card exchange; the definition');
 });
 
 test('R-I5 pending is never promoted: a FILE contact saved while no default was chosen is still hidden after the default is switched to ON, after a lock + unlock, and after more adds', async () => {

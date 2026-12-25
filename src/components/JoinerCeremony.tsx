@@ -1,32 +1,27 @@
 // src/components/JoinerCeremony.tsx
 'use client';
 //
-// The joiner's side of a Grow connection — COLLAPSED (2026-10-10).
+// The joiner's side of a Grow connection: the joiner's sheet.
 //
-// The design: somebody who opens a Grow link without an open vault is asked to open it first.
-// Scanned with the vault open, the link needs one tap to put its sender at the Gate.
-// Flint's security refinement (#170073): a scanned Grow link is an INBOUND request —
-// it must land in the GATE (pending), never auto-elevate into the Galaxy. Promotion to a
-// Known star stays a deliberate owner tap in GrowGatePanel. The signed-card verify
-// (classifyImportedCard, fingerprint↔key binding) is PRESERVED — a Grow link must not be
-// spoofable into adding someone else.
+// Somebody who opens a Grow link without an open vault is asked to open it first. With the vault open, the screen shows the giver's signed card and the sheet:
+// who this person is to you (somebody new, or somebody already in your contacts), what they will see, and Accept. The sheet IS the joiner's Admit: Accept makes
+// the giver a contact, with the visibility and lens the sheet showed and the joiner's set when pass exchange is live, in ONE commit (joiner-sheet-commit.ts,
+// joiner-accept.ts), and only after that commit does the signed answer go back to the giver. Not now writes nothing and sends nothing.
 //
-// So the old 5-step ceremony rail (handshake → card → edge → lattice → tear) collapses to:
 //   1. No identity  → the screen asks them to open their own SVRNTY vault first.
-//   2. Locked        → unlock inline (owner act — your OWN vault, key never leaves the device).
-//   3. Card verified → ONE tap "Add to my Gate" → enqueueGateArrival + the R1 return-channel.
-//   4. Done          → "They're at your Gate. Admit them to your Galaxy when you're ready."
+//   2. Locked        → unlock inline (owner act: your OWN vault, the key never leaves the device). The sheet is drawn only from an open book.
+//   3. The sheet     → somebody new: Apply defaults / Change what they see / Not now. Somebody in the book: Keep as it is / Change (the lens only) / Not now.
+//                      A blocked giver (or one whose Block can't be read): the known-giver tail, nothing committed and nothing sent.
+//   4. Done          → the lines joiner-sheet.ts says are true for what happened.
 //
-// PRESERVED exactly (admission logic unchanged — UX orchestration only):
-//   • classifyImportedCard refuse-branch (fp↔key mismatch / malformed → never imported).
-//   • enqueueGateArrival (scan → GATE, pending; promotion is the explicit GrowGatePanel admit).
-//   • depositJoinerResponse — the R1 return-channel so the edge becomes MUTUAL (best-effort,
-//     fail-soft; a locked identity or relay hiccup never blocks and never surfaces to a peer).
+// PRESERVED exactly:
+//   • classifyImportedCard refuse-branch (fp↔key mismatch / malformed → never imported). THE ANTI-SPOOF GATE.
+//   • The checks on a contact already in the book before anything is written (beacon key, pin, back-fill), and first-write-wins on the pin for somebody new.
+//   • depositJoinerResponse: the return channel that makes the edge MUTUAL (fail-soft; a failure is a local diagnostic, never surfaced to a peer).
 //   • SHARD ("the tear") landing on this device keeps its focused accept panel.
 //
-// Nothing here touches prod; all state is local (IndexedDB) or the client-side relay. The
-// shared ceremony state machine (src/lib/ceremony/machine.ts) is unchanged and still drives the
-// INITIATOR (Ceremony.tsx) — this component no longer needs the stepper.
+// Nothing here touches a server beyond the client-side relay; all state is local (IndexedDB). The shared ceremony state machine (src/lib/ceremony/machine.ts)
+// still drives the INITIATOR (Ceremony.tsx).
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { resolveRelay } from '@/lib/sync/relay';
@@ -47,7 +42,6 @@ import {
   pieceRefusalCause,
   proveUnlockFor,
   lockSession,
-  enqueueGateArrival,
   getGateArrival,
   getAllContacts,
   readBeaconKeyRecord,
@@ -57,7 +51,7 @@ import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
 import { admitsPersonOfRow } from '@/lib/trust/admit-person';
 import { alreadyKnownCopy } from './joiner-done-copy';
-import { runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
+import { giverBlockedState, runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
@@ -74,8 +68,21 @@ import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
-import { recordPendingVisibility } from '@/lib/contacts/pending-visibility';
-import { canMove, isStaleTab, settleVisibility, shownFrom, standingLine, visibilityStart, VISIBILITY_UNKNOWN, type ShownVisibility, type VisibilityLine } from '@/lib/contacts/visibility-start';
+import { admitWithVisibility, savedChoicesRow } from '@/lib/contacts/pending-visibility';
+import { isStaleTab, joinerVisibilityStart, type VisibilityStart } from '@/lib/contacts/visibility-start';
+import { acceptEnabled, doneLines, doneLinesNew, JOINER_SHEET_COPY, sheetLead, sheetRow, wideningWarnings, type LensOutcome, type SheetRow } from './joiner-sheet';
+import { acceptSheet, type SheetPick } from './joiner-sheet-accept';
+import { answerWithin, sheetArrival, sheetCommit, type SheetLensChoice } from './joiner-sheet-commit';
+import { acceptJoinerSheet } from '@/lib/trust/joiner-accept';
+import { realJoinerAcceptDeps } from '@/lib/trust/joiner-accept-real';
+import type { JoinerCarriedPass } from '@/lib/trust/joiner-response';
+import { passExchangeState } from '@/lib/trust/pass-exchange-state';
+import { lensGrantMoreRows } from '@/lib/lenses/lens-grant-rows';
+import { lensById, planLensReassign } from '@/lib/lenses/lens-plan';
+import { lensForRecipient, loadLensGrants, type LensGrantBook } from '@/lib/lenses/lens-grants';
+import { lensWideningWarning } from '@/lib/lenses/lens-copy';
+import { hydrateOwnerCard, methodKindLabel, type OwnerCardBag, type OwnerMethodKind } from '@/components/identity/owner-card';
+import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
 import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
@@ -120,6 +127,10 @@ interface PeerCard {
 
 type Phase = 'loading' | 'card' | 'done';
 
+/** Errors are told apart by their code, never by their text. */
+const codeOf = (e: unknown): unknown => (typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined);
+const methodLabel = (kind: string): string => methodKindLabel(kind as OwnerMethodKind);
+
 // R1 return-channel deposit. After the joiner adds the giver, deposit a signed
 // joiner-response to the GIVER's mailbox so the giver learns of us and the edge becomes MUTUAL — closing
 // the one-directional Grow asymmetry (giver polls → verifyJoinerResponse → gates us → the 0.4
@@ -128,7 +139,8 @@ type Phase = 'loading' | 'card' | 'done';
 // flow never blocks — any failure is a local-only diagnostic, NEVER surfaced to a peer/relay (I-1).
 // The giver's mailbox holds the response for ~7d, so a deposit that lands on a later unlocked open still
 // connects. IDENTITY-ONLY: carries our {fp, epoch, key, name}, never contact methods.
-async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string): Promise<DepositOutcome> {
+// `carried` = the set the Accept's commit stored for this person (joiner-accept.ts), or null: only that commit's result goes into the answer, never a set read from anywhere else.
+async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: string, carried: JoinerCarriedPass | null): Promise<DepositOutcome> {
   try {
     if (!peer.fingerprint || !peer.publicKey || !code) return 'skipped'; // nothing to bind the response to
     const got = await keyForDeposit(ownerFp, { loadKey });
@@ -166,6 +178,7 @@ async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: stri
           : {}),
         // Our own pin, read the way the card builder reads it (wrapper first, then the nested identity). Only a canonical value goes out.
         ...(ownPin ? { nextAuthorityCommitment: ownPin } : {}),
+        ...(carried ? { carriedPass: carried } : {}),
       },
       {
         fingerprint: peer.fingerprint,
@@ -208,19 +221,27 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
   const [giverState, setGiverState] = useState<GiverBlockedState>('unknown');
   // The line shown on THIS device's own done screen when a newer signed card from a known contact replaced what is saved for them (never on a view the other person sees).
   const [keyNotice, setKeyNotice] = useState<string | null>(null);
-  // The visibility switch on the joiner's side. The choice is saved after the unlock and before anything else in Confirm; if it can't be saved, nothing else happens.
-  const [vis, setVis] = useState<ShownVisibility>(VISIBILITY_UNKNOWN);
-  const [visSaveError, setVisSaveError] = useState(false);
-  const [checkSwitch, setCheckSwitch] = useState<VisibilityLine | null>(null);
-  const standing = standingLine(vis);
+  // The joiner's sheet, drawn after the unlock. `drawn` = the start the switch shows (never a saved switch entry); `existingRow` = the contact, for someone in the book.
+  const [row, setRow] = useState<SheetRow>('unknown');
+  const [drawn, setDrawn] = useState<VisibilityStart | null>(null);
+  const [drawing, setDrawing] = useState(false);
+  const [existingRow, setExistingRow] = useState<Awaited<ReturnType<typeof getContactByFingerprint>>>(null);
+  const [lensBag, setLensBag] = useState<OwnerCardBag | null>(null);
+  const [lensBook, setLensBook] = useState<LensGrantBook | null>(null); // null = the lens book can't be read: no lens is given
+  // 'choose' = the first buttons; 'confirm' = after Apply defaults or Change: the lens, one warning per method it widens, and Accept.
+  const [stage, setStage] = useState<'choose' | 'confirm'>('choose');
+  const [pickKind, setPickKind] = useState<'defaults' | 'change' | null>(null);
+  const [switchOn, setSwitchOn] = useState(false);
+  const [lensId, setLensId] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState<ReadonlySet<string>>(new Set());
+  const [sheetNote, setSheetNote] = useState<string | null>(null);
+  const [doneText, setDoneText] = useState<string[] | null>(null);
+  const [declined, setDeclined] = useState(false);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Unlock gate: the joiner arrives at /c/ with a LOCKED session (the memory-only session key does not
-  // survive the navigation). Adding to the gate + signing the mutual return-channel needs the private key,
-  // so we prompt for the passphrase on the "Add" tap. In the in-app scan path the vault is already unlocked,
-  // so this never shows — one tap.
-  const [needsUnlock, setNeedsUnlock] = useState(false);
+  // Unlock gate: the joiner arrives at /c/ with a LOCKED session (the memory-only session key does not survive the navigation). The sheet can only be drawn from an
+  // open book, and Accept signs the answer, so the passphrase is asked first. In the in-app scan path the vault is already unlocked, so this never shows.
   const [unlockPass, setUnlockPass] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [unlockBusy, setUnlockBusy] = useState(false);
@@ -319,193 +340,240 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     };
   }, [code, keyFragment]);
 
-  // A locked book says nothing about anybody: the switch goes back to unavailable, and the line that points at it goes too.
+  // A locked book says nothing about anybody: the sheet goes back to asking for the unlock, and nothing chosen on it is kept.
   useEffect(() => {
-    return subscribeSessionLock(() => { setVis(VISIBILITY_UNKNOWN); setCheckSwitch(null); });
+    return subscribeSessionLock(() => { setRow('unknown'); setDrawn(null); setStage('choose'); setPickKind(null); setConfirmed(new Set()); });
   }, []);
 
-  // Start the switch from what is saved for this person. Locked: nothing can be read yet, so Confirm reads it after the unlock.
+  // --- The joiner's sheet. It is the joiner's Admit: Accept makes the giver a contact, with what the sheet shows, in ONE commit, and only then sends the answer. ---
+  // Drawn only from an open session: a locked book can't say whether this person is already a contact (row 'unknown' = the unlock comes first).
+  // Every read here is a read, never a write. A saved switch entry is never the start (joinerVisibilityStart): what the sheet shows is the contact's state or the owner's default.
+  const drawSheet = useCallback(async () => {
+    if (!peer || !ownerFp) return;
+    // No sheet on a device that holds no key for this identity, or can't read its keys: asked BEFORE the prompt, because on such a device any typed text "unlocks".
+    const early = await keyGateBeforePrompt(ownerFp, { readKeyRecordForm });
+    if (early) { setJoinStop(early); return; }
+    if (!isSessionUnlocked()) { setRow('unknown'); return; }
+    setDrawing(true);
+    setError(null);
+    try {
+      const existing = peer.fingerprint ? await getContactByFingerprint(ownerFp, peer.fingerprint) : null;
+      // For the PERSON: a Block on any row of theirs counts, and a read that fails is 'unknown', which is drawn like 'blocked' (nothing is sent).
+      const giver: GiverBlockedState = existing ? await giverBlockedState(() => getAllContacts(ownerFp), admitsPersonOfRow, existing) : 'not-blocked';
+      const passes = existing ? await passExchangeState(ownerFp, peer.fingerprint) : 'none';
+      const start = await joinerVisibilityStart(ownerFp, peer);
+      if ((await getActiveFingerprint()) !== ownerFp) { lockSession(); onStartOver(); return; } // another tab opened another identity while this one read
+      const id = await loadIdentity(ownerFp);
+      const bag = hydrateOwnerCard(ownerFp, id?.identity?.email);
+      // An unreadable lens book is never written over and gives no lens (null here); the person can still be accepted.
+      const book = await loadLensGrants(ownerFp).then((b) => (b.unreadable === true ? null : b), () => null);
+      // The book locked while these reads were under way: the lock already took the sheet away, and a late answer must not draw it again on a locked book.
+      if (!isSessionUnlocked()) { setRow('unknown'); setDrawn(null); return; }
+      setExistingRow(existing);
+      setGiverState(giver);
+      setLensBag(bag);
+      setLensBook(book);
+      setDrawn(start);
+      setSwitchOn(start.visible);
+      setLensId(existing ? (book ? lensForRecipient(book, peer.fingerprint) : null) : bag.defaultLensId ?? null);
+      setConfirmed(new Set());
+      setStage('choose');
+      setPickKind(null);
+      setRow(sheetRow({ unlocked: true, existing: existing !== null, giver, passes }));
+    } catch (err) {
+      setRow('unknown');
+      setDrawn(null);
+      setError(visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'));
+    } finally {
+      setDrawing(false);
+    }
+  }, [peer, ownerFp, onStartOver]);
+
+  // The card arrived with the session already open (the in-app scan): draw at once. After the /c/ navigation it is locked, and the unlock draws.
   useEffect(() => {
-    setVis(VISIBILITY_UNKNOWN);
-    setVisSaveError(false);
-    if (!peer || !ownerFp || !isSessionUnlocked()) return;
-    let cancelled = false;
-    visibilityStart(ownerFp, peer).then(
-      // Only the first answer fills the switch: Confirm may have read it already, and the owner may have moved it since. Not if the book was locked meanwhile.
-      (start) => { if (!cancelled && isSessionUnlocked()) setVis((v) => (v.known ? v : shownFrom(start))); },
-      () => undefined, // unreadable: the switch stays unavailable; Confirm reads it again and stops if it still can't
-    );
-    return () => { cancelled = true; };
+    if (phase !== 'card' || !peer || !ownerFp || !isSessionUnlocked()) return;
+    void drawSheet();
+  }, [phase, peer, ownerFp, drawSheet]);
+
+  // For somebody already in the book: the checks the old tap made before anything is written (beacon key, pin, back-fill), unchanged. False = it stopped, and said why.
+  const knownChecks = useCallback(async (existing: NonNullable<Awaited<ReturnType<typeof getContactByFingerprint>>>): Promise<boolean> => {
+    if (!peer || !ownerFp) return false;
+    // The beacon key (the shared decision): checked against my own key and the key this contact holds, now that the session is unlocked.
+    const ownBeacon = await ownBeaconFrom(() => readBeaconKeyRecord(ownerFp), beaconPublicKeyOf);
+    const beaconDisposition = await classifyImportedCard(peer.card, {
+      ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
+      knownBeacon: knownBeaconOf(existing),
+    });
+    const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
+    const rowKeys = rowKeysOf(existing); // the keys that id came from: the writes below refuse a row whose keys are not these
+    const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
+    if (beaconIntake.verdict === 'loud') {
+      // The same generation with a DIFFERENT beacon key is loud and changes nothing; the sentence carries no key and no generation.
+      setError(beaconKeyConflictMessage(existing.name));
+      return false;
+    }
+    if (peer.authorityPin && existing.next_authority_commitment && existing.next_authority_commitment !== peer.authorityPin) {
+      // first write wins: a valid card with a DIFFERENT pin is loud and changes nothing (same rule and same words as the Contacts import).
+      // The name is the BOOK's (existing.name), never the card's: the card may be the impersonator's.
+      setError(authorityPinConflictMessage(existing.name));
+      return false;
+    }
+    if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
+      // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
+      await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
+    }
+    if (knownCardBackfill(existing, peer) !== null) {
+      // The same rule as the Contacts import, decided again on the record the write is applied to.
+      await updateContact(existing.id, (held) => knownCardBackfill(held, peer) ?? {});
+    }
+    if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
+      // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).
+      await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys });
+    }
+    if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
+      // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature; `existing` was looked up by the card's verified
+      // fingerprint). The new key is NEVER written by the back-fill above: `fields` is empty for a replace. It goes through the one release-first function.
+      // The words name the BOOK's contact (existing.name), never the name the card carries.
+      setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: { ...beaconIntake.replace, rowKeys } }), existing.name));
+    }
+    // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
+    // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
+    return true;
   }, [peer, ownerFp]);
 
-  // --- The single action: add the giver to MY Gate (pending) + fire the mutual return-channel. ---
-  // Scan → GATE, never auto-Galaxy (Flint #170073). Promotion to a Known star is the explicit
-  // GrowGatePanel admit tap — scanning is not trusting.
-  const addToGate = useCallback(async () => {
-    if (!peer || !ownerFp || adding) return;
-    // Adding to the gate + signing the mutual return-channel needs the private key, and the session key is
-    // memory-only (does NOT survive the /c/ navigation). Prompt for the passphrase here — unlocking both
-    // enables the gate write AND signs the return deposit. If already unlocked (in-app scan), proceed.
-    // No join on a device that holds no key for this identity, or can't read its keys: asked BEFORE the prompt, because on such a device any typed text "unlocks".
-    const early = await keyGateBeforePrompt(ownerFp, { readKeyRecordForm });
-    if (early) {
-      setJoinStop(early);
-      return;
-    }
-    if (!isSessionUnlocked()) {
-      setNeedsUnlock(true);
-      return;
-    }
+  // The lens the owner is about to give, as a plan against the stored book (R3: every method it would widen is confirmed on its own before Accept). Null = no lens is given.
+  const lensChoice = (kind: 'defaults' | 'change' | 'keep'): SheetLensChoice | null => {
+    if (kind === 'keep' || !peer || !lensBag || !lensBook) return null;
+    // "Apply defaults" gives the default as stored in the card the sheet read (the commit pins the card to it); "Change" gives the lens picked.
+    const id = kind === 'defaults' ? lensBag.defaultLensId ?? null : lensId;
+    if (id === null) return null;
+    return { bag: lensBag, plan: planLensReassign(lensBag, lensBook, peer.fingerprint, id), ...(kind === 'defaults' ? { defaultShown: id } : {}) };
+  };
+
+  // --- Accept: the ONE commit, then the answer. ---
+  const acceptPick = useCallback(async (kind: 'defaults' | 'change' | 'keep') => {
+    if (!peer || !ownerFp || !drawn || adding) return;
+    if (row !== 'new' && row !== 'known-mutual' && row !== 'known-waiting') return;
     setAdding(true);
     setError(null);
-    setVisSaveError(false);
-    setCheckSwitch(null);
+    setSheetNote(null);
     // This tab holds a key that no longer fits what is open on this device: it locks and begins again. Nobody was added.
-    const startAgain = () => {
-      lockSession();
-      onStartOver();
-    };
-    // After the unlock, because a locked book can't say whether this person already is a contact. Before everything else, because nobody is added with a choice that
-    // wasn't saved. If what is stored can't be read, this stops: guessing could turn "private" back on.
-    const end = await settleVisibility(vis, {
-      read: () => visibilityStart(ownerFp, peer),
-      still: async () => {
-        const sameOwner = (await getActiveFingerprint()) === ownerFp;
-        if (!sameOwner) startAgain(); // another tab opened another identity while this one waited
-        return sameOwner;
-      },
-      write: async ({ on, save, expected }) => {
-        if (save) await recordPendingVisibility(peer, on, expected);
-        // An untouched tap saves nothing, and that save's commit is what compares the device key epoch. So it asks the same question on its own: keys another tab replaced
-        // since this unlock end here as a stale tab (it starts again below), before anything is written or sent on either road.
-        else await assertKeysUnchanged();
-      },
-    });
-    if (end.step !== 'done') {
-      if (end.step === 'stopped') return;
-      if (end.step === 'show') {
-        // This value wasn't on the screen (the book was locked, or it was stored elsewhere meanwhile): show it and wait for their tap.
-        setVis(shownFrom(end.start));
-        setCheckSwitch(end.line);
-        setAdding(false);
-        return;
-      }
-      if (isStaleTab(end.error)) return startAgain();
-      // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays, and the next tap tries to save it again.
-      if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
-      const own = visibilityStopMessage(end.error);
-      setError(own);
-      setVisSaveError(own === null);
-      setAdding(false);
-      return;
-    }
+    const startAgain = () => { lockSession(); onStartOver(); };
     try {
-      // The Gate entry and the reply to the giver both need this identity's private key. Asked in the open session, BEFORE the first write on either road (a new person, a giver
-      // already known): a key row can be there and still not open. Nothing is written and nothing is sent when it doesn't.
+      // The contact and the answer both need this identity's private key. Asked in the open session, BEFORE the first write: a key row can be there and still not open.
       const atWrite = await keyGateAtWrite(ownerFp, { loadKey });
-      if (atWrite) {
-        setJoinStop(atWrite);
-        return;
-      }
-      // Idempotent: if we already know them (or they already wait at our gate under the same fp),
-      // enqueueGateArrival upserts — don't double-report. Back-fill authenticated pq / device-mailbox onto a
-      // known edge that lacks them (§7#5 upgrade-on-re-exchange), never silently replacing a different key.
-      const existing = peer.fingerprint
-        ? await getContactByFingerprint(ownerFp, peer.fingerprint)
-        : null;
-      if (existing) {
-        // The beacon key (the shared decision): checked against my own key and the key this contact holds, now that the session is unlocked.
-        const ownBeacon = await ownBeaconFrom(() => readBeaconKeyRecord(ownerFp), beaconPublicKeyOf);
-        const beaconDisposition = await classifyImportedCard(peer.card, {
-          ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
-          knownBeacon: knownBeaconOf(existing),
-        });
-        const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
-        const rowKeys = rowKeysOf(existing); // the keys that id came from: the writes below refuse a row whose keys are not these
-        const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
-        if (beaconIntake.verdict === 'loud') {
-          // The same generation with a DIFFERENT beacon key is loud and changes nothing; the sentence carries no key and no generation.
-          setError(beaconKeyConflictMessage(existing.name));
-          return;
-        }
-        if (peer.authorityPin && existing.next_authority_commitment && existing.next_authority_commitment !== peer.authorityPin) {
-          // first write wins: a valid card with a DIFFERENT pin is loud and changes nothing (same rule and same words as the Contacts import).
-          // The name is the BOOK's (existing.name), never the card's: the card may be the impersonator's.
-          setError(authorityPinConflictMessage(existing.name));
-          return;
-        }
-        if (beaconIntake.verdict === 'backfill' && beaconIntake.keyBackfill) {
-          // A key for a contact that holds none: its own compare-and-set, which re-checks the FRESH row (no key yet, the same keys the id was derived from). The generic update below never carries a beacon field.
-          await backfillContactBeaconKey(existing.id, { ...beaconIntake.keyBackfill, rowKeys });
-        }
-        if (knownCardBackfill(existing, peer) !== null) {
-          // The same rule as the Contacts import, decided again on the record the write is applied to.
-          await updateContact(existing.id, (held) => knownCardBackfill(held, peer) ?? {});
-        }
-        if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) {
-          // The signer of a key already held: its own compare-and-set, which re-checks the row (never the generic update above).
-          await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys });
-        }
-        if (beaconIntake.verdict === 'replace' && beaconIntake.replace) {
-          // A newer SIGNED card for a contact we hold a beacon key for (the verdict exists only under a valid signature; `existing` was looked up by the card's verified
-          // fingerprint). The new key is NEVER written by the back-fill above: `fields` is empty for a replace. It goes through the one release-first function.
-          // The words name the BOOK's contact (existing.name), never the name the card carries.
-          setKeyNotice(replaceNotice(await replaceContactBeaconKey(ownerFp, { contact: existing, next: { ...beaconIntake.replace, rowKeys } }), existing.name));
-        }
-        // Nothing here confirms a pair: a ceremony card is NOT bound to this session (the link is not single-use, serves the same card for its whole 7-day life to anyone
-        // holding it, and carries no joiner nonce), so it is not evidence that the key is fresh. See beacon-confirmed.ts.
-        setAlreadyKnown(true);
-        // for the PERSON: a Block on any row of theirs (a twin) counts. The book is read here, and the read can FAIL: that is the state 'unknown', which gates like 'blocked' (nothing is deposited)
-        // and still finishes the screen, so a key replace that already happened is told. The deposit decision comes from the value computed in this call, never from the state set below.
-        await runKnownGiverTail({
-          readBook: () => getAllContacts(ownerFp),
-          admits: admitsPersonOfRow,
-          existing,
-          show: setGiverState,
-          deposit: () => void depositJoinerResponse(ownerFp, peer, code),
-          done: () => setPhase('done'),
-        });
-        return;
-      } else {
-        // The beacon key is NOT threaded through the gate pipeline either (a gated joiner is not a contact record yet): a new contact lands WITHOUT one until a
-        // re-share back-fills it. Safe: no key means no request for the pair. Same boundary as the device-mailbox below.
-        // NOTE (piece-2 coverage boundary, unchanged): the device-mailbox is NOT threaded through the
-        // holding-room gate pipeline (GateArrival → admit) yet — a gated joiner lands WITHOUT a mailbox
-        // until a re-exchange back-fills it (safe: emit under-reveals, fail-closed). Threading the gate
-        // pipeline is a tracked fast-follow (co-owned with Apollo's emit UI work).
-        // First write wins at the Gate too: someone already waiting here under a DIFFERENT pin is loud and changes nothing (same rule and words as Contacts import).
+      if (atWrite) { setJoinStop(atWrite); return; }
+      // Keys another tab replaced since this unlock end here as a stale tab (it starts again), before anything is written or sent.
+      await assertKeysUnchanged();
+      let pin: string | null = null;
+      if (row === 'new') {
+        // First write wins at the Gate too: someone already waiting here under a DIFFERENT pin is loud and changes nothing. No book entry, so the sentence carries no name.
         const pinMerge = mergeArrivalPin(await getGateArrival(ownerFp, peer.fingerprint), peer.authorityPin);
-        if (pinMerge.conflict) {
-          // No book entry here and every Gate name came from a card, so the sentence carries no name at all.
-          setError(gateAuthorityPinConflictMessage());
+        if (pinMerge.conflict) { setError(gateAuthorityPinConflictMessage()); return; }
+        pin = pinMerge.pin ?? null;
+      } else if (!existingRow || !(await knownChecks(existingRow))) {
+        return;
+      }
+      const arrival = sheetArrival(peer, clampArrivalName(peer.name), code, pin, new Date());
+      const lens = lensChoice(kind);
+      const pick: SheetPick = row === 'new' ? (kind === 'defaults' ? { kind: 'defaults' } : { kind: 'switch', on: switchOn }) : { kind: 'keep' };
+      const end = await acceptSheet(pick, row, drawn, {
+        read: () => joinerVisibilityStart(ownerFp, peer),
+        savedRow: () => savedChoicesRow(ownerFp),
+        still: async () => {
+          const sameOwner = (await getActiveFingerprint()) === ownerFp;
+          if (!sameOwner) startAgain(); // another tab opened another identity while this one waited
+          return sameOwner;
+        },
+        commit: sheetCommit(ownerFp, arrival, lens, { accept: acceptJoinerSheet, acceptDeps: realJoinerAcceptDeps, admit: admitWithVisibility, lensRows: lensGrantMoreRows }),
+      });
+      if (end.step === 'stopped') return;
+      if (end.step === 'redraw') {
+        // What is true now is not what the sheet showed: nothing was written. It is drawn again and waits for their tap.
+        await drawSheet();
+        setSheetNote(JOINER_SHEET_COPY.sheetChanged);
+        return;
+      }
+      if (end.step !== 'done') {
+        if (isStaleTab(end.error)) return startAgain();
+        const why = codeOf(end.error);
+        if (why === 'default-lens-changed' || why === 'lens-confirm-stale') {
+          // The lens shown is not the lens the book would give now: nothing was written; drawn again, asked again.
+          await drawSheet();
+          setSheetNote(why === 'default-lens-changed' ? JOINER_SHEET_COPY.defaultLensChanged : JOINER_SHEET_COPY.sheetChanged);
           return;
         }
-        await enqueueGateArrival(ownerFp, {
-          fingerprint: peer.fingerprint,
-          displayName: clampArrivalName(peer.name),
-          publicKeyArmored: peer.publicKey,
-          epoch: 0,
-          inviteNonce: code,
-          mintChannel: 'remote', // scan provenance is never "verified" — the owner's later tap is (grow-gate).
-          arrivedAt: new Date().toISOString(),
-          direction: 'scanned_giver',
-          ...(peer.pq
-            ? { pqKemPublicKey: peer.pq.pq_kem_public_key, pqSigPublicKey: peer.pq.pq_sig_public_key }
-            : {}),
-          ...(pinMerge.pin ? { nextAuthorityCommitment: pinMerge.pin } : {}),
-        });
-        emitContactChange({ ids: [], reason: 'ui-edit' });
+        setError(visibilityStopMessage(end.error) ?? joinerFailureMessage(end.error, 'accept'));
+        return;
       }
-      // R1, for a NEW arrival at the gate (the known-giver road above finishes in its own tail): fire the return-channel deposit to the giver (best-effort, non-blocking) so the connection
-      // becomes MUTUAL. Done advances regardless of whether the deposit lands (fail-soft).
-      void depositJoinerResponse(ownerFp, peer, code).then((o) => setReplyNote(replyNoteFor(o)));
+      // Committed. Only the set this commit stored and read back rides in the answer.
+      const carried = end.result.carried;
+      const lensName = lens ? lensById(lens.bag, lens.plan.toLensId)?.name ?? null : null;
+      if (row === 'new') {
+        // The done line says whether the answer went, so it waits for the send, but never longer than answerWithin allows (the person is a contact already).
+        const outcome = await answerWithin(depositJoinerResponse(ownerFp, peer, code, carried));
+        const lensOutcome: LensOutcome = lensName !== null ? { kind: 'applied', lens: lensName } : lensBook === null ? { kind: 'unreadable' } : { kind: 'none' };
+        setReplyNote(replyNoteFor(outcome));
+        setDoneText(doneLinesNew(peer.name, outcome, lensOutcome));
+        setPhase('done');
+        return;
+      }
+      // Somebody already in the book: the Block is read again at send time (the known-giver tail); only a fresh 'not-blocked' read sends.
+      const sending: { outcome?: Promise<DepositOutcome> } = {};
+      const state = await runKnownGiverTail({
+        readBook: () => getAllContacts(ownerFp),
+        admits: admitsPersonOfRow,
+        existing: existingRow,
+        show: setGiverState,
+        deposit: () => { sending.outcome = depositJoinerResponse(ownerFp, peer, code, carried); },
+        done: () => undefined,
+      });
+      if (state === 'not-blocked' && sending.outcome) {
+        const outcome = await answerWithin(sending.outcome);
+        const before = lensBook ? lensForRecipient(lensBook, peer.fingerprint) : null;
+        const changedTo = lens && lens.plan.toLensId !== before ? lensName : null;
+        setDoneText(doneLines(row, existingRow?.name ?? peer.name, outcome, changedTo));
+      }
+      setAlreadyKnown(true);
       setPhase('done');
     } catch (err: any) {
-      setError(joinerFailureMessage(err, 'addToGate'));
+      if (isStaleTab(err)) return startAgain();
+      setError(joinerFailureMessage(err, 'accept'));
     } finally {
       setAdding(false);
     }
-  }, [peer, ownerFp, code, adding, vis, onStartOver]);
+  }, [peer, ownerFp, code, adding, row, drawn, existingRow, switchOn, lensBag, lensBook, lensId, onStartOver, drawSheet, knownChecks]);
+
+  // A blocked giver (or one whose Block can't be read): the old known-giver road, unchanged. Nothing is committed and nothing is sent; the tail tells them.
+  const finishBlocked = useCallback(async () => {
+    if (!peer || !ownerFp || !existingRow || adding) return;
+    setAdding(true);
+    setError(null);
+    try {
+      const atWrite = await keyGateAtWrite(ownerFp, { loadKey });
+      if (atWrite) { setJoinStop(atWrite); return; }
+      // Keys another tab replaced since this unlock end here as a stale tab (it starts again), before the back-fills.
+      await assertKeysUnchanged();
+      if (!(await knownChecks(existingRow))) return;
+      setAlreadyKnown(true);
+      await runKnownGiverTail({
+        readBook: () => getAllContacts(ownerFp),
+        admits: admitsPersonOfRow,
+        existing: existingRow,
+        show: setGiverState,
+        deposit: () => void depositJoinerResponse(ownerFp, peer, code, null),
+        done: () => setPhase('done'),
+      });
+    } catch (err: any) {
+      if (isStaleTab(err)) { lockSession(); onStartOver(); return; }
+      setError(joinerFailureMessage(err, 'accept'));
+    } finally {
+      setAdding(false);
+    }
+  }, [peer, ownerFp, code, existingRow, adding, knownChecks, onStartOver]);
+
+  // Not now: nothing is written, nothing is sent, and nothing is claimed.
+  const notNow = () => { setDeclined(true); setPhase('done'); };
 
   // Unlock the identity to sign the mutual connection, then add to the gate + deposit. initSessionKey
   // derives the key WITHOUT validating, so the store's proveUnlockFor decides what proves the passphrase (a sealed key
@@ -516,19 +584,21 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     setUnlockBusy(true);
     setUnlockError(null);
     try {
+      // The prompt shows as soon as the card is up, so the key row can go while it waits. Asked again BEFORE the typed text is used: on a device with no key any text "unlocks".
+      const early = await keyGateBeforePrompt(ownerFp, { readKeyRecordForm });
+      if (early) { setUnlockPass(''); setJoinStop(early); return; }
       await initSessionKey(unlockPass);
       // The store's one rule for what proves this passphrase (a plaintext key never does): sealed -> the key decrypts; mixed -> every sealed record opens.
       if ((await proveUnlockFor(ownerFp)) === 'needs-set-step') { setUnlockPass(''); setLegacyOnly(true); return; }
-      setNeedsUnlock(false);
       setUnlockPass('');
-      await addToGate(); // now unlocked → adds to the gate + signs & deposits the joiner-response + advances
+      await drawSheet(); // now unlocked → the sheet can say who this is to you
     } catch (e) {
       lockSession(); // clear the bad session key so the gate stays honest
       setUnlockError(unlockFailureLineFor(await classifyUnlockFailure(e, () => readKeyRecordForm(ownerFp)), 'That passphrase didn’t unlock your identity. Please try again.'));
     } finally {
       setUnlockBusy(false);
     }
-  }, [ownerFp, unlockPass, unlockBusy, addToGate]);
+  }, [ownerFp, unlockPass, unlockBusy, drawSheet]);
 
   // --- Shard ("the tear") accept ---
   // The piece is kept SEALED under the session key, for the identity that is OPEN (ownerFp). The store refuses, writing nothing, when the device is locked
@@ -626,6 +696,112 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     </div>
   );
 
+  // The sheet itself (row known). Every sentence on it comes from joiner-sheet.ts, where each has a test.
+  const renderSheet = () => {
+    if (!peer) return null;
+    const note = sheetNote && <p role="status" style={{ ...subStyle, marginTop: 12, fontSize: 13 }} data-testid="join-sheet-note">{sheetNote}</p>;
+    if (row === 'blocked') {
+      return (
+        <>
+          <button style={{ ...primaryBtnStyle, opacity: adding ? 0.6 : 1 }} disabled={adding} data-testid="join-sheet-continue" onClick={() => void finishBlocked()}>
+            {JOINER_SHEET_COPY.blockedContinue}
+          </button>
+          <button style={secondaryBtnStyle} disabled={adding} data-testid="join-sheet-not-now" onClick={notNow}>{JOINER_SHEET_COPY.notNow}</button>
+        </>
+      );
+    }
+    const known = row !== 'new';
+    const name = known ? existingRow?.name ?? peer.name : peer.name;
+    const held = lensBag && lensBook ? lensById(lensBag, lensForRecipient(lensBook, peer.fingerprint))?.name : undefined;
+    const lead = sheetLead(row, name, held ?? null);
+    const choice = stage === 'confirm' && pickKind ? lensChoice(pickKind) : null;
+    const added = choice ? choice.plan.added : [];
+    const warnings = wideningWarnings(added, name, lensWideningWarning, methodLabel);
+    const willSee = choice ? lensById(choice.bag, choice.plan.toLensId)?.name : undefined;
+    return (
+      <>
+        {lead && <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }} data-testid="join-sheet-lead">{lead}</p>}
+        {!known && (
+          // Drawn from the contact's state or the owner's default, never from a saved switch entry. It moves only after "Change what they see".
+          <VisibilitySwitch
+            name={peer.name}
+            checked={switchOn}
+            disabled={!(stage === 'confirm' && pickKind === 'change') || adding}
+            gateLine
+            onToggle={(next) => setSwitchOn(next)}
+          />
+        )}
+        {stage === 'confirm' && pickKind === 'change' && lensBag && lensBook && (
+          <div style={{ marginTop: 14 }}>
+            <OwnerLensPicker
+              lenses={lensBag.lenses}
+              selectedId={lensId ?? undefined}
+              defaultId={lensBag.defaultLensId}
+              onSelect={(id) => { setLensId(id); setConfirmed(new Set()); }}
+              testId="join-lens-picker"
+            />
+          </div>
+        )}
+        {stage === 'confirm' && willSee && (
+          <p style={{ ...subStyle, marginTop: 12, fontSize: 13 }} data-testid="join-sheet-will-see">{JOINER_SHEET_COPY.willSee(name, willSee)}</p>
+        )}
+        {warnings.map((w) => (
+          // R3: one confirm per method that widens, each on its own; no "confirm all".
+          <label key={w.id} style={{ display: 'flex', gap: 8, alignItems: 'flex-start', marginTop: 10, fontSize: 13, color: C.ink }}>
+            <input
+              type="checkbox"
+              data-testid={`join-widen-${w.id}`}
+              checked={confirmed.has(w.id)}
+              disabled={adding}
+              onChange={(e) => {
+                const next = new Set(confirmed);
+                if (e.target.checked) next.add(w.id); else next.delete(w.id);
+                setConfirmed(next);
+              }}
+            />
+            <span>{w.text}</span>
+          </label>
+        ))}
+        {note}
+        {stage === 'choose' ? (
+          <>
+            <button
+              style={{ ...primaryBtnStyle, opacity: adding ? 0.6 : 1 }}
+              disabled={adding}
+              data-testid={known ? 'join-sheet-keep' : 'join-sheet-defaults'}
+              onClick={() => {
+                if (known) { void acceptPick('keep'); return; }
+                // "Apply defaults" gives the owner's default lens, through the same per-method warnings: nothing to confirm = Accept at once.
+                const plan = lensBag && lensBook && lensBag.defaultLensId ? planLensReassign(lensBag, lensBook, peer.fingerprint, lensBag.defaultLensId) : null;
+                if (!plan || !plan.widening) { void acceptPick('defaults'); return; }
+                setPickKind('defaults');
+                setConfirmed(new Set());
+                setStage('confirm');
+              }}
+            >
+              {known ? JOINER_SHEET_COPY.keepAsItIs : JOINER_SHEET_COPY.applyDefaults}
+            </button>
+            {(!known || (lensBag && lensBook && lensBag.lenses.length > 0)) && (
+              <button style={secondaryBtnStyle} disabled={adding} data-testid="join-sheet-change" onClick={() => { setPickKind('change'); setConfirmed(new Set()); setStage('confirm'); }}>
+                {JOINER_SHEET_COPY.change}
+              </button>
+            )}
+          </>
+        ) : (
+          <button
+            style={{ ...primaryBtnStyle, opacity: adding || !acceptEnabled(added, confirmed) ? 0.6 : 1 }}
+            disabled={adding || !acceptEnabled(added, confirmed)}
+            data-testid="join-sheet-accept"
+            onClick={() => void acceptPick(pickKind === 'defaults' ? 'defaults' : 'change')}
+          >
+            {adding ? '…' : JOINER_SHEET_COPY.accept}
+          </button>
+        )}
+        <button style={secondaryBtnStyle} disabled={adding} data-testid="join-sheet-not-now" onClick={notNow}>{JOINER_SHEET_COPY.notNow}</button>
+      </>
+    );
+  };
+
   // ============================ NO IDENTITY — open your vault first ============================
   if (noIdentity) {
     return (
@@ -717,7 +893,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         </div>
       )}
 
-      {/* card — their verified card reached your device; one tap to add them to your Gate. */}
+      {/* card — their verified card reached your device; the sheet says who they are to you, and Accept makes them a contact. */}
       {phase === 'card' && peer && (
         <div>
           <h2 style={headingStyle}>{peer.name} wants to connect</h2>
@@ -771,36 +947,12 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
                 </button>
               )}
             </>
-          ) : !needsUnlock ? (
-            <>
-              <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }}>
-                Add them to your Gate. Scanning isn’t trusting — you choose when to welcome them into your
-                Galaxy.
-              </p>
-              <VisibilitySwitch
-                name={peer.name}
-                checked={vis.known && vis.on}
-                disabled={!canMove(vis) || adding}
-                gateLine
-                saveError={visSaveError}
-                onToggle={(next) => {
-                  setVis((v) => ({ ...v, on: next, touched: true }));
-                  setVisSaveError(false);
-                }}
-              />
-              {standing && <p style={{ ...subStyle, marginTop: 12, fontSize: 13 }}>{VISIBILITY_SWITCH_COPY[standing]}</p>}
-              {checkSwitch && <p role="status" style={{ ...subStyle, marginTop: 12, fontSize: 13 }}>{VISIBILITY_SWITCH_COPY[checkSwitch]}</p>}
-              <button
-                style={{ ...primaryBtnStyle, opacity: adding ? 0.6 : 1 }}
-                disabled={adding}
-                data-testid="join-add-to-gate"
-                onClick={() => void addToGate()}
-              >
-                {adding ? 'Adding…' : 'Add to my Gate →'}
-              </button>
-            </>
+          ) : row !== 'unknown' ? (
+            renderSheet()
+          ) : drawing ? (
+            <Spinner />
           ) : legacyOnly && ownerFp ? (
-            legacyGate(() => { setNeedsUnlock(false); void addToGate(); })
+            legacyGate(() => void drawSheet())
           ) : (
             <div style={{ marginTop: 18 }}>
               {/* Anti-phishing: the secret is demanded BY and FOR the user's OWN vault (owner act) — never
@@ -833,25 +985,23 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         </div>
       )}
 
-      {/* done — they're at the Gate (or already known); Galaxy promotion stays a deliberate tap. */}
+      {/* done — the ONE commit went through (or, for a blocked giver, the known-giver tail finished). Not now = nothing was written, so nothing is claimed. */}
       {phase === 'done' && (
         <div>
-          <div style={{ fontSize: 40, marginBottom: 8 }}>🜂</div>
-          {alreadyKnown ? (
+          {declined ? null : doneText ? (
             <>
+              <div style={{ fontSize: 40, marginBottom: 8 }}>🜂</div>
+              {doneText.map((line) => <p key={line} style={subStyle} data-testid="join-done-line">{line}</p>)}
+              {keyNotice && <p style={subStyle}>{keyNotice}</p>}
+            </>
+          ) : alreadyKnown ? (
+            <>
+              <div style={{ fontSize: 40, marginBottom: 8 }}>🜂</div>
               <h2 style={headingStyle}>{alreadyKnownCopy(peer?.name, giverState).heading}</h2>
               <p style={subStyle}>{alreadyKnownCopy(peer?.name, giverState).sub}</p>
               {keyNotice && <p style={subStyle}>{keyNotice}</p>}
             </>
-          ) : (
-            <>
-              <h2 style={headingStyle}>{peer?.name || 'They'} are at your Gate</h2>
-              <p style={subStyle}>
-                Welcome them into your Galaxy whenever you’re ready — open Galaxy and tap the Gate to admit
-                them as Known. Verify stays your own later tap.
-              </p>
-            </>
-          )}
+          ) : null}
           {replyNote && <p style={subStyle} data-testid="join-reply-note">{replyNote}</p>}
           <a href="/" style={linkBtnStyle}>Open SVRNTY</a>
         </div>
@@ -986,6 +1136,13 @@ const primaryBtnStyle: React.CSSProperties = {
   fontFamily: "'Space Grotesk', sans-serif",
   cursor: 'pointer',
   marginTop: 20,
+};
+const secondaryBtnStyle: React.CSSProperties = {
+  ...primaryBtnStyle,
+  background: 'transparent',
+  border: '1px solid rgba(255,255,255,0.12)',
+  color: C.faint,
+  marginLeft: 10,
 };
 const linkBtnStyle: React.CSSProperties = {
   display: 'inline-block',

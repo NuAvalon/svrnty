@@ -59,7 +59,8 @@ test('KS4 the Grow ceremony replaces only the contact looked up by the peer\'s v
   assert.match(t, /const existing = peer\.fingerprint\s*\?\s*await getContactByFingerprint\(ownerFp, peer\.fingerprint\)/);
   assert.match(t, /replaceNotice\(await replaceContactBeaconKey\(ownerFp, \{ contact: existing, next: \{ \.\.\.beaconIntake\.replace, rowKeys \} \}\), existing\.name\)/);
   assert.match(t, /\{keyNotice && <p style=\{subStyle\}>\{keyNotice\}<\/p>\}/, 'the line is a paragraph of the done screen');
-  assert.equal((t.match(/keyNotice/g) ?? []).length, 3, 'the value: declared once and rendered once (a guard and the text), nowhere else');
+  // Rendered on both done views of a contact already in the book: the sheet's lines (answer sent or not) and the known-giver tail's own lines (blocked or unreadable).
+  assert.equal((t.match(/keyNotice/g) ?? []).length, 5, 'the value: declared once and rendered on the two done views (a guard and the text each), nowhere else');
   assert.equal((t.match(/setKeyNotice/g) ?? []).length, 2, 'the setter: declared once and called once, in the replace branch');
   const done = t.slice(t.indexOf("phase === 'done'"));
   assert.ok(done.includes('keyNotice'), 'it renders inside the done phase only');

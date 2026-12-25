@@ -67,6 +67,7 @@ import { signWithEnvelope, verifyWithEnvelope, type EnvelopeSignature } from '..
 import { canonicalAuthorityPin } from '../identity/authority-pin';
 import { derivedIdIfKeyMatches, KEM_PUB_LEN } from '../identity/fingerprint';
 import { base64ToUint8 } from '../crypto/pq';
+import { DISPLAY_NAME_MAX_LEN, normalizeOutgoingValue } from './contact-update';
 import {
   sealLivingBookHybrid,
   openLivingBookHybrid,
@@ -239,7 +240,7 @@ export function buildJoinerResponseEnvelope(args: BuildJoinerResponseArgs): Join
     joiner_fingerprint: args.joinerFp,
     joiner_epoch: args.joinerEpoch,
     joiner_public_key: args.joinerPubKeyArmored,
-    joiner_display_name: args.joinerName,
+    joiner_display_name: capJoinerName(normalizeOutgoingValue('display_name', args.joinerName)),
     giver_fingerprint: args.giverFp,
     invite_nonce: args.inviteNonce,
     ts: args.ts ?? new Date().toISOString(),
@@ -255,7 +256,53 @@ export function buildJoinerResponseEnvelope(args: BuildJoinerResponseArgs): Join
     env.joiner_mailbox_id = c.mailboxId;
     env.pair_key = c.pairKey;
   }
+  env.pad = padFor(env);
   return env;
+}
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+/**
+ * The joiner's name, at most DISPLAY_NAME_MAX_LEN UTF-16 units (the contact-update rule), never cut inside a surrogate pair, and with any lone surrogate
+ * replaced by U+FFFD. An uncapped name steps the padded answer up a size (a name-length leak to the relay). Used at the SENDER
+ * (before padding) and at the RECEIVER (on what it hands on). The cap also bounds the worst case in bytes: 3 per unit (a '"' or '\\' escapes to 2,
+ * a lone surrogate would escape to 6, hence the replacement), so the padded answer never leaves JOINER_PAD_FLOOR (test P2).
+ */
+export function capJoinerName(name: string): string {
+  let n = name.slice(0, DISPLAY_NAME_MAX_LEN);
+  const last = n.charCodeAt(n.length - 1);
+  if (n.length === DISPLAY_NAME_MAX_LEN && last >= 0xd800 && last <= 0xdbff && name.length > DISPLAY_NAME_MAX_LEN) n = n.slice(0, -1); // the cut fell inside a pair
+  return n.replace(LONE_SURROGATE, '\ufffd');
+}
+
+/** The longest the five carried fields can be once serialized (seq at its widest, 10 digits). Reserved in EVERY envelope, filled by the fields or by padding. */
+const CARRIED_RESERVE = JSON.stringify({ joiner_gate_pass: '0'.repeat(64), joiner_pass_id: '0'.repeat(32), joiner_pass_seq: 4294967295, joiner_mailbox_id: 'mbx2_' + '0'.repeat(64), pair_key: '0'.repeat(64) }).length - 2;
+/** The smallest padded envelope, and the step above it: an envelope is padded to the next step at or above this floor. */
+export const JOINER_PAD_FLOOR = 8192; // holds with the name cap below; was 12,288
+export const JOINER_PAD_STEP = 1024;
+
+/**
+ * The padding for this envelope: '0' characters, so that the serialized envelope (pad included) has the SAME number of UTF-8 BYTES with and without a carried set.
+ * Bytes, not string length: the relay and the giver's mailbox count blob bytes, and a name with non-ASCII characters is longer in
+ * UTF-8 than in UTF-16 units. Its size depends only on the fields that are not the set (they are the same either way): the set's bytes are reserved in every
+ * envelope (CARRIED_RESERVE, all ASCII), and the total is rounded up to a step at or above JOINER_PAD_FLOOR. Never reads a value of the set, only how long it is.
+ * NOT COVERED: the SIGNATURE around the envelope varies by a few bytes at random (measured: 4 bytes, ~2.5 % of answers, the same with and without a set).
+ */
+const UTF8 = new TextEncoder();
+/** How many bytes a string takes in UTF-8: what a sealed blob carries. */
+function utf8Bytes(x: string): number { return UTF8.encode(x).length; }
+
+function padFor(env: JoinerResponseEnvelope): string {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- dropping the old pad is the point: the new one is computed without it
+  const { pad: _ignored, ...rest } = env;
+  const carriedKeys = new Set<string>(CARRIED_ENVELOPE_FIELDS);
+  const base: Record<string, unknown> = {};
+  const set: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rest)) (carriedKeys.has(k) ? set : base)[k] = v;
+  const baseLen = utf8Bytes(JSON.stringify(base));
+  const setLen = Object.keys(set).length === 0 ? 0 : JSON.stringify(set).length - 2 + 1; // the fields and the comma that joins them to the rest
+  const padOverhead = ',"pad":""'.length;
+  const target = Math.max(JOINER_PAD_FLOOR, Math.ceil((baseLen + 1 + CARRIED_RESERVE + padOverhead) / JOINER_PAD_STEP) * JOINER_PAD_STEP);
+  return '0'.repeat(target - baseLen - setLen - padOverhead);
 }
 
 /**
@@ -583,7 +630,7 @@ export async function verifyJoinerResponse(
     ...(pqSigningPublicKey ? { pqSigningPublicKey } : {}),
     ...(pqKemPublicKey ? { pqKemPublicKey } : {}),
     ...(authorityPin ? { authorityPin } : {}),
-    displayName: envelope.joiner_display_name,
+    displayName: capJoinerName(envelope.joiner_display_name), // a sender without the cap (older client): cut here, never refused (the answer still lets them in)
     inviteNonce: envelope.invite_nonce,
     ts: envelope.ts,
     ...(carried !== 'none' ? { carriedPass: { ...carried } } : {}),

@@ -1,6 +1,7 @@
 import { test, expect, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { unpackVault } from '../src/lib/sync/vault';
+import { acceptDefaults } from './helpers/joiner-sheet';
 
 /**
  * Inbound arrivals: someone who joins through MY invite reaches my Gate by a signed joiner response. The pin that joiner's own card carries must
@@ -61,9 +62,7 @@ async function joinFromLink(page: Page, link: string) {
   await dialog.getByRole('tab', { name: 'Scan / paste' }).click();
   await dialog.getByLabel(/paste your invite link/i).fill(link);
   await dialog.getByRole('button', { name: /^join$/i }).click();
-  await expect(page.getByTestId('join-add-to-gate')).toBeVisible({ timeout: 60_000 });
-  await page.getByTestId('join-add-to-gate').click();
-  await expect(page.getByText(/at your gate/i).first()).toBeVisible({ timeout: 60_000 });
+  await acceptDefaults(page); // the joiner's sheet is its Admit: the giver becomes a contact here, nothing waits at the joiner's Gate
 }
 async function unlock(page: Page) {
   await page.goto('/');

@@ -125,7 +125,8 @@ test('E1 the update path throws typed refusals only: no plain Error that says "r
   const store = read('lib/identity/client-store.ts');
   const fn = store.slice(store.indexOf('export async function finalizeContactUpdate'), store.indexOf('Write `ops` in one transaction'));
   assert.ok(fn.length > 500, 'sliced the function');
-  assert.equal((fn.match(/throw new ContactUpdateRefused\(/g) || []).length, 3);
+  assert.equal((fn.match(/throw new ContactUpdateRefused\(/g) || []).length, 4);
+  assert.match(fn, /throw new ContactUpdateRefused\('hand-not-linked', 'hand-not-linked: refusing to show/, 'showing a hand-added contact before the phones are linked carries its reason');
   assert.match(fn, /throw new ContactUpdateRefused\('owner-stamp', 'owner-stamp: refusing to change/, 'the stamp refusal carries its own reason');
   assert.match(fn, /throw new ContactUpdateRefused\('binding', 'fingerprint↔key binding failed/, 'the binding refusal carries the binding reason');
   assert.match(fn, /throw new ContactUpdateRefused\('verify-before-trust', 'verify-before-trust: refusing to promote/, 'the promotion refusal carries its reason');
@@ -139,6 +140,7 @@ test('E2 the two add refusals carry their reason; the restore loop still only sk
   const store = read('lib/identity/client-store.ts');
   assert.match(store, /throw new ContactRefused\('binding', 'fingerprint↔key binding failed/);
   assert.match(store, /throw new ContactRefused\('verify-before-trust', 'verify-before-trust: refusing to create/);
+  assert.match(store, /throw new ContactRefused\('hand-not-linked', 'hand-not-linked: refusing to show/);
   assert.match(store, /if \(!\(e instanceof ContactRefused\)\) throw e;/);
   assert.equal(new ContactUpdateRefused('binding', 'x') instanceof ContactRefused, false);
 });
@@ -177,4 +179,9 @@ test('A-not-mutual the refusal for a contact who is not mutual says what opens T
   assert.doesNotMatch(M.notMutual, /\b(they|them|their|he|she|hasn't|has not|haven't|never|yet)\b/i, 'no sentence about the other person\'s side');
   assert.equal(contactRefusalMessage({ code: 'trust-refused', reason: 'not-mutual' }), M.notMutual, 'by code and reason, not by instance');
   assert.equal(contactRefusalMessage({ code: 'trust-refused', reason: 'something-else' }), null, 'an unknown reason has no sentence (the caller\'s own fixed sentence is used)');
+});
+
+test('E3 the hand-not-linked refusal has its own sentence on both paths (the add and the update)', () => {
+  assert.equal(contactRefusalMessage({ code: 'contact-refused', reason: 'hand-not-linked' }), M.handNotLinked);
+  assert.equal(contactRefusalMessage({ code: 'contact-update-refused', reason: 'hand-not-linked' }), M.handNotLinked);
 });

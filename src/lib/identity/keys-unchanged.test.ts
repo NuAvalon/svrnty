@@ -51,19 +51,20 @@ test('K3 locked: refused, and not as key-epoch-moved (a lock does not move the e
   await assert.rejects(store.assertKeysUnchanged(), (e: { code?: string; message?: string }) => e.code !== 'key-epoch-moved' && /locked/i.test(e.message ?? ''));
 });
 
-test('K4 (source) the joiner tap asks it when its visibility step saves nothing, inside that step (before its first write or send on either road), and a moved epoch starts the tab again', () => {
+test('K4 (source) both joiner writers ask it before their first write or send, and a moved epoch (from the question or from the commit) starts the tab again', () => {
   const src = code('src/components/JoinerCeremony.tsx');
-  const start = src.indexOf('const addToGate');
-  const end = src.indexOf('const submitUnlock');
-  assert.ok(start > 0 && end > start, 'PRECONDITION: addToGate found');
-  const body = src.slice(start, end);
-  // The save's own commit compares the epoch; a step that saves nothing asks the same question instead, so the step fails as the save would have.
-  assert.match(body, /write: async \(\{ on, save, expected \}\) => \{\s*if \(save\) await recordPendingVisibility\(peer, on, expected\);\s*else await assertKeysUnchanged\(\);\s*\}/, 'the step that saves nothing asks assertKeysUnchanged');
-  const settle = body.indexOf('settleVisibility(');
-  const stale = body.indexOf('if (isStaleTab(end.error)) return startAgain();');
-  assert.ok(settle > 0 && stale > settle, 'a moved epoch from the step starts the tab again');
-  for (const first of ['keyGateAtWrite(', 'getContactByFingerprint(', 'enqueueGateArrival(', 'depositJoinerResponse(', 'updateContact(', 'backfillContactBeaconKey(']) {
-    const i = body.indexOf(first);
-    assert.ok(i < 0 || i > stale, `${first} comes after the step and its stale-tab exit`);
+  for (const [from, to, stale] of [['const acceptPick', 'const finishBlocked', 'if (isStaleTab(err)) return startAgain();'], ['const finishBlocked', 'const notNow', 'if (isStaleTab(err)) { lockSession(); onStartOver(); return; }']]) {
+    const start = src.indexOf(from);
+    const end = src.indexOf(to);
+    assert.ok(start > 0 && end > start, `PRECONDITION: ${from} found`);
+    const body = src.slice(start, end);
+    const ask = body.indexOf('await assertKeysUnchanged();');
+    assert.ok(ask > 0, `${from} asks assertKeysUnchanged`);
+    assert.ok(body.includes(stale), `${from}: a moved epoch starts the tab again`);
+    for (const first of ['getGateArrival(', 'knownChecks(', 'acceptSheet(', 'depositJoinerResponse(', 'updateContact(', 'runKnownGiverTail(']) {
+      const i = body.indexOf(first);
+      assert.ok(i < 0 || i > ask, `${from}: ${first} comes after the question`);
+    }
   }
+  assert.ok(src.includes('if (isStaleTab(end.error)) return startAgain();'), 'a moved epoch the commit itself found starts the tab again too');
 });

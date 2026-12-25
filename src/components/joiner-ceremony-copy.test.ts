@@ -17,7 +17,7 @@ const code = (rel: string): string => readFileSync(join(HERE, rel), 'utf8').repl
 const HOSTILE = 'x"\n\u202E<b>Failed to fetch';
 const SITES: ReadonlyArray<readonly [JoinerFailureSite, string]> = [
   ['openLink', "This link isn't available. It may have expired, been copied incompletely, or no longer be held by the relay. Ask the person who shared it for a new one."],
-  ['addToGate', "Adding them to your Gate didn't finish. Check your Gate before you try again."],
+  ['accept', "Accepting didn't finish. Check your contacts before you try again."],
   ['keepPiece', "The piece couldn't be saved. Try again."],
 ];
 
@@ -46,13 +46,16 @@ test('JC2 any error shows the site\'s fixed sentence and none of the thrower\'s 
   } finally { console.error = real; }
 });
 
-test('JC3 THE COMPONENT: no error text is read, the three catches use the site map, and the old fallbacks are gone', () => {
+test('JC3 THE COMPONENT: no error text is read, the three catches and the key check of a step that saved nothing use the site map, and the old fallbacks are gone', () => {
   const jc = code('JoinerCeremony.tsx');
   assert.ok(!/\.message\b/.test(jc), 'no .message left in the link-landing screen');
   assert.equal(jc.split("setError(joinerFailureMessage(err, 'openLink'))").length - 1, 1);
-  assert.equal(jc.split("setError(joinerFailureMessage(err, 'addToGate'))").length - 1, 1);
+  // Accept and the blocked giver's Continue: one catch each; the sheet's read and the Accept's stop give the visibility stop's own sentence first.
+  assert.equal(jc.split("setError(joinerFailureMessage(err, 'accept'))").length - 1, 2);
+  assert.equal(jc.split("setError(visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'))").length - 1, 1);
+  assert.equal(jc.split("setError(visibilityStopMessage(end.error) ?? joinerFailureMessage(end.error, 'accept'))").length - 1, 1);
   assert.equal(jc.split("setShardMsg(joinerFailureMessage(err, 'keepPiece'))").length - 1, 1);
-  assert.equal((jc.match(/joinerFailureMessage\(/g) ?? []).length, 3);
+  assert.equal((jc.match(/joinerFailureMessage\(/g) ?? []).length, 6);
   assert.ok(!/Could not add them to your Gate\./.test(jc) && !/Could not accept the piece\./.test(jc), 'the old fallbacks are gone');
   assert.ok(!jc.includes("This link isn't available."), 'the link-unavailable sentence lives only in the constants file');
 });
@@ -70,9 +73,9 @@ test('JC4 a contact refusal at the add-to-Gate site shows ITS OWN sentence, neve
   const real = console.error; console.error = () => { /* a refusal is not logged as an unknown failure */ };
   try {
     for (const [name, err, sentence] of REFUSALS) {
-      const m = joinerFailureMessage(err, 'addToGate');
+      const m = joinerFailureMessage(err, 'accept');
       assert.equal(m, sentence, name);
-      assert.notEqual(m, JOINER_FAILURE_MESSAGES.addToGate, name);
+      assert.notEqual(m, JOINER_FAILURE_MESSAGES.accept, name);
       assert.ok(!m.includes('HOSTILE') && !m.includes('Failed to fetch') && !m.includes('\u202E'), name);
     }
   } finally { console.error = real; }
@@ -82,7 +85,7 @@ test('JC5 only a refusal CODE counts: a plain Error with refusal-like text, or a
   const real = console.error; console.error = () => {};
   try {
     for (const err of [new Error('fingerprint does not match key'), new Error(CONTACT_REFUSAL_MESSAGES.updateBinding), Object.assign(new Error('x'), { code: 'contact-update-refused', reason: 'novel' }), Object.assign(new Error('x'), { code: 'other', reason: 'binding' })]) {
-      assert.equal(joinerFailureMessage(err, 'addToGate'), JOINER_FAILURE_MESSAGES.addToGate);
+      assert.equal(joinerFailureMessage(err, 'accept'), JOINER_FAILURE_MESSAGES.accept);
     }
     // openLink and keepPiece never reach the contact store: a refusal-coded error there is NOT mapped (if one ever can reach them, this fails and the site must map it).
     for (const site of ['openLink', 'keepPiece'] as const) {
@@ -95,10 +98,10 @@ test('JC6 a refusal is not logged as an unknown failure (it is an expected stop)
   const calls: unknown[][] = [];
   const real = console.error; console.error = (...a: unknown[]) => { calls.push(a); };
   try {
-    joinerFailureMessage(new ContactUpdateRefused('binding', 'x'), 'addToGate');
+    joinerFailureMessage(new ContactUpdateRefused('binding', 'x'), 'accept');
     assert.equal(calls.length, 0);
-    joinerFailureMessage(new TypeError(HOSTILE), 'addToGate');
-    assert.deepEqual(calls, [['Joiner addToGate failed:', 'TypeError']]);
+    joinerFailureMessage(new TypeError(HOSTILE), 'accept');
+    assert.deepEqual(calls, [['Joiner accept failed:', 'TypeError']]);
   } finally { console.error = real; }
 });
 
@@ -126,11 +129,11 @@ test('JC8 a blocked database upgrade shows THE one sentence at EVERY site (any o
 test('JC9 THE ADMIT SITE (copy ledger row 254b): a card whose fingerprint does not match its key shows the CARD sentence with its tamper warning, a change to a stored contact still shows its own, and the call passes the card context exactly once', () => {
   const real = console.error; console.error = () => {};
   try {
-    const card = joinerFailureMessage(Object.assign(new Error(HOSTILE), { code: 'contact-refused', reason: 'binding' }), 'addToGate');
+    const card = joinerFailureMessage(Object.assign(new Error(HOSTILE), { code: 'contact-refused', reason: 'binding' }), 'accept');
     assert.equal(card, CONTACT_REFUSAL_MESSAGES.importBinding);
     assert.ok(card.includes('This can mean it was changed after they signed it.'), 'the warning that a signed card may have been changed is on screen');
     assert.notEqual(card, CONTACT_REFUSAL_MESSAGES.updateBinding);
-    const update = joinerFailureMessage(new ContactUpdateRefused('binding', HOSTILE), 'addToGate');
+    const update = joinerFailureMessage(new ContactUpdateRefused('binding', HOSTILE), 'accept');
     assert.equal(update, CONTACT_REFUSAL_MESSAGES.updateBinding);
     assert.notEqual(update, card);
   } finally { console.error = real; }

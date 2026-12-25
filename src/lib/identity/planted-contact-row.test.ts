@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import * as store from '@/lib/identity/client-store';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
-import { readKnowChoice } from '@/lib/contacts/contact-visibility';
+import { applyVisibility, readKnowChoice, readVisibility, withKnowOrigin } from '@/lib/contacts/contact-visibility';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 
 const PASS = 'planted-row-passphrase';
@@ -174,6 +174,7 @@ test('who reads contact rows directly is a closed list: a new reader must ask wh
     'addContactChecked', 'contactCasIO', 'removeContact', 'healOwnerBook', // the writes: an unused row is never sealed and never written back
     'getContact', 'getContactByFingerprint', 'getAllContacts', 'hasUnprotectedContactRows', // the readers: they ask bookWasEverSealed
     'unblockPerson', 'updateContactsWithin', // both ask rowsInUse first: an unused row is neither counted nor written
+    'listReadableContacts', // the book screens' read: asks rowsInUse like getAllContacts; skips a row that doesn't open, never writes it
     'freeIndexFor', // asks who holds an index value; of this owner's rows it changes only those in use, and only their index
     'migrateAndVerifyContactsOnUnlock', 'migratePerContactPrivacyOnUnlock', 'purgeAffirmWireMutualTaintOnUnlock', 'planIndexMigration', // sealed rows only
     'ownersVerifiedBySession', 'pieceRefusalCause', 'finishAfterSeal', 'readHeldSet', 'snapshotOwnerRows', // ask what the device holds and whose it is; no contact leaves them
@@ -194,11 +195,24 @@ test('every look-up by id says whose book it means, and never takes the owner fr
     for (const m of readFileSync(f, 'utf8').matchAll(/(?<!function )\bgetContact\(([^()]*)\)/g)) calls.push(`${f}: ${m[1]}`);
   }
   assert.deepEqual(calls.sort(), [
-    'app/page.tsx: edge.id, identity.identity.fingerprint', // the open identity
+    'app/page.tsx: edge.id, identity.identity.fingerprint', 'app/page.tsx: edge.id, identity.identity.fingerprint', // the open identity (the map's Block: the clicked row, then the consent read back)
     'src/components/ContactManagement.tsx: contact.id, fingerprint', 'src/components/ContactManagement.tsx: contact.id, fingerprint', // the screen's own identity
     'src/components/ContactManagement.tsx: selectedContact.id, fingerprint', 'src/components/ContactManagement.tsx: selectedContact.id, fingerprint',
     'src/lib/identity/client-store.ts: here.id, ownerFingerprint', 'src/lib/identity/client-store.ts: here.id, ownerFingerprint', // withBlockOfBackup: the owner whose backup is being restored
+    'src/lib/identity/client-store.ts: id, ownerFingerprint', // the plaintext import's Block (M4): the owner whose backup is imported
+    'src/lib/trust/block-latch-wiring.ts: contactId, ownerFingerprint', // Remove finds the person by the row's keys (M4): the owner who taps Remove
     'src/lib/sync/receipt-allowed.ts: ownerFingerprint, senderFingerprint', // its own port of this name: a look-up by fingerprint, the owner comes first
     'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', 'src/lib/trust/apply-trust-transition.ts: peer.contactId, owner.fingerprint', // the owner who taps Trust
   ].sort());
+});
+
+test("an old book's hand-added contact that was shown is sealed private until the phones are linked; another road's stays shown", { timeout: 120_000 }, async () => {
+  const [alice, , bob] = await keys; await fresh(); store.lockSession();
+  await rawPut('contacts', { ...planted('h1', 'Hand', alice), metadata: applyVisibility(withKnowOrigin({}, 'hand'), true) });
+  await rawPut('contacts', { ...planted('o1', 'Owner', bob), metadata: applyVisibility(withKnowOrigin({}, 'owner'), true) });
+  await relock();
+  const all = await store.getAllContacts(O);
+  assert.equal(readVisibility(all.find((c) => c.name === 'Hand')!.metadata), 'hidden');
+  assert.equal(readVisibility(all.find((c) => c.name === 'Owner')!.metadata), 'visible', 'control: not hand-added, unchanged');
+  assert.ok((await raw()).every((r) => r.enc_version), 'both sealed');
 });

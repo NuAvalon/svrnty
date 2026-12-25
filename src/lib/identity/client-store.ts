@@ -16,16 +16,17 @@ import { restoreVaultContacts, type VaultContactsReport } from '../contacts/rest
 import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDomainRefused, type RestoreKeyUse } from './restore-domain';
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
+import { createSealedCarrierStores, type CarrierKV, type CarrierSealer, type SealedCarrierStores } from '../carrier/carrier-store';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
-import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { KEY_EPOCH_UNREADABLE_COPY, keyRefusalReasonProves } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
 import { confirmPendingGlobalOff, makeUpdate, UPDATE_MAX_ATTEMPTS, parsePendingGlobalOff, parseRemovedList, recordRemoval, removalRefusal, restoreSuppression, setOwnerGlobalVisible, suppressionCarryStatus, suppressionToCarry, type CarryStatus, type ConfirmOutcome, type PendingGlobalOff, type VisibilityOutcome, type RestorePorts, type RestoreReport, type SealedRead, type Update } from '../trust/suppression-restore';
 import type { Decision } from '../trust/suppression-restore';
 import { parseDeliveryDefault, restrictOnly, type DeliveryDefault, type DeliveryDefaultRead, type DeliveryDefaultValue } from '../trust/delivery-receipt-setting';
-import { parseVisibilityDefault, startKnowChoice, startKnowChoiceWithSaved, type KnowChoice, type VisibilityDefault, type VisibilityDefaultRead } from '../contacts/visibility-default';
+import { parseVisibilityDefault, startKnowChoice, type KnowChoice, type VisibilityDefault, type VisibilityDefaultRead } from '../contacts/visibility-default';
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
@@ -34,6 +35,7 @@ import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
+import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
 import { blockedPersonIndex, unblockRowIds } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
@@ -42,6 +44,7 @@ import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfi
 import { beaconPairId } from '../trust/beacon-pair-id';
 import type { BeaconStorePort, LatchPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
+import { UnreadableContactRows } from '@/lib/contacts/unreadable-rows';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
 import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged } from '../trust/owner-made-state';
@@ -76,7 +79,7 @@ import { backupShardsProblem } from './backup-shards-shape';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
-import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, readVisibility, readsLegacyPrivate, applyVisibility, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
+import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, readKnowOrigin, readVisibility, readsLegacyPrivate, applyVisibility, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
 
 const DB_NAME = 'svrnty';
 // v4: device_mailbox store (piece-2). One record per identity (keyed by fingerprint), holding the
@@ -100,6 +103,10 @@ let _contactKeys: ContactCryptoKeys | null = null;
 // each owner's OWN index key (deriveOwnerIndexKey), derived from _contactKeys when first needed and cleared with it. Used only for an owner
 // whose marker (index_v2:<owner>) is written; before that the owner's rows stay on the shared _contactKeys.indexKey (see indexKeyFor).
 let _ownerIndexKeys = new Map<string, Promise<CryptoKey>>();
+// each owner's Know session row-id key (deriveKnowRowIdKey), derived when first needed and cleared with the index keys.
+let _knowRowIdKeys = new Map<string, Promise<CryptoKey>>();
+// each owner's carrier tag key (deriveCarrierRowIdKey), the same way.
+let _carrierRowIdKeys = new Map<string, Promise<CryptoKey>>();
 
 // ── the device's key epoch ─────────────────────────────────────────────────────────────────────────────────────────────────────
 // The settings row `key_epoch` is read ONCE, at unlock, and kept exactly as read: null = the row is absent (epoch 0, every device today), an object = the row. Every write
@@ -315,6 +322,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   // First, before the key changes: the old verified set must never meet a new, unverified key.
   _unlockVerifiedOwners = new Set();
   _ownerIndexKeys = new Map();
+  _knowRowIdKeys = new Map();
+  _carrierRowIdKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
   // The device key epoch, read in the same step as the salt and BEFORE anything is written: a row that is not exactly what a re-key writes refuses the unlock (and leaves
@@ -514,6 +523,8 @@ export function lockSession(): void {
   _keyEpochRow = undefined;
   _contactKeys = null;
   _ownerIndexKeys = new Map();
+  _knowRowIdKeys = new Map();
+  _carrierRowIdKeys = new Map();
   _unlockVerifiedOwners = new Set();
   _keyBindChecked = new Map();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
@@ -1593,6 +1604,28 @@ export async function writeLensGrantBook(ownerFingerprint: string, raw: string):
   await txPut('settings', { key: lensBookSettingKey(ownerFingerprint), value: payload }, { snap });
 }
 
+/**
+ * The lens book as ROWS for a commit that also writes something else (the joiner's Accept: the contact, the set and the lens grant land in ONE
+ * transaction). Reads the stored row, hands its serialized book (null when ABSENT) to `next`, and returns the new sealed row plus an Expect pinning the row
+ * exactly as read, so a lens write that lands in between makes the whole commit retry, never a lost grant. A present row that cannot be opened THROWS (lenses
+ * R2a: an unreadable book is never written over), as does a locked session; `next` throwing writes nothing. The serialized form and the parsing rules belong to
+ * lens-grants.ts; this only seals what it is given, under the same reserved id writeLensGrantBook uses, so readLensGrantBook reads it back.
+ */
+export async function lensBookRows(ownerFingerprint: string, next: (raw: string | null) => string): Promise<ContactWriteExtra> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to touch the lens grant book (fail-closed)');
+  const key = lensBookSettingKey(ownerFingerprint);
+  const row = (await txGet<SealedRow>('settings', key)) ?? null;
+  const read = await decodeSealed<string>(row, ownerFingerprint, LENS_BOOK_RECORD_ID, (x) => (typeof x === 'string' ? x : null));
+  if (read.state === 'unreadable') throw new Error('the lens grant book is unreadable; refusing to write over it');
+  const raw = next(read.state === 'ok' ? read.value : null);
+  if (typeof raw !== 'string' || raw.length === 0) throw new Error('the new lens grant book is empty; nothing was written');
+  const snap = sealSnapshot();
+  return {
+    expects: [{ store: 'settings', key, expected: row as StoredRow }],
+    ops: [{ store: 'settings', value: { key, value: await encryptContactRecord(snap.key, LENS_BOOK_RECORD_ID, ownerFingerprint, raw) } }],
+  };
+}
+
 // ── #588 piece B: one-time BEACON deposit seeds (DARK; nothing calls these yet) ────────────────────────────────
 // The one-time Ed25519 seeds the client needs to sign a later poll/withdraw for a deposit it made. A seed is a secret: encrypted at rest through the
 // SAME AAD-bound path as the records above (a reserved id, so a blob can't be transplanted onto a contact row or another owner), owner-local, never on
@@ -2549,6 +2582,377 @@ export async function deletePairKey(ownerFingerprint: string, peer: string): Pro
   throw new Error('The pair keys changed too often while one was being deleted; nothing was written');
 }
 
+// ── The owner's SECOND SETS (plan v8 "Two sets for a while") ────────────────────────────────────────────────────────────────────────────────────
+// A set is one unit: a pass the owner issued to a person, its id, and the pair key K that goes with it. The pass book can hold two passes for one person; the pair-key list
+// can't (FIRST K WINS, setPairKey stays as it is). So a set that isn't the person's current one lives here: ONE owner-sealed record, AT MOST ONE entry per person, with the
+// set's pass id (its pass and seq are in the pass book), its K, and 'waiting' (made at this owner's own Accept, not yet proved by a frame from the other side) or 'leaving'
+// (kept until the other side has proved the new set: M2). Listed in OWNER_SEALED_SETTINGS; never in exportAll, a backup, an import or the vault: losing it fails closed (the
+// pair isn't mutual until a new Grow). K is never logged and never put in an error message.
+const SECOND_SETS_RECORD_ID = 'trust:second-sets'; // reserved AAD id
+function secondSetsSettingKey(ownerFingerprint: string): string {
+  return `second_sets:${ownerFingerprint}`;
+}
+
+export interface SecondSetEntry {
+  /** The person (canonical durable id, 64 lower-case hex). */
+  peer: string;
+  /** The id of the pass in the pass book that belongs to this set (32 lower-case hex). */
+  passId: string;
+  /** K of this set: 32 bytes as 64 lower-case hex. */
+  key: string;
+  state: 'waiting' | 'leaving';
+}
+
+/** The strict reader: exactly {peer, passId, key, state}, exact widths, one entry per person; anything else is null (the record is then unreadable, never partly used). */
+export function parseSecondSets(x: unknown): SecondSetEntry[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: SecondSetEntry[] = [];
+  const seen = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+    const r = e as Record<string, unknown>;
+    if (Object.keys(r).length !== 4) return null;
+    const { peer, passId, key, state } = r;
+    if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return null;
+    if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
+    if (typeof key !== 'string' || !PAIR_KEY_HEX.test(key)) return null;
+    if (state !== 'waiting' && state !== 'leaving') return null;
+    if (seen.has(peer)) return null;
+    seen.add(peer);
+    out.push({ peer, passId, key, state });
+  }
+  return out;
+}
+
+async function sealSecondSets(ownerFingerprint: string, list: SecondSetEntry[], snap: SessionSnapshot): Promise<unknown> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the second sets unencrypted (fail-closed)');
+  return encryptContactRecord(snap.key, SECOND_SETS_RECORD_ID, ownerFingerprint, list);
+}
+
+/** TESTS ONLY: write the sealed second-set record as given (strict reader first). Nothing in the app writes 'leaving' before M2; tests plant it here. */
+export async function _writeSecondSetsForTests(ownerFingerprint: string, list: SecondSetEntry[]): Promise<void> {
+  requireUnlockedBook();
+  if (parseSecondSets(list) === null) throw new Error('not a valid second-set list');
+  const snap = sealSnapshot();
+  await txPut('settings', { key: secondSetsSettingKey(ownerFingerprint), value: await sealSecondSets(ownerFingerprint, list, snap) }, { snap });
+}
+
+export const readSecondSets = (ownerFingerprint: string): Promise<SealedRead<SecondSetEntry[]>> =>
+  readSealed(ownerFingerprint, secondSetsSettingKey(ownerFingerprint), SECOND_SETS_RECORD_ID, parseSecondSets);
+
+/** What the joiner makes BEFORE the commit (plan v8 R3: making them takes time). The pass id and seq are drawn inside the commit, from the book it pins. */
+export interface FreshJoinerSet {
+  /** 32 random bytes as 64 lower-case hex. */
+  pass: string;
+  /** K: 32 random bytes as 64 lower-case hex. */
+  key: string;
+}
+
+/** A fresh pass and K from the platform CSPRNG. Nothing is stored. */
+export function makeFreshJoinerSet(): FreshJoinerSet {
+  return { pass: bytesToHex(newGatePass()), key: bytesToHex(crypto.getRandomValues(new Uint8Array(32))) };
+}
+
+/** The set a commit decided on: the fresh one, or the one already waiting for this person (`reused`). */
+export interface JoinerSetDecision {
+  passId: string;
+  pass: string;
+  seq: number;
+  key: string;
+  reused: boolean;
+}
+
+/**
+ * The rows of the joiner's set for ONE person, to be committed in the same transaction as the contact (admitWithVisibility's `more`). Both rows read here are pinned:
+ * the commit lands only if neither changed since.
+ * - A set already WAITING for this person, whose pass is still in the book: that set is the answer again, and nothing is written (plan v8: while a set waits, another Grow
+ *   sends that same set; two taps and two tabs make one set the same way).
+ * - Otherwise the fresh pass goes into the book (a fresh id, the book's next seq) and K into the second-set record as 'waiting'. A waiting entry whose pass is gone from
+ *   the book (a Block took the passes) is replaced by the fresh one.
+ * - A 'leaving' entry for this person (I am THEIR giver and my set for them is not yet proved, M2): the no-root road.
+ *   `decided('leaving')`, no op: the contact commits, no pass row and no set are written, nothing is dropped (plan v8 :62 "each side keeps its old set"); both rows
+ *   stay pinned, so a commit that races the leaving set going away retries. A later Grow, once that set has gone, makes the exchange.
+ * An unreadable book or record THROWS: nothing is written over it. `decided` is called in every attempt; the last call is the set of the attempt that committed.
+ */
+export async function joinerSetRows(ownerFingerprint: string, peer: string, fresh: FreshJoinerSet, decided: (d: JoinerSetDecision | 'leaving') => void, nowSeconds?: number): Promise<ContactWriteExtra> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  if (!/^[0-9a-f]{64}$/.test(fresh.pass) || !PAIR_KEY_HEX.test(fresh.key)) throw new Error('not a fresh set (pass and key are 32 bytes as 64 lower-case hex); nothing was written');
+  const bookKey = gatePassesSettingKey(ownerFingerprint);
+  const setsKey = secondSetsSettingKey(ownerFingerprint);
+  const bookRow = (await txGet<SealedRow>('settings', bookKey)) ?? null;
+  const setsRow = (await txGet<SealedRow>('settings', setsKey)) ?? null;
+  const book = await decodeSealed(bookRow, ownerFingerprint, GATE_PASSES_RECORD_ID, parseGateBook);
+  const sets = await decodeSealed(setsRow, ownerFingerprint, SECOND_SETS_RECORD_ID, parseSecondSets);
+  if (book.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to write over it');
+  if (sets.state === 'unreadable') throw new Error('the second sets are unreadable; refusing to write over them');
+  const expects: Expect[] = [
+    { store: 'settings', key: bookKey, expected: bookRow as StoredRow },
+    { store: 'settings', key: setsKey, expected: setsRow as StoredRow },
+  ];
+  const passes = book.state === 'ok' ? book.value.passes : [];
+  const list = sets.state === 'ok' ? sets.value : [];
+  const mine = list.find((e) => e.peer === peer);
+  if (mine?.state === 'leaving') {
+    decided('leaving');
+    return { expects, ops: [] };
+  }
+  if (mine?.state === 'waiting') {
+    const held = passes.find((p) => p.passId === mine.passId && p.peer === peer);
+    if (held) {
+      decided({ passId: held.passId, pass: held.pass, seq: held.seq, key: mine.key, reused: true });
+      return { expects, ops: [] };
+    }
+  }
+  const passId = freshPassId(new Set(passes.map((e) => e.passId)));
+  const seq = nextGatePassSeq(book.state === 'ok' ? book.value.hwm : 0, nowSeconds ?? realNowSeconds());
+  const snap = sealSnapshot();
+  const nextBook: GateBook = { hwm: seq, passes: [...passes, { passId, pass: fresh.pass, peer, seq }] };
+  const nextSets: SecondSetEntry[] = [...list.filter((e) => e.peer !== peer), { peer, passId, key: fresh.key, state: 'waiting' }];
+  decided({ passId, pass: fresh.pass, seq, key: fresh.key, reused: false });
+  return {
+    expects,
+    ops: [
+      { store: 'settings', value: { key: bookKey, value: await sealGatePasses(ownerFingerprint, nextBook, snap) } },
+      { store: 'settings', value: { key: setsKey, value: await sealSecondSets(ownerFingerprint, nextSets, snap) } },
+    ],
+  };
+}
+
+/**
+ * Read back after the commit: is exactly this set stored for this person, waiting (the second-set entry names this pass id and K, and the book holds this pass
+ * id, pass and seq for them)? The joiner carries a set only when this is true, so the giver never gets a pass the joiner didn't store (plan v8 M1j).
+ * Locked or an unreadable record THROWS.
+ */
+export async function joinerSetIsStored(ownerFingerprint: string, peer: string, d: Pick<JoinerSetDecision, 'passId' | 'pass' | 'seq' | 'key'>): Promise<boolean> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  const book = await readGateBook(ownerFingerprint);
+  const sets = await readSecondSets(ownerFingerprint);
+  if (book.state === 'unreadable' || sets.state === 'unreadable') throw new Error('the pass book or the second sets are unreadable');
+  if (book.state !== 'ok' || sets.state !== 'ok') return false;
+  const entry = sets.value.find((e) => e.peer === peer);
+  if (!entry || entry.state !== 'waiting' || entry.passId !== d.passId || entry.key !== d.key) return false;
+  return book.value.passes.some((p) => p.passId === d.passId && p.peer === peer && p.pass === d.pass && p.seq === d.seq);
+}
+
+/** Does a set WAIT for this person (made at the owner's own Accept, not yet proved)? Locked or an unreadable record THROWS; a caller that shows a state reads that as 'none'. */
+export async function hasWaitingSet(ownerFingerprint: string, peer: string): Promise<boolean> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  const sets = await readSecondSets(ownerFingerprint);
+  if (sets.state === 'unreadable') throw new Error('the second sets are unreadable');
+  return sets.state === 'ok' && sets.value.some((e) => e.peer === peer && e.state === 'waiting');
+}
+
+/** This person's second set, if any: { passId, key, state } ('waiting' or 'leaving'), else null. For the carrier's INBOUND path: a frame that came in on the second set's pass is
+ *  judged with THIS key, never with the current one (plan v8 "A set is one unit"). Locked or an unreadable record THROWS; K never appears in the error. */
+export async function secondSetFor(ownerFingerprint: string, peer: string): Promise<{ passId: string; key: string; state: 'waiting' | 'leaving' } | null> {
+  requireUnlockedBook();
+  requireCanonicalPeer(peer);
+  const sets = await readSecondSets(ownerFingerprint);
+  if (sets.state === 'unreadable') throw new Error('the second sets are unreadable');
+  const e = sets.state === 'ok' ? sets.value.find((x) => x.peer === peer) : undefined;
+  return e ? { passId: e.passId, key: e.key, state: e.state } : null;
+}
+
+// ── M4: a Remove or a Block takes the person's WHOLE set in the SAME commit (plan v8:142 "Both passes, the pair key and a waiting or leaving set go with the person. A new Grow
+// afterwards makes a new key."). One builder for both: removeContact adds it to its delete, the Block adds it to its flag write (blockContactWithSets), so a stale K can never meet
+// a pass issued after an Unblock (K-2): the K, every pass this owner issued to them, the pass they issued to this owner, and any waiting or leaving set leave together or not at all.
+
+/**
+ * The rows that take ONE person's set out, to be committed in the same transaction as the Remove's delete or the Block's flag (`ContactWriteExtra`). Each of the four records is
+ * read once here and pinned, ALSO when it is absent or does not hold the person (compared, nothing written): the commit lands only if none changed since, so a pass issued or a set
+ * started for this person between the read and the commit makes the commit retry and take it too. Locked THROWS before anything is decided (a locked session reads every record as
+ * unreadable). The id is cleaned by canonicalPersonId first (capitals, colons, spaces); one that is still not a person id (a keyless contact) gives no rows.
+ * An UNREADABLE record is RESET (its exact row deleted in the same commit), never a refusal: a Remove or a Block must never be stoppable by our own storage fault (as
+ * deletePairKey). Every one of these records fails closed when lost (no K: the line stays dark until a re-Grow; no pass: nobody gets in on it). THE BOUND: such a record is deleted WHOLE,
+ * so every OTHER person's entries in it go too (they re-pair or are issued a new pass); a record this build cannot read includes one written by a newer build, so an OLDER
+ * build meeting a newer format of these four records resets them at its first Block or Remove. `reset` names the lost
+ * records; with no `reset`, one console line counts them (record kinds only, never a person id or a key).
+ */
+export async function personSetsLeaveRows(ownerFingerprint: string, peer: string, reset?: (records: string[]) => void): Promise<ContactWriteExtra> {
+  requireUnlockedBook();
+  const person = canonicalPersonId(peer); // the same person however the contact was saved (capitals, colons, spaced groups)
+  if (person === null) return { expects: [], ops: [] };
+  const snap = sealSnapshot(); // BEFORE any read: the reads, the decisions and the sealing are judged by one session
+  const expects: Expect[] = [];
+  const ops: TxOp[] = [];
+  const lost: string[] = [];
+  const one = async <T>(name: string, key: string, recordId: string, parse: (x: unknown) => T | null, without: (v: T) => T | null, seal: (v: T) => Promise<unknown>): Promise<void> => {
+    const row = (await txGet<SealedRow>('settings', key)) ?? null;
+    const held = await decodeSealed(row, ownerFingerprint, recordId, parse);
+    if (held.state === 'absent') { expects.push({ store: 'settings', key, expected: null }); return; } // pinned absent: one written meanwhile makes the commit retry
+    if (held.state === 'unreadable') {
+      expects.push({ store: 'settings', key, expected: row as StoredRow });
+      ops.push({ store: 'settings', delete: key });
+      lost.push(name);
+      return;
+    }
+    const next = without(held.value);
+    if (next === null) { expects.push({ store: 'settings', key, expected: row as StoredRow }); return; } // the person is not in it: nothing written, but pinned
+    expects.push({ store: 'settings', key, expected: row as StoredRow });
+    ops.push({ store: 'settings', value: { key, value: await seal(next) } });
+  };
+  await one('pass-book', gatePassesSettingKey(ownerFingerprint), GATE_PASSES_RECORD_ID, parseGateBook,
+    (b) => (b.passes.some((e) => e.peer === person) ? { hwm: b.hwm, passes: b.passes.filter((e) => e.peer !== person) } : null), // the mark stays: a later issue never goes lower
+    (b) => sealGatePasses(ownerFingerprint, b, snap));
+  await one('outbound-passes', gateOutboundSettingKey(ownerFingerprint), GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealOutboundGatePasses(ownerFingerprint, l, snap));
+  await one('pair-keys', pairKeysSettingKey(ownerFingerprint), PAIR_KEYS_RECORD_ID, parsePairKeys,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealPairKeys(ownerFingerprint, l, snap));
+  await one('second-sets', secondSetsSettingKey(ownerFingerprint), SECOND_SETS_RECORD_ID, parseSecondSets,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealSecondSets(ownerFingerprint, l, snap));
+  expects.push(epochExpectOf(snap)); // the reads above, pinned or not, were judged by this session
+  if (reset) reset(lost);
+  else if (lost.length > 0) console.warn(`[contacts] a Remove or Block reset ${lost.length} unreadable record(s): ${lost.join(', ')}`);
+  return { expects, ops };
+}
+
+// ── M2: the GIVER's Admit commits the joiner's carried set (plan v8 "M2" + "A second Grow") ────────────────────────────────────────────────────────────────
+// CONSUMED ANSWERS: which (invite nonce, joiner) answers this owner has already admitted a set from. ONE owner-sealed record, a few entries per person, listed in
+// OWNER_SEALED_SETTINGS; like the second sets, never in exportAll, a backup, an import or the vault (a restored device has no issued code for an old answer either, so the
+// Gate's intake drops it before any hold: buildJoinerOracle in live-book-poll.ts). It is the second layer, INSIDE the Admit's commit: an answer already used never reaches a road.
+const CONSUMED_ANSWERS_RECORD_ID = 'gate:consumed-answers'; // reserved AAD id
+const CONSUMED_PER_PERSON = 4;
+function consumedAnswersSettingKey(ownerFingerprint: string): string {
+  return `consumed_answers:${ownerFingerprint}`;
+}
+export interface ConsumedAnswer {
+  peer: string;
+  /** The invite nonce the answer came by, as the Gate held it. */
+  nonce: string;
+}
+/** The strict reader: exactly {peer, nonce}, a canonical person id, a non-empty nonce of at most 256 chars; anything else is null (never partly used). */
+export function parseConsumedAnswers(x: unknown): ConsumedAnswer[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: ConsumedAnswer[] = [];
+  for (const e of x) {
+    if (!e || typeof e !== 'object') return null;
+    const r = e as Record<string, unknown>;
+    if (Object.keys(r).length !== 2 || typeof r.peer !== 'string' || !CANONICAL_PEER_ID.test(r.peer) || typeof r.nonce !== 'string' || !r.nonce || r.nonce.length > 256) return null;
+    out.push({ peer: r.peer, nonce: r.nonce });
+  }
+  return out;
+}
+async function sealConsumedAnswers(ownerFingerprint: string, list: ConsumedAnswer[], snap: SessionSnapshot): Promise<unknown> {
+  return encryptContactRecord(snap.key, CONSUMED_ANSWERS_RECORD_ID, ownerFingerprint, list);
+}
+
+/** An answer whose (invite nonce, joiner) was already admitted: refused before any road, nothing written. The screen says "this answer was already used". */
+export class AnswerAlreadyUsed extends Error {
+  constructor() { super('this answer was already used; nothing was written'); this.name = 'AnswerAlreadyUsed'; }
+}
+
+/** The carried set as the giver's Gate holds it (structurally trust/joiner-response's JoinerCarriedPass; not imported, so the store pulls in no trust module). */
+export interface GiverCarriedSet { pass: string; passId: string; seq: number; mailboxId: string; pairKey: string }
+/** Which road the commit took: 'no-set' (the hold was lost: the contact only), 'new' (no K held), 'same' (this K is already held), 'new-leaving' (a new set; the old one leaves). */
+export type GiverSetDecision = 'no-set' | 'new' | 'same' | 'new-leaving';
+
+/**
+ * The rows of the GIVER's set for ONE person, committed in the same transaction as the contact (admitWithVisibility's `more`, at the owner's own Admit tap). Every row read
+ * here is PINNED: the active identity, the person's local latch, the pass book, the outbound passes, the pair keys, the second sets and the consumed answers; a change to any of them makes the commit retry.
+ * Refused, nothing written (THROWS): a locked session, an owner who isn't the active identity (R1), a person who isn't canonical or is LATCHED (read inside the attempt), any
+ * unreadable record, an answer already used (AnswerAlreadyUsed), and road d for a person whose stored contact key differs from the answer's key.
+ * Roads, by what the giver holds for this person (plan v8 "A second Grow"):
+ *  - carried null: 'no-set'. Nothing is read, pinned or written (every admit while the pass exchange is dark takes this road); the derived state reads 'none'.
+ *  - no K held: 'new'. A fresh pass issued to them (fresh id, the book's next seq), their pass as my outbound entry, K.
+ *  - the same K held: 'same'. Only the consumed mark is written.
+ *  - another K held: 'new-leaving'. The current set (the pass I issued for it + its K) becomes LEAVING; an older leaving set goes, and its pass leaves the book; K and the
+ *    outbound entry are REPLACED (the one place they are, after the owner's own tap: setPairKey and setOutboundGatePass stay strict); a fresh pass is issued to them.
+ * A 'waiting' entry for this person (I am also THEIR joiner) is left alone. K and passes appear in no error, log or report. `decided` is called in every attempt.
+ */
+export async function giverSetRows(
+  ownerFingerprint: string,
+  arrival: { fingerprint: string; inviteNonce: string; publicKeyArmored: string },
+  carried: GiverCarriedSet | null,
+  decided: (d: GiverSetDecision) => void,
+  nowSeconds?: number,
+): Promise<ContactWriteExtra> {
+  // No set held (road a, and EVERY admit while the pass exchange is dark): nothing to read, pin or write, so the admit behaves exactly as before M2.
+  if (carried === null) {
+    decided('no-set');
+    return { expects: [], ops: [] };
+  }
+  requireUnlockedBook();
+  const peer = arrival.fingerprint;
+  requireCanonicalPeer(peer);
+  if (typeof arrival.inviteNonce !== 'string' || !arrival.inviteNonce || arrival.inviteNonce.length > 256) throw new Error('the answer carries no usable invite nonce; nothing was written');
+  if (!(/^[0-9a-f]{64}$/.test(carried.pass) && /^[0-9a-f]{32}$/.test(carried.passId) && Number.isSafeInteger(carried.seq) && carried.seq >= 0 && carried.seq <= 0xffffffff
+    && /^mbx2_[0-9a-f]{64}$/.test(carried.mailboxId) && PAIR_KEY_HEX.test(carried.pairKey))) throw new Error('not a carried set; nothing was written');
+  // R1: the owner the screen shows must still be the active identity, compared in the same commit.
+  const activeRow = (await txGet<{ key: string; value: string }>('settings', 'active_fingerprint')) ?? null;
+  if (!activeRow || activeRow.value !== ownerFingerprint) throw new Error('the open identity is not this owner; nothing was written');
+  // The person's LOCAL latch row (beacon_latch:<owner>:local:<pair>, beacon-ports.ts LATCH_PREFIX) is pinned too: a Block that lands during the attempt makes the commit retry,
+  // and the retry reads the latch again and refuses.
+  const latchRowKey = `beacon_latch:${ownerFingerprint}:local:${await beaconPairIdFor(ownerFingerprint, peer)}`;
+  const latchRow = (await txGet<StoredRow>('settings', latchRowKey)) ?? null;
+  if (await isPeerLatched(ownerFingerprint, peer)) throw new Error('this person is latched (blocked or removed); nothing was written');
+  const keys = {
+    book: gatePassesSettingKey(ownerFingerprint), out: gateOutboundSettingKey(ownerFingerprint), pair: pairKeysSettingKey(ownerFingerprint),
+    sets: secondSetsSettingKey(ownerFingerprint), used: consumedAnswersSettingKey(ownerFingerprint),
+  };
+  const rows = {
+    book: (await txGet<SealedRow>('settings', keys.book)) ?? null, out: (await txGet<SealedRow>('settings', keys.out)) ?? null,
+    pair: (await txGet<SealedRow>('settings', keys.pair)) ?? null, sets: (await txGet<SealedRow>('settings', keys.sets)) ?? null,
+    used: (await txGet<SealedRow>('settings', keys.used)) ?? null,
+  };
+  const book = await decodeSealed(rows.book, ownerFingerprint, GATE_PASSES_RECORD_ID, parseGateBook);
+  const out = await decodeSealed(rows.out, ownerFingerprint, GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
+  const pair = await decodeSealed(rows.pair, ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
+  const sets = await decodeSealed(rows.sets, ownerFingerprint, SECOND_SETS_RECORD_ID, parseSecondSets);
+  const used = await decodeSealed(rows.used, ownerFingerprint, CONSUMED_ANSWERS_RECORD_ID, parseConsumedAnswers);
+  for (const r of [book, out, pair, sets, used]) if (r.state === 'unreadable') throw new Error('a pass record is unreadable; refusing to write over it');
+  const expects: Expect[] = [
+    { store: 'settings', key: 'active_fingerprint', expected: activeRow as unknown as StoredRow },
+    { store: 'settings', key: latchRowKey, expected: latchRow as StoredRow },
+    ...(Object.keys(keys) as Array<keyof typeof keys>).map((k) => ({ store: 'settings', key: keys[k], expected: rows[k] as StoredRow })),
+  ];
+  const usedList = used.state === 'ok' ? used.value : [];
+  if (usedList.some((e) => e.peer === peer && e.nonce === arrival.inviteNonce)) throw new AnswerAlreadyUsed();
+  const passes = book.state === 'ok' ? book.value.passes : [];
+  const outList = out.state === 'ok' ? out.value : [];
+  const pairList = pair.state === 'ok' ? pair.value : [];
+  const setList = sets.state === 'ok' ? sets.value : [];
+  const heldK = pairList.find((e) => e.peer === peer)?.key ?? null;
+  const snap = sealSnapshot();
+  const nextUsed: ConsumedAnswer[] = [...usedList.filter((e) => e.peer !== peer), ...usedList.filter((e) => e.peer === peer).slice(-(CONSUMED_PER_PERSON - 1)), { peer, nonce: arrival.inviteNonce }];
+  const usedOp: TxOp = { store: 'settings', value: { key: keys.used, value: await sealConsumedAnswers(ownerFingerprint, nextUsed, snap) } };
+  if (heldK === carried.pairKey) {
+    decided('same');
+    return { expects, ops: [usedOp] };
+  }
+  let keptPasses = passes;
+  let nextSets = setList;
+  if (heldK !== null) {
+    // K is replaced only for the person whose stored contact key IS the answer's key.
+    const stored = await getContactByFingerprint(ownerFingerprint, peer);
+    if (!stored || stored.public_key !== arrival.publicKeyArmored) throw new Error("the answer's key is not this contact's stored key; nothing was written");
+    const leavingNow = setList.find((e) => e.peer === peer && e.state === 'leaving');
+    const current = [...passes].reverse().find((p) => p.peer === peer && p.passId !== leavingNow?.passId);
+    if (leavingNow) keptPasses = passes.filter((p) => p.passId !== leavingNow.passId);
+    nextSets = [...setList.filter((e) => !(e.peer === peer && e.state === 'leaving'))];
+    if (current) nextSets = [...nextSets.filter((e) => !(e.peer === peer && e.state === 'leaving')), { peer, passId: current.passId, key: heldK, state: 'leaving' }];
+  }
+  const passId = freshPassId(new Set(passes.map((e) => e.passId)));
+  const seq = nextGatePassSeq(book.state === 'ok' ? book.value.hwm : 0, nowSeconds ?? realNowSeconds());
+  const nextBook: GateBook = { hwm: seq, passes: [...keptPasses, { passId, pass: bytesToHex(newGatePass()), peer, seq }] };
+  const nextOut: OutboundGatePass[] = [...outList.filter((e) => e.peer !== peer), { peer, passId: carried.passId, pass: carried.pass, peerMailboxId: carried.mailboxId, seq: carried.seq }];
+  const nextPair: PairKeyEntry[] = [...pairList.filter((e) => e.peer !== peer), { peer, key: carried.pairKey }];
+  decided(heldK === null ? 'new' : 'new-leaving');
+  const ops: TxOp[] = [
+    { store: 'settings', value: { key: keys.book, value: await sealGatePasses(ownerFingerprint, nextBook, snap) } },
+    { store: 'settings', value: { key: keys.out, value: await sealOutboundGatePasses(ownerFingerprint, nextOut, snap) } },
+    { store: 'settings', value: { key: keys.pair, value: await sealPairKeys(ownerFingerprint, nextPair, snap) } },
+    usedOp,
+  ];
+  if (heldK !== null) ops.push({ store: 'settings', value: { key: keys.sets, value: await sealSecondSets(ownerFingerprint, nextSets, snap) } });
+  return { expects, ops };
+}
+
 // ── Trust grants: the owner's own "I trust this person", and who holds a pass ────────────────────────────────────────────────────────────────────────────────
 // Trust only for mutual contacts. A person counts as trusted only when THREE sealed facts all name them (trust/effective-trust.ts holds the one decision): this record, a pass
 // FROM them, and a pass issued TO them. This record is ONE owner-sealed list of canonical person ids (AAD id reserved, owner as authenticated data, fail-closed when locked, listed in
@@ -2607,6 +3011,40 @@ export async function listIssuedGatePassPeers(ownerFingerprint: string): Promise
   const r = await readIssuedGatePasses(ownerFingerprint);
   if (r.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
   return r.state === 'ok' ? [...new Set(r.value.map((e) => e.peer))] : [];
+}
+
+/** The three facts LINKED reads. Injected only by tests; the default reads the sealed records. */
+export interface LinkedPorts {
+  /** My own Block or Remove, or their removal of me: any latch on this device. Throws when it can't be read. */
+  latched(peer: string): Promise<boolean>;
+  /** Their pass + v2 mailbox, held by me. Throws when it can't be read. */
+  hasOutbound(peer: string): Promise<boolean>;
+  /** Everyone I have issued a live pass to. Throws when it can't be read. */
+  issuedPeers(): Promise<string[]>;
+}
+
+const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
+  latched: (peer) => isPeerLatchedAnySource(ownerFingerprint, peer),
+  hasOutbound: async (peer) => (await getOutboundGatePass(ownerFingerprint, peer)) !== null,
+  issuedPeers: () => listIssuedGatePassPeers(ownerFingerprint),
+});
+
+/**
+ * LINKED: the owner and this person have an established channel. The ONE authoritative reading, from the sealed records at the time of the call (never the in-memory mirror):
+ * not latched on either side, AND their outbound row is held (I can reach them), AND I have issued them a live pass (they can reach me). Keyed by the canonical fingerprint only,
+ * never a name or an alias. Locked, unreadable, a non-canonical id or any throw reads NOT linked. The latch is read first, so a blocked or removed person is never linked
+ * however their lists stand. This is what may gate a reveal (a hand-added contact's visibility, Know's mutual input, a line's eligibility); the pass-exchange display
+ * reading is the screen's words over two of these facts and never gates anything. Linked is not Verify: Trust stays behind Verify before Trust.
+ */
+export async function isLinked(ownerFingerprint: string, peer: string, ports: LinkedPorts = linkedPortsFor(ownerFingerprint)): Promise<boolean> {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
+  try {
+    if ((await ports.latched(peer)) !== false) return false;
+    if ((await ports.hasOutbound(peer)) !== true) return false;
+    return (await ports.issuedPeers()).includes(peer);
+  } catch {
+    return false;
+  }
 }
 
 export type GrantTrustResult = { ok: true; changed: boolean } | { ok: false; reason: 'bad-peer' | 'not-mutual' };
@@ -2738,6 +3176,21 @@ export function readOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow,
   return readSealed(owner, r.settingKey(owner), r.recordId, parse);
 }
 
+/**
+ * One of the owner's own records PINNED as read, for a commit that writes other rows (nothing is written to this record). `check` sees what is stored
+ * (ok / absent / unreadable) and throws to refuse; the Expect makes the whole commit retry if the record changes before it lands. Locked or no owner THROWS.
+ */
+export async function pinOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null, check: (read: SealedRead<T>) => void): Promise<ContactWriteExtra> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to read the owner record (fail-closed)');
+  const r = OWNER_DATA_ROWS[row];
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) throw new Error('owner data: no owner');
+  const key = r.settingKey(owner);
+  const stored = (await txGet<SealedRow>('settings', key)) ?? null;
+  check(await decodeSealed(stored, owner, r.recordId, parse));
+  return { expects: [{ store: 'settings', key, expected: stored as StoredRow }], ops: [] };
+}
+
 /** The atomic read-modify-write over one of the owner's own records (updateSealed: a lost comparison decides again on the newer row; an unreadable row is never overwritten). */
 export function updateOwnerDataRow<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null, stillCurrent: () => boolean, onDisk = false): Update<T> {
   const r = OWNER_DATA_ROWS[row];
@@ -2801,6 +3254,8 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
  *    It is never in a backup file: a restore of the new backup must not come back with the reminder set.
  *  - 'trust-grants': TIGHTENING. The owner's own "I trust this person"; trust also needs a pass from them and a pass issued to them. Losing it means nobody reads as trusted until Trust is given again.
  *    It is in NO export, NO backup and NOT in the vault.
+ *  - 'second-sets': not a stop. A set made at the owner's own Accept and not yet proved (or one kept until the new one is). Losing it means that pair isn't mutual until a new
+ *    Grow (fails closed). It is in NO export, NO backup and NOT in the vault.
  *  - 'method-history', 'owner-card', 'local-methods': the owner's own contact data, not a stop. Never in a backup (the plaintext they replaced was in none), so a fresh
  *    device starts without them, as before.
  *  - 'pending-visibility': TIGHTENING. The joiner's on/off choice for people not yet in the book; losing an 'off' means that arrival starts ON. Entries expire after 30 days.
@@ -2823,6 +3278,8 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
   { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
   { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
+  { name: 'second-sets', recordId: SECOND_SETS_RECORD_ID, settingKey: secondSetsSettingKey },
+  { name: 'consumed-answers', recordId: CONSUMED_ANSWERS_RECORD_ID, settingKey: consumedAnswersSettingKey },
   { name: 'trust-grants', recordId: TRUST_GRANTS_RECORD_ID, settingKey: trustGrantsSettingKey },
   { name: 'method-history', recordId: METHOD_HISTORY_RECORD_ID, settingKey: methodHistorySettingKey },
   { name: 'owner-card', recordId: OWNER_CARD_RECORD_ID, settingKey: ownerCardSettingKey },
@@ -2853,7 +3310,8 @@ function trustLineResetsSettingKey(ownerFingerprint: string): string {
   return `trust_line_resets:${ownerFingerprint}`;
 }
 
-/** Sealed caches: rows sealed like the owner records but deliberately outside the held set, exports and backups. ONLY the trust-line tables; never add an owner decision here. */
+/** Sealed caches: rows sealed like the owner records but deliberately outside the held set, exports and backups. ONE key per owner: ONLY the trust-line tables; never add an owner decision here.
+ * The Know session rows are a cache COLLECTION (one row per peer), so they are accounted for by name instead (see createKnowSessionPorts). */
 export const OWNER_SEALED_CACHES: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'trust-line-tables', recordId: TRUST_LINE_TABLES_RECORD_ID, settingKey: trustLineTablesSettingKey },
 ];
@@ -3348,7 +3806,7 @@ export const LEGACY_DEVICE_EXTRAS: ReadonlyArray<{ name: string; forms: (fingerp
 
 /**
  * What this device holds for `fingerprint`, for the unlock paths. Built on readHeldSet (THE ONE DEFINITION of what a device holds for an owner) plus LEGACY_DEVICE_EXTRAS.
- * NOT counted, following the code's own rules: the contact manifest (readHeldSet excludes it; sealLegacyDevice rebuilds it), OWNER_SEALED_CACHES (reset when unreadable),
+ * NOT counted, following the code's own rules: the contact manifest (readHeldSet excludes it; sealLegacyDevice rebuilds it), OWNER_SEALED_CACHES and the Know session rows (reset when unreadable),
  * and the gate-claim rows (switched off: live-book-poll opts.v2.state.persisted). Reads only, needs no session, never throws: a read that fails is 'mixed'.
  */
 export async function deviceKeyState(fingerprint: string): Promise<DeviceKeyState> {
@@ -4294,11 +4752,29 @@ function buildStoredContactNow(record: ContactRecord): Promise<{ row: Record<str
  */
 export class ContactRefused extends Error {
   readonly code = 'contact-refused' as const;
-  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp', message: string) { super(message); this.name = 'ContactRefused'; }
+  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp' | 'hand-not-linked', message: string) { super(message); this.name = 'ContactRefused'; }
+}
+
+/** The hand-add found the person already in the book: nothing was added and nothing about them was changed (the dialog's switch never reaches an existing row). `existing` is the row found. */
+export class ContactAlreadyHere extends Error {
+  readonly code = 'already-here' as const;
+  constructor(public readonly existing: ContactRecord) { super('hand-add: the person is already a contact; nothing was added or changed'); this.name = 'ContactAlreadyHere'; }
 }
 
 export async function addContact(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
   return addContactChecked(ownerFingerprint, contact, false);
+}
+
+/**
+ * The hand-add dialog's add. A person added by hand starts PRIVATE and unanswered ('pending'), whatever the owner's default says, exactly as a file's contacts do: the dialog shows no
+ * switch and hands nothing, so the start rule never runs for them and no default is read. The road is marked 'hand'. A person who is already a contact (found at the commit, including
+ * one another tab added first, and a blocked one) refuses as ContactAlreadyHere: the add leaves their row exactly as it is.
+ */
+export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
+  let here = false;
+  const record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'hand') as ContactRecord['metadata'] }, false, undefined, undefined, undefined, () => { here = true; });
+  if (here) throw new ContactAlreadyHere(record);
+  return record;
 }
 
 /**
@@ -4330,7 +4806,13 @@ export async function addContactFromProvenRestore(ownerFingerprint: string, cont
 async function withBlockOfBackup(ownerFingerprint: string, here: ContactRecord, fromBackup: ContactRecord): Promise<ContactRecord | null> {
   if (admitContact(fromBackup) || !admitContact(here)) return here;
   try {
-    await updateContact(here.id, (fresh) => blockPatch(fresh, true));
+    let setsWrote = false; // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one
+    await updateContactIfWithin(here.id, (fresh) => blockPatch(fresh, true), async () => {
+      const sets = await personSetsLeaveRows(ownerFingerprint, (await idOfEntry(here)) ?? here.fingerprint);
+      setsWrote = sets.ops.length > 0;
+      return sets;
+    });
+    if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
   } catch (e) {
     if (await getContact(here.id, ownerFingerprint)) throw e;
     return null;
@@ -4360,7 +4842,22 @@ export async function addContactWithin(
   return { record, created: record.id === newId };
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>): Promise<ContactRecord> {
+/**
+ * The saved Gate switch of one person, by every spelling the add knows (the id the keys give and the card's own), as the rows that remove it. The record is read here and pinned, so a write to it between
+ * the read and the commit makes the attempt run again. A record that will not open is left exactly as it is; nobody else's entry (old or not) and the loss mark are touched.
+ */
+async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | null | undefined>): Promise<ContactWriteExtra> {
+  const ids = keys.filter((k): k is string => typeof k === 'string' && k !== '');
+  if (ids.length === 0) return { expects: [], ops: [] };
+  const rec = await readPendingVisibilityRecord(ownerFp);
+  const expects: Expect[] = [{ store: 'settings', key: pendingVisibilitySettingKey(ownerFp), expected: rec.row }];
+  if (rec.state !== 'ok' || !ids.some((k) => k in rec.map)) return { expects, ops: [] };
+  const kept: PendingVisibilityMap = Object.assign(Object.create(null) as PendingVisibilityMap, rec.map);
+  for (const k of ids) delete kept[k];
+  return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt)] };
+}
+
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord) => Promise<ContactWriteExtra>, foundHere?: () => void): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -4431,6 +4928,12 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     // Whoever comes back without trust comes back not open to them, at once: the same rule the unlock sweep applies, so there is no gap until the next unlock.
     if (keepStamp) record = { ...record, ...clearOpenVisibilityIfUntrusted(record) };
   }
+  // A person added straight to the book (by hand or from a card) stays private until the two phones are LINKED. A new row that would land shown is refused;
+  // the owner's own proven backup is never refused (nobody is lost to a restore): it puts the person back private instead.
+  if (readKnowOrigin(sealed(record).metadata) === 'hand' && readVisibility(sealed(record).metadata) === 'visible' && !(await isLinked(ownerFingerprint, record.fingerprint))) {
+    if (!keepStamp) throw new ContactRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
+    record = { ...record, metadata: applyVisibility(record.metadata, false) as ContactRecord['metadata'] };
+  }
   // enc-b B4: recompute the book manifest over the POST-insert set (existing owner contacts + this new
   // record) and write it in the SAME tx as the record. Decrypt-all + MAC happen BEFORE the tx (the
   // auto-commit footgun). A ConstraintError aborts BOTH puts → the book and manifest stay consistent.
@@ -4455,17 +4958,11 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       if (stampStart) {
         const d = await readVisibilityDefaultWithRow(ownerFingerprint);
         startExpects.push({ store: 'settings', key: visibilityDefaultSettingKey(ownerFingerprint), expected: d.row });
-        // The owner's saved choices are read in THIS attempt and pinned too: a No saved for this person starts them private, and one saved in between makes the attempt run again.
-        const saved = await readPendingVisibilityRecord(ownerFingerprint);
-        const now = Date.now();
-        const entries = saved.state === 'ok' ? prunePendingVisibility(saved.map, now) : null;
-        // A saved choice is kept under the full 64-hex id (pending-visibility only takes that spelling), and `person` is the id these keys give, whatever spelling the card carried
-        // (a 16+ hex prefix, any case or separators); that lookup is the one that finds it (S6). The card's own spelling can only hit when it already is that id.
-        const own = [person, contact.fingerprint].map((k) => (k && entries ? entries[k]?.v : undefined));
-        startChoice = startKnowChoiceWithSaved(d.read,
-          own.includes('off') ? 'off' : saved.state === 'unreadable' ? 'unreadable' : own.includes('on') ? 'on' : saved.state === 'ok' && pendingChoicesLost(saved.lostAt, now) ? 'lost' : 'none');
-        startExpects.push({ store: 'settings', key: pendingVisibilitySettingKey(ownerFingerprint), expected: saved.row });
+        // The default alone decides. The saved Gate switches are the Gate screen's own state and are NOT read here: a person who is added by any other road starts at the default.
+        startChoice = startKnowChoice(d.read);
       }
+      // Whoever is added by any road but the owner's own restore (and but the Gate's Admit, which cleans up its own rows through `extra`) leaves no saved Gate switch behind: it is read, pinned and removed in THIS attempt's commit.
+      const forgotten: ContactWriteExtra = !keepStamp && !extra ? await forgetGateEntry(ownerFingerprint, [person, contact.fingerprint]) : { expects: [], ops: [] };
       const postAddEntries = [
         ...(await getAllContacts(ownerFingerprint)).map(toManifestEntry),
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
@@ -4489,8 +4986,8 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const x = extra ? await extra(sealed(record)) : { expects: [], ops: [] };
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects],
-        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
+        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops, ...forgotten.ops],
       );
     });
   } catch (e) {
@@ -4504,11 +5001,12 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         if (kept && kept !== existing) blockTightened?.();
         existing = kept;
       }
+      if (existing) foundHere?.(); // the add that won is somebody else's: this one wrote nothing
       if (existing) return existing;
     }
     throw e; // any other failure (or missing existing) → preserve the fail-closed contract
   }
-  if (already) { if (tightened) blockTightened?.(); return already; }
+  if (already) { if (tightened) blockTightened?.(); foundHere?.(); return already; }
   if (weakened) backAsKnown?.(); // only here: the row written above is this restore's own, not one the device already held
   return sealed(record);
 }
@@ -4562,6 +5060,14 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
   // stamp (equality on its named fields) is a programming fault and is refused loudly.
   if (!opts?.stampEntry && ownerStampChanged(existing, next)) {
     throw new ContactUpdateRefused('owner-stamp', 'owner-stamp: refusing to change a contact\'s verification; only the owner\'s own Verify tap writes one');
+  }
+  // Hand-added (by hand or from a card): the mark is sticky, so a merge, an import or a restore that lost it keeps 'hand'; and such a contact is not made SHOWN
+  // until the two phones are linked. One already shown stays as it is: losing the link later changes nothing either way.
+  if (readKnowOrigin(existing.metadata) === 'hand') {
+    if (readKnowOrigin(next.metadata) !== 'hand') next.metadata = withKnowOrigin(next.metadata, 'hand') as ContactRecord['metadata'];
+    if (readVisibility(existing.metadata) !== 'visible' && readVisibility(next.metadata) === 'visible' && !(await isLinked(existing.owner_fingerprint, existing.fingerprint))) {
+      throw new ContactUpdateRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
+    }
   }
   // pt5 verify-before-trust (survivor-safety SINK gate — Flint seal-criteria #158146 / Archie #92153):
   // block the unverified/known → trusted PROMOTION unless a REAL owner-verification backs it. Every
@@ -4856,7 +5362,7 @@ export async function updateContactsWithin(
       const raws = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
       const book = await Promise.all(raws.map(decryptContactIfNeeded));
       const saved = await readPendingVisibilityRecord(ownerFingerprint);
-      // A saved No never runs out here: it is read WITHOUT the 30 day window (the window may stay for a Yes). An old No still keeps the person out of the draw and out of a Yes.
+      // A saved No is read here WITHOUT the 30 day window, but only per read: any later write to the saved choices drops entries older than 30 days. An entry is removed by the Gate's Admit and No, by the hand add and by every file add; the owner's sealed-vault restore and a hand add of somebody already a contact leave it (an entry left that way can only keep somebody OUT of a bulk Yes); one that is there keeps the person out of the draw and out of a Yes.
       const off = new Set(saved.state === 'ok' ? Object.entries(saved.map).filter(([, e]) => e.v === 'off').map(([k]) => k) : []);
       const noRows = new Set<string>();
       if (off.size > 0) for (const r of book) {
@@ -4890,7 +5396,9 @@ export async function updateContactsWithin(
   });
 }
 
-type RemoveContactOpts = { releaseJoinerFp?: string };
+/** releaseJoinerFp: the person also leaves every issued-code row. personSetsOf: the person's whole set (both passes, K, a waiting or leaving set) leaves in the same commit (M4,
+ *  personSetsLeaveRows). Both are skipped while ANOTHER entry of the same person stays: an entry was removed, not the person. */
+type RemoveContactOpts = { releaseJoinerFp?: string; personSetsOf?: string };
 export async function removeContact(id: string, opts?: RemoveContactOpts): Promise<void> {
   // enc-b B4: delete the record AND rewrite the book manifest over the post-remove set in ONE tx, so a
   // removal can't leave a stale manifest that would false-alarm as corruption on the next unlock.
@@ -4907,11 +5415,21 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
   if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
     const old = await txGet<Record<string, unknown>>('contacts', id);
     if (!old) return;
-    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) return;
+    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) {
+      // M4 on a book that cannot be sealed: the person's set leaves in a SECOND commit right after the delete (the sealed lists are their own records; the plaintext row's
+      // commit cannot carry them). THE BOUND: not one commit on this road; if that commit cannot be made either, one console line says the set stayed (no id).
+      if (opts?.personSetsOf) {
+        const leftSet = await commitExtra(() => personSetsLeaveRows(owner, opts.personSetsOf!)).then((ok) => { if (ok) fireTrustEvidenceChange(owner); return !ok; }, () => true);
+        if (leftSet) console.warn('[contacts] a Remove on a book that could not be sealed left the person\'s set in place');
+      }
+      return;
+    }
     throw new Error('the contacts of this device could not be sealed just now; nothing was changed');
   }
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
+  let setsWrote = false; // M4: the attempt that commits says whether the person's sealed lists changed; the mirror hears of it after the commit
   await casRetry(id, async () => {
+    setsWrote = false;
     const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
@@ -4922,13 +5440,20 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
     const expected: Expect[] = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
     const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
+    const keepPerson = goneContact !== undefined && (opts?.releaseJoinerFp || opts?.personSetsOf) ? await anotherEntryOfSamePerson(bookNow, goneContact) : false;
+    // M4: the person's whole set leaves in this commit (all or nothing with the delete; every record pinned, so a concurrent Grow or issue makes this retry, never lose).
+    if (opts?.personSetsOf && !keepPerson) {
+      const sets = await personSetsLeaveRows(owner, opts.personSetsOf);
+      expected.push(...sets.expects);
+      ops.push(...sets.ops);
+      setsWrote = sets.ops.length > 0;
+    }
     // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
     if (opts?.releaseJoinerFp) {
       const issuedBefore = await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY);
       // The row names a person by the id their keys give; the caller hands over the spelling the contact was saved under. Both go, so a contact saved in capitals or with colons leaves nothing behind. But while ANOTHER
       // entry of the same person (the same id from readable keys) stays in the book, nothing is released: they removed an entry, not the person, and their reply again must still be a redelivery. An entry whose keys can't be read is not another entry.
-      const keep = goneContact !== undefined && (await anotherEntryOfSamePerson(bookNow, goneContact));
-      const released = keep ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
+      const released = keepPerson ? null : releasedIssuedValue(typeof issuedBefore?.value === 'string' ? issuedBefore.value : undefined, owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []));
       if (released !== null) {
         expected.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: issuedBefore });
         ops.push({ store: 'settings', value: { key: ISSUED_GROW_CODES_KEY, value: released } });
@@ -4936,6 +5461,7 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     }
     return sealedCommit(await openDB(), expected, ops);
   });
+  if (setsWrote) fireTrustEvidenceChange(owner); // a pass or the outbound list left in that commit: the trust-evidence mirror reads them again
 }
 
 /**
@@ -4997,7 +5523,13 @@ async function healOwnerBook(owner: string): Promise<'nothing' | 'sealed' | 'pla
     const expects = new Map<string, Expect>([[`settings|${contactManifestSettingKey(owner)}`, { store: 'settings', key: contactManifestSettingKey(owner), expected: null } as Expect]]);
     const ops: TxOp[] = [], entries: ManifestEntry[] = []; let strippedRows = 0, strippedFields = 0;
     for (const rec of plain) {
-      const { clean, stripped } = stripOwnerMadeState(rec);
+      const { clean: stripped0, stripped } = stripOwnerMadeState(rec);
+      let clean = stripped0;
+      // The same rule as every add: a person added straight to the book is never sealed shown before the two phones are linked (it is sealed private instead).
+      const md = (clean as { metadata?: unknown }).metadata;
+      if (readKnowOrigin(md) === 'hand' && readVisibility(md) === 'visible' && !(await isLinked(owner, String((clean as { fingerprint?: unknown }).fingerprint ?? '')))) {
+        clean = { ...clean, metadata: applyVisibility(md, false) };
+      }
       const built = await buildStoredContactNow(clean as unknown as ContactRecord);
       expects.set(`contacts|${String(rec.id)}`, { store: 'contacts', key: String(rec.id), expected: rec as StoredRow } as Expect);
       for (const e of built.expects) expects.set(`${(e as { store: string }).store}|${(e as { key: string }).key}`, e);
@@ -5133,6 +5665,34 @@ async function freeIndexFor(owner: string, stored: Record<string, unknown>, next
 export async function getAllContacts(ownerFingerprint: string): Promise<ContactRecord[]> {
   const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<any>('contacts', 'owner', ownerFingerprint));
   return Promise.all(recs.map(decryptContactIfNeeded));
+}
+
+/** A contact row of this book does not open. The book screens show one neutral line for it (never a count or a name), and refuse their writes while it lasts. */
+// The refusal class lives in a leaf module so the shared error mappers can recognise it without importing this store.
+export { UnreadableContactRows };
+
+/**
+ * Before a write a book screen starts: the whole book must open. A row that does not open could be a blocked person's blocked row, and its person is unknown (the fingerprint
+ * is inside the seal), so a write on a readable twin could undo that block's effect. While any row does not open: UnreadableContactRows, nothing written. A locked session
+ * throws as it does everywhere (it is not an unreadable row).
+ */
+export async function assertBookOpens(ownerFingerprint: string): Promise<void> {
+  const { unreadable } = await listReadableContacts(ownerFingerprint);
+  if (unreadable > 0) throw new UnreadableContactRows();
+}
+
+/**
+ * The book as the two BOOK SCREENS read it (Home and the contacts screen): every row that opens, and HOW MANY did not. A sealed row whose ciphertext does not open
+ * is skipped here, never repaired, rewritten or deleted (the decrypt guard is untouched and still refuses it). Only the screens use this: every other reader
+ * keeps getAllContacts, which fails closed on such a row. A locked session is not an unreadable row: it throws, as getAllContacts does.
+ */
+export async function listReadableContacts(ownerFingerprint: string): Promise<{ contacts: ContactRecord[]; unreadable: number }> {
+  const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
+  if (!_sessionKey && recs.some(openedWithKey)) throw new Error('Session locked — cannot decrypt contact');
+  const opened = await Promise.all(recs.map((r) => decryptContactIfNeeded(r).then((c) => c, () => null)));
+  if (!_sessionKey && recs.some(openedWithKey)) throw new Error('Session locked — cannot decrypt contact'); // locked during the reads: not unreadable rows
+  const contacts = opened.filter((c): c is ContactRecord => c !== null);
+  return { contacts, unreadable: opened.length - contacts.length };
 }
 
 // ── enc-b B5: on-unlock heal + book-integrity establish/verify ────
@@ -5594,7 +6154,15 @@ export async function importPlaintextContacts(
   const existing: ContactRecord[] = incoming.length > 0 ? await getAllContacts(ownerFingerprint) : [];
   const hereBefore = new Set(existing.map((e) => e.id)); // somebody this same file brought a moment ago was not "already on this device"
   const blockHere = async (id: string) => {
-    const tightened = await updateContactIf(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }));
+    // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one (the flag alone would leave K and the passes behind).
+    const here = await getContact(id, ownerFingerprint);
+    let setsWrote = false;
+    const tightened = await updateContactIfWithin(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }), async () => {
+      const sets = await personSetsLeaveRows(ownerFingerprint, here ? ((await idOfEntry(here)) ?? here.fingerprint) : '');
+      setsWrote = sets.ops.length > 0;
+      return sets;
+    });
+    if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
     if (!tightened.applied) return;
     blockTightened++;
     if (hereBefore.has(id)) blockTightenedHere++;
@@ -6768,7 +7336,7 @@ export function pendingVisibilityDamagedKey(ownerFingerprint: string): string {
 //    transaction; the row is compared by its JSON (no top-level enc_version), and `expected` is built in the same property order as the put.
 //  - the sealer is the same AAD-bound AES path as the records above, keyed by the session key. A locked session THROWS (the store then cannot read or
 //    write, and the latch reads 'removed'); a stored blob that does not open is an error, never "absent".
-// Rows are `beacon_pair:<owner>:<pairId>` and `beacon_latch:<owner>:<source>:<pairId>` (source local|remote; the kind is inside the sealed value); nothing else in this file enumerates the settings store EXCEPT the gate-claim rows (gc:<owner>:<tag>:), which are read by the same bounded key range and never by a whole-store read.
+// Rows are `beacon_pair:<owner>:<pairId>` and `beacon_latch:<owner>:<source>:<pairId>` (source local|remote; the kind is inside the sealed value); nothing else in this file enumerates the settings store EXCEPT the gate-claim rows (gc:<owner>:<tag>:) and the Know session rows (know_session:<owner>:), which are read by the same bounded key range and never by a whole-store read.
 async function txKeysWithPrefix(storeName: string, prefix: string, limit?: number): Promise<string[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
@@ -6869,6 +7437,139 @@ export function createBeaconPorts(ownerFingerprint: string, view: IndexView = in
   const kv = beaconSettingsKV(view, snapshot);
   const sealer = beaconSessionSealer(ownerFingerprint, snapshot);
   return { store: createBeaconStore(kv, sealer, ownerFingerprint), latch: createBeaconLatch(kv, sealer, ownerFingerprint, fireTrustEvidenceChange), pairIdFor: view.pairIdFor }; // a latch write is a trust-evidence write: the mirror hears of it
+}
+
+// ── the Know session rows (know-session-store.ts): a sealed CACHE collection, not an owner record ─────────────────────────────────────────────────────
+// Rows `know_session:<owner>:<rowId>`, rowId = HMAC(the owner's row-id key, peer), each sealed under its own AAD (knowSessionAad). Short-lived protocol state
+// (an open exchange, the current roll's region, an unanswered initiate of theirs), so, like the trust-line tables: never in the restore's held set, never in
+// exportAll, the vault or a backup, and an unreadable row is reset (resetUnreadable), never kept. Accounted for BY NAME, not in OWNER_SEALED_CACHES (that list
+// holds one key per owner): legacy-key-device P2 names the seal site, owner-sealed-settings S1b pins that the held set and exportAll never read it.
+async function knowRowIdKey(ownerFingerprint: string): Promise<CryptoKey> {
+  const keys = _contactKeys;
+  if (!keys) throw new Error('Session locked — refusing to derive a Know row id. Call initSessionKey() first.');
+  let p = _knowRowIdKeys.get(ownerFingerprint);
+  if (!p) {
+    const map = _knowRowIdKeys;
+    p = deriveKnowRowIdKey(keys, ownerFingerprint);
+    map.set(ownerFingerprint, p);
+    p.catch(() => map.delete(ownerFingerprint));
+  }
+  return p;
+}
+
+function knowSettingsKV(snapshot: () => SessionSnapshot): KnowKV {
+  return {
+    async get(key) {
+      const row = await txGet<{ key: string; value: unknown }>('settings', key);
+      if (!row) return undefined;
+      if (typeof row.value !== 'string') throw new Error('know kv: a stored row is not readable');
+      return row.value;
+    },
+    async swap(key, expected, next) {
+      const snap = snapshot();
+      return sealedCommit(
+        await openDB(),
+        [{ store: 'settings', key, expected: expected === undefined ? null : { key, value: expected } }, epochExpectOf(snap)],
+        [next === undefined ? { store: 'settings', delete: key } : { store: 'settings', value: { key, value: next } }],
+      );
+    },
+    keys: (prefix) => txKeysWithPrefix('settings', prefix),
+  };
+}
+
+function knowSessionSealer(ownerFingerprint: string, snapshot: () => SessionSnapshot): KnowSealer {
+  return {
+    async seal(knowAad, value) {
+      if (!_sessionKey) throw new Error('Session locked — refusing to store a Know session row unencrypted (fail-closed)');
+      return JSON.stringify(await encryptContactRecord(snapshot().key, knowAad, ownerFingerprint, value));
+    },
+    async open(knowAad, blob) {
+      if (!_sessionKey) throw new Error('Know session row unreadable: session locked');
+      const payload = JSON.parse(blob) as { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null;
+      if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') throw new Error('Know session row unreadable: malformed');
+      return decryptContactRecord<unknown>(_sessionKey, knowAad, ownerFingerprint, { iv: payload.iv, ciphertext: payload.ciphertext, enc_version: payload.enc_version });
+    },
+  };
+}
+
+/** The Know session store over the app's IndexedDB for one owner (build one per operation: its seals and swaps share one pinned snapshot). Nothing calls it yet. */
+export function createKnowSessionPorts(ownerFingerprint: string, record: (r: KnowRecord) => void = () => {}): KnowSessionStore {
+  const snapshot = pinnedSnapshot();
+  return createKnowSessionStore({
+    kv: knowSettingsKV(snapshot),
+    sealer: knowSessionSealer(ownerFingerprint, snapshot),
+    owner: ownerFingerprint,
+    rowIdOf: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await knowRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
+    unlocked: () => _sessionKey !== null,
+    record,
+  });
+}
+
+// ── the update carrier's sealed store (carrier-store.ts) ──────────────────────────────────────────────────────────────────────────
+// Rows `carrier_<kind>:<owner>:...`, a contact's keyed by its tag = HMAC(the owner's carrier tag key, peer), each sealed under its own AAD (carrierAad, from the row KEY).
+// DEVICE ONLY: never in the restore's held set, exportAll, the vault or a backup (a restore = keys kept, rows gone). Unlike a cache, an unreadable row is NOT
+// reset here in bulk: the carrier's guard decides one row at a time (update-carrier.ts UNREADABLE ROWS). Accounted for BY NAME (legacy-key-device P2,
+// owner-sealed-settings S3), like the Know session rows.
+async function carrierRowIdKey(ownerFingerprint: string): Promise<CryptoKey> {
+  const keys = _contactKeys;
+  if (!keys) throw new Error('Session locked — refusing to derive a carrier tag. Call initSessionKey() first.');
+  let p = _carrierRowIdKeys.get(ownerFingerprint);
+  if (!p) {
+    const map = _carrierRowIdKeys;
+    p = deriveCarrierRowIdKey(keys, ownerFingerprint);
+    map.set(ownerFingerprint, p);
+    p.catch(() => map.delete(ownerFingerprint));
+  }
+  return p;
+}
+
+function carrierSettingsKV(snapshot: () => SessionSnapshot): CarrierKV {
+  const swapAll: CarrierKV['swapAll'] = async (ops) => {
+    const snap = snapshot();
+    return sealedCommit(
+      await openDB(),
+      [...ops.map((o) => ({ store: 'settings' as const, key: o.key, expected: o.expected === undefined ? null : { key: o.key, value: o.expected } })), epochExpectOf(snap)],
+      ops.map((o) => (o.next === undefined ? { store: 'settings' as const, delete: o.key } : { store: 'settings' as const, value: { key: o.key, value: o.next } })),
+    );
+  };
+  return {
+    async get(key) {
+      const row = await txGet<{ key: string; value: unknown }>('settings', key);
+      if (!row) return undefined;
+      if (typeof row.value !== 'string') throw new Error('carrier kv: a stored row is not readable');
+      return row.value;
+    },
+    swap: (key, expected, next) => swapAll([{ key, expected, next }]),
+    swapAll,
+    keys: (prefix) => txKeysWithPrefix('settings', prefix),
+  };
+}
+
+function carrierSealer(ownerFingerprint: string, snapshot: () => SessionSnapshot): CarrierSealer {
+  return {
+    async seal(carrierAad, value) {
+      if (!_sessionKey) throw new Error('Session locked — refusing to store a carrier row unencrypted (fail-closed)');
+      return JSON.stringify(await encryptContactRecord(snapshot().key, carrierAad, ownerFingerprint, value));
+    },
+    async open(carrierAad, blob) {
+      if (!_sessionKey) throw new Error('carrier row unreadable: session locked');
+      const payload = JSON.parse(blob) as { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null;
+      if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') throw new Error('carrier row unreadable: malformed');
+      return decryptContactRecord<unknown>(_sessionKey, carrierAad, ownerFingerprint, { iv: payload.iv, ciphertext: payload.ciphertext, enc_version: payload.enc_version });
+    },
+  };
+}
+
+/** The update carrier's sealed store over the app's IndexedDB for one owner (build one per unlock: its seals and swaps share one pinned snapshot). Nothing calls it yet. */
+export function createCarrierStorePorts(ownerFingerprint: string): SealedCarrierStores {
+  const snapshot = pinnedSnapshot();
+  return createSealedCarrierStores({
+    kv: carrierSettingsKV(snapshot),
+    sealer: carrierSealer(ownerFingerprint, snapshot),
+    owner: ownerFingerprint,
+    peerTag: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await carrierRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
+    unlocked: () => _sessionKey !== null,
+  });
 }
 
 // ── the one-time move of an owner's rows from the shared index key to the owner's own ─────────────────────

@@ -18,12 +18,14 @@ import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust
 import { getActiveFingerprint, loadGateArrivals, lockSession, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
+import { admitWithGiverSet } from '@/lib/trust/giver-admit';
 import {
   canMove,
   isStaleTab,
   settleVisibility,
   shownFrom,
   standingLine,
+  isPendingStart,
   visibilityStart,
   VISIBILITY_UNKNOWN,
   type ShownVisibility,
@@ -202,7 +204,8 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       // ONE call: the contact with the sheet's fields AND the switch, the arrival's removal and the saved choice's removal land together or not at all.
       write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
         setBusy('writing');
-        return admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo });
+        // M2: the joiner's carried set (if the Gate still holds it) commits in the SAME transaction as the contact: giver-admit.ts takes it once and puts it back on a failure.
+        return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then(() => undefined);
       },
     });
     if (end.step !== 'done') {
@@ -326,6 +329,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           checked={vis.known && vis.on}
           disabled={!canMove(vis) || busy !== 'no'}
           gateLine
+          pending={isPendingStart(vis)}
           saveError={visSaveError}
           onToggle={(next) => {
             setVis((v) => ({ ...v, on: next, touched: true }));

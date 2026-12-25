@@ -25,6 +25,7 @@
 // Run: npx tsx --test src/lib/contacts/safety-write.test.ts
 
 import { ContactConflictError } from '../identity/contact-cas';
+import { UnreadableContactRows, UNREADABLE_REFUSAL_WORDS } from './unreadable-rows';
 
 export const SAFETY_LOCK_PREFIX = 'svrnty-contact:';
 export const SAFETY_BOOK_LOCK = 'svrnty-contact-book';
@@ -122,6 +123,7 @@ export async function pollWriteUnlessSafety<T>(
  * attempt), or null for any other error. `what` is the thing the owner did, e.g. "Block".
  */
 export function describeSafetyWriteFailure(err: unknown, what: string): string | null {
+  if (err instanceof UnreadableContactRows) return UNREADABLE_REFUSAL_WORDS; // refused before the write: a row of the book does not open
   return err instanceof SafetyLockTimeout || err instanceof ContactConflictError ? `${what} not saved. Try again.` : null;
 }
 

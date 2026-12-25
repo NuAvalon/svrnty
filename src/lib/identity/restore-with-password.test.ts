@@ -41,8 +41,10 @@ test('importPlaintextContacts: a re-run adds nothing twice (multiset for keyless
   assert.match(s, /keylessSignature\(/, 'keyless rows are matched through the pinned-field signature');
   assert.match(src, /const KEYLESS_MATCH_FIELDS = \['name', 'email', 'metadata'\] as const;/, 'the matched fields are named, not fuzzy');
   // both block fields, on a matched row and on an entry the add gave back (blockHere, one updateContactIf), and on a new row
-  assert.match(s, /const blockHere = async \(id: string\) => \{\s*const tightened = await updateContactIf\(id, /);
-  assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 2, 'the only updates in the import are the one that blocks and the one that hides');
+  assert.match(s, /const blockHere = async \(id: string\) => \{[\s\S]{0,400}?const tightened = await updateContactIfWithin\(id, /);
+  assert.match(s, /const sets = await personSetsLeaveRows\(ownerFingerprint, here \? \(\(await idOfEntry\(here\)\) \?\? here\.fingerprint\) : ''\);/, 'the backup\'s Block takes the person\'s set in its commit (M4)');
+  assert.equal((s.match(/updateContactIf\(/g) ?? []).length, 1, 'the only plain update in the import is the one that hides');
+  assert.equal((s.match(/updateContactIfWithin\(/g) ?? []).length, 1, 'and the one that blocks carries the set');
   // the answer about showing somebody only TIGHTENS: a row shown here is written private through applyVisibility, never given the file's value, never loosened
   assert.match(s, /const hideHere = async \(id: string\) => \{\s*const hidden = await updateContactIf\(id, \(ex\) => \(readVisibility\(ex\.metadata\) === 'visible' \? \{ metadata: applyVisibility\(ex\.metadata, false\)/);
   assert.match(s, /if \(hidden\.applied && hereBefore\.has\(id\)\) hiddenAgainHere\+\+;/, 'only somebody who was here before is counted as made private');
@@ -65,10 +67,11 @@ test('importPlaintextContacts: only a row addContact REFUSED is skipped; a faile
   const s = body('export async function importPlaintextContacts(', 'export async function importAll(');
   assert.match(s, /if \(!\(e instanceof ContactRefused\)\) throw e;/);
   const add = body('async function addContactChecked(', '\n}\n'); // the one add body: addContact and the restore add are thin wrappers over it
-  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 3, 'the three deliberate refusals are typed, the first two with their messages unchanged');
+  assert.equal((add.match(/throw new ContactRefused\(/g) || []).length, 4, 'the four deliberate refusals are typed, the first two with their messages unchanged');
   assert.match(add, /ContactRefused\('owner-stamp'/);
   assert.match(add, /fingerprint↔key binding failed/);
   assert.match(add, /verify-before-trust/);
+  assert.match(add, /ContactRefused\('hand-not-linked'/);
 });
 
 test('keyless contact matching ignores the block flag (a row blocked in the backup and the same row unblocked here are one contact, so the restore tightens it instead of adding a copy)', () => {

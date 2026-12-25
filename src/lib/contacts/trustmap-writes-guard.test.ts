@@ -16,7 +16,7 @@ const FRESH_BODY = /^updateContact\([^,]+,\s*\(fresh\)\s*=>\s*\(?\s*\w+Patch\(\s
 
 test('GUARD: every updateContact in app/page.tsx is a function-form write of ONE patch helper on the held record, and reads no screen or snapshot copy', () => {
   const calls = callsOf(code, 'updateContact');
-  assert.equal(calls.length, 5, 'bulk tags, distress, block, accept introduction, contact edit; a new write here needs a guard line. The owner Verify is NOT one of them: it is the named entry (next test)');
+  assert.equal(calls.length, 4, 'bulk tags, distress, accept introduction, contact edit (the block goes through blockContactWithSets, which takes the person\'s set in its commit); a new write here needs a guard line. The owner Verify is NOT one of them: it is the named entry (next test)');
   for (const c of calls) {
     assert.match(c, FRESH_BODY, `not one patch helper called on fresh: ${c.replace(/\s+/g, ' ').slice(0, 140)}`);
     const body = c.slice(c.indexOf('=>'));
@@ -35,7 +35,7 @@ test('GUARD: the trust-map block is an owner-protecting write: under the safety 
   const b = code.indexOf('onAcceptIntro={async');
   assert.ok(a > 0 && b > a, 'the block handler was found');
   const h = code.slice(a, b);
-  assert.match(h, /await withSafetyWrite\(edge\.id, \(\) => \(blocked \? updateContact\(edge\.id, \(fresh\) => blockPatch\(fresh, true\)\) : unblockPerson\(identity\.identity\.fingerprint, edge\.id\)\)\);/);
+  assert.match(h, /await withSafetyWrite\(edge\.id, \(\) => \(blocked \? blockContactWithSets\(identity\.identity\.fingerprint, edge\.id, durableId\) : unblockPerson\(identity\.identity\.fingerprint, edge\.id\)\)\);/);
   // the plain words for a failed protecting write are made where the failure is worded, BY CLASS (copy ledger row 257), so the page rethrows the original error and does not wrap it
   assert.doesNotMatch(h, /throw words \? new Error\(words\) : err;/);
   assert.doesNotMatch(h, /\bcatch\b/, 'a failed block or remove must PROPAGATE: no catch (and no .catch) in the handler, so applyTrustAction words the failure and the map does not clear focus as if it had worked');

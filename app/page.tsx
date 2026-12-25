@@ -24,7 +24,7 @@ import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
-import { blockPatch, distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
+import { distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
 import '@/lib/trust/effective-trust-store'; // registers the trust mirror's own refresh on unlock (nothing else loads it)
@@ -53,6 +53,8 @@ import {
   ownerVerifyContact,
   storeIdentity,
   loadGateArrivals,
+  listReadableContacts,
+  assertBookOpens,
 } from '@/lib/identity/client-store';
 import { INCORRECT_PASSPHRASE_COPY } from '@/lib/identity/key-epoch-copy';
 import { classifyUnlockFailure, missingKeyLine, unlockFailureLineFor } from '@/lib/identity/unlock-failure';
@@ -103,6 +105,7 @@ export default function Home() {
   // The same moments end a dismissal: a lock (the identity becomes null) or a switch starts a new unlocked session, and the notice may show again.
   useEffect(() => { setOldBackupNoticeDismissed(false); }, [noteIdentityFp]);
   const [contacts, setContacts] = useState<TrustEdge[]>([]);
+  const [bookUnreadable, setBookUnreadable] = useState(false); // a row of the book doesn't open: the map draws no lines
   const [lockedIdentity, setLockedIdentity] = useState<{ name: string; fingerprint: string } | null>(null);
   const [passphrase, setPassphrase] = useState('');
   const [unlockError, setUnlockError] = useState('');
@@ -360,7 +363,9 @@ export default function Home() {
     if (!identity?.identity?.fingerprint) return;
     try {
       const fp = identity.identity.fingerprint;
-      const rawContacts = await getAllContacts(fp);
+      // The rows that open, and whether any did not (skipped, never repaired): one such row no longer blanks Home, but the map draws no lines while it lasts.
+      const { contacts: rawContacts, unreadable } = await listReadableContacts(fp);
+      setBookUnreadable(unreadable > 0);
       // Single shared projection (carries pq — see contact-edge.ts). Same helper the joiner
       // ceremony uses, so no field (incl. peer_pq_*) is dropped on one path but not the other.
       // Gate arrivals are not contacts; starsOnly is belt-and-suspenders if grow_gate leaked onto a row.
@@ -826,6 +831,7 @@ export default function Home() {
                 ownerFingerprint={identity.identity.fingerprint}
                 ownerName={identity.identity.name}
                 contacts={contacts}
+                linesWithheld={bookUnreadable}
                 onGrow={() => setGrowOpen(true)}
                 onRefresh={async () => {
                   const { pollLiveBookOnce } = await import('@/lib/sync/live-book-poll');
@@ -839,6 +845,7 @@ export default function Home() {
                   const label = groupName.trim();
                   if (!label) return;
                   // The snapshot is used only to find each contact's id; each write is built from the record held when it runs.
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   const records = await getAllContacts(identity.identity.fingerprint);
                   for (const fp of fingerprints) {
                     const rec = records.find(
@@ -852,14 +859,17 @@ export default function Home() {
                   await refreshContacts();
                 }}
                 onOwnerVerify={async (edge, method) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   await ownerVerifyContact(edge.id, method);
                   await refreshContacts();
                 }}
                 onDistressWent={async (edge) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   await updateContact(edge.id, (fresh) => distressWentHeldPatch(fresh));
                   await refreshContacts();
                 }}
                 onTrustToggle={async (edge) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   const nextTrusted = !edge.trusted;
                   // Route through the single trust-transition chokepoint (the SAME fn as the contact-
                   // LIST toggle) so the trust-MAP surface also blind-satellite-commits AND deposits the
@@ -882,6 +892,7 @@ export default function Home() {
                   await refreshContacts();
                 }}
                 onRemoveContact={async (edge) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   const { removeContactWithLatch } = await import('@/lib/trust/block-latch-wiring');
                   // #572 part 2 (6th invariant-exit, Flint seal #157713): contact-REMOVE is a reveal-set
                   // exit (TrustMap path) — DELETE the satellite allowed_senders row so a deleted-not-
@@ -901,14 +912,19 @@ export default function Home() {
                   await refreshContacts();
                 }}
                 onBlockContact={async (edge, blocked) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   // A write that protects the owner: it takes the book lock (shared) and the contact's lock so a poll-driven write cannot make it lose its comparison, and it
                   // is built from the record held when it runs. Blocking clears trust and open_visibility so the peer leaves every PSI reveal set
                   // (the read side is fail-closed too: ownerEdges !blocked). See blockPatch. The caller words a failure by its class (applyTrustAction), so the
                   // original error is rethrown, not wrapped.
                   // Block sets the beacon latch FIRST, then this flag, then the AWAITED suppression write (see setContactBlocked); Unblock leaves the latch.
-                  const { setContactBlocked, BlockUnfinishedError } = await import('@/lib/trust/block-latch-wiring');
-                  const { finished } = await setContactBlocked(identity.identity.fingerprint, edge.peer_fingerprint, blocked, async () => {
-                    await withSafetyWrite(edge.id, () => (blocked ? updateContact(edge.id, (fresh) => blockPatch(fresh, true)) : unblockPerson(identity.identity.fingerprint, edge.id)));
+                  // The person's id comes from the row's KEYS, as on the contact screen, so a row stored as a short prefix or in colon form still latches and loses the PERSON's set.
+                  const { setContactBlocked, blockContactWithSets, BlockUnfinishedError } = await import('@/lib/trust/block-latch-wiring');
+                  const { derivedIdOfStoredRow } = await import('@/lib/trust/admit-person');
+                  const clickedRow = (await getContact(edge.id, identity.identity.fingerprint)) ?? { id: edge.id, fingerprint: edge.peer_fingerprint };
+                  const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? edge.peer_fingerprint;
+                  const { finished } = await setContactBlocked(identity.identity.fingerprint, durableId, blocked, async () => {
+                    await withSafetyWrite(edge.id, () => (blocked ? blockContactWithSets(identity.identity.fingerprint, edge.id, durableId) : unblockPerson(identity.identity.fingerprint, edge.id)));
                   });
                   // TrustMap path: block -> DELETE the allowed_senders row, so a blocked peer cannot keep discovering the owner through a stale row.
                   // Unblock does NOT re-add: trust + open-vis must be re-granted explicitly. The consent is read back from the stored record.
@@ -924,10 +940,12 @@ export default function Home() {
                   if (!finished) throw new BlockUnfinishedError();
                 }}
                 onAcceptIntro={async (edge) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   await updateContact(edge.id, (fresh) => acceptIntroHeldPatch(fresh));
                   await refreshContacts();
                 }}
                 onUpdateContact={async (edge, patch) => {
+                  await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
                   await updateContact(edge.id, (fresh) => trustMapEditPatch(fresh, patch));
                   await refreshContacts();
                 }}
