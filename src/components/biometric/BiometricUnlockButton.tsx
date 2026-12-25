@@ -74,7 +74,7 @@ export function BiometricUnlockButton({
       const msg =
         result.message ||
         (result.reason === 'stub-not-live'
-          ? 'Device unlock is not live yet. Enter your passphrase to unlock.'
+          ? "Device unlock isn't available yet. Enter your passphrase to unlock."
           : result.reason === 'cancelled'
             ? 'Device unlock cancelled.'
             : 'Device unlock failed. Enter your passphrase.');
