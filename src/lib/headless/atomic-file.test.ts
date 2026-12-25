@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lutimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +18,12 @@ import { HeadlessStore } from './headless-store';
 import { cliTestEnv } from './cli-test-env';
 
 const dir = () => mkdtempSync(join(tmpdir(), 'atomic-file-'));
+
+function deadPid(): number {
+  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { env: cliTestEnv() });
+  assert.ok(child.pid > 0);
+  return child.pid;
+}
 const TORN = '{"contacts": [{"id": "c1", "fingerp';          // a write caught half-way
 
 test('writeFileAtomic: content, 0600, no tmp left behind', () => {
@@ -166,14 +172,72 @@ test('sweepAtomicTmpOrphans: unlinks the symlink itself and never follows it', (
 
 test('HeadlessStore open sweeps a dead writer tmp orphan before reading', () => {
   const d = dir(); const p = join(d, 'store.json');
-  const child = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { env: cliTestEnv() });
-  const deadPid = child.pid;
-  assert.ok(deadPid > 0);
-  const tmp = `${p}.tmp.${deadPid}`;
+  const dead = deadPid();
+  const tmp = `${p}.tmp.${dead}`;
   writeFileSync(tmp, 'orphan');
   utimesSync(tmp, new Date(0), new Date(0));
   new HeadlessStore({ path: p });
   assert.equal(existsSync(tmp), false);
+});
+
+test('sweepAtomicTmpOrphans: a read-only folder cannot stop HeadlessStore opening', (t) => {
+  const d = dir(); const p = join(d, 'store.json');
+  const dead = deadPid();
+  const tmp = `${p}.tmp.${dead}`;
+  writeFileSync(tmp, 'orphan');
+  utimesSync(tmp, new Date(0), new Date(0));
+  chmodSync(d, 0o555);
+  t.after(() => chmodSync(d, 0o755));
+
+  const logs: string[] = [];
+  const removed = sweepAtomicTmpOrphans(d, { log: (line) => logs.push(line) });
+  assert.deepEqual(removed, []);
+  assert.equal(existsSync(tmp), true);
+  assert.equal(logs.length, 1);
+  const logged = JSON.parse(logs[0]);
+  assert.equal(logged.atomic_tmp_reaper_error.op, 'unlink');
+  assert.equal(logged.atomic_tmp_reaper_error.count, 1);
+
+  assert.doesNotThrow(() => new HeadlessStore({ path: p }), 'cleanup failure must not cost the store');
+});
+
+test('sweepAtomicTmpOrphans real pid path: suffix names, non-files, and unsignalable/live pids survive', () => {
+  const d = dir();
+  const dead = deadPid();
+  const old = new Date(0);
+  const plantFile = (name: string) => {
+    writeFileSync(join(d, name), 'x');
+    utimesSync(join(d, name), old, old);
+  };
+  const suffixOnly = `xstore.json.tmp.${dead}`;
+  const directory = `store.json.tmp.${dead}`;
+  const fifo = `gate.json.tmp.${dead}`;
+  const unsignalable = 'ratchet-sessions.json.tmp.1';
+  const live = `issued-codes.json.tmp.${process.pid}`;
+  plantFile(suffixOnly);
+  mkdirSync(join(d, directory));
+  const mk = spawnSync('mkfifo', [join(d, fifo)], { env: cliTestEnv() });
+  assert.equal(mk.status, 0, mk.stderr?.toString());
+  plantFile(unsignalable);
+  plantFile(live);
+
+  const removed = sweepAtomicTmpOrphans(d, { log: () => {} });
+  assert.deepEqual(removed, []);
+  assert.deepEqual(readdirSync(d).sort(), [directory, fifo, live, suffixOnly, unsignalable].sort());
+});
+
+test('sweepAtomicTmpOrphans real pid path: a dead-pid orphan symlink is removed as a link, target intact', () => {
+  const d = dir(); const victim = join(d, 'victim');
+  writeFileSync(victim, 'keep');
+  const dead = deadPid();
+  const tmp = join(d, `store.json.tmp.${dead}`);
+  symlinkSync(victim, tmp);
+  lutimesSync(tmp, new Date(0), new Date(0));
+
+  const removed = sweepAtomicTmpOrphans(d, { log: () => {} });
+  assert.deepEqual(removed, [`store.json.tmp.${dead}`]);
+  assert.equal(existsSync(tmp), false);
+  assert.equal(readFileSync(victim, 'utf8'), 'keep');
 });
 
 test('the reaper allow-list matches every production writeFileAtomic call site', () => {
@@ -231,9 +295,10 @@ test('the reaper allow-list matches every production writeFileAtomic call site',
   ]);
 });
 
-test('writeFileAtomic: the tmp file is 0600 from its first byte', async () => {
+test('writeFileAtomic: the tmp file is 0600 from its first byte', async (t) => {
   const d = dir();
   const p = join(d, 'store.json');
+  t.after(() => rmSync(p, { force: true }));
   const root = fileURLToPath(new URL('../../../', import.meta.url));
   const moduleUrl = pathToFileURL(join(root, 'src/lib/headless/atomic-file.ts')).href;
   const payloadBytes = 128 * 1024 * 1024;

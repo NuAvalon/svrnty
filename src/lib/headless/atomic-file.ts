@@ -87,9 +87,14 @@ export function sweepAtomicTmpOrphans(
     names = readdirSync(dir);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw e;
+    // Cleanup must never cost the store: an unreadable dir is noise, not an open failure.
+    log(JSON.stringify({
+      atomic_tmp_reaper_error: { dir, op: 'readdir', code: (e as NodeJS.ErrnoException).code ?? 'UNKNOWN' },
+    }));
+    return [];
   }
   const removed: string[] = [];
+  const unlinkErrors: string[] = [];
   let totalBytes = 0;
   for (const name of names) {
     const match = ATOMIC_TMP_NAME.exec(name);
@@ -104,14 +109,21 @@ export function sweepAtomicTmpOrphans(
       continue;
     }
     if (!(st.isFile() || st.isSymbolicLink())) continue;
+    // Across pid namespaces the pid probe can lie; the pre-process-start mtime is the in-flight guard.
     if (st.mtimeMs >= startedAt) continue;
     try {
       unlinkSync(path);
       removed.push(name);
       totalBytes += st.size;
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') unlinkErrors.push(`${name}:${code ?? 'UNKNOWN'}`);
     }
+  }
+  if (unlinkErrors.length > 0) {
+    log(JSON.stringify({
+      atomic_tmp_reaper_error: { dir, op: 'unlink', count: unlinkErrors.length, entries: unlinkErrors.slice(0, 10) },
+    }));
   }
   if (removed.length > 0) {
     log(JSON.stringify({ atomic_tmp_reaper: { dir, count: removed.length, total_bytes: totalBytes, removed } }));
