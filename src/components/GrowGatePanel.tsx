@@ -6,7 +6,7 @@
  * Arrivals are not Galaxy stars until Admit.
  */
 
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   GATE_COPY,
@@ -15,7 +15,7 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { ATREST_COPY, AtRestLockedError, describeAtRestError, getActiveFingerprint, loadGateArrivals, lockSession, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, describeAtRestError, getActiveFingerprint, inviteRecordsUnreadable, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
@@ -103,26 +103,60 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   const [checkSwitch, setCheckSwitch] = useState<VisibilityLine | null>(null);
   // Raised when a sheet is opened or left, and by a lock. An answer that was asked for under an older number admits nobody and changes nothing on the screen.
   const turn = useRef(0);
+  // Generation of the decrypted queue load. Locking or unmounting invalidates every outstanding continuation before it can repopulate state.
+  const loadTurn = useRef(0);
 
   // A locked book says nothing about anybody: the switch goes back to unavailable, also when its first read was still under way.
+  // Lock hygiene is stronger than hiding the rows: every decrypted arrival, every open sheet and every remembered id leaves this
+  // component at once, and an async load that was already in flight is generation-invalid before its continuation can put it back.
   useEffect(() => {
-    const stop = subscribeSessionLock(() => {
+    const clearDecrypted = () => {
       turn.current += 1;
+      loadTurn.current += 1;
+      setArrivals([]);
+      seenRef.current = new Set();
+      bootedRef.current = false;
+      setEntering(new Set());
+      setFocus(null);
+      setName('');
+      setTags('');
+      setNotes('');
       setVis(VISIBILITY_UNKNOWN);
       setVisAnswered(true);
       setCheckSwitch(null);
+      setError(null);
+      setLoadError(ATREST_COPY.lockedList);
       setBusy('no');
-    });
+    };
+    const stop = subscribeSessionLock(clearDecrypted);
     return () => {
-      turn.current += 1;
+      clearDecrypted();
       stop();
     };
   }, []);
 
-  const refresh = async () => {
+  // A corrupt row can be discovered by the poll, Remove or Block while this panel is already open. The in-memory fault bit carries
+  // only "some invite record for this owner will not open"; it never carries a fingerprint, nonce, record bytes or reason detail.
+  useEffect(() => {
+    const syncFault = () => {
+      if (inviteRecordsUnreadable(ownerFp)) setLoadError(ATREST_COPY.unreadable);
+      else setLoadError((cur) => (cur === ATREST_COPY.unreadable ? null : cur));
+    };
+    syncFault();
+    return subscribeInviteRecordFaults((owner) => {
+      if (owner === ownerFp) syncFault();
+    });
+  }, [ownerFp]);
+
+  const refresh = useCallback(async () => {
+    const load = (loadTurn.current += 1);
+    const askedTurn = turn.current;
     try {
       const list = await loadGateArrivals(ownerFp);
-      setLoadError(null);
+      // The decrypt can finish after lock/unmount (IndexedDB and WebCrypto continuations are asynchronous). In that case the result is
+      // already plaintext nobody may use: it is dropped here, never in state, never visible, and never reused by an animation diff.
+      if (load !== loadTurn.current || askedTurn !== turn.current) return;
+      setLoadError(inviteRecordsUnreadable(ownerFp) ? ATREST_COPY.unreadable : null);
       const ids = list.map((a) => a.fingerprint);
       if (bootedRef.current) {
         const fresh = ids.filter((id) => !seenRef.current.has(id));
@@ -135,18 +169,19 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       seenRef.current = new Set(ids);
       setArrivals(list);
     } catch (e) {
+      if (load !== loadTurn.current || askedTurn !== turn.current) return;
       // contacts-at-rest A9: a list that cannot be read never draws as empty. Locked shows the unlock line;
       // unreadable shows the one safe invite-records line. An unrelated failure keeps the last good list.
       setLoadError(e instanceof AtRestLockedError ? ATREST_COPY.lockedList : (describeAtRestError(e) ?? ATREST_COPY.unreadable));
     }
-  };
+  }, [ownerFp]);
 
   useEffect(() => {
     void refresh();
     return subscribeContactChanges(() => {
       void refresh();
     });
-  }, [ownerFp]);
+  }, [refresh]);
 
   const visible = useMemo(
     () => arrivals.filter((a) => matchGateQuery(a, query)),

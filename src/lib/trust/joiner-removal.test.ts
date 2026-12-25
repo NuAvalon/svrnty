@@ -10,11 +10,13 @@
 import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { mintHybridRecipient, type HybridRecipient } from '../sync/hybrid-test-fixture';
+import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from '../sync/hybrid-test-fixture';
 import {
   initSessionKey,
   lockSession,
   storeKey,
+  storePQKeys,
+  storeIdentity,
   addContact,
   getContactByFingerprint,
   getAllContacts,
@@ -26,7 +28,7 @@ import {
   alreadyAccepted,
 } from '../identity/client-store';
 import { acceptJoinerAtGate, admitGateArrival, dismissGateArrival } from './grow-gate';
-import { removeContactWithLatch, setContactBlocked } from './block-latch-wiring';
+import { blockContactWithSets, removeContactWithLatch, setContactBlocked } from './block-latch-wiring';
 import { buildJoinerResponse, isPendingJoiner, type PendingJoiner } from './joiner-response';
 import { buildJoinerSeam } from '../sync/live-book-poll';
 import { encryptJoinerResponseClassicalFixture } from '../messaging/seal-classical-fixture';
@@ -49,6 +51,9 @@ async function fresh(): Promise<void> {
   lockSession();
   (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
   await initSessionKey('pw-removal-test');
+  // The owner rows are what the unlock repair enumerates. A Remove deletes the owner's only contact in some tests, so key rows alone must not be the device's whole evidence that the owner exists.
+  await storeIdentity(alice.fingerprint, { identity: { fingerprint: alice.fingerprint, public_key: alice.publicKeyArmored } } as never);
+  await storeIdentity(carol.fingerprint, { identity: { fingerprint: carol.fingerprint, public_key: carol.publicKeyArmored } } as never);
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
   await storeKey(carol.fingerprint, carol.privateKeyArmored, carol.passphrase); // D11 uses carol as a second owner on this device
 }
@@ -499,4 +504,84 @@ test('D17b a BLOCK while the contact book cannot be read is never reported as fi
   assert.deepEqual(await acceptedOn('RDBaxx'), [bob.fingerprint], 'the id is still on the row');
   assert.equal((await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {})).finished, true, 'the retry finishes');
   await rowHoldsNoSpellingOfBob('after the retry');
+});
+
+type RawSettingsRow = { key: string; value: { ciphertext?: unknown; [field: string]: unknown } };
+async function rawSettingValue(key: string): Promise<RawSettingsRow | null> {
+  const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  try {
+    return await new Promise((res, rej) => {
+      const q = db.transaction('settings', 'readonly').objectStore('settings').get(key);
+      q.onsuccess = () => res((q.result ?? null) as RawSettingsRow | null);
+      q.onerror = () => rej(q.error);
+    });
+  } finally { db.close(); }
+}
+async function putSettingValue(key: string, value: unknown): Promise<void> {
+  const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  try {
+    await new Promise<void>((res, rej) => {
+      const tx = db.transaction('settings', 'readwrite');
+      tx.objectStore('settings').put({ key, value });
+      tx.oncomplete = () => res();
+      tx.onerror = () => rej(tx.error);
+    });
+  } finally { db.close(); }
+}
+async function corruptIssuedRow(): Promise<{ key: string; good: unknown; corruptText: string }> {
+  const key = issuedRowKey();
+  const row = await rawSettingValue(key);
+  if (!row || typeof row.value.ciphertext !== 'string') throw new Error('control: the sealed issued-code row exists');
+  const good = row.value;
+  await putSettingValue(key, { ...good, ciphertext: 'AAAA' + row.value.ciphertext.slice(4) });
+  const corrupt = await rawSettingValue(key);
+  if (!corrupt) throw new Error('control: the corrupt row exists');
+  return { key, good, corruptText: JSON.stringify(corrupt.value) };
+}
+async function restoreIssuedRow(good: unknown): Promise<void> {
+  await putSettingValue(issuedRowKey(), good);
+}
+
+test('D18 a corrupt issued-code row does not stop BLOCK: latch/flag/suppression finish, the row stays byte-identical, and the next unlock repair releases the person when it opens again', async () => {
+  await fresh();
+  await storePQKeys(alice.fingerprint, pqBundleOf(alice)); // the unlock repair runs only for an owner this session verifies
+  await recordIssuedGrowCode(alice.fingerprint, 'CRBaxx', 5, 'remote');
+  const contact = await addContactFor(bob);
+  await recordAcceptedJoiner(alice.fingerprint, 'CRBaxx', bob.fingerprint);
+  const corrupt = await corruptIssuedRow();
+
+  const r = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => blockContactWithSets(alice.fingerprint, contact.id, bob.fingerprint));
+  assert.equal(r.finished, true, 'the Block itself finishes: only the row-local release is deferred');
+  assert.equal((await getContactByFingerprint(alice.fingerprint, bob.fingerprint))?.blocked, true, 'the block flag is in place');
+  const held = await rawSettingValue(corrupt.key);
+  assert.ok(held, 'the corrupt row is still present');
+  assert.equal(JSON.stringify(held.value), corrupt.corruptText, 'the corrupt row is never overwritten or guessed away');
+
+  await restoreIssuedRow(corrupt.good);
+  lockSession();
+  await initSessionKey('pw-removal-test');
+  assert.equal((await rawIssued()).includes(bob.fingerprint), false, 'the unlock repair finishes the deferred release');
+  assert.equal(await consumedOf('CRBaxx'), 1, 'the place is counted exactly once');
+});
+
+test('D19 a corrupt issued-code row does not stop REMOVE: the durable removal and contact delete finish, the row stays byte-identical, and the next unlock repair releases the person when it opens again', async () => {
+  await fresh();
+  await storePQKeys(alice.fingerprint, pqBundleOf(alice)); // the unlock repair runs only for an owner this session verifies
+  await recordIssuedGrowCode(alice.fingerprint, 'CRMxxx', 5, 'remote');
+  const contact = await addContactFor(bob);
+  await recordAcceptedJoiner(alice.fingerprint, 'CRMxxx', bob.fingerprint);
+  const corrupt = await corruptIssuedRow();
+
+  const r = await removeContactWithLatch(alice.fingerprint, contact.id, bob.fingerprint);
+  assert.equal(r.finished, true, 'the Remove itself finishes: only the row-local release is deferred');
+  assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null, 'the contact is gone');
+  const held = await rawSettingValue(corrupt.key);
+  assert.ok(held, 'the corrupt row is still present');
+  assert.equal(JSON.stringify(held.value), corrupt.corruptText, 'the corrupt row is never overwritten or guessed away');
+
+  await restoreIssuedRow(corrupt.good);
+  lockSession();
+  await initSessionKey('pw-removal-test');
+  assert.equal((await rawIssued()).includes(bob.fingerprint), false, 'the unlock repair finishes the deferred release');
+  assert.equal(await consumedOf('CRMxxx'), 1, 'the place is counted exactly once');
 });

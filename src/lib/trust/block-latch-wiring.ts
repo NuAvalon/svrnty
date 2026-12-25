@@ -3,7 +3,7 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
+import { AtRestUnreadableError, blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
 import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
@@ -58,7 +58,11 @@ export async function setContactBlocked(
     if (blocked && durableId) {
       try {
         await releaseAcceptedJoiner(ownerFingerprint, durableId);
-      } catch {
+      } catch (e) {
+        // Row-local containment (#828): an unopenable issued-code row cannot be rewritten, but the Block's latch, flag and suppression
+        // are already durable and the blocked contact staying in the book closes the Gate retry path. Defer only this row's release;
+        // the unlock repair retries it when the row opens. Other store faults still make the Block honestly unfinished.
+        if (e instanceof AtRestUnreadableError) return r;
         return { wrote: r.wrote, outcome: 'skipped-error' };
       }
     }

@@ -157,6 +157,18 @@ function carriedFromEnvelope(e: Record<string, unknown>): 'none' | 'bad' | Joine
   return carriedPassProblem(c) === null ? (c as JoinerCarriedPass) : 'bad';
 }
 
+/**
+ * Row-local oracle outage: the issued-code store that decides whether this reply was solicited could not be opened on this device.
+ * This is deliberately distinct from a bad or unsolicited reply, which is terminal. The consume loop treats it as retryable so the
+ * envelope waits while the rest of the mailbox keeps moving.
+ */
+export class JoinerOracleUnavailableError extends Error {
+  constructor() {
+    super('joiner accept oracle unavailable');
+    this.name = 'JoinerOracleUnavailableError';
+  }
+}
+
 /** Thrown at BUILD time (send side) when a caller tries to build a structurally invalid response —
  *  fail loud for the SENDER, who controls its own inputs (contrast verify, which drops silently). */
 export class JoinerResponseSignError extends Error {
@@ -544,8 +556,9 @@ export async function verifyJoinerResponse(
   let gate: boolean | 'already-accepted' | 'spent' = false;
   try {
     gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
-  } catch {
-    return null; // a throwing oracle is treated as reject (fail-closed)
+  } catch (e) {
+    if (e instanceof JoinerOracleUnavailableError) throw e; // a local store outage is retryable, not a verdict on this reply
+    return null; // any other throwing oracle is treated as reject (fail-closed)
   }
   // A reply that opened, is joiner-shaped and names a code that EXISTS here but is spent (used up, or past its window) goes through steps 5 and 6 like any other. It is classed 'spent' (naming only the code) ONLY
   // once both pass: a reply nobody signed must not raise the count on a link or set off a notice. A reply that fails them is dropped like one for a code that was never issued (null).
@@ -616,8 +629,9 @@ export async function verifyJoinerResponse(
         replayed = true;
         spent = false;
       }
-    } catch {
-      return null; // a throwing oracle is treated as reject (fail-closed)
+    } catch (e) {
+      if (e instanceof JoinerOracleUnavailableError) throw e; // same row-local outage on the canonical-id recheck
+      return null; // any other throwing oracle is treated as reject (fail-closed)
     }
   }
   if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };
