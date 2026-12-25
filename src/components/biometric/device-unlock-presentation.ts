@@ -14,7 +14,8 @@ export const DEVICE_UNLOCK_SCREEN_LOCK_WARNING =
   'After this, anyone who can unlock this device (including with its screen-lock PIN) can open svrnty on it.';
 
 const DEVICE_UNLOCK_KEYS_STAY = 'Keys stay on this device. Device unlock never sends your passphrase or keys to a server.';
-const DEVICE_UNLOCK_NOT_YET = "Device unlock isn't available yet. Your passphrase is your unlock.";
+/** The one sentence for "switched off", in the explanation and when enabling is refused. */
+export const DEVICE_UNLOCK_NOT_YET = "Device unlock isn't available yet. Your passphrase is your unlock.";
 
 /** The settings panel's explanation. "Not available yet" is said only while that is true. */
 export function deviceUnlockExplanation(seamLive: boolean): string {

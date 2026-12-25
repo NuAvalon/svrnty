@@ -31,8 +31,11 @@ describe('the settings panel explanation', () => {
   it('is what the panel draws, and the old text is gone from it', () => {
     const src = readFileSync(new URL('./BiometricSettingsPanel.tsx', import.meta.url), 'utf8');
     assert.equal(src.split('{deviceUnlockExplanation(seamLive)}').length, 2);
-    assert.doesNotMatch(src, /When the crypto seam|That seam is not live yet|through WebAuthn/);
-    assert.doesNotMatch(src, /isn't available yet/, 'the line comes from the function only, so it cannot be drawn in the on state');
+    assert.doesNotMatch(src, /When the crypto seam|is not live yet|through WebAuthn/);
+    assert.doesNotMatch(src, /isn't available yet/, 'the sentence is never typed into the panel');
+    // imported once and used once: only when enabling is refused because the feature is off
+    assert.equal(src.split('DEVICE_UNLOCK_NOT_YET').length, 3);
+    assert.match(src, /result\.reason === 'stub-not-live'\s*\? DEVICE_UNLOCK_NOT_YET\s*:/);
   });
 });
 

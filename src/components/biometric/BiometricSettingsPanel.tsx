@@ -8,7 +8,12 @@
 import { useEffect, useState, type CSSProperties } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { DeviceUnlockComingSoon } from './DeviceUnlockComingSoon';
-import { DEVICE_UNLOCK_SCREEN_LOCK_WARNING, deviceUnlockExplanation, settingsDeviceUnlockLook } from './device-unlock-presentation';
+import {
+  DEVICE_UNLOCK_NOT_YET,
+  DEVICE_UNLOCK_SCREEN_LOCK_WARNING,
+  deviceUnlockExplanation,
+  settingsDeviceUnlockLook,
+} from './device-unlock-presentation';
 import {
   biometricStatusLine,
   disableBiometric,
@@ -109,7 +114,7 @@ export function BiometricSettingsPanel({
       setError(
         result.message ||
           (result.reason === 'stub-not-live'
-            ? 'Device unlock is not live yet — passphrase remains your unlock.'
+            ? DEVICE_UNLOCK_NOT_YET
             : 'Could not enable device unlock.')
       );
     } catch {
