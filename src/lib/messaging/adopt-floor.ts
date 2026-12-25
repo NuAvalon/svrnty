@@ -1,6 +1,6 @@
 // src/lib/messaging/adopt-floor.ts
 // L-318a (Archie lane:svrnty #3263, Flint #3266, task #739): the adopt replay guard must not depend on note retention. R5b compares a candidate
-// first frame's SIGNED sent_at with the newest note STORED from that contact; with nothing stored it falls back to the 7-day relay window, so
+// first frame's SIGNED sent_at with the newest note STORED from that contact; with nothing stored it falls back to the relay window (the relay's hold), so
 // after the user deletes a conversation a replayed old first frame (from whoever kept a copy) could replace an established session.
 //
 // The floor: per contact, the newest signed sent_at of any first frame this device's session with them was created or adopted from. It is

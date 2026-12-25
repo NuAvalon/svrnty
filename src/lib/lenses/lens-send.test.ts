@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from '@noble/hashes/utils.js';
 import type { OwnerCardBag } from '../../components/identity/owner-card';
 import { buildLensDeposits, buildLensHelloDeposits, lensForSend, methodsForSend } from './lens-send';
-import { markPeerCapable, recordLensKeys, setRecipientLens, type LensGrantBook } from './lens-grants';
+import { LENS_HELLO_RETRY_S, markPeerCapable, recordLensKeys, setRecipientLens, type LensGrantBook } from './lens-grants';
 import { FRAME_BYTES, unframeUniform } from '../crypto/uniform-frame';
 import { openMailboxEnvelope } from '../crypto/mailbox-envelope';
 import { mintHybridRecipient } from '../sync/hybrid-test-fixture';
@@ -397,10 +397,12 @@ test('R7a hello rate: two calls send ONE hello; one retry after the envelope lif
   const second = await call(first.book, NOW + 60);
   assert.equal(second.deposits.length, 0, 'a second call inside the window sends nothing');
   assert.deepEqual(second.skipped, [{ fingerprint: r.fingerprint, reason: 'hello-throttled' }]);
-  const retry = await call(second.book, NOW + 7 * 86400 + 1);
+  const early = await call(second.book, NOW + 7 * 86400 + 1);
+  assert.equal(early.deposits.length, 0, 'not at 7 days: the first hello can still be on the relay (the hold is 30 days)');
+  const retry = await call(second.book, NOW + LENS_HELLO_RETRY_S + 1);
   assert.equal(retry.deposits.length, 1, 'one retry after the envelope life');
   assert.equal(retry.book.grants[r.fingerprint]!.hello!.n, 2);
-  const third = await call(retry.book, NOW + 30 * 86400);
+  const third = await call(retry.book, NOW + 2 * LENS_HELLO_RETRY_S + 1);
   assert.equal(third.deposits.length, 0, 'budget spent — nothing until the capability version changes');
 });
 

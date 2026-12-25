@@ -107,7 +107,7 @@ test('route: the deposit route answers 429 while the data filesystem is above th
   process.env.RELAY_DISK_WATERMARK_PCT = '1'; // any real filesystem is at least 1% used
   const r = await deposit();
   assert.equal(r.status, 429, 'a definite 4xx, never 5xx/507 (Hypatia #2204)');
-  assert.deepEqual(await r.json(), { error: 'Relay storage full.' });
+  assert.deepEqual(await r.json(), { error: 'Rate limit exceeded.' }, 'the one uniform deposit refusal: the reason is in the log only');
 });
 
 test('route: a disk-full refusal leaves a reason=disk_full log line, like every other refused deposit, with no IP or mailbox id', async () => {
