@@ -7,7 +7,7 @@ import { OldBackupReminder } from '@/components/export/OldBackupReminder';
 import { OLD_BACKUP_PRE_RESTORE_HINT } from '@/components/export/old-backup-copy';
 import { markerForRestore } from '@/lib/identity/restored-from-old-backup';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
-import { getBrowserIdentity } from '@/lib/identity/browser-identity';
+import { getBrowserIdentity, ActiveIdentityChanged, WordMismatch, wordMismatchMessage, type PendingIdentity, type TypedWord } from '@/lib/identity/browser-identity';
 import { openWithPassword, LEGACY_PASSWORD_METHOD_NOTICE } from '@/lib/crypto/password-envelope';
 import { restoreWritesOf } from '@/lib/identity/restore-writes';
 import { classifyRestoreFailure, RestoreFormatUnrecognized, RestoreStoppedPartway, RestoreStoppedNothingSaved, RestoreMayHaveSaved, RESTORE_MESSAGES, contactsReportLines } from '@/lib/identity/restore-errors';
@@ -18,7 +18,7 @@ import { RestoreThrow } from '@/lib/crypto/coded-error';
 import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
-import { frontendFailureMessage } from './soverentity-frontend-copy';
+import { frontendFailureMessage, commitFailureMessage, SIGNUP_CHANGED } from './soverentity-frontend-copy';
 import { isRestoreDurableRefusal, RESTORE_DURABLE_MESSAGE } from '@/lib/identity/restore-durable';
 import { formatVaultRestoreReport } from '@/lib/contacts/restore-report';
 import { sendContactUpdate } from '@/lib/sync/send-contact-update';
@@ -30,7 +30,7 @@ import { CARD_UPDATES_SIGN_PQ, pqSigningSecretForSend } from '@/lib/identity/pq-
 import type { ContactMethodSendFn } from '@/components/identity/contact-method-send';
 import { downloadOwnVCard } from '@/lib/contacts/own-vcard';
 import { EntropyMeter } from '@/components/recovery/EntropyMeter';
-import { SoulSeedReveal } from '@/components/recovery/SoulSeedReveal';
+import { SoulSeedReveal, watchRecoveryPage } from '@/components/recovery/SoulSeedReveal';
 import { SeedRestoreInterstitial } from '@/components/recovery/SeedRestoreInterstitial';
 import { SovereignIdentityCard, type MethodKind } from '@/components/identity/SovereignIdentityCard';
 import { OwnerCardStudio } from '@/components/identity/OwnerCardStudio';
@@ -301,13 +301,20 @@ export function SoverentityFrontend({
   const [unlockConfirm, setUnlockConfirm] = useState('');
   const [unlockError, setUnlockError] = useState('');
   const [gateMode, setGateMode] = useState<GateMode>('choose');
-  const [pendingRecovery, setPendingRecovery] = useState<{
-    seedPhrase: string;
-    identity: any;
-    shardCount: number;
-    threshold: number;
-  } | null>(null);
-  const [recoveryAcked, setRecoveryAcked] = useState(false);
+  const [pendingRecovery, setPendingRecovery] = useState<PendingIdentity | null>(null);
+  const signup = useRef<{ pending?: PendingIdentity } | null>(null);
+  const discardRecovery = useCallback(() => {
+    setUnlockPassphrase('');
+    setUnlockConfirm('');
+    const attempt = signup.current;
+    if (!attempt || attempt.pending?.state === 'committing') return;
+    if (attempt.pending) getBrowserIdentity().discardIdentity(attempt.pending);
+    signup.current = null;
+    setPendingRecovery(null);
+    setGateMode('forge');
+    setLoading(false);
+  }, []);
+  useEffect(() => watchRecoveryPage(window, discardRecovery), [discardRecovery]);
 
   // Vault restore state
   const [vaultFile, setVaultFile] = useState<File | null>(null);
@@ -565,33 +572,45 @@ export function SoverentityFrontend({
       setUnlockError('Passphrases do not match');
       return;
     }
+    if (signup.current) return;
+    const attempt: { pending?: PendingIdentity } = {};
+    signup.current = attempt;
     setUnlockError('');
+    setLoading(true);
+    setError(null);
+    const bi = getBrowserIdentity();
     try {
-      setLoading(true);
-      setError(null);
-      const bi = getBrowserIdentity();
-      const result = await bi.generateIdentity(formData, { unlockPassphrase });
-      // One-time recovery material — must be shown before entering the app.
-      setPendingRecovery({
-        seedPhrase: result.seedPhrase,
-        identity: result.identity,
-        shardCount: result.shards?.length ?? 0,
-        threshold: result.shards?.[0]?.threshold ?? 3,
-      });
+      const pending = await bi.prepareIdentity(formData);
+      if (signup.current !== attempt) return bi.discardIdentity(pending);
+      attempt.pending = pending;
+      setPendingRecovery(pending);
       setGateMode('recovery-reveal');
     } catch (err) {
+      if (signup.current !== attempt) return;
+      discardRecovery();
       setError(frontendFailureMessage(err, 'createIdentity'));
     } finally {
-      setLoading(false);
+      if (signup.current === attempt) setLoading(false);
     }
   };
 
-  const confirmRecoveryReveal = () => {
-    if (!pendingRecovery || !recoveryAcked) return;
-    setIdentity(pendingRecovery.identity);
-    onIdentityUpdate?.(pendingRecovery.identity);
+  const confirmRecoveryReveal = async (typed: TypedWord[]) => {
+    if (!pendingRecovery || pendingRecovery.state !== 'pending') return;
+    let result;
+    try {
+      result = await getBrowserIdentity().commitIdentity(pendingRecovery, typed, unlockPassphrase);
+    } catch (err) {
+      if (err instanceof WordMismatch) return wordMismatchMessage(pendingRecovery.positions);
+      discardRecovery();
+      setError(err instanceof ActiveIdentityChanged ? SIGNUP_CHANGED : commitFailureMessage(err, pendingRecovery.saved));
+      return;
+    }
+    signup.current = null;
     setPendingRecovery(null);
-    setRecoveryAcked(false);
+    setUnlockPassphrase('');
+    setUnlockConfirm('');
+    setIdentity(result.identity);
+    onIdentityUpdate?.(result.identity);
   };
 
   // Email-verification + OTP handlers removed. There is no server account to
@@ -1161,7 +1180,7 @@ export function SoverentityFrontend({
       <div style={s.outerWrap}>
         <div style={s.createPanel}>
           {/* Back button */}
-          <button onClick={() => setGateMode('choose')} style={s.backBtn}>
+          <button onClick={() => { discardRecovery(); setGateMode('choose'); }} style={s.backBtn}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M19 12H5M12 19l-7-7 7-7" />
             </svg>
@@ -1188,6 +1207,7 @@ export function SoverentityFrontend({
           <div style={s.field}>
             <label style={s.label}>NAME</label>
             <input
+              disabled={loading}
               type="text"
               placeholder="Your name"
               value={formData.name}
@@ -1199,6 +1219,7 @@ export function SoverentityFrontend({
           <div style={s.field}>
             <label style={s.label}>UNLOCK PASSPHRASE (required)</label>
             <input
+              disabled={loading}
               type="password"
               placeholder="Encrypts your keys at rest"
               value={unlockPassphrase}
@@ -1206,6 +1227,7 @@ export function SoverentityFrontend({
               style={s.input}
             />
             <input
+              disabled={loading}
               type="password"
               placeholder="Confirm passphrase"
               value={unlockConfirm}
@@ -1245,15 +1267,12 @@ export function SoverentityFrontend({
 
   // --- Gate: one-time recovery reveal (seed phrase) ---
   if (!identity && gateMode === 'recovery-reveal' && pendingRecovery) {
-    const fp = pendingRecovery.identity?.identity?.fingerprint || '';
     return (
       <SoulSeedReveal
         seedPhrase={pendingRecovery.seedPhrase}
-        fingerprint={fp}
-        threshold={pendingRecovery.threshold}
-        shardCount={pendingRecovery.shardCount}
-        acked={recoveryAcked}
-        onAckChange={setRecoveryAcked}
+        fingerprint={pendingRecovery.fingerprint}
+        positions={pendingRecovery.positions}
+        onBack={discardRecovery}
         onContinue={confirmRecoveryReveal}
       />
     );

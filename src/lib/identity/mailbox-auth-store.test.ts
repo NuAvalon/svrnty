@@ -174,31 +174,43 @@ test('S6 only phrase recovery can rederive a root, never the unlock healer or a 
 
 test('S8a the genesis code derives BEFORE the master secret is zeroed, as an unconditional top-level statement, and writes nothing onto the identity (no new wrapper field)', () => {
   const src = browserIdentity();
-  const code = noComments(src); // a comment that mentions masterSecret.fill(0) must not count
+  const code = noComments(methodBody(src, 'commitIdentity'));
   const mintAt = code.indexOf('await mintMailboxAuth(masterSecret');
-  const fillAt = code.indexOf('masterSecret.fill(0);');
-  assert.ok(mintAt >= 0, 'genesis mints the mailbox root');
-  assert.ok(fillAt >= 0, 'genesis zeroes the master secret');
-  assert.ok(mintAt < fillAt, 'ORDER INVARIANT: derive BEFORE masterSecret.fill(0)');
-  assert.equal((code.match(/masterSecret\.fill\(0\)/g) ?? []).length, 1, 'exactly one zeroing of the master secret in the genesis code');
-  assert.match(code, /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/, 'the zeroing is unconditional: it is the whole body of a finally, not inside an if, a catch or a callback of the mint result');
+  const deviceAt = code.indexOf('await initDeviceMailboxAtGenesis(fingerprint, masterSecret)');
+  const wipeAt = code.indexOf('wipe(pending);');
+  assert.ok(mintAt >= 0 && mintAt < deviceAt && deviceAt < wipeAt, 'both mailboxes derive before wipe');
+  assert.match(code, /await storePQKeys\(fingerprint, pq\);\s*await mintMailboxAuth\(masterSecret,[^;]+;\s*identity\.device_mailbox = await initDeviceMailboxAtGenesis/);
+  assert.doesNotMatch(code, /masterSecret\.fill\(/);
+  assert.equal(code.match(/wipe\(pending\)/g)?.length, 1);
+  assert.match(code, /\} finally \{\s*wipe\(pending\);\s*\}/);
+  assert.match(noComments(fnBody(src, 'function wipe(')), /\{\s*pending\.masterSecret\.fill\(0\);\s*pending\.keyBytes\.fill\(0\);/);
   assert.match(code, /mintMailboxAuth\(masterSecret,\s*\(rec\) => storeMailboxAuthRoot\(fingerprint, rec\)\)/, 'the persist step is the create-if-absent store function');
   assert.doesNotMatch(src, /identity\.\w+\s*=\s*await mintMailboxAuth/, 'the "no mailbox root" state is the loader\'s typed result, never a field on the identity wrapper (it is exported and feeds the card)');
 });
 
-test('S13 genesis zeroes the master secret in a FINALLY, in BOTH genesis functions: every other use of it sits inside the try that finally closes, so a throw from a derive or a store cannot skip the fill', () => {
-  const targets: Array<{ file: string; needles: string[] }> = [
-    { file: 'src/lib/identity/browser-identity.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await mintMailboxAuth(masterSecret', 'await storeVault(', 'await initDeviceMailboxAtGenesis('] },
-    { file: 'src/lib/identity/core.ts', needles: ['deriveNextAuthorityCommitment(masterSecret', 'await this.storeVault('] },
-  ];
-  for (const { file, needles } of targets) {
-    const code = noComments(methodBody(read(file), 'generateIdentity'));
+test('S13 preparation wipes on failure, commit and core wipe in finally around all secret uses', () => {
+  const commit = noComments(methodBody(browserIdentity(), 'commitIdentity'));
+  const protectedCommit = /pending\.state = 'committing';\s*try \{([\s\S]+)\} finally \{\s*wipe\(pending\);\s*\}\s*\}$/.exec(commit);
+  assert.ok(protectedCommit);
+  const writes = protectedCommit[1];
+  assert.doesNotMatch(commit.slice(0, protectedCommit.index), /masterSecret|keyBytes/);
+  assert.doesNotMatch(writes, /\}\s*(?:catch|finally)\b/);
+  for (const use of ['await mintMailboxAuth(masterSecret', 'await initDeviceMailboxAtGenesis(', 'await storeVault(']) {
+    assert.ok(writes.includes(use), use);
+  }
+  assert.match(writes, /return await \(locks \? locks\.request\('svrnty:signup', persist\) : persist\(\)\);\s*$/);
+
+  for (const file of ['src/lib/identity/browser-identity.ts', 'src/lib/identity/core.ts']) {
+    const preparing = file.endsWith('browser-identity.ts');
+    const code = noComments(methodBody(read(file), preparing ? 'prepareIdentity' : 'generateIdentity'));
     const open = /const masterSecret = generateMasterSecret\(\);\s*try \{/.exec(code);
     assert.ok(open, `${file}: the try opens IMMEDIATELY after the statement that creates the master secret (no statement, and so no throw, between them)`);
     const tryAt = open.index + open[0].length;
-    const fin = /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/.exec(code);
-    assert.ok(fin, `${file}: a finally whose whole body is the zeroing`);
-    assert.ok(fin.index > tryAt, `${file}: the finally closes the try that was opened above`);
+    const fin = preparing
+      ? /\} catch \(error\) \{\s*masterSecret\.fill\(0\);\s*throw error;\s*\}/.exec(code)
+      : /\} finally \{\s*masterSecret\.fill\(0\);\s*\}/.exec(code);
+    assert.ok(fin, 'unconditional wipe on failed preparation or core exit');
+    assert.ok(fin.index > tryAt, `${file}: the cleanup closes the try that was opened above`);
     const body = code.slice(tryAt, fin.index);
     assert.doesNotMatch(body, /\bcatch\s*\{|\bfinally\b/, `${file}: no catch (it could swallow a failure), no inner finally`);
     assert.ok(body.includes('await seedGenesis(masterSecret)'));
@@ -206,11 +218,17 @@ test('S13 genesis zeroes the master secret in a FINALLY, in BOTH genesis functio
     assert.match(body, /await createKeyVault\(\s*keyBundle, threshold, totalShares, fingerprint, masterSecret, \{ createShards: false \}/);
     assert.doesNotMatch(body, /storeShards\(/);
     assert.equal(body.match(/\breturn\b/g)?.length, 1);
-    assert.match(body, /return \{ identity, fingerprint, seedPhrase, shards, vault \};\s*$/);
+    assert.doesNotMatch(body, /masterSecret\.fill\(|wipe\(/);
+    if (preparing) {
+      assert.match(body, /return \{[^;]*vault, masterSecret, state: 'pending'/);
+      assert.doesNotMatch(body, /mintMailboxAuth|initDeviceMailboxAtGenesis|storeVault/);
+    } else assert.match(body, /return \{ identity, fingerprint, seedPhrase, shards, vault \};\s*$/);
     const uses = [...code.matchAll(/\bmasterSecret\b/g)].map((m) => m.index as number);
     const outside = uses.filter((i) => !(i > tryAt && i < fin.index + fin[0].length) && i > open.index + open[0].length);
-    assert.deepEqual(outside, [], `${file}: no use of the master secret AFTER the finally`);
+    assert.deepEqual(outside, [], `${file}: no use of the master secret AFTER cleanup`);
     assert.equal(uses.filter((i) => i < tryAt).length, 1, `${file}: before the try the master secret only appears in the generation statement`);
+    const needles = ['deriveNextAuthorityCommitment(masterSecret'];
+    if (!preparing) needles.push('await this.storeVault(');
     for (const needle of needles) {
       assert.ok(body.indexOf(needle) >= 0, `${file}: ${needle} sits inside the protected window`);
     }

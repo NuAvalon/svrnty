@@ -8,7 +8,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { errorTag } from '@/lib/contacts/contact-io-errors';
 import { DB_UPGRADE_BLOCKED_MESSAGE, DbUpgradeBlocked } from '@/lib/db-upgrade-blocked';
-import { FRONTEND_FAILURE_MESSAGES, frontendFailureMessage } from './soverentity-frontend-copy';
+import { FRONTEND_FAILURE_MESSAGES, frontendFailureMessage, commitFailureMessage, SIGNUP_CHANGED } from './soverentity-frontend-copy';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const code = (rel: string): string => readFileSync(join(HERE, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
@@ -90,4 +90,66 @@ test('SF6 pin: the create-specific sentence is exported from the one copy module
   const m = code('soverentity-frontend-copy.ts');
   assert.match(m, /site === 'createIdentity' && isKeyEpochUnreadable\(err\)/, 'only the create site, only the typed refusal');
   assert.ok(!(Object.values(FRONTEND_FAILURE_MESSAGES) as string[]).includes(CREATE_UNUSABLE_LINE), 'it is not one of the two site sentences');
+});
+
+test('confirm words: UI distinguishes a sign-up in another tab', () => {
+  assert.match(code('SoverentityFrontend.tsx'), /setError\(err instanceof ActiveIdentityChanged \? SIGNUP_CHANGED :/);
+  assert.match(SIGNUP_CHANGED, /another identity was created in another tab/i);
+});
+
+test('confirm words: T4a the sign-up screen installs the page watcher and returns its cleanup', () => {
+  assert.match(code('SoverentityFrontend.tsx'), /useEffect\(\(\) => watchRecoveryPage\(window, discardRecovery\), \[discardRecovery\]\)/);
+});
+
+test('confirm words: T4b late preparation is discarded before showing the words', () => {
+  assert.match(code('SoverentityFrontend.tsx'), /await bi\.prepareIdentity\(formData\);\s*if \(signup\.current !== attempt\) return bi\.discardIdentity\(pending\);\s*attempt\.pending = pending;\s*setPendingRecovery\(pending\)/);
+});
+
+test('confirm words: T4c confirmation passes only typed inputs through to commit', () => {
+  const reveal = code('recovery/SoulSeedReveal.tsx');
+  const form = reveal.slice(reveal.indexOf('<form'), reveal.indexOf('</form>'));
+  assert.match(form, /word: inputs\[i\]\.value/);
+  assert.match(form, /await onContinue\(typed\)/);
+  assert.doesNotMatch(form, /seedPhrase/);
+  const sf = code('SoverentityFrontend.tsx');
+  const confirm = sf.slice(sf.indexOf('const confirmRecoveryReveal'), sf.indexOf('const handleFileSelect'));
+  assert.match(confirm, /commitIdentity\(pendingRecovery, typed, unlockPassphrase\)/);
+  assert.doesNotMatch(confirm, /seedPhrase/);
+  assert.match(confirm, /if \(err instanceof WordMismatch\) return wordMismatchMessage\(pendingRecovery\.positions\)/);
+  assert.match(sf, /onContinue=\{confirmRecoveryReveal\}/);
+});
+
+test('confirm words: clear both passphrase fields on Back, leaving, failed commit and success', () => {
+  const sf = code('SoverentityFrontend.tsx');
+  const clear = /setUnlockPassphrase\(''\);\s*setUnlockConfirm\(''\);/;
+  const discard = sf.slice(sf.indexOf('const discardRecovery'), sf.indexOf('useEffect(() => watchRecoveryPage'));
+  assert.match(discard.slice(0, discard.indexOf('return')), clear);
+  assert.match(sf, /onBack=\{discardRecovery\}/);
+  assert.match(sf, /discardRecovery\(\); setGateMode\('choose'\)/);
+  assert.match(sf, /discardRecovery\(\);\s*setError\(err instanceof ActiveIdentityChanged/);
+  assert.match(sf.slice(sf.indexOf('const confirmRecoveryReveal'), sf.indexOf('setIdentity(result.identity)')), clear);
+});
+
+test('confirm words: commit copy is exact for each state and logs only the error tag', t => {
+  const log = t.mock.method(console, 'error', () => {});
+  const err = new TypeError(HOSTILE);
+  assert.equal(commitFailureMessage(err, 'no'), "Creating your identity didn't finish, so the words you wrote down don't open anything. Reload the page to start again. You'll get new words.");
+  assert.equal(commitFailureMessage(err, 'maybe'), "Creating your identity didn't finish, but it may have been saved. Keep the words you wrote down. Reload the page before you try again.");
+  assert.equal(commitFailureMessage(err, 'open'), "Your identity was saved. Keep the words you wrote down. Reload the page to open it.");
+  for (const call of log.mock.calls) assert.deepEqual(call.arguments, ['createIdentity failed:', 'TypeError']);
+  assert.equal(log.mock.callCount(), 3);
+  assert.match(code('SoverentityFrontend.tsx'), /commitFailureMessage\(err, pendingRecovery\.saved\)/);
+});
+
+test('confirm words: no copy advises discarding words', () => {
+  assert.doesNotMatch(code('soverentity-frontend-copy.ts'), /throw[^.?!]*away/i);
+});
+
+test('confirm words: blocked database and unreadable key epoch keep their own sentences', t => {
+  const log = t.mock.method(console, 'error', () => {});
+  for (const saved of ['no', 'maybe', 'open'] as const) {
+    assert.equal(commitFailureMessage(new DbUpgradeBlocked(), saved), DB_UPGRADE_BLOCKED_MESSAGE);
+    assert.equal(commitFailureMessage(typedRefusal(), saved), CREATE_UNUSABLE_LINE);
+  }
+  assert.equal(log.mock.callCount(), 0);
 });

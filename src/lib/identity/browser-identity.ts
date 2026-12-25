@@ -2,6 +2,7 @@
 // Browser-compatible identity manager — uses IndexedDB via client-store
 // Drop-in replacement for SoverentityIdentity (core.ts) without fs/homedir
 
+import { equalBytes } from '@noble/curves/utils.js';
 import { seedGenesis } from './seed-genesis';
 import { deriveNextAuthorityCommitment } from './fingerprint';
 import {
@@ -39,7 +40,7 @@ import {
   writeVisibilityDefaultIfAbsent,
   type SovereignBackup,
 } from './client-store';
-// piece-2: run-once-at-mint hook registry. generateIdentity fires registered genesis hooks (e.g. the
+// piece-2: run-once-at-mint hook registry. commitIdentity fires registered genesis hooks (e.g. the
 // spine's empty-suppression-record init) synchronously in the mint flow — see identity-genesis-hooks.ts.
 import { runGenesisHooks } from './identity-genesis-hooks';
 import { mintMailboxAuth } from './mailbox-auth-mint';
@@ -102,28 +103,85 @@ interface ExportData {
   passphrase?: string;
 }
 
-export class BrowserIdentity {
-  /**
-   * Generate a new sovereign identity.
-   * If unlockPassphrase is provided, private keys are encrypted at rest in IndexedDB.
-   * Without it, an unlocked session is required.
-   */
-  async generateIdentity({ name, email }: UserID, options?: {
-    shamirThreshold?: number;
-    shamirShares?: number;
-    unlockPassphrase?: string;
-  }): Promise<{
-    identity: IdentityData;
-    fingerprint: string;
-    seedPhrase: string;
-    shards: Shard[];
-    vault: KeyVault;
-  }> {
-    // Initialize session encryption if passphrase provided
-    if (options?.unlockPassphrase) {
-      await initSessionKey(options.unlockPassphrase);
-    }
+export const CONFIRM_WORD_COUNT = 3;
+export type TypedWord = { index: number; word: string };
+export class WordMismatch extends Error {}
+export class ActiveIdentityChanged extends Error {}
 
+export function wordMismatchMessage(positions: readonly number[]) {
+  const numbers = new Intl.ListFormat('en-GB').format(positions.map(i => String(i + 1)));
+  return `That doesn't match. Enter words ${numbers} again.`;
+}
+
+type GenesisOptions = { shamirThreshold?: number; shamirShares?: number };
+type GenesisKeys = Pick<Awaited<ReturnType<typeof seedGenesis>>, 'privateKey' | 'passphrase' | 'pq'>;
+
+function confirmationPositions(length: number): readonly number[] {
+  if (length < CONFIRM_WORD_COUNT) throw new Error('Insufficient recovery words.');
+  const pool = Array.from({ length }, (_, i) => i);
+  const indices = [];
+  while (indices.length < CONFIRM_WORD_COUNT) {
+    const [draw] = crypto.getRandomValues(new Uint32Array(1));
+    if (draw >= 2 ** 32 - (2 ** 32 % pool.length)) continue;
+    indices.push(pool.splice(draw % pool.length, 1)[0]);
+  }
+  return Object.freeze(indices.sort((a, b) => a - b));
+}
+
+export interface PendingIdentity {
+  readonly activeAtStart: string | null;
+  saved: 'no' | 'maybe' | 'open';
+  readonly fingerprint: string;
+  readonly identity: IdentityData;
+  readonly positions: readonly number[];
+  readonly masterSecret: Uint8Array;
+  readonly keyBytes: Uint8Array;
+  readonly shards: Shard[];
+  readonly vault: KeyVault;
+  seedPhrase: string;
+  state: 'pending' | 'committing' | 'closed';
+}
+
+function wipe(pending: PendingIdentity) {
+  pending.masterSecret.fill(0);
+  pending.keyBytes.fill(0);
+  pending.seedPhrase = '';
+  pending.state = 'closed';
+}
+
+// English BIP39 words fit in eight bytes. Compare every slot at fixed width,
+// including the length so trailing NULs and overlong input cannot match.
+function wordBytes(word: string) {
+  const bytes = new Uint8Array(9);
+  const normalized = word.normalize('NFKD').trim().toLowerCase();
+  bytes[0] = Math.min(normalized.length, bytes.length);
+  new TextEncoder().encodeInto(normalized, bytes.subarray(1));
+  return bytes;
+}
+
+function checkWords(pending: PendingIdentity, typed: readonly TypedWord[]) {
+  const words = pending.seedPhrase.split(' ');
+  let mismatch = Number(typed.length !== CONFIRM_WORD_COUNT);
+  for (const index of pending.positions) {
+    const actual = wordBytes(typed.find(t => t.index === index)?.word ?? '');
+    const expected = wordBytes(words[index]);
+    mismatch |= Number(!equalBytes(actual, expected));
+    actual.fill(0);
+    expected.fill(0);
+  }
+  if (mismatch) throw new WordMismatch(wordMismatchMessage(pending.positions));
+}
+
+export class BrowserIdentity {
+  // Compatibility for non-interactive callers. Browser sign-up uses the two steps directly.
+  async generateIdentity(user: UserID, options?: GenesisOptions & { unlockPassphrase?: string }) {
+    const pending = await this.prepareIdentity(user, options);
+    const words = pending.seedPhrase.split(' ');
+    return this.commitIdentity(pending, pending.positions.map(index => ({ index, word: words[index] })), options?.unlockPassphrase);
+  }
+
+  async prepareIdentity({ name, email }: UserID, options?: GenesisOptions): Promise<PendingIdentity> {
+    const activeAtStart = await getActiveFingerprint();
     const masterSecret = generateMasterSecret();
     try {
       const { publicKey, privateKey, passphrase, fingerprint, pq, keyBundle } = await seedGenesis(masterSecret);
@@ -165,19 +223,54 @@ export class BrowserIdentity {
       const next_authority_commitment = deriveNextAuthorityCommitment(masterSecret, 1);
       identity.next_authority_commitment = next_authority_commitment;
       identity.durable = { fingerprint, epoch: 0, next_authority_commitment };
-      await storeKey(fingerprint, privateKey, passphrase);
-      await storePQKeys(fingerprint, pq);
-      await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
-      identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret);
-      await storeVault(fingerprint, vault);
-      await renewInstall(fingerprint);
-      await storeIdentity(fingerprint, identity);
-      await setActiveFingerprint(fingerprint);
-      await runGenesisHooks(fingerprint);
-      await writeVisibilityDefaultIfAbsent(fingerprint, { v: 1, value: 'on' }).catch(() => false);
-      return { identity, fingerprint, seedPhrase, shards, vault };
-    } finally {
+      return {
+        activeAtStart, saved: 'no',
+        identity, fingerprint, seedPhrase, shards, vault, masterSecret, state: 'pending',
+        positions: confirmationPositions(seedPhrase.split(' ').length),
+        keyBytes: new TextEncoder().encode(JSON.stringify({ privateKey, passphrase, pq })),
+      };
+    } catch (error) {
       masterSecret.fill(0);
+      throw error;
+    }
+  }
+
+  discardIdentity(pending: PendingIdentity) {
+    // Once claimed, commit owns the buffers through the last mailbox derivation.
+    if (pending.state === 'pending') wipe(pending);
+  }
+
+  async commitIdentity(pending: PendingIdentity, typed: readonly TypedWord[], unlockPassphrase?: string) {
+    if (pending.state !== 'pending') throw new Error('Sign-up is no longer pending.');
+    checkWords(pending, typed);
+    pending.state = 'committing';
+    try {
+      const { identity, fingerprint, seedPhrase, shards, vault, masterSecret } = pending;
+      const { privateKey, passphrase, pq }: GenesisKeys = JSON.parse(new TextDecoder().decode(pending.keyBytes));
+      // Serialize concurrent sign-ups across tabs where Web Locks are available.
+      // Read inside the lock so a waiting tab sees the previous commit.
+      const persist = async () => {
+        if (await getActiveFingerprint() !== pending.activeAtStart) throw new ActiveIdentityChanged();
+        if (unlockPassphrase) await initSessionKey(unlockPassphrase);
+        await storeKey(fingerprint, privateKey, passphrase);
+        await storePQKeys(fingerprint, pq);
+        await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
+        identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret);
+        await storeVault(fingerprint, vault);
+        await renewInstall(fingerprint);
+        // A failed write may still have landed. Only activation confirms a reload can open it.
+        pending.saved = 'maybe';
+        await storeIdentity(fingerprint, identity);
+        await setActiveFingerprint(fingerprint);
+        pending.saved = 'open';
+        await runGenesisHooks(fingerprint);
+        await writeVisibilityDefaultIfAbsent(fingerprint, { v: 1, value: 'on' }).catch(() => false);
+        return { identity, fingerprint, seedPhrase, shards, vault };
+      };
+      const locks = globalThis.navigator?.locks;
+      return await (locks ? locks.request('svrnty:signup', persist) : persist());
+    } finally {
+      wipe(pending);
     }
   }
 

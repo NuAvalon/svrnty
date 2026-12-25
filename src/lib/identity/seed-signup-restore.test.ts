@@ -1,4 +1,7 @@
 import 'fake-indexeddb/auto';
+import { commitFailureMessage } from '../../components/soverentity-frontend-copy';
+import { watchRecoveryPage } from '../../components/recovery/SoulSeedReveal';
+import { registerGenesisHook, __clearGenesisHooksForTest } from './identity-genesis-hooks';
 import { RestoreDomainRefused, restoreDomainRefusalMessage } from './restore-domain';
 import test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
@@ -11,7 +14,7 @@ import { hkdfSync } from 'node:crypto';
 import { readKey } from 'openpgp';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { seedGenesis } from './seed-genesis';
-import { BrowserIdentity } from './browser-identity';
+import { ActiveIdentityChanged, BrowserIdentity, CONFIRM_WORD_COUNT, WordMismatch, wordMismatchMessage, type PendingIdentity } from './browser-identity';
 import * as store from './client-store';
 import { deriveDeviceMailboxKeypair, mailboxFpOf } from '../crypto/mailbox-keys';
 import { sealToMailbox, openMailboxEnvelope } from '../crypto/mailbox-envelope';
@@ -517,4 +520,290 @@ test('T12 a restore from the words and the file gives back the name and email ty
   const wordsOnly = await store.loadIdentity(fingerprint);
   assert.notEqual(wordsOnly.identity.name, 'svrnty');
   assert.equal(wordsOnly.identity.name, 'Recovered identity');
+});
+
+const browser = new BrowserIdentity();
+const prepare = () => browser.prepareIdentity({ name: 'Local Ada', email: '' });
+function answers(p: PendingIdentity) {
+  return p.positions.map(index => ({ index, word: p.seedPhrase.split(' ')[index] }));
+}
+function assertWiped(p: PendingIdentity) {
+  assert.ok(p.masterSecret.every(byte => byte === 0), 'master secret survived');
+  assert.ok(p.keyBytes.every(byte => byte === 0), 'key bytes survived');
+  assert.ok(!p.seedPhrase);
+}
+
+test('confirm words: discard leaves every store empty on reopen', async () => {
+  await fresh();
+  const before = await persisted();
+  const p = await prepare();
+  assert.ok(!store.isSessionUnlocked());
+  browser.discardIdentity(p);
+  store.lockSession();
+  assert.ok(isDeepStrictEqual(await persisted(), before), 'prepare or discard wrote storage');
+  const reopened = new BrowserIdentity();
+  assert.equal(await reopened.hasIdentity(), false);
+  assert.equal(await reopened.getActiveIdentity(), null);
+});
+
+test('confirm words: check before session, then exactly one ordered commit', async t => {
+  await fresh();
+  const writes: string[] = [];
+  for (const op of ['put', 'add'] as const) {
+    const original = IDBObjectStore.prototype[op];
+    t.mock.method(IDBObjectStore.prototype, op, function (this: IDBObjectStore, row: { key: string }, key?: IDBValidKey) {
+      writes.push(this.name === 'settings' ? row.key.split(':')[0] : this.name);
+      return original.call(this, row, key);
+    });
+  }
+  registerGenesisHook(() => { writes.push('hook'); });
+  t.after(__clearGenesisHooksForTest);
+  const p = await prepare();
+  const right = answers(p);
+  const wrong = right.slice();
+  wrong[0] = { ...wrong[0], word: 'invalid-input' };
+  await assert.rejects(browser.commitIdentity(p, wrong, password), WordMismatch);
+  assert.deepEqual(writes, []);
+  assert.ok(!store.isSessionUnlocked());
+  await assert.rejects(browser.commitIdentity(p, right.slice(1), password), WordMismatch);
+  await assert.rejects(browser.commitIdentity(p, right.map(() => right[0]), password), WordMismatch);
+  const committing = browser.commitIdentity(p, right.map(({ index, word }) => ({ index, word: ' ' + word.toUpperCase() + ' ' })), password);
+  await assert.rejects(browser.commitIdentity(p, right, password), /no longer pending/);
+  await committing;
+  assertWiped(p);
+  const order = ['key_encryption_salt', 'keys', 'pq_keys', 'mailbox_auth', 'device_mailbox', 'vaults',
+    'install', 'identities', 'active_fingerprint', 'hook', 'visibility_default'];
+  assert.deepEqual(writes.filter(w => order.includes(w)), order);
+  assert.equal(await browser.getActiveFingerprint(), p.fingerprint);
+  assert.ok(await browser.hasIdentity());
+});
+
+test('confirm words: scan after discard and commit for phrase, master and private keys', async () => {
+  for (const commit of [false, true]) {
+    await fresh();
+    const p = await prepare();
+    const { privateKey, passphrase, pq } = JSON.parse(new TextDecoder().decode(p.keyBytes));
+    const forbidden = [p.masterSecret, p.keyBytes, Buffer.from(p.seedPhrase), Buffer.from(privateKey),
+      Buffer.from(passphrase), Buffer.from(pq.signing.secretKey), Buffer.from(pq.kem.secretKey)].flatMap(bytes => [
+      Buffer.from(bytes), Buffer.from(hex(bytes)), Buffer.from(Buffer.from(bytes).toString('base64')),
+      Buffer.from(String(new Uint8Array(bytes))), Buffer.from(JSON.stringify(new Uint8Array(bytes))),
+    ]);
+    // A serialized armored private key may have escaped line breaks.
+    forbidden.push(Buffer.from(privateKey.split('\n').find((line: string) => line.length >= 60)));
+    if (commit) await browser.commitIdentity(p, answers(p), password);
+    else browser.discardIdentity(p);
+    await scan(await persisted(), forbidden);
+  }
+});
+
+test('confirm words: no network through prepare and commit', async t => {
+  await fresh();
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async () => { calls.push('fetch'); return new Response(); });
+  function stub(target: object, key: string, value: unknown) {
+    const old = Object.getOwnPropertyDescriptor(target, key);
+    Object.defineProperty(target, key, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(target, key, old);
+      else Reflect.deleteProperty(target, key);
+    });
+  }
+  stub(globalThis, 'XMLHttpRequest', class {
+    open() {}
+    send() { calls.push('XMLHttpRequest'); }
+  });
+  stub(globalThis, 'WebSocket', class { constructor() { calls.push('WebSocket'); } });
+  stub(navigator, 'sendBeacon', () => { calls.push('sendBeacon'); return true; });
+  const p = await prepare();
+  assert.deepEqual(calls, []);
+  await browser.commitIdentity(p, answers(p), password);
+  assert.deepEqual(calls, []);
+});
+
+test('confirm words: distinct random positions vary across challenges', async () => {
+  const draws = new Set<string>();
+  for (let i = 0; i < 5; i++) {
+    const pending = await prepare();
+    const { positions } = pending;
+    browser.discardIdentity(pending);
+    assert.equal(positions.length, CONFIRM_WORD_COUNT);
+    assert.equal(new Set(positions).size, CONFIRM_WORD_COUNT);
+    assert.ok(positions.every(index => Number.isInteger(index) && index >= 0 && index < 24));
+    draws.add(positions.join(','));
+  }
+  assert.ok(draws.size > 1, 'fixed challenge');
+});
+
+test('confirm words: discard zeros live buffers', async () => {
+  const p = await prepare();
+  assert.ok(p.masterSecret.some(Boolean) && p.keyBytes.some(Boolean));
+  browser.discardIdentity(p);
+  assertWiped(p);
+  await assert.rejects(browser.commitIdentity(p, [], password), /no longer pending/);
+});
+
+test('confirm words: app switch keeps the same words until pagehide or unmount', async () => {
+  for (const hide of [true, false]) {
+    const target = new EventTarget();
+    const p = await prepare();
+    const phrase = p.seedPhrase;
+    const unmount = watchRecoveryPage(target, () => browser.discardIdentity(p));
+    target.dispatchEvent(new Event('visibilitychange'));
+    target.dispatchEvent(new Event('visibilitychange'));
+    assert.ok(p.state === 'pending' && p.seedPhrase === phrase, 'app switch lost pending words');
+    if (hide) target.dispatchEvent(new Event('pagehide'));
+    else unmount();
+    assertWiped(p);
+    if (hide) unmount();
+  }
+});
+
+test('confirm words: mismatch gives only the requested positions', async () => {
+  const p = await prepare();
+  assert.equal(wordMismatchMessage([2, 8, 13]), "That doesn't match. Enter words 3, 9 and 14 again.");
+  const typed = answers(p);
+  typed[0].word = 'invalid-input';
+  await assert.rejects(browser.commitIdentity(p, typed, password), (err: unknown) => {
+    const numbers = p.positions.map(i => i + 1).join(', ').replace(/, (\d+)$/, ' and $1');
+    assert.ok(err instanceof WordMismatch && err.message === `That doesn't match. Enter words ${numbers} again.`, 'unsafe mismatch message');
+    return true;
+  });
+  browser.discardIdentity(p);
+});
+
+test('confirm words: failure before identity storage leaves no active identity and wipes both buffers', async t => {
+  await fresh();
+  const p = await prepare();
+  let reachedVault = false;
+  const original = IDBObjectStore.prototype.put;
+  t.mock.method(IDBObjectStore.prototype, 'put', function (this: IDBObjectStore, row: unknown, key?: IDBValidKey) {
+    if (this.name === 'vaults') {
+      reachedVault = true;
+      throw new Error('interrupted');
+    }
+    return original.call(this, row, key);
+  });
+  await assert.rejects(browser.commitIdentity(p, answers(p), password));
+  assert.ok(reachedVault);
+  assert.equal(p.saved, 'no');
+  assert.equal(await browser.hasIdentity(), false);
+  assertWiped(p);
+});
+
+test('confirm words: discard during commit preserves both mailbox derivations', async () => {
+  await fresh();
+  const p = await prepare();
+  const master = p.masterSecret.slice();
+  const committing = browser.commitIdentity(p, answers(p), password);
+  browser.discardIdentity(p);
+  await committing;
+  assertWiped(p);
+  const root = (await store.loadMailboxAuthRoot(p.fingerprint))?.root;
+  const device = await store.loadDeviceMailbox(p.fingerprint);
+  const zero = new Uint8Array(master.length);
+  assert.ok(!isDeepStrictEqual(root, mailboxRootFromMasterSecret(zero, 0)), 'zero-derived auth root');
+  assert.ok(!isDeepStrictEqual(device, deriveDeviceMailboxKeypair(zero, 0)), 'zero-derived device keys');
+  assert.ok(isDeepStrictEqual(root, mailboxRootFromMasterSecret(master, 0)), 'wrong auth root');
+  assert.ok(isDeepStrictEqual(device, deriveDeviceMailboxKeypair(master, 0)), 'wrong device keys');
+  master.fill(0);
+});
+
+test('confirm words: a changed active fingerprint refuses before session setup or writes', async () => {
+  await fresh();
+  const stale = await prepare();
+  const other = new BrowserIdentity();
+  const winner = await other.prepareIdentity({ name: 'Other tab', email: '' });
+  await other.commitIdentity(winner, answers(winner), password);
+  store.lockSession();
+  assert.equal(stale.activeAtStart, null);
+  const later = await prepare();
+  assert.equal(later.activeAtStart, winner.fingerprint);
+  browser.discardIdentity(later);
+  const before = await persisted();
+  await assert.rejects(browser.commitIdentity(stale, answers(stale), password), ActiveIdentityChanged);
+  assert.ok(!store.isSessionUnlocked());
+  assert.ok(isDeepStrictEqual(await persisted(), before), 'a stale commit wrote storage');
+  assert.equal(await other.getActiveFingerprint(), winner.fingerprint);
+  assertWiped(stale);
+});
+
+test('confirm words: identity write lands but reports failure and the words must be kept', async t => {
+  await fresh();
+  const p = await prepare();
+  const original = IDBObjectStore.prototype.put;
+  t.mock.method(IDBObjectStore.prototype, 'put', function (this: IDBObjectStore, row: unknown, key?: IDBValidKey) {
+    const request = original.call(this, row, key);
+    // Let IndexedDB commit the row, then deliver the failure callback instead of acknowledging it.
+    if (this.name === 'identities') this.transaction.oncomplete = this.transaction.onabort;
+    return request;
+  });
+  await assert.rejects(browser.commitIdentity(p, answers(p), password), /transaction aborted/);
+  assert.ok(await store.loadIdentity(p.fingerprint));
+  assert.equal(await browser.hasIdentity(), false);
+  assert.equal(p.saved, 'maybe');
+  t.mock.method(console, 'error', () => {});
+  assert.match(commitFailureMessage(new Error(), p.saved), /Keep the words you wrote down/);
+  assertWiped(p);
+});
+
+test('confirm words: activation failure cannot promise that reload will open the identity', async t => {
+  await fresh();
+  const p = await prepare();
+  const original = IDBObjectStore.prototype.put;
+  t.mock.method(IDBObjectStore.prototype, 'put', function (this: IDBObjectStore, row: { key?: string }, key?: IDBValidKey) {
+    if (this.name === 'settings' && row.key === 'active_fingerprint') throw new Error('activation interrupted');
+    return original.call(this, row, key);
+  });
+  await assert.rejects(browser.commitIdentity(p, answers(p), password));
+  assert.ok(await store.loadIdentity(p.fingerprint));
+  assert.equal(await browser.hasIdentity(), false);
+  assert.equal(p.saved, 'maybe');
+  t.mock.method(console, 'error', () => {});
+  assert.doesNotMatch(commitFailureMessage(new Error(), p.saved), /Reload the page to open it/);
+  assertWiped(p);
+});
+
+test('confirm words: lock wait rechecks the fingerprint after a competing tab finishes', async t => {
+  await fresh();
+  const p = await prepare();
+  const old = Object.getOwnPropertyDescriptor(navigator, 'locks');
+  t.after(() => {
+    if (old) Object.defineProperty(navigator, 'locks', old);
+    else Reflect.deleteProperty(navigator, 'locks');
+  });
+  const other = 'b'.repeat(64);
+  Object.defineProperty(navigator, 'locks', { configurable: true, value: {
+    async request(name: string, enter: () => Promise<unknown>) {
+      assert.equal(name, 'svrnty:signup');
+      // The lock holder activates its identity just before handing over the lock.
+      await store.setActiveFingerprint(other);
+      return enter();
+    },
+  } });
+  await assert.rejects(browser.commitIdentity(p, answers(p), password), ActiveIdentityChanged);
+  assert.equal(await store.getActiveFingerprint(), other);
+  assert.ok(!store.isSessionUnlocked());
+  assertWiped(p);
+});
+
+test('confirm words: a throwing genesis hook sees an open identity after activation', async t => {
+  await fresh();
+  const p = await prepare();
+  const failure = new Error('hook interrupted');
+  let atHook: PendingIdentity['saved'] | undefined;
+  registerGenesisHook(() => {
+    atHook = p.saved;
+    throw failure;
+  });
+  t.after(__clearGenesisHooksForTest);
+  // Individual hook errors are caught by the best-effort registry.
+  const warn = t.mock.method(console, 'warn', () => {});
+  await browser.commitIdentity(p, answers(p), password);
+  assert.ok(warn.mock.callCount() > 0);
+  assert.equal(atHook, 'open');
+  assert.equal(p.saved, 'open');
+  assert.equal(await browser.hasIdentity(), true);
+  t.mock.method(console, 'error', () => {});
+  assert.match(commitFailureMessage(failure, p.saved), /Reload the page to open it/);
+  assertWiped(p);
 });

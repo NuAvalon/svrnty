@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 
 // "My QR" tab in the Share dialog, on the user path in a real browser (desktop and a 390 px phone):
@@ -13,8 +14,7 @@ async function genesis(page: Page, name: string) {
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
 }
 

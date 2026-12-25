@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 import { realCard, importCard } from './helpers/real-card';
 
@@ -16,7 +17,7 @@ const ASK =
 const GLOBAL_LINE = 'Lets people see that your device received their notes, and roughly when you were online.';
 const CONTACT_LINE = 'Lets this person see that your device received their note, and roughly when you were online.';
 
-async function genesis(page: Page, name: string, beforeEnter?: () => Promise<void>) {
+async function genesis(page: Page, name: string) {
   await page.goto('/');
   await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
   await page.getByPlaceholder('Your name').fill(name);
@@ -25,9 +26,7 @@ async function genesis(page: Page, name: string, beforeEnter?: () => Promise<voi
   await page.getByPlaceholder('Encrypts your keys at rest').fill('e2e-passphrase-1234');
   await page.getByPlaceholder('Confirm passphrase').fill('e2e-passphrase-1234');
   await page.getByRole('button', { name: /^start$/i }).click();
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check({ timeout: 30_000 });
-  if (beforeEnter) await beforeEnter(); // the identity is stored, the app (and the Delivery panel) is not mounted yet
-  await page.getByRole('button', { name: /i have it/i }).click();
+  await confirmRecovery(page);
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 20_000 });
 }
 
@@ -110,7 +109,8 @@ for (const [vpName, viewport] of VIEWPORTS) {
     });
 
     test('NEG: after a restore the owner is asked, nothing is chosen for them, and No is kept across a tab switch', async ({ page }) => {
-      await genesis(page, 'Delivery Restored', async () => plantRestoredMarker(page, await activeFingerprint(page)));
+      await genesis(page, 'Delivery Restored');
+      await plantRestoredMarker(page, await activeFingerprint(page));
       await openIdentity(page);
 
       await expect(panel(page)).toHaveAttribute('data-state', 'ask');
@@ -130,7 +130,8 @@ for (const [vpName, viewport] of VIEWPORTS) {
     });
 
     test('restore ask: Yes turns it on', async ({ page }) => {
-      await genesis(page, 'Delivery Yes', async () => plantRestoredMarker(page, await activeFingerprint(page)));
+      await genesis(page, 'Delivery Yes');
+      await plantRestoredMarker(page, await activeFingerprint(page));
       await openIdentity(page);
       await expect(panel(page)).toHaveAttribute('data-state', 'ask');
       await page.getByTestId('delivery-restore-yes').click();

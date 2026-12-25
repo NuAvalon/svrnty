@@ -1,3 +1,4 @@
+import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 
 // E2E persistence gate for the recovery-canonical launch-blocker (PR#110).
@@ -103,12 +104,8 @@ async function mint(page: Page): Promise<{ fp: string; recoveryCode: string; nac
 
   // One-time recovery reveal — real in-browser keygen runs first, so wait generously. Capture the
   // recovery code before acknowledging (it is shown once).
-  const seed = page.getByTestId('seed-phrase-display');
-  await expect(seed).toBeVisible({ timeout: 45_000 });
-  const recoveryCode = ((await seed.textContent()) ?? '').trim();
+  const recoveryCode = await confirmRecovery(page);
   expect(recoveryCode).toMatch(/^[a-z]+( [a-z]+){23}$/); // the 24 recovery words (BIP-39 English)
-  await page.getByRole('checkbox', { name: /written this down offline/i }).check();
-  await page.getByRole('button', { name: /i have it/i }).click();
 
   await expect(page.getByRole('tab', { name: 'Contacts', exact: true })).toBeVisible({ timeout: 15_000 });
   const minted = await readCanonical(page);
