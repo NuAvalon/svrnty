@@ -159,6 +159,11 @@ function wordBytes(word: string) {
   return bytes;
 }
 
+/** wordBytes compares eight bytes. A longer word would match another with the same start, so such a phrase is refused before it is shown. */
+export function assertWordsComparable(words: readonly string[]) {
+  if (words.some(w => new TextEncoder().encode(w).length > 8)) throw new Error('Recovery words are longer than the check can compare.');
+}
+
 function checkWords(pending: PendingIdentity, typed: readonly TypedWord[]) {
   const words = pending.seedPhrase.split(' ');
   let mismatch = Number(typed.length !== CONFIRM_WORD_COUNT);
@@ -193,6 +198,7 @@ export class BrowserIdentity {
       const { vault, shards, seedPhrase } = await createKeyVault(
         keyBundle, threshold, totalShares, fingerprint, masterSecret, { createShards: false },
       );
+      assertWordsComparable(seedPhrase.split(' '));
       const identity: IdentityData = {
         seed_derived: true,
         version: '0.2.0',
@@ -252,14 +258,15 @@ export class BrowserIdentity {
       const persist = async () => {
         if (await getActiveFingerprint() !== pending.activeAtStart) throw new ActiveIdentityChanged();
         if (unlockPassphrase) await initSessionKey(unlockPassphrase);
+        // From the first write of this identity on, something of it may be on the device, also when that write
+        // reports a failure. Only activation confirms a reload can open it.
+        pending.saved = 'maybe';
         await storeKey(fingerprint, privateKey, passphrase);
         await storePQKeys(fingerprint, pq);
         await mintMailboxAuth(masterSecret, (rec) => storeMailboxAuthRoot(fingerprint, rec));
         identity.device_mailbox = await initDeviceMailboxAtGenesis(fingerprint, masterSecret);
         await storeVault(fingerprint, vault);
         await renewInstall(fingerprint);
-        // A failed write may still have landed. Only activation confirms a reload can open it.
-        pending.saved = 'maybe';
         await storeIdentity(fingerprint, identity);
         await setActiveFingerprint(fingerprint);
         pending.saved = 'open';

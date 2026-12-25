@@ -14,7 +14,9 @@ import { hkdfSync } from 'node:crypto';
 import { readKey } from 'openpgp';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { seedGenesis } from './seed-genesis';
-import { ActiveIdentityChanged, BrowserIdentity, CONFIRM_WORD_COUNT, WordMismatch, wordMismatchMessage, type PendingIdentity } from './browser-identity';
+import { readFileSync } from 'node:fs';
+import { wordlist } from '@scure/bip39/wordlists/english.js';
+import { ActiveIdentityChanged, assertWordsComparable, BrowserIdentity, CONFIRM_WORD_COUNT, WordMismatch, wordMismatchMessage, type PendingIdentity } from './browser-identity';
 import * as store from './client-store';
 import { deriveDeviceMailboxKeypair, mailboxFpOf } from '../crypto/mailbox-keys';
 import { sealToMailbox, openMailboxEnvelope } from '../crypto/mailbox-envelope';
@@ -671,23 +673,39 @@ test('confirm words: mismatch gives only the requested positions', async () => {
   browser.discardIdentity(p);
 });
 
-test('confirm words: failure before identity storage leaves no active identity and wipes both buffers', async t => {
-  await fresh();
-  const p = await prepare();
-  let reachedVault = false;
-  const original = IDBObjectStore.prototype.put;
-  t.mock.method(IDBObjectStore.prototype, 'put', function (this: IDBObjectStore, row: unknown, key?: IDBValidKey) {
-    if (this.name === 'vaults') {
-      reachedVault = true;
-      throw new Error('interrupted');
+for (const [step, store, saved] of [['the device salt', 'settings', 'no'], ['the first key', 'keys', 'maybe'], ['the vault', 'vaults', 'maybe']] as const) {
+  test(`confirm words: a failure while writing ${step} leaves no active identity, says '${saved}' and wipes both buffers`, async t => {
+    await fresh();
+    const p = await prepare();
+    let reached = false;
+    for (const method of ['put', 'add'] as const) {
+      const original = IDBObjectStore.prototype[method];
+      t.mock.method(IDBObjectStore.prototype, method, function (this: IDBObjectStore, row: unknown, key?: IDBValidKey) {
+        if (this.name === store) {
+          reached = true;
+          throw new Error('interrupted');
+        }
+        return original.call(this, row, key);
+      });
     }
-    return original.call(this, row, key);
+    await assert.rejects(browser.commitIdentity(p, answers(p), password));
+    assert.ok(reached);
+    assert.equal(p.saved, saved);
+    assert.equal(await browser.hasIdentity(), false);
+    t.mock.method(console, 'error', () => {});
+    assert.match(commitFailureMessage(new Error(), p.saved), saved === 'no' ? /don't open anything/ : /Keep the words you wrote down/);
+    assertWiped(p);
   });
-  await assert.rejects(browser.commitIdentity(p, answers(p), password));
-  assert.ok(reachedVault);
-  assert.equal(p.saved, 'no');
-  assert.equal(await browser.hasIdentity(), false);
-  assertWiped(p);
+}
+
+test('confirm words: every English seed word fits the comparison, and a longer one is refused before it is shown', () => {
+  assert.equal(wordlist.length, 2048);
+  assert.doesNotThrow(() => assertWordsComparable(wordlist));
+  assert.throws(() => assertWordsComparable(['abandon', 'abcdefghi']), /longer than the check can compare/);
+  assert.throws(() => assertWordsComparable(['ééééé']), /longer than the check can compare/);
+  const source = readFileSync(new URL('./browser-identity.ts', import.meta.url), 'utf8');
+  const prepareSource = source.slice(source.indexOf('async prepareIdentity('), source.indexOf('discardIdentity(pending'));
+  assert.match(prepareSource, /assertWordsComparable\(seedPhrase\.split\(' '\)\)/);
 });
 
 test('confirm words: discard during commit preserves both mailbox derivations', async () => {
