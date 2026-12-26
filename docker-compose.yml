@@ -28,6 +28,12 @@ services:
         # Biometric device-unlock seam — default OFF (honest "coming soon"). Set true only in a
         # build verified per src/components/biometric/biometric-seam.ts. Unset → false.
         NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE: ${NEXT_PUBLIC_BIOMETRIC_SEAM_LIVE:-}
+        # Trust pilot opt-in — default OFF. Set to true only in the pilot site's own .env, beside its dev.* domain.
+        # Unset → off. A prod build stays off whatever this says (the gate needs a dev domain too).
+        NEXT_PUBLIC_TRUST_PILOT: ${NEXT_PUBLIC_TRUST_PILOT:-}
+        # Dev beacon wire and beta redeem gate — both default OFF; set only in a deployment's own .env.
+        NEXT_PUBLIC_BEACON_LIVE: ${NEXT_PUBLIC_BEACON_LIVE:-}
+        NEXT_PUBLIC_SVRNTY_BETA_GATE: ${NEXT_PUBLIC_SVRNTY_BETA_GATE:-}
     image: svrnty:selfhost
     environment:
       # "on" shows the "not live yet" notice on the home page. Read at runtime: restart to change it, no rebuild.

@@ -1,3 +1,9 @@
 node_modules
 .next
 .git
+# Env files never enter the build context. Next.js reads .env* while it builds and inlines every NEXT_PUBLIC_* value it finds
+# there, so a stray file could switch a build flag (the trust pilot opt-in) or leave a secret in a builder layer. Build flags
+# come in only as build arguments (Dockerfile ARG/ENV, docker-compose.yml build.args).
+.env
+.env.*
+!.env.example
