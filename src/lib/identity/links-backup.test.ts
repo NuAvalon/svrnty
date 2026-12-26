@@ -43,6 +43,8 @@ const mintPeople = async (): Promise<Contact[]> => {
 const contacts = (): Promise<Contact[]> => (people ??= mintPeople());
 
 /** An owner with a full link to Bea: a pass each way, K, and a second set still waiting. */
+/** An end date inside a set's life: a restore puts it back as it is. */
+const SOON = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
 async function linked() {
   const [bea, cal] = await contacts();
   await wipe();
@@ -53,7 +55,7 @@ async function linked() {
   const second = await store.issueGatePass(me, bea.fingerprint);
   await store.setPairKey(me, bea.fingerprint, K1);
   await store.setOutboundGatePass(me, outFor(bea.fingerprint), free);
-  await store._writeSecondSetsForTests(me, [{ peer: bea.fingerprint, passId: second.passId, key: K2, state: 'waiting' }]);
+  await store._writeSecondSetsForTests(me, [{ peer: bea.fingerprint, passId: second.passId, key: K2, state: 'waiting', until: SOON }]);
   return { me, bea: bea.fingerprint, cal: cal.fingerprint, seedPhrase };
 }
 /**
