@@ -46,9 +46,10 @@ import {
 import { verifyWithEnvelope, type EnvelopeSignature } from '../crypto/sign-envelope';
 import {
   authorityCommitmentFromReveal,
-  fingerprintMatchesKey,
+  derivedIdIfKeyMatches,
   verifyRotationAuthority,
 } from '../identity/fingerprint';
+import { canonicalAuthorityPin } from '../identity/authority-pin';
 
 /**
  * Fields an inbound contact.update is allowed to change — a strict allowlist (firewall). An update
@@ -213,6 +214,8 @@ export type ContactUpdateRejectReason =
   | 'rotation-commitment-mismatch' // revealed K_auth does not hash to the pre-committed pin
   | 'rotation-bad-authority-sig' // sig_by_authority does not verify under the revealed K_auth
   | 'rotation-epoch-not-next' // successor.epoch !== known.epoch + 1
+  | 'rotation-prior-epoch-mismatch' // the signed prior_epoch is not the epoch we hold
+  | 'rotation-bad-next-pin' // the pin for the epoch after this one is missing or not 64 lowercase hex
   | 'rotation-fingerprint-mismatch'; // new_fingerprint does not bind the new operational pubs
 
 /**
@@ -407,6 +410,7 @@ function isRotationAuth(auth: SuccessorAuth): auth is RotationSuccessorAuth {
  * new_fingerprint, and Invariant-1 binds that fingerprint to the carried pubs.
  */
 export interface RotationSuccessorInput {
+  /** The FIRST fingerprint, in every rotation: the second and later ones name it too, never the fingerprint of the keys before. */
   durable_id: string;
   prior_epoch: number;
   successor_epoch: number;
@@ -414,22 +418,28 @@ export interface RotationSuccessorInput {
   new_public_key: string;
   new_pq_kem_public_key: string;
   new_pq_sig_public_key: string;
-  /** Pin for the epoch AFTER this successor (the chain continues). */
+  /** Pin for the epoch AFTER this successor (the chain continues). Required: without it no later rotation could ever be accepted. */
   next_authority_commitment: string;
   auth: SuccessorAuth;
 }
 
 export interface AdoptedRotationIdentity {
+  /** The durable id, unchanged by the rotation. Store it as KnownContactIdentity.fingerprint. */
   fingerprint: string;
+  /** The fingerprint of the NEW operational keys. It names keys, not the person, and is never compared with a durable id. */
+  operational_fingerprint: string;
   epoch: number;
   classicalPublicKeyArmored: string;
+  /** The new post-quantum public keys (base64), covered by operational_fingerprint. */
+  pq_kem_public_key: string;
+  pq_sig_public_key: string;
   next_authority_commitment: string;
 }
 
 /**
  * Verify a kind:'rotation' successor against the pre-committed authority pin.
- * On success, the caller adopts the returned identity (epoch, fingerprint, operational
- * key, next pin). Unknown kind FAIL-CLOSES. Field-updates with an ahead epoch still
+ * On success, the caller adopts the returned identity (epoch, operational keys, next pin)
+ * under the SAME durable fingerprint. Unknown kind FAIL-CLOSES. Field-updates with an ahead epoch still
  * throw epoch-ahead-needs-lineage from verifyIncomingContactUpdate — this is the
  * lineage-gated path that replaces that throw once a successor is in hand.
  */
@@ -455,6 +465,14 @@ export async function verifyRotationSuccessor(
       `epoch ${successor.successor_epoch} !== ${known.epoch} + 1`,
     );
   }
+  if (successor.prior_epoch !== known.epoch) {
+    throw new ContactUpdateRejected(
+      'rotation-prior-epoch-mismatch',
+      `prior epoch ${successor.prior_epoch} !== ${known.epoch}`,
+    );
+  }
+  const nextPin = canonicalAuthorityPin(successor.next_authority_commitment);
+  if (nextPin === null) throw new ContactUpdateRejected('rotation-bad-next-pin');
 
   const pin = known.next_authority_commitment || '';
   let revealHash: string;
@@ -476,7 +494,7 @@ export async function verifyRotationSuccessor(
     prior_authority_commitment: pin,
     successor_epoch: successor.successor_epoch,
     new_fingerprint: successor.new_fingerprint,
-    next_authority_commitment: successor.next_authority_commitment,
+    next_authority_commitment: nextPin,
   });
   const sigOk = verifyRotationAuthority(
     signingInput,
@@ -486,7 +504,8 @@ export async function verifyRotationSuccessor(
   );
   if (!sigOk) throw new ContactUpdateRejected('rotation-bad-authority-sig');
 
-  const fpOk = await fingerprintMatchesKey(
+  // The authority signs the new keys only through new_fingerprint, so it has to be the whole fingerprint as derived: a prefix or another spelling is refused.
+  const derivedFp = await derivedIdIfKeyMatches(
     successor.new_fingerprint,
     successor.new_public_key,
     {
@@ -494,7 +513,7 @@ export async function verifyRotationSuccessor(
       sig_public_key: successor.new_pq_sig_public_key,
     },
   );
-  if (!fpOk) {
+  if (derivedFp !== successor.new_fingerprint) {
     throw new ContactUpdateRejected(
       'rotation-fingerprint-mismatch',
       'new_fingerprint does not bind the new operational pubs',
@@ -502,9 +521,12 @@ export async function verifyRotationSuccessor(
   }
 
   return {
-    fingerprint: successor.new_fingerprint,
+    fingerprint: known.fingerprint,
+    operational_fingerprint: successor.new_fingerprint,
     epoch: successor.successor_epoch,
     classicalPublicKeyArmored: successor.new_public_key,
-    next_authority_commitment: successor.next_authority_commitment,
+    pq_kem_public_key: successor.new_pq_kem_public_key,
+    pq_sig_public_key: successor.new_pq_sig_public_key,
+    next_authority_commitment: nextPin,
   };
 }
