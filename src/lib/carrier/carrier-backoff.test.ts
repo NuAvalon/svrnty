@@ -34,7 +34,7 @@ const linkedRow = (mine = MY_EPOCH, theirs = PEER_EPOCH): PeerState => ({
 });
 /** The sealed length of a bulk cell carrying the 8000-byte body these tests send (the budget tests size their budget in such cells). */
 const BULK_SEALED = 8348;
-type Reply = { mailboxAck: boolean; holdUntil?: number; remaining?: number };
+type Reply = { mailboxAck: boolean; holdUntil?: number; remaining?: number; deferred?: boolean };
 
 /** One phone over the memory store; `policy` answers each deposited cell. Records every deposit with its time and size. */
 function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number) => Reply, opts: { budget?: number; sealed?: boolean } = {}) {
@@ -361,3 +361,67 @@ for (const sealed of [false, true]) {
     assert.equal(q.deposits.length, 2);
   });
 }
+
+// ── a cell the transport kept back for its own window ('deferred') ──────────────────────────────────────────────────────────
+/** A transport that posts at most `max` cells per `windowMs` and answers the rest at once with deferred: true and the window's end. */
+const windowed = (max: number, windowMs: number) => {
+  const used = new Map<number, number>();
+  return (_cell: { peer: string }, now: number): Reply => {
+    const w = Math.floor(now / windowMs);
+    const n = used.get(w) ?? 0;
+    if (n >= max) return { mailboxAck: false, deferred: true, holdUntil: (w + 1) * windowMs };
+    used.set(w, n + 1);
+    return { mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER };
+  };
+};
+
+test('B17 150 cells at 8 a window are gone in 19 windows, and a deferred cell is never counted as a refusal', async () => {
+  const WINDOW = 60_000;
+  const p = await linked(phone(windowed(8, WINDOW)), 150);
+  await p.c.sendBatch(Array.from({ length: 150 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  await p.run(25 * WINDOW);
+  const outs = (await Promise.all((await p.store.rows()).map((r) => p.store.getRow(r)))).flatMap((st) => st!.out);
+  assert.equal(outs.length, 150);
+  assert.ok(outs.every((e) => e.mailboxAck), 'every cell was posted in the end');
+  assert.ok(outs.every((e) => e.refusals === undefined), 'deferred is not a refusal: no backoff grows');
+  // a cell is posted in the window its reply said it was accepted in; count the windows that posted anything
+  const posted = new Map<number, number>();
+  const accept = windowed(8, WINDOW);
+  for (const d of p.deposits) if (accept(d, d.at).mailboxAck) posted.set(Math.floor(d.at / WINDOW), (posted.get(Math.floor(d.at / WINDOW)) ?? 0) + 1);
+  assert.equal([...posted.values()].reduce((a, b) => a + b, 0), 150);
+  const windows = [...posted.keys()].sort((a, b) => a - b);
+  assert.equal(windows.length, 19, `19 windows, got ${windows.length}`);
+  assert.equal(windows[18] - windows[0], 18, 'one after the other: no window skipped, so the wait never grew');
+});
+
+test('B18 a deferred reply is never accepted, even one that also says mailboxAck; a plain refusal and a deferred reply for another recipient are refusals', async () => {
+  let mode: 'both' | 'refused' | 'wrong-peer' = 'both';
+  const p = await linked(phone((_c, now) => (mode === 'both'
+    ? { mailboxAck: true, deferred: true, holdUntil: now + 30_000 }
+    : mode === 'refused' ? { mailboxAck: false } : { mailboxAck: false, deferred: true, holdUntil: now + 30_000 })), 3);
+  await send(p, peerN(0), 'update', enc('a'));
+  const a = (await p.store.getRow(ROW(peerN(0))))!.out[0];
+  assert.equal(a.mailboxAck, false, 'deferred wins over a mailboxAck in the same reply');
+  assert.equal(a.refusals, undefined, 'and it is not a refusal');
+  mode = 'refused';
+  await send(p, peerN(1), 'update', enc('b'));
+  assert.equal((await p.store.getRow(ROW(peerN(1))))!.out[0].refusals, 1, 'a refusal without deferred is counted');
+  mode = 'wrong-peer';
+  const q = await linked(phone((_c, now) => ({ peer: peerN(9), mailboxAck: false, deferred: true, holdUntil: now + 30_000 } as Reply)), 1);
+  await send(q, peerN(0), 'update', enc('c'));
+  assert.equal((await q.store.getRow(ROW(peerN(0))))!.out[0].refusals, 1, 'a deferred reply that names another recipient is a refusal');
+});
+
+test('B19 a deferred cell whose window ended (holdUntil now) waits the normal minute, never longer; one held for a resting box waits until the rest ends', async () => {
+  const now0 = phone((_c, now) => ({ mailboxAck: false, deferred: true, holdUntil: now }));
+  const p = await linked(now0, 1);
+  await send(p, peerN(0), 'update', enc('a'));
+  await p.run(4 * RETRY_MS);
+  assert.deepEqual(gaps(p.batches).slice(0, 3), [RETRY_MS, RETRY_MS, RETRY_MS], 'the normal minute each time: the wait does not grow');
+  assert.equal((await p.store.getRow(ROW(peerN(0))))!.out[0].refusals, undefined);
+  const REST = 15 * 60_000;
+  const q = await linked(phone((_c, now) => ({ mailboxAck: false, deferred: true, holdUntil: now + REST })), 1);
+  await send(q, peerN(0), 'update', enc('b'));
+  await q.run(2 * REST + 60_000);
+  assert.deepEqual(gaps(q.batches).slice(0, 2), [REST, REST], 'a resting box: due when its rest ends');
+});

@@ -271,7 +271,9 @@ export interface CarrierTransport {
    */
   depositBatch(
     cells: { peer: string; sealed: Uint8Array }[],
-  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number }[]>;
+  ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number; deferred?: boolean }[]>;
+  // `deferred: true` = the transport did not post the cell (its own window was full); holdUntil names the window's end. Never accepted,
+  // never counted as a refusal: like a cell held for our own headroom, the wait does not grow.
 }
 
 /** One deposit, as the relay counts it (stored, encoded bytes), for the client's rolling-hour headroom. */
@@ -1537,7 +1539,9 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       if (rem.length > 0) relayRemaining = { at: now, bytes: Math.min(...rem) };
     }
     /** Reply i answers cell i: it accepts that cell only when it names that cell's recipient and says the mailbox acked it. */
-    const accepted = (i: number) => replies[i]?.peer === go[i].peer && !!replies[i]?.mailboxAck;
+    const accepted = (i: number) => replies[i]?.peer === go[i].peer && !!replies[i]?.mailboxAck && replies[i]?.deferred !== true;
+    /** The transport kept cell i back for its own window: not a refusal (a reply naming another recipient still is one). */
+    const deferred = (i: number) => replies[i]?.peer === go[i].peer && replies[i]?.deferred === true;
     await locked(async () => {
       const oldest = sent.length > 0 ? Math.min(...sent.map((e) => e.at)) : now;
       const freesAt = full ? now + RETRY_MS : Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS); // a record in doubt is retried soon
@@ -1563,7 +1567,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           if (e.mailboxAck) {
             acked.add(go[i].row);
             delete e.refusals;
-          } else e.refusals = (e.refusals ?? 0) + 1;
+          } else if (!deferred(i)) e.refusals = (e.refusals ?? 0) + 1;
         });
       }
       for (const c of wait) {
