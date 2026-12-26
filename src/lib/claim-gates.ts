@@ -82,9 +82,14 @@ export function isPQWireLive(): boolean {
  * complete a PSI sync, yet it would still POST the user's fingerprint + sign pubkey to /bind on every tick and claim PQ discovery. It is live only
  * in a DEV build (NEXT_PUBLIC_SVRNTY_DOMAIN starts "dev.", inlined at build time), via the SAME isDevBuild predicate the /api/satellite proxy fence
  * uses, so the two gates cannot disagree. An unset or unknown domain is prod and fails closed (dark). The registry rows are "env".
+ *
+ * OFF IN A TRUST PILOT BUILD (isTrustPilotBuild, below): this road names people to a server (the allowed-senders row, the discovery sync), and the pilot
+ * must not. So a pilot build reads FALSE here, and everything that reads this gate goes dark with it: startPsiDiscovery (no bind, no sync loop), the
+ * allowed-senders reconcile and its tick (no POST, DELETE or GET), the "what the relay lists" panel, and isPQWireLive. A dev build without the pilot
+ * opt-in is unchanged.
  */
 export function isPSIDiscoveryLive(): boolean {
-  return isDevBuild(process.env.NEXT_PUBLIC_SVRNTY_DOMAIN);
+  return isDevBuild(process.env.NEXT_PUBLIC_SVRNTY_DOMAIN) && !isTrustPilotBuild();
 }
 
 /**
@@ -132,9 +137,49 @@ export function isMutualTrustWireLive(): boolean {
  * It is NOT isMutualTrustWireLive. That one stays false: it is the copy switch for "trust is mutual" strings, and flipping it needs reviewed evidence.
  * With this false the beacon client must make ZERO requests (counted from outside the page). No registry row: no user-facing copy depends on it.
  * A dev build only gets the flag if its build passes NEXT_PUBLIC_BEACON_LIVE (a build arg, like the domain): deployment config, not this file.
+ *
+ * OFF IN A TRUST PILOT BUILD (isTrustPilotBuild, below), even with its own opt-in set: the pilot runs one trust road, never this one beside it.
+ * beacon-dev-flag.ts carries the same exclusion (its test proves the two agree). A dev build without the pilot opt-in is unchanged.
  */
 export function isBeaconWireLive(): boolean {
-  return isDevBuild(process.env.NEXT_PUBLIC_SVRNTY_DOMAIN) && process.env.NEXT_PUBLIC_BEACON_LIVE === 'true';
+  return isDevBuild(process.env.NEXT_PUBLIC_SVRNTY_DOMAIN) && process.env.NEXT_PUBLIC_BEACON_LIVE === 'true' && !isTrustPilotBuild();
+}
+
+/**
+ * TRUST PILOT BUILD: the ONE build in which mutual Trust runs first. DARK by default; not live, a pilot build only.
+ *
+ * TRUE only when BOTH hold: (1) a DEV build, by the SAME isDevBuild predicate as isPSIDiscoveryLive, isBeaconWireLive and the /api/satellite proxy fence
+ * (domain "dev.*", inlined at build time; an unset or unknown domain is prod and fails closed), and (2) an explicit opt-in, NEXT_PUBLIC_TRUST_PILOT === 'true'
+ * (inlined at build time; unset, 'TRUE', '1' and anything else are OFF). Read as a STATIC `process.env.NEXT_PUBLIC_*` reference so Next inlines it.
+ *
+ * ONE value: isTrustDiscoveryLive and isTrustConfirmLive (below) return exactly this, and isPSIDiscoveryLive and isBeaconWireLive are FALSE wherever this is
+ * true (the old roads are off in a pilot build; see there). The server half is satelliteBaseUrl (satellite-base-url.ts), which refuses every /api/satellite
+ * proxy route in the same build; it cannot import this file, so it repeats the two terms and its test proves they agree. It is NOT isMutualTrustWireLive: that copy switch stays false, and no env value moves it.
+ * A dev build only gets the opt-in if its build passes NEXT_PUBLIC_TRUST_PILOT (a build arg, like the domain): deployment config, not this file.
+ */
+export function isTrustPilotBuild(): boolean {
+  return isDevBuild(process.env.NEXT_PUBLIC_SVRNTY_DOMAIN) && process.env.NEXT_PUBLIC_TRUST_PILOT === 'true';
+}
+
+/**
+ * MUTUAL TRUST, the DISCOVERY half of the pilot. Not live; a pilot build only.
+ *
+ * TRUE only in a trust pilot build (isTrustPilotBuild: a dev build AND NEXT_PUBLIC_TRUST_PILOT === 'true'); FALSE in every ordinary build, prod and
+ * dev alike. No registry row and no user-facing copy depends on it: it switches behaviour, and what the app may SAY about trust stays with the
+ * registry's own rows and isMutualTrustWireLive.
+ */
+export function isTrustDiscoveryLive(): boolean {
+  return isTrustPilotBuild();
+}
+
+/**
+ * MUTUAL TRUST, the CONFIRM half of the pilot. Not live; a pilot build only.
+ *
+ * TRUE only in a trust pilot build, by the SAME one value as isTrustDiscoveryLive, so the two halves cannot be switched apart. FALSE in every
+ * ordinary build. No registry row and no user-facing copy depends on it.
+ */
+export function isTrustConfirmLive(): boolean {
+  return isTrustPilotBuild();
 }
 
 /**

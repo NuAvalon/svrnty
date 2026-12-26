@@ -79,7 +79,7 @@ test('G6 only a dev.* domain turns it on (the prod domain, a self-hoster, an emp
 test('G7 static: ONE predicate. claim-gates uses the proxy fence\'s isDevBuild (no local copy), and ContactManagement starts PSI only through startPsiDiscovery', () => {
   const gates = readFileSync(new URL('../claim-gates.ts', import.meta.url), 'utf8');
   assert.match(gates, /import \{ isDevBuild \} from '\.\/satellite\/satellite-base-url';/);
-  assert.match(gates, /return isDevBuild\(process\.env\.NEXT_PUBLIC_SVRNTY_DOMAIN\);/);
+  assert.match(gates, /export function isPSIDiscoveryLive\(\): boolean \{\s*return isDevBuild\(process\.env\.NEXT_PUBLIC_SVRNTY_DOMAIN\) && !isTrustPilotBuild\(\);\s*\}/);
   assert.doesNotMatch(gates, /startsWith\('dev\.'\)/, 'no second copy of the dev-build rule');
   const cm = readFileSync(new URL('../../components/ContactManagement.tsx', import.meta.url), 'utf8');
   assert.match(cm, /startPsiDiscovery\(identity, \{ cancelled: \(\) => stopped \}\)/);

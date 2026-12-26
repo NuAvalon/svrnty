@@ -5,7 +5,8 @@
 // `process.env.NEXT_PUBLIC_BEACON_LIVE === 'true'` is NOT dropped from a production build. Defining the constant always makes `'' === 'true'` a compile-time false, and the minifier
 // removes the block and everything in it.
 //
-// IT IS THE SAME PREDICATE as isBeaconWireLive() (claim-gates.ts): a dev build (isDevBuild on the domain) AND the explicit opt-in. beacon-dev-flag.test.ts proves they agree on a grid.
+// IT IS THE SAME PREDICATE as isBeaconWireLive() (claim-gates.ts): a dev build (isDevBuild on the domain) AND the explicit opt-in AND NOT a trust pilot build
+// (NEXT_PUBLIC_TRUST_PILOT === 'true' in a dev build). beacon-dev-flag.test.ts proves they agree on a grid.
 //
 // BOUND (named, not a defect): isDevBuild is a domain-PREFIX test ("dev."). A self-hoster whose domain starts with "dev." and who ALSO sets NEXT_PUBLIC_BEACON_LIVE=true gets the
 // rehearsal zkey pin in their build. That only produces proofs a relay accepts if that relay also pins the rehearsal verifying key (the satellite refuses any unpinned vkey), so
@@ -14,5 +15,5 @@
 import { isDevBuild } from './satellite/satellite-base-url';
 
 export function beaconDevArtifactsFlag(env: Record<string, string | undefined>): 'true' | '' {
-  return isDevBuild(env.NEXT_PUBLIC_SVRNTY_DOMAIN) && env.NEXT_PUBLIC_BEACON_LIVE === 'true' ? 'true' : '';
+  return isDevBuild(env.NEXT_PUBLIC_SVRNTY_DOMAIN) && env.NEXT_PUBLIC_BEACON_LIVE === 'true' && env.NEXT_PUBLIC_TRUST_PILOT !== 'true' ? 'true' : '';
 }

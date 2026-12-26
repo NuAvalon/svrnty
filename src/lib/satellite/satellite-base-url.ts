@@ -9,6 +9,10 @@
 // hosts (Flint #2602, Archie #2607): the prod stack's service names, or SATELLITE_ALLOWED_HOSTS (comma-separated) for a self-hoster.
 // Anything else is refused: a dev-* name, a lookalike ("devsatellite"), an IP literal (a dev container's address on the shared
 // network), a URL that doesn't parse, a non-http(s) scheme.
+//
+// A TRUST PILOT BUILD (a dev build with NEXT_PUBLIC_TRUST_PILOT === 'true') forwards NOTHING: the client's old road is off there (claim-gates.ts), and this
+// refuses it at the server too, so a tab still running an older bundle, the headless tool or a hand-made request gets each route's own error answer. The two
+// terms are written out here because claim-gates.ts imports this file; satellite-base-url.test.ts proves they agree with isTrustPilotBuild().
 
 export const DEFAULT_SATELLITE_URL = 'http://registration:8101';
 
@@ -40,14 +44,18 @@ function allowedHosts(extra: string | undefined): Set<string> {
  * refusal answers like an unavailable service and nothing is forwarded.
  */
 export function satelliteBaseUrl(
-  env: { SATELLITE_URL?: string; NEXT_PUBLIC_SVRNTY_DOMAIN?: string; SATELLITE_ALLOWED_HOSTS?: string } = {
+  env: { SATELLITE_URL?: string; NEXT_PUBLIC_SVRNTY_DOMAIN?: string; NEXT_PUBLIC_TRUST_PILOT?: string; SATELLITE_ALLOWED_HOSTS?: string } = {
     SATELLITE_URL: process.env.SATELLITE_URL,
     NEXT_PUBLIC_SVRNTY_DOMAIN: process.env.NEXT_PUBLIC_SVRNTY_DOMAIN,
+    NEXT_PUBLIC_TRUST_PILOT: process.env.NEXT_PUBLIC_TRUST_PILOT,
     SATELLITE_ALLOWED_HOSTS: process.env.SATELLITE_ALLOWED_HOSTS,
   },
 ): string {
   const url = env.SATELLITE_URL || DEFAULT_SATELLITE_URL;
-  if (isDevBuild(env.NEXT_PUBLIC_SVRNTY_DOMAIN)) return url;
+  if (isDevBuild(env.NEXT_PUBLIC_SVRNTY_DOMAIN)) {
+    if (env.NEXT_PUBLIC_TRUST_PILOT === 'true') throw new SatelliteEnvRefused('the old road is off in a trust pilot build');
+    return url;
+  }
   let parsed: URL;
   try {
     parsed = new URL(url);
