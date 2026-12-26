@@ -981,7 +981,7 @@ export function pollStatusOf(
   if (cycleEnded) return 'locked';
   if (summary.rejected === 429 || summary.rejected === 503) return 'busy';
   if (summary.rejected !== undefined) return summary.rejected >= 200 && summary.rejected < 300 ? 'unreadable' : 'rejected';
-  if (summary.incomplete || summary.held > 0 || summary.unrecorded > 0 || summary.acked < summary.polled) return 'checked-waiting';
+  if (summary.held > 0 || summary.unrecorded > 0 || summary.acked < summary.polled || summary.incomplete) return 'checked-waiting';
   return 'ok';
 }
 
