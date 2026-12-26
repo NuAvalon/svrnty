@@ -46,7 +46,7 @@ function world() {
     const p: Phone = { me, side, got: [], resets: [], helds: [], relinks: [], c: null as unknown as UpdateCarrier };
     p.c = createUpdateCarrier({
       me,
-      keys: async (peer) => keySets.get(`${me}>${peer}`) ?? { current: { key: PAIR, passId: 'p1' }, second: null },
+      keys: async (peer) => keySets.get(`${me}>${peer}`) ?? { current: { key: PAIR, passId: 'p1' }, others: [] },
       transport: {
         async depositBatch(cells) {
           return cells.map((c) => {
@@ -298,7 +298,7 @@ test('Q11 LINK STATE: never restored = ok; restored and nothing proved since = r
 test('Q12 a proof on a LEAVING set never ends "reconnecting"; relink wins over reconnecting; an unreadable restore mark = reconnecting', async () => {
   const w = world();
   const a = w.phone(A), b = w.phone(B);
-  w.keySets.set(`${A}>${B}`, { current: { key: NEWKEY, passId: 'p2' }, second: { key: PAIR, state: 'leaving', passId: 'p1' } });
+  w.keySets.set(`${A}>${B}`, { current: { key: NEWKEY, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving', passId: 'p1' }] });
   await a.side.device.setRestoredAt(w.t.now);
   await b.c.send({ peer: A, kind: 'update', feature: 'know', body: enc('on the old key') });
   await w.pump();

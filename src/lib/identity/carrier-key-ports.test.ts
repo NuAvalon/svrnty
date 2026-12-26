@@ -20,10 +20,10 @@ test('KP1 a pair with K and one pass: the provider returns that K under that pas
   const { passId } = await store.issueGatePass(OWNER, peer);
   assert.equal(await store.setPairKey(OWNER, peer, K), 'stored');
   const ks = await createCarrierKeys(store.createCarrierKeyPorts(OWNER))(peer);
-  assert.deepEqual([bytesToHex(ks!.current!.key), ks!.current!.passId, ks!.second], [K, passId, null]);
+  assert.deepEqual([bytesToHex(ks!.current!.key), ks!.current!.passId, ks!.others], [K, passId, []]);
 });
 
-test('KP2 a leaving second set beside the current one, as the store holds them: each keeps its own pass id', { timeout: 60_000 }, async () => {
+test('KP2 a leaving set beside the current one, as the store holds them: each keeps its own pass id', { timeout: 60_000 }, async () => {
   await store.initSessionKey(PASS);
   const peer = 'c2'.repeat(32);
   const old = await store.issueGatePass(OWNER, peer);
@@ -32,7 +32,7 @@ test('KP2 a leaving second set beside the current one, as the store holds them: 
   await store._writeSecondSetsForTests(OWNER, [{ peer, passId: old.passId, key: K2, state: 'leaving' }]);
   const ks = await createCarrierKeys(store.createCarrierKeyPorts(OWNER))(peer);
   assert.deepEqual([ks!.current!.passId, bytesToHex(ks!.current!.key)], [cur.passId, K]);
-  assert.deepEqual([ks!.second!.passId, bytesToHex(ks!.second!.key), ks!.second!.state], [old.passId, K2, 'leaving']);
+  assert.deepEqual(ks!.others.map((o) => [o.passId, bytesToHex(o.key), o.state]), [[old.passId, K2, 'leaving']]);
 });
 
 test('KP3 LOCKED: every reader throws, so the provider throws (never "no key")', { timeout: 60_000 }, async () => {

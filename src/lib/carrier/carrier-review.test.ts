@@ -21,7 +21,7 @@ function solo(me: string, peers: string[], over: Partial<CarrierDeps> = {}, stor
   const wire: { to: string; blob: Uint8Array }[] = [];
   const deps: CarrierDeps = {
     me, store, device: memoryDeviceStore(), now: () => t.now, gOf: async () => 0,
-    keys: async () => ({ current: cur(PAIR), second: null }),
+    keys: async () => ({ current: cur(PAIR), others: [] }),
     transport: { async depositBatch(cells) {
       if (net.mode === 'throws') throw new Error('offline');
       return cells.map((c) => { wire.push({ to: c.peer, blob: c.sealed }); return { peer: c.peer, mailboxAck: true, holdUntil: t.now + 30 * DAY }; });
@@ -45,15 +45,15 @@ for (const late of [false, true]) {
     await send(a, B, 'a0'); await flow();
     assert.equal(w.delivered.get(B)!.at(-1)!.body, 'a0');
     // The new pass exchange: both hold K2; the relay withholds everything the contact sends on it.
-    w.keySets.set(`${A}>${B}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
-    w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+    w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
+    w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
     const mark = w.deposits.length;
     await a.tick((t.now += 1_000));
     const [hello] = w.deposits.slice(mark).filter((d) => d.from === A);
     assert.ok(hello, 'the contact said hello on the new set');
     w.boxes.set(B, []);
     // The contact's phone dies; its backup holds the old set only.
-    w.keySets.set(`${A}>${B}`, { current: cur(PAIR), second: null });
+    w.keySets.set(`${A}>${B}`, { current: cur(PAIR), others: [] });
     a = w.phone(A, () => t.now, () => 0, false);
     await send(a, B, 'from the backup'); await flow();
     assert.equal(w.delivered.get(B)!.at(-1)!.body, 'from the backup');
@@ -68,12 +68,12 @@ for (const late of [false, true]) {
 
 for (const failing of [false, true]) {
   test(`P2 ${failing ? 'ONE FAILED READ' : 'control'}: endSet keeps an unacked Block`, async () => {
-    let ks: CarrierKeySets = { current: cur(PAIR), second: null };
+    let ks: CarrierKeySets = { current: cur(PAIR), others: [] };
     const s = solo(A, [], { keys: async () => ks });
     await s.store.putRow(R(B), linked());
     s.net.mode = 'throws';
     await send(s.c, B, 'BLOCK', true).catch(() => undefined);
-    ks = { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } };
+    ks = { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] };
     if (failing) {
       const real = s.store.getRow.bind(s.store); let n = 0;
       s.store.getRow = async (id) => { if (id === R(B) && n++ === 0) throw new Error('disk'); return real(id); };

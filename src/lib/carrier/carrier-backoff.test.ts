@@ -45,7 +45,7 @@ function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number)
   const store = side ? side.store : memoryCarrierStore();
   const c = createUpdateCarrier({
     me: ME,
-    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
     transport: {
       async depositBatch(cells) {
         batches.push(t.now);
@@ -250,7 +250,7 @@ test('B12 a PHONE ack starts the backoff over: an update refused 4 times waits 6
   await storeB.putRow(ROW(ME), linkedRow(PEER_EPOCH, MY_EPOCH));
   const b = createUpdateCarrier({
     me: B,
-    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
     transport: { async depositBatch(cells) { for (const c of cells) boxA.push(c.sealed); return cells.map((x) => ({ peer: x.peer, mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER })); } },
     store: storeB,
     device: memoryDeviceStore(),
