@@ -42,6 +42,8 @@
 //  4-leaving-order           a leaving set uses nothing once the current, a waiting, or a newer leaving set of that contact has used an update.
 //  4-held-set-receives       a fresh update (next numbers, under the epoch its row took) on a held set the order rule leaves open is not refused.
 //  4-nothing-from-an-ended-set a cell under a set this phone no longer holds (ended, also a waiting set ended on this phone alone) is refused.
+//  4-nothing-on-an-ended-row  a cell under a row this phone has ended (its contact ended, also an end cut off half-way) is refused.
+//  4-number-window           an update numbered past the window above the highest number its row used is refused.
 //  4-hooks-current-set-only   slotFor, onSlot and onPeerG are asked and told for the current key set only.
 //  5-liveness                 once the relay is honest, the injected failures stop and the clock walks past every retry, backoff and
 //                             cap: every pair that is still linked finishes its pass exchange and its round trip, every accepted update
@@ -62,8 +64,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
-import { unframeBody } from './body-frame';
-import { SLOT_BYTES, decodeInner, deriveRestoreKey, deriveUpdateKey, openBlob, pairKeyId } from './update-seal';
+import { frameBody, unframeBody } from './body-frame';
+import { SLOT_BYTES, createSealCounter, decodeInner, deriveRestoreKey, deriveUpdateKey, encodeInner, openBlob, pairKeyId, sealCounted } from './update-seal';
 import {
   ANSWERS_PER_EPOCH_PER_DAY,
   ANSWERS_PER_ROW_PER_DAY,
@@ -88,6 +90,8 @@ import { ownerOf, sealedSide, serialized } from './carrier-store-test-fixture';
 import { SEALED } from './update-carrier-test-kit';
 
 const MIN = 60_000;
+/** The highest number the format holds (a sequence number is 8 bytes). */
+const U64_MAX = (BigInt(1) << BigInt(64)) - BigInt(1);
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const ZERO16 = '00'.repeat(16);
@@ -127,6 +131,8 @@ const WEIGHTS = {
   endPeer: 0.25,
   /** A leaving set ended without a tick first and whatever its row still holds (see the report: its unacked updates go with the row). */
   endRaw: 0,
+  /** A holder of an old key sends a fresh number under a set the receiver must take nothing from (see the FORGE test). */
+  forge: 0,
 };
 type Kind = keyof typeof WEIGHTS;
 const KIND_NAMES = Object.keys(WEIGHTS) as Kind[];
@@ -503,6 +509,8 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   };
 
   async function handed(p: Phone, tag: string, m: CarrierIncoming): Promise<void> {
+    // A forged body is judged by the check of the move that sent it, after the call (forge below), not here.
+    if (dec(m.body).startsWith('forged|')) return;
     const b = parseBody(dec(m.body));
     const from = FP.indexOf(m.peer);
     if (!b || b.s !== from || b.r !== p.i || b.tag !== tag || m.feature !== tag) {
@@ -1291,6 +1299,47 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       if ((keys[x][y]?.others.filter((o) => o.state === 'leaving').length ?? 0) === CARRIER_SETS_PER_STATE) count('endedWithFullLeaving');
       say(`phone ${x} ends contact ${y}`);
     },
+    /**
+     * A HOLDER OF AN OLD KEY: phone s's old pair key, sealed under the epoch phone r's row took, with a fresh number. Honest phones never
+     * send these. Four moves, each judged by its own check: under a leaving set a newer set has overtaken (4-leaving-order), under a row
+     * phone r has ended (4-nothing-on-an-ended-row), under a set phone r no longer holds (4-nothing-from-an-ended-set), and under a leaving set the order rule still leaves open, numbered past the window,
+     * up to the highest number the format holds (4-number-window).
+     */
+    async forge() {
+      const r = int(3);
+      const s = other(r);
+      const p = phones[r];
+      const closed = new Set(closedLeaving(p, s));
+      // Every key this pair ever had, with the newest epoch phone s sealed under it: the attacker holds the key and has seen that epoch
+      // on the wire. Phone r's row may be gone already (swept, or never stored); then nothing has been used on it.
+      const rows = (gens.get(pairOf(r, s)) ?? []).flatMap((key) => {
+        const keyId = pairKeyId(key);
+        const epoch = [...(epochs.get(`${s}>${r}|${keyId}`) ?? [])].pop();
+        if (!epoch) return [];
+        const row = rowOf(s, key);
+        const st = p.shadow.get(row);
+        const role = roleIn(keys[r][s], keyId);
+        const move = ended[r][s] || st?.ended ? ('ended' as const) : role === 'none' ? ('gone' as const) : role !== 'leaving' ? null : closed.has(row) ? ('closed' as const) : ('window' as const);
+        return move ? [{ key, epoch, st, move }] : [];
+      });
+      if (rows.length === 0) return say(`forge ${s}>${r}: no old set to forge under`);
+      const x = pick(rows);
+      const highest = BigInt(x.st?.recvHighest ?? '0');
+      const top = x.move === 'window' && rng() < 0.3;
+      const seq = x.move !== 'window' ? highest + BigInt(1 + int(3)) : top ? U64_MAX : highest + SEQ_WINDOW + BigInt(1 + int(3));
+      const tag = pick(TAGS);
+      const inner = encodeInner({ type: 'update', g: 0, seq, feature: tag, slot: new Uint8Array(SLOT_BYTES).fill(7), body: frameBody(enc(`forged|${stepNo}|`), 'update') });
+      const sealed = await sealCounted(createSealCounter(memoryDeviceStore()), deriveUpdateKey(x.key, FP[s], FP[r], hexToBytes(x.epoch)), inner);
+      const c: Cell = { n: -1 - stepNo, from: s, to: r, sealed, inc: phones[s].inc, mono: t.mono, op: opNo, keysAt: keys[s][r], endedAt: ended[s][r] };
+      c.d = await derive(c);
+      count(x.move === 'ended' ? (ended[r][s] ? 'forgedEnded' : 'forgedEndedHalfway') : x.move === 'gone' ? 'forgedGone' : x.move === 'closed' ? 'forgedClosed' : top ? 'forgedTop' : 'forgedPastWindow');
+      const out = await give(c, r, s);
+      const res = out.slice(out.lastIndexOf('=') + 1);
+      const taken = res !== 'refused' && res !== 'threw';
+      if (x.move === 'ended' && taken) violate('4-nothing-on-an-ended-row', `${out}: a fresh number under a row phone ${r} had ended was taken`);
+      if (x.move === 'window' && taken) violate('4-number-window', `${out}: number ${seq} is past the window above ${highest}, the highest its row used`);
+      say(`forge ${x.move} ${out}`);
+    },
   };
 
   // ── the rest: an honest relay, no more failures, the clock walked past every wait ──
@@ -1486,6 +1535,29 @@ test(`SEVERAL KEY SETS: ${SEED_LIST.length} seed(s) from ${SEED0 + 1000}, ${STEP
     assert.ok((totals.waitingEndedAlone ?? 0) > (totals.waitingEndedInUse ?? 0), 'a waiting set ended on one phone while the other no longer sent on it');
     assert.ok((totals.endedWithSeveral ?? 0) > 0, 'a contact was ended while it held several sets');
     assert.ok((totals.endedWithFullLeaving ?? 0) > 0, 'a contact was ended while it held the full list of leaving sets');
+  }
+});
+
+// FORGE: the SEVERAL run with a holder of an old key in it (the forge kind). Every forged cell must be refused; the run asserts it reached
+// each move, so the moves can't drop out without notice.
+test(`FORGE: ${SEED_LIST.length} seed(s) from ${SEED0 + 2000}, ${STEPS} steps each, the weighted run with a holder of an old key sending fresh numbers; every forged cell is refused [${STORE}]`, async () => {
+  const failures: string[] = [];
+  const totals: Record<string, number> = {};
+  for (const seed of SEED_LIST.map((x) => x + 2000)) {
+    // endPeer at 1 (not SEVERAL's 3): contacts end at random, so ended rows are there to forge under.
+    const r = await runSim({ seed, steps: STEPS, weights: { ...SEVERAL, endPeer: 1, forge: 4, ...SWITCHED } });
+    for (const [k, n] of Object.entries(r.stats)) totals[k] = (totals[k] ?? 0) + n;
+    if (r.violation) failures.push(describe(r));
+  }
+  const kept = ['kind:forge', 'forgedClosed', 'forgedEnded', 'forgedEndedHalfway', 'forgedGone', 'forgedPastWindow', 'forgedTop', 'delivered', 'endedPairs'];
+  console.log(`carrier-sim FORGE [${STORE}] ${kept.map((k) => `${k}=${totals[k] ?? 0}`).join(' ')}; failing seeds: ${failures.length}`);
+  assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`);
+  if (SEED_LIST.length >= 10 && STEPS >= 200) {
+    assert.ok((totals.forgedClosed ?? 0) > 0, 'a fresh number was forged under a leaving set a newer set had overtaken');
+    assert.ok((totals.forgedEnded ?? 0) > 0, 'a fresh number was forged under a row of an ended contact');
+    assert.ok((totals.forgedGone ?? 0) > 0, 'a fresh number was forged under a set the receiver no longer holds');
+    assert.ok((totals.forgedPastWindow ?? 0) > 0, 'a number past the window was forged under an open leaving set');
+    assert.ok((totals.forgedTop ?? 0) > 0, 'the highest number the format holds was forged under an open leaving set');
   }
 });
 
