@@ -1462,7 +1462,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const wait: Cell[] = [];
     let sent: SentEntry[] = [];
     let full = false;
-    // This upload's entry: corrected by its id after the replies (deferred cells were charged but never left).
+    // This upload's entry: corrected by its id after the replies (deferred cells were charged but never stored by the relay).
     let mine = null as SentEntry | null; // set inside locked(): `as` keeps TypeScript from narrowing it to null
     await locked(async () => {
       // An unreadable send record, or one we failed to write, never reads as "nothing sent": bulk waits (the safe direction), updates go.
@@ -1549,7 +1549,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const accepted = (i: number) => replies[i]?.peer === go[i].peer && !!replies[i]?.mailboxAck && replies[i]?.deferred !== true;
     /** The transport kept cell i back for its own window: not a refusal (a reply naming another recipient still is one). */
     const deferred = (i: number) => replies[i]?.peer === go[i].peer && replies[i]?.deferred === true;
-    // Deferred cells were charged before the upload but never left: take their bytes back off THIS upload's entry (by id, never by time).
+    // Deferred cells were charged before the upload but never stored by the relay (not posted, or answered "too many requests", which the relay does not charge): take their bytes back off THIS upload's entry (by id, never by time).
     // Refused and accepted cells stay charged. A failed correction leaves the charge (too much counted is the safe side).
     const unsent = go.reduce((n, c, i) => (deferred(i) ? n + storedBytes(c.sealed.length) : n), 0);
     if (mine && unsent > 0) {
