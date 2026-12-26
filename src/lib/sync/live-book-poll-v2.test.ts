@@ -25,7 +25,7 @@ import { createAttributionBook } from './attribution-book';
 import { isMailboxV2Live, createGateReplayStore, deriveOwnMailboxV2, _secretBuffersForTests, _createGateSessionWithClockForTests, type GateSession, type V2GateConfig } from './mailbox-v2-transport';
 import { makeUnlockCycle, type UnlockCycle } from '@/lib/crypto/unlock-cycle';
 import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
-import type { EnvelopeOpener } from './hybrid-dual-read';
+import type { GatedEnvelopeOpener } from './hybrid-dual-read';
 import {
   openHybridForCycle,
   buildNoteSeam,
@@ -83,7 +83,7 @@ before(async () => {
 const aliceOwner = (): ConsumeDeps['owner'] => ({ fingerprint: alice.fingerprint, publicKeyArmored: alice.publicKeyArmored, privateKeyArmored: alice.privateKeyArmored, passphrase: alice.passphrase });
 
 /** A stand-in for the gate session: records how it was used; its wrapped opener is whatever the test says. */
-function fakeGate(opener: EnvelopeOpener = async () => null) {
+function fakeGate(opener: GatedEnvelopeOpener = async () => null) {
   const calls = { wrap: 0 };
   const gate: GateSession = {
     wrap: () => {
@@ -102,7 +102,7 @@ function fakeGate(opener: EnvelopeOpener = async () => null) {
 // ---- the wrap point and the refusing classical leg ----
 
 test('B1 openHybridForCycle: with a gate the opener IS the gate\'s wrapped opener (the one wrap point); without a gate no wrap happens (control)', async () => {
-  const wrapped: EnvelopeOpener = async () => new Uint8Array([7]);
+  const wrapped: GatedEnvelopeOpener = async () => new Uint8Array([7]);
   const g = fakeGate(wrapped);
   const open = openHybridForCycle({}, alice.hybrid, g.gate);
   assert.equal(open, wrapped, 'exactly what the gate returned, nothing in between');

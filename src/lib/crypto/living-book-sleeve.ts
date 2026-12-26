@@ -24,8 +24,9 @@ import {
   sealToMailbox,
   openMailboxEnvelope,
   type MailboxSecretKeys,
+  type MailboxEnvelopePackage,
 } from './mailbox-envelope';
-import { asMailboxEnvelopePackage } from '@/lib/sync/hybrid-dual-read';
+import { asMailboxEnvelopePackage, type MailboxEnvelopePackageV2 } from '@/lib/sync/hybrid-dual-read';
 import { base64ToUint8 } from './pq';
 import { encPubFromArmoredPublicKey, KEM_PUB_LEN } from '../identity/fingerprint';
 
@@ -69,6 +70,24 @@ export async function sealLivingBookHybrid(
   // a classical blob is armored PGP. Armoring here would make every hybrid blob read as "classical"
   // → fall through → silent-loss. One canonical format; one discriminator. (Flint seam-fix 2026-10-10.)
   return JSON.stringify(pkg);
+}
+
+/**
+ * SEAL for a v2 mailbox: sealed exactly as sealLivingBookHybrid, then mailbox_fp (the one field that is the same on every letter to one mailbox) is dropped before
+ * the JSON is written and the label is v: 2, as sealOnion drops it (onion-envelope.ts). Not a flag on the old function: v1 readers need the field. Readable only
+ * through the gate (asGatedEnvelopePackage); the owner puts its OWN fp back at open (restoreV1). No send site calls this yet: sending v2 has its own switch.
+ */
+export async function sealForV2Box(
+  plaintextBytes: Uint8Array,
+  recipientArmoredPub: string,
+  recipientPqKemB64: string,
+): Promise<string> {
+  const pkg = JSON.parse(await sealLivingBookHybrid(plaintextBytes, recipientArmoredPub, recipientPqKemB64)) as MailboxEnvelopePackage;
+  const { mailbox_fp, v, ...rest } = pkg;
+  void mailbox_fp; // intentionally dropped: never on a v2 wire
+  void v;
+  const v2: MailboxEnvelopePackageV2 = { v: 2, ...rest };
+  return JSON.stringify(v2);
 }
 
 /**

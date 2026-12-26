@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
-import { randomBytes } from '@noble/hashes/utils.js';
+import { randomBytes, bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { deriveDeviceMailboxKeypair, serializeMailboxKeypair } from '../crypto/mailbox-keys';
 import { seedGenesis } from './seed-genesis';
@@ -194,7 +194,8 @@ test('rotation round-trip: mint pin → reveal K_auth → verifier ACCEPTS and a
   const { successor, known, nextOp, nextPin } = await validRotation();
   const adopted = await verifyRotationSuccessor(successor, known);
   assert.equal(adopted.epoch, 1);
-  assert.equal(adopted.fingerprint, nextOp.fingerprint);
+  assert.equal(adopted.fingerprint, known.fingerprint, 'the durable id does not change');
+  assert.equal(adopted.operational_fingerprint, nextOp.fingerprint);
   assert.equal(adopted.next_authority_commitment, nextPin);
   assert.equal(adopted.classicalPublicKeyArmored, nextOp.publicKey);
 });
@@ -244,6 +245,160 @@ test('rotation negative: unknown kind FAIL-CLOSES', async () => {
     () => verifyRotationSuccessor(successor, known),
     (e: unknown) => e instanceof ContactUpdateRejected && e.reason === 'rotation-unknown-kind',
   );
+});
+
+type Operational = Awaited<ReturnType<typeof makeOperational>>;
+
+/** One rotation statement, correctly signed over whatever the test puts in it. */
+function rotationTo(
+  masterSecret: Uint8Array,
+  hop: number,
+  durableId: string,
+  op: Operational,
+  over: { prior_epoch?: number; successor_epoch?: number; new_fingerprint?: string; next_authority_commitment?: string } = {},
+) {
+  const pin = deriveNextAuthorityCommitment(masterSecret, hop);
+  const kp = deriveNextAuthorityKeypair(masterSecret, hop);
+  const signed = {
+    durable_id: durableId,
+    prior_epoch: over.prior_epoch ?? hop - 1,
+    successor_epoch: over.successor_epoch ?? hop,
+    new_fingerprint: over.new_fingerprint ?? op.fingerprint,
+    next_authority_commitment: over.next_authority_commitment ?? deriveNextAuthorityCommitment(masterSecret, hop + 1),
+  };
+  const sig = signRotationAuthority(
+    rotationSigningInput({ ...signed, prior_authority_commitment: pin }), kp.edSecret, kp.dsaSecret,
+  );
+  const successor: RotationSuccessorInput = {
+    ...signed,
+    new_public_key: op.publicKey,
+    new_pq_kem_public_key: op.kemB64,
+    new_pq_sig_public_key: op.sigB64,
+    auth: { kind: 'rotation', auth_pubkeys: encodeAuthorityPubkeys(kp.edPublic, kp.dsaPublic), sig_by_authority: sig },
+  };
+  return { successor, pin, sig };
+}
+
+const knownAs = (fingerprint: string, epoch: number, publicKey: string, pin?: string): KnownContactIdentity => ({
+  fingerprint, epoch, version: 0, classicalPublicKeyArmored: publicKey, next_authority_commitment: pin,
+});
+
+const refused = (successor: RotationSuccessorInput, known: KnownContactIdentity, reason: string) =>
+  assert.rejects(
+    () => verifyRotationSuccessor(successor, known),
+    (e: unknown) => {
+      assert.ok(e instanceof ContactUpdateRejected);
+      assert.equal(e.reason, reason);
+      return true;
+    },
+  );
+
+test('rotation: both halves of the authority signature are needed, neither is enough alone', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b');
+  const { successor, pin, sig } = rotationTo(ms, 1, first.fingerprint, next);
+  const known = knownAs(first.fingerprint, 0, first.publicKey, pin);
+  const raw = hexToBytes(sig);
+  const withSig = (s: Uint8Array): RotationSuccessorInput => ({ ...successor, auth: { ...successor.auth, sig_by_authority: bytesToHex(s) } });
+  const pqBad = raw.slice(); pqBad[raw.length - 1] ^= 1; // the last byte is inside the ML-DSA half
+  const edBad = raw.slice(); edBad[10] ^= 1; // inside the ed25519 half
+  await refused(withSig(pqBad), known, 'rotation-bad-authority-sig');
+  await refused(withSig(edBad), known, 'rotation-bad-authority-sig');
+  await refused(withSig(raw.slice(0, 64)), known, 'rotation-bad-authority-sig');
+  await refused(withSig(raw.slice(64)), known, 'rotation-bad-authority-sig');
+  assert.equal((await verifyRotationSuccessor(successor, known)).epoch, 1, 'control: untouched, it is accepted');
+});
+
+test('rotation: a contact held without a pin accepts none', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b');
+  const { successor } = rotationTo(ms, 1, first.fingerprint, next);
+  for (const pin of ['', undefined]) {
+    await refused(successor, knownAs(first.fingerprint, 0, first.publicKey, pin), 'rotation-commitment-mismatch');
+  }
+});
+
+test('rotation: only the very next epoch, and only from the epoch we hold', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b');
+  const { successor, pin } = rotationTo(ms, 1, first.fingerprint, next);
+  const known = knownAs(first.fingerprint, 0, first.publicKey, pin);
+  // Each is signed correctly by the pinned authority, so only the epoch comparison can refuse it.
+  await refused(rotationTo(ms, 1, first.fingerprint, next, { successor_epoch: 2 }).successor, known, 'rotation-epoch-not-next');
+  await refused(rotationTo(ms, 1, first.fingerprint, next, { successor_epoch: 0 }).successor, known, 'rotation-epoch-not-next');
+  await refused(rotationTo(ms, 1, first.fingerprint, next, { prior_epoch: 7 }).successor, known, 'rotation-prior-epoch-mismatch');
+  assert.equal((await verifyRotationSuccessor(successor, known)).epoch, 1, 'control');
+});
+
+test('rotation: a statement for another person is refused, even under the same pin', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b'); const other = await makeOperational('c');
+  const { successor, pin } = rotationTo(ms, 1, first.fingerprint, next);
+  await refused(successor, knownAs(other.fingerprint, 0, other.publicKey, pin), 'wrong-origin');
+});
+
+test('rotation: the new keys must be the ones the signed new fingerprint names', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b'); const other = await makeOperational('c');
+  const { successor, pin } = rotationTo(ms, 1, first.fingerprint, next);
+  const known = knownAs(first.fingerprint, 0, first.publicKey, pin);
+  await refused({ ...successor, new_public_key: other.publicKey }, known, 'rotation-fingerprint-mismatch');
+  await refused({ ...successor, new_pq_kem_public_key: other.kemB64 }, known, 'rotation-fingerprint-mismatch');
+  await refused({ ...successor, new_pq_sig_public_key: other.sigB64 }, known, 'rotation-fingerprint-mismatch');
+});
+
+test('rotation: the signed new fingerprint must be the whole one, exactly as derived', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b');
+  const full = next.fingerprint;
+  assert.match(full, /^[0-9a-f]{64}$/);
+  const upper = full.toUpperCase();
+  const spaced = full.slice(0, 32) + ' ' + full.slice(32);
+  // Each is signed correctly by the pinned authority over exactly this spelling, and the keys are the right ones.
+  for (const [what, short] of [['16 hex', full.slice(0, 16)], ['63 hex', full.slice(0, 63)], ['capitals', upper], ['a space', spaced]] as const) {
+    const { successor, pin } = rotationTo(ms, 1, first.fingerprint, next, { new_fingerprint: short });
+    await assert.rejects(
+      () => verifyRotationSuccessor(successor, knownAs(first.fingerprint, 0, first.publicKey, pin)),
+      (e: unknown) => e instanceof ContactUpdateRejected && e.reason === 'rotation-fingerprint-mismatch', what,
+    );
+  }
+  const { successor, pin } = rotationTo(ms, 1, first.fingerprint, next);
+  const adopted = await verifyRotationSuccessor(successor, knownAs(first.fingerprint, 0, first.publicKey, pin));
+  assert.equal(adopted.operational_fingerprint, full, 'control: the whole one is accepted');
+});
+
+test('rotation: a missing or malformed next pin is refused, so the chain never ends unseen', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const next = await makeOperational('b');
+  const good = deriveNextAuthorityCommitment(ms, 2);
+  for (const bad of ['', good.slice(1), good + '0', 'g'.repeat(64), 'A'.repeat(64)]) {
+    const { successor, pin } = rotationTo(ms, 1, first.fingerprint, next, { next_authority_commitment: bad });
+    await refused(successor, knownAs(first.fingerprint, 0, first.publicKey, pin), 'rotation-bad-next-pin');
+  }
+});
+
+test('rotation twice: the durable id stays the first fingerprint, and the second statement names it', async () => {
+  const ms = randomBytes(32);
+  const first = await makeOperational('a'); const second = await makeOperational('b'); const third = await makeOperational('c');
+  const one = rotationTo(ms, 1, first.fingerprint, second);
+  const a1 = await verifyRotationSuccessor(one.successor, knownAs(first.fingerprint, 0, first.publicKey, one.pin));
+  assert.deepEqual(a1, {
+    fingerprint: first.fingerprint,
+    operational_fingerprint: second.fingerprint,
+    epoch: 1,
+    classicalPublicKeyArmored: second.publicKey,
+    pq_kem_public_key: second.kemB64,
+    pq_sig_public_key: second.sigB64,
+    next_authority_commitment: deriveNextAuthorityCommitment(ms, 2),
+  });
+  // What the first rotation returned is held as it is.
+  const known1 = knownAs(a1.fingerprint, a1.epoch, a1.classicalPublicKeyArmored, a1.next_authority_commitment);
+  await refused(one.successor, known1, 'rotation-epoch-not-next'); // the first statement again
+  await refused(rotationTo(ms, 2, second.fingerprint, third).successor, known1, 'wrong-origin'); // names the keys before, not the person
+  const a2 = await verifyRotationSuccessor(rotationTo(ms, 2, first.fingerprint, third).successor, known1);
+  assert.equal(a2.fingerprint, first.fingerprint);
+  assert.equal(a2.operational_fingerprint, third.fingerprint);
+  assert.equal(a2.epoch, 2);
 });
 
 test('genesis path (core.ts): pin is minted before fill(0) and re-derives from the recovery code', async () => {

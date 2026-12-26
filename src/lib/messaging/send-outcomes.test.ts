@@ -236,10 +236,11 @@ test('NotesInbox: sent-not-saved moves the text to a read-only panel (compose cl
   const src = readFileSync(join(__dirname, '..', '..', 'components', 'notes', 'NotesInbox.tsx'), 'utf8');
   const block = /if \(result\.kind === 'sent-not-saved'\) \{([\s\S]*?)\n        \}/.exec(src);
   assert.ok(block, 'the sent-not-saved branch exists');
-  assert.match(block![1], /setUnsaved\(body\)/);
+  assert.match(block![1], /keepText\(epoch, \{ \.\.\.to, text: body, line: NOTES_COPY\.sentNotSaved, relayMayHaveIt: true \}\)/, 'kept for the person it was written to, and marked as one that never goes back into the box');
   assert.match(block![1], /setDraft\(''\)/);
   assert.doesNotMatch(block![1], /setError/, 'it is not shown as an error that invites a resend');
   assert.match(src, /data-testid="notes-unsaved-text"[\s\S]{0,200}readOnly|readOnly[\s\S]{0,200}data-testid="notes-unsaved-text"/);
-  assert.match(src, /onClick=\{\(\) => setUnsaved\(null\)\}/);
+  assert.match(src, /data-testid="notes-unsaved-dismiss" onClick=\{\(\) => forgetText\(k\.id\)\}/);
+  assert.equal(src.match(/forgetText\(/g)?.length, 1, 'only Dismiss clears it on this screen');
   assert.doesNotMatch(src, /Retry/, 'no Retry affordance until the relay honors an envelope id (T2)');
 });
