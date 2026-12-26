@@ -91,9 +91,8 @@ export async function blockWithLatch(a: {
   if (DURABLE_ID.test(id)) await a.latch.setLatched(await a.pairIdFor(id), 'local'); // 1
   await a.writeBlockFlag(); // 2
   const s = await a.applySuppression(); // 3: awaited (it was fire-and-forget); never throws, its outcome says whether it finished
-  // Only a failed WRITE on a record that reads fine leaves the person out of it ('skipped-error'): that is "unfinished". 'skipped-fail-closed' (the record is absent or unreadable) is not: the emit
-  // callsite reads a null record as suppress-EVERYONE, so the person is covered (over-dark) and a backup shows the left-out notice. On a tree where the genesis init is not wired every identity
-  // has no record yet, and calling that "unfinished" would raise a false alarm on every Block (proved in a real browser: e2e/block-latch-idb.spec.ts).
+  // An unreadable list still suppresses everyone. A failed creation or update is unfinished,
+  // including when a contact could not be opened to collect its flag.
   // 4: the outbound pass goes LAST: the flag and the suppression record are what make a Block durable (the repair keys on the flag, a backup carries the record), so nothing
   // here may stop them for a stray pass row, which the latch already makes unusable at send time. A failed drop is reported (`reason`), never undone; the unlock sweep finishes it.
   let reason: OutboundDropFailure | undefined;

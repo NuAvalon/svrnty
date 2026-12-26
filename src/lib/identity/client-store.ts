@@ -39,7 +39,7 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
 import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
-import { blockedPersonIndex, unblockRowIds } from '../trust/admit-person';
+import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
@@ -56,6 +56,8 @@ import { isExactBlockUpdate } from '../contacts/block-exception';
 import { answersBefore, beforeAdd, idFromKeys, personRowOf, spellingOf, whoAnswers, type PersonRow } from '../contacts/person-lookup';
 import { removeAllOwnerDataPlaintext } from './owner-data-legacy';
 import { blockPatch } from '../contacts/metadata-patches';
+import { BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
+export { BlockListUnreadableError, BlockNotListableError };
 import { admitContact } from '../trust/admit-contact';
 import { newInstall } from './install';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
@@ -1150,8 +1152,32 @@ export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
       const row = await deps.readRow();
       return { token: row, held: await deps.decode(row) };
     },
-    commit: async (token, value) => {
+    commit: async (token, value, includeBlockedContacts) => {
       const snap = deps.snapshot(); // ONE snapshot for the whole operation: BEFORE sealing, and the same object seals the value and fixes the epoch the commit compares
+      if (includeBlockedContacts) {
+        // Restore and genesis keep decodeSealed's legacy treatment of an empty value.
+        // Block and Remove require the row itself to be absent before creating a list.
+        if (token !== null) throw new BlockListUnreadableError();
+        const prefix = suppressionSettingKey('');
+        if (!isSuppressionRecord(value) || !deps.settingKey.startsWith(prefix)) throw new Error('Invalid block list creation');
+        const owner = deps.settingKey.slice(prefix.length);
+        // The manifest detects additions and deletions. Flag updates leave it unchanged,
+        // so compare every raw row returned by the same read that supplied the flags.
+        const key = contactManifestSettingKey(owner);
+        const manifest: Expect = { store: 'settings', key, expected: await txGet<StoredRow>('settings', key) };
+        const pins: Expect[] = [];
+        const rows = await getAllContacts(owner, pins);
+        const complete = await withFlaggedPeople(value, rows);
+        const payload = await sealSuppression(owner, complete, snap);
+        const checks: Expect[] = [
+          { store: 'settings', key: deps.settingKey, expected: token as StoredRow },
+          manifest,
+          ...pins,
+          epochExpectOf(snap),
+        ];
+        const put = { store: 'settings', value: { key: deps.settingKey, value: payload } };
+        return sealedCommit(await deps.openDb(), checks, [put], deps.onDisk);
+      }
       const payload = await deps.seal(value, snap);
       return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }], deps.onDisk);
     },
@@ -6436,6 +6462,73 @@ export async function updateContactsWithin(
   });
 }
 
+async function withFlaggedPeople(record: SuppressionRecord, rows: ContactRecord[]): Promise<SuppressionRecord> {
+  const persons = new Set(record.persons);
+  for (const row of rows) {
+    if (admitContact(row)) continue;
+    const person = await derivedIdOfStoredRow(row);
+    if (person) persons.add(person);
+  }
+  return { ...record, persons: [...persons] };
+}
+
+/**
+ * What a Remove owes the block list, or null when no entry of this person carries the flag. Throws when the block can't be kept: the list is unreadable, or the entry has no full id. `rowPins` are the raw rows the book was read from; `read` are the ones the answer rests on: the
+ * person's flagged entries, or the whole book when the list has to be made (it then names everybody flagged). Never more than that: an edit of somebody else must not stop a Remove.
+ */
+async function removalBlock(owner: string, rows: ContactRecord[], gone: ContactRecord, snap: SessionSnapshot, rowPins: Expect[]): Promise<{ pin: Expect; read: Expect[]; row?: { key: string; value: unknown } } | null> {
+  if (await blocksByPrefixOnly(gone)) throw new BlockNotListableError();
+  // Both ids of a row whose keys and filed id name two people: it keeps both out while it is here, and nobody can unblock it once it is gone.
+  const blocked: string[] = [];
+  const flagged = new Set<string>();
+  for (const person of await personIdsOfRow(gone)) {
+    const by: string[] = [];
+    for (const row of rows) if (await rowBlocksPerson(row, person)) by.push(row.id);
+    if (by.length > 0) blocked.push(person);
+    for (const id of by) flagged.add(id);
+  }
+  if (blocked.length === 0) return null;
+  const read = rowPins.filter((e) => e.store === 'contacts' && flagged.has(e.key));
+  const key = suppressionSettingKey(owner);
+  const raw = await txGet<SealedRow>('settings', key);
+  const pin: Expect = { store: 'settings', key, expected: raw };
+  const held = await decodeSealed(raw, owner, SUPPRESSION_RECORD_ID, x => isSuppressionRecord(x) ? x : null);
+  if (held.state === 'absent' && raw !== null) throw new BlockListUnreadableError();
+  if (held.state === 'unreadable') throw new BlockListUnreadableError();
+  const listed = new Set(held.state === 'ok' ? held.value.persons.map(p => canonicalPersonId(p)) : []);
+  const missing = blocked.filter(p => !listed.has(p));
+  if (missing.length === 0) return { pin, read };
+  const next = held.state === 'absent'
+    ? await withFlaggedPeople({ global: true, groups: [], persons: missing }, rows)
+    : { ...held.value, persons: [...held.value.persons, ...missing] };
+  return { pin, read: held.state === 'absent' ? rowPins : read, row: { key, value: await sealSuppression(owner, next, snap) } };
+}
+
+// A plaintext delete cannot carry a sealed put. Write the list first, then
+// compare the resulting row again with the book when deleting the contact.
+async function preparePlainRemoval(owner: string, id: string): Promise<Expect[] | 'retry'> {
+  const snap = sealSnapshot();
+  const key = contactManifestSettingKey(owner);
+  if (await txGet<StoredRow>('settings', key)) return 'retry';
+  const book: Expect[] = [];
+  const rows = await getAllContacts(owner, book);
+  const gone = rows.find(row => row.id === id);
+  const gonePin = book.find(pin => pin.store === 'contacts' && pin.key === id);
+  if (!gone || !gonePin) return 'retry'; // deleted meanwhile, or no longer in use because another writer sealed the book: the caller looks which
+  if (openedWithKey(gonePin.expected)) return 'retry';
+  const pins: Expect[] = [{ store: 'settings', key, expected: null }, gonePin];
+  const change = await removalBlock(owner, rows, gone, snap, book);
+  if (change) {
+    pins.push(...change.read.filter(pin => pin !== gonePin));
+    if (change.row) {
+      const won = await sealedCommit(await openDB(), [...pins, change.pin, epochExpectOf(snap)], [{ store: 'settings', value: change.row }]);
+      if (!won) return 'retry';
+    }
+    pins.push(change.row ? { ...change.pin, expected: change.row } : change.pin);
+  }
+  return pins;
+}
+
 /** releaseJoinerFp: the person also leaves every issued-code row. personSetsOf: the person's whole set (both passes, K, a waiting or leaving set) leaves in the same commit (M4,
  *  personSetsLeaveRows). Both are skipped while ANOTHER entry of the same person stays: an entry was removed, not the person. */
 type RemoveContactOpts = { releaseJoinerFp?: string; personSetsOf?: string };
@@ -6451,12 +6544,11 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     throw new Error('Session locked — removeContact needs the session to update the book manifest (enc-b fail-closed)');
   }
   const owner = rec.owner_fingerprint ?? '';
-  const manifestKey = contactManifestSettingKey(owner);
-  // An old book is sealed whole first (a manifest beside rows that are still plaintext would make them look planted). When that fails, the Remove still happens: the plaintext row goes, and no manifest is written.
   if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
-    const old = await txGet<Record<string, unknown>>('contacts', id);
-    if (!old) return { inviteDeferred: false };
-    if (!openedWithKey(old) && (await plainCommit(await openDB(), [{ store: 'contacts', key: id, expected: old as StoredRow }, { store: 'settings', key: manifestKey, expected: null }], [{ store: 'contacts', delete: id }]))) {
+    for (let attempt = 0; attempt < UPDATE_MAX_ATTEMPTS; attempt++) {
+      if (!await txGet('contacts', id)) return { inviteDeferred: false }; // already gone: removing is idempotent
+      const pins = await preparePlainRemoval(owner, id);
+      if (pins === 'retry' || !await plainCommit(await openDB(), pins, [{ store: 'contacts', delete: id }])) continue;
       // M4 on a book that cannot be sealed: the person's set leaves in a SECOND commit right after the delete (the sealed lists are their own records; the plaintext row's
       // commit cannot carry them). THE BOUND: not one commit on this road; if that commit cannot be made either, one console line says the set stayed (no id).
       if (opts?.personSetsOf) {
@@ -6465,7 +6557,7 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
       }
       return { inviteDeferred: false };
     }
-    throw new Error('the contacts of this device could not be sealed just now; nothing was changed');
+    throw new Error('the contacts of this device could not be sealed just now');
   }
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
   let setsWrote = false; // M4: the attempt that commits says whether the person's sealed lists changed; the mirror hears of it after the commit
@@ -6476,13 +6568,23 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
-    const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
-    const bookNow = await getAllContacts(owner);
+    if ((raw.owner_fingerprint ?? '') !== owner) throw new Error('Contact owner changed during removal');
+    const manifestKey = contactManifestSettingKey(owner);
+    const manifestBefore = await txGet<StoredRow>('settings', manifestKey);
+    const pins: Expect[] = [];
+    const bookNow = await getAllContacts(owner, pins);
     const goneContact = bookNow.find((c) => c.id === id);
+    // The deleted row is compared as the book read it, so the flag that was judged is the flag that goes.
+    const gonePin: Expect = pins.find((e) => e.store === 'contacts' && e.key === id) ?? { store: 'contacts', key: id, expected: raw };
+    const expected: Expect[] = [gonePin, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
+    const change = goneContact ? await removalBlock(owner, bookNow, goneContact, snap, pins) : null;
     const postRemoveEntries = bookNow.filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
-    const expected: Expect[] = [{ store: 'contacts', key: id, expected: raw }, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
     const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
+    if (change) {
+      expected.push(change.pin, ...change.read.filter((e) => e !== gonePin));
+      if (change.row) ops.push({ store: 'settings', value: change.row });
+    }
     const keepPerson = goneContact !== undefined && (opts?.releaseJoinerFp || opts?.personSetsOf) ? await anotherEntryOfSamePerson(bookNow, goneContact) : false;
     // M4: the person's whole set leaves in this commit (all or nothing with the delete; every record pinned, so a concurrent Grow or issue makes this retry, never lose).
     if (opts?.personSetsOf && !keepPerson) {
@@ -6507,6 +6609,9 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     const committed = await sealedCommit(await openDB(), expected, ops);
     if (committed) inviteDeferred = deferredThisAttempt;
     return committed;
+  }).catch((error: unknown) => {
+    if (error instanceof ContactConflictError) throw new ContactConflictError('removal', error.attempts);
+    throw error;
   });
   if (setsWrote) fireTrustEvidenceChange(owner); // a pass or the outbound list left in that commit: the trust-evidence mirror reads them again
   return { inviteDeferred };
@@ -6710,8 +6815,9 @@ async function freeIndexFor(owner: string, stored: Record<string, unknown>, next
   return { expects, ops: [...cleared, ...set] };
 }
 
-export async function getAllContacts(ownerFingerprint: string): Promise<ContactRecord[]> {
-  const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<any>('contacts', 'owner', ownerFingerprint));
+export async function getAllContacts(ownerFingerprint: string, pins?: Expect[]): Promise<ContactRecord[]> {
+  const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
+  if (pins) for (const raw of recs) pins.push({ store: 'contacts', key: String(raw.id), expected: raw });
   return Promise.all(recs.map(decryptContactIfNeeded));
 }
 
@@ -8762,7 +8868,7 @@ export async function heldSetAdmitRows(ownerFp: string, person: { fingerprint: s
 }
 /**
  * Is this person on the owner's Block list: a blocked contact, or an entry of the suppression record? Asked only about somebody who is latched here. A list that cannot be read answers yes, and so
- * does a MISSING one: a Block never writes to a missing record, so after a later Remove only the latch is left, and that doesn't say which of the two it was. `pin`: the record as it was read.
+ * does a missing one. Older removals can leave only a latch, which cannot distinguish a Block from a Remove. `pin`: the record as it was read.
  */
 async function blockListOf(ownerFp: string, peer: string): Promise<{ blocked: boolean; pin: Expect }> {
   const key = suppressionSettingKey(ownerFp);

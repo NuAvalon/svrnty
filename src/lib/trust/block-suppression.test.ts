@@ -106,13 +106,12 @@ test('unblock of a NON-suppressed person is a no-op (no redundant write)', async
   assert.deepEqual(m.current()?.persons, [OTHER]);
 });
 
-test('★ §F3 FAIL-CLOSED: an UNREADABLE record (null) is NEVER overwritten — no reduce-to-suppress-one', async () => {
-  const m = makeStore(null); // locked / decrypt-fail / malformed / absent
+test('a Block creates a private list when none exists', async () => {
+  const m = makeStore(null);
   const r = await applyBlockSuppression(OWNER, PEER, true, m.store);
-  assert.equal(r.wrote, false);
-  assert.equal(r.outcome, 'skipped-fail-closed');
-  assert.equal(m.setCalls(), 0); // THE survivor-safety assertion: we never write over an unreadable record
-  assert.equal(m.current(), null);
+  assert.deepEqual(r, { wrote: true, outcome: 'added' });
+  assert.equal(m.setCalls(), 1);
+  assert.deepEqual(m.current(), { global: true, groups: [], persons: [PEER] });
 });
 
 test('§F3 fail-closed also holds for UNBLOCK on a null record (never materializes a reduced record)', async () => {
@@ -163,9 +162,11 @@ test('a write failure NEVER throws to the caller (block still holds via record +
 
 test('an UNREADABLE (not merely absent) record is never overwritten either', async () => {
   const m = makeStore(emptySuppression(), { unreadable: true });
+  const bytes = JSON.stringify(m.current());
   for (const blocked of [true, false]) {
     const r = await applyBlockSuppression(OWNER, PEER, blocked, m.store);
     assert.deepEqual(r, { wrote: false, outcome: 'skipped-fail-closed' });
+    assert.equal(JSON.stringify(m.current()), bytes);
   }
   assert.equal(m.setCalls(), 0);
 });
@@ -211,9 +212,9 @@ test('a record that keeps changing is abandoned after the bounded attempts: swal
 test('decideBlock: pure, and the same answer every time it runs', () => {
   const ok = (r: SuppressionRecord): SealedRead<SuppressionRecord> => ({ state: 'ok', value: r });
   const rec = { global: false, groups: [], persons: [OTHER] };
-  for (const held of [{ state: 'absent' }, { state: 'unreadable' }] as SealedRead<SuppressionRecord>[]) {
-    for (const blocked of [true, false]) assert.deepEqual(decideBlock(held, PEER, blocked), { result: 'skipped-fail-closed' });
-  }
+  assert.deepEqual(decideBlock({ state: 'absent' }, PEER, true), { write: { global: true, groups: [], persons: [PEER] }, result: 'added', includeBlockedContacts: true });
+  assert.deepEqual(decideBlock({ state: 'absent' }, PEER, false), { result: 'skipped-fail-closed' });
+  for (const blocked of [true, false]) assert.deepEqual(decideBlock({ state: 'unreadable' }, PEER, blocked), { result: 'skipped-fail-closed' });
   assert.deepEqual(decideBlock(ok(rec), PEER, true), { write: { global: false, groups: [], persons: [OTHER, PEER] }, result: 'added' });
   assert.deepEqual(decideBlock(ok(rec), OTHER, true), { result: 'already' });
   assert.deepEqual(decideBlock(ok(rec), OTHER, false), { write: { global: false, groups: [], persons: [] }, result: 'removed' });

@@ -1,6 +1,8 @@
 // app/page.tsx
 "use client";
 
+import '@/lib/trust/piece2-genesis-register';
+
 import { useState, useEffect, useCallback, useMemo, useRef, type CSSProperties } from 'react';
 import { SoverentityFrontend } from '@/components/SoverentityFrontend';
 import { ContactManagement } from '@/components/ContactManagement';

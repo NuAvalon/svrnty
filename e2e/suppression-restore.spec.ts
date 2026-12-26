@@ -1,3 +1,4 @@
+import { deleteList } from './helpers/delete-suppression-list';
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
@@ -11,7 +12,7 @@ import { unpackVault } from '../src/lib/sync/vault';
 //   1. carried: a record with a person, a group and a removed contact goes into the vault exactly (read back in Node from the unpacked vault), with NO notice on the export screen;
 //   2. restore onto a new device: the persons, the group and the removed contact are back, global is ON (dark) whatever the backup said, a confirmation is waiting and names no loosening
 //      until the person confirms; and a later backup that says global ON clears that waiting "off" (S1);
-//   3. nothing to carry: a person who never blocked or removed anyone gets no notice and no field;
+//   An empty record travels with a fresh account. An older device without a record has nothing to carry.
 //   4. left out: a record that exists but cannot be read shows the notice BEFORE the file is saved, does not stop the export, and the vault carries nothing.
 test.use({ bypassCSP: true }); // the harness is injected with addScriptTag, which the page's script policy refuses, as it should
 
@@ -149,12 +150,44 @@ test('2b the confirmation turns global OFF only when the marker is there (a fres
   await ctx.close();
 });
 
-test('3 nothing to carry: a person who never blocked or removed anyone gets no notice and the vault has no field', async ({ browser }, testInfo) => {
+test('a fresh account carries its empty list and restores privately until confirmation', async ({ browser }, testInfo) => {
+  test.setTimeout(420_000);
+  const ctx = await browser.newContext({ bypassCSP: true });
+  const page = await ctx.newPage();
+  await mint(page, 'New account');
+  const owner = (await page.evaluate(() => window.__sup.owner())) ?? '';
+  expect(await page.evaluate(o => window.__sup.status(o), owner)).toBe('carried');
+  await toPassphraseStep(page);
+  await expect(page.getByTestId(NOTICE)).toHaveCount(0);
+  const dest = testInfo.outputPath('empty.svrnty');
+  await finishExport(page, dest);
+  await ctx.close();
+  expect(await carriedIn(dest)).toEqual({ v: 1, global: false, groups: [], persons: [], removed: [] });
+
+  const { ctx: restored, p } = await restoreOnNewDevice(browser, dest);
+  const after = await p.evaluate(o => window.__sup.read(o), owner);
+  expect(after.record).toEqual({ global: true, groups: [], persons: [] });
+  expect(after.pending).toMatchObject({ state: 'ok' });
+  await p.getByRole('tab', { name: 'Identity', exact: true }).click();
+  await p.getByTestId('card-actions-toggle').click();
+  await p.getByRole('menuitem', { name: 'Lenses & vault' }).click();
+  const toggle = p.getByTestId('trust-map-switch');
+  await expect(toggle).toHaveAttribute('aria-checked', 'false');
+  await toggle.click();
+  expect((await p.evaluate(o => window.__sup.read(o), owner)).record?.global).toBe(true);
+  await p.getByTestId('trust-map-confirm-yes').click();
+  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  expect((await p.evaluate(o => window.__sup.read(o), owner)).record?.global).toBe(false);
+  await restored.close();
+});
+
+test('an older account without a list gets no notice and the vault has no field', async ({ browser }, testInfo) => {
   test.setTimeout(240_000);
   const ctx = await browser.newContext({ bypassCSP: true });
   const page = await ctx.newPage();
   await mint(page, 'Suppression None E2E');
   const owner = (await page.evaluate(() => window.__sup.owner())) ?? '';
+  await deleteList(page, owner);
   expect(await page.evaluate((o) => window.__sup.status(o), owner)).toBe('nothing-to-carry');
   await toPassphraseStep(page);
   await expect(page.getByTestId(NOTICE), 'no notice: there is nothing to lose').toHaveCount(0);

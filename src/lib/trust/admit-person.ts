@@ -127,6 +127,26 @@ async function whoseRow(row: unknown): Promise<string | null> {
 }
 
 /**
+ * Does this row carry a Block of `person` (a full 64-hex id)? The row's own flag, and the person by any reading a Block or an Unblock uses: the id its keys give, the full id it is filed
+ * under, or, when neither can be read, a saved text that names them. For whoever asks "is this person blocked in the book" with a proven id. One flag on any row is enough.
+ */
+export async function rowBlocksPerson(row: unknown, person: string): Promise<boolean> {
+  if (admitContact(row)) return false;
+  const ids = await personIdsOfRow(row);
+  return ids.length > 0 ? ids.includes(person) : personRows([row], person).length > 0;
+}
+
+/** Every full id this row stands for: the one its keys give and the one it is filed under. Nearly always one; two when the keys and the filed id name different people; none when only a part of an id is left. */
+export async function personIdsOfRow(row: unknown): Promise<string[]> {
+  return [...new Set([await derivedIdOfStoredRow(row), await whoseRow(row)])].filter((id): id is string => id !== null);
+}
+
+/** True for a blocked row that keeps people out only by the START of an id: no block list can hold it, because a list names full ids. */
+export async function blocksByPrefixOnly(row: unknown): Promise<boolean> {
+  return !admitContact(row) && normalizeFingerprintHex(storedIdOf(row)).length >= 16 && (await personIdsOfRow(row)).length === 0;
+}
+
+/**
  * The rows an Unblock click clears: every row of the person by the display rule (blockFlagRowIds), but a row whose KEYS name a
  * different person than the clicked row's keys is left alone, so a legacy short row that only shares a prefix can never have its Block lifted by
  * someone else's Unblock. A row filed under a person's FULL id whose keys don't fit that id (unreadable, or somebody else's) is that person's: it keeps them blocked, and it can't
