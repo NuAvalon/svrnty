@@ -145,10 +145,10 @@ test('a sealed table cannot move to another contact or owner', async () => {
   await assert.rejects(createSealedKnowTableStore({ ...deps, owner: high }).tableOf(low), KnowTableUnreadableError);
 });
 
-test('only the four complete table sizes are accepted, invalid input leaves the previous state intact', async () => {
+test('only the five complete table sizes are accepted, invalid input leaves the previous state intact', async () => {
   const { store, swaps } = await world();
   const index = createKnowTies();
-  for (const places of [240, 480, 960, 1920]) {
+  for (const places of [240, 480, 960, 1920, 3840]) {
     const bytes = table(1, places);
     assert.equal(await store.take(low, bytes, at(places)), 'stored');
     assert.deepEqual(await store.tableOf(low), bytes);
@@ -156,7 +156,7 @@ test('only the four complete table sizes are accepted, invalid input leaves the 
   }
   const repeated = table(2);
   repeated.copyWithin(KNOW_SLOT_BYTES, 0, KNOW_SLOT_BYTES);
-  for (const bad of [repeated, table(2, 0), table(2, 239), table(2, 241), table(2, 256), table(2, 1921), table(2).slice(1),
+  for (const bad of [repeated, table(2, 0), table(2, 239), table(2, 241), table(2, 256), table(2, 1921), table(2, 3841), table(2, 7680), table(2).slice(1),
     new Uint8Array(KNOW_SLOT_BYTES * 480 + 1), new Uint16Array(KNOW_SLOT_BYTES * 240) as never, null as never]) {
     await assert.rejects(store.take(low, bad, at(3000)), { name: 'KnowTableError', code: 'bad-table' });
     assert.throws(() => index.setTable(low, bad), KnowTableError);
@@ -164,8 +164,8 @@ test('only the four complete table sizes are accepted, invalid input leaves the 
   for (const bad of [at(-1), at(0, -1), at(0, 1.5), { era: 0, seq: 1 } as never]) {
     await assert.rejects(store.take(low, table(2), bad), { code: 'bad-position' });
   }
-  assert.equal(swaps(), 4);
-  assert.deepEqual(await store.tableOf(low), table(1, 1920));
+  assert.equal(swaps(), 5);
+  assert.deepEqual(await store.tableOf(low), table(1, 3840));
 });
 
 test('validation and adapter failures disclose no inputs in errors or logs', async t => {

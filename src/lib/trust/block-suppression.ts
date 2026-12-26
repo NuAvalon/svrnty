@@ -11,13 +11,8 @@
  * (hex(SHA256(sign‖enc‖kem‖sig)) — fingerprint.ts, rotation-stable), not by any rotating UUID / mailbox_fp /
  * route_id. Block writes the person-entry; unblock removes the person-entry it wrote.
  *
- * ★ §F3 FAIL-CLOSED — NEVER REDUCE SUPPRESSION ON DOUBT: if getSuppressionRecord returns null (session
- * locked / decrypt-fail / malformed / absent) we do NOT write. Overwriting an UNREADABLE record with a fresh
- * {this-person} set would REDUCE a corrupt record's suppress-all (isPartySuppressed(null) ⇒ true at the emit
- * callsite) down to suppress-ONE = a survivor RE-EXPOSE. Meanwhile the block is still enforced by that
- * fail-closed null⇒suppress-all AND the synchronously-set `blocked` flag (defense-in-depth). The durable
- * person-entry is (re)written on a later block once the record reads cleanly — the emit-path unlock/genesis
- * init writes an EXPLICIT empty record so this null window closes (KB#92281).
+ * A missing record suppresses everyone. Creation keeps global suppression on and the store
+ * collects the other flagged people in the same attempt. An unreadable row is never replaced.
  *
  * DELIVERY-agnostic + DARK: this only writes an owner-local record that the (not-yet-wired) emit path reads;
  * with emit dark it is a no-live-effect populate. §C firewall: the record NEVER rides the wire.
@@ -26,6 +21,7 @@
  * mirrors know-layer-sync.ts's KnowOverlayStore pattern.
  */
 import { updateSuppressionRecord } from '@/lib/identity/client-store';
+import { BlockListUnreadableError } from './block-list-error';
 import { canonicalPersonId } from '@/lib/trust/person-id';
 import { suppressPerson, type SuppressionRecord } from '@/lib/trust/suppression';
 import type { Decision, SealedRead, Update } from '@/lib/trust/suppression-restore';
@@ -67,12 +63,11 @@ export interface BlockSuppressionResult {
  * may `void` it alongside the existing reconcileAllowedOnConsentChange fire-and-forget.
  */
 /**
- * The decision, on the record as the store read it. PURE: the atomic update can run it more than once (it decides again on a newer record when another write landed first). A record that is
- * unreadable or absent is never written (§F3).
+ * The decision, on the record as the store read it. PURE: the atomic update can run it more than once (it decides again on a newer record when another write landed first). Only a Block can create a record.
  */
 export function decideBlock(held: SealedRead<SuppressionRecord>, id: string, blocked: boolean): Decision<SuppressionRecord, BlockSuppressionOutcome> {
-  if (held.state !== 'ok') return { result: 'skipped-fail-closed' };
-  const rec = held.value;
+  if (held.state === 'unreadable' || (held.state === 'absent' && !blocked)) return { result: 'skipped-fail-closed' };
+  const rec = held.state === 'ok' ? held.value : { global: true, groups: [], persons: [] };
   // One person = one id: the record names a person by the canonical id (person-id.ts), whatever spelling the contact row carries, or the strict carry parser refuses the entry and the whole
   // record is left out of the sealed vault. An id the rule refuses is not a person: nothing is written.
   const person = canonicalPersonId(id);
@@ -89,7 +84,8 @@ export function decideBlock(held: SealedRead<SuppressionRecord>, id: string, blo
   const others = rec.persons.filter((p) => canonicalPersonId(p) !== person);
   if (blocked) {
     if (others.length === rec.persons.length - 1 && rec.persons.includes(person)) return { result: 'already' }; // exactly the canonical entry, nothing else spelling this person
-    return { write: suppressPerson({ ...rec, persons: others }, person), result: 'added' };
+    const write = suppressPerson({ ...rec, persons: others }, person);
+    return held.state === 'absent' ? { write, result: 'added', includeBlockedContacts: true } : { write, result: 'added' };
   }
   // unblock: remove every entry that names this person; nothing written when there was none.
   return others.length === rec.persons.length ? { result: 'already' } : { write: { ...rec, persons: others }, result: 'removed' };
@@ -107,7 +103,8 @@ export async function applyBlockSuppression(
   try {
     const outcome = await store.updateSuppression(ownerFingerprint)<BlockSuppressionOutcome>((held) => decideBlock(held, id, blocked));
     return { wrote: outcome === 'added' || outcome === 'removed', outcome };
-  } catch {
+  } catch (error) {
+    if (error instanceof BlockListUnreadableError) return { wrote: false, outcome: 'skipped-fail-closed' };
     // A write failure (e.g. the session locked between read and write, or a record that keeps changing) never surfaces: the block is still enforced by the fail-closed record state + the
     // `blocked` flag, and a later block retries the write.
     return { wrote: false, outcome: 'skipped-error' };

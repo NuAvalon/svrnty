@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import {
+import { withoutVerifyAndTrust,
   OWNER_MADE_TOP_LEVEL, OWNER_MADE_IN_METADATA, stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged,
 } from './owner-made-state';
 import { contactRecordToEdge } from './contact-edge';
@@ -154,4 +154,13 @@ test('pin: the reviewed lists name no field the projection no longer reads (they
   const { top, meta } = projectionFields();
   assert.deepEqual(Object.keys(REVIEWED_NOT_OWNER_MADE_TOP).filter((f) => f !== 'metadata' && !top.has(f)), []);
   assert.deepEqual(Object.keys(REVIEWED_NOT_OWNER_MADE_META).filter((f) => !meta.has(f)), []);
+});
+
+test('a link made anew: what the owner checked and gave goes, what the other side said and everything else stays, and the input is not changed', () => {
+  const stamp = { owner_verified_at: 't', method: 'in_person', fingerprint: 'f' };
+  const row = { id: 'x', name: 'Ana', owner_verify: stamp, trusted: true, trusted_since: 't', verified_at: 't', trust_level: 'trusted', verification: { method: 'in_person', verified_at: 't' }, mutual: true, they_trust: true, distress_inbound: 'd', metadata: { notes: 'n', owner_verify: stamp, they_trust: true, distress_inbound: 'd' } };
+  const before = structuredClone(row);
+  assert.deepEqual(JSON.parse(JSON.stringify({ ...row, ...withoutVerifyAndTrust(row) })), { id: 'x', name: 'Ana', trust_level: 'known', verification: { method: 'none', verified_at: null }, mutual: true, they_trust: true, distress_inbound: 'd', metadata: { notes: 'n', they_trust: true, distress_inbound: 'd' } });
+  assert.deepEqual(row, before);
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutVerifyAndTrust({ id: 'y', trust_level: 'unverified' }))), { id: 'y', trust_level: 'unverified' });
 });

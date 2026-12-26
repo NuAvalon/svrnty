@@ -24,6 +24,19 @@ export const SVRNTY_BASE_URL: string =
   `https://${SVRNTY_DOMAIN}`;
 
 /**
+ * The relay origin of this build (scheme, host, port; no path), or null when the base URL isn't one. It goes sealed into messages that must say which relay their sender is on, and
+ * the receiver compares it with its own.
+ */
+export function ownBuildOrigin(base: string = SVRNTY_BASE_URL): string | null {
+  try {
+    const u = new URL(base);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * A shortcode share link WITH scheme: `${base}/c/${code}#${keyFragment}`.
  * The key fragment lives after '#' and never reaches the server (client-only decryption).
  */

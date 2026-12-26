@@ -171,6 +171,8 @@ export interface GateSession {
   wrap(open: EnvelopeOpener): EnvelopeOpener;
   /** What this session decided about one blob: {kind:'accepted'} = the gate cleared it (a body is held); a verdict = refused (policy) or undecidable here (fault); null = the session NEVER decided this blob (unseen). A non-package blob is a policy drop ('not-hybrid'). Policy drops are counted when asked. */
   verdictOf(blob: string): GateAnswer | null;
+  /** The id of the pass that CLEARED this blob (32 lower-case hex), or null when the gate did not clear it. Counts nothing. */
+  passOf(blob: string): string | null;
   /** Policy drops by reason since the last call (numbers only), then cleared. */
   takeCounts(): Record<string, number>;
   /** The consume side tells the session which APPLIED-ENVELOPE id (relay, mailbox, relay envelope id, blob hash) a blob has: the persisted claim's env. With the in-memory store this is a no-op. */
@@ -206,7 +208,7 @@ function parseRecordedKey(key: string): { passId: Uint8Array; nonce: Uint8Array 
   return { passId: hexBytes(parts[0]), nonce: hexBytes(parts[1]) };
 }
 
-type Decision = { body: Uint8Array } | { verdict: GateVerdict };
+type Decision = { body: Uint8Array; passId: string } | { verdict: GateVerdict };
 /** A clock fault decided nothing about the envelope, so the session decides it again on the next ask. */
 const isClockFault = (d: Decision): boolean => 'verdict' in d && d.verdict.kind === 'fault' && d.verdict.cause === 'clock';
 
@@ -266,7 +268,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
     try {
       const r = gate({ plaintext: bytes, mailboxId: a.mailboxId, nowEpoch, epochMs: config.epochMs, envelopeTtlMs: config.envelopeTtlMs, book, dedupe });
       if (!r.accept) return { verdict: { kind: 'policy', reason: r.reason } };
-      if (!persisted) return { body: r.body };
+      if (!persisted) return { body: r.body, passId: r.passId };
       // Persisted: ONLY NOW (the gate accepted) is the persisted claim asked. No env bound = fail CLOSED, the claim is never asked.
       const env = envs.get(keyOf(pkg));
       const rec = recorded as { key: string; n: number; u: number } | null;
@@ -283,7 +285,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       if (answer === 'duplicate') return { verdict: { kind: 'policy', reason: 'duplicate' } };
       if (answer !== 'won') return { verdict: { kind: 'fault', cause: 'dedupe' } }; // busy, or anything we do not know: not acked, retried
       claimed.set(keyOf(pkg), { passId, nonce, env, nowEpoch: rec.n, settled: false });
-      return { body: r.body };
+      return { body: r.body, passId: r.passId };
     } catch {
       return { verdict: { kind: 'fault', cause: claimFailed ? 'dedupe' : 'gate' } };
     }
@@ -324,6 +326,11 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       if ('body' in d) return { kind: 'accepted' };
       if (d.verdict.kind === 'policy') counts[d.verdict.reason] = (counts[d.verdict.reason] ?? 0) + 1;
       return d.verdict;
+    },
+    passOf(blob) {
+      const pkg = asMailboxEnvelopePackage(blob);
+      const d = pkg ? memo.get(keyOf(pkg)) : undefined;
+      return d && 'body' in d ? d.passId : null;
     },
     takeCounts() {
       const out = counts;

@@ -45,7 +45,7 @@ function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number)
   const store = side ? side.store : memoryCarrierStore();
   const c = createUpdateCarrier({
     me: ME,
-    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
     transport: {
       async depositBatch(cells) {
         batches.push(t.now);
@@ -250,7 +250,7 @@ test('B12 a PHONE ack starts the backoff over: an update refused 4 times waits 6
   await storeB.putRow(ROW(ME), linkedRow(PEER_EPOCH, MY_EPOCH));
   const b = createUpdateCarrier({
     me: B,
-    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
     transport: { async depositBatch(cells) { for (const c of cells) boxA.push(c.sealed); return cells.map((x) => ({ peer: x.peer, mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER })); } },
     store: storeB,
     device: memoryDeviceStore(),
@@ -425,3 +425,70 @@ test('B19 a deferred cell whose window ended (holdUntil now) waits the normal mi
   await q.run(2 * REST + 60_000);
   assert.deepEqual(gaps(q.batches).slice(0, 2), [REST, REST], 'a resting box: due when its rest ends');
 });
+
+// ── the hour's byte budget counts only what left: a deferred cell is charged before the upload and taken back after ────────────
+const charged = async (p: ReturnType<typeof phone>) => (await p.store.getSent!()).reduce((n, e) => n + e.bytes, 0);
+const postedBytes = (p: ReturnType<typeof phone>, ok: (d: { peer: string; at: number }) => boolean) =>
+  p.deposits.filter(ok).reduce((n, d) => n + storedBytes(d.bytes), 0);
+
+test('B20 a bulk run through a windowed transport: the budget holds exactly the bytes that were posted', async () => {
+  const WINDOW = 60_000;
+  const p = await linked(phone(windowed(8, WINDOW)), 40);
+  await p.c.sendBatch(Array.from({ length: 40 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  await p.run(8 * WINDOW);
+  const accept = windowed(8, WINDOW);
+  assert.equal(await charged(p), postedBytes(p, (d) => accept(d, d.at).mailboxAck));
+});
+
+test('B21 a cell deferred every minute for an hour is charged nothing', async () => {
+  const p = await linked(phone((_c, now) => ({ mailboxAck: false, deferred: true, holdUntil: now + RETRY_MS })), 1);
+  await send(p, peerN(0), 'update', enc('a'));
+  await p.run(60 * 60_000);
+  assert.ok(p.batches.length >= 50, 'it was tried about once a minute');
+  assert.equal(await charged(p), 0);
+});
+
+test('B22 one upload with a posted, a deferred and a refused cell charges the posted and the refused ones only', async () => {
+  const p = await linked(phone((c, now) => (c.peer === peerN(0) ? { mailboxAck: true }
+    : c.peer === peerN(1) ? { mailboxAck: false, deferred: true, holdUntil: now + 30 * 60_000 } : { mailboxAck: false })), 3);
+  await p.c.sendBatch(Array.from({ length: 3 }, (_, i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  assert.equal(p.batches.length, 1);
+  assert.equal(await charged(p), postedBytes(p, (d) => d.peer !== peerN(1)));
+});
+
+test('B23 the correction write fails: the first charge stays (too much counted is the safe side)', async () => {
+  const p = await linked(phone((_c, now) => ({ mailboxAck: false, deferred: true, holdUntil: now + 30 * 60_000 })), 1);
+  const putSent = p.store.putSent!.bind(p.store);
+  let calls = 0;
+  p.store.putSent = async (s) => { if (++calls > 1) throw new Error('write failed'); return putSent(s); };
+  await send(p, peerN(0), 'update', enc('a'));
+  assert.equal(calls, 2, 'the charge, then the correction that failed');
+  assert.equal(await charged(p), postedBytes(p, () => true), 'the whole upload stays charged');
+});
+
+test('B24 a deferred cell in an upload made while the record was in doubt is not counted when the record heals', async () => {
+  const p = await linked(phone((c, now) => (c.peer === peerN(0) ? { mailboxAck: false, deferred: true, holdUntil: now + 30 * 60_000 } : { mailboxAck: true })), 3);
+  const putSent = p.store.putSent!.bind(p.store);
+  p.store.putSent = async () => { throw new Error('write failed'); };
+  await p.c.sendBatch([0, 1].map((i) => ({ peer: peerN(i), kind: 'update' as const, feature: 'know', body: enc('hi') })));
+  p.store.putSent = putSent;
+  await send(p, peerN(2), 'update', enc('heal'));
+  assert.equal(await charged(p), postedBytes(p, (d) => d.peer !== peerN(0)), 'only what left: the in-doubt posted cell and the new one');
+});
+
+test('B25 two uploads at the same moment, the first all posted, the second all deferred: the correction finds its own entry, never one by time', async () => {
+  const p = await linked(phone((c, now) => (c.peer === peerN(1) ? { mailboxAck: false, deferred: true, holdUntil: now + 30 * 60_000 } : { mailboxAck: true })), 2);
+  await send(p, peerN(0), 'bulk', new Uint8Array(4000).fill(1));
+  await send(p, peerN(1), 'update', enc('a'));
+  assert.equal(new Set(p.batches).size, 1, 'both uploads at the same time');
+  const sent = await p.store.getSent!();
+  assert.deepEqual(sent.map((e) => e.bytes), [postedBytes(p, (d) => d.peer === peerN(0))], 'only the posted upload is left, whole');
+});
+
+for (const sealed of [false, true]) {
+  test(`B26 the send record (${sealed ? 'sealed' : 'in-memory'} store): an entry without an id still reads; one with an id comes back with it`, async () => {
+    const { store } = phone(() => ({ mailboxAck: true }), { sealed });
+    await store.putSent!([{ at: 1_000_000_000, bytes: 300 }, { at: 1_000_000_001, bytes: 200, id: '0123456789abcdef' }]);
+    assert.deepEqual(await store.getSent!(), [{ at: 1_000_000_000, bytes: 300 }, { at: 1_000_000_001, bytes: 200, id: '0123456789abcdef' }]);
+  });
+}

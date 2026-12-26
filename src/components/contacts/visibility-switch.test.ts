@@ -162,8 +162,8 @@ test('T8/T9: screen 2 never sequences Admit and setVisible — the one call is a
   const body = read('components/GrowGatePanel.tsx');
   assert.ok(body.includes('admitWithVisibility('), 'screen 2 does not call admitWithVisibility');
   assert.ok(!body.includes('admitGateArrival('), 'screen 2 still calls Admit directly');
-  assert.ok(body.includes("if (!focus || busy !== 'no' || !visAnswered) return;"), 'Admit can run before the switch is on the screen');
-  assert.ok(body.includes("disabled={busy !== 'no' || !visAnswered}"), 'the Admit button works before the switch is on the screen');
+  assert.ok(body.includes("if (!focus || busy !== 'no' || !visAnswered || confirmBlock) return;"), 'Admit can run before the switch is on the screen, or while a Block question is open');
+  assert.ok(body.includes("disabled={busy !== 'no' || !visAnswered || confirmBlock}"), 'the Admit button works before the switch is on the screen, or while a Block question is open');
 });
 
 test('screen 2: the decision names the value that is admitted, and a tab that has to start again locks first and stays busy', () => {
@@ -309,7 +309,7 @@ test('screens 2 and 3: a private contact cannot be moved there, and the sentence
 test('screens 2 and 3: a stop shows its own sentence or "couldn\'t save", never both, and only a failed read takes the value off the screen', () => {
   for (const rel of ['components/GrowGatePanel.tsx']) {
     const body = read(rel);
-    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = describeAtRestError\(end\.error\) \?\? visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
+    assert.match(body, /if \(end\.step === 'unread'\) setVis\(VISIBILITY_UNKNOWN\);\s*const own = admitBlockedMessage\(end\.error\) \?\? describeAtRestError\(end\.error\) \?\? visibilityStopMessage\(end\.error\);\s*setError\(own\);\s*setVisSaveError\(own === null\);/, rel);
     assert.equal((body.match(/setVisSaveError\(true\)/g) ?? []).length, 0, rel);
   }
   // The joiner's sheet: one sentence per stop, its own or the joiner's failure line; the start shown stays, because every Accept reads again and redraws when it differs.

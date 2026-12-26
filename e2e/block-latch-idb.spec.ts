@@ -13,7 +13,7 @@ test.use({ bypassCSP: true });
  * Block and Remove set the beacon LATCH, in a REAL browser: real IndexedDB, real AES-GCM, the real contact store and the real helpers both screens call
  * (setContactBlocked, removeContactWithLatch). Nothing is stubbed. The unit tests hold the rules (src/lib/trust/block-latch.test.ts); this proves the REAL store honours them:
  *  - a Block writes the latch row (sealed, under beacon_latch:) AND the record entry, and the flag; the person is told it finished;
- *  - a Block on an identity with NO suppression record yet (today's dev: the genesis init is not wired) is NOT reported as unfinished: an absent record already suppresses everyone;
+ *  - a Block on an identity with NO suppression record yet is NOT reported as unfinished: an absent record already suppresses everyone;
  *  - Unblock removes the record entry and the flag and LEAVES the latch, and the start-up repair does not write the block back;
  *  - Remove records the removal, latches, then deletes; a keyless contact is simply deleted;
  *  - the start-up reverse pass latches people the record or the removed list names (a restore that died before its rebuild);
@@ -49,12 +49,13 @@ test('DIAGNOSTIC: a Block on an identity with NO suppression record yet finishes
   test.setTimeout(150_000);
   await setup(page);
   const id = await page.evaluate(([o, n, f]) => window.__bl.add(o, n, f), [OWNER, 'Ada', FP1]);
-  expect(await page.evaluate((o) => window.__bl.record(o), OWNER), 'precondition: no record exists (the genesis init is not wired on this tree)').toBeNull();
+  expect(await page.evaluate((o) => window.__bl.record(o), OWNER), 'precondition: this fixture owner has no record').toBeNull();
   const r = await page.evaluate(([o, i, f]) => window.__bl.block(o, i, f, true), [OWNER, id, FP1]);
   expect(r.finished, 'the Block must not be reported as unfinished: the absent record is over-dark, not a gap').toBe(true);
   expect(await page.evaluate(([o, f]) => window.__bl.latchKind(o, f), [OWNER, FP1])).toBe('removed');
   expect(await page.evaluate((i) => window.__bl.isBlocked(i), id)).toBe(true);
   expect(await page.evaluate(() => window.__bl.latchRows())).toBe(1);
+  expect(await page.evaluate(o => window.__bl.record(o), OWNER)).toEqual({ global: true, persons: [FP1] });
 });
 
 test('Block with a record: latch row + record entry + flag; Unblock removes the entry and the flag, LEAVES the latch, and the start-up repair does not write it back', async ({ page }) => {

@@ -11,15 +11,17 @@ import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   GATE_COPY,
   dismissGateArrival,
+  gateBlockConfirmTitle,
   matchGateQuery,
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, blockStanding, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
+import { sendSetAfterAdmit } from '@/lib/trust/giver-set-again';
 import {
   canMove,
   isStaleTab,
@@ -35,8 +37,10 @@ import {
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
 import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
+import { ADMIT_BLOCK_COPY, admitBlockedMessage } from '@/lib/trust/block-list-error';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { growGateFailureMessage } from './grow-gate-copy';
+import { blockGateArrival } from '@/lib/trust/gate-block';
 
 type Props = {
   ownerFp: string;
@@ -106,7 +110,9 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   // Reading can be left with Back. Writing can't: by then somebody is being admitted or dismissed.
   const [busy, setBusy] = useState<'no' | 'reading' | 'writing'>('no');
   const [error, setError] = useState<string | null>(null);
+  const [listLine, setListLine] = useState<string | null>(null); // words only: the commit asks the block list again and decides
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [confirmBlock, setConfirmBlock] = useState(false); // Block asks first, because it is undone only from the contacts screen
   // The visibility switch: absent until its first read has answered. Somebody who already is a contact shows the STORED value; otherwise the saved choice, or ON when
   // there is none. A failed read shows it OFF and unchangeable.
   const [vis, setVis] = useState<ShownVisibility>(VISIBILITY_UNKNOWN);
@@ -141,6 +147,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       setVis(VISIBILITY_UNKNOWN);
       setVisAnswered(true);
       setCheckSwitch(null);
+      setConfirmBlock(false);
       setError(null);
       setLoadError(ATREST_COPY.lockedList);
       setBusy('no');
@@ -214,12 +221,14 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   const closeSheet = () => {
     turn.current += 1;
     setBusy('no');
+    setConfirmBlock(false);
     setFocus(null);
   };
 
   const openAdmit = (a: GateArrival) => {
     const mine = (turn.current += 1);
     setBusy('no');
+    setConfirmBlock(false);
     setFocus(a);
     setName(a.displayName);
     setTags('');
@@ -234,12 +243,16 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       setVis(shown);
       setVisAnswered(true);
     };
+    setListLine(null);
+    blockStanding(ownerFp, a.fingerprint).then((s) => {
+      if (turn.current === mine && s.kind === 'cannot-tell' && s.latch === 'none') setListLine(s.noList ? ADMIT_BLOCK_COPY.beforeTapNoList : ADMIT_BLOCK_COPY.beforeTap);
+    }, () => {}); // not asked (a lock): the lock has its own line, and the Admit asks again
     visibilityStart(ownerFp, a).then((start) => answered(shownFrom(start)), () => answered(VISIBILITY_UNKNOWN));
   };
 
   const onAdmit = async () => {
     // Not before the switch is on the screen: admitting earlier would save a choice the owner never saw.
-    if (!focus || busy !== 'no' || !visAnswered) return;
+    if (!focus || busy !== 'no' || !visAnswered || confirmBlock) return; // not while a Block question is open on the same sheet
     const mine = turn.current;
     const person = focus;
     setError(null);
@@ -267,8 +280,10 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       // ONE call: the contact with the sheet's fields AND the switch, the arrival's removal and the saved choice's removal land together or not at all.
       write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
         setBusy('writing');
-        // M2: the joiner's carried set (if the Gate still holds it) commits in the SAME transaction as the contact: giver-admit.ts takes it once and puts it back on a failure.
-        return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then(() => undefined);
+        // M2: the set held for the joiner commits in the SAME transaction as the contact, read again in every attempt (giver-admit.ts).
+        return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then((road) => {
+          void sendSetAfterAdmit(ownerFp, road); // after the commit, never awaited: the person is admitted whether it leaves now or at the next event
+        });
       },
     });
     if (end.step !== 'done') {
@@ -283,7 +298,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       if (isStaleTab(end.error)) return startAgain();
       // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays. Nobody was admitted either way.
       if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
-      const own = describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
+      const own = admitBlockedMessage(end.error) ?? describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
       setError(own);
       setVisSaveError(own === null);
       setBusy('no');
@@ -307,6 +322,25 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       if (turn.current !== mine) return;
       setError(describeAtRestError(e) ?? growGateFailureMessage(e, 'dismiss'));
       setBusy('no');
+      return;
+    }
+    if (turn.current === mine) closeSheet();
+    await refresh();
+  };
+
+  // Only after the confirm. The card is checked against its keys first; the person leaves the Gate in the commit of the Block itself.
+  const onBlockConfirmed = async () => {
+    if (!focus || busy !== 'no' || !confirmBlock) return;
+    const mine = turn.current;
+    setBusy('writing');
+    try {
+      await blockGateArrival(ownerFp, focus);
+    } catch (e) {
+      if (turn.current !== mine) return;
+      setError(describeAtRestError(e) ?? growGateFailureMessage(e, 'block'));
+      setConfirmBlock(false);
+      setBusy('no');
+      await refresh(); // the Block may have been written in part, so the list shows what is true now
       return;
     }
     if (turn.current === mine) closeSheet();
@@ -385,6 +419,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
         style={{ ...fieldStyle, resize: 'vertical' }}
       />
 
+      {listLine && !error && <p style={{ color: E.muted, fontSize: 13, marginTop: 12 }}>{listLine}</p>}
       {error && <p style={{ color: E.danger, fontSize: 13, marginTop: 12 }}>{error}</p>}
 
       {visAnswered ? (
@@ -409,15 +444,33 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
         <button
           type="button"
           data-testid="grow-gate-admit-confirm"
-          disabled={busy !== 'no' || !visAnswered}
+          disabled={busy !== 'no' || !visAnswered || confirmBlock}
           onClick={() => void onAdmit()}
           style={btnStyle(true)}
         >
           {busy !== 'no' ? '…' : GATE_COPY.admit}
         </button>
-        <button type="button" data-testid="grow-gate-dismiss" disabled={busy !== 'no'} onClick={() => void onDismiss()} style={btnStyle()}>
+        <button type="button" data-testid="grow-gate-dismiss" disabled={busy !== 'no' || confirmBlock} onClick={() => void onDismiss()} style={btnStyle()}>
           {GATE_COPY.dismiss}
         </button>
+        {confirmBlock ? (
+          <div role="alertdialog" aria-labelledby="grow-gate-block-title" data-testid="grow-gate-block-confirm" style={{ border: `1px solid ${E.border}`, borderRadius: 8, padding: 12 }}>
+            <p id="grow-gate-block-title" style={{ margin: 0, fontSize: 14, color: E.text }}>{gateBlockConfirmTitle(focus.displayName)}</p>
+            <p style={{ margin: '6px 0 10px', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{GATE_COPY.blockConfirmLine}</p>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button type="button" data-testid="grow-gate-block-yes" disabled={busy !== 'no'} onClick={() => void onBlockConfirmed()} style={btnStyle()}>
+                {GATE_COPY.block}
+              </button>
+              <button type="button" data-testid="grow-gate-block-cancel" disabled={busy === 'writing'} onClick={() => setConfirmBlock(false)} style={btnStyle()}>
+                {GATE_COPY.blockCancel}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button type="button" data-testid="grow-gate-block" disabled={busy !== 'no'} onClick={() => { setError(null); setConfirmBlock(true); }} style={btnStyle()}>
+            {GATE_COPY.block}
+          </button>
+        )}
         <button type="button" disabled={busy === 'writing'} onClick={closeSheet} style={{ ...btnStyle(), border: 'none' }}>
           Back
         </button>

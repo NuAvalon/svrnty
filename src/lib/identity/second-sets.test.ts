@@ -52,25 +52,44 @@ async function putRawSetting(key: string, value: unknown): Promise<void> {
 }
 const rowOf = async (key: string) => (await rawSettingsRows()).find((r) => r.key === key);
 
+/** The entry without its end date, which must be there and one whole life away (the date itself: trust/waiting-set-age.test.ts). */
+function undated(e: SecondSetEntry): SecondSetEntry {
+  const x = { ...e };
+  if (x.state === 'waiting') assert.ok(Number.isSafeInteger(x.until), 'a set made by an Accept has an end date');
+  delete x.until;
+  return x;
+}
 /** Commit the joiner's set on its own (what admitWithVisibility's `more` adds to its commit), retrying a lost race like the real callers do. The last decision is returned. */
-async function commitSet(o: string, peer: string, fresh = makeFreshJoinerSet(), nowSeconds?: number): Promise<JoinerSetDecision> {
-  let last: JoinerSetDecision | 'leaving' | null = null;
-  await casRetry('second-sets-test', () => commitExtra(() => joinerSetRows(o, peer, fresh, (d) => { last = d; }, nowSeconds)));
-  assert.ok(last && last !== 'leaving', 'a set was decided');
+async function commitSet(o: string, peer: string, fresh = makeFreshJoinerSet(), nowSeconds?: number, invite: string | null = null): Promise<JoinerSetDecision> {
+  let last: JoinerSetDecision | null = null;
+  await casRetry('second-sets-test', () => commitExtra(() => joinerSetRows(o, peer, fresh, (d) => { last = d; }, nowSeconds, undefined, false, invite)));
+  assert.ok(last, 'a set was decided');
   return last as JoinerSetDecision;
 }
 
-test('J1 the strict reader: exactly {peer, passId, key, state}, exact widths, waiting|leaving, one entry per person; anything else is null', () => {
+test('J1 the strict reader: exactly {peer, passId, key, state}, plus anew, elsewhere, invite and endsAt on a waiting one, exact widths, no pass twice, at most four of each state per person; anything else is null', () => {
   const good: SecondSetEntry = { peer: peerOf(1), passId: 'ab'.repeat(16), key: hex64('c'), state: 'waiting' };
-  assert.deepEqual(parseSecondSets([good, { ...good, peer: peerOf(2), state: 'leaving' }]), [good, { ...good, peer: peerOf(2), state: 'leaving' }]);
+  const theirs: SecondSetEntry = { ...good, peer: peerOf(2), passId: 'cd'.repeat(16), state: 'leaving' };
+  assert.deepEqual(parseSecondSets([good, theirs]), [good, theirs]);
+  assert.deepEqual(parseSecondSets([{ ...good, anew: true }]), [{ ...good, anew: true }], 'the link is made anew: said on a waiting set only');
+  assert.deepEqual(parseSecondSets([{ ...good, anew: true, elsewhere: true }]), [{ ...good, anew: true, elsewhere: true }]);
+  assert.deepEqual(parseSecondSets([{ ...good, elsewhere: true }]), [{ ...good, elsewhere: true }]);
   assert.deepEqual(parseSecondSets([]), []);
+  const full = { ...good, invite: 'i1', endsAt: 'ef'.repeat(16) };
+  assert.deepEqual(parseSecondSets([full]), [full]);
+  const many = (n: number, state: SecondSetEntry['state']) => Array.from({ length: n }, (_, i) => ({ ...good, state, passId: (state === 'waiting' ? 'a' : 'b').repeat(31) + i }));
+  const most = [...many(4, 'waiting'), ...many(4, 'leaving')];
+  assert.deepEqual(parseSecondSets(most), most, 'four waiting and four leaving');
   const bad: unknown[] = [
     null, {}, 'x', [null], [[]], [{ ...good, extra: 1 }], [{ peer: good.peer, passId: good.passId, key: good.key }],
     [{ ...good, peer: good.peer.toUpperCase().replace(/[0-9]/g, 'A') }], [{ ...good, peer: good.peer.slice(2) }],
     [{ ...good, passId: good.passId.slice(2) }], [{ ...good, passId: good.passId.toUpperCase() }],
     [{ ...good, key: good.key.slice(2) }], [{ ...good, key: 'C'.repeat(64) }], [{ ...good, key: 'g'.repeat(64) }],
     [{ ...good, state: 'current' }], [{ ...good, state: '' }], [{ ...good, state: null }],
-    [good, { ...good, passId: 'cd'.repeat(16) }], // two entries for one person
+    many(5, 'waiting'), many(5, 'leaving'), [good, good], [good, { ...good, peer: peerOf(2) }], // a fifth, and one pass named twice
+    ...['invite', 'endsAt'].flatMap((k) => [[{ ...good, state: 'leaving', [k]: 'ef'.repeat(16) }], [{ ...good, [k]: '' }], [{ ...good, [k]: 1 }], [{ ...good, [k]: undefined }], [{ ...good, [k]: 'x'.repeat(257) }]]),
+    [{ ...good, anew: false }], [{ ...good, anew: 1 }], [{ ...good, anew: undefined }], [{ ...good, state: 'leaving', anew: true }], [{ ...good, anew: true, extra: 1 }],
+    [{ ...good, elsewhere: false }], [{ ...good, state: 'leaving', elsewhere: true }], [{ ...good, anew: true, elsewhere: 1 }],
   ];
   for (const [i, b] of bad.entries()) assert.equal(parseSecondSets(b), null, `bad shape #${i} refused`);
 });
@@ -92,34 +111,60 @@ test('J2 a first set: the pass goes into the book for this person with a seq abo
   assert.deepEqual(book.value.filter((e) => e.peer === p), [{ passId: d.passId, pass: fresh.pass, peer: p, seq: d.seq }], 'exactly one pass for this person, the fresh one');
   assert.equal(book.value.filter((e) => e.peer === peerOf(9)).length, 1, 'control: the other person\'s pass is untouched');
   assert.equal(await readGateHighWater(o), d.seq, 'the mark moved to the new seq');
-  assert.deepEqual(await readSecondSets(o), { state: 'ok', value: [{ peer: p, passId: d.passId, key: fresh.key, state: 'waiting' }] });
+  const stored = await readSecondSets(o);
+  assert.ok(stored.state === 'ok');
+  assert.deepEqual(stored.value.map(undated), [{ peer: p, passId: d.passId, key: fresh.key, state: 'waiting' }]);
   assert.equal(await joinerSetIsStored(o, p, d), true);
   assert.equal(await joinerSetIsStored(o, p, { ...d, key: hex64('e') }), false, 'NEG: another K is not this set');
   assert.equal(await joinerSetIsStored(o, peerOf(2), d), false, 'NEG: not stored for another person');
 });
 
-test('J3 while a set WAITS for this person, another Accept carries THAT SAME set and writes nothing (plan v8 "Several Grows in a row"); another person gets their own', async () => {
+test('J3 the SAME invite accepted again carries THAT SAME set and writes nothing (later: only its new end date); another invite, or none named, gets a set of its own and the older one goes on waiting (plan v10, rule 9); another person gets their own', async () => {
   await unlocked();
   const o = owner();
   const p = peerOf(1);
-  const first = await commitSet(o, p);
+  const now = Math.floor(Date.now() / 1000);
+  const first = await commitSet(o, p, undefined, now, 'invite-1');
   const before = JSON.stringify(await rawSettingsRows());
-  const again = await commitSet(o, p, makeFreshJoinerSet());
+  const again = await commitSet(o, p, makeFreshJoinerSet(), now, 'invite-1');
   assert.deepEqual({ ...again, reused: false }, first, 'the same pass, id, seq and K');
   assert.equal(again.reused, true);
   assert.equal(JSON.stringify(await rawSettingsRows()), before, 'nothing was written');
+  const dateOf = async () => { const r = await readSecondSets(o); return r.state === 'ok' ? r.value[0].until! : 0; };
+  const date = await dateOf();
+  assert.equal((await commitSet(o, p, makeFreshJoinerSet(), now + 5, 'invite-1')).passId, first.passId);
+  assert.equal(await dateOf(), date + 5, 'later, only the end date moves');
   const other = await commitSet(o, peerOf(2));
   assert.notEqual(other.passId, first.passId);
   assert.notEqual(other.key, first.key);
   const sets = await readSecondSets(o);
   assert.ok(sets.state === 'ok' && sets.value.length === 2);
+  const second = await commitSet(o, p, undefined, undefined, 'invite-2');
+  const third = await commitSet(o, p);
+  assert.equal(new Set([first, second, third].flatMap((d) => [d.passId, d.key])).size, 6, 'three sets, nothing shared');
+  assert.deepEqual([second.reused, third.reused], [false, false]);
+  const all = await readSecondSets(o);
+  assert.ok(all.state === 'ok');
+  assert.deepEqual(all.value.filter((e) => e.peer === p).map((e) => [e.passId, e.state, e.invite]), [[first.passId, 'waiting', 'invite-1'], [second.passId, 'waiting', 'invite-2'], [third.passId, 'waiting', undefined]]);
+  assert.equal((await commitSet(o, p, undefined, undefined, 'invite-1')).passId, first.passId, 'the first invite still finds its own set');
 });
 
-test('J4 R3: two Accepts at once (two taps, two tabs) end with ONE set; both callers end up holding that same set', async () => {
+test('J3b the cap: a fifth waiting set lets the OLDEST go with its pass; the four newer ones stay', async () => {
+  await unlocked();
+  const o = owner();
+  const p = peerOf(1);
+  const made = [];
+  for (let i = 0; i < 5; i++) made.push((await commitSet(o, p, undefined, undefined, `i${i}`)).passId);
+  const [sets, book] = [await readSecondSets(o), await readIssuedGatePasses(o)];
+  assert.ok(sets.state === 'ok' && book.state === 'ok');
+  assert.deepEqual([sets.value.map((e) => e.passId), book.value.map((e) => e.passId)], [made.slice(1), made.slice(1)]);
+});
+
+test('J4 R3: two Accepts of one invite at once (two taps, two tabs) end with ONE set; both callers end up holding that same set', async () => {
   await unlocked();
   const o = owner();
   const p = peerOf(3);
-  const [a, b] = await Promise.all([commitSet(o, p), commitSet(o, p)]);
+  const [a, b] = await Promise.all([1, 2].map(() => commitSet(o, p, undefined, undefined, 'invite-1')));
   assert.equal(a.passId, b.passId);
   assert.equal(a.key, b.key);
   assert.equal(a.pass, b.pass);
@@ -142,7 +187,7 @@ test('J5 a waiting entry whose pass is gone from the book (a Block took the pass
   assert.equal(d.key, fresh.key);
   const sets = await readSecondSets(o);
   assert.ok(sets.state === 'ok');
-  assert.deepEqual(sets.value, [{ peer: p, passId: d.passId, key: fresh.key, state: 'waiting' }]);
+  assert.deepEqual(sets.value.map(undated), [{ peer: p, passId: d.passId, key: fresh.key, state: 'waiting' }]);
   assert.equal(sets.value.some((e) => e.key === old.key), false, 'NEG: the old K is gone');
 });
 
@@ -186,46 +231,21 @@ test('J7 a bad person or a bad fresh set is refused before anything is read, and
   assert.equal(await rowOf(`second_sets:${o}`), undefined);
 });
 
-test('J8 a LEAVING entry for this person (I am their giver, M2) = the no-root road: decided \'leaving\', the commit writes no pass row and no set, and drops nothing', async () => {
+test('J8 a LEAVING set for this person (I am their giver too) no longer blocks my Accept (plan v10): a fresh set waits beside it, and the leaving one stays as it was', async () => {
   await unlocked();
   const o = owner();
   const p = peerOf(6);
-  const other = peerOf(7);
   const leaving: SecondSetEntry = { peer: p, passId: 'c1'.repeat(16), key: hex64('e'), state: 'leaving' };
-  const waitingOther = await commitSet(o, other); // another person's waiting set: must survive untouched
+  const waitingOther = await commitSet(o, peerOf(7)); // another person's waiting set: must survive untouched
   const list = await readSecondSets(o);
   assert.ok(list.state === 'ok');
   await _writeSecondSetsForTests(o, [...list.value, leaving]);
-  const before = JSON.stringify(await rawSettingsRows());
-  let last: JoinerSetDecision | 'leaving' | null = null;
-  await casRetry('second-sets-test', () => commitExtra(() => joinerSetRows(o, p, makeFreshJoinerSet(), (d) => { last = d; })));
-  assert.equal(last, 'leaving');
-  const direct = await joinerSetRows(o, p, makeFreshJoinerSet(), () => {});
-  assert.deepEqual([direct.ops.length, direct.expects.map((e) => e.key)], [0, [`gate_passes:${o}`, `second_sets:${o}`]], 'no op, and both rows stay pinned');
-  assert.equal(JSON.stringify(await rawSettingsRows()), before, 'no row changed: no pass row, no set written, nothing dropped');
-  const book = await readIssuedGatePasses(o);
-  assert.ok(book.state === 'ok' && !book.value.some((e) => e.peer === p), 'no pass for this person');
+  const d = await commitSet(o, p);
+  assert.equal(await joinerSetIsStored(o, p, d), true);
   const after = await readSecondSets(o);
   assert.ok(after.state === 'ok');
-  assert.deepEqual(after.value.find((e) => e.peer === p), leaving, 'the leaving set is kept as it was');
-  assert.equal(after.value.find((e) => e.peer === other)?.passId, waitingOther.passId, 'the other person\'s set is untouched');
-  assert.equal(await hasWaitingSet(o, p), false);
-  assert.equal(await passExchangeState(o, p, { offered: () => false, waiting: hasWaitingSet }), 'none', 'reads none');
-});
-
-test('J8b the road is not dead: once the leaving set has gone, the next Grow makes the exchange (a fresh waiting set + its pass)', async () => {
-  await unlocked();
-  const o = owner();
-  const p = peerOf(8);
-  await _writeSecondSetsForTests(o, [{ peer: p, passId: 'c2'.repeat(16), key: hex64('f'), state: 'leaving' }]);
-  let first: JoinerSetDecision | 'leaving' | null = null;
-  await casRetry('second-sets-test', () => commitExtra(() => joinerSetRows(o, p, makeFreshJoinerSet(), (d) => { first = d; })));
-  assert.equal(first, 'leaving');
-  await _writeSecondSetsForTests(o, []); // M2 drops the leaving set once the new one is proved
-  const fresh = makeFreshJoinerSet();
-  const d = await commitSet(o, p, fresh);
-  assert.equal(d.reused, false);
-  assert.equal(await joinerSetIsStored(o, p, d), true, 'the exchange happened: a waiting set and its pass are stored');
+  assert.deepEqual(after.value.filter((e) => e.peer === p).map(undated), [leaving, { peer: p, passId: d.passId, key: d.key, state: 'waiting' }]);
+  assert.equal(after.value.find((e) => e.peer !== p)?.passId, waitingOther.passId, 'the other person\'s set is untouched');
 });
 
 test('J9 sealed and listed: no stored row holds K, the pass or the person in any form; second-sets is in OWNER_SEALED_SETTINGS; NO export carries K', async () => {

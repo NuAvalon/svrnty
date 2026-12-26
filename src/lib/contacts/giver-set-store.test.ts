@@ -7,7 +7,7 @@ import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-tes
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, getContactByFingerprint, createBeaconPorts,
   readSecondSets, readIssuedGatePasses, getOutboundGatePass, getPairKey, setPairKey,
-  giverSetRows, AnswerAlreadyUsed, secondSetFor, type GiverSetDecision,
+  giverSetRows, AnswerAlreadyUsed, secondSetsFor, type GiverSetDecision,
 } from '@/lib/identity/client-store';
 import type { JoinerCarriedPass } from '@/lib/trust/joiner-response';
 import { admitWithVisibility } from './pending-visibility';
@@ -72,7 +72,7 @@ test('road c: the same set again (a new nonce) -> nothing written', async () => 
   assert.equal(await getPairKey(alice.fingerprint, bob.fingerprint), s.pairKey);
 });
 
-test('road d: a NEW set -> the old one LEAVING (its pass + K), K and outbound replaced, a fresh pass issued; an older leaving one goes', async () => {
+test('road d: a NEW set -> the old one LEAVING (its pass + K), K and outbound replaced, a fresh pass issued; an older leaving one goes on receiving beside it (plan v10, rule 4)', async () => {
   const s1 = carried('c'); const s2 = carried('d', 0); const s3 = carried('e', 0);
   await admit(s1, 'nonce-1');
   const [p1] = await issuedTo(bob.fingerprint);
@@ -84,11 +84,40 @@ test('road d: a NEW set -> the old one LEAVING (its pass + K), K and outbound re
   assert.equal(after2.length, 2);
   const p2 = after2.find((p) => p.passId !== p1.passId)!;
   assert.deepEqual(await admit(s3, 'nonce-3'), ['new-leaving']);
-  assert.deepEqual((await sets()).map((e) => [e.passId, e.key]), [[p2.passId, s2.pairKey]]);
+  assert.deepEqual((await sets()).map((e) => [e.passId, e.key, e.state]), [[p1.passId, s1.pairKey, 'leaving'], [p2.passId, s2.pairKey, 'leaving']]);
   const after3 = (await issuedTo(bob.fingerprint)).map((p) => p.passId);
-  assert.equal(after3.length, 2, 'the current set + the leaving one, never more');
-  assert.ok(after3.includes(p2.passId));
-  assert.equal(after3.includes(p1.passId), false, 'the older leaving set and its book pass go');
+  assert.equal(after3.length, 3, 'the current set and both older ones: what he sent under either may still be on its way');
+  assert.ok(after3.includes(p2.passId) && after3.includes(p1.passId));
+});
+
+test('the cap: a sixth set lets the OLDEST leaving one go with its book pass; the four newer ones stay', async () => {
+  const passes: string[] = [];
+  for (const [i, k] of [...'cdef98'].entries()) {
+    await admit(carried(k, 0), `nonce-${i}`);
+    passes.push((await issuedTo(bob.fingerprint)).at(-1)!.passId);
+  }
+  assert.deepEqual((await sets()).map((e) => [e.passId, e.state]), passes.slice(1, 5).map((p) => [p, 'leaving']));
+  assert.deepEqual((await issuedTo(bob.fingerprint)).map((p) => p.passId), passes.slice(1));
+});
+
+test('one set is admitted once (plan v10, rule 6): an older set that comes again under a new invite changes nothing, whichever set is current', async () => {
+  const s1 = carried('c'); const s2 = carried('d', 0);
+  await admit(s1, 'nonce-1');
+  await admit(s2, 'nonce-2');
+  const before = [await sets(), await issuedTo(bob.fingerprint), await getPairKey(alice.fingerprint, bob.fingerprint), await getOutboundGatePass(alice.fingerprint, bob.fingerprint)];
+  assert.deepEqual(await admit(s1, 'nonce-3'), ['same']);
+  assert.deepEqual([await sets(), await issuedTo(bob.fingerprint), await getPairKey(alice.fingerprint, bob.fingerprint), await getOutboundGatePass(alice.fingerprint, bob.fingerprint)], before);
+});
+
+test('my number is above the current set, whatever they sent; a number out of range is refused and nothing is written', async () => {
+  await admit(carried('c', 0xf0000100), 'nonce-1');
+  const seqs = async () => (ok(await readIssuedGatePasses(alice.fingerprint)) as Array<{ seq: number }>).map((p) => p.seq);
+  const [first] = await seqs();
+  assert.ok(first < 0xf0000100, 'a first set has no current one to be above');
+  await admit(carried('d', 1), 'nonce-2');
+  assert.equal((await seqs())[1], 0xf0000101);
+  await assert.rejects(admit(carried('e', 0xf0100001), 'nonce-3'), /out of range/);
+  assert.equal((await seqs()).length, 2);
 });
 
 test('an answer already used (same invite nonce + joiner) is refused before any road: nothing written', async () => {
@@ -176,15 +205,15 @@ for (const road of ['b', 'd'] as const) {
   });
 }
 
-test('secondSetFor: null before road d; after road d the LEAVING set (the pass I issued for it + its K); locked -> throws', async () => {
+test('secondSetsFor: empty before road d; after road d the LEAVING set (the pass I issued for it + its K); locked -> throws', async () => {
   const s1 = carried('c');
   await admit(s1, 'nonce-1');
-  assert.equal(await secondSetFor(alice.fingerprint, bob.fingerprint), null);
+  assert.deepEqual(await secondSetsFor(alice.fingerprint, bob.fingerprint), []);
   const [p1] = await issuedTo(bob.fingerprint);
   await admit(carried('d', 0), 'nonce-2');
-  assert.deepEqual(await secondSetFor(alice.fingerprint, bob.fingerprint), { passId: p1.passId, key: s1.pairKey, state: 'leaving' });
+  assert.deepEqual(await secondSetsFor(alice.fingerprint, bob.fingerprint), [{ passId: p1.passId, key: s1.pairKey, state: 'leaving' }]);
   lockSession();
-  await assert.rejects(secondSetFor(alice.fingerprint, bob.fingerprint));
+  await assert.rejects(secondSetsFor(alice.fingerprint, bob.fingerprint));
 });
 
 // The card's state, on the real store and the real mirror: after road a the person reads 'none' (no passes: the card shows the line); after road b, 'mutual'
@@ -238,7 +267,7 @@ async function admitWithRace(set: JoinerCarriedPass, nonce: string, race: () => 
 
 test('RACE: a Block landing between the read and the commit -> the retry refuses, nothing written', async () => {
   const ports = createBeaconPorts(alice.fingerprint);
-  await assert.rejects(admitWithRace(carried('c'), 'nonce-r1', async () => { await ports.latch.setLatched(await ports.pairIdFor(bob.fingerprint), 'local'); }), /latched/);
+  await assert.rejects(admitWithRace(carried('c'), 'nonce-r1', async () => { await ports.latch.setLatched(await ports.pairIdFor(bob.fingerprint), 'local'); }), /block list/);
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
   assert.equal(await getPairKey(alice.fingerprint, bob.fingerprint), null);
   assert.equal((await issuedTo(bob.fingerprint)).length, 0);

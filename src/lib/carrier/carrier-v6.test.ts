@@ -22,7 +22,7 @@ function solo(me: string, peers: string[], over: Partial<CarrierDeps> = {}, stor
   const wire: { to: string; blob: Uint8Array }[] = [];
   const deps: CarrierDeps = {
     me, store, device: memoryDeviceStore(), now: () => t.now, gOf: async () => 0,
-    keys: async () => ({ current: cur(PAIR), second: null }),
+    keys: async () => ({ current: cur(PAIR), others: [] }),
     transport: {
       async depositBatch(cells) {
         return cells.map((c) => {
@@ -184,7 +184,7 @@ test('V6-LEAVING a cut on a LEAVING key set, while the newer set\'s row has used
   const a = w.phone(A, () => t.now);
   const b = w.phone(B, () => t.now);
   // B has moved to a new set; the old one is leaving there. A still sends on the old set.
-  await keys(w, b, B, A, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: cur(PAIR).passId } });
+  await keys(w, b, B, A, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: cur(PAIR).passId }] });
   await a.send({ peer: B, kind: 'update', feature: 'note', body: enc('n1') });
   await a.send({ peer: B, kind: 'update', feature: 'line', breakKind: true, cut: true, body: enc('BLOCK') });
   await a.tick(t.now);
@@ -203,13 +203,13 @@ test('V6-LEAVING-NEWER once the newer set\'s row has used an update, a VALID new
   const a = w.phone(A, () => t.now);
   const b = w.phone(B, () => t.now);
   const notes = got(b, 'note');
-  const moved: CarrierKeySets = { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: cur(PAIR).passId } };
+  const moved: CarrierKeySets = { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: cur(PAIR).passId }] };
   await keys(w, a, A, B, moved);
   await keys(w, b, B, A, moved);
   await a.send({ peer: B, kind: 'update', feature: 'note', body: enc('new') });
   await pump(w, [[A, a], [B, b]], t);
   assert.deepEqual(notes.map((x) => x.text), ['new']);
-  await keys(w, a, A, B, { current: cur(PAIR), second: null }); // the old key, as its holder would use it
+  await keys(w, a, A, B, { current: cur(PAIR), others: [] }); // the old key, as its holder would use it
   await a.send({ peer: B, kind: 'update', feature: 'line', breakKind: true, cut: true, body: enc('BLOCK') });
   await pump(w, [[A, a], [B, b]], t);
   assert.deepEqual(w.delivered.get(B)!.map((x) => x.body), [], 'nothing ends');
@@ -228,8 +228,8 @@ async function soloSets(me: string, peer: string, sets: CarrierKeySets) {
   await store.putRow(R(peer), linked(), Infinity);
   return { c, t, net, wire };
 }
-const onlyOld: CarrierKeySets = { current: cur(PAIR), second: null };
-const movedSets: CarrierKeySets = { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: cur(PAIR).passId } };
+const onlyOld: CarrierKeySets = { current: cur(PAIR), others: [] };
+const movedSets: CarrierKeySets = { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: cur(PAIR).passId }] };
 for (const [name, sets, queued] of [['CONTROL the set is current, one update queued', onlyOld, 1], ['CONTROL the set is leaving, nothing queued', movedSets, 0], ['the set is leaving, one update queued', movedSets, 1]] as const) {
   test(`V6-P8 ${name}: A blocks B while the mailbox has not accepted A's last update; the Block reaches B's feature`, async () => {
     const a = await soloSets(A, B, onlyOld); const b = await soloSets(B, A, sets);
@@ -259,14 +259,14 @@ test('V6-ORDER once the current set\'s row has used an update, a late update on 
   const b = w.phone(B, () => t.now);
   const notes = got(b, 'note');
   // Both move to K2 (the old set leaving), and the new rows exchange epochs; an update lands on the new set.
-  const moved: CarrierKeySets = { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: cur(PAIR).passId } };
+  const moved: CarrierKeySets = { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: cur(PAIR).passId }] };
   await keys(w, a, A, B, moved);
   await keys(w, b, B, A, moved);
   await a.send({ peer: B, kind: 'update', feature: 'note', body: enc('new') });
   await pump(w, [[A, a], [B, b]], t);
   assert.deepEqual(notes.map((x) => x.text), ['new']);
   // Now an update comes on the OLD set (A's phone holds only the old key, as a stale tab or a late resend would).
-  await keys(w, a, A, B, { current: cur(PAIR), second: null });
+  await keys(w, a, A, B, { current: cur(PAIR), others: [] });
   await a.send({ peer: B, kind: 'update', feature: 'note', body: enc('late') });
   await pump(w, [[A, a], [B, b]], t);
   assert.ok(neverBack(notes), `order: ${notes.map((x) => `${x.text}@(${x.era},${x.seq})`).join(' ')}`);

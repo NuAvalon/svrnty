@@ -327,8 +327,8 @@ function makeWorld(o: WorldOptions = {}) {
   function link(x: Phone, y: Phone): Uint8Array {
     const key = rng(32);
     pairKeys.set(pairId(x.me, y.me), [key]);
-    keys.set(`${x.me}>${y.me}`, { current: setOf(key), second: null });
-    keys.set(`${y.me}>${x.me}`, { current: setOf(key), second: null });
+    keys.set(`${x.me}>${y.me}`, { current: setOf(key), others: [] });
+    keys.set(`${y.me}>${x.me}`, { current: setOf(key), others: [] });
     x.linked.push(y.me);
     y.linked.push(x.me);
     return key;
@@ -347,7 +347,7 @@ function makeWorld(o: WorldOptions = {}) {
     if (!all.includes(next)) all.push(next);
     for (const p of who) {
       const peer = p === x ? y.me : x.me;
-      keys.set(`${p.me}>${peer}`, { current: setOf(next), second: { ...setOf(old), state: 'leaving' } });
+      keys.set(`${p.me}>${peer}`, { current: setOf(next), others: [{ ...setOf(old), state: 'leaving' }] });
       await p.carrier.keysChanged(peer);
     }
     return next;

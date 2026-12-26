@@ -18,24 +18,28 @@ import {
   admitCleanupRows,
   commitExtra,
   enqueueGateArrival,
-  enqueueGateArrivalAndRecordAccepted,
   getContactByFingerprint,
   getGateArrival,
   issuedCodeChannel,
   markAcceptedInMap,
   recordAcceptedJoiner,
   removeGateArrival,
+  turnAwayIfBlocked,
+  turnAwayInMap,
   releaseAcceptedId,
+  takeAnswerAtGate,
   type ContactRecord,
+  type GateAnswerTaken,
   type GateArrival,
   type GrowMintChannel,
   type IssuedCodeMap,
 } from '@/lib/identity/client-store';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { casRetry } from '@/lib/identity/contact-cas';
+import { frameSafeName, isBlankName } from '@/lib/identity/frame-safe-name';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
-import type { JoinerCarriedPass, PendingJoiner } from '@/lib/trust/joiner-response';
-import { holdCarried, holdEpoch, noteGateReport, type GateReport } from '@/lib/trust/carried-pass-hold';
+import type { PendingJoiner } from '@/lib/trust/joiner-response';
+import { holdEpoch, noteGateReport, type GateReport, type GateReportKind } from '@/lib/trust/carried-pass-hold';
 import '@/lib/trust/carried-pass-hold-lock';
 
 export type { GateArrival, GrowMintChannel };
@@ -71,7 +75,17 @@ export const GATE_COPY = {
   groupLabel: 'Group (optional)',
   notesLabel: 'Note (optional)',
   provenance: 'Joined from',
+  // Block at the Gate. The confirm's title is gateBlockConfirmTitle(name).
+  block: 'Block',
+  blockConfirmLine: "They'll be blocked and hidden. To undo it, open them in your contacts and choose Unblock.",
+  blockCancel: 'Cancel',
 } as const;
+
+/** The Block confirm's title. The name is the stranger's own text, so it is filled the way the visibility switch fills it (visibilitySwitchFill): frameSafeName in quotes, so it
+ *  can't read as our sentence, close the quotes or reorder the line (bidi controls go); a name that shows nothing becomes "this person". */
+export function gateBlockConfirmTitle(name: unknown): string {
+  return `Block ${isBlankName(name) ? 'this person' : `"${frameSafeName(name)}"`}?`;
+}
 
 /** Clamp an attacker-typed display name for Gate / admit (defense-in-depth, not XSS). */
 export function clampArrivalName(raw: unknown): string {
@@ -238,94 +252,71 @@ export function arrivalFromPendingJoiner(
   return arrival;
 }
 
-/**
- * #1105 M1c: what acceptJoinerAtGate needs for a carried pass: the in-memory hold and the report sink. Nothing here writes to any store: the
- * outbound passes have LIVE readers (v2-send-route), so the Gate stays dark until the go-live slice (gate-outbound-passes.test.ts O11).
- */
-export interface CarriedPassDeps {
-  hold: (owner: string, inviteNonce: string, joinerFp: string, carried: JoinerCarriedPass, atEpoch: number) => 'held' | 'same' | 'conflict' | 'stale';
-  /** Person + kind only. */
-  report: (r: GateReport) => void;
+/** The store functions the Gate uses; tests pass their own. With `takeAnswerAtGate` (always there in the app) an arrival is ONE commit; a double without it keeps no carried set. */
+export interface GateStore {
+  getContactByFingerprint: typeof getContactByFingerprint;
+  getGateArrival: typeof getGateArrival;
+  enqueueGateArrival: typeof enqueueGateArrival;
+  takeAnswerAtGate?: typeof takeAnswerAtGate;
+  turnAwayIfBlocked?: typeof turnAwayIfBlocked;
+  recordAcceptedJoiner: typeof recordAcceptedJoiner;
 }
+const realGateStore: GateStore = { getContactByFingerprint, getGateArrival, enqueueGateArrival, takeAnswerAtGate, turnAwayIfBlocked, recordAcceptedJoiner };
 
-export function carriedPassDepsFor(): CarriedPassDeps {
-  return { hold: holdCarried, report: noteGateReport };
-}
-
-/** #1105 M1c: hold an arrival's carried pass in memory until the giver's Admit; a different second one for the same arrival is reported, the first kept. */
-function holdForArrival(ownerFp: string, pj: PendingJoiner, c: JoinerCarriedPass, deps: CarriedPassDeps, atEpoch: number): void {
-  let r: 'held' | 'same' | 'conflict' | 'stale';
-  try {
-    r = deps.hold(ownerFp, pj.inviteNonce, pj.fingerprint, c, atEpoch);
-  } catch {
-    r = 'conflict';
-  }
-  if (r === 'conflict') deps.report({ person: pj.fingerprint, kind: 'hold-conflict' });
-}
+/** What the Gate reports for an answer it did not keep as sent. Everything else is an ordinary outcome. */
+const REPORTED: Partial<Record<GateAnswerTaken, GateReportKind>> = { older: 'other-arrival', 'out-of-range': 'out-of-range' };
 
 /**
  * Giver consume: persist at the Gate, consume the code slot, do NOT addContact.
- * Injected store in tests; production passes the real IndexedDB helpers.
- * #1105 M1c: a carried pass (pj.carriedPass) is held in memory for a new arrival or a redelivery of the SAME arrival (holdForArrival), and
- * dropped + reported for a waiting arrival from ANOTHER invite and for someone ALREADY in the book ('existing-contact': storing their pass would
- * feed live send routing before go-live; that write belongs to the go-live slice). It never reaches the Gate map or any store.
+ * A carried set (pj.carriedPass) is kept in the owner-sealed held answers until the owner's Admit (client-store takeAnswerAtGate): while the person waits their newest answer counts.
+ * For someone ALREADY in the book it is dropped and reported ('existing-contact'): their own road is a later step. It never reaches the Gate entry, a log or a report.
+ * `repeat`: verifyJoinerResponse knew this answer's invite and person already. It counts only while the person still waits, and never brings anybody back.
  */
 export async function acceptJoinerAtGate(
   ownerFp: string,
   pj: PendingJoiner,
   codes: IssuedCodeMap,
-  store: {
-    getContactByFingerprint: typeof getContactByFingerprint;
-    getGateArrival: typeof getGateArrival;
-    enqueueGateArrival: typeof enqueueGateArrival;
-    enqueueGateArrivalAndRecordAccepted?: typeof enqueueGateArrivalAndRecordAccepted;
-    recordAcceptedJoiner: typeof recordAcceptedJoiner;
-  } = {
-    getContactByFingerprint,
-    getGateArrival,
-    enqueueGateArrival,
-    enqueueGateArrivalAndRecordAccepted,
-    recordAcceptedJoiner,
-  },
-  pass: CarriedPassDeps = carriedPassDepsFor(),
+  store: GateStore = realGateStore,
+  report: (r: GateReport) => void = noteGateReport,
+  repeat = false,
 ): Promise<{ ignited: boolean } | null> {
-  const carried = pj.carriedPass;
-  // The session epoch, read BEFORE the first await (Apollo 664): a lock, logout or identity switch during any await below clears the holds and moves it, and
-  // then this call neither fills a hold nor files a report (a report names a person; it must not outlive the session either).
+  const carried = pj.carriedPass ?? null;
+  // The session epoch, read BEFORE the first await: a lock, logout or identity switch during any await below moves it, and then no report is filed (it names a person).
   const atEpoch = holdEpoch();
-  const live = (): boolean => holdEpoch() === atEpoch;
-  const deps: CarriedPassDeps = { ...pass, report: (r) => { if (live()) pass.report(r); } };
+  const tell = (kind: GateReportKind): void => { if (holdEpoch() === atEpoch) report({ person: pj.fingerprint, kind }); };
   const existing = await store.getContactByFingerprint(ownerFp, pj.fingerprint);
   if (existing) {
-    if (carried) deps.report({ person: pj.fingerprint, kind: 'existing-contact' });
-    markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
-    await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
-    return null;
-  }
-  const waiting = await store.getGateArrival(ownerFp, pj.fingerprint);
-  if (waiting) {
-    if (carried) {
-      if (waiting.inviteNonce === pj.inviteNonce) holdForArrival(ownerFp, pj, carried, deps, atEpoch);
-      else deps.report({ person: pj.fingerprint, kind: 'other-arrival' });
+    if (repeat) return null;
+    if (await store.turnAwayIfBlocked?.(ownerFp, pj.inviteNonce, pj.fingerprint)) {
+      turnAwayInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint, Date.now());
+      return null; // no report either: nothing on this device says that a blocked person answered
     }
+    if (carried) tell('existing-contact');
     markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
     await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
     return null;
   }
-  const mintChannel = issuedCodeChannel(codes, ownerFp, pj.inviteNonce);
-  const arrival = arrivalFromPendingJoiner(pj, mintChannel);
-  if (store.enqueueGateArrivalAndRecordAccepted) {
-    const decision = await store.enqueueGateArrivalAndRecordAccepted(ownerFp, arrival, pj.inviteNonce, pj.fingerprint);
-    if (decision !== 'recorded') return null;
-  } else {
-    // Test-double seam only: production always carries the atomic writer above. The snapshot is marked BEFORE this seam's persist
-    // call, as it was before the atomic writer existed: file-backed seams merge the marked snapshot.
-    await store.enqueueGateArrival(ownerFp, arrival);
-    markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
-    await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
+  const arrival = arrivalFromPendingJoiner(pj, issuedCodeChannel(codes, ownerFp, pj.inviteNonce));
+  if (store.takeAnswerAtGate) {
+    const r = await store.takeAnswerAtGate(ownerFp, arrival, pj.inviteNonce, pj.fingerprint, carried, repeat);
+    if (r.taken === 'blocked') {
+      turnAwayInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint, Date.now()); // this poll's own copy of the row, as the commit left it
+      return null;
+    }
+    const kind = REPORTED[r.taken];
+    if (kind) tell(kind);
+    if (r.startedAfresh) tell('held-restarted');
+    if (!repeat) markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
+    if (r.taken === 'new' || r.taken === 'replaced') emitContactChange({ ids: [], reason: 'live-apply' });
+    return r.taken === 'new' ? { ignited: true } : null;
   }
-  if (carried) holdForArrival(ownerFp, pj, carried, deps, atEpoch);
+  if (repeat) return null;
+  const waiting = await store.getGateArrival(ownerFp, pj.fingerprint);
+  // Test-double seam only. The snapshot is marked BEFORE the persist call: file-backed seams merge the marked snapshot.
+  if (!waiting) await store.enqueueGateArrival(ownerFp, arrival);
   markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
+  await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
+  if (waiting) return null;
   emitContactChange({ ids: [], reason: 'live-apply' });
   return { ignited: true };
 }

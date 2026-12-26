@@ -36,7 +36,7 @@ export function world(holdMs = 30 * DAY) {
    * Per phone and contact ('me>peer'): the key sets that phone holds; unset = the shared PAIR key only; null = none. Setting one tells
    * that phone's carrier (keysChanged), as the pass exchange will: a carrier with a due index only visits a contact whose keys moved.
    */
-  type KeySets = { current: { key: Uint8Array; passId: string } | null; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null } | null;
+  type KeySets = { current: { key: Uint8Array; passId: string } | null; others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> } | null;
   const keySets = new (class extends Map<string, KeySets> {
     set(k: string, v: KeySets) {
       super.set(k, v);
@@ -64,7 +64,7 @@ export function world(holdMs = 30 * DAY) {
       me,
       keys: async (peer) => {
         if (keysLocked.has(me)) throw new Error('keys locked');
-        return keySets.has(`${me}>${peer}`) ? keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), second: null };
+        return keySets.has(`${me}>${peer}`) ? keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), others: [] };
       },
       device,
       transport: {
@@ -126,9 +126,9 @@ export const send = (c: UpdateCarrier, peer: string, text: string, breakKind = f
 export const cellsFrom = (w: ReturnType<typeof world>, from: string, to: string) =>
   w.deposits.filter((d) => d.from === from && d.to === to).map((d) => d.blob);
 export const K2 = new Uint8Array(32).fill(7);
-/** Both phones of a pair hold `current` (and optionally a second set) for each other. */
+/** Both phones of a pair hold `current` (and optionally a leaving set) for each other. */
 export function setKeys(w: ReturnType<typeof world>, x: string, y: string, current: Uint8Array, leaving: Uint8Array | null = null) {
-  const second = leaving && { key: leaving, state: 'leaving' as const, passId: PID(leaving) };
-  w.keySets.set(`${x}>${y}`, { current: cur(current), second });
-  w.keySets.set(`${y}>${x}`, { current: cur(current), second });
+  const others = leaving ? [{ key: leaving, state: 'leaving' as const, passId: PID(leaving) }] : [];
+  w.keySets.set(`${x}>${y}`, { current: cur(current), others });
+  w.keySets.set(`${y}>${x}`, { current: cur(current), others });
 }

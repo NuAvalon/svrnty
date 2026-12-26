@@ -71,9 +71,10 @@ import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from '
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility, savedChoicesRow } from '@/lib/contacts/pending-visibility';
 import { isStaleTab, joinerVisibilityStart, type VisibilityStart } from '@/lib/contacts/visibility-start';
-import { acceptEnabled, doneLines, doneLinesNew, JOINER_SHEET_COPY, sheetLead, sheetRow, wideningWarnings, type LensOutcome, type SheetRow } from './joiner-sheet';
+import { acceptEnabled, anewLine, doneLines, doneLinesNew, JOINER_SHEET_COPY, sheetLead, sheetRow, wideningWarnings, type LensOutcome, type SheetRow } from './joiner-sheet';
 import { acceptSheet, type SheetPick } from './joiner-sheet-accept';
 import { answerWithin, sheetArrival, sheetCommit, type SheetLensChoice } from './joiner-sheet-commit';
+import { isPassExchangeLive } from '@/lib/claim-gates';
 import { acceptJoinerSheet } from '@/lib/trust/joiner-accept';
 import { realJoinerAcceptDeps } from '@/lib/trust/joiner-accept-real';
 import type { JoinerCarriedPass } from '@/lib/trust/joiner-response';
@@ -486,7 +487,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           if (!sameOwner) startAgain(); // another tab opened another identity while this one waited
           return sameOwner;
         },
-        commit: sheetCommit(ownerFp, arrival, lens, { accept: acceptJoinerSheet, acceptDeps: realJoinerAcceptDeps, admit: admitWithVisibility, lensRows: lensGrantMoreRows }),
+        commit: sheetCommit(ownerFp, arrival, lens, { accept: acceptJoinerSheet, acceptDeps: (admit) => realJoinerAcceptDeps(admit, anewLine(row, isPassExchangeLive(), '') !== null, arrival.inviteNonce), admit: admitWithVisibility, lensRows: lensGrantMoreRows }),
       });
       if (end.step === 'stopped') return;
       if (end.step === 'redraw') {
@@ -715,6 +716,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     const name = known ? existingRow?.name ?? peer.name : peer.name;
     const held = lensBag && lensBook ? lensById(lensBag, lensForRecipient(lensBook, peer.fingerprint))?.name : undefined;
     const lead = sheetLead(row, name, held ?? null);
+    const anew = anewLine(row, isPassExchangeLive(), name);
     const choice = stage === 'confirm' && pickKind ? lensChoice(pickKind) : null;
     const added = choice ? choice.plan.added : [];
     const warnings = wideningWarnings(added, name, lensWideningWarning, methodLabel);
@@ -722,6 +724,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     return (
       <>
         {lead && <p style={{ ...subStyle, marginTop: 16, fontSize: 13 }} data-testid="join-sheet-lead">{lead}</p>}
+        {anew && <p style={{ ...subStyle, marginTop: 8, fontSize: 13 }} data-testid="join-sheet-anew">{anew}</p>}
         {!known && (
           // Drawn from the contact's state or the owner's default, never from a saved switch entry. It moves only after "Change what they see".
           <VisibilitySwitch

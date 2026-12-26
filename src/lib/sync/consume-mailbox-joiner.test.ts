@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { generateKey, readKey } from 'openpgp';
 import { consumeInboundContactUpdates, type ConsumeDeps, type JoinerResponseSeam, type LiveApplyEvent } from './consume-mailbox';
 import type { PendingJoiner } from '@/lib/trust/joiner-response';
+import { IssuedCodeAcceptRefusedError } from '@/lib/identity/client-store';
 
 // The owner (Alice) needs REAL keys — consumeInboundContactUpdates signs the poll/ack requests with them.
 // The joiner seam is INJECTED (fake verify/accept) so the routing control-flow is what's under test.
@@ -194,6 +195,28 @@ test('1039 (a) an AUTHENTICATED duplicate is consumed terminally: acked, no acce
   assert.equal(emitted.length, 0, 'no repaint');
 });
 
+test('1385 a repeat that carries a set goes to acceptAgain and never to accept; acked when that is done or refused, LEFT on the relay when the store fails; without a set nobody is asked', async () => {
+  const pj = { fingerprint: 'BOBFP', inviteNonce: 'CODE1' } as unknown as PendingJoiner;
+  const run = async (again: boolean, acceptAgain: () => Promise<void>) => {
+    const ackLog: string[][] = [];
+    const emitted: LiveApplyEvent[] = [];
+    const asked: unknown[] = [];
+    let accepts = 0;
+    const joiner: JoinerResponseSeam = {
+      verify: async () => ({ replay: 'duplicate', fingerprint: 'BOBFP', inviteNonce: 'CODE1', ...(again ? { again: pj } : {}) }),
+      accept: async () => { accepts++; return { ignited: true }; },
+      acceptAgain: async (x) => { asked.push(x); await acceptAgain(); },
+    };
+    await consumeInboundContactUpdates(baseDeps({ joiner, decrypt: async () => null, emit: (e) => emitted.push(e), fetchImpl: recordingFetch([{ envelope_id: 'e1', blob: 'JOINER_BLOB' }], ackLog) }));
+    assert.deepEqual([accepts, emitted.length], [0, 0]);
+    return { ackLog, asked };
+  };
+  assert.deepEqual(await run(true, async () => undefined), { ackLog: [['e1']], asked: [pj] });
+  assert.deepEqual(await run(true, async () => { throw new IssuedCodeAcceptRefusedError('missing'); }), { ackLog: [['e1']], asked: [pj] }, 'the invite is gone: no point in trying again');
+  assert.deepEqual(await run(true, async () => { throw new Error('the store failed'); }), { ackLog: [], asked: [pj] });
+  assert.deepEqual(await run(false, async () => undefined), { ackLog: [['e1']], asked: [] });
+});
+
 // ---- a reply that opened, is joiner-shaped and names a code that exists but is SPENT (or claims an accepted pair and FAILS the checks, or names an outstanding code and fails a check: slice 4a) is counted and acked: no row, no loss, no notice ----
 for (const replay of ['spent', 'forged', 'failed-check'] as const) {
   test(`1039 slice 3/4a a '${replay}' joiner reply is a counted terminal: acked, NO dead-letter row, no loss, accept never asked, the contact-update decryptor never reached`, async () => {
@@ -202,7 +225,7 @@ for (const replay of ['spent', 'forged', 'failed-check'] as const) {
     let accepts = 0;
     let decrypts = 0;
     const joiner: JoinerResponseSeam = {
-      verify: async () => ({ replay, inviteNonce: 'CODE1' }),
+      verify: async () => (replay === 'spent' ? { replay, inviteNonce: 'CODE1', fingerprint: 'ab'.repeat(32) } : { replay, inviteNonce: 'CODE1' }),
       accept: async () => { accepts++; return { ignited: true }; },
     };
     const summary = await consumeInboundContactUpdates(baseDeps({

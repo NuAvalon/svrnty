@@ -47,6 +47,7 @@ import { classifyBlob, makeDeadLetterRow, planBound, recordKeyFor, type BenignTe
 import { isFutureWireType } from './future-type';
 import type { AttributionBook } from './attribution-book';
 import { admitContact } from '@/lib/trust/admit-contact';
+import type { GiverSetWire } from '@/lib/trust/giver-set-wire';
 
 /** The mailbox owner's identity — needed to sign poll/ack requests (owner-auth). */
 export interface OwnerIdentity {
@@ -144,6 +145,11 @@ export interface JoinerResponseSeam {
   /** A PendingJoiner (a new, verified joiner), a JoinerReplay (the reply opened and was joiner-shaped but is not a new joiner: an AUTHENTICATED duplicate, or a classed failure) or null (anything else). */
   verify: (blob: string) => Promise<PendingJoiner | JoinerReplay | null>;
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
+  /** A repeat of an answer already taken, with a set in it: it counts only while the person still waits at the Gate, and never brings anybody there. */
+  acceptAgain?: (pj: PendingJoiner) => Promise<void>;
+  /** Is this PROVEN sender on the block list? Asked before a genuine reply to a full or past link is counted: the count becomes a notice, and a blocked person must cause none. "Can't tell" is false: counted, as for
+   *  anybody. A throw (a locked phone) leaves the reply on the relay. */
+  onBlockList?: (fingerprint: string) => Promise<boolean>;
   /** Persist the replies of ONE ack chunk, per code (nonce) and class, in one write. Called BEFORE that chunk is acked; if it throws, the chunk's counted replies are not acked and come back at the next poll. Omit it and nothing is counted. */
   saveReplayCounts?: (counts: Record<string, JoinerReplayCounts>) => Promise<void>;
   /** What this tab has already counted (a digest of each reply's blob, never the relay's id, which the relay chooses), bounded. A reply is marked only AFTER its save succeeded, so a refused ack cannot count it twice. */
@@ -229,6 +235,17 @@ export interface AcceptedReceipt {
   note_id: string;
   thread_id: string;
   from_fingerprint: string; // the delivering recipient's fingerprint (for the repaint)
+}
+
+/**
+ * GIVER'S SET routing seam: the giver's message that completes a link on the joiner's side (trust/giver-set-accept.ts). Asked ONLY on the v2 mailbox, and applied only when the gate
+ * cleared the blob; on the v1 mailbox the type stays what it is to an older build, a quiet non-message.
+ *   • verify: the parsed body, or null for anything else.
+ *   • accept: 'taken' = committed, or nothing new in it; 'refused' = refused for what it is (consumed, never answered); 'undecided' = this device could not decide (it stays on the relay).
+ */
+export interface GiverSetSeam {
+  verify: (blob: string) => Promise<GiverSetWire | null>;
+  accept: (wire: GiverSetWire) => Promise<'taken' | 'refused' | 'undecided'>;
 }
 
 /**
@@ -339,6 +356,7 @@ export interface ConsumeDeps {
   joiner?: JoinerResponseSeam; // R1 return-channel (KNOWN tier); omit to disable joiner routing
   note?: NoteResponseSeam; // over-wire note routing; omit → notes fall to contact-update path (silent-loss)
   receipt?: ReceiptResponseSeam; // delivery-receipt routing; omit → receipts fall to contact-update path (silent-loss)
+  giverSet?: GiverSetSeam; // the giver's set; v2 mailbox only (never asked without deps.v2); omit → a quiet non-message
   lens?: LensResponseSeam; // lenses-v1.3 routing (flag-off draft); omit → lens cells drop via the contact-update path (the safe old-client behaviour, R7)
   relayBase?: string; // default '/api/relay'
   fetchImpl?: typeof fetch; // default global fetch (inject for tests)
@@ -1187,6 +1205,15 @@ function v2Ungated(v: ConsumeV2Verdict | null, cycle: V2Cycle): Outcome | null {
   return { kind: 'terminal', cls: { benign: 'gate-refused' } };
 }
 
+/** A genuine reply to a link that is full or past its window: acked, and counted for the owner's notice, unless its proven sender is on the block list. The outcome is the same either way but for the count. */
+async function spentReply(joiner: JoinerResponseSeam, code: string, sender: string): Promise<Outcome> {
+  let blocked = false;
+  if (joiner.onBlockList) {
+    try { blocked = await joiner.onBlockList(sender); } catch { return { kind: 'retryable' }; }
+  }
+  return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, ...(blocked ? {} : { replay: { code, key: 'spent' as const } }) };
+}
+
 async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2c?: V2Cycle): Promise<Outcome> {
   // v2: the gate's verdict is read AT MOST ONCE per call (the session counts on every read), at whichever point the blob is decided.
   let v2v: ConsumeV2Verdict | null | undefined;
@@ -1241,13 +1268,20 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
     // (it could re-queue a Gate arrival for a joiner who was already admitted or removed). The other replay classes ('spent', 'forged', 'failed-check') are not authenticated and are counted below.
     if (pj && 'replay' in pj && pj.replay === 'duplicate') {
       if (dead()) return { kind: 'retryable' };
+      // It may carry a newer set for somebody who still waits. That seam never brings anybody to the Gate; a store that fails leaves the reply on the relay.
+      if (pj.again && deps.joiner.acceptAgain) {
+        try { await deps.joiner.acceptAgain(pj.again); } catch (err) {
+          if (!isIssuedCodeAcceptRefused(err)) return { kind: 'retryable' };
+        }
+      }
       return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
     }
     // A reply that OPENED, is joiner-shaped and names a code that exists but is SPENT, claims an already-accepted pair and fails the checks, or names an OUTSTANDING code and fails step 5 or 6: COUNTED per code and per
     // class by the seam and acked here with no row and no loss. Only a code with no row at all (UNKNOWN) keeps the old path.
     if (pj && 'replay' in pj && (pj.replay === 'spent' || pj.replay === 'forged' || pj.replay === 'failed-check')) {
       if (dead()) return { kind: 'retryable' };
-      return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: pj.replay === 'failed-check' ? 'failed' : pj.replay } };
+      if (pj.replay === 'spent') return spentReply(deps.joiner, pj.inviteNonce, pj.fingerprint);
+      return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: pj.replay === 'failed-check' ? 'failed' : 'forged' } };
     }
     if (pj && !('replay' in pj)) {
       if (dead()) return { kind: 'retryable' };
@@ -1262,7 +1296,7 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
         // The accept re-checks the cap inside its compare-and-commit. A reply that was outstanding when it VERIFIED but lost the race
         // before the write is a genuine reply to a now-full link: count it as spent and ack it. Retrying it could never make a place.
         if (isIssuedCodeAcceptRefused(err) && err.reason === 'full') {
-          return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: 'spent' } };
+          return spentReply(deps.joiner, pj.inviteNonce, pj.fingerprint);
         }
         // A code that vanished between the oracle and the write is likewise a terminal verdict, not a store fault: nothing can be made
         // to reappear by holding the reply. (No replay row is counted for a code the device no longer knows.)
@@ -1356,6 +1390,29 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
       }
     }
     // wire null → not a receipt → fall through to the contact-update consume path.
+  }
+
+  // GIVER'S SET: v2 mailbox only. The type check is the seam's own parser over the gate's opener, so it can't eat another type.
+  if (deps.giverSet && deps.v2 && v2c) {
+    let wire: GiverSetWire | null;
+    try {
+      wire = await deps.giverSet.verify(blob);
+    } catch {
+      wire = null; // not this type → fall through; the gate's own verdict decides the blob below
+    }
+    if (wire) {
+      if (dead()) return { kind: 'retryable' };
+      const ungatedSet = v2Ungated(v2verdict(), v2c);
+      if (ungatedSet) return ungatedSet;
+      let took: 'taken' | 'refused' | 'undecided';
+      try {
+        took = await deps.giverSet.accept(wire);
+      } catch {
+        took = 'undecided';
+      }
+      if (took === 'undecided') return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: took === 'taken' ? 'giver-set-taken' : 'giver-set-refused' } };
+    }
   }
 
   // LENS-PAYLOAD ROUTING (lenses-v1.3) — same discipline as the seams above. verify returns the raw

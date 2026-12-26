@@ -24,6 +24,7 @@ import {
   listLiveGatePasses,
   issueGatePass,
   _issueGatePassWithIdSourceForTests,
+  _writeGateBookForTests,
   _issueGatePassWithClockForTests,
   _replaceAllGatePassesWithClockForTests,
   removeGatePassesOfPeer,
@@ -338,14 +339,14 @@ test('H10 dark: outside the store the pass book is READ by the v2 poll builder (
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS));
-  const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses|joinerSetRows|joinerSetIsStored)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
+  const callers = shipped.filter((f) => /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|_writeGateBookForTests|replaceAllGatePasses|removeGatePassesOfPeer|listLiveGatePasses|readIssuedGatePasses|joinerSetRows|joinerSetIsStored)\b/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
   // CHANGED by M1j (was: the poll builder only): the joiner's Accept is the first shipped WRITER, and only through the constant-false gate.
   assert.deepEqual(callers, ['src/lib/sync/live-book-poll.ts', 'src/lib/trust/joiner-accept-real.ts'], 'the shipped files outside client-store.ts that use the pass book: the v2 poll builder and the joiner\'s Accept');
   const real = readFileSync(join(REPO, 'src/lib/trust/joiner-accept-real.ts'), 'utf8');
   assert.match(real, /live: isPassExchangeLive,/, 'the joiner\'s Accept writes only behind the pass exchange gate');
   assert.match(readFileSync(join(REPO, 'src/lib/claim-gates.ts'), 'utf8'), /export function isPassExchangeLive\(\): boolean \{\s*return false;\s*\}/, 'and the gate is a constant false');
   assert.doesNotMatch(real, /\b(issueGatePass|replaceAllGatePasses|removeGatePassesOfPeer)\b/, 'it never calls the other writers');
-  assert.doesNotMatch(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'), /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|replaceAllGatePasses|removeGatePassesOfPeer|readIssuedGatePasses)\b/, 'and it only READS the live passes (listLiveGatePasses): it never writes the book'); 
+  assert.doesNotMatch(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'), /\b(issueGatePass|_issueGatePassWithIdSourceForTests|_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|_writeGateBookForTests|replaceAllGatePasses|removeGatePassesOfPeer|readIssuedGatePasses)\b/, 'and it only READS the live passes (listLiveGatePasses): it never writes the book'); 
   const code = noComments(clientStore());
   const insideStore = (code.match(/(?<!function )\b(issueGatePass|replaceAllGatePasses)\(/g) ?? []).length;
   assert.equal(insideStore, 0, 'inside the store the writers are only DEFINED, never called (no unlock, import or restore path creates a pass)');
@@ -444,27 +445,26 @@ test('H15 replace-all gives EVERYONE the SAME sequence S, the next of the book\'
   assert.ok(real.every((f) => f.seq > T0 + 100001 && f.seq === real[0].seq), 'the shipped replace-all is above the hwm and the same for everyone');
 });
 
-test('H16 the cap: a sequence never exceeds 2^32-1; a clock past the cap gives the cap once, then the WHOLE book cannot be issued to (issue and replace-all throw, nothing written); replace-all at the last free value succeeds for everyone at once, it cannot run out part-way', async () => {
+test('H16 the cap: this device\'s clock is cut at 0xF0000000 (plan v10, rule 8), so a clock that ran ahead uses nothing up; at 2^32-1 the WHOLE book cannot be issued to (issue and replace-all throw, nothing written); replace-all at the last free value succeeds for everyone at once', async () => {
   await unlocked();
   const o = owner();
-  const capped = await _issueGatePassWithClockForTests(o, peerOf(1), CAP + 1000);
-  assert.equal(capped.seq, CAP, 'a clock past 2106 is capped');
-  assert.equal(await readGateHighWater(o), CAP);
+  const LINE = 0xf0000000;
+  assert.equal((await _issueGatePassWithClockForTests(o, peerOf(1), CAP + 1000)).seq, LINE, 'a clock past 2106 is cut');
+  assert.equal((await _issueGatePassWithClockForTests(o, peerOf(1), CAP + 1000)).seq, LINE + 1, 'and the next one is only one higher');
+  await _writeGateBookForTests(o, { hwm: CAP, passes: [] });
   const before = JSON.stringify(await rawSettingsRows());
-  await assert.rejects(_issueGatePassWithClockForTests(o, peerOf(1), T0), /sequence|cap|exhaust/i, 'hwm is at the cap: no next value');
-  await assert.rejects(_issueGatePassWithClockForTests(o, peerOf(2), T0), /sequence|cap|exhaust/i, 'book-wide: another person cannot be issued to either');
-  await assert.rejects(_replaceAllGatePassesWithClockForTests(o, T0), /sequence|cap|exhaust/i, 'replace-all refuses too');
+  await assert.rejects(_issueGatePassWithClockForTests(o, peerOf(1), T0), /exhausted/, 'hwm is at the cap: no next value');
+  await assert.rejects(_issueGatePassWithClockForTests(o, peerOf(2), T0), /exhausted/, 'book-wide: another person cannot be issued to either');
   assert.equal(JSON.stringify(await rawSettingsRows()), before, 'nothing written by any of them');
   // one value left: replace-all of three people takes it for ALL of them, in one swap
   const q = owner();
-  await _issueGatePassWithClockForTests(q, peerOf(1), CAP - 3);
-  await _issueGatePassWithClockForTests(q, peerOf(2), 0); // hwm CAP-2
-  await _issueGatePassWithClockForTests(q, peerOf(3), 0); // hwm CAP-1
+  await _writeGateBookForTests(q, { hwm: CAP - 4, passes: [] });
+  for (const i of [1, 2, 3]) await _issueGatePassWithClockForTests(q, peerOf(i), 0); // hwm CAP-1
   const fresh = await _replaceAllGatePassesWithClockForTests(q, 0);
   assert.deepEqual(fresh.map((f) => f.seq), [CAP, CAP, CAP], 'all three get the last value');
   assert.equal(await readGateHighWater(q), CAP);
   const qAfter = JSON.stringify(await rawSettingsRows());
-  await assert.rejects(_replaceAllGatePassesWithClockForTests(q, 0), /sequence|cap|exhaust/i, 'and now there is none');
+  await assert.rejects(_replaceAllGatePassesWithClockForTests(q, 0), /exhausted/, 'and now there is none');
   assert.equal(JSON.stringify(await rawSettingsRows()), qAfter, 'nothing written');
 });
 
@@ -503,24 +503,23 @@ test('H18 the shipped entries take NO clock: issueGatePass has 2 parameters, rep
   assert.match(code, /export async function _replaceAllGatePassesWithClockForTests\(/);
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
-  const refs = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS)).filter((f) => /_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests/.test(readFileSync(f, 'utf8')));
+  const refs = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !f.endsWith(CS)).filter((f) => /_issueGatePassWithClockForTests|_replaceAllGatePassesWithClockForTests|_writeGateBookForTests/.test(readFileSync(f, 'utf8')));
   assert.deepEqual(refs, [], 'no shipped file other than the store references a clock entry');
 });
 
-test('H19 the record reader: exactly {hwm, passes}; hwm an integer 0..2^32-1 that is NOT below any entry\'s seq; the passes strict as before; anything else is null (the record is then unreadable, never partly used)', () => {
+test('H19 the record reader: exactly {hwm, passes}; hwm an integer 0..2^32-1 (it MAY be below an entry\'s seq: a set\'s number is raised for one person, plan v10); the passes strict as before; anything else is null (the record is then unreadable, never partly used)', () => {
   const e = { passId: 'a1'.repeat(16), pass: 'b2'.repeat(32), peer: peerOf(4), seq: 7 };
   assert.deepEqual(parseGateBook({ hwm: 7, passes: [e] }), { hwm: 7, passes: [e] }, 'control: a well-formed record');
   assert.deepEqual(parseGateBook({ hwm: 0, passes: [] }), { hwm: 0, passes: [] }, 'an empty book at 0');
   assert.deepEqual(parseGateBook({ hwm: CAP, passes: [] }), { hwm: CAP, passes: [] }, 'hwm may stay high with no entries (a remove keeps it)');
   assert.deepEqual(parseGateBook({ hwm: CAP, passes: [{ ...e, seq: CAP }] }), { hwm: CAP, passes: [{ ...e, seq: CAP }] }, 'the top of the range');
+  assert.deepEqual(parseGateBook({ hwm: 6, passes: [e] }), { hwm: 6, passes: [e] }, 'an entry above the mark');
   const bads: Array<[string, unknown]> = [
     ['null', null], ['a string', 'x'], ['a list (the old shape)', [e]], ['no hwm', { passes: [e] }], ['no passes', { hwm: 7 }],
     ['an extra field', { hwm: 7, passes: [e], tombstones: [] }],
     ['a negative hwm', { hwm: -1, passes: [] }], ['a fractional hwm', { hwm: 1.5, passes: [] }], ['hwm above 2^32-1', { hwm: CAP + 1, passes: [] }],
     ['a string hwm', { hwm: '7', passes: [] }], ['NaN hwm', { hwm: NaN, passes: [] }], ['null hwm', { hwm: null, passes: [] }],
     ['passes not a list', { hwm: 7, passes: {} }], ['a bad entry', { hwm: 7, passes: [{ ...e, pass: 'zz' }] }],
-    ['hwm below an entry seq', { hwm: 6, passes: [e] }],
-    ['hwm below one of several entries', { hwm: 9, passes: [{ ...e, seq: 8 }, { ...e, passId: 'c3'.repeat(16), peer: peerOf(5), seq: 10 }] }],
   ];
   for (const [what, value] of bads) assert.equal(parseGateBook(value), null, what);
 });

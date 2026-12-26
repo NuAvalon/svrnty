@@ -291,7 +291,7 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   const roleIn = (ks: CarrierKeySets | null, keyId: string): 'current' | 'leaving' | 'waiting' | 'none' => {
     if (!ks) return 'none';
     if (ks.current && pairKeyId(ks.current.key) === keyId) return 'current';
-    if (ks.second && pairKeyId(ks.second.key) === keyId) return ks.second.state;
+    if (ks.others[0] && pairKeyId(ks.others[0].key) === keyId) return ks.others[0].state;
     return 'none';
   };
   const rowOf = (peer: number, key: Uint8Array) => carrierRowId(FP[peer], pairKeyId(key));
@@ -734,10 +734,10 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
         p.proved.add(`${peer}|${passId}`);
         const j = FP.indexOf(peer);
         const ks = keys[i][j];
-        if (endInProof && ks?.current?.passId === passId && ks.second?.state === 'leaving' && otherMovedOff(i, j)) {
+        if (endInProof && ks?.current?.passId === passId && ks.others[0]?.state === 'leaving' && otherMovedOff(i, j)) {
           say(`phone ${i} ends its leaving set for ${j} from inside the proof report`);
-          const gone = ks.second.key;
-          keys[i][j] = { current: ks.current, second: null };
+          const gone = ks.others[0].key;
+          keys[i][j] = { current: ks.current, others: [] };
           await p.c.endSet(peer, pairKeyId(gone));
           await p.c.keysChanged(peer);
         }
@@ -891,19 +891,19 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   const otherMovedOff = (z: number, peer: number): boolean => {
     const mine = keys[z][peer];
     const theirs = keys[peer][z];
-    return !!mine?.second && !!theirs?.current && bytesToHex(theirs.current.key) !== bytesToHex(mine.second.key);
+    return !!mine?.others[0] && !!theirs?.current && bytesToHex(theirs.current.key) !== bytesToHex(mine.others[0].key);
   };
   /** Ends a phone's second set the careful way: a tick first, and not while its row still holds an update of this phone's. */
   async function endSecond(z: number, peer: number, raw = false): Promise<boolean> {
     const ks = keys[z][peer];
-    if (!ks?.second) return true;
+    if (!ks?.others[0]) return true;
     const p = phones[z];
     if (!raw) {
       await tick(p);
-      if (p.shadow.get(rowOf(peer, ks.second.key))?.out.some((e) => !e.marker)) return false;
+      if (p.shadow.get(rowOf(peer, ks.others[0].key))?.out.some((e) => !e.marker)) return false;
     }
-    await op(p, 'endSet', () => p.c.endSet(FP[peer], pairKeyId(ks.second!.key)));
-    keys[z][peer] = { current: ks.current, second: null };
+    await op(p, 'endSet', () => p.c.endSet(FP[peer], pairKeyId(ks.others[0]!.key)));
+    keys[z][peer] = { current: ks.current, others: [] };
     await p.c.keysChanged(FP[peer]);
     return true;
   }
@@ -911,8 +911,8 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
     if (!(await endSecond(g, j)) || !(await endSecond(j, g))) return false;
     const k = newKey(pairOf(g, j));
     const [gk, jk] = [keys[g][j], keys[j][g]];
-    keys[g][j] = { current: setOf(k), second: gk?.current ? { ...gk.current, state: 'leaving' } : null };
-    keys[j][g] = { current: jk?.current ?? null, second: { ...setOf(k), state: 'waiting' } };
+    keys[g][j] = { current: setOf(k), others: gk?.current ? [{ ...gk.current, state: 'leaving' }] : [] };
+    keys[j][g] = { current: jk?.current ?? null, others: [{ ...setOf(k), state: 'waiting' }] };
     bump(rekeys, pairOf(g, j));
     count('exchanges');
     await phones[g].c.keysChanged(FP[j]);
@@ -921,8 +921,8 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   }
   async function promote(j: number, g: number): Promise<void> {
     const ks = keys[j][g];
-    if (ks?.second?.state !== 'waiting') return;
-    keys[j][g] = { current: { key: ks.second.key, passId: ks.second.passId }, second: ks.current ? { ...ks.current, state: 'leaving' } : null };
+    if (ks?.others[0]?.state !== 'waiting') return;
+    keys[j][g] = { current: { key: ks.others[0].key, passId: ks.others[0].passId }, others: ks.current ? [{ ...ks.current, state: 'leaving' }] : [] };
     count('promotions');
     await phones[j].c.keysChanged(FP[g]);
   }
@@ -955,11 +955,11 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
     for (let j = 0; j < 3; j++) {
       const ks = keys[i][j];
       const theirs = keys[j][i];
-      if (!stale || j === i || !ks?.second) continue;
+      if (!stale || j === i || !ks?.others[0]) continue;
       // The backup holds only the older set, and only while the contact can still read it.
-      const older = ks.second.state === 'waiting' ? ks.current : { key: ks.second.key, passId: ks.second.passId };
+      const older = ks.others[0].state === 'waiting' ? ks.current : { key: ks.others[0].key, passId: ks.others[0].passId };
       if (!older || roleIn(theirs, pairKeyId(older.key)) === 'none') continue;
-      keys[i][j] = { current: older, second: null };
+      keys[i][j] = { current: older, others: [] };
       say(`phone ${i} comes back holding only the older set for ${j}`);
     }
     const p = await boot(i, t.now);
@@ -1129,27 +1129,27 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       await restore(i, true);
     },
     async exchange() {
-      const open = PAIRS.filter(([a, b]) => alive(a, b) && keys[a][b]?.second?.state !== 'waiting' && keys[b][a]?.second?.state !== 'waiting' && (gens.get(pairOf(a, b))?.length ?? 0) < 5);
+      const open = PAIRS.filter(([a, b]) => alive(a, b) && keys[a][b]?.others[0]?.state !== 'waiting' && keys[b][a]?.others[0]?.state !== 'waiting' && (gens.get(pairOf(a, b))?.length ?? 0) < 5);
       if (open.length === 0) return say('pass exchange: none possible');
       const [a, b] = pick(open);
       const [g, j] = rng() < 0.5 ? [a, b] : [b, a];
       say(`pass exchange ${g} (giver) and ${j} (joiner): ${(await exchange(g, j)) ? `set ${gens.get(pairOf(g, j))!.length - 1}` : 'not now, an older set still holds updates'}`);
     },
     async promote() {
-      const waiting = sides((z, peer) => keys[z][peer]?.second?.state === 'waiting');
+      const waiting = sides((z, peer) => keys[z][peer]?.others[0]?.state === 'waiting');
       if (waiting.length === 0) return say('promote: no waiting set');
       const [j, g] = pick(waiting);
       await promote(j, g);
       say(`phone ${j} promotes its waiting set for ${g}`);
     },
     async endLeaving() {
-      const ready = sides((z, peer) => keys[z][peer]?.second?.state === 'leaving' && provedCurrent(z, peer) && otherMovedOff(z, peer));
+      const ready = sides((z, peer) => keys[z][peer]?.others[0]?.state === 'leaving' && provedCurrent(z, peer) && otherMovedOff(z, peer));
       if (ready.length === 0) return say('end a leaving set: none ready');
       const [z, peer] = pick(ready);
       say(`phone ${z} ends its leaving set for ${peer}: ${(await endSecond(z, peer)) ? 'ended' : 'not now, it still holds updates'}`);
     },
     async endRaw() {
-      const ready = sides((z, peer) => keys[z][peer]?.second?.state === 'leaving' && provedCurrent(z, peer) && otherMovedOff(z, peer));
+      const ready = sides((z, peer) => keys[z][peer]?.others[0]?.state === 'leaving' && provedCurrent(z, peer) && otherMovedOff(z, peer));
       if (ready.length === 0) return say('end a leaving set at once: none ready');
       const [z, peer] = pick(ready);
       await endSecond(z, peer, true);
@@ -1202,11 +1202,11 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   async function finishExchanges(): Promise<void> {
     for (const [a, b] of PAIRS) {
       if (!alive(a, b)) continue;
-      const waiting = ([[a, b], [b, a]] as const).find(([z, peer]) => keys[z][peer]?.second?.state === 'waiting');
+      const waiting = ([[a, b], [b, a]] as const).find(([z, peer]) => keys[z][peer]?.others[0]?.state === 'waiting');
       const [ka, kb] = [keys[a][b]?.current, keys[b][a]?.current];
       if (waiting) await promote(waiting[0], waiting[1]);
       else if (!ka || !kb || bytesToHex(ka.key) !== bytesToHex(kb.key)) await exchange(ka ? a : b, ka ? b : a);
-      else for (const [z, peer] of [[a, b], [b, a]] as const) if (keys[z][peer]?.second && provedCurrent(z, peer)) await endSecond(z, peer);
+      else for (const [z, peer] of [[a, b], [b, a]] as const) if (keys[z][peer]?.others[0] && provedCurrent(z, peer)) await endSecond(z, peer);
     }
   }
   function unmet(): string[] {
@@ -1214,8 +1214,8 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
     for (const [a, b] of PAIRS) {
       if (!alive(a, b)) continue;
       const [ka, kb] = [keys[a][b], keys[b][a]];
-      if (!ka?.current || !kb?.current || bytesToHex(ka.current.key) !== bytesToHex(kb.current.key) || ka.second || kb.second) {
-        out.push(`pair ${a}-${b}: its pass exchange is not finished (${a}: ${ka?.current ? 'current' : 'none'}+${ka?.second?.state ?? 'none'}, ${b}: ${kb?.current ? 'current' : 'none'}+${kb?.second?.state ?? 'none'})`);
+      if (!ka?.current || !kb?.current || bytesToHex(ka.current.key) !== bytesToHex(kb.current.key) || ka.others[0] || kb.others[0]) {
+        out.push(`pair ${a}-${b}: its pass exchange is not finished (${a}: ${ka?.current ? 'current' : 'none'}+${ka?.others[0]?.state ?? 'none'}, ${b}: ${kb?.current ? 'current' : 'none'}+${kb?.others[0]?.state ?? 'none'})`);
         continue;
       }
       for (const [z, peer] of [[a, b], [b, a]] as const) {
@@ -1283,8 +1283,8 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       const [g, j] = rng() < 0.5 ? [a, b] : [b, a];
       // Linked already (first contact still to come), or a first exchange in flight: the joiner holds only its waiting set.
       const joining = rng() < 0.4;
-      keys[g][j] = { current: setOf(k), second: null };
-      keys[j][g] = joining ? { current: null, second: { ...setOf(k), state: 'waiting' } } : { current: setOf(k), second: null };
+      keys[g][j] = { current: setOf(k), others: [] };
+      keys[j][g] = joining ? { current: null, others: [{ ...setOf(k), state: 'waiting' }] } : { current: setOf(k), others: [] };
       if (joining) say(`pair ${a}-${b}: phone ${j} holds only a waiting set`);
     }
     for (let i = 0; i < 3; i++) await boot(i, null);

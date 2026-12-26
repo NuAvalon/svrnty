@@ -84,7 +84,7 @@ function restoreA(w: World, t: { now: number }) {
 function started(w: World, me: string, t: { now: number }, repairs: Partial<CarrierRepairPorts>): UpdateCarrier {
   return createUpdateCarrier({
     me,
-    keys: async (peer) => (w.keySets.has(`${me}>${peer}`) ? w.keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), second: null }),
+    keys: async (peer) => (w.keySets.has(`${me}>${peer}`) ? w.keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), others: [] }),
     transport: {
       async depositBatch(cells) {
         return cells.map((x) => {
@@ -272,7 +272,7 @@ test('P13 MID KEY CHANGE: a restore whose proof lands on a set I hold as WAITING
   await w.fetch(B, A, t.now); // answered while this set is still my current one (a waiting set answers nothing)
   await w.fetch(A, B, t.now); // the restored phone takes my epoch: its marker with the proof is on its way
   // By the time it arrives I hold that set only as a waiting one.
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'waiting', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'waiting', passId: PID(PAIR) }] });
   await b.tick(t.now); // the set that became current says hello: not what this test counts
   const sent = () => w.deposits.filter((d) => d.from === B).length;
   const before = sent();
@@ -284,7 +284,7 @@ test('P13 MID KEY CHANGE: a restore whose proof lands on a set I hold as WAITING
   await b.tick((t.now += HOUR));
   assert.equal(sent(), before, 'a waiting set sends nothing at all: no ack, no marker');
   assert.deepEqual(restored, [], 'and its report waits');
-  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), second: null });
+  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), others: [] });
   await b.tick((t.now += 1000));
   assert.deepEqual(restored, [A], 'reported once the set is current');
   assert.equal(sent(), before + 1, 'and the ack it owed goes');
@@ -301,7 +301,7 @@ test('P14 a restore onto the key I am LEAVING (backup older than our last pass e
   const { w, b, restored } = await talked(t);
   const relink: string[] = [];
   b.onRelinkNeeded(async (peer) => { relink.push(peer); });
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   for (let i = 0; i < 2; i++) {
     const { a2 } = restoreA(w, t); // its backup holds only PAIR
     await send(a2, B, `old-key-${i}`);
@@ -323,7 +323,7 @@ test('P14 a restore onto the key I am LEAVING (backup older than our last pass e
 test('P15 RELINK NEEDED is standing: survives a restart and the leaving set ending; an old-set proof never clears it; a hello under another key does not; a take under it does; a failed read = true', async () => {
   const t = { now: 0 };
   const { w, b } = await talked(t);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   assert.equal(await b.relinkNeeded(A), false);
   const { a2 } = restoreA(w, t); // holds only PAIR
   await send(a2, B, 'old-key'); // its hello; the update waits behind it
@@ -339,7 +339,7 @@ test('P15 RELINK NEEDED is standing: survives a restart and the leaving set endi
   const b2 = w.phone(B, () => t.now, () => 0, false, true);
   assert.equal(await b2.relinkNeeded(A), true, 'survives a restart');
   await b2.endSet(A, pairKeyId(PAIR));
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: null });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [] });
   assert.equal(await b2.relinkNeeded(A), true, 'survives the leaving set ending');
   const store = w.stores.get(B)!;
   const real = store.getRelink;
@@ -348,8 +348,8 @@ test('P15 RELINK NEEDED is standing: survives a restart and the leaving set endi
   store.getRelink = real;
   // A new pass exchange: both now hold K3; the contact's first proved frame under it proves the new set.
   const K3 = new Uint8Array(32).fill(0x0b); // distinct from PAIR (9) and K2 (7)
-  w.keySets.set(`${B}>${A}`, { current: cur(K3), second: null });
-  w.keySets.set(`${A}>${B}`, { current: cur(K3), second: null });
+  w.keySets.set(`${B}>${A}`, { current: cur(K3), others: [] });
+  w.keySets.set(`${A}>${B}`, { current: cur(K3), others: [] });
   await send(a2, B, 'new-key');
   await w.fetch(B, A, t.now);
   assert.equal(await b2.relinkNeeded(A), true, 'a hello under the new key ends nothing: a relay could have held it back');
@@ -361,7 +361,7 @@ test('P15 RELINK NEEDED is standing: survives a restart and the leaving set endi
 test('P16 ending a contact clears its relink flag: nothing is left behind, and a later re-add starts clean', async () => {
   const t = { now: 0 };
   const { w, b } = await talked(t);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   const { a2 } = restoreA(w, t);
   await send(a2, B, 'old-key');
   await flow(w, t, a2, b);
@@ -404,7 +404,7 @@ test('P19 a restore stranded on a leaving key raises the flag, and more under th
   await send(a, B, 'one');
   await flow(w, t, a, b);
   assert.equal(proofs(), 1, 'PAIR is proved by the first contact');
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   const { a2 } = restoreA(w, t); // A's backup holds only PAIR
   await send(a2, B, 'old-key');
   await flow(w, t, a2, b);
@@ -467,7 +467,7 @@ test('P20 a relink subscriber that throws stops nothing: the hand-over that take
   b.onPeerRestored(async (peer) => { restored.push(peer); });
   b.onRelinkNeeded(async () => { calls += 1; if (broken) throw new Error('feature broken'); });
   b.onRelinkNeeded(async (peer) => { told.push(peer); });
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   w.setMailbox(false);
   await send(b, C, 'to-c'); // due again at the next tick
   w.setMailbox(true);
@@ -555,7 +555,7 @@ test('P22 LINK STATE after my own restore: reconnecting until the contact\'s CUR
   const w = world();
   const b = w.phone(B, () => t.now, () => 0, false); // the contact: it holds only the older key so far
   w.phone(A, () => t.now, () => 0, false); // my stores after a restore: keys kept, rows gone
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   assert.equal(await started(w, A, t, {}).linkState(B), 'ok', 'a phone that was never restored has nothing to wait for');
   assert.equal(await started(w, A, t, { restoredAt: async () => { throw new Error('unreadable'); } }).linkState(B), 'reconnecting', 'a restore mark that cannot be read counts as set');
   const a2 = started(w, A, t, { restoredAt: async () => 1 });
@@ -580,7 +580,7 @@ test('P22 LINK STATE after my own restore: reconnecting until the contact\'s CUR
   assert.equal((await w.stores.get(A)!.getRow(R(B, PAIR)))!.proved, true, 'the leaving set is proved');
   assert.equal(await a2.linkState(B), 'reconnecting', 'which says nothing about the key I send under');
   // The contact moves to my current key.
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   await send(b, A, 'on the new key');
   await handOver(w, a2, A, B, t.now);
   assert.equal(await a2.linkState(B), 'reconnecting', 'its hello on my current set proves nothing: nothing shows when it was made');
@@ -595,7 +595,7 @@ test('P23 the row write of a take fails once while a restore lands on the key I 
   const { w, b } = await talked(t);
   const relink: string[] = [];
   b.onRelinkNeeded(async (peer) => { relink.push(peer); });
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   const { a2 } = restoreA(w, t);
   await send(a2, B, 'old-key');
   await w.fetch(B, A, t.now); // answered on the leaving set
@@ -621,7 +621,7 @@ test('P23 the row write of a take fails once while a restore lands on the key I 
 test('P24 a relink report is owed until a subscriber has had it: with none it stays owed and the flag stands; the next start gives it once', async () => {
   const t = { now: 0 };
   const { w, b } = await talked(t);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   const { a2 } = restoreA(w, t);
   await send(a2, B, 'old-key');
   await flow(w, t, a2, b); // b has no relink subscriber

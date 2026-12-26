@@ -145,12 +145,15 @@ export function createBeaconStore(kv: BeaconKV, sealer: Sealer, owner: string): 
 type Kind = 'removed' | 'frozen';
 type Source = 'local' | 'remote';
 
+/** The kind for whoever wants to LIFT a latch: a row that is there but doesn't open or isn't understood says so, instead of reading as 'removed' (kindOf's answer, right for a refusal and wrong for a lift). */
+export interface ExactLatch { exactKindOf(pairId: string, source: 'local' | 'remote'): Promise<'removed' | 'frozen' | 'unreadable' | null> }
+
 /**
  * The latch: one sealed row per (owner, source, pair). ANY doubt reads as 'removed'.
  * `onChange` is told the owner AFTER a write has landed (a set that wrote, a clear that removed a row), never for a write that did not (already removed, nothing to clear,
  * a failure). It is REQUIRED: whoever mirrors "who is latched" (the trust mirror) must hear of every latch write, so no writer can be built that stays silent.
  */
-export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string, onChange: (owner: string) => void): LatchPort {
+export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string, onChange: (owner: string) => void): LatchPort & ExactLatch {
   need('owner', owner);
   if (typeof onChange !== 'function') throw new Error('beacon latch: onChange is required (every latch write must be told to the trust mirror)');
   /** A notice must never fail a write that already landed (a Block that wrote its latch is not a failed Block). */
@@ -191,6 +194,10 @@ export function createBeaconLatch(kv: BeaconKV, sealer: Sealer, owner: string, o
 
   return {
     kindOf,
+    async exactKindOf(pairId, source) {
+      const raw = await kv.get(keyOf(source, pairId));
+      return raw === undefined ? null : ((await openedKind(raw, pairId, source)) ?? 'unreadable');
+    },
     async isLatched(pairId) {
       return (await kindOf(pairId)) !== null;
     },

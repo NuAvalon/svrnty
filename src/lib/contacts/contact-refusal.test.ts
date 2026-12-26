@@ -15,6 +15,7 @@ import { ContactRefused } from '@/lib/identity/client-store';
 import { ContactUpdateRefused } from '@/lib/identity/contact-identity';
 import { TrustRefusedError } from '@/lib/trust/apply-trust-transition';
 import { CONTACT_FAILURE_MESSAGES, contactFailureMessage, type ContactFailureSite } from '@/components/contact-management-copy';
+import { BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
 
 const SRC = resolve(__dirname, '..', '..');
 const read = (rel: string) => readFileSync(join(SRC, rel), 'utf8');
@@ -106,6 +107,7 @@ const REGISTRY: Record<string, string> = {
   ProverRefused: 'no screen catch: no user outside its own file',
   SatelliteEnvRefused: 'no screen catch: no user outside its own file',
   PrivateDirRefusedError: 'no screen: the Node adapter (identity/core) only, its message names the folder',
+  GiverSetRefused: 'no screen catch: the accept of a giver\'s set turns it into a result reason; a refused message is dropped and nothing is shown',
   LegacyDeviceRefused: "unlock screens: classifyUnlockFailure (reason does-not-open = the screen's own wrong-passphrase line); the set step: LEGACY_DEVICE_COPY.setRefused",
   IssuedCodeAcceptRefusedError: 'no screen catch: the joiner accept path classes it as missing/full inside the poll seam',
 };
@@ -186,4 +188,12 @@ test('A-not-mutual the refusal for a contact who is not mutual says what opens T
 test('E3 the hand-not-linked refusal has its own sentence on both paths (the add and the update)', () => {
   assert.equal(contactRefusalMessage({ code: 'contact-refused', reason: 'hand-not-linked' }), M.handNotLinked);
   assert.equal(contactRefusalMessage({ code: 'contact-update-refused', reason: 'hand-not-linked' }), M.handNotLinked);
+});
+
+test('a Remove refused because the block list cannot be read has its own sentence on both screens, and says only what holds: the block stays', () => {
+  assert.equal(contactRefusalMessage(new BlockListUnreadableError()), M.blockListUnreadable, 'by the code the store really throws');
+  assert.equal(contactFailureMessage(new BlockListUnreadableError(), 'remove'), M.blockListUnreadable);
+  assert.equal(contactRefusalMessage(new BlockNotListableError()), M.blockNotListable);
+  assert.equal(contactFailureMessage(new BlockNotListableError(), 'remove'), M.blockNotListable);
+  assert.match(M.blockListUnreadable, /can't be removed right now\. They stay blocked\.$/);
 });

@@ -43,6 +43,8 @@ const mintPeople = async (): Promise<Contact[]> => {
 const contacts = (): Promise<Contact[]> => (people ??= mintPeople());
 
 /** An owner with a full link to Bea: a pass each way, K, and a second set still waiting. */
+/** An end date inside a set's life: a restore puts it back as it is. */
+const SOON = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
 async function linked() {
   const [bea, cal] = await contacts();
   await wipe();
@@ -53,7 +55,7 @@ async function linked() {
   const second = await store.issueGatePass(me, bea.fingerprint);
   await store.setPairKey(me, bea.fingerprint, K1);
   await store.setOutboundGatePass(me, outFor(bea.fingerprint), free);
-  await store._writeSecondSetsForTests(me, [{ peer: bea.fingerprint, passId: second.passId, key: K2, state: 'waiting' }]);
+  await store._writeSecondSetsForTests(me, [{ peer: bea.fingerprint, passId: second.passId, key: K2, state: 'waiting', until: SOON }]);
   return { me, bea: bea.fingerprint, cal: cal.fingerprint, seedPhrase };
 }
 /**
@@ -469,4 +471,21 @@ test('L12 the rule: what is held is never overwritten or mixed', () => {
   assert.deepEqual([clash.report.conflicts, clash.next.book.passes.length, clash.next.pair], [1, 1, []]);
   // the mark never goes down
   assert.equal(run({ book: { hwm: 50, passes: [] } }).next.book.hwm, 50);
+});
+
+test('L25 the mark "the link is made anew" on a waiting set goes through the backup; a file without it restores as before and says nothing of it', async () => {
+  const { me, bea } = await linked();
+  const plain = await store.readSecondSets(me);
+  assert.ok(plain.state === 'ok' && !('anew' in plain.value[0]));
+  const older = await backup(me);
+  const marked = [{ ...plain.value[0], anew: true as const }];
+  await store._writeSecondSetsForTests(me, marked);
+  const newer = await backup(me);
+  for (const [file, want] of [[older, plain.value], [newer, marked]] as const) {
+    await wipe();
+    const r = await restoreIdentityFromVaultReport(file, PASS);
+    assert.deepEqual([r.links.state, r.links.restored, r.mailboxRoot], ['restored', 1, 'restored']);
+    assert.deepEqual(await store.readSecondSets(me), { state: 'ok', value: want });
+    assert.ok(await store.getPairKey(me, bea));
+  }
 });

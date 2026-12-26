@@ -4,10 +4,10 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { initSessionKey, commitExtra, joinerSetRows, joinerSetIsStored, makeFreshJoinerSet, type GateArrival } from '@/lib/identity/client-store';
+import { initSessionKey, commitExtra, joinerSetRows, joinerSetIsStored, makeFreshJoinerSet, readHeldAnswers, recordIssuedGrowCode, storeKey } from '@/lib/identity/client-store';
 import { acceptJoinerSheet, type JoinerAcceptDeps } from './joiner-accept';
 import { acceptJoinerAtGate } from './grow-gate';
-import { clearAllHolds, takeGateReports, takeHeld } from './carried-pass-hold';
+import { clearAllHolds, takeGateReports } from './carried-pass-hold';
 import type { PendingJoiner } from './joiner-response';
 
 const JOINER = 'a1'.repeat(32);
@@ -17,59 +17,45 @@ const NONCE = 'invite-1';
 // The joiner's Accept with pass exchange switched on (it is a constant false until go-live): the real set rows, commit and read-back.
 const joinerDeps = (): JoinerAcceptDeps => ({
   live: () => true,
-  mailboxId: async () => 'c3'.repeat(16),
+  mailboxId: async () => 'mbx2_' + 'c3'.repeat(32),
   fresh: makeFreshJoinerSet,
-  setRows: (owner, peer, fresh, decided) => joinerSetRows(owner, peer, fresh, decided),
+  setRows: (owner, peer, fresh, decided) => joinerSetRows(owner, peer, fresh, decided, undefined, undefined, false, NONCE), // the same invite again carries the same set
   admit: async (more) => { if (more) await commitExtra(more); },
   stored: (owner, peer, d) => joinerSetIsStored(owner, peer, d),
   evidenceChanged: () => undefined,
 });
 
-test('R1 a late first answer, then the link opened again: the joiner carries the same set twice, and the giver holds ONE set with no conflict filed', async () => {
+const pj = (carried: PendingJoiner['carriedPass']): PendingJoiner => ({ fingerprint: JOINER, epoch: 0, publicKeyArmored: 'PUB', displayName: 'Joiner', inviteNonce: NONCE, ts: new Date().toISOString(), carriedPass: carried });
+/** The set the giver holds for the joiner, field by field as it was carried. */
+async function heldSet() {
+  const h = await readHeldAnswers(GIVER);
+  assert.equal(h.state, 'ok');
+  const mine = h.state === 'ok' ? h.value.filter((e) => e.peer === JOINER) : [];
+  assert.equal(mine.length, 1, 'ONE set held');
+  const { pass, passId, seq, mailboxId, pairKey } = mine[0];
+  return { pass, passId, seq, mailboxId, pairKey };
+}
+
+test('R1 a late first answer, then the link opened again: the joiner carries the same set twice, and the giver holds ONE set and reports nothing', async () => {
   await initSessionKey('pass');
+  await storeKey(GIVER, 'private-key-material', 'p');
+  await recordIssuedGrowCode(GIVER, NONCE, 1);
   clearAllHolds();
-  takeGateReports();
   const first = await acceptJoinerSheet(JOINER, GIVER, joinerDeps());
   assert.equal(first.why, 'new-set');
   // The first answer reached the giver after the screen's cap: the giver puts the joiner at the Gate and holds the set.
-  const gate = new Map<string, GateArrival>();
-  const store = {
-    getContactByFingerprint: async () => null,
-    getGateArrival: async (_o: string, fp: string) => gate.get(fp) ?? null,
-    enqueueGateArrival: async (_o: string, a: GateArrival) => { gate.set(a.fingerprint, a); },
-    recordAcceptedJoiner: async () => undefined,
-  } as never;
-  const pj = (carried: NonNullable<typeof first.carried>): PendingJoiner => ({ fingerprint: JOINER, epoch: 0, publicKeyArmored: 'PUB', displayName: 'Joiner', inviteNonce: NONCE, ts: new Date().toISOString(), carriedPass: carried });
   assert.ok(first.carried);
-  assert.deepEqual(await acceptJoinerAtGate(GIVER, pj(first.carried), {}, store), { ignited: true });
+  assert.deepEqual(await acceptJoinerAtGate(GIVER, pj(first.carried), {}), { ignited: true });
   // The screen said "didn't reach them, open the link again"; they do. The person is in their book now, so the second Accept is "Keep as it is" over the same set.
   const again = await acceptJoinerSheet(JOINER, GIVER, joinerDeps());
   assert.equal(again.why, 'same-set', 'opening the link again never makes a second set');
   assert.deepEqual(again.carried, first.carried, 'the same pass, id, seq, mailbox and K');
-  assert.ok(again.carried);
-  assert.equal(await acceptJoinerAtGate(GIVER, pj(again.carried), {}, store), null, 'the second delivery is a redelivery of the same arrival');
-  assert.deepEqual(takeGateReports(), [], 'no conflict filed: the giver read it as a replay');
-  assert.deepEqual(takeHeld(GIVER, NONCE, JOINER), first.carried, 'ONE set held');
-  assert.equal(takeHeld(GIVER, NONCE, JOINER), null, 'and only one');
+  for (const repeat of [false, true]) assert.equal(await acceptJoinerAtGate(GIVER, pj(again.carried), {}, undefined, undefined, repeat), null, 'the second delivery is a redelivery of the same arrival');
+  assert.deepEqual(takeGateReports(), []);
+  assert.deepEqual(await heldSet(), first.carried);
+  // CONTROL: had the joiner minted a second set, the giver would hold that one now.
+  const other = { ...first.carried, passId: 'ee'.repeat(16), seq: first.carried.seq + 1 };
+  await acceptJoinerAtGate(GIVER, pj(other), {}, undefined, undefined, true);
+  assert.deepEqual(await heldSet(), other);
 });
-
-test('R1-NEG CONTROL: a DIFFERENT set for the same arrival is filed as a conflict and the first one kept (what R1 would see if the joiner minted a second set)', async () => {
-  await initSessionKey('pass');
-  clearAllHolds();
-  takeGateReports();
-  const first = await acceptJoinerSheet('d4'.repeat(32), GIVER, joinerDeps());
-  assert.ok(first.carried);
-  const other = { ...first.carried, passId: 'ee'.repeat(16) };
-  const gate = new Map<string, GateArrival>();
-  const store = {
-    getContactByFingerprint: async () => null,
-    getGateArrival: async (_o: string, fp: string) => gate.get(fp) ?? null,
-    enqueueGateArrival: async (_o: string, a: GateArrival) => { gate.set(a.fingerprint, a); },
-    recordAcceptedJoiner: async () => undefined,
-  } as never;
-  const pj = (c: typeof other): PendingJoiner => ({ fingerprint: 'd4'.repeat(32), epoch: 0, publicKeyArmored: 'PUB', displayName: 'Joiner', inviteNonce: NONCE, ts: new Date().toISOString(), carriedPass: c });
-  await acceptJoinerAtGate(GIVER, pj(first.carried), {}, store);
-  await acceptJoinerAtGate(GIVER, pj(other), {}, store);
-  assert.deepEqual(takeGateReports().map((r) => r.kind), ['hold-conflict']);
-  assert.deepEqual(takeHeld(GIVER, NONCE, 'd4'.repeat(32)), first.carried, 'the first set is kept');
-});
+// Two answers through two invites, and a replaced one that comes back (plan v10, rule 15 a): held-answers-store.test.ts N2, N5, N8.

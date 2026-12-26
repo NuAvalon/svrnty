@@ -23,6 +23,10 @@ export const CONTACT_REFUSAL_MESSAGES = Object.freeze({
   notMutual: "Trust opens once you've both added each other.",
   /** R6: a change of fingerprint on a contact that already has one. */
   identityImmutable: "Nothing was saved: a contact's fingerprint can't be changed. If they have a new key, add them as a new contact.",
+  /** R9: a Remove of somebody blocked while the block list can't be read. The row stays, and with it the block. */
+  blockListUnreadable: "svrnty can't check your block list on this phone, so this person can't be removed right now. They stay blocked.",
+  /** R10: a Remove of a blocked entry that holds only the start of an id. No list can name it, so the block would go with the entry. */
+  blockNotListable: "svrnty can't tell exactly who this blocked contact is, so it can't add them to your block list. Removing them now would lift the block, so they weren't removed. To remove them, unblock them first; they won't be blocked after that.",
   /** R8: showing a person added by hand or from a card before the two phones are linked. */
   handNotLinked: 'This contact stays private until your phones are linked. After that, you choose who sees them.',
 });
@@ -47,6 +51,8 @@ export function contactRefusalMessage(err: unknown, ctx: ContactRefusalContext =
     if (reason === 'hand-not-linked') return CONTACT_REFUSAL_MESSAGES.handNotLinked;
     return null;
   }
+  if (code === 'block-list-unreadable') return CONTACT_REFUSAL_MESSAGES.blockListUnreadable;
+  if (code === 'block-not-listable') return CONTACT_REFUSAL_MESSAGES.blockNotListable;
   if (code === 'trust-refused' && reason === 'blocked') return CONTACT_REFUSAL_MESSAGES.blocked;
   if (code === 'trust-refused' && reason === 'not-mutual') return CONTACT_REFUSAL_MESSAGES.notMutual;
   return null;
