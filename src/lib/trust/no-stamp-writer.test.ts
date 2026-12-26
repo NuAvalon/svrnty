@@ -100,7 +100,7 @@ test('addContact and addContactFromProvenRestore are thin wrappers over ONE body
   assert.match(wrapper('export async function addContactFromFile('), /^\{ return addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withKnowOrigin\(withStartChoice\(contact\.metadata, 'pending'\), 'file'\) as ContactRecord\['metadata'\] \}, false\); \}$/, 'the file road is the plain add with the pending start and the file road marked, no stamp kept');
   // The hand-add dialog's entry: ONE call, never keeping a stamp (false), the person stamped pending and the road marked 'hand' before the start rule, so no default is read.
   const byHand = wrapper('export async function addContactByHand(');
-  assert.match(byHand, /const record = await addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withKnowOrigin\(withStartChoice\(contact\.metadata, 'pending'\), 'hand'\) as ContactRecord\['metadata'\] \}, false, undefined, undefined, undefined, \(\) => \{ here = true; \}\);/);
+  assert.match(byHand, /const record = await addContactChecked\(ownerFingerprint, \{ \.\.\.contact, metadata: withKnowOrigin\(withStartChoice\(contact\.metadata, 'pending'\), 'hand'\) as ContactRecord\['metadata'\] \}, false, undefined, undefined, undefined, \(\) => \{ here = true; \}, async \(person\) => \(last = await blockStanding\(ownerFingerprint, person\)\)\);/);
   assert.match(byHand, /if \(here\) throw new ContactAlreadyHere\(record\);/, 'a person already a contact is refused, never returned as if added');
   assert.equal((byHand.match(/\baddContactChecked\(/g) || []).length, 1);
   assert.equal((store.match(/\baddContactChecked\(/g) || []).length, 6, 'its definition, the four wrappers and the hand-add\'s one call, no other caller');

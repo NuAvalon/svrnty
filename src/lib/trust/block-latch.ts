@@ -5,8 +5,10 @@
 // The orders. A step that fails leaves the EARLIER steps in place (a tightening is never rolled back) and writes none of the LATER ones:
 //   Remove:  record the removal  ->  latch  ->  removeContact          (a Remove that leaves no durable id is the loss the removed list exists to stop, so the record is first and throws)
 //   Block:   latch  ->  block flag  ->  AWAITED suppression write      (the latch is the write that stops deposits, so it goes first)
-//   Unblock: flag  ->  suppression entry removed; the latch is NOT touched (a later Trust tap clears its own local latch).
+//   Unblock: suppression entry removed  ->  flag; the latch is NOT touched (a later Trust tap clears its own local latch). A list write that didn't land leaves the flag: a contact that LOOKS unblocked while
+//            the list still names them would be refused everywhere, with no button left to undo it.
 import type { LatchPort } from '@/lib/crypto/beacon-client';
+import type { UnblockEnd } from '@/lib/trust/block-list-error';
 import type { BlockSuppressionOutcome, BlockSuppressionResult } from '@/lib/trust/block-suppression';
 import { suppressPerson, type SuppressionRecord } from '@/lib/trust/suppression';
 import type { Update } from '@/lib/trust/suppression-restore';
@@ -109,10 +111,17 @@ export async function blockWithLatch(a: {
 export async function unblockKeepingLatch(a: {
   writeBlockFlag: () => Promise<void>;
   applySuppression: () => Promise<BlockSuppressionResult>;
-}): Promise<{ suppression: BlockSuppressionOutcome }> {
-  await a.writeBlockFlag();
-  const s = await a.applySuppression();
-  return { suppression: s.outcome }; // no latch port in this signature on purpose: Unblock cannot clear one
+}): Promise<{ suppression: BlockSuppressionOutcome; end: UnblockEnd }> {
+  const s = await a.applySuppression(); // never throws; its outcome decides, by name
+  const offTheList = s.outcome === 'removed' || s.outcome === 'already' || s.outcome === 'no-durable-id' || s.outcome === 'no-list';
+  // A list that doesn't open can't be written: the flag still goes (the owner's own tap, and their only way out), but that is not finished. Anything else, a new outcome too: the flag stays.
+  if (!offTheList && s.outcome !== 'skipped-fail-closed') return { suppression: s.outcome, end: 'unchanged' };
+  try {
+    await a.writeBlockFlag();
+  } catch {
+    return { suppression: s.outcome, end: 'still-blocked' }; // the flag blocks by itself, and the next unlock puts them back on the list
+  }
+  return { suppression: s.outcome, end: offTheList ? 'done' : 'unchecked' }; // no latch port in this signature on purpose: Unblock cannot clear one
 }
 
 export type RepairOutcome =
