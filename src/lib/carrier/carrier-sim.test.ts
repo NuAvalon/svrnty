@@ -39,6 +39,8 @@
 //  4-nothing-toward-an-ended  no cell is deposited for a contact this phone ended.
 //  4-opens-only-taken-epoch   an update or ack is accepted only under the epoch the row had taken before the cell arrived.
 //  4-misrouted-is-refused     a cell handed to another phone, or named as from another contact, is refused.
+//  4-leaving-order           a leaving set uses nothing once the current, a waiting, or a newer leaving set of that contact has used an update.
+//  4-held-set-receives       a fresh update (next numbers, under the epoch its row took) on a held set the order rule leaves open is not refused.
 //  4-nothing-from-an-ended-set a cell under a set this phone no longer holds (ended, also a waiting set ended on this phone alone) is refused.
 //  4-hooks-current-set-only   slotFor, onSlot and onPeerG are asked and told for the current key set only.
 //  5-liveness                 once the relay is honest, the injected failures stop and the clock walks past every retry, backoff and
@@ -66,6 +68,7 @@ import {
   ANSWERS_PER_EPOCH_PER_DAY,
   ANSWERS_PER_ROW_PER_DAY,
   CARRIER_SETS_PER_STATE,
+  SEQ_WINDOW,
   carrierRowId,
   createUpdateCarrier,
   memoryCarrierStore,
@@ -236,6 +239,9 @@ interface OpContext {
   takes: number;
   /** For a receive: the epoch each of the phone's rows held before the call. */
   pre: Map<string, string | null>;
+  /** For a receive: each row as it was before the call, and whether the order rule closed each leaving row then. */
+  preRows: Map<string, PeerState>;
+  closed: Set<string>;
 }
 
 interface TakeSeen {
@@ -301,6 +307,22 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   const rowOf = (peer: number, key: Uint8Array) => carrierRowId(FP[peer], pairKeyId(key));
   const peerOfRow = (row: string) => FP.indexOf(row.slice(0, row.lastIndexOf(':')));
   const keyIdOfRow = (row: string) => row.slice(row.lastIndexOf(':') + 1);
+  /**
+   * THE ORDER RULE, read from the run's own view (the carrier's newerRowUsed): a leaving row of a contact uses nothing once the
+   * current row, a waiting row, or a leaving set before it in the provider's list (newest first) has used an update.
+   */
+  const closedLeaving = (p: Phone, peer: number): string[] => {
+    const ks = keys[p.i][peer];
+    if (!ks) return [];
+    const held = [...(ks.current ? [{ key: ks.current.key, state: 'current' as const }] : []), ...ks.others];
+    const used = (key: Uint8Array) => BigInt(p.shadow.get(rowOf(peer, key))?.recvHighest ?? '0') > BigInt(0);
+    const out: string[] = [];
+    held.forEach((r, at) => {
+      if (r.state !== 'leaving') return;
+      if (held.some((o, i) => i !== at && !(o.state === 'leaving' && i > at) && used(o.key))) out.push(rowOf(peer, r.key));
+    });
+    return out;
+  };
 
   // ── the relay ──
   const wire: Cell[] = [];
@@ -780,8 +802,14 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   type Outcome<T> = { ok: true; value: T; faultHit: boolean } | { ok: false; error: Error; faultHit: boolean };
   async function op<T>(p: Phone, kind: string, fn: () => Promise<T>, cell: Cell | null = null, label = -1): Promise<Outcome<T>> {
     opNo += 1;
-    const ctx: OpContext = { phone: p.i, kind, cell, label, faultHit: false, firstWire: wire.length, takes: 0, pre: new Map() };
-    if (kind === 'receive') for (const [row, st] of p.shadow) ctx.pre.set(row, st.recvEpoch);
+    const ctx: OpContext = { phone: p.i, kind, cell, label, faultHit: false, firstWire: wire.length, takes: 0, pre: new Map(), preRows: new Map(), closed: new Set() };
+    if (kind === 'receive') {
+      for (const [row, st] of p.shadow) {
+        ctx.pre.set(row, st.recvEpoch);
+        ctx.preRows.set(row, st);
+      }
+      if (label >= 0) for (const row of closedLeaving(p, label)) ctx.closed.add(row);
+    }
     cur = ctx;
     let out: Outcome<T>;
     try {
@@ -830,6 +858,14 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       if (routed && c.d && c.d.kind !== 'marker' && (res === 'delivered' || res === 'held' || res === 'duplicate' || res === 'ack')) {
         const had = ctx.pre.get(carrierRowId(FP[c.from], c.d.keyId)) ?? null;
         if (had !== c.d.epoch) violate('4-opens-only-taken-epoch', `${show(c)} was '${res}' under epoch ${short(c.d.epoch)}; the row held ${had ? short(had) : 'none'}`);
+      }
+      if (routed && c.d && c.d.kind === 'update') {
+        const row = carrierRowId(FP[c.from], c.d.keyId);
+        const role = roleIn(keys[ctx.phone][c.from], c.d.keyId);
+        const was = ctx.preRows.get(row);
+        if (role === 'leaving' && ctx.closed.has(row) && (res === 'delivered' || res === 'held')) violate('4-leaving-order', `${show(c)} was '${res}' on a leaving set after a newer set of that contact had used an update`);
+        const fresh = was && was.recvEpoch === c.d.epoch && !was.ended && c.d.seq > BigInt(was.recvHighest) && c.d.seq <= BigInt(was.recvHighest) + SEQ_WINDOW;
+        if (res === 'refused' && !ctx.faultHit && role !== 'none' && !ctx.closed.has(row) && fresh && alive(ctx.phone, c.from)) violate('4-held-set-receives', `${show(c)} was refused on a ${role} set the order rule leaves open, under the epoch its row had taken`);
       }
       if (routed && c.d && res !== 'refused' && res !== 'threw' && roleIn(keys[ctx.phone][c.from], c.d.keyId) === 'none') violate('4-nothing-from-an-ended-set', `${show(c)} was '${res}' under a set phone ${ctx.phone} no longer holds`);
       if (res === 'marker' && ctx.takes === 0) violate('2-take-is-one-step', `${show(c)} answered 'marker' and no row stored a take`);
