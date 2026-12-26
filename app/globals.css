@@ -524,24 +524,6 @@ button.notes-field-peer-hop:hover {
 .notes-bubble-body {
   overflow-wrap: anywhere;
 }
-.notes-ticks {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: 6px;
-  vertical-align: middle;
-}
-.notes-ticks::after,
-.notes-ticks[data-ticks='2']::before {
-  content: '';
-  display: inline-block;
-  width: 5px;
-  height: 9px;
-  border-right: 1.5px solid var(--se-dim);
-  border-bottom: 1.5px solid var(--se-dim);
-  transform: rotate(40deg);
-  opacity: 0.7;
-}
 .notes-bubble[data-direction='outbound'] {
   align-self: flex-end;
   border: 1px solid var(--se-border-lit);

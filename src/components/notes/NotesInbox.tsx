@@ -62,7 +62,8 @@ import {
 import { loadOwnerNoteSender, type OwnerNoteSender } from './notes-keys';
 import { sendNoteFromInbox } from './notes-send';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
-import { storedNoteStatus, statusLabel, peerSendsReceipts, showAwaitingHint, showRatchetOffLine } from './notes-status';
+import { MessageStatus, SendLine } from './MessageStatus';
+import { storedNoteStatus, peerSendsReceipts, showAwaitingHint, showRatchetOffLine } from './notes-status';
 import { boundDisplayText, formatFingerprintShort } from './notes-text';
 import { noteBodyCap, noteBodyBytes, noteFits } from '@/lib/messaging/note-size';
 
@@ -141,12 +142,15 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   const [selectedFp, setSelectedFp] = useState('');
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
-  const [status, setStatus] = useState<string | null>(null);
+  const [status, setStatus] = useState<{ taken: boolean; text: string } | null>(null); // the line under Send; `taken` = the relay took it
   const [error, setError] = useState<string | null>(null);
   // T3: text the relay accepted but this device could not save. It is the user's ONLY copy, so it stays visible (read-only, copyable)
   // until they dismiss it. Never cleared by sending something else or switching contact.
   const [unsaved, setUnsaved] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // The message this tab is sending right now, in memory only. It goes the moment the send has an answer: the stored note, or the sentence at the box, says the rest.
+  const [sending, setSending] = useState<{ owner: string; peer: string; body: string } | null>(null);
+  const sendingHere = sending && sending.owner === fp && sending.peer === selectedFp ? sending : null;
   const [storeReady, setStoreReady] = useState(false);
   // #720: blobs this device cannot open YET, kept on the relay (reported by the shared mailbox poll; in memory, never stored at rest).
   const [heldReport, setHeldReport] = useState<HeldReport>(getHeldReport);
@@ -418,7 +422,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     const el = timelineRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [notes, activeThreadId]);
+  }, [notes, activeThreadId, sending]);
 
   const people = useMemo(
     () =>
@@ -502,6 +506,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       return;
     }
     setBusy(true);
+    setSending({ owner: fp, peer: selected.fingerprint, body });
     try {
       const existing = threads.find(
         (t) => t.kind === 'direct' && t.participants.some((p) => p.fingerprint === selected.fingerprint),
@@ -517,6 +522,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
         body,
         threadId: existing?.thread_id,
       });
+      setSending(null);
       if (!result.ok) {
         if (result.kind === 'sent-not-saved') {
           // Sent, not saved: do NOT keep it in the compose box (a second Send would deliver a duplicate); show it read-only instead.
@@ -531,20 +537,21 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       if (!result.deposited) {
         // deposited:false = the relay refused it (a 4xx) or the recipient was skipped (S14, no verified PQ KEM key). Either way it is not sent.
         if (result.refusedStatus === 413) {
-          setStatus(NOTES_COPY.notSentTooLong);
+          setStatus({ taken: result.deposited, text: NOTES_COPY.notSentTooLong });
         } else {
-          setStatus(notSentMessage(selected));
+          setStatus({ taken: result.deposited, text: notSentMessage(selected) });
           setDraft('');
         }
       } else {
         setDraft('');
-        setStatus(NOTES_COPY.sentToRelay);
+        setStatus({ taken: result.deposited, text: NOTES_COPY.sentToRelay });
       }
       setActiveThreadId(result.thread_id);
       emitNoteArrival({ note_id: result.note_id, thread_id: result.thread_id });
       await loadThreads();
       await loadNotes(result.thread_id);
     } finally {
+      setSending(null);
       setBusy(false);
     }
   };
@@ -870,7 +877,6 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
             {notes.map((n, i) => {
               const outbound = n.direction === 'outbound';
               const status = storedNoteStatus(n); // from the row alone: the same after a reload
-              const label = statusLabel(status);
               // Secondary hint under a deposited-but-unconfirmed outbound note. It PROMISES a receipt may come, so it is
               // gated twice: (1) PER-NOTE, only a note sent through the live flow (it carries receipt_nonce; Hypatia #172241 +
               // Flint #172222), and (2) PER-PEER, only a peer who has ALREADY sent us a verified receipt (Hypatia #745): our
@@ -897,21 +903,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                     <p className="notes-bubble-body" style={{ margin: '0 0 6px', whiteSpace: 'pre-wrap', fontSize: 14 }}>
                       {boundDisplayText(n.body, NOTES_BOUNDS.body)}
                     </p>
-                    <p style={{ margin: 0, fontSize: 11, color: E.dim, display: 'flex', gap: 8, justifyContent: outbound ? 'flex-end' : 'flex-start' }}>
-                      <span>{formatNoteClock(n.sent_at)}</span>
-                      {label ? (
-                        <span data-testid="notes-sent-status">
-                          {label}
-                          {status === 'delivered' || status === 'sent-unconfirmed' ? (
-                            <span
-                              className="notes-ticks"
-                              data-ticks={status === 'delivered' ? '2' : '1'}
-                              aria-hidden="true"
-                            />
-                          ) : null}
-                        </span>
-                      ) : null}
-                    </p>
+                    <MessageStatus status={status} time={formatNoteClock(n.sent_at)} />
                     {awaitingDelivery ? (
                       <p
                         data-testid="notes-awaiting-delivery"
@@ -924,8 +916,16 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 </div>
               );
             })}
+            {sendingHere ? (
+              <article className="notes-bubble" data-testid="notes-sending" data-direction="outbound">
+                <p className="notes-bubble-body" style={{ margin: '0 0 6px', whiteSpace: 'pre-wrap', fontSize: 14 }}>
+                  {sendingHere.body}
+                </p>
+                <MessageStatus status="sending" time="" />
+              </article>
+            ) : null}
             {selectedFp && ownerFp ? <SentAgainLine key={`${ownerFp}|${selectedFp}`} ownerFingerprint={ownerFp} peerFingerprint={selectedFp} peerName={peerName} storeReady={storeReady} /> : null}
-            {activeThreadId && notes.length === 0 ? (
+            {activeThreadId && notes.length === 0 && !sendingHere ? (
               <p data-testid="notes-thread-empty" style={{ color: E.muted, fontSize: 13 }}>
                 {NOTES_COPY.threadEmpty}
               </p>
@@ -1012,11 +1012,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 {error}
               </p>
             ) : null}
-            {status ? (
-              <p data-testid="notes-send-status" style={{ color: E.ok, fontSize: 13, margin: '10px 0 0' }}>
-                {status}
-              </p>
-            ) : null}
+            {status ? <SendLine taken={status.taken} text={status.text} /> : null}
           </div>
         </div>
       </div>
