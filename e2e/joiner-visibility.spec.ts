@@ -702,3 +702,47 @@ test('J20 the keys on this device changed in another tab: Accept locks and start
   expect(await isContact(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
   expect(await rawGateRow(page, ann.fingerprint)).toEqual(gateBefore);
 });
+
+// ---- Block at the Gate. It asks first; Cancel changes nothing; Block blocks, hides, and takes them off the Gate ------------------------------------------
+const isBlocked = (page: Page, owner: string, fp: string) => page.evaluate(([o, f]) => (window as unknown as W).__join.isBlocked(o, f), [owner, fp] as const);
+const blockConfirm = (page: Page) => page.getByTestId('grow-gate-block-confirm');
+
+test('B1 Block asks first: the confirm says what a Block does, and Cancel changes nothing', async ({ page }) => {
+  await annsGate(page, [cleo]);
+  await arrival(page, 'Cleo').click();
+  await page.getByTestId('grow-gate-block').click();
+  await expect(blockConfirm(page)).toBeVisible();
+  await expect(blockConfirm(page).getByText('Block "Cleo"?', { exact: true })).toBeVisible();
+  await expect(admit(page)).toBeDisabled();
+  await expect(page.getByTestId('grow-gate-dismiss')).toBeDisabled();
+  await expect(blockConfirm(page).getByText("They'll be blocked and hidden. To undo it, open them in your contacts and choose Unblock.", { exact: true })).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath('b1-confirm-desktop.png'), fullPage: true });
+  await page.getByTestId('grow-gate-block-cancel').click();
+  await expect(blockConfirm(page)).toHaveCount(0);
+  await expect(page.getByTestId('grow-gate-dismiss')).toBeEnabled();
+  expect(await atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
+  expect(await isBlocked(page, ann.fingerprint, cleo.fingerprint)).toBe(null);
+});
+
+test('B2 Block, then Block in the confirm: blocked, hidden, off the Gate; nobody admitted', async ({ page }) => {
+  await annsGate(page, [cleo]);
+  await arrival(page, 'Cleo').click();
+  await page.getByTestId('grow-gate-block').click();
+  await page.getByTestId('grow-gate-block-yes').click();
+  await expect.poll(() => atTheGate(page, ann.fingerprint, cleo.fingerprint)).toBe(false);
+  expect(await isBlocked(page, ann.fingerprint, cleo.fingerprint)).toBe(true);
+  expect(await contactIs(page, ann.fingerprint, cleo.fingerprint)).toBe('hidden');
+  expect(await admitted(page)).toEqual([]);
+  await expect(arrival(page, 'Cleo')).toHaveCount(0);
+});
+
+test('B3 390x844: the confirm and both its buttons fit on the screen', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await annsGate(page, [cleo]);
+  await arrival(page, 'Cleo').click();
+  await page.getByTestId('grow-gate-block').click();
+  await page.getByTestId('grow-gate-block-yes').scrollIntoViewIfNeeded();
+  await expect(page.getByTestId('grow-gate-block-yes')).toBeInViewport();
+  await expect(page.getByTestId('grow-gate-block-cancel')).toBeInViewport();
+  await page.screenshot({ path: test.info().outputPath('b3-confirm-390x844.png'), fullPage: true });
+});
