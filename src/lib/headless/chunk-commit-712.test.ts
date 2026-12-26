@@ -241,7 +241,7 @@ function plant(path: string, entries: Array<{ key: string; at?: string }>): void
 }
 const keysOnDisk = (path: string): string[] => (JSON.parse(readFileSync(path, 'utf8')).applied_envelopes ?? []).map((e: { key: string }) => e.key);
 
-test('#712 C1 bound (Flint #2417): an entry whose envelope IS in the listing is kept by a commit (only an absent one is pruned)', async () => {
+test('a commit in mid-walk forgets nothing; the walk that sees the mailbox whole forgets what is gone', async () => {
   const [A, B] = [await mint(), await mint()];
   const relay = mockRelay();
   const book = tmpBook();
@@ -256,8 +256,13 @@ test('#712 C1 bound (Flint #2417): an entry whose envelope IS in the listing is 
     await assert.rejects(pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl }), /killed/);
     const keys = keysOnDisk(book.path);
     assert.ok(keys.includes(listedKey), 'still listed by the relay: kept');
-    assert.ok(!keys.includes(goneKey), 'absent from the whole listing: pruned');
-    assert.equal(keys.length, 2, 'the listed entry + the note stored now');
+    assert.ok(keys.includes(goneKey), 'the walk was cut before it had seen the mailbox whole: nothing forgotten');
+    assert.equal(keys.length, 3, 'both + the note stored now');
+    const s = await pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl });
+    assert.deepEqual([s.deduped, s.notes, s.acked], [2, 0, 2], 'both dedupe: neither is opened again');
+    assert.deepEqual(keysOnDisk(book.path), keys.filter((k) => k !== goneKey), 'seen whole: the absent one is gone; the two this walk still saw stay, though they are acked');
+    await pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl });
+    assert.deepEqual(keysOnDisk(book.path), [], 'the next walk no longer sees them');
   } finally {
     book.done();
   }
@@ -329,7 +334,7 @@ test('C1 bound: in a scope NO listing covers, an entry is kept as long as the re
   }
 });
 
-test('C1 PIN: a poll without `after` lists a mailbox WHOLE (no LIMIT/OFFSET, no slice in /queue), and the client that prunes on absence never sends `after`. If this goes red, C1 must switch to a per-poll write', () => {
+test('C1 PIN: a poll without `after` still lists a mailbox WHOLE for older clients (no LIMIT/OFFSET, no slice in /queue), and this client, which asks by page, prunes on absence only after a COMPLETE walk', () => {
   const store = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-store.ts'), 'utf8');
   const from = store.indexOf('export function pollMailbox(');
   const to = store.indexOf('export const POLL_PAGE_ROWS');
@@ -347,7 +352,11 @@ test('C1 PIN: a poll without `after` lists a mailbox WHOLE (no LIMIT/OFFSET, no 
 
   const client = readFileSync(join(process.cwd(), 'src/lib/sync/consume-mailbox.ts'), 'utf8');
   assert.equal(client.split('/queue?').length - 1, 1, 'one poll in the client that prunes');
-  assert.ok(client.includes('doFetch(`${relayBase}/queue?mailbox_id=${encodeURIComponent(mailboxId)}`, {'), 'it asks for the whole mailbox: a page would read as "everything else is gone", and C1 would forget envelopes it already applied');
+  assert.ok(client.includes('const notWhole: ListingScope = { scope, keys: null };'), 'in mid-walk the listing speaks for nothing');
+  assert.equal(client.split('txn.commit(').length - 1, 1);
+  assert.ok(client.includes('txn.commit(notWhole)'), 'every commit says so');
+  assert.equal(client.split('txn.prune(').length - 1, 1);
+  assert.ok(client.includes('if (complete && txn?.prune && '), 'a page would read as "everything else is gone", and C1 would forget envelopes it already applied: only a complete walk prunes');
 });
 
 /** Age every dedupe entry on disk by `days` (as if the book had sat that long since the commit that wrote them). */
@@ -389,7 +398,7 @@ test('G-RO-5 NEG: kill between commit and ack, the entry OLDER THAN THE HOLD, th
   }
 });
 
-test('G-RO-5 bound: in the listing\'s OWN scope an entry older than the hold is KEPT while listed and PRUNED once absent; another scope\'s entry of that age is pruned by age', async () => {
+test('G-RO-5 bound: in the listing\'s OWN scope an entry older than the hold is KEPT until a walk has seen the mailbox whole, and then PRUNED if absent; another scope\'s entry of that age is pruned by age', async () => {
   const [A, B] = [await mint(), await mint()];
   const relay = mockRelay();
   const book = tmpBook();
@@ -406,9 +415,12 @@ test('G-RO-5 bound: in the listing\'s OWN scope an entry older than the hold is 
     await assert.rejects(pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl }), /killed/);
     const keys = keysOnDisk(book.path);
     assert.ok(keys.includes(listedOld), 'own scope, still listed, older than the hold: kept (membership beats age)');
-    assert.ok(!keys.includes(goneOld), 'own scope, absent from the whole listing: pruned');
+    assert.ok(keys.includes(goneOld), 'own scope, not seen whole yet: kept, whatever its age');
     assert.ok(!keys.includes(elsewhereOld), 'another scope, past the age bound: pruned (no listing speaks for it)');
-    assert.equal(keys.length, 2, 'the listed old entry + the note stored now');
+    assert.equal(keys.length, 3, 'the two old own-scope entries + the note stored now');
+    const store = book.open();
+    store.asChunkTxn(() => new Date().toISOString()).prune!({ scope: envelopeDedupeScope(RELAY, deriveMailboxId(B.fp)), keys: new Set(keys.filter((k) => k !== goneOld)) });
+    assert.deepEqual(keysOnDisk(book.path), keys.filter((k) => k !== goneOld), 'seen whole: only the absent one is pruned; the listed old one stays');
   } finally {
     book.done();
   }
@@ -584,7 +596,7 @@ test('#737 NEG: a relay that REISSUES a committed id for a NEW message: the new 
   }
 });
 
-test('#737 upgrade window, stated: a v1-format (id-only) own-scope entry does not match, so that envelope is opened once more; the commit prunes the v1 entry', async () => {
+test('the upgrade window, stated: a v1-format (id-only) own-scope entry does not match, so that envelope is opened once more; the first walk that sees the mailbox whole prunes the v1 entry', async () => {
   const [A, B] = [await mint(), await mint()];
   const relay = mockRelay();
   const book = tmpBook();
@@ -593,13 +605,14 @@ test('#737 upgrade window, stated: a v1-format (id-only) own-scope entry does no
     await sendN(A, B, 1, relay.fetchImpl, 'pre-upgrade');
     const [id] = relay.listIds();
     const mbx = deriveMailboxId(B.fp);
+    const blob = relay.blobOf(id);
     const v1 = `${envelopeDedupeScope(RELAY, mbx)}.${createHash('sha256').update(`svrnty:applied-envelope:v1|${RELAY}|${mbx}|${id}`).digest('hex')}`;
     plant(book.path, [{ key: v1 }]); // what a pre-#737 commit wrote, its ack killed before the upgrade
     relay.failAck(1); // keep the state the commit writes
     await assert.rejects(pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl }), /killed/);
-    const keys = keysOnDisk(book.path);
-    assert.ok(!keys.includes(v1), 'own scope, absent from the listing\'s (v2) keys: pruned at this commit, not 7 d later');
-    assert.deepEqual(keys, [envelopeDedupeKey(RELAY, mbx, id, relay.blobOf(id))], 'only the v2 key of the envelope opened now');
+    assert.deepEqual(keysOnDisk(book.path), [v1, envelopeDedupeKey(RELAY, mbx, id, blob)], 'the v2 key of the envelope opened now, beside the old one');
+    await pollHeadlessOnce(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl });
+    assert.deepEqual(keysOnDisk(book.path), [envelopeDedupeKey(RELAY, mbx, id, blob)], 'seen whole: the v1 entry matches nothing listed and goes, not 7 d later');
   } finally {
     book.done();
   }

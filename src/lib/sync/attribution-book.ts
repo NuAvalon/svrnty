@@ -10,7 +10,7 @@ export interface AttributionBook {
   /** Name an envelope whose open or gate THREW in this cycle. Only the causes 'opener' and 'gate' are kept; any other cause is ignored. */
   note(envelopeId: string, cause: string): void;
   /** End of a cycle: returns the ids whose count reached K in this cycle (the caller drops them). `present` = the ids in this poll's listing; `resolved` = ids decided this cycle. */
-  settle(a: { healthy: boolean; present: ReadonlySet<string>; resolved: ReadonlySet<string> }): string[];
+  settle(a: { healthy: boolean; present: ReadonlySet<string>; resolved: ReadonlySet<string>; whole?: boolean }): string[];
 }
 
 export function createAttributionBook(opts: { k?: number; cap?: number } = {}): AttributionBook {
@@ -24,10 +24,10 @@ export function createAttributionBook(opts: { k?: number; cap?: number } = {}): 
     note(envelopeId, cause) {
       if (typeof envelopeId === 'string' && (cause === 'opener' || cause === 'gate')) noted.add(envelopeId);
     },
-    settle({ healthy, present, resolved }) {
+    settle({ healthy, present, resolved, whole = true }) {
       const thisCycle = noted;
       noted = new Set();
-      for (const id of [...counts.keys()]) if (!present.has(id) || resolved.has(id)) counts.delete(id);
+      for (const id of [...counts.keys()]) if ((whole && !present.has(id)) || resolved.has(id)) counts.delete(id); // not whole: `present` is only what this poll saw
       const dropped: string[] = [];
       if (!healthy) return dropped;
       for (const id of thisCycle) {

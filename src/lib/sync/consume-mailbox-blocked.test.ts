@@ -350,7 +350,7 @@ function refusingChunk(): ChunkTxn {
   const stored: string[] = [];
   return {
     enter: () => {}, isStored: () => false, stored: (k) => { stored.push(k); }, acked: () => {}, abort: () => {},
-    commit: () => ({ refused: [...stored] }),
+    commit: () => ({ refused: stored.splice(0) }), // each refused once, by the commit that covers it
   };
 }
 const acceptingNotes = (from: string): NoteResponseSeam => ({

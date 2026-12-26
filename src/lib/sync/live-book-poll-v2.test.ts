@@ -207,10 +207,11 @@ const noteSeam = (blob: string): NoteResponseSeam => ({
   verify: async (b) => (b === blob ? ({ type: NOTE_WIRE_TYPE, note_id: `n-${blob}`, thread_id: 't1', from_fingerprint: 'CLAIMED', sent_at: NOW, body: 'x', participant_kind: 'human' } as never) : null),
   accept: async (w) => ({ note_id: w.note_id, thread_id: 't1', from_fingerprint: 'AB'.repeat(20) }) as never,
 });
-/** One relay for one mailbox: lists one envelope, records polls and acks into the shared order log. */
+/** One relay for one mailbox: lists one envelope (not in the listing right after its ack; the next round gets it again), records polls and acks into the shared order log. */
 function relay(tag: string, order: string[], opts: { blob?: string; status?: number; throws?: boolean } = {}) {
   const log = { polls: 0, acks: [] as string[], pollHeaders: [] as unknown[] };
   const blob = opts.blob ?? `${tag}-note`;
+  let justAcked = false;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     if (opts.throws) throw new Error(`${tag} network down`);
     if (String(url).includes('/queue')) {
@@ -218,10 +219,13 @@ function relay(tag: string, order: string[], opts: { blob?: string; status?: num
       log.pollHeaders.push(init?.headers);
       order.push(`${tag}:poll`);
       if (opts.status && opts.status !== 200) return new Response('{}', { status: opts.status });
-      return new Response(JSON.stringify([{ envelope_id: `${tag}-e1`, blob }]), { status: 200, headers: { 'content-type': 'application/json' } });
+      const left = justAcked ? [] : [{ envelope_id: `${tag}-e1`, blob }];
+      justAcked = false;
+      return new Response(JSON.stringify(left), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     const ids = JSON.parse(String(init?.body ?? '{}')).envelope_ids as string[];
     log.acks.push(...ids);
+    justAcked = true;
     order.push(`${tag}:ack`);
     return new Response(JSON.stringify({ deleted: ids.length }), { status: 200 });
   }) as unknown as typeof fetch;
@@ -294,14 +298,14 @@ test('B10 worseStatus: "ok" only when BOTH are ok; the worse of two otherwise, i
   }
 });
 
-test('B11 CONTROL: with v2 absent (every production run today) there is ONE poll, no v2 builder call, and the status is v1\'s own', async () => {
+test('B11 CONTROL: with v2 absent (every production run today) there is ONE round, no v2 builder call, and the status is v1\'s own', async () => {
   __resetPollStatusForTest();
   const order: string[] = [];
   const v1 = relay('v1', order);
   let v2Builds = 0;
   const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => (v2Builds++, null) });
   assert.equal(v2Builds, 0, 'no v2 opts: the v2 builder is never even asked');
-  assert.deepEqual(order, ['v1:poll', 'v1:ack']);
+  assert.deepEqual(order, ['v1:poll', 'v1:ack', 'v1:poll']);
   assert.equal(status, 'ok');
 });
 
@@ -311,7 +315,7 @@ test('B12 v1 runs FIRST and UNGATED: its envelope is consumed with no verdict at
   const v1 = relay('v1', order);
   const v2 = relay('v2', order);
   const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep: noSleep });
-  assert.deepEqual(order, ['v1:poll', 'v1:ack', 'v2:poll', 'v2:ack']);
+  assert.deepEqual(order, ['v1:poll', 'v1:ack', 'v1:poll', 'v2:poll', 'v2:ack', 'v2:poll']);
   assert.equal(status, 'ok', 'both cycles ok: the account may read "Caught up"');
 });
 
@@ -320,7 +324,7 @@ test('B14 DARK BY DEFAULT: even with an explicit gate config, the real builder r
   const order: string[] = [];
   const v1 = relay('v1', order);
   const status = await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), v2: { gate: CFG }, sleep: noSleep });
-  assert.deepEqual(order, ['v1:poll', 'v1:ack']);
+  assert.deepEqual(order, ['v1:poll', 'v1:ack', 'v1:poll']);
   assert.equal(status, 'ok');
 });
 
@@ -339,7 +343,7 @@ test('B16 LK-1 the v2 cycle is DECORRELATED from v1: its own fetch with NO reque
     await pollLiveBookOnce(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep, random: () => r });
     results.push({ v1: v1.log.pollHeaders[0], v2: v2.log.pollHeaders[0], order });
   }
-  for (const x of results) assert.deepEqual(x.order, ['v1:poll', 'v1:ack', 'sleep', 'v2:poll', 'v2:ack'], 'v1, then a pause, then v2: never right after');
+  for (const x of results) assert.deepEqual(x.order, ['v1:poll', 'v1:ack', 'v1:poll', 'sleep', 'v2:poll', 'v2:ack', 'v2:poll'], 'v1, then a pause, then v2: never right after');
   assert.equal(delays.length, 2);
   for (const d of delays) assert.ok(d >= V2_OFFSET_MIN_MS && d <= V2_OFFSET_MAX_MS && d > 0, `offset ${d} inside [${V2_OFFSET_MIN_MS}, ${V2_OFFSET_MAX_MS}]`);
   assert.notEqual(delays[0], delays[1], 'drawn PER TICK: two ticks, two offsets');
@@ -573,7 +577,7 @@ test('B19b the SCHEDULED tick survives a hung v2 fetch: after the deadline the t
     dl.fire();
     await within(waitFor(() => scheduled.length === 1, 'the next tick was scheduled after the deadline'), 'no next tick after the deadline', 20_000);
     scheduled.shift()!(); // the NEXT tick runs
-    await waitFor(() => v1.log.polls === 2, 'the next tick ran: v1 was polled a second time');
+    await waitFor(() => v1.log.polls >= 3, 'the next tick ran: v1 was polled again (a round with a letter is two requests)');
   } finally {
     h.stop();
     v2.release();

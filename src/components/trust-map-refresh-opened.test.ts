@@ -36,9 +36,16 @@ const CAUGHT = 'Caught up.', WAITING = 'Checked. Some messages are still on the 
 const HYBRID = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/AES-256-GCM', mailbox_fp: 'ab'.repeat(32), epk: 'e', kem_ct: 'k', nonce: 'n', ct: 'c' });
 
 function relay(opts: { queue: unknown; queueStatus?: number; ackStatus?: number }): typeof fetch {
-  return (async (url: string) => {
-    if (String(url).includes('/queue')) return new Response(JSON.stringify(opts.queue), { status: opts.queueStatus ?? 200 });
-    if (String(url).includes('/ack')) return new Response('{}', { status: opts.ackStatus ?? 200 });
+  const gone = new Set<string>(); // what was acked is no longer listed
+  return (async (url: string, init?: RequestInit) => {
+    if (String(url).includes('/queue')) {
+      const left = Array.isArray(opts.queue) ? (opts.queue as Array<{ envelope_id: string }>).filter((e) => !gone.has(e.envelope_id)) : opts.queue;
+      return new Response(JSON.stringify(left), { status: opts.queueStatus ?? 200 });
+    }
+    if (String(url).includes('/ack')) {
+      if ((opts.ackStatus ?? 200) === 200) for (const id of JSON.parse(String(init?.body)).envelope_ids) gone.add(id);
+      return new Response('{}', { status: opts.ackStatus ?? 200 });
+    }
     return new Response('nf', { status: 404 });
   }) as unknown as typeof fetch;
 }

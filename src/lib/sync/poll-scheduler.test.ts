@@ -279,7 +279,7 @@ test('a poll that FINDS something resets the backoff: the next delay is the stea
     assert.ok(f.delays().at(-1)! >= I * 4, 'backed off before the arrival');
     arrive = true;
     await f.fire(); // this poll finds one envelope
-    assert.equal(queueCalls, 9);
+    assert.equal(queueCalls, 10, 'the 9th poll, and its second request: nothing more');
     assert.equal(f.delays().at(-1), I, 'a non-empty poll resets the backoff: the next delay is the steady interval');
     for (let i = 0; i < 3; i++) await f.fire(); // empty polls 1..3 after the arrival
     assert.equal(f.delays().at(-1), I);
