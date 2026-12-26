@@ -894,3 +894,25 @@ test('W11 a sweep that throws SYNCHRONOUSLY loses nothing: the counts already ta
   assert.equal(second, 1, 'the NEXT cycle tries the sweep again');
   assert.equal(r2.state.swept, true, 'and once it has started the trigger is spent');
 });
+
+test('B19 PACE: letters that only wait on the relay do not keep the poll busy; the loop slows down to the idle pace. A letter we finish with keeps it quick', async () => {
+  const pace = async (held: boolean) => {
+    __resetPollStatusForTest();
+    const order: string[] = [];
+    const v2 = relay('v2', order);
+    const emptyV1 = (async () => new Response('[]', { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch;
+    const delays: number[] = [];
+    const timers: PollTimers = { set: (fn, ms) => { delays.push(ms); if (delays.length < 12) setImmediate(fn); return { ms }; }, clear: () => {} };
+    const waiting = (): ConsumeDeps => { const d = v2Deps(v2); return { ...d, note: undefined, v2: { ...d.v2!, holdUnknownPass: true, verdictOf: () => ({ kind: 'policy', reason: 'unknown-pass' }) } }; };
+    const h = startLiveBookPolling(IDENT, { buildDeps: async () => ({ ...v1Deps(relay('v1', order)), fetchImpl: emptyV1 }), buildDepsV2: async () => (held ? waiting() : v2Deps(v2)), v2: { gate: CFG }, sleep: noSleep, timers, random: () => 0.5 });
+    for (let i = 0; i < 800 && delays.length < 12; i++) await new Promise((r) => setTimeout(r, 5));
+    h.stop();
+    assert.ok(v2.log.polls >= 10, 'the relay was polled each time');
+    assert.equal(v2.log.acks.length > 0, !held);
+    return delays;
+  };
+  const held = await pace(true);
+  assert.equal(Math.max(...held.slice(-2)), 15_000, `the idle pace is reached: ${held.join(' ')}`);
+  const busy = await pace(false);
+  assert.equal(Math.max(...busy), 1_500, `control: ${busy.join(' ')}`);
+});

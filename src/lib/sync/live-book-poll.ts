@@ -980,7 +980,7 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
           const summary = await consumeInboundContactUpdates(built);
           const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
           reportStoreCounts(storeCounts);
-          return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };
+          return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, acked: summary.acked, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };
         } finally {
           built.owner.cycle?.drop(); // zeroes the own mailbox's secrets with the cycle
         }
@@ -993,13 +993,13 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
       abort.abort();
       (deps as Awaited<ReturnType<typeof buildConsumeDepsV2>>)?.owner.cycle?.drop();
       console.error('[live-book-poll] v2 cycle hit its deadline and was ended (v1 is unaffected)');
-      return { status: 'checked-waiting', polled: 0 };
+      return { status: 'checked-waiting', polled: 0, acked: 0 };
     } finally {
       cutoff.cancel();
     }
   } catch (err) {
     console.error('[live-book-poll] v2 cycle failed (v1 is unaffected):', err);
-    return { status: 'checked-waiting', polled: 0 };
+    return { status: 'checked-waiting', polled: 0, acked: 0 };
   }
 }
 
@@ -1007,6 +1007,8 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
 export interface V2CycleSummary {
   status: PollOnceStatus;
   polled: number;
+  /** How many letters this cycle finished with. A letter left on the relay is polled every time and never counted here. */
+  acked: number;
   rejected?: number;
   storeCounts?: Record<string, number>;
 }
@@ -1144,7 +1146,9 @@ export function startLiveBookPolling(
       let v2r: Awaited<ReturnType<typeof runV2Cycle>> = null;
       if (v2State && opts.v2 && !locked && !stopped) {
         v2r = await runV2Cycle(identity, { fetchImpl: opts.fetchImpl, buildDepsV2: opts.buildDepsV2, v2: opts.v2, sleep: opts.sleep, v2Deadline: opts.v2Deadline, random }, v2State);
-        if (v2r && v2r.polled > 0) active = true;
+        // Only a letter we FINISHED with counts as activity. Letters that stay on the relay (after a restore: those under a pass this phone does not have) come back on
+        // every poll, for up to 30 days; counting them would keep the phone polling at full pace, and anybody who knows the address could cause it.
+        if (v2r && v2r.acked > 0) active = true;
       }
       if (v1Report) {
         // the account reports the WORSE of the two cycles, so a v2 refusal reaches the same notice as a v1 one (a v2 failure is never silence)
