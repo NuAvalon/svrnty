@@ -6,6 +6,7 @@
  *
  * Back up everything except got. Only this device keeps that field.
  * The caller supplies fresh bytes and delivers opened fields once, in order.
+ * tap and restored keep a copy of those bytes, so the caller may wipe its own.
  * fitsAt checks the incoming field on receive and got on a tap or key check.
  * Only check a half while a tap stands. Send a letter when send is true.
  *
@@ -111,7 +112,7 @@ export function tap(state: TrustState, freshShare: Uint8Array, fitsAt: FitsAt, c
   checkState(state);
   checkShare(freshShare);
   if (!checked || state.share) return { state, send: false, bond: 'none' };
-  return settle({ ...state, share: freshShare }, !!state.got && fitsAt(state.g), checked, true);
+  return settle({ ...state, share: new Uint8Array(freshShare) }, !!state.got && fitsAt(state.g), checked, true);
 }
 
 function clearTap(state: TrustState, g: number, send: boolean): TrustResult {
@@ -137,7 +138,7 @@ export function cut(state: TrustState): TrustResult {
 export function restored(state: TrustState, freshNumber: Uint8Array): TrustResult {
   checkState(state);
   checkNumber(freshNumber);
-  return { state: { ...state, mine: freshNumber, got: null }, send: true, bond: 'none' };
+  return { state: { ...state, mine: new Uint8Array(freshNumber), got: null }, send: true, bond: 'none' };
 }
 
 export function receive(state: TrustState, field: Field, fitsAt: FitsAt, checked: boolean): TrustResult {

@@ -25,6 +25,23 @@ test('unchecked and repeated taps do nothing, a first checked tap sends', () => 
   assert.deepEqual(tap(blank, share, fits, true), { state: tapped, send: true, bond: 'none' });
 });
 
+// Buffer.slice returns a view, so a Buffer shows whether the bytes were really copied.
+for (const [name, make] of [
+  ['a Uint8Array', (size: number, value: number) => new Uint8Array(size).fill(value)],
+  ['a Buffer', (size: number, value: number) => Buffer.alloc(size, value)],
+] as const) {
+  test(`a tap and a restore keep their bytes when the caller wipes ${name}`, () => {
+    const freshShare = make(32, 1);
+    const afterTap = tap(blank, freshShare, misses, true).state;
+    freshShare.fill(0);
+    assert.deepEqual([...afterTap.share!], [...share]);
+    const freshNumber = make(16, 4);
+    const afterRestore = restored(lit, freshNumber).state;
+    freshNumber.fill(0);
+    assert.deepEqual([...afterRestore.mine!], [...mine]);
+  });
+}
+
 for (const event of ['tap', 'new check']) {
   test(`a letter first lights on my ${event}, then a peer withdrawal and new tap break it`, () => {
     const first = event === 'tap';
@@ -152,7 +169,8 @@ test('every entry rejects missing or extra state fields and invalid shares', () 
     { ...lit, litWith: { share } }, { ...lit, got: { ...field, extra: true } },
     { ...lit, mine: peer }, { ...lit, theirs: new Uint8Array(16) }];
   for (const key of Object.keys(lit)) {
-    const { [key]: omitted, ...rest } = lit as Record<string, unknown>;
+    const rest: Record<string, unknown> = { ...lit };
+    delete rest[key];
     invalid.push(rest);
   }
   for (const g of [-1, 0.5, 2 ** 32, NaN]) {
@@ -242,7 +260,7 @@ const fitsField = (value: Field | null, g: number) => value?.g === g && value.ha
 function phone() {
   return {
     state: blank, checked: true, pending: [] as Field[],
-    saved: null as { data: Omit<TrustState, 'got'>; checked: boolean } | null,
+    saved: null as { data: TrustState; checked: boolean } | null,
     taps: new Set<number>(), lastPeer: 0,
     lastOwn: 0, lastTap: 0,
     broke: false,
@@ -310,14 +328,13 @@ function schedule(random: () => number, allowRestore: boolean) {
       p.checked = !p.checked;
       apply(i, checkedChanged(state, check, p.checked));
     } else if (action < 0.93) {
-      const { got, ...data } = state;
-      p.saved = { data, checked: p.checked };
+      p.saved = { data: { ...state, got: null }, checked: p.checked };
     } else if (action < 0.99 && allowRestore && p.saved) {
       p.checked = p.saved.checked;
       p.broke = false;
       p.lastTap = 0;
       p.lastPeer = p.saved.data.litWith?.share[0] ?? 0;
-      apply(i, restored({ ...p.saved.data, got: null }, fresh(16)));
+      apply(i, restored(p.saved.data, fresh(16)));
     } else if (action >= 0.99) {
       // Both phones move to a new key. No old envelope can open, and no
       // snapshot of the previous connection belongs to the new pair.
