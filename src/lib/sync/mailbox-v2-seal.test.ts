@@ -1,7 +1,7 @@
 // src/lib/sync/mailbox-v2-seal.test.ts
 // The v2 seal with no stable field: a v2 letter is the v1 package minus mailbox_fp, labelled v: 2. It is read ONLY through the gate, and opened with the owner's OWN
 // mailbox_fp put back; a letter that carries one is refused, never overwritten. Every v1 reader keeps refusing the v2 shape. Nothing here sends v2.
-// Run: npx tsx --test src/lib/sync/mailbox-v2-seal.test.ts   (S0_MEASURE=1 adds the time per opening)
+// Run: npx tsx --test src/lib/sync/mailbox-v2-seal.test.ts   (S0-12 prints the time per opening of a letter for another mailbox)
 
 import 'fake-indexeddb/auto';
 import { test, before } from 'node:test';
@@ -203,8 +203,8 @@ test('S0-11 consume, v2 cycle, the owner\'s ML-KEM secret not derivable: a v2 le
 
 // ---- cost: one full opening per letter for somebody else (v1 refused those before any crypto) ----
 
-test('S0-12 MEASURE (S0_MEASURE=1 only): time per opening of a v2 letter for another mailbox, the cost every foreign letter now has', { skip: process.env.S0_MEASURE !== '1' }, async () => {
-  const N = Number(process.env.S0_MEASURE_N ?? 200);
+test('S0-12 MEASURE: every v2 letter for another mailbox costs one full opening and opens nothing; the time per opening is printed (no time is asserted)', async () => {
+  const N = 200;
   const pkgs = await Promise.all(Array.from({ length: N }, async (_, i) => JSON.parse(await v2Letter(bob, `m${i}`)) as MailboxEnvelopePackageV2));
   const open = openHybridForCycle({}, alice.hybrid, { ...session(), wrap: (o) => o });
   for (const p of pkgs.slice(0, 10)) await open(p); // warm-up, not counted
