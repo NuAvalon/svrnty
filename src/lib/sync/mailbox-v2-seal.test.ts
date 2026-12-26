@@ -18,7 +18,7 @@ import { asMailboxEnvelopePackage, asV2EnvelopePackage, asGatedEnvelopePackage, 
 import { _createGateSessionWithClockForTests, createGateReplayStore, type GateSession } from './mailbox-v2-transport';
 import { openHybridForCycle, buildNoteSeam, toConsumeV2 } from './live-book-poll';
 import { createAttributionBook } from './attribution-book';
-import { consumeInboundContactUpdates, type ConsumeDeps, type ConsumeV2Verdict } from './consume-mailbox';
+import { consumeInboundContactUpdates, type ConsumeDeps } from './consume-mailbox';
 
 const MBX = deriveMailboxIdV2(generateMailboxAuthKeypair());
 const CFG = { epochMs: 1000, envelopeTtlMs: 3000 };
@@ -169,7 +169,7 @@ test('S0-9 ONE key set: alice\'s gated cycle with her letter, bob\'s letter and 
 
 // ---- the consume loop's own v2 shape checks ----
 
-function consumeDeps(blob: string, verdict: ConsumeV2Verdict | null, extra: Partial<ConsumeDeps> = {}) {
+function consumeDeps(blob: string, verdict: ReturnType<GateSession['verdictOf']>, extra: Partial<ConsumeDeps> = {}) {
   const acks: string[][] = [];
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     if (String(url).includes('/queue')) return new Response(JSON.stringify([{ envelope_id: 'id-s0', blob }]), { status: 200, headers: { 'content-type': 'application/json' } });
