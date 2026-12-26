@@ -117,7 +117,7 @@ test('KEY SETS: frames on the second set are judged with its key and acked under
   const w = world();
   const a = w.phone(A, () => 0);
   const b = w.phone(B, () => 0);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } }); // B moved on; A still sends on the old set
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] }); // B moved on; A still sends on the old set
   const { seq } = await send(a, B, 'on-old');
   await w.fetch(B, A);
   assert.deepEqual(bodies(w, B), ['on-old']);
@@ -131,7 +131,7 @@ test('KEY SETS: frames on the second set are judged with its key and acked under
   await w.fetch(A, B);
   assert.equal(await a.hop(B, seq), 'phone-acked', 'the ack went out under the old key');
   // A moves to the new set too: its row there numbers from 1, and the old row's numbering stays where it was.
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   await send(a, B, 'on-new');
   await pump(w, { [A]: a, [B]: b });
   assert.deepEqual(w.delivered.get(B)!.map((m) => [m.body, m.seq]), [['on-old', big(1)], ['on-new', big(1)]]);
@@ -192,7 +192,7 @@ test('KEY SETS: keys that cannot be read right now leave the rows alone', async 
     me: A,
     keys: async () => {
       if (locked) throw new Error('locked');
-      return { current: cur(PAIR), second: null };
+      return { current: cur(PAIR), others: [] };
     },
     device: w.devices.get(A)!,
     transport: { depositBatch: async (cells) => cells.map((x) => ({ peer: x.peer, mailboxAck: true })) },
@@ -209,7 +209,7 @@ test('KEY SETS: endSet deletes the second set; it refuses the current one; frame
   const w = world();
   const a = w.phone(A, () => 0);
   const b = w.phone(B, () => 0);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   await send(a, B, 'one');
   const cell = cellsFrom(w, A, B)[0];
   await w.fetch(B, A);
@@ -218,7 +218,7 @@ test('KEY SETS: endSet deletes the second set; it refuses the current one; frame
   assert.equal(await w.stores.get(B)!.getRow(R(A)), undefined, 'the row is gone, and its epoch with it');
   assert.equal(await b.receive(A, cell, 0), 'refused', 'the key is still listed, but the row that could open the frame is gone');
   assert.equal(await w.stores.get(B)!.getRow(R(A)), undefined, 'a refused frame brings no row back');
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: null });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [] });
   assert.equal(await b.receive(A, cell, 0), 'refused');
 });
 
@@ -248,8 +248,8 @@ test('WAITING SET: a joiner holding only a waiting set that is linked already re
   const w = world();
   const a = w.phone(A, () => 0, () => 0, false); // the giver: K2 is current
   const b = w.phone(B, () => 0, () => 0, false); // the joiner: only the waiting set
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: null });
-  w.keySets.set(`${B}>${A}`, { current: null, second: { key: K2, state: 'waiting', passId: PID(K2) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [] });
+  w.keySets.set(`${B}>${A}`, { current: null, others: [{ key: K2, state: 'waiting', passId: PID(K2) }] });
   await w.stores.get(A)!.putRow(R(B, K2), linkedRow(EPOCH_A, EPOCH_B));
   await w.stores.get(B)!.putRow(R(A, K2), linkedRow(EPOCH_B, EPOCH_A));
   const { seq } = await send(a, B, 'hello');
@@ -262,7 +262,7 @@ test('WAITING SET: a joiner holding only a waiting set that is linked already re
   await assert.rejects(send(b, A, 'x'), /no pair key/, 'no update on a waiting set');
   assert.deepEqual(w.proved.filter((p) => p.me === B), [{ me: B, peer: A, passId: PID(K2) }], 'proved once');
   // promoted: the same key becomes current, the owed ack goes out under it
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: null });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [] });
   await b.tick(0);
   assert.deepEqual(await cellsUnder(w, B, A, K2, before), ['ack'], 'the owed ack leaves once the set is current');
   await w.fetch(A, B);
@@ -275,8 +275,8 @@ test('WAITING SET: a hello on a waiting set is not answered and takes nothing, a
   const now = 0;
   const a = w.phone(A, () => now, () => 0, false); // the giver: K2 is current
   const b = w.phone(B, () => now, () => 0, false); // the joiner: only the waiting set
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: null });
-  w.keySets.set(`${B}>${A}`, { current: null, second: { key: K2, state: 'waiting', passId: PID(K2) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [] });
+  w.keySets.set(`${B}>${A}`, { current: null, others: [{ key: K2, state: 'waiting', passId: PID(K2) }] });
   await send(a, B, 'hello');
   assert.deepEqual(await cellsUnder(w, A, B, K2), ['marker']);
   assert.equal(await b.receive(A, cellsFrom(w, A, B)[0], now), 'pending');
@@ -289,7 +289,7 @@ test('WAITING SET: a hello on a waiting set is not answered and takes nothing, a
   assert.deepEqual(bodies(w, B), []);
   // The set becomes current (the pass exchange promotes it on that proof): this phone says hello on its next tick, so the pair does
   // not wait a day for the giver's hello to go again.
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: null });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [] });
   await pump(w, { [A]: a, [B]: b }, now);
   assert.deepEqual(bodies(w, B), ['hello']);
   assert.deepEqual(w.proved, [{ me: B, peer: A, passId: PID(K2) }, { me: A, peer: B, passId: PID(K2) }]);
@@ -331,12 +331,12 @@ test('ADOPT ON PROMOTION: joiner side, a pending break on the old set survives p
   await send(b, A, 'break', true);
   w.boxes.set(A, []); // that deposit is lost before A fetches
   // a fresh pass exchange: giver's new K2 current (PAIR leaving); joiner's K2 waiting (PAIR still current)
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
-  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), second: { key: K2, state: 'waiting', passId: PID(K2) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
+  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), others: [{ key: K2, state: 'waiting', passId: PID(K2) }] });
   await send(a, B, 'hi');
   await w.fetch(B, A); // the giver's hello on K2 reaches the waiting set, which sends nothing
   // the pass exchange promotes: K2 current, PAIR leaving
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   for (let i = 1; i <= 40; i++) { T = i * 6 * 60 * 60 * 1000; await b.tick(T); await w.fetch(A, B, T); await a.tick(T); await w.fetch(B, A, T); }
   assert.deepEqual(bodies(w, A), ['break'], 'the pending break reached the giver without a new send, once');
   assert.deepEqual(bodies(w, B), ['hi']);
@@ -349,11 +349,11 @@ test('ADOPT ON PROMOTION: joiner side, then a new send: the pending break goes a
   const b = w.phone(B, () => T);
   await send(b, A, 'break', true);
   w.boxes.set(A, []);
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
-  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), second: { key: K2, state: 'waiting', passId: PID(K2) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
+  w.keySets.set(`${B}>${A}`, { current: cur(PAIR), others: [{ key: K2, state: 'waiting', passId: PID(K2) }] });
   await send(a, B, 'hi');
   await w.fetch(B, A);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   await send(b, A, 'next');
   for (let i = 1; i <= 40; i++) { T = i * 6 * 60 * 60 * 1000; await b.tick(T); await w.fetch(A, B, T); await a.tick(T); await w.fetch(B, A, T); }
   assert.deepEqual(bodies(w, A), ['break', 'next'], 'the pending break reached the giver, once and first');
@@ -366,8 +366,8 @@ test('ADOPT: giver side (control), the new set is current with no stored row, an
   const b = w.phone(B, () => T);
   await send(a, B, 'break', true);
   w.boxes.set(B, []);
-  w.keySets.set(`${A}>${B}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   await send(a, B, 'next');
   for (let i = 1; i <= 40; i++) { T = i * 6 * 60 * 60 * 1000; await a.tick(T); await w.fetch(B, A, T); await b.tick(T); await w.fetch(A, B, T); }
   assert.deepEqual(bodies(w, B), ['break', 'next']);
@@ -377,7 +377,7 @@ test('ADOPT: the old row\'s queue is empty after the first tick past promotion, 
   const w = world();
   const b = w.phone(B, () => 0);
   await send(b, A, 'break', true);
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   await b.tick(0);
   assert.deepEqual((await w.stores.get(B)!.getRow(R(A)))!.out, []);
   const moved = (await w.stores.get(B)!.getRow(R(A, K2)))!.out.filter((e) => !e.marker);
@@ -417,7 +417,7 @@ test('ADOPT: a current row that has already addressed a marker sends the adopted
   const b = w.phone(B, () => 0);
   await send(b, A, 'break', true);
   await w.stores.get(B)!.putRow(R(A, K2), linkedRow(EPOCH_B, EPOCH_A)); // the current row is linked already
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   const from = w.deposits.length;
   await b.tick(10 * DAY);
   assert.deepEqual(await cellsUnder(w, B, A, K2, from), ['1'], 'sent at once and once, not left for a later retry');
@@ -467,7 +467,7 @@ for (const state of ['waiting', 'leaving'] as const) {
     w.setMailbox(false);
     await send(b, A, 'pending', true);
     w.setMailbox(true);
-    w.keySets.set(`${B}>${A}`, { current: cur(PAIR), second: { key: K2, state, passId: PID(K2) } });
+    w.keySets.set(`${B}>${A}`, { current: cur(PAIR), others: [{ key: K2, state, passId: PID(K2) }] });
     // the second set's row exists and is linked (frames arrived on it): it owes an ack, and a marker of its own was never acked
     const marker = { seq: 'marker', marker: true as const, inner: '', breakKind: true, sentAt: 0, lastDepositAt: 0, mailboxAck: false };
     await w.stores.get(B)!.putRow(R(A, K2), linkedRow(EPOCH_B, EPOCH_A, { recvHighest: '1', ackOwedAt: 0, out: [marker] }));
@@ -499,7 +499,7 @@ test('ADOPT: an adopted entry that cannot be decoded is skipped, and only the ad
   await w.stores.get(B)!.putRow(R(A), old);
   // the new current row is linked and has sent before: one update, stored by the mailbox and not due again yet
   await w.stores.get(B)!.putRow(R(A, K2), linkedRow(EPOCH_B, EPOCH_A, { nextSeq: '2', out: [{ ...good, seq: '1' }] }));
-  w.keySets.set(`${B}>${A}`, { current: cur(K2), second: { key: PAIR, state: 'leaving', passId: PID(PAIR) } });
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [{ key: PAIR, state: 'leaving', passId: PID(PAIR) }] });
   const from = w.deposits.length;
   await b.tick(1);
   assert.deepEqual(await cellsUnder(w, B, A, K2, from), ['2'], 'only the decodable adopted update, renumbered');

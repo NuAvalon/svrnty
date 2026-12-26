@@ -161,7 +161,7 @@ function world() {
     const markerCounts = new Set(KEYS.flatMap((key) => [A, B, C].filter((x) => x !== me).map((x) => sealKeyId(deriveRestoreKey(key, me, x)))));
     const deps: CarrierDeps = {
       me,
-      keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, second: null })),
+      keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] })),
       transport: {
         async depositBatch(cells) {
           if (stopped.v) throw new Error('stopped');
@@ -605,7 +605,7 @@ test('O10 PUBLIC CALLS WHILE THE RUNNER IS BUSY in the hook: a send, a batch and
 
 test('O11 a key set that is NO LONGER CURRENT owes no counter: once the pair has linked again the hook is not asked for the old set, nothing stays owed, and the old set\'s ack goes', async () => {
   const w = world();
-  const keys: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, second: null };
+  const keys: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, others: [] };
   let calls = 0;
   const a = w.makePhone(A, B, {
     g: 3,
@@ -623,7 +623,7 @@ test('O11 a key set that is NO LONGER CURRENT owes no counter: once the pair has
   assert.deepEqual([calls, (await w.row(a)).gOwed], [1, 3]);
   // The pair links again before the hook is asked a second time: the set that counter came on is now the one this phone is leaving.
   keys.current = { key: K2, passId: 'p2' };
-  keys.second = { key: PAIR, state: 'leaving', passId: 'p1' };
+  keys.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   await a.c.keysChanged(B);
   const mark = w.wire.length;
   await a.c.tick((w.t.now = t0 + RETRY_MS));
@@ -733,8 +733,8 @@ test('O14 an update recorded while the counter hook was still running leaves as 
  */
 async function strandedPair() {
   const w = world();
-  const ka: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, second: null };
-  const kb: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, second: null };
+  const ka: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, others: [] };
+  const kb: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, others: [] };
   const a = w.makePhone(A, B, { g: 2, keys: async () => ka });
   const b = w.makePhone(B, A, { g: 2, keys: async () => kb });
   await w.send(a, 'a0');
@@ -746,7 +746,7 @@ async function strandedPair() {
   assert.ok(kept.length >= 1, 'the relay holds the proof');
   for (const k of [ka, kb]) {
     k.current = { key: K2, passId: 'p2' };
-    k.second = { key: PAIR, state: 'leaving', passId: 'p1' };
+    k.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   }
   await a.c.keysChanged(B);
   await b2.c.keysChanged(A);
@@ -835,8 +835,8 @@ test('O21 the flag\'s END IS OWED in the row by the take\'s write: while the fla
 
 test('O22 A NEW PASS EXCHANGE: once its set is proved, the new set\'s hello handed over again ends nothing; the first contact\'s TAKE on that set ends the flag', async () => {
   const w = world();
-  const ka: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, second: null };
-  const kb: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, second: null };
+  const ka: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, others: [] };
+  const kb: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, others: [] };
   const a = w.makePhone(A, B, { keys: async () => ka });
   const b = w.makePhone(B, A, { keys: async () => kb });
   await w.send(a, 'a0');
@@ -848,7 +848,7 @@ test('O22 A NEW PASS EXCHANGE: once its set is proved, the new set\'s hello hand
   // A new pass exchange: the new set is current on both phones, the first one leaving.
   for (const k of [ka, kb]) {
     k.current = { key: K2, passId: 'p2' };
-    k.second = { key: PAIR, state: 'leaving', passId: 'p1' };
+    k.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   }
   await a.c.keysChanged(B);
   await b2.c.keysChanged(A);

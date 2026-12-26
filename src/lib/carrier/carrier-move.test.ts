@@ -56,7 +56,7 @@ function phoneWith(w: World, me: string, now: () => number, more: Partial<Carrie
   w.devices.set(me, device);
   return createUpdateCarrier({
     me,
-    keys: async (peer) => (w.keySets.has(`${me}>${peer}`) ? (w.keySets.get(`${me}>${peer}`) ?? null) : { current: cur(PAIR), second: null }),
+    keys: async (peer) => (w.keySets.has(`${me}>${peer}`) ? (w.keySets.get(`${me}>${peer}`) ?? null) : { current: cur(PAIR), others: [] }),
     transport: {
       async depositBatch(cells) {
         return cells.map((c) => {
@@ -160,8 +160,8 @@ function listFirst(store: CarrierStore, id: string): void {
  */
 async function provedWhileWaiting(w: World, t: Clock, a: UpdateCarrier, b: UpdateCarrier): Promise<void> {
   const sent = w.deposits.filter((d) => d.from === A).length;
-  await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
-  await keys(w, a, A, B, { current: cur(PAIR), second: waiting(K2) });
+  await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
+  await keys(w, a, A, B, { current: cur(PAIR), others: [waiting(K2)] });
   await b.tick(t.now); // the giver's new row says hello
   await hand(w, a, A, B, t.now);
   assert.deepEqual(w.proved.filter((p) => p.me === A), [{ me: A, peer: B, passId: PID(K2) }], 'the new set is proved on the side that holds it waiting');
@@ -179,10 +179,10 @@ test('SET END: an update of mine still unacked under the old key when its set en
   w.boxes.set(B, []); // lost on the way
   await provedWhileWaiting(w, t, a, b);
   // The pass exchange promotes the proved set and ends the old one in the same breath.
-  await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
+  await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
   const from = w.deposits.length;
   await a.endSet(B, OLD);
-  await keys(w, a, A, B, { current: cur(K2), second: null });
+  await keys(w, a, A, B, { current: cur(K2), others: [] });
   assert.equal(await rowOf(w, A, B, PAIR), undefined, 'the old row is gone');
   assert.deepEqual((await queued(w, A, B, K2)).map((e) => [e.seq, e.breakKind]), [['1', true]], 'and its update is in the current row, renumbered, still a break');
   assert.equal(await markersUnder(w, A, B, K2, from), 1, 'the current row was ticked by that call: its hello has left already');
@@ -203,9 +203,9 @@ test('SET END, AT ONCE: the update moved to the current row when its set ends le
   await send(a, B, 'break', true);
   w.boxes.set(B, []); // lost on the way
   await provedWhileWaiting(w, t, a, b);
-  await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
+  await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
   await a.endSet(B, OLD);
-  await keys(w, a, A, B, { current: cur(K2), second: null });
+  await keys(w, a, A, B, { current: cur(K2), others: [] });
   await pump(w, a, b, t.now); // the clock does not move
   assert.deepEqual(bodies(w, B), ['break'], 'it arrived without the clock moving');
   assert.deepEqual(await queued(w, A, B, K2), [], 'and it is phone-acked');
@@ -220,7 +220,7 @@ for (const first of ['the old row', 'the current row'] as const) {
     await send(a, B, 'break', true);
     w.boxes.set(B, []); // lost on the way
     await provedWhileWaiting(w, t, a, b);
-    await keys(w, a, A, B, { current: cur(K2), second: null }); // promoted, and the old key dropped without a word to the carrier
+    await keys(w, a, A, B, { current: cur(K2), others: [] }); // promoted, and the old key dropped without a word to the carrier
     assert.ok(await rowOf(w, A, B, K2), 'the current row is stored already (it noted the proof), so the store lists both rows');
     listFirst(w.stores.get(A)!, first === 'the old row' ? R(B) : R(B, K2));
     const from = w.deposits.length;
@@ -245,7 +245,7 @@ for (const how of ['a tick finds the old key gone', 'endSet is called for the ol
     await send(a, B, 'break', true);
     w.boxes.set(B, []); // lost on the way
     await provedWhileWaiting(w, t, a, b);
-    await keys(w, a, A, B, { current: null, second: waiting(K2) }); // the old key goes; the new set is not promoted yet
+    await keys(w, a, A, B, { current: null, others: [waiting(K2)] }); // the old key goes; the new set is not promoted yet
     const from = w.deposits.length;
     if (how === 'a tick finds the old key gone') await a.tick(t.now);
     else await a.endSet(B, OLD);
@@ -253,7 +253,7 @@ for (const how of ['a tick finds the old key gone', 'endSet is called for the ol
     assert.deepEqual((await queued(w, A, B, PAIR)).map((e) => e.seq), ['1'], 'the old row is kept: no current row could take its update over');
     assert.deepEqual(await queued(w, A, B, K2), [], 'a waiting set takes nothing over');
     assert.equal(w.deposits.length, from, 'and nothing was sent');
-    await keys(w, a, A, B, { current: cur(K2), second: null }); // promoted
+    await keys(w, a, A, B, { current: cur(K2), others: [] }); // promoted
     await pump(w, a, b, t.now);
     assert.deepEqual(await queued(w, A, B, PAIR), [], 'the current row took it over');
     await later(w, t, a, b);
@@ -278,8 +278,8 @@ for (const how of ['a tick visits it', 'endSet is called for it'] as const) {
     assert.deepEqual(await queued(w, B, A, PAIR), [], 'the contact has its phone ack');
     await send(a, B, 'break', true);
     w.boxes.set(B, []); // lost on the way
-    await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
-    await keys(w, a, A, B, { current: null, second: waiting(K2) });
+    await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
+    await keys(w, a, A, B, { current: null, others: [waiting(K2)] });
     const notes: string[] = [];
     a.onDeliver('note', async (m) => {
       notes.push(dec(m.body));
@@ -290,7 +290,7 @@ for (const how of ['a tick visits it', 'endSet is called for it'] as const) {
     const old = (await rowOf(w, A, B, PAIR))!;
     assert.ok(old, 'the row is kept although it owes its features nothing more');
     assert.deepEqual([old.inbox, old.out.filter((e) => !e.marker).map((e) => e.seq)], [undefined, ['1']], 'it still holds the unacked update');
-    await keys(w, a, A, B, { current: cur(K2), second: null }); // promoted
+    await keys(w, a, A, B, { current: cur(K2), others: [] }); // promoted
     await pump(w, a, b, t.now);
     await later(w, t, a, b);
     assert.deepEqual(bodies(w, B), ['break'], 'which arrives, once, when the waiting set is current');
@@ -305,12 +305,12 @@ test('SPENT ROW: a row whose key goes while its feature handler runs moves its u
   await send(a, B, 'break', true);
   w.boxes.set(B, []); // lost on the way
   await b.send({ peer: A, kind: 'update', feature: 'note', body: enc('ends the old set') }); // waits in this phone's box
-  await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
-  await keys(w, a, A, B, { current: cur(PAIR), second: waiting(K2) });
+  await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
+  await keys(w, a, A, B, { current: cur(PAIR), others: [waiting(K2)] });
   const notes: string[] = [];
   a.onDeliver('note', async (m) => {
     // The feature's own work promotes the new set and drops the old key while the old row is still handing this update over.
-    if (notes.length === 0) w.keySets.set(`${A}>${B}`, { current: cur(K2), second: null });
+    if (notes.length === 0) w.keySets.set(`${A}>${B}`, { current: cur(K2), others: [] });
     notes.push(dec(m.body));
   });
   const from = w.deposits.length;
@@ -331,7 +331,7 @@ for (const none of ['no key sets at all', 'neither a current nor a second set'] 
       const w = world();
       const a = w.phone(A, () => t.now);
       await send(a, B, 'break', true);
-      await keys(w, a, A, B, none === 'no key sets at all' ? null : { current: null, second: null });
+      await keys(w, a, A, B, none === 'no key sets at all' ? null : { current: null, others: [] });
       const from = w.deposits.length;
       if (how === 'a tick finds the key gone') await a.tick(t.now);
       else await a.endSet(B, OLD);
@@ -446,10 +446,10 @@ function stopAtWrite(store: CarrierStore, n: number, onStop: () => void) {
 
 /** Each way an unacked update moves to the current row: what the key sets are when it happens (`joiner`: this phone held the new set waiting), and the call that moves it. */
 const MOVES: { name: string; joiner: boolean; after: CarrierKeySets; move: (a: UpdateCarrier, at: number) => Promise<unknown> }[] = [
-  { name: 'endSet for the old set', joiner: true, after: { current: cur(K2), second: leaving(PAIR) }, move: (a) => a.endSet(B, OLD) },
-  { name: 'a tick that finds the old key gone', joiner: true, after: { current: cur(K2), second: null }, move: (a, at) => a.tick(at) },
-  { name: "the current row's own adoption at a tick", joiner: false, after: { current: cur(K2), second: leaving(PAIR) }, move: (a, at) => a.tick(at) },
-  { name: "the current row's own adoption at a send", joiner: false, after: { current: cur(K2), second: leaving(PAIR) }, move: (a) => send(a, B, 'next') },
+  { name: 'endSet for the old set', joiner: true, after: { current: cur(K2), others: [leaving(PAIR)] }, move: (a) => a.endSet(B, OLD) },
+  { name: 'a tick that finds the old key gone', joiner: true, after: { current: cur(K2), others: [] }, move: (a, at) => a.tick(at) },
+  { name: "the current row's own adoption at a tick", joiner: false, after: { current: cur(K2), others: [leaving(PAIR)] }, move: (a, at) => a.tick(at) },
+  { name: "the current row's own adoption at a send", joiner: false, after: { current: cur(K2), others: [leaving(PAIR)] }, move: (a) => send(a, B, 'next') },
 ];
 
 for (const m of MOVES) {
@@ -464,7 +464,7 @@ for (const m of MOVES) {
       await send(a, B, 'break', true);
       w.boxes.set(B, []); // lost on the way
       if (m.joiner) await provedWhileWaiting(w, t, a, b);
-      else await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
+      else await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
       await keys(w, a, A, B, m.after);
       const store = w.stores.get(A)!;
       listFirst(store, R(B)); // a tick meets the old row first
@@ -479,7 +479,7 @@ for (const m of MOVES) {
       w.setMailbox(true);
       // The app starts again over the same stores.
       const again = w.phone(A, () => t.now, () => 0, true, true);
-      await keys(w, again, A, B, { current: cur(K2), second: null });
+      await keys(w, again, A, B, { current: cur(K2), others: [] });
       await pump(w, again, b, t.now);
       await later(w, t, again, b);
       assert.deepEqual(bodies(w, B).filter((x) => x === 'break'), ['break'], `after a stop at write ${n} it arrives, once`);
@@ -526,10 +526,10 @@ test('STAMPED ANEW: an update that first left under the old key with break count
   await provedWhileWaiting(w, t, a, b);
   s.g = 5;
   s.fill = 0x55;
-  await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
+  await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
   const from = w.deposits.length;
   await a.endSet(B, OLD);
-  await keys(w, a, A, B, { current: cur(K2), second: null });
+  await keys(w, a, A, B, { current: cur(K2), others: [] });
   await pump(w, a, b, t.now);
   await later(w, t, a, b);
   const left = await updatesUnder(w, A, B, K2, from);
@@ -552,8 +552,8 @@ for (const linked of [false, true]) {
       await w.stores.get(A)!.putRow(R(B, K2), linkedRow(EPOCH_A, EPOCH_B));
       await w.stores.get(B)!.putRow(R(A, K2), linkedRow(EPOCH_B, EPOCH_A));
     }
-    await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
-    await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
+    await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
+    await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
     s.g = 5;
     s.fill = 0x55;
     const from = w.deposits.length;
@@ -599,13 +599,13 @@ for (const how of ['its set ends', "the current row's own adoption at a tick"] a
     const from = w.deposits.length;
     if (how === 'its set ends') {
       await provedWhileWaiting(w, t, a, b);
-      await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
+      await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
       await a.endSet(B, OLD);
-      await keys(w, a, A, B, { current: cur(K2), second: null });
+      await keys(w, a, A, B, { current: cur(K2), others: [] });
       assert.equal(await rowOf(w, A, B, PAIR), undefined, 'the old row is gone, the dropped update with it');
     } else {
-      await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
-      await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
+      await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
+      await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
       await a.tick(t.now);
       assert.deepEqual((await rowOf(w, A, B, PAIR))!.out, [], 'the old row holds nothing more: the dropped update is not left in it');
     }
@@ -636,10 +636,10 @@ for (const how of ['endSet is called for the old set', 'a tick finds the old key
     await provedWhileWaiting(w, t, a, b);
     const from = w.deposits.length;
     if (how === 'endSet is called for the old set') {
-      await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
+      await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
       await a.endSet(B, OLD);
     }
-    await keys(w, a, A, B, { current: cur(K2), second: null });
+    await keys(w, a, A, B, { current: cur(K2), others: [] });
     listFirst(w.stores.get(A)!, R(B));
     await a.tick(t.now);
     assert.equal(await rowOf(w, A, B, PAIR), undefined, 'the old row is gone');
@@ -678,8 +678,8 @@ async function firstKeptInTheOldRow(t: Clock) {
   assert.deepEqual([f.tries, f.lines], [['first'], []], 'the handler threw');
   assert.deepEqual((await rowOf(w, B, A, PAIR))!.inbox?.map((x) => x.seq), ['1'], 'the update stays in the old row');
   assert.deepEqual(await queued(w, A, B, PAIR), [], 'its sender has the phone ack: it will not come again under the new key');
-  await keys(w, a, A, B, { current: cur(K2), second: leaving(PAIR) });
-  await keys(w, b, B, A, { current: cur(K2), second: leaving(PAIR) });
+  await keys(w, a, A, B, { current: cur(K2), others: [leaving(PAIR)] });
+  await keys(w, b, B, A, { current: cur(K2), others: [leaving(PAIR)] });
   await send(a, B, 'second');
   await a.send({ peer: B, kind: 'update', feature: 'note', body: enc('beside') });
   await pump(w, a, b, t.now);
@@ -715,7 +715,7 @@ for (const how of ['its key is gone from the key provider', 'endSet is called fo
     const { w, a, b, f } = await firstKeptInTheOldRow(t);
     t.now += RETRY_MS + 1;
     if (how !== 'its key is gone from the key provider') await b.endSet(A, OLD);
-    await keys(w, b, B, A, { current: cur(K2), second: null });
+    await keys(w, b, B, A, { current: cur(K2), others: [] });
     await pump(w, a, b, t.now);
     assert.deepEqual((await rowOf(w, B, A, PAIR))?.inbox?.map((x) => x.seq), ['1'], 'the row is kept: it still owes the feature its update');
     assert.deepEqual([f.lines, f.tries.filter((x) => x !== 'first')], [[], []], 'and the new row\'s update of that tag still waits behind it');

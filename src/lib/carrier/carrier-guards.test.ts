@@ -148,7 +148,7 @@ function world() {
     }
     p.c = createUpdateCarrier({
       me,
-      keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, second: null })),
+      keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] })),
       transport: {
         async depositBatch(cells) {
           for (const x of cells) wire.push({ n: wire.length, from: me, to: x.peer, sealed: x.sealed });
@@ -388,12 +388,12 @@ test('updates held past a gap are dropped when the contact\'s new epoch is taken
 test('a key set I am leaving takes a contact\'s new epoch but sends no marker of its own for it: a challenge that came with that epoch is not answered there, and no marker is queued on that set', async () => {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
-  const held: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, second: null };
+  const held: CarrierKeySets = { current: { key: PAIR, passId: 'p1' }, others: [] };
   const a = w.makePhone(A, B, { keys: async () => held });
   await w.send(a, 'a0');
   await w.pump(); // linked on the first set, everything acked
   held.current = { key: K2, passId: 'p2' };
-  held.second = { key: PAIR, state: 'leaving', passId: 'p1' };
+  held.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   await a.c.keysChanged(B);
   await a.c.tick((w.t.now += 1_000));
   assert.deepEqual((await w.row(a)).out, [], 'the set I am leaving has nothing queued');
