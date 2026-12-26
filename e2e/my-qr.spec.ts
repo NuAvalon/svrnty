@@ -50,7 +50,8 @@ for (const [vpName, viewport] of VIEWPORTS) {
       // Ignored: _next/ (the dev server's own assets and hot reload), and data:/blob: URLs, which never leave the device.
       // Allowed: the app's own background mailbox poll. It is measured BEFORE the tab is opened and printed as a MEASURE line
       // (the same URL shape recurs there), so the allowance rests on a measurement; this is the app's poll on this build, not My QR's.
-      const POLL = /^GET http:\/\/[^/]+\/api\/relay\/queue\?mailbox_id=mbx_[0-9a-f]{64}$/;
+      // `after=` is always empty here: a new identity's mailbox has no letter to go on from, so a value there would be something sent out.
+      const POLL = /^GET http:\/\/[^/]+\/api\/relay\/queue\?mailbox_id=mbx_[0-9a-f]{64}&after=$/;
       let sink: string[] = [];
       page.on('request', (r) => {
         const u = r.url();
