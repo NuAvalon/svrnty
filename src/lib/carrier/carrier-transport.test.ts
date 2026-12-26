@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
-import { createCarrierTransport, type CarrierTransportDeps } from './carrier-transport';
+import { createCarrierTransport, type CarrierTransportDeps, type PreparedLetter } from './carrier-transport';
 
 const box = (peer: string) => 'mbx2_' + peer.padStart(64, '0');
 const cell = (peer: string, size = 1) => ({ peer, sealed: new Uint8Array(size) });
@@ -326,4 +326,84 @@ test('a successful answer breaks a sequence of rate refusals', async () => {
   const t = rig({ fetch: async () => ({ status: statuses.shift()! }) });
   await t.depositBatch(batch(4));
   assert.equal(t.posts.length, 4);
+});
+
+// The second door: the last letter to somebody who was removed.
+const letter = (peer: string, over: Partial<PreparedLetter> = {}): PreparedLetter => ({ mailboxId: box(peer), blob: envelope, isWaiting: async () => true, ...over });
+
+test('a prepared letter makes the same request as a cell, and nothing is sealed, routed or looked up for it', async () => {
+  const a = rig();
+  await a.depositBatch(batch(1));
+  const never = () => { throw new Error('not for a prepared letter'); };
+  const b = rig({ routeFor: never, isLatched: never, sealForBox: never });
+  const [r] = await b.depositPrepared([letter('1')]);
+  assert.deepEqual(r, { mailboxAck: true, holdUntil: 100 + RELAY_ENVELOPE_HOLD_MS });
+  const shape = (p: typeof a.posts[number]) => ({ url: p.url, ...p.options, signal: p.options.signal instanceof AbortSignal });
+  assert.deepEqual(b.posts.map(shape), a.posts.map(shape));
+  assert.equal(b.seals(), 0);
+});
+
+test('prepared letters and cells share one window, in both directions', async () => {
+  const t = rig();
+  await t.depositBatch(batch(6));
+  const r = await t.depositPrepared(['a', 'b', 'c'].map(p => letter(p)));
+  assert.equal(t.posts.length, 8);
+  assert.deepEqual(r.map(x => [x.mailboxAck, x.deferred]), [[true, undefined], [true, undefined], [false, true]]);
+  assert.equal(r[2].holdUntil, 60_100);
+  const u = rig();
+  await u.depositPrepared(Array.from({ length: 8 }, (_, i) => letter((i + 1).toString(16))));
+  const [c] = await u.depositBatch([cell('a')]);
+  assert.equal(u.posts.length, 8);
+  assert.equal(c.deferred, true);
+});
+
+test('a prepared letter leaves only while it is still stored', async () => {
+  for (const isWaiting of [async () => false, async () => undefined as unknown as boolean, async () => { throw new Error('unreadable'); }]) {
+    const t = rig();
+    const [r] = await t.depositPrepared([letter('1', { isWaiting })]);
+    assert.equal(t.posts.length, 0);
+    assert.deepEqual(r, { mailboxAck: false });
+    assert.deepEqual(t.counters, ['withdrawn']);
+  }
+});
+
+test('a block after a network error stops the repeat of a prepared letter', async () => {
+  let stored = true;
+  const t = rig({ fetch: async () => { stored = false; throw new Error('offline'); } });
+  await t.depositPrepared([letter('1', { isWaiting: async () => stored })]);
+  assert.equal(t.posts.length, 1);
+  assert.deepEqual(t.counters, ['network', 'withdrawn']);
+});
+
+test('a prepared letter goes only to a full v2 address', async () => {
+  for (const mailboxId of ['mbx_' + 'a'.repeat(64), box('G'), '', undefined as unknown as string]) {
+    const t = rig();
+    await t.depositPrepared([letter('1', { mailboxId })]);
+    assert.equal(t.posts.length, 0);
+    assert.deepEqual(t.counters, ['invalid-id']);
+  }
+});
+
+test('a prepared letter waits after "busy" and rests after a refusal, as a cell does, and the same text goes out again', async () => {
+  for (const [status, wait, deferred] of [[429, 60_000, true], [500, 15 * 60_000, undefined]] as const) {
+    let answer: number = status;
+    const t = rig({ fetch: async () => ({ status: answer }) });
+    const [r] = await t.depositPrepared([letter('1')]);
+    assert.deepEqual([r.mailboxAck, r.deferred, r.holdUntil], [false, deferred, 100 + wait]);
+    t.clock.now = 100 + wait - 1;
+    const [held] = await t.depositPrepared([letter('1')]);
+    assert.equal(held.deferred, true);
+    assert.equal(t.posts.length, 1);
+    answer = 200;
+    t.clock.now = 100 + wait;
+    assert.equal((await t.depositPrepared([letter('1')]))[0].mailboxAck, true);
+    assert.equal(t.posts[1].options.body, t.posts[0].options.body);
+  }
+});
+
+test('a silent relay cannot hold a prepared letter past the call limit, and letters not tried yet are deferred', async () => {
+  const t = rig({ callBudgetMs: 30, fetch: () => new Promise(() => {}) });
+  const r = await t.depositPrepared([letter('1'), letter('2')]);
+  assert.equal(t.posts.length, 1);
+  assert.deepEqual(r.map(x => [x.mailboxAck, x.deferred]), [[false, undefined], [false, true]]);
 });
