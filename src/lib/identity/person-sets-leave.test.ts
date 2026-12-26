@@ -209,15 +209,15 @@ test('C1 a contact saved in capitals with colons still loses the whole set (the 
 test('P1 every record is pinned, also absent or not holding the person: a pass or K for them written between the read and the commit makes that commit lose', async () => {
   const [ann, bob] = await keys; await fresh();
   await store.addContact(O, card('Ann', ann)); await store.addContact(O, card('Bob', bob));
-  const absent = await store.personSetsLeaveRows(O, ann.fingerprint); // nothing planted yet: all five records absent
+  const absent = await store.personSetsLeaveRows(O, ann.fingerprint); // nothing planted yet: all six records absent
   assert.equal(absent.ops.length, 0);
-  assert.equal(absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).length, 5, 'five absent records, each pinned as absent');
+  assert.equal(absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).length, 6, 'six absent records, each pinned as absent');
   assert.equal(await store.setPairKey(O, ann.fingerprint, hex64('a')), 'stored');
   assert.equal(await store.commitExtra(async () => absent), false, 'K appeared after the read: the commit refuses, it does not land without taking it');
   await plantSet(bob.fingerprint, 'b'); // four of the records now exist and hold Bob (and Ann's K)
   const notHolding = await store.personSetsLeaveRows(O, `${'1'.repeat(64)}`);
   assert.equal(notHolding.ops.length, 0);
-  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 5, 'five records that do not hold this person, each pinned');
+  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 6, 'six records that do not hold this person, each pinned');
   await store.issueGatePass(O, '1'.repeat(64));
   assert.equal(await store.commitExtra(async () => notHolding), false, 'a pass issued to them after the read: the commit refuses');
 });

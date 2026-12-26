@@ -230,6 +230,7 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
       // until the owner admits them. Methods / Galaxy / PSI stay closed until Admit.
       return acceptJoinerAtGate(ownFp, pj, codes);
     },
+    acceptAgain: async (pj: PendingJoiner): Promise<void> => { await acceptJoinerAtGate(ownFp, pj, codes, undefined, undefined, true); },
   };
 }
 

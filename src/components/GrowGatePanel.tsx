@@ -268,7 +268,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       // ONE call: the contact with the sheet's fields AND the switch, the arrival's removal and the saved choice's removal land together or not at all.
       write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
         setBusy('writing');
-        // M2: the joiner's carried set (if the Gate still holds it) commits in the SAME transaction as the contact: giver-admit.ts takes it once and puts it back on a failure.
+        // M2: the set held for the joiner commits in the SAME transaction as the contact, read again in every attempt (giver-admit.ts).
         return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then((road) => {
           void sendSetAfterAdmit(ownerFp, road); // after the commit, never awaited: the person is admitted whether it leaves now or at the next event
         });

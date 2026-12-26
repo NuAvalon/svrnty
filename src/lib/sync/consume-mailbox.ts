@@ -145,6 +145,8 @@ export interface JoinerResponseSeam {
   /** A PendingJoiner (a new, verified joiner), a JoinerReplay (the reply opened and was joiner-shaped but is not a new joiner: an AUTHENTICATED duplicate, or a classed failure) or null (anything else). */
   verify: (blob: string) => Promise<PendingJoiner | JoinerReplay | null>;
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
+  /** A repeat of an answer already taken, with a set in it: it counts only while the person still waits at the Gate, and never brings anybody there. */
+  acceptAgain?: (pj: PendingJoiner) => Promise<void>;
   /** Persist the replies of ONE ack chunk, per code (nonce) and class, in one write. Called BEFORE that chunk is acked; if it throws, the chunk's counted replies are not acked and come back at the next poll. Omit it and nothing is counted. */
   saveReplayCounts?: (counts: Record<string, JoinerReplayCounts>) => Promise<void>;
   /** What this tab has already counted (a digest of each reply's blob, never the relay's id, which the relay chooses), bounded. A reply is marked only AFTER its save succeeded, so a refused ack cannot count it twice. */
@@ -1254,6 +1256,12 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
     // (it could re-queue a Gate arrival for a joiner who was already admitted or removed). The other replay classes ('spent', 'forged', 'failed-check') are not authenticated and are counted below.
     if (pj && 'replay' in pj && pj.replay === 'duplicate') {
       if (dead()) return { kind: 'retryable' };
+      // It may carry a newer set for somebody who still waits. That seam never brings anybody to the Gate; a store that fails leaves the reply on the relay.
+      if (pj.again && deps.joiner.acceptAgain) {
+        try { await deps.joiner.acceptAgain(pj.again); } catch (err) {
+          if (!isIssuedCodeAcceptRefused(err)) return { kind: 'retryable' };
+        }
+      }
       return { kind: 'terminal', cls: { benign: 'joiner-already-known' } };
     }
     // A reply that OPENED, is joiner-shaped and names a code that exists but is SPENT, claims an already-accepted pair and fails the checks, or names an OUTSTANDING code and fails step 5 or 6: COUNTED per code and per

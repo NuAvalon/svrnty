@@ -468,10 +468,13 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const giverRows = src.slice(giverAt, src.indexOf('\n}\n', giverAt));
   assert.equal((giverRows.match(/\bsealGatePasses\(/g) ?? []).length, 1, 'one seal of the book in the giver\'s set rows');
   assert.equal((giverRows.match(/\bsealOutboundGatePasses\(/g) ?? []).length, 1, 'one seal of the outbound list in the giver\'s set rows');
-  assert.equal((src.match(/\bgiverSetRows\(/g) ?? []).length, 1, 'giverSetRows is called from nowhere else in the store');
+  // The Admit reaches them through heldSetAdmitRows (the set held for the person at the commit): that is the one call in the store, and the store calls heldSetAdmitRows nowhere.
+  assert.equal((src.match(/\bgiverSetRows\(/g) ?? []).length, 2, 'giverSetRows: its definition and one caller, heldSetAdmitRows');
+  assert.equal((body('export async function heldSetAdmitRows(').match(/\bgiverSetRows\(/g) ?? []).length, 1);
+  assert.equal((src.match(/\bheldSetAdmitRows\(/g) ?? []).length, 1, 'heldSetAdmitRows is called from nowhere else in the store');
   const giverAdmit = readFileSync(new URL('../trust/giver-admit.ts', import.meta.url), 'utf8');
   assert.match(giverAdmit, /if \(road === 'new' \|\| road === 'new-leaving'\) deps\.evidenceChanged\(owner\);/);
-  assert.match(giverAdmit, /evidenceChanged: fireTrustEvidenceChange \}/);
+  assert.match(giverAdmit, /rows: heldSetAdmitRows, evidenceChanged: fireTrustEvidenceChange \}/);
   // The joiner taking the giver's set: one seal of the outbound list and one of the book, called from nowhere else in the store; its only caller (giver-set-accept.ts)
   // tells the mirror after a commit that wrote ('stored' / 'completed'; 'unchanged' wrote nothing), through the real fireTrustEvidenceChange.
   assert.equal((acceptRows.match(/\bsealGatePasses\(/g) ?? []).length, 1, 'one seal of the book in the accept of a giver\'s set');

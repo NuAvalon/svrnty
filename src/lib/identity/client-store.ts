@@ -2906,7 +2906,7 @@ export async function secondSetsFor(ownerFingerprint: string, peer: string): Pro
 // a pass issued after an Unblock (K-2): the K, every pass this owner issued to them, the pass they issued to this owner, and any waiting or leaving set leave together or not at all.
 
 /**
- * The rows that take ONE person's set out, to be committed in the same transaction as the Remove's delete or the Block's flag (`ContactWriteExtra`). Each of the five records is
+ * The rows that take ONE person's set out, to be committed in the same transaction as the Remove's delete or the Block's flag (`ContactWriteExtra`). Each of the six records is
  * read once here and pinned, ALSO when it is absent or does not hold the person (compared, nothing written): the commit lands only if none changed since, so a pass issued or a set
  * started for this person between the read and the commit makes the commit retry and take it too. Locked THROWS before anything is decided (a locked session reads every record as
  * unreadable). The id is cleaned by canonicalPersonId first (capitals, colons, spaces); one that is still not a person id (a keyless contact) gives no rows.
@@ -2954,11 +2954,65 @@ export async function personSetsLeaveRows(ownerFingerprint: string, peer: string
   await one('unanswered-sets', unansweredSetsSettingKey(ownerFingerprint), UNANSWERED_SETS_RECORD_ID, parseUnansweredSets,
     (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
     (l) => sealUnansweredSets(ownerFingerprint, l, snap));
+  await one('held-answers', heldAnswersSettingKey(ownerFingerprint), HELD_ANSWERS_RECORD_ID, parseHeldAnswers,
+    (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
+    (l) => sealHeldAnswers(ownerFingerprint, l, snap));
   expects.push(epochExpectOf(snap)); // the reads above, pinned or not, were judged by this session
   if (reset) reset(lost);
   else if (lost.length > 0) console.warn(`[contacts] a Remove or Block reset ${lost.length} unreadable record(s): ${lost.join(', ')}`);
   return { expects, ops };
 }
+
+// ── The held answers (the giver's side) ──────────────────────────────────────────────────────────────────────────────────────
+// A person waits at the Gate, and their answer carried a set: their pass for me, its id and number, their mailbox, and K. It is kept HERE until my Admit, so a lock or a reload in between
+// loses nothing. ONE owner-sealed record, at most one entry per person, listed in OWNER_SEALED_SETTINGS. Never in the Gate entry, an export, a log, an error or a report.
+// It leaves in the same commit as the Admit, the Dismiss, a Block or Remove, and a newer answer that takes its place.
+// UNREADABLE while the session is open (a damaged row): read as "no set", and the next write starts the record afresh. It never stops an Admit, a Dismiss or a Block. The cost: those who
+// waited are admitted without a link, and a new invite makes one. A LOCKED session is never "unreadable": every writer throws before it decides anything.
+const HELD_ANSWERS_RECORD_ID = 'gate:held-answers'; // reserved AAD id
+function heldAnswersSettingKey(ownerFingerprint: string): string {
+  return `held_answers:${ownerFingerprint}`;
+}
+export interface HeldAnswer {
+  peer: string;
+  /** The nonce of the invite this answer came by: the one on the person's Gate entry. */
+  invite: string;
+  /** Their pass for me, its id and number, their v2 mailbox, and K. */
+  passId: string;
+  pass: string;
+  seq: number;
+  mailboxId: string;
+  pairKey: string;
+}
+/** The strict reader: exactly these seven fields, one entry per person; anything else is null (never partly used). */
+export function parseHeldAnswers(x: unknown): HeldAnswer[] | null {
+  if (!Array.isArray(x)) return null;
+  const out: HeldAnswer[] = [];
+  const seen = new Set<string>();
+  for (const e of x as unknown[]) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+    const r = e as Record<string, unknown>;
+    if (Object.keys(r).length !== 7) return null;
+    const { peer, invite, passId, pass, seq, mailboxId, pairKey } = r;
+    if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer) || seen.has(peer)) return null;
+    if (typeof invite !== 'string' || invite.length === 0 || invite.length > 256) return null;
+    if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
+    if (typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
+    if (!Number.isSafeInteger(seq) || (seq as number) < 0) return null;
+    if (typeof mailboxId !== 'string' || !/^mbx2_[0-9a-f]{64}$/.test(mailboxId)) return null;
+    if (typeof pairKey !== 'string' || !/^[0-9a-f]{64}$/.test(pairKey)) return null;
+    seen.add(peer);
+    out.push({ peer, invite, passId, pass, seq: seq as number, mailboxId, pairKey });
+  }
+  return out;
+}
+async function sealHeldAnswers(ownerFingerprint: string, list: HeldAnswer[], snap: SessionSnapshot): Promise<unknown> {
+  if (parseHeldAnswers(list) === null) throw new Error('not a held-answer list its own reader accepts; nothing was written');
+  if (!_sessionKey) throw new Error('Session locked — refusing to store the held answers unencrypted (fail-closed)');
+  return encryptContactRecord(snap.key, HELD_ANSWERS_RECORD_ID, ownerFingerprint, list);
+}
+export const readHeldAnswers = (ownerFingerprint: string): Promise<SealedRead<HeldAnswer[]>> =>
+  readSealed(ownerFingerprint, heldAnswersSettingKey(ownerFingerprint), HELD_ANSWERS_RECORD_ID, parseHeldAnswers);
 
 // ── Sets sent, not yet answered (the giver's side) ─────────────────────────────────────────────────────────────────────────────────────────────
 // After an Admit the giver's set has to reach the joiner, and the relay may lose it. So the Admit's commit writes a mark here, and the set is sent again on app events until the
@@ -3026,13 +3080,15 @@ export const markSetDelivered = (ownerFingerprint: string, peer: string, passId:
 // Gate's intake drops it before any hold: buildJoinerOracle in live-book-poll.ts). It is the second layer, INSIDE the Admit's commit: an answer already used never reaches a road.
 const CONSUMED_ANSWERS_RECORD_ID = 'gate:consumed-answers'; // reserved AAD id
 const CONSUMED_PER_PERSON = 4;
+const REPLACED_PER_PERSON = 12;
 function consumedAnswersSettingKey(ownerFingerprint: string): string {
   return `consumed_answers:${ownerFingerprint}`;
 }
 export interface ConsumedAnswer {
   peer: string;
-  /** The invite nonce the answer came by, as the Gate held it. */
-  nonce: string;
+  /** The invite nonce an ADMITTED answer came by, as the Gate held it. Absent on an answer that a newer one replaced while the person waited: that one blocks by its set only,
+   *  because the newer answer may have come by the same invite. */
+  nonce?: string;
   /** The set the answer carried (the id of the joiner's pass). One set is admitted once, by whatever invite it comes again. Absent on an entry from before plan v10. */
   set?: string;
 }
@@ -3043,18 +3099,39 @@ export function parseConsumedAnswers(x: unknown): ConsumedAnswer[] | null {
   for (const e of x) {
     if (!e || typeof e !== 'object') return null;
     const r = e as Record<string, unknown>;
-    if (Object.keys(r).length !== ('set' in r ? 3 : 2) || ('set' in r && !(typeof r.set === 'string' && /^[0-9a-f]{32}$/.test(r.set))) || typeof r.peer !== 'string' || !CANONICAL_PEER_ID.test(r.peer) || typeof r.nonce !== 'string' || !r.nonce || r.nonce.length > 256) return null;
-    out.push({ peer: r.peer, nonce: r.nonce, ...('set' in r ? { set: r.set as string } : {}) });
+    const hasSet = 'set' in r;
+    const hasNonce = 'nonce' in r;
+    if ((!hasSet && !hasNonce) || Object.keys(r).length !== 1 + (hasSet ? 1 : 0) + (hasNonce ? 1 : 0)) return null;
+    if (typeof r.peer !== 'string' || !CANONICAL_PEER_ID.test(r.peer)) return null;
+    if (hasSet && !(typeof r.set === 'string' && /^[0-9a-f]{32}$/.test(r.set))) return null;
+    if (hasNonce && !(typeof r.nonce === 'string' && r.nonce.length > 0 && r.nonce.length <= 256)) return null;
+    out.push({ peer: r.peer, ...(hasNonce ? { nonce: r.nonce as string } : {}), ...(hasSet ? { set: r.set as string } : {}) });
   }
   return out;
+}
+/** The list with one more entry. Admitted and replaced answers have their own room per person, so neither can push the other out; the oldest of its own kind goes first. */
+function withUsedAnswer(list: ConsumedAnswer[], entry: ConsumedAnswer): ConsumedAnswer[] {
+  const admitted = entry.nonce !== undefined;
+  const kin = (e: ConsumedAnswer) => e.peer === entry.peer && (e.nonce !== undefined) === admitted;
+  const room = admitted ? CONSUMED_PER_PERSON : REPLACED_PER_PERSON;
+  return [...list.filter((e) => !kin(e)), ...list.filter(kin).slice(-(room - 1)), entry];
 }
 async function sealConsumedAnswers(ownerFingerprint: string, list: ConsumedAnswer[], snap: SessionSnapshot): Promise<unknown> {
   return encryptContactRecord(snap.key, CONSUMED_ANSWERS_RECORD_ID, ownerFingerprint, list);
 }
 
+/** Why a person was admitted without the link their answer offered: person and reason only, never anything of the set. */
+export type NoLinkReason = 'latched' | 'unreadable' | 'refused' | 'leftover'; // 'leftover': a pair key stands here for somebody who is not in the book; a new invite does not repair that one
+/**
+ * giverSetRows cannot make this link, and a second tap would not change that. Nothing was written. `expects` pins what the refusal was read from, so a caller that goes on without the link
+ * (heldSetAdmitRows) is decided again when any of it changes. `latch`: the person is latched here, or the latch could not be read, so whether they are BLOCKED has to be asked.
+ */
+export class GiverSetCannot extends Error {
+  constructor(message: string, readonly why: NoLinkReason, readonly expects: Expect[] = [], readonly latch = false) { super(message); this.name = 'GiverSetCannot'; }
+}
 /** An answer whose (invite nonce, joiner) was already admitted: refused before any road, nothing written. The screen says "this answer was already used". */
-export class AnswerAlreadyUsed extends Error {
-  constructor() { super('this answer was already used; nothing was written'); this.name = 'AnswerAlreadyUsed'; }
+export class AnswerAlreadyUsed extends GiverSetCannot {
+  constructor(expects: Expect[] = []) { super('this answer was already used; nothing was written', 'refused', expects); this.name = 'AnswerAlreadyUsed'; }
 }
 
 /** The carried set as the giver's Gate holds it (structurally trust/joiner-response's JoinerCarriedPass; not imported, so the store pulls in no trust module). */
@@ -3066,7 +3143,8 @@ export type GiverSetDecision = 'no-set' | 'new' | 'same' | 'new-leaving';
  * The rows of the GIVER's set for ONE person, committed in the same transaction as the contact (admitWithVisibility's `more`, at the owner's own Admit tap). Every row read
  * here is PINNED: the active identity, the person's local latch, the pass book, the outbound passes, the pair keys, the second sets and the consumed answers; a change to any of them makes the commit retry.
  * Refused, nothing written (THROWS): a locked session, an owner who isn't the active identity (R1), a person who isn't canonical or is LATCHED (read inside the attempt), any
- * unreadable record, an answer already used (AnswerAlreadyUsed), and road d for a person whose stored contact key differs from the answer's key.
+ * unreadable record, an answer already used (AnswerAlreadyUsed), and road d for a person whose stored contact key differs from the answer's key. The ones a second tap cannot cure are
+ * GiverSetCannot: the Admit goes on without the link (heldSetAdmitRows).
  * Roads, by what the giver holds for this person (plan v8 "A second Grow"):
  *  - carried null: 'no-set'. Nothing is read, pinned or written (every admit while the pass exchange is dark takes this road); the derived state reads 'none'.
  *  - no K held: 'new'. A fresh pass issued to them (fresh id, the book's next seq), their pass as my outbound entry, K.
@@ -3100,9 +3178,18 @@ export async function giverSetRows(
   if (!activeRow || activeRow.value !== ownerFingerprint) throw new Error('the open identity is not this owner; nothing was written');
   // The person's LOCAL latch row (beacon_latch:<owner>:local:<pair>, beacon-ports.ts LATCH_PREFIX) is pinned too: a Block that lands during the attempt makes the commit retry,
   // and the retry reads the latch again and refuses.
-  const latchRowKey = `beacon_latch:${ownerFingerprint}:local:${await beaconPairIdFor(ownerFingerprint, peer)}`;
-  const latchRow = (await txGet<StoredRow>('settings', latchRowKey)) ?? null;
-  if (await isPeerLatched(ownerFingerprint, peer)) throw new Error('this person is latched (blocked or removed); nothing was written');
+  const activeExpect: Expect = { store: 'settings', key: 'active_fingerprint', expected: activeRow as unknown as StoredRow };
+  let latchExpect: Expect;
+  let latched: boolean;
+  try {
+    const latchRowKey = `beacon_latch:${ownerFingerprint}:local:${await beaconPairIdFor(ownerFingerprint, peer)}`;
+    latchExpect = { store: 'settings', key: latchRowKey, expected: ((await txGet<StoredRow>('settings', latchRowKey)) ?? null) as StoredRow };
+    latched = await isPeerLatched(ownerFingerprint, peer);
+  } catch {
+    requireUnlockedBook(); // locked meanwhile is a refusal, never "unreadable"
+    throw new GiverSetCannot('the latch of this person is unreadable; nothing was written', 'unreadable', [activeExpect], true);
+  }
+  if (latched) throw new GiverSetCannot('this person is latched (blocked or removed); nothing was written', 'latched', [activeExpect, latchExpect], true);
   const keys = {
     book: gatePassesSettingKey(ownerFingerprint), out: gateOutboundSettingKey(ownerFingerprint), pair: pairKeysSettingKey(ownerFingerprint),
     sets: secondSetsSettingKey(ownerFingerprint), used: consumedAnswersSettingKey(ownerFingerprint), unanswered: unansweredSetsSettingKey(ownerFingerprint),
@@ -3118,14 +3205,17 @@ export async function giverSetRows(
   const sets = await decodeSealed(rows.sets, ownerFingerprint, SECOND_SETS_RECORD_ID, parseSecondSets);
   const used = await decodeSealed(rows.used, ownerFingerprint, CONSUMED_ANSWERS_RECORD_ID, parseConsumedAnswers);
   const unanswered = await decodeSealed(rows.unanswered, ownerFingerprint, UNANSWERED_SETS_RECORD_ID, parseUnansweredSets);
-  for (const r of [book, out, pair, sets, used, unanswered]) if (r.state === 'unreadable') throw new Error('a pass record is unreadable; refusing to write over it');
   const expects: Expect[] = [
-    { store: 'settings', key: 'active_fingerprint', expected: activeRow as unknown as StoredRow },
-    { store: 'settings', key: latchRowKey, expected: latchRow as StoredRow },
-    ...(Object.keys(keys) as Array<keyof typeof keys>).map((k) => ({ store: 'settings', key: keys[k], expected: rows[k] as StoredRow })),
+    activeExpect,
+    latchExpect,
+    ...(Object.keys(keys) as Array<keyof typeof keys>).map((k): Expect => ({ store: 'settings', key: keys[k], expected: rows[k] as StoredRow })),
   ];
+  for (const r of [book, out, pair, sets, used, unanswered]) if (r.state === 'unreadable') {
+    requireUnlockedBook();
+    throw new GiverSetCannot('a pass record is unreadable; refusing to write over it', 'unreadable', expects);
+  }
   const usedList = used.state === 'ok' ? used.value : [];
-  if (usedList.some((e) => e.peer === peer && e.nonce === arrival.inviteNonce)) throw new AnswerAlreadyUsed();
+  if (usedList.some((e) => e.peer === peer && e.nonce === arrival.inviteNonce)) throw new AnswerAlreadyUsed(expects);
   const passes = book.state === 'ok' ? book.value.passes : [];
   const outList = out.state === 'ok' ? out.value : [];
   const pairList = pair.state === 'ok' ? pair.value : [];
@@ -3133,7 +3223,7 @@ export async function giverSetRows(
   const heldK = pairList.find((e) => e.peer === peer)?.key ?? null;
   // A caller riding in a larger compare-and-commit passes that attempt's snapshot; a direct write makes its own here.
   const snap = boundSnap ?? sealSnapshot();
-  const nextUsed: ConsumedAnswer[] = [...usedList.filter((e) => e.peer !== peer), ...usedList.filter((e) => e.peer === peer).slice(-(CONSUMED_PER_PERSON - 1)), { peer, nonce: arrival.inviteNonce, set: carried.passId }];
+  const nextUsed = withUsedAnswer(usedList, { peer, nonce: arrival.inviteNonce, set: carried.passId });
   const usedOp: TxOp = { store: 'settings', value: { key: keys.used, value: await sealConsumedAnswers(ownerFingerprint, nextUsed, snap) } };
   // The set this phone holds, or one it admitted before (it may have lost to a newer one since): nothing changes, and an old set never comes back.
   if (heldK === carried.pairKey || usedList.some((e) => e.peer === peer && e.set === carried.passId)) {
@@ -3141,12 +3231,13 @@ export async function giverSetRows(
     return { expects, ops: [usedOp] };
   }
   const top = currentTop(passes, outList, setList, peer);
-  if (!numberTaken(carried.seq, top)) throw new Error('the answer carries a number out of range; nothing was written');
+  if (!numberTaken(carried.seq, top)) throw new GiverSetCannot('the answer carries a number out of range; nothing was written', 'refused', expects);
   let nextSets = setList;
   if (heldK !== null) {
     // K is replaced only for the person whose stored contact key IS the answer's key.
     const stored = await getContactByFingerprint(ownerFingerprint, peer);
-    if (!stored || stored.public_key !== arrival.publicKeyArmored) throw new Error("the answer's key is not this contact's stored key; nothing was written");
+    if (!stored) throw new GiverSetCannot('a pair key is left behind for a person who is not in the book; the stored key cannot be compared; nothing was written', 'leftover', expects);
+    if (stored.public_key !== arrival.publicKeyArmored) throw new GiverSetCannot("the answer's key is not this contact's stored key; nothing was written", 'refused', expects);
     // The set that was current goes on receiving beside any older one: what they sent under it may still be on its way.
     const current = currentIssued(passes, setList, peer);
     if (current) nextSets = [...setList, { peer, passId: current.passId, key: heldK, state: 'leaving' }];
@@ -4096,6 +4187,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
   { name: 'second-sets', recordId: SECOND_SETS_RECORD_ID, settingKey: secondSetsSettingKey },
   { name: 'unanswered-sets', recordId: UNANSWERED_SETS_RECORD_ID, settingKey: unansweredSetsSettingKey },
+  { name: 'held-answers', recordId: HELD_ANSWERS_RECORD_ID, settingKey: heldAnswersSettingKey },
   { name: 'consumed-answers', recordId: CONSUMED_ANSWERS_RECORD_ID, settingKey: consumedAnswersSettingKey },
   { name: 'restore-mark', recordId: RESTORE_MARK_RECORD_ID, settingKey: restoreMarkSettingKey },
   { name: 'trust-grants', recordId: TRUST_GRANTS_RECORD_ID, settingKey: trustGrantsSettingKey },
@@ -8638,45 +8730,155 @@ export async function getGateArrival(ownerFp: string, peerFp: string): Promise<G
   return Object.hasOwn(bag, peerFp) ? bag[peerFp] : null;
 }
 
-export type GateAcceptDecision = 'recorded' | 'already-accepted';
+/**
+ * The giver's set rows for an Admit, from the set held for this person NOW: read in every attempt and pinned, never the one the screen was drawn from, so a newer answer that lands during the
+ * tap is the one admitted. No set held, or a record that doesn't open: 'no-set', and the person is admitted without a link. The held set itself leaves in admitCleanupRows.
+ * THE SET NEVER STOPS AN ADMIT FOR GOOD: it is on disk now, so a refusal that a reload used to clear would stand for ever. Somebody removed once and invited again, a damaged
+ * neighbour record, an answer already used: 'no-set' with the reason, nothing written over anything. ONE exception: somebody on the owner's BLOCK list stays refused, and so does a latched
+ * person while that list cannot be read. A Block always sets the latch first and the latch is pinned, so one that lands during the attempt is seen by the next.
+ */
+export async function heldSetAdmitRows(ownerFp: string, person: { fingerprint: string; publicKeyArmored: string }, decided: (d: GiverSetDecision, why?: NoLinkReason) => void, nowSeconds?: number, snap?: SessionSnapshot): Promise<ContactWriteExtra> {
+  requireUnlockedBook();
+  const key = heldAnswersSettingKey(ownerFp);
+  const row = (await txGet<SealedRow>('settings', key)) ?? null;
+  const held = await decodeSealed(row, ownerFp, HELD_ANSWERS_RECORD_ID, parseHeldAnswers);
+  const mine = held.state === 'ok' ? held.value.find((e) => e.peer === person.fingerprint) : undefined;
+  const set = mine ? { pass: mine.pass, passId: mine.passId, seq: mine.seq, mailboxId: mine.mailboxId, pairKey: mine.pairKey } : null;
+  const pin: Expect = { store: 'settings', key, expected: row as StoredRow };
+  if (held.state === 'unreadable') {
+    decided('no-set', 'unreadable');
+    return { expects: [pin], ops: [] };
+  }
+  try {
+    const rows = await giverSetRows(ownerFp, { fingerprint: person.fingerprint, inviteNonce: mine?.invite ?? '', publicKeyArmored: person.publicKeyArmored }, set, decided, nowSeconds, snap);
+    return { expects: [pin, ...rows.expects], ops: rows.ops };
+  } catch (e) {
+    if (!(e instanceof GiverSetCannot)) throw e;
+    const block = e.latch ? await blockListOf(ownerFp, person.fingerprint) : null;
+    if (block?.blocked) throw e;
+    decided('no-set', e.why);
+    return { expects: [pin, ...(block ? [block.pin] : []), ...e.expects], ops: [] };
+  }
+}
+/**
+ * Is this person on the owner's Block list: a blocked contact, or an entry of the suppression record? Asked only about somebody who is latched here. A list that cannot be read answers yes, and so
+ * does a MISSING one: a Block never writes to a missing record, so after a later Remove only the latch is left, and that doesn't say which of the two it was. `pin`: the record as it was read.
+ */
+async function blockListOf(ownerFp: string, peer: string): Promise<{ blocked: boolean; pin: Expect }> {
+  const key = suppressionSettingKey(ownerFp);
+  const row = (await txGet<SealedRow>('settings', key)) ?? null;
+  const list = await decodeSealed(row, ownerFp, SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
+  const listed = list.state !== 'ok' || list.value.persons.some((p) => canonicalPersonId(p) === peer);
+  const blocked = listed || (await blockedContactsOf(ownerFp)).some((c) => c.blocked && canonicalPersonId(c.durableId) === peer);
+  return { blocked, pin: { store: 'settings', key, expected: row as StoredRow } };
+}
+
+/** What became of a verified answer. 'new': the person waits now. 'refilled': they waited without a held set, and this one is kept. 'replaced': a newer answer took the place of the
+ *  older one. The others change nothing for the person who waits: 'same' set, an 'older' one, a number 'out-of-range', 'no-set' carried. 'not-waiting': a repeat for somebody admitted,
+ *  removed or dismissed. */
+export type GateAnswerTaken = 'new' | 'refilled' | 'replaced' | 'same' | 'older' | 'out-of-range' | 'no-set' | 'not-waiting';
+export interface GateAnswerResult {
+  taken: GateAnswerTaken;
+  /** The answer named another authority pin than the one the Gate already holds: the first stays. */
+  pinConflict: boolean;
+  /** The held-answer record could not be read while the session was open and was started afresh. */
+  startedAfresh: boolean;
+}
+/** Of two answers from one person the newer one: the higher number, and with equal numbers the higher pass id. */
+function answerIsNewer(a: { seq: number; passId: string }, b: { seq: number; passId: string }): boolean {
+  return a.seq !== b.seq ? a.seq > b.seq : a.passId > b.passId;
+}
+class NothingToWrite extends Error {}
 
 /**
- * Accept a verified joiner and put them at the Gate in ONE compare-and-commit. The issued-code mutation supplies the cap re-check;
- * the Gate upsert rides as extra rows in the same transaction, so a crash or lock cannot leave a Gate arrival whose code place was never
- * taken, or a taken place with no Gate arrival. A full/missing code writes neither side.
+ * Take a VERIFIED answer at the Gate in ONE compare-and-commit: the place on the invite, the Gate entry, the held set and the used answers. While a person waits their NEWEST answer counts, by
+ * whatever invite it comes, the same one included (plan v8 :96). Whether they wait is decided here, on the Gate row pinned in this commit: an Admit, a Dismiss or a Block that lands
+ * first makes it run again and find nobody waiting.
+ * The invite's own sealed row has to open in this same attempt before anything is decided, so a held-answer record that doesn't open is damaged, never merely locked: it is started afresh,
+ * pinned on the exact bytes that were read.
+ * `onlyIfWaiting`: the answer was recognised as a REPEAT before this commit. A Dismiss in between releases the person from the invite, and without this the repeat would put them back.
  */
-export async function enqueueGateArrivalAndRecordAccepted(ownerFp: string, arrival: GateArrival, code: string, verifiedJoinerFp: string): Promise<GateAcceptDecision> {
+export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, code: string, verifiedJoinerFp: string, carried: GiverCarriedSet | null, onlyIfWaiting = false): Promise<GateAnswerResult> {
   if (!ownerFp || !code || !verifiedJoinerFp) throw new IssuedCodeAcceptRefusedError('missing');
   const normalized = normalizeArrival(arrival);
-  if (!normalized) throw new IssuedCodeAcceptRefusedError('missing');
+  if (!normalized || normalized.fingerprint !== verifiedJoinerFp || normalized.inviteNonce !== code) throw new IssuedCodeAcceptRefusedError('missing');
   let decision: ReturnType<typeof acceptJoinerDecision> = 'missing';
   let gateDropped = 0;
-  await updateIssuedCodeMap(ownerFp, (map) => {
-    decision = acceptJoinerDecision(map, ownerFp, code, verifiedJoinerFp);
-    return decision === 'recorded';
-  }, {
-    extra: async (snap) => {
-      const gateKey = atrestGateSettingKey(ownerFp);
-      const gateRow = (await txGet<Record<string, unknown>>('settings', gateKey)) ?? null;
-      const legacyGateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
-      const migrationRead = await readGateBagForWrite(ownerFp, gateRow, legacyGateRow);
-      gateDropped = migrationRead.dropped;
-      const next: Record<string, GateArrival> = Object.create(null);
-      for (const [peer, existing] of Object.entries(migrationRead.bag)) next[peer] = existing;
-      next[normalized.fingerprint] = normalized;
-      const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyGateRow, ownerFp);
-      return {
-        expects: [
+  let out: GateAnswerResult = { taken: 'not-waiting', pinConflict: false, startedAfresh: false };
+  try {
+    await updateIssuedCodeMap(ownerFp, (map) => {
+      decision = acceptJoinerDecision(map, ownerFp, code, verifiedJoinerFp);
+      return decision === 'recorded' || decision === 'already-accepted';
+    }, {
+      extra: async (snap) => {
+        const repeat = onlyIfWaiting || decision === 'already-accepted';
+        out = { taken: 'not-waiting', pinConflict: false, startedAfresh: false };
+        const gateKey = atrestGateSettingKey(ownerFp);
+        const gateRow = (await txGet<Record<string, unknown>>('settings', gateKey)) ?? null;
+        const legacyGateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
+        const migrationRead = await readGateBagForWrite(ownerFp, gateRow, legacyGateRow);
+        gateDropped = migrationRead.dropped;
+        const heldKey = heldAnswersSettingKey(ownerFp);
+        const heldRow = (await txGet<SealedRow>('settings', heldKey)) ?? null;
+        const held = await decodeSealed(heldRow, ownerFp, HELD_ANSWERS_RECORD_ID, parseHeldAnswers);
+        const usedKey = consumedAnswersSettingKey(ownerFp);
+        const usedRow = (await txGet<SealedRow>('settings', usedKey)) ?? null;
+        const used = await decodeSealed(usedRow, ownerFp, CONSUMED_ANSWERS_RECORD_ID, parseConsumedAnswers);
+        const expects: Expect[] = [
           { store: 'settings', key: gateKey, expected: gateRow },
           { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow },
-        ],
-        ops: [await gateArrivalsPutOp(ownerFp, next, snap), ...(clearLegacy ? [clearLegacy] : [])],
-      };
-    },
-  });
+          { store: 'settings', key: heldKey, expected: heldRow as StoredRow },
+          { store: 'settings', key: usedKey, expected: usedRow as StoredRow },
+        ];
+        const nothing = (taken: GateAnswerTaken): ContactWriteExtra => {
+          out.taken = taken;
+          if (repeat) throw new NothingToWrite(); // no place to record either
+          return { expects, ops: [] }; // the place on this other invite is used all the same, as before
+        };
+        const bag = migrationRead.bag;
+        const waiting = Object.hasOwn(bag, verifiedJoinerFp) ? bag[verifiedJoinerFp] : null;
+        if (!waiting && repeat) return nothing('not-waiting');
+        const list = held.state === 'ok' ? held.value : [];
+        const mine = waiting ? list.find((e) => e.peer === verifiedJoinerFp) : undefined; // a set nobody waits with is never compared
+        const usedList = used.state === 'ok' ? used.value : [];
+        // They are not in the book, so this device holds no number for them: the fixed bound counts, as it will at the Admit.
+        const good = carried !== null && numberTaken(carried.seq, 0) && used.state !== 'unreadable' && !usedList.some((e) => e.peer === verifiedJoinerFp && e.set === carried.passId);
+        if (waiting) {
+          if (carried === null) return nothing('no-set');
+          if (mine && mine.passId === carried.passId) return nothing('same');
+          if (!numberTaken(carried.seq, 0)) return nothing('out-of-range');
+          if (!good || (mine && !answerIsNewer(carried, mine))) return nothing('older');
+        }
+        const heldPin = waiting?.nextAuthorityCommitment;
+        const entry: GateArrival = { ...normalized };
+        if (heldPin) {
+          out.pinConflict = entry.nextAuthorityCommitment !== undefined && entry.nextAuthorityCommitment !== heldPin;
+          entry.nextAuthorityCommitment = heldPin; // the first pin stays
+        }
+        const nextBag: Record<string, GateArrival> = Object.create(null);
+        for (const [peer, a] of Object.entries(bag)) nextBag[peer] = a;
+        nextBag[verifiedJoinerFp] = entry;
+        const ops: TxOp[] = [await gateArrivalsPutOp(ownerFp, nextBag, snap)];
+        const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyGateRow, ownerFp);
+        if (clearLegacy) ops.push(clearLegacy);
+        const rest = list.filter((e) => e.peer !== verifiedJoinerFp);
+        const nextHeld: HeldAnswer[] = good && carried ? [...rest, { peer: verifiedJoinerFp, invite: code, passId: carried.passId, pass: carried.pass, seq: carried.seq, mailboxId: carried.mailboxId, pairKey: carried.pairKey }] : rest;
+        if (nextHeld.length !== list.length || nextHeld !== rest || held.state === 'unreadable') {
+          ops.push({ store: 'settings', value: { key: heldKey, value: await sealHeldAnswers(ownerFp, nextHeld, snap) } });
+          out.startedAfresh = held.state === 'unreadable';
+        }
+        if (mine) ops.push({ store: 'settings', value: { key: usedKey, value: await sealConsumedAnswers(ownerFp, withUsedAnswer(usedList, { peer: verifiedJoinerFp, set: mine.passId }), snap) } });
+        out.taken = !waiting ? 'new' : mine ? 'replaced' : 'refilled';
+        return { expects, ops };
+      },
+    });
+  } catch (e) {
+    if (!(e instanceof NothingToWrite)) throw e;
+    return out;
+  }
   if (decision === 'missing' || decision === 'full') throw new IssuedCodeAcceptRefusedError(decision);
-  if (decision === 'recorded') logLegacyMigrationDrop(ATREST_GATE_RECORD_ID, gateDropped);
-  return decision;
+  if (out.taken === 'new' || out.taken === 'replaced' || out.taken === 'refilled') logLegacyMigrationDrop(ATREST_GATE_RECORD_ID, gateDropped);
+  return out;
 }
 
 /** Idempotent by fingerprint: a retry overwrites the same arrival. */
@@ -8724,6 +8926,15 @@ export async function admitCleanupRows(ownerFp: string, peerFp: string, now: num
       const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyGateRow, ownerFp);
       if (clearLegacy) ops.push(clearLegacy);
     }
+  }
+  // The person's held set leaves with their Gate entry, on an Admit and on a Dismiss alike. A record that doesn't open is started afresh and never stops either (locked threw above).
+  const heldKey = heldAnswersSettingKey(ownerFp);
+  const heldRow = (await txGet<SealedRow>('settings', heldKey)) ?? null;
+  expects.push({ store: 'settings', key: heldKey, expected: heldRow as StoredRow });
+  const held = await decodeSealed(heldRow, ownerFp, HELD_ANSWERS_RECORD_ID, parseHeldAnswers);
+  if (held.state === 'unreadable') ops.push({ store: 'settings', delete: heldKey });
+  else if (held.state === 'ok' && held.value.some((e) => e.peer === peerFp)) {
+    ops.push({ store: 'settings', value: { key: heldKey, value: await sealHeldAnswers(ownerFp, held.value.filter((e) => e.peer !== peerFp), snap) } });
   }
   const pending = await readPendingVisibilityRecord(ownerFp);
   judge?.(pending); // the caller's comparison sees THE read whose row is pinned just below: one read, one pin

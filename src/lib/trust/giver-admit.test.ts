@@ -1,59 +1,58 @@
-// src/lib/trust/giver-admit.test.ts: M2. The giver's Admit takes the held set once; a failed commit puts it back on the CAPTURED epoch, so a lock in between leaves
-// nothing held; an answer already used is never put back. Real carried-pass-hold; the store rows and the admit are stubs.
-import { test, beforeEach } from 'node:test';
+// src/lib/trust/giver-admit.test.ts: M2. The giver's Admit hands its rows to the one commit, once per attempt, returns the road of the attempt that landed, and tells the trust mirror
+// only after a commit that wrote passes. The rows and the admit are stubs here; the real store is in held-answers-store.test.ts.
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { clearAllHolds, holdCarried, holdEpoch, takeHeld } from './carried-pass-hold';
 import { admitWithGiverSet, type GiverAdmitDeps } from './giver-admit';
-import { AnswerAlreadyUsed } from '@/lib/identity/client-store';
+import type { GiverSetDecision } from '@/lib/identity/client-store';
+import { clearAllHolds, takeGateReports, type GateReport } from './carried-pass-hold';
 
 const OWNER = 'a'.repeat(64);
-const person = { fingerprint: 'b'.repeat(64), inviteNonce: 'nonce-1', publicKeyArmored: 'KEY' };
-const set = { pass: 'c'.repeat(64), passId: 'c'.repeat(32), seq: 1, mailboxId: 'mbx2_' + 'c'.repeat(64), pairKey: 'd'.repeat(64) };
-let told: string[] = [];
-const deps = (rows: GiverAdmitDeps['rows']): GiverAdmitDeps => ({ holdEpoch, takeHeld, holdCarried, rows, evidenceChanged: (o) => { told.push(o); } });
-const held = () => { const s = takeHeld(OWNER, person.inviteNonce, person.fingerprint); if (s) holdCarried(OWNER, person.inviteNonce, person.fingerprint, s, holdEpoch()); return s; };
+const person = { fingerprint: 'b'.repeat(64), publicKeyArmored: 'KEY' };
+function world(roads: GiverSetDecision[]) {
+  const told: string[] = [];
+  const asked: unknown[] = [];
+  const deps: GiverAdmitDeps = {
+    rows: async (o, p, decided) => { asked.push([o, p]); decided(roads[Math.min(asked.length, roads.length) - 1]); return { expects: [], ops: [] }; },
+    evidenceChanged: (o) => { told.push(o); },
+  };
+  return { told, asked, deps };
+}
 
-beforeEach(() => { told = []; clearAllHolds(); assert.equal(holdCarried(OWNER, person.inviteNonce, person.fingerprint, set, holdEpoch()), 'held'); });
-
-test('success: the set rides the commit and is no longer held; the road is returned', async () => {
-  let seen: unknown = null;
-  const road = await admitWithGiverSet(OWNER, person, async (more) => { await more(); }, deps(async (_o, _p, s, decided) => { seen = s; decided('new'); return { expects: [], ops: [] }; }));
-  assert.equal(road, 'new');
-  assert.deepEqual(seen, set);
-  assert.equal(held(), null);
+test('the rows ride the commit, for this owner and this person; the road is returned', async () => {
+  const w = world(['new']);
+  assert.equal(await admitWithGiverSet(OWNER, person, async (more) => { assert.deepEqual(await more(), { expects: [], ops: [] }); }, w.deps), 'new');
+  assert.deepEqual(w.asked, [[OWNER, person]]);
 });
 
-test('a failed commit puts the set back (same epoch)', async () => {
-  await assert.rejects(admitWithGiverSet(OWNER, person, async () => { throw new Error('commit failed'); }, deps(async () => ({ expects: [], ops: [] }))));
-  assert.deepEqual(held(), set);
-});
-
-test('a lock between taking the set and the failed commit -> nothing is held again', async () => {
-  await assert.rejects(admitWithGiverSet(OWNER, person, async () => { clearAllHolds(); throw new Error('commit failed'); }, deps(async () => ({ expects: [], ops: [] }))));
-  assert.equal(held(), null);
-});
-
-test('an answer already used is NOT put back', async () => {
-  await assert.rejects(admitWithGiverSet(OWNER, person, async (more) => { await more(); }, deps(async () => { throw new AnswerAlreadyUsed(); })), AnswerAlreadyUsed);
-  assert.equal(held(), null);
-});
-
-test('no set held: the admit still runs, with a null set (road a)', async () => {
-  clearAllHolds();
-  let seen: unknown = 'unset';
-  const road = await admitWithGiverSet(OWNER, person, async (more) => { await more(); }, deps(async (_o, _p, s, decided) => { seen = s; decided('no-set'); return { expects: [], ops: [] }; }));
-  assert.equal(seen, null);
-  assert.equal(road, 'no-set');
+test('an attempt that runs again reads again, and the LAST road counts', async () => {
+  const w = world(['new', 'no-set']);
+  assert.equal(await admitWithGiverSet(OWNER, person, async (more) => { await more(); await more(); }, w.deps), 'no-set');
+  assert.deepEqual([w.asked.length, w.told], [2, []]);
 });
 
 test('the trust mirror is told after a commit that wrote passes (new, new-leaving), and only then', async () => {
   for (const [road, tell] of [['new', true], ['new-leaving', true], ['same', false], ['no-set', false]] as const) {
-    told = [];
-    clearAllHolds(); holdCarried(OWNER, person.inviteNonce, person.fingerprint, set, holdEpoch());
-    await admitWithGiverSet(OWNER, person, async (more) => { await more(); }, deps(async (_o, _p, _s, decided) => { decided(road); return { expects: [], ops: [] }; }));
-    assert.deepEqual(told, tell ? [OWNER] : [], road);
+    const w = world([road]);
+    await admitWithGiverSet(OWNER, person, async (more) => { await more(); assert.deepEqual(w.told, [], 'not before the commit'); }, w.deps);
+    assert.deepEqual(w.told, tell ? [OWNER] : [], road);
   }
-  told = [];
-  await assert.rejects(admitWithGiverSet(OWNER, person, async (more) => { await more(); throw new Error('commit failed'); }, deps(async (_o, _p, _s, decided) => { decided('new'); return { expects: [], ops: [] }; })));
-  assert.deepEqual(told, [], 'a failed commit tells nothing');
+  const w = world(['new']);
+  await assert.rejects(admitWithGiverSet(OWNER, person, async (more) => { await more(); throw new Error('commit failed'); }, w.deps), /commit failed/);
+  assert.deepEqual(w.told, [], 'a failed commit tells nothing');
+});
+
+test('admitted without the link the answer offered: reported once, after the commit, person and reason only; not when the commit fails, nor for a session that has ended, nor when there was no answer to use', async () => {
+  const run = async (why: 'latched' | undefined, write: (more: () => Promise<unknown>) => Promise<void>) => {
+    const said: GateReport[] = [];
+    await admitWithGiverSet(OWNER, person, (more) => write(more), { rows: async (_o, _p, decided) => { decided('no-set', why); return { expects: [], ops: [] }; }, evidenceChanged: () => assert.fail('nothing was linked'), report: (r) => { said.push(r); } }).catch(() => undefined);
+    return said;
+  };
+  assert.deepEqual(await run('latched', async (more) => { await more(); await more(); }), [{ person: person.fingerprint, kind: 'no-link-latched' }]);
+  assert.deepEqual(await run('latched', async (more) => { await more(); throw new Error('commit failed'); }), []);
+  assert.deepEqual(await run('latched', async (more) => { await more(); clearAllHolds(); }), []);
+  assert.deepEqual(await run(undefined, async (more) => { await more(); }), []);
+  // Without a sink of its own it goes to the Gate's report list.
+  takeGateReports();
+  await admitWithGiverSet(OWNER, person, async (more) => { await more(); }, { rows: async (_o, _p, decided) => { decided('no-set', 'refused'); return { expects: [], ops: [] }; }, evidenceChanged: () => undefined });
+  assert.deepEqual(takeGateReports(), [{ person: person.fingerprint, kind: 'no-link-refused' }]);
 });
