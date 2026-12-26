@@ -20,7 +20,8 @@ import { carrySuppression, confirmGlobalOff, freshDeviceWrite, mergeByTightening
 export type SealedRead<T> = { state: 'ok'; value: T } | { state: 'absent' } | { state: 'unreadable' };
 
 /** What a `decide` returns: a new value to commit (with the result to hand back), or just the result (nothing is written). */
-export type Decision<T, R> = { write: T; result: R } | { result: R };
+// Only a first Block requests the book snapshot. Genesis and restore can also create a row.
+export type Decision<T, R> = { write: T; result: R; includeBlockedContacts?: true } | { result: R };
 
 /**
  * One atomic read-modify-write over a sealed record. The port reads it (ok / absent / unreadable), calls `decide`, and commits a `write` only if the record is STILL exactly what it read;
@@ -35,7 +36,7 @@ export type Update<T> = <R>(decide: (held: SealedRead<T>) => Decision<T, R>) => 
  */
 export interface UpdateIO<T> {
   read(): Promise<{ token: unknown; held: SealedRead<T> }>;
-  commit(token: unknown, value: T): Promise<boolean>;
+  commit(token: unknown, value: T, includeBlockedContacts?: true): Promise<boolean>;
 }
 
 export const UPDATE_MAX_ATTEMPTS = 5;
@@ -51,7 +52,7 @@ export function makeUpdate<T>(io: UpdateIO<T>, maxAttempts: number = UPDATE_MAX_
       const decision = decide(held);
       if (!('write' in decision)) return decision.result;
       if (held.state === 'unreadable') throw new Error('Refusing to overwrite a sealed record that cannot be read');
-      if (await io.commit(token, decision.write)) return decision.result;
+      if (await io.commit(token, decision.write, decision.includeBlockedContacts)) return decision.result;
     }
     throw new Error('A sealed record changed too often while it was being updated; nothing was written');
   };

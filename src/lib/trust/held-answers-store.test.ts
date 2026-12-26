@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
 import { casRetry } from '@/lib/identity/contact-cas';
 import {
-  initSessionKey, lockSession, storeKey, setActiveFingerprint, recordIssuedGrowCode, getGateArrival, readHeldAnswers, getContactByFingerprint, getPairKey, getOutboundGatePass,
+  getSuppressionRecord, initSessionKey, lockSession, storeKey, setActiveFingerprint, recordIssuedGrowCode, getGateArrival, readHeldAnswers, getContactByFingerprint, getPairKey, getOutboundGatePass,
   isLinked, isPeerLatched, createBeaconPorts, removeContact, updateSuppressionRecord, exportAll, commitExtra, giverSetRows, heldSetAdmitRows, fireTrustEvidenceChange, personSetsLeaveRows, takeAnswerAtGate, AnswerAlreadyUsed, type GateArrival, type GiverSetDecision,
 } from '@/lib/identity/client-store';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
@@ -451,7 +451,7 @@ test('N25 the "no link" road pins what it was decided on: somebody only latched 
   assert.deepEqual([runs, await inBook(), await held()], [2, false, ['i2', set(2).passId]]);
 });
 
-test('N26 a phone WITHOUT a block list: somebody blocked and then removed is refused, nothing written; somebody never latched is linked as ever', async () => {
+for (const erase of [false, true]) test('a blocked and removed person stays refused ' + (erase ? 'after loss of the list' : 'with the newly created list'), async () => {
   await db((s) => s.delete(`suppression:${me.fingerprint}`) as unknown as IDBRequest<undefined>);
   await come('i1', set(1));
   assert.equal(await admit(), 'new', 'never latched: the missing list is not asked');
@@ -459,7 +459,12 @@ test('N26 a phone WITHOUT a block list: somebody blocked and then removed is ref
   assert.ok(c);
   await setContactBlocked(me.fingerprint, bob.fingerprint, true, () => blockContactWithSets(me.fingerprint, c.id, bob.fingerprint));
   await removeBob();
-  assert.equal(await db((s) => s.get(`suppression:${me.fingerprint}`)), undefined, 'control: the Block did not make a list');
+  const saved = await getSuppressionRecord(me.fingerprint);
+  assert.ok(saved?.global && saved.persons.includes(bob.fingerprint));
+  if (erase) {
+    await db(s => s.delete(`suppression:${me.fingerprint}`) as unknown as IDBRequest<undefined>);
+    assert.equal(await db(s => s.get(`suppression:${me.fingerprint}`)), undefined);
+  }
   await come('i2', set(2));
   const before = await allRows();
   await assert.rejects(admit(), /latched/);

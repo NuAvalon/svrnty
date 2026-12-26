@@ -27,9 +27,8 @@
  * is swallowed (a locked session, a store error, a lost comparison that keeps losing), the new user simply has NO record, so the reader returns null and suppresses everyone: dark, an
  * under-reveal and never a re-expose. Idempotent: a second run finds the record present and writes nothing.
  *
- * ★ INTEGRATION SEAM (DEFERRED / §8). Registration is NOT a module-load side effect — the app bootstrap calls
- * registerPiece2GenesisInit() once during init (the ship-time wiring). Importing this module registers nothing;
- * on `main`-without-the-call, runGenesisHooks is a no-op. Keeps the mechanism drivable + reviewable while DARK.
+ * The client entry point loads piece2-genesis-register once. Importing this hook alone has no side effects.
+ * A later Block can create a missing record with global suppression enabled.
  */
 import { registerGenesisHook, type GenesisHook } from '@/lib/identity/identity-genesis-hooks';
 import { updateSuppressionRecord as realUpdateSuppressionRecord } from '@/lib/identity/client-store';
@@ -63,12 +62,11 @@ export function makePiece2GenesisInit(updateSuppression: (fp: string) => Update<
 /** The default genesis hook, wired to the real IndexedDB suppression store (exported for direct testing). */
 export const piece2GenesisInit: GenesisHook = makePiece2GenesisInit(realUpdateSuppressionRecord);
 
-/**
- * Register the piece-2 genesis-init hook into the identity mint flow. Call ONCE from the app bootstrap (the
- * deferred §8 integration). Safe to call behind the flag or unconditionally — the hook only writes an
- * owner-local suppression record that nothing READS until isPiece2MutualBlockLive() flips, so wiring it before
- * flip just pre-populates the correct default. Idempotent registration is the caller's concern (call once).
- */
+let registered = false;
+
+/** A reload of the registration module can reuse the same hook registry. */
 export function registerPiece2GenesisInit(): void {
+  if (registered) return;
   registerGenesisHook(piece2GenesisInit);
+  registered = true;
 }

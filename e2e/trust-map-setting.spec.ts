@@ -1,3 +1,4 @@
+import { deleteList } from './helpers/delete-suppression-list';
 import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Browser, type Page } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
@@ -147,13 +148,64 @@ test('#872 setting: a restored person sees the stored choice and the not-live li
   expect((await p.locator('body').innerText()).toLowerCase()).not.toContain('stay out of other people');
 });
 
-// A FRESH identity (never restored) has no suppression record yet: nothing writes one at creation. The panel says so in its own words (not "couldn't be read": nothing failed), offers no switch, and creates nothing.
-test('#872 setting: a fresh identity (no record saved) sees the ABSENT sentence, no switch, and nothing is created', async ({ page }) => {
+test('a fresh identity starts with an empty list and the saved switch on', async ({ page }) => {
   test.setTimeout(240_000);
-  await mint(page, 'Fresh Fay');
+  await mint(page, 'New account');
   const owner = (await page.evaluate(() => window.__sup.owner())) ?? '';
+  const before = await page.evaluate(o => window.__sup.read(o), owner);
+  expect(before.record).toEqual({ global: false, groups: [], persons: [] });
+  await expect(await openSetting(page)).toHaveAttribute('data-state', 'visible');
+  await expect(page.getByTestId('trust-map-state')).toHaveText(STATE_ON);
+  await expect(page.getByTestId('trust-map-switch')).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByTestId('trust-map-not-live')).toHaveText(NOT_LIVE);
+  expect((await page.evaluate(o => window.__sup.read(o), owner)).record).toEqual(before.record);
+});
+
+test('the first Block on an older identity leaves the saved switch off', async ({ page }) => {
+  test.setTimeout(240_000);
+  await mint(page, 'Older account');
+  const owner = (await page.evaluate(() => window.__sup.owner())) ?? '';
+  await page.addScriptTag({ content: bundle('e2e/helpers/block-latch-harness.ts') });
+  await page.evaluate(p => window.__bl.init(p), UNLOCK_PW);
+  await deleteList(page, owner);
+  const id = await page.evaluate(([o, f]) => window.__bl.add(o, 'Contact', f), [owner, P1]);
+  const result = await page.evaluate(([o, i, f]) => window.__bl.block(o, i, f, true), [owner, id, P1]);
+  expect(result.finished).toBe(true);
+  expect((await page.evaluate(o => window.__sup.read(o), owner)).record).toEqual({ global: true, groups: [], persons: [P1] });
+  await expect(await openSetting(page)).toHaveAttribute('data-state', 'hidden');
+  await expect(page.getByTestId('trust-map-state')).toHaveText(STATE_OFF);
+  await expect(page.getByTestId('trust-map-switch')).toHaveAttribute('aria-checked', 'false');
+  await expect(page.getByTestId('trust-map-not-live')).toHaveText(NOT_LIVE);
+});
+
+test('a failed sign-up setting write shows the missing setting line', async ({ page }) => {
+  test.setTimeout(240_000);
+  await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value: unknown, key?: IDBValidKey) {
+      if (this.name === 'settings' && String((value as { key?: string })?.key).startsWith('suppression:')) {
+        sessionStorage.setItem('setting-write-failed', 'yes');
+        throw new Error('setting write failed');
+      }
+      return put.call(this, value, key);
+    };
+  });
+  await mint(page, 'Incomplete account');
+  expect(await page.evaluate(() => sessionStorage.getItem('setting-write-failed'))).toBe('yes');
+  const section = await openSetting(page);
+  await expect(section).toHaveAttribute('data-state', 'absent');
+  await expect(page.getByTestId('trust-map-absent')).toHaveText(ABSENT);
+  await expect(section).not.toContainText(STATE_ON);
+  await expect(page.getByTestId('trust-map-switch')).toHaveCount(0);
+});
+
+test('an older identity with no saved setting sees the absent sentence, no switch, and nothing is created', async ({ page }) => {
+  test.setTimeout(240_000);
+  await mint(page, 'Older account');
+  const owner = (await page.evaluate(() => window.__sup.owner())) ?? '';
+  await deleteList(page, owner);
   const before = await page.evaluate((o) => window.__sup.read(o), owner);
-  expect(before.record, 'a fresh identity has no record').toBeNull();
+  expect(before.record, 'the older identity has no record').toBeNull();
   const section = await openSetting(page);
   await expect(section).toHaveAttribute('data-state', 'absent');
   await expect(page.getByTestId('trust-map-absent')).toHaveText(ABSENT);
