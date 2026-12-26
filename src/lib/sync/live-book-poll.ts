@@ -47,7 +47,7 @@ import {
   recordJoinerReplays,
   type JoinerReplayCounts,
   listLiveGatePasses,
-  restoreIsRecent,
+  readRestoreMark, restoreIsRecent,
   isCodeOutstanding,
   codeUnderCap,
   alreadyAccepted,
@@ -97,6 +97,7 @@ import { initNotesStore, isNotesStoreUnlocked, notesStoreOwner, getNote, putNote
 import { getDeadLetter, pruneDeadLetters, putDeadLetter, releasedByReset, removeDeadLetter } from '@/lib/messaging/dead-letter-store';
 import { assertNotesStoreOpenFor } from '@/lib/messaging/notes-owner-guard';
 import type { NoteWireV0 } from '@/lib/messaging/types';
+import { createRequestShare, createWalkMemory, monotonicMs, type RequestShare, type WalkMemory } from './mailbox-walk';
 
 /** Steady cadence once the book is caught up. Fast enough for Gate without hammering. */
 export const DEFAULT_POLL_INTERVAL_MS = 1_500;
@@ -619,6 +620,14 @@ export function cycleDroppingHybrid(base: UnlockCycle, getHybrid: () => LivingBo
 onSessionLock(clearHeldReport);
 onSessionLock(clearPollStatus); // copy v1 §B: identity A's refused-poll state never shows under identity B
 onSessionLock(() => receiptOutbox.clear()); // queued receipts and the dedupe set belong to the session that was locked
+let locks = 0; // the places kept in a big mailbox are true only within one unlock
+onSessionLock(() => { locks++; });
+const walkMemory = (): WalkMemory => createWalkMemory(() => locks);
+// One share for each road, over every mailbox it polls, its acks and pull-to-refresh.
+let shares: { v1: RequestShare; v2: RequestShare } = { v1: createRequestShare(), v2: createRequestShare() };
+export function _resetRequestSharesForTests(clock?: () => number): void {
+  shares = { v1: createRequestShare(undefined, clock), v2: createRequestShare(undefined, clock) };
+}
 onSessionLock(() => holdBackoff.clear()); // the retry schedule of held frames belongs to the identity that was unlocked
 
 /**
@@ -649,6 +658,17 @@ export function buildDeadLetterSink(owner: OwnerIdentity, openOwner: () => strin
 }
 
 /** Assemble the consume deps from an unlocked identity, or null if it's locked / has no armored key. */
+/** ConsumeV2.passKey: the ids of the live passes and the restore mark. An unreadable mark is a state of its own; an unreadable book has no key. */
+async function passKeyOf(fingerprint: string): Promise<string | null> {
+  try {
+    const ids = (await listLiveGatePasses(fingerprint)).map((p) => p.passId).sort();
+    const mark = await readRestoreMark(fingerprint);
+    return JSON.stringify([ids, mark.state === 'ok' ? mark.value : mark.state]);
+  } catch {
+    return null;
+  }
+}
+
 export async function buildConsumeDeps(
   identity: unknown,
   opts: { fetchImpl?: typeof fetch; v2?: { gate: V2GateConfig; state: V2PollerState; own: OwnMailboxV2 } } = {},
@@ -753,7 +773,7 @@ export async function buildConsumeDeps(
     }, legs, adoptCounts, gate),
     receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
     giverSet: gate ? buildGiverSetSeam(owner, hybrid, gate, legs, ownBuildOrigin, (blob) => letters.add(blob)) : undefined, // v2 only
-    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass } } : {}),
+    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass, passKey: () => passKeyOf(fingerprint) } } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but
     // the ML-KEM secret did NOT derive (loadPQKeys failed / transiently locked) ⇒ a hybrid blob is LEFT FOR
     // RETRY by consumeOne, never silently acked+dropped. Keyed on ACTUAL derivability (re-evaluated every
@@ -838,12 +858,14 @@ export interface V2PollerState {
   dedupe: ReturnType<typeof createGateReplayStore>;
   /** The gate claims through the persisted, sealed replay store (getGateClaimStore) instead of `dedupe`. OFF unless asked; nothing in the app asks while the live flag is false. */
   persisted: boolean;
+  /** Where this poller stands in a mailbox that doesn't fit in one round. */
+  walk: WalkMemory;
   /** The once-per-unlock orphan sweep has run (re-armed by a session lock). */
   swept: boolean;
 }
 const v2PollerStates = new Set<V2PollerState>();
 export function createV2PollerState(opts: { persisted?: boolean } = {}): V2PollerState {
-  const state: V2PollerState = { attribution: createAttributionBook(), dedupe: createGateReplayStore(), persisted: opts.persisted === true, swept: false };
+  const state: V2PollerState = { attribution: createAttributionBook(), dedupe: createGateReplayStore(), persisted: opts.persisted === true, swept: false, walk: walkMemory() };
   v2PollerStates.add(state);
   return state;
 }
@@ -970,6 +992,7 @@ export function pollStatusOf(
  * poll can honestly report, so the caller never says "Caught up." for a poll that
  * was refused or never ran. A thrown error (network) still propagates.
  */
+const pullMemory = walkMemory(); // pull-to-refresh has its own places: it never moves those of the ticking poller
 async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps }): Promise<PollOnceStatus> {
   const deps = await (opts.buildDeps ?? buildConsumeDeps)(identity, { fetchImpl: opts.fetchImpl });
   if (!deps) {
@@ -977,7 +1000,7 @@ async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; b
     return 'locked';
   }
   try {
-    const summary = await consumeInboundContactUpdates(deps);
+    const summary = await consumeInboundContactUpdates({ ...deps, walk: { share: shares.v1, memory: pullMemory } });
     const status = pollStatusOf(summary, deps.owner.cycle?.ended);
     reportPollStatus(status, Date.now(), summary.rejected);
     return status;
@@ -1025,6 +1048,7 @@ function cycleDeadline(ms: number, injected?: (ms: number) => Promise<void>): { 
 async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
   try {
     await (opts.sleep ?? realSleep)(v2OffsetMs(opts.random));
+    const startedAt = monotonicMs();
     const cutoff = cycleDeadline(V2_CYCLE_DEADLINE_MS, opts.v2Deadline); // armed BEFORE anything is built: a deadline that cannot be armed ends the cycle here, with nothing live
     try {
       const abort = new AbortController();
@@ -1043,7 +1067,7 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
         try {
           // Waiting links that are over go before any letter of this round is opened. A failure costs one round and never stops the poll.
           try { await (opts.endWaiting ?? endWaitingSetsForOwner)(built.owner.fingerprint); } catch { /* the next round tries again */ }
-          const summary = await consumeInboundContactUpdates(built);
+          const summary = await consumeInboundContactUpdates({ ...built, walk: { startedAt, share: shares.v2, memory: state.walk } });
           const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
           reportStoreCounts(storeCounts);
           return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, acked: summary.acked, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };
@@ -1161,6 +1185,7 @@ export function startLiveBookPolling(
   let steady = false;
   let idleTicks = 0; // consecutive polls that found nothing; reset by any non-empty poll, a burst, or a keepSteady change
   let busyStreak = 0; // consecutive polls the relay shed (429/503); any other answer resets it
+  const v1Memory = walkMemory();
   const v2State = opts.v2 ? createV2PollerState() : undefined; // the v2 cycle's replay claims and attribution counts: this poller's, cleared on a lock
 
   // The burst cadence stays exact; every other delay is jittered.
@@ -1193,7 +1218,7 @@ export function startLiveBookPolling(
         return; // locked / no identity — stay static, retry at the current cadence
       }
       try {
-        const summary = await consumeInboundContactUpdates(deps);
+        const summary = await consumeInboundContactUpdates({ ...deps, walk: { share: shares.v1, memory: v1Memory } });
         const status = pollStatusOf(summary, deps.owner.cycle?.ended);
         if (v2State) v1Report = { status, rejected: summary.rejected };
         else reportPollStatus(status, Date.now(), summary.rejected); // copy v1 §B: 3 refused in a row → Chat notice
