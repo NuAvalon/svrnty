@@ -3,7 +3,7 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { AtRestUnreadableError, blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
+import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
 import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
@@ -31,14 +31,15 @@ export async function removeContactWithLatch(ownerFingerprint: string, contactId
 
 /**
  * The Block's FLAG write, with the person's whole set in the SAME commit: the flag, both passes, K and a waiting or leaving set land together or not at
- * all, so a stale K can never meet a pass issued after an Unblock. A keyless contact has no set: the flag alone. The screens pass this as `writeBlockFlag` (inside their safety write).
+ * all, so a stale K can never meet a pass issued after an Unblock. Whoever waits at the Gate leaves it in that commit too. A keyless contact has no set: the flag alone. The screens pass this as `writeBlockFlag` (inside their safety write).
  */
 export async function blockContactWithSets(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<void> {
   let setsWrote = false; // the attempt that commits says whether the person's sealed lists changed; the trust-evidence mirror hears of it after the commit
   await updateContactIfWithin(contactId, (fresh) => blockPatch(fresh, true), async (snap) => {
     const sets = await personSetsLeaveRows(ownerFingerprint, durableId ?? '', undefined, snap);
     setsWrote = sets.ops.length > 0;
-    return sets;
+    const gate = await blockedLeavesGateRows(ownerFingerprint, durableId ?? '', snap);
+    return { expects: [...sets.expects, ...gate.expects], ops: [...sets.ops, ...gate.ops] };
   });
   if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
 }
@@ -60,7 +61,7 @@ export async function setContactBlocked(
     // screen already shows that and the user retries, the release being safe to repeat), never a thrown error and never silently skipped.
     if (blocked && durableId) {
       try {
-        await releaseAcceptedJoiner(ownerFingerprint, durableId);
+        await releaseAcceptedJoiner(ownerFingerprint, durableId, true);
       } catch (e) {
         // Row-local containment (#828): an unopenable issued-code row cannot be rewritten, but the Block's latch, flag and suppression
         // are already durable and the blocked contact staying in the book closes the Gate retry path. Defer only this row's release;

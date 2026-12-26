@@ -492,8 +492,8 @@ async function decryptJoinerBlob(
   }
 }
 
-/** The giver's solicited-gate oracle, FOUR answers. true = an outstanding code with room and this claimed joiner not yet accepted on it; 'already-accepted' = this claimed joiner was accepted on this code before (asked FIRST by the shipped oracle, independent of expiry and cap); 'spent' = the code EXISTS on this device but is used up (accepted + released places at its cap) or past its window, and this claimed joiner is not on it; false = UNKNOWN (no such code here: the generic path, unchanged). */
-export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'already-accepted' | 'spent';
+/** The giver's solicited-gate oracle, FIVE answers. 'turned-away' = this claimed joiner was blocked when they answered this code before, and their place on it is counted: a genuine reply goes on to the Gate, which asks the block list; one that fails a check is nothing, never a notice. true = an outstanding code with room and this claimed joiner not yet accepted on it; 'already-accepted' = this claimed joiner was accepted on this code before (asked FIRST by the shipped oracle, independent of expiry and cap); 'spent' = the code EXISTS on this device but is used up (accepted + released places at its cap) or past its window, and this claimed joiner is not on it; false = UNKNOWN (no such code here: the generic path, unchanged). */
+export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'already-accepted' | 'turned-away' | 'spent';
 
 /**
  * A reply that was not a new, accepted joiner but is not nothing either. `duplicate`: AUTHENTICATED (fingerprint-to-key binding and signature passed) redelivery of a reply already accepted: names the joiner. `forged`: it claimed an
@@ -504,7 +504,8 @@ export type JoinerReplay =
   | { replay: 'duplicate'; fingerprint: string; inviteNonce: string; again?: PendingJoiner }
   | { replay: 'forged'; inviteNonce: string }
   | { replay: 'failed-check'; inviteNonce: string }
-  | { replay: 'spent'; inviteNonce: string };
+  /** The signature is proven here, so the person is known. The intake asks the block list before it counts the reply. */
+  | { replay: 'spent'; inviteNonce: string; fingerprint: string };
 
 /** True for a NEW verified joiner (a PendingJoiner), false for a replay class or null. */
 export const isPendingJoiner = (r: PendingJoiner | JoinerReplay | null | undefined): r is PendingJoiner => !!r && !('replay' in r);
@@ -609,7 +610,7 @@ export async function verifyJoinerResponse(
   // 5) Solicited-gate — only after the authenticity check above. A row-local outage is retryable ONLY for mail already
   //    proven to be the joiner's signed reply. For unsigned or wrongly-signed mail the same outage is nothing: drop it,
   //    never hold attacker-shaped bytes in the mailbox because a local row failed to open.
-  let gate: boolean | 'already-accepted' | 'spent' = false;
+  let gate: ReturnType<JoinerOracle> = false;
   try {
     gate = acceptNonce(envelope.invite_nonce, envelope.joiner_fingerprint);
   } catch (e) {
@@ -628,7 +629,7 @@ export async function verifyJoinerResponse(
     return null;
   }
   if (derivedId === null) return null; // unreachable once authentic is true; keeps the type exact
-  if (gate !== true && gate !== 'already-accepted' && gate !== 'spent') return null;
+  if (gate !== true && gate !== 'already-accepted' && gate !== 'turned-away' && gate !== 'spent') return null;
   let replayed = gate === 'already-accepted';
   let spent = gate === 'spent';
 
@@ -636,16 +637,17 @@ export async function verifyJoinerResponse(
   // The oracle was asked with the claimed spelling. Ask it again with the derived id (only when the two differ): the same person under another spelling is a redelivery, not a second place and not a reply to a full link.
   if (derivedId !== envelope.joiner_fingerprint) {
     try {
-      if (acceptNonce(envelope.invite_nonce, derivedId) === 'already-accepted') {
+      const own = acceptNonce(envelope.invite_nonce, derivedId);
+      if (own === 'already-accepted') {
         replayed = true;
         spent = false;
-      }
+      } else if (own === 'turned-away') spent = false; // they have a place on this link already
     } catch (e) {
       if (e instanceof JoinerOracleUnavailableError) throw e; // same row-local outage on the canonical-id recheck
       return null; // any other throwing oracle is treated as reject (fail-closed)
     }
   }
-  if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };
+  if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce, fingerprint: derivedId };
   const authorityPin = canonicalAuthorityPin(envelope.joiner_next_authority_commitment);
   const answer: PendingJoiner = {
     fingerprint: derivedId,

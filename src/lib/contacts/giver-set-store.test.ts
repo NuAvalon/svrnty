@@ -267,7 +267,7 @@ async function admitWithRace(set: JoinerCarriedPass, nonce: string, race: () => 
 
 test('RACE: a Block landing between the read and the commit -> the retry refuses, nothing written', async () => {
   const ports = createBeaconPorts(alice.fingerprint);
-  await assert.rejects(admitWithRace(carried('c'), 'nonce-r1', async () => { await ports.latch.setLatched(await ports.pairIdFor(bob.fingerprint), 'local'); }), /latched/);
+  await assert.rejects(admitWithRace(carried('c'), 'nonce-r1', async () => { await ports.latch.setLatched(await ports.pairIdFor(bob.fingerprint), 'local'); }), /block list/);
   assert.equal(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), null);
   assert.equal(await getPairKey(alice.fingerprint, bob.fingerprint), null);
   assert.equal((await issuedTo(bob.fingerprint)).length, 0);

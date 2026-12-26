@@ -37,7 +37,7 @@ import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restor
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
-import { createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
+import { type ExactLatch, createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
 import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
@@ -56,8 +56,8 @@ import { isExactBlockUpdate } from '../contacts/block-exception';
 import { answersBefore, beforeAdd, idFromKeys, personRowOf, spellingOf, whoAnswers, type PersonRow } from '../contacts/person-lookup';
 import { removeAllOwnerDataPlaintext } from './owner-data-legacy';
 import { blockPatch } from '../contacts/metadata-patches';
-import { BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
-export { BlockListUnreadableError, BlockNotListableError };
+import { AdmitBlockedError, BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
+export { AdmitBlockedError, BlockListUnreadableError, BlockNotListableError };
 import { admitContact } from '../trust/admit-contact';
 import { newInstall } from './install';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
@@ -1417,10 +1417,11 @@ async function releaseLatchedJoinersForOwner(ownerFingerprint: string): Promise<
     removed: book === null ? [] : removed.state === 'ok' ? removed.value : [],
     bookIds: book ?? [],
   }).ids;
+  const onList = new Set([...(record.state === 'ok' ? [...record.value.persons] : []), ...blockedIds].map((id) => canonicalPersonId(id) ?? id));
   let released = 0;
   for (const id of targets) {
     try {
-      released += await releaseAcceptedJoiner(ownerFingerprint, id);
+      released += await releaseAcceptedJoiner(ownerFingerprint, id, onList.has(canonicalPersonId(id) ?? id));
     } catch {
       failed += 1;
     }
@@ -3178,6 +3179,7 @@ export type GiverSetDecision = 'no-set' | 'new' | 'same' | 'new-leaving';
  *  - another K held: 'new-leaving'. The current set (the pass I issued for it + its K) becomes LEAVING beside any older leaving one; K and the outbound entry are REPLACED (after the
  *    owner's own tap: setPairKey and setOutboundGatePass stay strict); a fresh pass is issued to them, with a number above the set it replaces (plan v10, rule 3).
  *  - a set admitted before, by whatever invite: 'same', also when it is no longer the current one (rule 6). A number out of range THROWS (numberTaken).
+ * `standing`: the Admit's own answer about a Block, already pinned by the caller. With it the latch is not asked a second time: a 'removed' latch that this Admit lifts doesn't stop the set. Without it any latch refuses.
  * A 'waiting' entry for this person (I am also THEIR joiner) is left alone. K and passes appear in no error, log or report. `decided` is called in every attempt.
  */
 export async function giverSetRows(
@@ -3187,6 +3189,7 @@ export async function giverSetRows(
   decided: (d: GiverSetDecision) => void,
   nowSeconds?: number,
   boundSnap?: SessionSnapshot,
+  standing?: BlockStanding,
 ): Promise<ContactWriteExtra> {
   // No set held (road a, and EVERY admit while the pass exchange is dark): nothing to read, pin or write, so the admit behaves exactly as before M2.
   if (carried === null) {
@@ -3207,7 +3210,11 @@ export async function giverSetRows(
   const activeExpect: Expect = { store: 'settings', key: 'active_fingerprint', expected: activeRow as unknown as StoredRow };
   let latchExpect: Expect;
   let latched: boolean;
-  try {
+  if (standing) {
+    if (standing.latch === 'unreadable' || !standing.latchPin) throw new GiverSetCannot('the latch of this person is unreadable; nothing was written', 'unreadable', [activeExpect], true);
+    latchExpect = standing.latchPin;
+    latched = standing.latch === 'frozen' || (standing.latch === 'removed' && standing.kind !== 'clear');
+  } else try {
     const latchRowKey = `beacon_latch:${ownerFingerprint}:local:${await beaconPairIdFor(ownerFingerprint, peer)}`;
     latchExpect = { store: 'settings', key: latchRowKey, expected: ((await txGet<StoredRow>('settings', latchRowKey)) ?? null) as StoredRow };
     latched = await isPeerLatched(ownerFingerprint, peer);
@@ -6600,7 +6607,7 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
       if (!keepPerson) {
         // contacts-at-rest: the sealed issued-code write is computed under THIS attempt's snapshot and lands in THIS commit.
         // Its rows are pinned even when nobody is released: "nobody was on a code" is a decision those bytes decided too.
-        const rows = await issuedCodeReleaseRows(owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []), snap);
+        const rows = await issuedCodeReleaseRows(owner, await joinerIdsToRelease(opts.releaseJoinerFp, goneContact ? [goneContact] : []), snap, change !== null);
         if (rows.unreadable) deferredThisAttempt = true;
         expected.push(...rows.expects);
         ops.push(...rows.ops);
@@ -6737,7 +6744,9 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
  * old one, which nothing reads any more.
  */
 let _people = new Map<string, { row: Record<string, unknown>; who: PersonRow }>();
-onSessionLock(() => { _people = new Map(); });
+/** The same for the block question: every full id a row stands for (personIdsOfRow), under the same terms. Asked for every answer that arrives, so without it anybody who ever had an invite could make this device work through the keys of the whole book, again and again. */
+let _idsOfRows = new Map<string, { row: Record<string, unknown>; ids: string[] }>();
+onSessionLock(() => { _people = new Map(); _idsOfRows = new Map(); });
 /** For tests: how many rows are remembered. */
 export function rememberedPeopleForTests(): number { return _people.size; }
 
@@ -7949,6 +7958,9 @@ export interface IssuedCodeEntry {
   channel: GrowMintChannel;
   /** Places on this code released when the user REMOVED someone who had joined through it: a COUNT only, nobody is named. A released place stays USED, so a spent link stays spent. Absent = 0. */
   consumed?: number;
+  /** BLOCKED people whose place on this code is already counted in `consumed`, so that one person never uses a second place. Only a Block puts an id here (it is on the sealed block list of this device too); a
+   *  decline and a Remove name nobody. Never more ids than `consumed`. The id stays until the row goes, or until the person, unblocked by then, answers again and moves back to `accepted`. */
+  turnedAway?: string[];
   /** Replies counted against this code that were not a new joiner, in THREE separate numbers: SATURATING, written once per cycle per code, nobody named, absent = 0.
    *  replaySpent: the link was full or past its window (the only class that can be a missed real person). replayForged: it claimed an already-accepted pair and failed the checks.
    *  replayFailed: the link was outstanding with room but the reply failed a check. */
@@ -7987,12 +7999,15 @@ function normalizeEntry(e: unknown): IssuedCodeEntry | null {
   const replayFailed = replayCount(r.replayFailed);
   const consumedRaw = r.consumed;
   const consumed = typeof consumedRaw === 'number' && Number.isFinite(consumedRaw) ? Math.max(0, Math.min(ISSUED_CODE_CAP_MAX, Math.floor(consumedRaw))) : 0;
+  const accepted = Array.isArray(r.accepted) ? (r.accepted as string[]) : [];
+  const turnedAway = Array.isArray(r.turnedAway) ? [...new Set((r.turnedAway as unknown[]).filter((x): x is string => typeof x === 'string' && x !== '' && !accepted.includes(x)))].slice(0, consumed) : [];
   return {
     acceptUntil: r.acceptUntil as number,
-    accepted: Array.isArray(r.accepted) ? (r.accepted as string[]) : [],
+    accepted,
     cap,
     channel,
     ...(consumed > 0 ? { consumed } : {}), // a legacy row stays byte-identical
+    ...(turnedAway.length > 0 ? { turnedAway } : {}),
     ...(replaySpent > 0 ? { replaySpent } : {}),
     ...(replayForged > 0 ? { replayForged } : {}),
     ...(replayFailed > 0 ? { replayFailed } : {}),
@@ -8076,6 +8091,34 @@ export function alreadyAccepted(map: IssuedCodeMap, ownerFp: string, code: strin
   return !!e && Array.isArray(e.accepted) && e.accepted.includes(joinerFp);
 }
 
+/** Pure: is this a person whose place on this code was counted when they were turned away as blocked? */
+export function turnedAwayOn(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string): boolean {
+  return issuedCodeEntry(map, ownerFp, code)?.turnedAway?.includes(joinerFp) === true;
+}
+
+/** One place more is counted on this row, for a blocked person who is named so that they are counted once. */
+function countTurnedAway(e: IssuedCodeEntry, joinerFp: string): void {
+  e.consumed = Math.min(ISSUED_CODE_CAP_MAX, (e.consumed ?? 0) + 1);
+  if (!e.turnedAway?.includes(joinerFp) && (e.turnedAway?.length ?? 0) < e.consumed) e.turnedAway = [...(e.turnedAway ?? []), joinerFp];
+}
+
+/**
+ * Pure: a BLOCKED person answered this code. Their place is counted exactly as a declined person's is, once per person. Says whether the row changed: not for somebody already counted, not on a code that is
+ * full or past its window (there nobody takes a place), and not on a code with no row.
+ */
+export function turnAwayInMap(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string, nowMs: number): boolean {
+  const e = issuedCodeEntry(map, ownerFp, code);
+  if (!e || !joinerFp || e.turnedAway?.includes(joinerFp)) return false;
+  if (alreadyAccepted(map, ownerFp, code, joinerFp)) {
+    e.accepted = e.accepted.filter((f) => f !== joinerFp); // the place they had is the place that stays counted
+    countTurnedAway(e, joinerFp);
+    return true;
+  }
+  if (!isCodeOutstanding(map, ownerFp, code, nowMs) || !codeUnderCap(map, ownerFp, code)) return false;
+  countTurnedAway(e, joinerFp);
+  return true;
+}
+
 /** Pure: mint channel for a code. Missing / junk → remote (never upgrade to in-person). */
 export function issuedCodeChannel(map: IssuedCodeMap, ownerFp: string, code: string): GrowMintChannel {
   return issuedCodeEntry(map, ownerFp, code)?.channel === 'in_person' ? 'in_person' : 'remote';
@@ -8089,12 +8132,18 @@ export function issuedCodeSpent(map: IssuedCodeMap, ownerFp: string, code: strin
   return issuedCodeUsedSlots(e) >= cap;
 }
 
-/** Pure: record a VERIFIED joiner fp as accepted on a code (idempotent). Mutates + returns map. */
+/** Pure: record a VERIFIED joiner fp as accepted on a code (idempotent). Somebody turned away on it before takes back the place that was counted for them, never a second one. Mutates + returns map. */
 export function markAcceptedInMap(map: IssuedCodeMap, ownerFp: string, code: string, joinerFp: string): IssuedCodeMap {
   const e = issuedCodeEntry(map, ownerFp, code);
   if (!e) return map;
   if (!Array.isArray(e.accepted)) e.accepted = [];
   if (!e.accepted.includes(joinerFp)) e.accepted.push(joinerFp);
+  if (e.turnedAway?.includes(joinerFp)) {
+    const others = e.turnedAway.filter((f) => f !== joinerFp);
+    const consumed = (e.consumed ?? 0) - 1;
+    if (others.length > 0) e.turnedAway = others; else delete e.turnedAway;
+    if (consumed > 0) e.consumed = consumed; else delete e.consumed;
+  }
   return map;
 }
 
@@ -8233,9 +8282,10 @@ export async function countExpiredSpentNotices(ownerFp: string): Promise<number>
 /**
  * Pure: take this person off EVERY code of ONE owner (the identity that removed them) and keep each place USED as a count (`consumed`). Returns how many places were released. Another identity on the same device is
  * never touched: removing someone is one identity's act, and stripping them from another identity's rows would be a side effect the user never chose and would stop that identity recognising a redelivery. Idempotent:
- * a person already off the owner's codes releases nothing, so consumed is never bumped twice. Nothing in the owner's rows names the person afterwards.
+ * a person already off the owner's codes releases nothing, so consumed is never bumped twice. Nothing in the owner's rows names the person afterwards, with one exception: `blocked` keeps the id in `turnedAway`, so
+ * that a blocked person who answers the same code again doesn't take a second place.
  */
-export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joinerFp: string): number {
+export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joinerFp: string, blocked = false): number {
   if (!ownerFp || !joinerFp) return 0;
   let released = 0;
   const bag = map && Object.hasOwn(map, ownerFp) ? map[ownerFp] : undefined;
@@ -8246,6 +8296,7 @@ export function releaseAcceptedInMap(map: IssuedCodeMap, ownerFp: string, joiner
     if (n === 0) continue;
     e.accepted = kept;
     e.consumed = Math.min(ISSUED_CODE_CAP_MAX, (typeof e.consumed === 'number' && Number.isFinite(e.consumed) && e.consumed > 0 ? Math.floor(e.consumed) : 0) + n);
+    if (blocked && !e.turnedAway?.includes(joinerFp) && (e.turnedAway?.length ?? 0) < e.consumed) e.turnedAway = [...(e.turnedAway ?? []), joinerFp];
     released += n;
   }
   return released;
@@ -8267,16 +8318,16 @@ export async function releaseAcceptedId(ownerFp: string, joinerFp: string): Prom
 
 /**
  * Persist the release for one person: they leave every code row on this device and their places stay used. One write, and none at all when they are on no code. A Block calls this in
- * the SAME step, so nothing the user removed outlives the removal.
+ * the SAME step, so nothing the user removed outlives the removal. `blocked`: the person is on the block list, so each row keeps their id as turned away (see releaseAcceptedInMap).
  */
-export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string): Promise<number> {
+export async function releaseAcceptedJoiner(ownerFp: string, joinerFp: string, blocked = false): Promise<number> {
   if (!ownerFp || !joinerFp) return 0;
   // The book is read WITHOUT a catch: if it can't be read, an id may stay behind, so this must fail and Block says unfinished (the retry finishes).
   const entries = await entriesOfPerson(await getAllContacts(ownerFp), joinerFp);
   const ids = await joinerIdsToRelease(joinerFp, entries);
   let released = 0;
   await updateIssuedCodeMap(ownerFp, (map) => {
-    released = ids.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0);
+    released = ids.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id, blocked), 0);
     return released > 0;
   });
   return released;
@@ -8345,7 +8396,7 @@ async function joinerIdsToRelease(spelling: string, entries: readonly ContactRec
  * expired-unseen counts, so pruning would drop a row that still carries an unseen notice without counting it. The rows read are returned as expects
  * whether or not a release writes, because the decision "nothing to release" was made from exactly those bytes.
  */
-async function issuedCodeReleaseRows(ownerFp: string, joinerIds: readonly string[], snap: SessionSnapshot): Promise<{ expects: Expect[]; ops: TxOp[]; released: number; unreadable?: true }> {
+async function issuedCodeReleaseRows(ownerFp: string, joinerIds: readonly string[], snap: SessionSnapshot, blocked = false): Promise<{ expects: Expect[]; ops: TxOp[]; released: number; unreadable?: true }> {
   const key = atrestCodesSettingKey(ownerFp);
   const sealedRow = (await txGet<Record<string, unknown>>('settings', key)) ?? null;
   const legacyRow = (await txGet<Record<string, unknown>>('settings', ISSUED_GROW_CODES_KEY)) ?? null;
@@ -8360,7 +8411,7 @@ async function issuedCodeReleaseRows(ownerFp: string, joinerIds: readonly string
   }
   const map: IssuedCodeMap = Object.create(null);
   map[ownerFp] = bag;
-  const released = joinerIds.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id), 0);
+  const released = joinerIds.reduce((n, id) => n + releaseAcceptedInMap(map, ownerFp, id, blocked), 0);
   const expects: Expect[] = [{ store: 'settings', key, expected: sealedRow }];
   expects.push({ store: 'settings', key: ISSUED_GROW_CODES_KEY, expected: legacyRow });
   if (released === 0) return { expects, ops: [], released };
@@ -8403,7 +8454,7 @@ function droppedNoticeCounts(raw: IssuedCodeMap, pruned: IssuedCodeMap, isPendin
 /** Strictly read one stored code entry. Legacy entries may omit cap/channel and the later notice fields; anything malformed
  *  or unknown is unreadable, never silently dropped (a partial read would make a later write lose live codes or notices). */
 const ISSUED_ENTRY_FIELDS = new Set([
-  'acceptUntil', 'accepted', 'cap', 'channel', 'consumed',
+  'acceptUntil', 'accepted', 'cap', 'channel', 'consumed', 'turnedAway',
   'replaySpent', 'replayForged', 'replayFailed',
   'noticedFailed', 'dismissedAtFailed', 'noticedSpent', 'dismissedSpent',
 ]);
@@ -8413,6 +8464,12 @@ function strictIssuedEntry(raw: unknown): IssuedCodeEntry | null {
   if (Object.keys(r).some((k) => !ISSUED_ENTRY_FIELDS.has(k))) return null;
   if (typeof r.acceptUntil !== 'number' || !Number.isFinite(r.acceptUntil)) return null;
   if (r.accepted !== undefined && (!Array.isArray(r.accepted) || r.accepted.some((x) => typeof x !== 'string'))) return null;
+  if (r.turnedAway !== undefined) {
+    const t = r.turnedAway;
+    if (!Array.isArray(t) || t.length === 0 || t.some((x) => typeof x !== 'string' || x === '') || new Set(t).size !== t.length) return null;
+    if (typeof r.consumed !== 'number' || t.length > r.consumed) return null; // each one named has a counted place
+    if (Array.isArray(r.accepted) && t.some((x) => (r.accepted as unknown[]).includes(x))) return null;
+  }
   if (r.cap !== undefined && (typeof r.cap !== 'number' || !Number.isFinite(r.cap))) return null;
   if (r.channel !== undefined && r.channel !== 'in_person' && r.channel !== 'remote') return null;
   for (const k of ['consumed', 'replaySpent', 'replayForged', 'replayFailed', 'dismissedAtFailed'] as const) {
@@ -8495,7 +8552,7 @@ async function readIssuedCodeBag(ownerFp: string, row?: StoredRow, legacyRow?: S
  * the writes land only if all three are exactly what this attempt read. A lost compare runs the whole attempt again on the
  * newer rows; never a stale read-modify-write. `mutate` edits the pruned map in place and must be pure: it can run once per attempt.
  */
-async function updateIssuedCodeMap(ownerFp: string, mutate: (map: IssuedCodeMap) => boolean, opts: { subtractExpired?: { owner: string; n: number }; subtractSpentExpired?: { owner: string; n: number }; extra?: (snap: SessionSnapshot) => Promise<ContactWriteExtra> } = {}): Promise<boolean> {
+async function updateIssuedCodeMap(ownerFp: string, mutate: (map: IssuedCodeMap) => boolean, opts: { before?: () => Promise<void>; subtractExpired?: { owner: string; n: number }; subtractSpentExpired?: { owner: string; n: number }; extra?: (snap: SessionSnapshot) => Promise<ContactWriteExtra> } = {}): Promise<boolean> {
   if (!ownerFp) return false;
   if (!_sessionKey) throw new AtRestLockedError(ATREST_CODES_RECORD_ID);
   await casRetry('issued-codes', async () => {
@@ -8512,6 +8569,7 @@ async function updateIssuedCodeMap(ownerFp: string, mutate: (map: IssuedCodeMap)
     const map = pruneIssuedCodes(raw, Date.now());
     const dropped = droppedNoticeCounts(raw, map); // the rows this write drops while they still carry a pending notice
     const droppedSpent = droppedNoticeCounts(raw, map, isSpentNoticePending); // the same, for the spent class
+    if (opts.before) await opts.before();
     if (!mutate(map)) return true;
     const counts = parseExpiredCounts(typeof countsRow?.value === 'string' ? countsRow.value : undefined);
     for (const [fp, n] of Object.entries(dropped)) counts[fp] = Math.min(ISSUED_REPLAYS_CEILING, (Object.hasOwn(counts, fp) ? counts[fp] : 0) + n);
@@ -8590,6 +8648,7 @@ export async function recordIssuedGrowCode(
       cap: nextChannel === 'in_person' ? 1 : clampCodeCap(cap),
       channel: nextChannel,
       ...(prior?.consumed ? { consumed: prior.consumed } : {}), // a released place survives a re-issue: a person cannot be un-counted by issuing the link again
+      ...(prior?.turnedAway ? { turnedAway: prior.turnedAway } : {}),
       ...(prior?.replaySpent ? { replaySpent: prior.replaySpent } : {}),
       ...(prior?.replayForged ? { replayForged: prior.replayForged } : {}),
       ...(prior?.replayFailed ? { replayFailed: prior.replayFailed } : {}),
@@ -8616,7 +8675,7 @@ function acceptJoinerDecision(map: IssuedCodeMap, ownerFp: string, code: string,
   if (!e) return 'missing';
   if (Array.isArray(e.accepted) && e.accepted.includes(verifiedJoinerFp)) return 'already-accepted';
   const cap = Number.isFinite(e.cap) ? e.cap : 1;
-  if (issuedCodeUsedSlots(e) >= cap) return 'full';
+  if (issuedCodeUsedSlots(e) >= cap && !e.turnedAway?.includes(verifiedJoinerFp)) return 'full'; // somebody turned away before, and unblocked since, already has a place
   markAcceptedInMap(map, ownerFp, code, verifiedJoinerFp);
   return 'recorded';
 }
@@ -8839,50 +8898,124 @@ export async function getGateArrival(ownerFp: string, peerFp: string): Promise<G
 /**
  * The giver's set rows for an Admit, from the set held for this person NOW: read in every attempt and pinned, never the one the screen was drawn from, so a newer answer that lands during the
  * tap is the one admitted. No set held, or a record that doesn't open: 'no-set', and the person is admitted without a link. The held set itself leaves in admitCleanupRows.
- * THE SET NEVER STOPS AN ADMIT FOR GOOD: it is on disk now, so a refusal that a reload used to clear would stand for ever. Somebody removed once and invited again, a damaged
- * neighbour record, an answer already used: 'no-set' with the reason, nothing written over anything. ONE exception: somebody on the owner's BLOCK list stays refused, and so does a latched
- * person while that list cannot be read. A Block always sets the latch first and the latch is pinned, so one that lands during the attempt is seen by the next.
+ * THE SET NEVER STOPS AN ADMIT FOR GOOD: it is on disk now, so a refusal that a reload used to clear would stand for ever. A damaged neighbour record, an answer already used, a frozen latch:
+ * 'no-set' with the reason, nothing written over anything. Only the block list refuses (admitStanding), and it is asked BEFORE the held set is read, so a damaged record can't get a blocked person in.
+ * `given`: the standing the whole Admit was judged by, pinned there; without it these rows ask and pin it themselves.
  */
-export async function heldSetAdmitRows(ownerFp: string, person: { fingerprint: string; publicKeyArmored: string }, decided: (d: GiverSetDecision, why?: NoLinkReason) => void, nowSeconds?: number, snap?: SessionSnapshot): Promise<ContactWriteExtra> {
+export async function heldSetAdmitRows(ownerFp: string, person: { fingerprint: string; publicKeyArmored: string }, decided: (d: GiverSetDecision, why?: NoLinkReason) => void, nowSeconds?: number, snap?: SessionSnapshot, given?: BlockStanding): Promise<ContactWriteExtra> {
   requireUnlockedBook();
+  const asked = given ? null : await admitStanding(ownerFp, person.fingerprint);
+  const standing = given ?? asked!;
+  const lift = asked?.lift ?? [];
   const key = heldAnswersSettingKey(ownerFp);
   const row = (await txGet<SealedRow>('settings', key)) ?? null;
   const held = await decodeSealed(row, ownerFp, HELD_ANSWERS_RECORD_ID, parseHeldAnswers);
   const mine = held.state === 'ok' ? held.value.find((e) => e.peer === person.fingerprint) : undefined;
   const set = mine ? { pass: mine.pass, passId: mine.passId, seq: mine.seq, mailboxId: mine.mailboxId, pairKey: mine.pairKey } : null;
-  const pin: Expect = { store: 'settings', key, expected: row as StoredRow };
+  const pins: Expect[] = [...(asked?.pins ?? []), { store: 'settings', key, expected: row as StoredRow }];
   if (held.state === 'unreadable') {
     decided('no-set', 'unreadable');
-    return { expects: [pin], ops: [] };
+    return { expects: pins, ops: lift };
   }
   try {
-    const rows = await giverSetRows(ownerFp, { fingerprint: person.fingerprint, inviteNonce: mine?.invite ?? '', publicKeyArmored: person.publicKeyArmored }, set, decided, nowSeconds, snap);
-    return { expects: [pin, ...rows.expects], ops: rows.ops };
+    const rows = await giverSetRows(ownerFp, { fingerprint: person.fingerprint, inviteNonce: mine?.invite ?? '', publicKeyArmored: person.publicKeyArmored }, set, decided, nowSeconds, snap, standing);
+    return { expects: [...pins, ...rows.expects], ops: [...rows.ops, ...lift] };
   } catch (e) {
     if (!(e instanceof GiverSetCannot)) throw e;
-    const block = e.latch ? await blockListOf(ownerFp, person.fingerprint) : null;
-    if (block?.blocked) throw e;
     decided('no-set', e.why);
-    return { expects: [pin, ...(block ? [block.pin] : []), ...e.expects], ops: [] };
+    return { expects: [...pins, ...e.expects], ops: lift };
   }
 }
-/**
- * Is this person on the owner's Block list: a blocked contact, or an entry of the suppression record? Asked only about somebody who is latched here. A list that cannot be read answers yes, and so
- * does a missing one. Older removals can leave only a latch, which cannot distinguish a Block from a Remove. `pin`: the record as it was read.
- */
-async function blockListOf(ownerFp: string, peer: string): Promise<{ blocked: boolean; pin: Expect }> {
-  const key = suppressionSettingKey(ownerFp);
-  const row = (await txGet<SealedRow>('settings', key)) ?? null;
-  const list = await decodeSealed(row, ownerFp, SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
-  const listed = list.state !== 'ok' || list.value.persons.some((p) => canonicalPersonId(p) === peer);
-  const blocked = listed || (await blockedContactsOf(ownerFp)).some((c) => c.blocked && canonicalPersonId(c.durableId) === peer);
-  return { blocked, pin: { store: 'settings', key, expected: row as StoredRow } };
+/** What this device knows about a Block of one person. 'on-list': the block list names them, or a contact entry of theirs carries the flag. 'cannot-tell': neither says so, but the list is missing or doesn't
+ *  open, or some contact entry doesn't open (it could be the blocked one). 'clear': everything opened and nothing says blocked. */
+export interface BlockStanding {
+  kind: 'on-list' | 'cannot-tell' | 'clear';
+  latch: 'none' | 'removed' | 'frozen' | 'unreadable';
+  latchPin: Expect | null;
+  /** The only reason for the doubt is that this device has no block list at all (no damage): waiting doesn't change that. Words only, it decides nothing. */
+  noList: boolean;
+  /** Everything the answer rests on, as it was read: the list, the latch, the contact entries that stand for this person or didn't open, and the book's manifest for an entry that appears meanwhile. A flag changes
+   *  no manifest, so the entries themselves are in here. */
+  pins: Expect[];
+}
+
+/** The one question about a Block, asked by the Gate and by every Admit, inside the attempt whose commit carries `pins`. Nothing is written. A locked session THROWS, also when the lock lands during the reads: it is
+ *  never 'cannot-tell'. The entries are opened one by one, so a damaged one is a doubt and never an error. */
+export async function blockStanding(ownerFp: string, peer: string): Promise<BlockStanding> {
+  requireUnlockedBook();
+  const session = sealSnapshot();
+  const person = canonicalPersonId(peer);
+  if (person === null) throw new Error('not a person id; nothing was asked');
+  const manifestKey = contactManifestSettingKey(ownerFp);
+  const pins: Expect[] = [{ store: 'settings', key: manifestKey, expected: await txGet<StoredRow>('settings', manifestKey) }];
+  const raws = await rowsInUse(ownerFp, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFp));
+  const listKey = suppressionSettingKey(ownerFp);
+  const listRow = (await txGet<SealedRow>('settings', listKey)) ?? null;
+  pins.push({ store: 'settings', key: listKey, expected: listRow as StoredRow });
+  const list = await decodeSealed(listRow, ownerFp, SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
+  let onList = list.state === 'ok' && list.value.persons.some((p) => canonicalPersonId(p) === person);
+  let doubt = list.state !== 'ok';
+  let damage = list.state === 'unreadable';
+  const remembered = _idsOfRows;
+  const inBook = new Set<string>();
+  for (const raw of raws) {
+    const rowKey = `${ownerFp}|${String(raw.id)}`;
+    inBook.add(rowKey);
+    const known = remembered.get(rowKey);
+    let ids = known && sameStoredRow(known.row as StoredRow, raw as StoredRow) ? known.ids : null; // other bytes = asked again
+    if (ids !== null && ids.length > 0 && !ids.includes(person)) continue; // somebody else's entry, flagged or not: not even opened
+    const row = await decryptContactIfNeeded(raw).then((c) => c, () => null);
+    if (row !== null) {
+      if (ids === null) {
+        ids = await personIdsOfRow(row);
+        remembered.set(rowKey, { row: raw, ids });
+      }
+      if (ids.length > 0 ? !ids.includes(person) : !(await rowBlocksPerson({ ...row, blocked: true }, person))) continue;
+    }
+    pins.push({ store: 'contacts', key: String(raw.id), expected: raw });
+    if (row === null) doubt = damage = true;
+    else if (!admitContact(row)) onList = true;
+  }
+  for (const k of remembered.keys()) if (k.startsWith(`${ownerFp}|`) && !inBook.has(k)) remembered.delete(k);
+  let latch: BlockStanding['latch'] = 'none';
+  let latchPin: Expect | null = null;
+  try {
+    const ports = createBeaconPorts(ownerFp);
+    const pairId = await ports.pairIdFor(person);
+    const key = `beacon_latch:${ownerFp}:local:${pairId}`;
+    latchPin = { store: 'settings', key, expected: ((await txGet<StoredRow>('settings', key)) ?? null) as StoredRow };
+    pins.push(latchPin);
+    latch = (await ports.latch.exactKindOf(pairId, 'local')) ?? 'none'; // never kindOf: it reads a damaged row as 'removed', and an Admit lifts that one
+  } catch {
+    latch = 'unreadable';
+  }
+  assertLive(session); // locked during the reads, also when it is open again by now: nothing above means anything
+  return { kind: onList ? 'on-list' : doubt ? 'cannot-tell' : 'clear', latch, latchPin, noList: list.state === 'absent' && !damage, pins };
+}
+
+/** The standing as an Admit may use it. Refused, nothing written: somebody on the block list, and somebody latched while the list can't be asked (the latch alone doesn't say Block or Remove). `lift`: they were
+ *  removed once and are not blocked, so the owner's own Admit takes the latch away in the same commit. A 'frozen' latch is never lifted here. */
+export async function admitStanding(ownerFp: string, peer: string): Promise<BlockStanding & { lift: TxOp[] }> {
+  const s = await blockStanding(ownerFp, peer);
+  if (s.kind === 'on-list') throw new AdmitBlockedError('on-list');
+  if (s.kind === 'cannot-tell' && s.latch !== 'none') throw new AdmitBlockedError(s.noList ? 'no-list' : 'cannot-tell');
+  return { ...s, lift: s.kind === 'clear' && s.latch === 'removed' && s.latchPin ? [{ store: 'settings', delete: s.latchPin.key }] : [] };
+}
+
+/** An answer from somebody who is still in the book: when they are blocked their place is counted as at the Gate, and nothing else happens. Says whether they are on the list. */
+export async function turnAwayIfBlocked(ownerFp: string, code: string, verifiedJoinerFp: string): Promise<boolean> {
+  let standing!: BlockStanding;
+  await updateIssuedCodeMap(ownerFp, (map) => standing.kind === 'on-list' && turnAwayInMap(map, ownerFp, code, verifiedJoinerFp, Date.now()), {
+    before: async () => { standing = await blockStanding(ownerFp, verifiedJoinerFp); },
+    extra: async () => ({ expects: standing.pins, ops: [] }),
+  });
+  return standing.kind === 'on-list';
 }
 
 /** What became of a verified answer. 'new': the person waits now. 'refilled': they waited without a held set, and this one is kept. 'replaced': a newer answer took the place of the
  *  older one. The others change nothing for the person who waits: 'same' set, an 'older' one, a number 'out-of-range', 'no-set' carried. 'not-waiting': a repeat for somebody admitted,
- *  removed or dismissed. */
-export type GateAnswerTaken = 'new' | 'refilled' | 'replaced' | 'same' | 'older' | 'out-of-range' | 'no-set' | 'not-waiting';
+ *  removed or dismissed. 'blocked': on the owner's block list. Nothing arrives and no set is kept; their place on the invite is counted, once. */
+export type GateAnswerTaken = 'new' | 'refilled' | 'replaced' | 'same' | 'older' | 'out-of-range' | 'no-set' | 'not-waiting' | 'blocked';
 export interface GateAnswerResult {
   taken: GateAnswerTaken;
   /** The answer named another authority pin than the one the Gate already holds: the first stays. */
@@ -8909,14 +9042,20 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
   const normalized = normalizeArrival(arrival);
   if (!normalized || normalized.fingerprint !== verifiedJoinerFp || normalized.inviteNonce !== code) throw new IssuedCodeAcceptRefusedError('missing');
   let decision: ReturnType<typeof acceptJoinerDecision> = 'missing';
+  let standing!: BlockStanding;
+  let blocked = false as boolean;
   let gateDropped = 0;
   let out: GateAnswerResult = { taken: 'not-waiting', pinConflict: false, startedAfresh: false };
   try {
     await updateIssuedCodeMap(ownerFp, (map) => {
+      blocked = standing.kind === 'on-list' && issuedCodeEntry(map, ownerFp, code) !== undefined;
+      if (blocked) return turnAwayInMap(map, ownerFp, code, verifiedJoinerFp, Date.now());
       decision = acceptJoinerDecision(map, ownerFp, code, verifiedJoinerFp);
       return decision === 'recorded' || decision === 'already-accepted';
     }, {
+      before: async () => { standing = await blockStanding(ownerFp, verifiedJoinerFp); }, // in every attempt, and pinned below: a Block that lands meanwhile is seen by the next one
       extra: async (snap) => {
+        if (blocked) return { expects: standing.pins, ops: [] };
         const repeat = onlyIfWaiting || decision === 'already-accepted';
         out = { taken: 'not-waiting', pinConflict: false, startedAfresh: false };
         const gateKey = atrestGateSettingKey(ownerFp);
@@ -8935,6 +9074,7 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
           { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow },
           { store: 'settings', key: heldKey, expected: heldRow as StoredRow },
           { store: 'settings', key: usedKey, expected: usedRow as StoredRow },
+          ...standing.pins,
         ];
         const nothing = (taken: GateAnswerTaken): ContactWriteExtra => {
           out.taken = taken;
@@ -8982,6 +9122,7 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
     if (!(e instanceof NothingToWrite)) throw e;
     return out;
   }
+  if (blocked) return { taken: 'blocked', pinConflict: false, startedAfresh: false };
   if (decision === 'missing' || decision === 'full') throw new IssuedCodeAcceptRefusedError(decision);
   if (out.taken === 'new' || out.taken === 'replaced' || out.taken === 'refilled') logLegacyMigrationDrop(ATREST_GATE_RECORD_ID, gateDropped);
   return out;
@@ -9005,6 +9146,32 @@ export async function removeGateArrival(ownerFp: string, peerFp: string): Promis
     delete bag[peerFp];
     return true;
   });
+}
+
+/**
+ * The Gate rows without one person, for the commit of a Block: whoever waits at the Gate when they are blocked doesn't wait there any more. The person is named by id, however the entry was keyed. A Gate record that doesn't
+ * open is left exactly as it is and never stops a Block (a locked session throws, as everywhere). Both rows are pinned, so an answer that lands meanwhile makes the attempt run again.
+ */
+export async function blockedLeavesGateRows(ownerFp: string, peer: string, snap: SessionSnapshot): Promise<ContactWriteExtra> {
+  const person = canonicalPersonId(peer);
+  if (!ownerFp || person === null) return { expects: [], ops: [] };
+  const key = atrestGateSettingKey(ownerFp);
+  const row = (await txGet<Record<string, unknown>>('settings', key)) ?? null;
+  const legacyRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
+  const expects: Expect[] = [{ store: 'settings', key, expected: row }, { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyRow }];
+  let bag: Record<string, GateArrival>;
+  try {
+    bag = (await readGateBagForWrite(ownerFp, row, legacyRow)).bag;
+  } catch (e) {
+    if (e instanceof AtRestUnreadableError) return { expects, ops: [] };
+    throw e;
+  }
+  const stay = Object.entries(bag).filter(([id]) => canonicalPersonId(id) !== person);
+  if (stay.length === Object.keys(bag).length) return { expects, ops: [] };
+  const next: Record<string, GateArrival> = Object.create(null);
+  for (const [id, arrival] of stay) next[id] = arrival;
+  const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyRow, ownerFp);
+  return { expects, ops: [await gateArrivalsPutOp(ownerFp, next, snap), ...(clearLegacy ? [clearLegacy] : [])] };
 }
 
 /**
@@ -9230,7 +9397,7 @@ function beaconSessionSealer(ownerFingerprint: string, snapshot: () => SessionSn
 
 /** The two persistence ports createBeaconClient needs, over the app's IndexedDB, scoped to one owner, plus the pair id under the SAME pinned index key
  * (build one per operation; a pair id from another view would not be covered by this view's marker checks). */
-export function createBeaconPorts(ownerFingerprint: string, view: IndexView = indexViewFor(ownerFingerprint)): { store: BeaconStorePort; latch: LatchPort; pairIdFor: (durableId: string) => Promise<string> } {
+export function createBeaconPorts(ownerFingerprint: string, view: IndexView = indexViewFor(ownerFingerprint)): { store: BeaconStorePort; latch: LatchPort & ExactLatch; pairIdFor: (durableId: string) => Promise<string> } {
   if (view.owner !== ownerFingerprint) throw new Error('beacon ports: the index view is for another owner');
   const snapshot = pinnedSnapshot(); // the seal and the swap of one operation share it
   const kv = beaconSettingsKV(view, snapshot);

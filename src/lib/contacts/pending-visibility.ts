@@ -21,6 +21,9 @@ import {
   readPendingVisibilityRecord,
   updateContactIfWithin,
   type ContactRecord,
+  admitStanding,
+  fireTrustEvidenceChange,
+  type BlockStanding,
   type ContactWriteExtra,
   type GateArrival,
   type PendingVisibilityRecordRead,
@@ -234,14 +237,15 @@ async function keepAsTheyAre(owner: string, existing: ContactRecord, visible: bo
   if (!r.applied) await casRetry('pending-visibility', () => commitExtra(extra)); // no change needed: the other rows still go
 }
 
-/** `extra`, then `more` (when given): one set of rows, judged and committed together. */
-function plus(extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, more?: (snap: SessionSnapshot) => Promise<ContactWriteExtra>): (snap: SessionSnapshot) => Promise<ContactWriteExtra> {
-  if (!more) return extra;
-  return async (snap) => {
-    const a = await extra(snap);
-    const b = await more(snap);
-    return { expects: [...a.expects, ...b.expects], ops: [...a.ops, ...b.ops] };
-  };
+/** Rows that a caller adds to the Admit's commit (the joiner's set). It is handed the answer about a Block that the whole Admit is judged by. */
+type AdmitMore = (snap: SessionSnapshot, standing: BlockStanding) => Promise<ContactWriteExtra>;
+/** The rows of one Admit attempt. The block list is asked FIRST, for every person and with or without a set: refused = nothing is read further or written, and what the answer rests on is in the commit. Then `extra`, then `more`: one set of rows, judged and committed together. */
+async function admitRows(owner: string, person: string, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, more: AdmitMore | undefined, lifted: (yes: boolean) => void, snap: SessionSnapshot): Promise<ContactWriteExtra> {
+  const standing = await admitStanding(owner, person);
+  lifted(standing.lift.length > 0);
+  const a = await extra(snap);
+  const b = more ? await more(snap, standing) : { expects: [], ops: [] };
+  return { expects: [...standing.pins, ...a.expects, ...b.expects], ops: [...a.ops, ...b.ops, ...standing.lift] };
 }
 
 /**
@@ -249,7 +253,13 @@ function plus(extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, more
  * `more` (the joiner's set): rows committed in the SAME transaction as whatever this call commits, on every road (a new contact, a contact who is
  * already here, or no change to the contact at all). It runs once per attempt; if no attempt commits, none of its rows is written.
  */
-export async function admitWithVisibility(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: (snap: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<void> {
+export async function admitWithVisibility(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: AdmitMore): Promise<void> {
+  let lifted = false as boolean;
+  await admitCommit(arrival, visible, fields, expected, answer, (yes) => { lifted = yes; }, more);
+  if (lifted) fireTrustEvidenceChange((await whoAndWhose(arrival)).owner); // the latch went in that commit: whoever draws trust hears of it, as after any other latch change
+}
+
+async function admitCommit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, lifted: (yes: boolean) => void, more?: AdmitMore): Promise<void> {
   const shownDefault = answer.defaultState;
   // Discarding the saved entry and carrying a saved No from it contradict each other: refused before anything is read.
   if (answer.discardSaved && answer.savedNo) throw new Error('pending-visibility: discardSaved cannot carry a saved No');
@@ -261,6 +271,7 @@ export async function admitWithVisibility(arrival: GateArrival, visible: boolean
   // written on them, so there is no default to say.
   if (!answer.answered && expected === 'none' && shownDefault === undefined) throw new Error('pending-visibility: an admit nobody answered must say which default the screen showed (defaultState) and that nothing was stored');
   const { owner, fp } = await whoAndWhose(arrival);
+  const plus = (extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, m?: AdmitMore) => (snap: SessionSnapshot) => admitRows(owner, fp, extra, m, lifted, snap);
   await readPendingVisibilityRecord(owner); // rejects when locked, before the book is asked
   let existing = await getContactByFingerprint(owner, fp);
   if (!existing) {

@@ -51,7 +51,9 @@ import {
   isCodeOutstanding,
   codeUnderCap,
   alreadyAccepted,
+  blockStanding,
   issuedCodeEntry,
+  turnedAwayOn,
   type ContactRecord,
   type IssuedCodeMap,
   AtRestUnreadableError,
@@ -164,6 +166,8 @@ export function buildJoinerOracle(codes: IssuedCodeMap, ownFp: string): JoinerOr
   return (nonce: string, joinerFp: string) => {
     if (alreadyAccepted(codes, ownFp, nonce, joinerFp)) return 'already-accepted';
     if (!issuedCodeEntry(codes, ownFp, nonce)) return false;
+    // Somebody turned away on this code already has a counted place, so only its TIME can end it for them, never its room.
+    if (turnedAwayOn(codes, ownFp, nonce, joinerFp)) return isCodeOutstanding(codes, ownFp, nonce, Date.now()) ? 'turned-away' : 'spent';
     // per-code cap (issuer-chosen at generation; default 1)
     return isCodeOutstanding(codes, ownFp, nonce, Date.now()) && codeUnderCap(codes, ownFp, nonce) ? true : 'spent';
   };
@@ -214,6 +218,7 @@ export function buildJoinerSeam(owner: OwnerIdentity, codes: IssuedCodeMap, hybr
   return {
     saveReplayCounts: (counts: Record<string, JoinerReplayCounts>) => recordJoinerReplays(ownFp, counts),
     countedDigests: tabCountedDigests(ownFp),
+    onBlockList: async (fp: string) => (await blockStanding(ownFp, fp)).kind === 'on-list',
     verify: async (blob: string): Promise<PendingJoiner | JoinerReplay | null> => {
       const r = await verifyJoinerResponse(
         blob,
