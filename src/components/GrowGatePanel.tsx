@@ -15,7 +15,7 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { ATREST_COPY, AtRestLockedError, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, blockStanding, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
@@ -36,6 +36,7 @@ import {
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
 import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
+import { ADMIT_BLOCK_COPY, admitBlockedMessage } from '@/lib/trust/block-list-error';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { growGateFailureMessage } from './grow-gate-copy';
 
@@ -107,6 +108,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
   // Reading can be left with Back. Writing can't: by then somebody is being admitted or dismissed.
   const [busy, setBusy] = useState<'no' | 'reading' | 'writing'>('no');
   const [error, setError] = useState<string | null>(null);
+  const [listLine, setListLine] = useState<string | null>(null); // words only: the commit asks the block list again and decides
   const [loadError, setLoadError] = useState<string | null>(null);
   // The visibility switch: absent until its first read has answered. Somebody who already is a contact shows the STORED value; otherwise the saved choice, or ON when
   // there is none. A failed read shows it OFF and unchangeable.
@@ -235,6 +237,10 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       setVis(shown);
       setVisAnswered(true);
     };
+    setListLine(null);
+    blockStanding(ownerFp, a.fingerprint).then((s) => {
+      if (turn.current === mine && s.kind === 'cannot-tell' && s.latch === 'none') setListLine(s.noList ? ADMIT_BLOCK_COPY.beforeTapNoList : ADMIT_BLOCK_COPY.beforeTap);
+    }, () => {}); // not asked (a lock): the lock has its own line, and the Admit asks again
     visibilityStart(ownerFp, a).then((start) => answered(shownFrom(start)), () => answered(VISIBILITY_UNKNOWN));
   };
 
@@ -286,7 +292,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       if (isStaleTab(end.error)) return startAgain();
       // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays. Nobody was admitted either way.
       if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
-      const own = describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
+      const own = admitBlockedMessage(end.error) ?? describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
       setError(own);
       setVisSaveError(own === null);
       setBusy('no');
@@ -388,6 +394,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
         style={{ ...fieldStyle, resize: 'vertical' }}
       />
 
+      {listLine && !error && <p style={{ color: E.muted, fontSize: 13, marginTop: 12 }}>{listLine}</p>}
       {error && <p style={{ color: E.danger, fontSize: 13, marginTop: 12 }}>{error}</p>}
 
       {visAnswered ? (

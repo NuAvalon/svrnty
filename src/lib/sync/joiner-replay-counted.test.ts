@@ -371,3 +371,27 @@ test('P13 a chunk with TWO replies to two different links and one ordinary mail,
   assert.deepEqual([(await rowOf('TWQaxx'))?.replaySpent, (await rowOf('TWQbxx'))?.replaySpent], [1, 1], 'the next poll counts each reply once');
   assert.deepEqual(acks.flat().sort(), ['two-a', 'two-b', 'two-m'], 'and acks all three');
 });
+
+test('P-BLOCK a genuine reply to a full link from somebody on the block list is acked and counts nothing; when that can\'t be told it counts; when the question fails it stays on the relay', async () => {
+  for (const [why, ask, spent, acked] of [
+    ['on the list', async () => true, 0, 1],
+    ['not on it, or it can\'t be told', async () => false, 1, 1],
+    ['the question fails', async () => { throw new Error('locked'); }, 0, 0],
+  ] as Array<[string, () => Promise<boolean>, number, number]>) {
+    await resetWorld();
+    await recordIssuedGrowCode(alice.fingerprint, 'RPLbbb', 1, 'remote');
+    await recordAcceptedJoiner(alice.fingerprint, 'RPLbbb', carol.fingerprint); // the one place is taken
+    const r = relay('env-b', await replyFromBob('RPLbbb'));
+    const asked: string[] = [];
+    const buildDeps = (async (id: unknown, o: { fetchImpl?: typeof fetch }) => {
+      const d = await buildConsumeDeps(id, o);
+      if (d?.joiner) d.joiner.onBlockList = async (fp: string) => { asked.push(fp); return ask(); };
+      return d;
+    }) as typeof buildConsumeDeps;
+    await pollLiveBookOnce(identity(), { fetchImpl: r.fetchImpl, buildDeps });
+    assert.deepEqual(asked, [bob.fingerprint], `${why}: asked once, about the proven sender`);
+    assert.equal((await rowOf('RPLbbb'))?.replaySpent ?? 0, spent, `${why}: counted`);
+    assert.equal(r.acks.length, acked, `${why}: acked`);
+    assert.deepEqual(await listDeadLetters(), [], why);
+  }
+});

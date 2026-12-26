@@ -225,7 +225,7 @@ for (const replay of ['spent', 'forged', 'failed-check'] as const) {
     let accepts = 0;
     let decrypts = 0;
     const joiner: JoinerResponseSeam = {
-      verify: async () => ({ replay, inviteNonce: 'CODE1' }),
+      verify: async () => (replay === 'spent' ? { replay, inviteNonce: 'CODE1', fingerprint: 'ab'.repeat(32) } : { replay, inviteNonce: 'CODE1' }),
       accept: async () => { accepts++; return { ignited: true }; },
     };
     const summary = await consumeInboundContactUpdates(baseDeps({

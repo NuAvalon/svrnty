@@ -147,6 +147,9 @@ export interface JoinerResponseSeam {
   accept: (pj: PendingJoiner) => Promise<{ ignited: boolean } | null>;
   /** A repeat of an answer already taken, with a set in it: it counts only while the person still waits at the Gate, and never brings anybody there. */
   acceptAgain?: (pj: PendingJoiner) => Promise<void>;
+  /** Is this PROVEN sender on the block list? Asked before a genuine reply to a full or past link is counted: the count becomes a notice, and a blocked person must cause none. "Can't tell" is false: counted, as for
+   *  anybody. A throw (a locked phone) leaves the reply on the relay. */
+  onBlockList?: (fingerprint: string) => Promise<boolean>;
   /** Persist the replies of ONE ack chunk, per code (nonce) and class, in one write. Called BEFORE that chunk is acked; if it throws, the chunk's counted replies are not acked and come back at the next poll. Omit it and nothing is counted. */
   saveReplayCounts?: (counts: Record<string, JoinerReplayCounts>) => Promise<void>;
   /** What this tab has already counted (a digest of each reply's blob, never the relay's id, which the relay chooses), bounded. A reply is marked only AFTER its save succeeded, so a refused ack cannot count it twice. */
@@ -1202,6 +1205,15 @@ function v2Ungated(v: ConsumeV2Verdict | null, cycle: V2Cycle): Outcome | null {
   return { kind: 'terminal', cls: { benign: 'gate-refused' } };
 }
 
+/** A genuine reply to a link that is full or past its window: acked, and counted for the owner's notice, unless its proven sender is on the block list. The outcome is the same either way but for the count. */
+async function spentReply(joiner: JoinerResponseSeam, code: string, sender: string): Promise<Outcome> {
+  let blocked = false;
+  if (joiner.onBlockList) {
+    try { blocked = await joiner.onBlockList(sender); } catch { return { kind: 'retryable' }; }
+  }
+  return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, ...(blocked ? {} : { replay: { code, key: 'spent' as const } }) };
+}
+
 async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2c?: V2Cycle): Promise<Outcome> {
   // v2: the gate's verdict is read AT MOST ONCE per call (the session counts on every read), at whichever point the blob is decided.
   let v2v: ConsumeV2Verdict | null | undefined;
@@ -1268,7 +1280,8 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
     // class by the seam and acked here with no row and no loss. Only a code with no row at all (UNKNOWN) keeps the old path.
     if (pj && 'replay' in pj && (pj.replay === 'spent' || pj.replay === 'forged' || pj.replay === 'failed-check')) {
       if (dead()) return { kind: 'retryable' };
-      return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: pj.replay === 'failed-check' ? 'failed' : pj.replay } };
+      if (pj.replay === 'spent') return spentReply(deps.joiner, pj.inviteNonce, pj.fingerprint);
+      return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: pj.replay === 'failed-check' ? 'failed' : 'forged' } };
     }
     if (pj && !('replay' in pj)) {
       if (dead()) return { kind: 'retryable' };
@@ -1283,7 +1296,7 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
         // The accept re-checks the cap inside its compare-and-commit. A reply that was outstanding when it VERIFIED but lost the race
         // before the write is a genuine reply to a now-full link: count it as spent and ack it. Retrying it could never make a place.
         if (isIssuedCodeAcceptRefused(err) && err.reason === 'full') {
-          return { kind: 'terminal', cls: { benign: 'joiner-replay-counted' }, replay: { code: pj.inviteNonce, key: 'spent' } };
+          return spentReply(deps.joiner, pj.inviteNonce, pj.fingerprint);
         }
         // A code that vanished between the oracle and the write is likewise a terminal verdict, not a store fault: nothing can be made
         // to reappear by holding the reply. (No replay row is counted for a code the device no longer knows.)

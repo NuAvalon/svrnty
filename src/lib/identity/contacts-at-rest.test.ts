@@ -445,8 +445,8 @@ test('S3: two accepts racing on a cap-1 code commit exactly one Gate arrival and
   const FP = 'ab'.repeat(32);
   await storeKey(FP, 'PRIV', PASS);
   await recordIssuedGrowCode(FP, 'CAP1AA', 1, 'remote');
-  const a = arrival('fp-race-a');
-  const b = arrival('fp-race-b');
+  const a = arrival('a1'.repeat(32));
+  const b = arrival('b2'.repeat(32));
   const pending = (x: typeof a) => ({ fingerprint: x.fingerprint, epoch: 0, publicKeyArmored: x.publicKeyArmored, displayName: x.displayName, inviteNonce: 'CAP1AA', ts: '2026-11-11T00:00:00Z' });
   const codes = await loadIssuedCodeMap(FP);
   const ran = await Promise.allSettled([

@@ -331,16 +331,18 @@ async function removeBob(): Promise<void> {
   assert.deepEqual([await inBook(), await isPeerLatched(me.fingerprint, bob.fingerprint)], [false, true], 'control: removed and latched');
 }
 
-test('N19 removed once and invited again, an answer with a set: they are let in, without a link, and it is reported; by a new invite and by the same one', async () => {
-  for (const [n, invite] of [[2, 'i2'], [3, 'i1']] as const) {
-    if (n === 2) { await come('i1', set(1)); assert.equal(await admit(), 'new'); }
+test('N19 removed once and invited again, an answer with a set: a NEW invite brings them back with the link, and nothing is reported; the invite they were already admitted by lets them in without one, and that is reported', async () => {
+  await come('i1', set(1));
+  assert.equal(await admit(), 'new');
+  for (const [n, invite, road, linked, said] of [[2, 'i2', 'new', true, []], [3, 'i1', 'no-set', false, [{ person: bob.fingerprint, kind: 'no-link-refused' }]], [4, 'i3', 'new', true, []]] as const) {
     await removeBob();
     assert.deepEqual(await come(invite, set(n)), { ignited: true });
     assert.deepEqual(await held(), [invite, set(n).passId]);
     takeGateReports();
-    assert.equal(await admit(), 'no-set');
-    assert.deepEqual([await inBook(), await isLinked(me.fingerprint, bob.fingerprint), await entry(), await held()], [true, false, null, null]);
-    assert.deepEqual(takeGateReports(), [{ person: bob.fingerprint, kind: 'no-link-latched' }]);
+    assert.equal(await admit(), road, invite);
+    assert.deepEqual([await inBook(), await isLinked(me.fingerprint, bob.fingerprint), await entry(), await held()], [true, linked, null, null]);
+    assert.deepEqual(takeGateReports(), said);
+    assert.equal(await isPeerLatched(me.fingerprint, bob.fingerprint), false, 'and the latch is gone either way');
   }
 });
 
@@ -351,19 +353,21 @@ test('N20 somebody on the BLOCK list stays refused with a set, also after their 
   assert.ok(c);
   await setContactBlocked(me.fingerprint, bob.fingerprint, true, () => blockContactWithSets(me.fingerprint, c.id, bob.fingerprint));
   await removeBob();
-  await come('i2', set(2));
-  const before = await allRows();
-  await assert.rejects(admit(), /latched/);
+  assert.equal(await come('i2', set(2)), null, 'on the list: they do not even arrive');
+  assert.equal(await entry(), null);
   const key = `suppression:${me.fingerprint}`;
   const row = await db((s) => s.get(key)) as { key: string };
   assert.ok(row, 'control: the block list is on disk');
   await db((s) => s.put({ ...row, value: { broken: true } }));
-  await assert.rejects(admit(), /latched/, 'not readable: refused');
-  await db((s) => s.put(row));
+  await come('i3', set(3));
+  const before = await allRows();
+  await assert.rejects(admit(), /block list \(cannot-tell\)/, 'not readable: they arrive, and are refused');
   assert.deepEqual([await allRows() === before, await inBook()], [true, false]);
+  await db((s) => s.put(row));
+  await assert.rejects(admit(), /block list \(on-list\)/, 'readable again: refused for what it says');
 });
 
-test('N21 during the tap: a Remove in another tab ends in "no link"; a Block is refused, nothing written', async () => {
+test('N21 during the tap: a Remove in another tab is undone by the Admit, link and all; a Block is refused, nothing written', async () => {
   const ports = createBeaconPorts(me.fingerprint);
   const race = async (act: () => Promise<void>) => {
     let runs = 0;
@@ -378,11 +382,11 @@ test('N21 during the tap: a Remove in another tab ends in "no link"; a Block is 
   await assert.rejects(race(async () => {
     await latch();
     await blockList([bob.fingerprint]);
-  }), /latched/);
+  }), /block list/);
   assert.deepEqual([await inBook(), await getPairKey(me.fingerprint, bob.fingerprint), await held()], [false, null, ['i1', set(1).passId]]);
   await blockList([]);
-  assert.equal(await race(latch), 'no-set', 'off the list, only latched');
-  assert.deepEqual([await inBook(), await getPairKey(me.fingerprint, bob.fingerprint)], [true, null]);
+  assert.equal(await race(latch), 'new', 'off the list, only removed: the owner\'s own Admit is the later act, so it lifts the latch and links');
+  assert.deepEqual([await inBook(), await getPairKey(me.fingerprint, bob.fingerprint), await isPeerLatched(me.fingerprint, bob.fingerprint)], [true, set(1).pairKey, false]);
 });
 
 test('N22 ONE damaged neighbour record, each in turn, stops nobody: the Admit lets them in without a link, says so, and does not write over the record', async () => {
@@ -443,12 +447,12 @@ test('N25 the "no link" road pins what it was decided on: somebody only latched 
   await come('i2', set(2));
   let runs = 0;
   await assert.rejects(admit(bob, async (...a) => {
-    runs += 1; // counted before the call: the second attempt refuses inside it
+    runs += 1; // the second attempt stops at the question, before these rows
     const rows = await heldSetAdmitRows(...a);
     if (runs === 1) await blockList([bob.fingerprint]);
     return rows;
-  }), /latched/);
-  assert.deepEqual([runs, await inBook(), await held()], [2, false, ['i2', set(2).passId]]);
+  }), /block list/);
+  assert.deepEqual([runs, await inBook(), await held()], [1, false, ['i2', set(2).passId]]);
 });
 
 for (const erase of [false, true]) test('a blocked and removed person stays refused ' + (erase ? 'after loss of the list' : 'with the newly created list'), async () => {
@@ -465,9 +469,14 @@ for (const erase of [false, true]) test('a blocked and removed person stays refu
     await db(s => s.delete(`suppression:${me.fingerprint}`) as unknown as IDBRequest<undefined>);
     assert.equal(await db(s => s.get(`suppression:${me.fingerprint}`)), undefined);
   }
+  if (!erase) {
+    assert.equal(await come('i2', set(2)), null);
+    assert.deepEqual([await entry(), await inBook()], [null, false]);
+    return;
+  }
   await come('i2', set(2));
   const before = await allRows();
-  await assert.rejects(admit(), /latched/);
+  await assert.rejects(admit(), /block list \(no-list\)/);
   assert.deepEqual([await allRows() === before, await inBook()], [true, false]);
 });
 

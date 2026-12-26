@@ -1,7 +1,7 @@
 // src/lib/trust/joiner-removal.test.ts
 // When the user DECLINES, REMOVES or BLOCKS someone who joined through a link, the person leaves every issued-code row on the device in the same step, and their place stays USED as a count.
 // "Nothing the user removed outlives the removal just so a notice can be quieter". Every pin here is on the REAL stores (fake IndexedDB, real client-store, real Gate, real contact book, real
-// block wiring); the oracle is the SHIPPED seam over the REAL loader's map, never a hand-made one.
+// block wiring). A BLOCK keeps the id as `turnedAway` (the id is on the sealed block list too), so that a blocked person never uses a second place; a decline and a Remove keep no name. The oracle is the SHIPPED seam over the REAL loader's map, never a hand-made one.
 //
 // Named bound, pinned: on a MULTI-USE link a removed person CAN take another free place (the device cannot tell it is them without their fingerprint): visible as a Gate arrival, never silent.
 // BLOCK is the control that keeps someone out: it latches a contact that still exists.
@@ -114,6 +114,11 @@ async function acceptedViaGate(who: HybridRecipient, code: string, cap: number):
   assert.equal(alreadyAccepted(await loadIssuedCodeMap(alice.fingerprint), alice.fingerprint, code, who.fingerprint), true, 'control: the accept is on the code row');
 }
 const addContactFor = (who: HybridRecipient) => addContact(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: who.fingerprint, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', epoch: 0, version: 0 } as never);
+/** A Block is the one release that keeps a name, and only as "turned away": out of the accepted ones, once, by the id their keys give, with exactly one place counted. */
+async function turnedAwayOnce(code: string, after: string): Promise<void> {
+  const row = (await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code];
+  assert.deepEqual([row?.accepted, row?.turnedAway, row?.consumed], [[], [bob.fingerprint], 1], after);
+}
 const consumedOf = async (code: string): Promise<number> => ((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as { consumed?: number } | undefined)?.consumed ?? 0;
 
 test('D1 (i)(ii) DECLINE at the Gate: the person leaves the code row in the same step, the cap-1 link stays spent, and nothing names them in the window or after it; their reply, re-sent or redelivered, is not a new joiner and no Gate arrival appears', async () => {
@@ -169,7 +174,7 @@ test('D3 (i)(ii) BLOCK: the person leaves the code row, and the BLOCK PIN on rea
   const r = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => { flagWrites++; });
   assert.equal(flagWrites, 1);
   assert.equal(r.finished !== undefined, true);
-  assert.equal((await rawIssued()).includes(bob.fingerprint), false, '(i) the issued-code row no longer names the blocked person');
+  await turnedAwayOnce('BLK5xx', '(i) the blocked person is no longer accepted on the row, only turned away');
   assert.equal(await consumedOf('BLK5xx'), 1, '(iii) one place used as a number; the link still has 4 free places');
   assert.ok(await getContactByFingerprint(alice.fingerprint, bob.fingerprint), 'the blocked contact still exists: that is the latch');
   const again = await pollReply(blob);
@@ -274,7 +279,7 @@ test('D9 BLOCK whose release FAILS is UNFINISHED, never a thrown error and never
   assert.equal((await rawIssued()).includes(bob.fingerprint), true, 'the strip did not happen (and nothing pretends it did)');
   const retry = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
   assert.equal(retry.finished, true, 'the retry finishes');
-  assert.equal((await rawIssued()).includes(bob.fingerprint), false, 'and now nothing names him');
+  await turnedAwayOnce('FAiL5x', 'and now he is only turned away');
   assert.equal(await consumedOf('FAiL5x'), 1, 'the place was counted once, not twice');
 });
 
@@ -349,7 +354,7 @@ async function replyFromAs(who: HybridRecipient, code: string, claimed: string):
 }
 const spellingsOf = (fp: string): string[] => [fp.toUpperCase(), (fp.match(/.{1,2}/g) || []).join(':'), fp.slice(0, 20), fp];
 for (const path of ['decline', 'remove', 'block'] as const) {
-  test(`D13 (${path}) ONE PERSON, FOUR SPELLINGS of their id on a link with places free: the first reply is one new joiner, the other three are redeliveries (no second arrival, no second place), the row holds ONE id (the one derived from the keys), and a ${path} leaves nothing of them in any spelling`, async () => {
+  test(`D13 (${path}) ONE PERSON, FOUR SPELLINGS of their id on a link with places free: the first reply is one new joiner, the other three are redeliveries (no second arrival, no second place), the row holds ONE id (the one derived from the keys), and a ${path} leaves ${path === 'block' ? 'that one id, as turned away' : 'nothing of them in any spelling'}`, async () => {
     await fresh();
     await recordIssuedGrowCode(alice.fingerprint, 'SPLaxx', 5, 'remote');
     const spellings = spellingsOf(bob.fingerprint);
@@ -371,7 +376,8 @@ for (const path of ['decline', 'remove', 'block'] as const) {
       else await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
     }
     const raw = (await rawIssued()).toLowerCase();
-    for (const s of spellings) assert.equal(raw.includes(s.toLowerCase()), false, `after the ${path}, the stored row does not carry "${s.slice(0, 24)}" in any letter case`);
+    if (path === 'block') await turnedAwayOnce('SPLaxx', 'after the block: turned away, by one id');
+    else for (const s of spellings) assert.equal(raw.includes(s.toLowerCase()), false, `after the ${path}, the stored row does not carry "${s.slice(0, 24)}" in any letter case`);
     assert.equal(await consumedOf('SPLaxx'), 1, 'and the one place stays used as a number');
   });
 }
@@ -420,19 +426,18 @@ for (const [label, saved] of SPELLED) {
 
 // BLOCK: the Contacts screen hands over the id DERIVED from the keys, the map hands over the saved spelling.
 for (const [label, saved] of SPELLED) {
-  test(`D15 (block from the Contacts screen, given the derived id, contact saved ${label}) nothing of the person stays on the row in any spelling`, async () => {
+  test(`D15 (block from the Contacts screen, given the derived id, contact saved ${label}) the person stays on the row only as turned away, by one id`, async () => {
     await fresh();
     await recordIssuedGrowCode(alice.fingerprint, 'SVBaxx', 5, 'remote');
     await recordAcceptedJoiner(alice.fingerprint, 'SVBaxx', bob.fingerprint);
     await addContactSavedAs(bob, saved());
     const r = await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {});
     assert.equal(r.finished, true, 'the block finished');
-    await rowHoldsNoSpellingOfBob('after the block');
-    assert.equal(await consumedOf('SVBaxx'), 1);
+    await turnedAwayOnce('SVBaxx', 'after the block');
   });
 }
 for (const [label, saved] of SPELLED.slice(0, 2)) {
-  test(`D15 (block from the map, given the saved spelling, contact saved ${label}) nothing of the person stays on the row in any spelling`, async () => {
+  test(`D15 (block from the map, given the saved spelling, contact saved ${label}) the person stays on the row only as turned away, by one id`, async () => {
     await fresh();
     const spelled = saved();
     await recordIssuedGrowCode(alice.fingerprint, 'SVMaxx', 5, 'remote');
@@ -440,8 +445,7 @@ for (const [label, saved] of SPELLED.slice(0, 2)) {
     await addContactSavedAs(bob, spelled);
     const r = await setContactBlocked(alice.fingerprint, spelled, true, async () => {});
     assert.equal(r.finished, true, 'the block finished');
-    await rowHoldsNoSpellingOfBob('after the block');
-    assert.equal(await consumedOf('SVMaxx'), 1);
+    await turnedAwayOnce('SVMaxx', 'after the block');
   });
 }
 
@@ -503,7 +507,7 @@ test('D17b a BLOCK while the contact book cannot be read is never reported as fi
   assert.equal(finished, false, 'not finished while the book cannot be read');
   assert.deepEqual(await acceptedOn('RDBaxx'), [bob.fingerprint], 'the id is still on the row');
   assert.equal((await setContactBlocked(alice.fingerprint, bob.fingerprint, true, async () => {})).finished, true, 'the retry finishes');
-  await rowHoldsNoSpellingOfBob('after the retry');
+  await turnedAwayOnce('RDBaxx', 'after the retry');
 });
 
 type RawSettingsRow = { key: string; value: { ciphertext?: unknown; [field: string]: unknown } };
@@ -561,7 +565,7 @@ test('D18 a corrupt issued-code row does not stop BLOCK: latch/flag/suppression 
   await restoreIssuedRow(corrupt.good);
   lockSession();
   await initSessionKey('pw-removal-test');
-  assert.equal((await rawIssued()).includes(bob.fingerprint), false, 'the unlock repair finishes the deferred release');
+  await turnedAwayOnce('CRBaxx', 'the unlock repair finishes the deferred release');
   assert.equal(await consumedOf('CRBaxx'), 1, 'the place is counted exactly once');
 });
 

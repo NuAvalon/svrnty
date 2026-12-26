@@ -24,6 +24,8 @@ import {
   markAcceptedInMap,
   recordAcceptedJoiner,
   removeGateArrival,
+  turnAwayIfBlocked,
+  turnAwayInMap,
   releaseAcceptedId,
   takeAnswerAtGate,
   type ContactRecord,
@@ -245,9 +247,10 @@ export interface GateStore {
   getGateArrival: typeof getGateArrival;
   enqueueGateArrival: typeof enqueueGateArrival;
   takeAnswerAtGate?: typeof takeAnswerAtGate;
+  turnAwayIfBlocked?: typeof turnAwayIfBlocked;
   recordAcceptedJoiner: typeof recordAcceptedJoiner;
 }
-const realGateStore: GateStore = { getContactByFingerprint, getGateArrival, enqueueGateArrival, takeAnswerAtGate, recordAcceptedJoiner };
+const realGateStore: GateStore = { getContactByFingerprint, getGateArrival, enqueueGateArrival, takeAnswerAtGate, turnAwayIfBlocked, recordAcceptedJoiner };
 
 /** What the Gate reports for an answer it did not keep as sent. Everything else is an ordinary outcome. */
 const REPORTED: Partial<Record<GateAnswerTaken, GateReportKind>> = { older: 'other-arrival', 'out-of-range': 'out-of-range' };
@@ -273,6 +276,10 @@ export async function acceptJoinerAtGate(
   const existing = await store.getContactByFingerprint(ownerFp, pj.fingerprint);
   if (existing) {
     if (repeat) return null;
+    if (await store.turnAwayIfBlocked?.(ownerFp, pj.inviteNonce, pj.fingerprint)) {
+      turnAwayInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint, Date.now());
+      return null; // no report either: nothing on this device says that a blocked person answered
+    }
     if (carried) tell('existing-contact');
     markAcceptedInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint);
     await store.recordAcceptedJoiner(ownerFp, pj.inviteNonce, pj.fingerprint);
@@ -281,6 +288,10 @@ export async function acceptJoinerAtGate(
   const arrival = arrivalFromPendingJoiner(pj, issuedCodeChannel(codes, ownerFp, pj.inviteNonce));
   if (store.takeAnswerAtGate) {
     const r = await store.takeAnswerAtGate(ownerFp, arrival, pj.inviteNonce, pj.fingerprint, carried, repeat);
+    if (r.taken === 'blocked') {
+      turnAwayInMap(codes, ownerFp, pj.inviteNonce, pj.fingerprint, Date.now()); // this poll's own copy of the row, as the commit left it
+      return null;
+    }
     const kind = REPORTED[r.taken];
     if (kind) tell(kind);
     if (r.startedAfresh) tell('held-restarted');

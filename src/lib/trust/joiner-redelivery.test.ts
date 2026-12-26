@@ -186,8 +186,8 @@ test('R8 a row-local oracle outage is retryable ONLY after authenticity: a genui
   assert.equal(await verify(await replyClaimingBob(carol), outage), null, 'a bad signature is not held on the outage');
 });
 
-test('R7 an oracle that says SPENT (the code exists but is used up or past its window) classes a GENUINE reply as spent, naming only the code; a forged one (wrong key) and a bad signature are null: only a signed reply raises the count on a link', async () => {
-  assert.deepEqual(await verify(await replyClaimingBob(), () => 'spent' as never), { replay: 'spent', inviteNonce: CODE }, 'a genuine reply');
+test('R7 an oracle that says SPENT (the code exists but is used up or past its window) classes a GENUINE reply as spent, naming the code and its proven sender; a forged one (wrong key) and a bad signature are null: only a signed reply raises the count on a link', async () => {
+  assert.deepEqual(await verify(await replyClaimingBob(), () => 'spent' as never), { replay: 'spent', inviteNonce: CODE, fingerprint: bob.fingerprint }, 'a genuine reply');
   for (const [why, blob] of [['a forged one (wrong key)', await replyWithWrongKey()], ['a bad signature', await replyClaimingBob(carol)]] as const) {
     assert.equal(await verify(blob, () => 'spent' as never), null, why);
   }
@@ -196,15 +196,24 @@ test('R7 an oracle that says SPENT (the code exists but is used up or past its w
 
 test('S6 the SHIPPED oracle has FOUR answers over a real codes map: already-accepted | ok | spent | unknown. Spent = the row exists but is at its cap (accepted + consumed) or past its window, and this claimed joiner is not on it', async () => {
   const bobSpentByCarol = await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyClaimingBob());
-  assert.deepEqual(bobSpentByCarol, { replay: 'spent', inviteNonce: CODE }, 'a link carol used up: bob\'s reply is SPENT, not null');
+  assert.deepEqual(bobSpentByCarol, { replay: 'spent', inviteNonce: CODE, fingerprint: bob.fingerprint }, 'a link carol used up: bob\'s reply is SPENT, not null');
   const expired = await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob());
-  assert.deepEqual(expired, { replay: 'spent', inviteNonce: CODE }, 'a row past its window (still on the device) is SPENT');
+  assert.deepEqual(expired, { replay: 'spent', inviteNonce: CODE, fingerprint: bob.fingerprint }, 'a row past its window (still on the device) is SPENT');
   const released = await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 1, consumed: 1 } as never)).verify(await replyClaimingBob());
-  assert.deepEqual(released, { replay: 'spent', inviteNonce: CODE }, 'a place released when the user removed someone counts: the cap-1 link is SPENT');
+  assert.deepEqual(released, { replay: 'spent', inviteNonce: CODE, fingerprint: bob.fingerprint }, 'a place released when the user removed someone counts: the cap-1 link is SPENT');
   assert.equal(isPendingJoiner(await seamFor(codesWith({ acceptUntil: future(), accepted: [], cap: 2, consumed: 1 } as never)).verify(await replyClaimingBob())), true, 'control: one place left (cap 2, one released) is still OK');
   assert.equal(await seamFor({}).verify(await replyClaimingBob()), null, 'no row at all is UNKNOWN: null, the generic path');
   assert.equal(await seamFor(codesWith({ acceptUntil: future(), accepted: [carol.fingerprint], cap: 1 })).verify(await replyWithWrongKey()), null, 'a forged reply to a used-up link is NOT counted: null');
   assert.equal(await seamFor(codesWith({ acceptUntil: past(), accepted: [], cap: 1 })).verify(await replyClaimingBob(carol)), null, 'a bad signature to an expired link is NOT counted: null');
+});
+
+test('S7 somebody turned away on this link has a counted place already: the link being full does not stop them, only its time does; a reply of theirs that fails a check is nothing, never a notice', async () => {
+  const counted = (over: object = {}) => codesWith({ acceptUntil: future(), accepted: [], cap: 1, consumed: 1, turnedAway: [bob.fingerprint], ...over } as never);
+  assert.equal(isPendingJoiner(await seamFor(counted()).verify(await replyClaimingBob())), true, 'full, but his own place: on to the Gate');
+  assert.deepEqual(await seamFor(counted({ acceptUntil: past() })).verify(await replyClaimingBob()), { replay: 'spent', inviteNonce: CODE, fingerprint: bob.fingerprint }, 'past its window: over for him too');
+  assert.deepEqual(await seamFor(counted({ turnedAway: [carol.fingerprint] })).verify(await replyClaimingBob()), { replay: 'spent', inviteNonce: CODE, fingerprint: bob.fingerprint }, 'somebody ELSE turned away gives him no place');
+  assert.equal(await seamFor(counted()).verify(await replyWithWrongKey()), null, 'wrong key');
+  assert.equal(await seamFor(counted()).verify(await replyClaimingBob(carol)), null, 'bad signature');
 });
 
 // M2, the used-answer refusal: on a RESTORED device the Gate's intake is the layer that stops an old answer from reaching the giver's Admit (road d needs a held
