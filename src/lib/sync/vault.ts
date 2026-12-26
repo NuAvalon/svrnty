@@ -186,6 +186,8 @@ export interface VaultKeys {
   links?: CarriedLinks;
   /** Set when the links could not all be read, so neither they nor the root are here: "no links in this file" is then not "never linked". */
   links_left_out?: true;
+  /** People whose invite ended without an answer (ids only), for the line on their page. */
+  ended_invites?: string[];
   /** The mailbox auth root. Restored last, and never without the links. */
   mailbox_auth?: { generation: number; counter: number; root: string };
   /** The device mailbox, so a restored card names the mailbox contacts already know. */

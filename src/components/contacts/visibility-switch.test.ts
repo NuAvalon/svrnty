@@ -162,8 +162,8 @@ test('T8/T9: screen 2 never sequences Admit and setVisible — the one call is a
   const body = read('components/GrowGatePanel.tsx');
   assert.ok(body.includes('admitWithVisibility('), 'screen 2 does not call admitWithVisibility');
   assert.ok(!body.includes('admitGateArrival('), 'screen 2 still calls Admit directly');
-  assert.ok(body.includes("if (!focus || busy !== 'no' || !visAnswered) return;"), 'Admit can run before the switch is on the screen');
-  assert.ok(body.includes("disabled={busy !== 'no' || !visAnswered}"), 'the Admit button works before the switch is on the screen');
+  assert.ok(body.includes("if (!focus || busy !== 'no' || !visAnswered || confirmBlock) return;"), 'Admit can run before the switch is on the screen, or while a Block question is open');
+  assert.ok(body.includes("disabled={busy !== 'no' || !visAnswered || confirmBlock}"), 'the Admit button works before the switch is on the screen, or while a Block question is open');
 });
 
 test('screen 2: the decision names the value that is admitted, and a tab that has to start again locks first and stays busy', () => {

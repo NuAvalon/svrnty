@@ -6,7 +6,20 @@ type Cell = Parameters<CarrierTransport['depositBatch']>[0][number];
 type Route = { route: 'v2' | 'v1' | 'hold' | 'blocked'; mailboxId?: string };
 type Reply = Awaited<ReturnType<CarrierTransport['depositBatch']>>[number] & { deferred?: true };
 type Reason = 'v1' | 'hold' | 'blocked' | 'invalid-id' | 'route-error' | 'latched' | 'latch-error'
-  | 'seal-error' | 'network' | 'timeout' | 'refused' | 'busy' | 'deferred' | 'budget' | 'dependency-error';
+  | 'seal-error' | 'network' | 'timeout' | 'refused' | 'busy' | 'deferred' | 'budget' | 'dependency-error' | 'withdrawn';
+type Sent = Pick<Reply, 'mailboxAck' | 'holdUntil' | 'deferred'>;
+
+/** A letter that was sealed and addressed while its contact still existed. The transport can only wrap it afresh and post it. */
+export interface PreparedLetter {
+  mailboxId: string;
+  /**
+   * The serialized mailbox envelope around the stored letter, made anew each time it is asked: once per call, as a cell is sealed. The
+   * same text in two calls would tell the relay that this is a last letter, because an ordinary one never looks the same in two calls.
+   */
+  wrap(): Promise<string>;
+  /** Whether the letter is still stored and may leave. Asked right before every request; only `true` lets it go. */
+  isWaiting(): Promise<boolean>;
+}
 
 export interface CarrierTransportDeps {
   routeFor(peer: string): Route | Promise<Route>;
@@ -94,12 +107,92 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     }
   }
 
+  // One call: its time limit, and the clock repair every call starts with.
+  function openCall() {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = deps.now();
+    const deadline = start + deps.callBudgetMs;
+    // No window or rest can end further ahead than its own length. One that does was set before the clock went back, and would hold everything for as long as the clock jumped.
+    if (windowEnd > start + deps.windowMs) windowEnd = -Infinity;
+    for (const [box, until] of resting) if (until <= start || until > start + deps.restMs) resting.delete(box);
+    const budget = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(expired), deps.callBudgetMs);
+    });
+    return {
+      deadline,
+      budget,
+      time() {
+        const now = deps.now();
+        if (now >= deadline) throw expired;
+        return now;
+      },
+      close: () => clearTimeout(timer),
+    };
+  }
+  type Call = ReturnType<typeof openCall>;
+
+  // The one way a request leaves, for both doors: one window, one request shape, one reading of the answers.
+  // `allowed` is asked right before each request. `charged` runs once a request is about to leave.
+  async function send(box: string, body: string, allowed: () => Promise<boolean>, call: Call, charged: () => void): Promise<Sent> {
+    for (const repeat of [false, true]) {
+      if (!(await allowed())) break;
+      // Check and charge synchronously with fetch, including on a retry.
+      const at = call.time();
+      const rest = resting.get(box) ?? at;
+      if (full(at) || at < rest) {
+        if (repeat) break;
+        count('deferred');
+        return { mailboxAck: false, deferred: true, holdUntil: full(at) ? windowEnd : rest };
+      }
+      if (at >= windowEnd) {
+        windowEnd = at + deps.windowMs;
+        used = 0;
+        stopped = false;
+        previous429 = undefined;
+      }
+      const chargedWindow = windowEnd;
+      used++;
+      charged();
+      const status = await post(body, call.deadline - at, call.budget);
+      if (status === 'network' || status === 'timeout') {
+        if (windowEnd === chargedWindow) previous429 = undefined;
+        count(status);
+        if (status === 'network' && !repeat && !full(call.time())) continue;
+        break;
+      }
+
+      const answered = deps.now();
+      if (windowEnd === chargedWindow) {
+        if (status === 429 && previous429 && previous429 !== box) stopped = true;
+        previous429 = status === 429 ? box : undefined;
+      }
+      if (status === 200) {
+        busy.delete(box);
+        return { mailboxAck: true, holdUntil: answered + deps.holdMs };
+      }
+      if (status === 429) {
+        // Not a refusal of this cell: the relay counts requests per network, or the mailbox is full. Asked again after one window, then after twice as long each time.
+        const times = (busy.get(box) ?? 0) + 1;
+        busy.set(box, times);
+        const holdUntil = answered + Math.min(deps.windowMs * 2 ** Math.min(times - 1, 10), deps.restMs);
+        resting.set(box, holdUntil);
+        count('busy');
+        return { mailboxAck: false, deferred: true, holdUntil };
+      }
+      busy.delete(box);
+      const holdUntil = answered + deps.restMs;
+      resting.set(box, holdUntil);
+      count('refused');
+      return { mailboxAck: false, holdUntil };
+    }
+    return { mailboxAck: false };
+  }
+
   async function depositBatch(cells: Cell[]): Promise<Reply[]> {
     const replies: Reply[] = cells.map(({ peer }) => ({ peer, mailboxAck: false }));
     const pending = new Set(cells.keys());
     const failed = new Set<string>();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let deadline = 0;
+    let call: Call | undefined;
 
     function defer(index: number, holdUntil: number) {
       pending.delete(index);
@@ -109,21 +202,9 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     }
 
     try {
-      deadline = deps.now() + deps.callBudgetMs;
-      const budget = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(expired), deps.callBudgetMs);
-      });
-      function time() {
-        const now = deps.now();
-        if (now >= deadline) throw expired;
-        return now;
-      }
-
+      call = openCall();
+      const { time, budget } = call;
       const queues = new Map<string, number[]>();
-      // No window or rest can end further ahead than its own length. One that does was set before the clock went back, and would hold everything for as long as the clock jumped.
-      const start = time();
-      if (windowEnd > start + deps.windowMs) windowEnd = -Infinity;
-      for (const [box, until] of resting) if (until <= start || until > start + deps.restMs) resting.delete(box);
       for (const [index, cell] of cells.entries()) {
         if (full(time())) {
           defer(index, windowEnd);
@@ -190,72 +271,97 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
           continue;
         }
 
-        for (const repeat of [false, true]) {
-          if (!(await allowed(cell.peer))) {
-            pending.delete(index);
-            break;
-          }
-          // Check and charge synchronously with fetch, including on a retry.
-          const at = time();
-          const rest = resting.get(box) ?? at;
-          if (full(at) || at < rest) {
-            if (!repeat) defer(index, full(at) ? windowEnd : rest);
-            break;
-          }
-          if (at >= windowEnd) {
-            windowEnd = at + deps.windowMs;
-            used = 0;
-            stopped = false;
-            previous429 = undefined;
-          }
-          const chargedWindow = windowEnd;
-          used++;
-          pending.delete(index);
-          const status = await post(body, deadline - at, budget);
-          if (status === 'network' || status === 'timeout') {
-            if (windowEnd === chargedWindow) previous429 = undefined;
-            count(status);
-            if (status === 'network' && !repeat && !full(time())) continue;
-            break;
-          }
-
-          const answered = deps.now();
-          if (windowEnd === chargedWindow) {
-            if (status === 429 && previous429 && previous429 !== box) stopped = true;
-            previous429 = status === 429 ? box : undefined;
-          }
-          if (status === 200) {
-            reply.mailboxAck = true;
-            reply.holdUntil = answered + deps.holdMs;
-            failed.delete(box);
-            busy.delete(box);
-          } else if (status === 429) {
-            // Not a refusal of this cell: the relay counts requests per network, or the mailbox is full. Asked again after one window, then after twice as long each time.
-            const times = (busy.get(box) ?? 0) + 1;
-            busy.set(box, times);
-            reply.deferred = true;
-            reply.holdUntil = answered + Math.min(deps.windowMs * 2 ** Math.min(times - 1, 10), deps.restMs);
-            resting.set(box, reply.holdUntil);
-            count('busy');
-          } else {
-            busy.delete(box);
-            reply.holdUntil = answered + deps.restMs;
-            resting.set(box, reply.holdUntil);
-            count('refused');
-          }
-          break;
-        }
+        const sent = await send(box, body, () => allowed(cell.peer), call, () => pending.delete(index));
+        pending.delete(index);
+        Object.assign(reply, sent);
+        if (sent.mailboxAck) failed.delete(box);
       }
     } catch (error) {
       if (error === expired) {
         count('budget');
-        for (const i of pending) defer(i, Math.max(windowEnd, deadline));
+        for (const i of pending) defer(i, Math.max(windowEnd, call?.deadline ?? 0));
       } else count('dependency-error');
     } finally {
-      clearTimeout(timer);
+      call?.close();
     }
     return replies;
   }
 
-  return { depositBatch } satisfies CarrierTransport;
+  /**
+   * The second door, for the last letter to somebody who was removed: that contact's keys and address are gone by then, so depositBatch
+   * can't seal or address anything for them, and refuses them. This one takes letters that bring their own address and wrap. It has no way to
+   * seal, plan or address.
+   */
+  async function depositPrepared(letters: PreparedLetter[]): Promise<Sent[]> {
+    const replies = letters.map((): Sent => ({ mailboxAck: false }));
+    const pending = new Set(letters.keys());
+    let call: Call | undefined;
+
+    function defer(index: number, holdUntil: number) {
+      pending.delete(index);
+      replies[index] = { mailboxAck: false, deferred: true, holdUntil };
+      count('deferred');
+    }
+
+    try {
+      call = openCall();
+      const { time, budget } = call;
+      const failed = new Set<string>();
+      const last = (i: number) => Number(busy.has(letters[i].mailboxId));
+      for (const index of Array.from(letters.keys()).sort((a, b) => last(a) - last(b))) {
+        const box = letters[index].mailboxId;
+        if (!isMailboxIdV2(box)) {
+          pending.delete(index);
+          count('invalid-id');
+          continue;
+        }
+        const now = time();
+        const until = resting.get(box);
+        if (full(now) || failed.has(box) || (until !== undefined && now < until)) {
+          defer(index, full(now) ? windowEnd : until ?? now);
+          continue;
+        }
+        failed.add(box);
+        const allowed = async () => {
+          try {
+            if ((await Promise.race([letters[index].isWaiting(), budget])) === true) return true;
+          } catch (error) {
+            if (error === expired) throw error;
+          }
+          count('withdrawn');
+          return false;
+        };
+        if (!(await allowed())) {
+          pending.delete(index);
+          continue;
+        }
+        let body: string;
+        try {
+          const blob: unknown = await Promise.race([letters[index].wrap(), budget]);
+          if (typeof blob !== 'string' || !blob) throw new Error('no envelope');
+          body = JSON.stringify({ mailbox_id: box, blob });
+        } catch (error) {
+          if (error === expired) throw error;
+          pending.delete(index);
+          count('seal-error');
+          continue;
+        }
+        const sent = await send(box, body, allowed, call, () => pending.delete(index));
+        pending.delete(index);
+        replies[index] = sent;
+        if (sent.mailboxAck) failed.delete(box);
+      }
+    } catch (error) {
+      if (error === expired) {
+        count('budget');
+        for (const i of pending) defer(i, Math.max(windowEnd, call?.deadline ?? 0));
+      } else count('dependency-error');
+    } finally {
+      call?.close();
+    }
+    return replies;
+  }
+
+  const carrier = { depositBatch } satisfies CarrierTransport;
+  return { ...carrier, depositPrepared };
 }
