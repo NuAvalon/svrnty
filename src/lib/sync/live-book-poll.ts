@@ -264,6 +264,8 @@ export interface NoteSeamDeps {
   isAdmittedNow?: (fromFingerprint: string) => Promise<boolean>;
   /** Test seam: the book read behind isAdmitted and isFrozen (default getAllContacts). The WHOLE book, judged per person (admit-person.ts). */
   getBook?: (ownerFingerprint: string) => Promise<unknown[]>;
+  /** A restored phone's request was accepted: send the named letters once more (send-again-live.ts). Never awaited. */
+  sendAgain?: (senderId: string, missing: unknown) => void;
   /** Test seam: the receipt gate (default receiptAllowedNow). */
   receiptAllowed?: typeof receiptAllowedNow;
 }
@@ -316,6 +318,7 @@ export function buildNoteSeam(
         if (!book || book.fp !== fp) book = { fp, read: (deps.getBook ?? getAllContacts)(owner.fingerprint) as Promise<unknown[]> };
         return book.read;
       };
+      let isRequest = false;
       let created = false; // #714 R1: did THIS delivery create the note row? (a redelivery, a refused rewrite and a spent frame did not)
       const rec = await deps.accept({
         onCreated: () => {
@@ -326,6 +329,20 @@ export function buildNoteSeam(
           dropCause = c;
         },
         onRewriteRefused: noteRewriteRefused,
+        resendRequest: {
+          raiseFloor: async (fp, signedSentAt) => {
+            const { raiseAdoptFloor } = await import('@/lib/messaging/adopt-floor-store');
+            return raiseAdoptFloor(fp, signedSentAt);
+          },
+          accepted: (id, missing) => {
+            isRequest = true;
+            try {
+              if (deps.sendAgain) deps.sendAgain(id, missing);
+              else void import('./send-again-live').then((m) => m.queueSendAgain(owner, id, missing, m.liveSendAgainPorts(owner))).catch(() => {});
+            } catch { /* the request is taken either way: the restored phone asks again */ }
+          },
+          passed: () => { isRequest = true; },
+        },
         // A sender who names a thread they are not in gets a fresh local thread, remembered here so their next notes join it (thread-alias.ts).
         threadAliases: threadAliasPort,
         wire,
@@ -381,6 +398,7 @@ export function buildNoteSeam(
           await clearResetFlagIfSet(fp);
         },
       });
+      if (isRequest) return { resendRequest: true };
       if (!rec) {
         // dropped (unsigned / forged / stranger) — no receipt for a note we didn't accept. #720: say WHY, so the record is honest. A fingerprint
         // travels only for the reasons that come AFTER authentication (wire.from_fingerprint is attacker-controlled until then: F3).
