@@ -121,6 +121,7 @@ test('S7 the modules that import the messaging store (or its index) are exactly 
     'src/lib/messaging/thread-alias-store.ts', // thread membership: the local (sender, claimed thread id) -> fresh thread id alias, one sealed row per sender; never exported
     'src/lib/messaging/transport.ts',
     'src/lib/sync/live-book-poll.ts',
+    'src/lib/sync/send-again-live.ts', // a restored phone's request: reads the OWNER'S OWN sent notes by id and sends them to the person they went to; writes only its counts row
   ]);
 });
 

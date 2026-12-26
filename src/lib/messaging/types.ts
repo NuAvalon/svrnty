@@ -106,6 +106,9 @@ export interface NoteWireV0 {
   // (canonical.ts excludes only signature/public_key/pq pubkeys), so the sender signs it and a tamperer cannot swap it. The recipient
   // derives the MAC key from it (crypto/receipt-mac.ts) and returns a tag only the sender can check. Absent on pre-S62 senders.
   receipt_key?: string;
+  // A RESTORED PHONE'S REQUEST: the ids of our notes it could not open (send-again.ts). Present, even empty, = this note is that request and not a message: a build that
+  // knows the field never stores it. Signed like every field here; a build that doesn't know it shows the note's text.
+  missing?: string[];
   // ── Sender authentication (Apollo — Flint #55 forgeable-sender merge-gate) ──────────────────
   // Without these a note is only ENCRYPTED, not SIGNED: from_fingerprint would be attacker-set and
   // any admitted contact's fingerprint could be forged. `public_key` is the sender's openpgp key;

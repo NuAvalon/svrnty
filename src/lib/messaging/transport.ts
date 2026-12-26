@@ -15,6 +15,7 @@ import type { NoteRecord } from './types';
 import { nextLastActivity } from './thread-activity';
 import { isTripleRatchetBody, chooseWireBody, ownerBoundRatchetIO, type OpenFailure, type RatchetIO, type StagedOpen } from './direct-session';
 import type { RatchetIdentity, RatchetPeer } from '@/lib/crypto/message-ratchet';
+import { FUTURE_SLACK_MS, parseSentAtMs } from './session-adopt-policy';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import { routeV2Send, sameRouteClass, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
 import { noteBodyCap, noteFits } from './note-size';
@@ -92,6 +93,11 @@ export type SendNoteToPeerArgs = {
    *  triple-ratchet packet; otherwise it is the plain body, which still travels inside the hybrid outer seal. */
   ownerRatchet?: RatchetIdentity;
   peerRatchet?: RatchetPeer;
+  /**
+   * Send a note we already have ONCE MORE (send-again.ts): its id, time, thread, text and receipt key come from this row, and the row and its thread are not written.
+   * A row without a receipt key (Delivered already, or past the relay's hold) goes without one: a new key would undo what is known. `body` and `threadId` are not read.
+   */
+  again?: NoteRecord;
   /** Test seam: shortens the deposit POST wait (default POST_TIMEOUT_MS). */
   postTimeoutMs?: number;
   /**
@@ -123,25 +129,27 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   if (!args.admit(args.peerFingerprint)) {
     throw new NoteSendError('blocked', new Error('recipient is blocked or not in the address book'), { note_id: '', thread_id: args.threadId ?? '' });
   }
-  if (!noteFits(args.body)) {
+  const again = args.again;
+  const body = again ? again.body : args.body;
+  if (!noteFits(body)) {
     throw new NoteSendError('not-sent', new Error(`note body exceeds ${noteBodyCap()} byte cap`), { note_id: '', thread_id: args.threadId ?? '' });
   }
   const fetchImpl = args.fetchImpl ?? fetch;
   const relayBase = args.relayBase ?? '/api/relay';
-  const thread_id = args.threadId ?? newThreadId();
-  const note_id = newNoteId();
+  const thread_id = again?.thread_id ?? args.threadId ?? newThreadId();
+  const note_id = again?.note_id ?? newNoteId();
   prog.note_id = note_id;
   prog.thread_id = thread_id;
-  const sent_at = new Date().toISOString();
+  const sent_at = again?.sent_at ?? new Date().toISOString();
   // Delivery-receipt (Athena — Nov-5): a per-note freshness nonce, carried SEALED+SIGNED inside the wire
   // (it is part of noteSigningInput → sender-signed under DOMAIN_NOTE) and kept on the local record as the
   // sender's source-of-truth. The recipient echoes it in a recipient-signed receipt; the sender verifies
   // the echo against this stored value. Always generated — harmless if the peer never returns a receipt
   // (the note simply stays the honest 'Sent · unconfirmed.' floor).
-  const receipt_nonce = newReceiptNonce();
+  const receipt_nonce = again ? again.receipt_nonce : newReceiptNonce();
   // S62 A5-d: the per-note receipt KEY (CSPRNG, 32 bytes, fresh per note, never reused). It rides ONLY inside the signed, sealed wire and on the
   // sender's own encrypted outbound record below; the recipient returns a MAC under it after the durable store, which only we can check.
-  const receipt_key = receiptKeyToHex(newReceiptKey());
+  const receipt_key = again ? again.receipt_key : receiptKeyToHex(newReceiptKey());
 
   // ONE predicate decides "can this note be deposited" for BOTH the ratchet policy and the deposit gate below. Two copies of it would
   // let R1 regress silently if one changed (Flint #769).
@@ -161,7 +169,7 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   // gets the plain body. See chooseWireBody (direct-session.ts).
   const { wireBody } = await chooseWireBody(
     {
-      body: args.body,
+      body,
       peerFingerprint: args.peerFingerprint,
       canDeposit,
       ownerRatchet: args.ownerRatchet,
@@ -178,8 +186,8 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     sent_at,
     body: wireBody,
     participant_kind: args.sender.participant_kind,
-    receipt_nonce,
-    receipt_key,
+    ...(receipt_nonce ? { receipt_nonce } : {}),
+    ...(receipt_key ? { receipt_key } : {}),
   };
 
   // Sign BEFORE sealing so the recipient can authenticate the sender (not just decrypt). The
@@ -251,6 +259,8 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   } else {
     console.warn('[notes] fail-closed: recipient has no pq_kem — note NOT deposited (never downgrade, HNDL)');
   }
+
+  if (again) return { note_id, thread_id, deposited, refusedStatus }; // the row stands as it is: writing it here would lose a Delivered that arrived meanwhile
 
   // Local outbound copy (encrypted at rest in notes store — caller must have unlocked it)
   const local: NoteRecord = {
@@ -333,6 +343,13 @@ export async function acceptInboundNote(args: {
   onFrameOpened?: (fromFingerprint: string) => Promise<void>;
   /** L-318a: told AFTER the note is stored and the session committed that this open STARTED the session (a first frame, or a replacement), with that frame's SIGNED sent_at, so the adopt floor can be raised. Best effort: a throw is swallowed and the floor simply stays where it was. */
   onSessionStarted?: (fromFingerprint: string, signedSentAt: string) => Promise<void>;
+  /**
+   * A RESTORED PHONE'S REQUEST (a signed note with `missing`, send-again.ts). With this port such a note is never stored; without it, it is an ordinary note.
+   * Not stored means the replay guard has no note to compare with, so the adopt floor is raised to its signed time BEFORE the session is committed, for every request.
+   * It answers whether the floor ROSE. A request that would START a chat without raising it is an old one (after a reset no chat is stored, so nothing else asks the floor): nothing is committed.
+   * `raiseFloor` throwing = nothing is committed, the throw goes out, and the letter is tried again. `accepted` is told after the commit; `passed` = authentic, but not acted on.
+   */
+  resendRequest?: { raiseFloor: (fromFingerprint: string, signedSentAt: string) => Promise<boolean>; accepted: (senderId: string, missing: unknown) => void; passed: () => void; nowMs?: () => number };
   /** Test seam: the stores this flow writes through. Defaults are the real encrypted IndexedDB stores. */
   io?: { putNote?: typeof putNote; putNoteChecked?: typeof putNoteReportingCreated; putThread?: typeof putThread; listThreads?: typeof listThreads; listThreadsIncludingHeld?: typeof listThreadsIncludingHeld; getNote?: typeof getNote; countHeldFrom?: typeof countHeldFrom; nowMs?: () => number };
   /**
@@ -422,6 +439,7 @@ export async function acceptInboundNote(args: {
       aliasToRemember = !mapped;
     }
   }
+  const request = args.resendRequest && Array.isArray(args.wire.missing) ? args.resendRequest : undefined;
   let body = args.wire.body;
   let staged: StagedOpen | undefined;
   let viaRatchet = false;
@@ -453,6 +471,11 @@ export async function acceptInboundNote(args: {
     if (opened === null || (typeof opened === 'object' && 'failed' in opened)) {
       const prior = await (args.io?.getNote ?? getNote)(args.wire.note_id);
       if (prior && prior.from_fingerprint === args.wire.from_fingerprint) return prior;
+      // A request that doesn't open is no lost message (redelivered after its commit, refused by the replay guard or the tie-break): the restored phone asks again.
+      if (request && !held && opened !== null && opened.kind !== 'local') {
+        request.passed();
+        return null;
+      }
     }
     if (opened === null) {
       args.onDrop?.('ratchet-local');
@@ -473,6 +496,29 @@ export async function acceptInboundNote(args: {
   // R5: a StagedOpen holds the per-peer session lock. It is freed by commit() below, or HERE on any other exit (putNote/putThread
   // throwing included), so a failed store write can never leave a peer's session locked.
   try {
+  if (request) {
+    // Only a frame of a chat between these two people's keys counts, with a time the guard can hold: an unusable or future time raises no floor, and the frame could return later.
+    const at = parseSentAtMs(args.wire.sent_at);
+    if (!staged || !(at <= (request.nowMs ?? Date.now)() + FUTURE_SLACK_MS)) {
+      if (held) args.onDrop?.('not-in-book');
+      else request.passed();
+      return null; // nothing committed: the finally below gives the lock back
+    }
+    const rose = await request.raiseFloor(args.wire.from_fingerprint, args.wire.sent_at);
+    if (staged.startedSession && !rose) {
+      if (held) args.onDrop?.('not-in-book');
+      else request.passed();
+      return null; // an old request after a reset here: it would put back a chat the other phone has left
+    }
+    await staged.commit();
+    await afterCommit();
+    if (held) {
+      args.onDrop?.('not-in-book'); // frozen: the chat stays in step, and nothing is sent to them
+      return null;
+    }
+    request.accepted(senderId, args.wire.missing);
+    return null;
+  }
   if (overCap) {
     if (staged) await staged.commit();
     await afterCommit();

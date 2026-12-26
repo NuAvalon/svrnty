@@ -36,6 +36,7 @@ import { emitNoteArrival, subscribeNoteArrivals } from '@/lib/notes/note-events'
 import { getHeldReport, subscribeHeld, type HeldReport } from '@/lib/notes/held-events';
 import { formatRelayDeadline, heldNotices } from './held-notice';
 import { RatchetRows } from './RatchetRows';
+import { SentAgainLine } from './SentAgainLine';
 import { peerIsAgent } from './ratchet-rows-view';
 import { getPollRefusedReport, subscribePollRefused, type PollRefusedReport } from '@/lib/notes/poll-status-events';
 import { pollRefusedNotice } from './poll-refused-notice';
@@ -923,6 +924,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 </div>
               );
             })}
+            {selectedFp && ownerFp ? <SentAgainLine key={`${ownerFp}|${selectedFp}`} ownerFingerprint={ownerFp} peerFingerprint={selectedFp} peerName={peerName} storeReady={storeReady} /> : null}
             {activeThreadId && notes.length === 0 ? (
               <p data-testid="notes-thread-empty" style={{ color: E.muted, fontSize: 13 }}>
                 {NOTES_COPY.threadEmpty}

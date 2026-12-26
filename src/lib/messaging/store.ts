@@ -824,6 +824,34 @@ export async function getEncryptedSetting<T>(key: string): Promise<T | null> {
   }
 }
 
+/**
+ * Read one settings row, decide, and write it back ONLY IF it did not change in between (txCommitIfUnchanged), so two tabs can never lose each other's write.
+ * `decide` gets the stored value (null = no row) and whether a row EXISTS that cannot be read; it returns the new value, or null to write nothing. It may run
+ * more than once. Returns whether it wrote. THROWS when the store is locked, a write fails, or the row kept changing.
+ */
+export async function updateEncryptedSetting<T>(key: string, decide: (current: T | null, unreadable: boolean) => T | null): Promise<boolean> {
+  requireRowKey(key);
+  for (let i = 0; i < 8; i++) {
+    requireUnlocked();
+    const row = await txGet<SettingsRow>('settings', key);
+    let current: T | null = null;
+    let unreadable = false;
+    if (row) {
+      try {
+        if (!row.enc) throw new Error('no sealed value');
+        current = await decryptJson<T>(row.enc);
+      } catch {
+        unreadable = true;
+      }
+    }
+    const next = decide(current, unreadable);
+    if (next === null) return false;
+    const enc = await encryptJson(next);
+    if (await txCommitIfUnchanged([{ store: 'settings', key, enc: row?.enc ?? null }], [{ store: 'settings', value: { key, enc } satisfies SettingsRow }])) return true;
+  }
+  throw new Error('settings row kept changing: nothing was written');
+}
+
 export async function listEncryptedSettings<T>(prefix: string): Promise<Array<{ key: string; value: T }>> {
   if (!isAllowedSettingsPrefix(prefix)) throw new Error('settings row prefix not allowed');
   requireUnlocked();
