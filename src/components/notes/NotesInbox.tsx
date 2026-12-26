@@ -13,6 +13,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type KeyboardEvent,
 } from 'react';
@@ -61,6 +62,8 @@ import {
 } from './notes-field';
 import { loadOwnerNoteSender, type OwnerNoteSender } from './notes-keys';
 import { sendNoteFromInbox } from './notes-send';
+import { allKept, forgetText, keepText, keptEpoch, lineBesideText, subscribeKept, takeForBox } from './kept-text';
+import './kept-text-lock';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { MessageStatus, SendLine } from './MessageStatus';
 import { storedNoteStatus, peerSendsReceipts, showAwaitingHint, showRatchetOffLine } from './notes-status';
@@ -144,9 +147,14 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   const [draft, setDraft] = useState('');
   const [status, setStatus] = useState<{ taken: boolean; text: string } | null>(null); // the line under Send; `taken` = the relay took it
   const [error, setError] = useState<string | null>(null);
-  // T3: text the relay accepted but this device could not save. It is the user's ONLY copy, so it stays visible (read-only, copyable)
-  // until they dismiss it. Never cleared by sending something else or switching contact.
-  const [unsaved, setUnsaved] = useState<string | null>(null);
+  // Texts that sends left behind, for the person each was written to. Only that person's chat shows them.
+  const kept = useSyncExternalStore(subscribeKept, allKept, allKept);
+  const keptHere = kept.filter((k) => k.owner === fp && k.peer === selectedFp);
+  const keptPeers = new Set(kept.filter((k) => k.owner === fp).map((k) => k.peer));
+  // One visit = this chat open on this screen, for this identity, without a break. A send that ends in another visit touches nothing here.
+  const visitRef = useRef(0);
+  const draftRef = useRef('');
+  const openRef = useRef({ owner: '', peer: '' });
   const [busy, setBusy] = useState(false);
   // The message this tab is sending right now, in memory only. It goes the moment the send has an answer: the stored note, or the sentence at the box, says the rest.
   const [sending, setSending] = useState<{ owner: string; peer: string; body: string } | null>(null);
@@ -472,7 +480,28 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     [people, query],
   );
 
+  useLayoutEffect(() => {
+    draftRef.current = draft;
+  }, [draft]);
+
+  const bringBack = useCallback((owner: string, peer: string) => {
+    if (!owner || !peer || draftRef.current !== '') return; // never over something newer
+    const back = takeForBox(owner, peer);
+    if (!back) return;
+    draftRef.current = back.text;
+    setDraft(back.text);
+    setError(back.line);
+  }, []);
+
+  // Declared after draftRef's own effect: on a switch the box is already empty here.
+  useLayoutEffect(() => {
+    openRef.current = { owner: fp, peer: selectedFp };
+    bringBack(fp, selectedFp);
+    return () => { visitRef.current += 1; openRef.current = { owner: '', peer: '' }; };
+  }, [fp, selectedFp, bringBack]);
+
   const onPickContact = (nextFp: string) => {
+    if (nextFp === selectedFp) visitRef.current += 1; // the same person tapped again empties the box too
     setSelectedFp(nextFp);
     setMobilePane(nextFp ? 'thread' : 'people');
     setStatus(null);
@@ -507,6 +536,9 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     }
     setBusy(true);
     setSending({ owner: fp, peer: selected.fingerprint, body });
+    const visit = visitRef.current;
+    const epoch = keptEpoch();
+    const to = { owner: fp, peer: selected.fingerprint };
     try {
       const existing = threads.find(
         (t) => t.kind === 'direct' && t.participants.some((p) => p.fingerprint === selected.fingerprint),
@@ -526,12 +558,23 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       if (!result.ok) {
         if (result.kind === 'sent-not-saved') {
           // Sent, not saved: do NOT keep it in the compose box (a second Send would deliver a duplicate); show it read-only instead.
-          setUnsaved(body);
-          setDraft('');
+          keepText(epoch, { ...to, text: body, line: NOTES_COPY.sentNotSaved, relayMayHaveIt: true });
+          if (visitRef.current === visit) setDraft('');
           return;
         }
         // 'not-sent' (nothing left this device) and 'unconfirmed' (the relay may have it) both keep the draft in the box.
-        setError(result.error);
+        if (visitRef.current === visit) {
+          setError(result.error);
+          return;
+        }
+        // Another chat was opened meanwhile, so the box was emptied: the text waits for the person it was written to. After an unclear end it waits under the box.
+        keepText(epoch, { ...to, text: body, line: result.error, relayMayHaveIt: result.kind === 'unconfirmed' });
+        if (openRef.current.owner === to.owner && openRef.current.peer === to.peer) bringBack(to.owner, to.peer);
+        return;
+      }
+      if (visitRef.current !== visit) {
+        // The saved message says how it ended, in its own chat. Nothing on this screen is touched.
+        emitNoteArrival({ note_id: result.note_id, thread_id: result.thread_id });
         return;
       }
       if (!result.deposited) {
@@ -549,7 +592,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
       setActiveThreadId(result.thread_id);
       emitNoteArrival({ note_id: result.note_id, thread_id: result.thread_id });
       await loadThreads();
-      await loadNotes(result.thread_id);
+      if (visitRef.current === visit) await loadNotes(result.thread_id);
     } finally {
       setSending(null);
       setBusy(false);
@@ -746,6 +789,11 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                         <span style={{ display: 'block', fontSize: 13, color: E.dim, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                           {person.preview || NOTES_COPY.fieldPreviewEmpty}
                         </span>
+                        {!active && keptPeers.has(person.fingerprint) ? (
+                          <span data-testid="notes-kept-on-row" style={{ display: 'block', fontSize: 12, color: E.muted }}>
+                            {NOTES_COPY.keptOnRow}
+                          </span>
+                        ) : null}
                       </span>
                       {person.lastAt ? (
                         <span data-testid="notes-list-when" style={{ fontSize: 11, color: E.dim, flexShrink: 0 }}>
@@ -990,23 +1038,23 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 </p>
               ) : null}
             </div>
-            {unsaved !== null ? (
-              <div data-testid="notes-unsaved" role="alert" style={{ margin: '10px 0 0' }}>
-                <p style={{ color: E.danger, fontSize: 13, margin: '0 0 6px' }}>{NOTES_COPY.sentNotSaved}</p>
+            {keptHere.map((k) => (
+              <div key={k.id} data-testid="notes-unsaved" role="alert" style={{ margin: '10px 0 0' }}>
+                <p style={{ color: E.danger, fontSize: 13, margin: '0 0 6px' }}>{lineBesideText(k.line)}</p>
                 <textarea
                   readOnly
                   data-testid="notes-unsaved-text"
                   aria-label={NOTES_COPY.unsavedTextLabel}
-                  value={unsaved}
+                  value={k.text}
                   onFocus={(e) => e.currentTarget.select()}
                   rows={3}
                   style={{ width: '100%', boxSizing: 'border-box', fontSize: 13 }}
                 />
-                <button type="button" data-testid="notes-unsaved-dismiss" onClick={() => setUnsaved(null)} style={{ marginTop: 6 }}>
+                <button type="button" data-testid="notes-unsaved-dismiss" onClick={() => forgetText(k.id)} style={{ marginTop: 6 }}>
                   {NOTES_COPY.dismiss}
                 </button>
               </div>
-            ) : null}
+            ))}
             {error ? (
               <p data-testid="notes-error" role="alert" style={{ color: E.danger, fontSize: 13, margin: '10px 0 0' }}>
                 {error}
