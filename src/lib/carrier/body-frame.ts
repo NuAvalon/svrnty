@@ -5,13 +5,14 @@
  * Every carrier body (Know, line, ack, restore) is framed the same way and padded to its size class:
  *   [u16 payload length, big-endian][payload][zero padding up to the class size]
  * so two bodies of one class always have the same length, whatever they carry. Updates and acks share
- * the small class; Know batches and line item sets use the larger class. The class sizes are
+ * the small class. Letters use the middle class, and bulk batches use the largest. The class sizes are
  * placeholders until the relay format is frozen.
  */
-export type SizeClass = 'update' | 'bulk';
+export type SizeClass = 'update' | 'letter' | 'bulk';
 
 export const CLASS_BODY_SIZE: Record<SizeClass, number> = {
   update: 192,
+  letter: 1024,
   bulk: 8192,
 };
 
@@ -33,7 +34,7 @@ export function frameBody(payload: Uint8Array, cls: SizeClass): Uint8Array {
 
 /** Null unless the body is exactly one class size, its length fits, and every padding byte is zero. */
 export function unframeBody(body: Uint8Array): Uint8Array | null {
-  if (body.length !== CLASS_BODY_SIZE.update && body.length !== CLASS_BODY_SIZE.bulk) return null;
+  if (!Object.values(CLASS_BODY_SIZE).includes(body.length)) return null;
   const len = (body[0] << 8) | body[1];
   if (len > body.length - LEN_BYTES) return null;
   for (let i = LEN_BYTES + len; i < body.length; i++) if (body[i] !== 0) return null;

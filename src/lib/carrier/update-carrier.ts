@@ -154,10 +154,11 @@ import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import { ctEqual } from '../crypto/ct-equal';
-import { frameBody, unframeBody, type SizeClass } from './body-frame';
+import { CLASS_BODY_SIZE, frameBody, unframeBody, type SizeClass } from './body-frame';
 import {
   RESTORE_EPOCH_LEN,
   RekeyRequiredError,
+  SEAL_OVERHEAD_BYTES,
   SLOT_BYTES,
   createSealCounter,
   decodeInner,
@@ -171,8 +172,8 @@ import {
   type SealCountStore,
 } from './update-seal';
 
-/** Payload class: the small update class, or the larger class (Know batches, line item sets). */
-export type CarrierKind = 'update' | 'bulk';
+/** Payload size class for updates, letters and bulk batches. */
+export type CarrierKind = SizeClass;
 
 export interface CarrierOutgoing {
   peer: string;
@@ -626,8 +627,8 @@ export const HOURLY_BUDGET_BYTES = 128 * 1024 * 1024;
 export const HEADROOM_FRACTION = 0.1;
 /** What the relay stores for a sealed cell of this length (base64: 4 bytes per 3). */
 export const storedBytes = (sealedLength: number): number => Math.ceil(sealedLength / 3) * 4;
-/** The largest sealed update-class cell (nonce + inner header + feature + the 192-byte body + tag); anything larger is bulk. */
-const UPDATE_SEALED_MAX = 1024;
+/** The byte budget never holds back a sealed cell up to the size of a full letter. */
+const UPDATE_SEALED_MAX = CLASS_BODY_SIZE.letter + SEAL_OVERHEAD_BYTES;
 /** Ordinary updates: no phone ack from anyone for this long raises the relay notice (placeholder). */
 export const ORDINARY_NOTICE_MS = 72 * 3_600_000;
 /** The relay notice speaks only when at least this many contacts were sent to (else silence = offline). */
@@ -1403,7 +1404,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         // so the slot here is a placeholder that never leaves the phone and slotFor is asked once, then.
         const waits = holdsBack(st);
         const slot = waits ? new Uint8Array(SLOT_BYTES) : await slotOf('update', r, g, null);
-        const inner = encodeInner({ type: 'update', g, seq, feature: o.feature, cut: !!o.cut, slot, body: frameBody(o.body, o.kind as SizeClass) });
+        const inner = encodeInner({ type: 'update', g, seq, feature: o.feature, cut: !!o.cut, slot, body: frameBody(o.body, o.kind) });
         const blob = waits ? null : await sealUpdate(r, st, inner);
         st.nextSeq = (seq + ONE).toString();
         const entry: OutEntry = { seq: seq.toString(), inner: bytesToHex(inner), breakKind: !!o.breakKind, sentAt: now, lastDepositAt: now, mailboxAck: false };
