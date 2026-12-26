@@ -201,6 +201,16 @@ def init_db():
         );
         CREATE INDEX IF NOT EXISTS idx_send_sink_created ON send_sink(created_at);
 
+        -- /send/batch nonce replay store: one row per (sender, nonce) inside the freshness window,
+        -- pruned by ts. A reused nonce inside the window is a replay and the whole batch is refused.
+        CREATE TABLE IF NOT EXISTS batch_nonces (
+            sender_fingerprint TEXT NOT NULL,
+            nonce TEXT NOT NULL,
+            ts INTEGER NOT NULL,
+            PRIMARY KEY (sender_fingerprint, nonce)
+        );
+        CREATE INDEX IF NOT EXISTS idx_batch_nonces_ts ON batch_nonces(ts);
+
         -- /contact-card/store's twin of send_sink, so a card for a recipient who blocked you (or
         -- that you blocked, or who doesn't exist) costs the same upsert as a real one. Never read; purged like send_sink.
         CREATE TABLE IF NOT EXISTS card_sink (
@@ -430,6 +440,19 @@ class SendMessageRequest(BaseModel):
     signature: str = Field(..., description="Ed25519 sig proving sender owns the key: Sign(sk, sender_fingerprint:timestamp_minute)")
 
 
+class SendBatchItem(BaseModel):
+    recipient: str
+    encrypted_blob: str  # no Pydantic max_length: an oversized blob must reach the handler for a clean 413
+
+
+class SendBatchRequest(BaseModel):
+    sender_fingerprint: str
+    signature: str
+    ts: Optional[int] = None
+    nonce: Optional[str] = None
+    items: list["SendBatchItem"]
+
+
 class HeartbeatRequest(BaseModel):
     fingerprint: str = Field(..., min_length=8, max_length=128)
     signature: str = Field(..., description="Ed25519 signature proving key ownership")
@@ -519,6 +542,7 @@ app.add_middleware(
 # Per-IP sliding window. Limits per 60s window.
 RATE_LIMITS = {
     "/register": 3,          # 3 registrations per minute per IP
+    "/send/batch": 3,        # 3 batches per minute per IP (BEFORE "/send": prefix matching takes the first hit in dict order)
     "/send": 30,             # 30 messages per minute per IP
     "/mailbox": 10,          # 10 mailbox register/lookup per minute per IP — caps §4.1 register storage-bloat DoS (one identity -> unlimited rows).
     "/trust/psi/initiate": 3,  # 3 PSI initiations/min/IP — REAL route (@app.post at /trust/psi/initiate). "/psi/initiate" was a DEAD key: startswith() never matched "/trust/psi/initiate", so the whole /trust/psi/* family was UNTHROTTLED (fail-open). Fixed 2026-09-13.
@@ -694,6 +718,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         client_ip = client_ip_for(peer_ip, request.headers.get("x-forwarded-for"))
 
         allowed, remaining = _rate_limiter.check(client_ip, request.url.path)
+        # A batch is one batch-slot AND one send-slot: one call must never buy more send-throughput than one /send.
+        if allowed and request.url.path == "/send/batch":
+            send_allowed, _send_remaining = _rate_limiter.check(client_ip, "/send")
+            if not send_allowed:
+                allowed = False
         if not allowed:
             return JSONResponse(
                 status_code=429,
@@ -749,6 +778,41 @@ class PSIBodyCapMiddleware:
 
 
 app.add_middleware(PSIBodyCapMiddleware)  # added LAST = outermost: refuses before the rate limiter or any parse
+
+
+# ── /send/batch request-body cap (same header-only pattern as the PSI cap above) ──
+MAX_BATCH_BYTES = 16 * 1024 * 1024
+MAX_BATCH_ITEMS = 2000
+MAX_BATCH_BLOB_BYTES = 8 * 1024  # the 8 KB cell class — deliberately NOT /send's 64 KB
+BATCH_FRESHNESS_WINDOW = 120     # seconds; one bound both ways on the timestamp and on the nonce rows
+BATCH_SIGNATURE_LABEL = b"svrnty-send-batch-v1"
+
+
+def batch_body_allowed(method: str, headers: list[tuple[bytes, bytes]]) -> bool:
+    lengths = [v for k, v in headers if k.lower() == b"content-length"]
+    if any(k.lower() == b"transfer-encoding" for k, _ in headers) or len(lengths) > 1:
+        return False
+    if not lengths:
+        return method in _BODYLESS_METHODS
+    raw = lengths[0].strip()
+    return raw.isdigit() and int(raw) <= MAX_BATCH_BYTES
+
+
+class BatchBodyCapMiddleware:
+    """Pure ASGI (not BaseHTTPMiddleware) so a refusal never touches `receive`: the body is not read."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"] == "/send/batch" \
+                and not batch_body_allowed(scope["method"], scope.get("headers", [])):
+            await JSONResponse(status_code=413, content={"detail": "Request body too large or without a length"})(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(BatchBodyCapMiddleware)  # outermost: refuses before the rate limiter or any parse
 
 
 # ── Mode Guard ────────────────────────────────────────────
@@ -2296,6 +2360,8 @@ async def route_poll(route_id: str):
 # recipient was online).
 SEND_ACK = {"status": "queued"}
 SEND_SINK_TTL_SECONDS = 3600   # undelivered bodies are kept only to cost the same as a deposit; nobody reads them
+SENDER_HOURLY_BYTES_BUDGET = 64 * 1024 * 1024   # shared per-sender budget across messages + send_sink inside the sink TTL window
+GLOBAL_SEND_SINK_BYTES_CAP = 256 * 1024 * 1024  # global floor cap on send_sink, purged oldest-first
 
 
 def _send_deliverable(db: sqlite3.Connection, sender: str, recipient: str, blob_bytes: int) -> bool:
@@ -2313,6 +2379,33 @@ def _send_deliverable(db: sqlite3.Connection, sender: str, recipient: str, blob_
                              " WHERE recipient = ? AND retrieved = 0 AND sender_fingerprint = ?", (recipient, sender)).fetchone()[0]
     fits = held + blob_bytes <= MAILBOX_BYTES_CAP and from_sender + blob_bytes <= SENDER_BYTES_SHARE
     return registered and not blocked and allowed and fits
+
+
+def _check_sender_hourly_budget(db: sqlite3.Connection, sender_fingerprint: str, incoming_bytes: int, now: datetime) -> bool:
+    """One shared per-sender byte budget across delivered AND sunk rows inside the sink-TTL window, so the
+    sink can never be used to multiply what a sender may push through the satellite. Same answer whatever
+    the recipient: this is the sender's own budget."""
+    cutoff = (now - timedelta(seconds=SEND_SINK_TTL_SECONDS)).isoformat()
+    used = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM messages"
+                      " WHERE sender_fingerprint = ? AND created_at >= ?", (sender_fingerprint, cutoff)).fetchone()[0]
+    used += db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM send_sink"
+                       " WHERE sender_fingerprint = ? AND created_at >= ?", (sender_fingerprint, cutoff)).fetchone()[0]
+    return (used + incoming_bytes) <= SENDER_HOURLY_BYTES_BUDGET
+
+
+def _enforce_global_send_sink_cap(db: sqlite3.Connection) -> None:
+    """send_sink exists to cost undeliverable sends the same work as real ones — it must never become an
+    unbounded store. Over the global cap, the oldest rows go first. Never an error, never a different reply."""
+    total = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(encrypted_blob AS BLOB))), 0) FROM send_sink").fetchone()[0]
+    while total > GLOBAL_SEND_SINK_BYTES_CAP:
+        rows = db.execute("SELECT id, LENGTH(CAST(encrypted_blob AS BLOB)) FROM send_sink ORDER BY id ASC LIMIT 256").fetchall()
+        if not rows:
+            break
+        for row_id, size in rows:
+            if total <= GLOBAL_SEND_SINK_BYTES_CAP:
+                break
+            db.execute("DELETE FROM send_sink WHERE id = ?", (row_id,))
+            total -= size
 
 
 @app.post("/send", dependencies=[Depends(require_full_mode)])
@@ -2342,6 +2435,10 @@ async def send_message(req: SendMessageRequest):
             db.commit()
             raise HTTPException(status_code=400, detail=plaintext_err)
 
+        # The sender's own hourly byte budget: shared across delivered and sunk rows, so the sink is never a multiplier.
+        if not _check_sender_hourly_budget(db, req.sender_fingerprint, len(req.encrypted_blob.encode()), datetime.now(timezone.utc)):
+            raise HTTPException(status_code=429, detail="Per-sender hourly byte budget exceeded")
+
         # Standing: registered, not blocked either way, allowed, room in bytes. All read every time; one reply.
         init_block_table()
         deliver = _send_deliverable(db, req.sender_fingerprint, req.recipient, len(req.encrypted_blob.encode()))
@@ -2353,8 +2450,166 @@ async def send_message(req: SendMessageRequest):
             f"INSERT INTO {table} (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
             (req.recipient, req.sender_fingerprint, req.encrypted_blob, now.isoformat())
         )
+        _enforce_global_send_sink_cap(db)
         # audit: no sender, no message id (a join key to who sent it). The owner's trail may say a send was sunk, not by whom.
         audit(db, "message_queued" if deliver else "send_sunk", req.recipient)
+        db.commit()
+
+        return dict(SEND_ACK)
+    finally:
+        db.close()
+
+
+# ── /send/batch: one signed envelope carrying up to MAX_BATCH_ITEMS cells ──
+# The wire unit is the BATCH, never the item: one signature over a canonical binary preimage of every
+# (recipient, blob) pair in order, one nonce, one per-identity rate hit, one audit row, one transaction,
+# one byte-identical SEND_ACK when it all completes. Anything wrong anywhere refuses the WHOLE batch:
+# nothing is inserted, nothing is committed, no recipient standing is read before the signature passes.
+
+
+def batch_items_digest(items) -> bytes:
+    """Canonical digest of the ordered (recipient, encrypted_blob) pairs: u16be-length-prefixed recipient
+    then u32be-length-prefixed blob per item, all concatenated and sha256'd once."""
+    import struct as _struct
+    buf = b""
+    for recipient, blob in items:
+        r_bytes = recipient.encode("utf-8")
+        b_bytes = blob.encode("utf-8")
+        buf += _struct.pack(">H", len(r_bytes)) + r_bytes + _struct.pack(">I", len(b_bytes)) + b_bytes
+    return hashlib.sha256(buf).digest()
+
+
+def send_batch_preimage(fingerprint: str, ts: int, nonce_bytes: bytes, n_items: int, items_digest: bytes) -> bytes:
+    """Length-prefixed (u32be) concatenation of exactly six fields, in order — domain label, fingerprint,
+    big-endian timestamp, the 16-byte nonce, big-endian item count, the 32-byte items digest."""
+    import struct as _struct
+    assert len(nonce_bytes) == 16 and len(items_digest) == 32
+    out = b""
+    for field in (
+        BATCH_SIGNATURE_LABEL,
+        fingerprint.encode("utf-8"),
+        _struct.pack(">q", ts),
+        nonce_bytes,
+        _struct.pack(">I", n_items),
+        items_digest,
+    ):
+        out += _struct.pack(">I", len(field)) + field
+    return out
+
+
+def verify_batch_signature(db: sqlite3.Connection, fingerprint: str, ts: int, nonce_bytes: bytes,
+                           items_pairs, sig_bytes: bytes) -> bool:
+    """Freshness, revocation, key ownership, and nonce replay for one batch — ALL before any recipient read."""
+    import base64 as _b64
+    now = int(time.time())
+    if abs(now - ts) > BATCH_FRESHNESS_WINDOW:
+        return False
+    revoked = db.execute("SELECT revoked_at, reason FROM revocations WHERE fingerprint = ?", (fingerprint,)).fetchone()
+    if revoked:
+        return False
+    identity = db.execute("SELECT public_key, sig_pubkey FROM identities WHERE fingerprint = ?", (fingerprint,)).fetchone()
+    if not identity:
+        return False
+    digest = batch_items_digest(items_pairs)
+    preimage = send_batch_preimage(fingerprint, ts, nonce_bytes, len(items_pairs), digest)
+    sig_pubkey_hex = identity["sig_pubkey"] if "sig_pubkey" in identity.keys() else None
+    verified = False
+    if sig_pubkey_hex:
+        try:
+            auth_pk = bytes.fromhex(sig_pubkey_hex)
+        except ValueError:
+            auth_pk = None
+        if auth_pk and _verify_with_key(auth_pk, sig_bytes, preimage):
+            verified = True
+    elif GATED_A_ACCEPT_LEGACY_BARE and not sig_pubkey_hex:
+        verified = _verify_with_key(_b64.b64decode(identity["public_key"]), sig_bytes, preimage)
+    if not verified:
+        return False
+    # Nonce replay: prune rows outside the window, then refuse anything already seen inside it.
+    nonce_hex = nonce_bytes.hex()
+    db.execute("DELETE FROM batch_nonces WHERE ts < ?", (now - BATCH_FRESHNESS_WINDOW,))
+    if db.execute("SELECT 1 FROM batch_nonces WHERE sender_fingerprint = ? AND nonce = ?", (fingerprint, nonce_hex)).fetchone():
+        return False
+    return True
+
+
+@app.post("/send/batch", dependencies=[Depends(require_full_mode)])
+async def send_batch(req: SendBatchRequest):
+    """Queue up to MAX_BATCH_ITEMS encrypted cells for registered identities, all-or-nothing.
+
+    The order of work is the security contract: caps first (before any crypto), the batch signature
+    with freshness and nonce replay second (before ANY recipient standing read), the sender's own rate
+    and plaintext checks third, then one transaction that either inserts every row or nothing at all.
+    A batch mixing deliverable and undeliverable recipients gets the SAME reply as a clean one."""
+    import base64 as _b64
+
+    # Caps first: they say nothing about any recipient and cost no crypto.
+    if len(req.items) == 0:
+        raise HTTPException(status_code=400, detail="Empty batch")
+    if len(req.items) > MAX_BATCH_ITEMS:
+        raise HTTPException(status_code=413, detail="Batch too large")
+    for item in req.items:
+        if len(item.encrypted_blob.encode("utf-8")) > MAX_BATCH_BLOB_BYTES:
+            raise HTTPException(status_code=413, detail="Batch item too large")
+        if len(item.recipient.encode("utf-8")) > 65535:
+            raise HTTPException(status_code=400, detail="Recipient too long")
+
+    # Parse (ts, nonce, signature): ONE form only — separate fields. No packed alias, so there is exactly
+    # one wire shape a batch can ever take.
+    if req.ts is None or req.nonce is None:
+        raise HTTPException(status_code=401, detail="Invalid batch signature")
+    try:
+        ts = req.ts
+        nonce_bytes = bytes.fromhex(req.nonce)
+        if len(nonce_bytes) != 16:
+            raise ValueError("nonce must be exactly 16 bytes")
+        sig_bytes = _b64.b64decode(req.signature.replace(" ", "+"))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=401, detail="Invalid batch signature")
+
+    db = get_db()
+    try:
+        items_pairs = [(item.recipient, item.encrypted_blob) for item in req.items]
+        # Signature + freshness + nonce replay — BEFORE any recipient standing read.
+        if not verify_batch_signature(db, req.sender_fingerprint, ts, nonce_bytes, items_pairs, sig_bytes):
+            raise HTTPException(status_code=401, detail="Invalid batch signature")
+
+        # The sender's own rate: the whole batch counts as ONE send.
+        if not check_identity_send_rate(req.sender_fingerprint):
+            raise HTTPException(status_code=429, detail="Per-identity send rate limit exceeded (10/min)")
+
+        # Plaintext check on ALL items before ANY insert: nothing partial ever lands.
+        for item in req.items:
+            plaintext_err = reject_plaintext(item.encrypted_blob)
+            if plaintext_err:
+                raise HTTPException(status_code=400, detail=plaintext_err)
+
+        # The sender's own hourly byte budget for the WHOLE batch, before anything lands.
+        incoming = sum(len(item.encrypted_blob.encode("utf-8")) for item in req.items)
+        if not _check_sender_hourly_budget(db, req.sender_fingerprint, incoming, datetime.now(timezone.utc)):
+            raise HTTPException(status_code=429, detail="Per-sender hourly byte budget exceeded")
+
+        init_block_table()
+        now = datetime.now(timezone.utc)
+        try:
+            db.execute("INSERT INTO batch_nonces (sender_fingerprint, nonce, ts) VALUES (?, ?, ?)",
+                       (req.sender_fingerprint, nonce_bytes.hex(), ts))
+        except sqlite3.IntegrityError:
+            # A concurrent batch with the same nonce won the race between our replay check and this insert.
+            db.rollback()
+            raise HTTPException(status_code=401, detail="Invalid batch signature")
+        db.execute("DELETE FROM send_sink WHERE created_at < ?",
+                   ((now - timedelta(seconds=SEND_SINK_TTL_SECONDS)).isoformat(),))
+        for item in req.items:
+            deliver = _send_deliverable(db, req.sender_fingerprint, item.recipient, len(item.encrypted_blob.encode("utf-8")))
+            table = "messages" if deliver else "send_sink"
+            db.execute(
+                f"INSERT INTO {table} (recipient, sender_fingerprint, encrypted_blob, created_at) VALUES (?, ?, ?, ?)",
+                (item.recipient, req.sender_fingerprint, item.encrypted_blob, now.isoformat())
+            )
+        _enforce_global_send_sink_cap(db)
+        # One audit row for the whole batch: no recipient, no sender, no item join key.
+        audit(db, "batch_queued")
         db.commit()
 
         return dict(SEND_ACK)
