@@ -9,7 +9,7 @@ import { test, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readKey } from 'openpgp';
 import type { ConsumeDeps } from '@/lib/sync/consume-mailbox';
-import { IDLE_TICKS_BEFORE_BACKOFF, pollLiveBookOnce, startLiveBookPolling } from '@/lib/sync/live-book-poll';
+import { BURST_POLL_INTERVAL_MS, IDLE_TICKS_BEFORE_BACKOFF, pollLiveBookOnce, startLiveBookPolling } from '@/lib/sync/live-book-poll';
 import { lockSession } from '@/lib/identity/client-store';
 import {
   BUSY_MS_BEFORE_NOTICE,
@@ -294,9 +294,12 @@ test('NEG the hint follows the LATEST failing poll: 401, 401, 403 → no hint; 4
 
 test('NEG background tick: the hint needs the 401 there too (a 403 tick shows none)', async () => {
   const fetchImpl: typeof fetch = async () => new Response('{}', { status: 403 });
-  const h = startLiveBookPolling({}, { intervalMs: 20, buildDeps: depsWith(fetchImpl) });
+  const clock = manualPollTimers();
+  const h = startLiveBookPolling({}, { intervalMs: 20, buildDeps: depsWith(fetchImpl), timers: clock.timers });
   try {
-    assert.ok(await waitFor(() => getPollRefusedReport().refused), 'notice after refused ticks');
+    await clock.waitScheduled('the first refused tick finished');
+    for (let i = 0; i < REFUSED_POLLS_BEFORE_NOTICE - 1; i++) await clock.fireNext('a refused tick');
+    assert.equal(getPollRefusedReport().refused, true, 'notice after refused ticks');
     assert.equal(pollRefusedNotice(getPollRefusedReport(), fmt)!.hint, undefined);
   } finally {
     h.stop();
@@ -331,15 +334,6 @@ test('control: 200 [] polls never show it', async () => {
   assert.equal(getPollRefusedReport().refused, false);
 });
 
-async function waitFor(pred: () => boolean, ms = 8000): Promise<boolean> {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (pred()) return true;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  return pred();
-}
-
 test('NEG background tick: repeated queue 401 → the notice; then an answered poll clears it', async () => {
   let status = 401;
   let polls = 0;
@@ -347,13 +341,17 @@ test('NEG background tick: repeated queue 401 → the notice; then an answered p
     polls++;
     return new Response(status === 200 ? '[]' : '{}', { status });
   };
-  const h = startLiveBookPolling({}, { intervalMs: 20, buildDeps: depsWith(fetchImpl) });
+  const clock = manualPollTimers();
+  const h = startLiveBookPolling({}, { intervalMs: 20, buildDeps: depsWith(fetchImpl), timers: clock.timers });
   try {
-    assert.ok(await waitFor(() => getPollRefusedReport().refused), 'notice after refused ticks');
+    await clock.waitScheduled('the first refused tick finished');
+    for (let i = 0; i < REFUSED_POLLS_BEFORE_NOTICE - 1; i++) await clock.fireNext('a refused tick');
+    assert.equal(getPollRefusedReport().refused, true, 'notice after refused ticks');
     assert.ok(polls >= REFUSED_POLLS_BEFORE_NOTICE);
     assert.equal(pollRefusedNotice(getPollRefusedReport(), fmt)!.hint, POLL_REFUSED_COPY.hint, 'a 401 on the background path keeps the clock hint');
     status = 200;
-    assert.ok(await waitFor(() => !getPollRefusedReport().refused), 'cleared by an answered tick');
+    await clock.fireNext('an answered tick');
+    assert.equal(getPollRefusedReport().refused, false, 'cleared by an answered tick');
   } finally {
     h.stop();
   }
@@ -417,18 +415,89 @@ test('H7 backoff: 1 s, 2 s, 4 s, then 8 s', () => {
   assert.deepEqual([1, 2, 3, 4, 5, 9].map(busyBackoffMs), [1000, 2000, 4000, 8000, 8000, 8000]);
 });
 
+/** Let asynchronous work finish. It returns as soon as the condition holds; the minute is only a hang guard. */
+async function yieldFor(cond: () => boolean, what: string): Promise<void> {
+  const end = Date.now() + 60_000;
+  while (!cond() && Date.now() < end) await new Promise((r) => setImmediate(r));
+  assert.ok(cond(), what);
+}
+
+/** A clock the test advances itself. The loop still chooses every delay; the test only chooses when a due poll runs. */
+function manualPollTimers() {
+  type Pending = { handle: number; ms: number; fire: () => void };
+  let nextHandle = 1;
+  const pending = new Map<number, Pending>();
+  const timers = {
+    set: (fire: () => void, ms: number) => {
+      const handle = nextHandle++;
+      pending.set(handle, { handle, ms, fire });
+      return handle;
+    },
+    clear: (handle: unknown) => { pending.delete(handle as number); },
+  };
+  const nextTimer = () => [...pending.values()][0];
+  const waitScheduled = async (what: string): Promise<void> => {
+    await yieldFor(() => nextTimer() !== undefined, `${what}: the next poll was scheduled`);
+  };
+  const fireNext = async (what: string): Promise<void> => {
+    await waitScheduled(what);
+    const t = nextTimer()!;
+    pending.delete(t.handle);
+    t.fire();
+    await yieldFor(() => nextTimer() !== undefined, `${what}: the fired poll finished and scheduled the next one`);
+  };
+  return { timers, waitScheduled, fireNext };
+}
+
 test('H8 the background loop backs off a busy relay, even in a burst, and returns to its cadence on the next answer', async () => {
-  let polls = 0, status = 503;
-  const fetchImpl: typeof fetch = async () => { polls++; return new Response(status === 200 ? '[]' : '{}', { status }); };
-  // random 0 fixes the jitter at its low end: busy polls land at 0, 750 and 2250 ms, where an unthrottled burst polls at 0, 350, 700, 1050 ms.
-  const h = startLiveBookPolling({}, { intervalMs: 20, buildDeps: depsWith(fetchImpl), random: () => 0 });
+  const burstMs = 60_000;
+  type Pending = { handle: number; ms: number; fire: () => void };
+  let nextHandle = 1;
+  const pending = new Map<number, Pending>();
+  const pollDelays: number[] = [];
+  let burstEnded = false;
+  // The burst length is far above every poll delay in this setup, so a timer at exactly that length is the burst end and every other timer is a poll.
+  const timers = {
+    set: (fire: () => void, ms: number) => {
+      const handle = nextHandle++;
+      const isBurstEnd = ms === burstMs;
+      if (!isBurstEnd) pollDelays.push(ms);
+      pending.set(handle, {
+        handle,
+        ms,
+        fire: () => {
+          if (isBurstEnd) burstEnded = true;
+          fire();
+        },
+      });
+      return handle;
+    },
+    clear: (handle: unknown) => { pending.delete(handle as number); },
+  };
+  const pollTimer = () => [...pending.values()].find((t) => t.ms !== burstMs);
+  const firePoll = async (): Promise<void> => {
+    await yieldFor(() => pollTimer() !== undefined, 'the next poll was scheduled');
+    const t = pollTimer()!;
+    pending.delete(t.handle);
+    t.fire();
+    await yieldFor(() => pollTimer() !== undefined, 'the fired poll finished and scheduled the next one');
+  };
+
+  let status = 503;
+  const fetchImpl: typeof fetch = async () => new Response(status === 200 ? '[]' : '{}', { status });
+  // random 0 fixes the jitter at its low end: the busy delays asked for are 750, 1500 and 3000 ms.
+  const h = startLiveBookPolling({}, { intervalMs: 20, buildDeps: depsWith(fetchImpl), random: () => 0, timers });
   try {
-    h.burst(60_000);
-    await new Promise((r) => setTimeout(r, 1200));
-    assert.ok(polls <= 2, `a burst backs off while busy (saw ${polls} polls in 1.2 s)`);
+    h.burst(burstMs);
+    await yieldFor(() => pollTimer() !== undefined, 'the first busy poll finished and scheduled the next one');
+    for (let i = 0; i < 2; i++) await firePoll();
+    assert.deepEqual(pollDelays, [750, 1500, 3000], 'the loop asks for a longer delay after each busy answer');
+    assert.ok(pollDelays[0] < pollDelays[1] && pollDelays[1] < pollDelays[2], 'slower and slower while the relay is busy');
     status = 200;
-    await new Promise((r) => setTimeout(r, 3000));
-    assert.ok(polls >= 5, `back to the burst cadence after an answered poll (saw ${polls})`);
+    await firePoll();
+    assert.equal(BURST_POLL_INTERVAL_MS, 350);
+    assert.equal(pollDelays.at(-1), BURST_POLL_INTERVAL_MS, `back to the burst cadence after an answered poll (delays ${pollDelays.join(',')})`);
+    assert.equal(burstEnded, false, 'the whole sequence stayed inside the burst');
   } finally {
     h.stop();
   }
@@ -444,7 +513,7 @@ test('H9 shed polls do not count as idle: after a busy spell the loop is at its 
   const h = startLiveBookPolling({}, { intervalMs: 1000, maxIdleIntervalMs: 60_000, buildDeps: depsWith(fetchImpl), random: () => 0.5, timers });
   try {
     const step = async () => {
-      assert.ok(await waitFor(() => fire !== null), 'the next poll was scheduled');
+      await yieldFor(() => fire !== null, 'the next poll was scheduled');
       const f = fire!;
       fire = null;
       f();
@@ -453,7 +522,7 @@ test('H9 shed polls do not count as idle: after a busy spell the loop is at its 
     status = 200;
     await step(); // this poll may still be the busy one that was already in flight
     await step();
-    assert.ok(await waitFor(() => fire !== null));
+    await yieldFor(() => fire !== null, 'the final poll was scheduled');
     assert.equal(delays.at(-1), 1000, `normal cadence after the spell (delays ${delays.join(',')})`);
   } finally {
     h.stop();
@@ -462,9 +531,12 @@ test('H9 shed polls do not count as idle: after a busy spell the loop is at its 
 
 test('NEG background tick: locked never shows it', async () => {
   let ticks = 0;
-  const h = startLiveBookPolling({}, { intervalMs: 10, buildDeps: async () => (ticks++, null) });
+  const clock = manualPollTimers();
+  const h = startLiveBookPolling({}, { intervalMs: 10, buildDeps: async () => (ticks++, null), timers: clock.timers });
   try {
-    await waitFor(() => ticks >= 6);
+    await clock.waitScheduled('the first locked tick finished');
+    for (let i = 0; i < 5; i++) await clock.fireNext('a locked tick');
+    assert.ok(ticks >= 6, `six locked ticks ran (saw ${ticks})`);
     assert.equal(getPollRefusedReport().refused, false);
   } finally {
     h.stop();

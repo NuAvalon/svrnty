@@ -4,7 +4,7 @@
 // Run: NODE_PATH=<a node_modules that has fake-indexeddb> npx tsx --test src/lib/contacts/own-file-export-store.test.ts
 
 import 'fake-indexeddb/auto';
-import { test } from 'node:test';
+import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readPrivateKey, decryptKey } from 'openpgp';
 import { initSessionKey, addContact, getAllContacts, getContactByFingerprint, getSuppressionRecord, setSuppressionRecord, updateContact } from '@/lib/identity/client-store';
@@ -37,9 +37,17 @@ const NOBODY = { global: false, groups: [], persons: [] };
 const importOpen = (owner: string, entries: unknown[]) => importContactBook(entries, async (c) => { await addContact(owner, c as never); return 'added'; });
 const fileOf = (book: unknown[]) => ownFileBook(book, { owner: OLD_DEVICE, exportedAt: '2026-01-02T03:04:05.000Z', includePublicKeys: true });
 
-test('R1 export, seal, open, import on an empty device: everybody comes back with their keys, the two blocked ones BLOCKED (row, gate and suppression record), nobody trusted', { timeout: 120_000 }, async () => {
-  const people = await Promise.all(['ann', 'blockedtop', 'blockedmeta', 'switchedoff'].map(person));
+// Keys and the session unlock are the expensive shared setup. Make the four people once for the whole file; every test still uses its own owner and book.
+const PEOPLE: Record<string, Record<string, unknown>> = {};
+before(async () => {
+  const made = await Promise.all(['ann', 'blockedtop', 'blockedmeta', 'switchedoff'].map(person));
+  for (const p of made) PEOPLE[String(p.name)] = p;
   await initSessionKey('own-file-round-trip-passphrase');
+}, { timeout: 300_000 });
+
+// The file is sealed and opened by the real memory-hard password path; this ceiling is only a hang guard.
+test('R1 export, seal, open, import on an empty device: everybody comes back with their keys, the two blocked ones BLOCKED (row, gate and suppression record), nobody trusted', { timeout: 600_000 }, async () => {
+  const people = ['ann', 'blockedtop', 'blockedmeta', 'switchedoff'].map((name) => PEOPLE[name]);
   await setSuppressionRecord(NEW_DEVICE, NOBODY);
   const ids: Record<string, string> = {};
   for (const p of people) ids[p.name as string] = (await addContact(OLD_DEVICE, p as never)).id;
@@ -69,8 +77,7 @@ test('R1 export, seal, open, import on an empty device: everybody comes back wit
 
 test('R2 somebody who is here stays exactly as they are: a file that marks a friend as blocked does not block them, and one that does not mark a blocked person does not open them', { timeout: 120_000 }, async () => {
   const owner = 'ef'.repeat(32);
-  const [friend, enemy] = await Promise.all(['friend', 'enemy'].map(person));
-  await initSessionKey('own-file-round-trip-passphrase');
+  const [friend, enemy] = [PEOPLE.ann, PEOPLE.switchedoff];
   await setSuppressionRecord(owner, NOBODY);
   await addContact(owner, friend as never);
   const e = await addContact(owner, enemy as never);
@@ -85,8 +92,7 @@ test('R2 somebody who is here stays exactly as they are: a file that marks a fri
 
 test('R3 the Block stops halfway: the person is in the book blocked all the same, never open, and the import says so', { timeout: 120_000 }, async () => {
   const owner = '12'.repeat(32);
-  const p = await person('halfway');
-  await initSessionKey('own-file-round-trip-passphrase');
+  const p = PEOPLE.blockedmeta;
   const ports = blockedPortsFor(owner);
   for (const finishBlock of [async () => { throw new Error('storage'); }, async () => false]) {
     const fresh = await getContactByFingerprint(owner, p.fingerprint as string);
@@ -97,8 +103,7 @@ test('R3 the Block stops halfway: the person is in the book blocked all the same
 });
 
 test('R4 one person twice in a file, once blocked and once not, in either order: one entry, blocked', { timeout: 120_000 }, async () => {
-  const p = await person('twice');
-  await initSessionKey('own-file-round-trip-passphrase');
+  const p = PEOPLE.blockedtop;
   for (const [owner, file] of [['34'.repeat(32), [p, { ...p, blocked: true }]], ['56'.repeat(32), [{ ...p, blocked: true }, p]]] as const) {
     await setSuppressionRecord(owner, NOBODY);
     const { blocked, open } = splitBlocked([...file]);

@@ -44,10 +44,13 @@ const mutualAndGranted = async (o: string, i: number): Promise<void> => {
   await issueGatePass(o, peerOf(i));
   assert.deepEqual(await grantTrust(o, peerOf(i)), { ok: true, changed: true });
 };
-/** Poll for a condition the code under test reaches by itself (the refresh runs after the unlock returned). */
-const settle = async (cond: () => boolean, tries = 400): Promise<void> => {
-  for (let i = 0; i < tries && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+/** Wait for something the code reaches by itself (the refresh runs after the unlock returned). It returns at once when it happened; the minute is only a hang guard. */
+const settle = async (cond: () => boolean): Promise<void> => {
+  const end = Date.now() + 60_000;
+  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 5));
 };
+/** Real time for a late notice that must NOT come. A slow machine cannot turn this red. Event-loop turns are over in a moment and would miss a late one. */
+const drain = (): Promise<void> => new Promise((r) => setTimeout(r, 300));
 const strip = (s: string): string => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 const read = (p: string): string => readFileSync(join(REPO, p), 'utf8');
 
@@ -127,37 +130,51 @@ test('U4 a failed unlock fires nothing and loads nothing', async () => {
     subtle.importKey = real;
     armed = null;
   }
-  await new Promise((r) => setTimeout(r, 50));
+  await drain();
   assert.equal(calls, 0, 'no hook after a failed unlock');
   assert.equal(isSessionUnlocked(), false);
   assert.equal(effectiveTrusted(o, peerOf(1)), false, 'nothing loaded');
 });
 
-test('U5 a hook that throws, rejects or never answers cannot fail or delay an unlock, and the hooks after it still run', async () => {
+test('U5 a hook that throws, rejects or never answers cannot fail or delay an unlock, and the hooks after it still run', { timeout: 120_000 }, async () => {
   const o = owner();
   await initSessionKey(PASS);
   await setActiveFingerprint(o);
   lockSession();
   const order: string[] = [];
+  let hangingEnded = false;
+  let hangingEndedWhenUnlockFinished: boolean | null = null;
+  let hangingStarted!: () => void;
+  let endHanging!: () => void;
+  let lastRan!: () => void;
+  const hangingBegan = new Promise<void>((r) => { hangingStarted = r; });
+  const hangingGate = new Promise<void>((r) => { endHanging = r; });
+  const lastHookRan = new Promise<void>((r) => { lastRan = r; });
   slots = [
     () => { order.push('throws'); throw new Error('a hook that throws'); },
     () => { order.push('rejects'); return Promise.reject(new Error('a hook that rejects')); },
-    () => { order.push('hangs'); return new Promise(() => undefined); },
-    () => { order.push('last'); },
+    () => {
+      order.push('hangs');
+      hangingStarted();
+      return hangingGate.then(() => { hangingEnded = true; order.push('hangs-ended'); });
+    },
+    () => { order.push('last'); lastRan(); },
   ];
-  const t0 = Date.now();
   try {
-    const outcome = await Promise.race([
-      initSessionKey(PASS).then(() => 'unlocked'),
-      new Promise<string>((r) => setTimeout(() => r('TIMED OUT'), 5_000)),
-    ]);
-    assert.equal(outcome, 'unlocked', 'the unlock finished although a hook hangs');
-    assert.ok(Date.now() - t0 < 4_000, 'and did not wait for it');
-    await settle(() => order.includes('last'));
+    await initSessionKey(PASS).then(() => {
+      hangingEndedWhenUnlockFinished = hangingEnded;
+      order.push('unlock-finished');
+    });
+    await hangingBegan;
+    assert.equal(hangingEndedWhenUnlockFinished, false, 'the unlock finished while the hanging hook was still unresolved');
+    await lastHookRan;
+    endHanging();
+    await hangingGate;
   } finally {
     slots = null;
   }
-  assert.deepEqual(order, ['throws', 'rejects', 'hangs', 'last'], 'every hook was reached, in order');
+  assert.deepEqual(order.filter((x) => x !== 'unlock-finished' && x !== 'hangs-ended'), ['throws', 'rejects', 'hangs', 'last'], 'every hook was reached, in order');
+  assert.ok(order.includes('unlock-finished'));
   assert.equal(isSessionUnlocked(), true);
 });
 
@@ -187,7 +204,6 @@ test('U6 source pins: the hook is fired from exactly two places (the end of init
 });
 
 // ── the notice can arrive late: nothing of an owner who is no longer active may be readable ─────────────────────────────────────────
-const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 test('U7 (P0, control) a lock right after an unlock leaves nothing loaded', async () => {
   const a = owner();
@@ -199,7 +215,7 @@ test('U7 (P0, control) a lock right after an unlock leaves nothing loaded', asyn
   lockSession();
   await initSessionKey(PASS);
   lockSession(); // at once, before the notice has read who is active
-  await wait(300);
+  await drain();
   assert.equal(effectiveTrusted(a, peerOf(11)), false, 'locked: nothing of A is readable');
 });
 
@@ -214,7 +230,7 @@ test('U8 (P1) an unlock whose notice is still reading the active owner, then a s
   await initSessionKey(PASS); // A is still the stored active owner
   await setActiveFingerprint(b); // the create/restore shape: a switch at once
   assert.equal(await getActiveFingerprint(), b);
-  await wait(300); // time for any late notice to land
+  await drain(); // time for any late notice to land
   assert.equal(effectiveTrusted(a, peerOf(12)), false, 'A must not be readable while B is active');
 });
 
@@ -226,11 +242,11 @@ test('U9 (P2) two switches that overlap: the owner of the first is not loaded un
   await setActiveFingerprint(a);
   await mutualAndGranted(a, 13);
   await setActiveFingerprint(c);
-  await wait(100);
+  await drain();
   assert.equal(effectiveTrusted(a, peerOf(13)), false, 'control: C active, A cleared');
   await Promise.all([setActiveFingerprint(a), setActiveFingerprint(b)]);
   assert.equal(await getActiveFingerprint(), b);
-  await wait(300);
+  await drain();
   assert.equal(effectiveTrusted(a, peerOf(13)), false, 'A must not be readable while B is active');
 });
 
@@ -246,7 +262,7 @@ test('U10 (P3) a write for the previous owner that commits after a switch invali
   await setActiveFingerprint(b);
   await write;
   assert.equal(await getActiveFingerprint(), b);
-  await wait(300);
+  await drain();
   assert.equal(effectiveTrusted(a, peerOf(14)), false, 'A must not be readable while B is active');
 });
 
@@ -261,7 +277,7 @@ test('U11 a switch while the session is LOCKED fires nothing (held by behaviour,
   armed = (who) => { told.push(who); };
   try {
     await setActiveFingerprint(b); // locked: there is nothing to load and nobody to tell
-    await wait(150);
+    await drain();
     assert.deepEqual(told, [], 'no notice from a switch while locked');
     await initSessionKey(PASS);
     await settle(() => effectiveTrusted(b, peerOf(16)));
