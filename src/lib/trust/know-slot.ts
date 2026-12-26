@@ -78,6 +78,35 @@ export function knowLookupKey(slotOfP: Uint8Array, fpP: string): Uint8Array {
   return binding('z', slotOfP.subarray(0, PART), fpP);
 }
 
+/** The reverse lookup: find candidate presenter slots by their last 16 bytes. */
+export function knowPresenterLookupKey(slotOfV: Uint8Array, fpV: string): Uint8Array {
+  checkSlot(slotOfV);
+  checkFp(fpV);
+  return binding('c', slotOfV.subarray(BIND), fpV);
+}
+
+/**
+ * Both lookups for every slot of ONE sender's table: the fixed part of each hash input is laid out once, so a slot costs two hashes and nothing else.
+ * Same values as knowLookupKey and knowPresenterLookupKey (pinned by a test).
+ */
+export function knowLookupsFor(fp: string): (slot: Uint8Array) => { asPresenter: Uint8Array; asVoucher: Uint8Array } {
+  checkFp(fp);
+  const layout = (kind: 'c' | 'z') => {
+    const head = concatBytes(lpStr(`svrnty:know-slot-${kind}:v1`), lpBin(new Uint8Array(PART)));
+    const input = concatBytes(head, lpBin(hexToBytes(fp)));
+    return (part: Uint8Array) => {
+      input.set(part, head.length - PART);
+      return sha256(input).subarray(0, BIND);
+    };
+  };
+  const z = layout('z');
+  const c = layout('c');
+  return slot => {
+    checkSlot(slot);
+    return { asPresenter: z(slot.subarray(0, PART)), asVoucher: c(slot.subarray(BIND)) };
+  };
+}
+
 export function knowTieHolds(slotA: Uint8Array, fpA: string, slotB: Uint8Array, fpB: string): boolean {
   checkSlot(slotA);
   checkSlot(slotB);

@@ -443,8 +443,8 @@ test('RETIRED this producer is the roll-era one and nothing shipped may reach it
 
   assert.deepEqual(importers('know-producer'), ['src/lib/trust/know-session-store.ts'], 'only its own session store imports the producer');
   assert.deepEqual(uses('buildKnowRegion'), ['src/lib/trust/know-producer.ts'], 'the builder is named nowhere but in its own file');
-  const typeOnly = ['src/lib/trust/know-held-store.ts', 'src/lib/trust/know-run-store.ts', 'src/lib/trust/know-token.ts'];
-  assert.deepEqual(importers('know-session-store'), ['src/lib/identity/client-store.ts', ...typeOnly], 'the session store is imported by the client store and (two interface types) by the run store, the token module and the held store');
+  const typeOnly = ['src/lib/trust/know-held-store.ts', 'src/lib/trust/know-run-store.ts', 'src/lib/trust/know-table-store.ts', 'src/lib/trust/know-token.ts'];
+  assert.deepEqual(importers('know-session-store'), ['src/lib/identity/client-store.ts', ...typeOnly], 'the session store is imported by the client store and (two interface types) by the run store, the token module, the held store and the table store');
   for (const f of typeOnly) {
     assert.match(code(f), /import type \{ KnowKV, KnowSealer \} from '\.\/know-session-store';/, `${f} takes types only`);
     assert.doesNotMatch(code(f).replace(/import type [^;]*;/g, ''), /know-session-store/);
