@@ -234,3 +234,26 @@ test('ORDER BY LIST: among leaving sets, a used NEWER set closes a never-used ol
   await rounds(w, a, b);
   assert.deepEqual(bodies(w, B), ['on K2'], 'the older leaving set uses nothing after the newer one was used');
 });
+
+test('ORDER BY LIST: an end that stopped halfway (a used waiting row ended, the leaving row before it not yet) leaves the never-used leaving set closed', async () => {
+  const w = world();
+  const a = w.phone(A, () => 0);
+  const b = w.phone(B, () => 0);
+  // Bo's list: a current set nobody has used, OLD leaving (never used), PAIR waiting (seeded, so Ann's cells on it open). A cell is
+  // opened row by row in this order and refused at the first ENDED row, so an ended waiting row after OLD does not stop a cell on
+  // OLD: only the order guard does.
+  w.keySets.set(`${B}>${A}`, { current: cur(NEW), others: [set(OLD, 'leaving'), set(PAIR, 'waiting')] });
+  await send(a, B, 'on waiting');
+  await w.fetch(B, A);
+  assert.deepEqual(bodies(w, B), ['on waiting'], 'setup: the waiting set delivers');
+  // The stop: Bo's end wrote the waiting row and stopped before the others.
+  const store = w.stores.get(B)!;
+  const row = (await store.getRow(R(A, PAIR)))!;
+  assert.notEqual(row.recvHighest, '0', 'setup: the waiting row has used an update');
+  await store.putRow(R(A, PAIR), { ...row, ended: true, out: [], held: [] });
+  w.keySets.set(`${A}>${B}`, onlyKey(OLD)); // somebody who holds only the old key
+  await send(a, B, 'old-1');
+  await rounds(w, a, b);
+  assert.deepEqual(bodies(w, B), ['on waiting'], 'GUARD: nothing on the old set is delivered');
+  assert.equal((await store.getRow(R(A, OLD)))?.recvHighest ?? '0', '0', 'GUARD: the old set used nothing');
+});

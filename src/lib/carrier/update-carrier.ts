@@ -1743,7 +1743,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   /**
    * Whether a leaving row must use nothing more: the contact's current or waiting row has used an update, or a leaving set that
    * comes before it in the provider's list (newest first) has. The eras don't decide it: an era counts takes, not the age of a set,
-   * so a set this phone never used would take last and look newest. A row that cannot be read counts as used.
+   * so a set this phone never used would take last and look newest. A row that cannot be read counts as used, and so does an ended
+   * row that had used one: an end that stopped halfway (one row ended, the leaving one not yet) leaves the leaving set closed.
    */
   async function newerRowUsed(id: string, peer: string): Promise<boolean> {
     const held = await heldRows(peer);
@@ -1757,7 +1758,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       } catch {
         return true;
       }
-      if (st && !st.ended && BigInt(st.recvHighest) > BigInt(0)) return true;
+      if (st && BigInt(st.recvHighest) > BigInt(0)) return true;
     }
     return false;
   }
