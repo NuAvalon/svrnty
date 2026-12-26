@@ -1740,17 +1740,25 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     return false;
   }
 
-  /** Whether a row of this contact from a newer key set (a higher era) has used an update. A row that cannot be read counts as one. */
-  async function newerRowUsed(id: string, peer: string, era: number): Promise<boolean> {
-    for (const other of await peerRows(peer)) {
-      if (other === id) continue;
+  /**
+   * Whether a leaving row must use nothing more: the contact's current or waiting row has used an update, or a leaving set that
+   * comes before it in the provider's list (newest first) has. The eras don't decide it: an era counts takes, not the age of a set,
+   * so a set this phone never used would take last and look newest. A row that cannot be read counts as used, and so does an ended
+   * row that had used one: an end that stopped halfway (one row ended, the leaving one not yet) leaves the leaving set closed.
+   */
+  async function newerRowUsed(id: string, peer: string): Promise<boolean> {
+    const held = await heldRows(peer);
+    const at = held.findIndex((r) => r.id === id);
+    for (const [i, other] of held.entries()) {
+      if (other.id === id) continue;
+      if (other.role === 'leaving' && at >= 0 && i > at) continue; // an older leaving set never closes a newer one
       let st: PeerState | undefined;
       try {
-        st = await deps.store.getRow(other);
+        st = await deps.store.getRow(other.id);
       } catch {
         return true;
       }
-      if (st && !st.ended && (st.era ?? 0) > era && BigInt(st.recvHighest) > BigInt(0)) return true;
+      if (st && BigInt(st.recvHighest) > BigInt(0)) return true;
     }
     return false;
   }
@@ -1866,7 +1874,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
             if (cur.inbox.length === 0) delete cur.inbox;
             // Room again: a held update the full row could not use is used now (it does not wait for its sender to send it again).
             const highest = cur.recvHighest;
-            if (!(role === 'leaving' && (await newerRowUsed(id, peer, cur.era ?? 0)))) await drain({ id, peer }, cur);
+            if (!(role === 'leaving' && (await newerRowUsed(id, peer)))) await drain({ id, peer }, cur);
             if (cur.recvHighest !== highest) cur.ackOwedAt = cur.ackOwedAt ?? deps.now();
             await save(id, cur, role ?? undefined);
           });
@@ -2139,9 +2147,9 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     }
     if (inner.seq > highest + SEQ_WINDOW) return 'refused';
 
-    // ORDER ACROSS SETS: once a newer key set's row of this contact has used an update, a leaving row uses nothing more (it would reach
-    // a feature with a lower era). It is refused, not acked: its sender moves it to the current set when the leaving set ends.
-    if (r.role === 'leaving' && (await newerRowUsed(r.id, peer, st.era ?? 0))) return 'refused';
+    // ORDER ACROSS SETS: once the current or a waiting row of this contact, or a newer leaving set, has used an update, a leaving row
+    // uses nothing more. It is refused, not acked: its sender moves it to the current set when the leaving set ends.
+    if (r.role === 'leaving' && (await newerRowUsed(r.id, peer))) return 'refused';
 
     // THE CUT ROAD: a cut opened under the epoch this row took ends the pair, so it is used at once, also past a gap or at a full row,
     // with its own (era, seq). Every update of this contact not yet handed to its feature is dropped first (on every row), so nothing
