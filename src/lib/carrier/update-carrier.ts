@@ -281,6 +281,8 @@ export interface CarrierTransport {
 export interface SentEntry {
   at: number;
   bytes: number;
+  /** 8 random bytes (hex), set when the entry is written: the upload's own handle, so a later correction never finds an entry by time. */
+  id?: string;
 }
 
 /**
@@ -1460,6 +1462,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const wait: Cell[] = [];
     let sent: SentEntry[] = [];
     let full = false;
+    // This upload's entry: corrected by its id after the replies (deferred cells were charged but never stored by the relay).
+    let mine = null as SentEntry | null; // set inside locked(): `as` keeps TypeScript from narrowing it to null
     await locked(async () => {
       // An unreadable send record, or one we failed to write, never reads as "nothing sent": bulk waits (the safe direction), updates go.
       if (deps.store.getSent) {
@@ -1496,20 +1500,22 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           left -= b;
         } else wait.push(c);
       }
-      if (go.length > 0 && deps.store.putSent && !full) {
+      if (go.length > 0) mine = { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0), id: bytesToHex(crypto.getRandomValues(new Uint8Array(8))) };
+      if (mine && deps.store.putSent && !full) {
         try {
-          await deps.store.putSent([...sent, { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) }]);
+          await deps.store.putSent([...sent, mine]);
           sentWriteFailed = false;
         } catch {
           // not counted: no bulk leaves on an uncounted upload, and the next batches wait until a write lands
           sentWriteFailed = true;
           full = true;
           for (let i = go.length - 1; i >= 0; i--) if (go[i].sealed.length > UPDATE_SEALED_MAX) wait.unshift(...go.splice(i, 1));
+          mine = go.length > 0 ? { ...mine, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) } : null;
         }
       }
-      if (go.length > 0 && full && deps.store.putSent) {
+      if (mine && full && deps.store.putSent) {
         unrecorded = unrecorded.filter((e) => now - e.at < BUDGET_WINDOW_MS); // bounded by the hour while the record stays broken
-        unrecorded.push({ at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) });
+        unrecorded.push(mine); // the same object: a correction finds it here until the record heals
       }
     });
     let replies: Awaited<ReturnType<CarrierTransport['depositBatch']>> = [];
@@ -1543,6 +1549,30 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const accepted = (i: number) => replies[i]?.peer === go[i].peer && !!replies[i]?.mailboxAck && replies[i]?.deferred !== true;
     /** The transport kept cell i back for its own window: not a refusal (a reply naming another recipient still is one). */
     const deferred = (i: number) => replies[i]?.peer === go[i].peer && replies[i]?.deferred === true;
+    // Deferred cells were charged before the upload but never stored by the relay (not posted, or answered "too many requests", which the relay does not charge): take their bytes back off THIS upload's entry (by id, never by time).
+    // Refused and accepted cells stay charged. A failed correction leaves the charge (too much counted is the safe side).
+    const unsent = go.reduce((n, c, i) => (deferred(i) ? n + storedBytes(c.sealed.length) : n), 0);
+    if (mine && unsent > 0) {
+      const id = mine.id;
+      await locked(async () => {
+        const held = unrecorded.find((e) => e.id === id);
+        if (held) {
+          held.bytes = Math.max(0, held.bytes - unsent);
+          unrecorded = unrecorded.filter((e) => e.bytes > 0);
+          return;
+        }
+        if (!deps.store.getSent || !deps.store.putSent) return; // recorded now, or healed in by a later upload: the id finds it either way
+        try {
+          const all = await deps.store.getSent();
+          const at = all.findIndex((e) => e.id === id);
+          if (at < 0) return; // aged out or healed away: nothing to correct
+          const left = all[at].bytes - unsent;
+          await deps.store.putSent(left > 0 ? all.map((e, k) => (k === at ? { ...e, bytes: left } : e)) : all.filter((_, k) => k !== at));
+        } catch {
+          // leave the charge
+        }
+      });
+    }
     await locked(async () => {
       const oldest = sent.length > 0 ? Math.min(...sent.map((e) => e.at)) : now;
       const freesAt = full ? now + RETRY_MS : Math.max(oldest + BUDGET_WINDOW_MS, now + RETRY_MS); // a record in doubt is retried soon
@@ -2741,7 +2771,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           // frees a real hour later. Bulk waits a little longer; update-class cells never wait on it.
           if (deps.store.getSent && deps.store.putSent) {
             const sent = await deps.store.getSent().catch(() => null);
-            if (sent && sent.some((e) => e.at > now)) await deps.store.putSent(sent.map((e) => ({ at: Math.min(e.at, now), bytes: e.bytes }))).catch(() => undefined);
+            if (sent && sent.some((e) => e.at > now)) await deps.store.putSent(sent.map((e) => ({ ...e, at: Math.min(e.at, now) }))).catch(() => undefined);
           }
           // Every stored row, plus each of those contacts' current row even before it is stored: a new current set with
           // nothing sent yet still has to take over what its older set left unacked.

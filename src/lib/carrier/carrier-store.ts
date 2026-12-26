@@ -340,7 +340,7 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     isObj(v) && exactKeys(v, ['v', 'id', 'at'], ['v', 'id', 'at']) && v.v === 1 && v.id === expectId && Array.isArray(v.at) && v.at.length <= RESETS_KEPT && v.at.every(isTime) ? (v.at as number[]) : null;
   const parseSent = (v: unknown): SentEntry[] | null =>
     isObj(v) && exactKeys(v, ['v', 'sent'], ['v', 'sent']) && v.v === 1 && Array.isArray(v.sent) && v.sent.length <= SENT_KEPT &&
-    v.sent.every((e) => isObj(e) && exactKeys(e, ['at', 'bytes'], ['at', 'bytes']) && isTime(e.at) && Number.isSafeInteger(e.bytes) && (e.bytes as number) >= 0)
+    v.sent.every((e) => isObj(e) && exactKeys(e, ['at', 'bytes', 'id'], ['at', 'bytes']) && isTime(e.at) && Number.isSafeInteger(e.bytes) && (e.bytes as number) >= 0 && (!('id' in e) || (isHexStr(e.id) && (e.id as string).length === 16)))
       ? (v.sent as SentEntry[])
       : null;
   const isParting = (e: unknown): e is PartingCell =>
@@ -485,7 +485,7 @@ export function createSealedCarrierStores(deps: CarrierStoreDeps): SealedCarrier
     },
     async putSent(sent) {
       if (!Array.isArray(sent) || !sent.every((e) => isTime(e.at) && Number.isSafeInteger(e.bytes) && e.bytes >= 0)) throw new Error('carrier store: a malformed send record');
-      await write((await L()).sent, parseSent, plain('the send record'), { v: 1, sent: sent.slice(-SENT_KEPT).map((e) => ({ at: e.at, bytes: e.bytes })) });
+      await write((await L()).sent, parseSent, plain('the send record'), { v: 1, sent: sent.slice(-SENT_KEPT).map((e) => (e.id === undefined ? { at: e.at, bytes: e.bytes } : { at: e.at, bytes: e.bytes, id: e.id })) });
     },
     async getParting() {
       return (await readAt((await L()).parting, parseParting, plain('the parting cells'))).value ?? [];
