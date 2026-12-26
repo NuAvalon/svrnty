@@ -90,6 +90,19 @@ test('P1 round trip: a hybrid-sealed, hybrid-signed response with the five field
   assert.deepEqual(pj!.carriedPass, CARRIED);
 });
 
+test('P1b a genuine REPEAT on an accepted invite hands its whole answer on when it carries a set; without one, or with a failed signature, nothing is handed on', async () => {
+  const repeat = async (s: SignedJoinerResponse) => verifyJoinerResponse(await sealHybrid(s), { fingerprint: alice.fp, privateKeyArmored: alice.priv, passphrase: alice.pass, hybrid: aliceHybrid },
+    (n) => (n === CODE ? 'already-accepted' : false), { requirePq: true });
+  const r = await repeat(await sign(withCarried()));
+  assert.ok(r && 'replay' in r && r.replay === 'duplicate');
+  assert.deepEqual(r.again, await verify(await sealHybrid(await sign(withCarried()))), 'exactly what a first delivery would give');
+  assert.deepEqual(await repeat(await sign(buildJoinerResponseEnvelope(args()))), { replay: 'duplicate', fingerprint: bob.fp, inviteNonce: CODE });
+  const forged = await sign(withCarried());
+  (forged.envelope as unknown as Record<string, unknown>)[FIELD_OF.passId] = 'f6'.repeat(16);
+  const f = await repeat(forged);
+  assert.ok(f && 'replay' in f && f.replay !== 'duplicate' && !('again' in f));
+});
+
 test('P2 compat: a response with NONE of the five fields still verifies (old joiner, or a joiner with no v2 mailbox) and has NO carriedPass key', async () => {
   const pj = await verify(await sealHybrid(await sign(buildJoinerResponseEnvelope(args()))));
   assert.ok(pj);

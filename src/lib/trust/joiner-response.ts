@@ -114,7 +114,7 @@ export interface PendingJoiner {
   ts: string;
   /**
    * #1105 M1: the joiner's pass for the giver and the pair key K, present only when the response carried all five fields AND opened on the
-   * hybrid leg. Holds a SECRET: never copy it into the Gate map (plaintext) or any log; the giver keeps it in memory until its own Admit.
+   * hybrid leg. Holds a SECRET: never copy it into the Gate map or any log; the giver keeps it in the owner-sealed held answers until its own Admit.
    */
   carriedPass?: JoinerCarriedPass;
 }
@@ -500,7 +500,8 @@ export type JoinerOracle = (nonce: string, joinerFp: string) => boolean | 'alrea
  * already-accepted pair but failed the key binding or signature. `failed-check`: the code was outstanding but the key binding or signature failed. The last two name ONLY the code: nothing about the claimed joiner was authenticated.
  */
 export type JoinerReplay =
-  | { replay: 'duplicate'; fingerprint: string; inviteNonce: string }
+  /** `again`: the whole answer, only when it carries a set. While the person still waits at the Gate, a newer set from the same invite takes the older one's place. */
+  | { replay: 'duplicate'; fingerprint: string; inviteNonce: string; again?: PendingJoiner }
   | { replay: 'forged'; inviteNonce: string }
   | { replay: 'failed-check'; inviteNonce: string }
   | { replay: 'spent'; inviteNonce: string };
@@ -645,9 +646,8 @@ export async function verifyJoinerResponse(
     }
   }
   if (spent) return { replay: 'spent', inviteNonce: envelope.invite_nonce };
-  if (replayed) return { replay: 'duplicate', fingerprint: derivedId, inviteNonce: envelope.invite_nonce };
   const authorityPin = canonicalAuthorityPin(envelope.joiner_next_authority_commitment);
-  return {
+  const answer: PendingJoiner = {
     fingerprint: derivedId,
     epoch: envelope.joiner_epoch,
     publicKeyArmored: envelope.joiner_public_key,
@@ -659,6 +659,8 @@ export async function verifyJoinerResponse(
     ts: envelope.ts,
     ...(carried !== 'none' ? { carriedPass: { ...carried } } : {}),
   };
+  if (replayed) return { replay: 'duplicate', fingerprint: derivedId, inviteNonce: envelope.invite_nonce, ...(answer.carriedPass ? { again: answer } : {}) };
+  return answer;
 }
 
 async function streamToText(data: unknown): Promise<string> {
