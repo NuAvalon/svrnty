@@ -185,12 +185,20 @@ async function lineFixture(opts: {
   const carrierA = new FakeCarrier();
   const carrierB = new FakeCarrier();
   const carrierV = new FakeCarrier();
-  const bondsA = new FakeBonds([bondWith(B, kAB, { litStamp: opts.litA ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialA ?? false })]);
-  const bondsB = new FakeBonds([bondWith(A, kAB, { litStamp: opts.litB ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialB ?? false })]);
+  const bondsA = new FakeBonds([
+    bondWith(B, kAB, { litStamp: opts.litA ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialA ?? false }),
+    ...((opts.viewerTrustsA ?? true) ? [bondWith(V, key32('A-V'))] : []),
+  ]);
+  const bondsB = new FakeBonds([
+    bondWith(A, kAB, { litStamp: opts.litB ?? stampAt(now - 15 * DAY), trialOptIn: opts.trialB ?? false }),
+    ...((opts.viewerTrustsB ?? true) ? [bondWith(V, key32('B-V'))] : []),
+  ]);
   const contactsA = [rel(B), rel(V, { mutualTrust: opts.viewerTrustsA ?? true })];
   const contactsB = [rel(A), rel(V, { mutualTrust: opts.viewerTrustsB ?? true })];
   const settingsA = createVisibilitySettings({ defaultTrustLevel: opts.defaultTrustLevel ?? 'know-trust' });
   const settingsB = createVisibilitySettings({ defaultTrustLevel: opts.defaultTrustLevel ?? 'know-trust' });
+  settingsA.setLevelFor(V, 'private');
+  settingsB.setLevelFor(V, 'private');
   const publisherA = createLinePublisher({ myFp: A, carrier: carrierA, bonds: bondsA, getContacts: () => contactsA, settings: settingsA, verifyLitStamp: (s) => verifyStamp(s), nowMs: () => now, isLinked: async () => true, trialInstantReleaseEnabled: opts.publisherFlag ?? false });
   const publisherB = createLinePublisher({ myFp: B, carrier: carrierB, bonds: bondsB, getContacts: () => contactsB, settings: settingsB, verifyLitStamp: (s) => verifyStamp(s), nowMs: () => now, isLinked: async () => true, trialInstantReleaseEnabled: opts.publisherFlag ?? false });
   const know = new FakeKnow();
