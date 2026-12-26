@@ -14,9 +14,12 @@ export function checkTableFp(fp: string): void {
   if (typeof fp !== 'string' || !/^[0-9a-f]{64}$/.test(fp)) throw new KnowSlotError('bad-fingerprint');
 }
 
-/** 240 places are 7,680 bytes: they fill one large carrier cell and leave room for the letter's head. */
+/**
+ * 240 places are 7,680 bytes: they fill one large carrier cell and leave room for the letter's head.
+ * A reader takes 3,840 places too, so that a sender may use that step later without older phones going dark.
+ */
 export function validTableLength(bytes: number): boolean {
-  return [240, 480, 960, 1920].includes(bytes / KNOW_SLOT_BYTES);
+  return [240, 480, 960, 1920, 3840].includes(bytes / KNOW_SLOT_BYTES);
 }
 
 /** Lossless binary string of the 16 bytes at `offset`, one code unit per byte: a map key, never shown. */
