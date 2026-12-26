@@ -36,7 +36,7 @@ import {
 import { JoinerOracleUnavailableError, type PendingJoiner, type JoinerReplay } from '@/lib/trust/joiner-response';
 import type { JoinerReplayCounts } from '@/lib/identity/client-store';
 import type { NoteWireV0 } from '@/lib/messaging/types';
-import { asMailboxEnvelopePackage } from './hybrid-dual-read';
+import { asMailboxEnvelopePackage, asGatedEnvelopePackage } from './hybrid-dual-read';
 import type { ReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
 import type { OpenLegCounter } from './open-leg-counter';
 import type { AdoptCounter } from '@/lib/messaging/session-adopt-policy';
@@ -1392,7 +1392,7 @@ interface V2Cycle {
 function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle, holdUnknownPass = false): Outcome | null {
   if (v === null) {
     // UNSEEN: not a package => refused as not-hybrid (acked, no row; counted here, the session never saw it); a package the gate never decided => a LOCAL fault
-    if (asMailboxEnvelopePackage(blob) === null) {
+    if (asGatedEnvelopePackage(blob) === null) {
       cycle.refused['not-hybrid'] = (cycle.refused['not-hybrid'] ?? 0) + 1;
       return { kind: 'terminal', cls: { benign: 'gate-refused' } };
     }
@@ -1450,7 +1450,7 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
   // genuinely terminal (corrupt / wrong-recipient) and is handled by the normal decrypt path below.
   if (
     deps.hybridSecretMissing &&
-    asMailboxEnvelopePackage(blob) != null &&
+    (deps.v2 ? asGatedEnvelopePackage : asMailboxEnvelopePackage)(blob) != null && // v2: a v2 letter waits for the secret like a v1 one
     (typeof deps.hybridSecretMissing === 'function' ? await deps.hybridSecretMissing() : true)
   ) {
     console.error(
