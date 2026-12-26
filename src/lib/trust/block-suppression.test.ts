@@ -118,7 +118,7 @@ test('§F3 fail-closed also holds for UNBLOCK on a null record (never materializ
   const m = makeStore(null);
   const r = await applyBlockSuppression(OWNER, PEER, false, m.store);
   assert.equal(r.wrote, false);
-  assert.equal(r.outcome, 'skipped-fail-closed');
+  assert.equal(r.outcome, 'no-list', 'its own word: an Unblock may finish where there is no list, never where it is damaged');
   assert.equal(m.setCalls(), 0);
 });
 
@@ -213,7 +213,7 @@ test('decideBlock: pure, and the same answer every time it runs', () => {
   const ok = (r: SuppressionRecord): SealedRead<SuppressionRecord> => ({ state: 'ok', value: r });
   const rec = { global: false, groups: [], persons: [OTHER] };
   assert.deepEqual(decideBlock({ state: 'absent' }, PEER, true), { write: { global: true, groups: [], persons: [PEER] }, result: 'added', includeBlockedContacts: true });
-  assert.deepEqual(decideBlock({ state: 'absent' }, PEER, false), { result: 'skipped-fail-closed' });
+  assert.deepEqual(decideBlock({ state: 'absent' }, PEER, false), { result: 'no-list' });
   for (const blocked of [true, false]) assert.deepEqual(decideBlock({ state: 'unreadable' }, PEER, blocked), { result: 'skipped-fail-closed' });
   assert.deepEqual(decideBlock(ok(rec), PEER, true), { write: { global: false, groups: [], persons: [OTHER, PEER] }, result: 'added' });
   assert.deepEqual(decideBlock(ok(rec), OTHER, true), { result: 'already' });

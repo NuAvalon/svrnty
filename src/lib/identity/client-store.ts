@@ -56,8 +56,8 @@ import { isExactBlockUpdate } from '../contacts/block-exception';
 import { answersBefore, beforeAdd, idFromKeys, personRowOf, spellingOf, whoAnswers, type PersonRow } from '../contacts/person-lookup';
 import { removeAllOwnerDataPlaintext } from './owner-data-legacy';
 import { blockPatch } from '../contacts/metadata-patches';
-import { AdmitBlockedError, BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
-export { AdmitBlockedError, BlockListUnreadableError, BlockNotListableError };
+import { AddBlockedError, AdmitBlockedError, BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
+export { AddBlockedError, AdmitBlockedError, BlockListUnreadableError, BlockNotListableError };
 import { admitContact } from '../trust/admit-contact';
 import { newInstall } from './install';
 import { DbUpgradeBlocked } from '../db-upgrade-blocked';
@@ -1098,7 +1098,7 @@ export type SealedRow = { key: string; value: { iv: string; ciphertext: string; 
 async function decodeSealed<T>(row: SealedRow | null, ownerFingerprint: string, recordId: string, parse: (x: unknown) => T | null): Promise<SealedRead<T>> {
   if (!_sessionKey) return { state: 'unreadable' };
   try {
-    if (!row?.value) return { state: 'absent' };
+    if (!row?.value) return row ? { state: 'absent', emptied: true } : { state: 'absent' };
     const parsed = parse(await decryptContactRecord<unknown>(_sessionKey, recordId, ownerFingerprint, row.value));
     return parsed === null ? { state: 'unreadable' } : { state: 'ok', value: parsed };
   } catch {
@@ -5944,15 +5944,27 @@ export async function addContact(ownerFingerprint: string, contact: Omit<Contact
   return addContactChecked(ownerFingerprint, contact, false);
 }
 
+/** For a screen that may write to an entry which is there already, instead of adding one (a card of somebody in the contacts): refused like the add itself when the block list or a blocked entry names them.
+ *  Asked before anything is written. A list that can't be asked stops nobody who is here already, and a new person is asked about again inside the add's own commit.
+ *  Who it is comes from the card's KEYS, never from the id as it is written there: the look-up accepts spellings that no block list knows. Keys that give no id are refused, not passed over. */
+export async function refuseIfBlocked(ownerFingerprint: string, card: Parameters<typeof idFromKeys>[0]): Promise<void> {
+  const person = await idFromKeys(card);
+  if (person === null) throw new ContactRefused('binding', 'the card\'s keys give no id; nothing was asked and nothing was written');
+  if ((await blockStanding(ownerFingerprint, person)).kind === 'on-list') throw new AddBlockedError('on-list', person);
+}
+
 /**
  * The hand-add dialog's add. A person added by hand starts PRIVATE and unanswered ('pending'), whatever the owner's default says, exactly as a file's contacts do: the dialog shows no
  * switch and hands nothing, so the start rule never runs for them and no default is read. The road is marked 'hand'. A person who is already a contact (found at the commit, including
- * one another tab added first, and a blocked one) refuses as ContactAlreadyHere: the add leaves their row exactly as it is.
+ * one another tab added first) refuses as ContactAlreadyHere: the add leaves their row exactly as it is. Somebody on the owner's block list, or with a blocked entry, is refused as AddBlockedError until the owner
+ * unblocks them; so is a new person the list can't be asked about who was blocked or removed on this device before. When the list can't be asked and nothing says so, they are added and `unasked` hears why.
  */
-export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>): Promise<ContactRecord> {
+export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, unasked?: (why: 'cannot-tell' | 'no-list') => void): Promise<ContactRecord> {
   let here = false;
-  const record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'hand') as ContactRecord['metadata'] }, false, undefined, undefined, undefined, () => { here = true; });
+  let last = null as BlockStanding | null;
+  const record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'hand') as ContactRecord['metadata'] }, false, undefined, undefined, undefined, () => { here = true; }, async (person) => (last = await blockStanding(ownerFingerprint, person)));
   if (here) throw new ContactAlreadyHere(record);
+  if (last?.kind === 'cannot-tell') unasked?.(last.noList ? 'no-list' : 'cannot-tell');
   return record;
 }
 
@@ -6036,7 +6048,7 @@ async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | nul
   return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt, snap)] };
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void): Promise<ContactRecord> {
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -6124,6 +6136,9 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     await casRetry(record.id, async () => {
       const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC, the row seal and the commit are all judged by this one snapshot
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
+      // The hand road asks the owner's block list, in every attempt, and what it read is pinned below. A Block is said before "already here"; a doubt only stops somebody who would be NEW.
+      const standing = person && askBlockList ? await askBlockList(person) : null;
+      if (person && standing?.kind === 'on-list') throw new AddBlockedError('on-list', person);
       if (person) {
         // Is the person here already? Asked in every attempt, so an add that lost to another tab's add of the same person finds them. A row with unreadable keys is not "here already":
         // the keys get a row of their own, blocked if that one is.
@@ -6133,6 +6148,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
         if (found) { already = keepStamp ? await withBlockOfBackup(ownerFingerprint, found, record) : found; tightened = already !== null && already !== found; return already !== null; } // null: gone in between, look again
         if (here.blocked) record = { ...record, ...blockPatch(record, true) };
       }
+      if (person && standing?.kind === 'cannot-tell' && standing.latch !== 'none') throw new AddBlockedError(standing.noList ? 'no-list' : 'cannot-tell', person);
       const startExpects: Expect[] = [];
       if (stampStart) {
         const d = await readVisibilityDefaultWithRow(ownerFingerprint);
@@ -6165,7 +6181,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const x = extra ? await extra(sealed(record), snap) : { expects: [], ops: [] };
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...(standing?.pins ?? []), ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
         [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops, ...forgotten.ops],
       );
     });
@@ -9108,7 +9124,7 @@ export async function blockStanding(ownerFp: string, peer: string): Promise<Bloc
   const list = await decodeSealed(listRow, ownerFp, SUPPRESSION_RECORD_ID, (x) => (isSuppressionRecord(x) ? x : null));
   let onList = list.state === 'ok' && list.value.persons.some((p) => canonicalPersonId(p) === person);
   let doubt = list.state !== 'ok';
-  let damage = list.state === 'unreadable';
+  let damage = list.state === 'unreadable' || (list.state === 'absent' && list.emptied === true);
   const remembered = _idsOfRows;
   const inBook = new Set<string>();
   for (const raw of raws) {

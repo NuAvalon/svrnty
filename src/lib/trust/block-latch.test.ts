@@ -200,16 +200,35 @@ test('Block: an upper-case or padded durable id is normalised before the pair id
 
 // ---------------------------------------------------------------- Unblock leaves the latch
 
-test('Unblock: flag then suppression, and the latch survives (the function has no latch port in its signature; the screen is pinned by a source guard when wired)', async () => {
+test('Unblock: suppression then flag, and the latch survives (the function has no latch port in its signature; the screen is pinned by a source guard when wired)', async () => {
   const w = world();
   w.latched.add(pairOf(P1));
   const r = await unblockKeepingLatch({
     writeBlockFlag: async () => { w.log.push('flag-off'); },
     applySuppression: async () => { w.log.push('suppression-off'); return { wrote: true, outcome: 'removed' as const }; },
   });
-  assert.deepEqual(w.log, ['flag-off', 'suppression-off']);
+  assert.deepEqual(w.log, ['suppression-off', 'flag-off']);
+  assert.equal(r.end, 'done');
   assert.equal(w.latched.has(pairOf(P1)), true);
   assert.equal(r.suppression, 'removed');
+});
+
+for (const [outcome, end, flag] of [
+  ['removed', 'done', 'gone'], ['already', 'done', 'gone'], ['no-durable-id', 'done', 'gone'], ['no-list', 'done', 'gone'],
+  ['skipped-fail-closed', 'unchecked', 'gone'], ['skipped-error', 'unchanged', 'stays'], ['added', 'unchanged', 'stays'], ['a-word-of-later', 'unchanged', 'stays'],
+] as const) {
+  test(`Unblock: the list says "${outcome}": the flag ${flag}, the end is "${end}"`, async () => {
+    let writes = 0;
+    const r = await unblockKeepingLatch({ writeBlockFlag: async () => { writes++; }, applySuppression: async () => ({ wrote: false, outcome: outcome as never }) });
+    assert.deepEqual([r.end, writes], [end, flag === 'gone' ? 1 : 0]);
+  });
+}
+
+test('Unblock: the flag write fails after the list write: said as still blocked, never thrown and never done', async () => {
+  for (const outcome of ['removed', 'already', 'no-list', 'skipped-fail-closed'] as const) {
+    const r = await unblockKeepingLatch({ writeBlockFlag: async () => { throw new Error('no'); }, applySuppression: async () => ({ wrote: true, outcome }) });
+    assert.equal(r.end, 'still-blocked', outcome);
+  }
 });
 
 // ---------------------------------------------------------------- Repair, forward pass: BLOCKED flag set, not in the record (state B3)

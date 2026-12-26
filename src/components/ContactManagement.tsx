@@ -60,7 +60,7 @@ import { VaultExportDialog } from '@/components/export/VaultExportDialog';
 import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
-  getAllContacts, listReadableContacts, assertBookOpens, UnreadableContactRows, hasUnprotectedContactRows, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere,
+  getAllContacts, listReadableContacts, assertBookOpens, UnreadableContactRows, hasUnprotectedContactRows, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere, AddBlockedError, refuseIfBlocked,
   getContact, getContactByFingerprint, readBeaconKeyRecord,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
@@ -81,7 +81,10 @@ import { withSafetyWrite, describeSafetyWriteFailure } from '@/lib/contacts/safe
 import { blockedImportNote, countBlocked, joinSummaries, splitBlocked } from '@/lib/contacts/own-file-blocks';
 import { importBlockedInto } from '@/lib/contacts/own-file-blocks-wiring';
 import { editFormPatch, linkHeldPatch } from '@/lib/contacts/metadata-patches';
-import { blockContactWithSets, removeContactWithLatch, setContactBlocked, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
+import { blockContactWithSets, removeContactWithLatch, setContactBlocked, unblockBeforeAdding, BlockUnfinishedError } from '@/lib/trust/block-latch-wiring';
+import { ADD_BLOCK_COPY, UnblockUnfinishedError, addBlockedMessage } from '@/lib/trust/block-list-error';
+import { afterUnblock } from '@/lib/trust/unblock-before-adding';
+import { BlockedAddNotice, type BlockedAdd } from '@/components/contacts/BlockedAddNotice';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { buildOwnCard } from '@/lib/identity/own-card';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
@@ -281,6 +284,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   // The hand-add dialog shows no switch: a person added by hand starts private and unanswered. `handAddAlready`: the last Add found the person already a contact and changed nothing (the
   // dialog stays open and says so); it holds the line handAddAlreadyLine chose for the row found.
   const [handAddAlready, setHandAddAlready] = useState<false | string>(false);
+  // The last add (typed or from a card) was refused by the block list: the line, and Unblock beside it. The two dialogs are never open together.
+  const [blockedAdd, setBlockedAdd] = useState<BlockedAdd | null>(null);
   const [editContactForm, setEditContactForm] = useState({
     id: '', name: '', email: '', fingerprint: '', public_key: '',
     notes: '',
@@ -512,6 +517,29 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
   // Each opening of the dialog starts without the already-a-contact line.
   useEffect(() => { setHandAddAlready(false); }, [showAddDialog]);
+  useEffect(() => { setBlockedAdd(null); }, [showAddDialog, showImportExchangeDialog]);
+
+  const refusedByList = (err: unknown): boolean => {
+    if (!(err instanceof AddBlockedError)) return false;
+    setBlockedAdd({ person: err.person, line: addBlockedMessage(err)!, offer: err.standing === 'on-list' });
+    return true;
+  };
+  // Unblock beside the refusal. The dialog keeps what it holds; the owner taps Add again, and the add asks the list again.
+  const handleUnblockBeforeAdding = async () => {
+    if (!fingerprint || !blockedAdd) return;
+    const { person } = blockedAdd;
+    setLoading(true);
+    try {
+      await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
+      setBlockedAdd({ person, ...afterUnblock(await unblockBeforeAdding(fingerprint, person), showAddDialog ? ADD_BLOCK_COPY.unblockedTyped : ADD_BLOCK_COPY.unblockedCard) });
+      await loadContacts();
+      onContactsChange?.();
+    } catch (err) {
+      setBlockedAdd({ person, line: contactFailureMessage(err, 'unblock'), offer: true });
+    } finally {
+      setLoading(false);
+    }
+  };
 
     const handleAddContact = async () => {
     if (!fingerprint) return;
@@ -525,20 +553,24 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (newContactForm.fingerprint === fingerprint) {
         throw new ContactInputError('add-self');
       }
+      setBlockedAdd(null);
+      let unasked: string | null = null;
       await addContactByHand(fingerprint, {
         name: newContactForm.name,
         email: newContactForm.email,
         fingerprint: newContactForm.fingerprint,
         public_key: newContactForm.public_key,
         trust_level: 'unverified',
-      });
+      }, (why) => { unasked = why === 'no-list' ? ADD_BLOCK_COPY.addedNoList : ADD_BLOCK_COPY.addedUnchecked; });
       setNewContactForm({ name: '', email: '', fingerprint: '', public_key: '' });
-      setShowAddDialog(false);
+      if (unasked !== null) setHandAddAlready(unasked); // added; the dialog stays open, emptied, for this one line
+      else setShowAddDialog(false);
       await loadContacts();
       onContactsChange?.();
     } catch (err) {
       // The person is already a contact: nothing was added and their row was not touched, so the dialog stays open and says so (never closes as if it had added them).
       if (err instanceof ContactAlreadyHere) { setHandAddAlready(handAddAlreadyLine(err.existing)); return; }
+      if (refusedByList(err)) return;
       setError(contactFailureMessage(err, 'add'));
     } finally {
       setLoading(false);
@@ -674,7 +706,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // open_vis flag); the read side is fail-closed too (ownerEdges !blocked). See blockPatch.
       // A write that protects the owner: it takes the book lock (shared) and the contact's lock so a poll-driven write cannot make it lose its comparison.
       // Block sets the beacon latch FIRST (it is the write that stops deposits), then the flag, then the suppression-record write, which is now AWAITED: a record write that did
-      // not finish is said out loud (and the repair at the next unlock or export completes it). Unblock undoes the flag and the record entry and leaves the latch (a later Trust tap clears its own).
+      // not finish is said out loud (and the repair at the next unlock or export completes it). Unblock takes the record entry away first, then the flag, and leaves the latch (a later Trust tap clears its own).
       // Unblock clears the flag on EVERY row of the person (a twin row left flagged would keep them refused: an unblock that does not unblock), all in one commit or none (unblockPerson).
       // Block writes the clicked row only: admission reads every row of the person, so one flag is enough.
       // the person's durable id comes from the row's KEYS, so a Block clicked on a row stored as a short prefix or in colon form still latches and suppresses
@@ -682,7 +714,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       const clickedRow = (await getContact(contact.id, fingerprint)) ?? { id: contact.id, fingerprint: contact.fingerprint };
       const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? contact.fingerprint;
       const writeBlockFlag = () => withSafetyWrite(contact.id, () => (blocked ? blockContactWithSets(fingerprint, contact.id, durableId) : unblockPerson(fingerprint, contact.id)));
-      const { finished, inviteDeferred } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
+      const { finished, inviteDeferred, unblock } = await setContactBlocked(fingerprint, durableId, blocked, writeBlockFlag);
       const afterBlock = await getContact(contact.id, fingerprint);
       setShowDetailDialog(false);
       // #572 part 2 (flip-blocker b + #111 satellite-completeness): block → DELETE the allowed_senders
@@ -698,6 +730,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       await loadContacts();
       onContactsChange?.();
       // The suppression write did not finish (the latch and the flag are in place): the existing catch words it as a failed Block, after the screen above has refreshed.
+      if (unblock && unblock !== 'done') throw new UnblockUnfinishedError(unblock);
       if (!finished) throw new BlockUnfinishedError();
       if (blocked && inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.block);
     } catch (err) {
@@ -798,6 +831,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
       setExchangeResult(null);
+      setBlockedAdd(null);
       const card = JSON.parse(exchangeImportData.trim());
       const contactIdentity = card.identity || card;
       if (!contactIdentity.fingerprint || !contactIdentity.public_key) {
@@ -822,6 +856,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         setExchangeResult({ success: false, message: CONTACT_REFUSAL_MESSAGES.importBinding });
         return;
       }
+
+      await refuseIfBlocked(fingerprint, contactIdentity); // before the look-up below: a blocked contact is refused, never answered as "you already have" and never filled in from the card
 
       const displayName = contactIdentity.display_name || contactIdentity.name || 'Unknown';
       const pqFields = d.pq
@@ -888,6 +924,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         }
       } else {
         // A card is a straight-to-book add, like a hand-add: the person starts private and stays so until the two phones are linked.
+        let unasked: string | null = null;
         await addContactByHand(fingerprint, {
           name: displayName,
           email: contactIdentity.email || '',
@@ -899,7 +936,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           ...mailboxField, // present ONLY under a valid signature (branch 4); dropped on 1/2/3
           ...pinField, // #787: present ONLY under a valid signature (branch 4) and only if canonical; dropped on 1/2/3
           ...beaconIntake.fields, // the beacon key and its generation: ONLY under a valid signature, a key that passed the checks and a readable own key
-        } as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>);
+        } as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, (why) => { unasked = why === 'no-list' ? ADD_BLOCK_COPY.addedNoList : ADD_BLOCK_COPY.addedUnchecked; });
         // Message tracks the pq disposition — loud only on a present-but-invalid signature (branch 3).
         const message =
           d.alarm === 'loud'
@@ -907,12 +944,14 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
             : d.alarm === 'soft-info'
               ? `Added "${displayName}" — their post-quantum key uses an unsupported format, so classical only.`
               : `Contact "${displayName}" added successfully.`;
-        setExchangeResult({ success: d.alarm !== 'loud', message });
+        setExchangeResult({ success: d.alarm !== 'loud', message: unasked === null ? message : `${message} ${unasked}` });
       }
       await loadContacts();
     } catch (err) {
       if (err instanceof SyntaxError) {
         setExchangeResult({ success: false, message: 'Invalid JSON — paste a valid identity exchange package' });
+      } else if (refusedByList(err)) {
+        // the line and Unblock are drawn from blockedAdd
       } else if (err instanceof ContactAlreadyHere) {
         setExchangeResult({ success: true, message: err.existing.name ? `You already have "${err.existing.name}".` : VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY_SHORT }); // added meanwhile by another road: nothing about them changed
       } else {
@@ -2200,17 +2239,18 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="fp" className="text-sm font-medium">Fingerprint</label>
-                <Input id="fp" value={newContactForm.fingerprint} onChange={e => { setNewContactForm(p => ({ ...p, fingerprint: e.target.value })); setHandAddAlready(false); }} placeholder="PGP fingerprint" />
+                <Input id="fp" value={newContactForm.fingerprint} onChange={e => { setNewContactForm(p => ({ ...p, fingerprint: e.target.value })); setHandAddAlready(false); setBlockedAdd(null); }} placeholder="PGP fingerprint" />
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="pubkey" className="text-sm font-medium">Public Key</label>
-                <Textarea id="pubkey" value={newContactForm.public_key} onChange={e => setNewContactForm(p => ({ ...p, public_key: e.target.value }))} placeholder="Paste PGP public key" className="font-mono text-xs" rows={5} />
+                <Textarea id="pubkey" value={newContactForm.public_key} onChange={e => { setNewContactForm(p => ({ ...p, public_key: e.target.value })); setBlockedAdd(null); }} placeholder="Paste PGP public key" className="font-mono text-xs" rows={5} />
               </div>
               <div data-testid="hand-add-visibility">
                 <p style={{ margin: 0, fontSize: 12, color: E.dim, lineHeight: 1.5 }}>{visibilitySwitchFill(VISIBILITY_SWITCH_COPY.HAND_ADD_STARTS_PRIVATE, newContactForm.name)}</p>
                 {handAddAlready ? (
                   <p role="status" style={{ margin: '8px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{handAddAlready}</p>
                 ) : null}
+                {blockedAdd ? <BlockedAddNotice blocked={blockedAdd} busy={loading} onUnblock={() => void handleUnblockBeforeAdding()} color={E.muted} accent={E.accent} /> : null}
               </div>
             </div>
             <DialogFooter>
@@ -2407,10 +2447,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
             <div className="py-4 space-y-3">
               <Textarea
                 value={exchangeImportData}
-                onChange={(e) => setExchangeImportData(e.target.value)}
+                onChange={(e) => { setExchangeImportData(e.target.value); setBlockedAdd(null); }}
                 placeholder="Paste the signed identity package here..."
                 className="font-mono text-xs h-48"
               />
+              {blockedAdd ? <BlockedAddNotice blocked={blockedAdd} busy={loading} onUnblock={() => void handleUnblockBeforeAdding()} color={E.muted} accent={E.accent} /> : null}
               {exchangeResult && (
                 <Alert variant={exchangeResult.success ? 'default' : 'destructive'}>
                   <AlertDescription className={exchangeResult.success ? 'text-emerald-400' : ''}>

@@ -41,6 +41,7 @@ export type BlockSuppressionOutcome =
   | 'removed' // unblock → person durable_id removed from the record (written)
   | 'already' // idempotent no-op: block an already-suppressed / unblock a non-suppressed person
   | 'no-durable-id' // keyless/gray contact (no canonical fingerprint) — nothing durable to suppress
+  | 'no-list' // unblock on a device that holds no list at all: there is nothing to take the person off
   | 'skipped-fail-closed' // record unreadable (null) — do NOT reduce suppression on doubt (block still holds)
   | 'skipped-error'; // a write failed (e.g. session locked mid-op) — swallowed; block still holds, later retry
 
@@ -66,7 +67,8 @@ export interface BlockSuppressionResult {
  * The decision, on the record as the store read it. PURE: the atomic update can run it more than once (it decides again on a newer record when another write landed first). Only a Block can create a record.
  */
 export function decideBlock(held: SealedRead<SuppressionRecord>, id: string, blocked: boolean): Decision<SuppressionRecord, BlockSuppressionOutcome> {
-  if (held.state === 'unreadable' || (held.state === 'absent' && !blocked)) return { result: 'skipped-fail-closed' };
+  if (held.state === 'unreadable') return { result: 'skipped-fail-closed' };
+  if (held.state === 'absent' && !blocked) return { result: held.emptied ? 'skipped-fail-closed' : 'no-list' }; // a row that lost its value is damage: who was on it is unknown
   const rec = held.state === 'ok' ? held.value : { global: true, groups: [], persons: [] };
   // One person = one id: the record names a person by the canonical id (person-id.ts), whatever spelling the contact row carries, or the strict carry parser refuses the entry and the whole
   // record is left out of the sealed vault. An id the rule refuses is not a person: nothing is written.
