@@ -227,10 +227,17 @@ test('viewer state: a record that does not fit is refused (version, length, size
 test('viewer state: the map is keyed by kind and contact; an unknown kind in a stored record is refused, never guessed', () => {
   const good = encodeKnowViewerState(annAt5());
   assert.equal(good[21], 1);
-  for (const k of [0, 2, 255]) {
+  for (const k of [0, 6, 255]) {
     const b = good.slice();
     b[21] = k;
     assert.throws(() => decodeKnowViewerState(b), /kind/);
+  }
+  // 2 to 5 are the leaving places, read back as themselves.
+  for (const [k, kind] of [[2, 'know-leaving-1'], [5, 'know-leaving-4']] as const) {
+    const b = good.slice();
+    b[21] = k;
+    const keys = [...decodeKnowViewerState(b).places.keys()];
+    assert.ok(keys.includes(knowPlaceKey(kind, 'a1'.repeat(32))) && !keys.includes(ANN) && keys.includes(BO));
   }
   assert.throws(() => newKnowViewerState(ED, 240, new Map([['a1'.repeat(32), 5]])));
   assert.throws(() => newKnowViewerState(ED, 240, new Map([['trust:' + 'a1'.repeat(32), 5]])));
