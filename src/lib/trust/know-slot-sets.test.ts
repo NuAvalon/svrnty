@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
 import type { CarrierKeySets } from '@/lib/carrier/update-carrier';
-import { KNOW_LEAVING_KINDS, knowSlotsFor } from './know-slot-sets';
+import { KNOW_LEAVING_KINDS, knowSlotsFor, knowTableSlots, type KnowContactSets } from './know-slot-sets';
 import { createKnowTies } from './know-ties';
 import { buildKnowFull, decodeKnowTable, drawKnowPlaces, knowPlaceKey } from './know-tables';
 
@@ -21,9 +21,9 @@ function phase(p: 0 | 1 | 2): CarrierKeySets {
 
 // A FULL table for viewer Z holding `me`'s places for `peer`, as K2 would build it; returned as the places Z's matcher takes.
 function tableFor(me: string, peer: string, sets: CarrierKeySets | null): Uint8Array {
-  const slots = knowSlotsFor({ sets, myFp: me, peerFp: peer, viewerFp: Z });
-  const places = drawKnowPlaces([...slots.keys()], 240, (k) => Math.floor(Math.random() * k));
-  const full = buildKnowFull({ padKey: randomBytes(32), viewerFp: Z, edition: randomBytes(16), size: 240, slots, places, writes: () => 0 });
+  const { size, slots } = knowTableSlots({ contacts: [{ peer, kind: 'sets', sets }], before: new Map(), myFp: me, viewerFp: Z });
+  const places = drawKnowPlaces([...slots.keys()], size, (k) => Math.floor(Math.random() * k));
+  const full = buildKnowFull({ padKey: randomBytes(32), viewerFp: Z, edition: randomBytes(16), size, slots, places, writes: () => 0 });
   return decodeKnowTable(full).places;
 }
 
@@ -107,4 +107,41 @@ test('KS-5 old and new both matching at the third person count as one tie', () =
   ties.setTable(B, tableFor(B, A, phase(1)));
   assert.deepEqual(ties.ties(), [[A, B]]);
   assert.deepEqual(ties.tiesOf(A), [B]);
+});
+
+// n contacts on their current set only, plus `moving` contacts who each hold a leaving set too.
+function book(n: number, moving: number): KnowContactSets[] {
+  return Array.from({ length: n }, (_, i) => ({ peer: fp(0x1000 + i), kind: 'sets' as const, sets: i < moving ? phase(1) : phase(0) }));
+}
+const leavingCount = (slots: Map<string, Uint8Array>) => [...slots.keys()].filter((k) => k.startsWith('know-leaving-')).length;
+
+test('KS-6 the step comes from the current places alone: leaving places only fill free ones, so a re-link never changes the size or throws', () => {
+  const full = knowTableSlots({ contacts: book(240, 1), before: new Map(), myFp: A, viewerFp: Z });
+  assert.equal(full.size, 240);
+  assert.equal(full.slots.size, 240);
+  assert.equal(leavingCount(full.slots), 0, 'no free place: the leaving one is left out');
+  const room = knowTableSlots({ contacts: book(239, 1), before: new Map(), myFp: A, viewerFp: Z });
+  assert.equal(room.size, 240);
+  assert.equal(leavingCount(room.slots), 1, 'one free place: the leaving one takes it');
+  const step = knowTableSlots({ contacts: book(200, 130), before: new Map(), myFp: A, viewerFp: Z });
+  assert.equal(step.size, 240, '200 contacts re-linking 130 of them stay at 240');
+  assert.equal(leavingCount(step.slots), 40);
+  const largest = knowTableSlots({ contacts: book(1920, 1), before: new Map(), myFp: A, viewerFp: Z });
+  assert.equal(largest.size, 1920);
+  assert.equal(leavingCount(largest.slots), 0);
+});
+
+test('KS-7 a key list that cannot be read keeps that contact\'s last places; the others\' changes still go; emptying it never reads the list', () => {
+  const C = fp(0x2001), D = fp(0x2002);
+  const first = knowTableSlots({ contacts: [{ peer: C, kind: 'sets', sets: phase(1) }, { peer: D, kind: 'sets', sets: phase(0) }], before: new Map(), myFp: A, viewerFp: Z });
+  const cKeys = [...first.slots.keys()].filter((k) => k.endsWith(`:${C}`));
+  assert.equal(cKeys.length, 2);
+  const next = knowTableSlots({ contacts: [{ peer: C, kind: 'unreadable' }, { peer: D, kind: 'sets', sets: phase(1) }], before: first.slots, myFp: A, viewerFp: Z });
+  for (const k of cKeys) assert.deepEqual(next.slots.get(k), first.slots.get(k), `${k} kept as it was`);
+  assert.equal([...next.slots.keys()].filter((k) => k.endsWith(`:${D}`)).length, 2, 'D\'s change still goes');
+  const removedD = knowTableSlots({ contacts: [{ peer: C, kind: 'unreadable' }, { peer: D, kind: 'emptied' }], before: next.slots, myFp: A, viewerFp: Z });
+  assert.equal([...removedD.slots.keys()].filter((k) => k.endsWith(`:${D}`)).length, 0, 'a Remove of somebody else does not wait');
+  assert.equal([...removedD.slots.keys()].filter((k) => k.endsWith(`:${C}`)).length, 2);
+  const removedC = knowTableSlots({ contacts: [{ peer: C, kind: 'emptied' }], before: removedD.slots, myFp: A, viewerFp: Z });
+  assert.equal(removedC.slots.size, 0, 'a Remove of that contact empties it without the list');
 });
