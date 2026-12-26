@@ -72,6 +72,7 @@ function db(): DatabaseSync {
   // For the clean-up, which asks by time alone: the index above starts with the mailbox and can't answer it, so without this one
   // every sweep read the whole table.
   d.exec('CREATE INDEX IF NOT EXISTS idx_envelopes_exp ON envelopes(expires_at);');
+  keepTotals(d, path);
   if (path !== ':memory:') {
     try { chmodSync(path, 0o600); } catch { /* best-effort; dir is 0700 */ }
   }
@@ -79,6 +80,53 @@ function db(): DatabaseSync {
   _db = d;
   sweepLater(d, 0);
   return d;
+}
+
+// ── What each mailbox holds ──
+/** The least a held letter counts for: a row costs its place in the table and three indexes, however small the letter. So a mailbox of N bytes never holds more than N / 1024 letters.
+ *  Both triggers carry this number, and a trigger that exists is kept: whoever changes it has to drop both in the same change. */
+export const LETTER_CHARGE_MIN = 1024;
+export const letterCharge = (blobBytes: number): number => Math.max(blobBytes, LETTER_CHARGE_MIN);
+
+declare global {
+  // The file whose totals were recounted in this process. Next.js bundles each route with its own copy of this module and its own connection; one recount is enough for all of them.
+  // eslint-disable-next-line no-var
+  var __mailboxTotalsCounted: string | undefined;
+}
+
+/**
+ * One row per mailbox that holds a letter: the bytes it holds, so that a deposit costs the same whatever is held. Two triggers change it in the statement that adds or removes the letter, so no
+ * writer can forget it. The row of an emptied mailbox goes with its last letter: this must not become a list of every mailbox that ever got mail.
+ * A letter that has expired counts until the clean-up takes it. The first opening in a process counts again from the letters, in the transaction that makes the triggers.
+ */
+function keepTotals(d: DatabaseSync, path: string): void {
+  const charge = (row: string) => `MAX(octet_length(${row}blob), ${LETTER_CHARGE_MIN})`;
+  d.exec('BEGIN IMMEDIATE');
+  try {
+    d.exec('CREATE TABLE IF NOT EXISTS mailbox_totals (mailbox_id TEXT PRIMARY KEY NOT NULL, bytes INTEGER NOT NULL) WITHOUT ROWID;');
+    d.exec(`CREATE TRIGGER IF NOT EXISTS envelopes_total_add AFTER INSERT ON envelopes BEGIN
+      INSERT INTO mailbox_totals (mailbox_id, bytes) VALUES (NEW.mailbox_id, ${charge('NEW.')}) ON CONFLICT (mailbox_id) DO UPDATE SET bytes = bytes + excluded.bytes;
+    END;`);
+    d.exec(`CREATE TRIGGER IF NOT EXISTS envelopes_total_take AFTER DELETE ON envelopes BEGIN
+      UPDATE mailbox_totals SET bytes = bytes - ${charge('OLD.')} WHERE mailbox_id = OLD.mailbox_id;
+      DELETE FROM mailbox_totals WHERE mailbox_id = OLD.mailbox_id AND bytes <= 0;
+    END;`);
+    if (path === ':memory:' || globalThis.__mailboxTotalsCounted !== path) {
+      d.exec('DELETE FROM mailbox_totals');
+      d.exec(`INSERT INTO mailbox_totals (mailbox_id, bytes) SELECT mailbox_id, SUM(${charge('')}) FROM envelopes GROUP BY mailbox_id`);
+    }
+    d.exec('COMMIT');
+  } catch (e) {
+    d.exec('ROLLBACK');
+    throw e;
+  }
+  globalThis.__mailboxTotalsCounted = path;
+}
+
+/** The bytes this mailbox holds, by the charge above. 0 for one that is empty or was never used. */
+export function mailboxBytesHeld(mailboxId: string): number {
+  const row = db().prepare('SELECT bytes FROM mailbox_totals WHERE mailbox_id = ?').get(mailboxId) as { bytes: number } | undefined;
+  return row?.bytes ?? 0;
 }
 
 /** True while the write-ahead log may still hold letters that were deleted. */
@@ -148,6 +196,7 @@ export function __closeDbForTests(): void {
   if (_db) {
     _db.close();
     _db = undefined;
+    globalThis.__mailboxTotalsCounted = undefined; // a new process counts again
   }
 }
 
@@ -220,10 +269,7 @@ export function depositEnvelope(
     .get(mailboxId, now) as { c: number };
   if (row.c >= cfg.cap) return { ok: false, status: 429 };
   // The same limit in bytes: a thousand full-size blobs is a lot more disk than a thousand notes. Same 429, so the same bounded residual as the count cap.
-  const held = d
-    .prepare('SELECT COALESCE(SUM(octet_length(blob)), 0) AS b FROM envelopes WHERE mailbox_id = ? AND expires_at > ?')
-    .get(mailboxId, now) as { b: number };
-  if (held.b + Buffer.byteLength(blob) > cfg.mailboxBytesCap) return { ok: false, status: 429 };
+  if (mailboxBytesHeld(mailboxId) + letterCharge(Buffer.byteLength(blob)) > cfg.mailboxBytesCap) return { ok: false, status: 429 };
 
   // The same id, expired but not cleaned up yet, is gone for everybody: it makes room for the new one.
   if (existing) d.prepare('DELETE FROM envelopes WHERE mailbox_id = ? AND envelope_id = ? AND expires_at <= ?').run(mailboxId, envId, now);
@@ -284,15 +330,15 @@ export function pollMailboxPage(mailboxId: string, after: string, now: number): 
   return page;
 }
 
+/** The `+` keeps SQLite from walking the whole mailbox by date: each letter is looked up by its id, so an ack costs the same whatever else is held. */
+export const ackSql = (ids: number): string => `DELETE FROM envelopes WHERE mailbox_id = ? AND +expires_at > ? AND envelope_id IN (${Array(ids).fill('?').join(',')})`;
+
 /** Ack-delete (owner-only). Removes the listed ids from the mailbox. Returns the count removed. */
 export function ackDelete(mailboxId: string, envelopeIds: string[], now: number): number {
   const d = db();
   if (!Array.isArray(envelopeIds) || envelopeIds.length === 0) return 0;
-  const placeholders = envelopeIds.map(() => '?').join(',');
   const res = d
-    .prepare(
-      `DELETE FROM envelopes WHERE mailbox_id = ? AND expires_at > ? AND envelope_id IN (${placeholders})`,
-    )
+    .prepare(ackSql(envelopeIds.length))
     .run(mailboxId, now, ...envelopeIds);
   if (Number(res.changes) > 0) logHoldsDeleted = true;
   return Number(res.changes);

@@ -235,7 +235,7 @@ test('P4 a refused deposit spends none of the budget', async () => {
 
 test('P5 a mailbox past its byte cap refuses more, another mailbox is unaffected, and an ack frees room', async () => {
   process.env.RELAY_MAILBOX_BYTES_CAP = '2500';
-  const blob = 'x'.repeat(1000);
+  const blob = 'x'.repeat(1024);
   assert.equal((await deposit(MB, blob)).status, 200);
   assert.equal((await deposit(MB, blob)).status, 200);
   assert.equal((await deposit(MB, blob)).status, 429, 'a third would pass 2500 bytes');
@@ -247,8 +247,8 @@ test('P5 a mailbox past its byte cap refuses more, another mailbox is unaffected
 });
 
 test('P5 a mailbox can be filled exactly to its byte cap', async () => {
-  process.env.RELAY_MAILBOX_BYTES_CAP = '2000';
-  const blob = 'x'.repeat(1000);
+  process.env.RELAY_MAILBOX_BYTES_CAP = '2048';
+  const blob = 'x'.repeat(1024);
   assert.equal((await deposit(MB, blob)).status, 200);
   assert.equal((await deposit(MB, blob)).status, 200);
   assert.equal((await deposit(MB, 'y')).status, 429);
@@ -479,8 +479,8 @@ test('a deposit above the floor is charged what it is', async () => {
 });
 
 test('the mailbox byte cap counts bytes, not characters', async () => {
-  process.env.RELAY_MAILBOX_BYTES_CAP = '10';
-  assert.equal((await deposit(MB, 'é'.repeat(5))).status, 200);
+  process.env.RELAY_MAILBOX_BYTES_CAP = '2048';
+  assert.equal((await deposit(MB, 'é'.repeat(1024))).status, 200);
   assert.equal((await deposit(MB, 'a')).status, 429);
 });
 
@@ -492,6 +492,7 @@ test('SQLite here has octet_length (3.43 or newer): older, and every deposit wou
 
 test('the byte count takes each length from the record header, never reading the blob', () => {
   const src = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-store.ts'), 'utf8');
-  assert.match(src, /SUM\(octet_length\(blob\)\)/);
+  assert.match(src, /`MAX\(octet_length\(\$\{row\}blob\), \$\{LETTER_CHARGE_MIN\}\)`/); // the one expression the triggers and the recount are built from
+  assert.doesNotMatch(src, /[^_]length\(\$?\{?\w*\}?blob\)/);
   assert.doesNotMatch(src, /CAST\(blob/);
 });

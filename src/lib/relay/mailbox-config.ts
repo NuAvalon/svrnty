@@ -63,7 +63,7 @@ export interface MailboxConfig {
   inviteRequired: boolean;
   /** L4: refuse NEW deposits (429) once the relay's data filesystem is at least this % used. Polls/acks never refused. */
   diskWatermarkPct: number;
-  /** Bytes one mailbox may hold, alongside the message count. Same 429 as the count cap. */
+  /** Bytes one mailbox may hold, alongside the message count; a letter counts for at least 1 KiB (mailbox-store.ts, letterCharge). Same 429 as the count cap. */
   mailboxBytesCap: number;
   /** Most deposit addresses tracked at once. Past it, expired ones are swept, then new ones share one overflow bucket. */
   rateLimitIpCap: number;

@@ -10,6 +10,7 @@
 import { forgetExpiredDeposits } from './deposit-budget';
 import { forgetExpiredGrowCounts } from './grow-limits';
 import { forgetExpiredMailboxRates } from './mailbox-rate-limit';
+import { forgetExpiredShares } from './mailbox-share';
 import { forgetExpiredOwnerRates } from './owner-route-budget';
 
 const EVERY_MS = 60_000;
@@ -19,6 +20,7 @@ const LISTS: ReadonlyArray<readonly [name: string, forget: (now: number) => void
   ['messages per address', forgetExpiredMailboxRates],
   ['owner requests', forgetExpiredOwnerRates],
   ['message bytes per network', forgetExpiredDeposits],
+  ['mailbox bytes per network', forgetExpiredShares],
 ];
 
 declare global {
