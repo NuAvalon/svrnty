@@ -50,6 +50,7 @@ const MAX_FEATURE_LEN = 32;
 export const SLOT_BYTES = 80;
 const FLAG_CUT = 1;
 const BODY_AT = HEADER_LEN + MAX_FEATURE_LEN + SLOT_BYTES;
+export const SEAL_OVERHEAD_BYTES = BLOB_NONCE_LEN + BODY_AT + GCM_TAG_LEN;
 const U64_MAX = BigInt(2) ** BigInt(64) - BigInt(1);
 
 export type InnerType = 'update' | 'ack' | 'restore';
