@@ -205,7 +205,7 @@ test('every file that handles an address is known here, and every list among the
   const found = [...top, ...inFolder('app'), ...inFolder('src')]
     .filter((p) => /\.[cm]?[jt]sx?$/.test(p) && !/\.test\.[cm]?[jt]sx?$/.test(p))
     .filter((p) => /\b(getClientIP|budgetKeyOf|networkKeyOf|CLIENT_IP_HEADER|remoteAddress)\b|x-svrnty-client-ip|x-forwarded-for|x-real-ip|cf-connecting-ip/i.test(readFileSync(join(root, p), 'utf8'))).sort();
-  const keepsAList = ['src/lib/relay/deposit-budget.ts', 'src/lib/relay/grow-limits.ts', 'src/lib/relay/mailbox-rate-limit.ts', 'src/lib/relay/owner-route-budget.ts'];
+  const keepsAList = ['src/lib/relay/deposit-budget.ts', 'src/lib/relay/grow-limits.ts', 'src/lib/relay/mailbox-rate-limit.ts', 'src/lib/relay/mailbox-share.ts', 'src/lib/relay/owner-route-budget.ts'];
   const onlyPassesItOn = ['app/api/relay/envelope/route.ts', 'app/api/relay/route.ts', 'src/lib/relay/client-ip.ts', 'src/lib/satellite/forward-client-ip.ts'];
   assert.deepEqual(found, [...keepsAList, ...onlyPassesItOn].sort(), 'a new file handles addresses. If it keeps any, add its clean-up to LISTS in forget-expired.ts');
   const lists = readFileSync(join(__dirname, 'forget-expired.ts'), 'utf8');

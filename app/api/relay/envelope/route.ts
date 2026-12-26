@@ -2,12 +2,13 @@
 // Return-channel DEPOSIT. POST {mailbox_id, blob} → UNIFORM ack (I-4 deposit-side): the response
 // reveals nothing about R's mailbox state (exists/empty/full). Any writer may deposit (demo:
 // rate-limited); the relay verifies NO sender identity (that's content-auth inside the opaque blob).
-// Every REFUSAL is uniform too: whatever the reason (per-IP rate, disk watermark, deposit budget, mailbox at cap), the depositor gets the
+// Every REFUSAL is uniform too: whatever the reason (per-IP rate, disk watermark, deposit budget, mailbox at cap, this network's share of it), the depositor gets the
 // one refusal below, the same status, body and headers. The reason is only in the operator's log (deposit-429-log.ts).
 // Sibling of the single-use relay at ../route.ts — the dead-drop is left untouched.
 
 import { NextResponse } from 'next/server';
-import { depositEnvelope } from '@/lib/relay/mailbox-store';
+import { depositEnvelope, letterCharge, mailboxBytesHeld } from '@/lib/relay/mailbox-store';
+import { chargeMailboxShare, mailboxShareUsedUp } from '@/lib/relay/mailbox-share';
 import { mailboxConfig } from '@/lib/relay/mailbox-config';
 import { checkMailboxRateLimit, getClientIP } from '@/lib/relay/mailbox-rate-limit';
 import { relayDiskFull } from '@/lib/relay/disk-watermark';
@@ -24,7 +25,7 @@ const UNIFORM_ACK = { status: 'queued' as const };
 // like a busy relay. The body is the one the owner routes already send for their 429 (owner-route-budget.ts), so one client handling covers both.
 const DEPOSIT_REFUSAL_STATUS = 429;
 const DEPOSIT_REFUSAL_BODY = { error: 'Rate limit exceeded.' } as const;
-type DepositRefusalReason = 'rate_limit' | 'disk_full' | 'global_budget' | 'network_budget' | 'mailbox_cap';
+type DepositRefusalReason = 'rate_limit' | 'disk_full' | 'global_budget' | 'network_budget' | 'mailbox_cap' | 'mailbox_share';
 
 function refuseDeposit(reason: DepositRefusalReason, now: number): NextResponse {
   logDeposit429(reason, now); // the reason, for the operator only
@@ -65,6 +66,10 @@ export async function POST(request: Request) {
     const spent = depositBudgetRefusal(charge, ip, now);
     if (spent) return refuseDeposit(spent, now);
 
+    // A mailbox over half full takes only so much from one network, so nobody fills it alone. A request without a letter gets its 400 below, whatever the mailbox holds.
+    const held = mailboxBytesHeld(mailboxId);
+    if (blobBytes > 0 && mailboxShareUsedUp(mailboxId, held, letterCharge(blobBytes), ip, now)) return refuseDeposit('mailbox_share', now);
+
     const result = depositEnvelope(mailboxId, blob as string, now);
     if (!result.ok) {
       if (result.status === 429) return refuseDeposit('mailbox_cap', now);
@@ -72,6 +77,7 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing or invalid field.' }, { status: 400 });
     }
     chargeDepositBudget(charge, ip, now);
+    chargeMailboxShare(mailboxId, held, letterCharge(blobBytes), ip, now);
     return NextResponse.json(UNIFORM_ACK);
   } catch {
     return NextResponse.json({ error: 'Failed to deposit.' }, { status: 500 });
