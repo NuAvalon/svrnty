@@ -179,6 +179,7 @@ const ENTRY_BYTES = 1 + FP_BYTES + 2;
  */
 export const KNOW_PLACE_KINDS = ['know', 'know-leaving-1', 'know-leaving-2', 'know-leaving-3', 'know-leaving-4'] as const;
 export type KnowPlaceKind = (typeof KNOW_PLACE_KINDS)[number];
+// Bytes 2-5 are the leaving places. The next kind (a Trust line others see) takes 6, so no two kinds share a byte.
 const KIND_BYTE: Record<KnowPlaceKind, number> = { know: 1, 'know-leaving-1': 2, 'know-leaving-2': 3, 'know-leaving-3': 4, 'know-leaving-4': 5 };
 
 /** The map key of one place: kind and contact fingerprint. */

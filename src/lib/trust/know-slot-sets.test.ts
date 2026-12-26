@@ -145,3 +145,30 @@ test('KS-7 a key list that cannot be read keeps that contact\'s last places; the
   const removedC = knowTableSlots({ contacts: [{ peer: C, kind: 'emptied' }], before: removedD.slots, myFp: A, viewerFp: Z });
   assert.equal(removedC.slots.size, 0, 'a Remove of that contact empties it without the list');
 });
+
+test('KS-8 lanes move only on the carrier\'s cap: a new leaving set and a retire of all of them leave every other place as it was', () => {
+  const L = [key(21), key(22), key(23), key(24), key(25)];
+  const withLeaving = (ks: Uint8Array[]): CarrierKeySets => ({
+    current: { key: NEW, passId: pid(NEW) },
+    others: ks.map((k) => ({ key: k, state: 'leaving' as const, passId: pid(k) })).reverse(),
+  });
+  const at = (ks: Uint8Array[]) => knowSlotsFor({ sets: withLeaving(ks), myFp: A, peerFp: B, viewerFp: Z });
+  const same = (a: Map<string, Uint8Array>, b: Map<string, Uint8Array>, k: string) => a.has(k) && b.has(k) && Buffer.from(a.get(k)!).equals(Buffer.from(b.get(k)!));
+  const lane = (i: number) => knowPlaceKey(KNOW_LEAVING_KINDS[i], B);
+  const two = at(L.slice(0, 2));
+  // A new leaving set: lanes 1 and 2 and the current place keep their slots; the new set is lane 3.
+  const three = at(L.slice(0, 3));
+  for (const k of [knowPlaceKey('know', B), lane(0), lane(1)]) assert.ok(same(two, three, k), `${k} unchanged by a new leaving set`);
+  // A retire takes every leaving set in one commit (leavingSetRetireRows): only the current place is left, unchanged.
+  const retired = at([]);
+  assert.deepEqual([...retired.keys()], [knowPlaceKey('know', B)]);
+  assert.ok(same(three, retired, knowPlaceKey('know', B)), 'the current place is unchanged by a retire');
+  // The cap: a fifth leaving set drops the oldest; this is the one road that moves lanes (lane 1 now holds what lane 2 held).
+  const four = at(L.slice(0, 4));
+  const capped = at(L.slice(1, 5));
+  assert.ok(same(four, capped, knowPlaceKey('know', B)));
+  assert.ok(same(capped, four, lane(0)) === false && Buffer.from(capped.get(lane(0))!).equals(Buffer.from(four.get(lane(1))!)), 'the cap moves each lane down by one');
+  // A road that retired ONE middle set would move lanes the same way; this test then says so (lane 2 would hold lane 3's slot).
+  const middleGone = at([L[0], L[2], L[3]]);
+  assert.equal(same(four, middleGone, lane(1)), false, 'retiring a middle set moves the lanes above it: no road may do that');
+});
