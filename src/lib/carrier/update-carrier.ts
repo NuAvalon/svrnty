@@ -113,9 +113,9 @@
  * KEY SETS: carrier state lives per (contact, pair key), keyed by a labelled hash of the key. Sending always
  * uses the CURRENT key's row; a new current key (a fresh pass exchange) starts a new row with a fresh epoch and
  * marker, and updates still waiting for a phone ack under the old key move into it, renumbered. Receiving tries
- * the current key, then the contact's second key set while one exists, each row with its own epoch, numbering,
- * hold and replay memory, so a frame is judged with the key of the set it came in on and the two numberings
- * never mix. A row whose key this phone no longer holds (an owner restore, or a set that ended) is deleted, after
+ * the current key, then each of the contact's other key sets (waiting or leaving, several of each), each row with its
+ * own epoch, numbering, hold and replay memory, so a frame is judged with the key of the set it came in on and no two
+ * numberings ever mix. A row whose key this phone no longer holds (an owner restore, or a set that ended) is deleted, after
  * what it still owes this phone's features (kept updates, phone-ack reports) has been handed over: nothing more is
  * sealed or opened under it meanwhile. endPeer is different: an ended contact's rows deliver and report nothing more.
  * A set is PROVED (onSetProved, once) by the first cell that authenticates under its key and is not refused, a hello
@@ -254,15 +254,19 @@ export const FLOOR_FAILS_BEFORE_NOTICE = 3;
 /** Device-only carrier state: the seal count of every key this phone seals under. Never in a backup. */
 export type CarrierDeviceStore = SealCountStore;
 
+/** At most this many waiting sets and this many leaving sets per contact, the bound the store keeps. */
+export const CARRIER_SETS_PER_STATE = 4;
+
 /**
- * A contact's key sets. The current one sends and receives. A second one only receives: 'leaving' (an older set the
+ * A contact's key sets. The current one sends and receives. The others only receive: 'leaving' (an older set the
  * other side hasn't moved off yet) also acks what arrives on it; 'waiting' (made at this phone's own Accept, not yet
- * proved) sends nothing at all, not even an ack, until it becomes current. On a first contact the joiner holds only
- * a waiting set, so current may be null.
+ * proved) sends nothing at all, not even an ack, until it becomes current. Every other set receives, not just the
+ * newest. On a first contact the joiner holds only waiting sets, so current may be null.
  */
 export interface CarrierKeySets {
   current: { key: Uint8Array; passId: string } | null;
-  second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null;
+  /** Newest first. At most CARRIER_SETS_PER_STATE of each state; a longer list is refused, never cut. */
+  others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }>;
 }
 
 export interface CarrierTransport {
@@ -1069,16 +1073,22 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   /** One carrier row: a contact under one pair key, and what that set may do. */
   type Row = { peer: string; id: string; key: Uint8Array; passId: string; role: 'current' | 'waiting' | 'leaving' };
 
-  /** The rows this phone can use for a contact: the current key first (if any), then the second set while one exists. */
+  /**
+   * The rows this phone can use for a contact: the current key first (if any), then every other set, newest first.
+   * More sets of one state than a contact may hold throws: the provider is wrong, and no set is silently left out.
+   */
   async function heldRows(peer: string): Promise<Row[]> {
     known.add(peer);
     const ks = await deps.keys(peer);
     if (!ks) return [];
+    for (const state of ['waiting', 'leaving'] as const) {
+      if (ks.others.filter((o) => o.state === state).length > CARRIER_SETS_PER_STATE) throw new Error('more key sets than a contact may hold');
+    }
     const rows: Row[] = [];
     if (ks.current) rows.push({ peer, id: carrierRowId(peer, pairKeyId(ks.current.key)), key: ks.current.key, passId: ks.current.passId, role: 'current' });
-    if (ks.second) {
-      const id = carrierRowId(peer, pairKeyId(ks.second.key));
-      if (!rows.some((r) => r.id === id)) rows.push({ peer, id, key: ks.second.key, passId: ks.second.passId, role: ks.second.state });
+    for (const o of ks.others) {
+      const id = carrierRowId(peer, pairKeyId(o.key));
+      if (!rows.some((r) => r.id === id)) rows.push({ peer, id, key: o.key, passId: o.passId, role: o.state });
     }
     return rows;
   }

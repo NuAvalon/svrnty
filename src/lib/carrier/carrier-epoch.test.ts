@@ -138,7 +138,7 @@ function world() {
     };
     p.c = createUpdateCarrier({
       me,
-      keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, second: null })),
+      keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] })),
       transport: {
         async depositBatch(cells) {
           opt.upload?.(cells.map((x) => x.peer));
@@ -957,11 +957,11 @@ test('E27 deliveries run one at a time, in number order, even when a handler is 
 test('E28 A WAITING SET: the contact\'s hello proves it (once) and is not answered; once the set is current this phone says hello on its next tick and the first contact completes both ways', async () => {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
-  const held: { current: { key: Uint8Array; passId: string } | null; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null } = {
+  const held: { current: { key: Uint8Array; passId: string } | null; others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> } = {
     current: null,
-    second: { key: K2, state: 'waiting', passId: 'p2' },
+    others: [{ key: K2, state: 'waiting', passId: 'p2' }],
   };
-  const giver = w.makePhone(A, B, null, { keys: async () => ({ current: { key: K2, passId: 'p2' }, second: null }) });
+  const giver = w.makePhone(A, B, null, { keys: async () => ({ current: { key: K2, passId: 'p2' }, others: [] }) });
   const joiner = w.makePhone(B, A, null, { keys: async () => held });
   await w.send(giver, 'from the giver');
   await w.pump();
@@ -970,7 +970,7 @@ test('E28 A WAITING SET: the contact\'s hello proves it (once) and is not answer
   assert.deepEqual(w.texts(joiner), []);
   // The pass exchange promotes the set on that proof and tells the carrier.
   held.current = { key: K2, passId: 'p2' };
-  held.second = null;
+  held.others = [];
   await joiner.c.keysChanged(A);
   await w.pump();
   assert.deepEqual(w.texts(joiner), ['from the giver'], 'no day-long wait for the giver\'s hello to go again');
@@ -983,7 +983,7 @@ test('E28 A WAITING SET: the contact\'s hello proves it (once) and is not answer
 test('E29 A LEAVING SET answers a hello and takes the epoch behind it: a contact that holds only the key I am leaving still reaches me, and is acked there', async () => {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
-  const a = w.makePhone(A, B, null, { keys: async () => ({ current: { key: K2, passId: 'p2' }, second: { key: PAIR, state: 'leaving', passId: 'p1' } }) });
+  const a = w.makePhone(A, B, null, { keys: async () => ({ current: { key: K2, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving', passId: 'p1' }] }) });
   await w.send(w.b, 'on the key you are leaving', { ref: 'old' }); // b holds that key only
   await w.pump();
   assert.deepEqual(w.texts(a), ['on the key you are leaving']);
@@ -1173,9 +1173,9 @@ test('E37 a row keeps at most MAX_INBOX_PER_ROW used updates: the next one in or
 test('E38 a pending Block moves to a new key set\'s row in ONE write: a write that fails on the way leaves it in the old row, never in neither; the next tick moves it', async () => {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
-  const held: { current: { key: Uint8Array; passId: string }; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null } = {
+  const held: { current: { key: Uint8Array; passId: string }; others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> } = {
     current: { key: PAIR, passId: 'p1' },
-    second: null,
+    others: [],
   };
   const a = w.makePhone(A, B, null, { keys: async () => held });
   await w.send(a, 'linked');
@@ -1198,7 +1198,7 @@ test('E38 a pending Block moves to a new key set\'s row in ONE write: a write th
     return realRows(...args);
   };
   held.current = { key: K2, passId: 'p2' };
-  held.second = { key: PAIR, state: 'leaving', passId: 'p1' };
+  held.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   await a.c.keysChanged(B).catch(() => undefined);
   await a.c.tick((w.t.now += 1_000)).catch(() => undefined);
   assert.equal(failed, 1, 'the move was tried and its write failed');
@@ -1243,9 +1243,9 @@ test('E39 a hook that NEVER RETURNS stops nothing: a slot hook gets a bounded wa
 async function healthyPairWithAKeptProof() {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
-  type Held = { current: { key: Uint8Array; passId: string }; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null };
-  const ka: Held = { current: { key: PAIR, passId: 'p1' }, second: null };
-  const kb: Held = { current: { key: PAIR, passId: 'p1' }, second: null };
+  type Held = { current: { key: Uint8Array; passId: string }; others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> };
+  const ka: Held = { current: { key: PAIR, passId: 'p1' }, others: [] };
+  const kb: Held = { current: { key: PAIR, passId: 'p1' }, others: [] };
   const a = w.makePhone(A, B, null, { keys: async () => ka });
   w.makePhone(B, A, null, { keys: async () => kb });
   await w.send(a, 'a0');
@@ -1257,7 +1257,7 @@ async function healthyPairWithAKeptProof() {
   assert.ok(kept.length >= 1, 'the relay holds the proof');
   for (const k of [ka, kb]) {
     k.current = { key: K2, passId: 'p2' };
-    k.second = { key: PAIR, state: 'leaving', passId: 'p1' };
+    k.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   }
   await a.c.keysChanged(B);
   await b2.c.keysChanged(A);
@@ -1424,7 +1424,7 @@ test('E46 sendEach skips ONE contact that cannot be sent to and reports why, and
   const NEW = 'd4'.repeat(32);
   const K3 = new Uint8Array(32).fill(3);
   const a = w.reopen(w.a, {
-    keys: async (peer) => ({ current: peer === B ? { key: PAIR, passId: 'p1' } : peer === NEW ? { key: K3, passId: 'p3' } : null, second: null }),
+    keys: async (peer) => ({ current: peer === B ? { key: PAIR, passId: 'p1' } : peer === NEW ? { key: K3, passId: 'p3' } : null, others: [] }),
   });
   const toB = { peer: B, kind: 'update' as const, feature: 'know', body: enc('to b'), ref: 'r' };
   const toNobody = { peer: NO_KEY, kind: 'update' as const, feature: 'know', body: enc('no key') };
@@ -1537,7 +1537,7 @@ test('E49 a phone-ack listener that THROWS is called again: the ref stays owed i
 test('E50 a break counter is handed up on the CURRENT key set only: an update on a leaving set is delivered with its counter, and moves nothing', async () => {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
-  const a = w.makePhone(A, B, null, { g: 5, keys: async () => ({ current: { key: K2, passId: 'p2' }, second: { key: PAIR, state: 'leaving', passId: 'p1' } }) });
+  const a = w.makePhone(A, B, null, { g: 5, keys: async () => ({ current: { key: K2, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving', passId: 'p1' }] }) });
   const b = w.makePhone(B, A, null, { g: 3 }); // holds the old key only, and an older counter
   await w.send(b, 'on the key you are leaving, from before your break', { ref: 'old' });
   await w.pump();
@@ -1593,7 +1593,7 @@ test('E53 a key set\'s role is read when an update is handed over, not when its 
   const b = w.makePhone(B, A, null, {
     adopt: true,
     noKnowHandler: true,
-    keys: async () => (linkedAgain ? { current: { key: K2, passId: 'p2' }, second: { key: PAIR, state: 'leaving' as const, passId: 'p1' } } : { current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => (linkedAgain ? { current: { key: K2, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving' as const, passId: 'p1' }] } : { current: { key: PAIR, passId: 'p1' }, others: [] }),
   });
   const seen: string[] = [];
   b.c.onDeliver('know', async (m: CarrierIncoming) => {
@@ -1631,7 +1631,7 @@ test('E54 a row whose key set ended is not deleted while it holds a used update 
   let ended = false;
   const b = w.makePhone(B, A, null, {
     noKnowHandler: true,
-    keys: async () => (ended ? { current: { key: K2, passId: 'p2' }, second: null } : { current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => (ended ? { current: { key: K2, passId: 'p2' }, others: [] } : { current: { key: PAIR, passId: 'p1' }, others: [] }),
   });
   await w.send(w.a, 'a block', { breakKind: true, ref: 'blk' });
   await w.pump();
@@ -1650,7 +1650,7 @@ test('E54 a row whose key set ended is not deleted while it holds a used update 
   // an owed phone-ack report
   const v = world();
   let gone = false;
-  const a = v.makePhone(A, B, null, { keys: async () => (gone ? { current: { key: K2, passId: 'p2' }, second: null } : { current: { key: PAIR, passId: 'p1' }, second: null }) });
+  const a = v.makePhone(A, B, null, { keys: async () => (gone ? { current: { key: K2, passId: 'p2' }, others: [] } : { current: { key: PAIR, passId: 'p1' }, others: [] }) });
   await v.send(a, 'linked');
   await v.pump();
   let failing = true;
@@ -1675,7 +1675,7 @@ test('E54 a row whose key set ended is not deleted while it holds a used update 
   let leaving = false;
   const bx = x.makePhone(B, A, null, {
     noKnowHandler: true,
-    keys: async () => (leaving ? { current: { key: K2, passId: 'p2' }, second: { key: PAIR, state: 'leaving' as const, passId: 'p1' } } : { current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => (leaving ? { current: { key: K2, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving' as const, passId: 'p1' }] } : { current: { key: PAIR, passId: 'p1' }, others: [] }),
   });
   await x.send(x.a, 'kept');
   await x.pump();
@@ -1692,7 +1692,7 @@ test('E54 a row whose key set ended is not deleted while it holds a used update 
   // both at once: the update is taken, the report is not yet: the row stays for the report
   const y = world();
   let over = false;
-  const ay = y.makePhone(A, B, null, { keys: async () => (over ? { current: { key: K2, passId: 'p2' }, second: null } : { current: { key: PAIR, passId: 'p1' }, second: null }) });
+  const ay = y.makePhone(A, B, null, { keys: async () => (over ? { current: { key: K2, passId: 'p2' }, others: [] } : { current: { key: PAIR, passId: 'p1' }, others: [] }) });
   await y.send(ay, 'linked');
   await y.pump();
   let refusing = true;
@@ -1999,7 +1999,7 @@ test('E62 a batch id follows its update to a new key set: recorded and still wai
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
   let linkedAgain = false;
-  const keys = async () => (linkedAgain ? { current: { key: K2, passId: 'p2' }, second: { key: PAIR, state: 'leaving' as const, passId: 'p1' } } : { current: { key: PAIR, passId: 'p1' }, second: null });
+  const keys = async () => (linkedAgain ? { current: { key: K2, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving' as const, passId: 'p1' }] } : { current: { key: PAIR, passId: 'p1' }, others: [] });
   const a = w.makePhone(A, B, null, { keys });
   const b = w.makePhone(B, A, null, { keys });
   await w.send(a, 'linked');

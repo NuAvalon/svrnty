@@ -689,7 +689,7 @@ test('S21 a row holds its own epoch and secret: the carrier\'s first send stores
   const pair = new Uint8Array(32).fill(9);
   const row = carrierRowId(PEER, pairKeyId(pair));
   const carrier = createUpdateCarrier({
-    me: OWNER, keys: async () => ({ current: { key: pair, passId: 'pass1' }, second: null }), transport: { depositBatch: async (cells) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) },
+    me: OWNER, keys: async () => ({ current: { key: pair, passId: 'pass1' }, others: [] }), transport: { depositBatch: async (cells) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) },
     store: s.store, device: s.device, repairs: s.repairs, gOf: async () => 0, now: () => 1_000,
   });
   const send = () => carrier.send({ peer: PEER, kind: 'update', feature: 'know', body: new Uint8Array([1]) });
