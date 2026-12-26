@@ -272,8 +272,8 @@ export interface CarrierTransport {
   depositBatch(
     cells: { peer: string; sealed: Uint8Array }[],
   ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number; deferred?: boolean }[]>;
-  // `deferred: true` = the transport did not post the cell (its own window was full); holdUntil names the window's end. Never accepted,
-  // never counted as a refusal: like a cell held for our own headroom, the wait does not grow.
+  // `deferred: true` = the transport held the cell back, for its own window or because the relay said "too many requests"; holdUntil is
+  // the time the transport gives. Never accepted, never counted as a refusal: like a cell held for our own headroom, the wait does not grow.
 }
 
 /** One deposit, as the relay counts it (stored, encoded bytes), for the client's rolling-hour headroom. */
@@ -1552,6 +1552,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
         const st = touched.get(c.row) ?? (await getRow(c.row));
         const e = st?.out.find((x) => x.seq === c.seq);
         if (!st || !e) return;
+        // Also set for a deferred cell that never left: it is only the base of the next try (resendDueOf).
         e.lastDepositAt = now;
         delete e.dueNow;
         apply(e);
