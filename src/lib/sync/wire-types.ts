@@ -23,5 +23,11 @@ export const ROUTED_WIRE_TYPES: Readonly<Record<string, SeamKey>> = Object.freez
 /** Seams that route by their own SHAPE, with no top-level `type` (a joiner reply's envelope, a lens cell): never in the list above. */
 export const UNTYPED_SEAMS: ReadonlyArray<SeamKey> = Object.freeze(['joiner', 'lens'] as SeamKey[]);
 
+/**
+ * Seams asked on the v2 mailbox only. The giver's set names a type (svrnty-giver-set-v1), and that type is NOT in the list above on purpose: on the v1 mailbox it is not routed, and
+ * a listed type that no seam takes would be counted as a message that couldn't be opened. Unlisted, it goes quiet there (future-type.ts).
+ */
+export const V2_ONLY_SEAMS: ReadonlyArray<SeamKey> = Object.freeze(['giverSet'] as SeamKey[]);
+
 /** The types this build handles, read by the forward-compat check. */
 export const HANDLED_WIRE_TYPES: ReadonlySet<string> = new Set<string>(Object.keys(ROUTED_WIRE_TYPES));

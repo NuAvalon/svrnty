@@ -19,7 +19,8 @@ import { parseReceiptWireV1, RECEIPT_V1_WIRE_TYPE } from '@/lib/messaging/receip
 import { parseContactUpdateWire } from './contact-update-envelope';
 import { consumeInboundContactUpdates, type ConsumeDeps, type DeadLetterSink } from './consume-mailbox';
 import { isFutureWireType } from './future-type';
-import { HANDLED_WIRE_TYPES, ROUTED_WIRE_TYPES, UNTYPED_SEAMS, type SeamKey } from './wire-types';
+import { GIVER_SET_V1_TYPE } from '@/lib/trust/giver-set-wire';
+import { HANDLED_WIRE_TYPES, ROUTED_WIRE_TYPES, UNTYPED_SEAMS, V2_ONLY_SEAMS, type SeamKey } from './wire-types';
 
 let OWNER: { fingerprint: string; publicKeyArmored: string; privateKeyArmored: string; passphrase: string };
 before(async () => {
@@ -98,15 +99,23 @@ test('R1 every listed type reaches ITS seam: accept is asked, the catch-all neve
   }
 });
 
-test('R2 every seam consumeOne routes is listed: typed seams by their types, the rest as untyped; nothing listed that is not a seam', () => {
+test('R2 every seam consumeOne routes is listed: typed seams by their types, the rest as untyped or v2-only; nothing listed that is not a seam', () => {
   const src = readFileSync(join(__dirname, 'consume-mailbox.ts'), 'utf8');
   const start = src.indexOf('async function consumeOne(');
   assert.ok(start > 0, 'consumeOne found');
   const body = src.slice(start);
   const routed = new Set([...body.matchAll(/deps\.([A-Za-z0-9_]+)\.verify\(/g)].map((m) => m[1]));
-  const listed = new Set<string>([...Object.values(ROUTED_WIRE_TYPES), ...UNTYPED_SEAMS]);
+  const listed = new Set<string>([...Object.values(ROUTED_WIRE_TYPES), ...UNTYPED_SEAMS, ...V2_ONLY_SEAMS]);
   assert.deepEqual([...routed].sort(), [...listed].sort());
   for (const s of UNTYPED_SEAMS) assert.equal(Object.values(ROUTED_WIRE_TYPES).includes(s), false, `${s} is either typed or untyped, not both`);
+  // The giver's set: asked only with the v2 deps, and on no other list, so that on the v1 mailbox it goes quiet and is never counted as a message that couldn't be opened.
+  assert.deepEqual([...V2_ONLY_SEAMS], ['giverSet']);
+  for (const s of V2_ONLY_SEAMS) {
+    assert.equal(Object.values(ROUTED_WIRE_TYPES).includes(s) || UNTYPED_SEAMS.includes(s), false, `${s} is on one list only`);
+    assert.ok(body.includes(`if (deps.${s} && deps.v2 && v2c) {`), `${s} is asked only on the v2 mailbox`);
+  }
+  assert.equal(HANDLED_WIRE_TYPES.has(GIVER_SET_V1_TYPE), false);
+  assert.equal(isFutureWireType({ type: GIVER_SET_V1_TYPE }), true, 'quiet where nothing routes it');
 });
 
 function tsFiles(dir: string): string[] {

@@ -305,11 +305,13 @@ const shipped = (): string[] => {
   return files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f));
 };
 
-test('F13 dark and pure: no shipped file imports the module but the v2 transport, (4d-1) the v2 send planner and the roll-frame codec; it reads no clock, no environment, no storage, does no I/O, defines no domain string, and imports only the gate primitives, the noble hashes and the constant-time helper', () => {
+test('F13 dark and pure: no shipped file imports the module but the v2 transport, (4d-1) the v2 send planner, the roll-frame codec and the giver\'s set sender; it reads no clock, no environment, no storage, does no I/O, defines no domain string, and imports only the gate primitives, the noble hashes and the constant-time helper', () => {
   const importers = shipped().filter((f) => f.slice(REPO.length + 1) !== SRC && /gate-frame/.test(readFileSync(f, 'utf8'))).map((f) => f.slice(REPO.length + 1));
   // FLIPPED by 4d-1 (was ONE importer, the v2 transport): the pure v2 send planner builds the sender's frame with buildGatedPlaintext; nothing calls it yet
   // FLIPPED: the roll-frame codec is the third. It takes the gate part's sizes and parseGateFrame, so that it can refuse to seal a frame without a gate part; it decides nothing and nothing calls it yet
-  assert.deepEqual(importers, ['src/lib/sync/mailbox-v2-transport.ts', 'src/lib/sync/roll-frame/roll-frame.ts', 'src/lib/sync/v2-send-plan.ts'], 'THREE importers of the frame code, the roll-frame codec and: the v2 transport (receive) and, since 4d-1, the v2 send planner (dark: the flag is a constant false and nothing calls the planner)');
+  // FLIPPED by M3: the sender of the giver's set is the fourth. It takes parseGateFrame only, to read back which pass its own frame names before it seals; it builds no frame itself
+  assert.deepEqual(importers, ['src/lib/sync/mailbox-v2-transport.ts', 'src/lib/sync/roll-frame/roll-frame.ts', 'src/lib/sync/send-giver-set.ts', 'src/lib/sync/v2-send-plan.ts'], 'FOUR importers of the frame code, the roll-frame codec and: the v2 transport (receive) and, since 4d-1, the v2 send planner (dark: the flag is a constant false and nothing calls the planner)');
+  assert.match(readFileSync(join(REPO, 'src/lib/sync/send-giver-set.ts'), 'utf8'), /^import \{ parseGateFrame \} from '\.\.\/crypto\/gate-frame';$/m, 'the giver\'s set sender takes the reader and nothing that builds a frame');
   const code = noComments(source());
   for (const banned of [/\bfetch\(/, /XMLHttpRequest/, /indexedDB/, /localStorage|sessionStorage/, /\bconsole\./, /process\.env/, /Date\.now\(|new Date\(/, /Math\.random|getRandomValues/, /(^|[^\w'-])window\b(?![\w'-])|\bdocument\b/]) assert.doesNotMatch(code, banned, String(banned));
   assert.doesNotMatch(code, /['"`]svrnty:/, 'it defines no domain string: the three domains live in gate-token.ts');

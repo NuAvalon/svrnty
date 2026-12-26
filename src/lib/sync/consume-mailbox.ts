@@ -47,6 +47,7 @@ import { classifyBlob, makeDeadLetterRow, planBound, recordKeyFor, type BenignTe
 import { isFutureWireType } from './future-type';
 import type { AttributionBook } from './attribution-book';
 import { admitContact } from '@/lib/trust/admit-contact';
+import type { GiverSetWire } from '@/lib/trust/giver-set-wire';
 
 /** The mailbox owner's identity — needed to sign poll/ack requests (owner-auth). */
 export interface OwnerIdentity {
@@ -232,6 +233,17 @@ export interface AcceptedReceipt {
 }
 
 /**
+ * GIVER'S SET routing seam: the giver's message that completes a link on the joiner's side (trust/giver-set-accept.ts). Asked ONLY on the v2 mailbox, and applied only when the gate
+ * cleared the blob; on the v1 mailbox the type stays what it is to an older build, a quiet non-message.
+ *   • verify: the parsed body, or null for anything else.
+ *   • accept: 'taken' = committed, or nothing new in it; 'refused' = refused for what it is (consumed, never answered); 'undecided' = this device could not decide (it stays on the relay).
+ */
+export interface GiverSetSeam {
+  verify: (blob: string) => Promise<GiverSetWire | null>;
+  accept: (wire: GiverSetWire) => Promise<'taken' | 'refused' | 'undecided'>;
+}
+
+/**
  * LENS-PAYLOAD routing seam (lenses-v1.3, contract R7) — the mailbox's FIFTH inbound type. A lens
  * payload is sealed to the owner with the SAME hybrid envelope, so it would otherwise decrypt
  * NON-NULL via the contact-update decryptor (to a 2048-byte non-JSON cell) and be dropped on its
@@ -339,6 +351,7 @@ export interface ConsumeDeps {
   joiner?: JoinerResponseSeam; // R1 return-channel (KNOWN tier); omit to disable joiner routing
   note?: NoteResponseSeam; // over-wire note routing; omit → notes fall to contact-update path (silent-loss)
   receipt?: ReceiptResponseSeam; // delivery-receipt routing; omit → receipts fall to contact-update path (silent-loss)
+  giverSet?: GiverSetSeam; // the giver's set; v2 mailbox only (never asked without deps.v2); omit → a quiet non-message
   lens?: LensResponseSeam; // lenses-v1.3 routing (flag-off draft); omit → lens cells drop via the contact-update path (the safe old-client behaviour, R7)
   relayBase?: string; // default '/api/relay'
   fetchImpl?: typeof fetch; // default global fetch (inject for tests)
@@ -1356,6 +1369,29 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
       }
     }
     // wire null → not a receipt → fall through to the contact-update consume path.
+  }
+
+  // GIVER'S SET: v2 mailbox only. The type check is the seam's own parser over the gate's opener, so it can't eat another type.
+  if (deps.giverSet && deps.v2 && v2c) {
+    let wire: GiverSetWire | null;
+    try {
+      wire = await deps.giverSet.verify(blob);
+    } catch {
+      wire = null; // not this type → fall through; the gate's own verdict decides the blob below
+    }
+    if (wire) {
+      if (dead()) return { kind: 'retryable' };
+      const ungatedSet = v2Ungated(v2verdict(), v2c);
+      if (ungatedSet) return ungatedSet;
+      let took: 'taken' | 'refused' | 'undecided';
+      try {
+        took = await deps.giverSet.accept(wire);
+      } catch {
+        took = 'undecided';
+      }
+      if (took === 'undecided') return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: took === 'taken' ? 'giver-set-taken' : 'giver-set-refused' } };
+    }
   }
 
   // LENS-PAYLOAD ROUTING (lenses-v1.3) — same discipline as the seams above. verify returns the raw

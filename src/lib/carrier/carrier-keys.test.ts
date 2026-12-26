@@ -16,7 +16,7 @@ const P3 = 'cc'.repeat(16);
 function deps(o: { k?: string | null; second?: Awaited<ReturnType<CarrierKeyDeps['second']>>; issued?: string[] }): CarrierKeyDeps {
   return {
     pairKey: async () => o.k ?? null,
-    second: async () => o.second ?? null,
+    second: async () => o.second ?? [],
     issuedPassIds: async () => o.issued ?? [],
   };
 }
@@ -30,28 +30,37 @@ test('K1 K held and one pass in the book: that is the current set; nothing secon
 });
 
 test('K2 a WAITING second set (my Accept, not yet proved) and no K: current is null, the second set is waiting with its own pass id', async () => {
-  const ks = await createCarrierKeys(deps({ second: { passId: P1, key: K2, state: 'waiting' }, issued: [P1] }))(PEER);
+  const ks = await createCarrierKeys(deps({ second: [{ passId: P1, key: K2, state: 'waiting' }], issued: [P1] }))(PEER);
   assert.equal(ks!.current, null);
   assert.deepEqual([hex(ks!.second), ks!.second!.state, ks!.second!.passId], [K2, 'waiting', P1]);
 });
 
 test('K3 a LEAVING second set beside the current one: current takes the OTHER pass, never the leaving set\'s', async () => {
-  const ks = await createCarrierKeys(deps({ k: K, second: { passId: P1, key: K2, state: 'leaving' }, issued: [P1, P2] }))(PEER);
+  const ks = await createCarrierKeys(deps({ k: K, second: [{ passId: P1, key: K2, state: 'leaving' }], issued: [P1, P2] }))(PEER);
   assert.equal(ks!.current!.passId, P2);
   assert.equal(hex(ks!.current), K);
   assert.deepEqual([hex(ks!.second), ks!.second!.state], [K2, 'leaving']);
 });
 
 test('K4 a second set whose pass is gone from the book (a Block took the passes) is never used', async () => {
-  assert.equal(await createCarrierKeys(deps({ second: { passId: P1, key: K2, state: 'waiting' }, issued: [] }))(PEER), null);
-  const ks = await createCarrierKeys(deps({ k: K, second: { passId: P3, key: K2, state: 'leaving' }, issued: [P1] }))(PEER);
+  assert.equal(await createCarrierKeys(deps({ second: [{ passId: P1, key: K2, state: 'waiting' }], issued: [] }))(PEER), null);
+  const ks = await createCarrierKeys(deps({ k: K, second: [{ passId: P3, key: K2, state: 'leaving' }], issued: [P1] }))(PEER);
   assert.equal(ks!.second, null);
   assert.equal(ks!.current!.passId, P1);
 });
 
+test('K4b several sets beside the current one (plan v10): none of them is taken for the current one; the newest leaving one is the second, else the newest waiting one', async () => {
+  const at = (...second: Awaited<ReturnType<CarrierKeyDeps['second']>>) => createCarrierKeys(deps({ k: K, second, issued: [P1, P2, P3] }))(PEER);
+  const [w, l] = (['waiting', 'leaving'] as const).map((state) => (passId: string, key: string) => ({ passId, key, state }));
+  for (const [sets, want] of [[[l(P1, K), l(P2, K2)], P2], [[l(P1, K2), w(P2, K)], P1], [[w(P1, K), w(P2, K2)], P2]] as const) {
+    const ks = await at(...sets);
+    assert.deepEqual([ks!.current!.passId, ks!.second!.passId, hex(ks!.second)], [P3, want, K2]);
+  }
+});
+
 test('K5 two current-looking passes: THROWS, never a guess (the error names no key)', async () => {
   await assert.rejects(createCarrierKeys(deps({ k: K, issued: [P1, P2] }))(PEER), (e: Error) => e instanceof CarrierKeysAmbiguousError && !e.message.includes(K));
-  await assert.rejects(createCarrierKeys(deps({ k: K, second: { passId: P3, key: K2, state: 'leaving' }, issued: [P1, P2, P3] }))(PEER), CarrierKeysAmbiguousError);
+  await assert.rejects(createCarrierKeys(deps({ k: K, second: [{ passId: P3, key: K2, state: 'leaving' }], issued: [P1, P2, P3] }))(PEER), CarrierKeysAmbiguousError);
 });
 
 test('K6 K held but no pass for the person: no current set (nothing to name it by); with nothing at all: null', async () => {

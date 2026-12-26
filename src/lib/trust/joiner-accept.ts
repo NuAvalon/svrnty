@@ -18,7 +18,7 @@ export interface JoinerAcceptDeps {
   /** A fresh pass and K, made BEFORE the commit (plan v8 R3). */
   fresh(): FreshJoinerSet;
   /** The set rows for one person (the store's set-rows function, given by joiner-accept-real.ts). */
-  setRows(owner: string, peer: string, fresh: FreshJoinerSet, decided: (d: JoinerSetDecision | 'leaving') => void, snap?: SessionSnapshot): Promise<ContactWriteExtra>;
+  setRows(owner: string, peer: string, fresh: FreshJoinerSet, decided: (d: JoinerSetDecision) => void, snap?: SessionSnapshot): Promise<ContactWriteExtra>;
   /** The ONE commit: admitWithVisibility with the sheet's arguments and `more` (undefined = no set). Throws = nothing was written. */
   admit(more: ((snap?: SessionSnapshot) => Promise<ContactWriteExtra>) | undefined): Promise<void>;
   /** Read back: is exactly this set stored, waiting, for this person (the store's read-back, given by joiner-accept-real.ts)? */
@@ -30,7 +30,7 @@ export interface JoinerAcceptDeps {
 /** What the Accept left: `carried` is the set for the answer (null = the answer carries none); `why` says why none, for tests and diagnostics (never a secret). */
 export type JoinerAcceptResult =
   | { carried: JoinerCarriedPass; why: 'new-set' | 'same-set' }
-  | { carried: null; why: 'not-live' | 'no-mailbox' | 'not-stored' | 'leaving-set' };
+  | { carried: null; why: 'not-live' | 'no-mailbox' | 'not-stored' };
 
 /**
  * Accept the sheet. Throws when the commit throws (nothing was written, nothing is to be sent). On success the contact (and the set, when one was made) is
@@ -50,10 +50,8 @@ export async function acceptJoinerSheet(owner: string, peer: string, deps: Joine
     return { carried: null, why: 'no-mailbox' };
   }
   const fresh = deps.fresh();
-  let last: JoinerSetDecision | 'leaving' | null = null;
+  let last: JoinerSetDecision | null = null;
   await deps.admit(withLens((snap) => deps.setRows(owner, peer, fresh, (d) => { last = d; }, snap)));
-  // I hold a leaving set for them (I am their giver too): the no-root road. The contact committed with no set; the answer carries none.
-  if (last === 'leaving') return { carried: null, why: 'leaving-set' };
   const d = last as JoinerSetDecision | null;
   // The commit returned, but the set it decided may not be the one stored (a road that committed without it): then nothing is carried. The contact stands; a later Grow sends a set.
   if (d === null || !(await deps.stored(owner, peer, d))) return { carried: null, why: 'not-stored' };

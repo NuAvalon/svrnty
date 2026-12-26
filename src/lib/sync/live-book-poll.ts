@@ -56,6 +56,7 @@ import {
   type IssuedCodeMap,
   AtRestUnreadableError,
   getGateClaimStore,
+  giverSetAnswered,
 } from '@/lib/identity/client-store';
 import { resolveHybrid, type HybridSecretsSource, type LivingBookHybridSecrets } from '@/lib/crypto/living-book-sleeve';
 import { deriveOwnerHybridSecretsFromKey } from '@/lib/crypto/living-book-receive';
@@ -80,11 +81,14 @@ import { isHeldNote } from '@/lib/messaging/held-note';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
 import { JoinerOracleUnavailableError, verifyJoinerResponse, type PendingJoiner, type JoinerReplay, type JoinerOracle } from '@/lib/trust/joiner-response';
 import { acceptJoinerAtGate } from '@/lib/trust/grow-gate';
-import type { ConsumeSummary, JoinerResponseSeam, NoteResponseSeam, ReceiptResponseSeam } from './consume-mailbox';
+import type { ConsumeSummary, GiverSetSeam, JoinerResponseSeam, NoteResponseSeam, ReceiptResponseSeam } from './consume-mailbox';
 import { acceptInboundNote } from '@/lib/messaging/transport';
 import { threadAliasPort } from '@/lib/messaging/thread-alias-store';
 import { noteOpenpgpDecryptor, parseNoteWire } from '@/lib/messaging/seal';
 import { parseReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
+import { parseGiverSetWire } from '@/lib/trust/giver-set-wire';
+import { acceptGiverSetWire } from '@/lib/trust/giver-set-accept';
+import { ownBuildOrigin } from '@/lib/config/domain';
 import { receiptKeyFromHex, verifyReceiptTag } from '@/lib/crypto/receipt-mac';
 import { initNotesStore, isNotesStoreUnlocked, notesStoreOwner, getNote, putNote } from '@/lib/messaging/store';
 import { getDeadLetter, pruneDeadLetters, putDeadLetter, releasedByReset, removeDeadLetter } from '@/lib/messaging/dead-letter-store';
@@ -407,6 +411,34 @@ export function buildNoteSeam(
 }
 
 /**
+ * Build the GIVER'S SET seam bound to this owner. Through the gate's opener only: there is no way to build it without a gate. A refusal is final (the giver sends again on its own
+ * events); what this device cannot decide now stays on the relay: another identity is open, its own relay origin is not known, or the store could not be read or written.
+ */
+export function buildGiverSetSeam(
+  owner: OwnerIdentity,
+  hybrid: HybridSecretsSource,
+  gate: GateSession,
+  legs?: OpenLegCounter,
+  ownOrigin: () => string | null = ownBuildOrigin,
+  /** Told about every blob that IS a giver's letter: it is no ordinary frame (setAnsweredBy). */
+  isLetter?: (blob: string) => void,
+): GiverSetSeam {
+  const open = counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseGiverSetWire), 'hybrid', legs);
+  return {
+    verify: async (blob) => {
+      const wire = await open(blob);
+      if (wire) isLetter?.(blob);
+      return wire;
+    },
+    accept: async (wire) => {
+      const r = await acceptGiverSetWire(owner.fingerprint, wire, ownOrigin);
+      if (r.taken !== null) return 'taken';
+      return r.why === 'store-fault' || r.why === 'own-origin-unknown' || r.why === 'not-active-identity' ? 'undecided' : 'refused';
+    },
+  };
+}
+
+/**
  * Build the DELIVERY-RECEIPT seam bound to this owner (consume-mailbox ReceiptResponseSeam) — the SENDER side (S62, contract v7). The receipt
  * is the designated-verifier MAC receipt (receipt-wire-v1.ts): it names no sender and carries no signature, so the ONLY thing that can
  * confirm it is the per-note receipt key WE stored on the outbound record when we sent the note. Exported for unit tests.
@@ -698,6 +730,7 @@ export async function buildConsumeDeps(
     : undefined;
   // v2: for a while after a restore, a letter under a pass this book does not have waits at the relay instead of being refused there.
   const holdUnknownPass = opts.v2 ? await restoreIsRecent(fingerprint) : false;
+  const letters = new Set<string>(); // the giver's letters of this cycle
   return {
     owner,
     openLegs: legs,
@@ -712,7 +745,8 @@ export async function buildConsumeDeps(
       await emitDeliveredReceipt(wire, { fetchImpl: opts.fetchImpl });
     }, legs, adoptCounts, gate),
     receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
-    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution), holdUnknownPass } } : {}),
+    giverSet: gate ? buildGiverSetSeam(owner, hybrid, gate, legs, ownBuildOrigin, (blob) => letters.add(blob)) : undefined, // v2 only
+    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass } } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but
     // the ML-KEM secret did NOT derive (loadPQKeys failed / transiently locked) ⇒ a hybrid blob is LEFT FOR
     // RETRY by consumeOne, never silently acked+dropped. Keyed on ACTUAL derivability (re-evaluated every
@@ -755,15 +789,37 @@ export function worseStatus(a: PollOnceStatus, b: PollOnceStatus): PollOnceStatu
   return STATUS_ORDER[Math.max(STATUS_ORDER.indexOf(a), STATUS_ORDER.indexOf(b))];
 }
 
+/**
+ * The giver's set is answered by the first ORDINARY frame its pass clears: told after that frame was dealt with for good, once per pass and cycle. `isLetter`: the giver's own letter
+ * clears a pass too, but it can overtake frames written under the set before it, so it ends nothing (plan v10, rule 4). FAIL-SOFT: a mark that could not be
+ * cleared costs one more copy of the set, which changes nothing at the joiner, and the next frame clears it. So it never holds back an ack.
+ */
+export function setAnsweredBy(owner: string, session: Pick<GateSession, 'passOf'>, answered: typeof giverSetAnswered = giverSetAnswered, isLetter: (blob: string) => boolean = () => false): (blob: string) => Promise<void> {
+  const told = new Set<string>();
+  return async (blob) => {
+    const passId = session.passOf(blob);
+    if (passId === null || told.has(passId) || isLetter(blob)) return;
+    try {
+      await answered(owner, passId);
+      told.add(passId);
+    } catch {
+      console.error('[live-book-poll] could not clear the mark of an answered set (it is sent once more)');
+    }
+  };
+}
+
 /** The consume side's view of one v2 cycle: the own mailbox's id and signers, the gate session's verdicts and counts, the poller's attribution book. */
-export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts' | 'bind' | 'settle'>, attribution: AttributionBook): ConsumeV2 {
+export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts' | 'bind' | 'settle'>, attribution: AttributionBook, answered?: (blob: string) => Promise<void>): ConsumeV2 {
   return {
     mailboxId: own.mailboxId,
     signPoll: (now) => own.signPoll(now),
     signAck: (ids, now) => own.signAck(ids, now),
     verdictOf: (blob) => session.verdictOf(blob),
     bind: (blob, env) => session.bind(blob, env),
-    settle: (blob) => session.settle(blob),
+    settle: async (blob) => {
+      await session.settle(blob);
+      await answered?.(blob);
+    },
     takeCounts: () => session.takeCounts(),
     attribution,
   };

@@ -138,12 +138,3 @@ test('A12 joinRows: both = every pin and op of both, in order; one absent = the 
   await assert.rejects(() => bad!(), /stale/);
 });
 
-test('A13 I hold a leaving set for this person (their giver, M2): the contact commits in ONE commit with no set rows, nothing is read back or carried, the listeners are not told', async () => {
-  const { deps, log } = fakes({ setRows: async (_o, _p, _f, decided) => { decided('leaving'); return { expects: [{ store: 'settings', key: 'second_sets', expected: undefined as never }], ops: [] }; } });
-  const r = await acceptJoinerSheet(OWNER, PEER, deps);
-  assert.deepEqual(r, { carried: null, why: 'leaving-set' });
-  assert.deepEqual(log.admits, ['with-set'], 'the one commit still pins the rows (a race with the leaving set going away retries)');
-  assert.equal(log.committedRows, 0, 'no set row, no pass row');
-  assert.equal(log.stored, 0);
-  assert.equal(log.evidence, 0);
-});
