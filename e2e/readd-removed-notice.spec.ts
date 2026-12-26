@@ -188,11 +188,11 @@ test('#912 notice: shown in the contact book, not on the Galaxy tab; Keep them d
   expect(!!xRec!.blocked || !!xRec!.metaBlocked, 'X is NOT blocked').toBe(false);
   expect(idsOf(await a.evaluate((o) => window.__bl.removedList(o), owner), x.fingerprint, y.fingerprint)).toEqual(['X', 'Y']);
 
-  // The Galaxy: a re-added person is not a star until the owner trusts them ("0 connections"), so there is no Galaxy card to open for X here. What the browser CAN show: with X in the book AND on the
+  // The Galaxy shows every contact in the book, trusted or not, and an import refreshes it: a re-added person is a star at once ("1 connection"). What matters here: with X in the book AND on the
   // removed list, the Galaxy tab carries none of the notice's words. That the Galaxy CARD never renders it is pinned in the source (TrustMap never passes the opt-in prop; mutants M2/M3/M11).
   await a.getByRole('tab', { name: 'Galaxy', exact: true }).click();
-  await expect(a.getByRole('img', { name: /Galaxy: 0 connections/ })).toBeVisible({ timeout: 20_000 });
-  await expect(a.locator('[data-testid="trust-node"][data-name="Rejoined Xavier"]')).toHaveCount(0);
+  await expect(a.getByRole('img', { name: /Galaxy: 1 connection/ })).toBeVisible({ timeout: 20_000 });
+  await expect(a.locator('[data-testid="trust-node"][data-name="Rejoined Xavier"]')).toHaveCount(1);
   await expect(a.getByTestId('removed-before-notice')).toHaveCount(0);
   expect((await a.locator('body').innerText()).toLowerCase()).not.toContain('you removed this person before');
 
