@@ -404,6 +404,10 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const retireRows = body('export async function leavingSetRetireRows(');
   const ACCEPT_KEYS_LINE = 'book: gatePassesSettingKey(ownerFingerprint), out: gateOutboundSettingKey(ownerFingerprint),';
   const RETIRE_KEYS_LINE = 'const keys = { book: gatePassesSettingKey(ownerFingerprint), sets: secondSetsSettingKey(ownerFingerprint) };';
+  // The sweep of waiting sets that are over: their passes leave the book in its one commit, and it tells the mirror itself.
+  const sweepRows = body('export async function endWaitingSetsForOwner(');
+  const SWEEP_KEY_LINE = 'const passBookKey = gatePassesSettingKey(ownerFingerprint);';
+  assert.ok(sweepRows.includes('if (report.ended > 0) fireTrustEvidenceChange(ownerFingerprint);'), 'the sweep tells the mirror after a commit that took passes');
   const onlyIn = (fn: string, l: string): boolean => fn.split('\n').includes(l) && lines.filter((x) => x === l).length === 1;
   const uses = (name: string): string[] => lines.filter((l) => new RegExp(`\\b${name}\\b`).test(l));
   for (const [keyFn, factory] of [['gatePassesSettingKey', 'updateGatePasses'], ['gateOutboundSettingKey', 'updateOutboundGatePasses'], ['trustGrantsSettingKey', 'updateTrustGrants']] as const) {
@@ -424,6 +428,7 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
       if ((keyFn === 'gatePassesSettingKey' || keyFn === 'gateOutboundSettingKey') && l.trim() === ACCEPT_KEYS_LINE && onlyIn(acceptRows, l)) continue;
       // The giver retiring a leaving set (its pass leaves the book). Pinned below: its one caller tells the mirror.
       if (keyFn === 'gatePassesSettingKey' && l.trim() === RETIRE_KEYS_LINE && onlyIn(retireRows, l)) continue;
+      if (keyFn === 'gatePassesSettingKey' && l.trim() === SWEEP_KEY_LINE && onlyIn(sweepRows, l)) continue;
       const ok = new RegExp(`^function ${keyFn}\\(`).test(l) || /readSealed\(/.test(l) || /notifyingUpdate\(/.test(l) || /settingKey: /.test(l) || (keyFn === 'trustGrantsSettingKey' && /const key = trustGrantsSettingKey\(/.test(l));
       assert.ok(ok, `${keyFn} is used outside a definition, a read, the notifying factory, the list or the reset: ${l.trim().slice(0, 110)}`);
     }
@@ -441,7 +446,7 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   assert.equal((blockWiring.match(/personSetsLeaveRows\(/g) ?? []).length, 1, 'block-latch-wiring calls personSetsLeaveRows once (blockContactWithSets)');
   assert.ok(blockWiring.includes('if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);'), 'Block tells the mirror after a commit that changed the person\'s rows');
   // Each record is sealed through its own seal function, used only inside its factory: no second way to write the row.
-  for (const [seal, n] of [['sealGatePasses', 9], ['sealOutboundGatePasses', 6], ['sealTrustGrants', 3]] as const) {
+  for (const [seal, n] of [['sealGatePasses', 11], ['sealOutboundGatePasses', 6], ['sealTrustGrants', 3]] as const) {
     assert.equal(uses(seal).length, n, `${seal}: its definition and its factory, nothing else (sealGatePasses: and the tests' book at a chosen mark, and the joiner's, the giver's and the leaving person's set rows; sealOutboundGatePasses: and the giver's and the leaving person's; both: and the restore of the links, and the accept of a giver's set; sealGatePasses: and the retiring of a leaving set)`);
   }
   // A link made anew ends Trust for that person: the third use of sealTrustGrants, in the commit that completes the set. It only takes a name off, and its one caller tells the mirror
@@ -455,7 +460,8 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const vaultRead = src.slice(src.indexOf('export async function readLinksForVault('), src.indexOf('\n}\n', src.indexOf('export async function readLinksForVault(')));
   assert.doesNotMatch(vaultRead, /sealedCommit|txPut|txAdd|txDelete/, 'the export writes nothing');
   const setRows = src.slice(src.indexOf('export async function joinerSetRows('), src.indexOf('\n}\n', src.indexOf('export async function joinerSetRows(')));
-  assert.equal((setRows.match(/\bsealGatePasses\(/g) ?? []).length, 1, 'the third use of sealGatePasses is in the joiner\'s set rows');
+  assert.equal((setRows.match(/\bsealGatePasses\(/g) ?? []).length, 2, 'two uses of sealGatePasses in the joiner\'s set rows: a new set, and the same invite again when one of the person\'s sets was over');
+  assert.equal((sweepRows.match(/\bsealGatePasses\(/g) ?? []).length, 1, 'one seal of the book in the sweep');
   assert.doesNotMatch(setRows, /\bsealOutboundGatePasses\(|key: outKey, value:/, 'and they never write the outbound list');
   // Its writes go into ONE commit the joiner's Accept makes, and that Accept tells the mirror on a NEW set (a reused set wrote nothing), through the real fireTrustEvidenceChange.
   const accept = readFileSync(new URL('../trust/joiner-accept.ts', import.meta.url), 'utf8');

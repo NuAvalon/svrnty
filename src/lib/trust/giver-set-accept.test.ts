@@ -19,7 +19,7 @@ import { casRetry } from '@/lib/identity/contact-cas';
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, updateContact, removeContact, getContactByFingerprint, createBeaconPorts, commitExtra,
   readSecondSets, readIssuedGatePasses, getOutboundGatePass, getPairKey, isLinked, joinerSetRows, makeFreshJoinerSet, giverSetRows, giverSetAcceptRows,
-  leavingSetRetireRows, fireTrustEvidenceChange, GiverSetRefused, endVerifyAndTrustWithin, ownerVerifyContact, grantTrust, readTrustGrants, _writeSecondSetsForTests, markWaitingSetElsewhere, type ContactWriteExtra, type GiverSetMessage, type JoinerSetDecision,
+  leavingSetRetireRows, fireTrustEvidenceChange, GiverSetRefused, endVerifyAndTrustWithin, ownerVerifyContact, grantTrust, readTrustGrants, _writeSecondSetsForTests, markWaitingSetElsewhere, type ContactWriteExtra, type SecondSetEntry, type GiverSetMessage, type JoinerSetDecision,
 } from '@/lib/identity/client-store';
 import { refreshTrustMirror } from './effective-trust-store';
 import { clearTrustMirror } from './effective-trust';
@@ -73,6 +73,8 @@ const blobOf = (body: GiverSetBody, key: string, to: HybridRecipient = bob) => s
 const accept = (blob: string, deps: GiverSetAcceptDeps = realDeps) => acceptGiverSet(bob.fingerprint, blob, open, own, deps);
 
 const ok = <T>(r: { state: string; value?: T }): T | [] => (r.state === 'ok' ? (r.value as T) : []);
+/** The entry without its end date, which an Accept always gives it (trust/waiting-set-age.test.ts checks the date). */
+function undated(e: SecondSetEntry): SecondSetEntry { const x = { ...e }; assert.ok(Number.isSafeInteger(x.until)); delete x.until; return x; }
 async function issuedTo(peer: string) { return (ok(await readIssuedGatePasses(bob.fingerprint)) as Array<{ peer: string; passId: string }>).filter((p) => p.peer === peer).map((p) => p.passId); }
 async function sets() { return (ok(await readSecondSets(bob.fingerprint)) as Array<{ peer: string; passId: string; key: string; state: string }>).map((e) => [e.peer, e.passId, e.key, e.state]); }
 const outPass = async (peer: string = alice.fingerprint) => (await getOutboundGatePass(bob.fingerprint, peer))?.pass ?? null;
@@ -465,7 +467,7 @@ test('A14 the store refuses on its own: a locked session, a malformed message an
 test('A15 a set whose tag verifies but whose sender is on ANOTHER relay is refused with its own reason and nothing of it is stored: on the waiting set, on the current set, as a duplicate; the compare is exact and is against this device\'s own origin', async () => {
   const s = await makeSet();
   const from = (relayOrigin: string, fill: string, seq: number) => blobOf(bodyFor(s, fill, seq, { relayOrigin }), s.key);
-  const waiting = async () => (ok(await readSecondSets(bob.fingerprint)) as object[]);
+  const waiting = async () => (ok(await readSecondSets(bob.fingerprint)) as SecondSetEntry[]).map(undated);
   await refusedUnchanged(await from(OTHER_ORIGIN, 'c', 7), 'other-relay', { ...realDeps, elsewhere: async () => { throw new Error('disk'); } });
   assert.deepEqual(await waiting(), [{ peer: alice.fingerprint, passId: s.passId, key: s.key, state: 'waiting' }]);
   assert.deepEqual(await accept(await from(OTHER_ORIGIN, 'c', 7)), { taken: null, why: 'other-relay' });
@@ -649,7 +651,7 @@ test('V5 the mark lives and dies with its set: a fresh set in the place of one w
   await _writeSecondSetsForTests(bob.fingerprint, [{ peer: alice.fingerprint, passId: hex(32, '9'), key: hex(64, '9'), state: 'waiting', anew: true }]);
   const s = await makeSet();
   assert.notEqual(s.passId, hex(32, '9'));
-  assert.deepEqual(ok(await readSecondSets(bob.fingerprint)), [{ peer: alice.fingerprint, passId: s.passId, key: s.key, state: 'waiting' }]);
+  assert.deepEqual((ok(await readSecondSets(bob.fingerprint)) as SecondSetEntry[]).map(undated), [{ peer: alice.fingerprint, passId: s.passId, key: s.key, state: 'waiting' }]);
   assert.deepEqual(await accept(await blobOf(bodyFor(s, 'd', 3), s.key)), { taken: 'completed' });
   assert.deepEqual(await ownerMade(alice), ALL);
 });

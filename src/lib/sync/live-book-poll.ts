@@ -59,6 +59,7 @@ import {
   AtRestUnreadableError,
   getGateClaimStore,
   giverSetAnswered,
+  endWaitingSetsForOwner,
 } from '@/lib/identity/client-store';
 import { resolveHybrid, type HybridSecretsSource, type LivingBookHybridSecrets } from '@/lib/crypto/living-book-sleeve';
 import { deriveOwnerHybridSecretsFromKey } from '@/lib/crypto/living-book-receive';
@@ -998,6 +999,7 @@ const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTim
 interface V2PollOpts {
   fetchImpl?: typeof fetch;
   buildDepsV2?: typeof buildConsumeDepsV2; // injection for tests; the default builds nothing while the live flag is false
+  endWaiting?: (owner: string) => Promise<unknown>; // injection for tests; the default ends the owner's waiting links that are over
   v2?: { gate: V2GateConfig }; // an EXPLICIT gate config switches the v2 cycle on (nothing in the app passes it); no default
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
@@ -1039,6 +1041,8 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
         deps = built;
         if (!built) return null;
         try {
+          // Waiting links that are over go before any letter of this round is opened. A failure costs one round and never stops the poll.
+          try { await (opts.endWaiting ?? endWaitingSetsForOwner)(built.owner.fingerprint); } catch { /* the next round tries again */ }
           const summary = await consumeInboundContactUpdates(built);
           const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
           reportStoreCounts(storeCounts);
