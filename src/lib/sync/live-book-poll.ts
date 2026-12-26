@@ -65,7 +65,7 @@ import { resolveHybrid, type HybridSecretsSource, type LivingBookHybridSecrets }
 import { deriveOwnerHybridSecretsFromKey } from '@/lib/crypto/living-book-receive';
 // L7 single dual-read chokepoint (Option-B): the 3 openers are classical-only; the hybrid leg + fallback
 // compose HERE, once per seam, off the owner's derived mailbox secrets (openMailboxEnvelope).
-import { makeHybridOpener, dualReadOpener, type EnvelopeOpener } from '@/lib/sync/hybrid-dual-read';
+import { makeHybridOpener, dualReadOpener, asGatedEnvelopePackage, restoreV1, type GatedEnvelopeOpener, type WireParser } from '@/lib/sync/hybrid-dual-read';
 import { emitDeliveredReceipt } from '@/lib/messaging/receipt-emit';
 import { receiptOutbox, type ReceiptOutbox } from '@/lib/sync/receipt-outbox';
 import { receiptAllowedNow } from '@/lib/sync/receipt-allowed';
@@ -289,7 +289,7 @@ export function buildNoteSeam(
   const classicalNote = noteOpenpgpDecryptor(owner.privateKeyArmored, owner.passphrase, owner.cycle);
   const classicalLeg = gate ? REFUSING_LEG : counted(classicalNote, 'classical', legs);
   const verifyNote = hybrid
-    ? dualReadOpener(counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseNoteWire), 'hybrid', legs), classicalLeg)
+    ? dualReadOpener(counted(cycleHybridOpener(owner, hybrid, gate, parseNoteWire), 'hybrid', legs), classicalLeg)
     : classicalLeg; // no ML-KEM secret: every open here is a classical open (on v2: none at all)
   return {
     // null for a non-note (contact.update / joiner) → consumeOne falls through to the contact path;
@@ -449,7 +449,7 @@ export function buildGiverSetSeam(
   /** Told about every blob that IS a giver's letter: it is no ordinary frame (setAnsweredBy). */
   isLetter?: (blob: string) => void,
 ): GiverSetSeam {
-  const open = counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseGiverSetWire), 'hybrid', legs);
+  const open = counted(cycleHybridOpener(owner, hybrid, gate, parseGiverSetWire), 'hybrid', legs);
   return {
     verify: async (blob) => {
       const wire = await open(blob);
@@ -489,7 +489,7 @@ export function buildReceiptSeam(
   // A v1 receipt is ALWAYS sealed hybrid (receipt-emit.ts never downgrades), so there is no classical leg to read: without the owner's ML-KEM
   // secret nothing can be opened here, and the blob falls through exactly like any other unopenable one. Opens are counted like every other
   // hybrid open (opened_hybrid); there is no classical receipt to count.
-  const verifyReceipt = hybrid ? counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseReceiptWireV1), 'hybrid', legs) : async () => null;
+  const verifyReceipt = hybrid ? counted(cycleHybridOpener(owner, hybrid, gate, parseReceiptWireV1), 'hybrid', legs) : async () => null;
   return {
     // null for a non-receipt (contact.update / joiner / note) → consumeOne falls through; parseReceiptWireV1 is the discriminator.
     verify: (blob) => verifyReceipt(blob),
@@ -523,14 +523,23 @@ export function buildReceiptSeam(
  * (never acked). `hybrid` may be a lazy provider (see lazyCycleHybrid); it is resolved only when a hybrid-shaped
  * package actually reaches this opener, and the cycle is re-checked after it resolves.
  */
-export function openHybridForCycle(owner: { cycle?: UnlockCycle }, hybrid: HybridSecretsSource, gate?: GateSession): EnvelopeOpener {
-  const open: EnvelopeOpener = async (pkg) => {
+export function openHybridForCycle(owner: { cycle?: UnlockCycle }, hybrid: HybridSecretsSource, gate?: GateSession): GatedEnvelopeOpener {
+  const open: GatedEnvelopeOpener = async (pkg) => {
     if (owner.cycle?.ended) return null;
+    if (pkg.v === 2 && !gate) return null; // a v2 letter is read through the gate only
     const h = await resolveHybrid(hybrid);
     if (!h || owner.cycle?.ended) return null; // no derivable secret, or a lock landed while deriving
-    return openMailboxEnvelope(pkg, h.secrets, h.myFp);
+    // v2: put back v: 1 and MY OWN mailbox_fp (bound into the key and the AAD, so a letter sealed to another mailbox fails at the tag); a carried fp is refused
+    const v1 = pkg.v === 2 ? restoreV1(pkg, h.myFp) : pkg;
+    return v1 ? openMailboxEnvelope(v1, h.secrets, h.myFp) : null;
   };
   return gate ? gate.wrap(open) : open; // v2: the ONE wrap point; the gate decides once per envelope and returns the body with the frame stripped
+}
+
+/** The per-type hybrid opener of this cycle. With a gate it reads the v2 shape as well (asGatedEnvelopePackage); without one it is the v1 opener it always was. */
+function cycleHybridOpener<T>(owner: { cycle?: UnlockCycle }, hybrid: HybridSecretsSource, gate: GateSession | undefined, parseWire: WireParser<T>): (blob: string) => Promise<T | null> {
+  const open = openHybridForCycle(owner, hybrid, gate);
+  return gate ? makeHybridOpener(open, parseWire, asGatedEnvelopePackage) : makeHybridOpener(open, parseWire);
 }
 
 /** v2 has no classical leg: a blob only a classical opener could read is refused, never read (that would bypass the gate). */
@@ -545,7 +554,7 @@ export function buildContactUpdateDecrypt(
   gate?: GateSession,
 ): ReturnType<typeof openpgpEnvelopeDecryptor> {
   const classicalLeg = gate ? (REFUSING_LEG as ReturnType<typeof openpgpEnvelopeDecryptor>) : counted(classicalCU, 'classical', legs);
-  return hybrid ? dualReadOpener(counted(makeHybridOpener(openHybridForCycle(owner, hybrid, gate), parseContactUpdateWire), 'hybrid', legs), classicalLeg) : classicalLeg;
+  return hybrid ? dualReadOpener(counted(cycleHybridOpener(owner, hybrid, gate, parseContactUpdateWire), 'hybrid', legs), classicalLeg) : classicalLeg;
 }
 
 export interface LazyCycleHybrid {

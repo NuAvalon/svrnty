@@ -8,7 +8,7 @@ import { loadMailboxAuthRoot } from '@/lib/identity/client-store';
 import { deriveMailboxAuthKeypairV2 } from '@/lib/crypto/mailbox-auth-seed';
 import { deriveMailboxIdV2, isMailboxIdV2, signOwnerRequestV2, type MailboxAuthKeypair } from '@/lib/relay/mailbox-auth-v2';
 import { decideGated, type GateBookEntry, type GateDedupeStore, type GateDropReason } from '@/lib/crypto/gate-frame';
-import { asMailboxEnvelopePackage, type EnvelopeOpener } from './hybrid-dual-read';
+import { asGatedEnvelopePackage, type GatedEnvelopePackage } from './hybrid-dual-read';
 
 /** The client flag. A constant false: turning v2 on is its own reviewed change, after the end-to-end gate (the relay's own flag stays off and untouched). */
 export function isMailboxV2Live(): boolean {
@@ -168,7 +168,7 @@ export type GateAnswer = GateVerdict | { kind: 'accepted' };
 
 export interface GateSession {
   /** An opener that opens with `open`, applies the gate, and returns the BODY (frame stripped) or null. One decision per envelope, however many seams open it. */
-  wrap(open: EnvelopeOpener): EnvelopeOpener;
+  wrap<P extends GatedEnvelopePackage>(open: (pkg: P) => Promise<Uint8Array | null>): (pkg: P) => Promise<Uint8Array | null>;
   /** What this session decided about one blob: {kind:'accepted'} = the gate cleared it (a body is held); a verdict = refused (policy) or undecidable here (fault); null = the session NEVER decided this blob (unseen). A non-package blob is a policy drop ('not-hybrid'). Policy drops are counted when asked. */
   verdictOf(blob: string): GateAnswer | null;
   /** The id of the pass that CLEARED this blob (32 lower-case hex), or null when the gate did not clear it. Counts nothing. */
@@ -227,7 +227,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
   let counts: Record<string, number> = {};
   const keyOf = (pkg: { epk: string; nonce: string }): string => `${pkg.epk}.${pkg.nonce}`;
 
-  async function decide(pkg: Parameters<EnvelopeOpener>[0], open: EnvelopeOpener): Promise<Decision> {
+  async function decide<P extends GatedEnvelopePackage>(pkg: P, open: (pkg: P) => Promise<Uint8Array | null>): Promise<Decision> {
     // The device clock is read ONCE, before anything is opened. A clock that gives no whole epoch is a LOCAL fault: it is never held against an envelope.
     let nowEpoch: number;
     try {
@@ -304,19 +304,19 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       };
     },
     bind(blob, env) {
-      const p = asMailboxEnvelopePackage(blob);
+      const p = asGatedEnvelopePackage(blob);
       if (p && typeof env === 'string' && env.length > 0) envs.set(keyOf(p), env);
     },
     async settle(blob) {
       if (!persisted) return;
-      const p = asMailboxEnvelopePackage(blob);
+      const p = asGatedEnvelopePackage(blob);
       const c = p ? claimed.get(keyOf(p)) : undefined;
       if (!c || c.settled) return;
       await persisted.settle({ passId: c.passId, nonce: c.nonce, env: c.env, nowEpoch: c.nowEpoch });
       c.settled = true;
     },
     verdictOf(blob) {
-      const pkg = asMailboxEnvelopePackage(blob);
+      const pkg = asGatedEnvelopePackage(blob);
       if (!pkg) {
         counts['not-hybrid'] = (counts['not-hybrid'] ?? 0) + 1;
         return { kind: 'policy', reason: 'not-hybrid' };
@@ -328,7 +328,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       return d.verdict;
     },
     passOf(blob) {
-      const pkg = asMailboxEnvelopePackage(blob);
+      const pkg = asGatedEnvelopePackage(blob);
       const d = pkg ? memo.get(keyOf(pkg)) : undefined;
       return d && 'body' in d ? d.passId : null;
     },

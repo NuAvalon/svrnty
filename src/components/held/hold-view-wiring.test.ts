@@ -152,3 +152,8 @@ test('HW10 the mount the app uses is KEYED by owner and makes its section port o
   assert.match(mount, /useMemo\(\(\) => makeSectionPort\(ownerFingerprint\), \[makeSectionPort, ownerFingerprint\]\)/);
   assert.doesNotMatch(code('src/components/SoverentityFrontend.tsx'), /<HeldMessagesSection\b/);
 });
+
+test('HW: a contact who is removed takes their card and their kept notes view along, right after the removal; somebody else\'s stay', () => {
+  const cm = code('src/components/ContactManagement.tsx');
+  assert.match(cm, /const removed = await withSafetyWrite\(contactId, \(\) => removeContactWithLatch\(fingerprint, contactId, removedFp\)\);\s*setSelectedContact\(\(open\) => \(open\?\.id === contactId \? null : open\)\);\s*setHeldOpenFor\(\(open\) => \(open && open === String\(removedFp \?\? ''\)\.replace\(\/\[\^0-9a-fA-F\]\/g, ''\)\.toLowerCase\(\) \? null : open\)\);/);
+});
