@@ -955,6 +955,16 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
     }
     await phones[g].c.keysChanged(FP[j]);
     await phones[j].c.keysChanged(FP[g]);
+    // The weighted run (SEVERAL KEY SETS) ends a contact the moment one holds the full list of leaving sets: a Block or Remove with a
+    // full list. Once per run, before the relay turns honest.
+    if (weights.endPeer > 1 && !honest && PAIRS.every(([a, b]) => alive(a, b)) && (keys[g][j]?.others.filter((o) => o.state === 'leaving').length ?? 0) === CARRIER_SETS_PER_STATE) {
+      const held = keys[g][j]!.others.length;
+      await endContact(phones[g], j);
+      count('endedPairs');
+      if (held > 1) count('endedWithSeveral');
+      count('endedWithFullLeaving');
+      say(`phone ${g} ends contact ${j} while it holds ${held} other sets`);
+    }
     return true;
   }
   /** The joiner promotes its NEWEST waiting set; its old current leaves (in front); older waiting sets stay waiting (losers). */
@@ -1237,6 +1247,7 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       if (stepNo < opt.steps * 0.3 || PAIRS.some(([a, b]) => !alive(a, b))) return say('end a contact: not now');
       const x = int(3);
       const y = other(x);
+      if (weights.endPeer > 1) return say('end a contact: the weighted run ends one at a full list of leaving sets');
       const held = keys[x][y]?.others.length ?? 0;
       await endContact(phones[x], y);
       count('endedPairs');
@@ -1415,6 +1426,31 @@ test(`RANDOM INTERLEAVINGS: ${SEED_LIST.length} seed(s) from ${SEED_LIST[0]}, ${
   const kept = ['calls', 'cells', 'handed', 'accepted', 'delivered', 'takes', 'replacingTakes', 'restores', 'exchanges', 'promotions', 'replayPhases', 'writeFailed', 'handlerThrew', 'hookThrew', 'restoreReports', 'relinkReports', 'endedPairs', 'maxCellsPerRowPerCall', 'severalSets', 'maxLeaving', 'maxWaiting', 'waitingEndedAlone', 'waitingEndedInUse', 'endedWithSeveral', 'endedWithFullLeaving'];
   console.log(`carrier-sim [${STORE}] seeds ${SEED_LIST[0]}..${SEED_LIST[SEED_LIST.length - 1]} (${SEED_LIST.length}) x ${STEPS} steps: ${kept.map((k) => `${k}=${totals[k] ?? 0}`).join(' ')}; failing seeds: ${failures.length}`);
   assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`);
+});
+
+// SEVERAL KEY SETS: the same checks with pass exchanges, waiting sets ended on one phone and contact ends drawn far more often, so a contact
+// holds up to 4 leaving and several waiting sets and is sometimes ended while it does. The run asserts its own coverage, so a change that
+// stops reaching those states fails here instead of passing quietly.
+const SEVERAL: Partial<Record<Kind, number>> = { exchange: 8, promote: 3, endWaiting: 2, endLeaving: 1, endPeer: 3 };
+test(`SEVERAL KEY SETS: ${SEED_LIST.length} seed(s) from ${SEED0 + 1000}, ${STEPS} steps each, weighted to hold several waiting and leaving sets; every check holds and the states are reached [${STORE}]`, async () => {
+  const failures: string[] = [];
+  const totals: Record<string, number> = {};
+  for (const seed of SEED_LIST.map((x) => x + 1000)) {
+    const r = await runSim({ seed, steps: STEPS, weights: { ...SEVERAL, ...SWITCHED } });
+    for (const [k, n] of Object.entries(r.stats)) totals[k] = k.startsWith('max') ? Math.max(totals[k] ?? 0, n) : (totals[k] ?? 0) + n;
+    if (r.violation) failures.push(describe(r));
+  }
+  const kept = ['exchanges', 'promotions', 'delivered', 'severalSets', 'maxLeaving', 'maxWaiting', 'waitingEndedAlone', 'waitingEndedInUse', 'endedPairs', 'endedWithSeveral', 'endedWithFullLeaving'];
+  console.log(`carrier-sim SEVERAL [${STORE}] ${kept.map((k) => `${k}=${totals[k] ?? 0}`).join(' ')}; failing seeds: ${failures.length}`);
+  assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`);
+  if (SEED_LIST.length >= 10 && STEPS >= 200) {
+    assert.equal(totals.maxLeaving, CARRIER_SETS_PER_STATE, 'a contact held the full list of leaving sets');
+    assert.ok((totals.maxWaiting ?? 0) >= 2, 'a contact held several waiting sets');
+    assert.ok((totals.waitingEndedInUse ?? 0) > 0, 'a waiting set ended on one phone while the other still sent on it');
+    assert.ok((totals.waitingEndedAlone ?? 0) > (totals.waitingEndedInUse ?? 0), 'a waiting set ended on one phone while the other no longer sent on it');
+    assert.ok((totals.endedWithSeveral ?? 0) > 0, 'a contact was ended while it held several sets');
+    assert.ok((totals.endedWithFullLeaving ?? 0) > 0, 'a contact was ended while it held the full list of leaving sets');
+  }
 });
 
 test(`SHRINK (SIM_SHRINK=1 with SIM_SEED): a failing seed is cut to fewer steps, then steps are left out while the same check still fails [${STORE}]`, { skip: !process.env.SIM_SHRINK }, async () => {
