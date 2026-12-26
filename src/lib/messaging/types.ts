@@ -66,6 +66,10 @@ export interface NoteRecord {
    *  note (set on EXACTLY ONE line — the receipt consume seam, after verifyReceiptTag→true; NEVER from a
    *  bare ack, a relay flag, or any unverified signal). Drives the 'delivered' status (notes-status.ts). */
   delivered?: boolean;
+  /** OUTBOUND only: what came of the ONE try to give this note to the relay, written with the row itself from this phone's own result. 'taken' = the
+   *  relay answered 2xx; 'not-sent' = it definitely refused it, or nothing was posted. Never why, never from the wire. Absent = this row can't say
+   *  (saved before this field existed, or the result was unclear). Inside the sealed payload only: no plaintext column, index or key name carries it. */
+  relay?: 'taken' | 'not-sent';
   /** INBOUND only: present (and true) when the sender was FROZEN (in the book and blocked) as this note arrived, so it is kept as evidence and hidden from every
    *  default reader. Inside the sealed payload only: no plaintext column, index or key name carries it, and an ordinary note has no such key at all. */
   held?: true;

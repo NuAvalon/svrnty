@@ -96,6 +96,15 @@ test('S3 T1 network failure => T2 carries it, flagged unconfirmed; the old singl
   assert.equal(o.deposited, true);
   assert.deepEqual(r.posts.map((p) => p.relay), [R1]);
 });
+test('the saved row says what the relays answered; an unclear answer from any of them leaves no mark', async () => {
+  for (const [name, over, mark] of [
+    ['taken', {}, 'taken'], ['taken by the second', { [R1]: 429 }, 'taken'], ['refused', { [R1]: 400 }, 'not-sent'],
+    ['refused by both', { [R1]: 429, [R2]: 429 }, 'not-sent'], ['one unclear, one refusal', { [R1]: 503, [R2]: 429 }, undefined],
+  ] as const) {
+    const { aStore } = await sender(over, [R1, R2]);
+    assert.equal(aStore.listNotes()[0].relay, mark, name);
+  }
+});
 test('S4 NEG: T1 400 ends it (no T2 attempt); every relay down => the first error is thrown, as before; no local copy is claimed sent', async () => {
   const a = await sender({ [R1]: 400 }, [R1, R2]);
   assert.equal(a.out.deposited, false);

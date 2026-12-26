@@ -59,6 +59,12 @@ test('A1: a genuine MAC receipt is accepted, the note is marked delivered in ONE
   assert.equal(w.written[0].body, 'hello', 'nothing else about the note changed');
 });
 
+test('A1c: the Delivered write keeps the row\'s own mark of what the relay answered', async () => {
+  const w = world(outbound({ relay: 'taken' }));
+  await w.seam.accept(wire());
+  assert.deepEqual([w.written[0].delivered, w.written[0].relay], [true, 'taken']);
+});
+
 test('A1b: a REDELIVERED receipt finds no key: dropped silently, no second write, the note stays delivered', async () => {
   const w = world();
   await w.seam.accept(wire());
@@ -185,7 +191,7 @@ test('structure: `delivered: true` is written on exactly ONE line per seam (FE +
 test('structure v7: the sender status enum has NO failure / couldn\'t-verify state, and no copy infers failure from a missing receipt', () => {
   const status = readFileSync(join(process.cwd(), 'src/components/notes/notes-status.ts'), 'utf8');
   const union = status.match(/export type NoteBubbleStatus = ([^;]+);/)![1];
-  assert.deepEqual([...union.matchAll(/'([^']+)'/g)].map((m) => m[1]).sort(), ['delivered', 'inbound', 'not-sent', 'sent-unconfirmed']);
+  assert.deepEqual([...union.matchAll(/'([^']+)'/g)].map((m) => m[1]).sort(), ['delivered', 'inbound', 'not-sent', 'saved', 'sent-unconfirmed']);
   assert.doesNotMatch(union, /verif|fail|invalid|could|error|unverified/i);
   const copy = readFileSync(join(process.cwd(), 'src/components/notes/notes-copy.ts'), 'utf8');
   assert.doesNotMatch(copy, /couldn['’]?t verify|could not verify|failed to verify/i);

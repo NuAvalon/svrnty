@@ -5,7 +5,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { outboundStatus, statusLabel, statusIsHonest, statusIsHonestFloor } from './notes-status.js';
+import { outboundStatus, statusLabel, statusIsHonest, statusIsHonestFloor, storedNoteStatus } from './notes-status.js';
 import { NOTES_COPY } from './notes-copy.js';
 
 test('outboundStatus: delivered ONLY when the verified flag is true; else the floor', () => {
@@ -37,6 +37,24 @@ test('statusIsHonest: "Delivered" is honest ONLY for the verified delivered stat
   assert.equal(statusIsHonest('delivered', 'Read'), false);
   assert.equal(statusIsHonest('delivered', 'Expired'), false);
   assert.equal(statusIsHonest('delivered', 'Delivered · Read'), false);
+});
+
+test('storedNoteStatus: from the row alone; without a mark it claims neither a send nor a refusal', () => {
+  const out = (o: Record<string, unknown> = {}) => storedNoteStatus({ direction: 'outbound', ...o });
+  assert.equal(out({ relay: 'taken' }), 'sent-unconfirmed');
+  assert.equal(out({ relay: 'not-sent' }), 'not-sent');
+  assert.equal(out(), 'saved', 'saved before rows carried the mark');
+  assert.equal(statusLabel('saved'), 'Saved on this device.');
+  for (const relay of [null, true, 1, 'yes', 'TAKEN', {}]) assert.equal(out({ relay }), 'saved', `${JSON.stringify(relay)} is no mark`);
+  assert.equal(out({ delivered: true }), 'delivered', 'an old row with a verified receipt');
+  assert.equal(out({ relay: 'taken', delivered: true }), 'delivered');
+  for (const delivered of [1, 'yes', {}]) assert.equal(out({ delivered }), 'saved', 'strict: only true is delivered');
+  assert.equal(storedNoteStatus({ direction: 'inbound', relay: 'taken', delivered: true }), 'inbound');
+  assert.equal(statusIsHonest('saved', NOTES_COPY.savedOnly), true);
+  assert.equal(statusIsHonest('saved', NOTES_COPY.sentToRelay), false);
+  assert.equal(statusIsHonest('saved', NOTES_COPY.notSent), false);
+  assert.equal(statusIsHonest('sent-unconfirmed', NOTES_COPY.savedOnly), false);
+  assert.equal(statusIsHonestFloor(NOTES_COPY.savedOnly), true);
 });
 
 test('statusIsHonestFloor (back-compat): the pure floor still forbids Delivered/Read/Expired', () => {

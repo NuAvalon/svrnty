@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { NOTES_COPY } from './notes-copy';
-import { outboundStatus, statusLabel, statusIsHonest, peerSendsReceipts, showAwaitingHint, type NoteBubbleStatus } from './notes-status';
+import { outboundStatus, storedNoteStatus, statusLabel, statusIsHonest, peerSendsReceipts, showAwaitingHint, type NoteBubbleStatus } from './notes-status';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const stripComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
@@ -36,9 +36,10 @@ test('the label is "Delivered" for the delivered status and for NOTHING else (ev
 
 test('the inbox derives the status from note.delivered === true (STRICT), in exactly one place', () => {
   const inbox = stripComments(readFileSync(join(here, 'NotesInbox.tsx'), 'utf8'));
-  const calls = inbox.match(/outboundStatus\(/g) ?? [];
-  assert.equal(calls.length, 1, 'one call site derives the outbound status');
-  assert.match(inbox, /outboundStatus\(\s*true\s*,\s*note\.delivered\s*===\s*true\s*\)/, 'a truthy non-true value (1, "yes", {}) must NOT read as delivered');
+  assert.equal((inbox.match(/storedNoteStatus\(/g) ?? []).length, 1, 'one call site derives the status');
+  assert.match(inbox, /const status = storedNoteStatus\(n\);/, 'from the stored row alone, never from what this screen remembers');
+  assert.doesNotMatch(inbox, /outboundStatus\(/, 'no second road to a status');
+  for (const v of [1, 'yes', {}]) assert.notEqual(storedNoteStatus({ direction: 'outbound', delivered: v, relay: 'taken' }), 'delivered', 'a truthy non-true value must NOT read as delivered');
   assert.doesNotMatch(inbox, /status\s*[:=]\s*['"]delivered['"]/, 'no other path assigns the delivered status');
   assert.doesNotMatch(inbox, /['"]Delivered['"]/, 'the word is never hard-coded in the component: it only comes from statusLabel');
 });
