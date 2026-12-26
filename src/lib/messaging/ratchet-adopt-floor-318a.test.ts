@@ -232,7 +232,7 @@ test('F7 STATIC: live-book-poll passes the floor reader to the adopt policy and 
   // Freeze keep moved the post-commit callbacks into one local afterCommit(), so the old "first commit comes before first mention" text-order check no longer
   // says anything. The intent is pinned directly: afterCommit() is called only straight after a session commit (the held-over-cap path and the stored path),
   // and onSessionStarted is called from nowhere else, so the floor is still raised only AFTER the session commit.
-  assert.equal((tr.match(/await staged\.commit\(\);\s*await afterCommit\(\);/g) || []).length, 2, 'afterCommit runs only straight after a session commit, in exactly the two places');
-  assert.equal((tr.match(/await afterCommit\(\)/g) || []).length, 2, 'and is never called anywhere else');
+  assert.equal((tr.match(/await staged\.commit\(\);\s*await afterCommit\(\);/g) || []).length, 3, 'afterCommit runs only straight after a session commit, in exactly the three places (the third: a restored phone\'s request, send-again-request.test.ts)');
+  assert.equal((tr.match(/await afterCommit\(\)/g) || []).length, 3, 'and is never called anywhere else');
   assert.equal((tr.match(/args\.onSessionStarted\?\./g) || []).length, 1, 'onSessionStarted is called only from afterCommit');
 });

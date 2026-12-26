@@ -91,8 +91,9 @@ test('D5 a row cannot be built from an unsafe id or an unreadable time (the call
 
 test('D6 the BENIGN terminal list is exactly these twelve (giver-set-taken and giver-set-refused =: the set a giver sends, which is no message, on the v2 mailbox only; a new entry must be a deliberate edit of this test; \'joiner-replay-counted\' =: a joiner reply for a SPENT link or a forged claim on an accepted pair, counted per code and acked with no row)', () => {
   // 'lens-held' is gone (v1.10): a receiver-side hold is NOT terminal — the envelope is left unacked.
+  // 'resend-request' (send-again.ts): a restored phone's request is not a message. Acted on or passed over, no letter is lost with it.
   // 'note-frozen-stored' (Freeze keep): a note from a FROZEN contact was staged as a held note, so its relay copy is consumed with no record.
-  assert.deepEqual([...BENIGN_TERMINALS], ['contact-update-stale', 'joiner-already-known', 'receipt-no-match', 'contact-update-blocked', 'note-blocked-sender', 'note-frozen-stored', 'lens-hello', 'lens-stale', 'gate-refused', 'joiner-replay-counted', 'giver-set-taken', 'giver-set-refused']);
+  assert.deepEqual([...BENIGN_TERMINALS], ['contact-update-stale', 'joiner-already-known', 'receipt-no-match', 'contact-update-blocked', 'note-blocked-sender', 'note-frozen-stored', 'resend-request', 'lens-hello', 'lens-stale', 'gate-refused', 'joiner-replay-counted', 'giver-set-taken', 'giver-set-refused']);
 });
 
 const NOW = Date.parse('2026-10-30T12:00:00.000Z');

@@ -181,7 +181,7 @@ export interface JoinerResponseSeam {
 export interface NoteResponseSeam {
   verify: (blob: string) => Promise<NoteWireV0 | null>;
   /** null = dropped for an unspecified reason (legacy; recorded as verify-failed). A DroppedNote says WHY, so the record is honest. */
-  accept: (wire: NoteWireV0) => Promise<AcceptedNote | DroppedNote | null>;
+  accept: (wire: NoteWireV0) => Promise<AcceptedNote | DroppedNote | ResendRequestTaken | null>;
 }
 
 /**
@@ -194,6 +194,11 @@ export interface DroppedNote {
   fp?: string;
   /** Why a ratchet frame did not open (a fixed token from DEAD_LETTER_CAUSES; the record keeps it only if it is on that list). */
   cause?: string;
+}
+
+/** The note was a restored phone's request (send-again.ts): dealt with or passed over, never stored, and no message is lost with it. */
+export interface ResendRequestTaken {
+  resendRequest: true;
 }
 
 /** The persisted note's handles, returned by the note seam's accept for the inbox live-repaint. */
@@ -1558,6 +1563,7 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
         }
         // Freeze keep: the accept above staged this note HELD (its sender is frozen). Its relay copy is consumed with no record, and nothing that a note
         // arrived is counted or repainted (a screen that is never told cannot show it). Exactly true: a look-alike value is an ordinary note.
+        if (accepted && 'resendRequest' in accepted) return { kind: 'terminal', cls: { benign: 'resend-request' } };
         if (accepted && 'held' in accepted && accepted.held === true) return { kind: 'terminal', cls: { benign: 'note-frozen-stored' } };
         // A plain null is a legacy drop with no reason: recorded as the conservative 'verify-failed' (never silent, never a named sender).
         return accepted

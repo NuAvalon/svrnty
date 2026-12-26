@@ -55,6 +55,9 @@ export const NOTES_COPY = {
   sendUnconfirmed: "Couldn't confirm it was sent. The relay may already have it.",
   unsavedTextLabel: 'Your message',
   dismiss: 'Dismiss',
+  // A contact's phone asked for letters it could not open, and this app sent them once more (send-again.ts). {n} = letters the relay took, never tries.
+  sentAgain: 'Your app sent {n} of your messages to {name} again, because their phone asked for them.',
+  dismissSentAgain: 'Dismiss this line about messages sent again',
   // The accessible name of the Dismiss on the failed-check notice about the owner's links: the cant-open block has its own Dismiss, and two buttons must not sound the same.
   dismissJoinerNotice: 'Dismiss this notice about your links',
   // #731: opens the contact's conversation from a 'couldn't be opened' line (shown only when this device can message them). Copy of record 70c7888d (Hypatia).
@@ -116,3 +119,8 @@ export const NOTES_BOUNDS = {
   body: 32_000,
   fingerprintDisplay: 64,
 } as const;
+
+/** One form for every number ("sent 1 of your messages" reads fine). The name goes in last and as it is, so nothing inside a name is ever filled in. */
+export function sentAgainLine(n: number, name: string): string {
+  return NOTES_COPY.sentAgain.replace('{n}', String(n)).replace('{name}', () => name);
+}
