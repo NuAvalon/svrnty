@@ -1,7 +1,7 @@
 // src/lib/identity/links-backup.ts
 // What a backup carries of the owner's LINKS, and the one rule for putting them back. Pure: no storage, no keys, no clock. client-store.ts reads, seals and commits.
 //
-// A link with one person is ONE SET: the passes issued to them, the pass held from them, and the pair key (current, plus at most one second set). Half a set is worse than
+// A link with one person is ONE SET: the passes issued to them, the pass held from them, and the pair key (current, plus the waiting and leaving sets). Half a set is worse than
 // none: a pass under another key opens nothing, and an old pass beside a new key would hide that. So a restore moves a person's set whole or not at all, never overwrites what
 // this device holds, and never mixes the two.
 import type { GateBook, IssuedGatePass, OutboundGatePass, PairKeyEntry, SecondSetEntry } from './client-store';
@@ -39,23 +39,22 @@ export interface LinksMergeReport {
   noContact: number;
 }
 
-interface PersonSet { issued: IssuedGatePass[]; outbound: OutboundGatePass | null; pair: PairKeyEntry | null; second: SecondSetEntry | null }
+interface PersonSet { issued: IssuedGatePass[]; outbound: OutboundGatePass | null; pair: PairKeyEntry | null; second: SecondSetEntry[] }
 
 function setOf(l: LinkLists, peer: string): PersonSet {
   const issued = l.book.passes.filter((e) => e.peer === peer);
-  const second = l.second.find((e) => e.peer === peer) ?? null;
   return {
     issued,
     outbound: l.outbound.find((e) => e.peer === peer) ?? null,
     pair: l.pair.find((e) => e.peer === peer) ?? null,
     // a second set whose pass is not in the book opens nothing
-    second: second && issued.some((p) => p.passId === second.passId) ? second : null,
+    second: l.second.filter((e) => e.peer === peer && issued.some((p) => p.passId === e.passId)),
   };
 }
 
 const sameOutbound = (a: OutboundGatePass, b: OutboundGatePass): boolean =>
   a.seq === b.seq && a.pass === b.pass && a.passId === b.passId && a.peerMailboxId === b.peerMailboxId;
-const keyOf = (s: PersonSet): string | null => s.pair?.key ?? s.second?.key ?? null;
+const keyOf = (s: PersonSet): string | null => s.pair?.key ?? s.second[0]?.key ?? null;
 
 /** Every pass this device holds for the person is one the backup has too, unchanged: then the backup's set is this one, complete. */
 function heldIsPartOf(held: PersonSet, carried: PersonSet): boolean {
@@ -78,7 +77,7 @@ export function mergeCarriedLinks(held: LinkLists, carried: LinkLists, latched: 
   const addIssued = (c: PersonSet): void => {
     next.book.passes.push(...c.issued);
     for (const e of c.issued) ids.add(e.passId);
-    if (c.second) next.second.push(c.second);
+    next.second.push(...c.second);
   };
   for (const peer of people) {
     if (latched.has(peer)) { report.latched += 1; continue; }
@@ -101,7 +100,7 @@ export function mergeCarriedLinks(held: LinkLists, carried: LinkLists, latched: 
     // The same key: add a part that is missing here, take a newer pass from them, lower nothing.
     if (h.issued.length === 0) {
       // With none of my passes in the book, a second set held here opens nothing (a block took its pass): the carried one replaces it, or two would sit side by side.
-      if (c.second) next.second = next.second.filter((e) => e.peer !== peer);
+      if (c.second.length > 0) next.second = next.second.filter((e) => e.peer !== peer);
       addIssued(c);
     }
     if (c.outbound && (!h.outbound || c.outbound.seq > h.outbound.seq)) next.outbound = [...next.outbound.filter((e) => e.peer !== peer), c.outbound];

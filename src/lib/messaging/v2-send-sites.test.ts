@@ -384,5 +384,8 @@ test('D1 DARK: no shipped file passes a `v2` option to sendNoteToPeer or emitDel
   for (const f of ['src/lib/headless/headless-client.ts', 'src/lib/sync/live-book-poll.ts', 'src/components/notes/notes-send.ts']) assert.doesNotMatch(text(f), /v2-send-route|routeV2Send/, `${f} does not name the route helper`);
   const routeUsers = shipped.filter((f) => /v2-send-route|routeV2Send/.test(text(f)) && !f.endsWith('src/lib/sync/v2-send-route.ts'));
   // FLIPPED by 4d-3a (was the two sites: receipt-emit, transport): the contact-update send is the third user of the route helper
-  assert.deepEqual(routeUsers.sort(), ['src/lib/messaging/receipt-emit.ts', 'src/lib/messaging/transport.ts', 'src/lib/sync/send-contact-update.ts'], 'only the three sites so far use the route helper (4d-3a added send-contact-update.ts)');
+  assert.deepEqual(routeUsers.sort(), ['src/lib/messaging/receipt-emit.ts', 'src/lib/messaging/transport.ts', 'src/lib/sync/send-contact-update.ts', 'src/lib/sync/send-giver-set.ts'], 'only the four sites so far use the route helper (4d-3a added send-contact-update.ts, M3 send-giver-set.ts)');
+  // M3: the giver's set has no v1 road at all, and its one shipped caller passes no gate config: nothing leaves until the config is there.
+  assert.match(text('src/lib/sync/send-giver-set.ts'), /if \(route\.kind !== 'v2'\) return \{ refused: 'no-v2-road' \};/);
+  assert.match(text('src/lib/trust/giver-set-again.ts'), /^ {2}gate: undefined,/m);
 });

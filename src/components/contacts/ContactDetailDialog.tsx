@@ -40,6 +40,7 @@ import {
   Link as LinkIcon,
   Eye,
 } from 'lucide-react';
+import { LinkUnfinishedNotice } from '@/components/contacts/LinkUnfinishedNotice';
 import { ContactReachActions } from '@/components/contacts/ContactReachActions';
 import { ContactMethodLink } from '@/components/contacts/ContactMethodLink';
 import {
@@ -312,6 +313,8 @@ export function ContactDetailDialog({
                 mutual. Classical extras stay on the card as additional information.
               </div>
             ) : null}
+
+            {ownerFingerprint && contact.fingerprint ? <LinkUnfinishedNotice key={contact.fingerprint} owner={ownerFingerprint} peer={contact.fingerprint} name={contact.name} /> : null}
 
             <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col">
               <TabsList

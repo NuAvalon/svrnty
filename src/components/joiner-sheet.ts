@@ -30,6 +30,7 @@ export const JOINER_SHEET_COPY = {
   knownWaitingLead: (name: string, lens: string) => `${name} is already in your contacts. They'll see ${lens} once you're connected both ways.`,
   // Both rows, when the owner has given this person no lens: the owner's choice is the one fact true on both ("extra methods" is the shipped lens copy's term).
   knownNoLensLead: (name: string) => `${name} is already in your contacts. You haven't chosen any extra methods for them yet.`,
+  linkAnew: (name: string) => `Accepting makes a new link with ${name}. If you had verified or trusted them, you'll need to do that again.`,
   applyDefaults: 'Apply defaults',
   keepAsItIs: 'Keep as it is',
   change: 'Change what they see',
@@ -55,6 +56,12 @@ export function sheetLead(row: SheetRow, name: string, lens: string | null): str
   if (lens === null) return JOINER_SHEET_COPY.knownNoLensLead(name);
   return row === 'known-mutual' ? JOINER_SHEET_COPY.knownMutualLead(name, lens) : JOINER_SHEET_COPY.knownWaitingLead(name, lens);
 }
+
+/**
+ * The second sentence for somebody I am already linked with: accepting makes the link anew, and Verify and Trust end when it is done. Null when it isn't true (nobody is linked yet, or pass
+ * exchange is off and no set is made). The Accept keeps "it was said" from this same answer, so Verify and Trust never end for somebody who wasn't told.
+ */
+export const anewLine = (row: SheetRow, live: boolean, name: string): string | null => (live && row === 'known-mutual' ? JOINER_SHEET_COPY.linkAnew(name) : null);
 
 /** What the send of the answer returned (JoinerCeremony depositJoinerResponse). Only 'sent' is "the send returned ok". */
 export type AnswerOutcome = 'sent' | 'not-delivered' | 'no-key' | 'skipped';

@@ -57,23 +57,24 @@ async function fresh() {
 
 const keys = (async () => [await keyset('ann'), await keyset('bob')])();
 
-/** Plant a person's whole set: a pass I issued them, the pass they issued me, K, and a waiting second set (its own pass in the book). */
+/** Plant a person's whole set: a pass I issued them, the pass they issued me, K, and two waiting and two leaving sets (plan v10), each with its own pass in the book. */
 async function plantSet(peer: string, c: string): Promise<{ passIds: string[] }> {
   const a = await store.issueGatePass(O, peer);
-  const b = await store.issueGatePass(O, peer);
+  const others = [];
+  for (const state of ['waiting', 'waiting', 'leaving', 'leaving'] as const) others.push({ peer, passId: (await store.issueGatePass(O, peer)).passId, key: hex64(c === 'a' ? 'd' : 'e'), state });
   await store.setOutboundGatePass(O, { peer, passId: c.repeat(32).slice(0, 32), pass: hex64(c), peerMailboxId: mbx(c), seq: 3 }, async () => false);
   assert.equal(await store.setPairKey(O, peer, hex64(c)), 'stored');
   const held = await store.readSecondSets(O);
   const list = held.state === 'ok' ? held.value : [];
-  await store._writeSecondSetsForTests(O, [...list, { peer, passId: b.passId, key: hex64(c === 'a' ? 'd' : 'e'), state: 'waiting' }]);
-  return { passIds: [a.passId, b.passId] };
+  await store._writeSecondSetsForTests(O, [...list, ...others]);
+  return { passIds: [a.passId, ...others.map((e) => e.passId)] };
 }
-async function setOf(peer: string): Promise<{ issued: number; outbound: boolean; k: string | null; second: boolean }> {
+async function setOf(peer: string): Promise<{ issued: number; outbound: boolean; k: string | null; second: number }> {
   const book = await store.readIssuedGatePasses(O);
   const issued = (book.state === 'ok' ? book.value : []).filter((e: { peer: string }) => e.peer === peer).length;
-  return { issued, outbound: (await store.getOutboundGatePass(O, peer)) !== null, k: await store.getPairKey(O, peer), second: (await store.secondSetFor(O, peer)) !== null };
+  return { issued, outbound: (await store.getOutboundGatePass(O, peer)) !== null, k: await store.getPairKey(O, peer), second: (await store.secondSetsFor(O, peer)).length };
 }
-const NONE = { issued: 0, outbound: false, k: null, second: false };
+const NONE = { issued: 0, outbound: false, k: null, second: 0 };
 
 test('R1 Remove takes the WHOLE set of that person (both passes, K, the waiting set) and leaves another person\'s set and the pass mark alone', async () => {
   const [ann, bob] = await keys; await fresh();
@@ -82,7 +83,7 @@ test('R1 Remove takes the WHOLE set of that person (both passes, K, the waiting 
   const hwmBefore = await store.readGateHighWater(O);
   await store.removeContact(a.id, { releaseJoinerFp: ann.fingerprint, personSetsOf: ann.fingerprint });
   assert.deepEqual(await setOf(ann.fingerprint), NONE, 'nothing of Ann\'s set is left');
-  assert.deepEqual(await setOf(bob.fingerprint), { issued: 2, outbound: true, k: hex64('b'), second: true }, 'Bob keeps his whole set');
+  assert.deepEqual(await setOf(bob.fingerprint), { issued: 5, outbound: true, k: hex64('b'), second: 4 }, 'Bob keeps his whole set');
   assert.equal(await store.readGateHighWater(O), hwmBefore, 'the mark stays: a later issue never goes lower');
 });
 
@@ -97,7 +98,7 @@ test('R2 Remove of ONE entry while another entry of the same person stays takes 
   await plantSet(ann.fingerprint, 'a');
   await store.removeContact('c-ann', { releaseJoinerFp: ann.fingerprint, personSetsOf: ann.fingerprint });
   assert.equal((await store.getAllContacts(O)).length, 1, 'CONTROL: one entry went');
-  assert.deepEqual(await setOf(ann.fingerprint), { issued: 2, outbound: true, k: hex64('a'), second: true });
+  assert.deepEqual(await setOf(ann.fingerprint), { issued: 5, outbound: true, k: hex64('a'), second: 4 });
 });
 
 test('B1 Block takes the WHOLE set in the flag write: flag set, nothing of the set left', async () => {
@@ -108,7 +109,7 @@ test('B1 Block takes the WHOLE set in the flag write: flag set, nothing of the s
   const row = await store.getContact(a.id, O) as { blocked?: boolean } | null;
   assert.equal(row?.blocked, true, 'the flag is set');
   assert.deepEqual(await setOf(ann.fingerprint), NONE);
-  assert.deepEqual(await setOf(bob.fingerprint), { issued: 2, outbound: true, k: hex64('b'), second: true });
+  assert.deepEqual(await setOf(bob.fingerprint), { issued: 5, outbound: true, k: hex64('b'), second: 4 });
 });
 
 test('K2 a stale K never meets a pass issued after an Unblock: Block, Unblock, then a new Grow makes a NEW K and a new pass id', async () => {
@@ -208,15 +209,15 @@ test('C1 a contact saved in capitals with colons still loses the whole set (the 
 test('P1 every record is pinned, also absent or not holding the person: a pass or K for them written between the read and the commit makes that commit lose', async () => {
   const [ann, bob] = await keys; await fresh();
   await store.addContact(O, card('Ann', ann)); await store.addContact(O, card('Bob', bob));
-  const absent = await store.personSetsLeaveRows(O, ann.fingerprint); // nothing planted yet: all four records absent
+  const absent = await store.personSetsLeaveRows(O, ann.fingerprint); // nothing planted yet: all five records absent
   assert.equal(absent.ops.length, 0);
-  assert.equal(absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).length, 4, 'four absent records, each pinned as absent');
+  assert.equal(absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).length, 5, 'five absent records, each pinned as absent');
   assert.equal(await store.setPairKey(O, ann.fingerprint, hex64('a')), 'stored');
   assert.equal(await store.commitExtra(async () => absent), false, 'K appeared after the read: the commit refuses, it does not land without taking it');
-  await plantSet(bob.fingerprint, 'b'); // the four records now exist and hold Bob (and Ann's K)
+  await plantSet(bob.fingerprint, 'b'); // four of the records now exist and hold Bob (and Ann's K)
   const notHolding = await store.personSetsLeaveRows(O, `${'1'.repeat(64)}`);
   assert.equal(notHolding.ops.length, 0);
-  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 4, 'four records that do not hold this person, each pinned');
+  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 5, 'five records that do not hold this person, each pinned');
   await store.issueGatePass(O, '1'.repeat(64));
   assert.equal(await store.commitExtra(async () => notHolding), false, 'a pass issued to them after the read: the commit refuses');
 });
@@ -284,7 +285,7 @@ test('I1 a Block that comes from the owner\'s plaintext backup (importPlaintextC
   const r = await store.importPlaintextContacts(O, [fromBackup]);
   assert.equal(r.blockTightened, 1, 'CONTROL: the backup tightened Ann to blocked');
   assert.deepEqual(await setOf(ann.fingerprint), NONE);
-  assert.deepEqual(await setOf(bob.fingerprint), { issued: 2, outbound: true, k: hex64('b'), second: true });
+  assert.deepEqual(await setOf(bob.fingerprint), { issued: 5, outbound: true, k: hex64('b'), second: 4 });
 });
 
 test('P3 a Remove of a row saved as a SHORT PREFIX (keys readable) takes the person\'s set: the person comes from the row\'s keys, not the saved string', async () => {

@@ -1,7 +1,8 @@
 // src/components/joiner-sheet.test.ts: the joiner's sheet says only what is true (rows, first button, done lines).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { sheetRow, firstChoiceOf, sheetLead, doneLines, JOINER_SHEET_COPY as C, JOINER_SHEET_COPY, doneLinesNew, wideningWarnings, acceptEnabled } from './joiner-sheet';
+import { readFileSync } from 'node:fs';
+import { anewLine, sheetRow, firstChoiceOf, sheetLead, doneLines, JOINER_SHEET_COPY as C, JOINER_SHEET_COPY, doneLinesNew, wideningWarnings, acceptEnabled } from './joiner-sheet';
 import { lensWideningWarning } from '../lib/lenses/lens-copy';
 import { methodKindLabel } from './identity/owner-card';
 
@@ -96,4 +97,13 @@ test('the lead for somebody in the book with no lens names the owner\'s choice, 
   assert.equal(sheetLead('known-mutual', 'Ana', 'Close'), 'Ana is already in your contacts. They see: Close.');
   assert.equal(sheetLead('new', 'Ana', null), 'Ana has invited you to join them. Accepting lets Ana in at your side too.');
   assert.ok(!('noLens' in JOINER_SHEET_COPY), 'the old "no lens yet" words are gone');
+});
+
+test('the line about a new link: only for somebody already linked, only while pass exchange is live, in the approved words', () => {
+  assert.equal(anewLine('known-mutual', true, 'Ana'), "Accepting makes a new link with Ana. If you had verified or trusted them, you'll need to do that again.");
+  for (const row of ['unknown', 'new', 'known-waiting', 'blocked'] as const) assert.equal(anewLine(row, true, 'Ana'), null, row);
+  assert.equal(anewLine('known-mutual', false, 'Ana'), null);
+  const screen = readFileSync('src/components/JoinerCeremony.tsx', 'utf8');
+  assert.match(screen, /realJoinerAcceptDeps\(admit, anewLine\(row, isPassExchangeLive\(\), ''\) !== null, arrival\.inviteNonce\)/, 'the Accept keeps what the screen said, from the same answer');
+  assert.match(screen, /data-testid="join-sheet-anew">\{anew\}/);
 });

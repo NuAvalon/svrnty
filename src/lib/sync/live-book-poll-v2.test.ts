@@ -84,6 +84,7 @@ function fakeGate(opener: EnvelopeOpener = async () => null) {
       calls.wrap++;
       return opener;
     },
+    passOf: () => null,
     verdictOf: () => null,
     bind: () => undefined,
     settle: async () => undefined,
@@ -376,7 +377,7 @@ test('B17 W-sess and the poller\'s state, pinned in the source (the positive bui
   assert.ok(at > start && at < end, 'and it sits INSIDE buildConsumeDeps: a session per cycle, never a module-level one');
   const region = code.slice(start, end);
   assert.match(region, /dedupe: opts\.v2\.state\.dedupe/, 'the replay store is the POLLER\'s, not one made per cycle');
-  assert.match(region, /toConsumeV2\(opts\.v2\.own, gate, opts\.v2\.state\.attribution\)/, 'the attribution book is the POLLER\'s');
+  assert.match(region, /toConsumeV2\(opts\.v2\.own, gate, opts\.v2\.state\.attribution, setAnsweredBy\(fingerprint, gate, giverSetAnswered, \(blob\) => letters\.has\(blob\)\)\)/, 'the attribution book is the POLLER\'s, and the giver\'s letter is no answer');
   assert.match(region, /joiner: gate \? undefined : buildJoinerSeam/, 'v2 passes no joiner seam');
   assert.match(code, /if \(v2State\) releaseV2PollerState\(v2State\)/, 'stop() releases the poller\'s state');
   assert.doesNotMatch(code.slice(0, start), /createGateSession\(|createGateReplayStore\(\)\s*;?\s*\n\s*export async function buildConsumeDeps/, 'nothing at module level builds a session');
@@ -436,7 +437,8 @@ const within = async <T>(p: Promise<T>, what: string, ms = 3000): Promise<T> => 
   }
 };
 const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
-  for (let i = 0; i < 400 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+  // Ends as soon as it's true. The limit is only for a real hang: opening a real mailbox first takes seconds on a busy machine.
+  for (const end = Date.now() + 15_000; !cond() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
   assert.ok(cond(), what);
 };
 const PASS_B19 = 'pw-builder-test';
@@ -569,7 +571,7 @@ test('B19b the SCHEDULED tick survives a hung v2 fetch: after the deadline the t
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(scheduled.length, 0, 'control: BEFORE the deadline no next tick is scheduled (the tick is stuck on the hung v2 fetch)');
     dl.fire();
-    await within(waitFor(() => scheduled.length === 1, 'the next tick was scheduled after the deadline'), 'no next tick after the deadline');
+    await within(waitFor(() => scheduled.length === 1, 'the next tick was scheduled after the deadline'), 'no next tick after the deadline', 20_000);
     scheduled.shift()!(); // the NEXT tick runs
     await waitFor(() => v1.log.polls === 2, 'the next tick ran: v1 was polled a second time');
   } finally {

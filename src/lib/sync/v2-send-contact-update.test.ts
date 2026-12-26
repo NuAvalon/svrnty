@@ -195,7 +195,7 @@ function walkAll(dir: string, out: string[]): void {
     else out.push(full);
   }
 }
-test('D1 DARK: no shipped file passes a `v2` or `route` option to sendContactUpdate / buildContactUpdateDeposits (SoverentityFrontend\'s 4-argument call is untouched), and the route helper is used by exactly the three sites so far', () => {
+test('D1 DARK: no shipped file passes a `v2` or `route` option to sendContactUpdate / buildContactUpdateDeposits (SoverentityFrontend\'s 4-argument call is untouched), and the route helper is used by exactly the four sites so far', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walkAll(join(REPO, r), files);
   const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f) => f.slice(REPO.length + 1));
@@ -212,5 +212,5 @@ test('D1 DARK: no shipped file passes a `v2` or `route` option to sendContactUpd
     }
   }
   const users = shipped.filter((f) => /v2-send-route|routeV2Send/.test(text(f)) && !f.endsWith('src/lib/sync/v2-send-route.ts')).sort();
-  assert.deepEqual(users, ['src/lib/messaging/receipt-emit.ts', 'src/lib/messaging/transport.ts', 'src/lib/sync/send-contact-update.ts'], 'the three sites so far');
+  assert.deepEqual(users, ['src/lib/messaging/receipt-emit.ts', 'src/lib/messaging/transport.ts', 'src/lib/sync/send-contact-update.ts', 'src/lib/sync/send-giver-set.ts'], 'the four sites so far (M3 added the giver\'s set)');
 });

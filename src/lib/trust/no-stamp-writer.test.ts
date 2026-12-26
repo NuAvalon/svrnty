@@ -113,4 +113,8 @@ test('the stamp-change refusal and the create refusal are still in the store, an
   assert.equal((store.match(/stampEntry:\s*true/g) || []).length, 1, 'one place sets the allow flag');
   const flag = store.indexOf('stampEntry: true');
   assert.ok(store.lastIndexOf('const ownerVerifyCasIO', flag) > 0 && flag - store.lastIndexOf('const ownerVerifyCasIO', flag) < 200, 'the flag is set only in the entry\'s own CAS');
+  // Two users of that CAS: the owner's Verify, and the end of Verify and Trust when a link is made anew, whose patch can only take a stamp off.
+  assert.equal((store.match(/\bownerVerifyCasIO\b/g) || []).length, 3, 'its definition and its two users');
+  assert.match(store, /await casWithin\(ownerVerifyCasIO, contact\.id, \(c\) => withoutVerifyAndTrust\(c\), async \(snap\) =>/);
+  assert.match(store, /return casWithin\(contactCasIO, id, decide, extra\);/, 'every other write with extra rows keeps the gate');
 });

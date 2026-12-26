@@ -20,6 +20,7 @@ import { isPassExchangeLive } from '@/lib/claim-gates';
 import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { admitWithGiverSet } from '@/lib/trust/giver-admit';
+import { sendSetAfterAdmit } from '@/lib/trust/giver-set-again';
 import {
   canMove,
   isStaleTab,
@@ -268,7 +269,9 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
         setBusy('writing');
         // M2: the joiner's carried set (if the Gate still holds it) commits in the SAME transaction as the contact: giver-admit.ts takes it once and puts it back on a failure.
-        return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then(() => undefined);
+        return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then((road) => {
+          void sendSetAfterAdmit(ownerFp, road); // after the commit, never awaited: the person is admitted whether it leaves now or at the next event
+        });
       },
     });
     if (end.step !== 'done') {

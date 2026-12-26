@@ -53,6 +53,23 @@ export function stripOwnerMadeState<T extends object>(record: T): { clean: T; st
   return { clean: clean as T, stripped };
 }
 
+/** What the OTHER side said, kept in the same list: it isn't the owner's to end. */
+const SAID_BY_THEM: readonly string[] = ['mutual', 'they_trust', 'distress_inbound'];
+
+/**
+ * The patch that ends what the OWNER had checked and given on this record: the Verify stamp in both places, the legacy verification and every spelling of a grant, taken from the one list
+ * above. What the other side said stays, and so does everything else. A field that goes is present as undefined, so a merge over the stored row drops it. Pure.
+ */
+export function withoutVerifyAndTrust<T extends object>(record: T): Partial<T> {
+  const was = record as Bag;
+  const patch: Bag = { ...(stripOwnerMadeState(record).clean as Bag) };
+  for (const k of OWNER_MADE_TOP_LEVEL) patch[k] = SAID_BY_THEM.includes(k) ? was[k] : undefined;
+  if (isBag(was.metadata) && isBag(patch.metadata)) {
+    for (const k of OWNER_MADE_IN_METADATA) if (SAID_BY_THEM.includes(k) && k in was.metadata) patch.metadata[k] = was.metadata[k];
+  }
+  return patch as Partial<T>;
+}
+
 const stampAt = (rec: unknown, where: 'top' | 'meta'): unknown => {
   if (!isBag(rec)) return undefined;
   return where === 'top' ? rec.owner_verify : isBag(rec.metadata) ? rec.metadata.owner_verify : undefined;

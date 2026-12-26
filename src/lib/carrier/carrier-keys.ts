@@ -10,8 +10,8 @@ import type { CarrierKeySets } from './update-carrier';
 export interface CarrierKeyDeps {
   /** The person's K (64 lower-case hex), or null when none is held. Throws when locked or unreadable. */
   pairKey(peer: string): Promise<string | null>;
-  /** The person's second set, or null. Throws when locked or unreadable. */
-  second(peer: string): Promise<{ passId: string; key: string; state: 'waiting' | 'leaving' } | null>;
+  /** The person's waiting and leaving sets, oldest first. Throws when locked or unreadable. */
+  second(peer: string): Promise<Array<{ passId: string; key: string; state: 'waiting' | 'leaving' }>>;
   /** The ids of the passes this owner issued to the person (the pass book). Throws when locked or unreadable. */
   issuedPassIds(peer: string): Promise<string[]>;
 }
@@ -25,12 +25,15 @@ export class CarrierKeysAmbiguousError extends Error {
 
 export function createCarrierKeys(deps: CarrierKeyDeps): (peer: string) => Promise<CarrierKeySets | null> {
   return async (peer) => {
-    const [k, sec, issued] = await Promise.all([deps.pairKey(peer), deps.second(peer), deps.issuedPassIds(peer)]);
-    // A second set whose pass is gone from the book is dead (a Block took the passes): never used.
-    const second = sec && issued.includes(sec.passId) ? { key: hexToBytes(sec.key), state: sec.state, passId: sec.passId } : null;
+    const [k, sets, issued] = await Promise.all([deps.pairKey(peer), deps.second(peer), deps.issuedPassIds(peer)]);
+    // A second set whose pass is gone from the book is dead (a Block took the passes): never used. The carrier reads ONE second set today; there can be several (plan v10), and until it
+    // takes them all the newest leaving one counts, or the newest waiting one: what they send under a set I just left is on its way now.
+    const alive = sets.filter((s) => issued.includes(s.passId));
+    const sec = alive.filter((s) => s.state === 'leaving').at(-1) ?? alive.at(-1);
+    const second = sec ? { key: hexToBytes(sec.key), state: sec.state, passId: sec.passId } : null;
     let current: CarrierKeySets['current'] = null;
     if (k !== null) {
-      const others = issued.filter((id) => id !== sec?.passId);
+      const others = issued.filter((id) => !sets.some((s) => s.passId === id));
       if (others.length > 1) throw new CarrierKeysAmbiguousError();
       if (others.length === 1) current = { key: hexToBytes(k), passId: others[0] };
     }

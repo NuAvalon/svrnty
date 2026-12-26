@@ -73,6 +73,7 @@ import {
 } from '@/components/biometric/biometric-seam';
 import { subscribeNoteArrivals } from '@/lib/notes/note-events';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
+import { sendSetsOnEvent } from '@/lib/trust/giver-set-again';
 import { TabActivityEmber } from '@/components/activity/TabActivityEmber';
 import { galaxyActivitySignature, shouldMarkGalaxyActivity } from '@/components/activity/tab-activity';
 
@@ -396,12 +397,18 @@ export default function Home() {
     const handle = startLiveBookPolling(identity);
     livePollRef.current = handle;
     handle.burst(12_000);
+    // Dark until the pass exchange is live: my side of a new link goes out again on the same events, until it is answered.
+    const owner = identity.identity.fingerprint;
+    void sendSetsOnEvent(owner);
     const onVis = () => {
-      if (document.visibilityState === 'visible') handle.burst(8_000);
+      if (document.visibilityState === 'visible') onWake();
     };
     // The idle backoff stretches the cadence to ~15 s; wake it the moment the user comes back (window focus) or
     // the network returns (online), same as tab-visible.
-    const onWake = () => handle.burst(8_000);
+    const onWake = () => {
+      handle.burst(8_000);
+      void sendSetsOnEvent(owner);
+    };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('focus', onWake);
     window.addEventListener('online', onWake);
