@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import test from 'node:test';
+import type { CarrierKeySets } from '@/lib/carrier/update-carrier';
+import { KNOW_LEAVING_KINDS, knowSlotsFor } from './know-slot-sets';
+import { createKnowTies } from './know-ties';
+import { buildKnowFull, decodeKnowTable, drawKnowPlaces, knowPlaceKey } from './know-tables';
+
+const fp = (n: number) => n.toString(16).padStart(64, '0');
+const A = fp(0xa1), B = fp(0xb2), Z = fp(0xcc), W = fp(0xdd);
+const key = (n: number) => Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + n) & 0xff);
+const OLD = key(1), NEW = key(2);
+const pid = (k: Uint8Array) => `p${k[0]}`;
+
+// One end's sets in a re-link: 0 = before (old current), 1 = moved (new current, old leaving), 2 = retired (new only).
+function phase(p: 0 | 1 | 2): CarrierKeySets {
+  if (p === 0) return { current: { key: OLD, passId: pid(OLD) }, others: [] };
+  if (p === 1) return { current: { key: NEW, passId: pid(NEW) }, others: [{ key: OLD, state: 'leaving', passId: pid(OLD) }] };
+  return { current: { key: NEW, passId: pid(NEW) }, others: [] };
+}
+
+// A FULL table for viewer Z holding `me`'s places for `peer`, as K2 would build it; returned as the places Z's matcher takes.
+function tableFor(me: string, peer: string, sets: CarrierKeySets | null): Uint8Array {
+  const slots = knowSlotsFor({ sets, myFp: me, peerFp: peer, viewerFp: Z });
+  const places = drawKnowPlaces([...slots.keys()], 240, (k) => Math.floor(Math.random() * k));
+  const full = buildKnowFull({ padKey: randomBytes(32), viewerFp: Z, edition: randomBytes(16), size: 240, slots, places, writes: () => 0 });
+  return decodeKnowTable(full).places;
+}
+
+// Every order in which Z can get the two ends' tables: each step moves one end forward by one phase, or by two (Z missed the middle table).
+function* orders(a: number, b: number, path: Array<[number, number]>): Generator<Array<[number, number]>> {
+  if (a === 2 && b === 2) { yield path; return; }
+  for (const [da, db] of [[1, 0], [2, 0], [0, 1], [0, 2]] as const) {
+    const na = a + da, nb = b + db;
+    if (na <= 2 && nb <= 2) yield* orders(na, nb, [...path, [na, nb]]);
+  }
+}
+
+test('KS-1 every order of the two ends\' tables reaching the third person: the tie holds until a side\'s old set goes; dark only in the written bound, never wrong', () => {
+  let paths = 0, steps = 0, boundSteps = 0;
+  for (const path of orders(0, 0, [])) {
+    paths++;
+    const ties = createKnowTies();
+    ties.setTable(A, tableFor(A, B, phase(0)));
+    ties.setTable(B, tableFor(B, A, phase(0)));
+    ties.setTable(W, tableFor(W, A, phase(0))); // a stranger's table: never tied to anybody
+    assert.deepEqual(ties.ties(), [[A, B]]);
+    let at: [number, number] = [0, 0];
+    for (const [za, zb] of path) {
+      if (za !== at[0]) ties.setTable(A, tableFor(A, B, phase(za as 0 | 1 | 2)));
+      if (zb !== at[1]) ties.setTable(B, tableFor(B, A, phase(zb as 0 | 1 | 2)));
+      at = [za, zb];
+      steps++;
+      // The bound: one end's old set is gone at Z while the other end's new table has not reached Z.
+      const bound = (za === 2 && zb === 0) || (za === 0 && zb === 2);
+      if (bound) boundSteps++;
+      assert.deepEqual(ties.ties(), bound ? [] : [[A, B]], `Z holds A at ${za}, B at ${zb}`);
+    }
+  }
+  assert.ok(paths >= 6 && steps > paths && boundSteps > 0, `${paths} orders, ${steps} steps, ${boundSteps} in the bound`);
+});
+
+test('KS-2 a re-link started by the joiner: the joiner\'s new set is WAITING (no place), the giver\'s old set is leaving, so the tie stays lit', () => {
+  const joiner: CarrierKeySets = { current: { key: OLD, passId: pid(OLD) }, others: [{ key: NEW, state: 'waiting', passId: pid(NEW) }] };
+  const slots = knowSlotsFor({ sets: joiner, myFp: B, peerFp: A, viewerFp: Z });
+  assert.deepEqual([...slots.keys()], [knowPlaceKey('know', A)], 'a waiting set gets no place');
+  const ties = createKnowTies();
+  ties.setTable(A, tableFor(A, B, phase(1)));
+  ties.setTable(B, tableFor(B, A, joiner));
+  assert.deepEqual(ties.ties(), [[A, B]]);
+});
+
+test('KS-3 Remove, Block or a hide empty the list: no place at all for the contact, current and leaving together', () => {
+  const moved = knowSlotsFor({ sets: phase(1), myFp: A, peerFp: B, viewerFp: Z });
+  assert.equal(moved.size, 2);
+  assert.equal(knowSlotsFor({ sets: null, myFp: A, peerFp: B, viewerFp: Z }).size, 0);
+  const ties = createKnowTies();
+  ties.setTable(B, tableFor(B, A, phase(1)));
+  ties.setTable(A, tableFor(A, B, phase(1)));
+  assert.deepEqual(ties.ties(), [[A, B]]);
+  ties.setTable(A, tableFor(A, B, null));
+  assert.deepEqual(ties.ties(), [], 'neither the old nor the new place is left');
+});
+
+test('KS-4 lanes go oldest first: a new leaving set takes the next lane and no place moves; more than four is refused, never cut', () => {
+  const L = [key(11), key(12), key(13), key(14), key(15)];
+  const sets = (n: number): CarrierKeySets => ({
+    current: { key: NEW, passId: pid(NEW) },
+    others: L.slice(0, n).map((k) => ({ key: k, state: 'leaving' as const, passId: pid(k) })).reverse(), // the carrier's list is newest first
+  });
+  const three = knowSlotsFor({ sets: sets(3), myFp: A, peerFp: B, viewerFp: Z });
+  const four = knowSlotsFor({ sets: sets(4), myFp: A, peerFp: B, viewerFp: Z });
+  assert.equal(three.size, 4);
+  assert.equal(four.size, 5);
+  for (let i = 0; i < 3; i++) {
+    const lane = knowPlaceKey(KNOW_LEAVING_KINDS[i], B);
+    assert.deepEqual(four.get(lane), three.get(lane), `lane ${i + 1} did not move`);
+  }
+  const oldest = knowSlotsFor({ sets: { current: null, others: [{ key: L[0], state: 'leaving', passId: pid(L[0]) }] }, myFp: A, peerFp: B, viewerFp: Z });
+  assert.deepEqual(four.get(knowPlaceKey(KNOW_LEAVING_KINDS[0], B)), oldest.get(knowPlaceKey(KNOW_LEAVING_KINDS[0], B)), 'lane 1 is the oldest set');
+  assert.throws(() => knowSlotsFor({ sets: sets(5), myFp: A, peerFp: B, viewerFp: Z }), /more leaving sets than places/);
+});
+
+test('KS-5 old and new both matching at the third person count as one tie', () => {
+  const ties = createKnowTies();
+  ties.setTable(A, tableFor(A, B, phase(1)));
+  ties.setTable(B, tableFor(B, A, phase(1)));
+  assert.deepEqual(ties.ties(), [[A, B]]);
+  assert.deepEqual(ties.tiesOf(A), [B]);
+});

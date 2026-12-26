@@ -172,12 +172,14 @@ const FP_BYTES = 32;
 const ENTRY_BYTES = 1 + FP_BYTES + 2;
 
 /**
- * What a place stands for. Only 'know' today; a later kind (a Trust line others see) is one more place in the
- * same table, so the map is keyed by kind and contact from the start and the record never changes its form.
+ * What a place stands for. 'know' is the contact's slot under the current key set; 'know-leaving-1' to '-4' hold
+ * its slots under the sets it is leaving, while they live (know-slot-sets.ts). A later kind (a Trust line others
+ * see) is one more place in the same table, so the map is keyed by kind and contact from the start and the record
+ * never changes its form.
  */
-export const KNOW_PLACE_KINDS = ['know'] as const;
+export const KNOW_PLACE_KINDS = ['know', 'know-leaving-1', 'know-leaving-2', 'know-leaving-3', 'know-leaving-4'] as const;
 export type KnowPlaceKind = (typeof KNOW_PLACE_KINDS)[number];
-const KIND_BYTE: Record<KnowPlaceKind, number> = { know: 1 };
+const KIND_BYTE: Record<KnowPlaceKind, number> = { know: 1, 'know-leaving-1': 2, 'know-leaving-2': 3, 'know-leaving-3': 4, 'know-leaving-4': 5 };
 
 /** The map key of one place: kind and contact fingerprint. */
 export function knowPlaceKey(kind: KnowPlaceKind, contact: string): string {
@@ -234,7 +236,7 @@ export function writeKnowPlace({ state, padKey, viewerFp, place, slot }: {
 /**
  * The state's one byte form, for one store write:
  * version (1) | edition (16) | size (2) | n (2) | n x (kind 1 | contact fingerprint 32 | place 2) | size x count (4).
- * Numbers are big endian; kind 1 is 'know'.
+ * Numbers are big endian; kind 1 is 'know', 2 to 5 are 'know-leaving-1' to '-4'.
  */
 export function encodeKnowViewerState(state: KnowViewerState): Uint8Array {
   checkEdition(state.edition);
