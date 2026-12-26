@@ -9,9 +9,9 @@
 //    leaving and the joiner's current set is still the old one until its own set completes.
 //  - SIZE: the table's step is chosen from the current places alone, as without leaving sets. Leaving places only fill places that are
 //    free in that step, each contact's newest leaving set first; a new contact who needs a place takes it back from a leaving one. So a
-//    re-link never changes the step (the letter's length) and never makes a table too big to build.
-//  - No clock: a leaving set's place goes when the set leaves the list, in the commit that retires it (leavingSetRetireRows, the carrier's
-//    cap, or a Block taking its pass). Remove, Block and a hide empty the contact, so the current place and every leaving one go in one
+//    re-link never changes the table's step and never makes a table too big to build.
+//  - No clock: a leaving set's place goes when the set leaves the list, in the commit that retires it (the store's retire when a frame comes
+//    under my current pass, the carrier's cap, or a Block taking its pass). Remove, Block and a hide empty the contact, so the current place and every leaving one go in one
 //    letter together, without reading the key list.
 //  - A key list that can't be read is never "no sets": that contact keeps the places it had, and every other contact's changes still go.
 //  - The lane is the set's rank among the leaving sets, OLDEST first: a new leaving set takes the next lane and no other place moves. Only

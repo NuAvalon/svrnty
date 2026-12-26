@@ -159,7 +159,7 @@ test('KS-8 lanes move only on the carrier\'s cap: a new leaving set and a retire
   // A new leaving set: lanes 1 and 2 and the current place keep their slots; the new set is lane 3.
   const three = at(L.slice(0, 3));
   for (const k of [knowPlaceKey('know', B), lane(0), lane(1)]) assert.ok(same(two, three, k), `${k} unchanged by a new leaving set`);
-  // A retire takes every leaving set in one commit (leavingSetRetireRows): only the current place is left, unchanged.
+  // A retire takes every leaving set in one commit (the store's retire): only the current place is left, unchanged.
   const retired = at([]);
   assert.deepEqual([...retired.keys()], [knowPlaceKey('know', B)]);
   assert.ok(same(three, retired, knowPlaceKey('know', B)), 'the current place is unchanged by a retire');
