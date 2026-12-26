@@ -9,11 +9,14 @@ type Reason = 'v1' | 'hold' | 'blocked' | 'invalid-id' | 'route-error' | 'latche
   | 'seal-error' | 'network' | 'timeout' | 'refused' | 'busy' | 'deferred' | 'budget' | 'dependency-error' | 'withdrawn';
 type Sent = Pick<Reply, 'mailboxAck' | 'holdUntil' | 'deferred'>;
 
-/** A letter that was sealed, wrapped and addressed while its contact still existed. The transport can only post it as it is. */
+/** A letter that was sealed and addressed while its contact still existed. The transport can only wrap it afresh and post it. */
 export interface PreparedLetter {
   mailboxId: string;
-  /** The serialized mailbox envelope. The same text goes out each time. */
-  blob: string;
+  /**
+   * The serialized mailbox envelope around the stored letter, made anew each time it is asked: once per call, as a cell is sealed. The
+   * same text in two calls would tell the relay that this is a last letter, because an ordinary one never looks the same in two calls.
+   */
+  wrap(): Promise<string>;
   /** Whether the letter is still stored and may leave. Asked right before every request; only `true` lets it go. */
   isWaiting(): Promise<boolean>;
 }
@@ -286,7 +289,8 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
 
   /**
    * The second door, for the last letter to somebody who was removed: that contact's keys and address are gone by then, so depositBatch
-   * can't seal or address anything for them, and refuses them. This one posts finished letters only. It has no way to seal, plan or address.
+   * can't seal or address anything for them, and refuses them. This one takes letters that bring their own address and wrap. It has no way to
+   * seal, plan or address.
    */
   async function depositPrepared(letters: PreparedLetter[]): Promise<Sent[]> {
     const replies = letters.map((): Sent => ({ mailboxAck: false }));
@@ -305,7 +309,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
       const failed = new Set<string>();
       const last = (i: number) => Number(busy.has(letters[i].mailboxId));
       for (const index of Array.from(letters.keys()).sort((a, b) => last(a) - last(b))) {
-        const { mailboxId: box, blob } = letters[index];
+        const box = letters[index].mailboxId;
         if (!isMailboxIdV2(box)) {
           pending.delete(index);
           count('invalid-id');
@@ -327,7 +331,22 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
           count('withdrawn');
           return false;
         };
-        const sent = await send(box, JSON.stringify({ mailbox_id: box, blob }), allowed, call, () => pending.delete(index));
+        if (!(await allowed())) {
+          pending.delete(index);
+          continue;
+        }
+        let body: string;
+        try {
+          const blob: unknown = await Promise.race([letters[index].wrap(), budget]);
+          if (typeof blob !== 'string' || !blob) throw new Error('no envelope');
+          body = JSON.stringify({ mailbox_id: box, blob });
+        } catch (error) {
+          if (error === expired) throw error;
+          pending.delete(index);
+          count('seal-error');
+          continue;
+        }
+        const sent = await send(box, body, allowed, call, () => pending.delete(index));
         pending.delete(index);
         replies[index] = sent;
         if (sent.mailboxAck) failed.delete(box);

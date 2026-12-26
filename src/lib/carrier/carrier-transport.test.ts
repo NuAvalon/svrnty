@@ -329,7 +329,9 @@ test('a successful answer breaks a sequence of rate refusals', async () => {
 });
 
 // The second door: the last letter to somebody who was removed.
-const letter = (peer: string, over: Partial<PreparedLetter> = {}): PreparedLetter => ({ mailboxId: box(peer), blob: envelope, isWaiting: async () => true, ...over });
+const letter = (peer: string, over: Partial<PreparedLetter> = {}): PreparedLetter => ({ mailboxId: box(peer), wrap: async () => envelope, isWaiting: async () => true, ...over });
+/** Wraps as the real one does: a new text every time. */
+const fresh = () => { let n = 0; return { wrap: async () => `${envelope}#${++n}`, wraps: () => n }; };
 
 test('a prepared letter makes the same request as a cell, and nothing is sealed, routed or looked up for it', async () => {
   const a = rig();
@@ -384,21 +386,67 @@ test('a prepared letter goes only to a full v2 address', async () => {
   }
 });
 
-test('a prepared letter waits after "busy" and rests after a refusal, as a cell does, and the same text goes out again', async () => {
+test('a prepared letter waits after "busy" and rests after a refusal, as a cell does, and goes out in a new wrap each time', async () => {
   for (const [status, wait, deferred] of [[429, 60_000, true], [500, 15 * 60_000, undefined]] as const) {
     let answer: number = status;
+    const w = fresh();
+    const last = () => letter('1', { wrap: w.wrap });
     const t = rig({ fetch: async () => ({ status: answer }) });
-    const [r] = await t.depositPrepared([letter('1')]);
+    const [r] = await t.depositPrepared([last()]);
     assert.deepEqual([r.mailboxAck, r.deferred, r.holdUntil], [false, deferred, 100 + wait]);
     t.clock.now = 100 + wait - 1;
-    const [held] = await t.depositPrepared([letter('1')]);
+    const [held] = await t.depositPrepared([last()]);
     assert.equal(held.deferred, true);
     assert.equal(t.posts.length, 1);
     answer = 200;
     t.clock.now = 100 + wait;
-    assert.equal((await t.depositPrepared([letter('1')]))[0].mailboxAck, true);
-    assert.equal(t.posts[1].options.body, t.posts[0].options.body);
+    assert.equal((await t.depositPrepared([last()]))[0].mailboxAck, true);
+    assert.deepEqual(t.posts.map(p => p.blob), [`${envelope}#1`, `${envelope}#2`], 'the relay never sees the same text in two calls');
+    assert.equal(w.wraps(), 2, 'nothing is wrapped while the mailbox rests');
   }
+});
+
+test('within one call a prepared letter is wrapped once, and the repeat after a network error is the same request, as for a cell', async () => {
+  const offlineOnce = () => { let n = 0; return async () => { if (n++ === 0) throw new Error('offline'); return { status: 200 }; }; };
+  const c = rig({ fetch: offlineOnce() });
+  await c.depositBatch(batch(1));
+  const w = fresh();
+  const t = rig({ fetch: offlineOnce() });
+  assert.equal((await t.depositPrepared([letter('1', { wrap: w.wrap })]))[0].mailboxAck, true);
+  assert.equal(w.wraps(), 1);
+  for (const x of [c, t]) {
+    assert.equal(x.posts.length, 2);
+    assert.equal(x.posts[1].options.body, x.posts[0].options.body);
+  }
+});
+
+test('a prepared letter that is withdrawn is not wrapped, and one withdrawn during its wrap is not sent', async () => {
+  const w = fresh();
+  const t = rig();
+  await t.depositPrepared([letter('1', { wrap: w.wrap, isWaiting: async () => false })]);
+  assert.equal(w.wraps(), 0);
+  let stored = true;
+  await t.depositPrepared([letter('2', { wrap: async () => { stored = false; return envelope; }, isWaiting: async () => stored })]);
+  assert.equal(t.posts.length, 0);
+  assert.deepEqual(t.counters, ['withdrawn', 'withdrawn']);
+});
+
+test('a prepared letter that cannot be wrapped sends nothing and leaves the others alone', async () => {
+  for (const wrap of [async () => { throw new Error('unreadable'); }, async () => undefined as unknown as string, async () => '']) {
+    const t = rig();
+    const r = await t.depositPrepared([letter('1', { wrap }), letter('2')]);
+    assert.deepEqual(t.posts.map(p => p.id), [box('2')]);
+    assert.deepEqual(r.map(x => x.mailboxAck), [false, true]);
+    assert.deepEqual(t.counters, ['seal-error']);
+  }
+});
+
+test('a wrap that never ends cannot hold the call past its limit', async () => {
+  const t = rig({ callBudgetMs: 30 });
+  const r = await t.depositPrepared([letter('1', { wrap: () => new Promise(() => {}) }), letter('2')]);
+  assert.equal(t.posts.length, 0);
+  assert.deepEqual(r.map(x => x.deferred), [true, true]);
+  assert.deepEqual(t.counters.filter(x => x === 'budget'), ['budget']);
 });
 
 test('a silent relay cannot hold a prepared letter past the call limit, and letters not tried yet are deferred', async () => {
