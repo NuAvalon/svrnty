@@ -9,7 +9,7 @@ import { test, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKey, readKey } from 'openpgp';
 import type { ConsumeDeps } from '@/lib/sync/consume-mailbox';
-import { BURST_POLL_INTERVAL_MS, IDLE_TICKS_BEFORE_BACKOFF, pollLiveBookOnce, startLiveBookPolling } from '@/lib/sync/live-book-poll';
+import { _resetRequestSharesForTests, BURST_POLL_INTERVAL_MS, IDLE_TICKS_BEFORE_BACKOFF, pollLiveBookOnce, startLiveBookPolling } from '@/lib/sync/live-book-poll';
 import { lockSession } from '@/lib/identity/client-store';
 import {
   BUSY_MS_BEFORE_NOTICE,
@@ -22,6 +22,10 @@ import {
   subscribePollRefused,
 } from './poll-status-events';
 import { POLL_REFUSED_COPY, pollRefusedNotice } from '@/components/notes/poll-refused-notice';
+
+// These tests poll far faster than real time: every look at the clock is a new minute, so this app's own limit of requests is not what they meet (consume-mailbox-pages.test.ts has it).
+let minute = 0;
+_resetRequestSharesForTests(() => (minute += 61_000));
 
 let owner: ConsumeDeps['owner'];
 

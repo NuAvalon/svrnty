@@ -12,6 +12,8 @@
 //   due(id, now)            true when this held envelope should be tried now.
 //   attempted(id, fp, now)  the try ended HELD again: remember first sight (kept) and this attempt.
 //   forget(id)              the envelope opened / was consumed / is no longer a desync hold.
+//   wake(fp, seen)          this contact's session works again: its letters are due ONE more time, but for those already retried in this
+//                           round (`seen`). Their age stays, so a letter that fails again goes back to hourly.
 //   keepOnly(ids)           drop every entry whose envelope is gone from the relay (acked, expired, released).
 
 export const FIRST_WINDOW_MS = 60 * 60_000;
@@ -24,6 +26,8 @@ export interface HoldBackoff {
   fpOf(id: string): string | undefined;
   forget(id: string): void;
   keepOnly(ids: ReadonlySet<string>): void;
+  /** Optional so that a stand-in without it still works: then that sender's letters wait for their hour. */
+  wake?(fp: string, seen: { has(id: string): boolean }): void;
   clear(): void;
   /** For tests / diagnostics only. */
   size(): number;
@@ -51,6 +55,9 @@ export function createHoldBackoff(): HoldBackoff {
     forget: (id) => void m.delete(id),
     keepOnly(ids) {
       for (const id of [...m.keys()]) if (!ids.has(id)) m.delete(id);
+    },
+    wake(fp, seen) {
+      for (const [id, e] of m) if (e.fp?.toLowerCase() === fp.toLowerCase() && !seen.has(id)) e.last = -Infinity;
     },
     clear: () => m.clear(),
     size: () => m.size,

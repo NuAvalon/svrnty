@@ -110,9 +110,13 @@ const HYBRID_BLOB = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/
 
 /** /queue answers with `envs`; /ack answers `ackStatus`. */
 function relayWith(envs: Array<{ envelope_id: string; blob: string }>, ackStatus = 200): typeof fetch {
-  return (async (url: string) => {
-    if (String(url).includes('/queue')) return new Response(JSON.stringify(envs), { status: 200 });
-    if (String(url).includes('/ack')) return new Response('{}', { status: ackStatus });
+  const gone = new Set<string>(); // what was acked is no longer listed
+  return (async (url: string, init?: RequestInit) => {
+    if (String(url).includes('/queue')) return new Response(JSON.stringify(envs.filter((e) => !gone.has(e.envelope_id))), { status: 200 });
+    if (String(url).includes('/ack')) {
+      if (ackStatus === 200) for (const id of JSON.parse(String(init?.body)).envelope_ids) gone.add(id);
+      return new Response('{}', { status: ackStatus });
+    }
     return new Response('nf', { status: 404 });
   }) as unknown as typeof fetch;
 }
