@@ -83,3 +83,16 @@ test('W1 static wiring: the poll\'s consume deps carry the shared holdBackoff (e
   assert.match(src, /onSessionLock\(\(\) => holdBackoff\.clear\(\)\)/);
   assert.match(src, /import \{ holdBackoff \} from '@\/lib\/sync\/hold-backoff'/);
 });
+
+test('wake: only this contact\'s letters are due, once, and not those already retried in the round; their age stays', () => {
+  const b = createHoldBackoff();
+  const late = T0 + 3 * FIRST_WINDOW_MS;
+  for (const [id, fp] of [['a', 'AA'], ['b', 'bb'], ['c', 'aa']] as const) {
+    b.attempted(id, fp, T0);
+    b.attempted(id, fp, late);
+  }
+  b.wake!('aa', new Set(['c']));
+  assert.deepEqual(['a', 'b', 'c'].map((id) => b.due(id, late + 1)), [true, false, false]);
+  b.attempted('a', 'AA', late + 1);
+  assert.equal(b.due('a', late + 2), false, 'it failed again: hourly, as before');
+});

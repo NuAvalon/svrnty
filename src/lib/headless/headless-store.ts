@@ -251,9 +251,8 @@ export class HeadlessStore {
    * Returns the keys whose note a re-apply refused (the sender is no longer admitted). Throws if the write fails: the caller acks NONE
    * of the chunk, and this copy is rolled back to the disk.
    * The dedupe set drops an entry acked by this process. Otherwise, for an entry of the listing's OWN relay + mailbox (`live` given):
-   * kept while that clean listing still holds its id, whatever its age (G-RO-5), and dropped once it does not: the relay lists a mailbox
-   * WHOLE (mailbox-store.ts pollMailbox has no LIMIT, pinned by a test), so an id missing from it was acked or expired and can never be
-   * redelivered. That also bounds this scope by the listing's size (the relay's per-mailbox cap). Any OTHER entry (another relay's or
+   * kept, whatever its age (G-RO-5), while the mailbox has not been seen whole (`keys` null) or the whole listing still holds its id, and
+   * dropped once a whole listing does not (pruneApplied): it was acked or expired then and can never be redelivered. That also bounds this scope by the listing's size (the relay's per-mailbox cap). Any OTHER entry (another relay's or
    * mailbox's, which this listing can't speak for: Flint #2417; or every entry when no listing is given) is kept only while younger
    * than APPLIED_TTL_MS.
    */
@@ -270,7 +269,7 @@ export class HeadlessStore {
       if (reapply) for (const { key, op } of c.ops) if (op() === false && key && c.stored.has(key)) refused.add(key);
       const ownScope = (e: AppliedEnvelope) => !!live && e.key.startsWith(`${live.scope}.`);
       const keep = (this.data.applied_envelopes ?? []).filter(
-        (e) => !c.acked.has(e.key) && (ownScope(e) ? live!.keys.has(e.key) : freshEntry(e, nowMs)),
+        (e) => !c.acked.has(e.key) && (ownScope(e) ? live!.keys === null || live!.keys.has(e.key) : freshEntry(e, nowMs)),
       );
       for (const k of c.stored) if (!refused.has(k) && !keep.some((e) => e.key === k)) keep.push({ key: k, at: now });
       this.data.applied_envelopes = keep;
@@ -291,6 +290,24 @@ export class HeadlessStore {
       }
       throw err;
     }
+  }
+
+  /** After a poll that saw the mailbox whole: forget this scope's entries it no longer holds. Writes only when something goes. */
+  pruneApplied(live: ListingScope): void {
+    const goes = (e: AppliedEnvelope) => live.keys !== null && e.key.startsWith(`${live.scope}.`) && !live.keys.has(e.key);
+    const run = () => {
+      const all = this.data.applied_envelopes ?? [];
+      const keep = all.filter((e) => !goes(e));
+      if (keep.length === all.length) return;
+      this.data.applied_envelopes = keep;
+      this.flush();
+    };
+    if (!(this.data.applied_envelopes ?? []).some(goes)) return;
+    if (!this.path || !this.lockDir) return run();
+    withWriterLock(this.lockDir, () => {
+      this.load();
+      run();
+    });
   }
 
   /** Drop an open chunk without writing it (consume exited mid-chunk). The copy goes back to the disk. */
@@ -327,6 +344,7 @@ export class HeadlessStore {
         pendingAcked = new Set();
         return r;
       },
+      prune: (live) => this.pruneApplied(live),
       abort: () => this.abortChunk(),
     };
   }

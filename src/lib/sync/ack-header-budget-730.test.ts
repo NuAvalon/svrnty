@@ -52,15 +52,17 @@ function relay(n: number) {
   const envs = Array.from({ length: n }, (_, i) => ({ envelope_id: randomUUID(), blob: `junk-${i}` }));
   const polls: number[] = [];
   const acks: Array<{ ids: number; header: number }> = [];
+  const gone = new Set<string>();
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     const auth = new Headers(init?.headers).get(OWNER_AUTH_HEADER) ?? '';
     if (String(url).includes('/queue')) {
       polls.push(auth.length);
-      return new Response(JSON.stringify(envs), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify(envs.filter((e) => !gone.has(e.envelope_id))), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (String(url).includes('/ack')) {
       const ids = JSON.parse(String(init?.body ?? '{}')).envelope_ids as string[];
       acks.push({ ids: ids.length, header: auth.length });
+      for (const id of ids) gone.add(id);
       return new Response(JSON.stringify({ deleted: ids.length }), { status: 200 });
     }
     return new Response('nf', { status: 404 });
@@ -85,8 +87,8 @@ test('B1 #730: a 116-envelope backlog (Peter\'s dev mailbox) drains in acks whos
 test('B2 #730: the poll\'s owner-auth header stays under the 12 KB budget', async () => {
   const r = relay(1);
   await consumeInboundContactUpdates(deps({ fetchImpl: r.fetchImpl }));
-  assert.equal(r.polls.length, 1);
-  assert.ok(r.polls[0] > 0 && r.polls[0] < HEADER_BUDGET, `poll header ${r.polls[0]} B must be < ${HEADER_BUDGET}`);
+  assert.equal(r.polls.length, 2, 'the letter, then: nothing more');
+  for (const h of r.polls) assert.ok(h > 0 && h < HEADER_BUDGET, `poll header ${h} B must be < ${HEADER_BUDGET}`);
 });
 
 test('B3 #730 (why the budget exists): ONE v1 ack of all 116 ids, as the pre-#307 build sends it, has a header over Node\'s 16384 limit', async () => {

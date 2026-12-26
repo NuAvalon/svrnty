@@ -303,10 +303,10 @@ test('Unblock: locked, an unknown id and another identity\'s contact are refused
   await store.unblockPerson(O, a.id); for (const id of ['nobody', other.id]) await assert.rejects(store.unblockPerson(O, id), /not found/i);
   store.lockSession(); await assert.rejects(store.unblockPerson(O, a.id), /locked/i); assert.deepEqual(await raws(), before);
 });
-test('WIRING: the Unblock entry has two callers, the two Unblock taps, and nothing else in the app writes an Unblock', () => {
+test('WIRING: the Unblock entry has three callers, the two Unblock taps and the Unblock beside a refused add, and nothing else in the app writes an Unblock', () => {
   const files = ['src', 'app'].flatMap((d) => (readdirSync(d, { recursive: true }) as string[]).map((f) => `${d}/${f}`)).filter((f) => /\.tsx?$/.test(f) && !/\.(test|spec)\./.test(f));
   const count = (re: RegExp) => Object.fromEntries(files.map((f) => [f, [...readFileSync(f, 'utf8').matchAll(re)].length] as const).filter(([, n]) => n > 0));
-  assert.deepEqual(count(/\bunblockPerson\(/g), { 'app/page.tsx': 1, 'src/components/ContactManagement.tsx': 1, 'src/lib/identity/client-store.ts': 1 });
+  assert.deepEqual(count(/\bunblockPerson\(/g), { 'app/page.tsx': 1, 'src/components/ContactManagement.tsx': 1, 'src/lib/identity/client-store.ts': 1, 'src/lib/trust/block-latch-wiring.ts': 1 });
   assert.deepEqual(count(/\bblockPatch\([^(),]*,(?!\s*true\))[^():]*\)/g), { 'src/lib/identity/client-store.ts': 1 });
 });
 

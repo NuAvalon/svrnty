@@ -141,6 +141,22 @@ export async function personIdsOfRow(row: unknown): Promise<string[]> {
   return [...new Set([await derivedIdOfStoredRow(row), await whoseRow(row)])].filter((id): id is string => id !== null);
 }
 
+/**
+ * The blocked entries that keep `person` out, told apart by WHOSE entry an Unblock takes each for: `own` is one of theirs (its Unblock opens this person). `others`: an old entry that also names somebody
+ * else counts as that other person's, so its Unblock would open them, and the owner didn't ask for that.
+ */
+export async function blockedEntriesOf<T extends { id: string }>(rows: readonly T[], person: string): Promise<{ own: T | null; others: boolean }> {
+  let own: T | null = null;
+  let others = false;
+  for (const r of rows) {
+    if (!(await rowBlocksPerson(r, person))) continue;
+    const whose = await whoseRow(r);
+    if (whose === null || whose === person) own ??= r;
+    else others = true;
+  }
+  return { own, others };
+}
+
 /** True for a blocked row that keeps people out only by the START of an id: no block list can hold it, because a list names full ids. */
 export async function blocksByPrefixOnly(row: unknown): Promise<boolean> {
   return !admitContact(row) && normalizeFingerprintHex(storedIdOf(row)).length >= 16 && (await personIdsOfRow(row)).length === 0;

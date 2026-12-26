@@ -3,11 +3,16 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, fireTrustEvidenceChange, getContact, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, updateContactIfWithin } from '@/lib/identity/client-store';
+import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, fireTrustEvidenceChange, getAllContacts, getContact, getContactByFingerprint, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, unblockPerson, updateContactIfWithin } from '@/lib/identity/client-store';
 import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
 import { blockWithLatch, removeWithLatch, unblockKeepingLatch, type RemoveLatchResult } from '@/lib/trust/block-latch';
+
+import type { UnblockEnd } from '@/lib/trust/block-list-error';
+import { blockedEntriesOf } from '@/lib/trust/admit-person';
+import { canonicalPersonId } from '@/lib/trust/person-id';
+import { withSafetyWrite } from '@/lib/contacts/safety-write';
 
 export { BlockUnfinishedError } from '@/lib/trust/block-latch';
 
@@ -46,14 +51,15 @@ export async function blockContactWithSets(ownerFingerprint: string, contactId: 
 
 /**
  * Block or Unblock. `writeBlockFlag` is the screen's own flag write (it takes the safety locks). Block: latch, flag, then the AWAITED suppression write; `finished` is false when that write
- * did not finish, and the screen then throws BlockUnfinishedError AFTER it has refreshed. Unblock leaves the latch (a later Trust tap clears its own) and is `finished` as before.
+ * did not finish, and the screen then throws BlockUnfinishedError AFTER it has refreshed. Unblock: the list first, then the flag; it leaves the latch (a later Trust tap clears its own). `unblock` says how it
+ * ended, and the screen throws UnblockUnfinishedError for anything but 'done', also AFTER it has refreshed.
  */
 export async function setContactBlocked(
   ownerFingerprint: string,
   durableId: string | null | undefined,
   blocked: boolean,
   writeBlockFlag: () => Promise<void>,
-): Promise<{ finished: boolean; inviteDeferred?: boolean }> {
+): Promise<{ finished: boolean; inviteDeferred?: boolean; unblock?: UnblockEnd }> {
   let inviteDeferred = false;
   const applySuppression = async (): Promise<BlockSuppressionResult> => {
     const r = await applyBlockSuppression(ownerFingerprint, durableId, blocked);
@@ -73,9 +79,22 @@ export async function setContactBlocked(
     return r;
   };
   if (!blocked) {
-    await unblockKeepingLatch({ writeBlockFlag, applySuppression });
-    return { finished: true };
+    const { end } = await unblockKeepingLatch({ writeBlockFlag, applySuppression });
+    return { finished: end === 'done', unblock: end };
   }
   const r = await blockWithLatch({ peerDurableId: durableId, ...blockLatchPortsFor(ownerFingerprint), writeBlockFlag, applySuppression });
   return { finished: r.finished, ...(inviteDeferred ? { inviteDeferred: true } : {}) };
+}
+
+/**
+ * The Unblock beside a refused add or Accept: for a person, not for a row on the screen. If an entry of theirs carries the flag, this is the ordinary Unblock of that entry. If only the list names them
+ * (blocked, then removed), taking them off the list is all there is to do. The add is not told anything: it asks the list again when the owner taps it.
+ * `inContacts`: they have an entry, so after a finished Unblock there is nothing left to add.
+ * 'other-entry': an old entry that names somebody else as well keeps them out. Nothing is written: its Unblock would open that other person, so it belongs on the contact screen, where the owner sees whose it is.
+ */
+export async function unblockBeforeAdding(ownerFingerprint: string, person: string): Promise<{ end: UnblockEnd | 'other-entry'; inContacts: boolean }> {
+  const { own: entry, others } = await blockedEntriesOf(await getAllContacts(ownerFingerprint), canonicalPersonId(person) ?? person);
+  if (others) return { end: 'other-entry', inContacts: false };
+  const { unblock } = await setContactBlocked(ownerFingerprint, person, false, async () => { if (entry) await withSafetyWrite(entry.id, () => unblockPerson(ownerFingerprint, entry.id)); });
+  return { end: unblock ?? 'unchanged', inContacts: (await getContactByFingerprint(ownerFingerprint, person)) != null };
 }

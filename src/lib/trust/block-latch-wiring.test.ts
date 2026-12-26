@@ -103,9 +103,9 @@ test('S1 BOTH screens (the contact book and the trust map) go through the shared
   }
 });
 
-test('S2 importers: block-latch-wiring is imported only by the two screens and by the import that brings a Block back from the owner\'s own contact file; block-latch only by the wiring, the identity store (repair) and the export copy (the error class)', () => {
+test('S2 importers: block-latch-wiring is imported only by the two screens, by the invite screen (Unblock beside a refused Accept) and by the import that brings a Block back from the owner\'s own contact file; block-latch only by the wiring, the identity store (repair) and the export copy (the error class)', () => {
   // the module path with its closing quote, in either import style ('@/lib/trust/...' or '../trust/...'); "block-latch'" is therefore distinct from "block-latch-wiring'"
-  assert.deepEqual(importersOf("/trust/block-latch-wiring'"), ['app/page.tsx', 'src/components/ContactManagement.tsx', 'src/lib/contacts/own-file-blocks-wiring.ts']);
+  assert.deepEqual(importersOf("/trust/block-latch-wiring'"), ['app/page.tsx', 'src/components/ContactManagement.tsx', 'src/components/JoinerCeremony.tsx', 'src/lib/contacts/own-file-blocks-wiring.ts']);
   assert.deepEqual(importersOf("/trust/block-latch'"), ['src/components/export/vault-export-copy.ts', 'src/lib/identity/client-store.ts', 'src/lib/trust/block-latch-wiring.ts']);
 });
 
@@ -128,7 +128,7 @@ test('S7 the helpers keep their load-bearing lines: Remove records, Block awaits
   assert.match(w, /return \{ wrote: r\.wrote, outcome: 'skipped-error' \};/, 'any other release failure is UNFINISHED (skipped-error), never thrown and never swallowed as done');
   assert.ok(!/void applyBlockSuppression/.test(w), 'never fire-and-forget again');
   assert.match(w, /return \{ finished: r\.finished, \.\.\.\(inviteDeferred \? \{ inviteDeferred: true \} : \{\}\) \};/, 'a Block reports whether the record write finished and carries the invite deferral');
-  assert.match(w, /await unblockKeepingLatch\(\{ writeBlockFlag, applySuppression \}\);/, 'Unblock goes through the latch-free path');
+  assert.match(w, /const \{ end \} = await unblockKeepingLatch\(\{ writeBlockFlag, applySuppression \}\);\s*return \{ finished: end === 'done', unblock: end \};/, 'Unblock goes through the latch-free path, and how it ended comes out');
   const store = read('src/lib/identity/client-store.ts');
   const a = store.indexOf('export async function repairSuppressionOrRefuse(');
   assert.match(codeOnly(store.slice(a, store.indexOf('\n}\n', a))), /=== 'error'\) throw new BlocksIncompleteError\(\);/, 'only an "error" outcome refuses; unreadable/absent is left to the left-out notice');

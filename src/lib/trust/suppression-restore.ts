@@ -16,8 +16,9 @@
 import type { SuppressionRecord } from './suppression';
 import { carrySuppression, confirmGlobalOff, freshDeviceWrite, mergeByTightening, mergeRemoved, parseCarriedSuppression, type CarriedSuppression } from './suppression-carry';
 
-/** What a sealed owner record reads as: a value, no row at all, or a row that could not be opened or understood. */
-export type SealedRead<T> = { state: 'ok'; value: T } | { state: 'absent' } | { state: 'unreadable' };
+/** What a sealed owner record reads as: a value, no row at all, or a row that could not be opened or understood. `emptied`: there IS a row, but it has lost its value. A restore may still fill it, so it reads as
+ *  absent; whoever asks whether this device never had a record must not take it for that. */
+export type SealedRead<T> = { state: 'ok'; value: T } | { state: 'absent'; emptied?: true } | { state: 'unreadable' };
 
 /** What a `decide` returns: a new value to commit (with the result to hand back), or just the result (nothing is written). */
 // Only a first Block requests the book snapshot. Genesis and restore can also create a row.

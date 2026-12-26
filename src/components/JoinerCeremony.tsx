@@ -47,11 +47,16 @@ import {
   readBeaconKeyRecord,
   assertKeysUnchanged,
   describeAtRestError,
+  assertBookOpens,
 } from '@/lib/identity/client-store';
 import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
 import { admitsPersonOfRow } from '@/lib/trust/admit-person';
 import { alreadyKnownCopy } from './joiner-done-copy';
+import { ADD_BLOCK_COPY, type AdmitBlockedError, acceptBlockedMessage } from '@/lib/trust/block-list-error';
+import { unblockBeforeAdding } from '@/lib/trust/block-latch-wiring';
+import { afterUnblock } from '@/lib/trust/unblock-before-adding';
+import { BlockedAddNotice, type BlockedAdd } from './contacts/BlockedAddNotice';
 import { giverBlockedState, runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
@@ -237,6 +242,9 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
   const [lensId, setLensId] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState<ReadonlySet<string>>(new Set());
   const [sheetNote, setSheetNote] = useState<string | null>(null);
+  // The last Accept was refused by the owner's block list: the line, and Unblock beside it.
+  const [blockedAccept, setBlockedAccept] = useState<BlockedAdd | null>(null);
+  const [unblocking, setUnblocking] = useState(false);
   const [doneText, setDoneText] = useState<string[] | null>(null);
   const [declined, setDeclined] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -452,6 +460,31 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     return { bag: lensBag, plan: planLensReassign(lensBag, lensBook, peer.fingerprint, id), ...(kind === 'defaults' ? { defaultShown: id } : {}) };
   };
 
+  /** Accept was refused by the block list, nothing was written: the add's words, with Unblock when the list names them. */
+  const refusedByList = useCallback((err: unknown): boolean => {
+    const line = acceptBlockedMessage(err);
+    if (line === null || !peer) return false;
+    setBlockedAccept({ person: peer.fingerprint, line, offer: (err as AdmitBlockedError).standing === 'on-list' });
+    return true;
+  }, [peer]);
+  // Unblock beside the refusal. The sheet is drawn again from what is stored now, and the owner taps Accept again.
+  const unblockThenAccept = useCallback(async () => {
+    if (!ownerFp || !blockedAccept || unblocking || adding) return;
+    const { person } = blockedAccept;
+    setUnblocking(true);
+    try {
+      await assertBookOpens(ownerFp); // the whole book must open before a write (a row that doesn't could be a blocked person's)
+      const { end } = await unblockBeforeAdding(ownerFp, person);
+      if (end === 'done') await drawSheet();
+      setBlockedAccept({ person, ...afterUnblock({ end, inContacts: false }, ADD_BLOCK_COPY.unblockedNowAccept) }); // Accept is still there for a contact, too: it links the two phones
+    } catch (err) {
+      setBlockedAccept(null);
+      setError(describeAtRestError(err) ?? joinerFailureMessage(err, 'accept'));
+    } finally {
+      setUnblocking(false);
+    }
+  }, [ownerFp, blockedAccept, unblocking, adding, drawSheet]);
+
   // --- Accept: the ONE commit, then the answer. ---
   const acceptPick = useCallback(async (kind: 'defaults' | 'change' | 'keep') => {
     if (!peer || !ownerFp || !drawn || adding) return;
@@ -459,6 +492,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     setAdding(true);
     setError(null);
     setSheetNote(null);
+    setBlockedAccept(null);
     // This tab holds a key that no longer fits what is open on this device: it locks and begins again. Nobody was added.
     const startAgain = () => { lockSession(); onStartOver(); };
     try {
@@ -505,6 +539,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           setSheetNote(why === 'default-lens-changed' ? JOINER_SHEET_COPY.defaultLensChanged : JOINER_SHEET_COPY.sheetChanged);
           return;
         }
+        if (refusedByList(end.error)) return;
         setError(visibilityStopMessage(end.error) ?? joinerFailureMessage(end.error, 'accept'));
         return;
       }
@@ -540,11 +575,12 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       setPhase('done');
     } catch (err: any) {
       if (isStaleTab(err)) return startAgain();
+      if (refusedByList(err)) return;
       setError(describeAtRestError(err) ?? joinerFailureMessage(err, 'accept'));
     } finally {
       setAdding(false);
     }
-  }, [peer, ownerFp, code, adding, row, drawn, existingRow, switchOn, lensBag, lensBook, lensId, onStartOver, drawSheet, knownChecks]);
+  }, [peer, ownerFp, code, adding, row, drawn, existingRow, switchOn, lensBag, lensBook, lensId, onStartOver, drawSheet, knownChecks, refusedByList]);
 
   // A blocked giver (or one whose Block can't be read): the old known-giver road, unchanged. Nothing is committed and nothing is sent; the tail tells them.
   const finishBlocked = useCallback(async () => {
@@ -1011,6 +1047,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         </div>
       )}
 
+      {blockedAccept && phase === 'card' && <BlockedAddNotice blocked={blockedAccept} busy={unblocking || adding} onUnblock={() => void unblockThenAccept()} color={C.ink} accent={C.emerald} />}
       {error && <ErrorLine text={error} />}
     </Shell>
   );

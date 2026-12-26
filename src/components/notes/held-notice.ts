@@ -15,6 +15,8 @@ export interface HeldNoticeInput {
   kept: Kept;
   /** The relay's `expires_at` for the held envelopes, as received (untrusted). Used only for kept === 'relay'. */
   expiresAt?: unknown;
+  /** The mailbox was not seen whole: the count is what was seen so far, and may include some the relay no longer has. No date is shown then. */
+  atLeast?: boolean;
   /** unknown_sender only: the what-to-do line applies only when the verified sender fingerprint was kept. */
   canAdmit?: boolean;
 }
@@ -47,6 +49,8 @@ const HINT: Record<AggregateReason, ((n: number) => string) | null> = {
 };
 
 export const keptRelayNoDate = (n: number) => (n === 1 ? "It's still on the relay, and this app will try again." : "They're still on the relay, and this app will try again.");
+// The count is an "at least": true whether or not some of them are gone from the relay by now.
+export const keptRelayAtLeast = (n: number) => (n === 1 ? 'This app will try again while the relay still has it.' : 'This app will try again while the relay still has them.');
 // Past the bound only a METADATA row survives (R2 / F2); the message itself is gone, so the line must not say it was kept (copy v0.5).
 export const keptDeadLettered = (n: number) =>
   n === 1 ? "1 message couldn't be kept on this device, only a note that it arrived." : `${n} messages couldn't be kept on this device, only a note that they arrived.`;
@@ -84,10 +88,10 @@ export function heldNotices(
   const out: HeldNotice[] = [];
   for (const i of inputs) {
     if (!Number.isInteger(i.count) || i.count < 1) continue; // 0 / junk: nothing to say (this is what clears a notice)
-    const n: HeldNotice = { reason: i.reason, text: TEXT[i.reason](i.count) };
+    const n: HeldNotice = { reason: i.reason, text: `${i.atLeast ? 'At least ' : ''}${TEXT[i.reason](i.count)}` };
     if (i.kept === 'relay') {
       const t = relayExpiry(i.expiresAt, nowMs);
-      n.kept = t === null ? keptRelayNoDate(i.count) : keptRelayUntil(i.count, formatDate(t));
+      n.kept = i.atLeast ? keptRelayAtLeast(i.count) : t === null ? keptRelayNoDate(i.count) : keptRelayUntil(i.count, formatDate(t));
     } else if (i.kept === 'dead-lettered') {
       n.kept = keptDeadLettered(i.count);
     }
