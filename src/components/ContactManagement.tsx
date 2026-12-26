@@ -623,6 +623,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // The satellite's row for this person is revoked from the owner's allowed set (see reconcileAllowedOnRemove): a contact that was never added sends nothing, and a revoke that
       // does not go out is still owed at the next change or tick. No consent is read here: the set, not a read made before the removal, says whether a row may exist.
       const removed = await withSafetyWrite(contactId, () => removeContactWithLatch(fingerprint, contactId, removedFp));
+      // Gone from the book: their open card goes too, whatever happens below. Somebody else's card stays open.
+      setSelectedContact((open) => (open?.id === contactId ? null : open));
+      setHeldOpenFor((open) => (open && open === String(removedFp ?? '').replace(/[^0-9a-fA-F]/g, '').toLowerCase() ? null : open));
       if (removedFp) {
         void reconcileAllowedOnRemove({ ownerFp: fingerprint, senderFp: removedFp });
       }
