@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
+import { createCarrierTransport, type CarrierTransportDeps } from './carrier-transport';
+
+const box = (peer: string) => 'mbx2_' + peer.padStart(64, '0');
+const cell = (peer: string, size = 1) => ({ peer, sealed: new Uint8Array(size) });
+const batch = (n: number) => Array.from({ length: n }, (_, i) => cell((i + 1).toString(16)));
+const envelope = '{"v":1,"ct":"opaque+/="}';
+const bytes = (s: string) => new TextEncoder().encode(s);
+const base = '/api/relay';
+
+function rig(over: Partial<CarrierTransportDeps> = {}) {
+  const clock = { now: 100 };
+  const counters: string[] = [];
+  const posts: { url: string; options: RequestInit; id: string; blob: string }[] = [];
+  let seals = 0;
+  const deps: CarrierTransportDeps = {
+    maxPerWindow: 8, windowMs: 60_000, postTimeoutMs: 1000, callBudgetMs: 3000,
+    restMs: 15 * 60_000, holdMs: RELAY_ENVELOPE_HOLD_MS,
+    relayBase: base,
+    now: () => clock.now,
+    count: reason => counters.push(reason),
+    routeFor: peer => ({ route: 'v2', mailboxId: box(peer) }),
+    isLatched: async () => false,
+    sealForBox: () => bytes(envelope),
+    ...over,
+    async fetch(url, options) {
+      const { mailbox_id, blob } = JSON.parse(String(options.body));
+      posts.push({ url, options, id: mailbox_id, blob });
+      return over.fetch ? over.fetch(url, options) : { status: 200 };
+    },
+  };
+  const seal = deps.sealForBox;
+  deps.sealForBox = (...args) => { seals++; return seal(...args); };
+  return { ...createCarrierTransport(deps), posts, counters, clock, deps, seals: () => seals };
+}
+
+test('only the v2 validator and carrier types are imported', () => {
+  const source = readFileSync(join(__dirname, 'carrier-transport.ts'), 'utf8');
+  const imports = [...source.matchAll(/\b(?:from\s*|import\s*\(?\s*|require\s*\(\s*)['"]([^'"]+)/g)];
+  assert.deepEqual(imports.map(m => m[1]).sort(), ['../relay/mailbox-auth-v2', './update-carrier']);
+  assert.doesNotMatch(source, /\bderiveMailboxId\b/);
+});
+
+for (const route of ['v1', 'hold', 'blocked'] as const) {
+  test(`the ${route} route never deposits even with a usable address`, async () => {
+    const t = rig({ routeFor: peer => ({ route, mailboxId: box(peer) }) });
+    const [r] = await t.depositBatch(batch(1));
+    assert.equal(r.mailboxAck, false);
+    assert.equal(t.posts.length, 0);
+    assert.deepEqual(t.counters, [route]);
+  });
+}
+
+test('missing, legacy and malformed v2 addresses never reach the relay', async () => {
+  for (const mailboxId of [undefined, 'mbx_' + 'a'.repeat(64), box('a').slice(1), box('a').slice(0, -1), box('a') + 'a', box('G'), box('A'), box('/')]) {
+    const t = rig({ routeFor: () => ({ route: 'v2', mailboxId }) });
+    await t.depositBatch(batch(1));
+    assert.equal(t.posts.length, 0);
+    assert.deepEqual(t.counters, ['invalid-id']);
+  }
+});
+
+test('a block during sealing stops just that recipient', async () => {
+  let blocked = false;
+  const t = rig({
+    isLatched: async peer => peer === '1' && blocked,
+    sealForBox: () => { blocked = true; return bytes(envelope); },
+  });
+  await t.depositBatch(batch(2));
+  assert.deepEqual(t.posts.map(p => p.id), [box('2')]);
+});
+
+test('a block after a network error prevents the repeat', async () => {
+  let blocked = false;
+  const t = rig({
+    isLatched: async () => blocked,
+    fetch: async () => { blocked = true; throw new Error(); },
+  });
+  await t.depositBatch(batch(1));
+  assert.equal(t.posts.length, 1);
+  assert.ok(t.counters.includes('latched'));
+});
+
+test('a failed latch read stops the request and is counted', async () => {
+  const t = rig({ isLatched: async () => { throw new Error(); } });
+  await t.depositBatch(batch(1));
+  assert.equal(t.posts.length, 0);
+  assert.deepEqual(t.counters, ['latch-error']);
+});
+
+test('eight out of twenty leave and twelve wait for the window boundary', async () => {
+  const t = rig();
+  const replies = await t.depositBatch(batch(20));
+  assert.equal(t.posts.length, 8);
+  assert.equal(replies.length, 20);
+  assert.equal(replies.filter(r => r.mailboxAck).length, 8);
+  for (const r of replies.slice(8)) assert.deepEqual(r, { peer: r.peer, mailboxAck: false, deferred: true, holdUntil: 60100 });
+});
+
+test('a spent window returns immediately without waiting or planning', async () => {
+  const t = rig();
+  await t.depositBatch(batch(8));
+  let planned = false;
+  t.deps.routeFor = () => { planned = true; return { route: 'hold' }; };
+  const result = await Promise.race([t.depositBatch(batch(1)), new Promise<null>(resolve => setTimeout(resolve, 50, null))]);
+  assert.equal(result?.[0].deferred, true);
+  assert.equal(planned, false);
+});
+
+test('concurrent batches share eight requests', async () => {
+  const t = rig();
+  const results = await Promise.all([t.depositBatch(batch(8)), t.depositBatch(batch(8))]);
+  assert.equal(t.posts.length, 8);
+  assert.equal(results.flat().filter(r => r.deferred).length, 8);
+});
+
+test('the next window admits requests again', async () => {
+  const t = rig();
+  await t.depositBatch(batch(8));
+  t.clock.now += t.deps.windowMs;
+  assert.ok((await t.depositBatch(batch(1)))[0].mailboxAck);
+  assert.equal(t.posts.length, 9);
+});
+
+test('smallest available cell goes first with address ties and mailbox order preserved', async () => {
+  const t = rig({ sealForBox: c => bytes(String(c.sealed.length)) });
+  await t.depositBatch([cell('c', 9), cell('b', 4), cell('a', 4), cell('c', 1), cell('d', 2)]);
+  assert.deepEqual(t.posts.map(p => [p.id, p.blob]), [
+    [box('d'), '2'], [box('a'), '4'], [box('b'), '4'], [box('c'), '9'], [box('c'), '1'],
+  ]);
+});
+
+test('replies match input positions even when posts change order', async () => {
+  const t = rig({ fetch: async (_, o) => ({ status: String(o.body).includes(box('a')) ? 400 : 200 }) });
+  const replies = await t.depositBatch([cell('b'), cell('a'), cell('b')]);
+  assert.deepEqual(replies.map(r => [r.peer, r.mailboxAck]), [['b', true], ['a', false], ['b', true]]);
+});
+
+test('one rate refusal leaves the other four mailboxes moving', async () => {
+  let n = 0;
+  const t = rig({ fetch: async () => ({ status: ++n === 2 ? 429 : 200 }) });
+  const replies = await t.depositBatch(batch(5));
+  assert.equal(t.posts.length, 5);
+  assert.deepEqual(replies.map(r => r.mailboxAck), [true, false, true, true, true]);
+});
+
+test('two consecutive rate refusals on distinct boxes stop the window', async () => {
+  const t = rig({ fetch: async () => ({ status: 429 }) });
+  const replies = await t.depositBatch(batch(5));
+  assert.equal(t.posts.length, 2);
+  assert.ok(replies.every(r => r.deferred && r.holdUntil === 60100));
+  assert.deepEqual(t.counters, ['busy', 'busy', 'deferred', 'deferred', 'deferred']);
+});
+
+test('a refused box rests exactly until its deadline', async () => {
+  const t = rig({ fetch: async () => ({ status: 500 }) });
+  await t.depositBatch(batch(1));
+  t.clock.now += t.deps.restMs - 1;
+  assert.equal((await t.depositBatch(batch(1)))[0].deferred, true);
+  assert.equal(t.posts.length, 1);
+  t.clock.now++;
+  await t.depositBatch(batch(1));
+  assert.equal(t.posts.length, 2);
+});
+
+test('a busy box is asked again after one window, then after twice as long, up to the longest rest', async () => {
+  let status = 429;
+  const t = rig({ fetch: async () => ({ status }) });
+  for (const minutes of [1, 2, 4, 8, 15, 15]) {
+    const [r] = await t.depositBatch(batch(1));
+    assert.equal(r.deferred, true);
+    assert.equal(r.holdUntil, t.clock.now + minutes * 60_000);
+    t.clock.now = r.holdUntil! - 1;
+    const sent = t.posts.length;
+    await t.depositBatch(batch(1));
+    assert.equal(t.posts.length, sent);
+    t.clock.now++;
+  }
+  status = 200;
+  assert.equal((await t.depositBatch(batch(1)))[0].mailboxAck, true);
+  status = 429;
+  assert.equal((await t.depositBatch(batch(1)))[0].holdUntil, t.clock.now + 60_000);
+});
+
+test('busy boxes go last, so two full mailboxes do not keep everybody else waiting', async () => {
+  const t = rig({ fetch: async (_, o) => ({ status: [box('1'), box('2')].includes(JSON.parse(String(o.body)).mailbox_id) ? 429 : 200 }) });
+  assert.deepEqual((await t.depositBatch(batch(5))).map(r => r.mailboxAck), [false, false, false, false, false]);
+  t.clock.now += 60_000;
+  assert.deepEqual((await t.depositBatch(batch(5))).map(r => r.mailboxAck), [false, false, true, true, true]);
+  assert.deepEqual(t.posts.slice(2).map(p => p.id), ['3', '4', '5', '1', '2'].map(box));
+});
+
+test('a clock set back a day does not hold a spent window for that day', async () => {
+  const t = rig();
+  t.clock.now += 86_400_000;
+  await t.depositBatch(batch(8));
+  assert.equal((await t.depositBatch(batch(1)))[0].deferred, true);
+  t.clock.now -= 86_400_000;
+  assert.equal((await t.depositBatch(batch(1)))[0].mailboxAck, true);
+  assert.equal(t.posts.length, 9);
+});
+
+test('a clock set back a day does not keep a refused box resting for that day', async () => {
+  let status = 500;
+  const t = rig({ fetch: async () => ({ status }) });
+  t.clock.now += 86_400_000;
+  await t.depositBatch(batch(1));
+  status = 200;
+  assert.equal((await t.depositBatch(batch(1)))[0].deferred, true);
+  t.clock.now -= 86_400_000;
+  assert.equal((await t.depositBatch(batch(1)))[0].mailboxAck, true);
+  assert.equal(t.posts.length, 2);
+});
+
+test('failure of a mailbox head holds both followers for this call', async () => {
+  const t = rig({ restMs: 0, fetch: async () => ({ status: 500 }) });
+  const replies = await t.depositBatch([cell('a'), cell('a'), cell('a')]);
+  assert.equal(t.posts.length, 1);
+  assert.deepEqual(replies.map(r => !!r.deferred), [false, true, true]);
+});
+
+test('a network repeat reuses one seal and consumes a second place', async () => {
+  let first = true;
+  const t = rig({ maxPerWindow: 2, fetch: async () => {
+    if (first) { first = false; throw new Error(); }
+    return { status: 200 };
+  } });
+  const replies = await t.depositBatch(batch(2));
+  assert.equal(t.seals(), 1);
+  assert.equal(t.posts.length, 2);
+  assert.equal(t.posts[0].options.body, t.posts[1].options.body);
+  assert.ok(replies[0].mailboxAck && replies[1].deferred);
+});
+
+test('only status 200 accepts and no response body is consulted', async () => {
+  for (const status of [200, 201, 400, 413, 429, 500, null]) {
+    let reads = 0;
+    const t = rig({ fetch: async () => {
+      if (status === null) throw new Error();
+      return new Proxy({ status }, { get(target, key) {
+        if (key !== 'status' && key !== 'then') reads++;
+        return Reflect.get(target, key);
+      } });
+    } });
+    const [r] = await t.depositBatch(batch(1));
+    assert.equal(r.mailboxAck, status === 200);
+    assert.equal(t.posts.length, status === null ? 2 : 1);
+    assert.equal(reads, 0);
+  }
+});
+
+test('the hold starts at answer time and uses the supplied duration', async () => {
+  const t = rig({ holdMs: 72, fetch: async () => { t.clock.now += 15; return { status: 200 }; } });
+  assert.equal((await t.depositBatch(batch(1)))[0].holdUntil, 187);
+});
+
+test('a silent relay is aborted at both the request and the call limit', async () => {
+  for (const [postTimeoutMs, callBudgetMs] of [[20, 2000], [2000, 40]]) {
+    const t = rig({ postTimeoutMs, callBudgetMs, fetch: () => new Promise(() => {}) });
+    const result = await Promise.race([t.depositBatch(batch(1)), new Promise<null>(resolve => setTimeout(resolve, 500, null))]);
+    assert.equal(result?.[0].mailboxAck, false);
+    assert.equal(t.posts[0].options.signal?.aborted, true);
+  }
+});
+
+test('the request matches the note URL, options, header and envelope exactly', async () => {
+  const t = rig();
+  await t.depositBatch(batch(1));
+  const { url, options } = t.posts[0];
+  assert.equal(url, '/api/relay/envelope');
+  assert.ok(options.signal instanceof AbortSignal);
+  assert.deepEqual(options, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mailbox_id: box('1'), blob: envelope }), signal: options.signal,
+  });
+});
+
+test('each throwing dependency still leaves a reply for every input', async () => {
+  for (const name of ['routeFor', 'isLatched', 'sealForBox', 'fetch', 'now', 'count'] as const) {
+    const fail = () => { throw new Error('private'); };
+    const t = rig({ fetch: async () => ({ status: 400 }), [name]: fail });
+    const replies = await t.depositBatch(batch(2));
+    assert.deepEqual(replies.map(r => r.peer), ['1', '2']);
+    assert.ok(replies.every(r => !r.mailboxAck));
+  }
+});
+
+test('deferred cells never count as refusals and refused cells are never deferred', async () => {
+  const t = rig({ maxPerWindow: 1, fetch: async () => ({ status: 413 }) });
+  const [first, second] = await t.depositBatch(batch(2));
+  assert.equal('deferred' in first, false);
+  assert.equal(second.deferred, true);
+  assert.deepEqual(t.counters, ['refused', 'deferred']);
+});
+
+test('counts and failure details reveal no input or adapter text', async () => {
+  const peer = 'abcdef'.repeat(10) + 'abcd';
+  const t = rig({ fetch: async () => { throw new Error(peer + box(peer) + envelope); } });
+  const [r] = await t.depositBatch([cell(peer)]);
+  const { peer: recipient, ...details } = r;
+  assert.equal(recipient, peer);
+  assert.deepEqual(details, { mailboxAck: false });
+  assert.deepEqual(t.counters, ['network', 'network']);
+});
+
+test('a spent last place prevents retry without relabelling the attempted cell', async () => {
+  const t = rig({ maxPerWindow: 1, fetch: async () => { throw new Error(); } });
+  const [r] = await t.depositBatch(batch(1));
+  assert.equal(t.posts.length, 1);
+  assert.deepEqual(r, { peer: '1', mailboxAck: false });
+});
+
+test('a stalled route cannot outlive the call budget or start a late request', async () => {
+  const t = rig({ callBudgetMs: 25, routeFor: () => new Promise(() => {}) });
+  const [r] = await t.depositBatch(batch(1));
+  assert.ok(r.deferred && Number.isFinite(r.holdUntil));
+  assert.equal(t.posts.length, 0);
+});
+
+test('a successful answer breaks a sequence of rate refusals', async () => {
+  const statuses = [429, 200, 429, 200];
+  const t = rig({ fetch: async () => ({ status: statuses.shift()! }) });
+  await t.depositBatch(batch(4));
+  assert.equal(t.posts.length, 4);
+});
