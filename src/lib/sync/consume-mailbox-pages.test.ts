@@ -10,12 +10,13 @@ import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
 import { POLL_PAGE_ROWS } from '@/lib/relay/mailbox-store';
 import { __resetHeldEventsForTest, getHeldReport, reportHeld } from '@/lib/notes/held-events';
 import { createAttributionBook } from './attribution-book';
+import { createHoldBackoff, FIRST_WINDOW_MS } from './hold-backoff';
 import {
   consumeInboundContactUpdates, HELD_UNKNOWN_MAX, MAILBOX_PAGE_ROWS, placeParam,
   type ChunkTxn, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type ListingScope, type NoteResponseSeam,
 } from './consume-mailbox';
 import { pollStatusOf } from './live-book-poll';
-import { createRequestShare, createWalkMemory, REQUESTS_PER_MINUTE, WALK_BUDGET_MS, type WalkControl } from './mailbox-walk';
+import { createRequestShare, createWalkMemory, REQUESTS_PER_MINUTE, WALK_BUDGET_MS, WALK_MAX_BYTES, type WalkControl } from './mailbox-walk';
 
 const NOW = '2026-12-26T12:00:00.000Z';
 type Env = { envelope_id: string; blob: string; expires_at?: string };
@@ -341,6 +342,16 @@ function poller(box: Env[], o: { perLetter?: number; perPoll?: number; share?: b
 }
 const SEC = 1000;
 
+test('a letter without a usable id on a later page is left out: not opened, not acked, and the letters beside it arrive', async () => {
+  const box = [...letters('w', 1, 48), ...letters('n', 1, 2)];
+  const broken = [{ envelope_id: 5, blob: 'n901' }, { blob: 'n902' }, null];
+  const r = relay(box, { onPoll: (n, now) => (n === 2 ? { status: 200, body: [...broken, ...now.slice(48)] } : undefined) });
+  const { deps, opened } = setup(r);
+  await consumeInboundContactUpdates(deps);
+  assert.equal(r.polls().length >= 2, true, 'control: the second page was asked for');
+  assert.deepEqual([opened.filter((b) => b[0] === 'n'), r.acked()], [['n1', 'n2'], ['n1', 'n2']]);
+});
+
 test('a round ends when its 20 s are up, in mid-page, and the next one goes on behind the last letter HANDLED', async () => {
   const p = poller(letters('w', 1, 200), { perLetter: SEC });
   const one = await p.round();
@@ -386,6 +397,46 @@ test('a slow relay: at least one letter a round, and a round that never got to i
   assert.deepEqual([p.places()?.lap, p.places()?.lapFirst], ['w1', false]);
 });
 
+test('a round that is cut inside its very first request is followed by one that begins with the lap', async () => {
+  let cut = false;
+  const p = poller(letters('w', 1, 200), { perLetter: SEC, relay: { onPoll: () => { if (cut) throw new Error('aborted'); } } });
+  await p.round();
+  await p.round(); // both places are set
+  assert.deepEqual([p.places()?.tail, p.places()?.lap, p.places()?.lapFirst], ['w30', 'w10', false]);
+  cut = true;
+  await assert.rejects(p.round());
+  cut = false;
+  const next = await p.round();
+  assert.deepEqual(next.polls, ['w10', 'w30']);
+});
+
+test('EVERY first answer is slow, four rounds: the tail and the lap have both moved, and a new letter has arrived', async () => {
+  const box = letters('w', 1, 60);
+  const p = poller(box, { perLetter: SEC, perPoll: 21 * SEC });
+  await p.round();
+  box.splice(1, 0, ...letters('n', 1, 1)); // right behind the tail
+  let notes = 0;
+  for (let i = 0; i < 4; i++) notes += (await p.round()).s.notes;
+  assert.equal(notes, 1);
+  assert.ok(p.places()?.tail !== 'w1' && p.places()?.lap !== '', JSON.stringify(p.places()));
+});
+
+test('slow answers and cuts: a lap that is cut in its first request does not keep new letters waiting', async () => {
+  let cut = false;
+  const p = poller(letters('w', 1, 200), { perLetter: SEC, relay: { onPoll: () => { if (cut) throw new Error('aborted'); } } });
+  await p.round();
+  await p.round();
+  const firsts: Array<string | null> = [];
+  cut = true;
+  for (let i = 0; i < 4; i++) {
+    const from = p.r.events.length;
+    await assert.rejects(p.round());
+    const e = p.r.events[from];
+    firsts.push(e.t === 'poll' ? e.after : null);
+  }
+  assert.deepEqual(firsts, ['w30', 'w10', 'w30', 'w10']);
+});
+
 test('the 30 s cut of a cycle (no summary comes back) keeps the place of the last page that was settled', async () => {
   const cycle = { ended: false };
   const p = poller(letters('w', 1, 200), { relay: { onPoll: (n) => { if (n === 3) { cycle.ended = true; throw new Error('aborted'); } } } });
@@ -402,10 +453,13 @@ test('a lock: the places are gone, and a round that began before it writes nothi
   const { polls } = await p.round();
   assert.equal(polls[0], '');
   const late = p.memory.open('mbx2_pages');
-  const kept = late.places;
   p.t.stamp++;
-  late.save(kept);
-  assert.equal(p.places(), null);
+  await p.round();
+  const now = p.places();
+  assert.ok(now);
+  late.save(null);
+  late.save({ ...now, tail: 'w1' });
+  assert.equal(p.places(), now, 'the places of the new unlock stand');
 });
 
 test('the places belong to one mailbox', async () => {
@@ -456,7 +510,10 @@ test('letters carried as unknown, then a backup with their passes is loaded: not
     verify: async (blob) => ({ type: NOTE_WIRE_TYPE, note_id: blob, thread_id: 't', from_fingerprint: FROM, sent_at: NOW, body: 'x', participant_kind: 'human' }) as never,
     accept: async (w) => ({ note_id: w.note_id, thread_id: 't', from_fingerprint: FROM }) as never,
   };
-  let notes = 0;
+  const next = await p.round({ note });
+  assert.equal(next.polls[0], '', 'it begins at the start: nothing said before is true any more');
+  assert.ok((p.places()?.carried.size ?? 0) === 0);
+  let notes = next.s.notes;
   for (let i = 0; i < 4; i++) notes += (await p.round({ note })).s.notes;
   assert.equal(notes, 700);
 });
@@ -477,15 +534,15 @@ test('the passes can\'t be read: nothing is let go and nothing is kept', async (
 });
 
 test('a carried letter that is gone (acked in another tab, expired) stops counting after one whole lap', async () => {
-  const box = letters('u', 1, 300);
+  const box = [...letters('u', 1, 300), ...letters('w', 1, 600)];
   const p = poller(box, { perLetter: 80 });
   await p.round();
   await p.round();
   assert.equal(p.places()?.carried.size, 300);
   box.splice(0, 100);
-  for (let i = 0; i < 4; i++) await p.round();
-  const left = p.places()?.carried.size ?? 200;
-  assert.equal(left, 200);
+  const lap = p.places()!.lapNo;
+  for (let i = 0; i < 20 && p.places()!.lapNo < lap + 2; i++) await p.round();
+  assert.equal(p.places()?.carried.size, 200);
 });
 
 test('a round with places is never COMPLETE; when the whole mailbox fits in it, the next one begins at the start and is', async () => {
@@ -506,6 +563,23 @@ test('a round with places is never COMPLETE; when the whole mailbox fits in it, 
   assert.equal(c.prunes.length, 1);
 });
 
+test('the lap is whole, but the last request for new letters is refused: the round doesn\'t count as "all of it", and the places stay', async () => {
+  let refuse = '';
+  const box = letters('w', 1, 100);
+  const p = poller(box, { perLetter: 300, relay: { onPoll: (_n, _box, after) => (refuse !== '' && after === refuse ? { status: 429, body: {} } : undefined) } });
+  await p.round();
+  const tail = p.places()!.tail;
+  const at = box.findIndex((e) => e.envelope_id === tail);
+  box.splice(at + 1);
+  box.splice(0, at - 4); // five letters are left, the tail is the last of them
+  refuse = tail;
+  let lap = await p.round();
+  if (lap.polls[0] !== '') lap = await p.round(); // strictly in turn: one of two rounds begins with the lap
+  assert.deepEqual([lap.polls, lap.opened.length], [['', tail], 5], 'control: a whole lap, then the refused request');
+  assert.equal(lap.s.incomplete, true);
+  assert.equal(p.places()?.tail, tail);
+});
+
 test('the tail itself is opened in a lap: the place moves to the letter before it, not to the start', async () => {
   let open = '';
   const p = poller(letters('w', 1, 40), { perLetter: SEC, verdictOf: (b) => (b === open ? { kind: 'accepted' } : { kind: 'policy', reason: 'epoch-window' }) });
@@ -518,7 +592,7 @@ test('the tail itself is opened in a lap: the place moves to the letter before i
   open = 'w40';
   for (let i = 0; i < 4 && !p.r.acked().includes('w40'); i++) await p.round({ note });
   assert.deepEqual(p.r.acked(), ['w40']);
-  assert.ok(p.places() === null || p.places()?.tail === 'w39');
+  assert.equal(p.places()?.tail, 'w39');
 });
 
 test('an old relay met with a place: the round is INCOMPLETE and the place is dropped', async () => {
@@ -531,6 +605,7 @@ test('an old relay met with a place: the round is INCOMPLETE and the place is dr
   const { s } = await p.round({ fetchImpl: old.fetchImpl });
   assert.equal(s.incomplete, true);
   assert.equal(p.places(), null);
+  assert.deepEqual(old.polls(), ['w20'], 'seen at the first answer: the same long listing is not asked for a second time');
 });
 
 test('a later page that hangs is given up when the budget is over', async () => {
@@ -554,4 +629,147 @@ test('the share: a rolling minute, and a use is always counted', () => {
   assert.equal(s.free(), 0);
   ms = 90_000;
   assert.equal(s.free(), 3);
+});
+
+test('a round takes in 16 MiB and stops; new letters get half of that, and the rest comes in the next rounds', async () => {
+  const big = (from: number, to: number) => letters('w', from, to).map((e) => ({ ...e, blob: e.blob.padEnd(512 * 1024, ' ') }));
+  // pages of 1 MiB, as the relay cuts them: two of these letters
+  const paged: RelayOpts = { onPoll: (_n, box, after) => { const at = box.findIndex((e) => e.envelope_id === after); return { status: 200, body: box.slice(at + 1, at + 3) }; } };
+  const p = poller(big(1, 80), { relay: paged });
+  const one = await p.round();
+  assert.equal(one.s.polled, WALK_MAX_BYTES / (512 * 1024));
+  assert.deepEqual([p.places()?.tail, one.s.incomplete], ['w32', true]);
+  const two = await p.round();
+  assert.equal(two.s.polled, 32);
+  assert.deepEqual([p.places()?.tail, p.places()?.lap], ['w48', 'w16']);
+});
+
+test('a letter held for hours, seen in an earlier round: a note from its sender makes it due again; another sender\'s letter keeps its hour', async () => {
+  const hb = createHoldBackoff();
+  const T = Date.parse(NOW);
+  const other = 'cd'.repeat(20);
+  hb.attempted('w3', FROM, T - 3 * FIRST_WINDOW_MS);
+  hb.attempted('w4', other, T - 3 * FIRST_WINDOW_MS);
+  hb.attempted('w3', FROM, T - 60_000);
+  hb.attempted('w4', other, T - 60_000);
+  const box = letters('w', 1, 100);
+  const asked: string[] = [];
+  const p = poller(box, { perLetter: 300, verdictOf: (b) => { asked.push(b); return verdict(b); } });
+  await p.round({ holdBackoff: hb });
+  await p.round({ holdBackoff: hb }); // the lap has passed both; neither was due
+  assert.ok(!asked.includes('w3') && !asked.includes('w4'), 'control: both wait for their hour');
+  box.splice(box.findIndex((e) => e.envelope_id === p.places()?.tail) + 1, 0, ...letters('n', 1, 1));
+  assert.equal((await p.round({ holdBackoff: hb })).s.notes, 1);
+  assert.ok(!asked.includes('w3'), 'not in this round: its lap is further on');
+  for (let i = 0; i < 4; i++) await p.round({ holdBackoff: hb });
+  assert.ok(asked.includes('w3'), 'the next lap tries it');
+  assert.ok(!asked.includes('w4'), 'nobody healed this one');
+});
+
+/** Opens every letter it is given as a note. */
+const opensAll: NoteResponseSeam = {
+  verify: async (blob) => ({ type: NOTE_WIRE_TYPE, note_id: blob, thread_id: 't', from_fingerprint: FROM, sent_at: NOW, body: 'x', participant_kind: 'human' }) as never,
+  accept: async (w) => ({ note_id: w.note_id, thread_id: 't', from_fingerprint: FROM }) as never,
+};
+
+test('a carried letter that opens in a later round leaves the carried ones at once, not only after a whole lap', async () => {
+  let opens = false;
+  const p = poller(letters('u', 1, 200), { perLetter: SEC, verdictOf: (b) => (opens ? { kind: 'accepted' } : verdict(b)) });
+  await p.round();
+  await p.round(); // the tail is at u30, the lap at u10
+  assert.equal(p.places()?.carried.size, 30);
+  opens = true;
+  const { s } = await p.round({ note: opensAll }); // u31 to u40 behind the tail, u11 to u20 in the lap
+  assert.equal(s.notes, 20);
+  assert.deepEqual([p.places()?.carried.size, s.heldUnknownPass], [20, 20]);
+  assert.ok(!p.places()?.carried.has('u11') && p.places()?.carried.has('u21'));
+});
+
+for (const [name, perLetter, tried] of [['time is left: the held letter is tried again in the same round', SEC, true], ['the budget is over: it waits for a later round', WALK_BUDGET_MS, false]] as const) {
+  test(`a note heals its sender's session, and ${name}`, async () => {
+    const hb = createHoldBackoff();
+    const T = Date.parse(NOW);
+    hb.attempted('w1', FROM, T - 3 * FIRST_WINDOW_MS);
+    hb.attempted('w1', FROM, T - 60_000);
+    const asked: string[] = [];
+    const p = poller([...letters('w', 1, 1), ...letters('n', 1, 1)], { perLetter, verdictOf: (b) => { asked.push(b); return verdict(b); } });
+    assert.equal((await p.round({ holdBackoff: hb })).s.notes, 1);
+    assert.deepEqual(asked, tried ? ['n1', 'w1'] : ['n1']);
+  });
+}
+
+test('the tail is gone and a lap comes to the end of the mailbox: the last letter is the tail, and nothing is collected from the start', async () => {
+  const p = poller(letters('w', 1, 40));
+  p.memory.open('mbx2_pages').save({ tail: 'gone', lap: 'w30', lapNo: 1, lapFirst: true, carried: new Map(), passKey: 'k' });
+  const { polls, s } = await p.round();
+  assert.deepEqual(polls, ['w30', 'w40', 'w40']);
+  assert.equal(s.polled, 10);
+  assert.equal(p.places()?.tail, 'w40');
+});
+
+test('new letters take at most half of the requests of a round: the lap has its turn although new ones never end', async () => {
+  const p = poller([...letters('w', 1, 100), ...letters('n', 1, 3000)], { share: true });
+  p.memory.open('mbx2_pages').save({ tail: 'w100', lap: '', lapNo: 1, lapFirst: false, carried: new Map(), passKey: 'k' });
+  const { polls, requests } = await p.round();
+  const lapAt = polls.indexOf('');
+  assert.ok(lapAt > 0, 'the lap was begun');
+  assert.ok(lapAt * 4 <= REQUESTS_PER_MINUTE / 2, `${lapAt} pages of new letters before it`);
+  assert.ok(requests <= REQUESTS_PER_MINUTE);
+});
+
+/** A held letter (`w1`, hours old, not due) and a note from its sender in one round; `w1` fails every time it is tried. Returns how often `w1` was tried after each round. */
+async function heldBesideItsHeal(o: { perLetter: number; perPoll?: number }, behind: Env[], whole = false): Promise<number[]> {
+  const hb = createHoldBackoff();
+  const T = Date.parse(NOW);
+  hb.attempted('w1', FROM, T - 3 * FIRST_WINDOW_MS);
+  hb.attempted('w1', FROM, T - 60_000);
+  let tries = 0;
+  const p = poller([...letters('w', 1, 1), ...letters('n', 1, 1), ...behind], { ...o, verdictOf: (b) => (b === 'w1' ? { kind: 'accepted' } : verdict(b)) });
+  const note: NoteResponseSeam = {
+    verify: opensAll.verify,
+    accept: async (w) => {
+      if (w.note_id !== 'w1') return { note_id: w.note_id, thread_id: 't', from_fingerprint: FROM } as never;
+      tries++;
+      return { dropped: 'ratchet-desync', fp: FROM } as never;
+    },
+  };
+  const after: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const { s } = await p.round({ holdBackoff: hb, note });
+    if (i === 0) assert.deepEqual([s.notes, s.incomplete !== true], [1, whole], 'control: the note was stored in the first round, and whether that round was complete');
+    after.push(tries);
+  }
+  return after;
+}
+
+test('a round whose time is up before it could try the held letters again: a later round tries them once, not at their next hour', async () => {
+  assert.deepEqual(await heldBesideItsHeal({ perLetter: WALK_BUDGET_MS }, []), [0, 1, 1, 1], 'opening the note took the rest of the time');
+  assert.deepEqual(await heldBesideItsHeal({ perLetter: 1, perPoll: 10.5 * SEC }, [], true), [0, 1, 1, 1], 'the round is COMPLETE, but its last answer came after the time');
+  const more = await heldBesideItsHeal({ perLetter: WALK_BUDGET_MS }, letters('w', 2, 60));
+  assert.deepEqual([more[0], more[3]], [0, 1], 'more letters than one round takes');
+});
+
+test('a held letter that was tried again in the round of the note, and failed, waits for its hour', async () => {
+  assert.deepEqual(await heldBesideItsHeal({ perLetter: 1 }, [], true), [1, 1, 1, 1]);
+  assert.deepEqual(await heldBesideItsHeal({ perLetter: 1 }, letters('w', 2, 60), true), [1, 1, 1, 1]);
+});
+
+test('a letter that failed again before another held one opened, and then the time was up: it is tried in the next round', async () => {
+  const hb = createHoldBackoff();
+  const T = Date.parse(NOW);
+  for (const id of ['w1', 'w2']) for (const at of [T - 3 * FIRST_WINDOW_MS, T - 60_000]) hb.attempted(id, FROM, at);
+  const tried: string[] = [];
+  const p = poller([...letters('w', 1, 2), ...letters('n', 1, 1)], { verdictOf: () => ({ kind: 'accepted' }) });
+  const note: NoteResponseSeam = {
+    verify: opensAll.verify,
+    accept: async (w) => {
+      tried.push(w.note_id);
+      if (w.note_id === 'w2') p.t.ms += WALK_BUDGET_MS; // it opens, and that takes the rest of the round
+      return (w.note_id === 'w1' ? { dropped: 'ratchet-desync', fp: FROM } : { note_id: w.note_id, thread_id: 't', from_fingerprint: FROM }) as never;
+    },
+  };
+  await p.round({ holdBackoff: hb, note });
+  assert.deepEqual(tried, ['n1', 'w1', 'w2'], 'control: w1 was tried before w2 opened');
+  await p.round({ holdBackoff: hb, note });
+  assert.deepEqual(tried.slice(3), ['w1']);
 });

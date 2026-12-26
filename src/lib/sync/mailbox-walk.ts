@@ -9,6 +9,9 @@ export const REQUESTS_PER_MINUTE = 90;
 /** A page and the acks it can need (48 letters, 20 to an ack). A page is asked for only when there is room for all of it. */
 export const PAGE_COST = 4;
 
+/** One round takes in no further page after this much: everything a round remembers (the letters it holds, the gate's own notes on each) is bounded by it. A page is at most 1 MiB, or one letter. */
+export const WALK_MAX_BYTES = 16 * 1024 * 1024;
+
 /** Never goes back, unlike the wall clock. */
 export const monotonicMs = (): number => performance.now();
 
@@ -41,7 +44,7 @@ export interface WalkPlaces {
   tail: string;
   lap: string;
   lapNo: number;
-  lapFirst: boolean; // the last round did not get to its lap: the next one begins with it, so new letters can never starve the old ones
+  lapFirst: boolean; // the last round began at the tail and did not get to its lap: the next one begins with the lap. In turn, so neither starves the other
   carried: ReadonlyMap<string, CarriedLetter>;
   passKey: string; // the passes this was judged under; any other key = all of it is void
 }
@@ -70,5 +73,5 @@ export interface WalkControl {
   startedAt?: number; // by `clock`; default = when the round begins. The v2 cycle passes the moment its own 30 s began
   clock?: () => number;
   share?: RequestShare; // omit = no request limit
-  memory?: WalkMemory; // omit = every round begins at the start
+  memory?: WalkMemory; // omit = every round begins at the start, and no byte limit (it would never get past letters that stay)
 }

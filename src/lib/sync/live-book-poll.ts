@@ -657,9 +657,8 @@ export function buildDeadLetterSink(owner: OwnerIdentity, openOwner: () => strin
   };
 }
 
-/** Assemble the consume deps from an unlocked identity, or null if it's locked / has no armored key. */
 /** ConsumeV2.passKey: the ids of the live passes and the restore mark. An unreadable mark is a state of its own; an unreadable book has no key. */
-async function passKeyOf(fingerprint: string): Promise<string | null> {
+export async function passKeyOf(fingerprint: string): Promise<string | null> {
   try {
     const ids = (await listLiveGatePasses(fingerprint)).map((p) => p.passId).sort();
     const mark = await readRestoreMark(fingerprint);
@@ -669,6 +668,7 @@ async function passKeyOf(fingerprint: string): Promise<string | null> {
   }
 }
 
+/** Assemble the consume deps from an unlocked identity, or null if it's locked / has no armored key. */
 export async function buildConsumeDeps(
   identity: unknown,
   opts: { fetchImpl?: typeof fetch; v2?: { gate: V2GateConfig; state: V2PollerState; own: OwnMailboxV2 } } = {},
@@ -1067,7 +1067,8 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
         try {
           // Waiting links that are over go before any letter of this round is opened. A failure costs one round and never stops the poll.
           try { await (opts.endWaiting ?? endWaitingSetsForOwner)(built.owner.fingerprint); } catch { /* the next round tries again */ }
-          const summary = await consumeInboundContactUpdates({ ...built, walk: { startedAt, share: shares.v2, memory: state.walk } });
+          built.walk = { startedAt, share: shares.v2, memory: state.walk };
+          const summary = await consumeInboundContactUpdates(built);
           const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
           reportStoreCounts(storeCounts);
           return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, acked: summary.acked, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };

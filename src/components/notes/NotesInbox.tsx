@@ -154,7 +154,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     return subscribeHeld(setHeldReport);
   }, []);
   const heldNotice = useMemo(
-    () => heldNotices([{ reason: 'missing_key', count: heldReport.count, kept: 'relay', expiresAt: heldReport.expiresAt }], Date.now(), (ms) => formatRelayDeadline(ms))[0] ?? null,
+    () => heldNotices([{ reason: 'missing_key', count: heldReport.count, kept: 'relay', expiresAt: heldReport.expiresAt, atLeast: heldReport.atLeast }], Date.now(), (ms) => formatRelayDeadline(ms))[0] ?? null,
     [heldReport],
   );
   // copy v3 §B: the shared poll has failed 3 times in a row (refused, or a reply it couldn't read) (in memory; cleared on lock and on the first answered poll).

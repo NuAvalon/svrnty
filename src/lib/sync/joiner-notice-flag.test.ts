@@ -11,12 +11,16 @@ import assert from 'node:assert/strict';
 import { mintHybridRecipient, pqBundleOf, type HybridRecipient } from './hybrid-test-fixture';
 import { initSessionKey, lockSession, storeKey, storePQKeys, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap, getGateArrival, listPendingJoinerNotices, dismissJoinerNotices, readJoinerNotices, countExpiredJoinerNotices, countExpiredSpentNotices, recordJoinerReplays, isNoticePending, isSpentNoticePending, pruneIssuedCodes, ISSUED_NOTICE_KEEP_MS, type IssuedCodeMap } from '@/lib/identity/client-store';
 import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
-import { pollLiveBookOnce } from './live-book-poll';
+import { _resetRequestSharesForTests, pollLiveBookOnce } from './live-book-poll';
 import { buildJoinerResponse, encryptJoinerResponseTo } from '@/lib/trust/joiner-response';
 import { listDeadLetters } from '@/lib/messaging/dead-letter-store';
 import { addContact } from '@/lib/identity/client-store';
 import { removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
 import { composeJoinerReplyNotices, expiryTense, formatNoticeDay, joinerNoticeForOneLink, joinerNoticeForOneLinkAgain, joinerNoticeForManyLinks, expiredNoticeSentence, expiredOnlyNotice, spentNoticeLinkOpen, spentNoticeLinkPast, expiredSpentNotice, spentNoticeLinksOpen, spentNoticeLinksPast } from '@/components/notes/joiner-reply-notice';
+
+// These tests poll far faster than real time: every look at the clock is a new minute, so this app's own limit of requests is not what they meet (consume-mailbox-pages.test.ts has it).
+let minute = 0;
+_resetRequestSharesForTests(() => (minute += 61_000));
 
 let alice: HybridRecipient;
 let bob: HybridRecipient;

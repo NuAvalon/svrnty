@@ -17,8 +17,13 @@ import {
   BURST_POLL_INTERVAL_MS as B,
   IDLE_JITTER_FRACTION as JF,
   BURST_START_JITTER_MS as BS,
+  _resetRequestSharesForTests,
 } from './live-book-poll';
 import { __resetPollStatusForTest } from '@/lib/notes/poll-status-events';
+
+// These tests poll far faster than real time: every look at the clock is a new minute, so this app's own limit of requests is not what they meet (consume-mailbox-pages.test.ts has it).
+let minute = 0;
+_resetRequestSharesForTests(() => (minute += 61_000));
 
 let owner: ConsumeDeps['owner'];
 

@@ -13,7 +13,7 @@ import { generateKey, readKey } from 'openpgp';
 import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
 import type { NoteWireV0 } from '@/lib/messaging/types';
 import { sealNoteClassicalFixture } from '@/lib/messaging/seal-classical-fixture';
-import { initSessionKey, lockSession, storeMailboxAuthRoot, getGateClaimStore } from '@/lib/identity/client-store';
+import { initSessionKey, issueGatePass, lockSession, storeMailboxAuthRoot, getGateClaimStore } from '@/lib/identity/client-store';
 import { mailboxRootFromMasterSecret } from '@/lib/crypto/mailbox-auth-seed';
 import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { __resetPollStatusForTest, getPollRefusedReport, REFUSED_POLLS_BEFORE_NOTICE } from '@/lib/notes/poll-status-events';
@@ -41,6 +41,8 @@ import {
   buildConsumeDepsV2,
   _buildConsumeDepsV2WithForTests,
   _runV2CycleForTests,
+  _resetRequestSharesForTests,
+  passKeyOf,
   pollLiveBookOnce,
   startLiveBookPolling,
   v2OffsetMs,
@@ -50,6 +52,10 @@ import {
   type PollOnceStatus,
   type PollTimers,
 } from './live-book-poll';
+
+// These tests poll far faster than real time: every look at the clock is a new minute, so this app's own limit of requests is not what they meet (consume-mailbox-pages.test.ts has it).
+let minute = 0;
+_resetRequestSharesForTests(() => (minute += 61_000));
 
 const REPO = join(__dirname, '..', '..', '..');
 const noComments = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
@@ -921,4 +927,82 @@ test('B19 PACE: letters that only wait on the relay do not keep the poll busy; t
   assert.equal(Math.max(...held.slice(-2)), 15_000, `the idle pace is reached: ${held.join(' ')}`);
   const busy = await pace(false);
   assert.equal(Math.max(...busy), 1_500, `control: ${busy.join(' ')}`);
+});
+
+// ---- a mailbox in pages: what the pollers share and what they don't ----
+
+/** A big mailbox of letters that stay, on a relay that answers in pages; `asks` = the `after` of each request. */
+function bigBox(tag: string, n: number) {
+  const asks: string[] = [];
+  const ids = Array.from({ length: n }, (_, i) => `${tag}${i + 1}`);
+  const fetchImpl = (async (url: string) => {
+    const after = new URL(String(url)).searchParams.get('after') ?? '';
+    asks.push(after);
+    const at = ids.indexOf(after);
+    return new Response(JSON.stringify(ids.slice(at + 1, at + 49).map((id) => ({ envelope_id: id, blob: id }))), { status: 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  const deps = (): ConsumeDeps => {
+    const d = v2Deps({ log: { polls: 0, acks: [], pollHeaders: [] }, fetchImpl, blob: 'none' });
+    return { ...d, note: undefined, v2: { ...d.v2!, mailboxId: `mbx2_${tag}`, verdictOf: () => ({ kind: 'policy', reason: 'epoch-window' }) } };
+  };
+  return { asks, deps };
+}
+
+test('PG1 90 requests a minute for v1 and 90 for v2, never one pot: a full v1 mailbox takes nothing from v2, and pull-to-refresh counts with the poller', async () => {
+  try {
+    _resetRequestSharesForTests(() => 1);
+    const [v1, v2] = [bigBox('one', 5000), bigBox('two', 60)];
+    const opts = { buildDeps: async () => v1.deps(), buildDepsV2: async () => v2.deps(), v2: { gate: CFG }, sleep: noSleep };
+    await pollLiveBookOnce(IDENT, opts);
+    assert.ok(v1.asks.length > 80 && v1.asks.length <= 90, `${v1.asks.length} for v1`);
+    assert.equal(v2.asks.length, 3);
+    const before = v1.asks.length;
+    const h = startLiveBookPolling(IDENT, { ...opts, timers: { set: () => ({}), clear: () => {} } });
+    for (let i = 0; i < 400 && v2.asks.length < 4; i++) await new Promise((r) => setTimeout(r, 5));
+    h.stop();
+    assert.equal(v1.asks.length, before, 'v1 has no room left in this minute, for the ticking poller either');
+    assert.ok(v2.asks.length > 3, 'v2 has');
+  } finally {
+    _resetRequestSharesForTests(() => (minute += 61_000));
+  }
+});
+
+test('PG2 each poller has its own places, for v1 and for v2: pull-to-refresh never moves those of the ticking poller; a lock ends them all', async () => {
+  let ms = 0;
+  try {
+    _resetRequestSharesForTests(() => ms);
+    const [v1, v2] = [bigBox('ein', 5000), bigBox('zwei', 5000)];
+    const opts = { buildDeps: async () => v1.deps(), buildDepsV2: async () => v2.deps(), v2: { gate: CFG }, sleep: noSleep };
+    const ticks: Array<() => void> = [];
+    const h = startLiveBookPolling(IDENT, { ...opts, timers: { set: (fn) => { ticks.push(fn); return {}; }, clear: () => {} } });
+    const settled = async (n: number) => { for (let i = 0; i < 2000 && ticks.length < n; i++) await new Promise((r) => setTimeout(r, 5)); assert.equal(ticks.length, n); };
+    const firstAsks = async (run: () => Promise<unknown>) => { ms += 61_000; v1.asks.length = 0; v2.asks.length = 0; await run(); return [v1.asks[0], v2.asks[0]]; };
+    await settled(1);
+    const pull = await firstAsks(() => pollLiveBookOnce(IDENT, opts));
+    assert.deepEqual(pull, ['', ''], 'the pull begins at the start');
+    const tick = await firstAsks(async () => { ticks[0](); await settled(2); });
+    assert.ok(tick[0] !== '' && tick[1] !== '', `the ticking poller goes on: ${tick}`);
+    const pull2 = await firstAsks(() => pollLiveBookOnce(IDENT, opts));
+    assert.ok(pull2[0] !== '' && pull2[1] !== '', 'and so does the pull, from its own places');
+    lockSession();
+    assert.deepEqual(await firstAsks(() => pollLiveBookOnce(IDENT, opts)), ['', '']);
+    assert.deepEqual(await firstAsks(async () => { ticks[1](); await settled(3); }), ['', '']);
+    h.stop();
+  } finally {
+    _resetRequestSharesForTests(() => (minute += 61_000));
+  }
+});
+
+test('PG3 the key of the known passes: the same while nothing changes, another one after a new pass, none while locked', async () => {
+  await initSessionKey('pw-builder-test');
+  const fp = 'd1'.repeat(32);
+  const one = await passKeyOf(fp);
+  assert.equal(typeof one, 'string');
+  assert.equal(await passKeyOf(fp), one);
+  await issueGatePass(fp, 'e2'.repeat(32));
+  const two = await passKeyOf(fp);
+  assert.notEqual(two, one);
+  assert.equal(await passKeyOf(fp), two);
+  lockSession();
+  assert.equal(await passKeyOf(fp), null);
 });
