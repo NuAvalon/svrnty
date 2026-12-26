@@ -7,7 +7,7 @@
 //   HA5  already a contact at private, default on: refused as already-here; still private
 //   HA6  two hand-adds of the same person at once (another tab): exactly one adds, at 'pending'; the other is refused as already-here
 //   HA7  added meanwhile by another road (a file): the hand-add is refused as already-here and changes nothing
-//   HA8  already blocked: refused as already-here, the row still blocked, nothing re-stamped
+//   HA8  already blocked: refused as BLOCKED (never the plain already-here), the row still blocked, nothing re-stamped
 //   HA9  the hand road never reads the default: addContactByHand passes no default to the start rule (source pin)
 // Run: node --import tsx --test src/lib/contacts/hand-add-store.test.ts
 import 'fake-indexeddb/auto';
@@ -21,7 +21,7 @@ import {
 import { recordPendingVisibility, pendingVisibilityFor } from './pending-visibility';
 import { readKnowChoice, readKnowOrigin, readVisibility, withKnowOrigin, withStartChoice } from './contact-visibility';
 import { blockPatch } from './metadata-patches';
-import { ContactAlreadyHere, addContactFromFile } from '@/lib/identity/client-store';
+import { AddBlockedError, ContactAlreadyHere, addContactFromFile } from '@/lib/identity/client-store';
 
 let alice: HybridRecipient; let bob: HybridRecipient;
 before(async () => { [alice, bob] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]); });
@@ -120,13 +120,13 @@ test('HA7 added meanwhile by another road (a file): the hand-add is refused as a
   assert.equal(await originOf(bob), 'file', 'the road it came by is not rewritten');
 });
 
-test('HA8 already blocked: refused as already-here, still blocked, nothing re-stamped', async () => {
+test('HA8 already blocked: refused as blocked, still blocked, nothing re-stamped', async () => {
   await setDefault('on');
   await addContactFromFile(A(), body(bob));
   const row = (await rowOf(bob))!;
   await updateContact(row.id, (fresh) => blockPatch(fresh, true));
   const before = JSON.stringify(await rowOf(bob));
-  await assert.rejects(addContactByHand(A(), body(bob)), alreadyHere);
+  await assert.rejects(addContactByHand(A(), body(bob)), (e: unknown) => e instanceof AddBlockedError && e.standing === 'on-list' && e.person === bob.fingerprint);
   assert.equal(JSON.stringify(await rowOf(bob)), before, 'the blocked row is byte for byte what it was');
 });
 

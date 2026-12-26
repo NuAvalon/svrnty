@@ -926,13 +926,14 @@ export default function Home() {
                   // is built from the record held when it runs. Blocking clears trust and open_visibility so the peer leaves every PSI reveal set
                   // (the read side is fail-closed too: ownerEdges !blocked). See blockPatch. The caller words a failure by its class (applyTrustAction), so the
                   // original error is rethrown, not wrapped.
-                  // Block sets the beacon latch FIRST, then this flag, then the AWAITED suppression write (see setContactBlocked); Unblock leaves the latch.
+                  // Block sets the beacon latch FIRST, then this flag, then the AWAITED suppression write (see setContactBlocked); Unblock: the list, then this flag, and it leaves the latch.
                   // The person's id comes from the row's KEYS, as on the contact screen, so a row stored as a short prefix or in colon form still latches and loses the PERSON's set.
                   const { setContactBlocked, blockContactWithSets, BlockUnfinishedError } = await import('@/lib/trust/block-latch-wiring');
+                  const { UnblockUnfinishedError } = await import('@/lib/trust/block-list-error');
                   const { derivedIdOfStoredRow } = await import('@/lib/trust/admit-person');
                   const clickedRow = (await getContact(edge.id, identity.identity.fingerprint)) ?? { id: edge.id, fingerprint: edge.peer_fingerprint };
                   const durableId = (await derivedIdOfStoredRow(clickedRow)) ?? edge.peer_fingerprint;
-                  const { finished } = await setContactBlocked(identity.identity.fingerprint, durableId, blocked, async () => {
+                  const { finished, unblock } = await setContactBlocked(identity.identity.fingerprint, durableId, blocked, async () => {
                     await withSafetyWrite(edge.id, () => (blocked ? blockContactWithSets(identity.identity.fingerprint, edge.id, durableId) : unblockPerson(identity.identity.fingerprint, edge.id)));
                   });
                   // TrustMap path: block -> DELETE the allowed_senders row, so a blocked peer cannot keep discovering the owner through a stale row.
@@ -946,6 +947,7 @@ export default function Home() {
                   // Piece-2: block ALSO populates the durable suppression RECORD (load-bearing emit-side source; the `blocked` flag is defense-in-depth). That write is fail-closed and now
                   // runs inside setContactBlocked (awaited). If it did not finish, the failure PROPAGATES (applyTrustAction words it) after the map has refreshed.
                   await refreshContacts();
+                  if (unblock && unblock !== 'done') throw new UnblockUnfinishedError(unblock);
                   if (!finished) throw new BlockUnfinishedError();
                 }}
                 onAcceptIntro={async (edge) => {

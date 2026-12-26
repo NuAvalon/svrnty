@@ -11,6 +11,7 @@ import { UnreadableContactRows } from '@/lib/identity/client-store';
 import { CONTACT_IO_MESSAGES, errorTag } from '@/lib/contacts/contact-io-errors';
 import { contactRefusalMessage } from '@/lib/contacts/contact-refusal';
 import { dbUpgradeBlockedMessage } from '@/lib/db-upgrade-blocked';
+import { addBlockedMessage, unblockUnfinishedMessage } from '@/lib/trust/block-list-error';
 import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 
 export type ContactInputCode =
@@ -105,6 +106,8 @@ export const INVITE_STEP_DEFERRED_MESSAGES = Object.freeze({
 export function contactFailureMessage(err: unknown, site: ContactFailureSite): string {
   if (err instanceof UnreadableContactRows) return UNREADABLE_REFUSAL_LINE; // a book screen's write refused while a row does not open: the neutral line, never err.message
   if (err instanceof ContactInputError) return CONTACT_INPUT_MESSAGES[err.code];
+  const byList = addBlockedMessage(err) ?? unblockUnfinishedMessage(err); // the block list's own sentences, on every screen that adds or unblocks
+  if (byList !== null) return byList;
   // preparing an invite or a card reads the identity's key. A refused key has its own line (never "check your connection"); one that can't be checked because the
   // session just locked shows the site's own locked sentence.
   if (site === 'invite' || site === 'share') {
