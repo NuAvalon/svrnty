@@ -53,6 +53,11 @@ export const NOTES_COPY = {
   sendBlocked: 'Not sent. This contact is blocked or removed. Your message is still in the box.',
   sentNotSaved: "Sent to the relay, but this device couldn't save a copy. Don't send it again. Your text is below so you can copy it.",
   sendUnconfirmed: "Couldn't confirm it was sent. The relay may already have it.",
+  sendFailedBelow: 'Not sent. Nothing left this device. Your message is below, so you can copy it.',
+  sendRefusedBelow: 'Not sent. The relay turned it down. Your message is below, so you can copy it.',
+  sendBlockedBelow: 'Not sent. This contact is blocked or removed. Your message is below, so you can copy it.',
+  sendUnconfirmedBelow: "Couldn't confirm it was sent. The relay may already have it, so sending it again could deliver it twice. Your message is below.",
+  keptOnRow: 'A message here needs a look',
   unsavedTextLabel: 'Your message',
   dismiss: 'Dismiss',
   // A contact's phone asked for letters it could not open, and this app sent them once more (send-again.ts). {n} = letters the relay took, never tries.
