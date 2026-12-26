@@ -4,6 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { MAX_BELIEVABLE_EXPIRY_MS, formatRelayDeadline, heldNotices, relayExpiry, type HeldNoticeInput } from './held-notice';
 
 const NOW = Date.parse('2026-10-30T12:00:00.000Z');
@@ -118,4 +119,26 @@ test('N10 v0.5: the dead-letter line never claims the message was kept or saved 
     assert.doesNotMatch(kept, /saved|safe|still on|kept on the relay|not deleted|try again/i);
   }
   assert.equal(JSON.stringify(heldNotices([{ reason: 'missing_key', count: 3, kept: 'dead-lettered' }], NOW, fmt)).includes('saved on this device'), false);
+});
+
+test('N11 the mailbox was not seen whole: "At least", no date even when there is one, and no claim that they are still on the relay', () => {
+  const expiresAt = new Date(NOW + 4 * DAY).toISOString();
+  assert.deepEqual(one({ reason: 'missing_key', count: 3, kept: 'relay', expiresAt, atLeast: true }), {
+    reason: 'missing_key',
+    text: "At least 3 messages couldn't be opened on this device: they were sealed to a key this device doesn't have.",
+    kept: 'This app will try again while the relay still has them.',
+    hint: 'Restoring your keys on this device may open them.',
+  });
+  assert.deepEqual(one({ reason: 'missing_key', count: 1, kept: 'relay', atLeast: true }), {
+    reason: 'missing_key',
+    text: "At least 1 message couldn't be opened on this device: it was sealed to a key this device doesn't have.",
+    kept: 'This app will try again while the relay still has it.',
+    hint: 'Restoring your keys on this device may open it.',
+  });
+  assert.deepEqual(heldNotices([{ reason: 'missing_key', count: 0, kept: 'relay', atLeast: true }], NOW, fmt), []);
+});
+
+test('N12 the Chat tab hands the "at least" of the report on to the notice', () => {
+  const src = readFileSync(new URL('./NotesInbox.tsx', import.meta.url), 'utf8');
+  assert.match(src, /heldNotices\(\[\{ reason: 'missing_key', count: heldReport\.count, kept: 'relay', expiresAt: heldReport\.expiresAt, atLeast: heldReport\.atLeast \}\]/);
 });

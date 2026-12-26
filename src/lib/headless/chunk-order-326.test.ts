@@ -321,7 +321,12 @@ test('O5 (Flint #2829 a) the refused-key-with-no-note branch is LOUD if it ever 
     await sendN(Y, B, 1, relay.fetchImpl, 'from-y');
     const deps = await buildHeadlessConsumeDeps(owner(B), book.open(), { relayBase: RELAY, fetchImpl: relay.fetchImpl });
     const real = deps.chunk!.commit.bind(deps.chunk);
-    deps.chunk!.commit = (live) => ({ refused: [...real(live).refused, 'k-no-such-note-in-this-pass'] }); // forced: cannot happen for real
+    let forced = ['k-no-such-note-in-this-pass']; // cannot happen for real; once, by the first commit
+    deps.chunk!.commit = (live) => {
+      const refused = [...real(live).refused, ...forced];
+      forced = [];
+      return { refused };
+    };
     const { errors } = await captureErrors(() => consumeInboundContactUpdates(deps));
     const hits = errors.filter((e) => e.includes(UNREACHABLE_MARK));
     assert.equal(hits.length, 1);

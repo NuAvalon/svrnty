@@ -118,9 +118,11 @@ test('V2-1 the v2 seam is used end to end: the poll hits the v2 mailbox with the
   const w = world(envs);
   const f = fakeV2(() => policy('unknown-pass'));
   const s = await consumeInboundContactUpdates(deps({ v2: f.v2, fetchImpl: w.fetchImpl, deadLetter: w.sink }));
-  assert.equal(w.polls.length, 1);
-  assert.match(w.polls[0].url, new RegExp(`mailbox_id=${V2ID}$`), 'polled the v2 mailbox');
-  assert.equal(w.polls[0].header, 'poll-hdr', 'with the v2 poll header');
+  assert.equal(w.polls.length, 2);
+  for (const p of w.polls) {
+    assert.match(p.url, new RegExp(`mailbox_id=${V2ID}&after=$`), 'polled the v2 mailbox');
+    assert.equal(p.header, 'poll-hdr', 'with the v2 poll header');
+  }
   const acks = w.events.filter((e): e is Extract<Ev, { t: 'ack' }> => e.t === 'ack');
   assert.deepEqual(acks.map((a) => a.ids.length), [20, 5]);
   assert.deepEqual(acks.map((a) => [a.mailbox, a.header]), [[V2ID, 'ack-hdr:20'], [V2ID, 'ack-hdr:5']], 'each chunk acked on the v2 mailbox with a header signed for exactly its ids');

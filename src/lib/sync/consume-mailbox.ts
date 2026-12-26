@@ -48,6 +48,7 @@ import { isFutureWireType } from './future-type';
 import type { AttributionBook } from './attribution-book';
 import { admitContact } from '@/lib/trust/admit-contact';
 import type { GiverSetWire } from '@/lib/trust/giver-set-wire';
+import { monotonicMs, PAGE_COST, WALK_BUDGET_MS, WALK_MAX_BYTES, type CarriedLetter, type WalkControl } from './mailbox-walk';
 
 /** The mailbox owner's identity — needed to sign poll/ack requests (owner-auth). */
 export interface OwnerIdentity {
@@ -314,6 +315,8 @@ export interface ChunkTxn {
   stored(key: string): void;
   acked(keys: string[]): void;
   commit(live?: ListingScope): { refused: string[] };
+  /** After a COMPLETE walk: `keys` are all letters it saw; forget every other entry of its scope. Its own step, because by then there is usually nothing left to commit. */
+  prune?(live: ListingScope): void;
   abort(): void;
 }
 
@@ -323,7 +326,8 @@ export interface ChunkTxn {
  */
 export interface ListingScope {
   scope: string;
-  keys: ReadonlySet<string>;
+  /** null = the walk has not seen the whole mailbox (yet): nothing of this scope may be forgotten, whatever its age. */
+  keys: ReadonlySet<string> | null;
 }
 
 /** Which relay + mailbox a dedupe key belongs to: a dedupe key is `<scope>.<id hash>`, so a listing prunes only its own scope. */
@@ -381,12 +385,14 @@ export interface ConsumeDeps {
   // Counts only that case; a terminal drop is not "held". Never called for a refused poll or an ended unlock cycle.
   // `expiresAt` (ISO) is the EARLIEST relay deadline among the held envelopes, present only when EVERY held envelope carried a valid one:
   // one "kept until" date has to be true for every message the count includes, and a missing or malformed date proves nothing.
-  emitHeld?: (count: number, info?: { expiresAt?: string }) => void;
+  // `atLeast`: this poll did not see the whole mailbox, so the count may raise a notice but never lower or clear one.
+  emitHeld?: (count: number, info?: { expiresAt?: string; atLeast?: true }) => void;
   deadLetter?: DeadLetterSink; // #720: record-before-ack for everything that did not become a stored message
   // #720 T2b: when a held ratchet-DESYNC envelope is retried (every poll for its first hour, then hourly). Omit = retried every poll.
   holdBackoff?: HoldBackoff;
   chunk?: ChunkTxn; // #712: one store write per ack chunk, written before the chunk is acked; omit = a write per mutation (as before)
   outOfTime?: () => boolean; // #712: checked before each envelope of the main pass and once per heal round (L-318b); true = stop, commit + ack what was consumed, leave the rest (`deferred`)
+  walk?: WalkControl; // the limits of this round and what the poller keeps between rounds; omit = the 20 s budget only
   v2?: ConsumeV2; // the v2 mailbox of this cycle (2B-4b-2); absent = the v1 mailbox, byte-for-byte as before
 }
 
@@ -405,6 +411,8 @@ export interface ConsumeV2 {
    * The gate's verdict for this blob. { kind: 'accepted' } = the gate CLEARED it (a live, unblocked pass holder). null = UNSEEN: the gate never decided this blob (e.g. the open
    * died before the gate, or a path that never reaches the session); an unseen blob is never treated as cleared. Called EXACTLY ONCE per consumeOne call (the session counts on every call).
    */
+  /** One string for the passes this book has now and its restore mark; null = they can't be read. A changed one voids every "unknown pass" said before. */
+  passKey?: () => Promise<string | null>;
   verdictOf(blob: string): ConsumeV2Verdict | null;
   /** Policy drops by reason since the last call (numbers only), then cleared. */
   takeCounts(): Record<string, number>;
@@ -470,6 +478,7 @@ export interface ConsumeSummary {
   released: number; // #720: held envelopes past the keep bound (50 / 7 days): their record was committed, then they were acked
   acked: number;
   deduped?: number; // #712 C1: redelivered envelopes a previous commit already holds, acked WITHOUT opening (present when chunk is wired)
+  incomplete?: true; // this poll did not see the whole mailbox (more is waiting, or a later page was refused): never "Caught up."
   deferred?: number; // #712: envelopes left on the relay because the pass ran out of time (present when outOfTime is wired)
   gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'undecodable' = dropped after K attributed throws)
   gateFaults?: Record<string, number>; // v2 only: envelopes this device could not decide this poll, by cause (numbers only; never acked)
@@ -518,6 +527,20 @@ function hop(deps: ConsumeDeps, kind: 'polled' | 'dropped' | 'held', id: unknown
  * ones for a later poll. Returns a summary. Never throws on a single bad envelope — one poisoned
  * message cannot wedge the channel.
  */
+/** The relay's page size in letters (mailbox-store.ts POLL_PAGE_ROWS). A longer first answer comes from a relay that does not know pages: it is the whole mailbox. */
+export const MAILBOX_PAGE_ROWS = 48;
+const PLACE_ID_MAX = 200;
+
+/** `id` as the place to go on from (`after=`), or null when it can't be one: not a string, empty, too long, or not encodable. Relay-chosen, so checked. */
+export function placeParam(id: unknown): string | null {
+  if (typeof id !== 'string' || id.length === 0 || id.length > PLACE_ID_MAX) return null;
+  try {
+    return encodeURIComponent(id);
+  } catch {
+    return null; // half a surrogate pair
+  }
+}
+
 export async function consumeInboundContactUpdates(deps: ConsumeDeps): Promise<ConsumeSummary> {
   try {
     return await consumeOnce(deps);
@@ -537,32 +560,51 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   const v2c: V2Cycle | undefined = deps.v2 ? { healthy: false, faults: {}, refused: {} } : undefined;
   const resolvedIds = new Set<string>(); // v2: ids decided this cycle (stored or consumed): the attribution book forgets them
 
-  // 1) Poll as owner (signed request — the bare GET occupancy oracle is closed server-side).
-  const pollHeaders = deps.v2 ? await deps.v2.signPoll(Date.now()) : await signMailboxPollRequest({
-    mailboxId,
-    fingerprint: deps.owner.fingerprint,
-    publicKeyArmored: deps.owner.publicKeyArmored,
-    privateKeyArmored: deps.owner.privateKeyArmored,
-    passphrase: deps.owner.passphrase,
-    cycle: deps.owner.cycle,
-    kemPublicKey: deps.owner.kemPublicKey,
-    sigPublicKey: deps.owner.sigPublicKey,
-    now: Date.now(),
-  });
-  const res = await doFetch(`${relayBase}/queue?mailbox_id=${encodeURIComponent(mailboxId)}`, { headers: pollHeaders });
+  // 1) Poll as owner (signed request — the bare GET occupancy oracle is closed server-side), one page at a time. Every page is its own signed request.
+  // expires_at is the relay's own deletion time for the envelope (additive on the poll; absent from an older relay). Untrusted: only
+  // ever compared and handed on, never used to decide whether a blob is consumed.
+  type Envelope = { envelope_id: string; blob: string; expires_at?: unknown };
+  const clock = deps.walk?.clock ?? monotonicMs;
+  const startedAt = deps.walk?.startedAt ?? clock();
+  const share = deps.walk?.share;
+  const spent = (part = 1): boolean => clock() - startedAt >= WALK_BUDGET_MS * part;
+  const askPage = async (after: string, signal?: AbortSignal): Promise<Response> => {
+    const pollHeaders = deps.v2 ? await deps.v2.signPoll(Date.now()) : await signMailboxPollRequest({
+      mailboxId,
+      fingerprint: deps.owner.fingerprint,
+      publicKeyArmored: deps.owner.publicKeyArmored,
+      privateKeyArmored: deps.owner.privateKeyArmored,
+      passphrase: deps.owner.passphrase,
+      cycle: deps.owner.cycle,
+      kemPublicKey: deps.owner.kemPublicKey,
+      sigPublicKey: deps.owner.sigPublicKey,
+      now: Date.now(),
+    });
+    share?.use();
+    return doFetch(`${relayBase}/queue?mailbox_id=${encodeURIComponent(mailboxId)}&after=${after}`, { headers: pollHeaders, ...(signal ? { signal } : {}) });
+  };
+  if (share && share.free() < PAGE_COST) {
+    summary.rejected = 429; // this app's own limit: the same as a relay that is busy (quiet, and the poller waits longer)
+    return summary;
+  }
+  // What the passes of this book were when the round began: the verdict "unknown pass" is only as old as this. null = can't be read.
+  const passKey = deps.v2?.passKey ? await deps.v2.passKey() : '';
+  const kept = deps.walk?.memory?.open(mailboxId);
+  const places = kept?.places && kept.places.passKey === passKey ? kept.places : null;
+  if (kept?.places) kept.save(places && { ...places, lapFirst: !places.lapFirst }); // strictly in turn while no round gets to its second half, however this one ends
+  const freeAtStart = share?.free() ?? Infinity;
+  const res = await askPage(encodeURIComponent(places ? (places.lapFirst ? places.lap : places.tail) : ''));
   if (!res.ok) {
     summary.rejected = res.status;
     return summary;
   }
-  // expires_at is the relay's own deletion time for the envelope (additive on the poll; absent from an older relay). Untrusted: only
-  // ever compared and handed on, never used to decide whether a blob is consumed.
-  const envelopes = (await res.json()) as Array<{ envelope_id: string; blob: string; expires_at?: unknown }>;
+  const envelopes = (await res.json()) as Envelope[]; // the first page
   if (!Array.isArray(envelopes)) {
     summary.rejected = res.status; // an answer that isn't a list is not an empty mailbox (Archie #2401)
     return summary;
   }
-  summary.polled = envelopes.length;
-  for (const e of envelopes) hop(deps, 'polled', e?.envelope_id);
+  let takenIn = 0; // bytes of letters, counted only where the byte limit applies (a round with a memory)
+  const listed: Envelope[] = []; // everything this walk listed, in the relay's order
   const txn = deps.chunk;
   if (txn) summary.deduped = 0;
   if (deps.outOfTime) summary.deferred = 0;
@@ -573,24 +615,34 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   const keyByEnv = new Map<unknown, string | null>();
   const keysById = new Map<string, string[]>();
   const blobsById = new Map<string, string[]>(); // v2 persisted claim: the blobs behind each id, so an acked id's claims can be settled
-  for (const e of envelopes) {
-    const k = keyOf(e);
-    keyByEnv.set(e, k);
-    if (deps.v2 && (deps.v2.bind || deps.v2.settle) && typeof e?.envelope_id === 'string' && typeof e.blob === 'string') {
-      // The browser passes no chunk, so keyOf is null there: the applied-envelope id is derived here (it is pure) and reused when a chunk exists. It names the claim's env; never a relay id alone.
-      const envId = k ?? envelopeDedupeKey(relayBase, mailboxId, e.envelope_id, e.blob);
-      if (envId && deps.v2.bind) deps.v2.bind(e.blob, envId);
-      const bs = blobsById.get(e.envelope_id);
-      if (bs) bs.push(e.blob);
-      else blobsById.set(e.envelope_id, [e.blob]);
+  const listedById = new Map<string, number>(); // see ackWhenAllTwinsDone
+  // Every page passes here once, before any of it is opened.
+  const takeIn = (page: readonly Envelope[]) => {
+    summary.polled += page.length;
+    for (const e of page) {
+      listed.push(e);
+      if (kept) takenIn += typeof e?.blob === 'string' ? e.blob.length : 0;
+      hop(deps, 'polled', e?.envelope_id);
+      if (typeof e?.envelope_id === 'string') listedById.set(e.envelope_id, (listedById.get(e.envelope_id) ?? 0) + 1);
+      const k = keyOf(e);
+      keyByEnv.set(e, k);
+      if (deps.v2 && (deps.v2.bind || deps.v2.settle) && typeof e?.envelope_id === 'string' && typeof e.blob === 'string') {
+        // The browser passes no chunk, so keyOf is null there: the applied-envelope id is derived here (it is pure) and reused when a chunk exists. It names the claim's env; never a relay id alone.
+        const envId = k ?? envelopeDedupeKey(relayBase, mailboxId, e.envelope_id, e.blob);
+        if (envId && deps.v2.bind) deps.v2.bind(e.blob, envId);
+        const bs = blobsById.get(e.envelope_id);
+        if (bs) bs.push(e.blob);
+        else blobsById.set(e.envelope_id, [e.blob]);
+      }
+      if (k === null || typeof e.envelope_id !== 'string') continue;
+      const ks = keysById.get(e.envelope_id);
+      if (ks) ks.push(k);
+      else keysById.set(e.envelope_id, [k]);
     }
-    if (k === null || typeof e.envelope_id !== 'string') continue;
-    const ks = keysById.get(e.envelope_id);
-    if (ks) ks.push(k);
-    else keysById.set(e.envelope_id, [k]);
-  }
-  // reached only with a 2xx array (a refused or unreadable poll returned above): the one listing a commit may prune from
-  const live: ListingScope = { scope: envelopeDedupeScope(relayBase, mailboxId), keys: new Set([...keysById.values()].flat()) };
+  };
+  // Only a COMPLETE walk may say what the mailbox no longer holds. Until then a commit keeps every entry of this mailbox (keys: null).
+  const scope = envelopeDedupeScope(relayBase, mailboxId);
+  const notWhole: ListingScope = { scope, keys: null };
 
   // 2) Consume each envelope independently; flush acks in 20-id chunks so
   //    (a) no /ack header ever crosses the ~16KB HTTP 431 edge cap, and
@@ -608,6 +660,9 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // Joiner replies waiting for the save that must come before their ack: per envelope id, the code and class and a digest of the blob. A Map: the code is chosen by whoever sent the reply.
   const stagedReplays = new Map<string, Array<{ code: string; key: 'spent' | 'forged' | 'failed'; digest: string }>>();
   const countedHere = new Set<string>(); // the fallback memory for a seam that brings none: this pass only
+  let fits = false; // see the end of the walk
+  const ackedIds = new Set<string>();
+  let stuck = false; // a store write, a record write or an ack failed: no further page is asked for (going on would open letters that can't be cleared)
   const flushAckChunk = async (chunk: string[]) => {
     if (chunk.length === 0 || deps.owner.cycle?.ended) return;
     const staging = deps.deadLetter?.flush;
@@ -622,6 +677,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
           }
         }
         console.error('[return-channel] could not commit dead-letter records (chunk left on the relay):', err instanceof Error ? err.message : 'error');
+        stuck = true;
         return;
       }
       for (const id of chunk) stagedRecords.delete(id);
@@ -638,6 +694,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       sigPublicKey: deps.owner.sigPublicKey,
       now: Date.now(),
     });
+    share?.use();
     const ackRes = await doFetch(`${relayBase}/ack`, {
       method: 'POST',
       headers: { ...ackHeaders, 'content-type': 'application/json' },
@@ -645,6 +702,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     });
     if (ackRes.ok) {
       summary.acked += chunk.length;
+      for (const id of chunk) ackedIds.add(id);
       txn?.acked(chunk.flatMap((id) => keysById.get(id) ?? []));
       for (const id of chunk) {
         const r = pendingDrop.get(id);
@@ -652,7 +710,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
         pendingDrop.delete(id);
         hop(deps, 'dropped', id, r); // R2: recorded (flushed above) and acked: now it is true
       }
-    }
+    } else stuck = true;
   };
 
   // Nothing is added to `toAck` in the consume loop itself: each envelope that may be acked goes through THE ACK DOOR below, which decides
@@ -669,8 +727,6 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // It counts DECISIONS, not distinct keys, on purpose (Flint #3264): the IDENTICAL envelope listed twice (same id AND blob = same v2 key)
   // still gets acked, because the second copy dedupes as 'cleared', which is a decision; a distinct-key count would hold that id forever.
   // It relies on each listed envelope reaching at most ONE terminal decision (the door's structure); the "acked twice" mutant pins that side.
-  const listedById = new Map<string, number>();
-  for (const e of envelopes) if (typeof e?.envelope_id === 'string') listedById.set(e.envelope_id, (listedById.get(e.envelope_id) ?? 0) + 1);
   const doneById = new Map<string, number>();
   const ackWhenAllTwinsDone = (id: string) => {
     const n = (doneById.get(id) ?? 0) + 1;
@@ -694,10 +750,11 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (!txn) return true;
     let refused: string[];
     try {
-      refused = txn.commit(live).refused;
+      refused = txn.commit(notWhole).refused;
     } catch (err) {
       Object.assign(summary, committed, { lost: { ...committed.lost } });
       summary.unrecorded += ids.length;
+      stuck = true;
       // their dead-letter rows stay staged in the sink (written at its next flush, harmless for an envelope still on the relay), but none
       // of these is acked now, so none counts as dead-lettered (= recorded, then acked)
       for (const id of ids) if (stagedRecords.delete(id)) summary.deadLettered--;
@@ -850,8 +907,9 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       /* best effort: the frames stay held and are released on a later poll */
     }
   }
-  const heldUnknown = new Map<string, { id: string; blob: string; bytes: number }>(); // v2, after a restore: letters under a pass this book does not have, in the relay's order (oldest first)
-  const handle = async (env: (typeof envelopes)[number], forced: boolean): Promise<'ended' | 'skipped' | Outcome['kind']> => {
+  // v2, after a restore: letters under a pass this book does not have, oldest first; those of earlier rounds are carried, so the bound counts over all of them.
+  const heldUnknown = new Map<string, CarriedLetter>(places?.carried);
+  const handle = async (env: Envelope, forced: boolean): Promise<'ended' | 'skipped' | Outcome['kind']> => {
     // N10: the poll-cycle unlock ended (identity locked/switched mid-tick). Everything left is UNDECIDED, not
     // undecryptable: stop and leave it in the mailbox; never decrypt/persist the rest under another identity.
     if (deps.owner.cycle?.ended) return 'ended';
@@ -908,7 +966,8 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (v2c) {
       if (outcome.kind !== 'retryable' && outcome.kind !== 'held') resolvedIds.add(env.envelope_id);
       else if (outcome.kind === 'retryable' && outcome.v2fault) deps.v2!.attribution.note(env.envelope_id, outcome.v2fault);
-      if (outcome.kind === 'retryable' && outcome.unknownPass) heldUnknown.set(env.envelope_id, { id: env.envelope_id, blob: env.blob, bytes: env.blob.length });
+      if (outcome.kind === 'retryable' && outcome.unknownPass) heldUnknown.set(env.envelope_id, { id: env.envelope_id, bytes: env.blob.length, lap: lapNo });
+      else heldUnknown.delete(env.envelope_id);
     }
     if (txn && key && (outcome.kind === 'applied' || outcome.kind === 'note' || outcome.kind === 'receipt')) txn.stored(key);
     if (txn && key && outcome.kind === 'note') notesByKey.set(key, { id: env.envelope_id, blob: env.blob, fp: outcome.event.from_fingerprint });
@@ -961,54 +1020,201 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     return outcome.kind;
   };
 
-  for (let n = 0; n < envelopes.length; n++) {
-    // #712: out of time. Stop BETWEEN envelopes, before the watchdog; what was consumed is committed + acked below.
-    if (deps.outOfTime?.()) {
-      summary.deferred = envelopes.length - n;
-      break;
+  // THE WALK. One pass over the mailbox, fed page by page; everything after it runs ONCE, over what the walk listed (nine conclusions there are
+  // drawn from the whole listing and would be wrong per page). It ends COMPLETE only when it began at the start and either an empty page came, or
+  // the relay does not know pages and gave its whole listing: more letters than a page holds, or an answer to `after=X` that contains X (ours
+  // never does that). Any other end is INCOMPLETE and forgets nothing.
+  // A mailbox that doesn't fit in one round has two PLACES (mailbox-walk.ts): first the new letters behind `tail`, for at most half of the time and
+  // requests, then a piece of the `lap` over those that stay. Such a round is never COMPLETE.
+  const trail = { tail: [] as string[], lap: [] as string[] }; // handled in this round, in the relay's order
+  let tailPlace = places?.tail ?? '';
+  let lapPlace = places?.lap ?? '';
+  let lapNo = places?.lapNo ?? 0;
+  let lapFirst = places !== null && !places.lapFirst; // becomes false as soon as a piece of the lap was done
+  let oldRelay = envelopes.length > MAILBOX_PAGE_ROWS;
+  let handled = 0;
+  let halted = false; // a refused or unreadable page, a failed write or ack, a lock: nothing more is asked for in this round
+  /** The last letter HANDLED that is still on the relay ('' = none). Handled, not listed: a cut in mid-page must not skip the rest of it. */
+  const lastThere = (t: string[]): string => {
+    while (t.length > 0 && ackedIds.has(t[t.length - 1])) t.pop();
+    return t.length > 0 ? t[t.length - 1] : '';
+  };
+  const setPlaces = () => {
+    lapPlace = lastThere(trail.lap) || (ackedIds.has(lapPlace) ? '' : lapPlace);
+    tailPlace = lastThere(trail.tail) || (ackedIds.has(tailPlace) ? lapPlace : tailPlace); // the tail itself was opened in a lap: the letter before it
+  };
+  // Written as the walk goes: the 30 s cut of a v2 cycle returns nothing.
+  const keepPlaces = () => {
+    if (!kept || deps.owner.cycle?.ended) return;
+    setPlaces();
+    const keep = tailPlace !== '' && !oldRelay && passKey !== null;
+    kept.save(keep ? { tail: tailPlace, lap: lapPlace, lapNo: Math.max(1, lapNo), lapFirst, carried: new Map(heldUnknown), passKey } : null);
+  };
+  let first: Envelope[] | null = envelopes;
+  /** The page behind `place`, or null when there is no room or time for it, it is refused, unreadable or never comes: what was done stands. */
+  const pageAfter = async (place: string, part: number): Promise<Envelope[] | null> => {
+    if (first) {
+      const f = first;
+      first = null;
+      return f;
     }
-    if ((await handle(envelopes[n], false)) === 'ended') break;
+    if (halted || deps.owner.cycle?.ended || deps.outOfTime?.() || spent(part) || (kept && takenIn >= WALK_MAX_BYTES * part) || (share && share.free() < PAGE_COST)) return null;
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), Math.max(0, startedAt + WALK_BUDGET_MS - clock()));
+    try {
+      const r = await askPage(encodeURIComponent(place), stop.signal);
+      const list: unknown = r.ok ? await r.json() : null;
+      if (Array.isArray(list)) return (list as Envelope[]).filter((e) => typeof e?.envelope_id === 'string');
+    } catch {
+      /* the same as a refused page */
+    } finally {
+      clearTimeout(timer);
+    }
+    halted = true;
+    return null;
+  };
+  /** Handle the letters of one page and settle them: everything decided is stored, recorded and acked before any further page. false = cut. */
+  const feed = async (page: readonly Envelope[], into: string[], part: number): Promise<boolean> => {
+    const fresh = page.filter((e) => !listedById.has(e?.envelope_id)); // seen before in this walk: never opened twice, never acked for the second sighting
+    takeIn(fresh);
+    let cut = false;
+    for (let n = 0; n < fresh.length; n++) {
+      // Out of time: stop BETWEEN letters. The budget never stops the first letter of a round, so a slow relay still moves it forward.
+      if (deps.outOfTime?.() || (handled > 0 && spent(part))) {
+        summary.deferred = (summary.deferred ?? 0) + fresh.length - n;
+        cut = true;
+        break;
+      }
+      if ((await handle(fresh[n], false)) === 'ended') {
+        halted = true;
+        return false;
+      }
+      handled++;
+      if (placeParam(fresh[n].envelope_id) !== null) into.push(fresh[n].envelope_id);
+    }
+    await commitThenAck(toAck.splice(0));
+    if (stuck || deps.owner.cycle?.ended) halted = true;
+    keepPlaces();
+    return !cut && !halted;
+  };
+  const holds = (page: readonly Envelope[], id: string) => id !== '' && page.some((e) => e.envelope_id === id);
+
+  let complete = false;
+  if (!places) {
+    for (let page = await pageAfter('', 1); page; page = await pageAfter(tailPlace, 1)) {
+      const last = page.length === 0 || oldRelay || holds(page, tailPlace);
+      const nothingNew = page.every((e) => listedById.has(e?.envelope_id));
+      const whole = await feed(page, trail.tail, 1);
+      complete = last && whole;
+      if (!whole || last || nothingNew) break;
+      setPlaces();
+    }
+  } else {
+    const startTail = places.tail;
+    let tailDone = false;
+    let lapDone = false;
+    const behindTail = async (part: number) => {
+      const from = freeAtStart * part;
+      for (;;) {
+        if (first === null && freeAtStart !== Infinity && part < 1 && freeAtStart - share!.free() + PAGE_COST > from) return;
+        const page = await pageAfter(tailPlace, part);
+        if (!page) return;
+        if (page.length === 0) {
+          tailDone = true;
+          return;
+        }
+        if (page.length > MAILBOX_PAGE_ROWS || holds(page, tailPlace)) oldRelay = halted = true;
+        const nothingNew = page.every((e) => listedById.has(e?.envelope_id));
+        for (const e of page) tailIds.add(e?.envelope_id);
+        if (!(await feed(page, trail.tail, part)) || nothingNew) return;
+      }
+    };
+    const tailIds = new Set<string>([startTail]); // a lap that meets one of these has come to its end
+    const lapOn = async (part: number) => {
+      for (;;) {
+        const page = await pageAfter(lapPlace, part);
+        if (!page) return;
+        if (page.length > MAILBOX_PAGE_ROWS || holds(page, lapPlace)) oldRelay = halted = true;
+        const end = page.length === 0 || page.some((e) => tailIds.has(e?.envelope_id));
+        const nothingNew = page.every((e) => listedById.has(e?.envelope_id));
+        lapFirst = false;
+        const whole = await feed(page, trail.lap, part);
+        if (whole && end) {
+          lapDone = true;
+          setPlaces();
+          if (page.length === 0 && lapPlace !== '') tailPlace = lapPlace; // the end came without the tail: that letter is gone, and this is the last one
+          for (const [id, c] of heldUnknown) if (c.lap < lapNo) heldUnknown.delete(id); // not seen in a whole lap: acked elsewhere, or expired
+          lapNo++;
+          lapPlace = '';
+          trail.lap.length = 0;
+          if (page.length === 0) trail.tail.length = 0;
+          keepPlaces();
+          return;
+        }
+        if (!whole || nothingNew) return;
+      }
+    };
+    if (places.lapFirst) await lapOn(0.5);
+    else {
+      await behindTail(0.5);
+      await lapOn(1);
+    }
+    if (places.lapFirst || lapDone) await behindTail(1);
+    // The whole mailbox fitted in this round after all: the next one begins at the start again, and can be COMPLETE.
+    if (places.lap === '' && lapDone && tailDone) fits = true;
   }
+  if (!complete) summary.incomplete = true;
 
   // T4: retry the held frames (desync and local) of every contact whose note was stored this poll. A retried frame that opens is consumed as
   // usual and may itself heal the next one, so go round until a round frees nothing. Bounded: each round only retries what is still held.
   // L-318b: the time budget (`outOfTime`) is checked once per ROUND, in the loop condition below, not per envelope in the inner `for`. A round
   // that has started therefore finishes every retry in it unless the owner cycle ends (`'ended'`), so the budget can be overrun by up to one
   // round's worth of frames.
-  for (let round = 0; healed.size > 0 && round <= envelopes.length && !deps.owner.cycle?.ended && !deps.outOfTime?.(); round++) { // `round` cap: termination never rests on `freed` alone
+  const retried = new Set<string>(); // tried again since the last letter that opened
+  for (let round = 0; healed.size > 0 && round <= listed.length && !deps.owner.cycle?.ended && !deps.outOfTime?.() && !spent(); round++) { // `round` cap: termination never rests on `freed` alone
     const retry = heldNow.filter((h) => h.reason !== 'missing-key' /* carries no fp today; the check keeps it out if one ever does */ && h.fp !== undefined && healed.has(h.fp.toLowerCase()));
     if (retry.length === 0) break;
     let freed = 0;
     for (const h of retry) {
-      const env = envelopes.find((e) => e.envelope_id === h.id);
+      const env = listed.find((e) => e.envelope_id === h.id);
       if (!env) continue; // cannot happen (heldNow only holds envelopes of this poll); nothing is touched, and the round ends by `freed`
       heldNow.splice(heldNow.indexOf(h), 1);
       summary.dropped--; // it was counted as not-consumed when first held; handle() counts it again if it is still held
+      retried.add(h.id);
       const kind = await handle(env, true);
       if (kind === 'ended') break;
       if (kind === 'applied' || kind === 'note' || kind === 'receipt' || kind === 'terminal') freed++; // consumed: it may have healed the next one
     }
     if (freed === 0) break;
+    retried.clear();
   }
 
+  // A letter held in an EARLIER round is not among those retried above, and neither is one of this round when its time was up first: each is due
+  // again when a round comes to it, and not only at its next hour.
+  if (!deps.owner.cycle?.ended) for (const fp of healed) deps.holdBackoff?.wake?.(fp, retried);
+
   // T2b: forget the schedule of every envelope the relay no longer holds (acked, expired, released), so the map stays as small as the mailbox.
-  if (deps.holdBackoff && !deps.owner.cycle?.ended) deps.holdBackoff.keepOnly(new Set(envelopes.map((e) => e.envelope_id)));
+  // Only after a complete walk: a letter this walk did not reach is still there.
+  if (complete && deps.holdBackoff && !deps.owner.cycle?.ended) deps.holdBackoff.keepOnly(new Set(listed.map((e) => e.envelope_id)));
 
   // v2: the end of the cycle settles WHO IS BLAMED for a throw. An envelope whose open or gate threw is dropped as undecodable only after K attributed throws,
   // counted only in a cycle that showed the opener healthy; it is acked through THE ACK DOOR as a benign drop (no row), in THIS cycle's final flush.
   let undecodable = 0;
   if (deps.v2 && v2c && !deps.owner.cycle?.ended) {
-    const dropIds = deps.v2.attribution.settle({ healthy: v2c.healthy, present: new Set(envelopes.map((e) => e.envelope_id)), resolved: resolvedIds });
+    const dropIds = deps.v2.attribution.settle({ healthy: v2c.healthy, present: new Set(listed.map((e) => e.envelope_id)), resolved: resolvedIds, whole: complete });
     for (const id of dropIds) {
-      const env = envelopes.find((e) => e.envelope_id === id);
+      const env = listed.find((e) => e.envelope_id === id);
       if (!env) continue;
       await door({ id, blob: env.blob, need: 'none' });
       undecodable++;
     }
     // Held after a restore, but never more than half the box: over the bound the oldest go, as a refused letter always did.
-    for (const over of heldUnknownOverflow([...heldUnknown.values()])) {
-      await door({ id: over.id, blob: over.blob, need: 'none' });
-      heldUnknown.delete(over.id);
+    // Not when the passes changed since the round began (a newer backup was loaded): what was unknown then may open now, so nothing is let go.
+    let over = heldUnknownOverflow([...heldUnknown.values()]);
+    if (over.length > 0 && deps.v2.passKey && (passKey === null || (await deps.v2.passKey()) !== passKey)) over = []; // what is kept was kept under the old key, so the next round drops it, too
+    for (const o of over) {
+      await door({ id: o.id, blob: '', need: 'none' });
+      heldUnknown.delete(o.id);
     }
     if (heldUnknown.size > 0) summary.heldUnknownPass = heldUnknown.size;
   }
@@ -1073,7 +1279,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // in both the state of the mailbox is unknown, and an unknown state must neither raise nor clear the notice.
   if (!deps.owner.cycle?.ended) {
     try {
-      deps.emitHeld?.(summary.held, { expiresAt: earliestExpiry(stillHeld.map((h) => h.expiresAt)) });
+      deps.emitHeld?.(summary.held, { expiresAt: earliestExpiry(stillHeld.map((h) => h.expiresAt)), ...(complete ? {} : { atLeast: true as const }) });
     } catch {
       /* the notice is best-effort; a repaint failure must not block consume/ack */
     }
@@ -1098,6 +1304,16 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   while (toAck.length > 0 && !deps.owner.cycle?.ended) {
     const batch = toAck.splice(0, ACK_CHUNK);
     await flushAckChunk(batch);
+  }
+  if (complete || fits) {
+    if (!deps.owner.cycle?.ended) kept?.save(null);
+  } else keepPlaces(); // again after the last acks: a place must be a letter that is still there
+  if (complete && txn?.prune && !deps.owner.cycle?.ended) {
+    try {
+      txn.prune({ scope, keys: new Set([...keysById.values()].flat()) }); // the acked ones, too: only a later walk that no longer sees a letter proves it is gone
+    } catch (err) {
+      console.error('[return-channel] could not prune the dedupe set (kept for the next poll):', err instanceof Error ? err.message : 'error');
+    }
   }
 
   if (deps.openLegs) {

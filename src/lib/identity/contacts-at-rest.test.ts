@@ -692,18 +692,22 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
   const calls = { queue: 0, ack: 0 };
   const acks: string[][] = [];
   let includeNoise = true;
+  let justAcked: string[] = []; // not in the listing right after its ack; a later poll gets it again (the redelivery below)
   const fetchImpl = (async (url: RequestInfo | URL, init?: RequestInit) => {
     const u = String(url);
     if (u.includes('/queue')) {
       calls.queue++;
+      const hidden = justAcked;
+      justAcked = [];
       return new Response(JSON.stringify([
         { envelope_id: 'env-atrest-poll', blob },
         ...(includeNoise ? [{ envelope_id: 'env-atrest-noise', blob: 'not-a-sealed-envelope' }, { envelope_id: 'env-atrest-unsigned-shaped', blob: unsignedShapedBlob }] : []),
-      ]), { status: 200, headers: { 'content-type': 'application/json' } });
+      ].filter((e) => !hidden.includes(e.envelope_id))), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     if (u.includes('/ack')) {
       calls.ack++;
-      acks.push(JSON.parse(String(init?.body ?? '{}')).envelope_ids as string[]);
+      justAcked = JSON.parse(String(init?.body ?? '{}')).envelope_ids as string[];
+      acks.push(justAcked);
       return new Response('{"deleted":1}', { status: 200, headers: { 'content-type': 'application/json' } });
     }
     return new Response('not found', { status: 404 });
@@ -721,7 +725,7 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
   assert.ok(goodRow?.value?.ciphertext, 'control: the newly minted code is sealed');
   await rawPutSetting(sealedKey, { ...goodRow.value, ciphertext: 'AAAA' + goodRow.value.ciphertext.slice(4) });
   assert.equal(await pollLiveBookOnce(identity, { fetchImpl }), 'checked-waiting');
-  assert.equal(calls.queue, 1, 'the corrupt oracle does not stop the mailbox from being listed');
+  assert.equal(calls.queue, 2, 'the corrupt oracle does not stop the mailbox from being listed');
   assert.equal(calls.ack, 1, 'other mailbox work is still acked');
   assert.deepEqual(acks, [['env-atrest-noise', 'env-atrest-unsigned-shaped']], 'noise and unsigned joiner-shaped mail are terminal even while the codes row is unreadable; only the verified joiner stays unacked for retry');
   assert.equal(await rawSetting(`atrest:gate:${alice.fingerprint}`), null, 'the held joiner is not admitted while the oracle is corrupt');
@@ -729,7 +733,7 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
   await rawPutSetting(sealedKey, goodRow.value);
 
   assert.equal(await pollLiveBookOnce(identity, { fetchImpl }), 'ok');
-  assert.equal(calls.queue, 2);
+  assert.equal(calls.queue, 4, 'two requests per round: the letters, then nothing more');
   assert.equal(calls.ack, 2, 'the accepted response is acked only after its writes');
   assert.deepEqual(acks[1], ['env-atrest-poll'], 'the genuine reply is acked once it is accepted');
 
@@ -742,7 +746,7 @@ test('T6: a corrupt codes row holds only the joiner retryable while other mailbo
   assert.deepEqual(await getGateArrival(alice.fingerprint, bob.fingerprint), gate[bob.fingerprint], 'the public reader returns the same strict sealed arrival');
 
   assert.equal(await pollLiveBookOnce(identity, { fetchImpl }), 'ok');
-  assert.equal(calls.queue, 3, 'the redelivered reply is consumed too');
+  assert.equal(calls.queue, 6, 'the redelivered reply is consumed too');
   assert.equal(calls.ack, 3, 'a redelivery of the already-accepted reply is terminal, not a retry loop');
   assert.deepEqual(acks[2], ['env-atrest-poll'], 'the terminal redelivery is acked too');
   const bagAfterRedelivery = await unseal('atrest:codes', alice.fingerprint) as Record<string, { accepted?: string[] }>;

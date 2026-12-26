@@ -17,8 +17,13 @@ import {
   BURST_POLL_INTERVAL_MS as B,
   IDLE_JITTER_FRACTION as JF,
   BURST_START_JITTER_MS as BS,
+  _resetRequestSharesForTests,
 } from './live-book-poll';
 import { __resetPollStatusForTest } from '@/lib/notes/poll-status-events';
+
+// These tests poll far faster than real time: every look at the clock is a new minute, so this app's own limit of requests is not what they meet (consume-mailbox-pages.test.ts has it).
+let minute = 0;
+_resetRequestSharesForTests(() => (minute += 61_000));
 
 let owner: ConsumeDeps['owner'];
 
@@ -279,7 +284,7 @@ test('a poll that FINDS something resets the backoff: the next delay is the stea
     assert.ok(f.delays().at(-1)! >= I * 4, 'backed off before the arrival');
     arrive = true;
     await f.fire(); // this poll finds one envelope
-    assert.equal(queueCalls, 9);
+    assert.equal(queueCalls, 10, 'the 9th poll, and its second request: nothing more');
     assert.equal(f.delays().at(-1), I, 'a non-empty poll resets the backoff: the next delay is the steady interval');
     for (let i = 0; i < 3; i++) await f.fire(); // empty polls 1..3 after the arrival
     assert.equal(f.delays().at(-1), I);
