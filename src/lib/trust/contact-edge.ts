@@ -8,8 +8,8 @@
 // Everything that turns a stored contact into a TrustEdge projects through THIS function:
 //   - the live UI (app/page.tsx TrustMap, JoinerCeremony lattice),
 //   - the import/dedup path (dedupeContacts `existing` is projected upstream here).
-// ContactRecord stores `pq_*_public_key`; TrustEdge exposes `peer_pq_*_public_key` — the fallback
-// carries either shape so a record OR an already-edge-shaped object both project correctly.
+// ContactRecord stores `pq_*_public_key`; TrustEdge exposes `peer_pq_*_public_key`.
+// Name, email and the whole key set come from one shape, so aliases cannot override a stored record.
 
 import type { TrustEdge } from './types';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
@@ -30,24 +30,27 @@ export function edgeTrusted(c: { trusted?: boolean; trust_level?: string }): boo
   return (c.trusted ?? (c.trust_level === 'verified' || c.trust_level === 'trusted')) === true;
 }
 
+function isProjectedEdge(source: { peer_fingerprint?: unknown; fingerprint?: unknown }): boolean {
+  return typeof source.peer_fingerprint === 'string' && typeof source.fingerprint !== 'string';
+}
+
 /**
  * Project a stored contact record onto a TrustEdge for display / trust-graph / encryption use.
- * Accepts the open-bag ContactRecord (or an already-edge-shaped object) via `peer_X || X` fallbacks.
+ * Accepts the open-bag ContactRecord (or an already-edge-shaped object) without mixing their key fields.
  *
  * Carries the post-quantum keys (`peer_pq_kem_public_key` / `peer_pq_sig_public_key`) through — a
  * TrustEdge with undefined pq silently downgrades the encrypt-toward-peer path to classical (the
  * HNDL hole re-opened at the projection layer), so the projection MUST surface them.
  */
 export function contactRecordToEdge(c: any): TrustEdge {
+  const projected = isProjectedEdge(c);
   return {
     id: c.id,
-    // Keyless demo rows lose fingerprint at addContact (Invariant-1). Sample hex is
-    // owner-local metadata only — never a living-wire id, never a key binding.
-    peer_fingerprint:
-      c.peer_fingerprint || c.fingerprint || c.metadata?.sample_fingerprint || c.id,
-    peer_name: c.peer_name || c.name,
-    peer_email: c.peer_email || c.email || '',
-    peer_public_key: c.peer_public_key || c.public_key || '',
+    // A contact without keys has no fingerprint (Invariant-1): the map then keys it by its own id, never by a number from elsewhere.
+    peer_fingerprint: (projected ? c.peer_fingerprint : c.fingerprint) || c.id,
+    peer_name: projected ? c.peer_name : c.name,
+    peer_email: (projected ? c.peer_email : c.email) || '',
+    peer_public_key: (projected ? c.peer_public_key : c.public_key) || '',
     // Routes through the shared edgeTrusted predicate (above) so reveal ≡ clamp ≡ sweep ≡ disable
     // by construction — a single edit to the trusted-definition propagates to every gate.
     trusted: edgeTrusted(c),
@@ -69,8 +72,8 @@ export function contactRecordToEdge(c: any): TrustEdge {
     added_at: c.added_at || new Date().toISOString(),
     // Post-quantum keys — the fix for "PQ-keys-dropped-on-every-edge". ContactRecord stores
     // `pq_*_public_key`; a peer-shaped source may already carry `peer_pq_*`. Carry either.
-    peer_pq_sig_public_key: c.peer_pq_sig_public_key || c.pq_sig_public_key,
-    peer_pq_kem_public_key: c.peer_pq_kem_public_key || c.pq_kem_public_key,
+    peer_pq_sig_public_key: projected ? c.peer_pq_sig_public_key : c.pq_sig_public_key,
+    peer_pq_kem_public_key: projected ? c.peer_pq_kem_public_key : c.pq_kem_public_key,
     // Demo / UI connection lifecycle (pending intro ≠ trust). Open-bag passthrough.
     connection_status: c.connection_status || c.metadata?.connection_status,
     pending_intro: c.pending_intro || c.metadata?.pending_intro,
@@ -85,12 +88,9 @@ export function contactRecordToEdge(c: any): TrustEdge {
     // piece-1: per-contact-private (owner-local, mirrors open_visibility's storage in share_settings).
     // ONE projected bit: held back = the old flag, OR the owner's switch does not read VISIBLE (switched off, or
     // never asked). An edge already projected carries its bit and no share_settings, so it is taken as it is.
-    // An edge is recognised positively: peer_fingerprint is a string AND fingerprint is not. Every stored
-    // ContactRecord has fingerprint, so a stray peer_fingerprint on a record never skips readVisibility.
     per_contact_private:
       !!(c.per_contact_private ?? c.metadata?.share_settings?.per_contact_private) ||
-      (!(typeof c.peer_fingerprint === 'string' && typeof c.fingerprint !== 'string') &&
-        readVisibility(c.metadata) !== 'visible'),
+      (!projected && readVisibility(c.metadata) !== 'visible'),
     // piece-2 trust tier: owner-local trust-PSI opt-in (mirrors open_visibility's share_settings storage).
     // Default false = fail-closed (trusting ≠ consenting to disclose that trust).
     trust_visibility: !!(
