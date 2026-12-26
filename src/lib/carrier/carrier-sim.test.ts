@@ -10,7 +10,8 @@
 // per step: a send (update or bulk, one of three tags), a batch (sendBatch, sendEach with an id, the same id again), a tick, a fetch, a
 // clock move (seconds to weeks, sometimes back), a restore (keys kept, rows gone, the phone announces itself; sometimes from a backup
 // older than the pair's latest pass exchange), a pass exchange (a new set: current on one side and waiting on the other, later promoted,
-// the old one leaving, later ended), a handler, hook or listener that throws once, a row write that fails once, one side ending a contact. An injected write failure lands on whichever write comes next: a row, the era floor or the parting cells.
+// the old one leaving, later ended; older sets either ended first or kept, so a contact holds up to 4 waiting and 4 leaving sets at once),
+// a waiting set ended on one phone alone (by age, also while the contact still sends on it), a handler, hook or listener that throws once, a row write that fails once, one side ending a contact. An injected write failure lands on whichever write comes next: a row, the era floor or the parting cells.
 //
 // THE CHECKS (each one names the rule it reads; the number is the group it belongs to):
 //  0-no-unexpected-throw      a call into the carrier fails only for a reason the run gave it (no key, an ended contact, an injected failure).
@@ -38,6 +39,9 @@
 //  4-nothing-toward-an-ended  no cell is deposited for a contact this phone ended.
 //  4-opens-only-taken-epoch   an update or ack is accepted only under the epoch the row had taken before the cell arrived.
 //  4-misrouted-is-refused     a cell handed to another phone, or named as from another contact, is refused.
+//  4-leaving-order           a leaving set uses nothing once the current, a waiting, or a newer leaving set of that contact has used an update.
+//  4-held-set-receives       a fresh update (next numbers, under the epoch its row took) on a held set the order rule leaves open is not refused.
+//  4-nothing-from-an-ended-set a cell under a set this phone no longer holds (ended, also a waiting set ended on this phone alone) is refused.
 //  4-hooks-current-set-only   slotFor, onSlot and onPeerG are asked and told for the current key set only.
 //  5-liveness                 once the relay is honest, the injected failures stop and the clock walks past every retry, backoff and
 //                             cap: every pair that is still linked finishes its pass exchange and its round trip, every accepted update
@@ -63,6 +67,8 @@ import { SLOT_BYTES, decodeInner, deriveRestoreKey, deriveUpdateKey, openBlob, p
 import {
   ANSWERS_PER_EPOCH_PER_DAY,
   ANSWERS_PER_ROW_PER_DAY,
+  CARRIER_SETS_PER_STATE,
+  SEQ_WINDOW,
   carrierRowId,
   createUpdateCarrier,
   memoryCarrierStore,
@@ -112,6 +118,8 @@ const WEIGHTS = {
   exchange: 1.5,
   promote: 2,
   endLeaving: 2,
+  /** A waiting set ended on ONE phone alone (by age, or a newer set took over), also while the contact still holds it as current. */
+  endWaiting: 1,
   handlerThrow: 2,
   hookThrow: 1.5,
   writeFail: 3,
@@ -231,6 +239,9 @@ interface OpContext {
   takes: number;
   /** For a receive: the epoch each of the phone's rows held before the call. */
   pre: Map<string, string | null>;
+  /** For a receive: each row as it was before the call, and whether the order rule closed each leaving row then. */
+  preRows: Map<string, PeerState>;
+  closed: Set<string>;
 }
 
 interface TakeSeen {
@@ -291,12 +302,27 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   const roleIn = (ks: CarrierKeySets | null, keyId: string): 'current' | 'leaving' | 'waiting' | 'none' => {
     if (!ks) return 'none';
     if (ks.current && pairKeyId(ks.current.key) === keyId) return 'current';
-    if (ks.others[0] && pairKeyId(ks.others[0].key) === keyId) return ks.others[0].state;
-    return 'none';
+    return ks.others.find((o) => pairKeyId(o.key) === keyId)?.state ?? 'none';
   };
   const rowOf = (peer: number, key: Uint8Array) => carrierRowId(FP[peer], pairKeyId(key));
   const peerOfRow = (row: string) => FP.indexOf(row.slice(0, row.lastIndexOf(':')));
   const keyIdOfRow = (row: string) => row.slice(row.lastIndexOf(':') + 1);
+  /**
+   * THE ORDER RULE, read from the run's own view (the carrier's newerRowUsed): a leaving row of a contact uses nothing once the
+   * current row, a waiting row, or a leaving set before it in the provider's list (newest first) has used an update.
+   */
+  const closedLeaving = (p: Phone, peer: number): string[] => {
+    const ks = keys[p.i][peer];
+    if (!ks) return [];
+    const held = [...(ks.current ? [{ key: ks.current.key, state: 'current' as const }] : []), ...ks.others];
+    const used = (key: Uint8Array) => BigInt(p.shadow.get(rowOf(peer, key))?.recvHighest ?? '0') > BigInt(0);
+    const out: string[] = [];
+    held.forEach((r, at) => {
+      if (r.state !== 'leaving') return;
+      if (held.some((o, i) => i !== at && !(o.state === 'leaving' && i > at) && used(o.key))) out.push(rowOf(peer, r.key));
+    });
+    return out;
+  };
 
   // ── the relay ──
   const wire: Cell[] = [];
@@ -734,11 +760,11 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
         p.proved.add(`${peer}|${passId}`);
         const j = FP.indexOf(peer);
         const ks = keys[i][j];
-        if (endInProof && ks?.current?.passId === passId && ks.others[0]?.state === 'leaving' && otherMovedOff(i, j)) {
-          say(`phone ${i} ends its leaving set for ${j} from inside the proof report`);
-          const gone = ks.others[0].key;
-          keys[i][j] = { current: ks.current, others: [] };
-          await p.c.endSet(peer, pairKeyId(gone));
+        const gone = endInProof && ks?.current?.passId === passId ? ks.others.filter((o) => o.state === 'leaving' && movedOff(i, j, o.key)) : [];
+        for (const o of gone) {
+          say(`phone ${i} ends a leaving set for ${j} from inside the proof report`);
+          keys[i][j] = { current: keys[i][j]!.current, others: keys[i][j]!.others.filter((x) => x !== o) };
+          await p.c.endSet(peer, pairKeyId(o.key));
           await p.c.keysChanged(peer);
         }
       },
@@ -776,8 +802,14 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   type Outcome<T> = { ok: true; value: T; faultHit: boolean } | { ok: false; error: Error; faultHit: boolean };
   async function op<T>(p: Phone, kind: string, fn: () => Promise<T>, cell: Cell | null = null, label = -1): Promise<Outcome<T>> {
     opNo += 1;
-    const ctx: OpContext = { phone: p.i, kind, cell, label, faultHit: false, firstWire: wire.length, takes: 0, pre: new Map() };
-    if (kind === 'receive') for (const [row, st] of p.shadow) ctx.pre.set(row, st.recvEpoch);
+    const ctx: OpContext = { phone: p.i, kind, cell, label, faultHit: false, firstWire: wire.length, takes: 0, pre: new Map(), preRows: new Map(), closed: new Set() };
+    if (kind === 'receive') {
+      for (const [row, st] of p.shadow) {
+        ctx.pre.set(row, st.recvEpoch);
+        ctx.preRows.set(row, st);
+      }
+      if (label >= 0) for (const row of closedLeaving(p, label)) ctx.closed.add(row);
+    }
     cur = ctx;
     let out: Outcome<T>;
     try {
@@ -827,6 +859,15 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
         const had = ctx.pre.get(carrierRowId(FP[c.from], c.d.keyId)) ?? null;
         if (had !== c.d.epoch) violate('4-opens-only-taken-epoch', `${show(c)} was '${res}' under epoch ${short(c.d.epoch)}; the row held ${had ? short(had) : 'none'}`);
       }
+      if (routed && c.d && c.d.kind === 'update') {
+        const row = carrierRowId(FP[c.from], c.d.keyId);
+        const role = roleIn(keys[ctx.phone][c.from], c.d.keyId);
+        const was = ctx.preRows.get(row);
+        if (role === 'leaving' && ctx.closed.has(row) && (res === 'delivered' || res === 'held')) violate('4-leaving-order', `${show(c)} was '${res}' on a leaving set after a newer set of that contact had used an update`);
+        const fresh = was && was.recvEpoch === c.d.epoch && !was.ended && c.d.seq > BigInt(was.recvHighest) && c.d.seq <= BigInt(was.recvHighest) + SEQ_WINDOW;
+        if (res === 'refused' && !ctx.faultHit && role !== 'none' && !ctx.closed.has(row) && fresh && alive(ctx.phone, c.from)) violate('4-held-set-receives', `${show(c)} was refused on a ${role} set the order rule leaves open, under the epoch its row had taken`);
+      }
+      if (routed && c.d && res !== 'refused' && res !== 'threw' && roleIn(keys[ctx.phone][c.from], c.d.keyId) === 'none') violate('4-nothing-from-an-ended-set', `${show(c)} was '${res}' under a set phone ${ctx.phone} no longer holds`);
       if (res === 'marker' && ctx.takes === 0) violate('2-take-is-one-step', `${show(c)} answered 'marker' and no row stored a take`);
       if (res === 'pending' && ctx.label >= 0) p.pending[ctx.label] += 1;
     }
@@ -888,43 +929,92 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   };
 
   // ── pass exchanges ──
-  const otherMovedOff = (z: number, peer: number): boolean => {
-    const mine = keys[z][peer];
+  /** The contact no longer holds this set as its current one (so ending it here strands nothing the contact still sends on). */
+  const movedOff = (z: number, peer: number, key: Uint8Array): boolean => {
     const theirs = keys[peer][z];
-    return !!mine?.others[0] && !!theirs?.current && bytesToHex(theirs.current.key) !== bytesToHex(mine.others[0].key);
+    return !!theirs?.current && bytesToHex(theirs.current.key) !== bytesToHex(key);
   };
-  /** Ends a phone's second set the careful way: a tick first, and not while its row still holds an update of this phone's. */
-  async function endSecond(z: number, peer: number, raw = false): Promise<boolean> {
+  /** The other sets that may end now: a leaving set, or a waiting set that is not the newest waiting one (a loser), the contact moved off. */
+  const endable = (z: number, peer: number) => {
     const ks = keys[z][peer];
-    if (!ks?.others[0]) return true;
+    if (!ks) return [];
+    const newestWaiting = ks.others.find((o) => o.state === 'waiting');
+    return ks.others.filter((o) => o !== newestWaiting && movedOff(z, peer, o.key));
+  };
+  /** Ends ONE other set the careful way: a tick first, and not while its row still holds an update of this phone's. */
+  async function endOne(z: number, peer: number, key: Uint8Array, raw = false): Promise<boolean> {
     const p = phones[z];
     if (!raw) {
       await tick(p);
-      if (p.shadow.get(rowOf(peer, ks.others[0].key))?.out.some((e) => !e.marker)) return false;
+      if (p.shadow.get(rowOf(peer, key))?.out.some((e) => !e.marker)) return false;
     }
-    await op(p, 'endSet', () => p.c.endSet(FP[peer], pairKeyId(ks.others[0]!.key)));
-    keys[z][peer] = { current: ks.current, others: [] };
+    const keyId = pairKeyId(key);
+    await op(p, 'endSet', () => p.c.endSet(FP[peer], keyId));
+    const ks = keys[z][peer]!;
+    keys[z][peer] = { current: ks.current, others: ks.others.filter((o) => pairKeyId(o.key) !== keyId) };
     await p.c.keysChanged(FP[peer]);
     return true;
   }
-  async function exchange(g: number, j: number): Promise<boolean> {
-    if (!(await endSecond(g, j)) || !(await endSecond(j, g))) return false;
-    const k = newKey(pairOf(g, j));
-    const [gk, jk] = [keys[g][j], keys[j][g]];
-    keys[g][j] = { current: setOf(k), others: gk?.current ? [{ ...gk.current, state: 'leaving' }] : [] };
-    keys[j][g] = { current: jk?.current ?? null, others: [{ ...setOf(k), state: 'waiting' }] };
-    bump(rekeys, pairOf(g, j));
-    count('exchanges');
-    await phones[g].c.keysChanged(FP[j]);
-    await phones[j].c.keysChanged(FP[g]);
+  /** Ends every other set of a phone for a contact (oldest first); false if one still holds updates. */
+  async function endSecond(z: number, peer: number, raw = false): Promise<boolean> {
+    for (const o of [...(keys[z][peer]?.others ?? [])].reverse()) if (!(await endOne(z, peer, o.key, raw))) return false;
     return true;
   }
-  async function promote(j: number, g: number): Promise<void> {
+  /** Makes room for one more set of a state: ends the oldest of that state while there are CARRIER_SETS_PER_STATE of them. */
+  async function roomFor(z: number, peer: number, state: 'waiting' | 'leaving'): Promise<boolean> {
+    for (;;) {
+      const same = (keys[z][peer]?.others ?? []).filter((o) => o.state === state);
+      if (same.length < CARRIER_SETS_PER_STATE) return true;
+      const oldest = same[same.length - 1];
+      if (!movedOff(z, peer, oldest.key) || !(await endOne(z, peer, oldest.key))) return false; // the contact still sends on it: not now
+    }
+  }
+  /**
+   * A pass exchange: a new set, current on the giver and WAITING on the joiner (newest first in both lists); the giver's old current
+   * becomes leaving. Half the time every older set ends first (one other set at a time, as before); otherwise the older sets stay, up to
+   * CARRIER_SETS_PER_STATE of each state, so a contact holds several waiting and leaving sets at once.
+   */
+  async function exchange(g: number, j: number, endAll = false): Promise<boolean> {
+    if (endAll) {
+      if (!(await endSecond(g, j)) || !(await endSecond(j, g))) return false;
+    } else if (!(await roomFor(g, j, 'leaving')) || !(await roomFor(j, g, 'waiting'))) return false;
+    const k = newKey(pairOf(g, j));
+    const [gk, jk] = [keys[g][j], keys[j][g]];
+    keys[g][j] = { current: setOf(k), others: [...(gk?.current ? [{ ...gk.current, state: 'leaving' as const }] : []), ...(gk?.others ?? [])] };
+    keys[j][g] = { current: jk?.current ?? null, others: [{ ...setOf(k), state: 'waiting' as const }, ...(jk?.others ?? [])] };
+    bump(rekeys, pairOf(g, j));
+    count('exchanges');
+    if ((keys[g][j]?.others.length ?? 0) > 1 || (keys[j][g]?.others.length ?? 0) > 1) count('severalSets');
+    for (const ks of [keys[g][j], keys[j][g]]) {
+      stats.maxLeaving = Math.max(stats.maxLeaving ?? 0, ks?.others.filter((o) => o.state === 'leaving').length ?? 0);
+      stats.maxWaiting = Math.max(stats.maxWaiting ?? 0, ks?.others.filter((o) => o.state === 'waiting').length ?? 0);
+    }
+    await phones[g].c.keysChanged(FP[j]);
+    await phones[j].c.keysChanged(FP[g]);
+    // The weighted run (SEVERAL KEY SETS) ends a contact the moment one holds the full list of leaving sets: a Block or Remove with a
+    // full list. Once per run, before the relay turns honest.
+    if (weights.endPeer > 1 && !honest && PAIRS.every(([a, b]) => alive(a, b)) && (keys[g][j]?.others.filter((o) => o.state === 'leaving').length ?? 0) === CARRIER_SETS_PER_STATE) {
+      const held = keys[g][j]!.others.length;
+      await endContact(phones[g], j);
+      count('endedPairs');
+      if (held > 1) count('endedWithSeveral');
+      count('endedWithFullLeaving');
+      say(`phone ${g} ends contact ${j} while it holds ${held} other sets`);
+    }
+    return true;
+  }
+  /** The joiner promotes its NEWEST waiting set; its old current leaves (in front); older waiting sets stay waiting (losers). */
+  async function promote(j: number, g: number): Promise<boolean> {
     const ks = keys[j][g];
-    if (ks?.others[0]?.state !== 'waiting') return;
-    keys[j][g] = { current: { key: ks.others[0].key, passId: ks.others[0].passId }, others: ks.current ? [{ ...ks.current, state: 'leaving' }] : [] };
+    const w = ks?.others.find((o) => o.state === 'waiting');
+    if (!ks || !w) return true;
+    if (ks.current && !(await roomFor(j, g, 'leaving'))) return false;
+    const now = keys[j][g]!;
+    const rest = now.others.filter((o) => o !== w);
+    keys[j][g] = { current: { key: w.key, passId: w.passId }, others: [...(now.current ? [{ ...now.current, state: 'leaving' as const }] : []), ...rest] };
     count('promotions');
     await phones[j].c.keysChanged(FP[g]);
+    return true;
   }
   const sides = (want: (z: number, peer: number) => boolean): [number, number][] => {
     const out: [number, number][] = [];
@@ -1129,31 +1219,45 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       await restore(i, true);
     },
     async exchange() {
-      const open = PAIRS.filter(([a, b]) => alive(a, b) && keys[a][b]?.others[0]?.state !== 'waiting' && keys[b][a]?.others[0]?.state !== 'waiting' && (gens.get(pairOf(a, b))?.length ?? 0) < 5);
+      const open = PAIRS.filter(([a, b]) => alive(a, b) && (gens.get(pairOf(a, b))?.length ?? 0) < 8);
       if (open.length === 0) return say('pass exchange: none possible');
       const [a, b] = pick(open);
       const [g, j] = rng() < 0.5 ? [a, b] : [b, a];
-      say(`pass exchange ${g} (giver) and ${j} (joiner): ${(await exchange(g, j)) ? `set ${gens.get(pairOf(g, j))!.length - 1}` : 'not now, an older set still holds updates'}`);
+      const endAll = rng() < 0.5;
+      say(`pass exchange ${g} (giver) and ${j} (joiner)${endAll ? ', older sets ended first' : ', older sets kept'}: ${(await exchange(g, j, endAll)) ? `set ${gens.get(pairOf(g, j))!.length - 1}` : 'not now, an older set still holds updates or is still in use'}`);
     },
     async promote() {
-      const waiting = sides((z, peer) => keys[z][peer]?.others[0]?.state === 'waiting');
+      const waiting = sides((z, peer) => !!keys[z][peer]?.others.some((o) => o.state === 'waiting'));
       if (waiting.length === 0) return say('promote: no waiting set');
       const [j, g] = pick(waiting);
-      await promote(j, g);
-      say(`phone ${j} promotes its waiting set for ${g}`);
+      say(`phone ${j} promotes its newest waiting set for ${g}: ${(await promote(j, g)) ? 'done' : 'not now, no room to leave'}`);
     },
     async endLeaving() {
-      const ready = sides((z, peer) => keys[z][peer]?.others[0]?.state === 'leaving' && provedCurrent(z, peer) && otherMovedOff(z, peer));
+      const ready = sides((z, peer) => provedCurrent(z, peer) && endable(z, peer).length > 0);
       if (ready.length === 0) return say('end a leaving set: none ready');
       const [z, peer] = pick(ready);
-      say(`phone ${z} ends its leaving set for ${peer}: ${(await endSecond(z, peer)) ? 'ended' : 'not now, it still holds updates'}`);
+      const o = pick(endable(z, peer));
+      say(`phone ${z} ends a ${o.state} set for ${peer}: ${(await endOne(z, peer, o.key)) ? 'ended' : 'not now, it still holds updates'}`);
+    },
+    async endWaiting() {
+      const has = sides((z, peer) => !!keys[z][peer]?.others.some((o) => o.state === 'waiting'));
+      if (has.length === 0) return say('end a waiting set alone: none');
+      const [z, peer] = pick(has);
+      const o = pick(keys[z][peer]!.others.filter((x) => x.state === 'waiting'));
+      const theirs = keys[peer][z]?.current && bytesToHex(keys[peer][z]!.current!.key) === bytesToHex(o.key);
+      const raw = rng() < 0.5;
+      await endOne(z, peer, o.key, raw);
+      count('waitingEndedAlone');
+      if (theirs) count('waitingEndedInUse');
+      say(`phone ${z} ends a waiting set for ${peer} on its own${raw ? ' (no tick first)' : ''}${theirs ? ', while the contact sends on it' : ''}`);
     },
     async endRaw() {
-      const ready = sides((z, peer) => keys[z][peer]?.others[0]?.state === 'leaving' && provedCurrent(z, peer) && otherMovedOff(z, peer));
+      const ready = sides((z, peer) => provedCurrent(z, peer) && endable(z, peer).some((o) => o.state === 'leaving'));
       if (ready.length === 0) return say('end a leaving set at once: none ready');
       const [z, peer] = pick(ready);
-      await endSecond(z, peer, true);
-      say(`phone ${z} ends its leaving set for ${peer} at once (no tick first)`);
+      const o = pick(endable(z, peer).filter((x) => x.state === 'leaving'));
+      await endOne(z, peer, o.key, true);
+      say(`phone ${z} ends a leaving set for ${peer} at once (no tick first)`);
     },
     async handlerThrow() {
       const p = pick(phones);
@@ -1179,8 +1283,12 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
       if (stepNo < opt.steps * 0.3 || PAIRS.some(([a, b]) => !alive(a, b))) return say('end a contact: not now');
       const x = int(3);
       const y = other(x);
+      if (weights.endPeer > 1) return say('end a contact: the weighted run ends one at a full list of leaving sets');
+      const held = keys[x][y]?.others.length ?? 0;
       await endContact(phones[x], y);
       count('endedPairs');
+      if (held > 1) count('endedWithSeveral');
+      if ((keys[x][y]?.others.filter((o) => o.state === 'leaving').length ?? 0) === CARRIER_SETS_PER_STATE) count('endedWithFullLeaving');
       say(`phone ${x} ends contact ${y}`);
     },
   };
@@ -1202,11 +1310,11 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
   async function finishExchanges(): Promise<void> {
     for (const [a, b] of PAIRS) {
       if (!alive(a, b)) continue;
-      const waiting = ([[a, b], [b, a]] as const).find(([z, peer]) => keys[z][peer]?.others[0]?.state === 'waiting');
+      const waiting = ([[a, b], [b, a]] as const).find(([z, peer]) => !!keys[z][peer]?.others.some((o) => o.state === 'waiting' && !movedOff(z, peer, o.key)));
       const [ka, kb] = [keys[a][b]?.current, keys[b][a]?.current];
       if (waiting) await promote(waiting[0], waiting[1]);
       else if (!ka || !kb || bytesToHex(ka.key) !== bytesToHex(kb.key)) await exchange(ka ? a : b, ka ? b : a);
-      else for (const [z, peer] of [[a, b], [b, a]] as const) if (keys[z][peer]?.others[0] && provedCurrent(z, peer)) await endSecond(z, peer);
+      else for (const [z, peer] of [[a, b], [b, a]] as const) if (keys[z][peer]?.others.length && provedCurrent(z, peer)) await endSecond(z, peer);
     }
   }
   function unmet(): string[] {
@@ -1214,8 +1322,8 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
     for (const [a, b] of PAIRS) {
       if (!alive(a, b)) continue;
       const [ka, kb] = [keys[a][b], keys[b][a]];
-      if (!ka?.current || !kb?.current || bytesToHex(ka.current.key) !== bytesToHex(kb.current.key) || ka.others[0] || kb.others[0]) {
-        out.push(`pair ${a}-${b}: its pass exchange is not finished (${a}: ${ka?.current ? 'current' : 'none'}+${ka?.others[0]?.state ?? 'none'}, ${b}: ${kb?.current ? 'current' : 'none'}+${kb?.others[0]?.state ?? 'none'})`);
+      if (!ka?.current || !kb?.current || bytesToHex(ka.current.key) !== bytesToHex(kb.current.key) || ka.others.length || kb.others.length) {
+        out.push(`pair ${a}-${b}: its pass exchange is not finished (${a}: ${ka?.current ? 'current' : 'none'}+${ka?.others.map((o) => o.state).join('+') || 'none'}, ${b}: ${kb?.current ? 'current' : 'none'}+${kb?.others.map((o) => o.state).join('+') || 'none'})`);
         continue;
       }
       for (const [z, peer] of [[a, b], [b, a]] as const) {
@@ -1351,9 +1459,34 @@ test(`RANDOM INTERLEAVINGS: ${SEED_LIST.length} seed(s) from ${SEED_LIST[0]}, ${
     if (r.violation) failures.push(describe(r));
     else if (process.env.SIM_TRACE) console.log(r.trace.join('\n'));
   }
-  const kept = ['calls', 'cells', 'handed', 'accepted', 'delivered', 'takes', 'replacingTakes', 'restores', 'exchanges', 'promotions', 'replayPhases', 'writeFailed', 'handlerThrew', 'hookThrew', 'restoreReports', 'relinkReports', 'endedPairs', 'maxCellsPerRowPerCall'];
+  const kept = ['calls', 'cells', 'handed', 'accepted', 'delivered', 'takes', 'replacingTakes', 'restores', 'exchanges', 'promotions', 'replayPhases', 'writeFailed', 'handlerThrew', 'hookThrew', 'restoreReports', 'relinkReports', 'endedPairs', 'maxCellsPerRowPerCall', 'severalSets', 'maxLeaving', 'maxWaiting', 'waitingEndedAlone', 'waitingEndedInUse', 'endedWithSeveral', 'endedWithFullLeaving'];
   console.log(`carrier-sim [${STORE}] seeds ${SEED_LIST[0]}..${SEED_LIST[SEED_LIST.length - 1]} (${SEED_LIST.length}) x ${STEPS} steps: ${kept.map((k) => `${k}=${totals[k] ?? 0}`).join(' ')}; failing seeds: ${failures.length}`);
   assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`);
+});
+
+// SEVERAL KEY SETS: the same checks with pass exchanges, waiting sets ended on one phone and contact ends drawn far more often, so a contact
+// holds up to 4 leaving and several waiting sets and is sometimes ended while it does. The run asserts its own coverage, so a change that
+// stops reaching those states fails here instead of passing quietly.
+const SEVERAL: Partial<Record<Kind, number>> = { exchange: 8, promote: 3, endWaiting: 2, endLeaving: 1, endPeer: 3 };
+test(`SEVERAL KEY SETS: ${SEED_LIST.length} seed(s) from ${SEED0 + 1000}, ${STEPS} steps each, weighted to hold several waiting and leaving sets; every check holds and the states are reached [${STORE}]`, async () => {
+  const failures: string[] = [];
+  const totals: Record<string, number> = {};
+  for (const seed of SEED_LIST.map((x) => x + 1000)) {
+    const r = await runSim({ seed, steps: STEPS, weights: { ...SEVERAL, ...SWITCHED } });
+    for (const [k, n] of Object.entries(r.stats)) totals[k] = k.startsWith('max') ? Math.max(totals[k] ?? 0, n) : (totals[k] ?? 0) + n;
+    if (r.violation) failures.push(describe(r));
+  }
+  const kept = ['exchanges', 'promotions', 'delivered', 'severalSets', 'maxLeaving', 'maxWaiting', 'waitingEndedAlone', 'waitingEndedInUse', 'endedPairs', 'endedWithSeveral', 'endedWithFullLeaving'];
+  console.log(`carrier-sim SEVERAL [${STORE}] ${kept.map((k) => `${k}=${totals[k] ?? 0}`).join(' ')}; failing seeds: ${failures.length}`);
+  assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`);
+  if (SEED_LIST.length >= 10 && STEPS >= 200) {
+    assert.equal(totals.maxLeaving, CARRIER_SETS_PER_STATE, 'a contact held the full list of leaving sets');
+    assert.ok((totals.maxWaiting ?? 0) >= 2, 'a contact held several waiting sets');
+    assert.ok((totals.waitingEndedInUse ?? 0) > 0, 'a waiting set ended on one phone while the other still sent on it');
+    assert.ok((totals.waitingEndedAlone ?? 0) > (totals.waitingEndedInUse ?? 0), 'a waiting set ended on one phone while the other no longer sent on it');
+    assert.ok((totals.endedWithSeveral ?? 0) > 0, 'a contact was ended while it held several sets');
+    assert.ok((totals.endedWithFullLeaving ?? 0) > 0, 'a contact was ended while it held the full list of leaving sets');
+  }
 });
 
 test(`SHRINK (SIM_SHRINK=1 with SIM_SEED): a failing seed is cut to fewer steps, then steps are left out while the same check still fails [${STORE}]`, { skip: !process.env.SIM_SHRINK }, async () => {
