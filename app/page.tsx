@@ -21,6 +21,7 @@ import { TopNav } from '@/components/nav/TopNav';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type { TrustEdge } from '@/lib/trust/types';
 import { contactRecordToEdge } from '@/lib/trust/contact-edge';
+import { admitContact } from '@/lib/trust/admit-contact';
 import { starsOnly } from '@/lib/trust/grow-gate';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
@@ -1031,6 +1032,7 @@ export default function Home() {
             ownerFingerprint={identity.identity.fingerprint}
             preselectedFingerprints={mapRevise?.preselected}
             contacts={contacts
+              .filter(admitContact)
               .map((c) => {
                 const peerFp = String(c.peer_fingerprint || '').trim();
                 if (!peerFp) return null;
@@ -1038,6 +1040,7 @@ export default function Home() {
                   fingerprint: peerFp,
                   name: c.peer_name || 'Unnamed',
                   public_key: c.peer_public_key || undefined,
+                  pq_kem_public_key: c.peer_pq_kem_public_key || undefined,
                   trusted: !!c.trusted,
                 };
               })

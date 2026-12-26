@@ -68,17 +68,17 @@ test('MR4 THE DIALOG imports both helpers once, uses the save sentence at the Sa
   assert.ok(!c.includes("didn't finish") && !c.includes("wasn't sent"), 'the sentences live in the copy module only');
 });
 
-test('MR5 THE SEND IS ONE TRY (row 255a): the draft save, the history write and sendFn all sit inside it, in that order, and its ONE catch shows the send sentence', () => {
+test('MR5 THE SEND IS ONE TRY (row 255a): the draft save, sendFn and the history write all sit inside it, in that order, and its ONE catch shows the send sentence', () => {
   const c = dialog();
   const body = c.slice(c.indexOf('const handleSend = async'), c.indexOf('const label = '));
   const iTry = body.indexOf('try {');
   const iSave = body.indexOf('await onLocalSave(');
-  const iHist = body.indexOf('recordHistory(recipients, cleaned);');
+  const iHist = body.indexOf('recordHistory(toldBy(result), cleaned);');
   const iSend = body.indexOf('await sendFn(');
   const iCatch = body.indexOf('} catch (e) {');
   const iMsg = body.indexOf('methodSendFailureMessage(e)');
   for (const [n, i] of [['try', iTry], ['save', iSave], ['history', iHist], ['send', iSend], ['catch', iCatch], ['message', iMsg]] as const) assert.ok(i >= 0, `${n} found`);
-  assert.ok(iTry < iSave && iSave < iHist && iHist < iSend && iSend < iCatch && iCatch < iMsg, 'order: try, save, history, send, then the one catch');
+  assert.ok(iTry < iSave && iSave < iSend && iSend < iHist && iHist < iCatch && iCatch < iMsg, 'order: try, save, send, history (from the result), then the one catch');
   assert.equal((body.match(/\btry \{/g) ?? []).length, 1, 'one try');
   assert.equal((body.match(/catch \(e\)/g) ?? []).length, 1, 'one catch');
 });

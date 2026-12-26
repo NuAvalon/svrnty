@@ -22,6 +22,7 @@ import { frontendFailureMessage, commitFailureMessage, SIGNUP_CHANGED } from './
 import { isRestoreDurableRefusal, RESTORE_DURABLE_MESSAGE } from '@/lib/identity/restore-durable';
 import { formatVaultRestoreReport } from '@/lib/contacts/restore-report';
 import { sendContactUpdate } from '@/lib/sync/send-contact-update';
+import { reachedRecipients } from '@/lib/contacts/revise-record';
 import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { admitContact } from '@/lib/trust/admit-contact';
@@ -1988,7 +1989,8 @@ export function SoverentityFrontend({
       if (deposited === 0) {
         return { ok: false, reason: 'not-delivered', message };
       }
-      return { ok: true, status: 'sent', deposited, skipped, failed, message };
+      const reached = reachedRecipients(req.recipientFingerprints, result.deposited);
+      return { ok: true, status: 'sent', deposited, skipped, failed, reached, message };
     } catch (e) {
       return { ok: false, reason: 'error', message: frontendFailureMessage(e, 'sendUpdate') };
     }

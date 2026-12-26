@@ -23,6 +23,15 @@ test('the audience leaves out anyone a block applies to', () => {
   assert.match(src, /rows\s*\.filter\(admitContact\)\s*\.map\(/);
 });
 
+// Fault this catches: app/page.tsx hands the dialog every contact, blocked ones too (its list had no block filter).
+test('the list built in app/page.tsx leaves out anyone a block applies to, by the same rule', () => {
+  const page = readFileSync(join(__dirname, '..', '..', 'app', 'page.tsx'), 'utf8');
+  assert.match(page, /import \{ admitContact \} from '@\/lib\/trust\/admit-contact';/);
+  const at = page.indexOf('<ContactMethodReviseDialog');
+  assert.ok(at > 0 && page.indexOf('<ContactMethodReviseDialog', at + 1) < 0, 'one dialog in the page');
+  assert.match(page.slice(at), /^<ContactMethodReviseDialog[\s\S]{0,400}?contacts=\{contacts\s*\.filter\(admitContact\)\s*\.map\(/);
+});
+
 test('Revise rebuilds the audience from the book before the dialog opens', () => {
   assert.match(src, /onRevise=\{\(kind\) => \{ void refreshAudience\(\)\.finally\(\(\) => setReviseKind\(kind\)\); \}\}/);
 });
