@@ -11,7 +11,7 @@ The glass is the **Thread Field**: a Signal/WhatsApp-style conversation list (on
 - `notes-contacts.ts` — sendable = SVRN card with a public key, not blocked
 - `notes-keys.ts` — load unlocked identity args; thread PQ pubs for canonical senders
 - `notes-send.ts` — thin `sendNoteToPeer` call
-- `notes-status.ts` — deposited 2xx → Sent to the relay; failed deposit → Not sent; verified receipt → Delivered
+- `notes-status.ts` — deposited 2xx → Sent to the relay; failed deposit → Not sent; verified receipt → Delivered; a row from before the mark → Saved on this device. Read from the stored row alone
 - `note-events.ts` — same-page / cross-tab inbox-repaint bus
 
 ## Wiring (must stay true)

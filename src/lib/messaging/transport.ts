@@ -234,15 +234,17 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
       clearTimeout(timer);
     }
     deposited = res.ok;
-    if (!res.ok && res.status >= 400 && res.status < 500) {
+    // 408 is not a refusal: the relay may have read the request before it gave up waiting (relay-tiers.ts treats it the same way).
+    const refused = res.status >= 400 && res.status < 500 && res.status !== 408;
+    if (refused) {
       refusedStatus = res.status;
     }
-    // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx is a DEFINITE refusal (400/413/429-at-cap: the
+    // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx (but 408) is a DEFINITE refusal (400/413/429-at-cap: the
     // relay looked at it and stored nothing), and it is its own stage ('refused'): the sealed message did reach the relay, so it is not
     // "nothing left this device". Anything else without a 2xx (a 5xx, and especially a 502/504 from the gateway in front of the relay) can
     // come back AFTER the relay stored the envelope (an upstream timeout, a crash after insert), so it is UNCONFIRMED, never "not sent":
     // "not sent, still in the box" would invite a resend that duplicates, with no relay-side dedupe yet (Flint #852).
-    if (!res.ok && !(res.status >= 400 && res.status < 500)) {
+    if (!res.ok && !refused) {
       throw new Error(`the relay answered ${res.status}; it may have stored the message`);
     }
     prog.stage = deposited ? 'after-deposit' : 'refused';
@@ -263,7 +265,9 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     retention: { expires_at: null },
     wire_type: NOTE_WIRE_TYPE,
     receipt_nonce, // source-of-truth for verifying the recipient's delivery receipt (delivered stays unset until then)
-    receipt_key, // S62: the only secret that verifies the recipient's MAC receipt; encrypted at rest with the note, never shown or exported
+    // S62: the only secret that verifies the recipient's MAC receipt; encrypted at rest with the note, never shown or exported. A note that was not sent can never be confirmed: it keeps no key.
+    ...(deposited ? { receipt_key } : {}),
+    relay: deposited ? 'taken' : 'not-sent', // every unclear result has thrown above
   };
   await (args.io?.putNote ?? putNote)(local);
 
