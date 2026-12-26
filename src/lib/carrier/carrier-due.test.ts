@@ -48,7 +48,7 @@ async function phone(n: number, opts: { mailboxUp?: boolean; linked?: boolean } 
   // The clock starts far enough from zero that it stays a real (positive) time after it is moved back a month.
   const t = { now: 100_000_000_000, mono: 0 };
   const peers = Array.from({ length: n }, (_, i) => peerN(i));
-  const keys = new Map<string, { current: { key: Uint8Array; passId: string } | null; second: { key: Uint8Array; state: 'waiting' | 'leaving'; passId: string } | null }>();
+  const keys = new Map<string, { current: { key: Uint8Array; passId: string } | null; others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> }>();
   const count = { rowReads: 0, deposits: 0, cells: 0, rowsRead: new Set<string>() };
   /** `offline`: the upload itself fails (nothing reaches the relay, nothing is answered). */
   const net = { offline: false };
@@ -64,7 +64,7 @@ async function phone(n: number, opts: { mailboxUp?: boolean; linked?: boolean } 
   const start = () => {
     const c = createUpdateCarrier({
       me: ME,
-      keys: async (peer) => keys.get(peer) ?? { current: { key: PAIR, passId: 'p1' }, second: null },
+      keys: async (peer) => keys.get(peer) ?? { current: { key: PAIR, passId: 'p1' }, others: [] },
       transport: {
         async depositBatch(cells) {
           if (net.offline) throw new Error('offline');
@@ -111,7 +111,7 @@ function contactOf(p: Phone, peer: string) {
   const store = memoryCarrierStore();
   const c = createUpdateCarrier({
     me: peer,
-    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, second: null }),
+    keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
     transport: {
       async depositBatch(cells) {
         for (const x of cells) box.push(x.sealed);
@@ -352,7 +352,7 @@ test('D10 keysChanged(peer): that contact\'s new current set is visited on the n
   await p.c.send(update(peer));
   await p.c.tick(p.t.now);
   assert.equal((await p.row(peer)).out.length, 1, 'the old set holds the update the mailbox refused');
-  p.keys.set(peer, { current: { key: K2, passId: 'p2' }, second: { key: PAIR, state: 'leaving', passId: 'p1' } });
+  p.keys.set(peer, { current: { key: K2, passId: 'p2' }, others: [{ key: PAIR, state: 'leaving', passId: 'p1' }] });
   await p.c.keysChanged(peer);
   p.t.mono += 1_000;
   p.reset();

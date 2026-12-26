@@ -8,6 +8,7 @@ import * as store from '@/lib/identity/client-store';
 import { pendingVisibilityFor, recordPendingVisibility } from '@/lib/contacts/pending-visibility';
 import { setContactVisibility, storedContactVisibility } from '@/lib/contacts/set-contact-visibility';
 import { atrestRowKey } from '@/lib/identity/atrest-test-fixture';
+import { isContactBlocked } from '@/components/trust-actions/trust-actions';
 
 export interface OwnerKeys {
   fingerprint: string;
@@ -183,6 +184,8 @@ const harness = {
   addContact,
   setContact: (ownerFp: string, fingerprint: string, visible: boolean) => setContactVisibility(ownerFp, fingerprint, visible),
   contactIs: (ownerFp: string, fingerprint: string) => storedContactVisibility(ownerFp, fingerprint),
+  // null = not in the book
+  isBlocked: async (ownerFp: string, fingerprint: string) => { const r = await store.getContactByFingerprint(ownerFp, fingerprint); return r ? isContactBlocked(r) : null; },
 };
 export type JoinerHarness = typeof harness;
 (window as unknown as { __join: JoinerHarness }).__join = harness;

@@ -75,10 +75,10 @@ test('E-SET a key set that ends BEFORE the next set\'s row has taken anything: w
   await pump(w, [[A, a], [B, b]], t);
   assert.deepEqual(got.map((x) => x.text), ['one']);
   // A pass exchange: both phones move to the new key, and the old set ends on the receiving phone before its new row takes anything.
-  await keys(w, b, B, A, { current: cur(K2), second: null });
+  await keys(w, b, B, A, { current: cur(K2), others: [] });
   await b.endSet(A, OLD);
   assert.equal(await w.stores.get(B)!.getRow(R(A)), undefined, 'the ended set\'s row is gone');
-  await keys(w, a, A, B, { current: cur(K2), second: null });
+  await keys(w, a, A, B, { current: cur(K2), others: [] });
   await a.endSet(B, OLD);
   await note(a, B, 'two');
   await pump(w, [[A, a], [B, b]], t);
@@ -100,8 +100,8 @@ test('E-REMOVE a contact removed and added again (a new pass exchange): the orde
   await b.endPeer(A); // removed
   assert.equal(await w.stores.get(B)!.getEraFloor!(A), floor, 'a Remove keeps the floor');
   // Added again: a new pass exchange; the removed link's key is gone on both phones.
-  await keys(w, b, B, A, { current: cur(K2), second: null });
-  await keys(w, a, A, B, { current: cur(K2), second: null });
+  await keys(w, b, B, A, { current: cur(K2), others: [] });
+  await keys(w, a, A, B, { current: cur(K2), others: [] });
   await a.endSet(B, OLD);
   await note(a, B, 'after');
   await pump(w, [[A, a], [B, b]], t);

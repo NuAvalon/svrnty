@@ -1,29 +1,32 @@
 'use client';
 
 /** "The link isn't finished yet" with "Send again", on a contact's own page. Shows itself only while this device's mark says the person has not answered; dark while the pass exchange is off.
- * For the person who accepted: the line that the other side is on another server, while their set waits. */
+ * For the person who accepted: the line that the other side is on another server, while their set waits; or that the invite ended because no answer came. */
 import { useEffect, useState } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { cardVerbBtnStyle } from '@/components/ui/CardActionMenu';
 import { linkIsUnfinished, sendSetAgain } from '@/lib/trust/giver-set-again';
 import { linkIsElsewhere } from '@/lib/trust/link-elsewhere';
-import { LINK_ELSEWHERE, LINK_SEND_AGAIN, LINK_SEND_FAILED, LINK_SENT, linkStaysLine, linkUnfinishedLine } from './link-unfinished-copy';
+import { inviteEndedUnanswered } from '@/lib/trust/invite-ended';
+import { inviteEndedLine, LINK_ELSEWHERE, LINK_SEND_AGAIN, LINK_SEND_FAILED, LINK_SENT, linkStaysLine, linkUnfinishedLine } from './link-unfinished-copy';
 
 export function LinkUnfinishedNotice({ owner, peer, name }: { owner: string; peer: string; name: string }) {
   const [shown, setShown] = useState(false);
   const [elsewhere, setElsewhere] = useState(false);
+  const [ended, setEnded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<string | null>(null);
   useEffect(() => {
     let live = true;
     void linkIsUnfinished(owner, peer).then((u) => { if (live) setShown(u); });
     void linkIsElsewhere(owner, peer).then((e) => { if (live) setElsewhere(e); });
+    void inviteEndedUnanswered(owner, peer).then((e) => { if (live) setEnded(e); });
     return () => { live = false; };
   }, [owner, peer]);
-  if (elsewhere) {
+  if (elsewhere || (ended && !shown)) {
     return (
-      <p data-testid="link-elsewhere" style={{ margin: '10px 16px 0', padding: 10, borderRadius: 12, border: `1px solid ${E.border}`, background: E.surface, fontFamily: E.fontSans, fontSize: 13, lineHeight: 1.45, color: E.text }}>
-        {LINK_ELSEWHERE}
+      <p data-testid={elsewhere ? 'link-elsewhere' : 'invite-ended'} style={{ margin: '10px 16px 0', padding: 10, borderRadius: 12, border: `1px solid ${E.border}`, background: E.surface, fontFamily: E.fontSans, fontSize: 13, lineHeight: 1.45, color: E.text }}>
+        {elsewhere ? LINK_ELSEWHERE : inviteEndedLine(name)}
       </p>
     );
   }

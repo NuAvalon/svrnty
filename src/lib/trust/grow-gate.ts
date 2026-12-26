@@ -36,6 +36,7 @@ import {
 } from '@/lib/identity/client-store';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { casRetry } from '@/lib/identity/contact-cas';
+import { frameSafeName, isBlankName } from '@/lib/identity/frame-safe-name';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
 import type { PendingJoiner } from '@/lib/trust/joiner-response';
 import { holdEpoch, noteGateReport, type GateReport, type GateReportKind } from '@/lib/trust/carried-pass-hold';
@@ -74,7 +75,17 @@ export const GATE_COPY = {
   groupLabel: 'Group (optional)',
   notesLabel: 'Note (optional)',
   provenance: 'Joined from',
+  // Block at the Gate. The confirm's title is gateBlockConfirmTitle(name).
+  block: 'Block',
+  blockConfirmLine: "They'll be blocked and hidden. To undo it, open them in your contacts and choose Unblock.",
+  blockCancel: 'Cancel',
 } as const;
+
+/** The Block confirm's title. The name is the stranger's own text, so it is filled the way the visibility switch fills it (visibilitySwitchFill): frameSafeName in quotes, so it
+ *  can't read as our sentence, close the quotes or reorder the line (bidi controls go); a name that shows nothing becomes "this person". */
+export function gateBlockConfirmTitle(name: unknown): string {
+  return `Block ${isBlankName(name) ? 'this person' : `"${frameSafeName(name)}"`}?`;
+}
 
 /** Clamp an attacker-typed display name for Gate / admit (defense-in-depth, not XSS). */
 export function clampArrivalName(raw: unknown): string {
