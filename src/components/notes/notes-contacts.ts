@@ -33,7 +33,7 @@ export type ContactRow = {
   peer_fingerprint?: string | null;
   peer_name?: string | null;
   blocked?: boolean;
-  metadata?: { blocked?: boolean; sample_fingerprint?: string } | null;
+  metadata?: { blocked?: boolean } | null;
 };
 
 function isBlocked(row: ContactRow): boolean {

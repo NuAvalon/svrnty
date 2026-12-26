@@ -124,7 +124,7 @@ function bookNames(records: ContactRow[]): FieldName[] {
   const seen = new Set<string>();
   for (const row of records) {
     const fingerprint = normalizeFingerprintHex(
-      String(row.fingerprint || row.peer_fingerprint || row.metadata?.sample_fingerprint || ''),
+      String(row.fingerprint || row.peer_fingerprint || ''),
     );
     if (fingerprint.length < 16 || seen.has(fingerprint)) continue;
     seen.add(fingerprint);

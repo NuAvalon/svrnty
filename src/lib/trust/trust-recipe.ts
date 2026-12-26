@@ -117,17 +117,15 @@ export function ownerStampNames(source: { owner_verify?: OwnerLocalVerify; metad
 }
 
 /**
- * The key a contact is checked against: the record's `fingerprint`, else the edge's `peer_fingerprint`, else the stand-in a keyless demo row carries
- * (the store drops the real field on a keyless row, and the edge projection already falls back to `metadata.sample_fingerprint`). Never the
- * contact's id: an id is not a key. A real fingerprint always wins over the stand-in.
+ * The key a contact is checked against: the record's `fingerprint`, else the edge's `peer_fingerprint`. A contact without keys has none. Never the
+ * contact's id: an id is not a key. Never a number out of the metadata: a file can put any number there.
  */
 export function currentFingerprintOf(source: {
   fingerprint?: string | null;
   peer_fingerprint?: string | null;
   metadata?: Record<string, unknown>;
 }): string {
-  const standIn = source.metadata?.sample_fingerprint;
-  return source.fingerprint || source.peer_fingerprint || (typeof standIn === 'string' ? standIn : '') || '';
+  return source.fingerprint || source.peer_fingerprint || '';
 }
 
 /**

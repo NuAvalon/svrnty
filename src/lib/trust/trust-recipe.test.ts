@@ -209,23 +209,23 @@ test('trustGrantRefused: a GRANT needs a stamp for the current key; everything e
   assert.equal(trustGrantRefused(false, false, rec({})), false, 'a record that is not trusted is not a grant');
 });
 
-// ── keyless demo rows: the store drops their fingerprint, the edge projection falls back to a stand-in ──────────────────────────────────
+// ── contacts without keys: no number to check against, whatever their metadata says ──────────────────────────────────
 
-test('the key a contact is checked against: its fingerprint, else the edge\'s, else the demo stand-in; never its id', () => {
+test('the key a contact is checked against: its fingerprint, else the edge\'s; never its id, never a number out of the metadata', () => {
   const standIn = '7e51a00000000000000000000000000000000008';
   assert.equal(currentFingerprintOf({ fingerprint: FP_A, peer_fingerprint: FP_B, metadata: { sample_fingerprint: standIn } }), FP_A);
   assert.equal(currentFingerprintOf({ peer_fingerprint: FP_B, metadata: { sample_fingerprint: standIn } }), FP_B);
-  assert.equal(currentFingerprintOf({ metadata: { sample_fingerprint: standIn } }), standIn);
+  assert.equal(currentFingerprintOf({ metadata: { sample_fingerprint: standIn } }), '');
   assert.equal(currentFingerprintOf({ id: 'contact-1', metadata: {} } as never), '', 'an id is not a key');
-  assert.equal(currentFingerprintOf({ metadata: { sample_fingerprint: 42 } }), '');
 });
 
-test('a keyless demo row is verified against its stand-in: the stamp counts for it, and a real fingerprint always wins over the stand-in', () => {
+test('a stamp that names a number out of the metadata counts for nobody, and such a contact cannot be trusted', () => {
   const standIn = '7e51a00000000000000000000000000000000008';
-  const demo = { metadata: { sample_fingerprint: standIn } as Record<string, unknown> };
-  const stamp = ownerVerifyPersistPatch(demo.metadata, 'other_channel', currentFingerprintOf(demo)).owner_verify;
-  assert.equal(ownerHasVerified({ ...demo, owner_verify: stamp }), true);
+  const row = { metadata: { sample_fingerprint: standIn } as Record<string, unknown> };
+  const stamp = ownerVerifyPersistPatch({}, 'other_channel', standIn).owner_verify;
+  assert.equal(ownerHasVerified({ peer_fingerprint: standIn, owner_verify: stamp }), true, 'control: the stamp is good for whoever has that number');
+  assert.equal(ownerHasVerified({ ...row, owner_verify: stamp }), false);
   assert.equal(ownerHasVerified({ metadata: {}, owner_verify: stamp }), false, 'no key at all: nothing to check against');
-  assert.equal(ownerHasVerified({ fingerprint: FP_B, metadata: { sample_fingerprint: standIn }, owner_verify: stamp }), false, 'a real fingerprint is not replaced by the stand-in');
-  assert.equal(trustGrantRefused(false, true, { ...demo, owner_verify: stamp }), false, 'so a demo row can be trusted after Verify');
+  assert.equal(ownerHasVerified({ fingerprint: FP_B, metadata: { sample_fingerprint: standIn }, owner_verify: stamp }), false, 'nor beside a real fingerprint');
+  assert.equal(trustGrantRefused(false, true, { ...row, owner_verify: stamp }), true, 'no key, no trust');
 });
