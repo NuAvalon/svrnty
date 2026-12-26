@@ -40,9 +40,9 @@ test('T4 the compose box reads the cap through noteBodyCap and renders the size 
 
 test('T4 a 413 refusal uses the too-long line and keeps the draft; other refusals keep the existing line and clear it', () => {
   const src = inbox();
-  assert.match(src, /if \(result\.refusedStatus === 413\) \{\s*setStatus\(NOTES_COPY\.notSentTooLong\);\s*\} else \{\s*setStatus\(notSentMessage\(selected\)\);\s*setDraft\(''\);\s*\}/);
+  assert.match(src, /if \(result\.refusedStatus === 413\) \{\s*setStatus\(\{ taken: result\.deposited, text: NOTES_COPY\.notSentTooLong \}\);\s*\} else \{\s*setStatus\(\{ taken: result\.deposited, text: notSentMessage\(selected\) \}\);\s*setDraft\(''\);\s*\}/);
   assert.doesNotMatch(src, /setDraft\(''\);\s*setActiveThreadId\(result\.thread_id\)/, 'draft clearing is refusal-aware, not unconditional');
-  const non413 = src.match(/else \{\s*setStatus\(notSentMessage\(selected\)\);\s*setDraft\(''\);\s*\}/);
+  const non413 = src.match(/else \{\s*setStatus\(\{ taken: result\.deposited, text: notSentMessage\(selected\) \}\);\s*setDraft\(''\);\s*\}/);
   assert.ok(non413, 'the non-413 branch remains explicit');
   assert.ok(!non413[0].includes('notSentTooLong'));
 });
