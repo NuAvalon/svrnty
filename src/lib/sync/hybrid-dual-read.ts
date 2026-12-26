@@ -44,8 +44,46 @@ export function asMailboxEnvelopePackage(blob: string): MailboxEnvelopePackage |
   return o as unknown as MailboxEnvelopePackage;
 }
 
+/**
+ * The v2 wire form: the v1 package minus mailbox_fp (the one field that is the same on every letter to one mailbox, so a relay could link them), labelled v: 2.
+ * Nothing else differs, so the crypto is v1's. The "2" is NOT bound by the seal (the seal binds a fixed v1): what protects a v2 letter is that it is read only
+ * through the gate (asGatedEnvelopePackage, openHybridForCycle) and opened with the owner's OWN mailbox_fp put back (restoreV1).
+ */
+export type MailboxEnvelopePackageV2 = Omit<MailboxEnvelopePackage, 'v' | 'mailbox_fp'> & { v: 2 };
+export type GatedEnvelopePackage = MailboxEnvelopePackage | MailboxEnvelopePackageV2;
+
+/** The v2 shape, fail-closed like asMailboxEnvelopePackage. A v2 letter that CARRIES a mailbox_fp (any value) is not a v2 letter: refused, never overwritten. */
+export function asV2EnvelopePackage(blob: string): MailboxEnvelopePackageV2 | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(blob);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const o = obj as Record<string, unknown>;
+  if (o.v !== 2) return null;
+  if ('mailbox_fp' in o) return null;
+  if (typeof o.epk !== 'string' || typeof o.kem_ct !== 'string') return null;
+  if (typeof o.nonce !== 'string' || typeof o.ct !== 'string') return null;
+  return o as unknown as MailboxEnvelopePackageV2;
+}
+
+/** The shape check of a session that HAS the gate: a v1 package or a v2 one. Every other reader keeps asMailboxEnvelopePackage, which refuses v2. */
+export function asGatedEnvelopePackage(blob: string): GatedEnvelopePackage | null {
+  return asMailboxEnvelopePackage(blob) ?? asV2EnvelopePackage(blob);
+}
+
+/** The v1 package a v2 letter was sealed as: v: 1 and the owner's OWN mailbox_fp put back. A carried mailbox_fp is refused (null), never overwritten. */
+export function restoreV1(pkg: MailboxEnvelopePackageV2, myFp: string): MailboxEnvelopePackage | null {
+  if ('mailbox_fp' in pkg) return null;
+  return { ...pkg, v: 1, mailbox_fp: myFp };
+}
+
 /** Open the hybrid envelope to the inner plaintext bytes (owner-secrets bound by the caller), or null. */
 export type EnvelopeOpener = (pkg: MailboxEnvelopePackage) => Promise<Uint8Array | null>;
+/** The same inside a gated session, where a v2 letter can reach the opener too. */
+export type GatedEnvelopeOpener = (pkg: GatedEnvelopePackage) => Promise<Uint8Array | null>;
 
 /** Parse decrypted inner bytes as THIS deposit type's wire, or null if it is not that type (the per-type
  *  discriminator — identical to the classical path's type-check, so no-cross-swallow is unchanged). */
@@ -57,13 +95,22 @@ export type WireParser<T> = (innerUtf8: string) => T | null;
  * a non-package blob (→ classical fallback), a wrong-key/corrupt open, or an inner wire of another type
  * (→ the demux falls through, no cross-swallow).
  */
-export function makeHybridOpener<T>(openEnvelope: EnvelopeOpener, parseWire: WireParser<T>): (blob: string) => Promise<T | null> {
+export function makeHybridOpener<T>(openEnvelope: EnvelopeOpener, parseWire: WireParser<T>): (blob: string) => Promise<T | null>;
+/** Inside a gated session: the gated shape check and the gated opener go together. */
+export function makeHybridOpener<T>(openEnvelope: GatedEnvelopeOpener, parseWire: WireParser<T>, shape: (blob: string) => GatedEnvelopePackage | null): (blob: string) => Promise<T | null>;
+export function makeHybridOpener<T>(
+  openEnvelope: EnvelopeOpener | GatedEnvelopeOpener,
+  parseWire: WireParser<T>,
+  shape: (blob: string) => GatedEnvelopePackage | null = asMailboxEnvelopePackage,
+): (blob: string) => Promise<T | null> {
+  // The overloads pair them: a v1 opener only ever meets the v1 shape check (the default), so only a gated opener can be handed a v2 package.
+  const openPkg = openEnvelope as GatedEnvelopeOpener;
   return async (blob: string): Promise<T | null> => {
-    const pkg = asMailboxEnvelopePackage(blob);
+    const pkg = shape(blob);
     if (!pkg) return null; // not a hybrid envelope → classical fallback
     let inner: Uint8Array | null;
     try {
-      inner = await openEnvelope(pkg);
+      inner = await openPkg(pkg);
     } catch {
       return null; // wrong keys / corrupt → not-ours-hybrid; classical fallback still tried by the dual-read
     }
