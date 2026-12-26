@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import * as store from '@/lib/identity/client-store';
 import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
+import { CARRIER_SETS_PER_STATE } from '@/lib/carrier/update-carrier';
 
 const PASS = 'carrier-key-ports-passphrase';
 const OWNER = 'a1'.repeat(32);
@@ -53,4 +54,8 @@ test('KP4 an UNREADABLE pass book (sealed under another passphrase) throws, neve
   store.lockSession();
   await store.initSessionKey(PASS);
   assert.ok((await store.createCarrierKeyPorts(OWNER).issuedPassIds('c1'.repeat(32))).length === 1, 'under the first passphrase it reads again');
+});
+
+test('KP-BOUND the carrier takes exactly as many sets of one state as the store keeps: one raised alone would silence the contact', () => {
+  assert.equal(CARRIER_SETS_PER_STATE, store.SETS_PER_STATE);
 });

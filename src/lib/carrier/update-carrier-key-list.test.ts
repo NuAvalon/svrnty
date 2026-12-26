@@ -179,3 +179,58 @@ test('KEY LIST: a waiting set that completes as the LOSER keeps receiving, is pr
   assert.deepEqual(await cellsUnder(w, B, A, PAIR, from), [], 'the waiting set sends nothing, not even an ack');
   assert.ok((await cellsUnder(w, B, A, NEW, from)).length > 0, 'what Bo sends goes under the current set');
 });
+
+// THE ORDER COMES FROM THE PROVIDER'S LIST, NOT FROM THE ERA. An era counts takes: a set this phone never used takes last and would
+// look newest. A holder of an old key of the pair must not get updates delivered once a newer set has been used.
+async function rounds(w: World, a: ReturnType<World['phone']>, b: ReturnType<World['phone']>, n = 8): Promise<void> {
+  for (let i = 0; i < n; i++) {
+    await a.tick(0);
+    await w.fetch(B, A);
+    await b.tick(0);
+    await w.fetch(A, B);
+  }
+}
+const OLD = KEY(15);
+const onlyKey = (key: Uint8Array) => ({ current: cur(key), others: [] });
+
+test('ORDER BY LIST: once the current set is used, an old key speaking on a never-used leaving set gets nothing delivered; the current set goes on', async () => {
+  const w = world();
+  const a = w.phone(A, () => 0);
+  const b = w.phone(B, () => 0);
+  w.keySets.set(`${A}>${B}`, onlyKey(K2));
+  w.keySets.set(`${B}>${A}`, { current: cur(K2), others: [set(OLD, 'leaving')] });
+  await send(a, B, 'cur-1');
+  await rounds(w, a, b);
+  assert.deepEqual(bodies(w, B), ['cur-1']);
+  w.keySets.set(`${A}>${B}`, onlyKey(OLD)); // somebody who holds only the old key
+  await send(a, B, 'old-1');
+  await rounds(w, a, b);
+  await send(a, B, 'old-2');
+  await rounds(w, a, b);
+  assert.deepEqual(bodies(w, B), ['cur-1'], 'nothing on the old set is delivered');
+  // Back on the current set. This test's one phone really holds K2, so its carrier moves the two never-acked updates there and they
+  // arrive through the current set, once each. A separate holder of only the old key could not do that.
+  w.keySets.set(`${A}>${B}`, onlyKey(K2));
+  await send(a, B, 'cur-2');
+  await rounds(w, a, b);
+  assert.ok(bodies(w, B).includes('cur-2'), JSON.stringify(bodies(w, B)));
+  for (const body of ['old-1', 'old-2']) assert.ok(bodies(w, B).filter((x) => x === body).length <= 1, `${body} at most once`);
+  assert.equal((await w.stores.get(B)!.getRow(R(A, OLD)))?.recvHighest ?? '0', '0', 'the old set itself used nothing');
+});
+
+test('ORDER BY LIST: among leaving sets, a used NEWER set closes a never-used older one, whatever the eras say', async () => {
+  const w = world();
+  const a = w.phone(A, () => 0);
+  const b = w.phone(B, () => 0);
+  w.keySets.set(`${A}>${B}`, onlyKey(K2));
+  w.keySets.set(`${B}>${A}`, onlyKey(K2));
+  await send(a, B, 'on K2');
+  await rounds(w, a, b);
+  assert.deepEqual(bodies(w, B), ['on K2']);
+  // Bo moves on: a new current set nobody has used yet, K2 leaving (newer), OLD leaving (older, never used).
+  w.keySets.set(`${B}>${A}`, { current: cur(NEW), others: [set(K2, 'leaving'), set(OLD, 'leaving')] });
+  w.keySets.set(`${A}>${B}`, onlyKey(OLD));
+  await send(a, B, 'old');
+  await rounds(w, a, b);
+  assert.deepEqual(bodies(w, B), ['on K2'], 'the older leaving set uses nothing after the newer one was used');
+});
