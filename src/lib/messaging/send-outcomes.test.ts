@@ -21,6 +21,7 @@ import type { NoteRecord } from './types';
 import { memIO } from './ratchet-test-io';
 import { NOTES_COPY } from '../../components/notes/notes-copy';
 import { sendNoteFromInbox } from '../../components/notes/notes-send';
+import { statusLabel, storedNoteStatus } from '../../components/notes/notes-status';
 
 function ratchetIdentity(): RatchetIdentity {
   const x25519Sec = x25519.utils.randomSecretKey();
@@ -34,7 +35,7 @@ const idOf = (a: Minted) => a.introduction.card.identity as unknown as { fingerp
 
 type Over = Partial<SendNoteToPeerArgs['io']> & { fetchImpl?: typeof fetch; postTimeoutMs?: number };
 
-async function flow(over: Over = {}) {
+async function flow(over: Over & { noKem?: boolean } = {}) {
   const [sender, peer] = [await mintHeadlessAgent({ throwaway: true }), await mintHeadlessAgent({ throwaway: true })];
   const stored: NoteRecord[] = [];
   const posts: string[] = [];
@@ -49,7 +50,7 @@ async function flow(over: Over = {}) {
     senderPqSigPublicKey: idOf(sender).pq_sig_public_key,
     peerFingerprint: 'fp-them',
     peerPublicKeyArmored: idOf(peer).public_key,
-    peerPqKemPublicKey: idOf(peer).pq_kem_public_key,
+    peerPqKemPublicKey: over.noKem ? undefined : idOf(peer).pq_kem_public_key,
     body: 'hello there',
     ownerRatchet: me,
     peerRatchet: peerOf(them),
@@ -109,8 +110,8 @@ test('refused: a 4xx (definite refusal) followed by a local-save failure is its 
   }
 });
 
-test('unconfirmed: a 5xx (500, 502, 504) may have come back AFTER the relay stored it, so it is NOT "not sent" and nothing is saved as not-sent', async () => {
-  for (const status of [500, 502, 503, 504]) {
+test('unconfirmed: a 5xx (500, 502, 504) or a 408 may have come back AFTER the relay stored it, so it is NOT "not sent" and nothing is saved as not-sent', async () => {
+  for (const status of [408, 500, 502, 503, 504]) {
     const f = await flow({ fetchImpl: (async () => new Response('gateway', { status })) as typeof fetch });
     const e = await failure(f.call);
     assert.equal(e.kind, 'unconfirmed', `HTTP ${status}`);
@@ -118,6 +119,36 @@ test('unconfirmed: a 5xx (500, 502, 504) may have come back AFTER the relay stor
     assert.equal(f.posts.length, 1);
     assert.equal(f.stored.length, 0, 'no "not sent" local record that would invite a duplicate resend');
   }
+});
+
+// ── THE MARK IN THE SAVED ROW: what the screen says after a reload comes from the row alone ─────────────────────────────
+
+const refusing = (status: number) => ({ fetchImpl: (async () => new Response('x', { status })) as typeof fetch });
+for (const [name, over, mark, label] of [
+  ['the relay took it', {}, 'taken', NOTES_COPY.sentToRelay],
+  ['refused with 400', refusing(400), 'not-sent', NOTES_COPY.notSent],
+  ['refused with 413', refusing(413), 'not-sent', NOTES_COPY.notSent],
+  ['refused with 429 (a full mailbox)', refusing(429), 'not-sent', NOTES_COPY.notSent],
+  ['no post-quantum key, so nothing was posted', { noKem: true }, 'not-sent', NOTES_COPY.notSent],
+] as const) {
+  test(`saved row, ${name}: the row says so, and reads the same after a reload`, async () => {
+    const f = await flow(over);
+    await f.call();
+    assert.equal(f.stored.length, 1);
+    const row = JSON.parse(JSON.stringify(f.stored[0])) as NoteRecord; // as it comes back from the store
+    assert.equal(row.relay, mark);
+    assert.equal(statusLabel(storedNoteStatus(row)), label);
+    assert.equal('receipt_key' in row, mark === 'taken', 'a note that was not sent can never be confirmed, so it keeps no key');
+  });
+}
+
+test('the mark stays on this phone: the message that is posted does not carry it', () => {
+  const src = readFileSync(join(process.cwd(), 'src/lib/messaging/transport.ts'), 'utf8');
+  const wire = src.slice(src.indexOf('const unsignedWire: NoteWireV0 = {'));
+  assert.doesNotMatch(wire.slice(0, wire.indexOf('};')), /relay/);
+  const types = readFileSync(join(process.cwd(), 'src/lib/messaging/types.ts'), 'utf8');
+  const t = types.slice(types.indexOf('export interface NoteWireV0 {'));
+  assert.doesNotMatch(t.slice(0, t.indexOf('\n}')), /^\s*relay\??:/m);
 });
 
 // ── UNCONFIRMED ──────────────────────────────────────────────────────────────────────────────────────────────────────

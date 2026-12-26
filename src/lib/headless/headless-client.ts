@@ -574,6 +574,8 @@ export async function sendNoteFromHeadless(args: {
     receipt_nonce,
     // only a deposited note can ever be confirmed; a fail-closed (not sent) copy keeps no key
     ...(deposited ? { receipt_key } : {}),
+    // an unclear answer (a timeout, a 5xx) from any relay says nothing: no mark
+    ...(deposited ? { relay: 'taken' as const } : outcome?.unconfirmed ? {} : { relay: 'not-sent' as const }),
   });
   return { note_id, thread_id, deposited, ...(outcome ? { tier: outcome.tier, unconfirmed: outcome.unconfirmed, ...(outcome.status !== undefined ? { status: outcome.status } : {}), ...(outcome.unconfirmedBy ? { unconfirmedBy: outcome.unconfirmedBy } : {}) } : {}) };
 }

@@ -61,7 +61,7 @@ import {
 import { loadOwnerNoteSender, type OwnerNoteSender } from './notes-keys';
 import { sendNoteFromInbox } from './notes-send';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
-import { outboundStatus, statusLabel, peerSendsReceipts, showAwaitingHint, showRatchetOffLine, type NoteBubbleStatus } from './notes-status';
+import { storedNoteStatus, statusLabel, peerSendsReceipts, showAwaitingHint, showRatchetOffLine } from './notes-status';
 import { boundDisplayText, formatFingerprintShort } from './notes-text';
 import { noteBodyCap, noteBodyBytes, noteFits } from '@/lib/messaging/note-size';
 
@@ -181,7 +181,6 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   }, [ownerFp]);
   const [sender, setSender] = useState<OwnerNoteSender | null>(null);
   const [senderProblem, setSenderProblem] = useState<{ send: string; notice: string } | null>(null); // why the keys didn't load (refused, or the session is locked); Send and the notice say it instead of "missing keys"
-  const [failedIds, setFailedIds] = useState<Record<string, true>>({});
   const [mobilePane, setMobilePane] = useState<'people' | 'thread'>('people');
   const [query, setQuery] = useState('');
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -529,7 +528,6 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
         return;
       }
       if (!result.deposited) {
-        setFailedIds((prev) => ({ ...prev, [result.note_id]: true }));
         // deposited:false = the relay refused it (a 4xx) or the recipient was skipped (S14, no verified PQ KEM key). Either way it is not sent.
         if (result.refusedStatus === 413) {
           setStatus(NOTES_COPY.notSentTooLong);
@@ -554,14 +552,6 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     if (e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
     if (!busy) void onSend();
-  };
-
-  const bubbleStatus = (note: NoteRecord): NoteBubbleStatus => {
-    if (note.direction !== 'outbound') return 'inbound';
-    if (failedIds[note.note_id]) return 'not-sent';
-    // delivered flips to 'delivered' ONLY when a verified receipt set note.delivered (consume seam);
-    // otherwise the honest 2xx floor ('sent-unconfirmed' → "Sent to the relay"). (Athena — Nov-5 delivered-receipt.)
-    return outboundStatus(true, note.delivered === true);
   };
 
   const cap = noteBodyCap();
@@ -878,7 +868,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
           >
             {notes.map((n, i) => {
               const outbound = n.direction === 'outbound';
-              const status = bubbleStatus(n);
+              const status = storedNoteStatus(n); // from the row alone: the same after a reload
               const label = statusLabel(status);
               // Secondary hint under a deposited-but-unconfirmed outbound note. It PROMISES a receipt may come, so it is
               // gated twice: (1) PER-NOTE, only a note sent through the live flow (it carries receipt_nonce; Hypatia #172241 +

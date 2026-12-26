@@ -4,7 +4,7 @@
 
 import { NOTES_COPY } from './notes-copy';
 
-export type NoteBubbleStatus = 'sent-unconfirmed' | 'inbound' | 'not-sent' | 'delivered';
+export type NoteBubbleStatus = 'sent-unconfirmed' | 'inbound' | 'not-sent' | 'saved' | 'delivered';
 
 /**
  * Outbound status. `delivered` is TRUE only when a cryptographically VERIFIED delivery receipt has
@@ -17,10 +17,19 @@ export function outboundStatus(deposited: boolean, delivered = false): NoteBubbl
   return deposited ? 'sent-unconfirmed' : 'not-sent';
 }
 
+/** The status of a STORED note, from the row alone, so it is the same after a reload. A row without a mark says only that it is saved here. */
+export function storedNoteStatus(note: { direction: string; delivered?: unknown; relay?: unknown }): NoteBubbleStatus {
+  if (note.direction !== 'outbound') return 'inbound';
+  if (note.delivered === true) return 'delivered';
+  if (note.relay === 'taken') return outboundStatus(true);
+  return note.relay === 'not-sent' ? outboundStatus(false) : 'saved';
+}
+
 export function statusLabel(status: NoteBubbleStatus): string {
   if (status === 'delivered') return NOTES_COPY.delivered;
   if (status === 'sent-unconfirmed') return NOTES_COPY.sentToRelay;
   if (status === 'not-sent') return NOTES_COPY.notSent;
+  if (status === 'saved') return NOTES_COPY.savedOnly;
   return '';
 }
 
@@ -79,6 +88,7 @@ export function statusIsHonest(status: NoteBubbleStatus, text: string): boolean 
     return text === NOTES_COPY.delivered && !/\b(Read|Expired)\b/.test(text);
   }
   if (FORBIDDEN_LIVE_STATUS.test(text)) return false;
+  if (status === 'saved' || text === NOTES_COPY.savedOnly) return status === 'saved' && text === NOTES_COPY.savedOnly; // it claims neither a send nor a refusal
   return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === '';
 }
 
@@ -89,5 +99,5 @@ export function statusIsHonest(status: NoteBubbleStatus, text: string): boolean 
  */
 export function statusIsHonestFloor(text: string): boolean {
   if (FORBIDDEN_LIVE_STATUS.test(text)) return false;
-  return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === '';
+  return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === NOTES_COPY.savedOnly || text === '';
 }

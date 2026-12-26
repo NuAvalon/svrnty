@@ -16,6 +16,8 @@ export const NOTES_COPY = {
   // this case too, which was wrong: a 2xx means the relay accepted it.
   sentToRelay: 'Sent to the relay',
   notSent: 'Not sent. Saved on this device.',
+  // A row saved before rows carried what the relay answered: nothing in it says whether the relay took it.
+  savedOnly: 'Saved on this device.',
   notSentTooLong: "Not sent: too long for the relay. It's still in the box: shorten it, then send.",
   sizeLeft,
   sizeOver,

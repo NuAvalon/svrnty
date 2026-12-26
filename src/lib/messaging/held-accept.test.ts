@@ -405,6 +405,18 @@ test('HG3 an ADMITTED sender\'s note carries none of the three keys at all, even
   for (const k of ['held', 'held_at', 'expiry_seen_at']) assert.equal(k in w.notes.get('g3')!, false, `and none on the stored row (${k})`);
 });
 
+test('an inbound note that names a relay mark (sender-chosen, signed) does not get it into the row, admitted or frozen', async () => {
+  for (const [id, how] of [['rm1', { admitted: true }], ['rm2', { frozen: true }]] as const) {
+    const w = await world();
+    const wire = await w.wireFor(id, await w.frame('a mark of its own'), 'thr', new Date().toISOString(), { relay: 'taken' });
+    assert.equal((wire as unknown as Record<string, unknown>).relay, 'taken', 'the wire the accept sees really carries it');
+    const out = await w.accept(wire, how);
+    assert.ok(out.r);
+    assert.equal('relay' in out.r!, false);
+    assert.equal('relay' in w.notes.get(id)!, false);
+  }
+});
+
 test('HG4 a REDELIVERY of a note already held keeps the stamps it has: sending it again does not restart its age or its grace', async () => {
   const w = await world();
   const sent = '2026-05-30T00:00:00.000Z';
