@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { outboundStatus, statusLabel, statusIsHonest, statusIsHonestFloor, storedNoteStatus } from './notes-status.js';
 import { NOTES_COPY } from './notes-copy.js';
+import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 
 test('outboundStatus: delivered ONLY when the verified flag is true; else the floor', () => {
   assert.equal(outboundStatus(true, false), 'sent-unconfirmed');
@@ -55,6 +56,33 @@ test('storedNoteStatus: from the row alone; without a mark it claims neither a s
   assert.equal(statusIsHonest('saved', NOTES_COPY.notSent), false);
   assert.equal(statusIsHonest('sent-unconfirmed', NOTES_COPY.savedOnly), false);
   assert.equal(statusIsHonestFloor(NOTES_COPY.savedOnly), true);
+});
+
+test('no confirmation: only a note the relay took, past the relay\'s hold, unconfirmed, and not to an agent', () => {
+  const T0 = Date.parse('2026-11-01T12:00:00.000Z');
+  const at = (ms: number, o: Record<string, unknown> = {}, agentContact = false) =>
+    storedNoteStatus({ direction: 'outbound', relay: 'taken', sent_at: new Date(T0).toISOString(), ...o }, { nowMs: T0 + ms, agentContact });
+  const PAST = RELAY_ENVELOPE_HOLD_MS + 1;
+  assert.equal(at(RELAY_ENVELOPE_HOLD_MS), 'sent-unconfirmed', 'the relay may still hold it');
+  assert.equal(at(PAST), 'no-confirmation');
+  assert.equal(at(-PAST), 'sent-unconfirmed', 'a clock set back says nothing');
+  assert.equal(at(PAST, { delivered: true }), 'delivered', 'a late receipt wins');
+  assert.equal(at(PAST, {}, true), 'sent-unconfirmed', 'an agent never confirms: its silence means nothing');
+  assert.equal(at(PAST, { relay: 'not-sent' }), 'not-sent');
+  assert.equal(at(PAST, { relay: undefined }), 'saved', 'a row that cannot say whether the relay took it');
+  assert.equal(at(PAST, { direction: 'inbound' }), 'inbound');
+  for (const sent_at of [undefined, null, '', 'yesterday', 0, {}]) assert.equal(at(PAST, { sent_at }), 'sent-unconfirmed', `${JSON.stringify(sent_at)} is no date`);
+  assert.equal(storedNoteStatus({ direction: 'outbound', relay: 'taken', sent_at: new Date(0).toISOString() }), 'sent-unconfirmed', 'no clock given: the floor');
+});
+
+test('no confirmation: its words belong to it alone, claim no failure, and name the relay\'s own number of days', () => {
+  assert.equal(statusLabel('no-confirmation'), NOTES_COPY.noConfirmation);
+  assert.equal(statusIsHonest('no-confirmation', NOTES_COPY.noConfirmation), true);
+  for (const s of ['sent-unconfirmed', 'not-sent', 'saved', 'delivered', 'inbound'] as const) assert.equal(statusIsHonest(s, NOTES_COPY.noConfirmation), false, s);
+  for (const t of [NOTES_COPY.sentToRelay, NOTES_COPY.notSent, NOTES_COPY.delivered, '']) assert.equal(statusIsHonest('no-confirmation', t), false, t);
+  assert.deepEqual([...NOTES_COPY.noConfirmation.matchAll(/(\d+) days/g)].map((m) => Number(m[1])), [30, 30]);
+  assert.equal(RELAY_ENVELOPE_HOLD_MS, 30 * 24 * 60 * 60 * 1000);
+  assert.doesNotMatch(NOTES_COPY.noConfirmation, /not delivered|not sent|failed|\b(Delivered|Read|Expired)\b/i);
 });
 
 test('statusIsHonestFloor (back-compat): the pure floor still forbids Delivered/Read/Expired', () => {

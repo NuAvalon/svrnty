@@ -16,6 +16,9 @@ export const NOTES_COPY = {
   // this case too, which was wrong: a 2xx means the relay accepted it.
   sentToRelay: 'Sent to the relay',
   notSent: 'Not sent. Saved on this device.',
+  // The relay took it, the relay's hold is over, and no receipt came. Says what is known: it may have arrived with its receipt lost, and a letter sent again
+  // after a friend's restore can lie at the relay for longer than this row's date says. The number is RELAY_ENVELOPE_HOLD_MS (pinned by a test).
+  noConfirmation: 'No confirmation after 30 days. The relay keeps a message for 30 days, so this one may never have arrived.',
   // A row saved before rows carried what the relay answered: nothing in it says whether the relay took it.
   savedOnly: 'Saved on this device.',
   notSentTooLong: "Not sent: too long for the relay. It's still in the box: shorten it, then send.",
