@@ -13,7 +13,7 @@ import {
   livingEdgeStatus,
   type LivingEdgeStatus,
 } from '@/lib/trust/living-edge-status';
-import { currentFingerprintOf } from '@/lib/trust/trust-recipe';
+import { sealSourceOf } from '@/lib/trust/trust-recipe';
 import type { TrustEdge } from '@/lib/trust/types';
 import { trustPhaseVisual } from '@/components/trust/trust-phase-visual';
 import { VivreBurn } from '@/components/VivreBurn';
@@ -159,9 +159,9 @@ export function MasterAddressBookList({
               }}
             >
               {showDistress ? <VivreBurn compact /> : null}
-              {currentFingerprintOf(row) ? (
+              {sealSourceOf(row) ? (
                 <span className="contact-hex" aria-hidden="true">
-                  <IdentitySeal fingerprint={currentFingerprintOf(row)} size={24} />
+                  <IdentitySeal fingerprint={sealSourceOf(row)} size={24} />
                 </span>
               ) : null}
               {selectionMode ? (

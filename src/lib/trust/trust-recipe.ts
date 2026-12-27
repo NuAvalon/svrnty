@@ -151,6 +151,11 @@ export function currentFingerprintOf(source: KeySource): string {
   return source.fingerprint || source.peer_fingerprint || '';
 }
 
+// Picture only. A key change must still change the number used for verification.
+export function sealSourceOf(row: KeySource): string {
+  return typeof row.did === 'string' && /^[0-9a-f]{64}$/.test(row.did) ? row.did : currentFingerprintOf(row);
+}
+
 /**
  * Verified at the contact's CURRENT key (currentFingerprintOf). The old
  * `verification` record is not read: it never said which key was checked (Email / QR / mutual_vouch were never "I made sure it's them" either).
@@ -204,6 +209,22 @@ export function formatFingerprintForVerify(fp: string): string {
   const parts: string[] = [];
   for (let i = 0; i < hex.length; i += 4) parts.push(hex.slice(i, i + 4));
   return parts.join(' ');
+}
+
+/** Carry only a comparison already made for these exact keys. The two copies can differ on old rows. */
+export function carryStamp(row: KeySource & { owner_verify?: OwnerLocalVerify }, currentId: string) {
+  if (!/^[0-9a-f]{64}$/.test(currentId)) return null;
+  function carried(stamp?: OwnerLocalVerify): OwnerLocalVerify | null {
+    if (!stamp || !stampMatchesKey(stamp, currentId)) return null;
+    return { owner_verified_at: stamp.owner_verified_at, method: stamp.method, current_fp: currentId };
+  }
+  const top = carried(row.owner_verify);
+  const meta = carried(row.metadata?.[META_KEY] as OwnerLocalVerify | undefined);
+  if (!top && !meta) return null;
+  return {
+    ...(top ? { owner_verify: top } : {}),
+    ...(meta ? { metadata: { ...row.metadata, [META_KEY]: meta } } : {}),
+  };
 }
 
 export function buildOwnerVerifyMeta(

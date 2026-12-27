@@ -76,22 +76,31 @@ test('two keyless rows have distinct graph keys and no fingerprints', () => {
   assert.deepEqual(computeTrustLayout(D, 'Owner', edges).nodes.filter(n => !n.isOwner).map(n => n.id).sort(), ['row1', 'row2']);
 });
 
-test('the pair asks for a stamp under the key and trust under the durable id', async () => {
-  const ask = async (stamp: string, trust: string) => {
-    const row = { ...next, ...ownerVerifyPersistPatch({}, 'in_person', stamp, { ...base, current_fp: stamp }),
-      beacon_public_key: 'beacon-key', beacon_key_generation: 2, beacon_key_signer: D };
+test('the pair checks current keys and asks trust under the derived id', async () => {
+  async function ask({ stamp = K2, trust = K2, derived = K2, signer = K2, identity = { did: D, current_fp: K2 } }:
+    { stamp?: string; trust?: string; derived?: string; signer?: string; identity?: { did?: string; current_fp?: string } } = {}) {
+    const row = { fingerprint: K2, ...identity, ...ownerVerifyPersistPatch({}, 'in_person', stamp,
+      'did' in identity ? { did: D, current_fp: stamp } : {}),
+      beacon_public_key: 'beacon-key', beacon_key_generation: 2, beacon_key_signer: signer };
     return (await createPairGate({
-      contacts: async () => [row], pairIdOf: async id => id, deriveId: async () => D,
+      contacts: async () => [row], pairIdOf: async id => id, deriveId: async () => derived,
       trustAnswer: (_, id) => id === trust, stampMatches: ownerStampNames,
-    }).check(D)).ok;
-  };
-  assert.equal(await ask(K1, D), false);
-  assert.equal(await ask(D, K2), false);
-  assert.equal(await ask(K2, K2), false);
-  assert.equal(await ask(K2, D), true);
+    }).check(K2)).ok;
+  }
+  assert.equal(await ask(), true);
+  assert.equal(await ask({ stamp: K1 }), false);
+  assert.equal(await ask({ stamp: D }), false);
+  assert.equal(await ask({ trust: D }), false);
+  assert.equal(await ask({ identity: { did: D, current_fp: K1 } }), false);
+  assert.equal(await ask({ derived: D }), false);
+  assert.equal(await ask({ signer: D }), false);
+  assert.equal(await ask({ identity: { did: 'bad', current_fp: K2 } }), false);
+  assert.equal(await ask({ identity: { did: D } }), false);
+  assert.equal(await ask({ identity: {} }), true);
 });
 
-test('contact comparisons and seals use the number reader', () => {
+test('contact comparisons use current keys and pictures use the seal source', () => {
+  let seals = 0;
   const root = 'src/components/';
   let sheets = 0;
   const ownerSeals = new Set([
@@ -115,7 +124,8 @@ test('contact comparisons and seals use the number reader', () => {
           assert.ok(attr && ts.isJsxAttribute(attr) && attr.initializer, path);
           const value = attr.initializer.getText(file);
           assert.doesNotMatch(value, /\.(?:peer_)?fingerprint\b/, path);
-          assert.match(value, /^\{\s*currentFingerprintOf\(/, path);
+          if (tag === 'IdentitySeal') seals++;
+          assert.match(value, tag === 'IdentitySeal' ? /^\{\s*sealSourceOf\(/ : /^\{\s*currentFingerprintOf\(/, path);
         }
       }
       ts.forEachChild(node, visit);
@@ -123,6 +133,37 @@ test('contact comparisons and seals use the number reader', () => {
     visit(file);
   }
   assert.equal(sheets, 3);
+  assert.equal(seals, 5);
+  // Restrict every use, including indirect paths through scan and stamp helpers.
+  for (const dir of ['src', 'app']) for (const path of readdirSync(dir, { recursive: true, encoding: 'utf8' })) {
+    if (!/\.tsx?$/.test(path) || path.includes('.test.')) continue;
+    const code = readFileSync(dir + '/' + path, 'utf8');
+    if (!code.includes('sealSourceOf')) continue;
+    const file = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, true);
+    function check(node: ts.Node) {
+      if (ts.isIdentifier(node) && node.text === 'sealSourceOf') {
+        const parent = node.parent;
+        if (ts.isFunctionDeclaration(parent)) assert.equal(path, 'lib/trust/trust-recipe.ts');
+        else if (ts.isImportSpecifier(parent)) assert.equal(parent.name.text, node.text, path);
+        else {
+          assert.ok(ts.isCallExpression(parent) && parent.expression === node, path);
+          // The call supplies the picture directly or checks whether to render it.
+          const use = parent.parent;
+          if (ts.isJsxExpression(use)) {
+            assert.ok(ts.isJsxAttribute(use.parent) && use.parent.name.getText(file) === 'fingerprint', path);
+            const element = use.parent.parent.parent;
+            assert.ok(ts.isJsxSelfClosingElement(element) && element.tagName.getText(file) === 'IdentitySeal', path);
+          } else {
+            assert.ok(ts.isConditionalExpression(use) || (ts.isBinaryExpression(use) && use.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken), path);
+            const branch = ts.isConditionalExpression(use) ? use.whenTrue : ts.isConditionalExpression(use.parent) ? use.parent.whenTrue : use.right;
+            assert.match(branch.getText(file), /<IdentitySeal fingerprint=\{sealSourceOf\(/, path);
+          }
+        }
+      }
+      ts.forEachChild(node, check);
+    }
+    check(file);
+  }
 });
 
 test('each contact has a separate place when only one has a key', () => {
@@ -152,4 +193,13 @@ test('focusing a contact without keys shows only their shared groups', () => {
 test('a caller cannot make an old stamp count by supplying the previous key', () => {
   assert.equal(ownerStampNames(first, K1), true);
   assert.equal(ownerStampNames(next, K1), false);
+});
+
+test('the book list hands the seal the same identity as the card', () => {
+  const code = readFileSync('src/components/ContactManagement.tsx', 'utf8');
+  const start = code.indexOf('const masterRows = ');
+  assert.ok(start > 0);
+  const row = code.slice(start, code.indexOf('});', start));
+  assert.match(row, /const edge = contactRecordToEdge\(c\);/);
+  assert.match(row, /\.\.\.contactKeyFields\(edge\),/);
 });
