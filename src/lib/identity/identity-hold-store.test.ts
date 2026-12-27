@@ -437,6 +437,18 @@ test('T13 a claim that was given up doesn\'t cost a real change: the owner\'s ow
   assert.deepEqual(r.leftOut, [hashOf(forged[0])], 'a copy that failed its check ends nothing: the left-out hash stays');
 });
 
+test('bytes that are no document are refused as a bad copy before anything is fitted or written; a record that holds such bytes is never written', async () => {
+  const junk = new Uint8Array(71); // shaped like a change with both signatures, carrying none
+  junk[0] = 1; junk[1] = 1; junk.set(new Uint8Array(32).fill(7), 38);
+  const s = await store();
+  await write(s, rec(start()));
+  const before = new Map(s.rows);
+  await assert.rejects(arrival(s, DID, junk), (e: unknown) => e instanceof HoldStoreError && e.why === 'bad-copy', 'turned away at the door, with its own reason');
+  await assert.rejects(write(s, rec(start({ unchecked: [junk] }))), (e: unknown) => e instanceof HoldStoreError && e.why === 'unreadable', 'and never written by another road');
+  assert.deepEqual(s.rows, before, 'nothing was written');
+  assert.equal((await arrival(s, DID, claims(1)[0])).stored, true, 'control: a real change for the same person is stored');
+});
+
 // ---- how a left-out hash ends --------------------------------------------------------------------------------------
 test('claimsAmong is the view\'s own rule: a hash the record holds no copy of IS a claim; one on the path, settled, over, against or answered is not', () => {
   const absent = new Uint8Array(32).fill(9);

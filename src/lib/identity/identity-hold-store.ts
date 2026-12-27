@@ -38,7 +38,7 @@ export type StoreOnlyField = 'v' | 'did' | 'owesAsk' | 'leftOut' | 'leftOutMore'
 const ROW_NAMES: (keyof StoredRow)[] = ['v', 'did', 'first', 'firstKeys', 'present', 'root', 'entries', 'unchecked', 'settled', 'over', 'against', 'mark', 'owesAsk', 'leftOut', 'leftOutMore'];
 
 export class HoldStoreError extends Error {
-  constructor(readonly why: 'storage' | 'unreadable' | 'limit' | 'bad-row-id') { super(`identity hold store: ${why}`); this.name = 'HoldStoreError'; }
+  constructor(readonly why: 'storage' | 'unreadable' | 'limit' | 'bad-row-id' | 'bad-copy') { super(`identity hold store: ${why}`); this.name = 'HoldStoreError'; }
 }
 class Unreadable extends Error {}
 
@@ -437,10 +437,13 @@ async function openRow(d: HoldDeps, id: string): Promise<{ row: HoldPin; record:
  * up, never somebody else. The one the index names is OPENED first: a count that differs from his row is mended and the choice is made again, each person at
  * most once; a row that doesn't open is passed over, his copies don't count toward the 64 and his row and entry stay as they are. FULL: when nobody holds more
  * than this person would, the copy is NOT stored: its hash stays as left out and the record owes an ask. `record` is the person's record WITHOUT the copy.
+ * Bytes that don't read as a change at all are refused first ('bad-copy'): they are no document, and a record that held them could never be written again.
  * The answer goes to planHoldWrite, which pins every row named here.
  */
 export async function fitHoldOverAll(d: HoldDeps, index: HoldIndexRead, read: HoldRead, record: HoldRecord, copy: Bytes): Promise<HoldFit> {
   if (index.state === 'unreadable' || read.index !== index || read.state === 'unreadable') throw new HoldStoreError('unreadable');
+  const first = readFirst(record.input.first);
+  if (first.ok && !readChange(copy, { first: first.value, beforeKeys: null }).ok) throw new HoldStoreError('bad-copy');
   let mine: HoldRecord;
   let mineCopies: number;
   try { mine = fitHoldCopy(record, copy); mineCopies = holdCopies(mine); } catch { throw new HoldStoreError('unreadable'); }
