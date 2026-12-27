@@ -235,6 +235,16 @@ export function fitHoldCopy(rec: HoldRecord, copy: Bytes): HoldRecord {
   }
 }
 
+/** The record as it stays when the new copy is NOT stored (brief e, f): what it held before, the copy's hash among the left-out ones, and it owes an ask.
+ *  null when the copy is the root's own bytes: those never go. */
+function notStored(rec: HoldRecord, copy: Bytes): HoldRecord | null {
+  const withIt: HoldRecord = { ...rec, input: { ...rec.input, unchecked: [...rec.input.unchecked, copy] } };
+  const { root, line, outside } = sortHoldCopies(withIt.input);
+  if (root?.bytes === copy) return null;
+  const it = [...line, ...outside].find((c) => c.bytes === copy);
+  return it ? { ...leaveOut(withIt, it), owesAsk: true } : null;
+}
+
 function overLimit(rec: HoldRecord): boolean {
   return rec.input.entries.length > HOLD_ENTRIES_MAX || rec.input.unchecked.length > HOLD_UNCHECKED_MAX || rec.leftOut.length > HOLD_LEFT_OUT_MAX;
 }
@@ -330,12 +340,19 @@ export interface HoldWritePlan { pins: HoldPin[]; writes: HoldWrite[] }
  * against ONE index read. REFUSES, writing nothing (HoldStoreError 'unreadable'), when the index or the row of a person written here is unreadable: only the
  * owner's own tap sets an index aside. Each written person's index count is worked out from his record. A record over its limits is never written ('limit').
  */
-export async function planHoldWrite(d: HoldDeps, index: HoldIndexRead, writes: { read: HoldRead; record: HoldRecord }[]): Promise<HoldWritePlan> {
+export async function planHoldWrite(d: HoldDeps, index: HoldIndexRead, writes: { read: HoldRead; record: HoldRecord }[], mended: HoldMend[] = []): Promise<HoldWritePlan> {
   if (index.state === 'unreadable') throw new HoldStoreError('unreadable');
   const names = await rowIdOf(d, HOLD_NAMES_INPUT);
   const rows: Record<string, { copies: number }> = Object.create(null);
   if (index.state === 'read') for (const [id, r] of Object.entries(index.index.rows)) rows[id] = { copies: r.copies };
   const plan: HoldWritePlan = { pins: [index.pin], writes: [] };
+  // A count mended from a row that was opened: the index entry only, his row pinned as it was read. One who is also written here gets his count from that record.
+  for (const m of mended) {
+    if (!Object.hasOwn(rows, m.id) || m.row.key !== holdRowPrefix(d.owner) + m.id || !whole(m.copies, HOLD_UNCHECKED_MAX)) throw new HoldStoreError('bad-row-id');
+    if (writes.some((w) => w.read.id === m.id)) continue;
+    rows[m.id] = { copies: m.copies };
+    plan.pins.push(m.row);
+  }
   const seen = new Set<string>();
   for (const { read, record } of writes) {
     if (read.index !== index) throw new HoldStoreError('unreadable'); // read against another index read: its answer may not hold for this one
@@ -353,6 +370,94 @@ export async function planHoldWrite(d: HoldDeps, index: HoldIndexRead, writes: {
   }
   plan.writes.push({ key: index.pin.key, value: await storage(() => d.index.seal(encodeIndex({ names, rows }))) });
   return plan;
+}
+
+// ---- the limit over all people (brief: size c, e) ------------------------------------------------------------------------------
+
+/** Unchecked copies held over ALL people, the line and what is outside it together (brief c). The roots' own bytes are not counted. */
+export const HOLD_ALL_MAX = 64;
+
+/** A person whose index count differed from his row when it was opened: the entry is mended in the same commit. */
+export type HoldMend = { id: string; row: HoldPin; copies: number };
+/** What one new copy costs: the records to write (his own, and whoever gave a copy up), the counts to mend, and whether the copy was stored. */
+export interface HoldFit { writes: { read: HoldRead; record: HoldRecord }[]; mended: HoldMend[]; stored: boolean }
+
+// Another person's row, by its id: the index names ids, never DIDs. null = it doesn't open, or its sealed DID doesn't give this id.
+async function openRow(d: HoldDeps, id: string): Promise<{ row: HoldPin; record: HoldRecord; copies: number } | { row: HoldPin; record: null }> {
+  const key = holdRowPrefix(d.owner) + id;
+  const got = await storage(() => d.get(key));
+  const row: HoldPin = { key, row: got ?? null };
+  if (got === undefined || typeof got.value !== 'string') return { row, record: null };
+  let value: unknown;
+  try { value = await d.sealer.open(holdRowAad(d.owner, key)!, got.value); } catch {
+    if (!d.unlocked()) throw new HoldStoreError('storage');
+    return { row, record: null };
+  }
+  try {
+    const record = decodeHoldRow(value);
+    if (record.did.includes('\u0000') || (await rowIdOf(d, record.did)) !== id) return { row, record: null };
+    return { row, record, copies: holdCopies(record) }; // a copy in it that can't be read: not a row to count or to take from
+  } catch (e) {
+    if (e instanceof HoldStoreError && e.why === 'storage') throw e;
+    return { row, record: null };
+  }
+}
+
+/**
+ * One new unchecked copy for this person, inside his own limits AND the 64 over all people, counted from the index. Past 64 the person who holds MOST gives one
+ * up, never somebody else (c). The one the index names is OPENED first: a count that differs from his row is mended and the choice is made again, each person at
+ * most once; a row that doesn't open is passed over, his copies don't count toward the 64 and his row and entry stay as they are. FULL (e): when nobody holds more
+ * than this person would, the copy is NOT stored: its hash stays as left out and the record owes an ask. `record` is the person's record WITHOUT the copy.
+ * The answer goes to planHoldWrite, which pins every row named here.
+ */
+export async function fitHoldOverAll(d: HoldDeps, index: HoldIndexRead, read: HoldRead, record: HoldRecord, copy: Bytes): Promise<HoldFit> {
+  if (index.state === 'unreadable' || read.index !== index || read.state === 'unreadable') throw new HoldStoreError('unreadable');
+  let mine: HoldRecord;
+  let mineCopies: number;
+  try { mine = fitHoldCopy(record, copy); mineCopies = holdCopies(mine); } catch { throw new HoldStoreError('unreadable'); }
+  let stored = mine.input.unchecked.includes(copy); // a line already 64 long leaves its far end out, and that may be the new copy
+  const counts = new Map<string, number>();
+  if (index.state === 'read') for (const [id, r] of Object.entries(index.index.rows)) if (id !== read.id) counts.set(id, r.copies);
+  const opened = new Map<string, { row: HoldPin; was: HoldRecord; now: HoldRecord }>();
+  const mended = new Map<string, HoldMend>();
+  const gave = new Set<string>();
+  for (;;) {
+    let total = mineCopies;
+    for (const n of counts.values()) total += n;
+    if (total <= HOLD_ALL_MAX) break;
+    let most: string | null = null;
+    for (const id of [...counts.keys()].sort()) if (most === null || counts.get(id)! > counts.get(most)!) most = id;
+    if (most === null || counts.get(most)! <= mineCopies) {
+      // FULL: nobody holds more than he would. With the copy already out there is nothing more of his to take here.
+      const without = stored ? notStored(record, copy) : null;
+      if (!without) break;
+      mine = without; mineCopies = holdCopies(mine); stored = false;
+      continue;
+    }
+    let other = opened.get(most);
+    if (!other) {
+      const got = await openRow(d, most);
+      if (!got.record) { counts.delete(most); continue; }
+      other = { row: got.row, was: got.record, now: got.record };
+      opened.set(most, other);
+      if (got.copies !== counts.get(most)) {
+        counts.set(most, got.copies);
+        mended.set(most, { id: most, row: got.row, copies: got.copies });
+        continue;
+      }
+    }
+    const less = holdGiveUpOne(other.now);
+    if (!less) break;
+    other.now = less;
+    counts.set(most, holdCopies(less));
+    gave.add(most);
+  }
+  const writes = [{ read, record: mine }];
+  for (const id of gave) {
+    const o = opened.get(id)!;
+    writes.push({ read: { index, row: o.row, id, state: 'read', record: o.was }, record: o.now });
+  }
+  return { writes, mended: [...mended.values()], stored };
 }
 
 /**

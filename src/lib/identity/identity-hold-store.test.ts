@@ -7,10 +7,10 @@ import assert from 'node:assert/strict';
 import { deriveHoldRowIdKey, deriveKnowRowIdKey } from './contact-crypto';
 import { compare, holdView, type HoldInput } from './identity-hold';
 import {
-  HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HOLD_LEFT_OUT_MAX, HOLD_OUTSIDE_MAX, HoldStoreError, fitHoldCopy, holdCopies, holdGiveUpOne, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
+  HOLD_ALL_MAX, HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HOLD_LEFT_OUT_MAX, HOLD_OUTSIDE_MAX, HoldStoreError, fitHoldCopy, fitHoldOverAll, holdCopies, holdGiveUpOne, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
   readHold, readHoldIndex, type HoldDeps, type HoldRecord, type HoldWritePlan, type StoreOnlyField, type StoredRow,
 } from './identity-hold-store';
-import { C1, C2, C3, K1, K2, OTHER, H1, T1, change, after, arrive, fold, hashOf, kit, start } from './identity-hold-test-kit';
+import { C1, C2, C3, K1, K2, OTHER, WRONG, H1, H2, H3, T1, change, after, arrive, fold, hashOf, hex, kit, start } from './identity-hold-test-kit';
 
 // T47, at the type level: the stored row minus the store's own fields has exactly the function's input fields, so a field added to HoldInput can't be forgotten here.
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
@@ -295,4 +295,142 @@ test('T35 f past 64 left-out hashes only the bare fact is kept, and it still hol
   for (const c of claims(17, 500)) r = fitHoldCopy(r, c);
   assert.equal(r.leftOut.length, HOLD_LEFT_OUT_MAX);
   assert.equal(r.leftOutMore, true);
+});
+
+// ---- the limit over all people (brief c, e) ------------------------------------------------------------------------------------
+type Store = Awaited<ReturnType<typeof store>>;
+const person = (i: number) => `did:svrnty:p${i}`;
+const holding = (copies: Uint8Array[], did: string) => rec(start({ unchecked: copies }), did);
+const recordOf = async (s: Store, did: string) => {
+  const r = await readHold(s.d, did);
+  assert.equal(r.state, 'read', did);
+  return (r as { record: HoldRecord }).record;
+};
+const heldOverAll = async (s: Store) => {
+  const idx = await readHoldIndex(s.d);
+  assert.equal(idx.state, 'read');
+  return Object.values((idx as { index: { rows: Record<string, { copies: number }> } }).index.rows).reduce((n, r) => n + r.copies, 0);
+};
+// One new copy for one person, through the limit over all and ONE commit.
+async function arrival(s: Store, did: string, copy: Uint8Array) {
+  const index = await readHoldIndex(s.d);
+  const read = await readHold(s.d, did, index);
+  const fit = await fitHoldOverAll(s.d, index, read, read.state === 'read' ? read.record : rec(start(), did), copy);
+  s.commit(await planHoldWrite(s.d, index, fit.writes, fit.mended));
+  return fit;
+}
+const setCount = async (s: Store, did: string, copies: number) => {
+  const names = await s.d.rowIdOf(HOLD_NAMES_INPUT), id = await s.d.rowIdOf(did);
+  const idx = await readHoldIndex(s.d);
+  assert.equal(idx.state, 'read');
+  const rows = { ...(idx as { index: { rows: Record<string, { copies: number }> } }).index.rows, [id]: { copies } };
+  s.rows.set(holdIndexKey(OWNER), { sealed: JSON.stringify({ v: 1, names, rows }) });
+};
+
+test('T35 d (over all) 64 held, one more person\'s claim: the one who holds MOST gives one up, its hash kept; every single claim stays', async () => {
+  const cs = claims(17);
+  const s = await store();
+  const big = [0, 1, 2].map(person), singles = Array.from({ length: 16 }, (_, i) => person(10 + i));
+  await write(s, ...big.map((d) => holding(cs.slice(0, 16), d)), ...singles.map((d) => holding([cs[0]], d)));
+  assert.equal(await heldOverAll(s), HOLD_ALL_MAX);
+  const fit = await arrival(s, person(99), cs[16]);
+  assert.equal(fit.stored, true);
+  assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'the store did not grow');
+  assert.deepEqual((await recordOf(s, person(99))).input.unchecked, [cs[16]], 'the new claim is held');
+  for (const d of singles) assert.deepEqual((await recordOf(s, d)).input.unchecked, [cs[0]], 'a single claim stays');
+  const ends = await Promise.all(big.map((d) => recordOf(s, d)));
+  const gave = ends.filter((r) => r.input.unchecked.length === 15);
+  assert.equal(gave.length, 1, 'exactly one of those who hold most gave one up');
+  assert.deepEqual(gave[0].input.unchecked, cs.slice(1, 16), 'his oldest claim');
+  assert.deepEqual(gave[0].leftOut, [hashOf(cs[0])], 'its hash stays, so it still holds his letters');
+  assert.equal(ends.filter((r) => r.input.unchecked.length === 16 && r.leftOut.length === 0).length, 2, 'the other two are as they were');
+});
+
+test('T35 e FULL: 64 people with one claim each and 3 roots, then one more person\'s claim: 64 stay, the roots stay, the new one owes an ask and its hash is kept', async () => {
+  const cs = claims(2);
+  const W = change({ kind: 2, number: 2, before: new Uint8Array(32), next: OTHER });
+  const R = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: hashOf(W), verb: 2 }] });
+  const atR = compare(start(), R);
+  assert.ok(atR.ok);
+  const rooted = after(start(), atR); // an unproven root: its own bytes are held and never counted
+  assert.ok(rooted.unchecked.includes(R) && holdCopies(rec(rooted)) === 0, 'the fixture holds the root\'s own bytes, counted as none');
+  const s = await store();
+  const people = Array.from({ length: HOLD_ALL_MAX }, (_, i) => person(i)), roots = [200, 201, 202].map(person);
+  await write(s, ...people.map((d) => holding([cs[0]], d)), ...roots.map((d) => rec(rooted, d)));
+  const before = new Map(s.rows);
+  const fit = await arrival(s, person(99), cs[1]);
+  assert.equal(fit.stored, false, 'nobody holds more than he would: not stored');
+  assert.equal(fit.writes.length, 1, 'nobody else is written');
+  const r = await recordOf(s, person(99));
+  assert.deepEqual([r.input.unchecked, r.owesAsk, r.leftOut], [[], true, [hashOf(cs[1])]], 'he owes an ask, and the hash that holds his letters is kept');
+  assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'the store did not grow');
+  for (const d of [...people, ...roots]) assert.equal(s.rows.get(await rowKeyOf(s, d)), before.get(await rowKeyOf(s, d)), 'every other row is as it was');
+  for (const d of roots) assert.ok((await recordOf(s, d)).input.unchecked.includes(R), 'a root\'s own bytes stay');
+});
+
+test('giving up: the index says 20, his row holds 2: his entry is mended and nobody gives a copy up', async () => {
+  const cs = claims(17);
+  const s = await store();
+  const A = person(0);
+  await write(s, holding(cs.slice(0, 2), A), holding(cs.slice(0, 16), person(1)), holding(cs.slice(0, 16), person(2)), ...Array.from({ length: 12 }, (_, i) => holding([cs[0]], person(10 + i))));
+  await setCount(s, A, 20);
+  assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'by the index the store is full');
+  const rowA = s.rows.get(await rowKeyOf(s, A));
+  const fit = await arrival(s, person(99), cs[16]);
+  assert.equal(fit.stored, true);
+  assert.equal(fit.writes.length, 1, 'only the new person\'s record is written');
+  assert.deepEqual(fit.mended.map((m) => m.copies), [2]);
+  assert.equal(s.rows.get(await rowKeyOf(s, A)), rowA, 'his row is as it was');
+  assert.equal(await heldOverAll(s), 2 + 16 + 16 + 12 + 1, 'the index now counts what the rows hold');
+  for (const d of [person(1), person(2)]) assert.equal((await recordOf(s, d)).input.unchecked.length, 16, 'nobody gave a copy up');
+});
+
+test('giving up: the one the index says holds most doesn\'t open: he is passed over, his copies don\'t count, and somebody else\'s change is stored', async () => {
+  const cs = claims(17);
+  const s = await store();
+  const A = person(0);
+  await write(s, holding(cs.slice(0, 2), A), holding(cs.slice(0, 16), person(1)), holding(cs.slice(0, 16), person(2)), ...Array.from({ length: 12 }, (_, i) => holding([cs[0]], person(10 + i))));
+  await setCount(s, A, 20);
+  s.rows.set(await rowKeyOf(s, A), 'damaged');
+  const index = s.rows.get(holdIndexKey(OWNER));
+  const fit = await arrival(s, person(99), cs[16]);
+  assert.equal(fit.stored, true);
+  assert.deepEqual([fit.writes.length, fit.mended.length], [1, 0]);
+  assert.equal(s.rows.get(await rowKeyOf(s, A)), 'damaged', 'his row stays as it is');
+  const idx = await readHoldIndex(s.d);
+  assert.equal(idx.state === 'read' && idx.index.rows[await s.d.rowIdOf(A)].copies, 20, 'and so does his entry');
+  assert.notDeepEqual(s.rows.get(holdIndexKey(OWNER)), index, 'the index was written with the new person');
+  assert.equal((await readHold(s.d, A)).state, 'unreadable', 'his own letters wait as before');
+});
+
+test('T35 b the owner\'s 2 waits for 1 and the friend compares 3: the store fills, what is outside the line goes, 2 stays; 1 arrives and 3 is a checked entry', async () => {
+  const held2 = arrive(start(), C2).input;
+  const at3 = compare(held2, C3);
+  assert.ok(at3.ok);
+  let r = rec(after(held2, at3));
+  assert.ok(r.input.unchecked.includes(C2) && r.input.unchecked.includes(C3), 'the root\'s own bytes and the line (2) are held');
+  assert.equal(holdCopies(r), 1, 'the line counts, the root\'s own bytes don\'t');
+  for (const c of claims(17)) r = fitHoldCopy(r, c);
+  for (let i = 0; i < HOLD_OUTSIDE_MAX; i++) r = holdGiveUpOne(r)!;
+  assert.deepEqual(r.input.unchecked.filter((b) => b !== C3), [C2], 'everything outside the line went before 2');
+  const end = arrive(r.input, C1);
+  assert.equal(end.view.current && hex(end.view.current.hash), hex(H3()));
+  const three = end.input.entries.find((e) => hex(e.hash) === hex(H3()));
+  assert.ok(three && !three.unproven && three.kind === 'both', '3 is a checked entry: the root kept its proof');
+});
+
+test('T13 a claim that was given up doesn\'t cost a real change: the owner\'s own changes arrive and are current', async () => {
+  // Forged claims on state 1 (the second signature isn't 1's keys): unchecked while the friend holds only the first state.
+  const forged = Array.from({ length: 17 }, (_, i) => change({ number: 2, before: H1, signer: WRONG, next: kit(300 + i) }));
+  const s = await store();
+  for (const f of forged) await arrival(s, DID, f);
+  let r = await recordOf(s, DID);
+  assert.deepEqual(r.leftOut, [hashOf(forged[0])], 'the oldest claim was given up, its hash kept');
+  for (const doc of [C1, C2]) {
+    await write(s, { ...r, input: arrive(r.input, doc).input });
+    r = await recordOf(s, DID);
+  }
+  const view = holdView(r.input);
+  assert.equal(view.current && hex(view.current.hash), hex(H2), 'the real change is current');
+  assert.deepEqual(r.leftOut, [hashOf(forged[0])], 'a copy that failed its check ends nothing: the left-out hash stays');
 });
