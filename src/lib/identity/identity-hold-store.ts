@@ -16,11 +16,11 @@ const ROW_AAD = 'identity-hold:';
 /** The input of the index's `names`. Its own label and a NUL, which no DID holds (rowIdOf refuses one), so it can never be a person's row id. */
 export const HOLD_NAMES_INPUT = 'identity-hold-names\u0000';
 
-/** Checked entries per person (brief: at most 64, about 270 KB). */
+/** Checked entries per person (at most 64, about 270 KB). */
 export const HOLD_ENTRIES_MAX = 64;
-/** Unchecked copies per person: 16 outside the line + a line of 64 (brief a, b). */
+/** Unchecked copies per person: 16 outside the line + a line of 64. */
 export const HOLD_UNCHECKED_MAX = 16 + 64;
-/** Left-out hashes per person (brief f); past that only `leftOutMore`. */
+/** Left-out hashes per person; past that only `leftOutMore`. */
 export const HOLD_LEFT_OUT_MAX = 64;
 
 /** What the store keeps for one person: every field of the function's input, and what the store adds. */
@@ -157,11 +157,11 @@ export function decodeHoldRow(value: unknown): HoldRecord {
   }
 }
 
-// ---- one person's copies and their limits (brief: size a, b, d, f) ------------------------------------------------------------
+// ---- one person's copies and their limits ------------------------------------------------------------
 
-/** Outside the line, per person (brief a). */
+/** Outside the line, per person. */
 export const HOLD_OUTSIDE_MAX = 16;
-/** The line, the root's own bytes included (brief b). */
+/** The line, the root's own bytes included. */
 export const HOLD_LINE_MAX = 64;
 
 type Copy = { bytes: Bytes; hash: string; before: string };
@@ -195,7 +195,7 @@ export function sortHoldCopies(input: HoldInput): { root: Copy | null; line: Cop
   return { root, line, outside: copies.filter((c) => !used.has(c)) };
 }
 
-/** The record's counted copies, the number the index keeps for it: the line and what is outside it, never the root's own bytes (brief c, d). Worked out from the
+/** The record's counted copies, the number the index keeps for it: the line and what is outside it, never the root's own bytes. Worked out from the
  *  record at each write, never added to or taken from. */
 export function holdCopies(rec: HoldRecord): number {
   const { line, outside } = sortHoldCopies(rec.input);
@@ -207,12 +207,12 @@ function leaveOut(rec: HoldRecord, copy: Copy): HoldRecord {
   const unchecked = rec.input.unchecked.filter((b) => b !== copy.bytes);
   const input = { ...rec.input, unchecked };
   if (settled || rec.leftOut.some((h) => bytesToHex(h) === copy.hash)) return { ...rec, input };
-  // A claim that goes still holds letters: its hash stays (brief f), past 64 only the bare fact.
+  // A claim that goes still holds letters: its hash stays, past 64 only the bare fact.
   if (rec.leftOut.length >= HOLD_LEFT_OUT_MAX) return { ...rec, input, leftOutMore: true };
   return { ...rec, input, leftOut: [...rec.leftOut, toBytes(copy.hash)] };
 }
 
-/** The copy this person gives up first (brief d): a settled copy, then the oldest claim, then the far end of the line. Never the root's own bytes. null = none. */
+/** The copy this person gives up first: a settled copy, then the oldest claim, then the far end of the line. Never the root's own bytes. null = none. */
 export function holdGiveUpOne(rec: HoldRecord): HoldRecord | null {
   const { line, outside } = sortHoldCopies(rec.input);
   const settled = new Set(rec.input.settled.map(bytesToHex));
@@ -235,7 +235,7 @@ export function fitHoldCopy(rec: HoldRecord, copy: Bytes): HoldRecord {
   }
 }
 
-/** The record as it stays when the new copy is NOT stored (brief e, f): what it held before, the copy's hash among the left-out ones, and it owes an ask.
+/** The record as it stays when the new copy is NOT stored: what it held before, the copy's hash among the left-out ones, and it owes an ask.
  *  null when the copy is the root's own bytes: those never go. */
 function notStored(rec: HoldRecord, copy: Bytes): HoldRecord | null {
   const withIt: HoldRecord = { ...rec, input: { ...rec.input, unchecked: [...rec.input.unchecked, copy] } };
@@ -245,7 +245,7 @@ function notStored(rec: HoldRecord, copy: Bytes): HoldRecord | null {
   return it ? { ...leaveOut(withIt, it), owesAsk: true } : null;
 }
 
-// ---- how a left-out hash ends, and the ONE reader of "do letters wait" (brief f) -----------------------------------------------
+// ---- how a left-out hash ends, and the ONE reader of "do letters wait" -----------------------------------------------
 
 /** The record after an arrival was folded into its input: a left-out hash goes only when the record now HOLDS that state as a checked entry, or knows it as over:
  *  from then on the view itself judges it (on the path, a dispute, a claim). Every other end (an answer that names it, the mark) only stops it HOLDING, in holdWaits,
@@ -400,9 +400,9 @@ export async function planHoldWrite(d: HoldDeps, index: HoldIndexRead, writes: {
   return plan;
 }
 
-// ---- the limit over all people (brief: size c, e) ------------------------------------------------------------------------------
+// ---- the limit over all people ------------------------------------------------------------------------------
 
-/** Unchecked copies held over ALL people, the line and what is outside it together (brief c). The roots' own bytes are not counted. */
+/** Unchecked copies held over ALL people, the line and what is outside it together. The roots' own bytes are not counted. */
 export const HOLD_ALL_MAX = 64;
 
 /** A person whose index count differed from his row when it was opened: the entry is mended in the same commit. */
@@ -433,8 +433,8 @@ async function openRow(d: HoldDeps, id: string): Promise<{ row: HoldPin; record:
 
 /**
  * One new unchecked copy for this person, inside his own limits AND the 64 over all people, counted from the index. Past 64 the person who holds MOST gives one
- * up, never somebody else (c). The one the index names is OPENED first: a count that differs from his row is mended and the choice is made again, each person at
- * most once; a row that doesn't open is passed over, his copies don't count toward the 64 and his row and entry stay as they are. FULL (e): when nobody holds more
+ * up, never somebody else. The one the index names is OPENED first: a count that differs from his row is mended and the choice is made again, each person at
+ * most once; a row that doesn't open is passed over, his copies don't count toward the 64 and his row and entry stay as they are. FULL: when nobody holds more
  * than this person would, the copy is NOT stored: its hash stays as left out and the record owes an ask. `record` is the person's record WITHOUT the copy.
  * The answer goes to planHoldWrite, which pins every row named here.
  */

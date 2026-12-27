@@ -266,7 +266,7 @@ test('a locked session decides nothing: reading throws instead of answering unre
   await assert.rejects(readHold(s.d, DID), (e: unknown) => e instanceof HoldStoreError && e.why === 'storage');
 });
 
-// ---- one person's limits (brief a, d, f) -------------------------------------------------------------------------------------
+// ---- one person's limits -------------------------------------------------------------------------------------
 // Claims: real changes on state 1 by distinct new keys. The friend holds only the first state, so each is unchecked, outside the line, and a claim.
 const claims = (n: number, from = 300) => Array.from({ length: n }, (_, i) => change({ number: 2, before: H1, beforeKit: K1, next: kit(from + i) }));
 
@@ -299,7 +299,7 @@ test('T35 f past 64 left-out hashes only the bare fact is kept, and it still hol
   assert.equal(r.leftOutMore, true);
 });
 
-// ---- the limit over all people (brief c, e) ------------------------------------------------------------------------------------
+// ---- the limit over all people ------------------------------------------------------------------------------------
 type Store = Awaited<ReturnType<typeof store>>;
 const person = (i: number) => `did:svrnty:p${i}`;
 const holding = (copies: Uint8Array[], did: string) => rec(start({ unchecked: copies }), did);
@@ -437,7 +437,7 @@ test('T13 a claim that was given up doesn\'t cost a real change: the owner\'s ow
   assert.deepEqual(r.leftOut, [hashOf(forged[0])], 'a copy that failed its check ends nothing: the left-out hash stays');
 });
 
-// ---- how a left-out hash ends (brief f) --------------------------------------------------------------------------------------
+// ---- how a left-out hash ends --------------------------------------------------------------------------------------
 test('claimsAmong is the view\'s own rule: a hash the record holds no copy of IS a claim; one on the path, settled, over, against or answered is not', () => {
   const absent = new Uint8Array(32).fill(9);
   assert.deepEqual(claimsAmong(start(), [absent]), [absent], 'absent = still a claim: a hold can\'t lift because a copy is gone');
