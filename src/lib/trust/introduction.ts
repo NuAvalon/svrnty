@@ -51,7 +51,9 @@ import {
   type IntroductionConsent,
   type IntroductionEnvelope,
 } from '../format/envelope';
-import { signWithEnvelope, verifyWithEnvelope, type EnvelopeSignature } from '../crypto/sign-envelope';
+import type { EnvelopeSignature } from '../crypto/sign-envelope';
+import { signDetached, verifyDetached } from '../crypto/detached-envelope';
+import { attachments, checkDocument, mustBeOwn, signedHash, NO_HASH, type CarriedFirst, type DocumentFields, type DocumentResult } from '../identity/identity-document-carry';
 import { fingerprintMatchesKey, canonicalPubsFromArmoredPublicKey, KEM_PUB_LEN } from '../identity/fingerprint';
 import { base64ToUint8 } from '../crypto/pq';
 import {
@@ -62,10 +64,17 @@ import {
 } from '../crypto/living-book-sleeve';
 import { asMailboxEnvelopePackage } from '../sync/hybrid-dual-read';
 
+export const MAX_INTRODUCTION_CONTEXT_BYTES = 2048;
+export const DOMAIN_INTRODUCTION_CONSENT_V2 = 'svrnty:introduction-consent:v2';
+type Consent = IntroductionConsent & { introduced_first_hash?: string };
+type Envelope = IntroductionEnvelope & { consent: Consent };
+const validContext = (s: unknown) => typeof s === 'string' && new TextEncoder().encode(s).length <= MAX_INTRODUCTION_CONTEXT_BYTES;
+const consentDomain = (c: Consent) => 'introduced_first_hash' in c ? DOMAIN_INTRODUCTION_CONSENT_V2 : DOMAIN_INTRODUCTION_CONSENT;
+
 /** The wire artifact: the introducer's envelope + BOTH signatures (introducer over the envelope, newcomer
  *  over the consent token). Opaque once encrypted to the recipient. */
-export interface SignedIntroduction {
-  envelope: IntroductionEnvelope;
+export interface SignedIntroduction extends Partial<DocumentFields> {
+  envelope: Envelope;
   signature: EnvelopeSignature;          // by the INTRODUCER, over introductionSigningInput(envelope)
   consent_signature: EnvelopeSignature;  // by the NEWCOMER, over introductionConsentSigningInput(envelope.consent)
 }
@@ -76,6 +85,7 @@ export interface SignedIntroduction {
  * introduce is KNOW-layer only.
  */
 export interface PendingIntroduction {
+  document: DocumentResult;
   fingerprint: string;              // the newcomer's fingerprint
   publicKeyArmored: string;
   pqSigningPublicKey?: Uint8Array;
@@ -123,6 +133,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 // ─────────────────────────── NEWCOMER side: build + sign the consent token ───────────────────────────
 
 export interface BuildConsentArgs {
+  document?: CarriedFirst;
   introducedFp: string;   // the newcomer's own durable fingerprint (= H(their public key))
   introducerFp: string;   // the introducer they consent to be introduced BY
   recipientFp: string;    // the recipient they consent to be introduced TO (scopes the consent)
@@ -132,13 +143,14 @@ export interface BuildConsentArgs {
 }
 
 /** Build the recipient-scoped consent token (structural guarantees). Done on the NEWCOMER's device. */
-export function buildIntroductionConsent(args: BuildConsentArgs): IntroductionConsent {
+export function buildIntroductionConsent(args: BuildConsentArgs): Consent {
   if (!isNonEmptyString(args.introducedFp)) throw new IntroductionSignError('bad-introduced-fingerprint');
   if (!isNonEmptyString(args.introducerFp)) throw new IntroductionSignError('bad-introducer-fingerprint');
   if (!isNonEmptyString(args.recipientFp)) throw new IntroductionSignError('bad-recipient-fingerprint');
   if (typeof args.displayName !== 'string') throw new IntroductionSignError('bad-introduced-name', 'consent display_name');
   if (!isNonEmptyString(args.nonce)) throw new IntroductionSignError('bad-nonce');
   return {
+    ...(args.document ? { introduced_first_hash: args.document.identity_first_hash } : {}),
     introduced_fingerprint: args.introducedFp,
     introducer_fingerprint: args.introducerFp,
     recipient_fingerprint: args.recipientFp,
@@ -155,8 +167,8 @@ export async function signIntroductionConsent(
   passphrase: string,
   pqSigningSecretKey?: Uint8Array,
 ): Promise<EnvelopeSignature> {
-  return signWithEnvelope(
-    DOMAIN_INTRODUCTION_CONSENT,
+  return signDetached(
+    consentDomain(consent),
     introductionConsentSigningInput(consent),
     introducedPrivateKeyArmored,
     passphrase,
@@ -167,6 +179,7 @@ export async function signIntroductionConsent(
 // ─────────────────────────── INTRODUCER side: build + sign the introduction ───────────────────────────
 
 export interface BuildIntroductionArgs {
+  document?: CarriedFirst;
   introducerFp: string;
   recipientFp: string;
   /** The newcomer's self-asserted card. */
@@ -189,13 +202,13 @@ export interface BuildIntroductionArgs {
  * introduction that cannot arrive: every fingerprint must already be the canonical form (never converted), and the newcomer must carry BOTH post-quantum keys,
  * because the recipient recomputes the newcomer's full 64-hex fingerprint from the keys and there is no classical fallback.
  */
-export function buildIntroductionEnvelope(args: BuildIntroductionArgs): IntroductionEnvelope {
+export function buildIntroductionEnvelope(args: BuildIntroductionArgs): Envelope {
   if (!isCanonicalFp(args.introducerFp)) throw new IntroductionSignError('bad-introducer-fingerprint', 'not canonical (lowercase 64-hex)');
   if (!isCanonicalFp(args.recipientFp)) throw new IntroductionSignError('bad-recipient-fingerprint', 'not canonical (lowercase 64-hex)');
   if (!isCanonicalFp(args.introducedFp)) throw new IntroductionSignError('bad-introduced-fingerprint', 'not canonical (lowercase 64-hex)');
   if (!isNonEmptyString(args.introducedPubKeyArmored)) throw new IntroductionSignError('bad-introduced-public-key');
   if (typeof args.introducedName !== 'string') throw new IntroductionSignError('bad-introduced-name');
-  if (typeof args.context !== 'string') throw new IntroductionSignError('bad-context');
+  if (!validContext(args.context)) throw new IntroductionSignError('bad-context');
   if (!isNonEmptyString(args.introducedPqSigPublicKey) || !isNonEmptyString(args.introducedPqKemPublicKey))
     throw new IntroductionSignError('bad-pq-key', 'the newcomer needs BOTH post-quantum keys: the recipient recomputes the 64-hex fingerprint from them');
 
@@ -211,7 +224,10 @@ export function buildIntroductionEnvelope(args: BuildIntroductionArgs): Introduc
   if (c.display_name !== args.introducedName) throw new IntroductionSignError('consent-mismatch', 'display_name');
   if (!isNonEmptyString(c.nonce)) throw new IntroductionSignError('bad-nonce', 'consent nonce');
 
-  const env: IntroductionEnvelope = {
+  if (signedHash(c, 'introduced_first_hash') !== (args.document ? args.document.identity_first_hash : NO_HASH)) {
+    throw new IntroductionSignError('consent-mismatch', 'document');
+  }
+  const env: Envelope = {
     introducer_fingerprint: args.introducerFp,
     recipient_fingerprint: args.recipientFp,
     introduced_fingerprint: args.introducedFp,
@@ -248,14 +264,15 @@ export async function buildSignedIntroduction(
     throw new IntroductionSignError('bad-pq-key', 'the canonical fingerprint cannot be recomputed from the presented keys');
   }
   if (recomputed !== args.introducedFp) throw new IntroductionSignError('bad-introduced-fingerprint', 'not the fingerprint recomputed from the presented keys');
-  const signature = await signWithEnvelope(
+  await mustBeOwn(args.document, args.introducedPubKeyArmored, args.introducedPqKemPublicKey as string, args.introducedPqSigPublicKey as string);
+  const signature = await signDetached(
     DOMAIN_INTRODUCTION,
     introductionSigningInput(envelope),
     introducerPrivateKeyArmored,
     passphrase,
     pqSigningSecretKey,
   );
-  return { envelope, signature, consent_signature: args.consentSignature };
+  return { envelope, signature, consent_signature: args.consentSignature, ...attachments(args.document) };
 }
 
 /** Encrypt a signed introduction to the RECIPIENT's public key → opaque armored blob (relay stores opaquely). */
@@ -289,7 +306,7 @@ function isWellFormed(signed: unknown): signed is SignedIntroduction {
   if (!isNonEmptyString(e.introduced_fingerprint)) return false;
   if (!isNonEmptyString(e.introduced_public_key)) return false;
   if (typeof e.introduced_display_name !== 'string') return false;
-  if (typeof e.context !== 'string') return false;
+  if (!validContext(e.context)) return false;
   if (!isNonEmptyString(e.nonce)) return false;
   if (typeof e.ts !== 'string') return false;
   if (e.introduced_pq_sig_public_key !== undefined && !isNonEmptyString(e.introduced_pq_sig_public_key)) return false;
@@ -446,7 +463,7 @@ export async function verifyIntroduction(
   }
   if (envelope.introduced_fingerprint !== canonicalFp || c.introduced_fingerprint !== canonicalFp) return null;
 
-  // SUITE FLOOR, derived from the KEY MATERIAL, not from a caller opt: verifyWithEnvelope accepts a classical-only signature even when a PQ
+  // SUITE FLOOR, derived from the KEY MATERIAL, not from a caller opt: verifyDetached accepts a classical-only signature even when a PQ
   // verification key is supplied (acceptClassicalOnly = no pq half present), so without this floor anyone holding only the classical key (the HNDL / quantum
   // case) could mint a fresh classical-only signature that verifies. If the HELD introducer key has a PQ signing key, the introducer's signature MUST carry the
   // PQ half; if the newcomer's card carries a PQ signing key (a canonical identity), the consent signature MUST. `requirePq` stays as an extra, stricter floor.
@@ -456,7 +473,7 @@ export async function verifyIntroduction(
   // 7) INTRODUCER signature over the envelope, vs the HELD introducer key (verified, not TOFU).
   let introducerOk = false;
   try {
-    introducerOk = await verifyWithEnvelope(
+    introducerOk = await verifyDetached(
       DOMAIN_INTRODUCTION,
       introductionSigningInput(envelope),
       signature,
@@ -481,8 +498,8 @@ export async function verifyIntroduction(
 
   let consentOk = false;
   try {
-    consentOk = await verifyWithEnvelope(
-      DOMAIN_INTRODUCTION_CONSENT,
+    consentOk = await verifyDetached(
+      consentDomain(c),
       introductionConsentSigningInput(c),
       consent_signature,
       envelope.introduced_public_key,
@@ -492,6 +509,9 @@ export async function verifyIntroduction(
     return null;
   }
   if (!consentOk) return null;
+  const document = await checkDocument(signedHash(c, 'introduced_first_hash'), signed, envelope.introduced_public_key,
+    envelope.introduced_pq_kem_public_key!, envelope.introduced_pq_sig_public_key!);
+  if (document !== 'absent' && 'refused' in document) return null;
 
   let pqKemPublicKey: Uint8Array | undefined;
   if (envelope.introduced_pq_kem_public_key !== undefined) {
@@ -503,6 +523,7 @@ export async function verifyIntroduction(
   }
 
   return {
+    document,
     fingerprint: canonicalFp,
     publicKeyArmored: envelope.introduced_public_key,
     ...(pqSigningPublicKey ? { pqSigningPublicKey } : {}),

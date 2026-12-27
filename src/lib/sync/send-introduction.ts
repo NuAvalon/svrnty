@@ -151,7 +151,8 @@ export async function buildIntroductionDeposit(
       introducer.pqSigningSecretKey,
     );
     const blob = await encryptIntroductionTo(signed, recipient.publicKeyArmored, recipient.pqKemPublicKey);
-    return { mailbox_id: deriveMailboxId(recipient.fingerprint), blob };
+    const deposit = { mailbox_id: deriveMailboxId(recipient.fingerprint), blob };
+    return new TextEncoder().encode(JSON.stringify(deposit)).length <= 60000 ? deposit : null;
   } catch {
     // A malformed card/consent (consent-mismatch, bad display_name, unreadable recipient key) must not
     // throw to the UI — report as no-deposit. The build-side throws are the sender's own-input guard.

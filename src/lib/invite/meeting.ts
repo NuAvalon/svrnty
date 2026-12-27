@@ -15,9 +15,12 @@ import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { deriveMailboxAuthKeypairV2 } from '@/lib/crypto/mailbox-auth-seed';
 import { base64ToUint8, uint8ToBase64 } from '@/lib/crypto/pq';
-import { signWithEnvelope, verifyWithEnvelope } from '@/lib/crypto/sign-envelope';
+import { signDetached, verifyDetached } from '@/lib/crypto/detached-envelope';
 import { canonicalize } from '@/lib/format/canonical';
-import { DOMAIN_INVITE_MEET } from '@/lib/format/envelope';
+import { DOMAIN_INVITE_MEET, type IdentityCard } from '@/lib/format/envelope';
+import { canonicalPubsFromArmoredPublicKey } from '@/lib/identity/fingerprint';
+import { classifyDetachedCard, detachedCard, type ImportDisposition, type SignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { attachments, type CarriedFirst, type DocumentFields } from '@/lib/identity/identity-document-carry';
 import { deriveMailboxIdV2, isMailboxIdV2, type MailboxAuthKeypair } from '@/lib/relay/mailbox-auth-v2';
 
 export const INVITE_PACKAGE_TYPE = 'svrnty-invite-v1';
@@ -92,10 +95,10 @@ export interface MeetBlock extends MeetFields {
   sig: string;
   pq_sig: string; // ML-DSA-87, base64
 }
-export interface InvitePackage {
+export interface InvitePackage extends Partial<DocumentFields> {
   type: typeof INVITE_PACKAGE_TYPE;
   /** The giver's signed card, not judged here: the caller classifies it as it does any imported card. */
-  card: Record<string, unknown>;
+  card: SignedIdentityCard;
   meet: MeetBlock;
 }
 
@@ -145,7 +148,7 @@ export async function signBothHalves(domain: string, signingInput: string, signe
   if (!(signer.pqSigningSecret instanceof Uint8Array) || signer.pqSigningSecret.length !== MLDSA_SECRET_BYTES) {
     throw new Error('the ML-DSA-87 signing secret is missing; nothing was signed');
   }
-  const { classical, pq_signature } = await signWithEnvelope(domain, signingInput, signer.privateKeyArmored, signer.passphrase, signer.pqSigningSecret);
+  const { classical, pq_signature } = await signDetached(domain, signingInput, signer.privateKeyArmored, signer.passphrase, signer.pqSigningSecret);
   if (!pq_signature) throw new Error('not signed with both halves');
   return { classical, pq_signature };
 }
@@ -175,7 +178,10 @@ export function parseInvitePackage(text: string): InvitePackage | null {
   } catch {
     return null;
   }
-  if (!isObject(p) || !hasExactly(p, ['card', 'meet', 'type']) || p.type !== INVITE_PACKAGE_TYPE) return null;
+  if (!isObject(p) || p.type !== INVITE_PACKAGE_TYPE) return null;
+  const keys = ['card', 'meet', 'type'];
+  if ('identity_first' in p || 'identity_first_sig' in p) keys.splice(1, 0, 'identity_first', 'identity_first_sig');
+  if (!hasExactly(p, keys)) return null;
   if (!isObject(p.card) || !isObject(p.meet) || !hasExactly(p.meet, MEET_KEYS)) return null;
   if (!meetFieldsAreExact(p.meet) || typeof p.meet.sig !== 'string' || p.meet.sig === '' || typeof p.meet.pq_sig !== 'string' || p.meet.pq_sig === '') return null;
   return p as unknown as InvitePackage;
@@ -197,11 +203,34 @@ export async function verifyMeetBlock(
   if (typeof meet.pq_sig !== 'string' || meet.pq_sig === '') return 'bad-signature';
   let signed = false;
   try {
-    signed = await verifyWithEnvelope(DOMAIN_INVITE_MEET, meetSigningInput(meet), { classical: meet.sig, pq_signature: meet.pq_sig }, giver.publicKeyArmored, giver.pqSigningPublicKey);
+    signed = await verifyDetached(DOMAIN_INVITE_MEET, meetSigningInput(meet), { classical: meet.sig, pq_signature: meet.pq_sig }, giver.publicKeyArmored, giver.pqSigningPublicKey);
   } catch {
     signed = false;
   }
   if (!signed) return 'bad-signature';
   if (meet.relay_origin !== here.relayOrigin) return 'other-server';
   return meet.expires > here.now ? 'ok' : 'expired';
+}
+
+export async function buildInvitePackage(card: IdentityCard, meet: MeetBlock, signer: BothHalvesSigner, document?: CarriedFirst): Promise<InvitePackage> {
+  return { type: INVITE_PACKAGE_TYPE, meet, ...attachments(document),
+    card: await detachedCard(card, signer.privateKeyArmored, signer.passphrase, document) };
+}
+
+export type InviteVerdict = { card: ImportDisposition } | { refused: 'bad-card' | Exclude<MeetVerdict, 'ok'> };
+
+/** The whole invite, or why not. The card comes first: what the block says about the relay and the time counts only under the giver's verified keys. */
+export async function verifyInvitePackage(pkg: InvitePackage, here: { relayOrigin: string; now: number }): Promise<InviteVerdict> {
+  try {
+    if (!parseInvitePackage(JSON.stringify(pkg))) return { refused: 'bad-card' };
+    const card = await classifyDetachedCard(pkg.card, pkg);
+    if (!card.importClassical || !card.pq) return { refused: 'bad-card' };
+    // The id the card's keys give, never the one it claims.
+    const { fingerprint } = await canonicalPubsFromArmoredPublicKey(pkg.card.identity.public_key, card.pq.pq_kem_public_key, card.pq.pq_sig_public_key);
+    const verdict = await verifyMeetBlock(pkg.meet, { fingerprint, publicKeyArmored: pkg.card.identity.public_key,
+      pqSigningPublicKey: base64ToUint8(card.pq.pq_sig_public_key) }, here);
+    return verdict === 'ok' ? { card } : { refused: verdict };
+  } catch {
+    return { refused: 'bad-card' };
+  }
 }
