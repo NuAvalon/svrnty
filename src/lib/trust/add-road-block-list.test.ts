@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
 import {
   AddBlockedError, AdmitBlockedError, ContactAlreadyHere, addContact, addContactByHand, blockStanding, getAllContacts, getContactByFingerprint, initSessionKey, refuseIfBlocked, lockSession, setActiveFingerprint, storeKey, unblockPerson,
-  getSuppressionRecord, updateSuppressionRecord,
+  getSuppressionRecord, updateSuppressionRecord, knowViewerPassSettled,
 } from '@/lib/identity/client-store';
 import { readKnowChoice, readKnowOrigin, readVisibility } from '@/lib/contacts/contact-visibility';
 import { contactFailureMessage } from '@/components/contact-management-copy';
@@ -42,10 +42,11 @@ const add = async (who = bob, c: Record<string, unknown> = {}) => {
   return { row, heard };
 };
 const old = (who = bob) => addContact(O(), card(who) as never);
-const block = async (id: string, who = bob) => assert.equal((await setContactBlocked(O(), who.fingerprint, true, () => blockContactWithSets(O(), id, who.fingerprint))).finished, true);
+const block = async (id: string, who = bob) => { assert.equal((await setContactBlocked(O(), who.fingerprint, true, () => blockContactWithSets(O(), id, who.fingerprint))).finished, true); await knowViewerPassSettled(O()); };
 const unblock = (id: string, flag: () => Promise<void> = () => unblockPerson(O(), id), who = bob) => setContactBlocked(O(), who.fingerprint, false, flag);
-const removedOnly = async (who = bob) => { const c = await old(who); await removeContactWithLatch(O(), c.id, who.fingerprint); };
-const blockedAndGone = async (who = bob) => { const c = await old(who); await block(c.id, who); await removeContactWithLatch(O(), c.id, who.fingerprint); };
+// The Remove starts the viewer clearing pass in the background; the setup waits for it, so a snapshot sees only what the add does.
+const removedOnly = async (who = bob) => { const c = await old(who); await removeContactWithLatch(O(), c.id, who.fingerprint); await knowViewerPassSettled(O()); };
+const blockedAndGone = async (who = bob) => { const c = await old(who); await block(c.id, who); await removeContactWithLatch(O(), c.id, who.fingerprint); await knowViewerPassSettled(O()); };
 const kind = async (who = bob) => { const s = await blockStanding(O(), who.fingerprint); return [s.kind, s.latch]; };
 const refused = (standing: string) => (e: unknown) => e instanceof AddBlockedError && e.standing === standing && e.person === bob.fingerprint;
 

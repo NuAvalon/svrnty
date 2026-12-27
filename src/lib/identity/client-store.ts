@@ -39,6 +39,8 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
 import { type ExactLatch, createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
+import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
+import type { KnowViewerRow } from '../trust/know-viewer-plan';
 import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
@@ -402,6 +404,8 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   await migrateAtRestStoresOnUnlock();
   // Last of all, once the key is set and every unlock step has run: tell the registered holders (the trust mirror) which owner is now active. Not awaited.
   fireSessionUnlockHooks();
+  // The Know clearing pass for each verified owner, in the background (never in the awaited repair list: it may open every viewer row).
+  for (const owner of _unlockVerifiedOwners) clearKnowViewerGoneSoon(owner);
 }
 
 /**
@@ -3139,10 +3143,10 @@ export async function secondSetsFor(ownerFingerprint: string, peer: string): Pro
  * build meeting a newer format of one of these records resets them at its first Block or Remove. `reset` names the lost
  * records; with no `reset`, one console line counts them (record kinds only, never a person id or a key).
  */
-export async function personSetsLeaveRows(ownerFingerprint: string, peer: string, reset?: (records: string[]) => void, boundSnap?: SessionSnapshot): Promise<ContactWriteExtra> {
+export async function personSetsLeaveRows(ownerFingerprint: string, peer: string, reset?: (records: string[]) => void, boundSnap?: SessionSnapshot): Promise<ContactWriteExtra & { took: boolean; counted: boolean }> {
   requireUnlockedBook();
   const person = canonicalPersonId(peer); // the same person however the contact was saved (capitals, colons, spaced groups)
-  if (person === null) return { expects: [], ops: [] };
+  if (person === null) return { expects: [], ops: [], took: false, counted: false };
   const snap = boundSnap ?? sealSnapshot(); // an unbound caller fixes one before any read; a composed commit hands the attempt's own
   const expects: Expect[] = [];
   const ops: TxOp[] = [];
@@ -3183,10 +3187,23 @@ export async function personSetsLeaveRows(ownerFingerprint: string, peer: string
   await one('held-answers', heldAnswersSettingKey(ownerFingerprint), HELD_ANSWERS_RECORD_ID, parseHeldAnswers,
     (l) => (l.some((e) => e.peer === person) ? l.filter((e) => e.peer !== person) : null),
     (l) => sealHeldAnswers(ownerFingerprint, l, snap));
+  // `took`: one of the records above changed (what the trust-evidence mirror reads); the viewer rows and the counter below never count.
+  const took = ops.length > 0;
+  // The sender's viewer rows (know-viewer-store.ts, device only): the counter goes up with the person in its gone list and only the person's own row goes; no other row is
+  // opened (each is cleaned at its next send or by the clearing pass). Only a lost COUNTER sends every viewer row, by key.
+  const viewers = await knowViewerLeave(knowViewerDeps(ownerFingerprint, snap), person);
+  for (const pin of viewers.pins) expects.push({ store: 'settings', key: pin.key, expected: pin.row === null ? null : { key: pin.key, value: pin.row.value } as StoredRow });
+  for (const w of viewers.writes) ops.push(w.blob === undefined ? { store: 'settings', delete: w.key } : { store: 'settings', value: { key: w.key, value: w.blob } });
+  for (let i = 0; i < viewers.reset; i++) lost.push('know-viewer');
+  if (viewers.count) { // the owner's counter moves with every Remove and Block: a send pinned to its old value loses (know-viewer-store.ts)
+    expects.push({ store: 'settings', key: viewers.count.key, expected: viewers.count.row === null ? null : { key: viewers.count.key, value: viewers.count.row.value } as StoredRow });
+    ops.push({ store: 'settings', value: { key: viewers.count.key, value: viewers.count.blob } });
+  }
   expects.push(epochExpectOf(snap)); // the reads above, pinned or not, were judged by this session
   if (reset) reset(lost);
   else if (lost.length > 0) console.warn(`[contacts] a Remove or Block reset ${lost.length} unreadable record(s): ${lost.join(', ')}`);
-  return { expects, ops };
+  // `counted`: the viewer counter moved (every Remove or Block of a person), so the clearing pass has something to look at after the commit.
+  return { expects, ops, took, counted: viewers.count !== null };
 }
 
 // ── The held answers (the giver's side) ──────────────────────────────────────────────────────────────────────────────────────
@@ -6179,12 +6196,15 @@ async function withBlockOfBackup(ownerFingerprint: string, here: ContactRecord, 
   if (admitContact(fromBackup) || !admitContact(here)) return here;
   try {
     let setsWrote = false; // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one
+    let counted = false; // its own flag: a person with none of the records still moved the viewer counter
     await updateContactIfWithin(here.id, (fresh) => blockPatch(fresh, true), async (snap) => {
       const sets = await personSetsLeaveRows(ownerFingerprint, (await idOfEntry(here)) ?? here.fingerprint, undefined, snap);
-      setsWrote = sets.ops.length > 0;
+      setsWrote = sets.took;
+      counted = sets.counted;
       return sets;
     });
     if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
+    if (counted) clearKnowViewerGoneSoon(ownerFingerprint);
   } catch (e) {
     if (await getContact(here.id, ownerFingerprint)) throw e;
     return null;
@@ -6935,6 +6955,7 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
       if (opts?.personSetsOf) {
         const leftSet = await commitExtra((snap) => personSetsLeaveRows(owner, opts.personSetsOf!, undefined, snap)).then((ok) => { if (ok) fireTrustEvidenceChange(owner); return !ok; }, () => true);
         if (leftSet) console.warn('[contacts] a Remove on a book that could not be sealed left the person\'s set in place');
+        if (!leftSet) clearKnowViewerGoneSoon(owner); // that commit moved the viewer counter (for an id that is not a person, the pass reads one row and stops)
       }
       return { inviteDeferred: false };
     }
@@ -6942,9 +6963,11 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
   }
   // Compared at commit time like an update: the manifest and the record are read first, and the delete goes through only if both are unchanged.
   let setsWrote = false; // M4: the attempt that commits says whether the person's sealed lists changed; the mirror hears of it after the commit
+  let counted = false; // its own flag, set by the attempt that commits: a person with none of the records still moved the viewer counter
   let inviteDeferred = false; // only the attempt whose compare commits may report the row-local deferral
   await casRetry(id, async () => {
     setsWrote = false;
+    counted = false;
     let deferredThisAttempt = false;
     const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
     const memory = _people;
@@ -6975,7 +6998,8 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
       const sets = await personSetsLeaveRows(owner, opts.personSetsOf, undefined, snap);
       expected.push(...sets.expects);
       ops.push(...sets.ops);
-      setsWrote = sets.ops.length > 0;
+      setsWrote = sets.took;
+      counted = sets.counted;
     }
     // The person leaves every issued-code row in the SAME commit as their delete: all or nothing, and compared at commit time like the rest, so a concurrent accept or issue makes this retry, never lose.
     if (opts?.releaseJoinerFp) {
@@ -6998,6 +7022,7 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     throw error;
   });
   if (setsWrote) fireTrustEvidenceChange(owner); // a pass or the outbound list left in that commit: the trust-evidence mirror reads them again
+  if (counted) clearKnowViewerGoneSoon(owner);
   return { inviteDeferred };
 }
 
@@ -7707,12 +7732,15 @@ export async function importPlaintextContacts(
     // M4: a Block from the owner's backup takes the person's set in the same commit, like a tapped one (the flag alone would leave K and the passes behind).
     const here = await getContact(id, ownerFingerprint);
     let setsWrote = false;
+    let counted = false; // its own flag: a person with none of the records still moved the viewer counter
     const tightened = await updateContactIfWithin(id, (ex) => (ex.blocked && (ex.metadata as Record<string, unknown> | undefined)?.blocked ? null : { blocked: true, metadata: { ...((ex.metadata as object) || {}), blocked: true } }), async (snap) => {
       const sets = await personSetsLeaveRows(ownerFingerprint, here ? ((await idOfEntry(here)) ?? here.fingerprint) : '', undefined, snap);
-      setsWrote = sets.ops.length > 0;
+      setsWrote = sets.took;
+      counted = sets.counted;
       return sets;
     });
     if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
+    if (counted) clearKnowViewerGoneSoon(ownerFingerprint);
     if (!tightened.applied) return;
     blockTightened++;
     if (hereBefore.has(id)) blockTightenedHere++;
@@ -9808,6 +9836,11 @@ async function knowRowIdKey(ownerFingerprint: string): Promise<CryptoKey> {
   return p;
 }
 
+// The keyed row id of one peer: the Know session rows and the sender's viewer rows (know-viewer-store.ts) both use it, under their own family prefix.
+async function knowRowIdOf(ownerFingerprint: string, peer: string): Promise<string> {
+  return bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await knowRowIdKey(ownerFingerprint), new TextEncoder().encode(peer))));
+}
+
 function knowSettingsKV(snapshot: () => SessionSnapshot): KnowKV {
   return {
     async get(key) {
@@ -9850,10 +9883,106 @@ export function createKnowSessionPorts(ownerFingerprint: string, record: (r: Kno
     kv: knowSettingsKV(snapshot),
     sealer: knowSessionSealer(ownerFingerprint, snapshot),
     owner: ownerFingerprint,
-    rowIdOf: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await knowRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
+    rowIdOf: (peer) => knowRowIdOf(ownerFingerprint, peer),
     unlocked: () => _sessionKey !== null,
     record,
   });
+}
+
+/** The sender's viewer rows (know-viewer-store.ts) over the app's IndexedDB for one owner, sealed like the Know session rows (same sealer, same row-id key, own
+ *  family). Build one per operation: its seals and swaps share one pinned snapshot. A Remove or Block changes them through personSetsLeaveRows; step 1 of a send
+ *  is sendKnowViewerRows only (it pins the counter); nothing else writes a new row. Nothing sends yet. */
+export function createKnowViewerPorts(ownerFingerprint: string): KnowViewerStore {
+  const snapshot = pinnedSnapshot();
+  return createSealedKnowViewerStore({ owner: ownerFingerprint, rowIdOf: (v) => knowRowIdOf(ownerFingerprint, v), kv: knowSettingsKV(snapshot), sealer: knowSessionSealer(ownerFingerprint, snapshot) });
+}
+
+function knowViewerDeps(ownerFingerprint: string, snap: SessionSnapshot): KnowViewerLeaveDeps {
+  return { owner: ownerFingerprint, rowIdOf: (v) => knowRowIdOf(ownerFingerprint, v), keys: (p) => txKeysWithPrefix('settings', p),
+    get: async (key) => { const row = await txGet<{ key: string; value: unknown }>('settings', key); return row ? { value: row.value } : undefined; },
+    sealer: knowSessionSealer(ownerFingerprint, () => snap), unlocked: () => _sessionKey !== null };
+}
+const knowViewerExtra = (r: { pins: KnowViewerSend['pins']; writes: KnowViewerSend['writes'] }): ContactWriteExtra => ({
+  expects: r.pins.map((pin) => ({ store: 'settings', key: pin.key, expected: pin.row === null ? null : { key: pin.key, value: pin.row.value } as StoredRow })),
+  ops: r.writes.map((w) => (w.blob === undefined ? { store: 'settings', delete: w.key } : { store: 'settings', value: { key: w.key, value: w.blob } })),
+});
+const KNOW_VIEWER_ATTEMPTS = 8;
+
+/**
+ * Step 1 of a send to one viewer: the counter, then the viewer's row, then `decide` (the plan, which reads the contacts only then), in ONE commit
+ * with the counter and the row pinned. Any pin that moved (a Remove, another send) = everything is read again, contacts included. An unreadable
+ * counter is committed as a wipe of every viewer row first. Returns the row stored. `decide` must return null for a viewer who is no longer an
+ * admitted contact: else a send right after a Block would make the blocked person a row again, with a letter.
+ */
+export async function sendKnowViewerRows(ownerFingerprint: string, viewer: string, decide: (row: KnowViewerRow | null) => Promise<KnowViewerRow | null>): Promise<KnowViewerRow | null> {
+  for (let i = 0; i < KNOW_VIEWER_ATTEMPTS; i++) {
+    let sent: KnowViewerSend | null = null;
+    const landed = await commitExtra(async (snap) => {
+      sent = await knowViewerSendRows(knowViewerDeps(ownerFingerprint, snap), viewer, decide);
+      return knowViewerExtra(sent);
+    });
+    const s = sent as KnowViewerSend | null;
+    if (landed && s && !s.wiped) return s.row;
+  }
+  throw new Error('[know] a send kept losing to other writes');
+}
+
+/**
+ * One clearing pass, no retry. Step 1: every viewer row is cleaned in its OWN commit (that row and the counter pinned), one row at a time; a
+ * lost one is skipped and the next pass takes it. With a counter that reads and nobody in `gone`, it stops after that one read. Step 2: one commit drops the `gone` entries every row is clean of. Returns step 2's
+ * outcome: 'empty' (nothing to drop), 'landed', or 'lost' (a pin moved; the next Remove or unlock takes it up). A locked session throws.
+ */
+export async function clearKnowViewerGoneOnce(ownerFingerprint: string, pause?: () => Promise<void>): Promise<'empty' | 'landed' | 'lost'> {
+  if (await knowViewerPassStart(knowViewerDeps(ownerFingerprint, sealSnapshot())) === 'empty') return 'empty'; // nobody to drop: one read, no listing, no commit
+  const rowKeys = await knowViewerRowKeys({ owner: ownerFingerprint, keys: (p) => txKeysWithPrefix('settings', p) });
+  // No counter and no viewer row: nothing a lost counter could hide, so no commit (an owner who never removed anyone opens no write at unlock).
+  if (rowKeys.length === 0 && (await txGet('settings', KNOW_VIEWER_COUNT_FAMILY + ownerFingerprint)) === null) return 'empty'; // txGet gives null for a missing row
+  for (const key of rowKeys) {
+    if (pause) await pause(); // one row at a time, so a tap is never held up behind the pass
+    await commitExtra(async (snap) => knowViewerExtra((await knowViewerCleanRow(knowViewerDeps(ownerFingerprint, snap), key)) ?? { pins: [], writes: [] }));
+  }
+  let empty = false;
+  const landed = await commitExtra(async (snap) => {
+    const pass = await knowViewerClearPass(knowViewerDeps(ownerFingerprint, snap), pause);
+    empty = pass === null;
+    return knowViewerExtra(pass ?? { pins: [], writes: [] });
+  });
+  return empty ? 'empty' : landed ? 'landed' : 'lost';
+}
+
+const _knowViewerPasses = new Map<string, { again: boolean; done: Promise<void> }>();
+const knowViewerPause = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+/**
+ * The clearing pass in the background: after the commit of a Remove or Block, and at the end of each unlock. It cleans every viewer
+ * row (so a removed person leaves a quiet viewer's row too), then drops the `gone` entries; a pass that fails leaves each row to its next send's cleaning. One pass per owner at a time; a
+ * call during one makes it run once more afterwards. A lock stops it and nothing is decided (never read as an unreadable row). Counts only in
+ * the log, no retry loop. Returns nothing, never throws.
+ */
+export function clearKnowViewerGoneSoon(ownerFingerprint: string): void {
+  const running = _knowViewerPasses.get(ownerFingerprint);
+  if (running) { running.again = true; return; }
+  const state = { again: false, done: Promise.resolve() };
+  _knowViewerPasses.set(ownerFingerprint, state);
+  state.done = (async () => {
+    const seen = { empty: 0, landed: 0, lost: 0 };
+    try {
+      do {
+        state.again = false;
+        if (_sessionKey === null) break;
+        seen[await clearKnowViewerGoneOnce(ownerFingerprint, knowViewerPause)]++;
+      } while (state.again);
+    } catch {
+      console.warn(`[know] the clearing pass stopped (${seen.landed} landed, ${seen.lost} lost); the next Remove or unlock takes it up`);
+    } finally {
+      _knowViewerPasses.delete(ownerFingerprint);
+    }
+  })();
+}
+
+/** For tests: resolves when this owner's background pass (if any) has finished. */
+export function knowViewerPassSettled(ownerFingerprint: string): Promise<void> {
+  return _knowViewerPasses.get(ownerFingerprint)?.done ?? Promise.resolve();
 }
 
 // ── the update carrier's sealed store (carrier-store.ts) ──────────────────────────────────────────────────────────────────────────

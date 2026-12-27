@@ -11,7 +11,11 @@ import { casRetry } from '@/lib/identity/contact-cas';
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, commitExtra, readSecondSets, readIssuedGatePasses, getOutboundGatePass, getPairKey, isLinked,
   joinerSetRows, makeFreshJoinerSet, giverSetRows, giverSetToSend, giverSetAnswered, readUnansweredSets, setOutranks, _writeGateBookForTests, _writeSecondSetsForTests, type JoinerSetDecision,
+  createCarrierKeyPorts,
 } from '@/lib/identity/client-store';
+import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
+import { knowSlotsFor } from './know-slot-sets';
+import { knowPlaceKey } from './know-tables';
 import { encodeGiverSet, parseGiverSetWire } from './giver-set-wire';
 import { acceptGiverSetWire } from './giver-set-accept';
 
@@ -252,4 +256,23 @@ test('C9 fail closed: a second-set list its own reader would refuse is never sea
   const e = { peer: B.r.fingerprint, passId: 'ab'.repeat(16), key: 'cd'.repeat(32), state: 'waiting' as const };
   await assert.rejects(on(A, (owner) => _writeSecondSetsForTests(owner, [e, e])), /not a valid second-set list/);
   assert.equal((await on(A, (owner) => readSecondSets(owner))).state, 'absent');
+});
+
+test('C10 (Know) three re-links leave three sets on B; ONE ordinary message under the newest ends all three at once, and the Know slots read from the carrier keys then hold no leaving place', async () => {
+  const viewer = 'c'.repeat(64);
+  const slots = () => on(B, async (owner, peer) => {
+    const ks = await createCarrierKeys(createCarrierKeyPorts(owner))(peer);
+    assert.ok(ks, 'B holds sets for A');
+    return [...knowSlotsFor({ sets: ks, myFp: owner, peerFp: peer, viewerFp: viewer }).keys()];
+  });
+  const leavingSets = async () => (await view(B)).sets.filter((x) => x.state === 'leaving').length;
+  await take(B, (await admit(A, await join(B))).letter);
+  for (let i = 0; i < 3; i++) assert.equal((await take(B, (await admit(A, await join(B))).letter)).taken, 'completed', `re-link ${i + 1}`);
+  assert.equal(await leavingSets(), 3, 'control: three leaving sets');
+  assert.equal((await slots()).filter((k) => k.startsWith('know-leaving-')).length, 3, 'control: three leaving places are sent');
+  await message(A);
+  assert.equal(await leavingSets(), 0, 'one message ended all three');
+  const after = await slots();
+  assert.deepEqual(after.filter((k) => k.startsWith('know-leaving-')), [], 'no leaving place is sent again');
+  assert.ok(after.includes(knowPlaceKey('know', A.r.fingerprint)), 'the current place stays');
 });

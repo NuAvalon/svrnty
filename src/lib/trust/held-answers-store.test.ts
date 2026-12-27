@@ -9,6 +9,7 @@ import { casRetry } from '@/lib/identity/contact-cas';
 import {
   getSuppressionRecord, initSessionKey, lockSession, storeKey, setActiveFingerprint, recordIssuedGrowCode, getGateArrival, readHeldAnswers, getContactByFingerprint, getPairKey, getOutboundGatePass,
   isLinked, isPeerLatched, createBeaconPorts, removeContact, updateSuppressionRecord, exportAll, commitExtra, giverSetRows, heldSetAdmitRows, fireTrustEvidenceChange, personSetsLeaveRows, takeAnswerAtGate, AnswerAlreadyUsed, type GateArrival, type GiverSetDecision,
+  knowViewerPassSettled,
 } from '@/lib/identity/client-store';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { acceptJoinerAtGate, dismissGateArrival } from './grow-gate';
@@ -360,6 +361,7 @@ test('N20 somebody on the BLOCK list stays refused with a set, also after their 
   assert.ok(row, 'control: the block list is on disk');
   await db((s) => s.put({ ...row, value: { broken: true } }));
   await come('i3', set(3));
+  await knowViewerPassSettled(me.fingerprint); // the Remove/Block above started the viewer clearing pass; the snapshot waits for it
   const before = await allRows();
   await assert.rejects(admit(), /block list \(cannot-tell\)/, 'not readable: they arrive, and are refused');
   assert.deepEqual([await allRows() === before, await inBook()], [true, false]);
@@ -475,6 +477,7 @@ for (const erase of [false, true]) test('a blocked and removed person stays refu
     return;
   }
   await come('i2', set(2));
+  await knowViewerPassSettled(me.fingerprint); // the Remove/Block above started the viewer clearing pass; the snapshot waits for it
   const before = await allRows();
   await assert.rejects(admit(), /block list \(no-list\)/);
   assert.deepEqual([await allRows() === before, await inBook()], [true, false]);

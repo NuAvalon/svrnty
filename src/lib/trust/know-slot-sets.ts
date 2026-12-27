@@ -22,10 +22,10 @@
 //    the backup. A road that KNOWS a set ends because its key may be known to somebody else must DELETE the set with its pass, never mark
 //    it leaving, so its slot is never sent again.
 //  - BOUND: "never dark" holds only if both ends' new tables reach the third person before the old set goes, and only while the step has
-//    free places for the leaving slots. Otherwise the line is dark until it doesn't. Dark, never wrong.
+//    free places for the leaving slots. Otherwise the line is dark until it does. Dark, never wrong.
 import type { CarrierKeySets } from '@/lib/carrier/update-carrier';
 import { myKnowSlot } from './know-slot';
-import { knowPlaceKey, knowTableSizeFor, type KnowPlaceKind } from './know-tables';
+import { KNOW_TABLE_SIZES, knowPlaceKey, knowTableSizeFor, type KnowPlaceKind } from './know-tables';
 
 export const KNOW_LEAVING_KINDS = ['know-leaving-1', 'know-leaving-2', 'know-leaving-3', 'know-leaving-4'] as const satisfies readonly KnowPlaceKind[];
 
@@ -78,7 +78,9 @@ export function knowTableSlots({ contacts, before, myFp, viewerFp }: {
     const lanes = KNOW_LEAVING_KINDS.map((kind) => knowPlaceKey(kind, c.peer)).filter((k) => own.has(k)).reverse();
     leaving.push(lanes.map((k) => [k, own.get(k)!]));
   }
-  const size = knowTableSizeFor(current.size);
+  // Above the largest step every current slot is still returned (no room for a leaving one), so slots can outnumber places: the CALLER cuts, at random per
+  // edition (know-viewer-plan.ts), and buildKnowFull refuses a slot without a place.
+  const size = knowTableSizeFor(Math.min(current.size, KNOW_TABLE_SIZES[KNOW_TABLE_SIZES.length - 1]));
   const slots = new Map(current);
   // Free places go to every contact's newest leaving set first, then the next newest, until the step is full.
   for (let depth = 0; depth < KNOW_LEAVING_KINDS.length; depth++) {
