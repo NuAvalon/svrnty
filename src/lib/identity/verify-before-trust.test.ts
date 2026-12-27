@@ -56,6 +56,15 @@ test('addContact gates CREATING a trusted contact on a real owner-verify (fail-c
   assert.match(body, /throw new Error\(/, 'must throw (fail-closed) on an unverified trusted-create');
 });
 
+test('addKeylessContactsFromFile, the add for a whole group, has the same gate for each person, before anything is written (fail-closed)', () => {
+  const body = bodyOf('addKeylessContactsFromFile');
+  const gate = body.search(/if \(trustGrantRefused\(false, claimsTrust\(record\), record/);
+  assert.ok(gate > 0, 'must ask the ONE decision for each record of the group');
+  assert.match(body.slice(gate), /^[^\n]*\n\s*throw new ContactRefused\('verify-before-trust', /, 'must throw (fail-closed) on an unverified trusted-create');
+  const write = body.indexOf('sealedCommit(');
+  assert.ok(write > gate, 'the whole group is checked before the first commit');
+});
+
 test('the gate reads the REAL owner-verify (ownerHasVerified), NOT the top-level trusted-since stamp', () => {
   // ownerHasVerified (trust-recipe) reads owner_verified_at / verification.verified_at(method in_person|
   // other_channel) — NEVER the top-level contact.verified_at a bare trust-toggle auto-stamps. The gate

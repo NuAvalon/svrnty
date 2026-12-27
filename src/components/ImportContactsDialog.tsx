@@ -19,9 +19,9 @@ import type { TrustEdge } from '@/lib/trust/types';
 import { migrateTrustLevel } from '@/lib/trust/types';
 import { fromVCard } from '@/lib/contacts/vcard';
 import { dedupeContacts, type DedupPlan } from '@/lib/contacts/import-dedup';
-import { applyImportPlan } from '@/lib/contacts/import-apply';
+import { applyImportPlan, infoFieldsOf } from '@/lib/contacts/import-apply';
 import { mergeProvenance, type ChannelChange } from '@/lib/contacts/import-diff';
-import { getAllContacts, addContactFromFile, updateContact } from '@/lib/identity/client-store';
+import { getAllContacts, addContactFromFile, addKeylessContactsFromFile, updateContact } from '@/lib/identity/client-store';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage } from './import-contacts-copy';
 
@@ -56,29 +56,6 @@ function recordToEdge(c: any): TrustEdge {
     mutual: { they_trust_me: null, last_sync: null, reciprocal: false },
     tags: c.tags ?? [], notes: c.notes || '', connection_channels: [], added_at: c.added_at || '',
   } as TrustEdge;
-}
-
-// Edge → the ContactRecord fields to persist for a gray (keyless) contact.
-// NOTE: mirrors the 0.14 FIELD_MAP — primary phone/email + phones/emails lists + contact_info
-// (verified no drift). A gray has no fingerprint/public_key → lands keyless (store keeps an
-// empty fingerprint ABSENT, not '', so multi-gray import doesn't collide the UNIQUE index).
-// trust_level:'unverified' → projects trusted:false → the book renders it GRAY (getContactState,
-// contact-state.ts:27). The absent fingerprint is NOT the gray trigger; `trusted` is.
-function edgeToRecordFields(e: Partial<TrustEdge>) {
-  const phones = e.contact_info?.phones ?? [];
-  const emails = e.contact_info?.emails ?? [];
-  return {
-    fingerprint: e.peer_fingerprint || '',
-    name: e.peer_name || '',
-    email: e.peer_email || emails[0] || '',
-    public_key: e.peer_public_key || '',
-    trust_level: 'unverified',
-    phone: phones[0] || '',
-    phones,
-    emails,
-    notes: e.notes || '',
-    contact_info: e.contact_info ?? { phones, emails },
-  };
 }
 
 /** Format channels for the preview: "phone +1..., signal @handle". */
@@ -121,17 +98,16 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
     setLoading(true); setError(null);
     try {
       const ops = applyImportPlan(plan);
-      for (const add of ops.adds) {
-        await addContactFromFile(ownerFingerprint, edgeToRecordFields(add) as any);
+      const adds = ops.adds.map((add) => ({ ...infoFieldsOf(add), trust_level: 'unverified' }) as any); // unverified = the book shows them gray
+      const keyed = (c: { public_key?: string; fingerprint?: string }) => !!(c.public_key || '').trim() || !!(c.fingerprint || '').trim();
+      await addKeylessContactsFromFile(ownerFingerprint, adds.filter((c) => !keyed(c))); // an address book: many at once, the book is opened once per group
+      for (const add of adds.filter(keyed)) {
+        await addContactFromFile(ownerFingerprint, add);
       }
       for (const up of ops.updates) {
         // #572 (B) trust-integrity: an import merges CONTACT-INFO only — never the trust decision.
-        // Strip trust_level so updateContact's partial-merge PRESERVES the existing trusted/open-vis
-        // (livingWinsMerge already kept them on the survivor; edgeToRecordFields hardcodes 'unverified',
-        // which would CLOBBER an existing trusted peer → spurious untrust). Fresh ADDs correctly stay unverified.
-        const infoFields = edgeToRecordFields(up.survivor);
-        delete (infoFields as { trust_level?: string }).trust_level;
-        await updateContact(up.id, infoFields as any);
+        // infoFieldsOf holds no trust field, so updateContact's partial merge PRESERVES the existing trusted/open-vis.
+        if (!up.same) await updateContact(up.id, infoFieldsOf(up.survivor) as any); // the same address book again changes nobody: no write
         // #572 (A) 7th invariant-exit: an import-merge is a mutation path → reconcile the satellite
         // allowed_senders row to the post-merge reveal invariant (ADD iff trusted∩open_vis∩!blocked, else
         // DELETE). With (B) preserving trust, the survivor's consent == the stored state. Fire-and-forget,
@@ -197,7 +173,7 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
               {/* A per-field DIFF, not a bare count — show what each merge ADDS + why it
                   matched. A channel injected onto a TRUSTED contact renders amber with a warning icon. */}
               {plan.autoMerge.length > 0 && (
-                <ul className="pl-6 space-y-1" data-testid="merge-details">
+                <ul className="pl-6 space-y-1 max-h-[30vh] overflow-y-auto" data-testid="merge-details">
                   {plan.autoMerge.map((am, i) => {
                     const prov = mergeProvenance(am.existing, am.incoming);
                     const name = am.existing.peer_name || am.incoming.peer_name || 'this contact';
@@ -233,7 +209,7 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
                 {/* The review card is a DIFF, not a count. (A) routes a
                     trusted-target + net-new-channel merge here (candidates:[target]); the ambiguous
                     (>1 match) case also lands here. Both show matched-on + what WOULD be added. */}
-                <div className="pl-6 space-y-2" data-testid="review-details">
+                <div className="pl-6 space-y-2 max-h-[30vh] overflow-y-auto" data-testid="review-details">
                   {plan.review.map((row, i) => {
                     const reason = (row as { reason?: string }).reason;
                     const injection =

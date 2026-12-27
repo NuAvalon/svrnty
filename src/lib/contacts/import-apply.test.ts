@@ -2,7 +2,7 @@
 // Run: npx tsx --test
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyImportPlan } from './import-apply';
+import { applyImportPlan, infoFieldsOf } from './import-apply';
 import { dedupeContacts, type DedupPlan } from './import-dedup';
 import type { TrustEdge } from '../trust/types';
 
@@ -84,4 +84,36 @@ test('integration: dedupeContacts → applyImportPlan end-to-end', () => {
   assert.equal(ops.updates.length, 1);
   assert.equal(ops.updates[0].id, 'a');
   assert.deepEqual(ops.adds.map((a) => a.peer_name), ['Stranger']);
+});
+
+test('same: a merge that changes nothing says so, and any field it can write takes that away', () => {
+  const have = edge({ id: 'c1', peer_name: 'Ada', peer_email: 'a@x', notes: 'n', tags: ['t'], contact_info: { phones: ['+1'], emails: ['a@x'], urls: ['u'], handles: { signal: 's' } } as TrustEdge['contact_info'] });
+  const sameOf = (survivor: TrustEdge) => applyImportPlan({ autoMerge: [{ existing: have, survivor, incoming: {} }], review: [], fresh: [] }).updates[0].same;
+  assert.equal(sameOf({ ...have }), true);
+  assert.equal(sameOf({ ...have, trust_history: [] }), true);
+  const info = (more: object) => ({ ...have, contact_info: { ...have.contact_info, ...more } }) as TrustEdge;
+  const changed: Array<[string, TrustEdge]> = [
+    ['name', { ...have, peer_name: 'Ada L' }], ['e-mail', { ...have, peer_email: 'b@x' }], ['note', { ...have, notes: 'n2' }], ['key', { ...have, peer_public_key: 'k' }],
+    ['something else in the contact info', info({ address: 'Main St 1' })], ['phone', info({ phones: ['+1', '+2'] })], ['second e-mail', info({ emails: ['a@x', 'b@x'] })], ['link', info({ urls: ['u', 'v'] })], ['handle', info({ handles: { signal: 's', threema: 't' } })],
+  ];
+  for (const [what, survivor] of changed) assert.equal(sameOf(survivor), false, what);
+  assert.equal(sameOf(info({ address: '', more: [], other: {} })), true, 'nothing in it is nothing new');
+  assert.equal(sameOf({ ...have, tags: ['t', 'u'] }), true, 'an import writes no groups, so a group is nothing to write');
+});
+
+test('same: the same address book a second time changes nobody, a new number for one person changes that one; also through a review choice', () => {
+  const book = [1, 2, 3].map((i) => edge({ id: `c${i}`, peer_fingerprint: '', peer_name: `P${i}`, contact_info: { phones: [`+1301555010${i}`], emails: [] } }));
+  const card = (i: number, more: string[] = []) => ({ peer_name: `P${i}`, contact_info: { phones: [`+1301555010${i}`, ...more], emails: [] } });
+  const again = applyImportPlan(dedupeContacts([card(1), card(2), card(3)], book));
+  assert.deepEqual(again.updates.map((u) => u.same), [true, true, true]);
+  const one = applyImportPlan(dedupeContacts([card(1), card(2, ['+13015550199'])], book));
+  assert.deepEqual(one.updates.map((u) => [u.id, u.same]), [['c1', true], ['c2', false]]);
+  const review = (incoming: Partial<TrustEdge>) => applyImportPlan({ autoMerge: [], fresh: [], review: [{ incoming, candidates: [book[0]] }] }, [{ action: 'merge', candidateId: 'c1' }]).updates[0].same;
+  assert.equal(review(card(1)), true);
+  assert.equal(review(card(1, ['+13015550199'])), false);
+});
+
+test('what an import writes about a person holds no trust field, whatever the edge says', () => {
+  const e = edge({ peer_name: 'Ada', trusted: true, open_visibility: true, blocked: true, contact_info: { phones: ['+1'], emails: ['a@x'] } } as Partial<TrustEdge>);
+  assert.deepEqual(infoFieldsOf(e), { fingerprint: 'FP', name: 'Ada', email: 'a@x', public_key: '', phone: '+1', phones: ['+1'], emails: ['a@x'], notes: '', contact_info: { phones: ['+1'], emails: ['a@x'] } });
 });

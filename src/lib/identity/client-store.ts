@@ -6463,6 +6463,55 @@ export async function addContactFromFile(ownerFingerprint: string, contact: Omit
   return addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'file') as ContactRecord['metadata'] }, false);
 }
 
+/** How many go into one commit: enough that the book is read a few times and not once per person, few enough that a tab stays responsive. */
+export const KEYLESS_GROUP = 250;
+
+/**
+ * addContactFromFile for many people WITHOUT keys (a phone's address book), in groups of KEYLESS_GROUP: one read of the book, one manifest and one commit per group. A person with no key has no
+ * fingerprint, so nobody can be "here already", no block list names them and no index holds them; every gate that does apply is asked of each one, by the same functions as the single add.
+ * A group is written whole or not at all, and the groups before it stay. Anybody who carries a key or a fingerprint is refused here: those go one by one through addContactFromFile.
+ * `done` is called after each group with how many are written so far.
+ */
+export async function addKeylessContactsFromFile(ownerFingerprint: string, contacts: ReadonlyArray<Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>>, done?: (written: number) => void): Promise<number> {
+  assertUnlockedForContactWrite('addContact');
+  const records = contacts.map((contact): ContactRecord => {
+    if ((contact.public_key || '').trim() || (contact.fingerprint || '').trim()) throw new Error('addKeylessContactsFromFile: a contact with a key goes through addContactFromFile');
+    if (carriesOwnerStamp(contact)) throw new ContactRefused('owner-stamp', 'owner-stamp: refusing to store a contact that carries a verification; only the owner\'s own Verify tap writes one');
+    const record: ContactRecord = {
+      ...withoutForeignIdentityFields(contact),
+      id: crypto.randomUUID(),
+      owner_fingerprint: ownerFingerprint,
+      added_at: new Date().toISOString(),
+      metadata: withAddOrigin(withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'file')) as ContactRecord['metadata'],
+    } as unknown as ContactRecord;
+    delete (record as { fingerprint?: string }).fingerprint;
+    delete (record as { public_key?: string }).public_key;
+    if (trustGrantRefused(false, claimsTrust(record), record as Parameters<typeof trustGrantRefused>[2])) {
+      throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
+    }
+    return record;
+  });
+  if (records.length === 0) return 0;
+  const manifestKey = contactManifestSettingKey(ownerFingerprint);
+  await healBeforeWrite(ownerFingerprint);
+  for (let from = 0; from < records.length; from += KEYLESS_GROUP) {
+    const group = records.slice(from, from + KEYLESS_GROUP);
+    await casRetry(group[0].id, async () => {
+      const snap = sealSnapshot(); // FIRST in the attempt, as in the single add
+      const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
+      const manifest = await buildContactManifestOp(ownerFingerprint, [...(await storedEntries(ownerFingerprint)), ...group.map(toManifestEntry)]);
+      const stored = await Promise.all(group.map((record) => buildStoredContact(record, snap)));
+      return sealedCommit(
+        await openDB(),
+        [...group.map((record) => ({ store: 'contacts', key: record.id, expected: null }) as Expect), { store: 'settings', key: manifestKey, expected: manifestBefore }, ...stored[0].expects],
+        [...stored.map((s) => ({ store: 'contacts', value: s.row }) as TxOp), manifest],
+      );
+    });
+    done?.(from + group.length);
+  }
+  return records.length;
+}
+
 /**
  * The ONE add that keeps a stamp the record carries: the owner's own sealed-vault restore, after it proved the identity's secret keys. A stamp
  * rides a vault by design. Every other caller of addContact that hands a stamp is refused (a stamp is written only by the owner's Verify tap).
@@ -6537,6 +6586,11 @@ async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | nul
   return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt, snap)] };
 }
 
+/** Does a record about to be ADDED call the person trusted, in any of the three spellings? Both adds ask this, and both refuse it without the owner's own verification. */
+function claimsTrust(record: ContactRecord): boolean {
+  return record.trust_level === 'trusted' || record.trust_level === 'verified' || (record as { trusted?: boolean }).trusted === true;
+}
+
 async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>, document?: FirstDocument): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
@@ -6603,7 +6657,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   const checkTrustAndVisibility = async () => {
     const carriedBlock = record as { blocked?: unknown; metadata?: { blocked?: unknown } };
     if (keepStamp && (carriedBlock.blocked === true || carriedBlock.metadata?.blocked === true)) record = { ...record, ...blockPatch(record, true) };
-    const addTrusted = record.trust_level === 'trusted' || record.trust_level === 'verified' || (record as { trusted?: boolean }).trusted === true;
+    const addTrusted = claimsTrust(record);
     if (trustGrantRefused(false, addTrusted, record as Parameters<typeof trustGrantRefused>[2])) {
       if (!keepStamp) {
         throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
@@ -6667,8 +6721,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const bookPins: Expect[] = [];
       // Only the document decision needs to retain the opened rows and compare their seals.
       const book = entry ? await getAllContacts(ownerFingerprint, bookPins, 'stored') : null;
-      const priorEntries = book ? book.map(toManifestEntry)
-        : (await getAllContacts(ownerFingerprint, undefined, 'stored')).map(toManifestEntry);
+      const priorEntries = book ? book.map(toManifestEntry) : await storedEntries(ownerFingerprint);
       const postAddEntries = [
         ...priorEntries,
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
@@ -6901,9 +6954,7 @@ const contactCasIO: CasIO<ContactRecord> = {
   },
   // enc-b B4: the manifest over the post-update set (this id's version replaced), written in the SAME tx as the record.
   manifestOp: async (owner, next) => {
-    const entries = (await getAllContacts(owner, undefined, 'stored')).map((c) =>
-      c.id === next.id ? { id: next.id, version: typeof next.version === 'number' ? next.version : 0 } : toManifestEntry(c),
-    );
+    const entries = (await storedEntries(owner)).map((e) => (e.id === next.id ? toManifestEntry(next) : e));
     return buildContactManifestOp(owner, entries);
   },
   commit: async (expects, ops) => sealedCommit(await openDB(), expects, ops),
@@ -7468,7 +7519,28 @@ type PeopleMemory = Map<string, { row: Record<string, unknown>; who: PersonRow }
 let _people: PeopleMemory = new Map();
 /** The same for the block question: every full id a row stands for (personIdsOfRow), under the same terms. Asked for every answer that arrives, so without it anybody who ever had an invite could make this device work through the keys of the whole book, again and again. */
 let _idsOfRows = new Map<string, { row: Record<string, unknown>; ids: string[] }>();
-onSessionLock(() => { _people = new Map(); _idsOfRows = new Map(); });
+/** The same for the book's manifest: the id and version inside each sealed row, under the same terms. Without it every single write opens the whole book again. */
+let _entries = new Map<string, { row: Record<string, unknown>; entry: ManifestEntry }>();
+onSessionLock(() => { _people = new Map(); _idsOfRows = new Map(); _entries = new Map(); });
+/** The manifest entries of the book as it is stored now. A row that was opened before in this unlock, and whose bytes are the same, isn't opened again; one that doesn't open is an error, as in getAllContacts. */
+async function storedEntries(owner: string): Promise<ManifestEntry[]> {
+  const rows = await rowsInUse(owner, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', owner));
+  const snap = rows.some(openedWithKey) ? sealSnapshot() : null;
+  const remembered = _entries;
+  const held = new Set<string>();
+  const entries = await Promise.all(rows.map(async (row) => {
+    const key = `${owner}|${String(row.id)}`;
+    held.add(key);
+    const known = remembered.get(key);
+    if (known && sameStoredRow(known.row as StoredRow, row as StoredRow)) return known.entry;
+    const entry = toManifestEntry(await decryptContactIfNeeded(row));
+    remembered.set(key, { row, entry });
+    return entry;
+  }));
+  for (const key of remembered.keys()) if (key.startsWith(`${owner}|`) && !held.has(key)) remembered.delete(key);
+  if (snap) assertLive(snap);
+  return entries;
+}
 /** For tests: how many rows are remembered. */
 export function rememberedPeopleForTests(): number { return _people.size; }
 

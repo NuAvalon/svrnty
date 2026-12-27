@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dedupeContacts } from './import-dedup';
-import { livingWinsMerge } from './dedup';
+import { livingWinsMerge, sharesChannel } from './dedup';
 import type { TrustEdge } from '../trust/types';
 
 // Default edge is KNOWN-living (trusted:false, has fingerprint = rank 1) so the plain auto-merge
@@ -137,4 +137,41 @@ test('net-new channel into a NON-trusted (known-living) target → auto-merge (c
   const plan = dedupeContacts(incoming, existing);
   assert.equal(plan.review.length, 0);
   assert.equal(plan.autoMerge.length, 1); // non-trusted target → guard does not fire
+});
+
+// The book is read once instead of once per imported row. This asks the old rule (sharesChannel of every entry) and the plan the same random books.
+test('the same people match, in the same order, as when every entry is asked', () => {
+  let seed = 20261227;
+  const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor((seed / 2147483648) * n); };
+  const phones = ['+15550001111', '+1 (555) 000-1111', '+15550002222', '555-0001', '+4915112345678', ''];
+  const mails = ['a@x.org', ' A@X.org ', 'b@x.org', 'not a mail', 'c@x.org'];
+  const names = ['@Ann', 'ann', 'bob', ''];
+  const some = <T,>(from: T[]) => Array.from({ length: rnd(3) }, () => from[rnd(from.length)]);
+  const channels = () => ({
+    peer_email: rnd(2) ? mails[rnd(mails.length)] : '',
+    contact_info: { phones: some(phones), emails: some(mails), handles: rnd(2) ? { signal: names[rnd(4)], telegram: names[rnd(4)], custom: 'x' } : {} },
+  });
+  const seen = { none: 0, one: 0, more: 0 };
+  for (let round = 0; round < 400; round++) {
+    const book = Array.from({ length: rnd(8) }, (_, i) => ({ id: `e${i}`, peer_name: `P${i}`, trusted: false, ...channels() }) as unknown as TrustEdge);
+    const rows = Array.from({ length: 1 + rnd(4) }, (_, i) => ({ peer_name: `R${i}`, ...channels() }) as Partial<TrustEdge>);
+    const plan = dedupeContacts(rows, book);
+    for (const row of rows) {
+      const old = book.filter((e) => sharesChannel({ peer_email: row.peer_email ?? '', contact_info: row.contact_info }, e)).map((e) => e.id);
+      const got = plan.fresh.includes(row) ? []
+        : plan.autoMerge.filter((m) => m.incoming === row).map((m) => m.existing.id)
+          .concat(plan.review.filter((v) => v.incoming === row).flatMap((v) => v.candidates.map((c) => c.id)));
+      assert.deepEqual(got, old);
+      seen[old.length === 0 ? 'none' : old.length === 1 ? 'one' : 'more']++;
+    }
+  }
+  assert.ok(seen.none > 50 && seen.one > 50 && seen.more > 50, JSON.stringify(seen)); // all three answers were really asked for
+});
+
+test('a large book is read once, not once per imported row', () => {
+  let reads = 0;
+  const book = Array.from({ length: 300 }, (_, i) => ({ id: `e${i}`, peer_name: `P${i}`, trusted: false, get peer_email() { reads++; return `p${i}@x.org`; } }) as unknown as TrustEdge);
+  const rows = Array.from({ length: 300 }, (_, i) => ({ peer_name: `R${i}`, peer_email: `new${i}@x.org` }) as Partial<TrustEdge>);
+  assert.equal(dedupeContacts(rows, book).fresh.length, 300);
+  assert.ok(reads <= 300 * 4, `the book's entries were read ${reads} times`);
 });

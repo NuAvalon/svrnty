@@ -28,7 +28,7 @@ const TEST_NAME = /\.(test|selftest)\.(ts|tsx|mjs|js)$/;
 const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['app/page.tsx', 3],
   ['src/components/ContactManagement.tsx', 41], // +1, knowingly: the Trust item's gate hands the row's trusted flag (and the blocked flag) to trustItemShown; the flag only keeps "Remove trust" reachable for a row that says trusted; it grants nothing
-  ['src/components/ImportContactsDialog.tsx', 15],
+  ['src/components/ImportContactsDialog.tsx', 10],
   ['src/components/RecoverySheet.tsx', 1],
   ['src/components/SecureImportExportDialogs.tsx', 2],
   ['src/components/SignalSender.tsx', 2],

@@ -18,7 +18,7 @@
 //     trust-flags + attested scalars; this closes the reachability-channel-injection vector.
 
 import type { TrustEdge } from '@/lib/trust/types';
-import { sharesChannel, livingWinsMerge, addsRawChannel, type ChannelSource } from './dedup';
+import { edgeChannels, dedupKey, livingWinsMerge, addsRawChannel, type ChannelSource } from './dedup';
 
 export interface AutoMerge {
   /** The field-union result (living wins). Applied to storage on user confirm. */
@@ -51,15 +51,39 @@ const asSource = (e: Partial<TrustEdge>): ChannelSource => ({
 /** Trusted-living = rank 2 (dedup.ts rank()): a linked svrnty identity (fingerprint) AND trusted. */
 const isTrustedLiving = (e: TrustEdge): boolean => !!e.peer_fingerprint && e.trusted;
 
+/** The keys a match is made of, each once. */
+const matchKeys = (e: ChannelSource): Set<string> =>
+  new Set(edgeChannels(e).map(dedupKey).filter((k): k is string => k !== null));
+
+/**
+ * Who in the book shares a channel with an imported row: the same answer as asking sharesChannel of every entry, in the book's own order,
+ * but the book is read once and not once per imported row (5,000 rows against 5,000 entries is 25 million comparisons).
+ */
+function matcher(existing: TrustEdge[]): (src: ChannelSource) => TrustEdge[] {
+  const at = new Map<string, number[]>();
+  existing.forEach((e, i) => {
+    for (const k of matchKeys(e)) {
+      const list = at.get(k);
+      if (list) list.push(i); else at.set(k, [i]);
+    }
+  });
+  return (src) => {
+    const found = new Set<number>();
+    for (const k of matchKeys(src)) for (const i of at.get(k) ?? []) found.add(i);
+    return [...found].sort((a, b) => a - b).map((i) => existing[i]);
+  };
+}
+
 /**
  * Classify each imported contact against the existing living book.
  * Idempotent: re-importing the same card re-matches its own channel → auto-merge, never a new fresh row.
  */
 export function dedupeContacts(incoming: Partial<TrustEdge>[], existing: TrustEdge[]): DedupPlan {
   const plan: DedupPlan = { autoMerge: [], review: [], fresh: [] };
+  if (incoming.length === 0) return plan;
+  const matchesOf = matcher(existing);
   for (const inc of incoming) {
-    const src = asSource(inc);
-    const matches = existing.filter((e) => sharesChannel(src, e));
+    const matches = matchesOf(asSource(inc));
     if (matches.length === 1) {
       const target = matches[0];
       const survivor = livingWinsMerge(target, inc);

@@ -198,7 +198,8 @@ test('R-FILE-SITES every road that brings people in from a FILE calls addContact
   const plainCalls = (src: string) => src.match(/\baddContact\(/g)?.length ?? 0;
   const imp = read('src/components/ImportContactsDialog.tsx');
   assert.equal(plainCalls(imp.replace(/\/\/[^\n]*/g, '')), 0, 'phone book');
-  assert.match(imp, /await addContactFromFile\(ownerFingerprint, edgeToRecordFields\(add\)/);
+  assert.match(imp, /await addKeylessContactsFromFile\(ownerFingerprint, adds\.filter\(\(c\) => !keyed\(c\)\)\)/);
+  assert.match(imp, /for \(const add of adds\.filter\(keyed\)\) \{\s*await addContactFromFile\(ownerFingerprint, add\);/);
   const sec = read('src/components/SecureImportExportDialogs.tsx');
   assert.equal(plainCalls(sec.replace(/\/\/[^\n]*/g, '')), 0, 'contacts file');
   assert.match(sec, /await addContactFromFile\(identityFingerprint,/);
