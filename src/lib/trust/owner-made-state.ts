@@ -86,7 +86,7 @@ export function carriesOwnerStamp(record: unknown): boolean {
 function stampKey(stamp: unknown): string {
   if (stamp === undefined || stamp === null) return '';
   if (!isBag(stamp)) return '\u0000not-an-object';
-  return [stamp.owner_verified_at, stamp.method, stamp.fingerprint].map((f) => (typeof f === 'string' ? `s:${f}` : '\u0000')).join('|');
+  return JSON.stringify([stamp.owner_verified_at, stamp.method, stamp.fingerprint, stamp.current_fp].map((f) => typeof f === 'string' ? f : null));
 }
 
 /**

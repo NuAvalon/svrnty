@@ -7,6 +7,8 @@
 // --- Core Types ---
 
 export interface TrustEdge {
+  did?: string;
+  current_fp?: string;
   id: string;
   // Who
   peer_fingerprint: string;
@@ -49,6 +51,7 @@ export interface TrustEdge {
     method: 'in_person' | 'other_channel' | 'owner_confirmed';
     /** The key you checked (lowercase). Absent on a stamp from before this field: that stamp does not count for a new Trust grant. */
     fingerprint?: string;
+    current_fp?: string;
   };
   // Mutual state
   mutual: {

@@ -49,7 +49,7 @@ import type { BeaconStorePort, LatchPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
 import { UnreadableContactRows } from '@/lib/contacts/unreadable-rows';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
-import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, currentFingerprintOf, type OwnerLocalVerify } from '../trust/trust-recipe';
+import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, currentFingerprintOf, VerificationKeyChanged, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged, withoutVerifyAndTrust } from '../trust/owner-made-state';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
@@ -638,6 +638,8 @@ interface VaultRecord {
 }
 
 export interface ContactRecord {
+  did?: string;
+  current_fp?: string;
   id: string;
   fingerprint: string;
   name: string;
@@ -6428,13 +6430,17 @@ export async function updateContact(id: string, updates: ContactUpdate): Promise
  */
 /**
  * THE owner's Verify: record that the owner checked the contact's key. It takes NO stamp. The stamp is built here, inside the compare-and-swap,
- * from the HELD record's own fingerprint, never from one a screen or a scan carried. A keyless row cannot be verified (it has no key). This is the
+ * from the HELD record's own fingerprint. The compared number is only checked, never written.
+ * Each retry checks it again. A keyless row cannot be verified (it has no key). This is the
  * only write that may add or change a stamp; the ratchet test counts its callers (the two Verify screens).
  */
-export async function ownerVerifyContact(id: string, method: OwnerLocalVerify['method']): Promise<void> {
+export async function ownerVerifyContact(id: string, method: OwnerLocalVerify['method'], compared: string): Promise<void> {
   assertUnlockedForContactWrite('ownerVerifyContact');
-  await casUpdateWith(ownerVerifyCasIO, id, (existing) =>
-    mergeContactUpdate(existing, (fresh) => ownerVerifyPersistPatch(fresh.metadata, method, currentFingerprintOf(fresh)) as unknown as Partial<ContactRecord>));
+  await casUpdateWith(ownerVerifyCasIO, id, (fresh) => {
+    const current = currentFingerprintOf(fresh);
+    if (current !== compared) throw new VerificationKeyChanged(current);
+    return mergeContactUpdate(fresh, ownerVerifyPersistPatch(fresh.metadata, method, current, fresh) as unknown as Partial<ContactRecord>);
+  });
 }
 
 export async function updateContactIf(

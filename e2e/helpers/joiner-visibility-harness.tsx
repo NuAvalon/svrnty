@@ -50,7 +50,7 @@ async function addContact(ownerFp: string, p: OwnerKeys, visible: boolean): Prom
     pq_kem_public_key: p.pq.kemPublic, pq_sig_public_key: p.pq.sigPublic,
     metadata: { share_settings: { per_contact_private: !visible } },
   });
-  await store.ownerVerifyContact(id, 'in_person');
+  await store.ownerVerifyContact(id, 'in_person', p.fingerprint);
   const done = await store.updateContactIf(id, (held) => ({
     trusted: true, trust_level: 'trusted',
     metadata: { ...held.metadata, share_settings: { ...held.metadata?.share_settings, open_visibility: true, per_contact_private: !visible } },

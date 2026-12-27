@@ -15,7 +15,7 @@ import {
   matchGateQuery,
   parseTagList,
 } from '@/lib/trust/grow-gate';
-import { formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
+import { currentFingerprintOf, formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
 import { ATREST_COPY, AtRestLockedError, blockStanding, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
@@ -391,7 +391,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
           fontFamily: E.fontMono,
         }}
       >
-        {formatFingerprintForVerify(focus.fingerprint)}
+        {formatFingerprintForVerify(currentFingerprintOf(focus))}
       </code>
 
       <p style={{ margin: '12px 0 0', fontSize: 11, letterSpacing: '0.12em', color: E.dim }}>

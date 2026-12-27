@@ -6,6 +6,7 @@
  */
 
 import type { CSSProperties, ReactNode } from 'react';
+import { currentFingerprintOf, type KeySource } from '@/lib/trust/trust-recipe';
 import { ChevronDown } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
@@ -17,7 +18,7 @@ import { RemovedBeforeNotice, type RemovedBeforeNoticeProps } from './RemovedBef
 export function ContactActionCard({
   testId = 'contact-action-card',
   name,
-  fingerprint,
+  contact,
   bondLabel,
   bondColor = E.muted,
   lit = false,
@@ -41,7 +42,7 @@ export function ContactActionCard({
 }: {
   testId?: string;
   name: string;
-  fingerprint?: string;
+  contact?: KeySource;
   bondLabel: string;
   bondColor?: string;
   lit?: boolean;
@@ -107,9 +108,9 @@ export function ContactActionCard({
       {banner}
       {removedBeforeNotice ? <RemovedBeforeNotice {...removedBeforeNotice} /> : null}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        {fingerprint ? (
+        {contact && currentFingerprintOf(contact) ? (
           <span className="contact-hex" aria-hidden="true">
-            <IdentitySeal fingerprint={fingerprint} size={28} />
+            <IdentitySeal fingerprint={currentFingerprintOf(contact)} size={28} />
           </span>
         ) : (
           <div

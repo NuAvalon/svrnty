@@ -28,6 +28,8 @@ export const VERIFY_SHEET_COPY = {
   confirmOther: 'Confirm',
   notYet: 'Not yet',
   close: 'Close',
+  keysChanged: (name: string) =>
+    `${name}'s keys changed while you were comparing, so nothing was marked Verified. Compare the new number.`,
   mismatch: (name: string) => {
     const n = boundVerifyName(name);
     return n

@@ -13,6 +13,7 @@ import {
   livingEdgeStatus,
   type LivingEdgeStatus,
 } from '@/lib/trust/living-edge-status';
+import { currentFingerprintOf } from '@/lib/trust/trust-recipe';
 import type { TrustEdge } from '@/lib/trust/types';
 import { trustPhaseVisual } from '@/components/trust/trust-phase-visual';
 import { VivreBurn } from '@/components/VivreBurn';
@@ -23,6 +24,8 @@ export type MasterBookRow = {
   name: string;
   email?: string;
   fingerprint?: string;
+  did?: unknown;
+  current_fp?: unknown;
   public_key?: string;
   trust_level?: string;
   blocked?: boolean;
@@ -53,7 +56,7 @@ function statusForRow(row: MasterBookRow): LivingEdgeStatus {
   // Fallback projection when parent did not pass living status.
   const edge = {
     id: row.id,
-    peer_fingerprint: row.fingerprint || row.id,
+    peer_fingerprint: row.fingerprint || '',
     peer_name: row.name,
     peer_email: row.email || '',
     peer_public_key: row.public_key || '',
@@ -156,9 +159,9 @@ export function MasterAddressBookList({
               }}
             >
               {showDistress ? <VivreBurn compact /> : null}
-              {row.fingerprint ? (
+              {currentFingerprintOf(row) ? (
                 <span className="contact-hex" aria-hidden="true">
-                  <IdentitySeal fingerprint={row.fingerprint} size={24} />
+                  <IdentitySeal fingerprint={currentFingerprintOf(row)} size={24} />
                 </span>
               ) : null}
               {selectionMode ? (

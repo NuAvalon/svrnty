@@ -88,7 +88,30 @@ export type OwnerLocalVerify = {
    * field existed has none: it says nothing about WHICH key was checked, so it does not count for a new Trust grant, and nothing fills it in later.
    */
   fingerprint?: string;
+  current_fp?: string;
 };
+
+export type KeySource = {
+  did?: unknown;
+  current_fp?: unknown;
+  fingerprint?: string | null;
+  peer_fingerprint?: string | null;
+  metadata?: Record<string, unknown> | null;
+};
+
+/** Preserve absence, including across a second projection. A present malformed did must fail closed. */
+export function contactKeyFields(source: KeySource) {
+  return {
+    ...('did' in source ? { did: source.did } : {}),
+    ...('current_fp' in source ? { current_fp: source.current_fp } : {}),
+  };
+}
+
+export class VerificationKeyChanged extends Error {
+  constructor(readonly current: string) {
+    super('Verification key changed');
+  }
+}
 
 const META_KEY = 'owner_verify';
 
@@ -102,29 +125,29 @@ function fingerprintKey(v: unknown): string {
  * ownerHasVerified, so there is nowhere for them to drift. Length-strict, because it is plain equality. A stamp with no fingerprint (legacy), a
  * record with no fingerprint, or two different fingerprints never match.
  */
-export function stampMatchesKey(stamp: OwnerLocalVerify | undefined, currentFingerprint: unknown): boolean {
-  const checked = fingerprintKey(stamp?.fingerprint);
+export function stampMatchesKey(stamp: OwnerLocalVerify | undefined, currentFingerprint: unknown, source: KeySource = {}): boolean {
+  if ('did' in source && currentFingerprintOf(source) !== currentFingerprint) return false;
+  const checked = fingerprintKey('did' in source ? stamp?.current_fp : stamp?.fingerprint);
   const current = fingerprintKey(currentFingerprint);
   return !!stamp?.owner_verified_at && checked !== '' && current !== '' && checked === current;
 }
 
 /**
- * Does the owner's Verify stamp on this row name THIS id, in either of the two places it is kept (the top-level field and its copy in the metadata)? Handed the id the row's own keys derive to
+ * Does the owner's Verify stamp on this row name this key, in either of the two places it is kept (the top-level field and its copy in the metadata)? Handed the current fingerprint
  * (never the row's stored spelling). The pair gate is the only caller outside tests; it names no stamp field itself.
  */
-export function ownerStampNames(source: { owner_verify?: OwnerLocalVerify; metadata?: Record<string, unknown> }, id: unknown): boolean {
-  return stampMatchesKey(source.owner_verify, id) || stampMatchesKey(source.metadata?.[META_KEY] as OwnerLocalVerify | undefined, id);
+export function ownerStampNames(source: KeySource & { owner_verify?: OwnerLocalVerify }, current: unknown): boolean {
+  return stampMatchesKey(source.owner_verify, current, source) || stampMatchesKey(source.metadata?.[META_KEY] as OwnerLocalVerify | undefined, current, source);
 }
 
 /**
- * The key a contact is checked against: the record's `fingerprint`, else the edge's `peer_fingerprint`. A contact without keys has none. Never the
- * contact's id: an id is not a key. Never a number out of the metadata: a file can put any number there.
+ * A durable identity uses only its current key. Legacy contacts use the record or edge fingerprint.
  */
-export function currentFingerprintOf(source: {
-  fingerprint?: string | null;
-  peer_fingerprint?: string | null;
-  metadata?: Record<string, unknown>;
-}): string {
+export function currentFingerprintOf(source: KeySource): string {
+  if ('did' in source) {
+    return typeof source.did === 'string' && source.did.trim() && typeof source.current_fp === 'string'
+      ? source.current_fp : '';
+  }
   return source.fingerprint || source.peer_fingerprint || '';
 }
 
@@ -132,16 +155,14 @@ export function currentFingerprintOf(source: {
  * Verified at the contact's CURRENT key (currentFingerprintOf). The old
  * `verification` record is not read: it never said which key was checked (Email / QR / mutual_vouch were never "I made sure it's them" either).
  */
-export function ownerHasVerified(source: {
-  fingerprint?: string | null;
-  peer_fingerprint?: string | null;
+export function ownerHasVerified(source: KeySource & {
   verification?: { verified_at?: string | null; method?: string };
   metadata?: Record<string, unknown>;
   owner_verify?: OwnerLocalVerify;
 }): boolean {
   const current = currentFingerprintOf(source);
   const inMeta = source.metadata?.[META_KEY] as OwnerLocalVerify | undefined;
-  return stampMatchesKey(source.owner_verify, current) || stampMatchesKey(inMeta, current);
+  return stampMatchesKey(source.owner_verify, current, source) || stampMatchesKey(inMeta, current, source);
 }
 
 /**
@@ -170,7 +191,7 @@ export function canGrantTrust(source: Parameters<typeof ownerHasVerified>[0] & {
  */
 export function oldMarkStandsInOwnBackup(source: Parameters<typeof ownerHasVerified>[0]): boolean {
   const marks = [source.owner_verify, source.metadata?.[META_KEY] as OwnerLocalVerify | undefined].filter((m): m is OwnerLocalVerify => !!m && typeof m === 'object');
-  if (marks.some((m) => 'fingerprint' in m)) return false;
+  if (marks.some((m) => 'fingerprint' in m || 'current_fp' in m)) return false;
   if (marks.some((m) => !!m.owner_verified_at)) return true;
   const v = source.verification;
   return !!v?.verified_at && (v.method === 'in_person' || v.method === 'other_channel');
@@ -189,15 +210,16 @@ export function buildOwnerVerifyMeta(
   existing: Record<string, unknown> | undefined,
   method: OwnerLocalVerify['method'],
   fingerprint: string,
+  source: KeySource = {},
 ): Record<string, unknown> {
-  const checked = fingerprintKey(fingerprint);
+  const checked = fingerprintKey('did' in source ? currentFingerprintOf(source) : fingerprint);
   if (!checked) throw new Error('an owner verification needs the fingerprint it is for');
   return {
     ...(existing || {}),
     [META_KEY]: {
       owner_verified_at: new Date().toISOString(),
       method,
-      fingerprint: checked,
+      ...('did' in source ? { current_fp: checked } : { fingerprint: checked }),
     } satisfies OwnerLocalVerify,
   };
 }
@@ -207,8 +229,9 @@ export function ownerVerifyPersistPatch(
   existing: Record<string, unknown> | undefined,
   method: OwnerLocalVerify['method'],
   fingerprint: string,
+  source: KeySource = {},
 ): { metadata: Record<string, unknown>; owner_verify: OwnerLocalVerify } {
-  const metadata = buildOwnerVerifyMeta(existing, method, fingerprint);
+  const metadata = buildOwnerVerifyMeta(existing, method, fingerprint, source);
   return {
     metadata,
     owner_verify: metadata[META_KEY] as OwnerLocalVerify,

@@ -16,6 +16,7 @@
  */
 
 import type { TrustEdge } from '@/lib/trust/types';
+import { graphKey } from './graph-forces';
 import { peerTrustNeighbors } from '@/lib/trust/peer-trust-chords';
 
 export type ConstellationReason = 'shared-group' | 'disclosed-circle' | 'they-trust';
@@ -98,16 +99,16 @@ export function focusConstellation(
   contacts: TrustEdge[],
 ): FocusConstellation {
   const members = new Map<string, ConstellationMember>();
-  const inBook = new Set(contacts.map((c) => c.peer_fingerprint));
-  const focus = contacts.find((c) => c.peer_fingerprint === focusId);
+  const inBook = new Set(contacts.map((c) => c.peer_fingerprint).filter(Boolean));
+  const focus = contacts.find((c) => graphKey(c) === focusId);
   if (!focus) return { focusId, members };
 
   const focusTags = new Set((focus.tags || []).map((t) => t.trim()).filter(Boolean));
   if (focusTags.size > 0) {
     for (const c of contacts) {
-      if (c.peer_fingerprint === focusId) continue;
+      if (graphKey(c) === focusId) continue;
       const shared = (c.tags || []).filter((t) => focusTags.has(t));
-      for (const tag of shared) add(members, c.peer_fingerprint, 'shared-group', tag);
+      for (const tag of shared) add(members, graphKey(c), 'shared-group', tag);
     }
   }
 

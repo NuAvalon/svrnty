@@ -110,9 +110,9 @@ test('O9 WIRING (sheet): the key the box is about is on the sheet before any pat
 
 test('O10 WIRING (types): every place that carries the method follows the stamp type, so the new value reaches the store', () => {
   for (const [f, re] of [
-    ['src/components/ContactManagement.tsx', /handleOwnerVerify = async \(contact: Contact, method: OwnerLocalVerify\['method'\]\)/],
-    ['src/components/TrustMap.tsx', /onOwnerVerify\?: \(edge: TrustEdge, method: OwnerLocalVerify\['method'\]\) => void \| Promise<void>;/],
-    ['src/lib/identity/client-store.ts', /export async function ownerVerifyContact\(id: string, method: OwnerLocalVerify\['method'\]\)/],
+    ['src/components/ContactManagement.tsx', /handleOwnerVerify = async \(contact: Contact, method: OwnerLocalVerify\['method'\], compared: string\)/],
+    ['src/components/TrustMap.tsx', /onOwnerVerify\?: \(edge: TrustEdge, method: OwnerLocalVerify\['method'\], compared: string\) => Promise<void>;/],
+    ['src/lib/identity/client-store.ts', /export async function ownerVerifyContact\(id: string, method: OwnerLocalVerify\['method'\], compared: string\)/],
   ] as const) assert.match(strip(read(f)), re, f);
   assert.match(strip(read('src/lib/trust/trust-recipe.ts')), /method: 'in_person' \| 'other_channel' \| 'owner_confirmed';/);
 });

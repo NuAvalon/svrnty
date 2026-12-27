@@ -590,7 +590,7 @@ async function linkedVerifiedTrusted(): Promise<void> {
     const s = await makeSet(p.fingerprint);
     assert.deepEqual(await accept(await blobOf(bodyFor(s, fill, 50, { giverFingerprint: p.fingerprint }), s.key)), { taken: 'completed' });
     const id = (await getContactByFingerprint(bob.fingerprint, p.fingerprint))!.id;
-    await ownerVerifyContact(id, 'in_person');
+    await ownerVerifyContact(id, 'in_person', p.fingerprint);
     await updateContact(id, { trust_level: 'trusted' } as never);
     await grantTrust(bob.fingerprint, p.fingerprint);
   }

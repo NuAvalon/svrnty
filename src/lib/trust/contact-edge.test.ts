@@ -51,7 +51,8 @@ test('a stamp on the record is checked against the record\'s CURRENT key: anothe
 
 test('a contact without keys goes by its own id on the map, and a stamp for a number in its metadata does not count', () => {
   const edge = contactRecordToEdge({ id: 'd1', name: 'Demo', public_key: '', metadata: { sample_fingerprint: 'standin', owner_verify: { owner_verified_at: '2026-01-01T00:00:00.000Z', method: 'in_person', fingerprint: 'standin' } } } as never);
-  assert.equal(edge.peer_fingerprint, 'd1');
+  assert.equal(edge.peer_fingerprint, '');
+  assert.equal(edge.id, 'd1');
   assert.equal(ownerHasVerified(edge), false);
 });
 
@@ -105,7 +106,8 @@ test('a contact without keys keeps its id and its peer chords', () => {
       share_settings: { open_visibility: true },
     },
   });
-  assert.equal(edge.peer_fingerprint, 'uuid-ada');
+  assert.equal(edge.peer_fingerprint, '');
+  assert.equal(edge.id, 'uuid-ada');
   assert.deepEqual(edge.they_trust, ['61ace00000000000000000000000000000000003']);
   assert.deepEqual(edge.disclosed_circle, ['61ace00000000000000000000000000000000003']);
   assert.equal(edge.open_visibility, true);

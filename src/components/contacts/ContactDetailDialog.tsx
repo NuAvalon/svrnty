@@ -58,7 +58,7 @@ import { methodKindLabel } from '@/components/identity/owner-card';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { VerifySheet } from '@/components/verify/VerifySheet';
-import type { OwnerLocalVerify } from '@/lib/trust/trust-recipe';
+import { currentFingerprintOf, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { VERIFY_SHEET_COPY } from '@/components/verify/verify-copy';
 import {
   defaultShareSettings,
@@ -74,6 +74,8 @@ export type ContactDetailModel = {
   name: string;
   email: string;
   fingerprint: string;
+  did?: string;
+  current_fp?: string;
   public_key?: string;
   trust_level?: string;
   added_at: string;
@@ -123,7 +125,7 @@ export type ContactDetailDialogProps = {
   /** Owner-local verify state (trust prereq). When false + not trusted, the card offers a Verify action. */
   ownerVerified: boolean;
   /** Record a REAL owner-side verification (in-person / other-channel) → persists owner_verified_at. NOT a flag-flip. */
-  onOwnerVerify?: (method: OwnerLocalVerify['method']) => void;
+  onOwnerVerify?: (method: OwnerLocalVerify['method'], compared: string) => Promise<void>;
 };
 
 function SectionLabel({ children }: { children: ReactNode }) {
@@ -248,8 +250,8 @@ export function ContactDetailDialog({
                 className="flex items-center gap-2"
                 style={{ color: E.text, fontFamily: E.fontSans }}
               >
-                {svrn && contact.fingerprint ? (
-                  <IdentitySeal fingerprint={contact.fingerprint} size={32} />
+                {svrn && currentFingerprintOf(contact) ? (
+                  <IdentitySeal fingerprint={currentFingerprintOf(contact)} size={32} />
                 ) : (
                   <span
                     className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full"
@@ -675,7 +677,7 @@ export function ContactDetailDialog({
 
                   <div>
                     <SectionLabel>{svrn ? 'Fingerprint' : 'Living key'}</SectionLabel>
-                    {svrn && contact.fingerprint ? (
+                    {svrn && currentFingerprintOf(contact) ? (
                       <div
                         data-testid="living-fingerprint"
                         style={{
@@ -690,7 +692,7 @@ export function ContactDetailDialog({
                           wordBreak: 'break-all',
                         }}
                       >
-                        {contact.fingerprint.match(/.{1,4}/g)?.join(' ')}
+                        {currentFingerprintOf(contact).match(/.{1,4}/g)?.join(' ')}
                       </div>
                     ) : (
                       <p
@@ -855,10 +857,10 @@ export function ContactDetailDialog({
       open={!!(open && verifyOpen && contact)}
       onClose={() => setVerifyOpen(false)}
       displayName={contact?.name || ''}
-      fingerprint={contact?.fingerprint || ''}
-      onConfirm={async (method) => {
-        if (!onOwnerVerify) return;
-        await onOwnerVerify(method);
+      fingerprint={currentFingerprintOf(contact ?? {})}
+      onConfirm={async (method, compared) => {
+        if (!onOwnerVerify) return false;
+        await onOwnerVerify(method, compared);
       }}
     />
     </>

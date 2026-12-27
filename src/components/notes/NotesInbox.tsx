@@ -47,6 +47,7 @@ import { notesStoreOwner } from '@/lib/messaging/store';
 import { readIfStillOwner } from './read-if-still-owner';
 import { getCantOpenSDismissedAt, listDeadLetters, setCantOpenSDismissedAt } from '@/lib/messaging/dead-letter-store';
 import type { DeadLetterRow } from '@/lib/sync/dead-letter';
+import { currentFingerprintOf } from '@/lib/trust/trust-recipe';
 import { toNoteableContacts, type ContactRow } from './notes-contacts';
 import { NOTES_BOUNDS, NOTES_COPY, notSentMessage, ratchetOffMessage, senderLoadProblem } from './notes-copy';
 import {
@@ -200,6 +201,9 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   const previewSig = useRef('');
 
   const rows = useMemo(() => toNoteableContacts(book), [book]);
+  const sealSources = useMemo(() => new Map(book.map((entry) => [
+    normalizeFingerprintHex(String(entry.fingerprint || entry.peer_fingerprint || '')), entry,
+  ])), [book]);
   const names = useMemo(() => bookNames(book), [book]);
   const cantOpen = useMemo(() => {
     const byFp = new Map(names.map((n) => [n.fingerprint, n.name]));
@@ -446,6 +450,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     [fp, threads, names, sendable, previews, selectedFp, wantFocus, focusName],
   );
 
+  const selectedSource = sealSources.get(selectedFp) ?? { fingerprint: selectedFp };
   const peerName = displayNameFor(selectedFp, names, focusName);
 
   // D2: is the triple ratchet running with this peer? READ-ONLY look at the session (no lock, no advance). Re-read when the thread
@@ -770,6 +775,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
             <ul data-testid="notes-thread-list" className="notes-chat-list">
               {visiblePeople.map((person) => {
                 const active = person.fingerprint === selectedFp;
+                const source = sealSources.get(person.fingerprint) ?? person;
                 return (
                   <li key={person.fingerprint}>
                     <button
@@ -780,7 +786,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                       onClick={() => onPickContact(person.fingerprint)}
                     >
                       <span className="notes-hex" aria-hidden="true">
-                        <IdentitySeal fingerprint={person.fingerprint} size={26} />
+                        {currentFingerprintOf(source) && <IdentitySeal fingerprint={currentFingerprintOf(source)} size={26} />}
                       </span>
                       <span style={{ minWidth: 0, flex: 1 }}>
                         <span style={{ display: 'block', fontSize: 15, fontWeight: 600, color: E.text }}>
@@ -888,7 +894,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 }}
               >
                 <span className="notes-hex" aria-hidden="true">
-                  <IdentitySeal fingerprint={selectedFp} size={32} />
+                  {currentFingerprintOf(selectedSource) && <IdentitySeal fingerprint={currentFingerprintOf(selectedSource)} size={32} />}
                 </span>
                 <span style={{ minWidth: 0 }}>
                   <span style={{ display: 'block', fontSize: 16, fontWeight: 600, color: 'inherit' }}>

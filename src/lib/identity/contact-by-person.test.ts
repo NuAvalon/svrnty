@@ -253,7 +253,7 @@ for (const click of ['1-ann', '2-planted']) test(`Unblock on ${click}: a row wit
 
 test('Unblock gives no trust back, also when the row still says trusted and open under its flag', T, async () => {
   const [ann] = await keys; await fresh(); const a = await store.addContact(O, card('Ann', ann)) as { id: string };
-  await store.ownerVerifyContact(a.id, 'in_person'); await store.updateContact(a.id, (c) => ({ trusted: true, trust_level: 'trusted', metadata: { ...c.metadata, share_settings: { open_visibility: true } } }) as never);
+  await store.ownerVerifyContact(a.id, 'in_person', ann.fingerprint); await store.updateContact(a.id, (c) => ({ trusted: true, trust_level: 'trusted', metadata: { ...c.metadata, share_settings: { open_visibility: true } } }) as never);
   await store.updateContact(a.id, { blocked: true } as never); assert.deepEqual(await shown(a.id), { trusted: true, level: 'trusted', open: true, key: ann.public_key }, 'CONTROL: only the flag was set');
   await store.unblockPerson(O, a.id); assert.deepEqual(await blockedRows(), []); assert.deepEqual(await shown(a.id), { trusted: false, level: 'unverified', open: false, key: ann.public_key });
 });

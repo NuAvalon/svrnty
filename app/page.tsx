@@ -867,9 +867,9 @@ export default function Home() {
                   }
                   await refreshContacts();
                 }}
-                onOwnerVerify={async (edge, method) => {
+                onOwnerVerify={async (edge, method, compared) => {
                   await assertBookOpens(identity.identity.fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
-                  await ownerVerifyContact(edge.id, method);
+                  await ownerVerifyContact(edge.id, method, compared);
                   await refreshContacts();
                 }}
                 onDistressWent={async (edge) => {

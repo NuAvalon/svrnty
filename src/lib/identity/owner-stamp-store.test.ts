@@ -91,7 +91,7 @@ test('CONTROL: editing a verified contact (stamp byte-equal) still works, and th
   const k = await keyset('Stamp Keep');
   const c = await plainAdd(k);
   assert.equal(typeof S.ownerVerifyContact, 'function', 'the named entry exists');
-  await S.ownerVerifyContact(c.id, 'in_person');
+  await S.ownerVerifyContact(c.id, 'in_person', currentFingerprintOf(c));
   await store.updateContact(c.id, { name: 'Renamed' } as never);
   const r = (await rowOf(c.id))!;
   assert.equal(r.name, 'Renamed');
@@ -102,7 +102,7 @@ test('CONTROL: editing a verified contact (stamp byte-equal) still works, and th
 test('ownerVerifyContact(id, method) takes NO stamp: it writes one for the HELD record\'s own fingerprint', async () => {
   const k = await keyset('Stamp Entry');
   const c = await plainAdd(k);
-  await S.ownerVerifyContact(c.id, 'other_channel');
+  await S.ownerVerifyContact(c.id, 'other_channel', currentFingerprintOf(c));
   const r = (await rowOf(c.id))! as Row;
   const stamp = (r.owner_verify ?? r.metadata?.owner_verify) as { fingerprint?: string; method?: string } | undefined;
   assert.equal(stamp?.fingerprint, currentFingerprintOf(r).toLowerCase());
@@ -113,13 +113,13 @@ test('ownerVerifyContact(id, method) takes NO stamp: it writes one for the HELD 
 test('ownerVerifyContact on an id the store does not hold writes nothing and throws no stamp onto another row', async () => {
   const k = await keyset('Stamp Other');
   const other = await plainAdd(k);
-  await reasonOf(S.ownerVerifyContact('no-such-id', 'in_person'));
+  await reasonOf(S.ownerVerifyContact('no-such-id', 'in_person', ''));
   assert.equal(ownerHasVerified(contactRecordToEdge((await rowOf(other.id))!)), false);
 });
 
 test('a keyless row cannot be verified (no key to check), and nothing is stamped', async () => {
   const c = await store.addContact(OWNER, { name: 'Keyless', email: '', trust_level: 'known', metadata: {} } as never);
-  const reason = await reasonOf(S.ownerVerifyContact(c.id, 'in_person'));
+  const reason = await reasonOf(S.ownerVerifyContact(c.id, 'in_person', currentFingerprintOf(c)));
   assert.match(reason, /fingerprint/);
   const r = (await rowOf(c.id)) as Row;
   assert.ok(r && !r.owner_verify && !r.metadata?.owner_verify);
@@ -128,7 +128,7 @@ test('a keyless row cannot be verified (no key to check), and nothing is stamped
 test('verifying keeps every other metadata key the held record carries', async () => {
   const k = await keyset('Stamp Meta');
   const c = await plainAdd(k, { metadata: { connection_method: 'manual', share_settings: { per_contact_private: true }, tags: ['t1'] } });
-  await S.ownerVerifyContact(c.id, 'in_person');
+  await S.ownerVerifyContact(c.id, 'in_person', currentFingerprintOf(c));
   const r = (await rowOf(c.id)) as Row;
   assert.deepEqual(r.metadata?.share_settings, { per_contact_private: true, know_choice: 'pending', know_origin: 'owner' }, 'the held flag is kept; the start rule adds the choice and the road');
   assert.deepEqual(r.metadata?.tags, ['t1']);

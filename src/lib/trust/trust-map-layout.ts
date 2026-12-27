@@ -22,7 +22,7 @@
 
 import { isDecayed, daysUntilDecay } from './types';
 import type { TrustEdge } from './types';
-import { relaxGraphNodes, seedEgocentric, tagMembership } from './graph-forces';
+import { graphKey, relaxGraphNodes, seedEgocentric, tagMembership } from './graph-forces';
 import { witnessedPeerChords } from './peer-trust-chords';
 
 export type TrustState = 'trusted' | 'known' | 'decayed';
@@ -159,7 +159,7 @@ export function computeTrustLayout(
   const minR = SELF_RING_RADIUS + 64;
 
   const seeds = seedEgocentric(
-    contacts.map((c) => ({ id: c.peer_fingerprint, tags: c.tags })),
+    contacts.map((c) => ({ id: graphKey(c), tags: c.tags })),
     cx,
     cy,
     minR,
@@ -169,9 +169,9 @@ export function computeTrustLayout(
 
   const raw: LaidOutNode[] = contacts.map((edge) => {
     const state = trustStateOf(edge);
-    const seed = seedById.get(edge.peer_fingerprint);
+    const seed = seedById.get(graphKey(edge));
     return {
-      id: edge.peer_fingerprint,
+      id: graphKey(edge),
       name: edge.peer_name,
       state,
       isOwner: false,

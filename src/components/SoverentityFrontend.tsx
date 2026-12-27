@@ -426,7 +426,7 @@ export function SoverentityFrontend({
         rows
           .filter(admitContact)
           .map((c) => {
-            const peerFp = String(c.fingerprint || c.id || '').trim();
+            const peerFp = String(c.fingerprint || '').trim();
             if (!peerFp) return null;
             return {
               fingerprint: peerFp,

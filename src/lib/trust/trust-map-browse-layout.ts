@@ -8,6 +8,7 @@
 import type { TrustEdge } from '@/lib/trust/types';
 import {
   convexHull,
+  graphKey,
   hash32,
   relaxGraphNodes,
   seedPhyllotaxis,
@@ -44,7 +45,7 @@ function placeMembers(
   if (n === 1) {
     const e = edges[0];
     const m: BrowseMember = {
-      id: e.peer_fingerprint,
+      id: graphKey(e),
       fingerprint: e.peer_fingerprint,
       name: e.peer_name || 'Unnamed',
       trusted: !!e.trusted,
@@ -58,16 +59,16 @@ function placeMembers(
   const spread = 18 + Math.sqrt(n) * 14;
   const seeds = seedPhyllotaxis(n, cx, cy, 12, spread, ((hash32(tag) % 360) * Math.PI) / 180);
   let members: BrowseMember[] = edges.map((e, i) => {
-    const j = (hash32(e.peer_fingerprint) % 1000) / 1000;
+    const j = (hash32(graphKey(e)) % 1000) / 1000;
     const s = seeds[i] ?? { x: cx, y: cy };
     return {
-      id: e.peer_fingerprint,
+      id: graphKey(e),
       fingerprint: e.peer_fingerprint,
       name: e.peer_name || 'Unnamed',
       trusted: !!e.trusted,
       mutual: !!e.mutual?.reciprocal,
       x: s.x + (j - 0.5) * 10,
-      y: s.y + (((hash32(e.peer_fingerprint + tag) % 1000) / 1000) - 0.5) * 10,
+      y: s.y + (((hash32(graphKey(e) + tag) % 1000) / 1000) - 0.5) * 10,
     };
   });
 

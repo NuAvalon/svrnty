@@ -45,7 +45,7 @@ import { trustItemShown } from '@/lib/trust/trust-item';
 import { useTrustMirrorTick } from '@/lib/trust/use-trust-mirror-tick';
 import { isSvrnNetworkContact } from '@/lib/contacts/is-svrn-contact';
 import { contactRecordToEdge, edgeTrusted } from '@/lib/trust/contact-edge';
-import { ownerHasVerified, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
+import { contactKeyFields, currentFingerprintOf, VerificationKeyChanged, ownerHasVerified, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { visualForEdge } from '@/components/trust/trust-phase-visual';
 import {
@@ -122,6 +122,8 @@ import { VISIBILITY_SWITCH_COPY, handAddAlreadyLine, visibilitySwitchFill } from
 // Binary trust: known or trusted. No tiers.
 
 interface Contact {
+  did?: unknown;
+  current_fp?: unknown;
   id: string;
   name: string;
   email: string;
@@ -199,6 +201,7 @@ function recordToContact(r: ContactRecord): Contact {
   const blocked = isContactBlocked(r as { blocked?: boolean; metadata?: { blocked?: boolean } });
   return {
     id: r.id,
+    ...contactKeyFields(r),
     name: r.name || '',
     email: r.email || '',
     fingerprint: r.fingerprint || '',
@@ -457,7 +460,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       id: c.id,
       name: c.name,
       email: c.email,
-      fingerprint: edge.peer_fingerprint || c.fingerprint,
+      ...contactKeyFields(edge),
+      fingerprint: edge.peer_fingerprint,
       public_key: c.public_key,
       trust_level: c.trust_level,
       blocked: isContactBlocked(c),
@@ -681,8 +685,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
-  const handleOwnerVerify = async (contact: Contact, method: OwnerLocalVerify['method']) => {
-    if (!fingerprint) return;
+  const handleOwnerVerify = async (contact: Contact, method: OwnerLocalVerify['method'], compared: string) => {
+    if (!fingerprint) return false;
     try {
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
@@ -690,10 +694,12 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       // Owner-local verify (trust prereq): persist owner_verified_at via the REAL recipe patch
       // (in-person / other-channel) — NOT a flag-flip/force-true. This is the missing card leg:
       // once verified, confirmTarget.ownerVerified flips true → card-Trust (PR#149) applies.
-      await ownerVerifyContact(contact.id, method);
+      await ownerVerifyContact(contact.id, method, compared);
       await loadContacts();
     } catch (err) {
+      if (err instanceof VerificationKeyChanged) throw err;
       setError(contactFailureMessage(err, 'verify'));
+      return false;
     } finally {
       setLoading(false);
     }
@@ -743,14 +749,14 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
-  const deliveryContact = selectedContact ? (contacts.find((c) => c.id === selectedContact.id) ?? selectedContact) : null;
+  const latestContact = selectedContact ? (contacts.find((c) => c.id === selectedContact.id) ?? selectedContact) : null;
   const handleSetDelivery = async (choice: ContactDeliveryChoice) => {
-    if (!deliveryContact) return;
+    if (!latestContact) return;
     try {
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setDeliveryBusy(true);
       setDeliveryError(null);
-      await updateContact(deliveryContact.id, (fresh) => contactDeliveryPatch(fresh, choice));
+      await updateContact(latestContact.id, (fresh) => contactDeliveryPatch(fresh, choice));
       await loadContacts();
       onContactsChange?.();
     } catch (err) {
@@ -760,12 +766,12 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
-  const confirmTarget: TrustActionTarget | null = selectedContact
+  const confirmTarget: TrustActionTarget | null = latestContact
     ? {
-        id: selectedContact.id,
-        fingerprint: selectedContact.fingerprint,
-        name: selectedContact.name,
-        trusted: isTrusted(selectedContact),
+        id: latestContact.id,
+        fingerprint: latestContact.fingerprint,
+        name: latestContact.name,
+        trusted: isTrusted(latestContact),
         // Beating-heart last-mile fix (KB#90832): populate ownerVerified from the peer's REAL
         // owner-verify state (mirror TrustMap.tsx:444) so an already-verified peer can be Trusted
         // from the contact card. Previously omitted → applyTrustAction always returned 'need-verify'
@@ -773,8 +779,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         // row. This PRESERVES verify-before-trust: an unverified peer still returns need-verify (no
         // bypass — unlike the bulk-select path). Full fix also needs a verify AFFORDANCE on the card
         // (persist owner_verified_at) so an unverified peer can be verified-then-trusted here — see PR body.
-        ownerVerified: ownerHasVerified(contactRecordToEdge(selectedContact)),
-        blocked: isContactBlocked(selectedContact),
+        ownerVerified: ownerHasVerified(contactRecordToEdge(latestContact)),
+        blocked: isContactBlocked(latestContact),
       }
     : null;
 
@@ -1997,7 +2003,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
             <ContactActionCard
               testId="contact-action-card"
               name={focused.name}
-              fingerprint={svrn ? (fp || undefined) : undefined}
+              contact={svrn ? edge : undefined}
               bondLabel={vis.label}
               bondColor={vis.chipColorCss}
               lit={vis.lit}
@@ -2123,7 +2129,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                     </p>
                   ) : null}
                   <div style={{ marginTop: 10 }}>
-                    {svrn && focused.fingerprint ? (
+                    {svrn && currentFingerprintOf(focused) ? (
                       <p
                         data-testid="living-fingerprint"
                         style={{
@@ -2134,7 +2140,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                           wordBreak: 'break-all',
                         }}
                       >
-                        {focused.fingerprint.match(/.{1,4}/g)?.join(' ')}
+                        {currentFingerprintOf(focused).match(/.{1,4}/g)?.join(' ')}
                       </p>
                     ) : (
                       <p
@@ -2303,7 +2309,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         </Dialog>
 
         <VerifySheet
-          open={!!(verifyOpen && selectedContact)}
+          open={!!(verifyOpen && latestContact)}
           onClose={() => {
             const continueTrust = trustAfterVerify && verifiedForTrust.current;
             setVerifyOpen(false);
@@ -2311,16 +2317,16 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
             verifiedForTrust.current = false;
             if (continueTrust) setConfirmKind('trust');
           }}
-          displayName={selectedContact?.name || ''}
-          fingerprint={selectedContact?.fingerprint || ''}
+          displayName={latestContact?.name || ''}
+          fingerprint={currentFingerprintOf(latestContact ?? {})}
           beforeTrust={trustAfterVerify}
-          onConfirm={async (method) => {
-            if (!selectedContact) return;
-            if (!isSvrnNetworkContact(selectedContact)) {
+          onConfirm={async (method, compared) => {
+            if (!latestContact) return false;
+            if (!isSvrnNetworkContact(latestContact)) {
               setError('Trust is SVRNTY-only — link this classical contact first.');
-              return;
+              return false;
             }
-            await handleOwnerVerify(selectedContact, method);
+            if (await handleOwnerVerify(latestContact, method, compared) === false) return false;
             verifiedForTrust.current = true;
           }}
         />
@@ -2398,9 +2404,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         </Dialog>
 
         <ContactDeliveryDialog
-          open={deliveryOpen && !!deliveryContact}
-          contactName={deliveryContact?.name || 'contact'}
-          stored={deliveryContact?.delivery_receipts}
+          open={deliveryOpen && !!latestContact}
+          contactName={latestContact?.name || 'contact'}
+          stored={latestContact?.delivery_receipts}
           busy={deliveryBusy}
           error={deliveryError}
           onClose={() => setDeliveryOpen(false)}
