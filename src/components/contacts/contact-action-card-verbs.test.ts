@@ -26,9 +26,9 @@ describe('classical cards do not get Chat', () => {
     const book = readFileSync(join(dir, '..', 'ContactManagement.tsx'), 'utf8');
     const galaxy = readFileSync(join(dir, '..', 'TrustMap.tsx'), 'utf8');
     assert.match(book, /const canChat = !!onOpenChat && svrn && fp\.length >= 16/);
-    assert.match(book, /fingerprint=\{svrn \? \(fp \|\| undefined\) : undefined\}/);
+    assert.match(book, /contact=\{svrn \? edge : undefined\}/);
     assert.match(galaxy, /const canNote = !!\(onOpenNote && living\)/);
-    assert.match(galaxy, /fingerprint=\{living \? focusEdge\.peer_fingerprint : undefined\}/);
+    assert.match(galaxy, /contact=\{living \? focusEdge : undefined\}/);
     assert.match(galaxy, /label="Give a piece"/);
   });
 });

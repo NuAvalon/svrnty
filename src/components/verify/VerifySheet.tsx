@@ -4,7 +4,7 @@
  * Shared guided verify sheet — Galaxy + address book.
  *
  * Know → Verify (private, this device) → Trust. Verify is never shown to
- * anyone else and never hits the wire. The sheet only calls onConfirm(method) after a
+ * anyone else and never hits the wire. The sheet only calls onConfirm(method, compared) after a
  * fingerprint match (in-person QR) or an explicit "the code matches" tick
  * (another channel).
  */
@@ -19,6 +19,7 @@ import {
 } from '@/components/ui/dialog';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
+  VerificationKeyChanged,
   formatFingerprintForVerify,
   TRUST_RECIPE_COPY,
 } from '@/lib/trust/trust-recipe';
@@ -39,7 +40,7 @@ type Props = {
   onClose: () => void;
   displayName: string;
   fingerprint: string;
-  onConfirm: (method: Method) => void | Promise<void>;
+  onConfirm: (method: Method, compared: string) => Promise<void | false>;
   /** True only when the sheet was opened by tapping Trust: one line says why Verify comes first. */
   beforeTrust?: boolean;
 };
@@ -79,15 +80,22 @@ function sheetBtn(opts: {
   );
 }
 
-export function VerifySheet({
+export function VerifySheet(props: Props) {
+  // A different number or a new opening starts with no comparison evidence.
+  return props.open ? <Comparison key={props.fingerprint} {...props} /> : null;
+}
+
+function Comparison({
   open,
   onClose,
   displayName,
-  fingerprint,
+  fingerprint: openedWith,
   onConfirm,
   beforeTrust,
 }: Props) {
   const name = boundVerifyName(displayName);
+  const [replacement, setReplacement] = useState<string | null>(null);
+  const fingerprint = replacement ?? openedWith;
   const grouped = formatFingerprintForVerify(fingerprint);
   const [path, setPath] = useState<Path | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -133,9 +141,17 @@ export function VerifySheet({
     }
     setBusy(true);
     try {
-      await onConfirm(method);
+      if (await onConfirm(method, fingerprint) === false) return;
       setSaved(true);
       setScanning(false);
+    } catch (error) {
+      if (!(error instanceof VerificationKeyChanged)) throw error;
+      setReplacement(error.current);
+      setScanMatched(false);
+      setCodeMatches(false);
+      setScanning(false);
+      setMismatch(null);
+      setPath(null);
     } finally {
       setBusy(false);
     }
@@ -203,6 +219,10 @@ export function VerifySheet({
             >
               {TRUST_RECIPE_COPY.verifiedHere}
             </p>
+          ) : null}
+
+          {!saved && fingerprint && replacement !== null ? (
+            <p role="status">{VERIFY_SHEET_COPY.keysChanged(name)}</p>
           ) : null}
 
           {mismatch ? (

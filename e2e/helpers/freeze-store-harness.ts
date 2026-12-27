@@ -4,7 +4,7 @@ import { initNotesStore, sweepHeldAge, deleteHeldNote, releaseHeldNote, listHeld
 import type { NoteRecord, NoteThread } from '../../src/lib/messaging/types';
 import { initSessionKey, loadKey, updateContact, ownerVerifyContact } from '../../src/lib/identity/client-store';
 import { heldContact } from './held-contact';
-import { ownerHasVerified } from '../../src/lib/trust/trust-recipe';
+import { currentFingerprintOf, ownerHasVerified } from '../../src/lib/trust/trust-recipe';
 import { contactRecordToEdge } from '../../src/lib/trust/contact-edge';
 import { blockPatch } from '../../src/lib/contacts/metadata-patches';
 
@@ -101,7 +101,7 @@ window.__fz = {
   },
   setBlocked: async (contactId, blocked) => { await updateContact(contactId, (fresh) => blockPatch(fresh, blocked)); },
   setOpenVisible: async (contactId, on) => {
-    if (on) await ownerVerifyContact(contactId, 'in_person');   // Verify first, as the app requires; a row seeded with a trust claim and no verification is not trusted
+    if (on) await ownerVerifyContact(contactId, 'in_person', currentFingerprintOf((await heldContact(contactId)) ?? {}));   // Verify first, as the app requires; a row seeded with a trust claim and no verification is not trusted
     await updateContact(contactId, (fresh) => ({ trusted: on, trust_level: on ? 'trusted' : 'unverified', metadata: { ...fresh.metadata, share_settings: { ...(fresh.metadata?.share_settings || {}), open_visibility: on } } }) as never);
   },
   promoteWithoutVerify: async (contactId) => { await updateContact(contactId, { trusted: true, trust_level: 'trusted' } as never); },

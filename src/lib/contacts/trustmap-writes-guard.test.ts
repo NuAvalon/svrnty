@@ -24,10 +24,10 @@ test('GUARD: every updateContact in app/page.tsx is a function-form write of ONE
   }
 });
 
-test('GUARD: the owner Verify in app/page.tsx calls the named entry with the contact id and the method, and nothing else', () => {
+test('GUARD: the owner Verify in app/page.tsx calls the named entry with the contact id and the method and the compared number', () => {
   const calls = callsOf(code, 'ownerVerifyContact');
   assert.equal(calls.length, 1);
-  assert.match(calls[0], /^ownerVerifyContact\(edge\.id, method\)$/, 'no stamp, no fingerprint, no record: a screen hands over only who and how');
+  assert.match(calls[0], /^ownerVerifyContact\(edge\.id, method, compared\)$/, 'the compared number is the only extra input');
 });
 
 test('GUARD: the trust-map block is an owner-protecting write: under the safety lock, on the held record, with the consent read back and plain words when it cannot be saved', () => {

@@ -29,7 +29,7 @@ import {
   type TrustState,
 } from '@/lib/trust/trust-map-layout';
 import { witnessedPeerChords } from '@/lib/trust/peer-trust-chords';
-import { latticeChords, relaxGraphNodes, tagMembership } from '@/lib/trust/graph-forces';
+import { graphKey, latticeChords, relaxGraphNodes, tagMembership } from '@/lib/trust/graph-forces';
 import { gateEdgeTransitiveSets, type HeldAffirmatives } from '@/lib/trust/held-affirmatives';
 import { isPiece2MutualBlockLive } from '@/lib/claim-gates';
 import { GalaxyGateMembrane, GATE_RESERVE_PX } from '@/components/GalaxyGateMembrane';
@@ -69,6 +69,7 @@ import {
 import { LINES_HIDDEN_LINE, UNREADABLE_REFUSAL_LINE } from '@/components/contact-management-copy';
 import { MethodHistoryPanel } from '@/components/identity/MethodHistoryPanel';
 import {
+  currentFingerprintOf,
   ownerHasVerified,
   TRUST_RECIPE_COPY,
   type OwnerLocalVerify,
@@ -129,7 +130,7 @@ interface TrustMapProps {
     patch: { name?: string; email?: string; notes?: string; phones?: string[] }
   ) => void | Promise<void>;
   /** Owner-local verify (trust prereq). Private — not a badge. */
-  onOwnerVerify?: (edge: TrustEdge, method: OwnerLocalVerify['method']) => void | Promise<void>;
+  onOwnerVerify?: (edge: TrustEdge, method: OwnerLocalVerify['method'], compared: string) => Promise<void>;
   /** CUR-1 — open revise/send flow for this peer as notify target */
   onSendMethodUpdate?: (edge: TrustEdge) => void;
   /** CUR-2 — owner method-revision log (local). Parent may refresh after restore. */
@@ -301,7 +302,7 @@ export function TrustMap({
     // Gate the transitive reveal upstream of every surfacing reader (chords / positions / layout).
     return isPiece2MutualBlockLive() ? gateEdgeTransitiveSets(filtered, heldAffirms, affirmNow) : filtered;
   }, [contacts, heldAffirms, affirmNow]);
-  const starKey = visibleContacts.map((c) => c.peer_fingerprint).join('\n');
+  const starKey = visibleContacts.map((c) => graphKey(c)).join('\n');
 
   // Must live above every paint path (labels, glow, dim). A later const is a
   // ReferenceError on first Galaxy render — Next then shows the localhost overlay.
@@ -310,7 +311,7 @@ export function TrustMap({
       new Set(
         galaxySearchHitIds(
           visibleContacts.map((c) => ({
-            id: c.peer_fingerprint,
+            id: graphKey(c),
             name: c.peer_name,
           })),
           searchQuery,
@@ -363,7 +364,7 @@ export function TrustMap({
     const known = loadIgnited(ownerFingerprint);
     const current = visibleContacts
       .filter((c) => !isPending(c as EdgeExtras))
-      .map((c) => c.peer_fingerprint)
+      .map((c) => graphKey(c))
       .filter(Boolean);
     const fresh = current.filter((id) => !known.has(id));
     if (fresh.length === 0) return;
@@ -405,7 +406,7 @@ export function TrustMap({
     }));
     const glass = glassStateSignature(
       visibleContacts.map((c) => ({
-        id: c.peer_fingerprint,
+        id: graphKey(c),
         state: trustStateOf(c),
         verified: ownerHasVerified(c),
       })),
@@ -506,7 +507,7 @@ export function TrustMap({
   );
   const edgeByFp = useMemo(() => {
     const m = new Map<string, EdgeExtras>();
-    for (const c of visibleContacts) m.set(c.peer_fingerprint, c as EdgeExtras);
+    for (const c of visibleContacts) m.set(graphKey(c), c as EdgeExtras);
     return m;
   }, [visibleContacts]);
 
@@ -1112,11 +1113,11 @@ export function TrustMap({
               const intro = pe.pending_intro;
               if (!intro?.introduced_by_fp) return null;
               const from = layout.nodes.find((n) => n.id === intro.introduced_by_fp);
-              const to = layout.nodes.find((n) => n.id === c.peer_fingerprint);
+              const to = layout.nodes.find((n) => n.id === graphKey(c));
               if (!from || !to) return null;
               return (
                 <line
-                  key={`intro-${c.peer_fingerprint}`}
+                  key={`intro-${c.id}`}
                   className="tm-cluster tm-pending"
                   data-testid="trust-intro-edge"
                   x1={from.x}
@@ -1449,7 +1450,7 @@ export function TrustMap({
           <ContactActionCard
             testId="trust-node-detail"
             name={focusEdge.peer_name || focusNode.name}
-            fingerprint={living ? focusEdge.peer_fingerprint : undefined}
+            contact={living ? focusEdge : undefined}
             bondLabel={describeAlive(focusNode, focusEdge)}
             bondColor={vis.lit ? E.accent2 : vis.introPending ? E.accent : vis.bondState === 'trust-sent' ? E.muted : E.dim}
             lit={vis.lit}
@@ -1604,9 +1605,9 @@ export function TrustMap({
                     />
                   )}
                   <CardMenuItem
-                    label={picked.has(focusEdge.peer_fingerprint) ? 'Selected' : 'Select'}
+                    label={picked.has(graphKey(focusEdge)) ? 'Selected' : 'Select'}
                     onClick={() => {
-                      togglePick(focusEdge.peer_fingerprint);
+                      togglePick(graphKey(focusEdge));
                       closeMenu();
                     }}
                   />
@@ -1784,11 +1785,11 @@ export function TrustMap({
           if (continueTrust) setConfirmKind('trust');
         }}
         displayName={focusEdge?.peer_name || focusNode?.name || ''}
-        fingerprint={focusEdge?.peer_fingerprint || ''}
+        fingerprint={currentFingerprintOf(focusEdge ?? {})}
         beforeTrust={trustAfterVerify}
-        onConfirm={async (method) => {
-          if (!focusEdge || !onOwnerVerify) return;
-          await onOwnerVerify(focusEdge, method);
+        onConfirm={async (method, compared) => {
+          if (!focusEdge || !onOwnerVerify) return false;
+          await onOwnerVerify(focusEdge, method, compared);
           verifiedForTrust.current = true;
           setActionNote('Saved here only.');
         }}

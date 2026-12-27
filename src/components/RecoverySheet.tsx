@@ -158,7 +158,7 @@ export function RecoverySheet({ open, onClose, identity, contacts }: Props) {
               )}
               {guardians.map((g) => (
                 <button
-                  key={g.peer_fingerprint}
+                  key={g.id}
                   type="button"
                   onClick={() => setGiveTo(g)}
                   style={itemBtn(false)}
@@ -272,7 +272,7 @@ export function RecoverySheet({ open, onClose, identity, contacts }: Props) {
                 const on = picked.has(g.peer_fingerprint);
                 return (
                   <button
-                    key={g.peer_fingerprint}
+                    key={g.id}
                     type="button"
                     onClick={() => {
                       const next = new Set(picked);

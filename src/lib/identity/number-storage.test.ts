@@ -7,7 +7,9 @@ import { mintFixtureOwner, type FixtureOwner } from './owner-keys-test-fixture';
 import { importContactBook } from '../contacts/book-import';
 import { applyVerifiedContactUpdate } from '../contacts/apply-contact-update';
 import { CONTACT_UPDATE_ALLOWED_FIELDS } from '../trust/contact-update';
-import { currentFingerprintOf, ownerHasVerified } from '../trust/trust-recipe';
+import React from 'react';
+import { VerifySheet } from '@/components/verify/VerifySheet';
+import { currentFingerprintOf, ownerHasVerified, formatFingerprintForVerify, VerificationKeyChanged } from '../trust/trust-recipe';
 import { contactRecordToEdge } from '../trust/contact-edge';
 
 const owner = 'c'.repeat(64), pass = 'number-test';
@@ -111,6 +113,103 @@ test('open the sealed body directly after add and update', async () => {
   clean(await body(row.id), 'Changed');
 });
 
+for (const during of [false, true]) {
+  test('changed key ' + (during ? 'between read and write' : 'before confirm'), async t => {
+    const old = keys(await mintFixtureOwner()), next = keys(await mintFixtureOwner());
+    const row = await store.addContact(owner, { ...plain, ...old });
+    const changed = await replace(row.id, next);
+    // Interleave a sealed replacement after the first CAS read and before its commit.
+    if (during) {
+      const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+      t.mock.method(crypto.subtle, 'encrypt', async (...args: Parameters<typeof encrypt>) => {
+        await put(changed);
+        return encrypt(...args);
+      }, { times: 1 });
+    } else await put(changed);
+    await assert.rejects(store.ownerVerifyContact(row.id, 'in_person', old.fingerprint),
+      error => error instanceof VerificationKeyChanged && error.current === next.fingerprint);
+    const held = await body(row.id);
+    assert.equal(held.fingerprint, next.fingerprint);
+    assert.equal(held.owner_verify, undefined);
+    assert.equal(held.metadata?.owner_verify, undefined);
+    await store.ownerVerifyContact(row.id, 'in_person', next.fingerprint);
+    assert.equal((await body(row.id)).owner_verify.fingerprint, next.fingerprint);
+  });
+}
+
+// Exercise the sheet's actual event handlers without a camera or browser. The hook double
+// retains state between renders. Assert the reset even before any passive effect could run.
+test('refusal replaces the number, clears the tick and requires a new scan before retry', async t => {
+  const old = keys(await mintFixtureOwner()), next = keys(await mintFixtureOwner());
+  const row = await store.addContact(owner, { ...plain, ...old });
+  const state: unknown[] = [];
+  let cursor = 0;
+  t.mock.method(React, 'useState', (initial: unknown) => {
+    const index = cursor++;
+    if (index === state.length) state.push(initial);
+    return [state[index], (value: unknown) => { state[index] = value; }];
+  });
+  t.mock.method(React, 'useCallback', (fn: unknown) => fn);
+  t.mock.method(React, 'useEffect', () => {});
+  const original = Reflect.get(globalThis, 'React');
+  Reflect.set(globalThis, 'React', React);
+  t.after(() => { Reflect.set(globalThis, 'React', original); });
+  let pending: Promise<void> | undefined;
+  const sheet = VerifySheet({
+    open: true, displayName: plain.name, fingerprint: currentFingerprintOf(contactRecordToEdge(row)),
+    onClose: () => assert.fail('closed'),
+    onConfirm: (method, compared) => pending = store.ownerVerifyContact(row.id, method, compared),
+  })!;
+  type Props = {
+    children: unknown; 'data-testid'?: string; role?: string; videoTestId?: string;
+    checked?: boolean; disabled?: boolean; onClick(): void;
+    onChange(event: { target: { checked: boolean } }): void;
+    onDecoded(text: string): { done?: boolean; error?: string };
+  };
+  function render() {
+    cursor = 0;
+    const controls = new Map<string, Props>();
+    function visit(node: unknown) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (!React.isValidElement<Props>(node)) return;
+      const p = node.props;
+      const id = p['data-testid'] || p.videoTestId || p.role;
+      if (id) controls.set(id, p);
+      visit(p.children);
+    }
+    visit(sheet.type(sheet.props));
+    return (id: string) => {
+      const control = controls.get(id);
+      assert.ok(control, id);
+      return control;
+    };
+  }
+  assert.equal(render()('verify-fingerprint').children, formatFingerprintForVerify(old.fingerprint));
+  render()('verify-path-other-channel').onClick();
+  render()('verify-code-matches').onChange({ target: { checked: true } });
+  await put(await replace(row.id, next));
+  render()('verify-confirm').onClick();
+  assert.ok(pending);
+  await assert.rejects(pending, VerificationKeyChanged);
+  const changed = render();
+  assert.equal(changed('verify-fingerprint').children, formatFingerprintForVerify(next.fingerprint));
+  assert.equal(changed('status').children, "Fixture's keys changed while you were comparing, so nothing was marked Verified. Compare the new number.");
+  assert.equal((await body(row.id)).owner_verify, undefined);
+  changed('verify-path-other-channel').onClick();
+  assert.equal(render()('verify-code-matches').checked, false);
+  render()('verify-back').onClick();
+  render()('verify-path-in-person').onClick();
+  render()('verify-scan-start').onClick();
+  assert.ok(render()('verify-scan-video').onDecoded(old.fingerprint).error);
+  assert.ok(render()('verify-confirm').disabled);
+  assert.ok(render()('verify-scan-video').onDecoded(next.fingerprint).done);
+  assert.equal(render()('verify-confirm').disabled, false);
+  render()('verify-confirm').onClick();
+  await pending;
+  assert.ok(render()('verify-saved'));
+  assert.equal((await body(row.id)).owner_verify.fingerprint, next.fingerprint);
+});
+
 const peerFields = {
   peer_fingerprint: 'f'.repeat(64),
   peer_public_key: 'other-public',
@@ -134,7 +233,7 @@ test('the map compares and stamps the stored key despite a foreign peer fingerpr
   const { row, report } = await importOne('Map comparison', { ...held, peer_fingerprint: other.fingerprint });
   assert.ok(row, JSON.stringify(report));
   const shown = currentFingerprintOf(contactRecordToEdge(row));
-  await store.ownerVerifyContact(row.id, 'in_person');
+  await store.ownerVerifyContact(row.id, 'in_person', shown);
   assert.equal(shown, held.fingerprint);
   const after = await body(row.id);
   assert.equal(after.owner_verify.fingerprint, shown);
@@ -198,7 +297,7 @@ test('projection alone ignores all peer keys on a record even when its own field
       id: 'record', ...peerFields, metadata: { sample_fingerprint: 'f'.repeat(64) }, fingerprint: value, public_key: value,
       pq_kem_public_key: value, pq_sig_public_key: value,
     });
-    assert.equal(edge.peer_fingerprint, value || 'record');
+    assert.equal(edge.peer_fingerprint, value);
     assert.equal(edge.peer_public_key, value);
     assert.equal(edge.peer_pq_kem_public_key, value);
     assert.equal(edge.peer_pq_sig_public_key, value);
@@ -213,9 +312,9 @@ test('a person without keys cannot take a friend\'s number from a backup file, b
   const { row } = await importOne('No keys', { metadata: { sample_fingerprint: friend.fingerprint, notes: 'kept' } });
   assert.ok(row);
   assert.deepEqual([row.metadata?.sample_fingerprint, (await body(row.id)).metadata.sample_fingerprint, row.metadata?.notes], [undefined, undefined, 'kept']);
-  assert.equal(contactRecordToEdge(row).peer_fingerprint, row.id);
+  assert.equal(contactRecordToEdge(row).peer_fingerprint, '');
   assert.equal(currentFingerprintOf(row), '');
-  await assert.rejects(store.ownerVerifyContact(row.id, 'in_person'), /fingerprint/);
+  await assert.rejects(store.ownerVerifyContact(row.id, 'in_person', currentFingerprintOf(row)), /fingerprint/);
   await assert.rejects(store.updateContact(row.id, { trust_level: 'trusted' }), /verify-before-trust/);
 });
 
@@ -229,16 +328,68 @@ test('a contact stored earlier with a friend\'s number in its metadata, already 
   assert.ok(held);
   assert.equal(held.metadata?.sample_fingerprint, undefined);
   assert.equal(ownerHasVerified(held), false);
-  assert.equal(contactRecordToEdge(held).peer_fingerprint, row.id);
+  assert.equal(contactRecordToEdge(held).peer_fingerprint, '');
   await assert.rejects(store.updateContact(row.id, { trust_level: 'trusted' }), /verify-before-trust/);
 });
 
 test('the readers alone ignore a number in the metadata, and a contact\'s own name and email go before the peer ones', () => {
   const row = { id: 'own', name: 'Own name', email: 'own@example.org', peer_name: 'Other name', peer_email: 'other@example.org', metadata: { sample_fingerprint: 'f'.repeat(64) } };
   const edge = contactRecordToEdge(row);
-  assert.deepEqual([edge.peer_fingerprint, edge.peer_name, edge.peer_email], ['own', 'Own name', 'own@example.org']);
+  assert.deepEqual([edge.peer_fingerprint, edge.peer_name, edge.peer_email], ['', 'Own name', 'own@example.org']);
   assert.equal(currentFingerprintOf(row), '');
   assert.equal(contactRecordToEdge({ ...row, fingerprint: '' }).peer_name, 'Own name');
+});
+
+test('confirmation refuses a foreign displayed number or an omitted comparison without stamping either location', async () => {
+  const held = keys(await mintFixtureOwner()), other = await mintFixtureOwner();
+  const { row } = await importOne('Refused comparison', { ...held, peer_fingerprint: other.fingerprint });
+  assert.ok(row);
+  await assert.rejects(store.ownerVerifyContact(row.id, 'in_person', other.fingerprint), VerificationKeyChanged);
+  await assert.rejects(Reflect.apply(store.ownerVerifyContact, undefined, [row.id, 'in_person']), VerificationKeyChanged);
+  const after = await body(row.id);
+  assert.equal(after.owner_verify, undefined);
+  assert.equal(after.metadata?.owner_verify, undefined);
+});
+
+test('the contact book passes a changed number back to the verification sheet', async t => {
+  const { ContactManagement } = await import('@/components/ContactManagement');
+  const { MasterAddressBookList } = await import('@/components/contacts/MasterAddressBookList');
+  const row = await store.addContact(owner, { ...plain, ...keys(await mintFixtureOwner()) });
+  const replacement = keys(await mintFixtureOwner());
+  const state: unknown[] = [[row]];
+  let cursor = 0;
+  t.mock.method(React, 'useState', (initial: unknown) => {
+    const index = cursor++;
+    if (index === state.length) state.push(typeof initial === 'function' ? initial() : initial);
+    return [state[index], (value: unknown) => { state[index] = value; }];
+  });
+  t.mock.method(React, 'useRef', (current: unknown) => ({ current }));
+  t.mock.method(React, 'useCallback', (fn: unknown) => fn);
+  t.mock.method(React, 'useMemo', (fn: () => unknown) => fn());
+  t.mock.method(React, 'useEffect', () => {});
+  const original = Reflect.get(globalThis, 'React');
+  Reflect.set(globalThis, 'React', React);
+  t.after(() => { Reflect.set(globalThis, 'React', original); });
+
+  function render<T extends React.ElementType>(component: T) {
+    cursor = 0;
+    let props: React.ComponentProps<T> | undefined;
+    function visit(node: unknown) {
+      if (Array.isArray(node)) return node.forEach(visit);
+      if (!React.isValidElement<{ children?: unknown }>(node)) return;
+      if (node.type === component) props = node.props as React.ComponentProps<T>;
+      visit(node.props.children);
+    }
+    visit(ContactManagement({ identity: { identity: { fingerprint: owner } } }));
+    assert.ok(props);
+    return props;
+  }
+  render(MasterAddressBookList).onOpen(row.id);
+  const sheet = render(VerifySheet);
+  assert.equal(sheet.fingerprint, row.fingerprint);
+  await put(await replace(row.id, replacement));
+  await assert.rejects(sheet.onConfirm('in_person', row.fingerprint),
+    err => err instanceof VerificationKeyChanged && err.current === replacement.fingerprint);
 });
 
 for (const [what, foreign] of [

@@ -11,6 +11,7 @@
 // ContactRecord stores `pq_*_public_key`; TrustEdge exposes `peer_pq_*_public_key`.
 // Name, email and the whole key set come from one shape, so aliases cannot override a stored record.
 
+import { contactKeyFields, type KeySource } from './trust-recipe';
 import type { TrustEdge } from './types';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
 
@@ -26,11 +27,34 @@ import { readVisibility } from '@/lib/contacts/contact-visibility';
  * {trusted:false, trust_level:'trusted'} edge is NOT trusted. The reveal HIDES such an edge, so every
  * gate MUST agree or a {trusted:false,...} edge slips a clamp/sweep while the reveal hides it (the gap).
  */
-export function edgeTrusted(c: { trusted?: boolean; trust_level?: string }): boolean {
+export function edgeTrusted(c: TrustFields): boolean {
   return (c.trusted ?? (c.trust_level === 'verified' || c.trust_level === 'trusted')) === true;
 }
 
-function isProjectedEdge(source: { peer_fingerprint?: unknown; fingerprint?: unknown }): boolean {
+// Stored rows and already projected edges both arrive here. Legacy passthrough fields
+// can be untyped, including a claimed trust flag (checked by strict equality).
+type TrustFields = { trusted?: unknown; trust_level?: string };
+type ContactProjectionSource = KeySource & TrustFields & Partial<Pick<TrustEdge,
+  'last_interaction' | 'decay_days' | 'trust_history' | 'connection_channels' | 'added_at'
+>> & Partial<Record<keyof TrustEdge, unknown>> & {
+  id?: string;
+  peer_name?: string;
+  peer_email?: string;
+  peer_public_key?: string;
+  name?: string;
+  email?: string;
+  public_key?: string;
+  pq_kem_public_key?: string;
+  pq_sig_public_key?: string;
+  verified_at?: string;
+  connection_status?: unknown;
+  pending_intro?: unknown;
+  metadata?: Record<string, unknown> & {
+    share_settings?: unknown;
+  };
+};
+
+function isProjectedEdge(source: ContactProjectionSource): boolean {
   return typeof source.peer_fingerprint === 'string' && typeof source.fingerprint !== 'string';
 }
 
@@ -42,12 +66,14 @@ function isProjectedEdge(source: { peer_fingerprint?: unknown; fingerprint?: unk
  * TrustEdge with undefined pq silently downgrades the encrypt-toward-peer path to classical (the
  * HNDL hole re-opened at the projection layer), so the projection MUST surface them.
  */
-export function contactRecordToEdge(c: any): TrustEdge {
+export function contactRecordToEdge<T extends ContactProjectionSource>(c: T): TrustEdge {
   const projected = isProjectedEdge(c);
+  const share = c.metadata?.share_settings as Record<string, unknown> | undefined;
   return {
     id: c.id,
+    ...contactKeyFields(c),
     // A contact without keys has no fingerprint (Invariant-1): the map then keys it by its own id, never by a number from elsewhere.
-    peer_fingerprint: (projected ? c.peer_fingerprint : c.fingerprint) || c.id,
+    peer_fingerprint: (projected ? c.peer_fingerprint : c.fingerprint) || '',
     peer_name: projected ? c.peer_name : c.name,
     peer_email: (projected ? c.peer_email : c.email) || '',
     peer_public_key: (projected ? c.peer_public_key : c.public_key) || '',
@@ -62,8 +88,8 @@ export function contactRecordToEdge(c: any): TrustEdge {
     // Owner-local verify (trust prereq). Private — never a public badge.
     owner_verify: c.owner_verify || c.metadata?.owner_verify,
     mutual: c.mutual || { they_trust_me: null, last_sync: null, reciprocal: false },
-    tags: c.tags || c.metadata?.tags || [],
-    notes: c.notes || c.metadata?.notes || '',
+    tags: (c.tags || c.metadata?.tags || []) as string[],
+    notes: (c.notes || c.metadata?.notes || '') as string,
     connection_channels: c.connection_channels || [],
     // Contact channels (phones/emails/urls/handles) — carry them so vCard-imported phones survive the
     // record→edge projection. phones parse (vcard.ts) + persist (ContactRecord) but were
@@ -83,18 +109,18 @@ export function contactRecordToEdge(c: any): TrustEdge {
     disclosed_circle: c.disclosed_circle || c.metadata?.disclosed_circle,
     they_trust: c.they_trust || c.metadata?.they_trust,
     open_visibility: !!(
-      c.open_visibility ?? c.metadata?.share_settings?.open_visibility
+      c.open_visibility ?? share?.open_visibility
     ),
     // piece-1: per-contact-private (owner-local, mirrors open_visibility's storage in share_settings).
     // ONE projected bit: held back = the old flag, OR the owner's switch does not read VISIBLE (switched off, or
     // never asked). An edge already projected carries its bit and no share_settings, so it is taken as it is.
     per_contact_private:
-      !!(c.per_contact_private ?? c.metadata?.share_settings?.per_contact_private) ||
+      !!(c.per_contact_private ?? share?.per_contact_private) ||
       (!projected && readVisibility(c.metadata) !== 'visible'),
     // piece-2 trust tier: owner-local trust-PSI opt-in (mirrors open_visibility's share_settings storage).
     // Default false = fail-closed (trusting ≠ consenting to disclose that trust).
     trust_visibility: !!(
-      c.trust_visibility ?? c.metadata?.share_settings?.trust_visibility
+      c.trust_visibility ?? share?.trust_visibility
     ),
     // piece-2 trust tier: the PEER's OWN published discoverable-as-trusted consent, synced to this edge
     // (like they_trust/disclosed_circle — fleet-filled). Default false = fail-closed (true-3-way C3).

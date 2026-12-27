@@ -318,16 +318,20 @@ export function relaxGraphNodes<T extends ForceNode>(
   return nodes;
 }
 
-/** Build tag → member ids from contacts (owner-local tags only). */
+/** Local layout only. Never send a row id as an identity. */
+export function graphKey(edge: { peer_fingerprint: string; id?: string }): string {
+  return edge.peer_fingerprint || edge.id || '';
+}
+
 export function tagMembership(
-  contacts: Array<{ peer_fingerprint: string; tags?: string[] }>,
+  contacts: Array<{ peer_fingerprint: string; id?: string; tags?: string[] }>,
 ): Map<string, string[]> {
   const map = new Map<string, string[]>();
   for (const c of contacts) {
     for (const t of c.tags || []) {
       if (!t) continue;
       const list = map.get(t) || [];
-      list.push(c.peer_fingerprint);
+      list.push(graphKey(c));
       map.set(t, list);
     }
   }
@@ -339,7 +343,7 @@ export function tagMembership(
  * Co-membership ≠ trust — these are authored group filaments, not bonds.
  */
 export function latticeChords(
-  contacts: Array<{ peer_fingerprint: string; tags?: string[] }>,
+  contacts: Array<{ peer_fingerprint: string; id?: string; tags?: string[] }>,
   positions: Map<string, { x: number; y: number }>,
   k = 2,
 ): Array<{ a: string; b: string; tag: string }> {

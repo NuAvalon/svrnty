@@ -47,7 +47,7 @@ before(async () => {
       trust_level: 'unverified', metadata: { notes: `about ${name}`, share_settings: { open_visibility: true } },
     } as never);
     if (name === 'Added') continue;
-    await store.ownerVerifyContact(c.id, 'in_person');
+    await store.ownerVerifyContact(c.id, 'in_person', c.fingerprint);
     if (name === 'Verified') continue;
     await store.updateContact(c.id, { trust_level: 'trusted', trusted: true, trusted_since: OLD.owner_verified_at } as never);
     if (name === 'BlockedInApp') await store.updateContact(c.id, ((f: never) => blockPatch(f, true)) as never);
@@ -132,7 +132,7 @@ test('an old mark that came back still does not count for a NEW Trust tap; one V
   const c = (await bookOf()).get('OldMark')!;
   await store.updateContact(c.id, { trust_level: 'known', trusted: false, trusted_since: null } as never);
   await assert.rejects(store.updateContact(c.id, { trust_level: 'trusted', trusted: true } as never), /verify-before-trust/);
-  await store.ownerVerifyContact(c.id, 'in_person');
+  await store.ownerVerifyContact(c.id, 'in_person', c.fingerprint);
   await store.updateContact(c.id, { trust_level: 'trusted', trusted: true } as never);
   assert.ok(isTrusted((await bookOf()).get('OldMark')!));
 });

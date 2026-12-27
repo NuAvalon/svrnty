@@ -72,10 +72,12 @@ test('the Verify confirm takes the key from the held record inside the compare-a
   const entry = store.slice(a, store.indexOf('export async function updateContactIf(', a));
   assert.ok(entry.length > 200, 'sliced the entry');
   // the key is the HELD record's own (`fresh`, inside the compare-and-swap), never one handed in
-  assert.match(entry, /ownerVerifyPersistPatch\(fresh\.metadata, method, currentFingerprintOf\(fresh\)\)/);
+  assert.match(entry, /ownerVerifyPersistPatch\(fresh\.metadata, method, current, fresh\)/);
+  assert.match(entry, /const current = currentFingerprintOf\(fresh\);/);
+  assert.match(entry, /if \(current !== compared\) throw new VerificationKeyChanged\(current\)/);
   assert.match(entry, /casUpdateWith\(ownerVerifyCasIO, id,/);
   for (const path of ['app/page.tsx', 'src/components/ContactManagement.tsx']) {
-    assert.match(code(path), /ownerVerifyContact\((edge|contact)\.id, method\)/, `${path} hands the entry only the id and the method`);
+    assert.match(code(path), /ownerVerifyContact\((edge|contact)\.id, method, compared\)/, `${path} hands the entry the id, method and compared number`);
     assert.doesNotMatch(code(path), /ownerVerifyHeldPatch|ownerVerifyPersistPatch/, `${path} builds no stamp itself`);
   }
 });
