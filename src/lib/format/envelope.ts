@@ -14,6 +14,11 @@ export const DOMAIN_TRUST_SIGNAL = 'svrnty:trust-signal:v1';
 export const DOMAIN_CONTACT_UPDATE = 'svrnty:contact-update:v1';
 export const DOMAIN_SLUG_CLAIM = 'svrnty:slug-claim:v1';
 export const DOMAIN_IDENTITY_CARD = 'svrnty:identity-card:v1';
+export const DOMAIN_FIRST_ROOT = 'svrnty:identity-first-root:v1';
+export const DOMAIN_FIRST_EVERYDAY = 'svrnty:identity-first-everyday:v1';
+export const DOMAIN_CHANGE_AUTHORITY = 'svrnty:identity-change-authority:v1';
+export const DOMAIN_CHANGE_NEW = 'svrnty:identity-change-new:v1';
+export const DOMAIN_CHANGE_BEFORE = 'svrnty:identity-change-before:v1';
 // Key-lineage sub-domains for the rotation/recovery signing. Crypto lives in the signing layer; the tag
 // STRINGS live here so the domain-separation vocabulary stays single-source (a signer/verifier tag
 // drift is a domain-confusion bug — centralizing eliminates that class).
