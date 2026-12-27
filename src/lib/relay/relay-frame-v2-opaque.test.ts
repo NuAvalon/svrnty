@@ -123,8 +123,11 @@ test('R3 two frames to ONE key in two mailboxes: no stored value joins them, ins
       assert.ok(!beside.includes(KEY_FP), 'the key hash must not reappear beside the frame');
       assert.ok(!beside.includes(uint8ToBase64(KEY.x25519Pub)), 'nor the mailbox key');
     }
-    // No other table may keep something about these two deposits either.
+    // No other table may keep something about these two deposits either. The totals hold a mailbox and its bytes: a number anybody who has the rows above can work out, and nothing else.
     const tables = (d.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>).map((t) => t.name);
-    assert.deepEqual(tables, ['envelopes']);
+    assert.deepEqual(tables, ['envelopes', 'mailbox_totals']);
+    const totals = (d.prepare('SELECT * FROM mailbox_totals ORDER BY mailbox_id').all() as Array<Record<string, string | number>>).map((r) => ({ ...r }));
+    const fromRows = rows.map((r) => ({ mailbox_id: r.mailbox_id, bytes: Buffer.byteLength(String(r.blob)) })).sort((x, y) => (x.mailbox_id < y.mailbox_id ? -1 : 1));
+    assert.deepEqual(totals, fromRows);
   } finally { d.close(); }
 });

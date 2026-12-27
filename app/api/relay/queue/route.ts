@@ -14,6 +14,7 @@ import { verifyMailboxPollAuth } from '@/lib/relay/mailbox-auth';
 import { isMailboxIdV2, verifyOwnerRequestV2 } from '@/lib/relay/mailbox-auth-v2';
 import { mailboxConfig } from '@/lib/relay/mailbox-config';
 import { isMailboxClaimed } from '@/lib/relay/claim-registry';
+import { countWholeMailboxPoll } from '@/lib/relay/whole-mailbox-polls';
 
 // The single uniform non-owner response — computed WITHOUT touching the store, so its latency and
 // bytes are independent of any mailbox's state. It never contains a stored blob.
@@ -54,6 +55,7 @@ export async function GET(request: Request) {
     // an older client ignores the field.
     const after = searchParams.get('after');
     const now = Date.now();
+    if (after === null) countWholeMailboxPoll();
     const list = (after === null ? pollMailbox(mailboxId, now) : pollMailboxPage(mailboxId, after, now)).map((e) => ({ ...e, expires_at: new Date(e.expires_at).toISOString() }));
     return NextResponse.json(list);
   } catch {
