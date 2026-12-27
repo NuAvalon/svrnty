@@ -5,12 +5,16 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import * as store from '@/lib/identity/client-store';
 import { holdView } from '@/lib/identity/identity-hold';
 import {
   HOLD_ALL_MAX, HoldStoreError, fitHoldOverAll, holdIndexKey, holdRowPrefix, planHoldWrite, readHold, readHoldIndex, type HoldDeps, type HoldRecord,
 } from '@/lib/identity/identity-hold-store';
 import { C1, C2, H1, K1, change, fold, hashOf, kit, start } from './identity-hold-test-kit';
+
+// Bytes are compared by length and digest: a failed deepEqual over raw copies prints every byte on its own line (see identity-hold-store.test.ts).
+const small = (bs: readonly Uint8Array[]) => bs.map((b) => `bytes:${b.length}:${createHash('sha256').update(b).digest('hex').slice(0, 16)}`);
 
 const PASS = 'identity-hold-real-store-passphrase';
 const OTHER_PASS = 'another-passphrase-entirely';
@@ -104,8 +108,8 @@ test('T44 two tabs, 63 held, a copy for two different people: the second commit 
   assert.equal(await again.commit(await plan(again, person(51))), true, 'decided again against what is there now');
   const end = store.createIdentityHoldPorts(o).deps;
   assert.equal(await heldOverAll(end), HOLD_ALL_MAX, '64 at the end, not 65');
-  assert.deepEqual((await recordOf(end, person(50))).input.unchecked, [cs[16]]);
-  assert.deepEqual((await recordOf(end, person(51))).input.unchecked, [cs[16]]);
+  assert.deepEqual(small((await recordOf(end, person(50))).input.unchecked), small([cs[16]]));
+  assert.deepEqual(small((await recordOf(end, person(51))).input.unchecked), small([cs[16]]));
   const big = await Promise.all([0, 1, 2].map((i) => recordOf(end, person(i))));
   const gave = big.filter((r) => r.input.unchecked.length === 15);
   assert.equal(gave.length, 1, 'one of those who hold most gave a copy up');

@@ -4,6 +4,7 @@
 // Run: node --import tsx --test src/lib/identity/identity-hold-store.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { deriveHoldRowIdKey, deriveKnowRowIdKey } from './contact-crypto';
@@ -17,6 +18,13 @@ import { C1, C2, C3, K1, K2, OTHER, WRONG, H1, H2, H3, T1, change, after, arrive
 // T47, at the type level: the stored row minus the store's own fields has exactly the function's input fields, so a field added to HoldInput can't be forgotten here.
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 const T47_FIELDS: Same<Exclude<keyof StoredRow, StoreOnlyField>, keyof HoldInput> = true;
+
+// A failed deepEqual prints every byte of a Uint8Array on its own line and compares the two printouts; with 16 copies of 14 KB on each side that never ends.
+// So bytes are compared by length and digest: the same strength, and a failure that prints one short line per copy.
+const small = (x: unknown): unknown =>
+  x instanceof Uint8Array ? `bytes:${x.length}:${createHash('sha256').update(x).digest('hex').slice(0, 16)}`
+    : Array.isArray(x) ? x.map(small)
+      : x && typeof x === 'object' ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, small(v)])) : x;
 
 const OWNER = 'a'.repeat(40);
 const DID = 'did:svrnty:alice';
@@ -99,9 +107,9 @@ test('T47 write, read and holdView give the same view, with an unproven root; ev
   const back = await readHold(s.d, DID);
   assert.equal(back.state, 'read');
   const r = (back as { record: HoldRecord }).record;
-  assert.deepEqual(r.input, input, 'every HoldInput field, `first` and `unproven` included');
+  assert.deepEqual(small(r.input), small(input), 'every HoldInput field, `first` and `unproven` included');
   assert.deepEqual([r.owesAsk, r.leftOut, r.leftOutMore], [true, [H1], true]);
-  assert.deepEqual(holdView(r.input), holdView(input));
+  assert.deepEqual(small(holdView(r.input)), small(holdView(input)));
 });
 
 test('T17 a write and a read between any two arrivals give the same end as no store, a dispute among them', async () => {
@@ -113,7 +121,7 @@ test('T17 a write and a read between any two arrivals give the same end as no st
       input = arrive(await readInput(s), doc).input;
       await write(s, rec(input));
     }
-    assert.deepEqual(holdView(await readInput(s)), fold(docs).view);
+    assert.deepEqual(small(holdView(await readInput(s))), small(fold(docs).view));
   }
 });
 
@@ -275,7 +283,7 @@ test('T35a at most 16 copies outside the line: the oldest claim goes first and i
   let r = rec(start());
   for (const c of cs) r = fitHoldCopy(r, c);
   assert.equal(r.input.unchecked.length, HOLD_OUTSIDE_MAX);
-  assert.deepEqual(r.input.unchecked, cs.slice(2), 'the two oldest went');
+  assert.deepEqual(small(r.input.unchecked), small(cs.slice(2)), 'the two oldest went');
   assert.deepEqual(r.leftOut, [hashOf(cs[0]), hashOf(cs[1])], 'their hashes stay');
   assert.equal(holdCopies(r), HOLD_OUTSIDE_MAX);
   assert.equal(holdView(r.input).wait, true, 'still unsettled');
@@ -338,12 +346,12 @@ test('T35 d (over all) 64 held, one more person\'s claim: the one who holds MOST
   const fit = await arrival(s, person(99), cs[16]);
   assert.equal(fit.stored, true);
   assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'the store did not grow');
-  assert.deepEqual((await recordOf(s, person(99))).input.unchecked, [cs[16]], 'the new claim is held');
-  for (const d of singles) assert.deepEqual((await recordOf(s, d)).input.unchecked, [cs[0]], 'a single claim stays');
+  assert.deepEqual(small((await recordOf(s, person(99))).input.unchecked), small([cs[16]]), 'the new claim is held');
+  for (const d of singles) assert.deepEqual(small((await recordOf(s, d)).input.unchecked), small([cs[0]]), 'a single claim stays');
   const ends = await Promise.all(big.map((d) => recordOf(s, d)));
   const gave = ends.filter((r) => r.input.unchecked.length === 15);
   assert.equal(gave.length, 1, 'exactly one of those who hold most gave one up');
-  assert.deepEqual(gave[0].input.unchecked, cs.slice(1, 16), 'his oldest claim');
+  assert.deepEqual(small(gave[0].input.unchecked), small(cs.slice(1, 16)), 'his oldest claim');
   assert.deepEqual(gave[0].leftOut, [hashOf(cs[0])], 'its hash stays, so it still counts as a claim');
   assert.equal(ends.filter((r) => r.input.unchecked.length === 16 && r.leftOut.length === 0).length, 2, 'the other two are as they were');
 });
@@ -364,7 +372,7 @@ test('T35 e FULL: 64 people with one claim each and 3 roots, then one more perso
   assert.equal(fit.stored, false, 'nobody holds more than he would: not stored');
   assert.equal(fit.writes.length, 1, 'nobody else is written');
   const r = await recordOf(s, person(99));
-  assert.deepEqual([r.input.unchecked, r.owesAsk, r.leftOut], [[], true, [hashOf(cs[1])]], 'he owes an ask, and the hash that still counts as a claim is kept');
+  assert.deepEqual(small([r.input.unchecked, r.owesAsk, r.leftOut]), small([[], true, [hashOf(cs[1])]]), 'he owes an ask, and the hash that still counts as a claim is kept');
   assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'the store did not grow');
   for (const d of [...people, ...roots]) assert.equal(s.rows.get(await rowKeyOf(s, d)), before.get(await rowKeyOf(s, d)), 'every other row is as it was');
   for (const d of roots) assert.ok((await recordOf(s, d)).input.unchecked.some((b) => hex(b) === hex(R)), 'a root\'s own bytes stay');
@@ -414,7 +422,7 @@ test('T35 b the owner\'s 2 waits for 1 and the friend compares 3: the store fill
   assert.equal(holdCopies(r), 1, 'the line counts, the root\'s own bytes don\'t');
   for (const c of claims(17)) r = fitHoldCopy(r, c);
   for (let i = 0; i < HOLD_OUTSIDE_MAX; i++) r = holdGiveUpOne(r)!;
-  assert.deepEqual(r.input.unchecked.filter((b) => b !== C3), [C2], 'everything outside the line went before 2');
+  assert.deepEqual(small(r.input.unchecked.filter((b) => b !== C3)), small([C2]), 'everything outside the line went before 2');
   const end = arrive(r.input, C1);
   assert.equal(end.view.current && hex(end.view.current.hash), hex(H3()));
   const three = end.input.entries.find((e) => hex(e.hash) === hex(H3()));
