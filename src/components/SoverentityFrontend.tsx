@@ -40,11 +40,12 @@ import { ContactShareDialog } from '@/components/ContactShareDialog';
 import { buildOwnCard } from '@/lib/identity/own-card';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
 import { loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
+import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import {
   cardMethodsForFace,
   emptyOwnerCard,
-  hydrateOwnerCard,
+  openOwnerCard,
   ownerLensFace,
   type OwnerCardBag,
 } from '@/components/identity/owner-card';
@@ -373,6 +374,7 @@ export function SoverentityFrontend({
   const [shareError, setShareError] = useState<string | null>(null);
   const [localMethods, setLocalMethods] = useState<{ signal?: string; site?: string }>({});
   const [ownerBag, setOwnerBag] = useState<OwnerCardBag>(() => emptyOwnerCard());
+  const [ownerCardShut, setOwnerCardShut] = useState(false); // the stored card can't be opened here: name and email only, no lens
   const [activeLensId, setActiveLensId] = useState<string | undefined>(undefined);
   const [audience, setAudience] = useState<
     { fingerprint: string; name: string; public_key?: string; pq_kem_public_key?: string; trusted?: boolean; tags?: string[] }[]
@@ -467,7 +469,9 @@ export function SoverentityFrontend({
     }
     void ownerDataV;
     setLocalMethods(loadLocalMethods(fp));
-    const bag = hydrateOwnerCard(fp, identity?.identity?.email);
+    const opened = openOwnerCard(fp, identity?.identity?.email);
+    const bag = opened ?? emptyOwnerCard();
+    setOwnerCardShut(opened === null);
     setOwnerBag(bag);
     setActiveLensId((prev) =>
       prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId,
@@ -2041,7 +2045,8 @@ export function SoverentityFrontend({
           fingerprint={identity.identity.fingerprint}
           handle={ownerFace.handle}
           note={ownerFace.note}
-          lensName={ownerFace.lensName}
+          lensName={ownerCardShut ? undefined : ownerFace.lensName}
+          closedLine={ownerCardShut ? OWNER_DATA_COPY.lensesCantOpen : undefined}
           methods={ownerFaceMethods}
           lenses={ownerBag.lenses.map((l) => ({
             id: l.id,
@@ -2139,7 +2144,7 @@ export function SoverentityFrontend({
               [kind]: value,
             });
             setLocalMethods(nextMethods);
-            setOwnerBag(hydrateOwnerCard(fp, identity.identity.email));
+            setOwnerBag(openOwnerCard(fp, identity.identity.email) ?? emptyOwnerCard());
           }}
           sendFn={handleContactMethodSend}
         />

@@ -18,15 +18,16 @@ import { errorTag } from '@/lib/error-tag';
 import { SHARE_LINK_FAILED, SHARE_NFC_DENIED, SHARE_NFC_FAILED, isNfcNotAllowed } from './contact-share-copy';
 import { shareUrl } from '@/lib/config/domain';
 import {
-  hydrateOwnerCard,
   methodKindLabel,
   methodsForLens,
+  openOwnerCard,
   ownerLensFace,
   preferredMethod,
   type OwnerCardBag,
 } from '@/components/identity/owner-card';
 import { isLensDeliveryLive } from '@/lib/claim-gates';
 import { EXTRA_METHODS_LENS_LINE, EXTRA_METHODS_LOCAL_LINE } from '@/lib/lenses/lens-copy';
+import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 
 interface ContactShareDialogProps {
@@ -66,6 +67,7 @@ export function ContactShareDialog({
   const [linkCopied, setLinkCopied] = useState(false);
   const [lensBag, setLensBag] = useState<OwnerCardBag | null>(null);
   const [lensId, setLensId] = useState<string | undefined>(undefined);
+  const [cardClosed, setCardClosed] = useState(false); // the stored card can't be opened here: no lens to choose
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Reset state when dialog opens
@@ -76,9 +78,10 @@ export function ContactShareDialog({
       setNfcError(null);
       setShortCode({ code: null, key: null, expiresAt: null, loading: false, error: null });
       setLinkCopied(false);
-      const bag = hydrateOwnerCard(fingerprint);
+      const bag = openOwnerCard(fingerprint);
       setLensBag(bag);
-      setLensId(bag.defaultLensId);
+      setCardClosed(bag === null);
+      setLensId(bag?.defaultLensId);
     }
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
@@ -90,9 +93,10 @@ export function ContactShareDialog({
   useEffect(() => {
     if (!open) return;
     void ownerDataV;
-    const bag = hydrateOwnerCard(fingerprint);
+    const bag = openOwnerCard(fingerprint);
     setLensBag(bag);
-    setLensId((prev) => (prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId));
+    setCardClosed(bag === null);
+    setLensId((prev) => (prev && bag?.lenses.some((l) => l.id === prev) ? prev : bag?.defaultLensId));
   }, [open, fingerprint, ownerDataV]);
 
   // Countdown timer for short code expiry
@@ -221,6 +225,9 @@ export function ContactShareDialog({
           </DialogDescription>
         </DialogHeader>
 
+        {cardClosed ? (
+          <p className="mt-3 text-xs text-gray-500" role="status" data-testid="share-card-closed">{OWNER_DATA_COPY.lensesCantOpen}</p>
+        ) : null}
         {lensBag && lensBag.lenses.length > 0 ? (
           <div className="mt-3 space-y-2" data-testid="share-lens-picker">
             <p className="text-xs uppercase tracking-wider text-amber-500/80">Lens for this handoff</p>

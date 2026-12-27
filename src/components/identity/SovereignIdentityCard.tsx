@@ -37,6 +37,8 @@ export interface SovereignIdentityCardProps {
   note?: string;
   /** Active lens name — painted on the card chrome. */
   lensName?: string;
+  /** Set when the stored card can't be opened here: said in the place of the lens picker, and no lens is shown or chosen. */
+  closedLine?: string;
   /** When set, these rows replace the classic email/Signal/site trio. */
   methods?: IdentityCardMethod[];
   lenses?: IdentityCardLens[];
@@ -203,6 +205,7 @@ export function SovereignIdentityCard({
   site,
   note,
   lensName,
+  closedLine,
   methods,
   lenses,
   selectedLensId,
@@ -246,6 +249,11 @@ export function SovereignIdentityCard({
   };
 
   const openSaveCard = () => {
+    if (closedLine) { // no lens to choose: only the name and the email; a Signal or site draft isn't put into a file unasked
+      downloadOwnVCard({ name, fingerprint, email });
+      setActionsOpen(false);
+      return;
+    }
     setSaveCardLensId(selectedLensId || lenses?.[0]?.id);
     setSaveCardOpen(true);
     setActionsOpen(false);
@@ -283,7 +291,9 @@ export function SovereignIdentityCard({
           background: E.surfaceSolid,
         }}
       >
-        {lenses && lenses.length > 0 && onSelectLens ? (
+        {closedLine ? (
+          <p role="status" data-testid="identity-card-closed" style={{ margin: '0 0 10px', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{closedLine}</p>
+        ) : lenses && lenses.length > 0 && onSelectLens ? (
           <div style={{ marginBottom: 10 }}>
             <OwnerLensPicker
               lenses={lenses}
@@ -298,7 +308,7 @@ export function SovereignIdentityCard({
 
         <div
           data-testid="identity-card-face"
-          data-lens-id={selectedLensId || ''}
+          data-lens-id={closedLine ? '' : selectedLensId || ''}
           data-lens-name={lensName || ''}
           style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}
         >

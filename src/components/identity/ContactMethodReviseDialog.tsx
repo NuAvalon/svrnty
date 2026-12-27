@@ -23,8 +23,8 @@ import {
 } from './contact-method-send';
 import { historyForSend, recordMethodRevision, METHOD_HISTORY_ROW } from './method-history';
 import { LOCAL_METHODS_ROW } from './local-methods';
-import { OWNER_DATA_COPY, refusedSaveLine } from './owner-data-copy';
-import { readOwnerRow, whenOwnerRowWritten, type OwnerRowState } from '@/lib/identity/owner-data';
+import { OWNER_DATA_COPY, refusedDraftLine, refusedSaveLine } from './owner-data-copy';
+import { readOwnerRow, whenOwnerRowWritten } from '@/lib/identity/owner-data';
 import { methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
 import { METHOD_SAVE_FAILED } from './method-revise-copy'; // a sealed draft write that did not commit: the same save sentence, with no error to classify
 import { METHOD_VALUE_TOO_LONG } from './method-revise-copy';
@@ -75,6 +75,8 @@ export function ContactMethodReviseDialog({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<ContactMethodSendResult | null>(null);
   const [localNote, setLocalNote] = useState<string | null>(null);
+  const [notInHistory, setNotInHistory] = useState(false); // the save just done has no history entry
+  const saveCount = useRef(0);
   const [noRecord, setNoRecord] = useState(false); // the send now running, or just done, has no history entry
   const sendCount = useRef(0);
   const primed = useRef(false);
@@ -177,26 +179,28 @@ export function ContactMethodReviseDialog({
 
   // The history (and the signal / site drafts) are sealed and open only once loaded after unlock. Until then nothing is saved AND nothing is sent:
   // a send whose record of who was told could not be kept would be a half-done action.
-  // One exception, for a SEND only: a history that can't be opened here may never open again, and the owner must still be able to tell people about a new number. Then the update
-  // goes out, and the line after it says that the record of who was told couldn't be kept.
-  // Returns the state of the first row that is not open, or null when every row this save writes is open. The typed text is never cleared by a refusal.
-  const ownerDataBlock = (sending = false): OwnerRowState | null => {
+  // One exception: a history that can't be opened here may never open again, and the owner must still be able to save a new number and tell people about it. Then the save or the
+  // send goes on, nothing is written over the history, and the line after it says what it doesn't hold.
+  // Returns the refusal line of the first row that is not open, or null when every row this save writes is open. The typed text is never cleared by a refusal.
+  const ownerDataBlock = (): string | null => {
     if (!ownerFingerprint) return null; // no owner: no history is recorded (recordHistory returns early)
     const history = readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state;
-    if (history !== 'ok' && !(sending && historyForSend(history) === 'skip')) return history;
+    if (historyForSend(history) === 'wait') return refusedSaveLine(history);
     if (kind === 'signal' || kind === 'site') {
       const drafts = readOwnerRow(LOCAL_METHODS_ROW, ownerFingerprint).state;
-      if (drafts !== 'ok') return drafts;
+      if (drafts !== 'ok') return refusedDraftLine(drafts);
     }
     return null;
   };
 
   const handleSaveLocal = async () => {
+    setNotInHistory(false);
     const blocked = ownerDataBlock();
     if (blocked !== null) {
-      setLocalNote(refusedSaveLine(blocked));
+      setLocalNote(blocked);
       return;
     }
+    const thisSave = ++saveCount.current;
     setBusy(true);
     setLocalNote(null);
     const cleaned = cleanMethodValue(kind, value); // what is saved is exactly what a later send would sign
@@ -208,16 +212,19 @@ export function ContactMethodReviseDialog({
     }
     try {
       await onLocalSave(kind, cleaned);
-      void recordHistory([], cleaned);
+      const kept = recordHistory([], cleaned);
+      let landed = true;
       if (kind === 'signal' || kind === 'site') {
         // Signal / site drafts are sealed: "locked" is said only once that sealed write has COMMITTED, never before.
         const sealed = ownerFingerprint ? await whenOwnerRowWritten(LOCAL_METHODS_ROW, ownerFingerprint) : false;
+        landed = sealed;
         setLocalNote(sealed ? OWNER_DATA_COPY.savedLocked : METHOD_SAVE_FAILED);
       } else {
         // The email lives on the identity record, which is not sealed: it keeps the plain line.
         setLocalNote('Saved on this device.');
       }
       setBusy(false);
+      if (!(await kept) && landed && thisSave === saveCount.current) setNotInHistory(true); // the save landed; only its entry didn't
     } catch (e) {
       setLocalNote(methodSaveFailureMessage(e));
       setBusy(false);
@@ -225,15 +232,16 @@ export function ContactMethodReviseDialog({
   };
 
   const handleSend = async () => {
+    setNotInHistory(false);
     setStatus(null); // the result of an earlier send must not stand over a refusal
     const history = ownerFingerprint ? historyForSend(readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state) : 'record';
     if (history === 'wait') {
       setLocalNote(OWNER_DATA_COPY.sendNotOpen);
       return;
     }
-    const blocked = ownerDataBlock(true);
+    const blocked = ownerDataBlock();
     if (blocked !== null) {
-      setLocalNote(refusedSaveLine(blocked));
+      setLocalNote(blocked);
       return;
     }
     const skipRecord = history === 'skip';
@@ -484,6 +492,11 @@ export function ContactMethodReviseDialog({
               }}
             >
               {status ? status.message : localNote}
+              {!status && notInHistory ? (
+                <span data-testid="change-not-recorded" style={{ display: 'block', marginTop: 4 }}>
+                  {OWNER_DATA_COPY.changeNotRecorded}
+                </span>
+              ) : null}
               {noRecord && status?.ok && status.status === 'sent' ? (
                 <span data-testid="record-not-kept" style={{ display: 'block', marginTop: 4 }}>
                   {OWNER_DATA_COPY.recordNotKept}

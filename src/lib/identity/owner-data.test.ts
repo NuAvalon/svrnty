@@ -28,7 +28,7 @@ import {
 import { BrowserIdentity } from '@/lib/identity/browser-identity';
 import { __resetOwnerDataForTests, loadOwnerRow, readOwnerRow, saveOwnerRow, subscribeOwnerData, whenOwnerRowWritten } from '@/lib/identity/owner-data';
 import { LOCAL_METHODS_ROW, loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
-import { OWNER_CARD_ROW, addOwnerMethod, hydrateOwnerCard, saveOwnerCard, type OwnerCardBag } from '@/components/identity/owner-card';
+import { OWNER_CARD_ROW, addOwnerMethod, hydrateOwnerCard, loadCardForSheet, openOwnerCard, saveOwnerCard, type OwnerCardBag } from '@/components/identity/owner-card';
 import {
   METHOD_HISTORY_ROW,
   appendMethodRevision, recordMethodRevision,
@@ -915,4 +915,38 @@ test('R11 a send goes on without its history entry only when the history cannot 
   assert.equal(readOwnerRow(METHOD_HISTORY_ROW, a).state, 'unreadable');
   assert.equal(appendMethodRevision(a, entry), null);
   assert.deepEqual(await rawRow(key), damaged, 'unreadable: every byte as it was');
+});
+
+test('a card that can\'t be opened is null for the screens, never the empty card with "Everyone"; a card not loaded yet, absent or open is a card', async () => {
+  const a = await unlockedOwner();
+  assert.equal(openOwnerCard(a, 'me@x.example')?.lenses.length, 1, 'still loading: the empty card, as before');
+  await loadOwnerRow(OWNER_CARD_ROW, a);
+  assert.equal(readOwnerRow(OWNER_CARD_ROW, a).state, 'ok');
+  assert.deepEqual(openOwnerCard(a, 'me@x.example'), hydrateOwnerCard(a, 'me@x.example'), 'nothing stored: the starting card');
+  await relock();
+  await plantRow(`owner_card:${a}`, { iv: 'AAAA', ciphertext: 'AAAA' });
+  await loadOwnerRow(OWNER_CARD_ROW, a);
+  assert.equal(readOwnerRow(OWNER_CARD_ROW, a).state, 'unreadable');
+  assert.equal(openOwnerCard(a, 'me@x.example'), null, 'damaged');
+  const stranger = fp(); // no key record: this session can't prove that the row is this owner's
+  await loadOwnerRow(OWNER_CARD_ROW, stranger);
+  assert.equal(readOwnerRow(OWNER_CARD_ROW, stranger).state, 'unverified');
+  assert.equal(openOwnerCard(stranger, 'me@x.example'), null, 'unverified');
+});
+
+test('the card for the sheet of a new person: a lock and an unlock while it loads give "not loaded", never the empty card; the next look gives the stored one', async () => {
+  const a = await unlockedOwner();
+  await loadOwnerRow(OWNER_CARD_ROW, a);
+  const work: OwnerCardBag = { ...CARD, lenses: [{ ...CARD.lenses[0], id: 'lens-work', name: 'Work' }], defaultLensId: 'lens-work' };
+  assert.equal(await saveOwnerCard(a, work), 'written');
+  await relock();
+  const during = loadCardForSheet(a, 'me@x.example');
+  await relock(); // the session is open again when the answer comes
+  assert.equal(await during, 'not-loaded');
+  const next = await loadCardForSheet(a, 'me@x.example');
+  assert.ok(next && next !== 'not-loaded');
+  assert.equal(next.defaultLensId, 'lens-work', 'control: without a lock it is the stored card');
+  await relock();
+  await plantRow(`owner_card:${a}`, { iv: 'AAAA', ciphertext: 'AAAA' });
+  assert.equal(await loadCardForSheet(a, 'me@x.example'), null, 'a card that cannot be opened is null here too');
 });
