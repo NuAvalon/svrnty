@@ -29,7 +29,8 @@ import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { saveLocalMethods } from '@/components/identity/local-methods';
 import { OWNER_CARD_ROW } from '@/components/identity/owner-card';
 import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
-import { readOwnerRow } from '@/lib/identity/owner-data';
+import { StartOverNotice } from '@/components/identity/StartOverNotice';
+import { ownerRowCannot, readOwnerRow } from '@/lib/identity/owner-data';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { isLensDeliveryLive } from '@/lib/claim-gates';
 import { EXTRA_METHODS_LENS_LINE, EXTRA_METHODS_LOCAL_LINE } from '@/lib/lenses/lens-copy';
@@ -97,20 +98,29 @@ export function OwnerCardStudio({
 
 
   // No editing until the sealed card is open here. An editor shown on an empty card before the load lands could save that empty card over the real one.
+  // The notice stands at the same place in both answers, so its line ("Started") is still there when the new card opens and the editor takes over.
+  const startOver = <StartOverNotice row="owner-card" ownerFingerprint={fingerprint} />;
+  const column: CSSProperties = { width: '100%', maxWidth: 440, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 };
   if (cardState !== 'ok') {
+    const cannot = ownerRowCannot(OWNER_CARD_ROW, fingerprint);
     return (
-      <div
+      <div style={column}>
+      {startOver}
+      {cannot === 'wont-open' || cannot === 'not-understood' ? null : <div
         data-testid="owner-card-studio"
         data-card-state={cardState}
         role="status"
         style={{ width: '100%', maxWidth: 440, margin: '0 auto', fontSize: 13, color: E.muted, lineHeight: 1.5 }}
       >
         {cardState === 'not-loaded' ? OWNER_DATA_COPY.opening : OWNER_DATA_COPY.cantOpen}
+      </div>}
       </div>
     );
   }
 
   return (
+    <div style={column}>
+    {startOver}
     <div
       data-testid="owner-card-studio"
       style={{
@@ -379,6 +389,7 @@ export function OwnerCardStudio({
         The share link is still you — one key. A lens is the default profile you intend to hand them.
         {isLensDeliveryLive() ? EXTRA_METHODS_LENS_LINE : EXTRA_METHODS_LOCAL_LINE}
       </FirstVisitHint>
+    </div>
     </div>
   );
 }

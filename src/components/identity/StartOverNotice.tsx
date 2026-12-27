@@ -9,11 +9,13 @@ import type { SetAsideRow } from '@/lib/identity/owner-data-rows';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import { LOCAL_METHODS_ROW } from './local-methods';
 import { METHOD_HISTORY_ROW } from './method-history';
+import { OWNER_CARD_ROW } from './owner-card';
 import { START_OVER_ALREADY, START_OVER_COPY, START_OVER_KEYS_CHANGED, START_OVER_NOTHING, START_OVER_NOT_REMOVED } from './owner-data-copy';
 
 const SPECS: Record<SetAsideRow, OwnerRowSpec<unknown>> = {
   'method-history': METHOD_HISTORY_ROW as unknown as OwnerRowSpec<unknown>,
   'local-methods': LOCAL_METHODS_ROW as unknown as OwnerRowSpec<unknown>,
+  'owner-card': OWNER_CARD_ROW as unknown as OwnerRowSpec<unknown>,
 };
 
 /** The older record kept for this row, or null for none. undefined = not looked yet, or couldn't look: never taken for "none". */
