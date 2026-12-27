@@ -57,6 +57,7 @@ import { lensChangedLine, lensChangedWasLine, lensGivenLine, lensStoppedLine } f
 import { methodKindLabel } from '@/components/identity/owner-card';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
+import { contactLabel } from '@/lib/contacts/contact-label';
 import { VerifySheet } from '@/components/verify/VerifySheet';
 import { currentFingerprintOf, sealSourceOf, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { VERIFY_SHEET_COPY } from '@/components/verify/verify-copy';
@@ -272,7 +273,7 @@ export function ContactDetailDialog({
                     fontSize: 17,
                   }}
                 >
-                  {contact.name || 'Unnamed'}
+                  {contactLabel(contact.name)}
                 </span>
               </DialogTitle>
               <DialogDescription

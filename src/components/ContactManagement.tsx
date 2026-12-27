@@ -44,6 +44,7 @@ import { VERIFY_ENTRY_COPY } from '@/components/verify/verify-copy';
 import { trustItemShown } from '@/lib/trust/trust-item';
 import { useTrustMirrorTick } from '@/lib/trust/use-trust-mirror-tick';
 import { isSvrnNetworkContact } from '@/lib/contacts/is-svrn-contact';
+import { UNNAMED, contactLabel } from '@/lib/contacts/contact-label';
 import { contactRecordToEdge, edgeTrusted } from '@/lib/trust/contact-edge';
 import { contactKeyFields, currentFingerprintOf, VerificationKeyChanged, ownerHasVerified, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
@@ -61,7 +62,7 @@ import { ExportAuthGate } from '@/components/export/ExportAuthGate';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   getAllContacts, listReadableContacts, assertBookOpens, UnreadableContactRows, hasUnprotectedContactRows, addContactByHand, addContactFromFile, updateContact, unblockPerson, ownerVerifyContact, ContactAlreadyHere, AddBlockedError, refuseIfBlocked,
-  getContact, getContactByFingerprint, readBeaconKeyRecord,
+  getContact, getContactByFingerprint, readBeaconKeyRecord, ContactRefused, recordFirstIdentity,
   readRemovedList, dropRemovedForOwner,
   type ContactRecord,
 } from '@/lib/identity/client-store';
@@ -69,6 +70,7 @@ import { wasRemovedBefore } from '@/lib/trust/readd-removed';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake, updateLineAfterBackfill } from '@/lib/trust/beacon-contact-key';
 import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
+import { idFromKeys } from '@/lib/contacts/person-lookup';
 import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
@@ -168,6 +170,14 @@ interface Contact {
   verification?: { method: string; verified_at: string | null };
   pending_intro?: unknown;
 }
+
+const heldIdentityLine = (name: string) => contactLabel(name) === UNNAMED
+  ? `This card wasn't added, and nobody in your contacts was changed. Its identity belongs to a contact listed as "${UNNAMED}". Ask them in person before you do anything else.`
+  : `This card wasn't added, and nobody in your contacts was changed. Ask ${contactLabel(name)} in person before you do anything else.`;
+const existingIdentityLine = (name: string) => contactLabel(name) === UNNAMED
+  ? `svrnty didn't take this card's identity for the contact listed as "${UNNAMED}". Ask them in person before you do anything else.`
+  : `svrnty didn't take this card's identity for ${contactLabel(name)}. Ask ${contactLabel(name)} in person before you do anything else.`;
+const ownIdentityLine = "This card carries your own identity with other keys, so it wasn't added. Nobody in your contacts was changed.";
 
 // Map legacy API values to binary trust
 function isTrusted(contact: Contact): boolean {
@@ -873,6 +883,19 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
 
       await refuseIfBlocked(fingerprint, contactIdentity); // before the look-up below: a blocked contact is refused, never answered as "you already have" and never filled in from the card
 
+      const document = d.branch === '4b' && d.document && d.document !== 'absent' && 'first' in d.document
+        ? d.document : undefined;
+      const recordCard = async (row: ContactRecord) => {
+        if (!document) return;
+        const person = await idFromKeys(contactIdentity);
+        if (!person) return;
+        const fresh = await getContactByFingerprint(fingerprint, person);
+        if (fresh?.id !== row.id || await idFromKeys(fresh) !== person) return;
+        const result = await recordFirstIdentity(fingerprint, document.first, document.firstKeys);
+        if (typeof result === 'object' && ['held-number', 'held-did', 'own-did'].includes(result.refused)) {
+          setExchangeResult({ success: false, message: existingIdentityLine(fresh.name) });
+        }
+      };
       const displayName = contactIdentity.display_name || contactIdentity.name || 'Unknown';
       const pqFields = d.pq
         ? { pq_kem_public_key: d.pq.pq_kem_public_key, pq_sig_public_key: d.pq.pq_sig_public_key }
@@ -884,12 +907,14 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       const pinField = d.authorityPin ? { next_authority_commitment: d.authorityPin } : {};
       // The beacon key: ONE decision shared with the Grow-link path. It writes only on 'add' / 'backfill'; a held key is never replaced here.
       // The id the ROW's own keys hash to (for a contact not stored yet: the keys about to be stored). The decision stores the key only for the identity this row IS.
-      const rowSource = heldContact ?? { public_key: contactIdentity.public_key, ...pqFields };
-      const rowId = await rowDerivedId(rowSource);
-      const rowKeys = rowKeysOf(rowSource); // the keys that id came from: the writes below refuse a row whose keys are not these
-      const beaconIntake = decideBeaconIntake(heldContact ?? undefined, d, ownBeacon, rowId);
-
       const existing = await getContactByFingerprint(fingerprint, contactIdentity.fingerprint);
+      const beaconFor = async (held: ContactRecord | null) => {
+        const rowSource = held ?? { public_key: contactIdentity.public_key, ...pqFields };
+        const rowId = await rowDerivedId(rowSource);
+        return { rowKeys: rowKeysOf(rowSource), beaconIntake: decideBeaconIntake(held ?? undefined, d, ownBeacon, rowId) };
+      };
+      const { rowKeys, beaconIntake } = await beaconFor(existing);
+
       if (existing) {
         // A held key with no signer gets it from a valid card at the same key and generation: its own compare-and-set, which re-checks the row (never the generic update).
         const backfillSigner = async () => { if (beaconIntake.verdict === 'backfill-signer' && beaconIntake.signerBackfill) await backfillContactBeaconSigner(existing.id, { ...beaconIntake.signerBackfill, rowKeys }); };
@@ -932,25 +957,57 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           } else {
             setExchangeResult({ success: true, message: `Updated "${displayName}" — their key material is now stored.` });
           }
+          await recordCard(existing);
         } else {
           await backfillSigner();
           setExchangeResult({ success: true, message: `You already have "${displayName}".` });
+          await recordCard(existing);
         }
       } else {
         // A card is a straight-to-book add, like a hand-add: the person starts private and stays so until the two phones are linked.
         let unasked: string | null = null;
-        await addContactByHand(fingerprint, {
-          name: displayName,
-          email: contactIdentity.email || '',
-          fingerprint: contactIdentity.fingerprint,
-          public_key: contactIdentity.public_key,
-          trust_level: 'unverified',
-          metadata: { connection_method: 'manual' as const },
-          ...pqFields, // present ONLY on branch 4b (authenticated pq); dropped on 2/3/4a/4c
-          ...mailboxField, // present ONLY under a valid signature (branch 4); dropped on 1/2/3
-          ...pinField, // #787: present ONLY under a valid signature (branch 4) and only if canonical; dropped on 1/2/3
-          ...beaconIntake.fields, // the beacon key and its generation: ONLY under a valid signature, a key that passed the checks and a readable own key
-        } as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, (why) => { unasked = why === 'no-list' ? ADD_BLOCK_COPY.addedNoList : ADD_BLOCK_COPY.addedUnchecked; });
+        try {
+          await addContactByHand(fingerprint, {
+            name: displayName,
+            email: contactIdentity.email || '',
+            fingerprint: contactIdentity.fingerprint,
+            public_key: contactIdentity.public_key,
+            trust_level: 'unverified',
+            metadata: { connection_method: 'manual' as const },
+            ...pqFields, // present ONLY on branch 4b (authenticated pq); dropped on 2/3/4a/4c
+            ...mailboxField, // present ONLY under a valid signature (branch 4); dropped on 1/2/3
+            ...pinField, // present ONLY under a valid signature (branch 4) and only if canonical; dropped on 1/2/3
+            ...beaconIntake.fields, // the beacon key and its generation: ONLY under a valid signature, a key that passed the checks and a readable own key
+          } as Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, (why) => { unasked = why === 'no-list' ? ADD_BLOCK_COPY.addedNoList : ADD_BLOCK_COPY.addedUnchecked; }, document);
+        } catch (err) {
+          if (err instanceof ContactAlreadyHere) {
+            const winner = err.existing;
+            if (d.alarm === 'loud') {
+              setExchangeResult({ success: false, message: unverifiedCardMessage(winner.name) });
+            } else if (d.authorityPin && winner.next_authority_commitment && winner.next_authority_commitment !== d.authorityPin) {
+              setExchangeResult({ success: false, message: authorityPinConflictMessage(winner.name) });
+            } else if ((await beaconFor(winner)).beaconIntake.verdict === 'loud') {
+              setExchangeResult({ success: false, message: beaconKeyConflictMessage(winner.name) });
+            } else {
+              setExchangeResult({ success: true, message: winner.name ? `You already have "${winner.name}".` : VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY_SHORT });
+              await recordCard(winner);
+              await loadContacts();
+            }
+            return;
+          }
+          if (err instanceof ContactRefused && err.reason === 'own-did') {
+            setExchangeResult({ success: false, message: ownIdentityLine });
+            return;
+          }
+          if (err instanceof ContactRefused && err.heldId) {
+            const book = await getAllContacts(fingerprint, undefined, 'stored');
+            const held = book.find(row => row.id === err.heldId);
+            if (!held) throw err;
+            setExchangeResult({ success: false, message: heldIdentityLine(held.name) });
+            return;
+          }
+          throw err;
+        }
         // Message tracks the pq disposition — loud only on a present-but-invalid signature (branch 3).
         const message =
           d.alarm === 'loud'
@@ -966,8 +1023,6 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         setExchangeResult({ success: false, message: 'Invalid JSON — paste a valid identity exchange package' });
       } else if (refusedByList(err)) {
         // the line and Unblock are drawn from blockedAdd
-      } else if (err instanceof ContactAlreadyHere) {
-        setExchangeResult({ success: true, message: err.existing.name ? `You already have "${err.existing.name}".` : VISIBILITY_SWITCH_COPY.HAND_ADD_ALREADY_SHORT }); // added meanwhile by another road: nothing about them changed
       } else {
         setExchangeResult({ success: false, message: contactFailureMessage(err, 'import') });
       }

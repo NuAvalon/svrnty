@@ -240,7 +240,7 @@ test('T3 changed bytes, wrong keys, self, absent and blocked people cannot be re
   assert.ok(typeof await store.recordFirstIdentity(o, bad(first), firstKeys) === 'object');
   assert.ok(typeof await store.recordFirstIdentity(o, first, bad(firstKeys)) === 'object');
   assert.ok(typeof await store.recordFirstIdentity(o, first, (await packet(3)).firstKeys) === 'object');
-  assert.deepEqual(await write(entry.did), { refused: 'self' });
+  assert.deepEqual(await write(entry.did), { refused: 'own-did' });
   assert.deepEqual(await write(entry.current_fp), { refused: 'self' });
   assert.equal(await write(book()), 'no-contact');
   await store.updateContact(id, { blocked: true });
@@ -273,6 +273,13 @@ test('a Block lands on a row whose number does not fit its keys, also with that 
   await store.removeContact('old');
 });
 
+test('a block takes precedence over the owner DID', async () => {
+  const { card, entry, record } = await proof;
+  const row = await store.addContact(entry.did, card);
+  await store.updateContact(row.id, { blocked: true });
+  assert.equal(await record(entry.did), 'no-contact');
+});
+
 test('T4 replays and three conflicts never rewrite the sealed bytes', async () => {
   const { o, record } = await setup();
   const other = await packet(3);
@@ -281,8 +288,10 @@ test('T4 replays and three conflicts never rewrite the sealed bytes', async () =
   const before = await raw(o);
   assert.equal(await record(), 'same');
   assert.deepEqual(await raw(o), before);
-  for (const conflict of [other, await packet(0, 1, 3), await packet(0, 3)]) {
-    assert.equal(await conflict.record(o), 'conflict');
+  for (const [conflict, expected] of [
+    [other, { refused: 'held-did' }], [await packet(0, 1, 3), 'conflict'], [await packet(0, 3), 'conflict'],
+  ] as const) {
+    assert.deepEqual(await conflict.record(o), expected);
     assert.deepEqual(await raw(o), before);
   }
 });

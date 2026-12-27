@@ -65,8 +65,10 @@ function isMeetAnswer(a: unknown): a is MeetAnswer {
 }
 
 export const ANSWER_BYTES = 40960;
-// First direct note with 2048 UTF-8 bytes, including the encoded header, nonce and authentication tag.
-export const FIRST_MESSAGE_BYTES = 7109;
+const GREETING_BYTES = 2048;
+const TAG_BYTES = 16;
+// Fixed wire framing plus the base64 ciphertext.
+export const FIRST_MESSAGE_BYTES = 4357 + 4 * Math.ceil((GREETING_BYTES + TAG_BYTES) / 3);
 export function readFirstMessage(envelope: object): 'absent' | { body: string } | { refused: string } {
   const invalid = { refused: 'first-message' };
   try {
@@ -81,7 +83,7 @@ export function readFirstMessage(envelope: object): 'absent' | { body: string } 
     for (const [value, length] of [[h.dh, 32], [h.kemPk, 1568], [h.kemCt, 1568], [p.nonce, 12], [p.ct, 0]] as const) {
       if (typeof value !== 'string') return invalid;
       const bytes = base64ToUint8(value);
-      if (uint8ToBase64(bytes) !== value || (length ? bytes.length !== length : bytes.length < 16 || bytes.length > 2064)) return invalid;
+      if (uint8ToBase64(bytes) !== value || (length ? bytes.length !== length : bytes.length < TAG_BYTES || bytes.length > GREETING_BYTES + TAG_BYTES)) return invalid;
     }
     return { body };
   } catch {
@@ -178,6 +180,7 @@ export async function verifyMeetAnswer(
   const carried = carriedFromEnvelope(e as unknown as Record<string, unknown>);
   if (!signed || carried === 'bad') return { refused: 'bad-signature' };
   const document = await checkDocument(signedHash(e), answer, e.joiner_public_key, e.joiner_pq_kem_public_key, e.joiner_pq_sig_public_key);
+  if (document === 'absent' && 'first_message' in e) return { refused: 'bad-signature' };
   if (document !== 'absent' && 'refused' in document) return { refused: 'bad-signature' };
   const authorityPin = canonicalAuthorityPin(e.joiner_next_authority_commitment);
   return {
