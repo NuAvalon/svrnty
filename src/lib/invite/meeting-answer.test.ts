@@ -8,7 +8,7 @@ import { DOMAIN_JOINER_RESPONSE } from '@/lib/format/envelope';
 import { mintHeadlessAgent } from '@/lib/identity/headless-mint';
 import { pqSigningSecretForSend } from '@/lib/identity/pq-signing-secret';
 import { DISPLAY_NAME_MAX_LEN } from '@/lib/trust/contact-update';
-import { JOINER_PAD_FLOOR, type JoinerCarriedPass } from '@/lib/trust/joiner-response';
+import { type JoinerCarriedPass } from '@/lib/trust/joiner-response';
 import { buildMeetBlock, deriveMeetingKeys, newMeetingRoot, parseInvitePackage, type MeetBlock, type MeetingKeys } from './meeting';
 import { buildMeetAnswer, meetAnswerSigningInput, openMeetAnswer, parseMeetAnswer, sealMeetAnswer, verifyMeetAnswer, type MeetAnswer } from './meeting-answer';
 
@@ -40,7 +40,6 @@ const build = (o: Over = {}) => buildMeetAnswer(args(o), (o.from ?? joiner).sign
 const mine = () => ({ giverFingerprint: giver.fp, box: meet.box, relayOrigin: ORIGIN, code: CODE });
 const refusal = async (a: MeetAnswer, over = {}) => { const v = await verifyMeetAnswer(a, { ...mine(), ...over }); return 'refused' in v ? v.refused : 'ACCEPTED'; };
 const open = (p: MailboxEnvelopePackage, k: MailboxSecretKeys, m: MeetBlock) => openMailboxEnvelope(p, k, deriveMailboxFp(Buffer.from(m.seal_x25519, 'hex'), Buffer.from(m.seal_mlkem1024, 'base64')));
-const size = (x: unknown) => new TextEncoder().encode(JSON.stringify(x)).length;
 
 before(async () => {
   [giver, joiner] = await Promise.all([mint(), mint()]);
@@ -92,7 +91,7 @@ test('T20 an answer for one invite is refused in another\'s mailbox, at another 
 
 test('every field is under the signature', async () => {
   const swaps: Record<string, unknown>[] = [
-    { joiner_epoch: 1 }, { joiner_display_name: 'Eve' }, { ts: '2026-12-25T05:00:00.001Z' }, { pad: answer.envelope.pad + '0' }, { pair_key: 'ff'.repeat(32) },
+    { joiner_epoch: 1 }, { joiner_display_name: 'Eve' }, { ts: '2026-12-25T05:00:00.001Z' }, { pair_key: 'ff'.repeat(32) },
     { joiner_gate_pass: 'ff'.repeat(32) }, { joiner_pass_id: 'ff'.repeat(16) }, { joiner_pass_seq: 1 }, { joiner_mailbox_id: 'mbx2_' + 'ff'.repeat(32) }, { joiner_next_authority_commitment: 'ff'.repeat(32) },
   ];
   for (const s of swaps) {
@@ -127,7 +126,7 @@ test('T15 one size, with both new fields at their longest, with and without a se
   for (const name of ['Ada', '\u4e2d'.repeat(DISPLAY_NAME_MAX_LEN), '"'.repeat(DISPLAY_NAME_MAX_LEN)]) {
     for (const set of [undefined, SET]) {
       for (const o of [{}, { origin: longest, meet: far, pin: 'e5'.repeat(32) }]) {
-        assert.equal(size((await build({ name, set, ...o })).envelope), JOINER_PAD_FLOOR);
+        assert.equal(await sealMeetAnswer(await build({ name, set, ...o }), far, async bytes => bytes.length), 40960);
       }
     }
   }
@@ -147,7 +146,7 @@ test('the parser takes the exact answer and nothing else', () => {
     ['not JSON', '{'], ['null', 'null'], ['an old answer', JSON.stringify({ envelope: answer.envelope, signature: answer.signature })],
     ['another type', JSON.stringify({ ...answer, type: 'svrnty-meet-answer-v2' })], ['an extra field', JSON.stringify({ ...answer, x: 1 })],
     ['an unknown envelope field', env({ x: 1 })], ['four of the five set fields', env({}, 'pair_key')],
-    ...['joiner_pq_sig_public_key', 'joiner_pq_kem_public_key', 'meeting_box', 'relay_origin', 'pad', 'invite_nonce'].map((k): [string, string] => [`no ${k}`, env({}, k)]),
+    ...['joiner_pq_sig_public_key', 'joiner_pq_kem_public_key', 'meeting_box', 'relay_origin', 'invite_nonce'].map((k): [string, string] => [`no ${k}`, env({}, k)]),
     ['a v1 mailbox', env({ meeting_box: 'mbx_' + 'a'.repeat(64) })], ['an origin with a path', env({ relay_origin: ORIGIN + '/x' })], ['a message in the pad', env({ pad: '0hello' })],
     ['an empty half', JSON.stringify({ ...answer, signature: { ...answer.signature, pq_signature: '' } })],
     ['a third half', JSON.stringify({ ...answer, signature: { ...answer.signature, x: 'y' } })],
@@ -165,10 +164,10 @@ test('an answer the giver would drop is not signed', async () => {
 test('known answer: the bytes both halves sign', () => {
   const bytes = meetAnswerSigningInput({
     joiner_fingerprint: 'f', joiner_epoch: 0, joiner_public_key: 'k', joiner_pq_sig_public_key: 's', joiner_pq_kem_public_key: 'e', joiner_display_name: 'n',
-    giver_fingerprint: 'g', invite_nonce: 'c', ts: 't', meeting_box: 'b', relay_origin: 'o', pad: '00',
+    giver_fingerprint: 'g', invite_nonce: 'c', ts: 't', meeting_box: 'b', relay_origin: 'o',
   });
   assert.equal(bytes, '{"giver_fingerprint":"g","invite_nonce":"c","joiner_display_name":"n","joiner_epoch":0,"joiner_fingerprint":"f","joiner_pq_kem_public_key":"e",'
-    + '"joiner_pq_sig_public_key":"s","joiner_public_key":"k","meeting_box":"b","pad":"00","relay_origin":"o","ts":"t"}');
+    + '"joiner_pq_sig_public_key":"s","joiner_public_key":"k","meeting_box":"b","relay_origin":"o","ts":"t"}');
 });
 
 test('T17 no way to acknowledge from here, and the root takes no input', () => {

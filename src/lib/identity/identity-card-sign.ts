@@ -20,6 +20,9 @@
 import type { IdentityCard } from '../format/envelope';
 import { DOMAIN_IDENTITY_CARD, identityCardSigningInput } from '../format/envelope';
 import { signWithEnvelope, verifyWithEnvelope, envelopeSignatureOf } from '../crypto/sign-envelope';
+import { signDetached, verifyDetached } from '../crypto/detached-envelope';
+import { checkDocument, mustBeOwn, signedHash, type CarriedFirst, type DocumentResult, type DocumentFields } from './identity-document-carry';
+import { base64ToUint8 } from '../crypto/pq';
 import { canonicalPubsFromArmoredPublicKey, fingerprintMatchesKey } from './fingerprint';
 import { canonicalAuthorityPin } from './authority-pin';
 // piece-2 device-mailbox: validate the seal-target the card carries. extractValidMailboxFromCard is the
@@ -115,7 +118,7 @@ export async function verifySignedIdentityCard(
 ): Promise<boolean> {
   // Defensive fail-closed: a card parsed from an untrusted carrier may be malformed.
   const id = card?.identity;
-  if (!id || typeof id.public_key !== 'string' || typeof id.fingerprint !== 'string') return false;
+  if (!id || typeof id !== 'object' || 'identity_first_hash' in id || typeof id.public_key !== 'string' || typeof id.fingerprint !== 'string') return false;
   if (typeof card.signature !== 'string' || card.signature.length === 0) return false;
 
   // (1) fingerprint↔key binding — cheap, checked first. Pass PQ pubs when present so a
@@ -237,6 +240,7 @@ export async function buildSignedIdentityCard(
 // so the security decision can't drift between carriers (every carrier ends at
 // verifySignedIdentityCard). Pure decision — it stores nothing; the caller applies `pq` + `alarm`.
 export interface ImportDisposition {
+  document?: DocumentResult;
   /** Import the classical contact at all? false ONLY for branch 1 (fp-fail / malformed card). */
   importClassical: boolean;
   /** Authenticated pq fields to STORE on the record, or null (drop pq). Non-null ONLY for 4b. */
@@ -288,6 +292,52 @@ export interface ClassifyOptions {
 // The pin format check lives in its own import-free module (the storage layer imports it without taking this file's signing code); re-exported here.
 export { canonicalAuthorityPin };
 
+const CARD_TYPE = 'svrnty-card-v2';
+type DetachedCard = SignedIdentityCard & { identity: { identity_first_hash?: string } };
+export interface CardWrapper extends DocumentFields { type: typeof CARD_TYPE; card: DetachedCard }
+
+export async function detachedCard(card: IdentityCard, key: string, passphrase: string, document?: CarriedFirst): Promise<DetachedCard> {
+  const { identity: id } = card;
+  if ('identity_first_hash' in id) throw new Error('unexpected document hash');
+  await mustBeOwn(document, id.public_key, id.pq_kem_public_key, id.pq_sig_public_key);
+  const identity = document ? { ...id, identity_first_hash: document.identity_first_hash } : id;
+  const unsigned = { ...card, identity };
+  const sig = await signDetached(DOMAIN_IDENTITY_CARD, identityCardSigningInput(unsigned), key, passphrase);
+  return { ...unsigned, signature: sig.classical };
+}
+
+export async function buildCardWrapper(card: IdentityCard, key: string, passphrase: string, document: CarriedFirst): Promise<CardWrapper> {
+  if (!document) throw new Error('missing document');
+  const signed = await detachedCard(card, key, passphrase, document);
+  return { type: CARD_TYPE, card: signed, identity_first: document.identity_first, identity_first_sig: document.identity_first_sig };
+}
+
+/** What JSON.parse gave: nothing about it is known yet. */
+type Parsed = ReturnType<typeof JSON.parse>;
+// Retain the original package for reclassification. Only this discriminator selects the inner identity.
+export function cardIdentity(input: Parsed): Parsed {
+  return input?.type === CARD_TYPE ? input.card?.identity : input?.identity ?? input;
+}
+
+const refusedCard = (): ImportDisposition => ({
+  importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null,
+  authorityPin: null, beaconKey: null, beaconKeySigner: null, document: 'absent',
+});
+
+export async function classifyDetachedCard(card: DetachedCard, fields: object, opts: ClassifyOptions = {}): Promise<ImportDisposition> {
+  try {
+    const id = card.identity;
+    const document = await checkDocument(signedHash(id), fields, id.public_key, id.pq_kem_public_key, id.pq_sig_public_key);
+    if (document !== 'absent' && 'refused' in document) return refusedCard();
+    const signature = envelopeSignatureOf(card.signature, card.pq_signature);
+    if (!await verifyDetached(DOMAIN_IDENTITY_CARD, identityCardSigningInput(card), signature,
+      id.public_key, card.pq_signature ? base64ToUint8(id.pq_sig_public_key) : undefined)) return refusedCard();
+    return { ...await classifyCard(card, opts, true), document };
+  } catch {
+    return refusedCard();
+  }
+}
+
 /**
  * Classify a parsed identity-exchange card into its fail-closed import disposition.
  *   1  fp↔key FAILS / malformed        → REJECT the whole card (classical identity unverifiable).
@@ -302,6 +352,16 @@ export { canonicalAuthorityPin };
  * PRESENCE of a non-empty `signature` field (branch 2 never calls verify).
  */
 export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}): Promise<ImportDisposition> {
+  if (card?.type === CARD_TYPE) {
+    if (Object.keys(card).sort().join() !== 'card,identity_first,identity_first_sig,type' ||
+        !card.card?.identity || !('identity_first_hash' in Object(card.card.identity))) return refusedCard();
+    return classifyDetachedCard(card.card, card, opts);
+  }
+  if (card?.identity && 'identity_first_hash' in Object(card.identity)) return refusedCard();
+  return { ...await classifyCard(card, opts, false), document: 'absent' };
+}
+
+async function classifyCard(card: Parsed, opts: ClassifyOptions, detachedVerified: boolean): Promise<ImportDisposition> {
   const id = card?.identity;
   // Malformed classical identity → branch 1 (nothing to import, nothing to trust).
   if (
@@ -330,7 +390,7 @@ export async function classifyImportedCard(card: any, opts: ClassifyOptions = {}
   // cannot verify it: REJECT the whole card (branch 1, nothing stored) rather than store a classical-only contact for a card we could not read (Flint, 11-09).
   let valid: boolean;
   try {
-    valid = await verifySignedIdentityCard(card as SignedIdentityCard);
+    valid = detachedVerified || await verifySignedIdentityCard(card as SignedIdentityCard);
   } catch {
     return { importClassical: false, pq: null, alarm: 'reject', branch: 1, deviceMailbox: null, authorityPin: null, beaconKey: null, beaconKeySigner: null };
   }

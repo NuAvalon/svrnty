@@ -85,7 +85,7 @@ import { blockContactWithSets, removeContactWithLatch, setContactBlocked, unbloc
 import { ADD_BLOCK_COPY, UnblockUnfinishedError, addBlockedMessage } from '@/lib/trust/block-list-error';
 import { afterUnblock } from '@/lib/trust/unblock-before-adding';
 import { BlockedAddNotice, type BlockedAdd } from '@/components/contacts/BlockedAddNotice';
-import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { cardIdentity, classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { buildOwnCard } from '@/lib/identity/own-card';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedContactMessage } from '@/lib/identity/authority-pin-copy';
@@ -841,8 +841,13 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       setLoading(true);
       setExchangeResult(null);
       setBlockedAdd(null);
+      const refuseCard = () => setExchangeResult({ success: false, message: CONTACT_REFUSAL_MESSAGES.importBinding });
       const card = JSON.parse(exchangeImportData.trim());
-      const contactIdentity = card.identity || card;
+      const contactIdentity = cardIdentity(card);
+      if (card?.type === 'svrnty-card-v2' && (!contactIdentity?.fingerprint || !contactIdentity.public_key)) {
+        refuseCard();
+        return;
+      }
       if (!contactIdentity.fingerprint || !contactIdentity.public_key) {
         throw new ContactInputError('import-incomplete');
       }
@@ -862,7 +867,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       });
       if (!d.importClassical) {
         // Branch 1 — fp↔key mismatch / malformed: refuse the card entirely.
-        setExchangeResult({ success: false, message: CONTACT_REFUSAL_MESSAGES.importBinding });
+        refuseCard();
         return;
       }
 

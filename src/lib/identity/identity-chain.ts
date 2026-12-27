@@ -70,6 +70,13 @@ function firstBody(root: Bytes, fp: Bytes, commitment: Bytes) {
   return concatBytes(Uint8Array.of(1, 0), root, fp, commitment);
 }
 
+// The little-endian coordinate must be below 2^255 - 19 before it identifies a key.
+function canonicalX(keys: Bytes) {
+  if (keys[63] !== 0x7f) return keys[63] < 0x7f;
+  for (let i = 62; i > 32; --i) if (keys[i] !== 0xff) return true;
+  return keys[32] < 0xed;
+}
+
 export function readFirst(bytes: Bytes): Result<First> {
   try {
     if (bytes.length !== FIRST + SIG) return fail('length');
@@ -77,6 +84,7 @@ export function readFirst(bytes: Bytes): Result<First> {
     if (bytes[1] !== 0) return fail('kind');
     const body = new Uint8Array(bytes.subarray(0, FIRST));
     const rootKeys = body.subarray(2, FIRST - 64);
+    if (!canonicalX(rootKeys)) return fail('keys');
     const did = fingerprint(rootKeys);
     const fp = body.subarray(FIRST - 64, FIRST - 32);
     if (equalBytes(did, fp)) return fail('keys');
@@ -91,7 +99,7 @@ export function readFirstKeys(bytes: Bytes, first: First): Result<{ currentKeys:
   try {
     if (bytes.length !== KEYS + SIG) return fail('length');
     const currentKeys = new Uint8Array(bytes.subarray(0, KEYS));
-    if (reusesKey(currentKeys, first.rootKeys)) return fail('keys');
+    if (!canonicalX(currentKeys) || reusesKey(currentKeys, first.rootKeys)) return fail('keys');
     if (!equalBytes(fingerprint(currentKeys), first.fingerprint)) return fail('fingerprint');
     const body = firstBody(first.rootKeys, first.fingerprint, first.authorityHash);
     if (!verify(DOMAIN_FIRST_EVERYDAY, body, bytes.subarray(KEYS), currentKeys)) return fail('signature');

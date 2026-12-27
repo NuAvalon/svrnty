@@ -26,7 +26,7 @@ import {
   introductionSigningInput,
   introductionConsentSigningInput,
 } from '../format/envelope';
-import { verifyWithEnvelope, signWithEnvelope } from '../crypto/sign-envelope';
+import { verifyDetached, signDetached } from '../crypto/detached-envelope';
 import { generatePQKeypairBundle, uint8ToBase64 } from '../crypto/pq';
 import { mintCanonicalFingerprint, fingerprintMatchesKey } from '../identity/fingerprint';
 import { sealLivingBookHybrid } from '../crypto/living-book-sleeve';
@@ -347,9 +347,9 @@ test('domain separation: the introducer signature verifies under DOMAIN_INTRODUC
   const c = await newtConsent();
   const signed = await buildSignedIntroduction(ivanArgs(c), ivanPriv, pass);
   const input = introductionSigningInput(signed.envelope);
-  assert.equal(await verifyWithEnvelope(DOMAIN_INTRODUCTION, input, signed.signature, ivanPub), true);
-  assert.equal(await verifyWithEnvelope(DOMAIN_INTRODUCTION_CONSENT, input, signed.signature, ivanPub), false);
-  assert.equal(await verifyWithEnvelope(DOMAIN_JOINER_RESPONSE, input, signed.signature, ivanPub), false);
+  assert.equal(await verifyDetached(DOMAIN_INTRODUCTION, input, signed.signature, ivanPub), true);
+  assert.equal(await verifyDetached(DOMAIN_INTRODUCTION_CONSENT, input, signed.signature, ivanPub), false);
+  assert.equal(await verifyDetached(DOMAIN_JOINER_RESPONSE, input, signed.signature, ivanPub), false);
 });
 
 // ── Fail-loud at BUILD (introducer controls its own inputs) ──────────────────────────
@@ -424,7 +424,7 @@ test('recipient-binding: an introduction FULLY valid for Carol (consent and enve
 // ── Hostile INTRODUCER cases: the introducer RE-SIGNS the hostile envelope, so both signatures verify and ONLY the cross-checks stop it ──
 const resignAsIvan = async (envelope: ReturnType<typeof buildIntroductionEnvelope>, consentSignature: Awaited<ReturnType<typeof newtConsent>>['consentSignature']) => ({
   envelope,
-  signature: await signWithEnvelope(DOMAIN_INTRODUCTION, introductionSigningInput(envelope), ivanPriv, pass),
+  signature: await signDetached(DOMAIN_INTRODUCTION, introductionSigningInput(envelope), ivanPriv, pass),
   consent_signature: consentSignature,
 });
 
@@ -433,8 +433,8 @@ test('★ S1 deadname (real attack): the INTRODUCER signs an envelope naming "De
   const env = buildIntroductionEnvelope(ivanArgs(c)); // honest build: name = Newt
   env.introduced_display_name = 'Deadname'; // hostile edit BEFORE the introducer signs
   const signed = await resignAsIvan(env, c.consentSignature);
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION, introductionSigningInput(signed.envelope), signed.signature, ivanPub), 'precondition: the introducer\'s signature over the hostile envelope IS valid');
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(c.consent), c.consentSignature, newt.publicKey, newt.sigPublicKey), 'precondition: Newt\'s consent signature IS valid');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION, introductionSigningInput(signed.envelope), signed.signature, ivanPub), 'precondition: the introducer\'s signature over the hostile envelope IS valid');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(c.consent), c.consentSignature, newt.publicKey, newt.sigPublicKey), 'precondition: Newt\'s consent signature IS valid');
   assert.equal(await verifyAt(await toRachel(signed), rachel(), knowsIvan), null, 'only the name cross-check stops it');
 });
 
@@ -446,8 +446,8 @@ test('★ Invariant-1 (real attack): the INTRODUCER signs introduced_fingerprint
     introducedName: 'Carol', consent, consentSignature, context: 'x', ts: '2026-10-19T00:00:00Z',
   });
   const signed = await resignAsIvan(env, consentSignature);
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION, introductionSigningInput(env), signed.signature, ivanPub), 'precondition: the introducer\'s signature IS valid');
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(consent), consentSignature, sybilPubKey), 'precondition: the consent verifies under the presented (attacker) key');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION, introductionSigningInput(env), signed.signature, ivanPub), 'precondition: the introducer\'s signature IS valid');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(consent), consentSignature, sybilPubKey), 'precondition: the consent verifies under the presented (attacker) key');
   assert.equal(await verifyAt(await toRachel(signed), rachel(), knowsIvan), null, 'only Invariant-1 stops binding Carol\'s fp to the attacker\'s key');
 });
 
@@ -499,7 +499,7 @@ test('guard: the CONSENT names someone else as recipient (genuinely signed by th
   const forOther = await newtConsent({ recipientFp: carolFp });
   const env = await honestFor(c);
   env.consent = forOther.consent;
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(forOther.consent), forOther.consentSignature, newt.publicKey, newt.sigPublicKey), 'precondition: the consent signature is valid over the token it carries');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(forOther.consent), forOther.consentSignature, newt.publicKey, newt.sigPublicKey), 'precondition: the consent signature is valid over the token it carries');
   assert.equal(await verifies(await resignAsIvan(env, forOther.consentSignature)), null);
 });
 
@@ -509,7 +509,7 @@ test('guard: the CONSENT names a different introduced fingerprint (genuinely sig
   const consentSignature = await signIntroductionConsent(other.consent, newt.privateKey, newt.passphrase, newt.sigSecretKey);
   const env = await honestFor(c);
   env.consent = other.consent;
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(other.consent), consentSignature, newt.publicKey, newt.sigPublicKey), 'precondition: valid over the token it carries');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(other.consent), consentSignature, newt.publicKey, newt.sigPublicKey), 'precondition: valid over the token it carries');
   assert.equal(await verifies(await resignAsIvan(env, consentSignature)), null);
 });
 
@@ -552,8 +552,8 @@ test('a classical newcomer (40-hex OpenPGP fingerprint, no PQ keys on the card) 
   const consentSignature = await signIntroductionConsent(consent, carolPriv, pass);
   const env = hostileEnvelope({ introducerFp: ivanFp, recipientFp: rachelFp, introducedFp: carolFp, introducedPubKeyArmored: carolPub, introducedName: 'Carol', consent, consentSignature, context: 'x', ts: '2026-10-19T00:00:00Z' });
   const signed = await resignAsIvan(env, consentSignature);
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION, introductionSigningInput(env), signed.signature, ivanPub), 'precondition: the introducer\'s signature is valid');
-  assert.ok(await verifyWithEnvelope(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(consent), consentSignature, carolPub), 'precondition: the consent signature is valid');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION, introductionSigningInput(env), signed.signature, ivanPub), 'precondition: the introducer\'s signature is valid');
+  assert.ok(await verifyDetached(DOMAIN_INTRODUCTION_CONSENT, introductionConsentSigningInput(consent), consentSignature, carolPub), 'precondition: the consent signature is valid');
   assert.equal(await verifies(signed), null);
 });
 

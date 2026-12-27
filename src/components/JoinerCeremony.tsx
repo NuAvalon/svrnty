@@ -59,7 +59,7 @@ import { afterUnblock } from '@/lib/trust/unblock-before-adding';
 import { BlockedAddNotice, type BlockedAdd } from './contacts/BlockedAddNotice';
 import { giverBlockedState, runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
-import { classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { cardIdentity, classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
@@ -310,7 +310,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           return;
         }
 
-        const p = parsed.identity || parsed;
+        const p = cardIdentity(parsed);
         // C2 / Invariant-1 + signature: classify the card BEFORE showing the reassuring fingerprint box or
         // persisting anything. Branch 1 (fp↔key fail / malformed) refuses the card — otherwise the
         // out-of-band "is this your fingerprint?" ritual would falsely pass while the stored key is an
