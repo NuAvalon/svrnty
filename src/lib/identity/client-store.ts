@@ -93,6 +93,9 @@ import { backupShardsProblem } from './backup-shards-shape';
 import { equalBytes } from '@noble/curves/utils.js';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold';
+import { parseInviteBook, type InviteBook } from '../invite/invite-book';
+import type { InviteStore, MeetingRecord } from '../invite/mint-invite';
+import { KEYS_KEPT_AFTER_END_MS, MAX_HELD_INVITES } from '../invite/mint-invite';
 import { MIN_PASSPHRASE_LENGTH } from '../crypto/kdf';
 import { KNOW_CHOICE_KEY, KNOW_ORIGIN_KEY, SHOWS_ME_KEY, readKnowChoice, readKnowOrigin, readVisibility, readsLegacyPrivate, applyVisibility, withStartChoice, withKnowOrigin, withAddOrigin } from '../contacts/contact-visibility';
 
@@ -4647,6 +4650,135 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
   }
 }
 
+// ── The owner's OPEN INVITES (invite/mint-invite.ts has the order of the steps, invite/invite-book.ts the shape) ─────────────────────────────────────────
+// ONE owner-sealed record: every open invite with its meeting root, and the notes of the ones taken back. Listed in OWNER_SEALED_SETTINGS. The roots are secrets: in no
+// plaintext or encrypted backup, export, log or error.
+const OPEN_INVITES_RECORD_ID = 'invite:open'; // reserved AAD id
+function openInvitesSettingKey(ownerFingerprint: string): string {
+  return `open_invites:${ownerFingerprint}`;
+}
+async function sealOpenInvites(ownerFingerprint: string, book: InviteBook, snap: SessionSnapshot): Promise<unknown> {
+  if (!(await sessionMayWriteOwner(ownerFingerprint))) throw new AtRestLockedError(OPEN_INVITES_RECORD_ID); // a mistyped passphrase must not seal a root its owner could never open
+  return encryptContactRecord(snap.key, OPEN_INVITES_RECORD_ID, ownerFingerprint, book);
+}
+const INVITE_COMMIT_TRIES = 8;
+
+/**
+ * The invite store of one owner. Every change is ONE commit, compared with what was read; a lost race is decided again on the new rows. An unreadable record throws and is
+ * never written over. publish, setCap and close also change the issued-code row, in the same commit, so a code never accepts for an invite this device does not hold.
+ */
+export function inviteStoreFor(ownerFingerprint: string, now: () => number = Date.now): InviteStore {
+  const key = openInvitesSettingKey(ownerFingerprint);
+  const requireUnlocked = (): void => {
+    if (!_sessionKey) throw new Error('Session locked — refusing to touch the open invites. Call initSessionKey() first.');
+  };
+  const readBook = async (row: SealedRow | null): Promise<InviteBook> => {
+    const held = await decodeSealed(row, ownerFingerprint, OPEN_INVITES_RECORD_ID, parseInviteBook);
+    if (held.state === 'unreadable') throw new Error('the open invites are unreadable; nothing was read or written');
+    return held.state === 'ok' ? held.value : { open: [], notes: [] };
+  };
+  const read = async (): Promise<InviteBook> => {
+    requireUnlocked();
+    return readBook(await txGet<SealedRow>('settings', key));
+  };
+  /** `decide` edits the book, and the codes of this owner when `withCodes`, and says whether to write. It runs once per attempt, on the rows of that attempt. */
+  const change = async (withCodes: boolean, decide: (book: InviteBook, codes: Record<string, IssuedCodeEntry>) => boolean): Promise<boolean> => {
+    requireUnlocked();
+    let row: SealedRow | null = null;
+    let book: InviteBook = { open: [], notes: [] };
+    const load = async (): Promise<void> => {
+      row = (await txGet<SealedRow>('settings', key)) ?? null;
+      book = await readBook(row);
+    };
+    const decided = (codes: Record<string, IssuedCodeEntry>): boolean => {
+      if (!decide(book, codes)) return false;
+      if (!parseInviteBook(book)) throw new Error('not an invite record; nothing was written'); // never store what the reader would refuse
+      return true;
+    };
+    const write = async (snap: SessionSnapshot): Promise<{ expects: Expect[]; ops: TxOp[] }> => ({
+      expects: [{ store: 'settings', key, expected: row as StoredRow }],
+      ops: [{ store: 'settings', value: { key, value: await sealOpenInvites(ownerFingerprint, book, snap) } }],
+    });
+    if (withCodes) {
+      // The code row has one write path; the invite record joins its commit, so both rows land or neither does.
+      let wrote = false;
+      await updateIssuedCodeMap(ownerFingerprint, (map) => {
+        const codes: Record<string, IssuedCodeEntry> = Object.hasOwn(map, ownerFingerprint) ? map[ownerFingerprint] : Object.create(null);
+        wrote = decided(codes);
+        if (wrote) map[ownerFingerprint] = codes;
+        return wrote;
+      }, { before: load, extra: write });
+      return wrote;
+    }
+    for (let i = 0; i < INVITE_COMMIT_TRIES; i++) {
+      const snap = sealSnapshot(); // before the reads: reads, decision and commit are judged by one session
+      await load();
+      if (!decided({})) return false;
+      const { expects, ops } = await write(snap);
+      if (await sealedCommit(await openDB(), [...expects, epochExpectOf(snap)], ops)) return true;
+    }
+    throw new Error('the open invites kept changing; nothing was written');
+  };
+  return {
+    begin: (rec, root, at, max) => change(false, (book) => {
+      if (book.open.filter((r) => r.expires > at).length >= max || book.open.length + book.notes.length >= MAX_HELD_INVITES) return false;
+      book.open.push({ ...rec, root: bytesToHex(root) });
+      return true;
+    }),
+    publish: async (box, code) => {
+      const done = await change(true, (book, codes) => {
+        const rec = book.open.find((r) => r.box === box);
+        // A code this owner already has a row for belongs to another invite: its people and its end must not pass to this one.
+        if (!rec || rec.code !== null || Object.hasOwn(codes, code)) return false;
+        rec.code = code;
+        codes[code] = { acceptUntil: rec.expires, accepted: [], cap: rec.cap, channel: rec.channel };
+        return true;
+      });
+      if (!done) throw new Error('no such invite, or its code is taken; nothing was written');
+    },
+    list: async () => (await read()).open.map((held): MeetingRecord => {
+      const rec: MeetingRecord & { root?: string } = { ...held };
+      delete rec.root; // a list never carries the secret
+      return rec;
+    }),
+    getRoot: async (box) => {
+      const rec = (await read()).open.find((r) => r.box === box);
+      return rec ? hexToBytes(rec.root) : null;
+    },
+    setCap: (box, cap, at) => change(true, (book, codes) => {
+      const rec = book.open.find((r) => r.box === box);
+      if (!rec || rec.code === null || rec.channel === 'in_person' || rec.expires <= at || !Object.hasOwn(codes, rec.code)) return false;
+      rec.cap = cap;
+      codes[rec.code] = { ...codes[rec.code], cap };
+      return true;
+    }),
+    close: (box, note) => change(true, (book, codes) => {
+      const i = book.open.findIndex((r) => r.box === box);
+      if (i < 0) return false;
+      const [rec] = book.open.splice(i, 1);
+      book.notes.push({ ...note });
+      // The row stays, with who joined by it: only its window ends.
+      if (rec.code !== null && Object.hasOwn(codes, rec.code)) codes[rec.code] = { ...codes[rec.code], acceptUntil: Math.min(codes[rec.code].acceptUntil, now()) };
+      return true;
+    }),
+    drop: (box) => change(false, (book) => {
+      const i = book.open.findIndex((r) => r.box === box);
+      // Decided on the rows of THIS commit: a record that got its code since the caller looked is an open invite now, and only its age may end it here.
+      if (i < 0 || (book.open[i].code !== null && book.open[i].expires + KEYS_KEPT_AFTER_END_MS > now())) return false;
+      book.open.splice(i, 1);
+      return true;
+    }),
+    notes: async () => (await read()).notes,
+    forgetNote: async (code) => {
+      await change(false, (book) => {
+        const i = book.notes.findIndex((n) => n.code === code);
+        if (i >= 0) book.notes.splice(i, 1);
+        return i >= 0;
+      });
+    },
+  };
+}
+
 /**
  * Why one of the owner's own records can't be used, told by its BYTES (S113). 'wont-open': it was read and does not open under this session's key; AES-GCM gives the same answer
  * every time, but it can't say whether the bytes were damaged or sealed under another passphrase, so no name and no line here says "damaged". 'not-understood': it opens and the
@@ -4832,6 +4964,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'atrest-codes', recordId: ATREST_CODES_RECORD_ID, settingKey: atrestCodesSettingKey },
   { name: 'atrest-gate', recordId: ATREST_GATE_RECORD_ID, settingKey: atrestGateSettingKey },
   { name: 'identity-hold-index', recordId: IDENTITY_HOLD_INDEX_RECORD_ID, settingKey: identityHoldIndexSettingKey },
+  { name: 'open-invites', recordId: OPEN_INVITES_RECORD_ID, settingKey: openInvitesSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {

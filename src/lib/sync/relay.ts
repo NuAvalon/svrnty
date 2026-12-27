@@ -52,9 +52,10 @@ export interface RelayResult {
 /**
  * Create a relay: encrypt an exchange package and POST the blob.
  * Returns a URL with the decryption key in the fragment (never sent to server).
- * `keep` asks the relay to hold it on disk, so the link survives a restart. Only for a Grow link, the person's own card. Never for a recovery piece.
+ * `keep` asks the relay to hold it on disk, so the link survives a restart. Only for a Grow link and an invite, which hold the person's own card. Never for a recovery piece.
+ * `revokeHash` is the hash of the token that takes the link back (revokeHashOfToken in invite/mint-invite.ts). `signal` ends the wait for the relay.
  */
-export async function createRelay(exchangePackage: string, { keep = false }: { keep?: boolean } = {}): Promise<RelayResult> {
+export async function createRelay(exchangePackage: string, { keep = false, revokeHash, signal }: { keep?: boolean; revokeHash?: string; signal?: AbortSignal } = {}): Promise<RelayResult> {
   // Generate a random 256-bit AES key
   const key = await crypto.subtle.generateKey(
     { name: 'AES-GCM', length: 256 },
@@ -85,7 +86,8 @@ export async function createRelay(exchangePackage: string, { keep = false }: { k
   const res = await fetch('/api/relay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(keep ? { encrypted, keep: true } : { encrypted }),
+    body: JSON.stringify({ encrypted, ...(keep ? { keep: true } : {}), ...(revokeHash ? { revoke_hash: revokeHash } : {}) }),
+    signal,
   });
 
   if (!res.ok) {
