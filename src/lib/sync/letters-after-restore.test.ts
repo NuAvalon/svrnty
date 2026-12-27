@@ -12,6 +12,10 @@ import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
 import { BrowserIdentity } from '../identity/browser-identity';
 import * as store from '../identity/client-store';
 import type { ContactRecord } from '../identity/client-store';
+import { casRetry } from '../identity/contact-cas';
+import { admitWithVisibility } from '../contacts/pending-visibility';
+import { visibilityStart } from '../contacts/visibility-start';
+import { admitWithGiverSet } from '../trust/giver-admit';
 import { removeContactWithLatch } from '../trust/block-latch-wiring';
 import { createVaultContents, packVault, unpackVault, type VaultContents } from './vault';
 import { restoreIdentityFromSeed } from '../../components/recovery/seedVaultRestore';
@@ -503,4 +507,62 @@ test('letters still arrive after a restore', async (t) => {
     await expectNoLetter(ann, stale);
     assert.equal((await store.getContactByFingerprint(ann.fingerprint, cory.fingerprint)), null, 'Cory is not back in Ann\'s book');
   });
+});
+
+test('let in, then an older backup comes back: what they wrote in between is held, and opens once they are let in again', async () => {
+  const eva = await mintPhone('Eva', 'eva phone passphrase for this test');
+  const dan = await mintPhone('Dan', 'dan phone passphrase for this test');
+  await mailboxIdOf(eva);
+  await mailboxIdOf(dan);
+  // Dan answers Eva's link and keeps his set waiting.
+  await enter(dan);
+  await store.setActiveFingerprint(dan.fingerprint);
+  await store.addContact(dan.fingerprint, contactCard(eva));
+  let d: store.JoinerSetDecision | null = null;
+  await casRetry('test', () => store.commitExtra(() => store.joinerSetRows(dan.fingerprint, eva.fingerprint, store.makeFreshJoinerSet(), (x) => { d = x; })));
+  const set = d as unknown as store.JoinerSetDecision;
+  await enter(eva);
+  await store.setActiveFingerprint(eva.fingerprint);
+  await store.recordIssuedGrowCode(eva.fingerprint, 'link', 5, 'remote');
+  const card = contactCard(dan);
+  const taken = await store.takeAnswerAtGate(eva.fingerprint, {
+    fingerprint: dan.fingerprint, displayName: 'Dan', publicKeyArmored: card.public_key!, pqKemPublicKey: card.pq_kem_public_key, pqSigPublicKey: card.pq_sig_public_key,
+    epoch: 0, inviteNonce: 'link', mintChannel: 'remote', arrivedAt: new Date().toISOString(), direction: 'inbound_joiner',
+  }, 'link', dan.fingerprint, { pass: set.pass, passId: set.passId, seq: set.seq, mailboxId: dan.mailboxId, pairKey: set.key });
+  assert.equal(taken.taken, 'new');
+  const backup = await makeBackup(eva);
+  const letIn = async (): Promise<store.GiverSetToSend> => {
+    await enter(eva);
+    const a = await store.getGateArrival(eva.fingerprint, dan.fingerprint);
+    assert.ok(a, 'Dan waits');
+    const s = await visibilityStart(eva.fingerprint, a);
+    assert.equal(await admitWithGiverSet(eva.fingerprint, { fingerprint: a.fingerprint, publicKeyArmored: a.publicKeyArmored },
+      (more) => admitWithVisibility(a, s.visible, { name: 'Dan', tags: [], notes: '' }, s.expected, { answered: false, defaultState: s.defaultState }, more)), 'new');
+    return (await store.giverSetToSend(eva.fingerprint, dan.fingerprint))!;
+  };
+  const danTakes = async (m: store.GiverSetToSend): Promise<string> => {
+    await enter(dan);
+    let what = '';
+    await casRetry('test', () => store.commitExtra(() => store.giverSetAcceptRows(dan.fingerprint,
+      { peer: eva.fingerprint, setPassId: m.setPassId, passId: m.passId, pass: m.pass, seq: m.seq, mailboxId: eva.mailboxId }, (k) => k === m.pairKey, (x) => { what = x; })));
+    return what;
+  };
+  assert.equal(await danTakes(await letIn()), 'completed');
+  const between = await sendLetter(dan, eva, 'written between the backup and the second Admit');
+
+  await wipePhone(eva);
+  installPhoneStorage(eva);
+  await restoreIdentityFromVaultReport(backup, eva.pass);
+  activePhone = eva;
+  await pollOnce(eva);
+  await expectNoLetter(eva, between);
+  assert.equal(relay.pending(eva.mailboxId), 1, 'the letter is held at the relay, not refused');
+
+  assert.equal(await danTakes(await letIn()), 'unchanged', "nothing changes on Dan's phone");
+  await pollOnce(eva);
+  await expectLetter(eva, between, 'written between the backup and the second Admit', dan);
+  const after = await sendLetter(dan, eva, 'and one more');
+  await pollOnce(eva);
+  await expectLetter(eva, after, 'and one more', dan);
+  assert.equal(relay.pending(eva.mailboxId), 0);
 });

@@ -42,6 +42,11 @@ export const LINKS_LEFT_OUT_NOTICE =
   "This backup doesn't include your links with other people, because part of them couldn't be read on this device. Your contacts are included. "
   + "If you restore from this file on a new phone, anyone you're linked with will need to link with you again.";
 
+// Shown BEFORE the file is saved, when who waits at the Gate, the saved choices or the open invites cannot be read: then none of the three goes in (client-store.ts readLinksForVault).
+export const GATE_LEFT_OUT_NOTICE =
+  "This backup doesn't include the people waiting at your Gate or your open invites, because part of them couldn't be read on this device. Your contacts are included. "
+  + "If you restore from this file on a new phone, you'll need to invite those people again.";
+
 // Shown BEFORE the file is saved, only when the owner's blocks and removed contacts cannot be put in it (an unreadable record or list, or one too large to carry), because then the backup
 // silently lacks them. It does not appear when there is nothing to carry and it does not block the export. The words are the reviewed copy: they name neither cause (it can be either), name
 // both lists, and say that a restored device starts private, so nothing here implies exposure.
@@ -88,6 +93,7 @@ export function VaultExportDialog({
   const [beaconUnreadable, setBeaconUnreadable] = useState(false);
   const [outboundUnreadable, setOutboundUnreadable] = useState(false);
   const [linksLeftOut, setLinksLeftOut] = useState(false);
+  const [gateLeftOut, setGateLeftOut] = useState(false);
   const [suppressionLeftOut, setSuppressionLeftOut] = useState(false);
   const [refusedBlocks, setRefusedBlocks] = useState(0);
 
@@ -105,6 +111,7 @@ export function VaultExportDialog({
     setBeaconUnreadable(false);
     setOutboundUnreadable(false);
     setLinksLeftOut(false);
+    setGateLeftOut(false);
     setSuppressionLeftOut(false);
     setRefusedBlocks(0);
   };
@@ -131,8 +138,8 @@ export function VaultExportDialog({
     let cancelled = false;
     import('@/lib/identity/client-store')
       .then(async (m) => [await m.readOutboundGatePasses(fingerprint), await m.readLinksForVault(fingerprint)] as const)
-      .then(([r, l]) => { if (cancelled) return; setOutboundUnreadable(r.state === 'unreadable'); setLinksLeftOut(l.links_left_out === true); })
-      .catch(() => { if (!cancelled) setLinksLeftOut(true); });
+      .then(([r, l]) => { if (cancelled) return; setOutboundUnreadable(r.state === 'unreadable'); setLinksLeftOut(l.links_left_out === true); setGateLeftOut(l.gate_left_out === true); })
+      .catch(() => { if (!cancelled) { setLinksLeftOut(true); setGateLeftOut(true); } });
     return () => { cancelled = true; };
   }, [step, fingerprint]);
 
@@ -171,7 +178,7 @@ export function VaultExportDialog({
       // #588: carry the beacon key record when the identity has one (none exists until trust is first needed, so today this adds nothing).
       const beaconKey = await getBeaconKeyRecord(fingerprint);
       // The passes other people issued to this owner ride this passphrase-sealed vault only (never exportAll). An unreadable list is left out and the notice above says so; none held adds nothing.
-      // The links (passes both ways, pair keys, second sets) and the mailbox root are read as of one moment; if one cannot be read, none of them goes in.
+      // The links (passes both ways, pair keys, second sets) and the mailbox root are read as of one moment; if one cannot be read, none of them goes in. Who waits at the Gate comes with them, as one member of its own.
       const linkMembers = await readLinksForVault(fingerprint);
       const vaultKeys = {
         classical: backup.keys || { privateKey: '', passphrase: '' },
@@ -297,6 +304,13 @@ export function VaultExportDialog({
               <Alert data-testid="links-left-out-notice" style={{ borderColor: E.borderLit }}>
                 <AlertDescription className="text-sm" style={{ color: E.text }}>
                   {LINKS_LEFT_OUT_NOTICE}
+                </AlertDescription>
+              </Alert>
+            )}
+            {gateLeftOut && (
+              <Alert data-testid="gate-left-out-notice" style={{ borderColor: E.borderLit }}>
+                <AlertDescription className="text-sm" style={{ color: E.text }}>
+                  {GATE_LEFT_OUT_NOTICE}
                 </AlertDescription>
               </Alert>
             )}
