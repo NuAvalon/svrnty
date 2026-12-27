@@ -16,7 +16,7 @@ import {
   type ChunkTxn, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type ListingScope, type NoteResponseSeam,
 } from './consume-mailbox';
 import { pollStatusOf } from './live-book-poll';
-import { createRequestShare, createWalkMemory, REQUESTS_PER_MINUTE, WALK_BUDGET_MS, WALK_MAX_BYTES, type WalkControl } from './mailbox-walk';
+import { createRequestShare, createWalkMemory, FULL_ROUND_EVERY_MS, OFFER_AGAIN_MS, REQUESTS_PER_MINUTE, WALK_BUDGET_MS, WALK_MAX_BYTES, type WalkControl } from './mailbox-walk';
 
 /** The letter has failed so often that its wait is the full hour; the last try `at`. */
 const failedOften = (hb: ReturnType<typeof createHoldBackoff>, id: string, fp: string, at: number) => { for (let i = 0; i < 13; i++) hb.attempted(id, fp, at); };
@@ -771,4 +771,320 @@ test('a letter that failed again before another held one opened, and then the ti
   assert.deepEqual(tried, ['n1', 'w1', 'w2'], 'control: w1 was tried before w2 opened');
   await p.round({ holdBackoff: hb, note });
   assert.deepEqual(tried.slice(3), ['w1']);
+});
+
+// ---- short rounds: what stays on the relay costs neither a request nor its bytes on every poll ----
+
+/** One poller on one clock (`t.ms`, also the wall clock), a round whenever the test says. `sent` = the letters each round got from the relay. */
+function quiet(box: Env[], o: { verdictOf?: ConsumeV2['verdictOf']; over?: () => Partial<ConsumeDeps>; v2?: () => Partial<ConsumeV2>; key?: () => string; relay?: RelayOpts } = {}) {
+  const t = { ms: 0, stamp: 0 };
+  const memory = createWalkMemory(() => t.stamp);
+  const hb = createHoldBackoff();
+  const told: Array<{ n: number; atLeast?: true }> = [];
+  const r = relay(box, o.relay);
+  const round = async (after = 1_500, walk: Partial<WalkControl> = {}) => {
+    t.ms += after;
+    const { deps, opened } = setup(r, {
+      v2: v2({ verdictOf: o.verdictOf ?? verdict, passKey: async () => o.key?.() ?? 'k', ...o.v2?.() }), holdBackoff: hb,
+      now: () => new Date(Date.parse(NOW) + t.ms).toISOString(), emitHeld: (n, info) => { told.push({ n, ...(info?.atLeast ? { atLeast: true } : {}) }); },
+      walk: { clock: () => t.ms, memory, ...walk }, ...o.over?.(),
+    });
+    const from = r.events.length;
+    const s = await consumeInboundContactUpdates(deps);
+    const polls = r.events.slice(from).flatMap((e) => (e.t === 'poll' ? [e.after] : []));
+    return { s, opened, polls, full: polls[0] === '' };
+  };
+  /** Rounds every 1.5 s for `ms`; how many of them were full. */
+  const fullIn = async (ms: number) => {
+    let n = 0;
+    for (const end = t.ms + ms; t.ms < end;) if ((await round()).full) n++;
+    return n;
+  };
+  return { t, r, hb, told, round, fullIn, memory };
+}
+/** The note seam that fails for some letters like a chat that lost its place. */
+/** `opens` = what the gate accepted: like the real opener, it gives nothing for any other letter. */
+const desync = (bad: Set<string>, tried: string[] = [], opens: (blob: string) => boolean = () => true): NoteResponseSeam => ({
+  verify: async (blob) => (!opens(blob) ? null : { type: NOTE_WIRE_TYPE, note_id: blob, thread_id: 't', from_fingerprint: FROM, sent_at: NOW, body: 'x', participant_kind: 'human' }) as never,
+  accept: async (w) => { tried.push(w.note_id); return (bad.has(w.note_id) ? { dropped: 'ratchet-desync', fp: FROM } : { note_id: w.note_id, thread_id: 't', from_fingerprint: FROM }) as never; },
+});
+const accepted: ConsumeV2['verdictOf'] = () => ({ kind: 'accepted' });
+
+test('S1 letters under an unknown pass are sent once in ten rounds, and each later round is one request', async () => {
+  const q = quiet(letters('u', 1, 3));
+  const first = await q.round();
+  assert.deepEqual([first.polls, first.s.heldUnknownPass, first.s.incomplete], [['', 'u3'], 3, undefined]);
+  for (let i = 0; i < 9; i++) {
+    const n = await q.round();
+    assert.deepEqual([n.polls, n.s.polled, n.s.heldUnknownPass], [['u3'], 0, 3]);
+    assert.equal(n.s.incomplete, true, 'a short round is never a look at the whole mailbox');
+    assert.equal(pollStatusOf(n.s), 'checked-waiting', 'never "Caught up." while letters stay');
+  }
+});
+
+test('S2 a hundred that stay and one new: only the new one is sent, it is opened and acked, and the next round goes on behind the same letter', async () => {
+  const box = letters('u', 1, 100);
+  const q = quiet(box);
+  await q.round();
+  box.push(...letters('n', 1, 1));
+  const n = await q.round();
+  assert.deepEqual([n.s.polled, n.s.notes, n.s.acked, n.polls[0]], [1, 1, 1, 'u100']);
+  assert.deepEqual((await q.round()).polls, ['u100']);
+});
+
+test('S3 a new letter that stays, too: the place moves on to it, and it is counted with the others', async () => {
+  const box = letters('u', 1, 2);
+  const q = quiet(box);
+  await q.round();
+  box.push(...letters('u', 3, 3));
+  assert.equal((await q.round()).s.heldUnknownPass, 3);
+  assert.deepEqual((await q.round()).polls, ['u3']);
+});
+
+test('S4 the remembered letter is gone (expired, or acked in another window): the same round goes on as a full one, and nothing is missed', async () => {
+  const box = letters('u', 1, 3);
+  const q = quiet(box);
+  await q.round();
+  box.splice(2, 1);
+  box.push(...letters('n', 1, 2));
+  const n = await q.round();
+  assert.deepEqual([n.s.notes, n.s.heldUnknownPass, n.s.incomplete], [2, 2, undefined]);
+  assert.deepEqual((await q.round()).polls, ['u2']);
+});
+
+test('S5 a new pass: the letter it opens comes in the next round', async () => {
+  let key = 'k';
+  const opens = (b: string) => key === 'k2' && b === 'u1';
+  const q = quiet(letters('u', 1, 2), { key: () => key, verdictOf: (b) => (opens(b) ? { kind: 'accepted' } : verdict(b)), over: () => ({ note: desync(new Set(), [], opens) }) });
+  await q.round();
+  key = 'k2';
+  const n = await q.round();
+  assert.deepEqual([n.full, n.s.notes, n.s.heldUnknownPass], [true, 1, 1]);
+});
+
+test('S6 a held chat letter is asked for when its own wait is over, and in the next round after its sender\'s chat works again', async () => {
+  const tried: string[] = [];
+  const box = [...letters('d', 1, 1)];
+  const q = quiet(box, { verdictOf: accepted, over: () => ({ note: desync(new Set(['d1']), tried) }) });
+  for (let i = 0; i < 40; i++) await q.round(); // a minute
+  assert.ok(tried.length >= 4 && tried.length <= 7, `the doubling wait decides: ${tried.length} tries`);
+  assert.ok(q.r.polls().filter((a) => a === '').length === tried.length, 'and no full round without a try');
+  const before = tried.length;
+  box.push({ envelope_id: 'n9', blob: 'n9' });
+  await q.round();
+  await q.round(1);
+  assert.equal(tried.filter((x) => x === 'd1').length, before + 1);
+});
+
+test('S7 the notice keeps its exact number over short rounds, without "at least", and a new held letter is added', async () => {
+  const box = letters('d', 1, 3);
+  const q = quiet(box, { verdictOf: accepted, over: () => ({ note: desync(new Set(['d1', 'd2', 'd3', 'd4'])) }) });
+  for (const id of ['d1', 'd2', 'd3']) failedOften(q.hb, id, FROM, Date.parse(NOW));
+  for (let i = 0; i < 10; i++) await q.round();
+  assert.deepEqual(q.told, Array(10).fill({ n: 3 }));
+  assert.equal(q.r.polls().filter((a) => a === '').length, 1, 'control: nine of them were short');
+  box.push(...letters('d', 4, 4));
+  assert.equal((await q.round()).s.held, 4);
+  assert.deepEqual(q.told.at(-1), { n: 4 });
+});
+
+test('S8 a letter with a local fault: again within 5 s, then rarer; over an hour a handful of full rounds, not one per poll', async () => {
+  const q = quiet(letters('w', 1, 3)); // outside the date window
+  await q.round();
+  const times: number[] = [];
+  while (q.t.ms < 60 * 60_000) if ((await q.round()).full) times.push(q.t.ms);
+  assert.ok(times[0] <= 1_500 + OFFER_AGAIN_MS + 1_500, `first again after ${times[0]} ms`);
+  assert.ok(times.length >= 8 && times.length <= 12, `${times.length} full rounds in an hour`);
+  assert.ok(times.every((x, i) => i === 0 || x - times[i - 1] <= FULL_ROUND_EVERY_MS + 1_500), 'never longer than the 15 minutes');
+});
+
+test('S9 the store works again: a letter that stored makes the waiting one due within 5 s, however rare its rounds had become', async () => {
+  let broken = true;
+  const box = letters('f', 1, 1);
+  const opens = (b: string) => b[0] === 'n' || !broken;
+  const q = quiet(box, { verdictOf: (b) => (opens(b) ? { kind: 'accepted' } : verdict(b)), over: () => ({ note: desync(new Set(), [], opens) }) });
+  await q.fullIn(10 * 60_000);
+  broken = false;
+  box.push(...letters('n', 1, 1));
+  await q.round();
+  let n = 0;
+  for (const until = q.t.ms + OFFER_AGAIN_MS; q.t.ms < until;) n += (await q.round()).s.notes;
+  assert.equal(n, 1);
+  assert.equal(box.length, 0);
+});
+
+test('S10 a letter with a wrong date every 5 s: the full rounds stay few (a new one restarts the short pause once a minute at most)', async () => {
+  const box = letters('w', 1, 1);
+  const q = quiet(box);
+  await q.round();
+  let full = 0;
+  for (let i = 2; q.t.ms < 10 * 60_000; i++) {
+    box.push(...letters('w', i, i));
+    full += await q.fullIn(5_000);
+  }
+  assert.ok(full <= 45, `${full} full rounds in ten minutes; one every 5 s would be 120`);
+});
+
+test('S11 the epoch changes: a letter outside the window is looked at in the next round', async () => {
+  let epoch = 7;
+  const q = quiet(letters('w', 1, 1), { v2: () => ({ epoch: () => epoch }), verdictOf: (b) => (epoch === 8 ? { kind: 'accepted' } : verdict(b)), over: () => ({ note: desync(new Set(), [], () => epoch === 8) }) });
+  await q.fullIn(10 * 60_000);
+  assert.equal((await q.round()).full, false);
+  epoch = 8;
+  assert.equal((await q.round()).s.notes, 1);
+});
+
+test('S12 every 15 minutes a full round, by the clock that never goes back', async () => {
+  const q = quiet(letters('u', 1, 2), { over: () => ({ now: () => NOW }) }); // the wall clock stands still
+  await q.round();
+  assert.equal(await q.fullIn(FULL_ROUND_EVERY_MS - 3_000), 0);
+  assert.equal(await q.fullIn(6_000), 1);
+});
+
+test('S13 a lock forgets the place, and a round the person asked for looks at everything and leaves none', async () => {
+  const q = quiet(letters('u', 1, 2));
+  await q.round();
+  assert.equal((await q.round()).full, false);
+  assert.equal((await q.round(1, { whole: true })).full, true);
+  assert.equal((await q.round()).full, true, 'nothing was left for a short one');
+  assert.equal((await q.round()).full, false);
+  q.t.stamp++;
+  assert.equal((await q.round()).full, true);
+});
+
+test('S14 a relay that knows no places never gets a short round', async () => {
+  const q = quiet(letters('u', 1, 3), { relay: { old: true } });
+  for (let i = 0; i < 4; i++) assert.equal((await q.round()).full, true);
+});
+
+test('S15 the hybrid key arrives, or the owner resets a chat: the letter that waited for it is looked at in the next round', async () => {
+  let missing = true;
+  const hybrid = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/AES-256-GCM', mailbox_fp: 'ab'.repeat(32), epk: 'e', kem_ct: 'k', nonce: 'n', ct: 'c' });
+  const q = quiet([{ envelope_id: 'h1', blob: hybrid }], { verdictOf: accepted, over: () => ({ note: undefined, hybridSecretMissing: async () => missing }) });
+  assert.deepEqual((await q.round()).s.gateFaults, { 'secret-missing': 1 });
+  assert.equal(await q.fullIn(10 * 60_000), 0, 'nothing but the key can open it');
+  missing = false;
+  assert.equal((await q.round()).full, true);
+
+  let released = new Map<string, string>();
+  const sink = { record: async (row: { envelope_id: string }) => ({ ...row, first_seen: NOW }), clear: async () => {}, releasedByReset: async () => released };
+  const box = letters('d', 1, 1);
+  const p = quiet(box, { verdictOf: accepted, over: () => ({ note: desync(new Set(['d1'])), deadLetter: sink as never }) });
+  failedOften(p.hb, 'd1', FROM, Date.parse(NOW));
+  await p.round();
+  assert.equal((await p.round()).full, false);
+  released = new Map([['d1', FROM]]);
+  assert.equal((await p.round()).full, true);
+  assert.equal(box.length, 0, 'released: recorded and acked');
+});
+
+test('S16 the place goes away in the middle of a short round: nothing is missed or opened twice, and the count is right again in the next round', async () => {
+  let asked = 0;
+  const box = letters('u', 1, 3);
+  const q = quiet(box, { relay: { onPoll: (_n, b, after) => { if (after === 'u3' && ++asked === 3) { b.splice(2, 1); b.push(...letters('n', 2, 2)); } } } });
+  await q.round(); // asks behind u3 once
+  box.push(...letters('n', 1, 1));
+  const n = await q.round(); // twice: n1, and then the place is gone
+  assert.deepEqual([n.polls, n.s.notes, n.opened.filter((b) => b[0] === 'n')], [['u3', 'u3', 'u2'], 2, ['n1', 'n2']]);
+  const next = await q.round();
+  assert.deepEqual([next.s.notes, next.s.heldUnknownPass, box.length], [0, 2, 2]);
+});
+
+test('S17 the relay\'s own date for a held letter passes: the next round looks again, so the notice does not count a message that is gone', async () => {
+  const at = new Date(Date.parse(NOW) + 60_000).toISOString();
+  const box: Env[] = [{ envelope_id: 'd1', blob: 'd1', expires_at: at }, ...letters('d', 2, 2)];
+  const q = quiet(box, { verdictOf: accepted, over: () => ({ note: desync(new Set(['d1', 'd2'])) }) });
+  for (const id of ['d1', 'd2']) failedOften(q.hb, id, FROM, Date.parse(NOW));
+  await q.round();
+  assert.equal(await q.fullIn(55_000), 0);
+  box.shift();
+  await q.fullIn(6_000);
+  assert.deepEqual(q.told.at(-1), { n: 1 });
+});
+
+test('S18 a lively chat beside letters that stay: a stored message asks for one look at the others a minute at most', async () => {
+  const box = letters('w', 1, 3);
+  const q = quiet(box);
+  let full = 0;
+  let notes = 0;
+  for (let i = 0; q.t.ms < 10 * 60_000; i++) {
+    if (i % 3 === 0) box.push(...letters('n', i, i));
+    const n = await q.round();
+    if (n.full) full++;
+    notes += n.s.notes;
+  }
+  assert.ok(notes > 100, 'control: the chat went on');
+  assert.ok(full <= 20, `${full} full rounds in ten minutes`);
+});
+
+test('S19 something stored within that minute: the look at the others is put off, not lost', async () => {
+  let broken = true;
+  const box = letters('f', 1, 1);
+  const opens = (b: string) => b[0] === 'n' || !broken;
+  const q = quiet(box, { verdictOf: (b) => (opens(b) ? { kind: 'accepted' } : verdict(b)), over: () => ({ note: desync(new Set(), [], opens) }) });
+  await q.fullIn(30 * 60_000); // the pause has grown to its full length
+  while (!(await q.round()).full); // and has just begun
+  box.push(...letters('n', 1, 1));
+  await q.round();
+  assert.equal((await q.round()).full, true, 'control: the first one is granted at once');
+  broken = false;
+  box.push(...letters('n', 2, 2));
+  assert.equal((await q.round()).s.notes, 1);
+  const from = q.t.ms;
+  assert.equal((await q.round()).full, false, 'not again so soon');
+  while (box.length > 0 && q.t.ms < from + 10 * 60_000) await q.round();
+  assert.ok(q.t.ms - from <= 62_000, `opened after ${q.t.ms - from} ms`);
+});
+
+test('S20 a full round that stores something the letter before it waited for: that letter gets another look, not the whole pause', async () => {
+  let epoch = 7;
+  let there = false;
+  const box = letters('f', 1, 1);
+  const opens = (b: string) => b[0] === 'n' || there;
+  const seam = desync(new Set(), [], opens);
+  const note: NoteResponseSeam = { ...seam, accept: async (w) => { if (w.note_id[0] === 'n') there = true; return seam.accept(w); } };
+  const q = quiet(box, { v2: () => ({ epoch: () => epoch }), verdictOf: (b) => (opens(b) ? { kind: 'accepted' } : verdict(b)), over: () => ({ note }) });
+  await q.fullIn(30 * 60_000);
+  while (!(await q.round()).full);
+  epoch = 8; // the next round is a full one
+  box.push(...letters('n', 1, 1));
+  const n = await q.round();
+  assert.deepEqual([n.full, n.s.notes, box.length], [true, 1, 1], 'control: f1 was tried first');
+  await q.round();
+  assert.equal(box.length, 0);
+});
+
+test('S21 the phone\'s clock is far ahead, so the date of a held letter looks past: no full round for it on every poll', async () => {
+  const box: Env[] = [{ envelope_id: 'd1', blob: 'd1', expires_at: new Date(Date.parse(NOW) - 86_400_000).toISOString() }];
+  const q = quiet(box, { verdictOf: accepted, over: () => ({ note: { ...desync(new Set()), accept: async () => ({ dropped: 'ratchet-local', fp: FROM }) as never } }) });
+  assert.equal((await q.round()).s.held, 1);
+  const n = await q.fullIn(10 * 60_000);
+  assert.ok(n >= 3 && n <= 10, `${n} full rounds in ten minutes`);
+});
+
+test('S22 another round over the same mailbox: what was left is forgotten, also by a round that was under way, and the places of a big mailbox stay', () => {
+  let looked = 0;
+  const m = createWalkMemory(() => 0, () => looked);
+  const rest = { tail: 'a' } as never;
+  const places = { tail: 'b' } as never;
+  m.open('x').saveRest(rest);
+  assert.equal(m.open('x').rest, rest);
+  const underWay = m.open('x');
+  looked++;
+  assert.equal(m.open('x').rest, null);
+  underWay.saveRest(rest);
+  assert.equal(m.open('x').rest, null);
+  m.open('x').save(places);
+  looked++;
+  assert.equal(m.open('x').places, places);
+});
+
+test('S23 one good message after a long quiet time: one look at the letters that stay, and their pause stays long', async () => {
+  const box = letters('w', 1, 3);
+  const q = quiet(box);
+  await q.fullIn(30 * 60_000);
+  while (!(await q.round()).full);
+  box.push(...letters('n', 1, 1));
+  assert.equal((await q.round()).s.notes, 1);
+  assert.equal(await q.fullIn(10 * 60_000), 1);
 });

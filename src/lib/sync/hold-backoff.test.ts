@@ -1,7 +1,7 @@
 // #720 T2b: the retry schedule of a held ratchet-desync envelope. Memory only; pure clock arithmetic.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHoldBackoff, RETRY_FIRST_MS, SLOW_EVERY_MS, MAX_TRACKED, type HoldBackoff } from './hold-backoff';
+import { createHoldBackoffs, createHoldBackoff, RETRY_FIRST_MS, SLOW_EVERY_MS, MAX_TRACKED, type HoldBackoff } from './hold-backoff';
 
 const T0 = Date.parse('2026-10-30T12:00:00.000Z');
 const MIN = 60_000;
@@ -139,4 +139,42 @@ test('a clock that was set back never makes a wait longer', () => {
   b.longWalkFailed!('aa', T0);
   assert.equal(b.due('a', T0 - 1), true);
   assert.equal(b.mayWalkLong!('aa', T0 - 1), true);
+});
+
+test('two mailboxes: what one of them no longer holds says nothing about the letters of the other', () => {
+  const [v1, v2] = createHoldBackoffs(2);
+  for (let i = 0; i < 5; i++) { v1.attempted('a', 'fp', 0); v2.attempted('b', 'fp', 0); }
+  v1.keepOnly(new Set());
+  assert.deepEqual([v1.size(), v2.size()], [0, 1]);
+  assert.equal(v2.due('b', 1_000), false, 'its wait goes on');
+  assert.equal(v1.due('b', 1_000), true, 'the lists are apart, also for the same id');
+});
+
+test('two mailboxes: a letter that opens in one ends the waits in both; only the ones tried in that round, in that mailbox, are left out', () => {
+  const [v1, v2] = createHoldBackoffs(2);
+  for (const hb of [v1, v2]) for (const id of ['x', 'y']) for (let i = 0; i < 8; i++) hb.attempted(id, id === 'x' ? 'Ann' : 'bob', 0);
+  v2.wake?.('ann', new Set(['x']));
+  assert.equal(v1.due('x', 1), true, 'the same id in the other mailbox was not tried in that round');
+  assert.equal(v2.due('x', 1), false, 'tried just now');
+  assert.deepEqual([v1.due('y', 1), v2.due('y', 1)], [false, false], 'another person');
+});
+
+test('two mailboxes: one long walk an hour for a person, over both, and it goes to the letter tried least', () => {
+  const [v1, v2] = createHoldBackoffs(2);
+  v1.attempted('old', 'fp', 0); v1.untried?.('old', 'fp', 0);
+  v2.untried?.('new', 'fp', 0);
+  assert.deepEqual([v1.due('old', 1e6), v2.due('new', 1e6)], [false, true], 'the one never tried goes first, whichever mailbox it is in');
+  v2.longWalkFailed?.('fp', 1e6);
+  assert.equal(v1.mayWalkLong?.('fp', 1e6 + 1), false);
+  v1.opened?.('fp');
+  assert.equal(v2.mayWalkLong?.('fp', 1e6 + 1), true);
+});
+
+test('W2 static wiring: the v2 poll gets its own list, and a session lock clears that one too', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./live-book-poll.ts', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+  const from = src.indexOf('export async function _buildConsumeDepsV2WithForTests(');
+  assert.ok(from !== -1);
+  assert.match(src.slice(from, src.indexOf('export function buildConsumeDepsV2(', from)), /return deps && \{ \.\.\.deps, holdBackoff: holdBackoffV2 \};/);
+  assert.match(src, /onSessionLock\(\(\) => holdBackoffV2\.clear\(\)\)/);
 });

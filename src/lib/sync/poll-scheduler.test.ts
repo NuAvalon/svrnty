@@ -271,7 +271,7 @@ test('a poll that FINDS something resets the backoff: the next delay is the stea
     queueCalls++;
     if (arrive) {
       arrive = false;
-      return new Response(JSON.stringify([{ envelope_id: 'env-1', encrypted_blob: 'AAAA' }]), { status: 200 });
+      return new Response(JSON.stringify([{ envelope_id: 'env-1', blob: 'AAAA' }]), { status: 200 });
     }
     return new Response('[]', { status: 200 });
   };
@@ -296,4 +296,24 @@ test('a poll that FINDS something resets the backoff: the next delay is the stea
   } finally {
     console.error = orig;
   }
+});
+
+test('letters that STAY on the relay are no activity: the loop slows down exactly as with an empty mailbox', async () => {
+  const f = fakeTimers();
+  const stays = JSON.stringify({ v: 1, alg: 'X25519+ML-KEM-1024/HKDF-SHA256/AES-256-GCM', mailbox_fp: 'ab'.repeat(32), epk: 'e', kem_ct: 'k', nonce: 'n', ct: 'c' });
+  const box = [1, 2, 3].map((n) => ({ envelope_id: `s${n}`, blob: stays })); // sealed to a key this device does not have yet: kept
+  let listed = 0;
+  const relay = (async (url: string) => {
+    const at = box.findIndex((e) => e.envelope_id === new URL(url).searchParams.get('after'));
+    const page = box.slice(at + 1);
+    listed += page.length;
+    return new Response(JSON.stringify(page), { status: 200 });
+  }) as unknown as typeof fetch;
+  const h = start(f, (async () => ({ ...(await depsWith(relay)()), hybridSecretMissing: true })) as never);
+  await f.until(() => f.polls().length >= 1, 'the first poll');
+  for (let i = 0; i < 8; i++) await f.fire();
+  assert.ok(listed >= 3, 'control: the letters really were listed');
+  assert.equal(box.length, 3);
+  assert.deepEqual(f.delays().slice(0, 9), [I, I, I, I, I * 2, I * 4, I * 8, MAX, MAX]);
+  h.stop();
 });
