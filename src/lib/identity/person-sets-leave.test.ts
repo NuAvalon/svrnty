@@ -14,6 +14,8 @@ import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { casRetry } from '@/lib/identity/contact-cas';
 import { blockContactWithSets, removeContactWithLatch } from '@/lib/trust/block-latch-wiring';
+import { planKnowViewer } from '@/lib/trust/know-viewer-plan';
+import { KNOW_LETTER_FIELD_BYTES } from '@/lib/trust/know-letter';
 
 const PASS = 'person-sets-leave-passphrase';
 type Keys = { fingerprint: string; public_key: string; pq_kem_public_key: string; pq_sig_public_key: string };
@@ -155,7 +157,7 @@ test('L1 locked: the builder THROWS before reading anything (a locked session re
 
 test('N1 a keyless person id gives no rows', async () => {
   await fresh();
-  assert.deepEqual(await store.personSetsLeaveRows(O, 'not-a-canonical-id'), { expects: [], ops: [] });
+  assert.deepEqual(await store.personSetsLeaveRows(O, 'not-a-canonical-id'), { expects: [], ops: [], took: false, counted: false });
 });
 
 test('S1 ONE commit: removeContact has one sealedCommit and the set rows join its compare set and ops; the Block flag write carries them through updateContactIfWithin; both screens and the file road use it', () => {
@@ -203,21 +205,25 @@ test('C1 a contact saved in capitals with colons still loses the whole set (the 
   const spelled = ann.fingerprint.toUpperCase().match(/.{2}/g)!.join(':');
   await blockContactWithSets(O, a.id, spelled);
   assert.deepEqual(await setOf(ann.fingerprint), NONE);
-  assert.deepEqual(await store.personSetsLeaveRows(O, `${ann.fingerprint}zz`), { expects: [], ops: [] }, 'a string that is still not a person id after cleaning gives no rows');
+  assert.deepEqual(await store.personSetsLeaveRows(O, `${ann.fingerprint}zz`), { expects: [], ops: [], took: false, counted: false }, 'a string that is still not a person id after cleaning gives no rows');
 });
 
 test('P1 every record is pinned, also absent or not holding the person: a pass or K for them written between the read and the commit makes that commit lose', async () => {
   const [ann, bob] = await keys; await fresh();
   await store.addContact(O, card('Ann', ann)); await store.addContact(O, card('Bob', bob));
   const absent = await store.personSetsLeaveRows(O, ann.fingerprint); // nothing planted yet: all seven records absent
-  assert.equal(absent.ops.length, 0);
-  assert.equal(absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).length, 7, 'seven absent records, each pinned as absent');
+  assert.equal(absent.ops.filter((o) => !('value' in o && (o.value as { key?: string }).key === `know_viewer_count:${O}`)).length, 0, 'only the counter is written');
+  // Seven records, the person's own row of the sender's viewer rows and the owner's viewer counter (know-viewer-store.ts), each pinned as absent.
+  const absentKeys = absent.expects.filter((e) => e.store === 'settings' && !('snap' in e) && e.expected === null).map((e) => e.key);
+  assert.equal(absentKeys.length, 9, 'seven absent records, the viewer row and the counter, each pinned as absent');
+  assert.ok(absentKeys.includes(`know_viewer_count:${O}`), 'the counter is pinned');
+  assert.equal(absentKeys.filter((k) => k.startsWith(`know_viewer:${O}:`)).length, 1, 'the eighth is the person\'s own viewer row');
   assert.equal(await store.setPairKey(O, ann.fingerprint, hex64('a')), 'stored');
   assert.equal(await store.commitExtra(async () => absent), false, 'K appeared after the read: the commit refuses, it does not land without taking it');
   await plantSet(bob.fingerprint, 'b'); // four of the records now exist and hold Bob (and Ann's K)
   const notHolding = await store.personSetsLeaveRows(O, `${'1'.repeat(64)}`);
-  assert.equal(notHolding.ops.length, 0);
-  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 7, 'seven records that do not hold this person, each pinned');
+  assert.equal(notHolding.ops.filter((o) => !('value' in o && (o.value as { key?: string }).key === `know_viewer_count:${O}`)).length, 0, 'only the counter is written');
+  assert.equal(notHolding.expects.filter((e) => e.store === 'settings' && !('snap' in e)).length, 9, 'seven records that do not hold this person, their viewer row and the counter, each pinned');
   await store.issueGatePass(O, '1'.repeat(64));
   assert.equal(await store.commitExtra(async () => notHolding), false, 'a pass issued to them after the read: the commit refuses');
 });
@@ -306,4 +312,88 @@ test('L2 Remove on a book that cannot be sealed: the set leaves in a second comm
   assert.match(lost, /commitExtra\(\(snap\) => personSetsLeaveRows\(owner, opts\.personSetsOf!, undefined, snap\)\)/);
   assert.match(lost, /if \(ok\) fireTrustEvidenceChange\(owner\)/);
   assert.match(lost, /console\.warn\('\[contacts\] a Remove on a book that could not be sealed left the person\\'s set in place'\)/);
+});
+
+// ── The sender's viewer rows (know-viewer-store.ts): a Remove and a Block raise the counter and delete the person's own row in their own commit ─────────────────────
+
+test('K1 a Remove deletes the person\'s own viewer row and takes them out of another viewer\'s row; a Block deletes that viewer\'s row; each raises the owner\'s counter', async () => {
+  const [ann, bob] = await keys; await fresh();
+  const a = await store.addContact(O, card('Ann', ann)) as { id: string };
+  const b = await store.addContact(O, card('Bob', bob)) as { id: string };
+  const sets = (peer: string, c: string) => ({ peer, kind: 'sets' as const, sets: { current: { key: new Uint8Array(32).fill(c.charCodeAt(0)), passId: `p${c}` }, others: [] } });
+  const random = { bytes: (n: number) => crypto.getRandomValues(new Uint8Array(n)), index: (k: number) => Math.floor(Math.random() * k) };
+  const planFor = (viewer: string, shown: string[]) => (r: Parameters<typeof planKnowViewer>[0]['row']) =>
+    planKnowViewer({ row: r, myFp: O, viewerFp: viewer, contacts: shown.map((p, i) => sets(p, 'xyz'[i])), trustField: new Uint8Array(KNOW_LETTER_FIELD_BYTES), trustBreak: false, ask: false, now: 1, random }).row;
+  await store.sendKnowViewerRows(O, ann.fingerprint, async (r) => planFor(ann.fingerprint, [bob.fingerprint])(r));
+  await store.sendKnowViewerRows(O, bob.fingerprint, async (r) => planFor(bob.fingerprint, [ann.fingerprint])(r));
+  const namesAnn = (r: { state: { places: Map<string, number> } } | null) => !!r && [...r.state.places.keys()].some((k) => k.endsWith(':' + ann.fingerprint));
+  const counter = `know_viewer_count:${O}`;
+  const beforeRemove = await rawSetting(counter);
+  assert.notEqual(beforeRemove, undefined, 'the first send wrote the counter with its row');
+  await store.removeContact(a.id, { releaseJoinerFp: ann.fingerprint, personSetsOf: ann.fingerprint });
+  assert.equal((await store.createKnowViewerPorts(O).read(ann.fingerprint)).state, 'absent', 'Ann\'s own row went with her');
+  await store.knowViewerPassSettled(O); // the Remove started the clearing pass after its commit
+  const bobRow = await store.createKnowViewerPorts(O).read(bob.fingerprint);
+  assert.ok(bobRow.state === 'read' && !namesAnn(bobRow.row), 'the pass after the Remove cleaned Ann out of Bob\'s row too (a quiet viewer\'s row)');
+  const afterRemove = await rawSetting(counter);
+  assert.notDeepEqual(afterRemove, beforeRemove, 'the Remove raised the counter');
+  let handed: Parameters<typeof planKnowViewer>[0]['row'] = null;
+  await store.sendKnowViewerRows(O, bob.fingerprint, async (r) => { handed = r; return planFor(bob.fingerprint, [])(r); });
+  assert.ok(handed && !namesAnn(handed), 'Bob\'s next send finds Ann out before it plans (the gone list, not the plan)');
+  assert.deepEqual(await rawSetting(counter), afterRemove, 'a later send never writes the counter (only the first row brings it)');
+  await store.knowViewerPassSettled(O);
+  await blockContactWithSets(O, b.id, bob.fingerprint);
+  assert.equal((await store.createKnowViewerPorts(O).read(bob.fingerprint)).state, 'absent', 'Bob\'s row went with the Block');
+  assert.notDeepEqual(await rawSetting(counter), afterRemove, 'the Block raised it again');
+  // The Block started the clearing pass after its commit: no viewer row is left, so it dropped every entry, and a pass now finds nothing.
+  await store.knowViewerPassSettled(O);
+  assert.equal(await store.clearKnowViewerGoneOnce(O), 'empty', 'the Block\'s own background pass already tidied');
+  // A call during a pass joins it (one pass per owner): the same settle promise.
+  store.clearKnowViewerGoneSoon(O);
+  const running = store.knowViewerPassSettled(O);
+  store.clearKnowViewerGoneSoon(O);
+  assert.equal(store.knowViewerPassSettled(O), running, 'the second call does not start a second pass');
+  await running;
+});
+
+test('K3 an unreadable counter at a send: ONE call commits the wipe, then plans again and stores the viewer\'s row with a FULL waiting', async () => {
+  const [ann] = await keys; await fresh();
+  await write('settings', (o) => { o.put({ key: `know_viewer_count:${O}`, value: 'not a sealed counter' }); });
+  const random = { bytes: (n: number) => crypto.getRandomValues(new Uint8Array(n)), index: (k: number) => Math.floor(Math.random() * k) };
+  const row = await store.sendKnowViewerRows(O, ann.fingerprint, async (r) =>
+    planKnowViewer({ row: r, myFp: O, viewerFp: ann.fingerprint, contacts: [], trustField: new Uint8Array(KNOW_LETTER_FIELD_BYTES), trustBreak: false, ask: false, now: 1, random }).row);
+  assert.ok(row && row.pending.some((p) => p.carrierClass === 'bulk'), 'the call did not stop at the wipe: a FULL waits');
+  assert.equal((await store.createKnowViewerPorts(O).read(ann.fingerprint)).state, 'read', 'and the row is stored');
+});
+
+test('K4 the app\'s pass asks the counter first: with nobody in gone it stops before it lists a row or commits anything', () => {
+  const cs = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
+  const body = cs.slice(cs.indexOf('export async function clearKnowViewerGoneOnce('), cs.indexOf('const _knowViewerPasses'));
+  const start = body.indexOf("knowViewerPassStart(knowViewerDeps(ownerFingerprint, sealSnapshot())) === 'empty') return 'empty';");
+  assert.ok(start > 0, 'the early stop is there');
+  assert.ok(start < body.indexOf('knowViewerRowKeys(') && start < body.indexOf('commitExtra('), 'before any listing or commit');
+});
+
+test('K5 no counter and no viewer row: the pass says empty and opens no write transaction (an unlock of an owner who never removed anyone writes nothing)', async () => {
+  await fresh();
+  await store.knowViewerPassSettled(O);
+  const proto = (globalThis as unknown as { IDBDatabase: { prototype: { transaction: (...a: unknown[]) => unknown } } }).IDBDatabase.prototype;
+  const real = proto.transaction;
+  let writes = 0;
+  proto.transaction = function (this: unknown, ...a: unknown[]) { if (a[1] === 'readwrite') writes += 1; return real.apply(this, a); };
+  try {
+    assert.equal(await store.clearKnowViewerGoneOnce(O), 'empty');
+  } finally { proto.transaction = real; }
+  assert.equal(writes, 0, 'not one readwrite transaction');
+});
+
+test('K2 every Remove and Block road starts the clearing pass after its commit, on its own flag (not the mirror\'s), and the unlock starts it for each owner', () => {
+  const cs = readFileSync(new URL('./client-store.ts', import.meta.url), 'utf8');
+  const bw = readFileSync(new URL('../trust/block-latch-wiring.ts', import.meta.url), 'utf8');
+  assert.equal(cs.split('counted = sets.counted;').length - 1, 3, 'withBlockOfBackup, removeContact, the import\'s block');
+  assert.equal(cs.split('if (counted) clearKnowViewerGoneSoon(').length - 1, 3, 'those three');
+  assert.ok(cs.includes('if (!leftSet) clearKnowViewerGoneSoon(owner);'), 'the plain-book Remove, after its second commit landed');
+  assert.ok(cs.includes('for (const owner of _unlockVerifiedOwners) clearKnowViewerGoneSoon(owner);'), 'the unlock, not awaited');
+  assert.ok(bw.includes('counted = sets.counted;') && bw.includes('if (counted) clearKnowViewerGoneSoon(ownerFingerprint);'), 'blockContactWithSets');
+  assert.ok(!/if \(setsWrote\)[^\n]*clearKnowViewerGoneSoon/.test(cs + bw), 'never under the mirror\'s flag');
 });

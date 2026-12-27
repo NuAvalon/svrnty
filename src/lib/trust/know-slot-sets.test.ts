@@ -172,3 +172,16 @@ test('KS-8 lanes move only on the carrier\'s cap: a new leaving set and a retire
   const middleGone = at([L[0], L[2], L[3]]);
   assert.equal(same(four, middleGone, lane(1)), false, 'retiring a middle set moves the lanes above it: no road may do that');
 });
+
+test('KS-9 more current places than the largest step: the step is the largest, every current slot is returned and no leaving one; nothing throws', () => {
+  const over = knowTableSlots({ contacts: book(1925, 1), before: new Map(), myFp: A, viewerFp: Z });
+  assert.equal(over.size, 1920);
+  assert.equal(over.slots.size, 1925, 'the sender cuts, not this function');
+  assert.equal(leavingCount(over.slots), 0);
+});
+
+test('KS-10 buildKnowFull refuses more slots than places: a caller that forgets to cut gets an error, never a table missing someone silently', () => {
+  const over = knowTableSlots({ contacts: book(1925, 1), before: new Map(), myFp: A, viewerFp: Z });
+  const places = new Map([...over.slots.keys()].map((k, i) => [k, i % 1920] as [string, number]));
+  assert.throws(() => buildKnowFull({ padKey: new Uint8Array(32), viewerFp: Z, edition: new Uint8Array(16), size: 1920, slots: over.slots, places, writes: () => 0 }), /two slots at one place|a slot without a place/);
+});

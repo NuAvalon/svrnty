@@ -441,7 +441,7 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   assert.equal(leaveCalls.length, 4, 'client-store calls personSetsLeaveRows four times: removeContact, its road for a book that cannot be sealed, withBlockOfBackup and the plaintext import\'s Block');
   assert.ok(src.includes('if (ok) fireTrustEvidenceChange(owner);'), 'the unsealed road tells the mirror after its second commit');
   assert.ok(src.includes('if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);'), 'withBlockOfBackup tells the mirror after a commit that changed the person\'s rows');
-  assert.ok(src.includes('setsWrote = sets.ops.length > 0;') && src.includes('if (setsWrote) fireTrustEvidenceChange(owner);'), 'removeContact tells the mirror after a commit that changed the person\'s rows');
+  assert.ok(src.includes('setsWrote = sets.took;') && src.includes('if (setsWrote) fireTrustEvidenceChange(owner);'), 'removeContact tells the mirror after a commit that changed the person\'s rows');
   const blockWiring = readFileSync(new URL('../trust/block-latch-wiring.ts', import.meta.url), 'utf8');
   assert.equal((blockWiring.match(/personSetsLeaveRows\(/g) ?? []).length, 1, 'block-latch-wiring calls personSetsLeaveRows once (blockContactWithSets)');
   assert.ok(blockWiring.includes('if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);'), 'Block tells the mirror after a commit that changed the person\'s rows');

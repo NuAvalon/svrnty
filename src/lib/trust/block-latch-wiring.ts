@@ -3,7 +3,7 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, fireTrustEvidenceChange, getAllContacts, getContact, getContactByFingerprint, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, unblockPerson, updateContactIfWithin } from '@/lib/identity/client-store';
+import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, clearKnowViewerGoneSoon, fireTrustEvidenceChange, getAllContacts, getContact, getContactByFingerprint, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, unblockPerson, updateContactIfWithin } from '@/lib/identity/client-store';
 import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
@@ -40,13 +40,16 @@ export async function removeContactWithLatch(ownerFingerprint: string, contactId
  */
 export async function blockContactWithSets(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<void> {
   let setsWrote = false; // the attempt that commits says whether the person's sealed lists changed; the trust-evidence mirror hears of it after the commit
+  let counted = false; // its own flag: a person with none of the records still moved the viewer counter
   await updateContactIfWithin(contactId, (fresh) => blockPatch(fresh, true), async (snap) => {
     const sets = await personSetsLeaveRows(ownerFingerprint, durableId ?? '', undefined, snap);
-    setsWrote = sets.ops.length > 0;
+    setsWrote = sets.took;
+    counted = sets.counted;
     const gate = await blockedLeavesGateRows(ownerFingerprint, durableId ?? '', snap);
     return { expects: [...sets.expects, ...gate.expects], ops: [...sets.ops, ...gate.ops] };
   });
   if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
+  if (counted) clearKnowViewerGoneSoon(ownerFingerprint);
 }
 
 /**

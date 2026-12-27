@@ -8,6 +8,7 @@ import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-tes
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, recordIssuedGrowCode, getGateArrival, readHeldAnswers, getContactByFingerprint, getPairKey, getOutboundGatePass, isLinked, isPeerLatched, addContact,
   updateSuppressionRecord, heldSetAdmitRows, fireTrustEvidenceChange, onTrustEvidenceChange, blockStanding, loadIssuedCodeMap, commitExtra, admitStanding, updateContact, createBeaconPorts, AdmitBlockedError, type GateArrival, type GiverSetDecision,
+  knowViewerPassSettled,
 } from '@/lib/identity/client-store';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
 import { acceptJoinerAtGate, dismissGateArrival } from './grow-gate';
@@ -271,6 +272,7 @@ test('A7 no block list on this device at all: a stranger is let in with the link
   await removedOnly(eve);
   assert.equal(await db((s) => s.get(key)), undefined, 'a Remove makes no list');
   await come('i2', set(2), false, eve);
+  await knowViewerPassSettled(me.fingerprint); // the Remove/Block above started the viewer clearing pass; the snapshot waits for it
   const before = await allRows();
   await assert.rejects(admit(eve), refusedAs('no-list'));
   assert.equal(await allRows(), before, 'nothing written');
