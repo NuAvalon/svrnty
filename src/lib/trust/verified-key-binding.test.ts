@@ -58,11 +58,12 @@ test('no caller hands ownerHasVerified a made-up object: it always gets the reco
   assert.deepEqual(hits(/\btrustGrantRefused\([^)]*\{\s*(?:metadata|owner_verify)\b/), []);
 });
 
-test('both store sinks make the ONE decision, from the WHOLE record, and neither calls the predicate itself', () => {
+test('the three store sinks make the ONE decision, from the WHOLE record, and none calls the predicate itself', () => {
   const store = code('src/lib/identity/client-store.ts');
   assert.match(store, /trustGrantRefused\(false, addTrusted, record as /, 'create');
+  assert.match(store, /if \(trustGrantRefused\(false, claimsTrust\(record\), record as /, 'create, a group without keys');
   assert.match(store, /trustGrantRefused\(wasTrusted, nowTrusted, next as /, 'promote');
-  assert.equal((store.match(/\btrustGrantRefused\(/g) ?? []).length, 2, 'exactly the two sinks');
+  assert.equal((store.match(/\btrustGrantRefused\(/g) ?? []).length, 3, 'exactly the three sinks');
   assert.equal((store.match(/\bownerHasVerified\(/g) ?? []).length, 0, 'the store does not compare stamps itself');
 });
 

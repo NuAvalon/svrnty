@@ -47,3 +47,23 @@ test('import the gray sea: vCard → grays → dedup preview → confirm; re-imp
   await expect(page.getByTestId('merge-count')).toHaveText('3');
   await expect(page.getByTestId('fresh-count')).toHaveText('0');
 });
+
+test('a whole address book again: the list of matches scrolls and Import stays in reach on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await createIdentity(page);
+  await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+  const book = Array.from({ length: 300 }, (_, i) => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Person ${i}\r\nTEL:+1555${1000000 + i}\r\nEND:VCARD\r\n`).join('');
+  const choose = async () => {
+    await page.getByTestId('import-contacts-trigger').click();
+    await page.getByTestId('vcf-input').setInputFiles({ name: 'book.vcf', mimeType: 'text/vcard', buffer: Buffer.from(book) });
+  };
+  await choose();
+  await expect(page.getByTestId('fresh-count')).toHaveText('300');
+  await page.getByTestId('import-confirm').click();
+  await expect(page.getByTestId('import-done')).toBeVisible({ timeout: 20_000 }); // it took 12 seconds when every add opened the whole book
+  await page.getByRole('button', { name: /^Done$/ }).click();
+  await choose();
+  await expect(page.getByTestId('merge-count')).toHaveText('300');
+  await page.getByTestId('import-confirm').click({ timeout: 10_000 });
+  await expect(page.getByTestId('import-done')).toBeVisible();
+});
