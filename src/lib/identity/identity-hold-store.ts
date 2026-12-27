@@ -126,7 +126,7 @@ function decodeEntry(e: unknown): HoldEntry {
   if (!Array.isArray(e.answers)) throw new Unreadable();
   const answers = e.answers.map((a: unknown) => {
     if (!exact(a, ['hash', 'verb']) || !isHash(a.hash) || (a.verb !== 1 && a.verb !== 2)) throw new Unreadable();
-    return { hash: toBytes(a.hash), verb: a.verb };
+    return { hash: toBytes(a.hash), verb: a.verb as 1 | 2 };
   });
   return {
     hash: toBytes(e.hash), number: e.number as number, before: toBytes(e.before), keys: e.keys === null ? null : toBytes(e.keys as string),

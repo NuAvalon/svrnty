@@ -10,7 +10,7 @@ import {
   HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HoldStoreError, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
   readHold, readHoldIndex, type HoldDeps, type HoldRecord, type HoldWritePlan, type StoreOnlyField, type StoredRow,
 } from './identity-hold-store';
-import { C1, C2, C3, K1, H1, T1, change, after, arrive, fold, hashOf, start } from './identity-hold-test-kit';
+import { C1, C2, C3, K1, K2, OTHER, H1, T1, change, after, arrive, fold, hashOf, start } from './identity-hold-test-kit';
 
 // T47, at the type level: the stored row minus the store's own fields has exactly the function's input fields, so a field added to HoldInput can't be forgotten here.
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
@@ -61,7 +61,10 @@ async function store(o: { seed?: number; owner?: string; locked?: () => boolean 
   // The caller's commit: every pin must still hold, then every write lands.
   const commit = (plan: HoldWritePlan) => {
     for (const pin of plan.pins) assert.deepEqual(rows.has(pin.key) ? { value: rows.get(pin.key) } : null, pin.row, `pin ${pin.key} still holds`);
-    for (const w of plan.writes) w.value === undefined ? rows.delete(w.key) : rows.set(w.key, w.value);
+    for (const w of plan.writes) {
+      if (w.value === undefined) rows.delete(w.key);
+      else rows.set(w.key, w.value);
+    }
   };
   return { d, rows, commit, opened };
 }
@@ -83,8 +86,8 @@ const rowKeyOf = async (s: Awaited<ReturnType<typeof store>>, did = DID) => hold
 
 test('T47 write, read and holdView give the same view, with an unproven root; every field comes back', async () => {
   assert.equal(T47_FIELDS, true);
-  const W = change({ kind: 2, number: 2, before: new Uint8Array(32), next: K1 });
-  const R = change({ number: 2, before: H1, beforeKit: K1, next: K1, answers: [{ hash: hashOf(W), verb: 2 }] });
+  const W = change({ kind: 2, number: 2, before: new Uint8Array(32), next: OTHER });
+  const R = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: hashOf(W), verb: 2 }] });
   const atR = compare(start(), R); // R compared while 1 is missing: an unproven root
   assert.ok(atR.ok);
   const input = after(start(), atR);
@@ -203,11 +206,11 @@ test('the row codec: an extra, missing or bad field, or a row over its limits, i
   const good = encodeHoldRow(rec(fold([C1]).input));
   assert.doesNotThrow(() => decodeHoldRow(good));
   const bad: unknown[] = [
-    { ...good, extra: 1 }, (({ mark: _m, ...r }) => r)(good), { ...good, v: 2 }, { ...good, present: 'zz' }, { ...good, mark: 'yes' },
+    { ...good, extra: 1 }, Object.fromEntries(Object.entries(good).filter(([k]) => k !== 'mark')), { ...good, v: 2 }, { ...good, present: 'zz' }, { ...good, mark: 'yes' },
     { ...good, entries: [{ ...good.entries[0], unproven: false }] }, { ...good, entries: [{ ...good.entries[0], kind: 'other' }] },
     { ...good, entries: Array.from({ length: HOLD_ENTRIES_MAX + 1 }, () => good.entries[0]) }, { ...good, leftOut: Array.from({ length: 65 }, () => good.root) },
   ];
-  for (const b of bad) assert.throws(() => decodeHoldRow(b), undefined, JSON.stringify(b).slice(0, 80));
+  for (const b of bad) assert.throws(() => decodeHoldRow(b), Error, JSON.stringify(b).slice(0, 80));
 });
 
 test('writing REFUSES and writes nothing when the index or his own row is unreadable; a record over its limits is never written', async () => {
