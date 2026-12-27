@@ -207,7 +207,7 @@ function leaveOut(rec: HoldRecord, copy: Copy): HoldRecord {
   const unchecked = rec.input.unchecked.filter((b) => b !== copy.bytes);
   const input = { ...rec.input, unchecked };
   if (settled || rec.leftOut.some((h) => bytesToHex(h) === copy.hash)) return { ...rec, input };
-  // A claim that goes still holds letters: its hash stays, past 64 only the bare fact.
+  // A claim that goes still counts as a claim: its hash stays, past 64 only the bare fact.
   if (rec.leftOut.length >= HOLD_LEFT_OUT_MAX) return { ...rec, input, leftOutMore: true };
   return { ...rec, input, leftOut: [...rec.leftOut, toBytes(copy.hash)] };
 }
@@ -245,10 +245,10 @@ function notStored(rec: HoldRecord, copy: Bytes): HoldRecord | null {
   return it ? { ...leaveOut(withIt, it), owesAsk: true } : null;
 }
 
-// ---- how a left-out hash ends, and the ONE reader of "do letters wait" -----------------------------------------------
+// ---- how a left-out hash ends, and the ONE reader of "is something unsettled for this person" ------------------------
 
 /** The record after an arrival was folded into its input: a left-out hash goes only when the record now HOLDS that state as a checked entry, or knows it as over:
- *  from then on the view itself judges it (on the path, a dispute, a claim). Every other end (an answer that names it, the mark) only stops it HOLDING, in holdWaits,
+ *  from then on the view itself judges it (on the path, a dispute, a claim). Every other end (an answer that names it, the mark) only stops it COUNTING, in holdWaits,
  *  and can come back: an answer or a mark counts only while its line stands. A copy that is back but unchecked, or spoiled, ends nothing. The bare fact stays. */
 export function holdAfterArrival(rec: HoldRecord): HoldRecord {
   const held = new Set([...holdView(rec.input).entries.filter((e) => !e.unproven).map((e) => bytesToHex(e.hash)), ...rec.input.over.map(bytesToHex)]);
@@ -264,8 +264,9 @@ export function holdAfterVerify(rec: HoldRecord): HoldRecord {
   return { ...rec, input: { ...rec.input, settled }, leftOut: [], leftOutMore: false };
 }
 
-/** Do letters to this person wait? The view's answer, OR a left-out hash that is still a claim, OR the bare fact: both hold as a claim does, so not while the VIEW's
- *  mark is true (the mark as the line gives it now, never the stored one alone). Callers read THIS, never holdView(...).wait: the view can't see what was left out. */
+/** Is something unsettled for this person? The view's answer, OR a left-out hash that is still a claim, OR the bare fact: both count as a claim does, so not while
+ *  the VIEW's mark is true (the mark as the line gives it now, never the stored one alone). What follows from it (a mark on the screen, a question before sending) is
+ *  the caller's. The name is older than that rule: `wait` means unsettled. Callers read THIS, never holdView(...).wait: the view can't see what was left out. */
 export function holdWaits(rec: HoldRecord): { wait: boolean; why: HoldWhy } {
   const view = holdView(rec.input);
   if (view.wait) return { wait: true, why: view.why };

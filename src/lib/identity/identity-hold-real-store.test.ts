@@ -109,7 +109,7 @@ test('T44 two tabs, 63 held, a copy for two different people: the second commit 
   const big = await Promise.all([0, 1, 2].map((i) => recordOf(end, person(i))));
   const gave = big.filter((r) => r.input.unchecked.length === 15);
   assert.equal(gave.length, 1, 'one of those who hold most gave a copy up');
-  assert.deepEqual(gave[0].leftOut, [hashOf(cs[0])], 'and its hash still holds his letters');
+  assert.deepEqual(gave[0].leftOut, [hashOf(cs[0])], 'and its hash still counts as a claim');
 });
 
 test('T62 the index migration leaves the identity hold rows alone: written before it, read after it under the same names', { timeout: 120_000 }, async () => {

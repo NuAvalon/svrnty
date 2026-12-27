@@ -270,7 +270,7 @@ test('a locked session decides nothing: reading throws instead of answering unre
 // Claims: real changes on state 1 by distinct new keys. The friend holds only the first state, so each is unchecked, outside the line, and a claim.
 const claims = (n: number, from = 300) => Array.from({ length: n }, (_, i) => change({ number: 2, before: H1, beforeKit: K1, next: kit(from + i) }));
 
-test('T35a at most 16 copies outside the line: the oldest claim goes first and its hash stays as left out, so it still holds letters', async () => {
+test('T35a at most 16 copies outside the line: the oldest claim goes first and its hash stays as left out, so it still counts as a claim', async () => {
   const cs = claims(18);
   let r = rec(start());
   for (const c of cs) r = fitHoldCopy(r, c);
@@ -278,7 +278,7 @@ test('T35a at most 16 copies outside the line: the oldest claim goes first and i
   assert.deepEqual(r.input.unchecked, cs.slice(2), 'the two oldest went');
   assert.deepEqual(r.leftOut, [hashOf(cs[0]), hashOf(cs[1])], 'their hashes stay');
   assert.equal(holdCopies(r), HOLD_OUTSIDE_MAX);
-  assert.equal(holdView(r.input).wait, true, 'letters still wait');
+  assert.equal(holdView(r.input).wait, true, 'still unsettled');
 });
 
 test('T35 d a settled copy goes before any claim; the root\'s own bytes are never counted', async () => {
@@ -344,7 +344,7 @@ test('T35 d (over all) 64 held, one more person\'s claim: the one who holds MOST
   const gave = ends.filter((r) => r.input.unchecked.length === 15);
   assert.equal(gave.length, 1, 'exactly one of those who hold most gave one up');
   assert.deepEqual(gave[0].input.unchecked, cs.slice(1, 16), 'his oldest claim');
-  assert.deepEqual(gave[0].leftOut, [hashOf(cs[0])], 'its hash stays, so it still holds his letters');
+  assert.deepEqual(gave[0].leftOut, [hashOf(cs[0])], 'its hash stays, so it still counts as a claim');
   assert.equal(ends.filter((r) => r.input.unchecked.length === 16 && r.leftOut.length === 0).length, 2, 'the other two are as they were');
 });
 
@@ -364,7 +364,7 @@ test('T35 e FULL: 64 people with one claim each and 3 roots, then one more perso
   assert.equal(fit.stored, false, 'nobody holds more than he would: not stored');
   assert.equal(fit.writes.length, 1, 'nobody else is written');
   const r = await recordOf(s, person(99));
-  assert.deepEqual([r.input.unchecked, r.owesAsk, r.leftOut], [[], true, [hashOf(cs[1])]], 'he owes an ask, and the hash that holds his letters is kept');
+  assert.deepEqual([r.input.unchecked, r.owesAsk, r.leftOut], [[], true, [hashOf(cs[1])]], 'he owes an ask, and the hash that still counts as a claim is kept');
   assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'the store did not grow');
   for (const d of [...people, ...roots]) assert.equal(s.rows.get(await rowKeyOf(s, d)), before.get(await rowKeyOf(s, d)), 'every other row is as it was');
   for (const d of roots) assert.ok((await recordOf(s, d)).input.unchecked.some((b) => hex(b) === hex(R)), 'a root\'s own bytes stay');
@@ -402,7 +402,7 @@ test('giving up: the one the index says holds most doesn\'t open: he is passed o
   const idx = await readHoldIndex(s.d);
   assert.equal(idx.state === 'read' && idx.index.rows[await s.d.rowIdOf(A)].copies, 20, 'and so does his entry');
   assert.notDeepEqual(s.rows.get(holdIndexKey(OWNER)), index, 'the index was written with the new person');
-  assert.equal((await readHold(s.d, A)).state, 'unreadable', 'his own letters wait as before');
+  assert.equal((await readHold(s.d, A)).state, 'unreadable', 'his own record is unreadable as before');
 });
 
 test('T35 b the owner\'s 2 waits for 1 and the friend compares 3: the store fills, what is outside the line goes, 2 stays; 1 arrives and 3 is a checked entry', async () => {
@@ -450,9 +450,9 @@ test('claimsAmong is the view\'s own rule: a hash the record holds no copy of IS
   assert.deepEqual(claimsAmong({ ...start(), first: new Uint8Array(3) }, [absent]), [absent], 'an unreadable record ends nothing');
 });
 
-test('T35 g the owner\'s real change was left out: it comes back, passes its check and is on the path: the hash ends and letters go, nobody has to meet; a copy that is back unchecked ends nothing', () => {
+test('T35 g the owner\'s real change was left out: it comes back, passes its check and is on the path: the hash ends and nothing is unsettled, nobody has to meet; a copy that is back unchecked ends nothing', () => {
   let r = rec(start(), DID, { leftOut: [H2], owesAsk: true }); // 2 arrived before 1, and was not stored
-  assert.deepEqual(holdWaits(r), { wait: true, why: 'claim' }, 'the left-out hash holds his letters');
+  assert.deepEqual(holdWaits(r), { wait: true, why: 'claim' }, 'the left-out hash counts as a claim');
   r = holdAfterArrival({ ...r, input: arrive(r.input, C2).input });
   assert.deepEqual([r.leftOut, holdWaits(r).wait], [[H2], true], 'back, but 1 is still missing: unchecked, so nothing ends');
   r = holdAfterArrival({ ...r, input: arrive(r.input, C1).input });
@@ -461,19 +461,19 @@ test('T35 g the owner\'s real change was left out: it comes back, passes its che
   assert.equal(hex(holdView(r.input).current!.hash), hex(H2));
 });
 
-test('T35 g "that was me": an answer on the owner\'s line names the left-out hash: it stops holding, and stays listed (only a Verify clears it); the bare fact goes on holding', () => {
+test('T35 g "that was me": an answer on the owner\'s line names the left-out hash: it stops counting, and stays listed (only a Verify clears it); the bare fact goes on counting', () => {
   const T = hashOf(T1);
   const A2 = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: T, verb: 2 }] });
   let r = rec(start(), DID, { leftOut: [T] });
   assert.equal(holdWaits(r).wait, true);
   for (const doc of [C1, A2]) r = holdAfterArrival({ ...r, input: arrive(r.input, doc).input });
-  assert.deepEqual([r.leftOut, holdWaits(r).wait], [[T], false], 'named by an answer: letters go; the hash is kept, the answer counts only while its line stands');
+  assert.deepEqual([r.leftOut, holdWaits(r).wait], [[T], false], 'named by an answer: nothing is unsettled; the hash is kept, the answer counts only while its line stands');
   let bare = rec(start(), DID, { leftOutMore: true });
   for (const doc of [C1, A2]) bare = holdAfterArrival({ ...bare, input: arrive(bare.input, doc).input });
   assert.deepEqual([bare.leftOutMore, holdWaits(bare)], [true, { wait: true, why: 'claim' }], 'the bare fact ends only by a Verify or the mark');
 });
 
-test('T35 f a claim that was not stored still holds his letters; a Verify ends it, writes its hash into settled, and ends the bare fact', () => {
+test('T35 f a claim that was not stored still counts as a claim; a Verify ends it, writes its hash into settled, and ends the bare fact', () => {
   const [c] = claims(1);
   let r = rec(start(), DID, { leftOut: [hashOf(c)], leftOutMore: true, owesAsk: true });
   assert.deepEqual(holdWaits(r), { wait: true, why: 'claim' });
@@ -486,7 +486,7 @@ test('T35 f a claim that was not stored still holds his letters; a Verify ends i
   assert.deepEqual(claimsAmong(r.input, [hashOf(c)]), [], 'and it is no claim any more if it is named again');
 });
 
-test('under the mark neither a left-out hash nor the bare fact holds letters, as a claim doesn\'t; the mark read is the VIEW\'s, and an arrival under it clears nothing', () => {
+test('under the mark neither a left-out hash nor the bare fact counts, as a claim doesn\'t; the mark read is the VIEW\'s, and an arrival under it clears nothing', () => {
   const X = new Uint8Array(32).fill(9);
   const marked = rec(start({ mark: true }), DID, { leftOut: [X], leftOutMore: true });
   assert.deepEqual(holdWaits(marked), { wait: false, why: null });
@@ -496,10 +496,10 @@ test('under the mark neither a left-out hash nor the bare fact holds letters, as
   for (const doc of [C1, N2]) r = holdAfterArrival({ ...r, input: arrive(r.input, doc).input });
   assert.deepEqual([r.input.mark, holdView(r.input).mark], [false, true], 'the fixture: marked by the line, not by the stored field');
   assert.deepEqual(holdWaits(r), { wait: false, why: null });
-  assert.deepEqual([r.leftOut, r.leftOutMore], [[X], true], 'nothing was cleared: if the mark goes, both hold again');
+  assert.deepEqual([r.leftOut, r.leftOutMore], [[X], true], 'nothing was cleared: if the mark goes, both count again');
 });
 
-test('holdWaits is the only reader of "do letters wait": no app code reads holdView outside the hold function and its store', () => {
+test('holdWaits is the only reader of "is something unsettled": no app code reads holdView outside the hold function and its store', () => {
   const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
     const p = join(dir, f);
     if (statSync(p).isDirectory()) return f === 'node_modules' ? [] : sources(p);

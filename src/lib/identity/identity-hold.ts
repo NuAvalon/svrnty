@@ -258,7 +258,7 @@ function readLines(input: HoldInput) {
 }
 
 /**
- * Which of these hashes still hold letters as a claim does, by the view's own rule (rule 2). A hash the record has no copy of IS a claim: it ends only by being on
+ * Which of these hashes still count as claims, by the view's own rule (rule 2). A hash the record has no copy of IS a claim: it ends only by being on
  * the path, behind the root or over, settled by a Verify, or named by an answer. A record that can't be read ends nothing: every hash comes back.
  */
 export function claimsAmong(input: HoldInput, hashes: readonly Bytes[]): Bytes[] {
