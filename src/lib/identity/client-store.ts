@@ -18,10 +18,11 @@ import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDom
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
 import { createSealedCarrierStores, type CarrierKV, type CarrierSealer, type SealedCarrierStores } from '../carrier/carrier-store';
+import { holdIndexKey, holdRowAad, holdRowPrefix, type HoldDeps, type HoldSealer, type HoldWritePlan } from './identity-hold-store';
 import type { CarrierKeyDeps } from '../carrier/carrier-keys';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
-import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, deriveHoldRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { KEY_EPOCH_UNREADABLE_COPY, keyRefusalReasonProves } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
@@ -120,6 +121,8 @@ let _ownerIndexKeys = new Map<string, Promise<CryptoKey>>();
 let _knowRowIdKeys = new Map<string, Promise<CryptoKey>>();
 // each owner's carrier tag key (deriveCarrierRowIdKey), the same way.
 let _carrierRowIdKeys = new Map<string, Promise<CryptoKey>>();
+// each owner's identity hold row-id key (deriveHoldRowIdKey), the same way.
+let _holdRowIdKeys = new Map<string, Promise<CryptoKey>>();
 
 // ── the device's key epoch ─────────────────────────────────────────────────────────────────────────────────────────────────────
 // The settings row `key_epoch` is read ONCE, at unlock, and kept exactly as read: null = the row is absent (epoch 0, every device today), an object = the row. Every write
@@ -337,6 +340,7 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   _ownerIndexKeys = new Map();
   _knowRowIdKeys = new Map();
   _carrierRowIdKeys = new Map();
+  _holdRowIdKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
   // The device key epoch, read in the same step as the salt and BEFORE anything is written: a row that is not exactly what a re-key writes refuses the unlock (and leaves
@@ -551,6 +555,7 @@ export function lockSession(): void {
   _ownerIndexKeys = new Map();
   _knowRowIdKeys = new Map();
   _carrierRowIdKeys = new Map();
+  _holdRowIdKeys = new Map();
   _unlockVerifiedOwners = new Set();
   _keyBindChecked = new Map();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
@@ -4748,6 +4753,12 @@ export async function deleteSetAsideRow(ownerFingerprint: string, row: SetAsideR
  *    unreadable one never stops the restore check or the rest of the device.
  */
 const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
+// The index of the identity hold rows (identity-hold-store.ts): which row ids exist and how many unchecked copies each holds. A device record: in NO export, NO backup;
+// the vault's carriage of the records is its own change. Unreadable = every person's record is unreadable, never "nobody has one".
+const IDENTITY_HOLD_INDEX_RECORD_ID = 'hold:identity-index'; // reserved AAD id (contacts use random UUIDs, never this)
+function identityHoldIndexSettingKey(ownerFingerprint: string): string {
+  return holdIndexKey(ownerFingerprint);
+}
 export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: string; settingKey: (ownerFingerprint: string) => string }> = [
   { name: 'install', recordId: INSTALL_RECORD_ID, settingKey: installSettingKey },
   { name: 'suppression', recordId: SUPPRESSION_RECORD_ID, settingKey: suppressionSettingKey },
@@ -4778,6 +4789,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'visibility-default', recordId: VISIBILITY_DEFAULT_RECORD_ID, settingKey: visibilityDefaultSettingKey },
   { name: 'atrest-codes', recordId: ATREST_CODES_RECORD_ID, settingKey: atrestCodesSettingKey },
   { name: 'atrest-gate', recordId: ATREST_GATE_RECORD_ID, settingKey: atrestGateSettingKey },
+  { name: 'identity-hold-index', recordId: IDENTITY_HOLD_INDEX_RECORD_ID, settingKey: identityHoldIndexSettingKey },
 ];
 
 export async function listIdentities(): Promise<IdentityRecord[]> {
@@ -5552,7 +5564,7 @@ type HeldForm = 'encrypted' | 'legacy' | 'malformed';
 
 /** One record this device holds for an owner, and where the key that opens it comes from. */
 interface HeldRecord {
-  kind: 'key' | 'contact' | 'sealed' | 'beacon';
+  kind: 'key' | 'contact' | 'sealed' | 'beacon' | 'hold';
   /** Row-local invite state: enumerated so the shape is accounted for, but excluded from key-domain blocking until backup carriage is designed. */
   rowLocal?: true;
   /** This is the identity's own key row (the `keys` store), not one of the other key stores. */
@@ -5600,7 +5612,7 @@ function sealedPayloadForm(p: { iv?: unknown; ciphertext?: unknown; enc_version?
  * THE ONE DEFINITION of what a device holds for an owner. Three questions are answered from it and from nothing else, so they cannot disagree about what counts:
  * deviceHoldsOwner (is the set non-empty), passphraseOpensEveryHeldKeyRecord (does this passphrase open every encrypted member) and sessionOpensOwner (does the open
  * session). A record type added here is seen by all three; one left out is a hole (held, never checked) or a dead end (checked, never openable) for all three.
- * Members: the key stores, the contact rows, every OWNER_SEALED_SETTINGS record, and every beacon pair and latch row (collections: each row is a member).
+ * Members: the key stores, the contact rows, every OWNER_SEALED_SETTINGS record, every beacon pair and latch row and every identity hold row (collections: each row is a member).
  * NOT a member: the contact book manifest. It is a MAC over the book, not a record that can be opened, and nothing is orphaned by it (every contact write rewrites it);
  * counting it would hold a device with nothing to open, and the restore would then refuse under every passphrase, the right one included.
  * Reads only.
@@ -5640,6 +5652,18 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
       const form: HeldForm = aad === null ? 'malformed' : sealedPayloadForm(payload);
       held.push({ kind: 'beacon', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, aad!, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
     }
+  }
+  // The identity hold rows (identity-hold-store.ts) are a COLLECTION too: each person's row is a member. Its row id and its seal key both come from the passphrase, so a
+  // restore under another one on a device holding them would leave every row unfindable, and "no record" would read as "this person never changed keys".
+  for (const key of await txKeysWithPrefix('settings', holdRowPrefix(fingerprint))) {
+    const row = await txGet<{ key: string; value?: unknown }>('settings', key);
+    if (!row) continue;
+    const holdAad = holdRowAad(fingerprint, key);
+    const raw = row.value;
+    let payload: { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null = null;
+    if (holdAad !== null && typeof raw === 'string') { try { payload = JSON.parse(raw); } catch { payload = null; } }
+    const form: HeldForm = holdAad === null ? 'malformed' : sealedPayloadForm(payload);
+    held.push({ kind: 'hold', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, holdAad!, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
   }
   return held;
 }
@@ -5683,6 +5707,10 @@ export async function snapshotOwnerRows(fingerprint: string): Promise<OwnerSnaps
     for (const key of keys) rows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
     await put(place, rows);
   }
+  // The identity hold rows, the same way: a restore never writes them (the vault's carriage is its own change).
+  const holdRows: unknown[] = [];
+  for (const key of (await txKeysWithPrefix('settings', holdRowPrefix(fingerprint))).slice().sort()) holdRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
+  await put('identity-hold-rows', holdRows);
   return out;
 }
 
@@ -10456,6 +10484,79 @@ export function createCarrierStorePorts(ownerFingerprint: string): SealedCarrier
     peerTag: async (peer) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await carrierRowIdKey(ownerFingerprint), new TextEncoder().encode(peer)))),
     unlocked: () => _sessionKey !== null,
   });
+}
+
+// ── the identity hold rows (identity-hold-store.ts): OWNER RECORDS on the device, one sealed row per person ─────────────────────────────────────────────
+// Rows `identity_hold:<owner>:<rowId>`, rowId = HMAC(the owner's hold row-id key, DID), each sealed under its own AAD (holdRowAad, from the ROW KEY) by a sealer of
+// its own, so a change to another collection's sealer can't move these. Unlike the Know and carrier rows they ARE members of the held set (readHeldSet): what a
+// friend's phone knows of a person's key changes must never silently read as "nothing". Their index is the 'identity-hold-index' record. Never in exportAll.
+async function holdRowIdKey(ownerFingerprint: string): Promise<CryptoKey> {
+  const keys = _contactKeys;
+  if (!keys) throw new Error('Session locked — refusing to derive an identity hold row id. Call initSessionKey() first.');
+  let p = _holdRowIdKeys.get(ownerFingerprint);
+  if (!p) {
+    const map = _holdRowIdKeys;
+    p = deriveHoldRowIdKey(keys, ownerFingerprint);
+    map.set(ownerFingerprint, p);
+    p.catch(() => map.delete(ownerFingerprint));
+  }
+  return p;
+}
+
+function holdSealer(ownerFingerprint: string, snapshot: () => SessionSnapshot): HoldSealer {
+  return {
+    async seal(holdAad, value) {
+      if (!_sessionKey) throw new Error('Session locked — refusing to store an identity hold row unencrypted (fail-closed)');
+      return JSON.stringify(await encryptContactRecord(snapshot().key, holdAad, ownerFingerprint, value));
+    },
+    async open(holdAad, blob) {
+      if (!_sessionKey) throw new Error('identity hold row unreadable: session locked');
+      const payload = JSON.parse(blob) as { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null;
+      if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') throw new Error('identity hold row unreadable: malformed');
+      return decryptContactRecord<unknown>(_sessionKey, holdAad, ownerFingerprint, { iv: payload.iv, ciphertext: payload.ciphertext, enc_version: payload.enc_version });
+    },
+  };
+}
+
+/**
+ * The identity hold store's ports over the app's IndexedDB for one owner (build one per operation: its seals and its commit share one pinned snapshot), and the
+ * commit of a plan made with them: every pinned row must still be as it was read, with the key epoch. false = a pin moved, nothing was written; read and plan again.
+ * Nothing calls it yet.
+ */
+export function createIdentityHoldPorts(ownerFingerprint: string): { deps: HoldDeps; commit: (plan: HoldWritePlan) => Promise<boolean> } {
+  const snapshot = pinnedSnapshot();
+  const deps: HoldDeps = {
+    owner: ownerFingerprint,
+    rowIdOf: async (input) => bytesToHex(new Uint8Array(await crypto.subtle.sign('HMAC', await holdRowIdKey(ownerFingerprint), new TextEncoder().encode(input)))),
+    async get(key) {
+      const row = await txGet<{ key: string; value: unknown }>('settings', key);
+      return row ? { value: row.value } : undefined;
+    },
+    keys: (prefix) => txKeysWithPrefix('settings', prefix),
+    sealer: holdSealer(ownerFingerprint, snapshot),
+    index: {
+      async seal(value) {
+        if (!_sessionKey) throw new Error('Session locked — refusing to store the identity hold index unencrypted (fail-closed)');
+        return encryptContactRecord(snapshot().key, IDENTITY_HOLD_INDEX_RECORD_ID, ownerFingerprint, value);
+      },
+      async open(stored) {
+        if (!_sessionKey) throw new Error('identity hold index unreadable: session locked');
+        const payload = stored as { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null;
+        if (!payload || typeof payload.iv !== 'string' || typeof payload.ciphertext !== 'string') throw new Error('identity hold index unreadable: malformed');
+        return decryptContactRecord<unknown>(_sessionKey, IDENTITY_HOLD_INDEX_RECORD_ID, ownerFingerprint, { iv: payload.iv, ciphertext: payload.ciphertext, enc_version: payload.enc_version });
+      },
+    },
+    unlocked: () => _sessionKey !== null,
+  };
+  const commit = async (plan: HoldWritePlan) => {
+    const snap = snapshot();
+    return sealedCommit(
+      await openDB(),
+      [...plan.pins.map((pin) => ({ store: 'settings' as const, key: pin.key, expected: pin.row === null ? null : { key: pin.key, value: pin.row.value } })), epochExpectOf(snap)],
+      plan.writes.map((w) => (w.value === undefined ? { store: 'settings' as const, delete: w.key } : { store: 'settings' as const, value: { key: w.key, value: w.value } })),
+    );
+  };
+  return { deps, commit };
 }
 
 /** The update carrier's key provider readers for one owner (carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
