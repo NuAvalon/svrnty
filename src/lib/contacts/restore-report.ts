@@ -12,6 +12,7 @@ import { MAX_NAMED, safeContactLabel, storeRefusalReason, type ImportFailure } f
 import { contactsReportLines } from '../identity/restore-errors';
 
 export interface VaultContactsReport {
+  provenIdentities?: { restored: number; held: number; leftOut: number; refused: number; missing: number };
   total: number;
   restored: number;
   skipped: ImportFailure[];

@@ -2642,7 +2642,7 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
 }
 
 // The first documents are checked once. Only their proven binding and state
-// hash live here. No row, import or backup supplies this record.
+// hash live here. Only the owner's passphrase vault can restore this record.
 const PROVEN_IDENTITIES_RECORD_ID = 'contacts:proven-identities';
 const provenIdentitiesSettingKey = (owner: string) => `proven_identities:${owner}`;
 type ProvenIdentity = { did: string; current_fp: string; root: string };
@@ -2672,6 +2672,74 @@ async function readIdentities(owner: string, pins?: Expect[]): Promise<ProvenIde
   if (!row) return [];
   const held = await decodeSealed(row, owner, PROVEN_IDENTITIES_RECORD_ID, parseProvenIdentities);
   return held.state === 'ok' ? held.value : null;
+}
+
+// The list and the sealed rows it describes come from the same transaction.
+type IdentityMembers = Pick<VaultContents['keys'], 'proven_identities' | 'proven_identities_left_out'>;
+export async function readVaultBook(owner: string): Promise<{ contacts: ContactRecord[]; identityMembers: IdentityMembers }> {
+  let rows: Record<string, unknown>[], setting: SealedRow | null;
+  try {
+    [rows, setting] = await txGetTogether([
+      { store: 'contacts', index: 'owner', key: owner },
+      { store: 'settings', key: provenIdentitiesSettingKey(owner) },
+    ]) as [Record<string, unknown>[], SealedRow | null];
+  } catch {
+    return { contacts: await getAllContacts(owner, undefined, 'stored'), identityMembers: { proven_identities_left_out: true } };
+  }
+  const used = await rowsInUse(owner, rows);
+  const contacts = await Promise.all(used.map(decryptContactIfNeeded));
+  const identityMembers: IdentityMembers = {};
+  if (setting) {
+    const held = await decodeSealed(setting, owner, PROVEN_IDENTITIES_RECORD_ID, parseProvenIdentities);
+    if (held.state !== 'ok') identityMembers.proven_identities_left_out = true;
+    else if (held.value.length) identityMembers.proven_identities = { v: 1, list: held.value };
+  }
+  return { contacts, identityMembers };
+}
+
+type IdentityCounts = NonNullable<VaultContactsReport['provenIdentities']>;
+const noIdentities: IdentityCounts = { restored: 0, held: 0, leftOut: 0, refused: 0, missing: 0 };
+async function restoreIdentities(owner: string, keys: VaultContents['keys']): Promise<IdentityCounts> {
+  const member = keys?.proven_identities;
+  if (member === undefined) return { ...noIdentities, missing: 1 };
+  const list = member && member.v === 1 && Object.keys(member).length === 2 && keys.proven_identities_left_out === undefined
+    ? parseProvenIdentities(member.list) : null;
+  if (!list) return { ...noIdentities, refused: 1 };
+  const self = spellingOf(owner);
+  const snap = sealSnapshot();
+  for (let attempt = 0; attempt < UPDATE_MAX_ATTEMPTS; attempt++) {
+    const expects: Expect[] = [];
+    const held = await readIdentities(owner, expects);
+    if (!held) break;
+    const byDid = new Map(held.map(e => [e.did, e]));
+    const byKey = new Map(held.map(e => [e.current_fp, e]));
+    const added: ProvenIdentity[] = [];
+    const counts = { ...noIdentities };
+    for (const e of list) {
+      const prior = byDid.get(e.did) ?? byKey.get(e.current_fp);
+      if (prior && prior.did === e.did && prior.current_fp === e.current_fp && prior.root === e.root) counts.held++;
+      else if (prior || e.did === self || e.current_fp === self) counts.leftOut++;
+      else added.push(e);
+    }
+    if (!added.length) return counts;
+    assertLive(snap);
+    const op = await sealIdentities(owner, [...held, ...added], snap);
+    if (await sealedCommit(await openDB(), [epochExpectOf(snap), ...expects], [op])) return { ...counts, restored: added.length };
+  }
+  return { ...noIdentities, leftOut: list.length };
+}
+
+// Same rule as removal, with no row excluded. Never replace a damaged list.
+async function tidyIdentities(owner: string) {
+  const memory = _people;
+  const snap = sealSnapshot();
+  const expects: Expect[] = [];
+  const entries = await readIdentities(owner, expects);
+  if (!entries?.length) return;
+  const pins: Expect[] = [];
+  const book = await getAllContacts(owner, pins, 'stored');
+  const change = await retainedIdentities(owner, entries, book, pins, snap, memory, expects);
+  if (change.ops.length) await sealedCommit(await openDB(), [epochExpectOf(snap), ...change.expects], change.ops);
 }
 
 async function identityMap(owner: string, pins?: Expect[]) {
@@ -2712,6 +2780,10 @@ async function rememberedPerson(raw: Record<string, unknown>, row: ContactRecord
 async function identityOp(owner: string, entries: ProvenIdentity[], people: PersonRow[], snap: SessionSnapshot): Promise<TxOp> {
   const present = new Set(people.filter(p => p.binds).map(p => p.person));
   const remaining = entries.filter(e => present.has(e.current_fp));
+  return sealIdentities(owner, remaining, snap);
+}
+
+async function sealIdentities(owner: string, remaining: ProvenIdentity[], snap: SessionSnapshot): Promise<TxOp> {
   const value = await encryptContactRecord(snap.key, PROVEN_IDENTITIES_RECORD_ID, owner, remaining);
   return { store: 'settings', value: { key: provenIdentitiesSettingKey(owner), value } };
 }
@@ -2736,6 +2808,10 @@ async function identitiesAfterRemoval(owner: string, id: string, book: ContactRe
   const expects: Expect[] = [];
   const entries = await readIdentities(owner, expects);
   if (entries?.length === 0) return { expects, ops: [] };
+  return retainedIdentities(owner, entries, book, pins, snap, memory, expects, id);
+}
+
+async function retainedIdentities(owner: string, entries: ProvenIdentity[] | null, book: ContactRecord[], pins: Expect[], snap: SessionSnapshot, memory: PeopleMemory, expects: Expect[], id?: string): Promise<ContactWriteExtra> {
   const listed = new Set(entries?.map(e => e.current_fp));
   const keeping = (await peopleInBook(book, entries ? pins : [], memory, id)).filter(p => p.binds && listed.has(p.person));
   const kept = new Set(keeping.map(p => p.person));
@@ -3528,13 +3604,14 @@ export function parseCarriedLinks(x: unknown): CarriedLinks | null {
 }
 
 /** Several rows of several stores as of ONE moment: one read transaction, so a write that lands meanwhile is in all of them or in none. */
-async function txGetTogether(wanted: ReadonlyArray<{ store: string; key: string }>): Promise<unknown[]> {
+async function txGetTogether(wanted: ReadonlyArray<{ store: string; key: string; index?: string }>): Promise<unknown[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const out: unknown[] = wanted.map(() => null);
     const tx = db.transaction([...new Set(wanted.map((w) => w.store))], 'readonly');
     wanted.forEach((w, i) => {
-      const req = tx.objectStore(w.store).get(w.key);
+      const store = tx.objectStore(w.store);
+      const req = w.index ? store.index(w.index).getAll(w.key) : store.get(w.key);
       req.onsuccess = () => { out[i] = req.result ?? null; };
     });
     tx.oncomplete = () => { db.close(); resolve(out); };
@@ -6292,6 +6369,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // so multiple grays coexist. Normalize the logical record the same way (absent fp/pk = keyless).
   if (!record.fingerprint) delete (record as { fingerprint?: string }).fingerprint;
   if (!(record.public_key || '').trim()) delete (record as { public_key?: string }).public_key;
+  const original = record;
   // pt5 verify-before-trust (SINK gate, CREATE path — mirrors updateContact's promotion gate): never
   // CREATE a contact already-trusted without a real owner-verification, so no path (add OR update)
   // reaches trusted-unverified. Normal adds are unverified → unaffected; a verified add (e.g. in-person
@@ -6307,7 +6385,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     if (!keepStamp) metadata = withAddOrigin(metadata);
     return metadata === r.metadata ? r : { ...r, metadata: metadata as ContactRecord['metadata'] };
   };
-  {
+  const checkTrustAndVisibility = async () => {
     const carriedBlock = record as { blocked?: unknown; metadata?: { blocked?: unknown } };
     if (keepStamp && (carriedBlock.blocked === true || carriedBlock.metadata?.blocked === true)) record = { ...record, ...blockPatch(record, true) };
     const addTrusted = record.trust_level === 'trusted' || record.trust_level === 'verified' || (record as { trusted?: boolean }).trusted === true;
@@ -6319,13 +6397,14 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     }
     // Whoever comes back without trust comes back not open to them, at once: the same rule the unlock sweep applies, so there is no gap until the next unlock.
     if (keepStamp) record = { ...record, ...clearOpenVisibilityIfUntrusted(record) };
-  }
-  // A person added straight to the book (by hand or from a card) stays private until the two phones are LINKED. A new row that would land shown is refused;
-  // the owner's own proven backup is never refused (nobody is lost to a restore): it puts the person back private instead.
-  if (readKnowOrigin(sealed(record).metadata) === 'hand' && readVisibility(sealed(record).metadata) === 'visible' && !(await isLinked(ownerFingerprint, record.fingerprint))) {
-    if (!keepStamp) throw new ContactRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
-    record = { ...record, metadata: applyVisibility(record.metadata, false) as ContactRecord['metadata'] };
-  }
+    // A person added straight to the book (by hand or from a card) stays private until the two phones are LINKED. A new row that would land shown is refused;
+    // the owner's own proven backup is never refused (nobody is lost to a restore): it puts the person back private instead.
+    if (readKnowOrigin(sealed(record).metadata) === 'hand' && readVisibility(sealed(record).metadata) === 'visible' && !(await isLinked(ownerFingerprint, record.fingerprint))) {
+      if (!keepStamp) throw new ContactRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
+      record = { ...record, metadata: applyVisibility(record.metadata, false) as ContactRecord['metadata'] };
+    }
+  };
+  if (!keepStamp) await checkTrustAndVisibility();
   // enc-b B4: recompute the book manifest over the POST-insert set (existing owner contacts + this new
   // record) and write it in the SAME tx as the record. Decrypt-all + MAC happen BEFORE the tx (the
   // auto-commit footgun). A ConstraintError aborts BOTH puts → the book and manifest stay consistent.
@@ -6336,6 +6415,17 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   try {
     await casRetry(record.id, async () => {
       const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC, the row seal and the commit are all judged by this one snapshot
+      const identityPins: Expect[] = [];
+      if (keepStamp) {
+        // Decide afresh on a retry. The commit compares the list that justified this stamp.
+        record = original;
+        weakened = false;
+        const held = person && (await identityMap(ownerFingerprint, identityPins)).get(person);
+        if (person && held) {
+          record = { ...record, did: held.did, current_fp: held.current_fp, ...carryStamp(record, person) };
+        }
+        await checkTrustAndVisibility();
+      }
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
       // The hand road asks the owner's block list, in every attempt, and what it read is pinned below. A Block is said before "already here"; a doubt only stops somebody who would be NEW.
       const standing = person && askBlockList ? await askBlockList(person) : null;
@@ -6360,7 +6450,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       // Whoever is added by any road but the owner's own restore (and but the Gate's Admit, which cleans up its own rows through `extra`) leaves no saved Gate switch behind: it is read, pinned and removed in THIS attempt's commit.
       const forgotten: ContactWriteExtra = !keepStamp && !extra ? await forgetGateEntry(ownerFingerprint, [person, contact.fingerprint], snap) : { expects: [], ops: [] };
       const postAddEntries = [
-        ...(await getAllContacts(ownerFingerprint)).map(toManifestEntry),
+        ...(await getAllContacts(ownerFingerprint, undefined, 'stored')).map(toManifestEntry),
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
@@ -6382,7 +6472,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const x = extra ? await extra(sealed(record), snap) : { expects: [], ops: [] };
       return sealedCommit(
         await openDB(),
-        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...(standing?.pins ?? []), ...startExpects, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
+        [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...(standing?.pins ?? []), ...startExpects, ...identityPins, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
         [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops, ...forgotten.ops],
       );
     });
@@ -7502,7 +7592,7 @@ export interface SovereignBackup {
   contacts: ContactRecord[];
 }
 
-export async function exportAll(fingerprint: string, includePrivateKeys: boolean = false): Promise<SovereignBackup> {
+export async function exportAll(fingerprint: string, includePrivateKeys: boolean = false, book?: 'defer-book'): Promise<SovereignBackup> {
   const identity = await loadIdentity(fingerprint);
   if (!identity) throw new Error('Identity not found');
 
@@ -7510,7 +7600,7 @@ export async function exportAll(fingerprint: string, includePrivateKeys: boolean
     version: '1.0',
     exported_at: new Date().toISOString(),
     identity,
-    contacts: await getAllContacts(fingerprint, undefined, 'stored'),
+    contacts: book === 'defer-book' ? [] : await getAllContacts(fingerprint, undefined, 'stored'),
   };
   // Only a record we could READ is exported; an absent or unreadable one is left out, never guessed.
   const delivery = await readDeliveryDefault(fingerprint);
@@ -8004,8 +8094,11 @@ export async function importVaultContentsReport(
   // the security-relevant epoch/version/pq fields — only the local id/added_at re-mint.
   // A single unbindable/malformed contact is skipped (fail-closed) rather than aborting
   // the whole restore: the identity + keys are the launch-blocker, not one bad contact.
-  const contacts = (contents.trustGraph as unknown as { contacts?: any[] } | null)?.contacts;
+  const counts = await restoreIdentities(fp, contents.keys).catch(() => ({ ...noIdentities, refused: 1 }));
+  const contacts = (contents.trustGraph as unknown as { contacts?: unknown } | null)?.contacts;
   const contactsReport = await restoreVaultContacts(contacts, (contact, backAsKnown, blockTightened) => addContactFromProvenRestore(fp, contact, backAsKnown, blockTightened));
+  contactsReport.provenIdentities = counts;
+  await tidyIdentities(fp).catch(() => undefined);
 
   // The outbound passes ride the passphrase-authenticated vault only (keys.gate_outbound, optional and additive). Strict, never lowering a pass held here, NONE stored for a person the re-latch
   // below will latch (a block means vanish), REPORTED either way; a throw (locked, or an unreadable record that is never written over) leaves the field out and must not fail the restore.
