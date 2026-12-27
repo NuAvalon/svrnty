@@ -58,7 +58,7 @@ import { methodKindLabel } from '@/components/identity/owner-card';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { VerifySheet } from '@/components/verify/VerifySheet';
-import { currentFingerprintOf, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
+import { currentFingerprintOf, sealSourceOf, type OwnerLocalVerify } from '@/lib/trust/trust-recipe';
 import { VERIFY_SHEET_COPY } from '@/components/verify/verify-copy';
 import {
   defaultShareSettings,
@@ -250,8 +250,8 @@ export function ContactDetailDialog({
                 className="flex items-center gap-2"
                 style={{ color: E.text, fontFamily: E.fontSans }}
               >
-                {svrn && currentFingerprintOf(contact) ? (
-                  <IdentitySeal fingerprint={currentFingerprintOf(contact)} size={32} />
+                {svrn && sealSourceOf(contact) ? (
+                  <IdentitySeal fingerprint={sealSourceOf(contact)} size={32} />
                 ) : (
                   <span
                     className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full"

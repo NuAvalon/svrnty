@@ -51,6 +51,8 @@ export interface CasIO<R extends { id: string }> {
   manifestKey(owner: string): string;
   readManifest(owner: string): Promise<StoredRow>;
   decrypt(raw: Record<string, unknown>): Promise<R>;
+  /** Attach separately stored fields to the opened row and pin their source for this attempt. */
+  join?(raw: Record<string, unknown>, existing: R): Promise<Expect[]>;
   /** The gates that must hold on the finished record (key binding, verify-before-trust); throws to refuse. Runs on every attempt. */
   finalize(existing: R, next: R): Promise<R>;
   encrypt(next: R): Promise<Record<string, unknown>>;
@@ -98,6 +100,7 @@ export async function casUpdateWith<R extends { id: string }>(
     const owner = raw.owner_fingerprint as string;
     const manifestBefore = await io.readManifest(owner);
     const existing = await io.decrypt(raw);
+    const pins = await io.join?.(raw, existing) ?? [];
     const built = build(existing);
     if (built === null) return { applied: false, attempts: attempt };
     const next = await io.finalize(existing, built);
@@ -109,6 +112,7 @@ export async function casUpdateWith<R extends { id: string }>(
       [
         { store: 'contacts', key: id, expected: raw },
         { store: 'settings', key: io.manifestKey(owner), expected: manifestBefore },
+        ...pins,
         ...bound.expects,
       ],
       [...first, { store: 'contacts', value: stored }, manifest],

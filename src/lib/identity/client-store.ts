@@ -49,7 +49,8 @@ import type { BeaconStorePort, LatchPort } from '../crypto/beacon-client';
 import { withSafetyWrite, SAFETY_BOOK_LOCK } from '@/lib/contacts/safety-write';
 import { UnreadableContactRows } from '@/lib/contacts/unreadable-rows';
 import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasIO, type Expect, type StoredRow } from './contact-cas';
-import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, currentFingerprintOf, VerificationKeyChanged, type OwnerLocalVerify } from '../trust/trust-recipe';
+import { readFirst, readFirstKeys } from './identity-chain';
+import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, carryStamp, currentFingerprintOf, VerificationKeyChanged, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged, withoutVerifyAndTrust } from '../trust/owner-made-state';
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
@@ -2636,6 +2637,162 @@ export async function restoreCarriedOutboundPasses(ownerFingerprint: string, car
   });
 }
 
+// The first documents are checked once. Only their proven binding and state
+// hash live here. No row, import or backup supplies this record.
+const PROVEN_IDENTITIES_RECORD_ID = 'contacts:proven-identities';
+const provenIdentitiesSettingKey = (owner: string) => `proven_identities:${owner}`;
+type ProvenIdentity = { did: string; current_fp: string; root: string };
+
+export function parseProvenIdentities(input: unknown): ProvenIdentity[] | null {
+  if (!Array.isArray(input)) return null;
+  const dids = new Set<string>(), people = new Set<string>();
+  const out: ProvenIdentity[] = [];
+  for (const item of input) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) ||
+        Object.keys(item).length !== 3 || !['did', 'current_fp', 'root'].every(k => Object.hasOwn(item, k))) return null;
+    const { did, current_fp, root } = item;
+    if (![did, current_fp, root].every(v => typeof v === 'string' && CANONICAL_PEER_ID.test(v))) return null;
+    if (did === current_fp || dids.has(did) || people.has(current_fp)) return null;
+    dids.add(did);
+    people.add(current_fp);
+    out.push({ did, current_fp, root });
+  }
+  return out;
+}
+
+// A missing row is empty. Even a present row with a missing payload is damage.
+async function readIdentities(owner: string, pins?: Expect[]): Promise<ProvenIdentity[] | null> {
+  const key = provenIdentitiesSettingKey(owner);
+  const row = await txGet<SealedRow>('settings', key);
+  pins?.push({ store: 'settings', key, expected: row });
+  if (!row) return [];
+  const held = await decodeSealed(row, owner, PROVEN_IDENTITIES_RECORD_ID, parseProvenIdentities);
+  return held.state === 'ok' ? held.value : null;
+}
+
+async function identityMap(owner: string, pins?: Expect[]) {
+  const entries = await readIdentities(owner, pins).catch(error => {
+    if (pins) throw error; // a commit cannot proceed without a compare
+    return null;
+  });
+  return new Map(entries?.map(entry => [entry.current_fp, entry]));
+}
+
+async function openContact(raw: Record<string, unknown>, identities: ReadonlyMap<string, ProvenIdentity>, memory: PeopleMemory) {
+  const row = await decryptContactIfNeeded(raw);
+  await joinIdentity(raw, row, identities, memory);
+  return row;
+}
+
+async function joinIdentity(raw: Record<string, unknown>, row: ContactRecord, identities: ReadonlyMap<string, ProvenIdentity>, memory: PeopleMemory | null) {
+  if (!identities.size) return;
+  const who = await rememberedPerson(raw, row, memory);
+  const held = who.binds && identities.get(who.person);
+  if (held) {
+    row.did = held.did;
+    row.current_fp = held.current_fp;
+  }
+}
+
+// `memory` is taken by the caller in its FIRST step, before anything is awaited: a lock or a switch on the way replaces _people, and what is
+// worked out after it goes into the old map, which nothing reads any more. null = use what is remembered, add nothing.
+async function rememberedPerson(raw: Record<string, unknown>, row: ContactRecord, memory: PeopleMemory | null) {
+  const key = `${row.owner_fingerprint}|${row.id}`;
+  const known = (memory ?? _people).get(key);
+  if (known && sameStoredRow(known.row, raw)) return known.who;
+  const who = await personRowOf(row.id, row);
+  memory?.set(key, { row: raw, who });
+  return who;
+}
+
+async function identityOp(owner: string, entries: ProvenIdentity[], people: PersonRow[], snap: SessionSnapshot): Promise<TxOp> {
+  const present = new Set(people.filter(p => p.binds).map(p => p.person));
+  const remaining = entries.filter(e => present.has(e.current_fp));
+  const value = await encryptContactRecord(snap.key, PROVEN_IDENTITIES_RECORD_ID, owner, remaining);
+  return { store: 'settings', value: { key: provenIdentitiesSettingKey(owner), value } };
+}
+
+// Use the very envelopes that will be compared, including on old books.
+async function peopleInBook(book: ContactRecord[], pins: Expect[], memory: PeopleMemory, removed?: string) {
+  const byId = new Map(book.map(row => [row.id, row]));
+  const people: PersonRow[] = [];
+  for (const pin of pins) {
+    if (pin.store !== 'contacts' || pin.key === removed || !pin.expected) continue;
+    people.push(await rememberedPerson(pin.expected, byId.get(pin.key)!, memory));
+  }
+  return people;
+}
+
+/**
+ * What a Remove owes the list. The list row is always compared, so a recording that lands on the way is seen. It is written only when an entry has to leave
+ * (no remaining row's own keys give its id) or when it can't be read. Compared beside it: only the rows that keep an entry here. An edit of anybody else must not stop a Remove.
+ * So a contact without keys that is linked to exactly these keys during the Remove loses its DID. That never gives one, and the first document can be recorded again.
+ */
+async function identitiesAfterRemoval(owner: string, id: string, book: ContactRecord[], pins: Expect[], snap: SessionSnapshot, memory: PeopleMemory): Promise<ContactWriteExtra> {
+  const expects: Expect[] = [];
+  const entries = await readIdentities(owner, expects);
+  if (entries?.length === 0) return { expects, ops: [] };
+  const listed = new Set(entries?.map(e => e.current_fp));
+  const keeping = (await peopleInBook(book, entries ? pins : [], memory, id)).filter(p => p.binds && listed.has(p.person));
+  const kept = new Set(keeping.map(p => p.person));
+  if (entries && entries.every(e => kept.has(e.current_fp))) return { expects, ops: [] };
+  const rows = new Set(keeping.map(p => p.id));
+  expects.push(...pins.filter(pin => pin.store === 'contacts' && rows.has(pin.key)));
+  return { expects, ops: [await identityOp(owner, entries ?? [], keeping, snap)] };
+}
+
+type RecordIdentityResult = 'recorded' | 'same' | 'conflict' | 'no-contact' | { refused: string };
+
+export async function recordFirstIdentity(owner: string, first: Uint8Array, firstKeys: Uint8Array): Promise<RecordIdentityResult> {
+  if (!(first instanceof Uint8Array) || !(firstKeys instanceof Uint8Array)) return { refused: 'bytes' };
+  const doc = readFirst(first);
+  if (!doc.ok) return { refused: doc.reason };
+  const keys = readFirstKeys(firstKeys, doc.value);
+  if (!keys.ok) return { refused: keys.reason };
+  const did = bytesToHex(doc.value.did), currentId = bytesToHex(doc.value.fingerprint), root = bytesToHex(doc.value.stateHash);
+  if (did === spellingOf(owner) || currentId === spellingOf(owner)) return { refused: 'self' };
+
+  const session = sealSnapshot();
+  const manifest = contactManifestSettingKey(owner);
+  for (let attempt = 0; attempt < UPDATE_MAX_ATTEMPTS; attempt++) {
+    assertLive(session);
+    const memory = _people;
+    const expects: Expect[] = [{ store: 'settings', key: manifest, expected: await txGet<StoredRow>('settings', manifest) }];
+    let book: ContactRecord[];
+    try { book = await getAllContacts(owner, expects, 'stored'); }
+    catch { assertLive(session); return { refused: 'unreadable-contact' }; }
+    const people = await peopleInBook(book, expects, memory);
+    const answer = whoAnswers(people, currentId);
+    if (!answer || answer.blocked || !people.some(p => p.binds && p.person === currentId && p.id === answer.id)) return 'no-contact';
+    const standing = await blockStanding(owner, currentId);
+    if (standing.kind === 'on-list' || standing.latch === 'frozen') return 'no-contact';
+    if (standing.latch === 'unreadable' || (standing.kind === 'cannot-tell' && !standing.noList)) return { refused: 'unreadable-blocks' };
+    expects.push(...standing.pins);
+    const held = await readIdentities(owner, expects);
+    if (!held) return { refused: 'unreadable' };
+    const previous = held.find(e => e.did === did || e.current_fp === currentId);
+    if (previous) return previous.did === did && previous.current_fp === currentId && previous.root === root ? 'same' : 'conflict';
+    const next = [...held, { did, current_fp: currentId, root }];
+    const extra = async (snap: SessionSnapshot) => {
+      assertLive(session);
+      return { expects, ops: [await identityOp(owner, next, people, snap)] };
+    };
+    // A null patch skips the entire CAS, including extra. Compare the same raw
+    // book on both roads so a Verify in that gap forces a fresh decision.
+    try {
+      const contact = book.find(row => row.id === answer.id)!;
+      if (carriesOwnerStamp(contact)) {
+        const result = await casWithin(ownerVerifyCasIO, answer.id, (row) => carryStamp(row, currentId), extra);
+        if (result.applied) return 'recorded';
+      }
+      if (await commitExtra(extra)) return 'recorded';
+    } catch (error) {
+      if (!(error instanceof ContactConflictError) && !(error instanceof Error && error.message === 'Contact not found')) throw error;
+    }
+  }
+  throw new ContactConflictError('record identity', UPDATE_MAX_ATTEMPTS);
+}
+
 // ── The owner's PAIR KEYS (K: one secret per person, made at the joiner's Admit, carried once in the joiner-response) ───────────────────────────────────
 // #1105 M1b. ONE owner-sealed record, ONE entry per person, listed in OWNER_SEALED_SETTINGS. K is a long-lived pair secret, so: never in exportAll, the plaintext
 // or encrypted backup, an import or a contact.update; only the passphrase-sealed vault carries it, together with the passes of the same
@@ -4370,6 +4527,7 @@ export const OWNER_SEALED_SETTINGS: ReadonlyArray<{ name: string; recordId: stri
   { name: 'restored-from-old-backup', recordId: RESTORED_FROM_OLD_BACKUP_RECORD_ID, settingKey: restoredFromOldBackupSettingKey },
   { name: 'gate-passes', recordId: GATE_PASSES_RECORD_ID, settingKey: gatePassesSettingKey },
   { name: 'gate-outbound-passes', recordId: GATE_OUTBOUND_RECORD_ID, settingKey: gateOutboundSettingKey },
+  { name: 'proven-identities', recordId: PROVEN_IDENTITIES_RECORD_ID, settingKey: provenIdentitiesSettingKey },
   { name: 'pair-keys', recordId: PAIR_KEYS_RECORD_ID, settingKey: pairKeysSettingKey },
   { name: 'second-sets', recordId: SECOND_SETS_RECORD_ID, settingKey: secondSetsSettingKey },
   { name: 'unanswered-sets', recordId: UNANSWERED_SETS_RECORD_ID, settingKey: unansweredSetsSettingKey },
@@ -5900,10 +6058,10 @@ async function buildContactManifestOp(ownerFingerprint: string, entries: Manifes
 }
 
 // A stored contact has its own key fields. Only projected edges use peer aliases.
-// Only identity documents can prove did and current_fp, and no such path exists yet.
+// Only the separate owner-sealed list can supply did and current_fp.
 // metadata.sample_fingerprint stood in for a number on demo contacts that are gone; nothing writes it any more.
 const EXCLUDED_CONTACT_FIELDS = [
-  'did', 'current_fp', 'peer_fingerprint', 'peer_public_key', 'peer_pq_kem_public_key', 'peer_pq_sig_public_key',
+  'did', 'current_fp', 'proven_identities', 'peer_fingerprint', 'peer_public_key', 'peer_pq_kem_public_key', 'peer_pq_sig_public_key',
 ] as const;
 
 function withoutForeignIdentityFields<T extends object>(row: T): T {
@@ -6297,10 +6455,16 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
   // trusted contact, or un-trusting, passes). Going from Known to Trusted takes a deliberate step of its own.
   const wasTrusted = existing.trust_level === 'trusted' || existing.trust_level === 'verified' || (existing as { trusted?: boolean }).trusted === true;
   const nowTrusted = next.trust_level === 'trusted' || next.trust_level === 'verified' || (next as { trusted?: boolean }).trusted === true;
+  // Losing the keys ends verification, even if the same keys are linked later.
+  if (!pk && existing.public_key && carriesOwnerStamp(existing)) {
+    next = { ...next, ...withoutVerifyAndTrust(next) };
+  }
+  // Only the CAS read can supply the identity used for a promotion.
+  if (pk && existing.did) next = { ...next, did: existing.did, current_fp: existing.current_fp };
   if (trustGrantRefused(wasTrusted, nowTrusted, next as Parameters<typeof trustGrantRefused>[2])) {
     throw new ContactUpdateRefused('verify-before-trust', 'verify-before-trust: refusing to promote a contact to trusted without owner verification (in-person / other-channel). Verify first. [pt5 survivor-safety gate]');
   }
-  return next;
+  return withoutForeignIdentityFields(next);
 }
 
 /**
@@ -6369,6 +6533,8 @@ async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[], onD
   return false;
 }
 function plainCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[]): Promise<boolean> {
+  // The legacy removal can now include a sealed identity list.
+  if (expects.some(isEpochExpect)) return sealedCommit(db, expects, ops);
   return commitIfUnchanged(db, expects, ops);
 }
 
@@ -6384,6 +6550,11 @@ const contactCasIO: CasIO<ContactRecord> = {
   manifestKey: contactManifestSettingKey,
   readManifest: (owner) => txGet<Record<string, unknown>>('settings', contactManifestSettingKey(owner)),
   decrypt: (raw) => decryptContactIfNeeded(raw),
+  join: async (raw, existing) => {
+    const pins: Expect[] = [];
+    await joinIdentity(raw, existing, await identityMap(existing.owner_fingerprint, pins), null);
+    return pins;
+  },
   finalize: (existing, next) => finalizeContactUpdate(existing, next),
   encrypt: async (next) => (await buildStoredContactNow(next)).row,
   encryptBound: async (next) => {
@@ -6393,7 +6564,7 @@ const contactCasIO: CasIO<ContactRecord> = {
   },
   // enc-b B4: the manifest over the post-update set (this id's version replaced), written in the SAME tx as the record.
   manifestOp: async (owner, next) => {
-    const entries = (await getAllContacts(owner)).map((c) =>
+    const entries = (await getAllContacts(owner, undefined, 'stored')).map((c) =>
       c.id === next.id ? { id: next.id, version: typeof next.version === 'number' ? next.version : 0 } : toManifestEntry(c),
     );
     return buildContactManifestOp(owner, entries);
@@ -6401,7 +6572,7 @@ const contactCasIO: CasIO<ContactRecord> = {
   commit: async (expects, ops) => sealedCommit(await openDB(), expects, ops),
 };
 
-// The same store, with the one gate that lets a stamp change. Two users: ownerVerifyContact, which writes one, and endVerifyAndTrustWithin, which only takes one off.
+// The same store, with the one gate that lets a stamp change. Verify writes a stamp, relinking removes one, and recording can only move an exact match.
 const ownerVerifyCasIO: CasIO<ContactRecord> = {
   ...contactCasIO,
   finalize: (existing, next) => finalizeContactUpdate(existing, next, { stampEntry: true }),
@@ -6436,8 +6607,11 @@ export async function updateContact(id: string, updates: ContactUpdate): Promise
  */
 export async function ownerVerifyContact(id: string, method: OwnerLocalVerify['method'], compared: string): Promise<void> {
   assertUnlockedForContactWrite('ownerVerifyContact');
+  const input = typeof compared === 'string' ? compared.trim().toLowerCase() : undefined;
   await casUpdateWith(ownerVerifyCasIO, id, (fresh) => {
     const current = currentFingerprintOf(fresh);
+    // Compare in the held spelling, keeping it intact for a refusal or retry.
+    const compared = typeof current === 'string' && current.trim().toLowerCase() === input ? current : input;
     if (current !== compared) throw new VerificationKeyChanged(current);
     return mergeContactUpdate(fresh, ownerVerifyPersistPatch(fresh.metadata, method, current, fresh) as unknown as Partial<ContactRecord>);
   });
@@ -6627,9 +6801,12 @@ export async function updateContactsWithin(
     let written: string[] = [];
     const attempts = await casRetry('ask-once', async () => {
       const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC, the row seals and the commit are judged by one snapshot
+      const memory = _people;
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
       const raws = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
-      const book = await Promise.all(raws.map(decryptContactIfNeeded));
+      const identityPins: Expect[] = [];
+      const identities = await identityMap(ownerFingerprint, identityPins);
+      const book = await Promise.all(raws.map(raw => openContact(raw, identities, memory)));
       const saved = await readPendingVisibilityRecord(ownerFingerprint);
       // A saved No is read here WITHOUT the 30 day window, but only per read: any later write to the saved choices drops entries older than 30 days. An entry is removed by the Gate's Admit and No, by the hand add and by every file add; the owner's sealed-vault restore and a hand add of somebody already a contact leave it (an entry left that way can only keep somebody OUT of a bulk Yes); one that is there keeps the person out of the draw and out of a Yes.
       const off = new Set(saved.state === 'ok' ? Object.entries(saved.map).filter(([, e]) => e.v === 'off').map(([k]) => k) : []);
@@ -6643,7 +6820,7 @@ export async function updateContactsWithin(
       if (patches.size === 0) { written = []; return true; }
       // Last look before the writes: another identity opened since the read means these rows are not the ones this call was started for.
       if ((await getActiveFingerprint()) !== ownerFingerprint) throw new Error('updateContactsWithin: another identity is open now; nothing was written');
-      const expects: Expect[] = [{ store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap), { store: 'settings', key: pendingVisibilitySettingKey(ownerFingerprint), expected: saved.row }];
+      const expects: Expect[] = [{ store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap), ...identityPins, { store: 'settings', key: pendingVisibilitySettingKey(ownerFingerprint), expected: saved.row }];
       const ops: TxOp[] = [];
       const ids: string[] = [];
       for (const [i, held] of book.entries()) {
@@ -6709,12 +6886,13 @@ async function removalBlock(owner: string, rows: ContactRecord[], gone: ContactR
 
 // A plaintext delete cannot carry a sealed put. Write the list first, then
 // compare the resulting row again with the book when deleting the contact.
-async function preparePlainRemoval(owner: string, id: string): Promise<Expect[] | 'retry'> {
+async function preparePlainRemoval(owner: string, id: string): Promise<ContactWriteExtra | 'retry'> {
   const snap = sealSnapshot();
+  const memory = _people;
   const key = contactManifestSettingKey(owner);
   if (await txGet<StoredRow>('settings', key)) return 'retry';
   const book: Expect[] = [];
-  const rows = await getAllContacts(owner, book);
+  const rows = await getAllContacts(owner, book, 'stored');
   const gone = rows.find(row => row.id === id);
   const gonePin = book.find(pin => pin.store === 'contacts' && pin.key === id);
   if (!gone || !gonePin) return 'retry'; // deleted meanwhile, or no longer in use because another writer sealed the book: the caller looks which
@@ -6729,7 +6907,8 @@ async function preparePlainRemoval(owner: string, id: string): Promise<Expect[] 
     }
     pins.push(change.row ? { ...change.pin, expected: change.row } : change.pin);
   }
-  return pins;
+  const left = await identitiesAfterRemoval(owner, id, rows, book, snap, memory);
+  return { expects: [...pins, ...left.expects, epochExpectOf(snap)], ops: [{ store: 'contacts', delete: id }, ...left.ops] };
 }
 
 /** releaseJoinerFp: the person also leaves every issued-code row. personSetsOf: the person's whole set (both passes, K, a waiting or leaving set) leaves in the same commit (M4,
@@ -6750,10 +6929,9 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
   if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
     for (let attempt = 0; attempt < UPDATE_MAX_ATTEMPTS; attempt++) {
       if (!await txGet('contacts', id)) return { inviteDeferred: false }; // already gone: removing is idempotent
-      const pins = await preparePlainRemoval(owner, id);
-      if (pins === 'retry' || !await plainCommit(await openDB(), pins, [{ store: 'contacts', delete: id }])) continue;
-      // M4 on a book that cannot be sealed: the person's set leaves in a SECOND commit right after the delete (the sealed lists are their own records; the plaintext row's
-      // commit cannot carry them). THE BOUND: not one commit on this road; if that commit cannot be made either, one console line says the set stayed (no id).
+      const removal = await preparePlainRemoval(owner, id);
+      if (removal === 'retry' || !await plainCommit(await openDB(), removal.expects, removal.ops)) continue;
+      // Pair sets on an old book still leave in a separate commit after the delete.
       if (opts?.personSetsOf) {
         const leftSet = await commitExtra((snap) => personSetsLeaveRows(owner, opts.personSetsOf!, undefined, snap)).then((ok) => { if (ok) fireTrustEvidenceChange(owner); return !ok; }, () => true);
         if (leftSet) console.warn('[contacts] a Remove on a book that could not be sealed left the person\'s set in place');
@@ -6769,21 +6947,24 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     setsWrote = false;
     let deferredThisAttempt = false;
     const snap = sealSnapshot(); // FIRST in the attempt: the manifest MAC and the commit are judged by one snapshot
+    const memory = _people;
     const raw = await txGet<Record<string, unknown>>('contacts', id);
     if (!raw) return true; // already gone: removing is idempotent
     if ((raw.owner_fingerprint ?? '') !== owner) throw new Error('Contact owner changed during removal');
     const manifestKey = contactManifestSettingKey(owner);
     const manifestBefore = await txGet<StoredRow>('settings', manifestKey);
     const pins: Expect[] = [];
-    const bookNow = await getAllContacts(owner, pins);
+    const bookNow = await getAllContacts(owner, pins, 'stored');
     const goneContact = bookNow.find((c) => c.id === id);
     // The deleted row is compared as the book read it, so the flag that was judged is the flag that goes.
     const gonePin: Expect = pins.find((e) => e.store === 'contacts' && e.key === id) ?? { store: 'contacts', key: id, expected: raw };
     const expected: Expect[] = [gonePin, { store: 'settings', key: manifestKey, expected: manifestBefore }, epochExpectOf(snap)];
     const change = goneContact ? await removalBlock(owner, bookNow, goneContact, snap, pins) : null;
+    const left = await identitiesAfterRemoval(owner, id, bookNow, pins, snap, memory);
+    expected.push(...left.expects);
     const postRemoveEntries = bookNow.filter((c) => c.id !== id).map(toManifestEntry);
     const removeManifestOp = await buildContactManifestOp(owner, postRemoveEntries);
-    const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp];
+    const ops: TxOp[] = [{ store: 'contacts', delete: id }, removeManifestOp, ...left.ops];
     if (change) {
       expected.push(change.pin, ...change.read.filter((e) => e !== gonePin));
       if (change.row) ops.push({ store: 'settings', value: change.row });
@@ -6837,7 +7018,7 @@ async function decryptContactIfNeeded(rec: any): Promise<ContactRecord> {
     );
     return withoutForeignIdentityFields({ ...body, id: rec.id, owner_fingerprint: rec.owner_fingerprint });
   }
-  return withoutForeignIdentityFields(rec as ContactRecord);
+  return withoutForeignIdentityFields({ ...rec } as ContactRecord);
 }
 
 /**
@@ -6910,13 +7091,15 @@ async function healBeforeWrite(owner: string): Promise<void> {
 
 /** One contact of this owner's book, by its id: the same answer as the list (getAllContacts). A row that carries another owner is nobody here, so a caller always says whose book it means. */
 export async function getContact(id: string, ownerFingerprint: string): Promise<ContactRecord | null> {
+  const memory = _people;
   const rec = await txGet<any>('contacts', id);
   if (!rec || rec.owner_fingerprint !== ownerFingerprint) return null;
   if (!openedWithKey(rec) && (await bookWasEverSealed(rec.owner_fingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', rec.owner_fingerprint)))) return null;
-  return decryptContactIfNeeded(rec);
+  return openContact(rec, await identityMap(ownerFingerprint), memory);
 }
 
 export async function getContactByFingerprint(ownerFingerprint: string, fingerprint: string): Promise<ContactRecord | null> {
+  const memory = _people;
   // By the PERSON (person-lookup.ts): the id the rows' own keys give, or the exact spelling one was stored under. The blinded index is not asked: it sits outside the seal, and it
   // knows only one spelling. So an index migration that lands in between cannot turn a contact into "not a contact" either.
   const asked = spellingOf(fingerprint);
@@ -6930,7 +7113,7 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
     for (const row of closed) if (await indexNames(ownerFingerprint, row, fingerprint)) await decryptContactIfNeeded(row);
     return null;
   }
-  const rec = await decryptContactIfNeeded(rows.find((r) => r.id === answer.id));
+  const rec = await openContact(rows.find((r) => r.id === answer.id)!, await identityMap(ownerFingerprint), memory);
   return answer.blocked ? { ...rec, ...blockPatch(rec, true) } : rec;
 }
 
@@ -6939,7 +7122,8 @@ export async function getContactByFingerprint(ownerFingerprint: string, fingerpr
  * ids of the book, so it is in memory only and is dropped at every lock and every identity switch. The map is REPLACED then, never emptied: a look-up that is still running fills the
  * old one, which nothing reads any more.
  */
-let _people = new Map<string, { row: Record<string, unknown>; who: PersonRow }>();
+type PeopleMemory = Map<string, { row: Record<string, unknown>; who: PersonRow }>;
+let _people: PeopleMemory = new Map();
 /** The same for the block question: every full id a row stands for (personIdsOfRow), under the same terms. Asked for every answer that arrives, so without it anybody who ever had an invite could make this device work through the keys of the whole book, again and again. */
 let _idsOfRows = new Map<string, { row: Record<string, unknown>; ids: string[] }>();
 onSessionLock(() => { _people = new Map(); _idsOfRows = new Map(); });
@@ -6960,9 +7144,7 @@ async function peopleOf(owner: string, rows: Array<Record<string, unknown>>): Pr
     if (known && sameStoredRow(known.row as StoredRow, row as StoredRow)) { people.push(known.who); continue; }
     let rec: ContactRecord;
     try { rec = await decryptContactIfNeeded(row); } catch { if (snap) assertLive(snap); closed.push(row); continue; }
-    const who = await personRowOf(row.id, rec);
-    remembered.set(key, { row, who });
-    people.push(who);
+    people.push(await rememberedPerson(row, rec, remembered));
   }
   for (const key of remembered.keys()) if (key.startsWith(`${owner}|`) && !held.has(key)) remembered.delete(key);
   if (snap) assertLive(snap);
@@ -7020,10 +7202,13 @@ async function freeIndexFor(owner: string, stored: Record<string, unknown>, next
   return { expects, ops: [...cleared, ...set] };
 }
 
-export async function getAllContacts(ownerFingerprint: string, pins?: Expect[]): Promise<ContactRecord[]> {
+export async function getAllContacts(ownerFingerprint: string, pins?: Expect[], view: 'joined' | 'stored' = 'joined'): Promise<ContactRecord[]> {
+  const memory = _people;
   const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
   if (pins) for (const raw of recs) pins.push({ store: 'contacts', key: String(raw.id), expected: raw });
-  return Promise.all(recs.map(decryptContactIfNeeded));
+  if (view === 'stored') return Promise.all(recs.map(decryptContactIfNeeded));
+  const identities = await identityMap(ownerFingerprint, pins);
+  return Promise.all(recs.map(raw => openContact(raw, identities, memory)));
 }
 
 /** A contact row of this book does not open. The book screens show one neutral line for it (never a count or a name), and refuse their writes while it lasts. */
@@ -7046,9 +7231,11 @@ export async function assertBookOpens(ownerFingerprint: string): Promise<void> {
  * keeps getAllContacts, which fails closed on such a row. A locked session is not an unreadable row: it throws, as getAllContacts does.
  */
 export async function listReadableContacts(ownerFingerprint: string): Promise<{ contacts: ContactRecord[]; unreadable: number }> {
+  const memory = _people;
   const recs = await rowsInUse(ownerFingerprint, await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint));
   if (!_sessionKey && recs.some(openedWithKey)) throw new Error('Session locked — cannot decrypt contact');
-  const opened = await Promise.all(recs.map((r) => decryptContactIfNeeded(r).then((c) => c, () => null)));
+  const identities = await identityMap(ownerFingerprint);
+  const opened = await Promise.all(recs.map((r) => openContact(r, identities, memory).then((c) => c, () => null)));
   if (!_sessionKey && recs.some(openedWithKey)) throw new Error('Session locked — cannot decrypt contact'); // locked during the reads: not unreadable rows
   const contacts = opened.filter((c): c is ContactRecord => c !== null);
   return { contacts, unreadable: opened.length - contacts.length };
@@ -7298,7 +7485,7 @@ export async function exportAll(fingerprint: string, includePrivateKeys: boolean
     version: '1.0',
     exported_at: new Date().toISOString(),
     identity,
-    contacts: await getAllContacts(fingerprint),
+    contacts: await getAllContacts(fingerprint, undefined, 'stored'),
   };
   // Only a record we could READ is exported; an absent or unreadable one is left out, never guessed.
   const delivery = await readDeliveryDefault(fingerprint);

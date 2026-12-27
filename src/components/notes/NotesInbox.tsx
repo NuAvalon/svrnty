@@ -47,7 +47,7 @@ import { notesStoreOwner } from '@/lib/messaging/store';
 import { readIfStillOwner } from './read-if-still-owner';
 import { getCantOpenSDismissedAt, listDeadLetters, setCantOpenSDismissedAt } from '@/lib/messaging/dead-letter-store';
 import type { DeadLetterRow } from '@/lib/sync/dead-letter';
-import { currentFingerprintOf } from '@/lib/trust/trust-recipe';
+import { sealSourceOf } from '@/lib/trust/trust-recipe';
 import { toNoteableContacts, type ContactRow } from './notes-contacts';
 import { NOTES_BOUNDS, NOTES_COPY, notSentMessage, ratchetOffMessage, senderLoadProblem } from './notes-copy';
 import {
@@ -786,7 +786,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                       onClick={() => onPickContact(person.fingerprint)}
                     >
                       <span className="notes-hex" aria-hidden="true">
-                        {currentFingerprintOf(source) && <IdentitySeal fingerprint={currentFingerprintOf(source)} size={26} />}
+                        {sealSourceOf(source) && <IdentitySeal fingerprint={sealSourceOf(source)} size={26} />}
                       </span>
                       <span style={{ minWidth: 0, flex: 1 }}>
                         <span style={{ display: 'block', fontSize: 15, fontWeight: 600, color: E.text }}>
@@ -894,7 +894,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                 }}
               >
                 <span className="notes-hex" aria-hidden="true">
-                  {currentFingerprintOf(selectedSource) && <IdentitySeal fingerprint={currentFingerprintOf(selectedSource)} size={32} />}
+                  {sealSourceOf(selectedSource) && <IdentitySeal fingerprint={sealSourceOf(selectedSource)} size={32} />}
                 </span>
                 <span style={{ minWidth: 0 }}>
                   <span style={{ display: 'block', fontSize: 16, fontWeight: 600, color: 'inherit' }}>

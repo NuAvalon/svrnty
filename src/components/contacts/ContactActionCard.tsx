@@ -6,7 +6,7 @@
  */
 
 import type { CSSProperties, ReactNode } from 'react';
-import { currentFingerprintOf, type KeySource } from '@/lib/trust/trust-recipe';
+import { sealSourceOf, type KeySource } from '@/lib/trust/trust-recipe';
 import { ChevronDown } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
@@ -108,9 +108,9 @@ export function ContactActionCard({
       {banner}
       {removedBeforeNotice ? <RemovedBeforeNotice {...removedBeforeNotice} /> : null}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-        {contact && currentFingerprintOf(contact) ? (
+        {contact && sealSourceOf(contact) ? (
           <span className="contact-hex" aria-hidden="true">
-            <IdentitySeal fingerprint={currentFingerprintOf(contact)} size={28} />
+            <IdentitySeal fingerprint={sealSourceOf(contact)} size={28} />
           </span>
         ) : (
           <div

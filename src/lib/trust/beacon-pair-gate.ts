@@ -68,8 +68,8 @@ export function createPairGate<C extends GateContact>(deps: PairGateDeps<C>): Pa
         if (typeof derived !== 'string' || !DURABLE_ID.test(derived)) return NO;
         if (c.fingerprint !== derived) return NO; // byte-equal: a prefix, an upper-case or a spaced spelling of the right key is a different string
         if ((await deps.trustAnswer(c, derived)) !== true) return NO;
-        if ('did' in c && c.did !== derived) return NO;
         const current = currentFingerprintOf(c);
+        if ('did' in c && (typeof c.did !== 'string' || !DURABLE_ID.test(c.did) || current !== derived)) return NO;
         if (!current || (await deps.stampMatches(c, current)) !== true) return NO;
         if (c.beacon_key_signer !== derived) return NO;
         const held = knownBeaconOf(c);
