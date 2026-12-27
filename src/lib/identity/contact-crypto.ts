@@ -391,6 +391,30 @@ export async function deriveKnowRowIdKey(keys: Pick<ContactCryptoKeys, 'indexBas
   );
 }
 
+/** The label of the identity-hold row-id key. Its own label, so a person's hold row can never be linked to his Know rows, his carrier rows or his index entry. */
+export const HOLD_ROW_ID_INFO = 'svrnty:identity-hold-rowid:v1';
+
+/**
+ * ONE owner's identity-hold row-id key: HKDF-Expand(master, info = HOLD_ROW_ID_INFO || 0x00 || ownerFingerprint), built like deriveKnowRowIdKey, from indexBase and
+ * indexSalt (never keys.indexKey, so the index migration doesn't move these rows). A person's row id is hex(HMAC-SHA256(this key, DID)). Non-extractable, ['sign'] only.
+ */
+export async function deriveHoldRowIdKey(keys: Pick<ContactCryptoKeys, 'indexBase' | 'indexSalt'>, ownerFingerprint: string): Promise<CryptoKey> {
+  if (typeof ownerFingerprint !== 'string' || ownerFingerprint.length === 0 || ownerFingerprint.includes('\u0000')) throw new Error('hold row-id key: a non-empty owner without NUL is required');
+  const label = new TextEncoder().encode(HOLD_ROW_ID_INFO);
+  const owner = new TextEncoder().encode(ownerFingerprint);
+  const info = new Uint8Array(label.length + 1 + owner.length);
+  info.set(label, 0);
+  info[label.length] = 0;
+  info.set(owner, label.length + 1);
+  return crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: keys.indexSalt, info },
+    keys.indexBase,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+}
+
 /** The label of the carrier store's contact tag key. Its own label, so a contact's carrier rows can never be linked to its Know rows or its index entry. */
 export const CARRIER_ROW_ID_INFO = 'svrnty:carrier-rowid:v1';
 

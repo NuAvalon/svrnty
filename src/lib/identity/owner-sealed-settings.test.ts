@@ -64,13 +64,13 @@ test('S2 the list has no duplicate name, id or key, and its ids are the reserved
   assert.equal(new Set(listed.map((l) => l.name)).size, listed.length, 'names are unique');
   assert.equal(new Set(listed.map((l) => l.recordId)).size, listed.length, 'record ids are unique');
   assert.equal(new Set(listed.map((l) => l.settingKey)).size, listed.length, 'setting keys are unique');
-  assert.deepEqual(listed.map((l) => l.name), ['install', 'suppression', 'held-affirms', 'delivery-default', 'lens-book', 'beacon-seeds', 'beacon-key', 'beacon-confirmed', 'removed-contacts', 'suppression-pending', 'restored-from-old-backup', 'gate-passes', 'gate-outbound-passes', 'proven-identities', 'pair-keys', 'second-sets', 'unanswered-sets', 'ended-invites', 'held-answers', 'consumed-answers', 'restore-mark', 'trust-grants', 'method-history', 'owner-card', 'local-methods', 'pending-visibility', 'visibility-default', 'atrest-codes', 'atrest-gate']);
+  assert.deepEqual(listed.map((l) => l.name), ['install', 'suppression', 'held-affirms', 'delivery-default', 'lens-book', 'beacon-seeds', 'beacon-key', 'beacon-confirmed', 'removed-contacts', 'suppression-pending', 'restored-from-old-backup', 'gate-passes', 'gate-outbound-passes', 'proven-identities', 'pair-keys', 'second-sets', 'unanswered-sets', 'ended-invites', 'held-answers', 'consumed-answers', 'restore-mark', 'trust-grants', 'method-history', 'owner-card', 'local-methods', 'pending-visibility', 'visibility-default', 'atrest-codes', 'atrest-gate', 'identity-hold-index']);
   for (const l of listed) assert.match(store, new RegExp(`const ${l.recordId} = '[a-z0-9]+:[a-z-]+';`), `${l.recordId} is a reserved id constant`);
 });
 
-test('S3 the sealed writes that are NOT a listed record are exactly five: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows), the Know session sealer and the carrier sealer (each AAD from the ROW KEY) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
+test('S3 the sealed writes that are NOT a listed record are exactly six: the contact row (its own id), the beacon ports\' sealer (a caller-chosen AAD for the pair and latch rows), the Know session sealer, the carrier sealer and the identity hold sealer (each AAD from the ROW KEY) and the replay store\'s sealer (the AAD is the ROW KEY)', () => {
   const m = [...store.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].map((x) => x[1]);
-  assert.deepEqual(m, ['id', 'aad', 'knowAad', 'carrierAad', 'recordId'], 'the contact row, the beacon sealer, the Know session sealer, the carrier sealer, then the replay store\'s sealer: a sixth lowercase-id site must be classified and covered by the restore check before it is added here');
+  assert.deepEqual(m, ['id', 'aad', 'knowAad', 'carrierAad', 'holdAad', 'recordId'], 'the contact row, the beacon sealer, the Know session sealer, the carrier sealer, the identity hold sealer, then the replay store\'s sealer: a seventh lowercase-id site must be classified and covered by the restore check before it is added here');
   const a = store.indexOf('function beaconSessionSealer(');
   assert.ok(a >= 0, 'the sealer exists');
   assert.match(store.slice(a, store.indexOf('\n}\n', a)), /encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*aad\s*,/, 'the aad site is the beacon sealer');
@@ -90,6 +90,13 @@ test('S3 the sealed writes that are NOT a listed record are exactly five: the co
   assert.ok(c >= 0, 'the carrier sealer exists');
   assert.match(store.slice(c, store.indexOf('\n}\n', c)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*carrierAad\s*,/, 'the carrierAad site is the carrier sealer');
   assert.doesNotMatch(store.slice(heldK, store.indexOf('\n}\n', heldK)), /carrier_|CarrierStore|carrierSealer/, 'and the held set does not enumerate it: the exemption is stated, not an oversight');
+  // The identity hold site, classified: its rows are OWNER RECORDS on the device (identity-hold-store.ts: what this phone knows of one person's key changes), so
+  // unlike the Know and carrier rows they ARE members of the held set (S5b): a restore under another passphrase is refused while one exists. A sealer of its own, so
+  // a change to another collection's sealer can't move these rows.
+  const h = store.indexOf('function holdSealer(');
+  assert.ok(h >= 0, 'the identity hold sealer exists');
+  assert.match(store.slice(h, store.indexOf('\n}\n', h)), /encryptContactRecord\(\s*snapshot\(\)\.key\s*,\s*holdAad\s*,/, 'the holdAad site is the identity hold sealer');
+  assert.match(store.slice(h, store.indexOf('\n}\n', h)), /decryptContactRecord<unknown>\(\s*_sessionKey\s*,\s*holdAad\s*,/, 'and it opens under the same one');
   // The third site, classified: the replay store's rows and salt are a CACHE of replay protection, not owner records, so they are DELIBERATELY not members of the
   // held set that the restore's passphrase check opens (a restore must not read as "stopped partway" because of them). Their safety across a re-key lives elsewhere and is pinned there:
   // a restore that changes the key is refused by the domain guard whenever held records exist, the passphrase change purges them BEFORE it re-keys (gate-claim-glue.test.ts G18), and a
@@ -136,6 +143,20 @@ test('S5 the held set has EVERY row of both beacon collections, mapped with the 
   assert.match(heldSetBody, /sealed\.recordId === ATREST_CODES_RECORD_ID \|\| sealed\.recordId === ATREST_GATE_RECORD_ID/, 'only the two invite rows may be row-local');
   assert.match(openLoopBody, /if \(rec\.form !== 'encrypted'\) return false;[\s\S]*?if \(rec\.form === 'legacy' \|\| rec\.rowLocal === true\) continue;\s*if \(!\(await opens\(rec\)\)\) \{[\s\S]{0,120}return \{ every: false,/, 'a malformed non-row-local record refuses the restore');
   assert.match(openLoopBody, /for \(const rec of held\) \{[\s\S]*?if \(!\(await opens\(rec\)\)\) \{/, 'EVERY member is opened (not one per collection)');
+});
+
+test('S5b the held set has EVERY identity hold row, mapped with the store\'s own AAD; a row that cannot be mapped or parsed is malformed; the snapshot has their place; exportAll never names them', () => {
+  assert.match(heldSetBody, /for \(const key of await txKeysWithPrefix\('settings', holdRowPrefix\(fingerprint\)\)\) \{/, 'EVERY key of the collection');
+  assert.match(heldSetBody, /const holdAad = holdRowAad\(fingerprint, key\);/, 'the AAD comes from the store\'s one definition');
+  assert.match(heldSetBody, /const form: HeldForm = holdAad === null \? 'malformed' : sealedPayloadForm\(payload\);/, 'an unmappable row is malformed, and so is one whose payload is not in the current shape');
+  assert.match(heldSetBody, /kind: 'hold', keySource: 'settings-salt', form, open:/, 'a hold row has no legacy form and is never row-local');
+  assert.match(heldSetBody, /decryptContactRecord\(k, holdAad!, fingerprint,/, 'each row is opened with its own AAD');
+  const snap = fnBody('export async function snapshotOwnerRows');
+  assert.match(snap, /\(await txKeysWithPrefix\('settings', holdRowPrefix\(fingerprint\)\)\)\.slice\(\)\.sort\(\)/, 'every hold row key, sorted');
+  assert.match(snap, /await put\('identity-hold-rows', holdRows\);/, 'one entry for the collection');
+  const ex = store.slice(store.indexOf('export async function exportAll('), store.indexOf('\n}\n', store.indexOf('export async function exportAll(')));
+  assert.ok(ex.length > 0, 'exportAll exists');
+  assert.doesNotMatch(ex, /identity_hold|IDENTITY_HOLD|identityHold|holdRow|holdIndex|HoldStore|holdSealer/, 'exportAll never names the identity hold rows or their index: device records, not in a plain backup');
 });
 
 test('S6 the beacon row AAD has ONE definition, in beacon-ports.ts: client-store builds none of its own', () => {

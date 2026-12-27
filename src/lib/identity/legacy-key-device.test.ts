@@ -592,6 +592,7 @@ test('P2 every sealed settings family is accounted for: the owner records and th
     if (id === 'aad') return READ + ': the beacon pair and latch rows';
     if (id === 'recordId') return 'NOT counted: the gate-claim replay rows, switched off (live-book-poll opts.v2.state.persisted)';
     if (id === 'knowAad') return 'NOT counted: the Know session rows, a cache, reset when unreadable (know-session-store.ts)';
+    if (id === 'holdAad') return READ + ': the identity hold rows';
     if (id === 'carrierAad') return 'NOT counted: the carrier rows, device-only transport state, reset one row at a time by the carrier\'s guard (carrier-store.ts)';
     const name = listed.get(id);
     if (name && settingsNames.has(name)) return READ;

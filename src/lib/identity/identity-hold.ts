@@ -206,18 +206,21 @@ function joins(input: HoldInput, s: State): boolean {
   return false;
 }
 
-export function holdView(input: HoldInput): HoldView {
-  const first = readFirst(input.first);
-  if (!first.ok) return unreadable(input);
+/** The record read as far as its claims: the settled state, the walk, the mark and THE rule for what is a claim. null = unreadable. holdView and claimsAmong both
+ *  read through this, so there is one definition of a claim. */
+function readLines(input: HoldInput) {
+  const read = readFirst(input.first);
+  if (!read.ok) return null;
+  const first = read.value;
   const rootHex = hex(input.root);
-  const s = settle(input, first.value, rootHex);
-  if (!s) return unreadable(input);
+  const s = settle(input, first, rootHex);
+  if (!s) return null;
   if (!s.byHash.has(rootHex)) {
     const r = rootKeysFromRaw(s, rootHex);
-    if (!r) return unreadable(input);
+    if (!r) return null;
     s.byHash.set(rootHex, { ...r, unproven: true }); // its bytes stay in `unchecked` until the state before it is held
   }
-  if (!joins(input, s)) return unreadable(input);
+  if (!joins(input, s)) return null;
 
   // WALK (rule 1): exactly one checked BOTH on this state -> go there; two = dispute. Settled never stops it.
   const path = new Set<string>([rootHex]);
@@ -251,6 +254,22 @@ export function holdView(input: HoldInput): HoldView {
   const against = new Set(input.against.map(hex));
   const isClaim = (h: string) =>
     !path.has(h) && !behind.has(h) && !over.has(h) && !against.has(h) && !settled.has(h) && !answered.has(h);
+  return { first, s, rootHex, path, cur, dispute, mark, isClaim };
+}
+
+/**
+ * Which of these hashes still count as claims, by the view's own rule (rule 2). A hash the record has no copy of IS a claim: it ends only by being on
+ * the path, behind the root or over, settled by a Verify, or named by an answer. A record that can't be read ends nothing: every hash comes back.
+ */
+export function claimsAmong(input: HoldInput, hashes: readonly Bytes[]): Bytes[] {
+  const lines = readLines(input);
+  return lines ? hashes.filter(h => lines.isClaim(hex(h))) : [...hashes];
+}
+
+export function holdView(input: HoldInput): HoldView {
+  const lines = readLines(input);
+  if (!lines) return unreadable(input);
+  const { first, s, rootHex, path, cur, dispute, mark, isClaim } = lines;
   let claims = false;
   for (const h of s.byHash.keys()) if (isClaim(h)) claims = true;
   for (const h of s.raws.keys()) if (isClaim(h)) claims = true;
@@ -274,7 +293,7 @@ export function holdView(input: HoldInput): HoldView {
 
   const gone = new Set(input.over.map(hex)); // rule 10f: built on a state behind the root: never checkable, so nothing to ask for
   const needMissing = s.spoiled || [...s.raws.values()].some(r => r.kind === 1 && !gone.has(hex(r.before)) && !s.byHash.get(hex(r.before))?.keys);
-  const firstHex = hex(first.value.stateHash);
+  const firstHex = hex(first.stateHash);
   const firstKeysMissing = !input.over.some(b => hex(b) === firstHex) && !s.byHash.get(firstHex)?.keys;
   const unchecked = [...s.raws.values()].map(r => r.bytes);
 
