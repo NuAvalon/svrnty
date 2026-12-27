@@ -442,7 +442,7 @@ test('claimsAmong is the view\'s own rule: a hash the record holds no copy of IS
   const absent = new Uint8Array(32).fill(9);
   assert.deepEqual(claimsAmong(start(), [absent]), [absent], 'absent = still a claim: a hold can\'t lift because a copy is gone');
   assert.deepEqual(claimsAmong(fold([C1, C2]).input, [absent, H1, H2]), [absent], 'states on the path are no claims');
-  for (const field of ['settled', 'over', 'against'] as const) assert.deepEqual(claimsAmong(start({ [field]: [absent] }), [absent]), [], field);
+  for (const known of [start({ settled: [absent] }), start({ over: [absent] }), start({ against: [absent] })]) assert.deepEqual(claimsAmong(known, [absent]), []);
   const T = hashOf(T1);
   const A2 = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: T, verb: 2 }] });
   assert.deepEqual(claimsAmong(fold([C1, A2]).input, [T, absent]), [absent], 'named by an answer on the line');

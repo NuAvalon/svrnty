@@ -120,7 +120,7 @@ test('T62 the index migration leaves the identity hold rows alone: written befor
   const before = await holdKeys(o);
   assert.equal((await store.indexKeyFor(o)).v2, false, 'control: the owner is on the shared index key');
   store.setIndexMigrationLocksForTests({ request: async (...args: unknown[]) => (args[2] as (lock: unknown) => unknown)({}) } as never);
-  await store.migrateIndexKeysForOwner(o);
+  assert.equal((await store.migrateIndexKeysForOwner(o)).outcome, 'migrated');
   store.setIndexMigrationLocksForTests(null);
   assert.equal((await store.indexKeyFor(o)).v2, true, 'control: the migration committed');
   assert.deepEqual(await holdKeys(o), before, 'no hold row or index was renamed, added or removed');
