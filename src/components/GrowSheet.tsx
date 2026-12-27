@@ -25,13 +25,14 @@ import { FirstVisitHint } from '@/components/ui/FirstVisitHint';
 import { GROW_INVITE_MAX, clampGrowCap, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
 import { GATE_COPY } from '@/lib/trust/grow-gate';
 import {
-  hydrateOwnerCard,
+  openOwnerCard,
   methodKindLabel,
   ownerLensFace,
   type OwnerCardBag,
 } from '@/components/identity/owner-card';
 import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { ContactInputError, INVITE_RECORD_MESSAGES, contactFailureMessage, inviteCapFailureLine } from './contact-management-copy';
+import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 
 type Props = {
@@ -66,6 +67,7 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
   const [mintNonce, setMintNonce] = useState(0);
   const [lensBag, setLensBag] = useState<OwnerCardBag | null>(null);
   const [lensId, setLensId] = useState<string | undefined>(undefined);
+  const [cardClosed, setCardClosed] = useState(false); // the stored card can't be opened here: no lens to choose
   const usesRef = useRef(uses);
   const channelRef = useRef(channel);
   const recordedUsesRef = useRef(uses);
@@ -114,10 +116,11 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     }
     const fp = identity?.identity?.fingerprint as string | undefined;
     if (fp) {
-      const bag = hydrateOwnerCard(fp, identity?.identity?.email);
+      const bag = openOwnerCard(fp, identity?.identity?.email);
       setLensBag(bag);
+      setCardClosed(bag === null);
       setLensId((prev) =>
-        prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId,
+        prev && bag?.lenses.some((l) => l.id === prev) ? prev : bag?.defaultLensId,
       );
     }
     void mintRef.current();
@@ -129,9 +132,10 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
     const fp = identity?.identity?.fingerprint as string | undefined;
     if (!open || !fp) return;
     void ownerDataV;
-    const bag = hydrateOwnerCard(fp, identity?.identity?.email);
+    const bag = openOwnerCard(fp, identity?.identity?.email);
     setLensBag(bag);
-    setLensId((prev) => (prev && bag.lenses.some((l) => l.id === prev) ? prev : bag.defaultLensId));
+    setCardClosed(bag === null);
+    setLensId((prev) => (prev && bag?.lenses.some((l) => l.id === prev) ? prev : bag?.defaultLensId));
   }, [open, identity, ownerDataV]);
 
   useEffect(() => {
@@ -207,6 +211,9 @@ export function GrowSheet({ open, onClose, identity, embedded = false }: Props) 
           {TRUST_RECIPE_COPY.mycelial}
         </p>
 
+        {cardClosed ? (
+          <p role="status" data-testid="grow-card-closed" style={{ margin: '18px 0 0', fontSize: 12, color: E.muted, lineHeight: 1.5 }}>{OWNER_DATA_COPY.lensesCantOpen}</p>
+        ) : null}
         {lensBag && lensBag.lenses.length > 0 ? (
           <div style={{ marginTop: 18 }}>
             <p style={{ margin: '0 0 8px', fontSize: 12, letterSpacing: '0.12em', textTransform: 'uppercase', color: E.dim }}>

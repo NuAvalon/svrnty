@@ -6,6 +6,15 @@ export const OWNER_DATA_COPY = {
   opening: 'Opening your card…',
   /** A sealed copy this session can't open (or can't prove is this owner's). Editing is off; nothing is written; the old copy is kept (M4: true only while nothing is written). */
   cantOpen: "Your card can't be opened on this device right now. Nothing has been changed or lost.",
+  /** Home, Share and Grow, in the place of the lens picker, when the card can't be opened here. */
+  lensesCantOpen: "Your card can't be opened on this device, so you can't choose a lens here.",
+  /** The sheet for a new person, before Accept, when the card can't be opened here: they are added and get no lens. */
+  acceptNoLens: (name: string): string => `Your card can't be opened on this device. You can still add ${name}, without a lens.`,
+  /** The Signal / site drafts, not the card: refused because they aren't open, or can't be opened here. The typed text stays in the field. */
+  draftNotSavedOpening: "Not saved yet. Your Signal and site drafts aren't open right now, so your changes are kept here.",
+  draftNotSavedCantOpen: "Not saved. Your Signal and site drafts can't be opened on this device, so nothing was written. Your changes are still here.",
+  /** Its own line after a SAVE that landed, when the change history can't be opened here and so holds no entry for it. */
+  changeNotRecorded: "svrnty couldn't add this change to your change history.",
   /** A save refused while the card isn't open: still opening, or locked (the two can't be told apart here, so no "in a moment"). The typed text stays in the field. */
   notSavedOpening: "Not saved yet. Your card isn't open right now, so your changes are kept here.",
   /** A save refused because the card can't be opened here. The typed text stays in the field. */
@@ -38,6 +47,11 @@ export function historyClosedLine(state: OwnerRowState): string {
 /** The restore's line for a history that is not 'ok'. */
 export function restoreClosedLine(state: OwnerRowState): string {
   return state === 'unreadable' || state === 'unverified' ? OWNER_DATA_COPY.restoreCantOpen : OWNER_DATA_COPY.restoreNotOpen;
+}
+
+/** The refused line for the Signal / site drafts. */
+export function refusedDraftLine(state: OwnerRowState): string {
+  return state === 'not-loaded' ? OWNER_DATA_COPY.draftNotSavedOpening : OWNER_DATA_COPY.draftNotSavedCantOpen;
 }
 
 /** The refused-save line for a row that is not open: still opening or locked, or can't be opened here (unreadable, or not proven to be this owner's). */

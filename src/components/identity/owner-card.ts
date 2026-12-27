@@ -10,7 +10,7 @@
  */
 
 import { loadLocalMethods } from '@/components/identity/local-methods';
-import { readOwnerRow, saveOwnerRow, type OwnerRowSpec, type OwnerWrite } from '@/lib/identity/owner-data';
+import { loadOwnerRow, type OwnerRowSpec, type OwnerRowState, type OwnerWrite, readOwnerRow, saveOwnerRow } from '@/lib/identity/owner-data';
 import { OWNER_DATA_LEGACY_PREFIX } from '@/lib/identity/owner-data-legacy';
 
 export type OwnerMethodKind =
@@ -178,6 +178,28 @@ export const OWNER_CARD_ROW: OwnerRowSpec<OwnerCardBag> = {
 function loadOwnerCardRaw(fingerprint: string): OwnerCardBag | null {
   const r = readOwnerRow(OWNER_CARD_ROW, fingerprint);
   return r.state === 'ok' ? r.value : null;
+}
+
+/** A stored card that can't be opened here (damaged, or not proven to be this owner's). Locked and still loading are not this: those end by themselves. */
+export function ownerCardClosed(state: OwnerRowState): boolean {
+  return state === 'unreadable' || state === 'unverified';
+}
+
+/**
+ * The card for a screen that shows it or gives a lens from it. A card that can't be opened is null, never the empty card with its one lens "Everyone":
+ * a person given that lens would keep it when the real card opens again.
+ */
+export function openOwnerCard(fingerprint: string, email?: string): OwnerCardBag | null {
+  return ownerCardClosed(readOwnerRow(OWNER_CARD_ROW, fingerprint).state) ? null : hydrateOwnerCard(fingerprint, email);
+}
+
+/**
+ * The card for the sheet of a new person, loaded first. 'not-loaded' = a lock came while it loaded (the session may be open again since): no sheet may be drawn from
+ * that, because the empty card would stand in for the real one.
+ */
+export async function loadCardForSheet(fingerprint: string, email?: string): Promise<OwnerCardBag | null | 'not-loaded'> {
+  await loadOwnerRow(OWNER_CARD_ROW, fingerprint);
+  return readOwnerRow(OWNER_CARD_ROW, fingerprint).state === 'not-loaded' ? 'not-loaded' : openOwnerCard(fingerprint, email);
 }
 
 /** Key-order-free form of a card, to tell whether two cards are the same. */

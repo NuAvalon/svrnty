@@ -88,7 +88,8 @@ import { lensGrantMoreRows } from '@/lib/lenses/lens-grant-rows';
 import { lensById, planLensReassign } from '@/lib/lenses/lens-plan';
 import { lensForRecipient, loadLensGrants, type LensGrantBook } from '@/lib/lenses/lens-grants';
 import { lensWideningWarning } from '@/lib/lenses/lens-copy';
-import { hydrateOwnerCard, methodKindLabel, type OwnerCardBag, type OwnerMethodKind } from '@/components/identity/owner-card';
+import { loadCardForSheet, methodKindLabel, type OwnerCardBag, type OwnerMethodKind } from '@/components/identity/owner-card';
+import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
 import { OwnerLensPicker } from '@/components/identity/OwnerLensPicker';
 import { VisibilitySwitch } from '@/components/contacts/VisibilitySwitch';
 import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-copy';
@@ -374,18 +375,21 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       const start = await joinerVisibilityStart(ownerFp, peer);
       if ((await getActiveFingerprint()) !== ownerFp) { lockSession(); onStartOver(); return; } // another tab opened another identity while this one read
       const id = await loadIdentity(ownerFp);
-      const bag = hydrateOwnerCard(ownerFp, id?.identity?.email);
+      // The sealed card is loaded first: a sheet drawn while it still opens would show the empty card's lens. A card that can't be opened gives no lens (null); the person can still be accepted.
+      const bag = await loadCardForSheet(ownerFp, id?.identity?.email);
       // An unreadable lens book is never written over and gives no lens (null here); the person can still be accepted.
       const book = await loadLensGrants(ownerFp).then((b) => (b.unreadable === true ? null : b), () => null);
       // The book locked while these reads were under way: the lock already took the sheet away, and a late answer must not draw it again on a locked book.
       if (!isSessionUnlocked()) { setRow('unknown'); setDrawn(null); return; }
+      // Locked and unlocked again while the card loaded: the card isn't there, so there is nothing true to draw. The unlock comes first, and draws.
+      if (bag === 'not-loaded') { setRow('unknown'); setDrawn(null); return; }
       setExistingRow(existing);
       setGiverState(giver);
       setLensBag(bag);
       setLensBook(book);
       setDrawn(start);
       setSwitchOn(start.visible);
-      setLensId(existing ? (book ? lensForRecipient(book, peer.fingerprint) : null) : bag.defaultLensId ?? null);
+      setLensId(existing ? (book ? lensForRecipient(book, peer.fingerprint) : null) : bag?.defaultLensId ?? null);
       setConfirmed(new Set());
       setStage('choose');
       setPickKind(null);
@@ -549,7 +553,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       if (row === 'new') {
         // The done line says whether the answer went, so it waits for the send, but never longer than answerWithin allows (the person is a contact already).
         const outcome = await answerWithin(depositJoinerResponse(ownerFp, peer, code, carried));
-        const lensOutcome: LensOutcome = lensName !== null ? { kind: 'applied', lens: lensName } : lensBook === null ? { kind: 'unreadable' } : { kind: 'none' };
+        const lensOutcome: LensOutcome = lensName !== null ? { kind: 'applied', lens: lensName } : lensBook === null || lensBag === null ? { kind: 'unreadable' } : { kind: 'none' };
         setReplyNote(replyNoteFor(outcome));
         setDoneText(doneLinesNew(peer.name, outcome, lensOutcome));
         setPhase('done');
@@ -770,6 +774,9 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
             gateLine
             onToggle={(next) => setSwitchOn(next)}
           />
+        )}
+        {!known && !lensBag && (
+          <p style={{ ...subStyle, marginTop: 12, fontSize: 13 }} role="status" data-testid="join-card-closed">{OWNER_DATA_COPY.acceptNoLens(name)}</p>
         )}
         {stage === 'confirm' && pickKind === 'change' && lensBag && lensBook && (
           <div style={{ marginTop: 14 }}>

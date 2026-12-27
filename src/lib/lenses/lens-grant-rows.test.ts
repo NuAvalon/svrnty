@@ -31,10 +31,12 @@ const bag: OwnerCardBag = {
   defaultLensId: 'lens-everyone',
 };
 const EMPTY: LensGrantBook = { v: 1, grants: {}, inSeq: {} };
+const storeCard = (o: string, card: OwnerCardBag): Promise<boolean> => updateOwnerDataRow(o, 'owner-card', parseOwnerCard, () => true)(() => ({ write: card, result: true }));
 
 test('LR1 a new person, no book yet: the confirmed lens and exactly the confirmed methods land, and the store reads them back', async () => {
   await initSessionKey(PASS);
   const o = owner();
+  await storeCard(o, bag);
   const plan = planLensReassign(bag, EMPTY, FP, 'lens-close');
   assert.equal(plan.added.length, 3, 'fixture: every method of the lens widens for someone never sent anything');
   assert.equal(await commitExtra(lensGrantMoreRows(o, bag, plan)), true);
@@ -47,6 +49,7 @@ test('LR1 a new person, no book yet: the confirmed lens and exactly the confirme
 test('LR2 the book changed after the warnings were shown, so a DIFFERENT set would widen: LensConfirmStale, and the stored book is exactly as it was', async () => {
   await initSessionKey(PASS);
   const o = owner();
+  await storeCard(o, bag);
   const shown = planLensReassign(bag, EMPTY, FP, 'lens-everyone'); // the owner confirmed: m-email widens
   // meanwhile (another tab) this person is moved to Close and given all three
   await saveLensGrants(o, recordLensKeys(setRecipientLens(EMPTY, FP, 'lens-close'), FP, ['m-email', 'm-signal', 'm-insta']));
@@ -58,6 +61,7 @@ test('LR2 the book changed after the warnings were shown, so a DIFFERENT set wou
 test('LR3 a lens write lands between the read and the commit: the row pin refuses the commit (false), and the other write survives untouched', async () => {
   await initSessionKey(PASS);
   const o = owner();
+  await storeCard(o, bag);
   const plan = planLensReassign(bag, EMPTY, FP, 'lens-close');
   const other = serializeLensGrantBook(setRecipientLens(EMPTY, 'c'.repeat(64), 'lens-everyone'));
   const ok = await commitExtra(async () => {
@@ -72,6 +76,7 @@ test('LR3 a lens write lands between the read and the commit: the row pin refuse
 test('LR4 an UNREADABLE book (present, not a v1 book) is never written over (R2a): the build throws and the bytes stay', async () => {
   await initSessionKey(PASS);
   const o = owner();
+  await storeCard(o, bag);
   await writeLensGrantBook(o, '[]'); // parses, but is not a book
   const plan = planLensReassign(bag, EMPTY, FP, 'lens-close');
   await assert.rejects(() => commitExtra(lensGrantMoreRows(o, bag, plan)), /unreadable/);
@@ -81,6 +86,7 @@ test('LR4 an UNREADABLE book (present, not a v1 book) is never written over (R2a
 test('LR5 locked: the build throws, nothing is written', async () => {
   await initSessionKey(PASS);
   const o = owner();
+  await storeCard(o, bag);
   const plan = planLensReassign(bag, EMPTY, FP, 'lens-close');
   lockSession();
   await assert.rejects(() => lensGrantMoreRows(o, bag, plan)(), /locked/i);
@@ -91,6 +97,7 @@ test('LR5 locked: the build throws, nothing is written', async () => {
 test('LR6 someone already given everything, moved to a NARROWER lens: the lens changes, nothing new is recorded as sent (R6: they keep what they have)', async () => {
   await initSessionKey(PASS);
   const o = owner();
+  await storeCard(o, bag);
   const given = recordLensKeys(setRecipientLens(EMPTY, FP, 'lens-close'), FP, ['m-email', 'm-signal', 'm-insta']);
   await saveLensGrants(o, given);
   const plan = planLensReassign(bag, given, FP, 'lens-everyone');
@@ -100,8 +107,6 @@ test('LR6 someone already given everything, moved to a NARROWER lens: the lens c
   assert.equal(lensForRecipient(book, FP), 'lens-everyone');
   assert.deepEqual([...lensSentKeys(book, FP)].sort(), ['m-email', 'm-insta', 'm-signal']);
 });
-
-const storeCard = (o: string, card: OwnerCardBag): Promise<boolean> => updateOwnerDataRow(o, 'owner-card', parseOwnerCard, () => true)(() => ({ write: card, result: true }));
 
 test('LR7 "Apply defaults": the stored default is the one shown: the default lens lands, with exactly the confirmed methods', async () => {
   await initSessionKey(PASS);
@@ -150,7 +155,46 @@ test('LR11 a lens row that will NOT OPEN (sealed under another passphrase: a tag
   const original = serializeLensGrantBook(setRecipientLens(EMPTY, 'c'.repeat(64), 'lens-everyone'));
   await writeLensGrantBook(o, original);
   await initSessionKey(PASS + '-other'); // same salt, different key: the row's tag fails
+  await storeCard(o, bag); // the card opens under this key, so the lens row is what stops it
   await assert.rejects(() => commitExtra(lensGrantMoreRows(o, bag, planLensReassign(bag, EMPTY, FP, 'lens-close'))), /unreadable/);
   await initSessionKey(PASS);
   assert.equal(await readLensGrantBook(o), original, 'untouched');
+});
+
+test('LR12 a stored card that will NOT OPEN gives no lens on any road: picked by hand or by default, no grant is written and the card row stays', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await storeCard(o, bag);
+  await initSessionKey(PASS + '-other'); // the card's tag fails here
+  for (const [to, shown] of [['lens-everyone', undefined], ['lens-close', undefined], ['lens-everyone', 'lens-everyone']] as const) {
+    await assert.rejects(() => commitExtra(lensGrantMoreRows(o, bag, planLensReassign(bag, EMPTY, FP, to), shown)), (e: unknown) => e instanceof DefaultLensChanged, `${to}, default shown: ${shown}`);
+  }
+  assert.equal(await readLensGrantBook(o), null, 'no grant');
+  await initSessionKey(PASS);
+  assert.equal(await commitExtra(lensGrantMoreRows(o, bag, planLensReassign(bag, EMPTY, FP, 'lens-close'))), true, 'and under the right key the same card gives it');
+});
+
+test('LR13 a lens picked by hand that the stored card does not have is refused; with no card stored only "Everyone" can be given', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await storeCard(o, { ...bag, lenses: [bag.lenses[0]] }); // another tab removed Close
+  await assert.rejects(() => commitExtra(lensGrantMoreRows(o, bag, planLensReassign(bag, EMPTY, FP, 'lens-close'))), (e: unknown) => e instanceof DefaultLensChanged);
+  assert.equal(await readLensGrantBook(o), null);
+  const none = owner();
+  await assert.rejects(() => commitExtra(lensGrantMoreRows(none, bag, planLensReassign(bag, EMPTY, FP, 'lens-close'))), (e: unknown) => e instanceof DefaultLensChanged);
+  assert.equal(await commitExtra(lensGrantMoreRows(none, bag, planLensReassign(bag, EMPTY, FP, 'lens-everyone'))), true);
+});
+
+test('LR14 the card changes between the read and the commit on the hand-picked road too: the commit is refused (false), no grant', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await storeCard(o, bag);
+  const plan = planLensReassign(bag, EMPTY, FP, 'lens-close');
+  const ok = await commitExtra(async () => {
+    const rows = await lensGrantMoreRows(o, bag, plan)();
+    await storeCard(o, { ...bag, lenses: [bag.lenses[0]] });
+    return rows;
+  });
+  assert.equal(ok, false);
+  assert.equal(await readLensGrantBook(o), null);
 });

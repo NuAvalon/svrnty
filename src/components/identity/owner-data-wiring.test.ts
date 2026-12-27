@@ -28,18 +28,21 @@ test('W1 the revise dialog checks the sealed rows are open before it saves or se
   for (const h of ['const handleSaveLocal = async () => {', 'const handleSend = async () => {']) {
     const fn = body(d, h);
     const guard = fn.indexOf('if (blocked !== null) {');
-    const asked = fn.indexOf(h.includes('handleSend') ? 'const blocked = ownerDataBlock(true);' : 'const blocked = ownerDataBlock();');
+    const asked = fn.indexOf('const blocked = ownerDataBlock();');
     assert.ok(asked >= 0 && asked < guard, `${h} has the guard`);
     assert.ok(guard < fn.indexOf('onLocalSave('), `${h}: the guard comes before the save`);
     if (h.includes('handleSend')) assert.ok(guard < fn.indexOf('sendFn('), 'and before the send');
     const refusal = fn.slice(guard, fn.indexOf('}', guard));
-    assert.match(refusal, /setLocalNote\(refusedSaveLine\(blocked\)\);\s*return;/, `${h}: refused with the line for its state`);
+    assert.match(refusal, /setLocalNote\(blocked\);\s*return;/, `${h}: refused with the line for its row and state`);
     assert.doesNotMatch(refusal, /setValue\(/, `${h}: a refusal never clears the typed text`);
   }
-  const block = body(d, 'const ownerDataBlock = (sending = false): OwnerRowState | null => {');
-  assert.match(block, /readOwnerRow\(METHOD_HISTORY_ROW, ownerFingerprint\)\.state;\s*if \(history !== 'ok' && !\(sending && historyForSend\(history\) === 'skip'\)\) return history;/, 'the history must be open; only a send may go on, and only when it cannot be opened');
+  const block = body(d, 'const ownerDataBlock = (): string | null => {');
+  assert.match(block, /readOwnerRow\(METHOD_HISTORY_ROW, ownerFingerprint\)\.state;\s*if \(historyForSend\(history\) === 'wait'\) return refusedSaveLine\(history\);/, 'a history that is locked or loading stops both; one that can never be opened stops neither');
+  const save = body(d, 'const handleSaveLocal = async () => {');
+  assert.match(save, /if \(!\(await kept\) && landed && thisSave === saveCount\.current\) setNotInHistory\(true\);/, 'a save that landed without its entry says so');
+  assert.match(d, /\{!status && notInHistory \? \(\s*<span data-testid=\"change-not-recorded\"[^>]*>\s*\{OWNER_DATA_COPY\.changeNotRecorded\}/, 'on the screen');
   const send = body(d, 'const handleSend = async () => {');
-  assert.match(send, /setStatus\(null\);[^\n]*\s*const history = ownerFingerprint \? historyForSend\(readOwnerRow\(METHOD_HISTORY_ROW, ownerFingerprint\)\.state\) : 'record';\s*if \(history === 'wait'\) \{\s*setLocalNote\(OWNER_DATA_COPY\.sendNotOpen\);\s*return;\s*\}\s*const blocked = ownerDataBlock\(true\);/, 'a history that is not open yet refuses the send in its own words, before anything else');
+  assert.match(send, /setStatus\(null\);[^\n]*\s*const history = ownerFingerprint \? historyForSend\(readOwnerRow\(METHOD_HISTORY_ROW, ownerFingerprint\)\.state\) : 'record';\s*if \(history === 'wait'\) \{\s*setLocalNote\(OWNER_DATA_COPY\.sendNotOpen\);\s*return;\s*\}\s*const blocked = ownerDataBlock\(\);/, 'a history that is not open yet refuses the send in its own words, before anything else');
   assert.match(send, /const skipRecord = history === 'skip';\s*setNoRecord\(skipRecord\);/, 'a send without its record knows it');
   assert.match(send, /const kept = skipRecord \? Promise\.resolve\(true\) : recordHistory\(recipients, cleaned\);/, 'the entry is skipped, never started fresh');
   assert.match(send, /if \(result\.ok\) \{\s*setStatus\(result\);[^\n]*\s*setBusy\(false\);\s*if \(!\(await kept\) && thisSend === sendCount\.current\) setNoRecord\(true\);/, 'the result shows first; then an entry the disk refused brings the line, for this send only');
@@ -49,7 +52,7 @@ test('W1 the revise dialog checks the sealed rows are open before it saves or se
   assert.match(record, /const kept = recordMethodRevision\(ownerFingerprint, \{[\s\S]*return kept;/, 'and an entry answers with what the disk said');
   assert.equal((send.match(/await sendFn\(/g) ?? []).length, 1, 'and the update is sent once');
   assert.match(d, /\{noRecord && status\?\.ok && status\.status === 'sent' \? \(\s*<span data-testid=\"record-not-kept\"[^>]*>\s*\{OWNER_DATA_COPY\.recordNotKept\}/, 'said under the result, and only when something was really sent');
-  assert.match(block, /if \(kind === 'signal' \|\| kind === 'site'\) \{\s*const drafts = readOwnerRow\(LOCAL_METHODS_ROW, ownerFingerprint\)\.state;\s*if \(drafts !== 'ok'\) return drafts;/, 'and the drafts, for a signal or site');
+  assert.match(block, /if \(kind === 'signal' \|\| kind === 'site'\) \{\s*const drafts = readOwnerRow\(LOCAL_METHODS_ROW, ownerFingerprint\)\.state;\s*if \(drafts !== 'ok'\) return refusedDraftLine\(drafts\);/, 'and the drafts, for a signal or site');
 });
 
 test('W2 the locked line is only for the sealed drafts, and only after their sealed write commits; the email keeps the plain line', () => {
@@ -57,7 +60,7 @@ test('W2 the locked line is only for the sealed drafts, and only after their sea
   const fn = body(d, 'const handleSaveLocal = async () => {');
   assert.match(
     fn,
-    /if \(kind === 'signal' \|\| kind === 'site'\) \{[\s\S]*?const sealed = ownerFingerprint \? await whenOwnerRowWritten\(LOCAL_METHODS_ROW, ownerFingerprint\) : false;\s*setLocalNote\(sealed \? OWNER_DATA_COPY\.savedLocked : METHOD_SAVE_FAILED\);\s*\} else \{[\s\S]*?setLocalNote\('Saved on this device\.'\);/,
+    /if \(kind === 'signal' \|\| kind === 'site'\) \{[\s\S]*?const sealed = ownerFingerprint \? await whenOwnerRowWritten\(LOCAL_METHODS_ROW, ownerFingerprint\) : false;\s*landed = sealed;\s*setLocalNote\(sealed \? OWNER_DATA_COPY\.savedLocked : METHOD_SAVE_FAILED\);\s*\} else \{[\s\S]*?setLocalNote\('Saved on this device\.'\);/,
     'locked only when the sealed write committed; otherwise the save-failed line; the email the plain line',
   );
   assert.equal((d.match(/OWNER_DATA_COPY\.savedLocked/g) || []).length, 1, 'said in one place only');
@@ -108,7 +111,7 @@ test('W6 the card studio says a card was not saved, and names another window onl
 });
 
 test('W7 the words are the final lines, and a refusal picks its line by state', async () => {
-  const { OWNER_DATA_COPY, historyClosedLine, refusedSaveLine, restoreClosedLine } = await import('./owner-data-copy');
+  const { OWNER_DATA_COPY, historyClosedLine, refusedDraftLine, refusedSaveLine, restoreClosedLine } = await import('./owner-data-copy');
   assert.equal(OWNER_DATA_COPY.opening, 'Opening your card…');
   assert.equal(OWNER_DATA_COPY.cantOpen, "Your card can't be opened on this device right now. Nothing has been changed or lost.");
   assert.equal(OWNER_DATA_COPY.savedLocked, 'Saved on this device and locked. It opens only when you unlock svrnty.');
@@ -127,7 +130,43 @@ test('W7 the words are the final lines, and a refusal picks its line by state', 
   }
   assert.equal(OWNER_DATA_COPY.recordNotKept, "svrnty couldn't keep the record of who was told.");
   assert.equal(OWNER_DATA_COPY.sendNotOpen, "Not sent. Your change history isn't open right now.");
+  assert.equal(OWNER_DATA_COPY.lensesCantOpen, "Your card can't be opened on this device, so you can't choose a lens here.");
+  assert.equal(OWNER_DATA_COPY.acceptNoLens('Ana'), "Your card can't be opened on this device. You can still add Ana, without a lens.");
+  assert.equal(OWNER_DATA_COPY.changeNotRecorded, "svrnty couldn't add this change to your change history.");
+  assert.equal(refusedDraftLine('not-loaded'), "Not saved yet. Your Signal and site drafts aren't open right now, so your changes are kept here.");
+  for (const st of ['unreadable', 'unverified'] as const) {
+    assert.equal(refusedDraftLine(st), "Not saved. Your Signal and site drafts can't be opened on this device, so nothing was written. Your changes are still here.");
+  }
   assert.equal(OWNER_DATA_COPY.told(1), 'told 1 person');
   assert.equal(OWNER_DATA_COPY.told(3), 'told 3 people');
   for (const v of Object.values(OWNER_DATA_COPY)) if (typeof v === 'string') assert.doesNotMatch(v, /Saved on this device\.$/, 'never the bare unsealed line from this module');
+});
+
+test('W8 every screen that shows the card or gives a lens from it asks whether it opens: none uses the empty card in its place, and each says so', () => {
+  const screens: Array<[string, number, RegExp]> = [
+    ['src/components/SoverentityFrontend.tsx', 2, /closedLine=\{ownerCardShut \? OWNER_DATA_COPY\.lensesCantOpen : undefined\}/],
+    ['src/components/ContactShareDialog.tsx', 2, /\{cardClosed \? \(\s*<p[^>]*data-testid="share-card-closed">\{OWNER_DATA_COPY\.lensesCantOpen\}/],
+    ['src/components/GrowSheet.tsx', 2, /\{cardClosed \? \(\s*<p[^>]*data-testid="grow-card-closed"[^>]*>\{OWNER_DATA_COPY\.lensesCantOpen\}/],
+    ['src/components/JoinerCeremony.tsx', 1, /\{!known && !lensBag && \(\s*<p[^>]*data-testid="join-card-closed">\{OWNER_DATA_COPY\.acceptNoLens\(name\)\}/],
+  ];
+  for (const [file, reads, line] of screens) {
+    const s = src(file);
+    assert.doesNotMatch(s, /hydrateOwnerCard/, `${file}: never the empty card for one that can't be opened`);
+    assert.equal((s.match(/= openOwnerCard\(|\(openOwnerCard\(|= await loadCardForSheet\(/g) ?? []).length, reads, `${file}: its reads`);
+    assert.match(s, line, `${file}: says it`);
+  }
+  const card = src('src/components/identity/SovereignIdentityCard.tsx');
+  assert.match(card, /\{closedLine \? \(\s*<p[^>]*data-testid="identity-card-closed"[^>]*>\{closedLine\}<\/p>\s*\) : lenses &&/, 'the line stands where the picker was');
+  assert.match(card, /const openSaveCard = \(\) => \{\s*if \(closedLine\) \{[^\n]*\s*downloadOwnVCard\(/, 'saving the own card asks for no lens');
+});
+
+test('W9 the Accept sheet waits for the sealed card before it draws, and a card that can\'t be opened gives no lens', () => {
+  const s = src('src/components/JoinerCeremony.tsx');
+  const read = s.indexOf('const bag = await loadCardForSheet(ownerFp,');
+  assert.ok(read > 0, 'loaded, then read');
+  assert.ok(read < s.indexOf('if (!isSessionUnlocked()) { setRow(\'unknown\'); setDrawn(null); return; }', read), 'and a lock in between draws nothing');
+  assert.ok(read < s.indexOf('if (bag === \'not-loaded\') { setRow(\'unknown\'); setDrawn(null); return; }', read), 'nor does a card that went away while it loaded');
+  assert.match(src('src/components/identity/SovereignIdentityCard.tsx'), /if \(closedLine\) \{[^\n]*\n\s*downloadOwnVCard\(\{ name, fingerprint, email \}\);/, 'a saved file holds no draft the owner was not asked about');
+  assert.match(s, /if \(kind === 'keep' \|\| !peer \|\| !lensBag \|\| !lensBook\) return null;/, 'no card, no lens');
+  assert.match(s, /lensBook === null \|\| lensBag === null \? \{ kind: 'unreadable' \}/, 'and the last screen says that nothing was shared');
 });
