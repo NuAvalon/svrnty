@@ -277,7 +277,7 @@ test('B8b the SCHEDULED tick is isolated the same way: a v2 builder that throws 
   const timers: PollTimers = { set: (_fn, ms) => (delays.push(ms), { ms }), clear: () => {} };
   let v2Asked = 0;
   const h = startLiveBookPolling(IDENT, { buildDeps: async () => v1Deps(v1), buildDepsV2: async () => { v2Asked++; throw new Error('v2 builder died'); }, v2: { gate: CFG }, sleep: noSleep, timers, random: () => 0.5 });
-  for (let i = 0; i < 400 && (v1.log.acks.length === 0 || delays.length === 0 || v2Asked === 0); i++) await new Promise((r) => setTimeout(r, 5));
+  await until(() => v1.log.acks.length > 0 && delays.length > 0 && v2Asked > 0);
   h.stop();
   assert.ok(v2Asked >= 1, 'the v2 builder WAS asked (and died)');
   assert.deepEqual(v1.log.acks, ['v1-e1'], 'v1 acked');
@@ -403,7 +403,7 @@ test('B18 the SCHEDULED tick reports the WORSE of the two cycles: three ticks wi
       const delays: number[] = [];
       const timers: PollTimers = { set: (_fn, ms) => (delays.push(ms), { ms }), clear: () => {} };
       const h = startLiveBookPolling(IDENT, { buildDeps: async () => v1Deps(v1), ...(v2Status === null ? {} : { buildDepsV2: async () => v2Deps(v2), v2: { gate: CFG }, sleep: noSleep }), timers, random: () => 0.5 });
-      for (let k = 0; k < 400 && delays.length === 0; k++) await new Promise((r) => setTimeout(r, 5));
+      await until(() => delays.length > 0);
       h.stop();
     }
     return getPollRefusedReport().refused;
@@ -438,17 +438,23 @@ function manualDeadline() {
   const p = new Promise<void>((r) => (fire = r));
   return { asked, fire, deadline: (ms: number): Promise<void> => (asked.push(ms), p) };
 }
-const within = async <T>(p: Promise<T>, what: string, ms = 3000): Promise<T> => {
+/** How long a wait in this file may take before it counts as a real hang. It measures the code, not the machine: every wait ends as soon as its answer is there, and a busy
+ *  machine has needed more than 3 s. It stays BELOW the cycle's own 30 s deadline (B19c), or a poll that ignored the test's clock would end by itself and look right. */
+const HANG_MS = 25_000;
+/** Wait until `cond` holds, or until HANG_MS is over. It judges nothing: the test's own checks do. */
+const until = async (cond: () => boolean): Promise<void> => {
+  for (const end = Date.now() + HANG_MS; !cond() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
+};
+const within = async <T>(p: Promise<T>, what: string): Promise<T> => {
   let t: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`HUNG: ${what}`)), ms)))]); // a REAL timer: it keeps the loop alive, so a hang reads as this failure, not as a cancelled test
+    return await Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(`HUNG: ${what}`)), HANG_MS)))]); // a REAL timer: it keeps the loop alive, so a hang reads as this failure, not as a cancelled test
   } finally {
     clearTimeout(t);
   }
 };
 const waitFor = async (cond: () => boolean, what: string): Promise<void> => {
-  // Ends as soon as it's true. The limit is only for a real hang: opening a real mailbox first takes seconds on a busy machine.
-  for (const end = Date.now() + 15_000; !cond() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 5));
+  await until(cond);
   assert.ok(cond(), what);
 };
 const PASS_B19 = 'pw-builder-test';
@@ -581,7 +587,7 @@ test('B19b the SCHEDULED tick survives a hung v2 fetch: after the deadline the t
     await new Promise((r) => setTimeout(r, 40));
     assert.equal(scheduled.length, 0, 'control: BEFORE the deadline no next tick is scheduled (the tick is stuck on the hung v2 fetch)');
     dl.fire();
-    await within(waitFor(() => scheduled.length === 1, 'the next tick was scheduled after the deadline'), 'no next tick after the deadline', 20_000);
+    await waitFor(() => scheduled.length === 1, 'the next tick was scheduled after the deadline');
     scheduled.shift()!(); // the NEXT tick runs
     await waitFor(() => v1.log.polls >= 3, 'the next tick ran: v1 was polled again (a round with a letter is two requests)');
   } finally {
@@ -593,6 +599,7 @@ test('B19b the SCHEDULED tick survives a hung v2 fetch: after the deadline the t
 test('B19c the deadline is NAMED and PINNED: V2_CYCLE_DEADLINE_MS is 30 s, longer than the largest v2 offset, and the cycle uses it by name (no bare number in the race)', () => {
   assert.equal(V2_CYCLE_DEADLINE_MS, 30_000);
   assert.ok(V2_CYCLE_DEADLINE_MS > V2_OFFSET_MAX_MS, 'the deadline is not shorter than the offset it follows');
+  assert.ok(HANG_MS < V2_CYCLE_DEADLINE_MS, 'a wait in these tests gives up before the real deadline could end a hung cycle for it');
   const code = noComments(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'));
   assert.match(code, /V2_CYCLE_DEADLINE_MS/);
   const start = code.indexOf('async function runV2Cycle');
@@ -753,7 +760,7 @@ test('W5 a sweep that NEVER settles holds nothing: the trigger returns at once w
   assert.equal(typeof (returned as { then?: unknown }).then, 'undefined', 'not a thenable');
   // The behavioural form of "the cycle never waits for the sweep": even a caller that AWAITED the trigger (the mutant that makes it async and awaits the sweep) must get its answer while the sweep is still hung.
   const again = createV2PollerState({ persisted: true } as never);
-  await within(Promise.resolve(sweepAfterCycle(again, hung) as unknown), 'awaiting the trigger waited for a sweep that never settles', 500);
+  await within(Promise.resolve(sweepAfterCycle(again, hung) as unknown), 'awaiting the trigger waited for a sweep that never settles');
   assert.equal(started, 2, 'the second state started its own sweep');
   sweepAfterCycle(state, hung);
   assert.equal(started, 2, 'and a spent trigger does not start another while the first still hangs');
@@ -774,7 +781,7 @@ async function realCycle(o: { patch?: (s: OwnerStore) => void; fingerprint?: str
   o.patch?.(store);
   const deps = { ...fast.deps, owner: { ...fast.deps.owner, fingerprint: o.fingerprint ?? CANON_OWNER } };
   try {
-    const summary = await within(_runV2CycleForTests(IDENT, { buildDepsV2: async () => deps, v2: { gate: CFG }, sleep: noSleep }, state), 'the persisted cycle hung', 3000);
+    const summary = await within(_runV2CycleForTests(IDENT, { buildDepsV2: async () => deps, v2: { gate: CFG }, sleep: noSleep }, state), 'the persisted cycle hung');
     return { summary, acks: v2.log.acks.length, state };
   } finally {
     Object.assign(store, saved);
@@ -917,7 +924,7 @@ test('B19 PACE: letters that only wait on the relay do not keep the poll busy; t
     const timers: PollTimers = { set: (fn, ms) => { delays.push(ms); if (delays.length < 12) setImmediate(fn); return { ms }; }, clear: () => {} };
     const waiting = (): ConsumeDeps => { const d = v2Deps(v2); return { ...d, note: undefined, v2: { ...d.v2!, holdUnknownPass: true, verdictOf: () => ({ kind: 'policy', reason: 'unknown-pass' }) } }; };
     const h = startLiveBookPolling(IDENT, { buildDeps: async () => ({ ...v1Deps(relay('v1', order)), fetchImpl: emptyV1 }), buildDepsV2: async () => (held ? waiting() : v2Deps(v2)), v2: { gate: CFG }, sleep: noSleep, timers, random: () => 0.5 });
-    for (let i = 0; i < 800 && delays.length < 12; i++) await new Promise((r) => setTimeout(r, 5));
+    await until(() => delays.length >= 12);
     h.stop();
     assert.ok(v2.log.polls >= 10, 'the relay was polled each time');
     assert.equal(v2.log.acks.length > 0, !held);
@@ -958,7 +965,7 @@ test('PG1 90 requests a minute for v1 and 90 for v2, never one pot: a full v1 ma
     assert.equal(v2.asks.length, 3);
     const before = v1.asks.length;
     const h = startLiveBookPolling(IDENT, { ...opts, timers: { set: () => ({}), clear: () => {} } });
-    for (let i = 0; i < 400 && v2.asks.length < 4; i++) await new Promise((r) => setTimeout(r, 5));
+    await until(() => v2.asks.length >= 4);
     h.stop();
     assert.equal(v1.asks.length, before, 'v1 has no room left in this minute, for the ticking poller either');
     assert.ok(v2.asks.length > 3, 'v2 has');
@@ -975,7 +982,7 @@ test('PG2 each poller has its own places, for v1 and for v2: pull-to-refresh nev
     const opts = { buildDeps: async () => v1.deps(), buildDepsV2: async () => v2.deps(), v2: { gate: CFG }, sleep: noSleep };
     const ticks: Array<() => void> = [];
     const h = startLiveBookPolling(IDENT, { ...opts, timers: { set: (fn) => { ticks.push(fn); return {}; }, clear: () => {} } });
-    const settled = async (n: number) => { for (let i = 0; i < 2000 && ticks.length < n; i++) await new Promise((r) => setTimeout(r, 5)); assert.equal(ticks.length, n); };
+    const settled = async (n: number) => { await until(() => ticks.length >= n); assert.equal(ticks.length, n); };
     const firstAsks = async (run: () => Promise<unknown>) => { ms += 61_000; v1.asks.length = 0; v2.asks.length = 0; await run(); return [v1.asks[0], v2.asks[0]]; };
     await settled(1);
     const pull = await firstAsks(() => pollLiveBookOnce(IDENT, opts));
