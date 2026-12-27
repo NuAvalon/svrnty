@@ -154,13 +154,15 @@ export function VaultExportDialog({
     setError(null);
     const stopSlow = startSlowNotice(setSlow, VAULT_EXPORT_SLOW_AFTER_MS);
     try {
-      const { exportAll, loadPQKeys, loadVault, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
+      const { exportAll, readVaultBook, loadPQKeys, loadVault, getBeaconKeyRecord, readLinksForVault, exportSuppressionCarry, repairSuppressionOrRefuse } = await import(
         '@/lib/identity/client-store'
       );
       // A blocked contact missing from the suppression record is added BEFORE the sealed export reads it. If that repair itself fails the export REFUSES: a backup that silently
       // lacks a block is worse than no backup. (An unreadable or absent record is not an error here: the existing left-out notice already covers it.)
       await repairSuppressionOrRefuse(fingerprint);
-      const backup = await exportAll(fingerprint, true);
+      const backup = await exportAll(fingerprint, true, 'defer-book');
+      const { contacts, identityMembers } = await readVaultBook(fingerprint);
+      backup.contacts = contacts;
       // The owner's suppression record and removed list go ONLY in this password-sealed vault (never in exportAll's plaintext output); left out when it cannot be read whole.
       const suppression = await exportSuppressionCarry(fingerprint);
       const pqKeys = await loadPQKeys(fingerprint);
@@ -176,6 +178,7 @@ export function VaultExportDialog({
         pq: pqKeys || null,
         ...(beaconKey ? { beacon: beaconKey } : {}),
         ...linkMembers,
+        ...identityMembers,
       };
 
       // Same loose graph shape ContactManagement already packs — fleet packVault

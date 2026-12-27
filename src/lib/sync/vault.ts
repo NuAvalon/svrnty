@@ -173,6 +173,9 @@ export interface VaultIdentity {
 }
 
 export interface VaultKeys {
+  /** Owner bindings carried only inside the passphrase body. */
+  proven_identities?: { v: 1; list: { did: string; current_fp: string; root: string }[] };
+  proven_identities_left_out?: true;
   classical: {
     privateKey: string;
     passphrase: string;
