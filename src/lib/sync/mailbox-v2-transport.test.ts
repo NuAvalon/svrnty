@@ -449,7 +449,7 @@ function walk(dir: string, out: string[]): void {
     else out.push(full);
   }
 }
-test('V4 the v2 transport has FIVE shipped importers (the joiner\'s Accept since M1j and the giver\'s set since M3, both for the mailbox id only), the poll builder (live-book-poll.ts), since 4d-1 the v2 send planner (v2-send-plan.ts: it takes the receive side\'s own epochOf and checkConfig so a sender and a receiver cannot disagree) and, since 4d-2, the route helper (v2-send-route.ts), and the live flag is still a constant false: nothing else reaches it, and it is dark twice over (flag + an explicit gate config)', () => {
+test('V4 the v2 transport has SIX shipped importers (the main screen, only to ask whether the switch is on; the joiner\'s Accept since M1j and the giver\'s set since M3, both for the mailbox id only), the poll builder (live-book-poll.ts), since 4d-1 the v2 send planner (v2-send-plan.ts: it takes the receive side\'s own epochOf and checkConfig so a sender and a receiver cannot disagree) and, since 4d-2, the route helper (v2-send-route.ts), and the live flag is still a constant false: nothing else reaches it, and it is dark twice over (flag + an explicit gate config)', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walk(join(REPO, r), files);
   const importers = files
@@ -459,8 +459,13 @@ test('V4 the v2 transport has FIVE shipped importers (the joiner\'s Accept since
   // FLIPPED by 4d-1 (was ONE importer, the builder): the planner is the second, and it is pure and called by nothing yet. FLIPPED AGAIN by 4d-2: the site-facing route helper is the third (it asks isMailboxV2Live and names V2GateConfig)
   // CHANGED by M1j: the joiner's Accept (joiner-accept-real.ts) is a fourth importer; it takes ONLY withOwnMailboxV2, for the mailbox id, behind the constant-false isPassExchangeLive.
   // CHANGED by M3: the giver's set events (giver-set-again.ts) are the fifth; they take ONLY deriveOwnMailboxV2, for the mailbox id, behind the same constant false.
+  // CHANGED with the Gate in the backup: the main screen is the sixth. After a restore it asks isMailboxV2Live, so the owner is told when the mailbox key did not come back. It may take that one question and nothing else: no id, no key.
+  const screen = readFileSync(join(REPO, 'src/components/SoverentityFrontend.tsx'), 'utf8');
+  assert.deepEqual(screen.split('\n').filter((l) => /mailbox-v2-transport/.test(l)).map((l) => l.trim()), ["const { isMailboxV2Live } = await import('@/lib/sync/mailbox-v2-transport');"], 'the main screen takes only the switch');
+  const loadsSwitch = screen.indexOf("await import('@/lib/sync/mailbox-v2-transport')"), restores = screen.indexOf('await restoreIdentityFromVaultReport(');
+  assert.ok(loadsSwitch > 0 && restores > loadsSwitch, 'it is loaded before the restore writes, so a failed load cannot make a stored restore look failed');
   assert.match(readFileSync(join(REPO, 'src/lib/trust/giver-set-again.ts'), 'utf8'), /^import \{ deriveOwnMailboxV2 \} from '@\/lib\/sync\/mailbox-v2-transport';$/m);
-  assert.deepEqual(importers, ['src/lib/sync/live-book-poll.ts', 'src/lib/sync/v2-send-plan.ts', 'src/lib/sync/v2-send-route.ts', 'src/lib/trust/giver-set-again.ts', 'src/lib/trust/joiner-accept-real.ts'], 'FIVE importers (the joiner\'s Accept since M1j, the giver\'s set since M3): the builder, behind the flag, the pure send planner (4d-1) and the route helper the send sites use (4d-2)');
+  assert.deepEqual(importers, ['src/components/SoverentityFrontend.tsx', 'src/lib/sync/live-book-poll.ts', 'src/lib/sync/v2-send-plan.ts', 'src/lib/sync/v2-send-route.ts', 'src/lib/trust/giver-set-again.ts', 'src/lib/trust/joiner-accept-real.ts'], 'SIX importers (the main screen for the switch, the joiner\'s Accept since M1j, the giver\'s set since M3): the builder, behind the flag, the pure send planner (4d-1) and the route helper the send sites use (4d-2)');
 });
 
 test('V4b a *.fixtures file is TEST code: no shipped file names one, so the import lists above and in v2-send-route.test.ts may leave it out (a planted import is found: control)', () => {

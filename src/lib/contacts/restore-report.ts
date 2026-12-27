@@ -64,6 +64,22 @@ export const LINKS_NOT_BACK_LINE = "This backup's links weren't saved or can't b
 /** This phone uses another mailbox than the backup's, and it is in use: no link of the backup went in. */
 const OTHER_MAILBOX_LINE = 'This phone already uses a different mailbox for you, so it kept its own. Anyone who linked with you on the phone this backup came from will need to link with you again.';
 
+/** The people waiting at the Gate, or the invites, are not back: the file could not carry them, or they could not be used here. */
+export const GATE_NOT_BACK_LINE = "The people waiting at your Gate and your open invites couldn't be brought back from this backup. You'll need to invite those people again.";
+
+/** Who is blocked cannot be told, so nobody who waited was brought back. The invites are. */
+function waitingLeftOutLine(n: number): string | null {
+  if (n === 0) return null;
+  return n === 1 ? "This restore couldn't tell who you've blocked, so 1 person who was waiting at your Gate wasn't brought back. If you know who it was, send them a new invite."
+    : `This restore couldn't tell who you've blocked, so ${n} people who were waiting at your Gate weren't brought back. If you know who they were, send them a new invite.`;
+}
+
+/** The mailbox of the backup is not back, and answers to the links made with it go there. */
+function linksUnansweredLine(n: number): string | null {
+  if (n === 0) return null;
+  return n === 1 ? "An invite link from before this restore can't be answered any more. Make a new one." : `${n} invite links from before this restore can't be answered any more. Make new ones.`;
+}
+
 /** People linked here under another key than the backup's. Which of the two links they use now, this phone cannot know. */
 function linkedHereLine(n: number): string | null {
   if (n === 0) return null;
@@ -71,9 +87,12 @@ function linkedHereLine(n: number): string | null {
   return `${n} people were already linked on this phone, so those links were kept and the backup's weren't used. If messages from any of them stop, link with them again.`;
 }
 
-/** What the owner reads after a restore, or null when everybody came back as they were. `linksInFile` = what the backup said about links, `links` = what became of them (client-store.ts). */
-export function formatVaultRestoreReport(r: VaultContactsReport, linksInFile?: 'restored' | 'missing' | 'old-file' | 'words-only', links?: { state: string; conflicts: number }): string | null {
+/** What the owner reads after a restore, or null when everybody came back as they were. `linksInFile` = what the backup said about links, `links` = what became of them (client-store.ts).
+ *  `gate` = the people who waited and the open invites; `mailboxGone` = answers go to the v2 mailbox, and the backup's is not here. */
+export function formatVaultRestoreReport(r: VaultContactsReport, linksInFile?: 'restored' | 'missing' | 'old-file' | 'words-only', links?: { state: string; conflicts: number },
+  gate?: { state: string; cannotTell: number; openLinks: number }, mailboxGone = false): string | null {
   const lines = [notRestoredLine(r), backAsKnownLine(r), linksInFile === 'missing' ? LINKS_NOT_BACK_LINE : null, links?.state === 'other-mailbox' ? OTHER_MAILBOX_LINE : null,
-    linkedHereLine(links?.conflicts ?? 0), ...contactsReportLines({ blockTightened: r.blockTightened })].filter((l): l is string => l !== null);
+    linkedHereLine(links?.conflicts ?? 0), gate?.state === 'left-out' || gate?.state === 'refused' ? GATE_NOT_BACK_LINE : null, waitingLeftOutLine(gate?.cannotTell ?? 0),
+    mailboxGone ? linksUnansweredLine(gate?.openLinks ?? 0) : null, ...contactsReportLines({ blockTightened: r.blockTightened })].filter((l): l is string => l !== null);
   return lines.length > 0 ? lines.join(' ') : null;
 }

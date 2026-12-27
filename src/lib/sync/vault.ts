@@ -86,6 +86,7 @@
 // extractRecoveryVault refuses it with an actionable "re-export to enable seed
 // recovery" message. Users must re-export once to gain passphrase-free recovery.
 
+import type { CarriedGate } from '../identity/gate-backup';
 import type { CarriedLinks } from '../identity/links-backup';
 import { RestoreThrow } from '../crypto/coded-error';
 import {
@@ -191,6 +192,10 @@ export interface VaultKeys {
   links_left_out?: true;
   /** People whose invite ended without an answer (ids only), for the line on their page. */
   ended_invites?: string[];
+  /** Who waits at the Gate, and the open invites, as ONE member (identity/gate-backup.ts). OPTIONAL and additive; strictly validated on restore. */
+  gate?: CarriedGate;
+  /** Set when they could not all be read, so none of it is here. */
+  gate_left_out?: true;
   /** The mailbox auth root. Restored last, and never without the links. */
   mailbox_auth?: { generation: number; counter: number; root: string };
   /** The device mailbox, so a restored card names the mailbox contacts already know. */

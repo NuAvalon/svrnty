@@ -32,6 +32,7 @@ import { parseVisibilityDefault, startKnowChoice, type KnowChoice, type Visibili
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
+import { mergeCarriedGate, type CarriedGate, type GateLists, type WaitingFate } from './gate-backup';
 import { mergeCarriedLinks, NO_LINKS, type CarriedLinks, type LinkLists, type LinksMergeReport } from './links-backup';
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
@@ -3285,7 +3286,8 @@ export async function personSetsLeaveRows(ownerFingerprint: string, peer: string
 
 // ── The held answers (the giver's side) ──────────────────────────────────────────────────────────────────────────────────────
 // A person waits at the Gate, and their answer carried a set: their pass for me, its id and number, their mailbox, and K. It is kept HERE until my Admit, so a lock or a reload in between
-// loses nothing. ONE owner-sealed record, at most one entry per person, listed in OWNER_SEALED_SETTINGS. Never in the Gate entry, an export, a log, an error or a report.
+// loses nothing. ONE owner-sealed record, at most one entry per person, listed in OWNER_SEALED_SETTINGS. Never in the Gate entry, a plain export, a log, an error or a report; the
+// passphrase-sealed vault carries it, so that a person who waits through a restore still gets the link they offered.
 // It leaves in the same commit as the Admit, the Dismiss, a Block or Remove, and a newer answer that takes its place.
 // UNREADABLE while the session is open (a damaged row): read as "no set", and the next write starts the record afresh. It never stops an Admit, a Dismiss or a Block. The cost: those who
 // waited are admitted without a link, and a new invite makes one. A LOCKED session is never "unreadable": every writer throws before it decides anything.
@@ -3303,8 +3305,19 @@ export interface HeldAnswer {
   seq: number;
   mailboxId: string;
   pairKey: string;
+  /** My own pass for them, made when the answer came. The Admit gives out this one, so letting them in again after a backup from before the first Admit came back gives them the pass they
+   *  already have: the numbers of a complete set never change, and their phone would go on writing under it. Not in the pass book before the Admit, so it opens nothing. Absent = made at the Admit. */
+  mine?: MadePass;
 }
-/** The strict reader: exactly these seven fields, one entry per person; anything else is null (never partly used). */
+/** A pass that is made but not given out: its id, the pass and its number. */
+export interface MadePass { passId: string; pass: string; seq: number }
+function parseMadePass(x: unknown): MadePass | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x) || Object.keys(x).length !== 3) return null;
+  const { passId, pass, seq } = x as Record<string, unknown>;
+  if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId) || typeof pass !== 'string' || !/^[0-9a-f]{64}$/.test(pass)) return null;
+  return Number.isSafeInteger(seq) && (seq as number) >= 0 && (seq as number) <= GATE_SEQ_MAX ? { passId, pass, seq: seq as number } : null;
+}
+/** The strict reader: exactly these fields (`mine` can be absent), one entry per person; anything else is null (never partly used). */
 export function parseHeldAnswers(x: unknown): HeldAnswer[] | null {
   if (!Array.isArray(x)) return null;
   const out: HeldAnswer[] = [];
@@ -3312,8 +3325,11 @@ export function parseHeldAnswers(x: unknown): HeldAnswer[] | null {
   for (const e of x as unknown[]) {
     if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
     const r = e as Record<string, unknown>;
-    if (Object.keys(r).length !== 7) return null;
+    const hasMine = 'mine' in r;
+    if (Object.keys(r).length !== (hasMine ? 8 : 7)) return null;
     const { peer, invite, passId, pass, seq, mailboxId, pairKey } = r;
+    const mine = hasMine ? parseMadePass(r.mine) : undefined;
+    if (mine === null) return null;
     if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer) || seen.has(peer)) return null;
     if (typeof invite !== 'string' || invite.length === 0 || invite.length > 256) return null;
     if (typeof passId !== 'string' || !/^[0-9a-f]{32}$/.test(passId)) return null;
@@ -3322,7 +3338,7 @@ export function parseHeldAnswers(x: unknown): HeldAnswer[] | null {
     if (typeof mailboxId !== 'string' || !/^mbx2_[0-9a-f]{64}$/.test(mailboxId)) return null;
     if (typeof pairKey !== 'string' || !/^[0-9a-f]{64}$/.test(pairKey)) return null;
     seen.add(peer);
-    out.push({ peer, invite, passId, pass, seq: seq as number, mailboxId, pairKey });
+    out.push({ peer, invite, passId, pass, seq: seq as number, mailboxId, pairKey, ...(mine ? { mine } : {}) });
   }
   return out;
 }
@@ -3396,8 +3412,8 @@ export const markSetDelivered = (ownerFingerprint: string, peer: string, passId:
 
 // ── M2: the GIVER's Admit commits the joiner's carried set (plan v8 "M2" + "A second Grow") ────────────────────────────────────────────────────────────────
 // CONSUMED ANSWERS: which (invite nonce, joiner) answers this owner has already admitted a set from. ONE owner-sealed record, a few entries per person, listed in
-// OWNER_SEALED_SETTINGS; like the second sets, never in exportAll, a backup, an import or the vault (a restored device has no issued code for an old answer either, so the
-// Gate's intake drops it before any hold: buildJoinerOracle in live-book-poll.ts). It is the second layer, INSIDE the Admit's commit: an answer already used never reaches a road.
+// OWNER_SEALED_SETTINGS; like the second sets, in the passphrase-sealed vault only, never in exportAll or an import (the vault brings the issued codes back, so an old answer would be known
+// again and this record has to come with them). It is the second layer, INSIDE the Admit's commit: an answer already used never reaches a road.
 const CONSUMED_ANSWERS_RECORD_ID = 'gate:consumed-answers'; // reserved AAD id
 const CONSUMED_PER_PERSON = 4;
 const REPLACED_PER_PERSON = 12;
@@ -3483,6 +3499,8 @@ export async function giverSetRows(
   nowSeconds?: number,
   boundSnap?: SessionSnapshot,
   standing?: BlockStanding,
+  /** The pass made for them when their answer came (HeldAnswer.mine). Used unless it can't be the newest set here any more. */
+  made?: MadePass,
 ): Promise<ContactWriteExtra> {
   // No set held (road a, and EVERY admit while the pass exchange is dark): nothing to read, pin or write, so the admit behaves exactly as before M2.
   if (carried === null) {
@@ -3568,9 +3586,13 @@ export async function giverSetRows(
     const current = currentIssued(passes, setList, peer);
     if (current) nextSets = [...setList, { peer, passId: current.passId, key: heldK, state: 'leaving' }];
   }
-  const passId = freshPassId(new Set(passes.map((e) => e.passId)));
-  const { seq, hwm } = nextSetSeq(book.state === 'ok' ? book.value.hwm : 0, top, nowSeconds ?? realNowSeconds());
-  const capped = capSets(nextSets, [...passes, { passId, pass: bytesToHex(newGatePass()), peer, seq }], peer);
+  const mark = book.state === 'ok' ? book.value.hwm : 0;
+  // Above every number in the book for this person, a waiting or leaving set's too: a new pass always ranks above what they were given before.
+  const highest = Math.max(top, ...passes.filter((e) => e.peer === peer).map((e) => e.seq));
+  const ready = made && made.seq > highest && !passes.some((e) => e.passId === made.passId) ? made : null;
+  const passId = ready ? ready.passId : freshPassId(new Set(passes.map((e) => e.passId)));
+  const { seq, hwm } = ready ? { seq: ready.seq, hwm: Math.max(mark, ready.seq) } : nextSetSeq(mark, top, nowSeconds ?? realNowSeconds());
+  const capped = capSets(nextSets, [...passes, { passId, pass: ready ? ready.pass : bytesToHex(newGatePass()), peer, seq }], peer);
   const nextBook: GateBook = { hwm, passes: capped.passes };
   const nextOut: OutboundGatePass[] = [...outList.filter((e) => e.peer !== peer), { peer, passId: carried.passId, pass: carried.pass, peerMailboxId: carried.mailboxId, seq: carried.seq }];
   const nextPair: PairKeyEntry[] = [...pairList.filter((e) => e.peer !== peer), { peer, key: carried.pairKey }];
@@ -3633,6 +3655,10 @@ export interface VaultLinkMembers {
   gate_outbound?: OutboundGatePass[];
   mailbox_auth?: CarriedMailboxAuth;
   device_mailbox?: ReturnType<typeof serializeMailboxKeypair>;
+  /** Who waits at the Gate, and the open invites (identity/gate-backup.ts). Read in the same moment as the links, so an Admit that lands meanwhile is in the file whole or not at all. */
+  gate?: CarriedGate;
+  /** Who waits, the saved choices or the codes could not be read: none of it is in this backup. */
+  gate_left_out?: true;
 }
 
 /**
@@ -3641,11 +3667,11 @@ export interface VaultLinkMembers {
  */
 export async function readLinksForVault(ownerFingerprint: string): Promise<VaultLinkMembers> {
   requireUnlockedBook();
-  const [bookRow, outRow, pairRow, setsRow, rootRow] = await txGetTogether([
+  const [bookRow, outRow, pairRow, setsRow, rootRow, ...gateRows] = await txGetTogether([
     { store: 'settings', key: gatePassesSettingKey(ownerFingerprint) }, { store: 'settings', key: gateOutboundSettingKey(ownerFingerprint) },
     { store: 'settings', key: pairKeysSettingKey(ownerFingerprint) }, { store: 'settings', key: secondSetsSettingKey(ownerFingerprint) },
-    { store: 'mailbox_auth', key: ownerFingerprint },
-  ]) as [SealedRow | null, SealedRow | null, SealedRow | null, SealedRow | null, EncryptedKeyRecord | null];
+    { store: 'mailbox_auth', key: ownerFingerprint }, ...gateSettingKeys(ownerFingerprint).map((key) => ({ store: 'settings', key })),
+  ]) as [SealedRow | null, SealedRow | null, SealedRow | null, SealedRow | null, EncryptedKeyRecord | null, ...Array<SealedRow | null>];
   const book = await decodeSealed(bookRow, ownerFingerprint, GATE_PASSES_RECORD_ID, parseGateBook);
   const out = await decodeSealed(outRow, ownerFingerprint, GATE_OUTBOUND_RECORD_ID, parseOutboundGatePasses);
   const pair = await decodeSealed(pairRow, ownerFingerprint, PAIR_KEYS_RECORD_ID, parsePairKeys);
@@ -3665,6 +3691,7 @@ export async function readLinksForVault(ownerFingerprint: string): Promise<Vault
   if (mailbox) members.device_mailbox = serializeMailboxKeypair(mailbox);
   const marks = await readEndedInvites(ownerFingerprint).catch(() => null); // unreadable = left out
   if (marks?.state === 'ok' && marks.value.length > 0) members.ended_invites = marks.value;
+  Object.assign(members, await gateMemberOf(ownerFingerprint, gateRows));
   if (!readable) return { ...members, links_left_out: true }; // the passes from other people too: without the key and my own passes they are half a link
   if (out.state === 'ok' && out.value.length > 0) members.gate_outbound = out.value;
   const passes = book.state === 'ok' ? book.value : { hwm: 0, passes: [] };
@@ -4709,15 +4736,15 @@ export async function deleteSetAsideRow(ownerFingerprint: string, row: SetAsideR
  *  - 'trust-grants': TIGHTENING. The owner's own "I trust this person"; trust also needs a pass from them and a pass issued to them. Losing it means nobody reads as trusted until Trust is given again.
  *    It is in NO export, NO backup and NOT in the vault.
  *  - 'second-sets': not a stop. A set made at the owner's own Accept and not yet proved (or one kept until the new one is). Losing it means that pair isn't mutual until a new
- *    Grow (fails closed). It is in NO export, NO backup and NOT in the vault.
+ *    Grow (fails closed). It is in the passphrase-sealed vault only, with the other link records (readLinksForVault).
  *  - 'method-history', 'owner-card', 'local-methods': the owner's own contact data, not a stop. Never in a backup (the plaintext they replaced was in none), so a fresh
  *    device starts without them, as before.
- *  - 'pending-visibility': TIGHTENING. The joiner's on/off choice for people not yet in the book; losing an 'off' means that arrival starts ON. Entries expire after 30 days.
- *    It is in NO export, NO backup and NOT in the vault.
+ *  - 'pending-visibility': TIGHTENING. The joiner's on/off choice for people not yet in the book; losing an 'off' means that arrival starts at the owner's default, which can be ON. Entries
+ *    expire after 30 days. It is in the passphrase-sealed vault only, with the people who wait (readLinksForVault).
  *  - 'visibility-default': TIGHTENING. Whether a person added from now on starts shown or private (only 'on' starts shown). Losing it reads as absent, which is private, so no restore
  *    marks it. It is in NO export, NO backup and NOT in the vault.
  *  - 'atrest-codes', 'atrest-gate': owner-local contact data, not a stop. The issued-code bag is how a redelivery is recognised and the Gate bag is who is still waiting.
- *    Backup carriage is intentionally outside this change; it joins the owner-backup design when that design is final. They are row-local operational state here: an
+ *    Both are in the passphrase-sealed vault only (readLinksForVault) and come back beside what this device holds (restoreCarriedGate). They are row-local operational state here: an
  *    unreadable one never stops the restore check or the rest of the device.
  */
 const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
@@ -8150,7 +8177,7 @@ export async function importVaultContents(
 export async function importVaultContentsReport(
   contents: VaultContents,
   fingerprint: string,
-): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport; links: LinksRestoreReport; linksInFile: RestoreMark['links']; mailboxRoot: 'restored' | 'kept' | 'refused' | 'missing'; outbound?: OutboundRestoreReport }> {
+): Promise<{ fingerprint: string; contacts: VaultContactsReport; latches: RelatchReport; links: LinksRestoreReport; linksInFile: RestoreMark['links']; mailboxRoot: 'restored' | 'kept' | 'refused' | 'missing'; gate: GateRestoreReport; outbound?: OutboundRestoreReport }> {
   const fp = (fingerprint || contents.identity?.identity?.fingerprint || '').trim();
   if (!fp) throw new Error('Invalid vault: no fingerprint');
 
@@ -8231,13 +8258,16 @@ export async function importVaultContentsReport(
   // partial, unreadable or failed) and a failure is repaired at the next unlock.
   const latches = await relatchBlocksForOwner(fp).then(relatchReport, () => RELATCH_ERROR);
   await restoreEndedInvites(fp, carriedKeys?.ended_invites, carriedKeys?.links).catch(() => undefined); // after the links and the latches: both decide whether a mark is still true
+  // Who waits at the Gate, after the book and the block list: both decide who comes back. All of it or nothing, and it never stops the rest of the restore.
+  const gate: GateRestoreReport = await restoreCarriedGate(fp, carriedKeys?.gate, carriedKeys?.gate_left_out, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression)
+    .catch(() => ({ state: 'refused' as const, ...NO_GATE_CHANGE }));
   // THE ROOT LAST, and only when the links are back (restoreCarriedMailboxRoot says why). A failure leaves no root, which is reported.
   const mailboxRoot = links.state === 'other-mailbox' ? 'refused' : links.rootReplaced ? 'restored'
     : links.state === 'restored' ? await restoreCarriedMailboxRoot(fp, carriedKeys?.mailbox_auth, madeAt).catch(() => 'refused' as const) : 'missing';
   // The root's own commit wrote the mark; every other way to end here says it now (markFileRestore). Links kept out for another mailbox leave the mark as it was.
   if (mailboxRoot !== 'restored' && links.state !== 'other-mailbox') await markFileRestore(fp, linksInFile(carriedKeys, links.state), madeAt, links.restored > 0).catch(() => undefined);
   await setActiveFingerprint(fp);
-  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, ...(outbound ? { outbound } : {}) };
+  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}) };
 }
 
 // ── Check if identity exists (for UI flow) ──────────────────────
@@ -9538,7 +9568,7 @@ export async function heldSetAdmitRows(ownerFp: string, person: { fingerprint: s
     return { expects: pins, ops: lift };
   }
   try {
-    const rows = await giverSetRows(ownerFp, { fingerprint: person.fingerprint, inviteNonce: mine?.invite ?? '', publicKeyArmored: person.publicKeyArmored }, set, decided, nowSeconds, snap, standing);
+    const rows = await giverSetRows(ownerFp, { fingerprint: person.fingerprint, inviteNonce: mine?.invite ?? '', publicKeyArmored: person.publicKeyArmored }, set, decided, nowSeconds, snap, standing, mine?.mine);
     return { expects: [...pins, ...rows.expects], ops: [...rows.ops, ...lift] };
   } catch (e) {
     if (!(e instanceof GiverSetCannot)) throw e;
@@ -9648,6 +9678,14 @@ function answerIsNewer(a: { seq: number; passId: string }, b: { seq: number; pas
   return a.seq !== b.seq ? a.seq > b.seq : a.passId > b.passId;
 }
 class NothingToWrite extends Error {}
+/** The giver's own pass for somebody whose answer just came. Its number is above every pass given out so far. The book does not count it, so two people who answer in the same second get the same
+ *  number: sets are ranked per person only. A pass book that does not open gives none: the Admit makes one then. */
+async function makePassAhead(ownerFp: string): Promise<{ mine?: MadePass }> {
+  const book = await readGateBook(ownerFp);
+  if (book.state === 'unreadable') return {};
+  const { hwm, passes } = book.state === 'ok' ? book.value : { hwm: 0, passes: [] };
+  return { mine: { passId: freshPassId(new Set(passes.map((e) => e.passId))), pass: bytesToHex(newGatePass()), seq: nextGatePassSeq(hwm, realNowSeconds()) } };
+}
 
 /**
  * Take a VERIFIED answer at the Gate in ONE compare-and-commit: the place on the invite, the Gate entry, the held set and the used answers. While a person waits their NEWEST answer counts, by
@@ -9728,7 +9766,7 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
         const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyGateRow, ownerFp);
         if (clearLegacy) ops.push(clearLegacy);
         const rest = list.filter((e) => e.peer !== verifiedJoinerFp);
-        const nextHeld: HeldAnswer[] = good && carried ? [...rest, { peer: verifiedJoinerFp, invite: code, passId: carried.passId, pass: carried.pass, seq: carried.seq, mailboxId: carried.mailboxId, pairKey: carried.pairKey }] : rest;
+        const nextHeld: HeldAnswer[] = good && carried ? [...rest, { peer: verifiedJoinerFp, invite: code, passId: carried.passId, pass: carried.pass, seq: carried.seq, mailboxId: carried.mailboxId, pairKey: carried.pairKey, ...(await makePassAhead(ownerFp)) }] : rest;
         if (nextHeld.length !== list.length || nextHeld !== rest || held.state === 'unreadable') {
           ops.push({ store: 'settings', value: { key: heldKey, value: await sealHeldAnswers(ownerFp, nextHeld, snap) } });
           out.startedAfresh = held.state === 'unreadable';
@@ -9746,6 +9784,167 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
   if (decision === 'missing' || decision === 'full') throw new IssuedCodeAcceptRefusedError(decision);
   if (out.taken === 'new' || out.taken === 'replaced' || out.taken === 'refilled') logLegacyMigrationDrop(ATREST_GATE_RECORD_ID, gateDropped);
   return out;
+}
+
+// ── The Gate and the open invites in the passphrase-sealed vault ──────────────────────────────────────────────────────────────────────────────────────
+/** The rows a backup of the Gate is made of, in the order gateMemberOf and heldGate take them. */
+const gateSettingKeys = (ownerFp: string): string[] => [
+  atrestGateSettingKey(ownerFp), GROW_GATE_ARRIVALS_KEY, atrestCodesSettingKey(ownerFp), ISSUED_GROW_CODES_KEY,
+  pendingVisibilitySettingKey(ownerFp), heldAnswersSettingKey(ownerFp), consumedAnswersSettingKey(ownerFp),
+];
+
+/** The records behind those rows, opened. Who waits, the codes and the choices THROW when they do not open; the two others say so. */
+async function openGateRows(ownerFp: string, rows: ReadonlyArray<SealedRow | null>) {
+  const [gateRow, legacyGateRow, codesRow, legacyCodesRow, choicesRow, answersRow, usedRow] = rows as unknown as StoredRow[];
+  const waiting = (await readGateBagForWrite(ownerFp, gateRow, legacyGateRow)).bag;
+  const codes = (await readIssuedCodeBagForWrite(ownerFp, codesRow, legacyCodesRow)).bag;
+  const choices = await decodeSealed(choicesRow as unknown as SealedRow | null, ownerFp, PENDING_VISIBILITY_RECORD_ID, parsePendingVisibilityRecord);
+  if (choices.state === 'unreadable') throw new AtRestUnreadableError(PENDING_VISIBILITY_RECORD_ID);
+  return {
+    waiting, codes, choices: choices.state === 'ok' ? choices.value : { map: Object.create(null) as PendingVisibilityMap, lostAt: null },
+    answers: await decodeSealed(answersRow as unknown as SealedRow | null, ownerFp, HELD_ANSWERS_RECORD_ID, parseHeldAnswers),
+    used: await decodeSealed(usedRow as unknown as SealedRow | null, ownerFp, CONSUMED_ANSWERS_RECORD_ID, parseConsumedAnswers),
+  };
+}
+
+async function gateMemberOf(ownerFp: string, rows: ReadonlyArray<SealedRow | null>): Promise<Pick<VaultLinkMembers, 'gate' | 'gate_left_out'>> {
+  let open: Awaited<ReturnType<typeof openGateRows>>;
+  try { open = await openGateRows(ownerFp, rows); } catch (e) {
+    if (e instanceof AtRestUnreadableError) return { gate_left_out: true };
+    throw e; // locked
+  }
+  const { waiting, codes, choices, answers, used } = open;
+  const blocks = await readSuppressionCarryStatus(ownerFp);
+  return {
+    gate: {
+      v: 1, waiting, codes, choices: { v: 1, entries: choices.map, ...(choices.lostAt === null ? {} : { lost_at: choices.lostAt }) },
+      // An answer without the list of the used ones could be used twice.
+      ...(answers.state !== 'unreadable' && used.state !== 'unreadable' ? { answers: answers.state === 'ok' ? answers.value : [] } : {}),
+      ...(used.state !== 'unreadable' ? { used: used.state === 'ok' ? used.value : [] } : {}),
+      ...(blocks === 'left-out' ? { blocks_left_out: true as const } : {}),
+    },
+  };
+}
+
+/** The strict reader of the member: each part by its record's own reader, no unknown field; one bad entry refuses all of it. */
+export function parseCarriedGate(x: unknown): (GateLists & { blocksLeftOut: boolean }) | null {
+  if (!isPlainRecord(x)) return null;
+  const r = x as Record<string, unknown>;
+  if (r.v !== 1 || Object.keys(r).some((k) => !['v', 'waiting', 'answers', 'choices', 'codes', 'used', 'blocks_left_out'].includes(k))) return null;
+  if (r.blocks_left_out !== undefined && r.blocks_left_out !== true) return null;
+  const waiting = parseGateBag(r.waiting);
+  const codes = parseIssuedCodeBag(r.codes);
+  const choices = parsePendingVisibilityRecord(r.choices);
+  const answers = r.answers === undefined ? [] : parseHeldAnswers(r.answers);
+  const used = r.used === undefined ? [] : parseConsumedAnswers(r.used);
+  if (!waiting || !codes || !choices || !answers || !used) return null;
+  return { waiting, codes, choices: choices.map, lostAt: choices.lostAt, answers, used, blocksLeftOut: r.blocks_left_out === true };
+}
+
+/** 'missing' = a file from before backups carried the Gate; 'left-out' = this file says it could not carry it. Counts only: no person is ever in a report. */
+export type GateRestoreReport = { state: 'restored' | 'missing' | 'left-out' | 'refused' } & {
+  /** People who wait at the Gate again. */
+  back: number;
+  /** People who already waited here: nothing of theirs was changed. */
+  here: number;
+  inBook: number;
+  blocked: number;
+  /** Entries whose id is not the one their keys give. */
+  otherKeys: number;
+  /** People left out because this device cannot tell who is blocked. */
+  cannotTell: number;
+  /** Links from the backup that still take answers. */
+  openLinks: number;
+};
+const NO_GATE_CHANGE: Omit<GateRestoreReport, 'state'> = { back: 0, here: 0, inBook: 0, blocked: 0, otherKeys: 0, cannotTell: 0, openLinks: 0 };
+
+/**
+ * Put the vault's Gate back: ONE commit over the five records. Runs after the contacts and the block list. STRICT: one bad entry in the member refuses all of it, and a record here that
+ * does not open THROWS (never written over). Nobody comes back who is in the book, or blocked in the file or here (blockStanding, whose pins are in this commit). If it cannot be told who
+ * is blocked, nobody comes back; the codes and the choices do. A phone that never had a block list is not in doubt when the file has none either.
+ */
+export async function restoreCarriedGate(ownerFp: string, carried: unknown, leftOut: unknown, carriedSuppression: unknown, nowMs: number = Date.now()): Promise<GateRestoreReport> {
+  requireUnlockedBook();
+  if (carried === undefined) return { state: leftOut === undefined ? 'missing' : 'left-out', ...NO_GATE_CHANGE };
+  const file = parseCarriedGate(carried);
+  if (!file) return { state: 'refused', ...NO_GATE_CHANGE };
+  const blockList = carriedSuppression === undefined || carriedSuppression === null ? { persons: [] } : parseCarriedSuppression(carriedSuppression);
+  const blockedInFile = new Set((blockList?.persons ?? []).map((p) => canonicalPersonId(p) ?? p));
+  const keysFit = new Map<string, boolean>();
+  for (const [peer, a] of Object.entries(file.waiting)) {
+    keysFit.set(peer, (await idFromKeys({ fingerprint: a.fingerprint, public_key: a.publicKeyArmored, pq_kem_public_key: a.pqKemPublicKey, pq_sig_public_key: a.pqSigPublicKey })) === peer);
+  }
+  const fromFile: GateLists = {
+    ...file, choices: prunePendingVisibility(file.choices, nowMs), lostAt: pendingChoicesLost(file.lostAt, nowMs) ? file.lostAt : null,
+    codes: pruneIssuedCodes(Object.assign(Object.create(null), { [ownerFp]: file.codes }), nowMs)[ownerFp] ?? {},
+  };
+  let report: GateRestoreReport = { state: 'restored', ...NO_GATE_CHANGE };
+  await casRetry('gate-restore', () => commitExtra(async (snap) => {
+    const keys = gateSettingKeys(ownerFp);
+    const rows = await txGetTogether(keys.map((key) => ({ store: 'settings', key }))) as Array<SealedRow | null>;
+    const pins: Expect[] = keys.map((key, i) => ({ store: 'settings', key, expected: rows[i] as unknown as StoredRow }));
+    const open = await openGateRows(ownerFp, rows);
+    if (open.answers.state === 'unreadable' || open.used.state === 'unreadable') throw new AtRestUnreadableError(HELD_ANSWERS_RECORD_ID);
+    const held: GateLists = {
+      waiting: open.waiting, codes: open.codes, choices: open.choices.map, lostAt: open.choices.lostAt,
+      answers: open.answers.state === 'ok' ? open.answers.value : [], used: open.used.state === 'ok' ? open.used.value : [],
+    };
+    const manifestKey = contactManifestSettingKey(ownerFp);
+    pins.push({ store: 'settings', key: manifestKey, expected: ((await txGet<StoredRow>('settings', manifestKey)) ?? null) as StoredRow }); // before the book: somebody added meanwhile decides again
+    const inBook = new Set<string>();
+    for (const c of await getAllContacts(ownerFp)) for (const id of await personIdsOfRow(c)) inBook.add(id);
+    const fate = new Map<string, WaitingFate>();
+    let doubt = blockList === null || file.blocksLeftOut;
+    for (const peer of Object.keys(file.waiting)) {
+      if (!keysFit.get(peer)) fate.set(peer, 'other-keys');
+      else if (inBook.has(peer)) fate.set(peer, 'in-book');
+      else if (Object.hasOwn(held.waiting, peer)) fate.set(peer, 'here');
+      else if (blockedInFile.has(peer)) fate.set(peer, 'blocked');
+      else {
+        const standing = await blockStanding(ownerFp, peer);
+        pins.push(...standing.pins);
+        if (standing.kind === 'cannot-tell' && !standing.noList) doubt = true;
+        fate.set(peer, standing.kind === 'on-list' ? 'blocked' : 'back');
+      }
+    }
+    if (doubt) for (const [peer, what] of fate) if (what === 'back') fate.set(peer, 'cannot-tell');
+    const next = mergeCarriedGate(held, fromFile, fate, inBook, nowMs, { slots: issuedCodeUsedSlots, mostPlaces: ISSUED_CODE_CAP_MAX });
+    const used = next.used === held.used ? held.used : next.used.reduce(withUsedAnswer, []);
+    const count = (what: WaitingFate): number => [...fate.values()].filter((f) => f === what).length;
+    const all: IssuedCodeMap = Object.assign(Object.create(null), { [ownerFp]: next.codes });
+    report = {
+      state: 'restored', back: count('back'), here: count('here'), inBook: count('in-book'), blocked: count('blocked'), otherKeys: count('other-keys'), cannotTell: count('cannot-tell'),
+      openLinks: Object.keys(fromFile.codes).filter((code) => next.codes[code].channel === 'remote' && isCodeOutstanding(all, ownerFp, code, nowMs) && codeUnderCap(all, ownerFp, code)).length,
+    };
+    const changed = (a: unknown, b: unknown): boolean => JSON.stringify(a) !== JSON.stringify(b);
+    const ops: TxOp[] = [];
+    const clear = (op: TxOp | null): void => { if (op) ops.push(op); };
+    if (changed(held.waiting, next.waiting)) {
+      ops.push(await gateArrivalsPutOp(ownerFp, next.waiting, snap));
+      clear(legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, rows[1] as unknown as StoredRow, ownerFp));
+    }
+    if (changed(held.codes, next.codes)) {
+      ops.push({ store: 'settings', value: { key: keys[2], value: await sealIssuedCodes(ownerFp, next.codes, snap) } });
+      clear(legacyOwnerSliceDeleteOp(ATREST_CODES_RECORD_ID, ISSUED_GROW_CODES_KEY, rows[3] as unknown as StoredRow, ownerFp));
+    }
+    if (changed([held.choices, held.lostAt], [next.choices, next.lostAt])) ops.push(await pendingVisibilityPutOp(ownerFp, next.choices, next.lostAt, snap));
+    if (changed(held.answers, next.answers)) ops.push({ store: 'settings', value: { key: keys[5], value: await sealHeldAnswers(ownerFp, next.answers, snap) } });
+    if (changed(held.used, used)) ops.push({ store: 'settings', value: { key: keys[6], value: await sealConsumedAnswers(ownerFp, used, snap) } });
+    return { expects: withoutRepeats(pins), ops };
+  }));
+  return report;
+}
+
+/** The same row read as the same bytes is compared once: every person's standing pins the list and the manifest. Two different readings of one row both stay, and the commit fails. */
+function withoutRepeats(pins: Expect[]): Expect[] {
+  const seen = new Map<string, Expect[]>();
+  return pins.filter((p) => {
+    const at = JSON.stringify([p.store, p.key]);
+    const before = seen.get(at) ?? [];
+    if (before.some((b) => sameStoredRow(b.expected as StoredRow, p.expected as StoredRow))) return false;
+    seen.set(at, [...before, p]);
+    return true;
+  });
 }
 
 /** Idempotent by fingerprint: a retry overwrites the same arrival. */

@@ -216,7 +216,8 @@ test('L9 the plain export, the vault\'s header and its recovery part hold no lin
 test('L10 the vault carries exactly these link members', async () => {
   const { me } = await linked();
   const m = await store.readLinksForVault(me);
-  assert.deepEqual(Object.keys(m).sort(), ['device_mailbox', 'gate_outbound', 'links', 'mailbox_auth']);
+  assert.deepEqual(Object.keys(m).sort(), ['device_mailbox', 'gate', 'gate_outbound', 'links', 'mailbox_auth']);
+  assert.deepEqual(Object.keys(m.gate!).sort(), ['answers', 'choices', 'codes', 'used', 'v', 'waiting']);
   assert.deepEqual(Object.keys(m.links!).sort(), ['hwm', 'issued', 'pair', 'second', 'v']);
 });
 

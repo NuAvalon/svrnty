@@ -988,9 +988,11 @@ export function SoverentityFrontend({
         // path (restoreIdentityFromSeedVault). Runs BEFORE setIdentity so a vault that
         // fails its integrity check throws here and never reaches the main surface.
         const { restoreIdentityFromVaultReport } = await import('@/components/recovery/vaultPassphraseRestore');
+        // Loaded BEFORE the restore writes anything: if this load failed after it, the owner would read that the restore failed although it is stored.
+        const { isMailboxV2Live } = await import('@/lib/sync/mailbox-v2-transport');
         const restored = await restoreIdentityFromVaultReport(contents, vaultPassphrase);
         // A contact the store refused is skipped, not fatal; the owner is told how many and which (same note as the plain-backup import).
-        const skippedNote = formatVaultRestoreReport(restored.contacts, restored.linksInFile, restored.links);
+        const skippedNote = formatVaultRestoreReport(restored.contacts, restored.linksInFile, restored.links, restored.gate, isMailboxV2Live() && restored.mailboxRoot !== 'restored' && restored.mailboxRoot !== 'kept');
         if (skippedNote) setPlaintextImportNote(skippedNote);
 
         // An older-format file: leave the owner's reminder to make a new backup (a sealed marker; restored-from-old-backup.ts has the rules, including "only when the restore stored a

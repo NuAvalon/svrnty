@@ -146,11 +146,14 @@ test('S5 the unlock repair runs after the mailbox step, only for verified owners
   // record applied, THEN the contacts restored, THEN the re-latch, THEN the function returns.
   const [iRestore, iContacts, iRelatch, iActive, iReturn] = [
     store.indexOf('await restoreCarriedSuppression(fp,'), store.indexOf('await restoreVaultContacts('),
-    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, ...(outbound ? { outbound } : {}) };'),
-    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, ...(outbound ? { outbound } : {}) };'),
+    store.indexOf('await relatchBlocksForOwner(fp)'), store.indexOf('await setActiveFingerprint(fp);\n  return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}) };'),
+    store.indexOf('return { fingerprint: fp, contacts: contactsReport, latches, links, linksInFile: linksInFile(carriedKeys, links.state), mailboxRoot, gate, ...(outbound ? { outbound } : {}) };'),
   ];
   assert.ok(iRestore > 0 && iContacts > iRestore && iRelatch > iContacts && iActive > iRelatch && iReturn > iActive, 'order: carried record, restored contacts, re-latch, set active, return');
-  // One step comes after the re-latch, on purpose: the mailbox root, last, and only when the links are back. Nothing collects mail before it, and blocked people are latched by then.
+  // Who waits at the Gate comes back after the book and the block list: both decide who does.
+  const iGate = store.indexOf('await restoreCarriedGate(fp,');
+  assert.ok(iGate > iRelatch && iGate < iActive, 'the Gate after the re-latch');
+  // The last step that comes after the re-latch, on purpose: the mailbox root, and only when the links are back. Nothing collects mail before it, and blocked people are latched by then.
   const iRoot = store.indexOf('await restoreCarriedMailboxRoot(fp,');
   assert.ok(iRoot > iRelatch && iRoot < iActive, 'the root comes after the re-latch');
   // The one root that comes earlier takes the place of an unused one, in the links' own commit. Who will be blocked is known by then, gets no pass back (their letter is then under an
