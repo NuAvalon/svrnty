@@ -70,8 +70,9 @@ import { emitDeliveredReceipt } from '@/lib/messaging/receipt-emit';
 import { receiptOutbox, type ReceiptOutbox } from '@/lib/sync/receipt-outbox';
 import { receiptAllowedNow } from '@/lib/sync/receipt-allowed';
 import { holdBackoff } from '@/lib/sync/hold-backoff';
+import { holdBackoffV2 } from '@/lib/sync/hold-backoff';
 import { counted, createOpenLegCounter, type OpenLegCounter } from '@/lib/sync/open-leg-counter';
-import { isMailboxV2Live, deriveOwnMailboxV2, createGateSession, createGateReplayStore, type GateSession, type OwnMailboxV2, type V2GateConfig } from '@/lib/sync/mailbox-v2-transport';
+import { epochOf, isMailboxV2Live, deriveOwnMailboxV2, createGateSession, createGateReplayStore, type GateSession, type OwnMailboxV2, type V2GateConfig } from '@/lib/sync/mailbox-v2-transport';
 import { createAttributionBook, type AttributionBook } from '@/lib/sync/attribution-book';
 import { pollWriteUnlessSafety } from '@/lib/contacts/safety-write';
 import { createAdoptCounter, type AdoptCounter } from '@/lib/messaging/session-adopt-policy';
@@ -650,13 +651,15 @@ onSessionLock(clearPollStatus); // copy v1 §B: identity A's refused-poll state 
 onSessionLock(() => receiptOutbox.clear()); // queued receipts and the dedupe set belong to the session that was locked
 let locks = 0; // the places kept in a big mailbox are true only within one unlock
 onSessionLock(() => { locks++; });
-const walkMemory = (): WalkMemory => createWalkMemory(() => locks);
+let pulls = 0; // a pull-to-refresh can take a letter off the relay that the ticking poller still counts as waiting
+const walkMemory = (): WalkMemory => createWalkMemory(() => locks, () => pulls);
 // One share for each road, over every mailbox it polls, its acks and pull-to-refresh.
 let shares: { v1: RequestShare; v2: RequestShare } = { v1: createRequestShare(), v2: createRequestShare() };
 export function _resetRequestSharesForTests(clock?: () => number): void {
   shares = { v1: createRequestShare(undefined, clock), v2: createRequestShare(undefined, clock) };
 }
 onSessionLock(() => holdBackoff.clear()); // the retry schedule of held frames belongs to the identity that was unlocked
+onSessionLock(() => holdBackoffV2.clear());
 
 /**
  * #720: the dead-letter sink bound to THIS owner. Every call first checks that the notes store is open FOR THIS OWNER (the same guard the
@@ -801,7 +804,7 @@ export async function buildConsumeDeps(
     }, legs, adoptCounts, gate),
     receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
     giverSet: gate ? buildGiverSetSeam(owner, hybrid, gate, legs, ownBuildOrigin, (blob) => letters.add(blob)) : undefined, // v2 only
-    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass, passKey: () => passKeyOf(fingerprint) } } : {}),
+    ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass, epoch: () => epochOf(Date.now(), opts.v2!.gate.epochMs), passKey: () => passKeyOf(fingerprint) } } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but
     // the ML-KEM secret did NOT derive (loadPQKeys failed / transiently locked) ⇒ a hybrid blob is LEFT FOR
     // RETRY by consumeOne, never silently acked+dropped. Keyed on ACTUAL derivability (re-evaluated every
@@ -964,7 +967,10 @@ export async function _buildConsumeDepsV2WithForTests(
   const own = await deriveOwnMailboxV2(fingerprint);
   if (own === null) return null;
   const gate = opts.gate;
-  return guardOwnForBuild(own, () => buildConsumeDeps(identity, { fetchImpl: opts.fetchImpl, v2: { gate, state: opts.state, own } }));
+  return guardOwnForBuild(own, async () => {
+    const deps = await buildConsumeDeps(identity, { fetchImpl: opts.fetchImpl, v2: { gate, state: opts.state, own } });
+    return deps && { ...deps, holdBackoff: holdBackoffV2 }; // its own list: a clean v1 round forgets what v1 no longer holds, and must not forget v2's
+  });
 }
 
 /** The v2 cycle's deps, or null (the flag is a constant false today, so this is null in every real run). */
@@ -1028,7 +1034,7 @@ async function pollV1Once(identity: unknown, opts: { fetchImpl?: typeof fetch; b
     return 'locked';
   }
   try {
-    const summary = await consumeInboundContactUpdates({ ...deps, walk: { share: shares.v1, memory: pullMemory } });
+    const summary = await consumeInboundContactUpdates({ ...deps, walk: { share: shares.v1, memory: pullMemory, whole: true } });
     const status = pollStatusOf(summary, deps.owner.cycle?.ended);
     reportPollStatus(status, Date.now(), summary.rejected);
     return status;
@@ -1073,7 +1079,7 @@ function cycleDeadline(ms: number, injected?: (ms: number) => Promise<void>): { 
  * One v2 cycle: wait its own offset, build, consume once, drop. It NEVER throws: whatever goes wrong here (the builder, the consume, the relay) is logged and
  * reported as "checked-waiting" (the mailbox state is not known), and v1 is untouched either way. null = nothing was built (the flag is off, no root, ...).
  */
-async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
+async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerState, whole?: true): Promise<V2CycleSummary | null> {
   try {
     await (opts.sleep ?? realSleep)(v2OffsetMs(opts.random));
     const startedAt = monotonicMs();
@@ -1095,7 +1101,7 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
         try {
           // Waiting links that are over go before any letter of this round is opened. A failure costs one round and never stops the poll.
           try { await (opts.endWaiting ?? endWaitingSetsForOwner)(built.owner.fingerprint); } catch { /* the next round tries again */ }
-          built.walk = { startedAt, share: shares.v2, memory: state.walk };
+          built.walk = { startedAt, share: shares.v2, memory: state.walk, whole };
           const summary = await consumeInboundContactUpdates(built);
           const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
           reportStoreCounts(storeCounts);
@@ -1140,6 +1146,13 @@ export function _runV2CycleForTests(identity: unknown, opts: V2PollOpts, state: 
 }
 
 export async function pollLiveBookOnce(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps } & V2PollOpts = {}): Promise<PollOnceStatus> {
+  try {
+    return await pullOnce(identity, opts);
+  } finally {
+    pulls++; // however it ended: it may have finished with some letters first
+  }
+}
+async function pullOnce(identity: unknown, opts: { fetchImpl?: typeof fetch; buildDeps?: typeof buildConsumeDeps } & V2PollOpts): Promise<PollOnceStatus> {
   if (!opts.v2) return pollV1Once(identity, opts); // v2 absent (every production run today): exactly the v1 poll
   let v1: PollOnceStatus | undefined;
   let v1Threw = false;
@@ -1151,7 +1164,7 @@ export async function pollLiveBookOnce(identity: unknown, opts: { fetchImpl?: ty
     v1Error = err;
   }
   if (v1 === 'locked') return v1; // no identity: neither mailbox is polled
-  const v2 = await runV2Cycle(identity, opts, (pollOnceV2State ??= createV2PollerState()));
+  const v2 = await runV2Cycle(identity, opts, (pollOnceV2State ??= createV2PollerState()), true);
   if (v1Threw) throw v1Error;
   return v2 ? worseStatus(v1 as PollOnceStatus, v2.status) : (v1 as PollOnceStatus); // "ok" (Caught up) only if BOTH cycles are ok
 }
@@ -1254,7 +1267,7 @@ export function startLiveBookPolling(
         busyStreak = status === 'busy' ? busyStreak + 1 : 0;
         if (status === 'locked' || status === 'busy') counts = false; // a shed poll says nothing about whether the mailbox is idle
         if (status === 'locked') locked = true;
-        active = summary.polled > 0;
+        active = summary.acked > 0; // only a letter we finished with, as for v2 below: those that stay come back on every poll and would keep the phone at full pace
       } finally {
         deps.owner.cycle?.drop();
       }

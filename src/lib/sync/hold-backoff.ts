@@ -21,6 +21,9 @@
 //   wake(fp, seen)            the same, and their letters are due ONE more time, but for those already retried in this round (`seen`).
 //                             Their failures stay counted, so a letter that fails again goes back to its long wait.
 //   keepOnly(ids)             drop every entry whose envelope is gone from the relay (acked, expired, released).
+//
+// Two mailboxes are polled (v1 and v2), each with its own list of letters: keepOnly names what ONE mailbox still holds and says nothing of the other.
+// What belongs to the PERSON is shared: a letter that opens in one mailbox ends the waits in both, and their one long walk an hour is one for both.
 
 export const RETRY_FIRST_MS = 1_500; // the active poll
 export const SLOW_EVERY_MS = 60 * 60_000;
@@ -43,9 +46,17 @@ export interface HoldBackoff {
   size(): number;
 }
 
-export function createHoldBackoff(): HoldBackoff {
-  const m = new Map<string, { fails: number; last: number; fp?: string; far?: boolean }>();
+type Entries = Map<string, { fails: number; last: number; fp?: string; far?: boolean }>;
+
+/** One schedule for each mailbox, `n` in all, with the person's side shared. */
+export function createHoldBackoffs(n: number): HoldBackoff[] {
+  const lists: Entries[] = Array.from({ length: n }, () => new Map());
   const farFailed = new Map<string, number>(); // person -> when their last long walk failed
+  return lists.map((m) => scheduleOf(m, lists, farFailed));
+}
+export const createHoldBackoff = (): HoldBackoff => createHoldBackoffs(1)[0];
+
+function scheduleOf(m: Entries, lists: readonly Entries[], farFailed: Map<string, number>): HoldBackoff {
   /** Has `ms` passed since `from`? A clock that was set back counts as passed: a wait must never become longer than it was. */
   const over = (from: number, ms: number, nowMs: number) => nowMs < from || nowMs - from >= ms;
   const mayWalkLong = (fp: string, nowMs: number) => {
@@ -54,7 +65,7 @@ export function createHoldBackoff(): HoldBackoff {
   };
   /** One long walk an hour: it belongs to the far letter tried least, or a bad letter in front would take it every time from a good one behind. */
   const lessTried = (fp: string, fails: number) => {
-    for (const o of m.values()) if (o.far && o.fails < fails && o.fp?.toLowerCase() === fp.toLowerCase()) return true;
+    for (const l of lists) for (const o of l.values()) if (o.far && o.fails < fails && o.fp?.toLowerCase() === fp.toLowerCase()) return true;
     return false;
   };
   const entry = (id: string, fp: string | undefined) => {
@@ -89,12 +100,12 @@ export function createHoldBackoff(): HoldBackoff {
     opened: (fp) => void farFailed.delete(fp.toLowerCase()),
     wake(fp, seen) {
       farFailed.delete(fp.toLowerCase());
-      for (const [id, e] of m) if (e.fp?.toLowerCase() === fp.toLowerCase() && !seen.has(id)) e.last = -Infinity;
+      for (const l of lists) for (const [id, e] of l) if (e.fp?.toLowerCase() === fp.toLowerCase() && !(l === m && seen.has(id))) e.last = -Infinity;
     },
     clear: () => { m.clear(); farFailed.clear(); },
     size: () => m.size,
   };
 }
 
-/** The tab's one instance. Cleared on session lock / identity switch (live-book-poll.ts): it belongs to the identity that was unlocked. */
-export const holdBackoff: HoldBackoff = createHoldBackoff();
+/** The tab's own, v1 and v2. Cleared on session lock / identity switch (live-book-poll.ts): they belong to the identity that was unlocked. */
+export const [holdBackoff, holdBackoffV2] = createHoldBackoffs(2);
