@@ -5,6 +5,7 @@
 // ABSENT IS NEVER "no changes": only an index that is missing together with every row, or one that opens and names neither the person nor a row of his, is absent.
 // The rows and the index are device records: never in exportAll or a plain backup. No caller yet.
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
+import { readChange, readFirst } from './identity-chain';
 import type { HoldEntry, HoldInput } from './identity-hold';
 
 type Bytes = Uint8Array;
@@ -156,8 +157,83 @@ export function decodeHoldRow(value: unknown): HoldRecord {
   }
 }
 
-/** The record's unchecked copies, the number the index keeps for it: worked out from the record at each write, never added to or taken from. */
-export const holdCopies = (rec: HoldRecord) => rec.input.unchecked.length;
+// ---- one person's copies and their limits (brief: size a, b, d, f) ------------------------------------------------------------
+
+/** Outside the line, per person (brief a). */
+export const HOLD_OUTSIDE_MAX = 16;
+/** The line, the root's own bytes included (brief b). */
+export const HOLD_LINE_MAX = 64;
+
+type Copy = { bytes: Bytes; hash: string; before: string };
+
+/**
+ * A person's unchecked copies, sorted: the root's own bytes (only while the root is unproven), THE LINE (every copy the root's `before` leads to, one after the
+ * other, nearest first) and the rest OUTSIDE it, in the order they came. A copy that can't be read is Unreadable: the record is inconsistent.
+ */
+export function sortHoldCopies(input: HoldInput): { root: Copy | null; line: Copy[]; outside: Copy[] } {
+  const first = readFirst(input.first);
+  if (!first.ok) throw new Unreadable();
+  const copies: Copy[] = input.unchecked.map((bytes) => {
+    const r = readChange(bytes, { first: first.value, beforeKeys: null });
+    if (!r.ok) throw new Unreadable();
+    return { bytes, hash: bytesToHex(r.value.stateHash), before: bytesToHex(r.value.before) };
+  });
+  const rootHex = bytesToHex(input.root);
+  const used = new Set<Copy>();
+  const take = (hash: string) => {
+    const c = copies.find((x) => !used.has(x) && x.hash === hash);
+    if (c) used.add(c);
+    return c ?? null;
+  };
+  const root = take(rootHex);
+  const line: Copy[] = [];
+  for (let at = root; at; ) {
+    const next = take(at.before);
+    if (next) line.push(next);
+    at = next;
+  }
+  return { root, line, outside: copies.filter((c) => !used.has(c)) };
+}
+
+/** The record's counted copies, the number the index keeps for it: the line and what is outside it, never the root's own bytes (brief c, d). Worked out from the
+ *  record at each write, never added to or taken from. */
+export function holdCopies(rec: HoldRecord): number {
+  const { line, outside } = sortHoldCopies(rec.input);
+  return line.length + outside.length;
+}
+
+function leaveOut(rec: HoldRecord, copy: Copy): HoldRecord {
+  const settled = rec.input.settled.some((h) => bytesToHex(h) === copy.hash);
+  const unchecked = rec.input.unchecked.filter((b) => b !== copy.bytes);
+  const input = { ...rec.input, unchecked };
+  if (settled || rec.leftOut.some((h) => bytesToHex(h) === copy.hash)) return { ...rec, input };
+  // A claim that goes still holds letters: its hash stays (brief f), past 64 only the bare fact.
+  if (rec.leftOut.length >= HOLD_LEFT_OUT_MAX) return { ...rec, input, leftOutMore: true };
+  return { ...rec, input, leftOut: [...rec.leftOut, toBytes(copy.hash)] };
+}
+
+/** The copy this person gives up first (brief d): a settled copy, then the oldest claim, then the far end of the line. Never the root's own bytes. null = none. */
+export function holdGiveUpOne(rec: HoldRecord): HoldRecord | null {
+  const { line, outside } = sortHoldCopies(rec.input);
+  const settled = new Set(rec.input.settled.map(bytesToHex));
+  const pick = outside.find((c) => settled.has(c.hash)) ?? outside[0] ?? line[line.length - 1];
+  return pick ? leaveOut(rec, pick) : null;
+}
+
+/** One person's record with a new copy in it, inside his own limits: the line at most 64 (the far end goes), at most 16 outside it (settled first, then the oldest claim). */
+export function fitHoldCopy(rec: HoldRecord, copy: Bytes): HoldRecord {
+  let next: HoldRecord = { ...rec, input: { ...rec.input, unchecked: [...rec.input.unchecked, copy] } };
+  for (;;) {
+    const { root, line, outside } = sortHoldCopies(next.input);
+    if (line.length + (root ? 1 : 0) > HOLD_LINE_MAX) { next = leaveOut(next, line[line.length - 1]); continue; }
+    if (outside.length > HOLD_OUTSIDE_MAX) {
+      const settled = new Set(next.input.settled.map(bytesToHex));
+      next = leaveOut(next, outside.find((c) => settled.has(c.hash)) ?? outside[0]);
+      continue;
+    }
+    return next;
+  }
+}
 
 function overLimit(rec: HoldRecord): boolean {
   return rec.input.entries.length > HOLD_ENTRIES_MAX || rec.input.unchecked.length > HOLD_UNCHECKED_MAX || rec.leftOut.length > HOLD_LEFT_OUT_MAX;
@@ -269,9 +345,11 @@ export async function planHoldWrite(d: HoldDeps, index: HoldIndexRead, writes: {
     const { id, key, aad } = await rowKeyOf(d, record.did);
     if (id !== read.id || key !== read.row.key) throw new HoldStoreError('bad-row-id');
     if (overLimit(record)) throw new HoldStoreError('limit');
+    let copies: number;
+    try { copies = holdCopies(record); } catch { throw new HoldStoreError('unreadable'); } // a copy in it that can't be read: never written
     plan.pins.push(read.row);
     plan.writes.push({ key, value: await storage(() => d.sealer.seal(aad, encodeHoldRow(record))) });
-    rows[id] = { copies: holdCopies(record) };
+    rows[id] = { copies };
   }
   plan.writes.push({ key: index.pin.key, value: await storage(() => d.index.seal(encodeIndex({ names, rows }))) });
   return plan;

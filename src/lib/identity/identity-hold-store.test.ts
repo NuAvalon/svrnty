@@ -7,10 +7,10 @@ import assert from 'node:assert/strict';
 import { deriveHoldRowIdKey, deriveKnowRowIdKey } from './contact-crypto';
 import { compare, holdView, type HoldInput } from './identity-hold';
 import {
-  HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HoldStoreError, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
+  HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HOLD_LEFT_OUT_MAX, HOLD_OUTSIDE_MAX, HoldStoreError, fitHoldCopy, holdCopies, holdGiveUpOne, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
   readHold, readHoldIndex, type HoldDeps, type HoldRecord, type HoldWritePlan, type StoreOnlyField, type StoredRow,
 } from './identity-hold-store';
-import { C1, C2, C3, K1, K2, OTHER, H1, T1, change, after, arrive, fold, hashOf, start } from './identity-hold-test-kit';
+import { C1, C2, C3, K1, K2, OTHER, H1, T1, change, after, arrive, fold, hashOf, kit, start } from './identity-hold-test-kit';
 
 // T47, at the type level: the stored row minus the store's own fields has exactly the function's input fields, so a field added to HoldInput can't be forgotten here.
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
@@ -262,4 +262,37 @@ test('a locked session decides nothing: reading throws instead of answering unre
   await write(s, rec(start()));
   locked = true;
   await assert.rejects(readHold(s.d, DID), (e: unknown) => e instanceof HoldStoreError && e.why === 'storage');
+});
+
+// ---- one person's limits (brief a, d, f) -------------------------------------------------------------------------------------
+// Claims: real changes on state 1 by distinct new keys. The friend holds only the first state, so each is unchecked, outside the line, and a claim.
+const claims = (n: number, from = 300) => Array.from({ length: n }, (_, i) => change({ number: 2, before: H1, beforeKit: K1, next: kit(from + i) }));
+
+test('T35a at most 16 copies outside the line: the oldest claim goes first and its hash stays as left out, so it still holds letters', async () => {
+  const cs = claims(18);
+  let r = rec(start());
+  for (const c of cs) r = fitHoldCopy(r, c);
+  assert.equal(r.input.unchecked.length, HOLD_OUTSIDE_MAX);
+  assert.deepEqual(r.input.unchecked, cs.slice(2), 'the two oldest went');
+  assert.deepEqual(r.leftOut, [hashOf(cs[0]), hashOf(cs[1])], 'their hashes stay');
+  assert.equal(holdCopies(r), HOLD_OUTSIDE_MAX);
+  assert.equal(holdView(r.input).wait, true, 'letters still wait');
+});
+
+test('T35 d a settled copy goes before any claim; the root\'s own bytes are never counted', async () => {
+  const cs = claims(17, 400);
+  let r = rec(start({ settled: [hashOf(cs[5])] }));
+  for (const c of cs) r = fitHoldCopy(r, c);
+  assert.ok(!r.input.unchecked.includes(cs[5]), 'the settled copy went');
+  assert.ok(r.input.unchecked.includes(cs[0]), 'the oldest claim stayed');
+  assert.deepEqual(r.leftOut, [], 'a settled copy leaves no hash: it holds nothing');
+  const one = holdGiveUpOne(r);
+  assert.ok(one && !one.input.unchecked.includes(cs[0]) && one.leftOut.length === 1, 'giving one up: the oldest claim, its hash kept');
+});
+
+test('T35 f past 64 left-out hashes only the bare fact is kept, and it still holds', async () => {
+  let r = rec(start(), DID, { leftOut: Array.from({ length: HOLD_LEFT_OUT_MAX }, (_, i) => new Uint8Array(32).fill(i + 1)) });
+  for (const c of claims(17, 500)) r = fitHoldCopy(r, c);
+  assert.equal(r.leftOut.length, HOLD_LEFT_OUT_MAX);
+  assert.equal(r.leftOutMore, true);
 });
