@@ -9,6 +9,7 @@ import { Check } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import { IdentitySeal } from '@/components/identity/IdentitySeal';
 import { isSvrnNetworkContact } from '@/lib/contacts/is-svrn-contact';
+import { contactLabel } from '@/lib/contacts/contact-label';
 import {
   livingEdgeStatus,
   type LivingEdgeStatus,
@@ -193,7 +194,7 @@ export function MasterAddressBookList({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  {row.name || 'Unnamed'}
+                  {contactLabel(row.name)}
                 </span>
                 <span
                   data-testid="master-row-status"

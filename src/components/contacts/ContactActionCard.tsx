@@ -6,6 +6,7 @@
  */
 
 import type { CSSProperties, ReactNode } from 'react';
+import { contactLabel } from '@/lib/contacts/contact-label';
 import { sealSourceOf, type KeySource } from '@/lib/trust/trust-recipe';
 import { ChevronDown } from 'lucide-react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
@@ -143,7 +144,7 @@ export function ContactActionCard({
               textOverflow: 'ellipsis',
             }}
           >
-            {name || 'Unnamed'}
+            {contactLabel(name)}
           </p>
           <p
             data-testid="trust-node-bond-label"

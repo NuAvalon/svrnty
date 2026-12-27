@@ -19,7 +19,7 @@ import { signDetached, verifyDetached } from '@/lib/crypto/detached-envelope';
 import { canonicalize } from '@/lib/format/canonical';
 import { DOMAIN_INVITE_MEET, type IdentityCard } from '@/lib/format/envelope';
 import { canonicalPubsFromArmoredPublicKey } from '@/lib/identity/fingerprint';
-import { classifyDetachedCard, detachedCard, type ImportDisposition, type SignedIdentityCard } from '@/lib/identity/identity-card-sign';
+import { classifyDetachedCard, detachedCard, type ClassifyOptions, type ImportDisposition, type SignedIdentityCard } from '@/lib/identity/identity-card-sign';
 import { attachments, type CarriedFirst, type DocumentFields } from '@/lib/identity/identity-document-carry';
 import { deriveMailboxIdV2, isMailboxIdV2, type MailboxAuthKeypair } from '@/lib/relay/mailbox-auth-v2';
 
@@ -220,10 +220,10 @@ export async function buildInvitePackage(card: IdentityCard, meet: MeetBlock, si
 export type InviteVerdict = { card: ImportDisposition } | { refused: 'bad-card' | Exclude<MeetVerdict, 'ok'> };
 
 /** The whole invite, or why not. The card comes first: what the block says about the relay and the time counts only under the giver's verified keys. */
-export async function verifyInvitePackage(pkg: InvitePackage, here: { relayOrigin: string; now: number }): Promise<InviteVerdict> {
+export async function verifyInvitePackage(pkg: InvitePackage, here: { relayOrigin: string; now: number }, options: ClassifyOptions = {}): Promise<InviteVerdict> {
   try {
     if (!parseInvitePackage(JSON.stringify(pkg))) return { refused: 'bad-card' };
-    const card = await classifyDetachedCard(pkg.card, pkg);
+    const card = await classifyDetachedCard(pkg.card, pkg, options);
     if (!card.importClassical || !card.pq) return { refused: 'bad-card' };
     // The id the card's keys give, never the one it claims.
     const { fingerprint } = await canonicalPubsFromArmoredPublicKey(pkg.card.identity.public_key, card.pq.pq_kem_public_key, card.pq.pq_sig_public_key);
