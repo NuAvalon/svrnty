@@ -11,6 +11,7 @@ import { forgetExpiredDeposits } from './deposit-budget';
 import { forgetExpiredGrowCounts } from './grow-limits';
 import { forgetExpiredMailboxRates } from './mailbox-rate-limit';
 import { forgetExpiredOwnerRates } from './owner-route-budget';
+import { reportWholeMailboxPolls } from './whole-mailbox-polls';
 
 const EVERY_MS = 60_000;
 
@@ -19,6 +20,7 @@ const LISTS: ReadonlyArray<readonly [name: string, forget: (now: number) => void
   ['messages per address', forgetExpiredMailboxRates],
   ['owner requests', forgetExpiredOwnerRates],
   ['message bytes per network', forgetExpiredDeposits],
+  ['whole-mailbox polls', reportWholeMailboxPolls], // not a list: one number for the whole relay, written to the log once an hour and started again
 ];
 
 declare global {

@@ -493,5 +493,6 @@ test('SQLite here has octet_length (3.43 or newer): older, and every deposit wou
 test('the byte count takes each length from the record header, never reading the blob', () => {
   const src = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-store.ts'), 'utf8');
   assert.match(src, /SUM\(octet_length\(blob\)\)/);
+  assert.doesNotMatch(src, /[^_]length\((NEW\.|OLD\.)?blob\)/);
   assert.doesNotMatch(src, /CAST\(blob/);
 });
