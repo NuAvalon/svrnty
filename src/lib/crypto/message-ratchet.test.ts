@@ -14,6 +14,8 @@ import {
   mixRatchetStep,
   symmetricRatchet,
   MAX_SKIP,
+  MAX_SKIP_KEYS,
+  MAX_WALK,
   type RatchetIdentity,
   type RatchetPacket,
   type RatchetPeer,
@@ -122,10 +124,10 @@ test('over-skip fails closed and does not burn the chain', async () => {
   assert.ok(opened);
 
   const skipped: RatchetPacket[] = [];
-  for (let i = 0; i < MAX_SKIP + 1; i++) skipped.push(await alice.send(`gap-${i}`));
+  for (let i = 0; i < MAX_WALK + 1; i++) skipped.push(await alice.send(`gap-${i}`));
   const tooFar = await alice.send('too far');
-  // nr is 1, so n = MAX_SKIP+2 is a gap of MAX_SKIP+1.
-  assert.equal(tooFar.header.n, MAX_SKIP + 2);
+  // nr is 1, so n = MAX_WALK+2 is a gap of MAX_WALK+1.
+  assert.equal(tooFar.header.n, MAX_WALK + 2);
 
   assert.equal(await opened.session.receive(tooFar), null);
   // The refused packet must not have advanced the chain: the next real index still opens.
@@ -282,4 +284,110 @@ test('garbage packets return null; bad identity lengths throw', async () => {
   assert.throws(() =>
     TripleRatchet.initiate(aliceId, { ...bobPeer, mlkem1024Pub: new Uint8Array(32) }),
   );
+});
+
+/** Two sessions that have both spoken. `lead` letters of alice's NEW round open first (0 = the round's first letter is among the lost). */
+async function talking(lead: number) {
+  const { aliceId, bobId, alice } = await pair();
+  const bob = (await TripleRatchet.acceptFirst(bobId, peerOf(aliceId), await alice.send('hi')))!.session;
+  assert.equal(await alice.receive(await bob.send('re')), 're');
+  for (let i = 0; i < lead; i++) assert.equal(await bob.receive(await alice.send(`lead-${i}`)), `lead-${i}`);
+  return { alice, bob };
+}
+
+for (const lead of [0, 1]) {
+  test(`lost in a row, ${lead ? 'after one that arrived' : 'from the first letter of a round'}: up to MAX_WALK the next letter opens; the last MAX_SKIP lost ones still open late, the one before them doesn't`, async () => {
+    for (const lost of [0, 1, MAX_SKIP, MAX_SKIP + 1, 300, MAX_WALK]) {
+      const { alice, bob } = await talking(lead);
+      const gone: RatchetPacket[] = [];
+      for (let i = 0; i < lost; i++) gone.push(await alice.send(`lost-${i}`));
+      const next = await alice.send('next');
+      assert.equal(bob.walkOf(next), lost, 'told before it is walked');
+      assert.equal(await bob.receive(next), 'next', `${lost} lost`);
+      if (lost > 0) assert.equal(await bob.receive(gone[lost - 1]!), `lost-${lost - 1}`);
+      if (lost >= MAX_SKIP) assert.equal(await bob.receive(gone[lost - MAX_SKIP]!), `lost-${lost - MAX_SKIP}`, 'the oldest that is kept');
+      if (lost > MAX_SKIP) assert.equal(await bob.receive(gone[lost - MAX_SKIP - 1]!), null, 'the one before it has no key');
+      assert.equal(await alice.receive(await bob.send('answer')), 'answer');
+      assert.equal(await bob.receive(await alice.send('on')), 'on');
+    }
+  });
+}
+
+test('MAX_WALK is ONE bound for both chains: at the bound the old chain is kept, one over it the old chain is given up and the letter opens all the same', async () => {
+  for (const [old, fresh, kept] of [[200, MAX_WALK - 200, true], [200, MAX_WALK - 199, false], [MAX_WALK + 50, 3, false]] as const) {
+    const { alice, bob } = await talking(1);
+    const oldGone: RatchetPacket[] = [];
+    for (let i = 0; i < old; i++) oldGone.push(await alice.send(`old-${i}`));
+    assert.equal(await alice.receive(await bob.send('turn')), 'turn'); // alice's next letter starts a new chain
+    const freshGone: RatchetPacket[] = [];
+    for (let i = 0; i < fresh; i++) freshGone.push(await alice.send(`fresh-${i}`));
+    const next = await alice.send('next');
+    assert.equal(bob.walkOf(next), kept ? MAX_WALK : fresh, 'never over the bound');
+    assert.equal(await bob.receive(next), 'next', `${old} + ${fresh}`);
+    assert.equal(await bob.receive(oldGone[old - 1]!), kept ? `old-${old - 1}` : null);
+    assert.equal(await bob.receive(freshGone[fresh - 1]!), `fresh-${fresh - 1}`);
+    assert.ok(bob.exportState().skipped.length <= MAX_SKIP_KEYS);
+  }
+});
+
+test('kept keys are bounded over the whole life of a chat: over MAX_SKIP_KEYS the OLDEST go, and no letter is refused for it', async () => {
+  const { alice, bob } = await talking(1);
+  const gone: RatchetPacket[] = [];
+  for (let round = 0; round < 5; round++) {
+    for (let i = 0; i < 40; i++) gone.push(await alice.send(`${round}-${i}`));
+    assert.equal(await bob.receive(await alice.send(`here-${round}`)), `here-${round}`);
+  }
+  assert.equal(bob.exportState().skipped.length, MAX_SKIP_KEYS);
+  assert.equal(await bob.receive(gone[199]!), '4-39');
+  assert.equal(await bob.receive(gone[200 - MAX_SKIP_KEYS]!), '1-32', 'the oldest that is kept');
+  assert.equal(await bob.receive(gone[199 - MAX_SKIP_KEYS]!), null);
+});
+
+test('a reload keeps the AGE of the kept keys: with the store full, the ones that go afterwards are the oldest from before it', async () => {
+  const { alice, bob } = await talking(1);
+  const gone: RatchetPacket[] = [];
+  for (let round = 0; round < 4; round++) {
+    for (let i = 0; i < 40; i++) gone.push(await alice.send(`${round}-${i}`));
+    assert.equal(await bob.receive(await alice.send(`here-${round}`)), `here-${round}`);
+  }
+  assert.equal(bob.exportState().skipped.length, MAX_SKIP_KEYS, 'control: full before the reload');
+  const reloaded = TripleRatchet.importState(JSON.parse(JSON.stringify(bob.exportState())));
+  assert.ok(reloaded);
+  for (let i = 0; i < 10; i++) gone.push(await alice.send(`4-${i}`));
+  assert.equal(await reloaded.receive(await alice.send('here-4')), 'here-4');
+  // 170 lost in all, the last 128 are kept: from 42 on
+  assert.equal(await reloaded.receive(gone[42]!), '1-2', 'the oldest that is kept');
+  assert.equal(await reloaded.receive(gone[41]!), null, 'gone: it was the oldest before the reload');
+  assert.equal(await reloaded.receive(gone[159]!), '3-39', 'the newest from before the reload is still there');
+});
+
+test('a forged far letter changes nothing: no key is pushed out, the next real letter opens', async () => {
+  const { alice, bob } = await talking(1);
+  const late = await alice.send('late');
+  const real = await alice.send('real');
+  assert.equal(await bob.receive(real), 'real');
+  const before = JSON.stringify(bob.exportState());
+  const p = await alice.send('x');
+  for (const n of [p.header.n + 100, p.header.n + MAX_WALK - 1]) {
+    const forged = { ...p, header: { ...p.header, n } };
+    assert.ok(bob.walkOf(forged) > MAX_SKIP);
+    assert.equal(await bob.receive(forged), null);
+  }
+  assert.equal(JSON.stringify(bob.exportState()), before);
+  assert.equal(await bob.receive(late), 'late');
+  assert.equal(await bob.receive(p), 'x');
+});
+
+test('walkOf says 0 for everything that is refused before a walk, and for a letter whose key is kept', async () => {
+  const { alice, bob } = await talking(1);
+  const kept = await alice.send('kept');
+  const p = await alice.send('p');
+  assert.equal(await bob.receive(p), 'p');
+  assert.equal(bob.walkOf(kept), 0);
+  assert.equal(bob.walkOf(p), 0, 'used');
+  assert.equal(bob.walkOf({ ...p, header: { ...p.header, n: p.header.n + MAX_WALK + 2 } }), 0, 'too far');
+  assert.equal(bob.walkOf({ not: 'a packet' } as never), 0);
+  const { alice: a2 } = await pair();
+  for (let i = 0; i < 70; i++) await a2.send('x');
+  assert.equal(TripleRatchet.walkOfFirst(await a2.send('y')), 70);
 });

@@ -378,6 +378,7 @@ export function buildNoteSeam(
                   now: Date.now,
                   onIgnoredFuture: (n) => adoptCounts?.bumpFutureIgnored(n),
                 }),
+                { may: () => holdBackoff.mayWalkLong?.(fromFp, Date.now()) ?? true, failed: () => holdBackoff.longWalkFailed?.(fromFp, Date.now()) },
               ),
           });
         },
@@ -818,7 +819,7 @@ export async function buildConsumeDeps(
     // #720: hybrid blobs this device cannot open YET stay on the relay; tell the Chat tab how many (0 clears) and the earliest relay deadline.
     emitHeld: (n, info) => reportHeld(n, info),
     deadLetter: buildDeadLetterSink(owner),
-    holdBackoff, // T2b: held ratchet-desync frames are retried every poll for an hour, then hourly
+    holdBackoff, // T2b: a held ratchet-desync frame waits twice as long after each failed try, up to an hour
     fetchImpl: opts.fetchImpl,
   };
 }

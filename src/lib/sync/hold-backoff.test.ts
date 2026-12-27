@@ -1,7 +1,7 @@
 // #720 T2b: the retry schedule of a held ratchet-desync envelope. Memory only; pure clock arithmetic.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHoldBackoff, FIRST_WINDOW_MS, SLOW_EVERY_MS, MAX_TRACKED } from './hold-backoff';
+import { createHoldBackoff, RETRY_FIRST_MS, SLOW_EVERY_MS, MAX_TRACKED, type HoldBackoff } from './hold-backoff';
 
 const T0 = Date.parse('2026-10-30T12:00:00.000Z');
 const MIN = 60_000;
@@ -10,33 +10,35 @@ test('B1 an envelope never seen as a desync hold is always due', () => {
   assert.equal(createHoldBackoff().due('a', T0), true);
 });
 
-test('B2 first hour: due on EVERY poll, however close together; the boundary minute still counts as the first hour', () => {
+/** A letter that has failed so often that its wait is the full hour; the last try at `at`. */
+const failedOften = (b: HoldBackoff, id: string, fp: string, at: number) => { for (let i = 0; i < 13; i++) b.attempted(id, fp, at); };
+
+test('B2 the wait doubles with every failed try, from one poll up to an hour: a dozen tries in the first hour, and never more than an hour apart', () => {
   const b = createHoldBackoff();
-  b.attempted('a', 'fp1', T0);
-  for (const dt of [0, 1, 30 * MIN, 59 * MIN, FIRST_WINDOW_MS - 1]) {
-    assert.equal(b.due('a', T0 + dt), true, `+${dt}ms`);
-    b.attempted('a', 'fp1', T0 + dt); // each poll tries it again; `last` moves but `first` does not
-  }
+  const at: number[] = [];
+  for (let t = T0; t < T0 + 6 * SLOW_EVERY_MS; t += RETRY_FIRST_MS) if (b.due('a', t)) { at.push(t); b.attempted('a', 'fp1', t); }
+  assert.deepEqual(at.slice(0, 6).map((t) => (t - T0) / RETRY_FIRST_MS), [0, 1, 3, 7, 15, 31]);
+  assert.equal(at.filter((t) => t < T0 + SLOW_EVERY_MS).length, 12);
+  assert.ok(at.every((t, i) => i === 0 || t - at[i - 1]! <= SLOW_EVERY_MS));
+  assert.equal(at[at.length - 1]! - at[at.length - 2]!, SLOW_EVERY_MS);
 });
 
-test('B3 after the first hour: NOT due until an hour after the LAST try, then due again (and the clock restarts from that try)', () => {
+test('B3 after many failures: NOT due until an hour after the LAST try, then due again (and the clock restarts from that try)', () => {
   const b = createHoldBackoff();
-  b.attempted('a', 'fp1', T0);
-  b.attempted('a', 'fp1', T0 + 59 * MIN); // last try inside the first hour
-  assert.equal(b.due('a', T0 + 61 * MIN), false, '2 min after the last try, past the first hour: wait');
-  assert.equal(b.due('a', T0 + 59 * MIN + SLOW_EVERY_MS - 1), false);
-  assert.equal(b.due('a', T0 + 59 * MIN + SLOW_EVERY_MS), true, 'an hour after the last try');
-  b.attempted('a', 'fp1', T0 + 120 * MIN);
-  assert.equal(b.due('a', T0 + 150 * MIN), false, 'the schedule restarts from the new try');
-  assert.equal(b.due('a', T0 + 180 * MIN), true);
+  failedOften(b, 'a', 'fp1', T0);
+  assert.equal(b.due('a', T0 + 2 * MIN), false);
+  assert.equal(b.due('a', T0 + SLOW_EVERY_MS - 1), false);
+  assert.equal(b.due('a', T0 + SLOW_EVERY_MS), true, 'an hour after the last try');
+  b.attempted('a', 'fp1', T0 + 61 * MIN);
+  assert.equal(b.due('a', T0 + 91 * MIN), false, 'the schedule restarts from the new try');
+  assert.equal(b.due('a', T0 + 121 * MIN), true);
 });
 
 test('B4 due() is read-only: asking any number of times never moves the schedule (only attempted() does)', () => {
   const b = createHoldBackoff();
-  b.attempted('a', 'fp1', T0);
-  b.attempted('a', 'fp1', T0 + 59 * MIN); // the last try
-  for (let i = 0; i < 5; i++) assert.equal(b.due('a', T0 + 100 * MIN), false, `ask #${i}: 41 min after the last try`);
-  assert.equal(b.due('a', T0 + 59 * MIN + SLOW_EVERY_MS), true, 'still due exactly an hour after the LAST try, not later');
+  failedOften(b, 'a', 'fp1', T0);
+  for (let i = 0; i < 5; i++) assert.equal(b.due('a', T0 + 41 * MIN), false, `ask #${i}: 41 min after the last try`);
+  assert.equal(b.due('a', T0 + SLOW_EVERY_MS), true, 'still due exactly an hour after the LAST try, not later');
 });
 
 test('B5 the remembered fingerprint survives a later attempt that has none, and is replaced by one that has', () => {
@@ -50,7 +52,7 @@ test('B5 the remembered fingerprint survives a later attempt that has none, and 
 
 test('B6 forget() ends one id\'s schedule (it is due like a fresh one); other ids are untouched', () => {
   const b = createHoldBackoff();
-  for (const id of ['a', 'b']) { b.attempted(id, 'fp1', T0); b.attempted(id, 'fp1', T0 + 59 * MIN); } // first sight T0, last try T0+59m
+  for (const id of ['a', 'b']) failedOften(b, id, 'fp1', T0 + 59 * MIN);
   assert.equal(b.due('a', T0 + 100 * MIN), false); assert.equal(b.due('b', T0 + 100 * MIN), false);
   b.forget('a');
   assert.equal(b.due('a', T0 + 100 * MIN), true, 'forgotten: fresh');
@@ -86,13 +88,55 @@ test('W1 static wiring: the poll\'s consume deps carry the shared holdBackoff (e
 
 test('wake: only this contact\'s letters are due, once, and not those already retried in the round; their age stays', () => {
   const b = createHoldBackoff();
-  const late = T0 + 3 * FIRST_WINDOW_MS;
+  const late = T0 + 3 * SLOW_EVERY_MS;
   for (const [id, fp] of [['a', 'AA'], ['b', 'bb'], ['c', 'aa']] as const) {
-    b.attempted(id, fp, T0);
-    b.attempted(id, fp, late);
+    failedOften(b, id, fp, late);
   }
   b.wake!('aa', new Set(['c']));
   assert.deepEqual(['a', 'b', 'c'].map((id) => b.due(id, late + 1)), [true, false, false]);
   b.attempted('a', 'AA', late + 1);
-  assert.equal(b.due('a', late + 2), false, 'it failed again: hourly, as before');
+  assert.equal(b.due('a', late + SLOW_EVERY_MS), false, 'it failed again: hourly, as before');
+  assert.equal(b.due('a', late + 1 + SLOW_EVERY_MS), true);
+});
+
+test('per person: after a failed long walk none for an hour, for that person only; a letter of theirs that opens ends it; so do an hour and a lock', () => {
+  for (const end of ['hour', 'opened', 'wake', 'clear'] as const) {
+    const b = createHoldBackoff();
+    assert.equal(b.mayWalkLong!('AA', T0), true);
+    b.longWalkFailed!('AA', T0);
+    assert.deepEqual([b.mayWalkLong!('aa', T0 + SLOW_EVERY_MS - 1), b.mayWalkLong!('bb', T0)], [false, true]);
+    if (end === 'opened') b.opened!('aa');
+    if (end === 'wake') b.wake!('aa', new Set());
+    if (end === 'clear') b.clear();
+    assert.equal(b.mayWalkLong!('AA', end === 'hour' ? T0 + SLOW_EVERY_MS : T0 + 1), true, end);
+  }
+});
+
+test('a letter left untried is not due while the person\'s hour runs, and has no failure of its own; their near letters keep their own schedule', () => {
+  const b = createHoldBackoff();
+  b.longWalkFailed!('aa', T0);
+  b.untried!('far', 'aa', T0);
+  b.attempted('near', 'aa', T0);
+  assert.deepEqual([b.due('far', T0 + 30 * MIN), b.due('near', T0 + 30 * MIN)], [false, true]);
+  assert.equal(b.due('far', T0 + SLOW_EVERY_MS), true);
+  b.opened!('aa');
+  assert.equal(b.due('far', T0 + 1), true, 'at once');
+});
+
+test('the next long walk goes to the far letter tried least', () => {
+  const b = createHoldBackoff();
+  b.attempted('bad', 'aa', T0);
+  b.longWalkFailed!('aa', T0);
+  for (const id of ['bad', 'good']) b.untried!(id, 'aa', T0 + MIN);
+  assert.deepEqual([b.due('bad', T0 + SLOW_EVERY_MS), b.due('good', T0 + SLOW_EVERY_MS)], [false, true]);
+  b.forget('good');
+  assert.equal(b.due('bad', T0 + SLOW_EVERY_MS), true);
+});
+
+test('a clock that was set back never makes a wait longer', () => {
+  const b = createHoldBackoff();
+  failedOften(b, 'a', 'aa', T0);
+  b.longWalkFailed!('aa', T0);
+  assert.equal(b.due('a', T0 - 1), true);
+  assert.equal(b.mayWalkLong!('aa', T0 - 1), true);
 });

@@ -41,6 +41,7 @@ import type { ReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
 import type { OpenLegCounter } from './open-leg-counter';
 import type { AdoptCounter } from '@/lib/messaging/session-adopt-policy';
 import type { HoldBackoff } from './hold-backoff';
+import { LONG_WALK_WAITS } from '@/lib/messaging/direct-session';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { classifyBlob, makeDeadLetterRow, planBound, recordKeyFor, type BenignTerminal, type DeadLetterReason, type DeadLetterRow } from './dead-letter';
@@ -393,7 +394,7 @@ export interface ConsumeDeps {
   // `atLeast`: this poll did not see the whole mailbox, so the count may raise a notice but never lower or clear one.
   emitHeld?: (count: number, info?: { expiresAt?: string; atLeast?: true }) => void;
   deadLetter?: DeadLetterSink; // #720: record-before-ack for everything that did not become a stored message
-  // #720 T2b: when a held ratchet-DESYNC envelope is retried (every poll for its first hour, then hourly). Omit = retried every poll.
+  // When a held ratchet-DESYNC envelope is retried (the wait doubles with each failed try, up to an hour). Omit = retried every poll.
   holdBackoff?: HoldBackoff;
   chunk?: ChunkTxn; // #712: one store write per ack chunk, written before the chunk is acked; omit = a write per mutation (as before)
   outOfTime?: () => boolean; // #712: checked before each envelope of the main pass and once per heal round (L-318b); true = stop, commit + ack what was consumed, leave the rest (`deferred`)
@@ -965,8 +966,12 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     // That is a lock/switch artefact, not a verdict on the blob: downgrade so it is never ack-deleted.
     if (outcome.kind === 'terminal' && deps.owner.cycle?.ended) outcome = { kind: 'retryable' };
     if (backoff && Number.isFinite(nowMs)) {
-      if (outcome.kind === 'held' && outcome.reason === 'ratchet-desync') backoff.attempted(env.envelope_id, outcome.fp, nowMs);
+      if (outcome.kind === 'held' && outcome.cause === LONG_WALK_WAITS) {
+        backoff.untried?.(env.envelope_id, outcome.fp, nowMs);
+        outcome = { ...outcome, cause: 'ratchet-receive-failed' }; // recorded like any letter that isn't due yet
+      } else if (outcome.kind === 'held' && outcome.reason === 'ratchet-desync') backoff.attempted(env.envelope_id, outcome.fp, nowMs);
       else backoff.forget(env.envelope_id); // opened, consumed, or no longer a desync hold: no schedule to keep
+      if (outcome.kind === 'note') backoff.opened?.(outcome.event.from_fingerprint); // before the retries of this round, not only at its end
     }
     if (v2c) {
       if (outcome.kind !== 'retryable' && outcome.kind !== 'held') resolvedIds.add(env.envelope_id);
