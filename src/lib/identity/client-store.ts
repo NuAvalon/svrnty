@@ -2791,7 +2791,7 @@ async function sealIdentities(owner: string, remaining: ProvenIdentity[], snap: 
 }
 
 // Use the very envelopes that will be compared, including on old books.
-async function peopleInBook(book: ContactRecord[], pins: Expect[], memory: PeopleMemory, removed?: string) {
+async function peopleInBook(book: ContactRecord[], pins: Expect[], memory: PeopleMemory | null, removed?: string) {
   const byId = new Map(book.map(row => [row.id, row]));
   const people: PersonRow[] = [];
   for (const pin of pins) {
@@ -2825,15 +2825,63 @@ async function retainedIdentities(owner: string, entries: ProvenIdentity[] | nul
 
 type RecordIdentityResult = 'recorded' | 'same' | 'conflict' | 'no-contact' | { refused: string };
 
-export async function recordFirstIdentity(owner: string, first: Uint8Array, firstKeys: Uint8Array): Promise<RecordIdentityResult> {
+export interface FirstDocument { first: Uint8Array; firstKeys: Uint8Array }
+
+function checkedIdentity({ first, firstKeys }: FirstDocument): ProvenIdentity | { refused: string } {
   if (!(first instanceof Uint8Array) || !(firstKeys instanceof Uint8Array)) return { refused: 'bytes' };
   const doc = readFirst(first);
   if (!doc.ok) return { refused: doc.reason };
   const keys = readFirstKeys(firstKeys, doc.value);
   if (!keys.ok) return { refused: keys.reason };
-  const did = bytesToHex(doc.value.did), currentId = bytesToHex(doc.value.fingerprint), root = bytesToHex(doc.value.stateHash);
-  if (did === spellingOf(owner) || currentId === spellingOf(owner)) return { refused: 'self' };
+  return { did: bytesToHex(doc.value.did), current_fp: bytesToHex(doc.value.fingerprint), root: bytesToHex(doc.value.stateHash) };
+}
 
+type IdentityCollision = 'held-did' | 'held-number' | 'own-did';
+type IdentityDecision = Exclude<RecordIdentityResult, 'recorded'> |
+  { collision: IdentityCollision; heldId?: string } | { next: ProvenIdentity[]; answer: { id: string } };
+
+async function decideIdentity(owner: string, entry: ProvenIdentity, people: PersonRow[], expects: Expect[],
+  adding?: { id: string; standing: BlockStanding }): Promise<IdentityDecision> {
+  const { did, current_fp: currentId, root } = entry;
+  if (currentId === spellingOf(owner)) return { refused: 'self' };
+  const answer = whoAnswers(people, currentId);
+  if (answer?.blocked) return 'no-contact';
+  const standing = adding?.standing ?? await blockStanding(owner, currentId);
+  if (standing.kind === 'on-list' || standing.latch === 'frozen') return 'no-contact';
+  if (standing.latch === 'unreadable' || (standing.kind === 'cannot-tell' && !standing.noList)) return { refused: 'unreadable-blocks' };
+  if (did === spellingOf(owner)) return { collision: 'own-did' };
+  if (!answer || !people.some(p => p.binds && p.person === currentId && p.id === answer.id)) return 'no-contact';
+  if (!adding) expects.push(...standing.pins);
+  const entries = await readIdentities(owner, expects);
+  if (!entries) return { refused: 'unreadable' };
+  // A new row cannot make an orphan into a prior claim.
+  const carriers = new Map(people.filter(p => p.binds && p.id !== adding?.id).map(p => [p.person, p.id]));
+  const held = entries.filter(e => carriers.has(e.current_fp));
+  const numbered = held.find(e => e.did === currentId);
+  if (numbered) return { collision: 'held-number', heldId: carriers.get(numbered.current_fp) };
+  const other = held.find(e => e.did === did && e.current_fp !== currentId);
+  if (other) return { collision: 'held-did', heldId: carriers.get(other.current_fp) };
+  const previous = held.find(e => e.current_fp === currentId);
+  if (previous) return previous.did === did && previous.root === root ? 'same' : 'conflict';
+  return { next: [...held, entry], answer };
+}
+
+// Only a card can ask for this write. A collision stops the add, while a block or
+// an unreadable list leaves the ordinary contact and its manifest to commit alone.
+async function identityForAdd(record: ContactRecord, entry: ProvenIdentity, remaining: PersonRow[],
+  standing: BlockStanding, expects: Expect[], snap: SessionSnapshot): Promise<TxOp[]> {
+  const owner = record.owner_fingerprint;
+  const people = [...remaining, await personRowOf(record.id, record)];
+  const decision = await decideIdentity(owner, entry, people, expects, { id: record.id, standing });
+  if (typeof decision === 'string' || 'refused' in decision) return [];
+  if ('collision' in decision) throw new ContactRefused(decision.collision, 'Identity conflict', decision.heldId);
+  return [await identityOp(owner, decision.next, people, snap)];
+}
+
+export async function recordFirstIdentity(owner: string, first: Uint8Array, firstKeys: Uint8Array): Promise<RecordIdentityResult> {
+  const entry = checkedIdentity({ first, firstKeys });
+  if ('refused' in entry) return entry;
+  const currentId = entry.current_fp;
   const session = sealSnapshot();
   const manifest = contactManifestSettingKey(owner);
   for (let attempt = 0; attempt < UPDATE_MAX_ATTEMPTS; attempt++) {
@@ -2844,17 +2892,10 @@ export async function recordFirstIdentity(owner: string, first: Uint8Array, firs
     try { book = await getAllContacts(owner, expects, 'stored'); }
     catch { assertLive(session); return { refused: 'unreadable-contact' }; }
     const people = await peopleInBook(book, expects, memory);
-    const answer = whoAnswers(people, currentId);
-    if (!answer || answer.blocked || !people.some(p => p.binds && p.person === currentId && p.id === answer.id)) return 'no-contact';
-    const standing = await blockStanding(owner, currentId);
-    if (standing.kind === 'on-list' || standing.latch === 'frozen') return 'no-contact';
-    if (standing.latch === 'unreadable' || (standing.kind === 'cannot-tell' && !standing.noList)) return { refused: 'unreadable-blocks' };
-    expects.push(...standing.pins);
-    const held = await readIdentities(owner, expects);
-    if (!held) return { refused: 'unreadable' };
-    const previous = held.find(e => e.did === did || e.current_fp === currentId);
-    if (previous) return previous.did === did && previous.current_fp === currentId && previous.root === root ? 'same' : 'conflict';
-    const next = [...held, { did, current_fp: currentId, root }];
+    const decision = await decideIdentity(owner, entry, people, expects);
+    if (typeof decision === 'string' || 'refused' in decision) return decision;
+    if ('collision' in decision) return { refused: decision.collision };
+    const { next, answer } = decision;
     const extra = async (snap: SessionSnapshot) => {
       assertLive(session);
       return { expects, ops: [await identityOp(owner, next, people, snap)] };
@@ -6296,6 +6337,7 @@ async function buildContactManifestOp(ownerFingerprint: string, entries: Manifes
 // Only the separate owner-sealed list can supply did and current_fp.
 // metadata.sample_fingerprint stood in for a number on demo contacts that are gone; nothing writes it any more.
 const EXCLUDED_CONTACT_FIELDS = [
+  'first', 'firstKeys', 'identity_first', 'identity_first_sig', 'identity_first_hash',
   'did', 'current_fp', 'proven_identities', 'peer_fingerprint', 'peer_public_key', 'peer_pq_kem_public_key', 'peer_pq_sig_public_key',
 ] as const;
 
@@ -6347,7 +6389,7 @@ function buildStoredContactNow(record: ContactRecord): Promise<{ row: Record<str
  */
 export class ContactRefused extends Error {
   readonly code = 'contact-refused' as const;
-  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp' | 'hand-not-linked', message: string) { super(message); this.name = 'ContactRefused'; }
+  constructor(public readonly reason: 'binding' | 'verify-before-trust' | 'owner-stamp' | 'hand-not-linked' | IdentityCollision, message: string, public readonly heldId?: string) { super(message); this.name = 'ContactRefused'; }
 }
 
 /** The hand-add found the person already in the book: nothing was added and nothing about them was changed (the dialog's switch never reaches an existing row). `existing` is the row found. */
@@ -6375,10 +6417,10 @@ export async function refuseIfBlocked(ownerFingerprint: string, card: Parameters
  * one another tab added first) refuses as ContactAlreadyHere: the add leaves their row exactly as it is. Somebody on the owner's block list, or with a blocked entry, is refused as AddBlockedError until the owner
  * unblocks them; so is a new person the list can't be asked about who was blocked or removed on this device before. When the list can't be asked and nothing says so, they are added and `unasked` hears why.
  */
-export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, unasked?: (why: 'cannot-tell' | 'no-list') => void): Promise<ContactRecord> {
+export async function addContactByHand(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, unasked?: (why: 'cannot-tell' | 'no-list') => void, document?: FirstDocument): Promise<ContactRecord> {
   let here = false;
   let last = null as BlockStanding | null;
-  const record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'hand') as ContactRecord['metadata'] }, false, undefined, undefined, undefined, () => { here = true; }, async (person) => (last = await blockStanding(ownerFingerprint, person)));
+  const record = await addContactChecked(ownerFingerprint, { ...contact, metadata: withKnowOrigin(withStartChoice(contact.metadata, 'pending'), 'hand') as ContactRecord['metadata'] }, false, undefined, undefined, undefined, () => { here = true; }, async (person) => (last = await blockStanding(ownerFingerprint, person)), document);
   if (here) throw new ContactAlreadyHere(record);
   if (last?.kind === 'cannot-tell') unasked?.(last.noList ? 'no-list' : 'cannot-tell');
   return record;
@@ -6467,7 +6509,7 @@ async function forgetGateEntry(ownerFp: string, keys: ReadonlyArray<string | nul
   return { expects, ops: [await pendingVisibilityPutOp(ownerFp, kept, rec.lostAt, snap)] };
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>): Promise<ContactRecord> {
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>, document?: FirstDocument): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -6492,6 +6534,10 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   }
   // The person these keys belong to: what the add asks the book for, whatever spelling it came with.
   const person = pk ? await idFromKeys(contact) : null;
+  const checked = document && checkedIdentity(document);
+  // readFirstKeys binds the signed key bytes to this same four-key digest.
+  const entry = checked && !('refused' in checked) && checked.current_fp === person ? checked : undefined;
+  if (entry) contact = { ...contact, fingerprint: entry.current_fp };
   let already: ContactRecord | null = null;
   // START RULE: a NEW contact is never saved without a know_choice. Only a record that carries none and does not come from the owner's own restore is stamped; the value is copied from the sealed
   // global default READ INSIDE each commit attempt and compared there, so a default picked in between makes the attempt run again. A person who is here already (`already`) is never touched.
@@ -6590,8 +6636,13 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       }
       // Whoever is added by any road but the owner's own restore (and but the Gate's Admit, which cleans up its own rows through `extra`) leaves no saved Gate switch behind: it is read, pinned and removed in THIS attempt's commit.
       const forgotten: ContactWriteExtra = !keepStamp && !extra ? await forgetGateEntry(ownerFingerprint, [person, contact.fingerprint], snap) : { expects: [], ops: [] };
+      const bookPins: Expect[] = [];
+      // Only the document decision needs to retain the opened rows and compare their seals.
+      const book = entry ? await getAllContacts(ownerFingerprint, bookPins, 'stored') : null;
+      const priorEntries = book ? book.map(toManifestEntry)
+        : (await getAllContacts(ownerFingerprint, undefined, 'stored')).map(toManifestEntry);
       const postAddEntries = [
-        ...(await getAllContacts(ownerFingerprint, undefined, 'stored')).map(toManifestEntry),
+        ...priorEntries,
         { id: record.id, version: typeof record.version === 'number' ? record.version : 0 },
       ];
       const addManifestOp = await buildContactManifestOp(ownerFingerprint, postAddEntries);
@@ -6611,10 +6662,17 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       }
       const index = await freeIndexFor(ownerFingerprint, stored.row, record, new Set(gone.map((r) => String(r.id))));
       const x = extra ? await extra(sealed(record), snap) : { expects: [], ops: [] };
+      let identityOps: TxOp[] = [];
+      if (entry && standing && book) {
+        identityPins.push(...bookPins);
+        const removed = new Set(gone.map(r => String(r.id)));
+        const remaining = (await peopleInBook(book, bookPins, null)).filter(p => !removed.has(p.id));
+        identityOps = await identityForAdd(record, entry, remaining, standing, identityPins, snap);
+      }
       return sealedCommit(
         await openDB(),
         [{ store: 'contacts', key: record.id, expected: null }, { store: 'settings', key: manifestKey, expected: manifestBefore }, ...(standing?.pins ?? []), ...startExpects, ...identityPins, ...gone.map((r) => ({ store: 'contacts', key: String(r.id), expected: r as StoredRow }) as Expect), ...index.expects, ...stored.expects, ...x.expects, ...forgotten.expects],
-        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...x.ops, ...forgotten.ops],
+        [...gone.map((r) => ({ store: 'contacts', delete: String(r.id) }) as TxOp), ...index.ops, { store: 'contacts', value: stored.row }, addManifestOp, ...identityOps, ...x.ops, ...forgotten.ops],
       );
     });
   } catch (e) {
