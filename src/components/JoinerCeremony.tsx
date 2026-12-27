@@ -59,6 +59,7 @@ import { afterUnblock } from '@/lib/trust/unblock-before-adding';
 import { BlockedAddNotice, type BlockedAdd } from './contacts/BlockedAddNotice';
 import { giverBlockedState, runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
+import { emailFromOutside, nameFromOutside } from '@/lib/contacts/contact-text';
 import { cardIdentity, classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
@@ -326,10 +327,10 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         }
         setKind('card');
         setPeer({
-          name: p.display_name || p.name || p.peer_name || 'Unknown',
+          name: nameFromOutside(p.display_name, p.name, p.peer_name),
           fingerprint: p.fingerprint || p.peer_fingerprint || '',
           publicKey: p.public_key || p.publicKey || '',
-          email: p.email || '',
+          email: emailFromOutside(p.email),
           pq: d.pq,
           deviceMailbox: d.deviceMailbox,
           authorityPin: d.authorityPin,
@@ -665,7 +666,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     try {
       await storeHeldShard(ownerFp, {
         owner_fingerprint: raw.from?.fingerprint || raw.shard.identity_fingerprint || '',
-        owner_name: raw.from?.name || 'Unknown',
+        owner_name: nameFromOutside(raw.from?.name),
         shard: raw.shard,
         threshold: raw.threshold || raw.shard.threshold || 0,
         total: raw.total || 0,

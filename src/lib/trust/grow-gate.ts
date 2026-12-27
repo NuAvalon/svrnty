@@ -35,6 +35,7 @@ import {
   type IssuedCodeMap,
 } from '@/lib/identity/client-store';
 import { emitContactChange } from '@/lib/contacts/contact-events';
+import { UNNAMED } from '@/lib/contacts/contact-label';
 import { casRetry } from '@/lib/identity/contact-cas';
 import { frameSafeName, isBlankName } from '@/lib/identity/frame-safe-name';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
@@ -164,7 +165,7 @@ export function buildAdmitRecord(
   arrival: GateArrival,
   opts: AdmitOptions = {},
 ): Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'> {
-  const name = clampArrivalName(opts.name ?? arrival.displayName) || clampArrivalName(arrival.displayName) || 'Unknown';
+  const name = clampArrivalName(opts.name ?? arrival.displayName) || clampArrivalName(arrival.displayName) || UNNAMED;
   const tags = (opts.tags || []).map((t) => t.trim()).filter(Boolean).slice(0, 12);
   const notes = String(opts.notes || '').slice(0, 2000);
   const localMeta: Record<string, unknown> = {

@@ -17,6 +17,8 @@
 // One contact at a time: a contact that fails is counted and named, and the rest are still imported.
 // Run: npx tsx --test src/lib/contacts/book-import.test.ts
 
+import { cleanText, emailFromOutside, nameFromOutside } from './contact-text';
+
 /** The pasted text is too large to parse. The message is shown to the user as it is. */
 export class ContactBookTooLarge extends Error {
   constructor() {
@@ -63,18 +65,12 @@ export const MAX_CONTACTS_PER_FILE = 5000;
  */
 export const MAX_FILE_CHARS = 52_000_000;
 const MAX_KEY_CHARS = 16384;
-const MAX_NAME = 120;
-const MAX_EMAIL = 254;
 const MAX_LABEL = 60;
 /** At most this many names are listed in a message; the rest are counted ("and K more"). */
 export const MAX_NAMED = 5;
 const CANONICAL_FP = /^[0-9a-f]{64}$/;
 
 const asString = (v: unknown): string => (typeof v === 'string' ? v : '');
-
-function cleanText(v: unknown, max: number): string {
-  return asString(v).replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
-}
 
 /** A name from an untrusted file or backup, made safe to show: control characters removed, length capped. */
 export function safeContactLabel(v: unknown): string {
@@ -133,8 +129,8 @@ export function toImportedContact(entry: unknown): ImportedContact | null {
   if (entryProblem(entry) !== null) return null;
   const c = entry as Record<string, unknown>;
   const out: ImportedContact = {
-    name: cleanText(c.name, MAX_NAME) || cleanText(c.display_name, MAX_NAME) || 'Unknown',
-    email: cleanText(c.email, MAX_EMAIL),
+    name: nameFromOutside(c.name, c.display_name),
+    email: emailFromOutside(c.email),
     fingerprint: asString(c.fingerprint),
     public_key: asString(c.public_key),
     trust_level: 'unverified',

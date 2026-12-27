@@ -22,6 +22,7 @@ import { holdIndexKey, holdRowAad, holdRowPrefix, type HoldDeps, type HoldSealer
 import type { CarrierKeyDeps } from '../carrier/carrier-keys';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
+import { withTextFields } from '../contacts/contact-text';
 import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, deriveHoldRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { KEY_EPOCH_UNREADABLE_COPY, keyRefusalReasonProves } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
@@ -6369,7 +6370,9 @@ const EXCLUDED_CONTACT_FIELDS = [
   'did', 'current_fp', 'proven_identities', 'peer_fingerprint', 'peer_public_key', 'peer_pq_kem_public_key', 'peer_pq_sig_public_key',
 ] as const;
 
-function withoutForeignIdentityFields<T extends object>(row: T): T {
+// Every contact row passes here, written or read, so what a screen draws as text (name, email, groups, notes, details) is text, also in a row stored earlier.
+function withoutForeignIdentityFields<T extends object>(given: T): T {
+  const row = withTextFields(given);
   const held = (row as { metadata?: unknown }).metadata;
   const standIn = !!held && typeof held === 'object' && 'sample_fingerprint' in held;
   if (!standIn && !EXCLUDED_CONTACT_FIELDS.some(field => field in row)) return row;

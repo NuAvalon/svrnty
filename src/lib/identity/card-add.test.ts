@@ -12,6 +12,9 @@ import * as pinCopy from './authority-pin-copy';
 import { beaconKeyConflictMessage } from './beacon-key-copy';
 import { knownCardBackfill } from '../contacts/known-card-backfill';
 import * as label from '../contacts/contact-label';
+import * as text from '../contacts/contact-text';
+import { contactRecordToEdge } from '../trust/contact-edge';
+import { sortBookContacts } from '@/components/contacts/sort-book';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MasterAddressBookList } from '@/components/contacts/MasterAddressBookList';
@@ -124,7 +127,7 @@ const js = transpile(body, { target: ScriptTarget.ES2022 });
 async function paste(fingerprint: string, input: unknown = plain, overrides = {}) {
   let message = '', records = 0;
   const noop = () => {};
-  const ports = { idFromKeys, ...store, ...intake, ...binding, ...pinCopy, beaconKeyConflictMessage, knownCardBackfill, ...label,
+  const ports = { idFromKeys, ...store, ...intake, ...binding, ...pinCopy, beaconKeyConflictMessage, knownCardBackfill, ...label, ...text,
     fingerprint, exchangeImportData: JSON.stringify(input), cardIdentity, classifyImportedCard,
     ownBeaconFrom: () => ({ state: 'readable' }), beaconPublicKeyOf: noop, loadContacts: noop, setLoading: noop,
     setBlockedAdd: noop, refusedByList: () => false, contactFailureMessage: (e: unknown) => { throw e; },
@@ -552,4 +555,108 @@ test('a competing identity write during sealing forces the add to reconsider', a
   assert.ok(ran);
   assert.equal(await read(o), undefined);
   assert.deepEqual(await opened(o), [second.entry]);
+});
+
+const NOT_TEXT: unknown[] = [42, true, ['a'], { a: 1 }];
+const drawBook = (rows: store.ContactRecord[]) => {
+  for (const order of ['name-asc', 'name-desc', 'trusted-first'] as const) assert.equal(sortBookContacts(rows, order).length, rows.length);
+  return rows.map(r => drawnList(r.name) + drawnCard(r.name)).join('');
+};
+
+test('a card whose name or email is not text is added without them, and the book still opens', async () => {
+  for (const wrong of NOT_TEXT) {
+    const o = book();
+    await store.addContactByHand(o, { ...second.contact, name: 'Bo' });
+    const said = await paste(o, await proof.wrap({ display_name: wrong, email: wrong }));
+    assert.match(said.message, /"Unnamed"/, JSON.stringify(wrong));
+    const row = await read(o);
+    assert.equal(row?.name, 'Unnamed');
+    assert.equal(row?.email, '');
+    drawBook(await store.getAllContacts(o));
+    assert.equal((await store.searchContacts(o, 'bo')).length, 1);
+  }
+  const o = book();
+  await paste(o, await proof.wrap({ display_name: 'n'.repeat(5000), email: 'e'.repeat(5000) }));
+  const row = await read(o);
+  assert.deepEqual([row?.name.length, row?.email.length], [120, 254], 'a very long one is cut');
+});
+
+test('a name or email that is not text and was stored before reads as empty, and the next write puts that down', async () => {
+  for (const wrong of NOT_TEXT) {
+    const o = book();
+    await store.addContactByHand(o, { ...second.contact, name: 'Bo' });
+    const row = await store.addContactByHand(o, proof.contact);
+    await changeRow({ ...row, name: wrong as string, email: wrong as string });
+    assert.deepEqual((await opened(o, row.id) as store.ContactRecord).name, wrong, 'the row really holds it');
+    const rows = await store.getAllContacts(o);
+    assert.equal(rows.find(r => r.id === row.id)?.name, '');
+    assert.equal(rows.find(r => r.id === row.id)?.email, '');
+    drawBook(rows);
+    assert.equal((await store.listReadableContacts(o)).unreadable, 0);
+    await store.updateContact(row.id, { notes: 'x' });
+    assert.equal((await opened(o, row.id) as store.ContactRecord).name, '');
+    await store.removeContact(row.id);
+    assert.deepEqual((await store.getAllContacts(o)).map(r => r.name), ['Bo'], 'the owner can remove them');
+  }
+});
+
+test('a name from outside: one line, at most 120 characters, and one that draws nothing is no name', () => {
+  const { nameFromOutside, emailFromOutside, withTextFields } = text;
+  assert.equal(nameFromOutside('  Ada\n\u0007 Lovelace '), 'Ada Lovelace');
+  assert.equal(nameFromOutside('x'.repeat(5_000_000)).length, 120);
+  assert.equal(emailFromOutside('x'.repeat(5_000_000)).length, 254);
+  for (const none of ['', '   ', '\u200b\u200b', '\u2060\ufeff\u00ad', '\u3164', '\u202e', null, undefined, ...NOT_TEXT]) assert.equal(nameFromOutside(none), 'Unnamed', JSON.stringify(none));
+  assert.equal(nameFromOutside('\u200b', 'Bo'), 'Bo', 'the next one counts');
+  for (const real of ['\u{1f469}\u200d\u{1f4bb}', '\u05d0\u05d1', '\u0646\u06cc\u200c\u0645', '1']) assert.equal(nameFromOutside(real), real);
+  const own = { name: ' ' + 'y'.repeat(400), email: '' };
+  assert.equal(withTextFields(own), own, "the owner's own text is never touched");
+  assert.deepEqual(withTextFields({ id: 'a' }), { id: 'a' });
+});
+
+test('groups, notes and details of the wrong form in a contact file: the good ones stay, and the list draws', async () => {
+  const drawGroups = (row: store.ContactRecord) => renderToStaticMarkup(createElement(MasterAddressBookList, {
+    rows: [{ id: row.id, name: row.name, tags: contactRecordToEdge(row).tags }], selectedIds: new Set<string>(), selectionMode: false, onToggleSelect: () => {}, onOpen: () => {} }));
+  const groups: Array<[unknown, unknown]> = [['abcd', []], [42, []], [{ a: 1 }, []], [[{ a: 1 }, 'Family', 7], ['Family']], [['Family'], ['Family']]];
+  for (const [tags, kept] of groups) {
+    const o = book();
+    const file = { ...proof.contact, metadata: { tags, notes: { a: 1 }, connection_method: 'manual' }, notes: ['x'],
+      contact_info: { phones: 'x', emails: [1, 'a@example.org'], urls: [{}], handles: { x: 1, y: 'ada' }, org: {}, extras: [{ label: 1, value: 'v' }, { label: 'l', value: 'v' }],
+        lens_methods: { a: { kind: 'phone', value: {} }, b: { kind: 'phone', value: '1' } } } };
+    await store.importPlaintextContacts(o, [file] as never);
+    const row = (await read(o))!;
+    assert.deepEqual(row.metadata.tags, kept, JSON.stringify(tags));
+    assert.deepEqual([row.metadata.notes, row.notes, row.metadata.connection_method], ['', '', 'manual']);
+    assert.deepEqual(row.contact_info, { phones: [], emails: ['a@example.org'], urls: [], handles: { y: 'ada' }, org: '', extras: [{ label: 'l', value: 'v' }], lens_methods: { b: { kind: 'phone', value: '1' } } });
+    assert.equal(drawGroups(row).includes('Family'), (kept as string[]).length > 0);
+    const again = await store.importPlaintextContacts(o, [file] as never);
+    assert.equal((await store.getAllContacts(o)).length, 1, 'the same file again adds nobody');
+    assert.equal(again.alreadyPresent, 1);
+  }
+});
+
+test('a contact method keeps what else its entry holds, such as the marks of the "Was:" line, through a read and a write', async () => {
+  const o = book();
+  await store.importPlaintextContacts(o, [proof.contact] as never);
+  const id = (await read(o))!.id;
+  const methods = { mobile: { kind: 'phone', value: '+222', label: 'Mobile', was: '+111', wasKind: true }, mail: { kind: 'email', value: 'a@example.org', was: 'b@example.org' } };
+  await store.updateContact(id, { contact_info: { phones: [], emails: [], lens_methods: methods } } as never);
+  assert.deepEqual((await read(o))!.contact_info!.lens_methods, methods, 'read');
+  await store.updateContact(id, { notes: 'x' });
+  const row = (await read(o))!;
+  assert.deepEqual([row.notes, row.contact_info!.lens_methods], ['x', methods], 'written again and read');
+});
+
+test('a row whose fields are all right is handed back as the same object, and none stays none', () => {
+  const good = { name: 'Ada', email: '', notes: null, tags: null, metadata: { tags: ['a'], notes: 'n', other: { deep: [1] } },
+    contact_info: { phones: ['1'], emails: [], urls: null, handles: { x: 'y' }, org: 'o', extras: [], lens_methods: { a: { kind: 'k', value: 'v' } }, verified_claims: [{ any: 1 }] } };
+  assert.equal(text.withTextFields(good), good);
+  const none = { name: 'Ada', email: '', contact_info: null, metadata: null };
+  assert.equal(text.withTextFields(none), none);
+});
+
+test('a recovery piece and a scanned card take the name by the same rule', () => {
+  const joiner = readFileSync('src/components/JoinerCeremony.tsx', 'utf8');
+  assert.match(joiner, /owner_name: nameFromOutside\(raw\.from\?\.name\),/);
+  assert.match(joiner, /name: nameFromOutside\(p\.display_name, p\.name, p\.peer_name\),/);
+  assert.match(joiner, /email: emailFromOutside\(p\.email\),/);
 });

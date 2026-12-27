@@ -39,6 +39,7 @@ import { VISIBILITY_SWITCH_COPY } from '@/components/contacts/visibility-switch-
 import { visibilityStopMessage } from '@/components/contacts/visibility-stop-message';
 import { ADMIT_BLOCK_COPY, admitBlockedMessage } from '@/lib/trust/block-list-error';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
+import { contactLabel } from '@/lib/contacts/contact-label';
 import { growGateFailureMessage } from './grow-gate-copy';
 import { blockGateArrival } from '@/lib/trust/gate-block';
 
@@ -536,7 +537,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
                   textAlign: 'left',
                 }}
               >
-                <span style={{ display: 'block', color: E.text }}>{a.displayName || 'Unknown'}</span>
+                <span style={{ display: 'block', color: E.text }}>{contactLabel(a.displayName)}</span>
                 <span style={{ display: 'block', marginTop: 4, fontSize: 11, color: E.dim }}>
                   {a.mintChannel === 'in_person' ? GATE_COPY.scannedInPerson : GATE_COPY.remote}
                   {' · '}
