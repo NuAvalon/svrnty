@@ -367,7 +367,7 @@ test('T35 e FULL: 64 people with one claim each and 3 roots, then one more perso
   assert.deepEqual([r.input.unchecked, r.owesAsk, r.leftOut], [[], true, [hashOf(cs[1])]], 'he owes an ask, and the hash that holds his letters is kept');
   assert.equal(await heldOverAll(s), HOLD_ALL_MAX, 'the store did not grow');
   for (const d of [...people, ...roots]) assert.equal(s.rows.get(await rowKeyOf(s, d)), before.get(await rowKeyOf(s, d)), 'every other row is as it was');
-  for (const d of roots) assert.ok((await recordOf(s, d)).input.unchecked.includes(R), 'a root\'s own bytes stay');
+  for (const d of roots) assert.ok((await recordOf(s, d)).input.unchecked.some((b) => hex(b) === hex(R)), 'a root\'s own bytes stay');
 });
 
 test('giving up: the index says 20, his row holds 2: his entry is mended and nobody gives a copy up', async () => {

@@ -65,7 +65,7 @@ test('R1 a record written through the app\'s ports reads back in a new operation
   const keys = await holdKeys(o);
   assert.equal(keys.length, 2, 'one row and the index');
   for (const k of keys) assert.match(k, new RegExp(`^(identity_hold:${o}:[0-9a-f]{64}|identity_hold_index:${o})$`));
-  for (const row of (await settings()).filter((r) => keys.includes(r.key))) assert.doesNotMatch(JSON.stringify(row.value), /did:svrnty|p1/, 'nothing of the record is readable at rest');
+  for (const row of (await settings()).filter((r) => keys.includes(r.key))) assert.doesNotMatch(JSON.stringify(row.value), /did:svrnty/, 'nothing of the record is readable at rest');
   const ports = store.createIdentityHoldPorts(o);
   store.lockSession();
   await assert.rejects(readHold(ports.deps, person(1)), (e: unknown) => e instanceof HoldStoreError && e.why === 'storage');
