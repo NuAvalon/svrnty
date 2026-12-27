@@ -5897,6 +5897,27 @@ async function buildContactManifestOp(ownerFingerprint: string, entries: Manifes
   return { store: 'settings', value: { key: contactManifestSettingKey(ownerFingerprint), value: mac } };
 }
 
+// A stored contact has its own key fields. Only projected edges use peer aliases.
+// Only identity documents can prove did and current_fp, and no such path exists yet.
+// metadata.sample_fingerprint stood in for a number on demo contacts that are gone; nothing writes it any more.
+const EXCLUDED_CONTACT_FIELDS = [
+  'did', 'current_fp', 'peer_fingerprint', 'peer_public_key', 'peer_pq_kem_public_key', 'peer_pq_sig_public_key',
+] as const;
+
+function withoutForeignIdentityFields<T extends object>(row: T): T {
+  const held = (row as { metadata?: unknown }).metadata;
+  const standIn = !!held && typeof held === 'object' && 'sample_fingerprint' in held;
+  if (!standIn && !EXCLUDED_CONTACT_FIELDS.some(field => field in row)) return row;
+  const clean: T & Partial<Record<typeof EXCLUDED_CONTACT_FIELDS[number] | 'metadata', unknown>> = { ...row };
+  for (const field of EXCLUDED_CONTACT_FIELDS) delete clean[field];
+  if (standIn) {
+    const metadata: Record<string, unknown> = { ...held };
+    delete metadata.sample_fingerprint;
+    clean.metadata = metadata as typeof clean.metadata;
+  }
+  return clean;
+}
+
 /**
  * Encrypt a logical ContactRecord into its at-rest envelope (fail-closed — throws if locked).
  * Envelope = { id, owner_fingerprint (plaintext: keyPath / 'owner' index / AAD), fingerprint = the
@@ -5909,7 +5930,7 @@ async function buildStoredContact(record: ContactRecord, snap: SessionSnapshot):
     throw new Error('Session locked — refusing to store a contact unencrypted (enc-b fail-closed)');
   }
   // The caller's snapshot (taken BEFORE its manifest MAC was built) seals this row, and its epoch joins the compare set returned below.
-  const { id, owner_fingerprint, ...body } = record;
+  const { id, owner_fingerprint, ...body } = withoutForeignIdentityFields(record);
   const payload = await encryptContactRecord(snap.key, id, owner_fingerprint, body);
   const stored: Record<string, unknown> = { id, owner_fingerprint, ...payload };
   // S15: the index is computed under the owner's key AS THE MARKER SAYS NOW, and the marker row read joins the caller's compare set, so a
@@ -6081,7 +6102,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   let tightened = false; // the backup's Block reached an entry that was open
   const id = crypto.randomUUID();
   let record: ContactRecord = {
-    ...contact,
+    ...withoutForeignIdentityFields(contact),
     id,
     owner_fingerprint: ownerFingerprint,
     added_at: new Date().toISOString(),
@@ -6233,6 +6254,7 @@ export function mergeContactUpdate(existing: ContactRecord, updates: ContactUpda
  */
 export async function finalizeContactUpdate(existing: ContactRecord, next: ContactRecord, opts?: { stampEntry?: boolean }): Promise<ContactRecord> {
   // #724: a row's fingerprint is its identity; trust + visibility hang off the row, so an update may never replace it.
+  next = withoutForeignIdentityFields(next);
   assertFingerprintUnchanged(existing.fingerprint, next.fingerprint);
   const pk = (next.public_key || '').trim();
   // Invariant-1 back-stop: no key ⇒ no fingerprint (impossible to construct keyless fp).
@@ -6807,9 +6829,9 @@ async function decryptContactIfNeeded(rec: any): Promise<ContactRecord> {
       rec.owner_fingerprint,
       { enc_version: rec.enc_version, iv: rec.iv, ciphertext: rec.ciphertext },
     );
-    return { ...body, id: rec.id, owner_fingerprint: rec.owner_fingerprint };
+    return withoutForeignIdentityFields({ ...body, id: rec.id, owner_fingerprint: rec.owner_fingerprint });
   }
-  return rec as ContactRecord;
+  return withoutForeignIdentityFields(rec as ContactRecord);
 }
 
 /**
@@ -6983,7 +7005,7 @@ async function freeIndexFor(owner: string, stored: Record<string, unknown>, next
     const value = valueOf.get(String(raw.id));
     const right = value !== undefined && want.get(value) === raw.id ? value : undefined;
     if (raw.fingerprint === right && raw.id !== stored.id) continue;
-    const bare = { ...raw };
+    const bare = { ...withoutForeignIdentityFields(raw) };
     delete bare.fingerprint;
     if (raw.id !== stored.id) expects.push({ store: 'contacts', key: String(raw.id), expected: raw as StoredRow });
     cleared.push({ store: 'contacts', value: bare }); // every wrong value goes first, so no two rows hold one value at any moment of the commit
@@ -7307,7 +7329,8 @@ export function contactFromPlaintextBackup(
   raw: ContactRecord,
 ): Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'> {
   // The owner-made state (stamp, grant, mutual, distress) comes off through the ONE shared list; the import-only provenance is dropped here.
-  const next: Record<string, unknown> = { ...stripOwnerMadeState(raw as unknown as Record<string, unknown>).clean };
+  // The fields the store never keeps come off here too, by the same function: a keyless person is recognised by their metadata, so the file's row and the stored one must lose the same.
+  const next: Record<string, unknown> = { ...withoutForeignIdentityFields(stripOwnerMadeState(raw as unknown as Record<string, unknown>).clean) };
   delete next.id;
   delete next.added_at;
   delete next.owner_fingerprint;
@@ -9899,13 +9922,17 @@ async function planIndexMigration(owner: string): Promise<IndexMigrationPlan | {
     contactExpect.set(id, raw as StoredRow);
     if (!raw.enc_version || typeof raw.ciphertext !== 'string') { if (typeof raw.fingerprint === 'string' && raw.fingerprint) skipped++; continue; } // a plaintext row is not ours to re-blind here
     let rec: ContactRecord;
-    try { rec = await decryptContactRecord<ContactRecord>(sessionKey, id, owner, { enc_version: raw.enc_version as number, iv: raw.iv as string, ciphertext: raw.ciphertext as string }); }
+    try {
+      rec = withoutForeignIdentityFields(await decryptContactRecord<ContactRecord>(sessionKey, id, owner, {
+        enc_version: raw.enc_version as number, iv: raw.iv as string, ciphertext: raw.ciphertext as string,
+      }));
+    }
     catch { skipped++; continue; } // M5: a contact that won't open is skipped, never deleted, and counted (a lost contact)
     const fp = String((rec as { fingerprint?: unknown }).fingerprint ?? '').trim();
     if (DURABLE.test(fp.toLowerCase())) bookIds.push(fp.toLowerCase());
     if (raw.fingerprint === undefined) continue; // keyless: no index
     if (!fp) { skipped++; continue; }
-    contactPuts.push({ ...raw, fingerprint: await blindFingerprint(newKey, fp) }); // an ENVELOPE-INDEX write: version and manifest untouched (S5)
+    contactPuts.push({ ...withoutForeignIdentityFields(raw), fingerprint: await blindFingerprint(newKey, fp) }); // an ENVELOPE-INDEX write: version and manifest untouched (S5)
   }
   const durable = new Set<string>(bookIds);
   if (persons.state === 'ok') for (const p of persons.value.persons) if (DURABLE.test(String(p).toLowerCase())) durable.add(String(p).toLowerCase());

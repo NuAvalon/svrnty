@@ -113,7 +113,7 @@ const REVIEWED_NOT_OWNER_MADE_TOP: Record<string, string> = {
 const REVIEWED_NOT_OWNER_MADE_META: Record<string, string> = {
   blocked: 'a block only tightens', connection_status: 'display', disclosed_circle: 'a visibility output', grow_gate: 'Gate provenance, dropped by the import itself',
   grow_invite_nonce: 'Gate provenance', grow_mint_channel: 'Gate provenance', last_moment: 'display', last_moment_at: 'display', method_delivery: 'display', notes: 'the owner\'s note',
-  peer_discoverable_as_trusted: 'the peer\'s consent signal', pending_intro: 'display', sample: 'demo marker, nothing reads it for trust', sample_fingerprint: 'a stand-in key id',
+  peer_discoverable_as_trusted: 'the peer\'s consent signal', pending_intro: 'display', sample: 'demo marker, nothing reads it for trust',
   sample_lane: 'display', sample_revision: 'display', share_settings: 'share settings', tags: 'labels', trust_outbound: 'display of our own outbound, no grant', trust_probe: 'display',
 };
 

@@ -49,10 +49,10 @@ test('a stamp on the record is checked against the record\'s CURRENT key: anothe
   assert.equal(ownerHasVerified(edgeFor('fp4', stamp())), false, 'a legacy stamp: it never said which key');
 });
 
-test('a keyless demo row\'s edge is checked against its stand-in (the fallback the projection already makes)', () => {
+test('a contact without keys goes by its own id on the map, and a stamp for a number in its metadata does not count', () => {
   const edge = contactRecordToEdge({ id: 'd1', name: 'Demo', public_key: '', metadata: { sample_fingerprint: 'standin', owner_verify: { owner_verified_at: '2026-01-01T00:00:00.000Z', method: 'in_person', fingerprint: 'standin' } } } as never);
-  assert.equal(edge.peer_fingerprint, 'standin');
-  assert.equal(ownerHasVerified(edge), true);
+  assert.equal(edge.peer_fingerprint, 'd1');
+  assert.equal(ownerHasVerified(edge), false);
 });
 
 test('carries they_trust and open_visibility for witnessed peer springs', () => {
@@ -92,7 +92,7 @@ test('carries inbound distress as a witnessed receipt', () => {
   assert.equal(edge.distress_inbound, true);
 });
 
-test('keyless sample rows keep a stable demo fingerprint for peer chords', () => {
+test('a contact without keys keeps its id and its peer chords', () => {
   const edge = contactRecordToEdge({
     id: 'uuid-ada',
     name: 'Ada',
@@ -105,7 +105,7 @@ test('keyless sample rows keep a stable demo fingerprint for peer chords', () =>
       share_settings: { open_visibility: true },
     },
   });
-  assert.equal(edge.peer_fingerprint, 'a11a10e1ace00000000000000000000000000001');
+  assert.equal(edge.peer_fingerprint, 'uuid-ada');
   assert.deepEqual(edge.they_trust, ['61ace00000000000000000000000000000000003']);
   assert.deepEqual(edge.disclosed_circle, ['61ace00000000000000000000000000000000003']);
   assert.equal(edge.open_visibility, true);
