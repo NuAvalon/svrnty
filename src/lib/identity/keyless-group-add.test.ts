@@ -86,8 +86,8 @@ test('K3 one refused person stops the whole call before anything is written: a k
 
 test('K4 a group is written whole or not at all, and the groups before it stay', async () => {
   const list = many(KEYLESS_GROUP + 5);
-  list[KEYLESS_GROUP + 3] = person(1, { notes: BigInt(1) }); // can't be sealed
-  await assert.rejects(() => addKeylessContactsFromFile(A(), list));
+  list[KEYLESS_GROUP + 3] = person(1, { metadata: { kept: BigInt(1) } }); // can't be sealed, and no text rule puts it right
+  await assert.rejects(() => addKeylessContactsFromFile(A(), list), /BigInt/);
   assert.equal((await rows()).length, KEYLESS_GROUP);
   assert.equal(await intact(), 'ok');
 });

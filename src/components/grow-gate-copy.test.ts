@@ -114,3 +114,17 @@ test('GG11 a Block that did not finish has already taken the person off the Gate
     console.error = real;
   }
 });
+
+test('somebody at the Gate without a name is "Unnamed", as in the contact list: on the screen and as the contact they become', async () => {
+  const { buildAdmitRecord } = await import('@/lib/trust/grow-gate');
+  const { UNNAMED } = await import('@/lib/contacts/contact-label');
+  const waits = (displayName: unknown) => ({
+    fingerprint: 'aa'.repeat(32), displayName, publicKeyArmored: 'x', epoch: 0, inviteNonce: 'CODE1', mintChannel: 'remote', arrivedAt: '2026-11-09T00:00:00.000Z', direction: 'scanned_giver',
+  }) as never;
+  for (const none of ['', '   ', undefined, 42]) assert.equal(buildAdmitRecord(waits(none)).name, UNNAMED, String(none));
+  assert.equal(buildAdmitRecord(waits('Gabe')).name, 'Gabe');
+  assert.equal(buildAdmitRecord(waits(''), { name: 'Gabe from work' }).name, 'Gabe from work');
+  const panel = readFileSync(new URL('./GrowGatePanel.tsx', import.meta.url), 'utf8');
+  assert.match(panel, /\{contactLabel\(a\.displayName\)\}/);
+  assert.doesNotMatch(panel, /'Unknown'/);
+});

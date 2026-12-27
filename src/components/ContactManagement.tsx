@@ -89,6 +89,7 @@ import { afterUnblock } from '@/lib/trust/unblock-before-adding';
 import { BlockedAddNotice, type BlockedAdd } from '@/components/contacts/BlockedAddNotice';
 import { cardIdentity, classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import { buildOwnCard } from '@/lib/identity/own-card';
+import { emailFromOutside, nameFromOutside } from '@/lib/contacts/contact-text';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, unverifiedCardMessage, addedUnverifiedContactMessage } from '@/lib/identity/authority-pin-copy';
 import { applyTrustTransition } from '@/lib/trust/apply-trust-transition';
@@ -896,7 +897,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           setExchangeResult({ success: false, message: existingIdentityLine(fresh.name) });
         }
       };
-      const displayName = contactIdentity.display_name || contactIdentity.name || 'Unknown';
+      const displayName = nameFromOutside(contactIdentity.display_name, contactIdentity.name);
       const pqFields = d.pq
         ? { pq_kem_public_key: d.pq.pq_kem_public_key, pq_sig_public_key: d.pq.pq_sig_public_key }
         : {};
@@ -969,7 +970,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         try {
           await addContactByHand(fingerprint, {
             name: displayName,
-            email: contactIdentity.email || '',
+            email: emailFromOutside(contactIdentity.email),
             fingerprint: contactIdentity.fingerprint,
             public_key: contactIdentity.public_key,
             trust_level: 'unverified',
