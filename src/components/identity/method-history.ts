@@ -1,31 +1,37 @@
 // CUR-2 / L1c — owner method-revision log + restore-previous seam (UI glass).
+import { deleteSetAsideRow, getSetAsideRow, type SealedRow } from '@/lib/identity/client-store';
 import { readOwnerRow, saveOwnerRow, whenOwnerRowWritten, type OwnerRowSpec, type OwnerRowState } from '@/lib/identity/owner-data';
-import { OWNER_DATA_LEGACY_PREFIX } from '@/lib/identity/owner-data-legacy';
+import { SET_ASIDE_RULES, type MethodKind, type MethodRevision } from '@/lib/identity/owner-data-rows';
 import { restoreClosedLine } from './owner-data-copy';
 
 // ⛔ Signed monotonic ContactUpdateEnvelope + per-peer encrypt live in the crypto layer.
 // Cursor may append local drafts and render history; never invent signatures
 // or roll version backward on the wire (receivers reject stale-version).
 
-export type MethodKind = 'email' | 'phone' | 'signal' | 'site' | 'name' | 'note';
+export { parseMethodHistory, unionMethodHistory, type MethodKind, type MethodRevision, type MethodRevisionStatus } from '@/lib/identity/owner-data-rows';
 
-export type MethodRevisionStatus = 'local-only' | 'queued-stub';
+/** The older history kept here, looked up when the owner taps "Forget who I told": null = none, undefined = couldn't look, which is never taken for either. */
+export function lookForOlderHistory(ownerFingerprint: string): Promise<SealedRow | null | undefined> {
+  return getSetAsideRow(ownerFingerprint, 'method-history').catch(() => undefined);
+}
 
-export interface MethodRevision {
-  id: string;
-  /** Local monotonic counter for this owner's log (UI). Wire version is set by the crypto layer. */
-  localVersion: number;
-  created_at: string;
-  kind: MethodKind;
-  value: string;
-  /** Prior value this revision replaced (for one-tap restore). */
-  previousValue?: string;
-  /** Peers chosen to notify on this send (audience). Empty = local draft only. */
-  recipientFingerprints: string[];
-  status: MethodRevisionStatus;
-  note?: string;
-  /** Set when the owner chose "Forget who I told" for this revision: the list above was emptied on purpose. */
-  recipientsForgotten?: true;
+/**
+ * "Forget who I told", with the older history that was set aside: nobody can take one entry out of a record that doesn't open, so it goes whole (said before the tap).
+ * `older` is the record the question was about, undefined when we couldn't look: then nothing older is deleted, because nobody was shown that there is one.
+ * null: there was none, so only the list goes.
+ * Nothing older is deleted, and nobody hears "forgotten", before the sealed history holds the emptied list. 'not-written': that write failed, so the names are still stored.
+ * 'older-kept': this revision's list is gone, and the older record wasn't deleted (another one stands there now, or the delete failed).
+ */
+export async function forgetRecipientsAndOlder(ownerFingerprint: string, revisionId: string, older: SealedRow | null | undefined): Promise<'forgotten' | 'refused' | 'not-written' | 'older-kept'> {
+  if (!forgetRecipients(ownerFingerprint, revisionId)) return 'refused';
+  if (!(await whenOwnerRowWritten(METHOD_HISTORY_ROW, ownerFingerprint))) return 'not-written'; // asked in the same turn, so the last queued write is this one
+  if (older === null) return 'forgotten';
+  try {
+    const done = older ? await deleteSetAsideRow(ownerFingerprint, 'method-history', older) : (await getSetAsideRow(ownerFingerprint, 'method-history')) === null;
+    return done ? 'forgotten' : 'older-kept';
+  } catch {
+    return 'older-kept';
+  }
 }
 
 export type RestorePreviousResult =
@@ -44,59 +50,7 @@ export type RestorePreviousResult =
 // write is refused. The old plaintext key below is moved into the sealed row on the first unlocked load, then removed.
 // The old key was this prefix + the fingerprint exactly as the caller passed it, so one owner can have two case spellings (the migration finds and joins both).
 
-/** Reader for a stored log (the sealed row, and the old plaintext key when it is moved in). Not an array: refused (null). Malformed revisions are dropped, as before. */
-export function parseMethodHistory(x: unknown): MethodRevision[] | null {
-  if (!Array.isArray(x)) return null;
-  const out: MethodRevision[] = [];
-  for (const r of x as unknown[]) {
-    if (!r || typeof r !== 'object') continue;
-    const v = r as Record<string, unknown>;
-    if (typeof v.id !== 'string' || typeof v.localVersion !== 'number' || typeof v.kind !== 'string' || typeof v.value !== 'string') continue;
-    const rev: MethodRevision = {
-      id: v.id,
-      localVersion: v.localVersion,
-      created_at: typeof v.created_at === 'string' ? v.created_at : '',
-      kind: v.kind as MethodKind,
-      value: v.value,
-      recipientFingerprints: Array.isArray(v.recipientFingerprints) ? (v.recipientFingerprints as unknown[]).filter((f): f is string => typeof f === 'string') : [],
-      status: v.status === 'queued-stub' ? 'queued-stub' : 'local-only',
-    };
-    if (typeof v.previousValue === 'string') rev.previousValue = v.previousValue;
-    if (typeof v.note === 'string') rev.note = v.note;
-    if (v.recipientsForgotten === true) rev.recipientsForgotten = true;
-    out.push(rev);
-  }
-  return out;
-}
-
-/**
- * Join plaintext copies of one owner's log (two case spellings of the fingerprint, M8): every revision kept once (the first copy of an id wins), oldest first by
- * created_at, then localVersion. Nothing is dropped except an exact repeat of an id.
- */
-export function unionMethodHistory(logs: MethodRevision[][]): MethodRevision[] {
-  const seen = new Set<string>();
-  const out: MethodRevision[] = [];
-  for (const log of logs) {
-    for (const r of log) {
-      if (seen.has(r.id)) continue;
-      seen.add(r.id);
-      out.push(r);
-    }
-  }
-  return out
-    .map((r, i) => ({ r, i }))
-    .sort((x, y) => (x.r.created_at < y.r.created_at ? -1 : x.r.created_at > y.r.created_at ? 1 : x.r.localVersion - y.r.localVersion || x.i - y.i))
-    .map((x) => x.r);
-}
-
-export const METHOD_HISTORY_ROW: OwnerRowSpec<MethodRevision[]> = {
-  row: 'method-history',
-  empty: () => [],
-  parse: parseMethodHistory,
-  legacyPrefix: OWNER_DATA_LEGACY_PREFIX['method-history'],
-  legacyId: (ownerFingerprint) => ownerFingerprint,
-  union: unionMethodHistory,
-};
+export const METHOD_HISTORY_ROW: OwnerRowSpec<MethodRevision[]> = { row: 'method-history', ...SET_ASIDE_RULES['method-history'] };
 
 /**
  * What a SEND does with its history entry, by the state of the history. 'record' it; 'skip' it when the history can't be opened here: telling people a new number is what protects
