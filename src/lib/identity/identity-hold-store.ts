@@ -247,23 +247,25 @@ function notStored(rec: HoldRecord, copy: Bytes): HoldRecord | null {
 
 // ---- how a left-out hash ends, and the ONE reader of "do letters wait" (brief f) -----------------------------------------------
 
-/** The record after an arrival was folded into its input: a left-out hash stays only while the view's own rule still calls it a claim. So it ends when it came back,
- *  passed its check and is on the path or over, or an answer on the line names it. A copy that is back but unchecked, or spoiled, ends nothing. The bare fact stays. */
+/** The record after an arrival was folded into its input: a left-out hash goes only when the record now HOLDS that state as a checked entry, or knows it as over:
+ *  from then on the view itself judges it (on the path, a dispute, a claim). Every other end (an answer that names it, the mark) only stops it HOLDING, in holdWaits,
+ *  and can come back: an answer or a mark counts only while its line stands. A copy that is back but unchecked, or spoiled, ends nothing. The bare fact stays. */
 export function holdAfterArrival(rec: HoldRecord): HoldRecord {
-  const still = claimsAmong(rec.input, rec.leftOut);
+  const held = new Set([...holdView(rec.input).entries.filter((e) => !e.unproven).map((e) => bytesToHex(e.hash)), ...rec.input.over.map(bytesToHex)]);
+  const still = rec.leftOut.filter((h) => !held.has(bytesToHex(h)));
   return still.length === rec.leftOut.length ? rec : { ...rec, leftOut: still };
 }
 
-/** The record after a Verify (compare's answer already in its input): the left-out hashes it ends are WRITTEN into `settled`, so an older backup can't bring them
- *  back, and the bare fact ends with them. */
+/** The record after a Verify (compare's answer already in its input): the ONLY place left-out hashes are cleared for good. They are WRITTEN into `settled`, so an
+ *  older backup can't bring them back, and the bare fact ends with them. */
 export function holdAfterVerify(rec: HoldRecord): HoldRecord {
   const known = new Set(rec.input.settled.map(bytesToHex));
   const settled = [...rec.input.settled, ...rec.leftOut.filter((h) => !known.has(bytesToHex(h)))];
   return { ...rec, input: { ...rec.input, settled }, leftOut: [], leftOutMore: false };
 }
 
-/** Do letters to this person wait? The view's answer, OR a left-out hash that is still a claim, OR the bare fact: both hold as a claim does, so not under the mark.
- *  Callers read THIS, never holdView(...).wait: the view can't see what was left out. */
+/** Do letters to this person wait? The view's answer, OR a left-out hash that is still a claim, OR the bare fact: both hold as a claim does, so not while the VIEW's
+ *  mark is true (the mark as the line gives it now, never the stored one alone). Callers read THIS, never holdView(...).wait: the view can't see what was left out. */
 export function holdWaits(rec: HoldRecord): { wait: boolean; why: HoldWhy } {
   const view = holdView(rec.input);
   if (view.wait) return { wait: true, why: view.why };

@@ -461,13 +461,13 @@ test('T35 g the owner\'s real change was left out: it comes back, passes its che
   assert.equal(hex(holdView(r.input).current!.hash), hex(H2));
 });
 
-test('T35 g "that was me": an answer on the owner\'s line names the left-out hash: it ends; the bare fact does not end that way', () => {
+test('T35 g "that was me": an answer on the owner\'s line names the left-out hash: it stops holding, and stays listed (only a Verify clears it); the bare fact goes on holding', () => {
   const T = hashOf(T1);
   const A2 = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: T, verb: 2 }] });
   let r = rec(start(), DID, { leftOut: [T] });
   assert.equal(holdWaits(r).wait, true);
   for (const doc of [C1, A2]) r = holdAfterArrival({ ...r, input: arrive(r.input, doc).input });
-  assert.deepEqual([r.leftOut, holdWaits(r).wait], [[], false]);
+  assert.deepEqual([r.leftOut, holdWaits(r).wait], [[T], false], 'named by an answer: letters go; the hash is kept, the answer counts only while its line stands');
   let bare = rec(start(), DID, { leftOutMore: true });
   for (const doc of [C1, A2]) bare = holdAfterArrival({ ...bare, input: arrive(bare.input, doc).input });
   assert.deepEqual([bare.leftOutMore, holdWaits(bare)], [true, { wait: true, why: 'claim' }], 'the bare fact ends only by a Verify or the mark');
@@ -486,9 +486,17 @@ test('T35 f a claim that was not stored still holds his letters; a Verify ends i
   assert.deepEqual(claimsAmong(r.input, [hashOf(c)]), [], 'and it is no claim any more if it is named again');
 });
 
-test('under the mark neither a left-out hash nor the bare fact holds letters, as a claim doesn\'t', () => {
-  const marked = rec(start({ mark: true }), DID, { leftOut: [new Uint8Array(32).fill(9)], leftOutMore: true });
+test('under the mark neither a left-out hash nor the bare fact holds letters, as a claim doesn\'t; the mark read is the VIEW\'s, and an arrival under it clears nothing', () => {
+  const X = new Uint8Array(32).fill(9);
+  const marked = rec(start({ mark: true }), DID, { leftOut: [X], leftOutMore: true });
   assert.deepEqual(holdWaits(marked), { wait: false, why: null });
+  // "not me" on the owner's line: the stored mark is still false, the view's is true.
+  const N2 = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: hashOf(T1), verb: 1 }] });
+  let r = rec(start(), DID, { leftOut: [X], leftOutMore: true });
+  for (const doc of [C1, N2]) r = holdAfterArrival({ ...r, input: arrive(r.input, doc).input });
+  assert.deepEqual([r.input.mark, holdView(r.input).mark], [false, true], 'the fixture: marked by the line, not by the stored field');
+  assert.deepEqual(holdWaits(r), { wait: false, why: null });
+  assert.deepEqual([r.leftOut, r.leftOutMore], [[X], true], 'nothing was cleared: if the mark goes, both hold again');
 });
 
 test('holdWaits is the only reader of "do letters wait": no app code reads holdView outside the hold function and its store', () => {
