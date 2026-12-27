@@ -4,10 +4,12 @@
 // Run: node --import tsx --test src/lib/identity/identity-hold-store.test.ts
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { deriveHoldRowIdKey, deriveKnowRowIdKey } from './contact-crypto';
-import { compare, holdView, type HoldInput } from './identity-hold';
+import { claimsAmong, compare, holdView, type HoldInput } from './identity-hold';
 import {
-  HOLD_ALL_MAX, HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HOLD_LEFT_OUT_MAX, HOLD_OUTSIDE_MAX, HoldStoreError, fitHoldCopy, fitHoldOverAll, holdCopies, holdGiveUpOne, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
+  HOLD_ALL_MAX, HOLD_NAMES_INPUT, HOLD_ENTRIES_MAX, HOLD_LEFT_OUT_MAX, HOLD_OUTSIDE_MAX, HoldStoreError, fitHoldCopy, fitHoldOverAll, holdAfterArrival, holdAfterVerify, holdCopies, holdGiveUpOne, holdWaits, decodeHoldRow, encodeHoldRow, holdIndexKey, holdRowAad, holdRowPrefix, planHoldRemove, planHoldWrite,
   readHold, readHoldIndex, type HoldDeps, type HoldRecord, type HoldWritePlan, type StoreOnlyField, type StoredRow,
 } from './identity-hold-store';
 import { C1, C2, C3, K1, K2, OTHER, WRONG, H1, H2, H3, T1, change, after, arrive, fold, hashOf, hex, kit, start } from './identity-hold-test-kit';
@@ -433,4 +435,68 @@ test('T13 a claim that was given up doesn\'t cost a real change: the owner\'s ow
   const view = holdView(r.input);
   assert.equal(view.current && hex(view.current.hash), hex(H2), 'the real change is current');
   assert.deepEqual(r.leftOut, [hashOf(forged[0])], 'a copy that failed its check ends nothing: the left-out hash stays');
+});
+
+// ---- how a left-out hash ends (brief f) --------------------------------------------------------------------------------------
+test('claimsAmong is the view\'s own rule: a hash the record holds no copy of IS a claim; one on the path, settled, over, against or answered is not', () => {
+  const absent = new Uint8Array(32).fill(9);
+  assert.deepEqual(claimsAmong(start(), [absent]), [absent], 'absent = still a claim: a hold can\'t lift because a copy is gone');
+  assert.deepEqual(claimsAmong(fold([C1, C2]).input, [absent, H1, H2]), [absent], 'states on the path are no claims');
+  for (const field of ['settled', 'over', 'against'] as const) assert.deepEqual(claimsAmong(start({ [field]: [absent] }), [absent]), [], field);
+  const T = hashOf(T1);
+  const A2 = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: T, verb: 2 }] });
+  assert.deepEqual(claimsAmong(fold([C1, A2]).input, [T, absent]), [absent], 'named by an answer on the line');
+  assert.deepEqual(claimsAmong(fold([C1, C2, T1]).input, [hashOf(T1), absent]).length, 2, 'a second checked child (a dispute) is not on the path: it stays');
+  assert.deepEqual(claimsAmong({ ...start(), first: new Uint8Array(3) }, [absent]), [absent], 'an unreadable record ends nothing');
+});
+
+test('T35 g the owner\'s real change was left out: it comes back, passes its check and is on the path: the hash ends and letters go, nobody has to meet; a copy that is back unchecked ends nothing', () => {
+  let r = rec(start(), DID, { leftOut: [H2], owesAsk: true }); // 2 arrived before 1, and was not stored
+  assert.deepEqual(holdWaits(r), { wait: true, why: 'claim' }, 'the left-out hash holds his letters');
+  r = holdAfterArrival({ ...r, input: arrive(r.input, C2).input });
+  assert.deepEqual([r.leftOut, holdWaits(r).wait], [[H2], true], 'back, but 1 is still missing: unchecked, so nothing ends');
+  r = holdAfterArrival({ ...r, input: arrive(r.input, C1).input });
+  assert.deepEqual(r.leftOut, [], 'checked and on the path: the hash ended by itself');
+  assert.deepEqual(holdWaits(r), { wait: false, why: null });
+  assert.equal(hex(holdView(r.input).current!.hash), hex(H2));
+});
+
+test('T35 g "that was me": an answer on the owner\'s line names the left-out hash: it ends; the bare fact does not end that way', () => {
+  const T = hashOf(T1);
+  const A2 = change({ number: 2, before: H1, beforeKit: K1, next: K2, answers: [{ hash: T, verb: 2 }] });
+  let r = rec(start(), DID, { leftOut: [T] });
+  assert.equal(holdWaits(r).wait, true);
+  for (const doc of [C1, A2]) r = holdAfterArrival({ ...r, input: arrive(r.input, doc).input });
+  assert.deepEqual([r.leftOut, holdWaits(r).wait], [[], false]);
+  let bare = rec(start(), DID, { leftOutMore: true });
+  for (const doc of [C1, A2]) bare = holdAfterArrival({ ...bare, input: arrive(bare.input, doc).input });
+  assert.deepEqual([bare.leftOutMore, holdWaits(bare)], [true, { wait: true, why: 'claim' }], 'the bare fact ends only by a Verify or the mark');
+});
+
+test('T35 f a claim that was not stored still holds his letters; a Verify ends it, writes its hash into settled, and ends the bare fact', () => {
+  const [c] = claims(1);
+  let r = rec(start(), DID, { leftOut: [hashOf(c)], leftOutMore: true, owesAsk: true });
+  assert.deepEqual(holdWaits(r), { wait: true, why: 'claim' });
+  const at1 = compare(r.input, C1);
+  assert.ok(at1.ok);
+  r = holdAfterVerify({ ...r, input: after(r.input, at1) });
+  assert.deepEqual([r.leftOut, r.leftOutMore], [[], false]);
+  assert.ok(r.input.settled.some((h) => hex(h) === hex(hashOf(c))), 'written into settled: an older backup can\'t bring it back');
+  assert.deepEqual(holdWaits(r), { wait: false, why: null });
+  assert.deepEqual(claimsAmong(r.input, [hashOf(c)]), [], 'and it is no claim any more if it is named again');
+});
+
+test('under the mark neither a left-out hash nor the bare fact holds letters, as a claim doesn\'t', () => {
+  const marked = rec(start({ mark: true }), DID, { leftOut: [new Uint8Array(32).fill(9)], leftOutMore: true });
+  assert.deepEqual(holdWaits(marked), { wait: false, why: null });
+});
+
+test('holdWaits is the only reader of "do letters wait": no app code reads holdView outside the hold function and its store', () => {
+  const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
+    const p = join(dir, f);
+    if (statSync(p).isDirectory()) return f === 'node_modules' ? [] : sources(p);
+    return /\.(ts|tsx)$/.test(f) && !/\.test\.(ts|tsx)$/.test(f) && !/-test-kit\.ts$/.test(f) ? [p] : [];
+  });
+  const readers = sources('src').filter((p) => /\bholdView\b/.test(readFileSync(p, 'utf8'))).map((p) => p.replace(/\\/g, '/')).sort();
+  assert.deepEqual(readers, ['src/lib/identity/identity-hold-store.ts', 'src/lib/identity/identity-hold.ts'], 'a new reader of the view must ask holdWaits');
 });

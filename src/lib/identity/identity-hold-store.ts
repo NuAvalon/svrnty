@@ -6,7 +6,7 @@
 // The rows and the index are device records: never in exportAll or a plain backup. No caller yet.
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { readChange, readFirst } from './identity-chain';
-import type { HoldEntry, HoldInput } from './identity-hold';
+import { claimsAmong, holdView, type HoldEntry, type HoldInput, type HoldWhy } from './identity-hold';
 
 type Bytes = Uint8Array;
 
@@ -243,6 +243,32 @@ function notStored(rec: HoldRecord, copy: Bytes): HoldRecord | null {
   if (root?.bytes === copy) return null;
   const it = [...line, ...outside].find((c) => c.bytes === copy);
   return it ? { ...leaveOut(withIt, it), owesAsk: true } : null;
+}
+
+// ---- how a left-out hash ends, and the ONE reader of "do letters wait" (brief f) -----------------------------------------------
+
+/** The record after an arrival was folded into its input: a left-out hash stays only while the view's own rule still calls it a claim. So it ends when it came back,
+ *  passed its check and is on the path or over, or an answer on the line names it. A copy that is back but unchecked, or spoiled, ends nothing. The bare fact stays. */
+export function holdAfterArrival(rec: HoldRecord): HoldRecord {
+  const still = claimsAmong(rec.input, rec.leftOut);
+  return still.length === rec.leftOut.length ? rec : { ...rec, leftOut: still };
+}
+
+/** The record after a Verify (compare's answer already in its input): the left-out hashes it ends are WRITTEN into `settled`, so an older backup can't bring them
+ *  back, and the bare fact ends with them. */
+export function holdAfterVerify(rec: HoldRecord): HoldRecord {
+  const known = new Set(rec.input.settled.map(bytesToHex));
+  const settled = [...rec.input.settled, ...rec.leftOut.filter((h) => !known.has(bytesToHex(h)))];
+  return { ...rec, input: { ...rec.input, settled }, leftOut: [], leftOutMore: false };
+}
+
+/** Do letters to this person wait? The view's answer, OR a left-out hash that is still a claim, OR the bare fact: both hold as a claim does, so not under the mark.
+ *  Callers read THIS, never holdView(...).wait: the view can't see what was left out. */
+export function holdWaits(rec: HoldRecord): { wait: boolean; why: HoldWhy } {
+  const view = holdView(rec.input);
+  if (view.wait) return { wait: true, why: view.why };
+  if (!view.mark && (rec.leftOutMore || claimsAmong(rec.input, rec.leftOut).length > 0)) return { wait: true, why: 'claim' };
+  return { wait: false, why: null };
 }
 
 function overLimit(rec: HoldRecord): boolean {
