@@ -8,33 +8,11 @@
  */
 
 import { readOwnerRow, saveOwnerRow, type OwnerRowSpec } from '@/lib/identity/owner-data';
-import { OWNER_DATA_LEGACY_PREFIX } from '@/lib/identity/owner-data-legacy';
+import { SET_ASIDE_RULES, type LocalMethodsBag } from '@/lib/identity/owner-data-rows';
 
-export type LocalMethodsBag = {
-  signal?: string;
-  site?: string;
-};
+export { parseLocalMethods, type LocalMethodsBag } from '@/lib/identity/owner-data-rows';
 
-// The old plaintext key was `svrnty.local-methods.` + the fingerprint's hex digits, lower-cased (read only by the migration in owner-data.ts).
-const legacyIdFor = (fingerprint: string) => fingerprint.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-
-/** Strict reader for a stored bag: an object; only string signal / site are kept. Anything else is refused (null). */
-export function parseLocalMethods(x: unknown): LocalMethodsBag | null {
-  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
-  const o = x as Record<string, unknown>;
-  const out: LocalMethodsBag = {};
-  if (typeof o.signal === 'string') out.signal = o.signal;
-  if (typeof o.site === 'string') out.site = o.site;
-  return out;
-}
-
-export const LOCAL_METHODS_ROW: OwnerRowSpec<LocalMethodsBag> = {
-  row: 'local-methods',
-  empty: () => ({}),
-  parse: parseLocalMethods,
-  legacyPrefix: OWNER_DATA_LEGACY_PREFIX['local-methods'],
-  legacyId: legacyIdFor,
-};
+export const LOCAL_METHODS_ROW: OwnerRowSpec<LocalMethodsBag> = { row: 'local-methods', ...SET_ASIDE_RULES['local-methods'] };
 
 export function loadLocalMethods(fingerprint: string): LocalMethodsBag {
   return readOwnerRow(LOCAL_METHODS_ROW, fingerprint).value;

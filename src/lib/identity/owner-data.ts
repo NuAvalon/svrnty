@@ -23,32 +23,36 @@
 //  - A save whose seal began before a lock, a switch or another unlock does NOT commit: the store revokes the snapshot it was sealed under, and the commit refuses it.
 
 import {
+  KeyEpochMoved,
   isSessionUnlocked,
   onSessionLock,
   openSessionStamp,
   ownerDataOwner,
   readOwnerDataRow,
+  readOwnerDataRowJudged,
   sessionMayWriteOwner,
+  setOwnerRowAside,
   updateOwnerDataRow,
   type OwnerDataRow,
+  type OwnerRowWhy,
+  type SealedRow,
+  type SetAsideOutcome,
 } from './client-store';
+import { collectLegacy, joinLegacy, type OwnerRowRules } from './owner-data-legacy';
+import { SET_ASIDE_RULES, type SetAsideRow } from './owner-data-rows';
 
 export type OwnerRowState = 'not-loaded' | 'ok' | 'unreadable' | 'unverified';
 
+/** Why a row is 'unreadable' (S113). The store's three reasons, and 'old-copy': an old plaintext copy is there that can't be read or joined, and it may be the only one left. */
+export type OwnerRowCannot = OwnerRowWhy | 'old-copy';
+
 /** How one row is stored, read and migrated. `parse` is the strict reader for a stored value (null = refuse). */
-export interface OwnerRowSpec<T> {
+export interface OwnerRowSpec<T> extends OwnerRowRules<T> {
   row: OwnerDataRow;
-  empty: () => T;
-  parse: (x: unknown) => T | null;
-  /** The plaintext localStorage keys this row used to live in: exactly this prefix, then the owner's id in that store's own form (compared case-insensitively). */
-  legacyPrefix: string;
-  legacyId: (ownerFingerprint: string) => string;
-  /** Join two or more plaintext copies of the row (spellings of the same owner) into one value, losing nothing. Absent: the row cannot be joined (see M8). */
-  union?: (values: T[]) => T;
 }
 
 type Stamp = object | null; // null = made while locked
-type Slot = { state: OwnerRowState; value: unknown; stamp: Stamp; loading: boolean; queue: Promise<unknown>; pending: number; plain: string[] };
+type Slot = { state: OwnerRowState; value: unknown; stamp: Stamp; loading: boolean; queue: Promise<unknown>; pending: number; plain: string[]; why: OwnerRowCannot | null; judged: SealedRow | null };
 
 const slots = new Map<string, Slot>();
 const listeners = new Set<() => void>();
@@ -99,49 +103,6 @@ function currentSlot(owner: string, row: OwnerDataRow): Slot | null {
   return s;
 }
 
-/** An id as it may be spelled in an old key name: upper or lower case, with or without colons and spaces. Any other character stays, so a longer name is still another name. */
-const idSpelling = (id: string): string => id.toLowerCase().replace(/[:\s]/g, '');
-
-/**
- * M8: every plaintext key of this row for this owner, found by walking localStorage once (nothing removed while walking), and the values that parse.
- * A key matches only when its name is exactly the prefix followed by the owner's id (idSpelling). A value the reader REFUSES is collected (and removed with the rest once the
- * sealed row holds the data) but never moved in: the old readers showed nothing for it either. A read that FAILS is not a refused value: the name is not collected, so nothing
- * ever removes it, and `allRead` is false, so the caller cannot take "nothing found" for "nothing there".
- */
-function collectLegacy<T>(spec: OwnerRowSpec<T>, owner: string): { names: string[]; values: T[]; allRead: boolean } {
-  const names: string[] = [];
-  const values: T[] = [];
-  try {
-    if (typeof localStorage === 'undefined') return { names, values, allRead: true };
-    const id = idSpelling(spec.legacyId(owner));
-    if (!id) return { names, values, allRead: true };
-    const matches: string[] = [];
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const name = localStorage.key(i);
-      if (name !== null && name.startsWith(spec.legacyPrefix) && idSpelling(name.slice(spec.legacyPrefix.length)) === id) matches.push(name);
-    }
-    for (const name of matches) {
-      const raw = localStorage.getItem(name); // outside the inner try: a failed read ends the walk
-      names.push(name);
-      try {
-        const v = raw ? spec.parse(JSON.parse(raw)) : null;
-        if (v !== null) values.push(v);
-      } catch { /* refused: not moved in */ }
-    }
-    return { names, values, allRead: true };
-  } catch {
-    return { names, values, allRead: false };
-  }
-}
-
-/** The one value to move in, or null when the copies differ and the row cannot join them (then nothing is migrated: the plaintext stays, no loss). */
-function joinLegacy<T>(spec: OwnerRowSpec<T>, values: T[]): T | null {
-  if (values.length === 1) return values[0];
-  if (spec.union) return spec.union(values);
-  const first = JSON.stringify(values[0]);
-  return values.every((v) => JSON.stringify(v) === first) ? values[0] : null;
-}
-
 function removeLegacy(names: string[]): void {
   for (const name of names) {
     try {
@@ -178,15 +139,22 @@ export async function loadOwnerRow<T>(spec: OwnerRowSpec<T>, ownerFingerprint: s
   }
   let done!: () => void;
   const running = new Promise<void>((r) => { done = r; });
-  const slot: Slot = { state: 'not-loaded', value: null, stamp: openSessionStamp(), loading: true, queue: running, pending: 0, plain: [] };
+  const slot: Slot = { state: 'not-loaded', value: null, stamp: openSessionStamp(), loading: true, queue: running, pending: 0, plain: [], why: null, judged: null };
   slots.set(slotKey(owner, spec.row), slot);
   try {
     await runLoad(spec, owner, slot);
   } catch {
+    slot.why = 'read-failed';
     settle(owner, spec.row, slot, 'unreadable', null);
   } finally {
     done();
   }
+}
+
+/** May a new record start while these old plaintext copies are there: none at all, or every one readable and joinable into one value? */
+function oldCopiesUsable<T>(spec: OwnerRowSpec<T>, owner: string): boolean {
+  const old = collectLegacy(spec, owner);
+  return old.allRead && old.values.length === old.names.length && (old.values.length === 0 || joinLegacy(spec, old.values) !== null);
 }
 
 async function runLoad<T>(spec: OwnerRowSpec<T>, owner: string, slot: Slot): Promise<void> {
@@ -198,9 +166,12 @@ async function runLoad<T>(spec: OwnerRowSpec<T>, owner: string, slot: Slot): Pro
     return;
   }
   if (!live()) return;
-  let held = await readOwnerDataRow<T>(owner, row, spec.parse);
+  const first = await readOwnerDataRowJudged<T>(owner, row, spec.parse);
+  let held = first.held;
   if (!live()) return;
   if (held.state === 'unreadable') {
+    slot.why = first.why === 'wont-open' && !oldCopiesUsable(spec, owner) ? 'old-copy' : first.why;
+    slot.judged = first.judged;
     settle(owner, row, slot, 'unreadable', null); // M4: no write, plaintext kept
     return;
   }
@@ -208,6 +179,7 @@ async function runLoad<T>(spec: OwnerRowSpec<T>, owner: string, slot: Slot): Pro
   slot.plain = found.names;
   if (held.state === 'absent') {
     if (!found.allRead) {
+      slot.why = 'old-copy';
       settle(owner, row, slot, 'unreadable', null); // M4: an old copy may be there and could not be read: nothing written, nothing removed, the next unlock tries again
       return;
     }
@@ -218,6 +190,7 @@ async function runLoad<T>(spec: OwnerRowSpec<T>, owner: string, slot: Slot): Pro
     }
     const legacy = joinLegacy(spec, found.values);
     if (legacy === null) {
+      slot.why = 'old-copy';
       settle(owner, row, slot, 'unreadable', null); // M8: two different copies this row cannot join; nothing written, nothing removed
       return;
     }
@@ -334,6 +307,40 @@ async function writeChange<T>(spec: OwnerRowSpec<T>, owner: string, slot: Slot, 
   } finally {
     slot.pending -= 1;
   }
+}
+
+/** Why this row can't be used, or null: not loaded, open, or not proven to be this owner's. */
+export function ownerRowCannot<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string): OwnerRowCannot | null {
+  const owner = ownerDataOwner(ownerFingerprint);
+  const s = owner ? currentSlot(owner, spec.row) : null;
+  return s && s.state === 'unreadable' ? s.why : null;
+}
+
+/** Is the way out offered for this row? Only for a row on the short list whose record was read and doesn't open: never while locked, after a failed read, or beside an unusable old copy. */
+export function mayStartOver<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string): boolean {
+  return ownerRowCannot(spec, ownerFingerprint) === 'wont-open' && Object.prototype.hasOwnProperty.call(SET_ASIDE_RULES, spec.row);
+}
+
+/**
+ * The owner's tap: set the record that won't open aside and start a new one. 'keys-changed': another tab changed this device's keys, so only a reload helps, never another tap.
+ * 'not-written': a lock or a failed write. Whatever happened, the row is read again from the store, so the screen shows what is stored and not what was hoped for.
+ */
+export async function startOwnerRowOver<T>(spec: OwnerRowSpec<T>, ownerFingerprint: string): Promise<SetAsideOutcome | 'keys-changed' | 'not-written'> {
+  const owner = ownerDataOwner(ownerFingerprint);
+  const s = owner ? currentSlot(owner, spec.row) : null;
+  if (!s || !s.judged || !mayStartOver(spec, owner)) return 'refused';
+  let outcome: SetAsideOutcome | 'keys-changed' | 'not-written';
+  try {
+    outcome = await setOwnerRowAside(owner, spec.row as SetAsideRow, s.judged);
+  } catch (e) {
+    outcome = e instanceof KeyEpochMoved ? 'keys-changed' : 'not-written';
+  }
+  if (isLive(owner, spec.row, s)) {
+    slots.delete(slotKey(owner, spec.row));
+    notify();
+    await loadOwnerRow(spec, owner);
+  }
+  return outcome;
 }
 
 /** Tests only: forget every held row (the module state between test cases). */

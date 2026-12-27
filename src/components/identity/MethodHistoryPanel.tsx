@@ -7,14 +7,17 @@ import React, { useMemo, useState } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 import {
   type MethodRevision,
-  forgetRecipients,
+  forgetRecipientsAndOlder,
   latestRevision,
+  lookForOlderHistory,
   METHOD_HISTORY_ROW,
   requestRestorePrevious,
   summarizeRevision,
 } from './method-history';
-import { OWNER_DATA_COPY, historyClosedLine, refusedSaveLine } from './owner-data-copy';
-import { readOwnerRow } from '@/lib/identity/owner-data';
+import { FORGET_OLDER_KEPT, OWNER_DATA_COPY, START_OVER_NOTHING, forgetAlso, historyClosedLine, refusedSaveLine } from './owner-data-copy';
+import { StartOverNotice } from './StartOverNotice';
+import type { SealedRow } from '@/lib/identity/client-store';
+import { ownerRowCannot, readOwnerRow } from '@/lib/identity/owner-data';
 
 export function MethodHistoryPanel({
   ownerFingerprint,
@@ -32,18 +35,37 @@ export function MethodHistoryPanel({
 }) {
   const [status, setStatus] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [confirmForgetId, setConfirmForgetId] = useState<string | null>(null);
+  // The question on the screen: which revision, and which older record it was about (null = none, undefined = couldn't look).
+  const [confirmForget, setConfirmForget] = useState<{ id: string; older: SealedRow | null | undefined } | null>(null);
+  const confirmForgetId = confirmForget?.id ?? null;
 
   // "Forget who I told": one sealed write empties that revision's recipient list. Nothing is sent.
-  const forget = (revisionId: string) => {
-    setConfirmForgetId(null);
-    if (forgetRecipients(ownerFingerprint, revisionId)) {
-      setStatus(OWNER_DATA_COPY.forgotten);
-      onHistoryChange?.();
-    } else {
-      // Refused (the history is not open here): nothing was written; say why.
+  const [noticeTurn, setNoticeTurn] = useState(0); // a new turn makes the notice look again: Forget may have deleted what it shows
+  // The look comes first, so the question never rests on one that isn't back yet.
+  const askForget = async (id: string) => {
+    const older = await lookForOlderHistory(ownerFingerprint);
+    setConfirmForget({ id, older });
+  };
+  // An older history that can't be opened goes too, as the question said. The line on the screen waits for the write.
+  const forgetAndSay = async (revisionId: string, older: SealedRow | null | undefined) => {
+    const ended = await forgetRecipientsAndOlder(ownerFingerprint, revisionId, older);
+    setNoticeTurn((n) => n + 1);
+    if (ended === 'refused') {
+      // The history is not open here: nothing was written; say why.
       setStatus(refusedSaveLine(readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state));
+      return;
     }
+    if (ended === 'not-written') {
+      setStatus(START_OVER_NOTHING);
+      return;
+    }
+    setStatus(ended === 'forgotten' ? OWNER_DATA_COPY.forgotten : FORGET_OLDER_KEPT);
+    onHistoryChange?.();
+  };
+  const forget = (revisionId: string) => {
+    const older = confirmForget?.older; // the record the question was about, not the newest look
+    setConfirmForget(null);
+    void forgetAndSay(revisionId, older);
   };
 
   const ordered = useMemo(
@@ -51,6 +73,8 @@ export function MethodHistoryPanel({
     [revisions]
   );
   const current = latestRevision(revisions);
+  const cannot = ownerRowCannot(METHOD_HISTORY_ROW, ownerFingerprint);
+  const noticeSaysIt = cannot === 'wont-open' || cannot === 'not-understood'; // the notice below says why, so the short line would say it twice
   const historyState = readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state; // an empty list means "none yet" only when this is 'ok'
 
   const restore = async (revisionId: string) => {
@@ -113,7 +137,7 @@ export function MethodHistoryPanel({
         <p style={{ margin: 0, fontSize: 11, color: E.dim }}>
           {historyState === 'ok'
             ? 'Empty. After you revise a contact method (and optionally notify peers), revisions appear here for one-tap restore.'
-            : historyClosedLine(historyState)}
+            : noticeSaysIt ? null : historyClosedLine(historyState)}
         </p>
       ) : (
         <ul
@@ -172,7 +196,7 @@ export function MethodHistoryPanel({
                 <button
                   type="button"
                   data-testid="forget-who-i-told"
-                  onClick={() => setConfirmForgetId(r.id)}
+                  onClick={() => void askForget(r.id)}
                   style={{ marginTop: 6, fontSize: 11, padding: 0, border: 'none', background: 'none', color: E.muted, textDecoration: 'underline', cursor: 'pointer' }}
                 >
                   {OWNER_DATA_COPY.forgetAction}
@@ -180,7 +204,7 @@ export function MethodHistoryPanel({
               )}
               {confirmForgetId === r.id && (
                 <div role="alertdialog" aria-label={OWNER_DATA_COPY.forgetAction} style={{ marginTop: 6, fontSize: 11, color: E.text, lineHeight: 1.4 }}>
-                  <p style={{ margin: '0 0 6px' }}>{OWNER_DATA_COPY.forgetConfirm}</p>
+                  <p style={{ margin: '0 0 6px' }}>{OWNER_DATA_COPY.forgetConfirm}{forgetAlso(confirmForget?.older)}</p>
                   <div style={{ display: 'flex', gap: 8 }}>
                     <button
                       type="button"
@@ -192,7 +216,7 @@ export function MethodHistoryPanel({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmForgetId(null)}
+                      onClick={() => setConfirmForget(null)}
                       style={{ fontSize: 11, padding: '4px 10px', borderRadius: 6, border: `1px solid ${E.border}`, background: 'transparent', color: E.muted, cursor: 'pointer' }}
                     >
                       Cancel
@@ -224,6 +248,8 @@ export function MethodHistoryPanel({
           ))}
         </ul>
       )}
+
+      <StartOverNotice key={`${ownerFingerprint}:${noticeTurn}`} row="method-history" ownerFingerprint={ownerFingerprint} />
 
       {status && (
         <p

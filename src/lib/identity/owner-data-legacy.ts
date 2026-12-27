@@ -21,3 +21,57 @@ export function removeAllOwnerDataPlaintext(): void {
   for (const name of found()) localStorage.removeItem(name);
   if (found().length > 0) throw new Error('Could not delete local copy');
 }
+
+/** How one row's stored value is read, and how its old plaintext copies are found and joined. `parse` is the strict reader for a stored value (null = refuse). */
+export interface OwnerRowRules<T> {
+  empty: () => T;
+  parse: (x: unknown) => T | null;
+  /** The plaintext localStorage keys this row used to live in: exactly this prefix, then the owner's id in that store's own form (compared case-insensitively). */
+  legacyPrefix: string;
+  legacyId: (ownerFingerprint: string) => string;
+  /** Join two or more plaintext copies of the row (spellings of the same owner) into one value, losing nothing. Absent: the row cannot be joined (see M8 in owner-data.ts). */
+  union?: (values: T[]) => T;
+}
+
+/** An id as it may be spelled in an old key name: upper or lower case, with or without colons and spaces. Any other character stays, so a longer name is still another name. */
+const idSpelling = (id: string): string => id.toLowerCase().replace(/[:\s]/g, '');
+
+/**
+ * M8: every plaintext key of this row for this owner, found by walking localStorage once (nothing removed while walking), and the values that parse.
+ * A key matches only when its name is exactly the prefix followed by the owner's id (idSpelling). A value the reader REFUSES is collected (and removed with the rest once the
+ * sealed row holds the data) but never moved in: the old readers showed nothing for it either. A read that FAILS is not a refused value: the name is not collected, so nothing
+ * ever removes it, and `allRead` is false, so the caller cannot take "nothing found" for "nothing there".
+ */
+export function collectLegacy<T>(spec: OwnerRowRules<T>, owner: string): { names: string[]; values: T[]; allRead: boolean } {
+  const names: string[] = [];
+  const values: T[] = [];
+  try {
+    if (typeof localStorage === 'undefined') return { names, values, allRead: true };
+    const id = idSpelling(spec.legacyId(owner));
+    if (!id) return { names, values, allRead: true };
+    const matches: string[] = [];
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const name = localStorage.key(i);
+      if (name !== null && name.startsWith(spec.legacyPrefix) && idSpelling(name.slice(spec.legacyPrefix.length)) === id) matches.push(name);
+    }
+    for (const name of matches) {
+      const raw = localStorage.getItem(name); // outside the inner try: a failed read ends the walk
+      names.push(name);
+      try {
+        const v = raw ? spec.parse(JSON.parse(raw)) : null;
+        if (v !== null) values.push(v);
+      } catch { /* refused: not moved in */ }
+    }
+    return { names, values, allRead: true };
+  } catch {
+    return { names, values, allRead: false };
+  }
+}
+
+/** The one value to move in, or null when the copies differ and the row cannot join them (then nothing is migrated: the plaintext stays, no loss). */
+export function joinLegacy<T>(spec: OwnerRowRules<T>, values: T[]): T | null {
+  if (values.length === 1) return values[0];
+  if (spec.union) return spec.union(values);
+  const first = JSON.stringify(values[0]);
+  return values.every((v) => JSON.stringify(v) === first) ? values[0] : null;
+}

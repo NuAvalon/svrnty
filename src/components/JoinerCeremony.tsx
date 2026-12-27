@@ -359,10 +359,16 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
   // --- The joiner's sheet. It is the joiner's Admit: Accept makes the giver a contact, with what the sheet shows, in ONE commit, and only then sends the answer. ---
   // Drawn only from an open session: a locked book can't say whether this person is already a contact (row 'unknown' = the unlock comes first).
   // Every read here is a read, never a write. A saved switch entry is never the start (joinerVisibilityStart): what the sheet shows is the contact's state or the owner's default.
+  // Two draws can run at once (the card arriving, an unlock): only the newest may put anything on the screen, whichever of them ends last.
+  const drawTurn = useRef(0);
   const drawSheet = useCallback(async () => {
     if (!peer || !ownerFp) return;
+    const turn = ++drawTurn.current;
+    const late = () => turn !== drawTurn.current;
+    setDrawing(false); // an older draw no longer ends its own "drawing"; this one starts its own below
     // No sheet on a device that holds no key for this identity, or can't read its keys: asked BEFORE the prompt, because on such a device any typed text "unlocks".
     const early = await keyGateBeforePrompt(ownerFp, { readKeyRecordForm });
+    if (late()) return;
     if (early) { setJoinStop(early); return; }
     if (!isSessionUnlocked()) { setRow('unknown'); return; }
     setDrawing(true);
@@ -379,6 +385,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       const bag = await loadCardForSheet(ownerFp, id?.identity?.email);
       // An unreadable lens book is never written over and gives no lens (null here); the person can still be accepted.
       const book = await loadLensGrants(ownerFp).then((b) => (b.unreadable === true ? null : b), () => null);
+      if (late()) return;
       // The book locked while these reads were under way: the lock already took the sheet away, and a late answer must not draw it again on a locked book.
       if (!isSessionUnlocked()) { setRow('unknown'); setDrawn(null); return; }
       // Locked and unlocked again while the card loaded: the card isn't there, so there is nothing true to draw. The unlock comes first, and draws.
@@ -395,11 +402,12 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       setPickKind(null);
       setRow(sheetRow({ unlocked: true, existing: existing !== null, giver, passes }));
     } catch (err) {
+      if (late()) return;
       setRow('unknown');
       setDrawn(null);
       setError(describeAtRestError(err) ?? visibilityStopMessage(err) ?? joinerFailureMessage(err, 'accept'));
     } finally {
-      setDrawing(false);
+      if (!late()) setDrawing(false); // the newest draw ends it
     }
   }, [peer, ownerFp, onStartOver]);
 

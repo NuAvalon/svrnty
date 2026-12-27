@@ -57,7 +57,8 @@ import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged, withoutVerif
 import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
 import { answersBefore, beforeAdd, idFromKeys, personRowOf, spellingOf, whoAnswers, type PersonRow } from '../contacts/person-lookup';
-import { removeAllOwnerDataPlaintext } from './owner-data-legacy';
+import { collectLegacy, joinLegacy, removeAllOwnerDataPlaintext, type OwnerRowRules } from './owner-data-legacy';
+import { SET_ASIDE_RULES, type SetAsideRow } from './owner-data-rows';
 import { blockPatch } from '../contacts/metadata-patches';
 import { AddBlockedError, AdmitBlockedError, BlockListUnreadableError, BlockNotListableError } from '../trust/block-list-error';
 export { AddBlockedError, AdmitBlockedError, BlockListUnreadableError, BlockNotListableError };
@@ -4570,6 +4571,119 @@ export async function sessionMayWriteOwner(ownerFingerprint: string): Promise<bo
   } catch {
     return false;
   }
+}
+
+/**
+ * Why one of the owner's own records can't be used, told by its BYTES (S113). 'wont-open': it was read and does not open under this session's key; AES-GCM gives the same answer
+ * every time, but it can't say whether the bytes were damaged or sealed under another passphrase, so no name and no line here says "damaged". 'not-understood': it opens and the
+ * strict reader refuses it, or its format version is one this app doesn't know. 'read-failed': the read itself failed, which says nothing about the record.
+ */
+export type OwnerRowWhy = 'wont-open' | 'not-understood' | 'read-failed';
+
+async function judgeOwnerRow<T>(key: CryptoKey, row: SealedRow | null, owner: string, recordId: string, parse: (x: unknown) => T | null): Promise<{ held: SealedRead<T>; why: OwnerRowWhy | null }> {
+  if (!row) return { held: { state: 'absent' }, why: null };
+  if (!row.value) return { held: { state: 'absent', emptied: true }, why: null };
+  const no = (why: OwnerRowWhy) => ({ held: { state: 'unreadable' } as SealedRead<T>, why });
+  const { enc_version: version, iv, ciphertext } = row.value as { enc_version?: unknown; iv?: unknown; ciphertext?: unknown };
+  if (version !== undefined && version !== CONTACT_ENC_VERSION) return no('not-understood'); // the version FIRST: an unknown format may have no iv at all
+  if (typeof iv !== 'string' || typeof ciphertext !== 'string') return no('wont-open');
+  let opened: unknown;
+  try {
+    opened = await decryptContactRecord<unknown>(key, recordId, owner, row.value);
+  } catch (e) {
+    return no(e instanceof SyntaxError ? 'not-understood' : 'wont-open'); // a SyntaxError comes from the JSON inside, after the tag was right
+  }
+  try {
+    const value = parse(opened);
+    return value === null ? no('not-understood') : { held: { state: 'ok', value }, why: null };
+  } catch {
+    return no('not-understood');
+  }
+}
+
+/** readOwnerDataRow, plus why it can't be used and the raw row that was judged (setOwnerRowAside acts only while the record is still exactly that row). Locked: unreadable, no reason. */
+export async function readOwnerDataRowJudged<T>(ownerFingerprint: string, row: OwnerDataRow, parse: (x: unknown) => T | null): Promise<{ held: SealedRead<T>; why: OwnerRowWhy | null; judged: SealedRow | null }> {
+  const r = OWNER_DATA_ROWS[row];
+  const owner = ownerDataOwner(ownerFingerprint);
+  const key = _sessionKey;
+  if (!owner || !key) return { held: { state: 'unreadable' }, why: null, judged: null };
+  let stored: SealedRow | null;
+  try {
+    stored = (await txGet<SealedRow>('settings', r.settingKey(owner))) ?? null;
+  } catch {
+    return { held: { state: 'unreadable' }, why: 'read-failed', judged: null };
+  }
+  return { ...(await judgeOwnerRow(key, stored, owner, r.recordId, parse)), judged: stored };
+}
+
+// A record that was set aside: the old value, byte for byte, under its own name. NOT in OWNER_SEALED_SETTINGS (a record that can't be opened there blocks every restore), in no
+// export and no backup. It still opens under the key it was sealed with, with the live record's reserved id.
+function setAsideSettingKey(row: SetAsideRow, owner: string): string {
+  return `set_aside:${row}:${owner}`;
+}
+const maySetAside = (row: string): row is SetAsideRow => Object.prototype.hasOwnProperty.call(SET_ASIDE_RULES, row);
+
+/**
+ * How it ended. 'refused': this row may not be set aside, or it isn't one that won't open. 'old-copy': an old plaintext copy is there that can't be read or joined, and it may be the
+ * only one left. 'already': one was set aside before and is still kept. 'changed': the record or the old copy is no longer the one that was judged. Only 'done' wrote anything.
+ */
+export type SetAsideOutcome = 'done' | 'refused' | 'old-copy' | 'already' | 'changed';
+
+/**
+ * S113, the way out, only ever by the owner's own tap: keep a record that won't open under another name and start a new sealed one, in ONE transaction. Never only removed: without a
+ * sealed record the one-time move out of plaintext would run again and take in whatever stands there. What the new record starts with is worked out HERE (the row's empty value, or the
+ * readable old plaintext copy) and is never handed in, so this is no second way to write past the save rules. The record is judged again here: a caller can't declare one unopenable.
+ * Locked THROWS; keys changed in another tab = KeyEpochMoved, nothing written.
+ */
+export async function setOwnerRowAside(ownerFingerprint: string, row: SetAsideRow, judgedRow: SealedRow): Promise<SetAsideOutcome> {
+  if (!maySetAside(row)) return 'refused';
+  const snap = sealSnapshot(); // ONE snapshot: the judging, the seal and the commit
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner) return 'refused';
+  if (!(await sessionMayWriteOwner(owner))) {
+    assertLive(snap); // a lock during the check also makes it a no: that is "locked", not a verdict on the owner
+    return 'refused';
+  }
+  const r = OWNER_DATA_ROWS[row];
+  const rules = SET_ASIDE_RULES[row] as OwnerRowRules<unknown>;
+  const key = r.settingKey(owner);
+  const asideKey = setAsideSettingKey(row, owner);
+  const stored = (await txGet<SealedRow>('settings', key)) ?? null;
+  if (!stored || !sameStoredRow(stored as StoredRow, judgedRow as StoredRow)) return 'changed';
+  if ((await judgeOwnerRow(snap.key, stored, owner, r.recordId, rules.parse)).why !== 'wont-open') return 'refused';
+  if (await txGet('settings', asideKey)) return 'already';
+  const old = collectLegacy(rules, owner);
+  if (!old.allRead || old.values.length !== old.names.length) return 'old-copy'; // a copy its own reader refuses is not an empty one: it may be the only one left
+  const start = old.values.length === 0 ? rules.empty() : joinLegacy(rules, old.values);
+  if (start === null) return 'old-copy';
+  const sealed = await r.seal(owner, start, snap, () => !snap.revoked);
+  const now = collectLegacy(rules, owner); // localStorage is outside the transaction: looked at again right before it
+  if (!now.allRead || JSON.stringify([now.names, now.values]) !== JSON.stringify([old.names, old.values])) return 'changed';
+  const won = await sealedCommit(
+    await openDB(),
+    [{ store: 'settings', key, expected: stored as StoredRow }, { store: 'settings', key: asideKey, expected: null }, epochExpectOf(snap)],
+    [{ store: 'settings', value: { key: asideKey, value: stored.value } }, { store: 'settings', value: { key, value: sealed } }],
+    true, // on disk: the plaintext copy lies in another store and goes on the next load
+  );
+  return won ? 'done' : 'changed';
+}
+
+/** The set-aside record kept for this row, as it is stored, or null. Throws when it can't be read: "couldn't look" is never "none". */
+export async function getSetAsideRow(ownerFingerprint: string, row: SetAsideRow): Promise<SealedRow | null> {
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner || !maySetAside(row)) return null;
+  return (await txGet<SealedRow>('settings', setAsideSettingKey(row, owner))) ?? null;
+}
+
+/**
+ * Delete the set-aside record, for good. Only while unlocked, and only by the owner's own tap. `asked` is the record the question was about: the transaction compares it with the
+ * one that is there, so a record put there meanwhile by another window is never deleted by an answer that wasn't about it. False = changed or gone, nothing deleted.
+ */
+export async function deleteSetAsideRow(ownerFingerprint: string, row: SetAsideRow, asked: SealedRow): Promise<boolean> {
+  const owner = ownerDataOwner(ownerFingerprint);
+  if (!owner || !maySetAside(row) || !asked) throw new Error('owner data: no such set-aside record');
+  const key = setAsideSettingKey(row, owner);
+  return sealedCommit(await openDB(), [{ store: 'settings', key, expected: asked as StoredRow }, epochExpectOf(sealSnapshot())], [{ store: 'settings', delete: key }]);
 }
 
 /**

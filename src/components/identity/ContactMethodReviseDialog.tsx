@@ -24,6 +24,7 @@ import {
 import { historyForSend, recordMethodRevision, METHOD_HISTORY_ROW } from './method-history';
 import { LOCAL_METHODS_ROW } from './local-methods';
 import { OWNER_DATA_COPY, refusedDraftLine, refusedSaveLine } from './owner-data-copy';
+import { StartOverNotice } from './StartOverNotice';
 import { readOwnerRow, whenOwnerRowWritten } from '@/lib/identity/owner-data';
 import { methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
 import { METHOD_SAVE_FAILED } from './method-revise-copy'; // a sealed draft write that did not commit: the same save sentence, with no error to classify
@@ -504,6 +505,8 @@ export function ContactMethodReviseDialog({
               ) : null}
             </p>
           )}
+          {open && ownerFingerprint && (kind === 'signal' || kind === 'site') ? <StartOverNotice key={`drafts:${ownerFingerprint}`} row="local-methods" ownerFingerprint={ownerFingerprint} /> : null}
+          {open && ownerFingerprint ? <StartOverNotice key={`history:${ownerFingerprint}`} row="method-history" ownerFingerprint={ownerFingerprint} /> : null}
         </div>
 
         <DialogFooter className="gap-2 sm:gap-2">
