@@ -34,7 +34,9 @@ export type HoldInput = {
   root: Bytes;
   settled: readonly Bytes[];
   over: readonly Bytes[];
-  /** The words-stolen mark as stored at the last Verify: arrivals never write it, a Verify never loses it (R1). */
+  /** The words-stolen mark as stored at the last Verify: arrivals never write it. A Verify keeps the stored mark and adds what the new root's own checked
+   *  line says. Across a gap the line he had before is NOT carried over, because nothing checked ties it to the number he compared; its mark counts
+   *  again when the gap fills and that line lies behind the root. */
   mark: boolean;
   /** Hashes an answer on a compared line speaks against, where no checked step shows them over: refused by compare. */
   against: readonly Bytes[];
@@ -123,7 +125,7 @@ function settle(input: HoldInput, first: First, rootHex: string): State | null {
     const next: Bytes[] = [];
     for (const bytes of pending) {
       const before = beforeOf(bytes);
-      if (!before) continue;
+      if (!before) { s.forget.push(bytes); continue; } // too short to be a change: no document, forgotten (in a dispute too)
       const named = byHash.get(hex(before));
       const keys = bytes[1] === 1 && named?.keys ? named.keys : null;
       let read = keys ? undefined : keyless.get(bytes);
@@ -141,10 +143,11 @@ function settle(input: HoldInput, first: First, rootHex: string): State | null {
           const named2 = bare.ok ? hex(bare.raw.hash) : null;
           const held = named2 ? byHash.get(named2) : undefined;
           const isOver = named2 !== null && input.over.some(b => hex(b) === named2); // behind the root: known by hash, nothing to ask for (rule 6)
-          if (!(held?.keys && !held.unproven) && !isOver) s.spoiled = true;
+          // bytes that don't even read without the keys before them are no document: forgotten, and nothing is asked for (anybody can make such bytes)
+          if (bare.ok && !(held?.keys && !held.unproven) && !isOver) s.spoiled = true;
           changed = true;
           for (const [h, r] of s.raws) if (equalBytes(r.bytes, bytes)) s.raws.delete(h); // it may have waited unchecked
-        }
+        } else s.forget.push(bytes); // doesn't read as a change even without keys: no document. Forgotten, so it can't pile up while a dispute keeps the record as it came
         continue;
       }
       const h = hex(read.raw.hash);
@@ -235,7 +238,7 @@ function readLines(input: HoldInput) {
     path.add(cur);
   }
 
-  // ANSWERS (rule 4, N4): from checked BOTHs on the path, the root, and the states behind the root (R1).
+  // ANSWERS (rule 4, N4): from checked BOTHs on the path, the root, and the states behind the root on checked steps.
   const behind = checkedBehind(s, rootHex);
   const answered = new Set<string>();
   let mark = input.mark;
@@ -254,7 +257,7 @@ function readLines(input: HoldInput) {
   const against = new Set(input.against.map(hex));
   const isClaim = (h: string) =>
     !path.has(h) && !behind.has(h) && !over.has(h) && !against.has(h) && !settled.has(h) && !answered.has(h);
-  return { first, s, rootHex, path, cur, dispute, mark, isClaim };
+  return { first, s, rootHex, path, behind, cur, dispute, mark, isClaim };
 }
 
 /**
@@ -269,12 +272,13 @@ export function claimsAmong(input: HoldInput, hashes: readonly Bytes[]): Bytes[]
 export function holdView(input: HoldInput): HoldView {
   const lines = readLines(input);
   if (!lines) return unreadable(input);
-  const { first, s, rootHex, path, cur, dispute, mark, isClaim } = lines;
+  const { first, s, rootHex, path, behind, cur, dispute, mark, isClaim } = lines;
   let claims = false;
   for (const h of s.byHash.keys()) if (isClaim(h)) claims = true;
   for (const h of s.raws.keys()) if (isClaim(h)) claims = true;
 
-  // rule 10c: per state the one on the path and one other are kept; more are counted.
+  // rule 10c: per state the one on the line and one other are kept; more are counted. The line is the path AND what checked steps show behind the root:
+  // those entries carry the answers and the mark, so no number of other changes on an old state may count one of them out.
   let counted = 0;
   const kept: HoldEntry[] = [];
   const perState = new Map<string, number>();
@@ -282,11 +286,14 @@ export function holdView(input: HoldInput): HoldView {
     Number(!path.has(hex(b.hash))) - Number(!path.has(hex(a.hash))) ||
     // a claim is kept before anything that is no claim (settled, answered, over), so a counted-out claim never lifts the hold (10c)
     Number(isClaim(hex(b.hash))) - Number(isClaim(hex(a.hash))) || (hex(a.hash) < hex(b.hash) ? -1 : 1));
+  // While the root is unproven nothing says yet which entries lie behind it: what was held at that comparison stays until the gap fills.
+  // Arrivals can't make that set grow, only a Verify writes it.
+  const gap = !!s.byHash.get(rootHex)?.unproven, atVerify = new Set(input.settled.map(hex));
   for (const e of ordered) {
     if (e.unproven && hex(e.hash) !== rootHex) continue; // its bytes, if any, stay in `unchecked` as an ordinary copy
-    if (e.kind !== 'both' || path.has(hex(e.hash))) { kept.push(e); continue; }
+    if (e.kind !== 'both' || path.has(hex(e.hash)) || behind.has(hex(e.hash)) || (gap && atVerify.has(hex(e.hash)))) { kept.push(e); continue; }
     const k = hex(e.before);
-    const n = (perState.get(k) ?? ([...path].some(p => hex(s.byHash.get(p)?.before ?? ZERO) === k) ? 1 : 0)) + 1;
+    const n = (perState.get(k) ?? ([...path, ...behind].some(p => hex(s.byHash.get(p)?.before ?? ZERO) === k) ? 1 : 0)) + 1;
     perState.set(k, n);
     if (n <= PER_STATE) kept.push(e); else counted++;
   }
