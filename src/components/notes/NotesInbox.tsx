@@ -620,6 +620,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   // Has THIS conversation's peer already sent us a verified receipt? Gates the "Awaiting delivery confirmation" promise (Hypatia #745).
   const peerReceipts = peerSendsReceipts(notes);
 
+  const statusView = { nowMs: Date.now(), agentContact: !!selectedFp && peerIsAgent(threads, notes, selectedFp) };
   return (
     <section data-testid="notes-inbox" className="notes-field-shell" aria-label={NOTES_COPY.tabLabel}>
       <h2 className="sr-only">{NOTES_COPY.heading}</h2>
@@ -930,7 +931,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
           >
             {notes.map((n, i) => {
               const outbound = n.direction === 'outbound';
-              const status = storedNoteStatus(n); // from the row alone: the same after a reload
+              const status = storedNoteStatus(n, statusView); // from the row and the clock: the same after a reload
               // Secondary hint under a deposited-but-unconfirmed outbound note. It PROMISES a receipt may come, so it is
               // gated twice: (1) PER-NOTE, only a note sent through the live flow (it carries receipt_nonce; Hypatia #172241 +
               // Flint #172222), and (2) PER-PEER, only a peer who has ALREADY sent us a verified receipt (Hypatia #745): our

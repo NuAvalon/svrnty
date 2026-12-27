@@ -37,7 +37,8 @@ test('the label is "Delivered" for the delivered status and for NOTHING else (ev
 test('the inbox derives the status from note.delivered === true (STRICT), in exactly one place', () => {
   const inbox = stripComments(readFileSync(join(here, 'NotesInbox.tsx'), 'utf8'));
   assert.equal((inbox.match(/storedNoteStatus\(/g) ?? []).length, 1, 'one call site derives the status');
-  assert.match(inbox, /const status = storedNoteStatus\(n\);/, 'from the stored row alone, never from what this screen remembers');
+  assert.match(inbox, /const status = storedNoteStatus\(n, statusView\);/, 'from the stored row and the clock, never from what this screen remembers');
+  assert.match(inbox, /const statusView = \{ nowMs: Date\.now\(\), agentContact: [^,}]*peerIsAgent\(threads, notes, selectedFp\) \};/, 'the clock and what the stored rows say about the contact, nothing else');
   assert.doesNotMatch(inbox, /outboundStatus\(/, 'no second road to a status');
   for (const v of [1, 'yes', {}]) assert.notEqual(storedNoteStatus({ direction: 'outbound', delivered: v, relay: 'taken' }), 'delivered', 'a truthy non-true value must NOT read as delivered');
   assert.doesNotMatch(inbox, /status\s*[:=]\s*['"]delivered['"]/, 'no other path assigns the delivered status');

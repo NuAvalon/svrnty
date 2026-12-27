@@ -1,7 +1,7 @@
 'use client';
 // src/components/notes/MessageStatus.tsx
 // The line under a message: its time and, on our own messages, one icon for what we KNOW about it. Empty circle = being sent from this tab right now, one check in a
-// circle = the relay took it, two = a verified receipt, X = not sent, dash = saved here and nothing more known. Never filled and never blue: elsewhere that means "read".
+// circle = the relay took it, two = a verified receipt, one check in a DASHED circle = taken but unconfirmed for longer than the relay holds a letter, X = not sent, dash = saved here and nothing more known. Never filled and never blue: elsewhere that means "read".
 // The words are statusLabel's own. "Not sent" always shows them; the other icons are buttons named by them, and a tap opens them under the message.
 import { useState, type ReactNode } from 'react';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
@@ -16,6 +16,7 @@ const SHAPES: Record<Exclude<ShownStatus, 'inbound'>, { width: number; shape: Re
   sending: { width: 14, shape: CIRCLE },
   'sent-unconfirmed': { width: 14, shape: <>{CIRCLE}<path d="M4.4 7.2l1.8 1.8 3.4-3.8" /></> },
   delivered: { width: 21, shape: <><path d="M10.5 2.76A5.5 5.5 0 1 0 10.5 11.24" /><path d="M3.8 7.2l1.6 1.6 2.6-3.2" /><circle cx="14" cy="7" r="5.5" /><path d="M11.4 7.2l1.8 1.8 3.4-3.8" /></> },
+  'no-confirmation': { width: 14, shape: <><circle cx="7" cy="7" r="5.5" strokeDasharray="1.9 2.42" /><path d="M4.4 7.2l1.8 1.8 3.4-3.8" /></> },
   'not-sent': { width: 14, shape: <>{CIRCLE}<path d="M4.9 4.9l4.2 4.2M9.1 4.9l-4.2 4.2" /></> },
   saved: { width: 14, shape: <path d="M3.5 7h7" /> },
 };

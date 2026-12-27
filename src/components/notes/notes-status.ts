@@ -2,9 +2,11 @@
 // receipt, checked in live-book-poll.buildReceiptSeam), which alone graduates "Sent to the relay" → "Delivered".
 // Every UNVERIFIED path stays the 2xx floor: Delivered/Read/Expired are forbidden unless receipt-backed.
 
+import { parseSentAtMs } from '@/lib/messaging/session-adopt-policy';
+import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 import { NOTES_COPY } from './notes-copy';
 
-export type NoteBubbleStatus = 'sent-unconfirmed' | 'inbound' | 'not-sent' | 'saved' | 'delivered';
+export type NoteBubbleStatus = 'sent-unconfirmed' | 'no-confirmation' | 'inbound' | 'not-sent' | 'saved' | 'delivered';
 
 /**
  * Outbound status. `delivered` is TRUE only when a cryptographically VERIFIED delivery receipt has
@@ -17,17 +19,22 @@ export function outboundStatus(deposited: boolean, delivered = false): NoteBubbl
   return deposited ? 'sent-unconfirmed' : 'not-sent';
 }
 
-/** The status of a STORED note, from the row alone, so it is the same after a reload. A row without a mark says only that it is saved here. */
-export function storedNoteStatus(note: { direction: string; delivered?: unknown; relay?: unknown }): NoteBubbleStatus {
+/**
+ * The status of a STORED note, from the row (and, with `view`, the clock), so it is the same after a reload. A row without a mark says only that it is saved here.
+ * 'no-confirmation' = the relay took it, longer ago than it holds a letter, and no receipt came. Nothing is stored for it, so a late receipt still shows Delivered.
+ * It is only drawn: no sending again, no mark on the person, no Trust and no count may ever start from it. It goes by this device's clock. An agent contact never sends receipts, so there the silence means nothing and the floor stays; so does a date that can't be read.
+ */
+export function storedNoteStatus(note: { direction: string; delivered?: unknown; relay?: unknown; sent_at?: unknown }, view?: { nowMs: number; agentContact: boolean }): NoteBubbleStatus {
   if (note.direction !== 'outbound') return 'inbound';
   if (note.delivered === true) return 'delivered';
-  if (note.relay === 'taken') return outboundStatus(true);
+  if (note.relay === 'taken') return view && !view.agentContact && view.nowMs - parseSentAtMs(note.sent_at) > RELAY_ENVELOPE_HOLD_MS ? 'no-confirmation' : outboundStatus(true);
   return note.relay === 'not-sent' ? outboundStatus(false) : 'saved';
 }
 
 export function statusLabel(status: NoteBubbleStatus): string {
   if (status === 'delivered') return NOTES_COPY.delivered;
   if (status === 'sent-unconfirmed') return NOTES_COPY.sentToRelay;
+  if (status === 'no-confirmation') return NOTES_COPY.noConfirmation;
   if (status === 'not-sent') return NOTES_COPY.notSent;
   if (status === 'saved') return NOTES_COPY.savedOnly;
   return '';
@@ -88,6 +95,7 @@ export function statusIsHonest(status: NoteBubbleStatus, text: string): boolean 
     return text === NOTES_COPY.delivered && !/\b(Read|Expired)\b/.test(text);
   }
   if (FORBIDDEN_LIVE_STATUS.test(text)) return false;
+  if (status === 'no-confirmation' || text === NOTES_COPY.noConfirmation) return status === 'no-confirmation' && text === NOTES_COPY.noConfirmation;
   if (status === 'saved' || text === NOTES_COPY.savedOnly) return status === 'saved' && text === NOTES_COPY.savedOnly; // it claims neither a send nor a refusal
   return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === '';
 }

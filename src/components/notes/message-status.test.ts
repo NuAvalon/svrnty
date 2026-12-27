@@ -10,7 +10,7 @@ import { NOTES_COPY } from './notes-copy';
 import { storedNoteStatus, statusLabel, type NoteBubbleStatus } from './notes-status';
 
 const draw = (status: ShownStatus, open = false) => renderToStaticMarkup(createElement(MessageStatusView, { status, time: '12:34', open, onToggle: () => {} }));
-const TAPPED: NoteBubbleStatus[] = ['sent-unconfirmed', 'delivered', 'saved'];
+const TAPPED: NoteBubbleStatus[] = ['sent-unconfirmed', 'delivered', 'saved', 'no-confirmation'];
 const ALL: ShownStatus[] = [...TAPPED, 'not-sent', 'sending'];
 const svg = (h: string) => /<svg.*<\/svg>/.exec(h)?.[0] ?? '';
 
@@ -25,7 +25,8 @@ test('I1 every state has its own shape, never filled; only "not sent" is red', (
     assert.match(h, /aria-hidden="true"/);
   }
   const checks = (s: ShownStatus) => (svg(draw(s)).match(/<path d="M[\d.]+ 7\.2l/g) ?? []).length;
-  assert.deepEqual(ALL.map(checks), [1, 2, 0, 0, 0], 'one check, two checks, and none on the others');
+  assert.deepEqual(ALL.map(checks), [1, 2, 0, 1, 0, 0], 'one check, two checks, one on the unconfirmed, and none on the others');
+  assert.deepEqual(ALL.filter((s) => /stroke-dasharray/.test(svg(draw(s)))), ['no-confirmation'], 'its broken circle tells it from the plain check');
 });
 
 test('I2 the icon is a button named by the words; closed it shows none, open it shows exactly them', () => {
@@ -57,6 +58,8 @@ test('I4 "Sending…" is never a stored state, and a message from somebody else 
 
 test('I5 the chat: stored notes by their own status; the one being sent only in its own chat, and gone at every answer', () => {
   const src = readFileSync(new URL('./NotesInbox.tsx', import.meta.url), 'utf8');
+  assert.match(src, /const statusView = \{ nowMs: Date\.now\(\), agentContact: !!selectedFp && peerIsAgent\(threads, notes, selectedFp\) \};/);
+  assert.match(src, /const status = storedNoteStatus\(n, statusView\);/);
   assert.match(src, /<MessageStatus status=\{status\} time=\{formatNoteClock\(n\.sent_at\)\} \/>/);
   assert.equal((src.match(/status="sending"/g) ?? []).length, 1);
   assert.match(src, /const sendingHere = sending && sending\.owner === fp && sending\.peer === selectedFp \? sending : null;/);
