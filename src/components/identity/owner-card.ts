@@ -11,40 +11,12 @@
 
 import { loadLocalMethods } from '@/components/identity/local-methods';
 import { loadOwnerRow, type OwnerRowSpec, type OwnerRowState, type OwnerWrite, readOwnerRow, saveOwnerRow } from '@/lib/identity/owner-data';
-import { OWNER_DATA_LEGACY_PREFIX } from '@/lib/identity/owner-data-legacy';
+import {
+  emptyOwnerCard, parseOwnerCard, SET_ASIDE_RULES, type OwnerCardBag, type OwnerLens, type OwnerLensProfile, type OwnerMethod, type OwnerMethodKind,
+} from '@/lib/identity/owner-data-rows';
 
-export type OwnerMethodKind =
-  | 'email'
-  | 'phone'
-  | 'signal'
-  | 'telegram'
-  | 'instagram'
-  | 'whatsapp'
-  | 'site'
-  | 'url'
-  | 'custom';
-
-export type OwnerMethod = {
-  id: string;
-  kind: OwnerMethodKind;
-  value: string;
-  label?: string;
-};
-
-/** How you appear on one face. All optional — empty falls back to the signed identity. */
-export type OwnerLensProfile = {
-  displayName?: string;
-  handle?: string;
-  note?: string;
-};
-
-export type OwnerLens = {
-  id: string;
-  name: string;
-  methodIds: string[];
-  preferredMethodId?: string;
-  profile?: OwnerLensProfile;
-};
+export { emptyOwnerCard, parseOwnerCard };
+export type { OwnerCardBag, OwnerLens, OwnerLensProfile, OwnerMethod, OwnerMethodKind };
 
 /** Resolved card face for render — never a second key. */
 export type OwnerLensFace = {
@@ -55,12 +27,6 @@ export type OwnerLensFace = {
   handle?: string;
   note?: string;
   methods: OwnerMethod[];
-};
-
-export type OwnerCardBag = {
-  methods: OwnerMethod[];
-  lenses: OwnerLens[];
-  defaultLensId?: string;
 };
 
 export const OWNER_METHOD_KINDS: Array<{ kind: OwnerMethodKind; label: string }> = [
@@ -75,16 +41,8 @@ export const OWNER_METHOD_KINDS: Array<{ kind: OwnerMethodKind; label: string }>
   { kind: 'custom', label: 'Custom' },
 ];
 
-// The old plaintext key was `svrnty.owner-card.` + the fingerprint's hex digits, lower-cased (read only by the migration in owner-data.ts).
-const legacyIdFor = (fingerprint: string) => fingerprint.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
-
 function nid(prefix: string) {
   return `${prefix}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-export function emptyOwnerCard(): OwnerCardBag {
-  const everyone: OwnerLens = { id: 'lens-everyone', name: 'Everyone', methodIds: [] };
-  return { methods: [], lenses: [everyone], defaultLensId: everyone.id };
 }
 
 /** Merge identity email + legacy signal/site bag into the owner card. */
@@ -128,50 +86,10 @@ export function hydrateOwnerCard(
   return bag;
 }
 
-const str = (x: unknown): x is string => typeof x === 'string';
-
-/**
- * Reader for a stored card (the sealed row, and the old plaintext key when it is moved in). As lenient as the plaintext reader was (two arrays make a card), but members
- * that are not the right shape are dropped rather than handed to render. Not an object with both arrays: refused (null).
- */
-export function parseOwnerCard(x: unknown): OwnerCardBag | null {
-  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
-  const o = x as Record<string, unknown>;
-  if (!Array.isArray(o.methods) || !Array.isArray(o.lenses)) return null;
-  const methods: OwnerMethod[] = [];
-  for (const m of o.methods as unknown[]) {
-    if (!m || typeof m !== 'object') continue;
-    const r = m as Record<string, unknown>;
-    if (!str(r.id) || !str(r.kind)) continue;
-    methods.push({ id: r.id, kind: r.kind as OwnerMethodKind, value: str(r.value) ? r.value : '', ...(str(r.label) ? { label: r.label } : {}) });
-  }
-  const lenses: OwnerLens[] = [];
-  for (const l of o.lenses as unknown[]) {
-    if (!l || typeof l !== 'object') continue;
-    const r = l as Record<string, unknown>;
-    if (!str(r.id)) continue;
-    const lens: OwnerLens = { id: r.id, name: str(r.name) ? r.name : '', methodIds: Array.isArray(r.methodIds) ? (r.methodIds as unknown[]).filter(str) : [] };
-    if (str(r.preferredMethodId)) lens.preferredMethodId = r.preferredMethodId;
-    if (r.profile && typeof r.profile === 'object' && !Array.isArray(r.profile)) {
-      const p = r.profile as Record<string, unknown>;
-      const profile: OwnerLensProfile = {};
-      if (str(p.displayName)) profile.displayName = p.displayName;
-      if (str(p.handle)) profile.handle = p.handle;
-      if (str(p.note)) profile.note = p.note;
-      lens.profile = profile;
-    }
-    lenses.push(lens);
-  }
-  return { methods, lenses, ...(str(o.defaultLensId) ? { defaultLensId: o.defaultLensId } : {}) };
-}
-
 /** The card is held sealed at rest (client-store 'owner-card' row) and in memory only while unlocked (owner-data.ts). The old plaintext key is moved in, then removed. */
 export const OWNER_CARD_ROW: OwnerRowSpec<OwnerCardBag> = {
   row: 'owner-card',
-  empty: emptyOwnerCard,
-  parse: parseOwnerCard,
-  legacyPrefix: OWNER_DATA_LEGACY_PREFIX['owner-card'],
-  legacyId: legacyIdFor,
+  ...SET_ASIDE_RULES['owner-card'],
 };
 
 /** The stored card, or null when none is held (locked, not loaded yet, or nothing saved). A copy: hydrate may change it freely. */

@@ -31,6 +31,8 @@ export interface OwnerRowRules<T> {
   legacyId: (ownerFingerprint: string) => string;
   /** Join two or more plaintext copies of the row (spellings of the same owner) into one value, losing nothing. Absent: the row cannot be joined (see M8 in owner-data.ts). */
   union?: (values: T[]) => T;
+  /** What a NEW record written by the way out holds, made from the empty value or the old copy. Absent: exactly that. Never used by the ordinary move out of plaintext. */
+  startOver?: (start: T) => T;
 }
 
 /** An id as it may be spelled in an old key name: upper or lower case, with or without colons and spaces. Any other character stays, so a longer name is still another name. */

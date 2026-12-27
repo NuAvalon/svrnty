@@ -4632,7 +4632,7 @@ export type SetAsideOutcome = 'done' | 'refused' | 'old-copy' | 'already' | 'cha
 /**
  * S113, the way out, only ever by the owner's own tap: keep a record that won't open under another name and start a new sealed one, in ONE transaction. Never only removed: without a
  * sealed record the one-time move out of plaintext would run again and take in whatever stands there. What the new record starts with is worked out HERE (the row's empty value, or the
- * readable old plaintext copy) and is never handed in, so this is no second way to write past the save rules. The record is judged again here: a caller can't declare one unopenable.
+ * readable old plaintext copy; for the card with new lens ids) and is never handed in, so this is no second way to write past the save rules. The record is judged again here: a caller can't declare one unopenable.
  * Locked THROWS; keys changed in another tab = KeyEpochMoved, nothing written.
  */
 export async function setOwnerRowAside(ownerFingerprint: string, row: SetAsideRow, judgedRow: SealedRow): Promise<SetAsideOutcome> {
@@ -4656,7 +4656,7 @@ export async function setOwnerRowAside(ownerFingerprint: string, row: SetAsideRo
   if (!old.allRead || old.values.length !== old.names.length) return 'old-copy'; // a copy its own reader refuses is not an empty one: it may be the only one left
   const start = old.values.length === 0 ? rules.empty() : joinLegacy(rules, old.values);
   if (start === null) return 'old-copy';
-  const sealed = await r.seal(owner, start, snap, () => !snap.revoked);
+  const sealed = await r.seal(owner, rules.startOver ? rules.startOver(start) : start, snap, () => !snap.revoked);
   const now = collectLegacy(rules, owner); // localStorage is outside the transaction: looked at again right before it
   if (!now.allRead || JSON.stringify([now.names, now.values]) !== JSON.stringify([old.names, old.values])) return 'changed';
   const won = await sealedCommit(

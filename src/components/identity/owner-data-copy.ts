@@ -9,6 +9,8 @@ export const OWNER_DATA_COPY = {
   cantOpen: "Your card can't be opened on this device right now. Nothing has been changed or lost.",
   /** Home, Share and Grow, in the place of the lens picker, when the card can't be opened here. */
   lensesCantOpen: "Your card can't be opened on this device, so you can't choose a lens here.",
+  /** The same on the home card when a new card can be started: only then, because the button is what it points to. */
+  lensesCantOpenStartOver: "Your card can't be opened on this device, so you can't choose a lens here. You can start a new card under Lenses & vault.",
   /** The sheet for a new person, before Accept, when the card can't be opened here: they are added and get no lens. */
   acceptNoLens: (name: string): string => `Your card can't be opened on this device. You can still add ${name}, without a lens.`,
   /** The Signal / site drafts, not the card: refused because they aren't open, or can't be opened here. The typed text stays in the field. */
@@ -65,6 +67,16 @@ export const START_OVER_COPY: Record<SetAsideRow, Record<'offer' | 'action' | 'd
     removeConfirm: "They might still open with an earlier passphrase. Once they're deleted, they can't be brought back.",
     removed: 'The older drafts are deleted.',
     cantRead: "This version of the app can't read your Signal and site drafts.",
+  },
+  'owner-card': {
+    offer: "Your card can't be opened with this passphrase. You can start a new one. The old one stays on this device. Your email comes back by itself, and so do your drafts if they open; other methods and your lenses may not. The people you gave a lens to won't have one until you give it to them again, and what you sent them before stays with them.",
+    action: 'Start a new card',
+    done: 'Started. Check your methods and lenses, then give your people a lens again.',
+    kept: "An older card is kept on this device. It can't be opened with this passphrase.",
+    remove: 'Delete the older card',
+    removeConfirm: "It might still open with an earlier passphrase. Once it's deleted, it can't be brought back.",
+    removed: 'The older card is deleted.',
+    cantRead: "This version of the app can't read your card.",
   },
 };
 export const START_OVER_KEYS_CHANGED = 'Nothing was changed. Your keys changed in another window. Reload svrnty, then try again.';

@@ -41,11 +41,13 @@ import { buildOwnCard } from '@/lib/identity/own-card';
 import { ContactMethodReviseDialog } from '@/components/identity/ContactMethodReviseDialog';
 import { loadLocalMethods, saveLocalMethods } from '@/components/identity/local-methods';
 import { OWNER_DATA_COPY } from '@/components/identity/owner-data-copy';
+import { mayStartOver } from '@/lib/identity/owner-data';
 import { useOwnerDataVersion } from '@/lib/identity/use-owner-data';
 import {
   cardMethodsForFace,
   emptyOwnerCard,
   openOwnerCard,
+  OWNER_CARD_ROW,
   ownerLensFace,
   type OwnerCardBag,
 } from '@/components/identity/owner-card';
@@ -2046,7 +2048,7 @@ export function SoverentityFrontend({
           handle={ownerFace.handle}
           note={ownerFace.note}
           lensName={ownerCardShut ? undefined : ownerFace.lensName}
-          closedLine={ownerCardShut ? OWNER_DATA_COPY.lensesCantOpen : undefined}
+          closedLine={ownerCardShut ? (mayStartOver(OWNER_CARD_ROW, identity.identity.fingerprint) ? OWNER_DATA_COPY.lensesCantOpenStartOver : OWNER_DATA_COPY.lensesCantOpen) : undefined}
           methods={ownerFaceMethods}
           lenses={ownerBag.lenses.map((l) => ({
             id: l.id,

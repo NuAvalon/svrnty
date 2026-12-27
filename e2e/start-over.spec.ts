@@ -2,7 +2,7 @@ import { confirmRecovery } from './fixtures/confirm-recovery';
 import { test, expect, type Page } from '@playwright/test';
 
 /**
- * Starting over with records that can't be opened: the Signal draft and the change history. Real: the identity, the store, the unlock, every click. The two rows are
+ * Starting over with records that can't be opened: the Signal draft, the change history and the card. Real: the identity, the store, the unlock, every click. The two rows are
  * replaced in the browser's own database by ones that don't open, then the app is reloaded and unlocked. What it holds: the owner can save again, also after another
  * reload; the old bytes are kept unchanged until the owner deletes them. Not here: the history panel on the map (it needs a contact) and "Forget who I told".
  */
@@ -108,5 +108,72 @@ for (const [name, size] of [['phone', { width: 390, height: 844 }], ['desktop', 
     await d.getByTestId('start-over-local-methods-remove-confirm').click();
     await expect(d.getByTestId('start-over-local-methods-line')).toHaveText('The older drafts are deleted.');
     expect(await rows(page, ['set_aside:'])).toEqual({ 'set_aside:method-history': JSON.stringify(BAD) });
+  });
+}
+
+const lensNames = (page: Page) => page.getByTestId('studio-lens-picker-chip').allInnerTexts();
+
+for (const [name, size] of [['phone', { width: 390, height: 844 }], ['desktop', { width: 1280, height: 900 }]] as const) {
+  test(`start over with a card that can't be opened: ${name}`, async ({ page }, info) => {
+    test.setTimeout(150_000);
+    await page.setViewportSize(size);
+    await page.goto('/');
+    await page.getByRole('button', { name: /generate a new cryptographic identity/i }).click();
+    await page.getByPlaceholder('Your name').fill('New Card');
+    await page.getByPlaceholder('Encrypts your keys at rest').fill(PW);
+    await page.getByPlaceholder('Confirm passphrase').fill(PW);
+    await page.getByRole('button', { name: /^start$/i }).click();
+    await confirmRecovery(page);
+    await page.getByRole('tab', { name: 'Identity' }).click();
+    await page.getByTestId('identity-vault-toggle').click();
+    await page.getByPlaceholder('New lens name — Business, Festival…').fill('Festival');
+    await page.getByTestId('owner-card-add-lens').click();
+    await expect(page.getByTestId('studio-lens-picker-chip').filter({ hasText: 'Festival' })).toBeVisible();
+    // CONTROL: with a card that opens there is no way out on the screen.
+    await expect(page.getByTestId('start-over-owner-card')).toHaveCount(0);
+
+    await rows(page, ['owner_card:'], UNKNOWN);
+    await reopen(page);
+    await page.getByTestId('identity-vault-toggle').click();
+    await expect(page.getByText("This version of the app can't read your card.")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('identity-card-closed'), 'no button, so the home card points nowhere').toHaveText("Your card can't be opened on this device, so you can't choose a lens here.");
+    await expect(page.getByTestId('start-over-owner-card-go')).toHaveCount(0);
+
+    const planted = await rows(page, ['owner_card:'], BAD);
+    expect(Object.keys(planted), 'the row was there').toEqual(['owner_card']);
+    await reopen(page);
+    await expect(page.getByTestId('identity-card-closed')).toHaveText(/You can start a new card under Lenses & vault\.$/, { timeout: 30_000 });
+    await page.getByTestId('identity-card-closed').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath(`3b-card-home-${name}.png`) });
+    await page.getByTestId('identity-vault-toggle').click();
+    await expect(page.getByTestId('start-over-owner-card-go')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('owner-card-add-field'), 'no editor on a card that is closed').toHaveCount(0);
+    await page.getByTestId('start-over-owner-card').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath(`4-card-offer-${name}.png`) });
+    expect(await rows(page, ['owner_card:', 'set_aside:']), 'looking writes nothing').toEqual(planted);
+
+    await page.getByTestId('start-over-owner-card-go').click();
+    await expect(page.getByTestId('owner-card-add-field')).toBeVisible();
+    await expect(page.getByTestId('start-over-owner-card-line'), 'the line outlives the change to the editor').toHaveText('Started. Check your methods and lenses, then give your people a lens again.');
+    await expect(page.getByTestId('identity-card-closed'), 'the home card is open again').toHaveCount(0);
+    expect((await lensNames(page)).length, 'one lens, not the old two').toBe(1);
+    await page.getByTestId('start-over-owner-card').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: info.outputPath(`5-card-started-${name}.png`) });
+    expect(await rows(page, ['set_aside:'])).toEqual({ 'set_aside:owner-card': JSON.stringify(BAD) });
+
+    await page.getByPlaceholder('New lens name — Business, Festival…').fill('Business');
+    await page.getByTestId('owner-card-add-lens').click();
+    await expect(page.getByTestId('studio-lens-picker-chip')).toHaveCount(2);
+    await expect(page.getByTestId('owner-card-note')).toHaveCount(0);
+    await reopen(page);
+    await page.getByTestId('identity-vault-toggle').click();
+    await expect(page.getByTestId('studio-lens-picker-chip').filter({ hasText: 'Business' }), 'the new card was stored').toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('start-over-owner-card-go')).toHaveCount(0);
+    await expect(page.getByTestId('start-over-owner-card-kept')).toBeVisible();
+    await page.getByTestId('start-over-owner-card-remove').click();
+    await page.getByTestId('start-over-owner-card-remove-confirm').click();
+    await expect(page.getByTestId('start-over-owner-card-line')).toHaveText('The older card is deleted.');
+    expect(await rows(page, ['set_aside:'])).toEqual({});
+    await expect(page.getByTestId('studio-lens-picker-chip')).toHaveCount(2);
   });
 }

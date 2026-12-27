@@ -16,7 +16,12 @@ import { __resetOwnerDataForTests, loadOwnerRow, mayStartOver, ownerRowCannot, r
 import { LOCAL_METHODS_ROW } from '@/components/identity/local-methods';
 import { forgetRecipientsAndOlder, lookForOlderHistory, METHOD_HISTORY_ROW, type MethodRevision } from '@/components/identity/method-history';
 import { FORGET_ALSO_OLDER, FORGET_OLDER_KEPT, forgetAlso, START_OVER_ALREADY, START_OVER_COPY, START_OVER_KEYS_CHANGED, START_OVER_NOTHING, START_OVER_NOT_REMOVED } from '@/components/identity/owner-data-copy';
-import { OWNER_CARD_ROW } from '@/components/identity/owner-card';
+import { emptyOwnerCard, hydrateOwnerCard, OWNER_CARD_ROW, type OwnerCardBag } from '@/components/identity/owner-card';
+import { withNewLensIds } from '@/lib/identity/owner-data-rows';
+import { DefaultLensChanged, lensGrantMoreRows } from '@/lib/lenses/lens-grant-rows';
+import { parseLensGrantBook, setRecipientLens } from '@/lib/lenses/lens-grants';
+import { planLensReassign } from '@/lib/lenses/lens-plan';
+import { lensForSend, methodsForSend } from '@/lib/lenses/lens-send';
 
 const PASS = 'owner-data-test-passphrase';
 const OTHER_PASS = 'a-different-passphrase-for-this-device';
@@ -61,12 +66,39 @@ async function unlocked(o = fp(), pass = PASS): Promise<string> {
 beforeEach(() => { lockSession(); __resetOwnerDataForTests(); setLs(memStorage()); });
 
 const BAD = { enc_version: 1, iv: 'AAAAAAAAAAAAAAAA', ciphertext: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' };
-type Case = { spec: OwnerRowSpec<unknown>; name: 'local-methods' | 'method-history'; live: (o: string) => string; aside: (o: string) => string; id: string; empty: unknown; old: unknown; oldKey: (o: string) => string; change: (h: unknown) => unknown };
+type Case = { spec: OwnerRowSpec<unknown>; name: 'local-methods' | 'method-history' | 'owner-card'; live: (o: string) => string; aside: (o: string) => string; id: string; empty: unknown; old: unknown; oldKey: (o: string) => string; change: (h: unknown) => unknown; read?: (v: unknown) => unknown };
 const REV: MethodRevision = { id: 'rev_a', localVersion: 1, created_at: '2026-12-01T00:00:00Z', kind: 'phone', value: '+15550100', recipientFingerprints: [], status: 'local-only' };
+const NEW_ID = /^lens-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+/** A card written by the way out, with its lens ids replaced by their place, so it can be compared. Each id must be a new one, and no two the same. */
+function byPlace(v: unknown): unknown {
+  const card = v as OwnerCardBag;
+  const ids = card.lenses.map((l) => l.id);
+  for (const id of ids) assert.match(id, NEW_ID);
+  assert.equal(new Set(ids).size, ids.length);
+  const place = (id: string | undefined): string => `place-${ids.indexOf(id ?? '')}`;
+  return { ...card, lenses: card.lenses.map((l) => ({ ...l, id: place(l.id) })), defaultLensId: place(card.defaultLensId) };
+}
+// The old plaintext card is WIDER than one the owner may have made since: "Close" shows the phone, and it is the default.
+const OLD_CARD: OwnerCardBag = {
+  methods: [{ id: 'm-email', kind: 'email', value: 'old@example.com' }, { id: 'm-phone', kind: 'phone', value: '+15550100' }],
+  lenses: [{ id: 'lens-everyone', name: 'Everyone', methodIds: ['m-email'] }, { id: 'lens-close', name: 'Close', methodIds: ['m-email', 'm-phone'], preferredMethodId: 'm-phone' }],
+  defaultLensId: 'lens-close',
+};
 const CASES: Case[] = [
   { spec: LOCAL_METHODS_ROW as OwnerRowSpec<unknown>, name: 'local-methods', live: (o) => `local_methods:${o}`, aside: (o) => `set_aside:local-methods:${o}`, id: 'owner:local-methods', empty: {}, old: { signal: 'old-signal' }, oldKey: (o) => `svrnty.local-methods.${o}`, change: () => ({ signal: 'new-signal' }) },
   { spec: METHOD_HISTORY_ROW as OwnerRowSpec<unknown>, name: 'method-history', live: (o) => `method_history:${o}`, aside: (o) => `set_aside:method-history:${o}`, id: 'owner:method-history', empty: [], old: [REV], oldKey: (o) => `svrnty.method-history.v1:${o}`, change: () => [{ ...REV, id: 'rev_new' }] },
+  {
+    spec: OWNER_CARD_ROW as OwnerRowSpec<unknown>, name: 'owner-card', live: (o) => `owner_card:${o}`, aside: (o) => `set_aside:owner-card:${o}`, id: 'owner:owner-card',
+    empty: { methods: [], lenses: [{ id: 'place-0', name: 'Everyone', methodIds: [] }], defaultLensId: 'place-0' },
+    old: OLD_CARD, oldKey: (o) => `svrnty.owner-card.${o}`, change: () => ({ methods: [], lenses: [{ id: 'lens-mine', name: 'Mine', methodIds: [] }], defaultLensId: 'lens-mine' }), read: byPlace,
+  },
 ];
+/** What the row holds, with a card's new lens ids named by their place. */
+function held(c: Case, o: string): { state: string; value: unknown } {
+  const r = readOwnerRow(c.spec, o);
+  return c.read && r.state === 'ok' ? { state: r.state, value: c.read(r.value) } : r;
+}
+const oldAsStart = (c: Case): unknown => (c.name === 'owner-card' ? { ...OLD_CARD, lenses: OLD_CARD.lenses.map((l, i) => ({ ...l, id: `place-${i}` })), defaultLensId: 'place-1' } : c.old);
 /** A record this session's key opens, with content the row's own reader refuses: sealed by the store itself, through a reader that accepts anything. */
 async function sealedByTheStore(c: Case, o: string, value: unknown): Promise<unknown> {
   await dropRow(c.live(o));
@@ -98,7 +130,7 @@ for (const c of CASES) {
     assert.equal(saveOwnerRow(c.spec, o, c.change).accepted, false, 'control: before the tap every save is refused');
     assert.equal(await startOwnerRowOver(c.spec, o), 'done');
     assert.deepEqual(await raw(c.aside(o)), BAD, 'the old bytes, unchanged, under their own name');
-    assert.deepEqual(readOwnerRow(c.spec, o), { state: 'ok', value: c.empty });
+    assert.deepEqual(held(c, o), { state: 'ok', value: c.empty });
     assert.equal(mayStartOver(c.spec, o), false);
     assert.equal(saveOwnerRow(c.spec, o, c.change).accepted, true);
     assert.equal(await whenOwnerRowWritten(c.spec, o), true);
@@ -218,7 +250,7 @@ for (const c of CASES) {
     assert.equal(await setOwnerRowAside(o, c.name, judged(c.live(o), BAD)), 'done');
     assert.deepEqual(calm.keys(), [c.oldKey(o)], 'the store function leaves the copy alone');
     __resetOwnerDataForTests(); await loadOwnerRow(c.spec, o);
-    assert.deepEqual(readOwnerRow(c.spec, o), { state: 'ok', value: c.old });
+    assert.deepEqual(held(c, o), { state: 'ok', value: oldAsStart(c) });
     assert.deepEqual(calm.keys(), []);
   });
 
@@ -360,15 +392,86 @@ test('T7 exportAll carries neither the set-aside bytes nor their name; the list 
   assert.deepEqual(OWNER_SEALED_SETTINGS.filter((s) => /set.aside/i.test(s.name + s.settingKey(o))), []);
 });
 
-test('T11 the card and any other name are refused: a row joins only by its own review', async () => {
+test('T11 any name that is not on the list is refused: a row joins only by its own review', async () => {
   const o = await unlocked();
   await plant(`owner_card:${o}`, BAD);
-  await loadOwnerRow(OWNER_CARD_ROW, o);
-  assert.equal(ownerRowCannot(OWNER_CARD_ROW, o), 'wont-open');
-  assert.equal(mayStartOver(OWNER_CARD_ROW, o), false);
-  assert.equal(await startOwnerRowOver(OWNER_CARD_ROW, o), 'refused');
-  for (const name of ['owner-card', 'suppression', 'toString', '__proto__', '']) assert.equal(await setOwnerRowAside(o, name as never, judged(`owner_card:${o}`, BAD)), 'refused', name);
+  for (const name of ['suppression', 'toString', '__proto__', '']) assert.equal(await setOwnerRowAside(o, name as never, judged(`owner_card:${o}`, BAD)), 'refused', name);
   assert.deepEqual(await raw(`owner_card:${o}`), BAD);
+});
+
+test('T23 a new card: every lens has an id nobody holds, the default follows, there is always a lens, and the methods keep their ids', () => {
+  const twice = [withNewLensIds(OLD_CARD), withNewLensIds(OLD_CARD)];
+  assert.notDeepEqual(twice[0].lenses.map((l) => l.id), twice[1].lenses.map((l) => l.id));
+  for (const card of twice) {
+    byPlace(card);
+    assert.equal(card.defaultLensId, card.lenses[1].id, 'the default is still "Close"');
+    assert.deepEqual(card.methods, OLD_CARD.methods);
+    assert.deepEqual(card.lenses.map((l) => l.methodIds), OLD_CARD.lenses.map((l) => l.methodIds));
+  }
+  assert.equal(OLD_CARD.lenses[0].id, 'lens-everyone', 'the card handed in is not changed');
+  const two = withNewLensIds({ ...OLD_CARD, lenses: [OLD_CARD.lenses[0], OLD_CARD.lenses[0]], defaultLensId: 'lens-everyone' });
+  byPlace(two); // the same id twice in an old copy: two new ones
+  for (const lenses of [[], OLD_CARD.lenses]) {
+    const card = withNewLensIds({ methods: OLD_CARD.methods, lenses, defaultLensId: 'lens-gone' });
+    byPlace(card);
+    assert.equal(card.lenses.length, Math.max(lenses.length, 1));
+    assert.equal(card.defaultLensId, card.lenses[0].id, 'a default that names no lens becomes the first');
+  }
+});
+
+const PERSON = 'ab'.repeat(32);
+const NO_GRANTS = parseLensGrantBook(null);
+/** What a person holding this lens would be sent from the card as the app opens it (email and drafts put in, as every screen does). */
+const sentBy = (o: string, lensId: string): string[] => {
+  const card = hydrateOwnerCard(o, 'me@example.com');
+  return methodsForSend(card, lensForSend(card, setRecipientLens(NO_GRANTS, PERSON, lensId), PERSON)).map((m) => m.value);
+};
+
+test('T24 whoever was given a lens before gets nothing from the new card: from an empty start, from a wider old copy, and after a reload', async () => {
+  for (const old of [null, OLD_CARD]) {
+    const o = await unlocked();
+    // CONTROL: the same card moved in the ordinary way keeps its ids, and the person is sent what the lens shows.
+    if (old) {
+      ls().setItem(`svrnty.owner-card.${o}`, JSON.stringify(old));
+      await loadOwnerRow(OWNER_CARD_ROW, o);
+      assert.deepEqual(readOwnerRow(OWNER_CARD_ROW, o), { state: 'ok', value: old });
+      assert.ok(sentBy(o, 'lens-close').includes('+15550100'));
+    } else {
+      await loadOwnerRow(OWNER_CARD_ROW, o);
+      assert.deepEqual(sentBy(o, 'lens-everyone'), ['me@example.com'], 'a card nobody stored has the fixed first lens');
+    }
+    await plant(`owner_card:${o}`, BAD);
+    if (old) ls().setItem(`svrnty.owner-card.${o}`, JSON.stringify(old));
+    __resetOwnerDataForTests(); await loadOwnerRow(OWNER_CARD_ROW, o);
+    assert.equal(await startOwnerRowOver(OWNER_CARD_ROW, o), 'done');
+    for (const when of ['at once', 'after a reload']) {
+      const card = readOwnerRow(OWNER_CARD_ROW, o).value;
+      assert.equal(card.methods.some((m) => m.value === '+15550100'), old !== null, 'the old copy is what it started from');
+      for (const id of ['lens-everyone', 'lens-close']) assert.deepEqual(sentBy(o, id), [], `${id}, ${when}`);
+      assert.ok(sentBy(o, card.defaultLensId ?? '').includes('me@example.com'), 'control: given again, the new lens works');
+      lockSession(); __resetOwnerDataForTests(); await initSessionKey(PASS); await loadOwnerRow(OWNER_CARD_ROW, o);
+    }
+  }
+});
+
+test('T25 a sheet that was drawn from the old card can give no lens once the new card is there', async () => {
+  const o = await unlocked();
+  const drawn = emptyOwnerCard();
+  await plant(`owner_card:${o}`, BAD);
+  await loadOwnerRow(OWNER_CARD_ROW, o);
+  assert.equal(await startOwnerRowOver(OWNER_CARD_ROW, o), 'done');
+  const plan = planLensReassign(drawn, NO_GRANTS, PERSON, 'lens-everyone');
+  for (const shown of [undefined, 'lens-everyone']) await assert.rejects(lensGrantMoreRows(o, drawn, plan, shown)(), (e: unknown) => e instanceof DefaultLensChanged);
+  const now = readOwnerRow(OWNER_CARD_ROW, o).value;
+  const id = now.defaultLensId ?? '';
+  assert.ok((await lensGrantMoreRows(o, now, planLensReassign(now, NO_GRANTS, PERSON, id), id)()).ops.length > 0, 'control: the new default can be given');
+});
+
+test('T26 the card editor shows the way out in both of its answers, at the same place, and never two lines for one card that will not open (source)', () => {
+  const src = readFileSync('src/components/identity/OwnerCardStudio.tsx', 'utf8');
+  assert.equal(src.split('<StartOverNotice row="owner-card" ownerFingerprint={fingerprint} />').length - 1, 1);
+  assert.equal((src.match(/return \(\s*<div style=\{column\}>\s*\{startOver\}/g) ?? []).length, 2);
+  assert.match(src, /\{cannot === 'wont-open' \|\| cannot === 'not-understood' \? null : <div/);
 });
 
 test('T15 nobody can hand the new record its content: the function takes the owner, the row and the judged record, and no more', () => {
@@ -503,7 +606,7 @@ test('T10 the Accept sheet: only the newest draw may put anything on the screen 
 
 test('T16 the words: never "damaged", the cost stands before the tap, the delete line says it may still open', () => {
   const all = [...Object.values(START_OVER_COPY).flatMap((w) => Object.values(w)), START_OVER_KEYS_CHANGED, START_OVER_ALREADY, START_OVER_NOTHING, START_OVER_NOT_REMOVED, FORGET_ALSO_OLDER];
-  assert.equal(all.length, 21);
+  assert.equal(all.length, 29);
   for (const line of all) assert.doesNotMatch(line, /damag|broken|corrupt|lost|empty/i, line);
   for (const w of Object.values(START_OVER_COPY)) {
     assert.match(w.offer, /stay(s)? on this device/);

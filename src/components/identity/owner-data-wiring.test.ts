@@ -131,6 +131,7 @@ test('W7 the words are the final lines, and a refusal picks its line by state', 
   assert.equal(OWNER_DATA_COPY.recordNotKept, "svrnty couldn't keep the record of who was told.");
   assert.equal(OWNER_DATA_COPY.sendNotOpen, "Not sent. Your change history isn't open right now.");
   assert.equal(OWNER_DATA_COPY.lensesCantOpen, "Your card can't be opened on this device, so you can't choose a lens here.");
+  assert.equal(OWNER_DATA_COPY.lensesCantOpenStartOver, `${OWNER_DATA_COPY.lensesCantOpen} You can start a new card under Lenses & vault.`);
   assert.equal(OWNER_DATA_COPY.acceptNoLens('Ana'), "Your card can't be opened on this device. You can still add Ana, without a lens.");
   assert.equal(OWNER_DATA_COPY.changeNotRecorded, "svrnty couldn't add this change to your change history.");
   assert.equal(refusedDraftLine('not-loaded'), "Not saved yet. Your Signal and site drafts aren't open right now, so your changes are kept here.");
@@ -144,7 +145,7 @@ test('W7 the words are the final lines, and a refusal picks its line by state', 
 
 test('W8 every screen that shows the card or gives a lens from it asks whether it opens: none uses the empty card in its place, and each says so', () => {
   const screens: Array<[string, number, RegExp]> = [
-    ['src/components/SoverentityFrontend.tsx', 2, /closedLine=\{ownerCardShut \? OWNER_DATA_COPY\.lensesCantOpen : undefined\}/],
+    ['src/components/SoverentityFrontend.tsx', 2, /closedLine=\{ownerCardShut \? \(mayStartOver\(OWNER_CARD_ROW, identity\.identity\.fingerprint\) \? OWNER_DATA_COPY\.lensesCantOpenStartOver : OWNER_DATA_COPY\.lensesCantOpen\) : undefined\}/],
     ['src/components/ContactShareDialog.tsx', 2, /\{cardClosed \? \(\s*<p[^>]*data-testid="share-card-closed">\{OWNER_DATA_COPY\.lensesCantOpen\}/],
     ['src/components/GrowSheet.tsx', 2, /\{cardClosed \? \(\s*<p[^>]*data-testid="grow-card-closed"[^>]*>\{OWNER_DATA_COPY\.lensesCantOpen\}/],
     ['src/components/JoinerCeremony.tsx', 1, /\{!known && !lensBag && \(\s*<p[^>]*data-testid="join-card-closed">\{OWNER_DATA_COPY\.acceptNoLens\(name\)\}/],
