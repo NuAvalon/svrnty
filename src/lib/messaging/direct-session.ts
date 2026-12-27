@@ -4,7 +4,7 @@
 // packet when both sides have X25519 + ML-KEM. Legacy plaintext bodies stay accepted.
 // isPQEncapLive() stays false until Flint flips it. Do not market this as Signal-grade.
 
-import { TripleRatchet, type RatchetIdentity, type RatchetPacket, type RatchetPeer, type RatchetSnapshot } from '@/lib/crypto/message-ratchet';
+import { MAX_SKIP, TripleRatchet, type RatchetIdentity, type RatchetPacket, type RatchetPeer, type RatchetSnapshot } from '@/lib/crypto/message-ratchet';
 import { readRatchetSession, putRatchetSession, deleteRatchetSession, notesStoreOwner, type RatchetSessionRead } from './store';
 import { assertNotesStoreOpenFor } from './notes-owner-guard';
 import { acquirePeerSessionLock, peerSessionLockName, type LockRelease } from './peer-session-lock';
@@ -197,6 +197,17 @@ export interface OpenFailure {
   cause: string;
 }
 
+/**
+ * A letter far ahead costs up to MAX_WALK chain steps before anyone can know whether it is genuine, so a LONG walk (over MAX_SKIP) is asked for
+ * first: `may` false = the letter is left untried and HELD. `failed` = a long walk was done and nothing opened. Absent = always allowed.
+ */
+export interface LongWalkGate {
+  may: () => boolean;
+  failed: () => void;
+}
+/** The cause of a letter that was NOT tried because its walk is long and this person's last long walk failed. */
+export const LONG_WALK_WAITS = 'long-walk-waits';
+
 /** Open a ratchet body from one peer WITHOUT persisting the advanced session; the caller commits once the note is stored (R4) and MUST end the StagedOpen (commit or release) so the lock is freed (R5). Null on any failure (use the Typed variant to learn WHY). */
 export async function openDirectNoteStaged(
   peerFingerprint: string,
@@ -218,11 +229,15 @@ export async function openDirectNoteStagedTyped(
   peer: RatchetPeer,
   io: RatchetIO = realRatchetIO,
   adopt?: AdoptFirstFrame,
+  longWalk?: LongWalkGate,
 ): Promise<StagedOpen | OpenFailure> {
   const packet = decodeBody(body);
   if (!packet) return { failed: true, kind: 'verdict', cause: 'malformed-frame' };
   const unlock = await lockSession(io, peerFingerprint);
   let handedOver = false;
+  // Asked ONCE per letter: the two ways to open it (our session, a new first frame) are one try.
+  const firstIsLong = TripleRatchet.walkOfFirst(packet) > MAX_SKIP;
+  const waits: OpenFailure = { failed: true, kind: 'desync', cause: LONG_WALK_WAITS };
   try {
     const cur = await io.read(peerFingerprint);
     if (cur.state === 'unreadable') return { failed: true, kind: 'local', cause: 'session-row-unreadable' }; // R3: never acceptFirst over an unreadable row (it would overwrite the real session)
@@ -233,6 +248,9 @@ export async function openDirectNoteStagedTyped(
     if (cur.state === 'ok') {
       const session = TripleRatchet.importState(cur.snapshot);
       if (!session) return { failed: true, kind: 'local', cause: 'session-snapshot-corrupt' };
+      const mayWalk = longWalk?.may() ?? true;
+      let long = session.walkOf(packet) > MAX_SKIP;
+      if (long && !mayWalk) return waits;
       const pt = await session.receive(packet);
       // T2 (Flint #186298): the frame came inside a note signed by an AUTHENTICATED, ADMITTED contact, so a receive failure is not an attack; it is a
       // session that no longer agrees (theirs, ours, or a lost frame). 'desync' is HELD and retried, never acked as a verdict: a later frame, or a
@@ -240,8 +258,14 @@ export async function openDirectNoteStagedTyped(
       if (pt === null) {
         // R5: the peer may have RESET and sent a NEW first frame. Only if the caller's policy allows replacing (replay guard + R6 tie-break) do we try
         // it, and only a genuine FIRST frame can open here (acceptFirst rejects a continuation). Anything else stays the held desync it was.
-        const first = adopt && (await adopt({ unconfirmed: cur.snapshot.recvCk === null })) ? await TripleRatchet.acceptFirst(self, peer, packet) : null;
-        if (!first) return { failed: true, kind: 'desync', cause: 'ratchet-receive-failed' };
+        const mayAdopt = adopt ? await adopt({ unconfirmed: cur.snapshot.recvCk === null }) : false;
+        if (mayAdopt && firstIsLong && !mayWalk) return waits;
+        long ||= mayAdopt && firstIsLong;
+        const first = mayAdopt ? await TripleRatchet.acceptFirst(self, peer, packet) : null;
+        if (!first) {
+          if (long) longWalk?.failed();
+          return { failed: true, kind: 'desync', cause: 'ratchet-receive-failed' };
+        }
         plaintext = first.plaintext;
         next = first.session.exportState();
         replaced = true;
@@ -251,8 +275,12 @@ export async function openDirectNoteStagedTyped(
         next = session.exportState();
       }
     } else {
+      if (firstIsLong && !(longWalk?.may() ?? true)) return waits;
       const first = await TripleRatchet.acceptFirst(self, peer, packet);
-      if (!first) return { failed: true, kind: 'verdict', cause: 'first-frame-rejected' };
+      if (!first) {
+        if (firstIsLong) longWalk?.failed();
+        return { failed: true, kind: 'verdict', cause: 'first-frame-rejected' };
+      }
       plaintext = first.plaintext;
       next = first.session.exportState();
       started = true;

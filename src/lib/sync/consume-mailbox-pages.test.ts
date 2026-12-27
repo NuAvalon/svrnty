@@ -10,13 +10,16 @@ import { NOTE_WIRE_TYPE } from '@/lib/messaging/domains';
 import { POLL_PAGE_ROWS } from '@/lib/relay/mailbox-store';
 import { __resetHeldEventsForTest, getHeldReport, reportHeld } from '@/lib/notes/held-events';
 import { createAttributionBook } from './attribution-book';
-import { createHoldBackoff, FIRST_WINDOW_MS } from './hold-backoff';
+import { createHoldBackoff } from './hold-backoff';
 import {
   consumeInboundContactUpdates, HELD_UNKNOWN_MAX, MAILBOX_PAGE_ROWS, placeParam,
   type ChunkTxn, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type ListingScope, type NoteResponseSeam,
 } from './consume-mailbox';
 import { pollStatusOf } from './live-book-poll';
 import { createRequestShare, createWalkMemory, REQUESTS_PER_MINUTE, WALK_BUDGET_MS, WALK_MAX_BYTES, type WalkControl } from './mailbox-walk';
+
+/** The letter has failed so often that its wait is the full hour; the last try `at`. */
+const failedOften = (hb: ReturnType<typeof createHoldBackoff>, id: string, fp: string, at: number) => { for (let i = 0; i < 13; i++) hb.attempted(id, fp, at); };
 
 const NOW = '2026-12-26T12:00:00.000Z';
 type Env = { envelope_id: string; blob: string; expires_at?: string };
@@ -648,10 +651,8 @@ test('a letter held for hours, seen in an earlier round: a note from its sender 
   const hb = createHoldBackoff();
   const T = Date.parse(NOW);
   const other = 'cd'.repeat(20);
-  hb.attempted('w3', FROM, T - 3 * FIRST_WINDOW_MS);
-  hb.attempted('w4', other, T - 3 * FIRST_WINDOW_MS);
-  hb.attempted('w3', FROM, T - 60_000);
-  hb.attempted('w4', other, T - 60_000);
+  failedOften(hb, 'w3', FROM, T - 60_000);
+  failedOften(hb, 'w4', other, T - 60_000);
   const box = letters('w', 1, 100);
   const asked: string[] = [];
   const p = poller(box, { perLetter: 300, verdictOf: (b) => { asked.push(b); return verdict(b); } });
@@ -689,8 +690,7 @@ for (const [name, perLetter, tried] of [['time is left: the held letter is tried
   test(`a note heals its sender's session, and ${name}`, async () => {
     const hb = createHoldBackoff();
     const T = Date.parse(NOW);
-    hb.attempted('w1', FROM, T - 3 * FIRST_WINDOW_MS);
-    hb.attempted('w1', FROM, T - 60_000);
+    failedOften(hb, 'w1', FROM, T - 60_000);
     const asked: string[] = [];
     const p = poller([...letters('w', 1, 1), ...letters('n', 1, 1)], { perLetter, verdictOf: (b) => { asked.push(b); return verdict(b); } });
     assert.equal((await p.round({ holdBackoff: hb })).s.notes, 1);
@@ -721,8 +721,7 @@ test('new letters take at most half of the requests of a round: the lap has its 
 async function heldBesideItsHeal(o: { perLetter: number; perPoll?: number }, behind: Env[], whole = false): Promise<number[]> {
   const hb = createHoldBackoff();
   const T = Date.parse(NOW);
-  hb.attempted('w1', FROM, T - 3 * FIRST_WINDOW_MS);
-  hb.attempted('w1', FROM, T - 60_000);
+  failedOften(hb, 'w1', FROM, T - 60_000);
   let tries = 0;
   const p = poller([...letters('w', 1, 1), ...letters('n', 1, 1), ...behind], { ...o, verdictOf: (b) => (b === 'w1' ? { kind: 'accepted' } : verdict(b)) });
   const note: NoteResponseSeam = {
@@ -757,7 +756,7 @@ test('a held letter that was tried again in the round of the note, and failed, w
 test('a letter that failed again before another held one opened, and then the time was up: it is tried in the next round', async () => {
   const hb = createHoldBackoff();
   const T = Date.parse(NOW);
-  for (const id of ['w1', 'w2']) for (const at of [T - 3 * FIRST_WINDOW_MS, T - 60_000]) hb.attempted(id, FROM, at);
+  for (const id of ['w1', 'w2']) failedOften(hb, id, FROM, T - 60_000);
   const tried: string[] = [];
   const p = poller([...letters('w', 1, 2), ...letters('n', 1, 1)], { verdictOf: () => ({ kind: 'accepted' }) });
   const note: NoteResponseSeam = {

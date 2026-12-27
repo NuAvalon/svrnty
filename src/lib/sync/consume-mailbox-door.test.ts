@@ -599,8 +599,10 @@ test('C28 T2 B1-for-holds (Flint #2185, M3): outsiders can fill the missing-key 
   assert.equal(s.released, 10); assert.equal(s.held, 51); assert.deepEqual(s.lost, { 'missing-key': 10 });
 });
 
-// ── T2b (Flint #186298 T2): a held ratchet-DESYNC envelope is retried on every poll for its first hour, then hourly ──
+// ── T2b: a held ratchet-DESYNC envelope waits twice as long after each failed try, up to an hour ──
 const MIN = 60_000;
+/** The letter has failed so often that its wait is the full hour; the last try `at`. */
+const failedOften = (hb: ReturnType<typeof createHoldBackoff>, id: string, at: number) => { for (let i = 0; i < 13; i++) hb.attempted(id, FPC, at); };
 /** One held desync envelope on a relay that keeps returning it; a clock the test moves; a seam that counts how often the ratchet was actually tried. */
 function backoffRig(opts: { kind?: 'ratchet-desync' | 'ratchet-local' } = {}) {
   const t0 = Date.parse(NOW);
@@ -619,16 +621,17 @@ function backoffRig(opts: { kind?: 'ratchet-desync' | 'ratchet-local' } = {}) {
   return { w, hb, calls, poll };
 }
 
-test('C29 T2b: in the first hour a held desync frame is tried on EVERY poll', async () => {
+test('C29 T2b: a held desync frame is tried often at first: polls minutes apart each try it', async () => {
   const r = backoffRig();
   for (const at of [0, 1, 20, 59]) await r.poll(at);
   assert.equal(r.calls.n, 4);
   assert.deepEqual(acked(r.w.events), [], 'held, never acked');
 });
 
-test('C30 T2b: after the first hour it is tried hourly: skipped in between (the ratchet is not touched), tried again an hour after the last try', async () => {
+test('C30 T2b: after many failures it is tried hourly: skipped in between (the ratchet is not touched), tried again an hour after the last try', async () => {
   const r = backoffRig();
-  await r.poll(0); await r.poll(59); // 2 tries, the last at +59m
+  await r.poll(0); await r.poll(59);
+  failedOften(r.hb, 'bo1', Date.parse(NOW) + 59 * MIN); // the last try at +59m
   const before = r.calls.n;
   await r.poll(61); await r.poll(90); await r.poll(118);
   assert.equal(r.calls.n, before, 'no try at +61, +90, +118 min: not due');
@@ -640,7 +643,7 @@ test('C30 T2b: after the first hour it is tried hourly: skipped in between (the 
 
 test('C31 T2b: a SKIPPED poll still counts it as held with its recorded reason + fp: the record is refreshed, the held count is 1, nothing is acked or counted lost', async () => {
   const r = backoffRig();
-  await r.poll(0); await r.poll(59);
+  await r.poll(0); failedOften(r.hb, 'bo1', Date.parse(NOW) + 59 * MIN);
   const recordsBefore = recorded(r.w.events).length;
   const s = await r.poll(90); // skipped
   assert.equal(s.held, 1); assert.deepEqual(s.lost, {}); assert.equal(s.released, 0);
@@ -710,7 +713,7 @@ test('C37 T4: a frame that only opens AFTER a later note from its peer was store
 test('C38 T4 x T2b: the retry is FORCED: a desync frame that is not due yet (backed off) is still tried when its peer\'s note is stored', async () => {
   const t0 = Date.parse(NOW);
   const hb = createHoldBackoff();
-  hb.attempted('d1', FPC, t0 - 120 * MIN); hb.attempted('d1', FPC, t0 - 30 * MIN); // past the first hour, last try 30 min ago: NOT due
+  failedOften(hb, 'd1', t0 - 30 * MIN); // last try 30 min ago: NOT due
   assert.equal(hb.due('d1', t0), false);
   let stored = false; const calls = { d: 0 };
   const w = world([{ envelope_id: 'd1', blob: 'D1', expires_at: exp6() }, { envelope_id: 'n1', blob: 'N1', expires_at: exp6() }]);
@@ -899,6 +902,7 @@ test('C49 cause: a held frame RELEASED past the bound keeps its cause on the now
 test('C50 cause: a desync frame SKIPPED by the backoff still refreshes its record WITH the desync cause (the record path does not lose it)', async () => {
   const r = backoffRig();
   await r.poll(0); await r.poll(59);
+  failedOften(r.hb, 'bo1', Date.parse(NOW) + 59 * MIN);
   await r.poll(90); // skipped
   const rows = recorded(r.w.events);
   assert.equal(rows[rows.length - 1].cause, 'ratchet-receive-failed');

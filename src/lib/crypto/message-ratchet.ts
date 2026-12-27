@@ -50,8 +50,9 @@
  *   - Sender authentication is the existing note signature, not this module.
  *     Static-static X25519 only stops a stranger's init from opening as the
  *     expected peer.
- *   - Skipped keys are bounded (MAX_SKIP per gap, MAX_SKIP_KEYS stored). Over
- *     the cap we fail closed (null), we do not allocate without limit.
+ *   - One letter may be up to MAX_WALK steps ahead (work). Of the letters passed
+ *     over, only the last MAX_SKIP of a chain keep a key (memory), MAX_SKIP_KEYS in
+ *     all; over that the oldest go. Past MAX_WALK we fail closed (null).
  *   - AEAD failure commits nothing. A forged header cannot desynchronize state.
  *   - Concurrent first-messages from both sides need a prekey pool later. Two
  *     initiate() calls are two sessions, not one merged thread.
@@ -75,10 +76,12 @@ const KEM_SK_LEN = 3168;
 const NONCE_LEN = 12;
 const KEY_LEN = 32;
 
-/** Max chain steps we will skip to reach one message. */
+/** How many of the letters passed over on one chain keep their key, so that they still open if they come late. */
 export const MAX_SKIP = 64;
 /** Max message keys retained for out-of-order delivery. */
 export const MAX_SKIP_KEYS = 128;
+/** Max chain steps for ONE letter, both chains of a direction change together. A walk over MAX_SKIP is a long one: walkOf() tells it beforehand. */
+export const MAX_WALK = 500;
 
 // Versioned domain separators. Never reuse a label across derivations.
 const LABEL_INIT = 'svrnty-tr-init-v1';
@@ -222,9 +225,12 @@ export function mixRatchetStep(
 /** One symmetric step. next chain key and message key are independent HKDF outputs. */
 export function symmetricRatchet(ck: Uint8Array): ChainStep {
   if (ck.length !== KEY_LEN) throw new Error('triple-ratchet: chain key must be 32 bytes');
-  const next = hkdf(sha256, ck, undefined, utf8ToBytes(LABEL_CK), KEY_LEN);
   const mk = hkdf(sha256, ck, undefined, utf8ToBytes(LABEL_MK), KEY_LEN);
-  return { ck: next, mk };
+  return { ck: nextChainKey(ck), mk };
+}
+
+function nextChainKey(ck: Uint8Array): Uint8Array {
+  return hkdf(sha256, ck, undefined, utf8ToBytes(LABEL_CK), KEY_LEN);
 }
 
 /** Canonical header bytes. Key order is fixed; this is the AEAD AAD. */
@@ -283,9 +289,10 @@ interface StagedSkip {
 }
 
 /**
- * Walk `ck` from `from` inclusive to `until` exclusive, staging message keys.
+ * Walk `ck` from `from` inclusive to `until` exclusive, staging the message keys of the last MAX_SKIP.
+ * A message key that isn't kept isn't derived: that halves the work of a long walk.
  * Returns the chain key positioned AT `until` (not yet stepped for that index).
- * Null when the gap exceeds MAX_SKIP. Does not touch session state.
+ * Null when the gap exceeds MAX_WALK. Does not touch session state.
  */
 function stageSkip(
   ck: Uint8Array,
@@ -294,14 +301,18 @@ function stageSkip(
   dhB64: string,
 ): { ck: Uint8Array; staged: StagedSkip[] } | null {
   if (until < from) return null;
-  if (until - from > MAX_SKIP) return null;
+  if (until - from > MAX_WALK) return null;
   const staged: StagedSkip[] = [];
   let cur = ck;
   for (let i = from; i < until; i++) {
-    const step = symmetricRatchet(cur);
+    let next: Uint8Array;
+    if (until - i <= MAX_SKIP) {
+      const step = symmetricRatchet(cur);
+      staged.push({ id: skipKey(dhB64, i), mk: step.mk });
+      next = step.ck;
+    } else next = nextChainKey(cur);
     if (cur !== ck) wipe(cur);
-    staged.push({ id: skipKey(dhB64, i), mk: step.mk });
-    cur = step.ck;
+    cur = next;
   }
   return { ck: cur, staged };
 }
@@ -399,7 +410,7 @@ export class TripleRatchet {
 
   /**
    * Bob opens Alice's first flight with his identity secrets and the peer pubs
-   * he expects. Returns null on tamper, the wrong peer, a gap over MAX_SKIP, or
+   * he expects. Returns null on tamper, the wrong peer, a gap over MAX_WALK, or
    * any AEAD failure. Identity secrets are not copied onto the session.
    */
   static async acceptFirst(
@@ -616,7 +627,31 @@ export class TripleRatchet {
   }
 
   /**
-   * Open one packet. Null on tamper, over-skip, unknown epoch, or tag failure.
+   * How many chain steps receive() would walk for this packet, told without walking (0 = none, or it is refused before any). The header is not
+   * authenticated yet: this bounds the WORK of a try, it says nothing about the packet.
+   */
+  walkOf(packet: RatchetPacket): number {
+    const parsed = parsePacket(packet);
+    if (!parsed || !this.theirDh || !this.theirKem) return 0;
+    const { dh, n, pn } = parsed.header;
+    if (this.skipped.has(skipKey(dh, n))) return 0;
+    if (ctEqual(parsed.dh, this.theirDh)) {
+      const gap = n - this.nr;
+      return this.recvCk && gap > 0 && gap <= MAX_WALK ? gap : 0;
+    }
+    if (!this.myDhSk || !this.myKemSk || pn < this.nr || (!this.recvCk && pn !== this.nr) || n > MAX_WALK) return 0;
+    const both = pn - this.nr + n;
+    return both > MAX_WALK ? n : both;
+  }
+
+  /** The same for a first packet, which acceptFirst() walks from 0. */
+  static walkOfFirst(packet: RatchetPacket): number {
+    const n = parsePacket(packet)?.header.n ?? 0;
+    return n <= MAX_WALK ? n : 0;
+  }
+
+  /**
+   * Open one packet. Null on tamper, a gap over MAX_WALK, unknown epoch, or tag failure.
    * State changes only after the AEAD tag verifies.
    */
   async receive(packet: RatchetPacket): Promise<string | null> {
@@ -642,8 +677,7 @@ export class TripleRatchet {
     if (!this.recvCk) return null;
     if (parsed.header.n < this.nr) return null;
     const gap = parsed.header.n - this.nr;
-    if (gap > MAX_SKIP) return null;
-    if (this.skipped.size + gap > MAX_SKIP_KEYS) return null;
+    if (gap > MAX_WALK) return null;
 
     const walked = stageSkip(this.recvCk, this.nr, parsed.header.n, parsed.header.dh);
     if (!walked) return null;
@@ -657,10 +691,20 @@ export class TripleRatchet {
       return null;
     }
     for (const s of walked.staged) this.skipped.set(s.id, s.mk);
+    this.dropOldestSkipped();
     wipe(this.recvCk);
     this.recvCk = step.ck;
     this.nr = parsed.header.n + 1;
     return pt;
+  }
+
+  /** Over the bound the OLDEST kept keys go. Called only after a letter has opened, so only the peer can push keys out. */
+  private dropOldestSkipped(): void {
+    for (const [id, mk] of this.skipped) {
+      if (this.skipped.size <= MAX_SKIP_KEYS) return;
+      wipe(mk);
+      this.skipped.delete(id);
+    }
   }
 
   private async receiveNewEpoch(parsed: ParsedPacket): Promise<string | null> {
@@ -669,13 +713,13 @@ export class TripleRatchet {
     if (!this.recvCk && parsed.header.pn !== this.nr) return null;
 
     const oldGap = parsed.header.pn - this.nr;
-    if (oldGap > MAX_SKIP) return null;
-    if (parsed.header.n > MAX_SKIP) return null;
-    if (this.skipped.size + oldGap + parsed.header.n > MAX_SKIP_KEYS) return null;
+    if (parsed.header.n > MAX_WALK) return null;
+    // One bound for both chains. Over it the late letters of the OLD chain are given up: the new chain doesn't depend on them.
+    const giveUpOld = oldGap + parsed.header.n > MAX_WALK;
 
     const oldDhB64 = uint8ToBase64(this.theirDh);
     let oldStaged: StagedSkip[] = [];
-    if (oldGap > 0) {
+    if (oldGap > 0 && !giveUpOld) {
       if (!this.recvCk) return null;
       const walked = stageSkip(this.recvCk, this.nr, parsed.header.pn, oldDhB64);
       if (!walked) return null;
@@ -728,6 +772,7 @@ export class TripleRatchet {
 
     for (const s of oldStaged) this.skipped.set(s.id, s.mk);
     for (const s of walkedNew.staged) this.skipped.set(s.id, s.mk);
+    this.dropOldestSkipped();
     wipe(this.root);
     this.root = mixed.root;
     wipe(this.recvCk);
