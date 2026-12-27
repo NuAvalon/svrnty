@@ -172,6 +172,7 @@ export function readChange(bytes: Bytes, { first, beforeKeys }: Context): Result
     const before = take(32);
     if (kind === 1 && equalBytes(before, ZERO)) return fail('before');
     const newKeys = take(KEYS);
+    if (!canonicalX(newKeys)) return fail('keys'); // before any signature: a set top bit or a value from 2^255-19 up is the same key with another fingerprint
     if (beforeKeys && beforeKeys.length !== KEYS) return fail('length');
     if (reusesKey(newKeys, first.rootKeys) || (beforeKeys && reusesKey(newKeys, beforeKeys))) return fail('keys');
     const authorityPubs = take(PUBS);
