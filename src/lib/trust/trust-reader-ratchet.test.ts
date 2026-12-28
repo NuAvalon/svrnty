@@ -78,7 +78,7 @@ const STILL_READ_DIRECTLY: ReadonlyArray<readonly [string, number]> = [
   ['src/lib/trust/trust-graph.ts', 23],
   ['src/lib/trust/trust-item.ts', 2], // new, knowingly: the helper's own flags (trusted, blocked). The row's trusted flag feeds ONE branch, the item of an already trusted row (Remove trust); every other row is offered Trust only through trustOffered (the mutual check), never the row. It grants nothing: a grant is refused at the chokepoint (apply-trust-transition.ts)
   ['src/lib/trust/trust-map-browse-layout.ts', 5],
-  ['src/lib/trust/trust-map-layout.ts', 6],
+  ['src/lib/trust/trust-map-layout.ts', 5],
   ['src/lib/trust/trust-recipe.ts', 6],
   ['src/lib/trust/types.ts', 7],
 ];

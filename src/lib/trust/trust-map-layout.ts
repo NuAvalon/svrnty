@@ -36,7 +36,6 @@ export interface LaidOutNode {
   y: number;
   radius: number;
   opacity: number;
-  edgeOpacity: number;
   daysLeft: number;
 }
 
@@ -76,12 +75,6 @@ export const NODE_RADIUS: Record<TrustState, number> = {
 
 export const SELF_CORE_RADIUS = 18;
 export const SELF_RING_RADIUS = 28;
-
-const EDGE_OPACITY: Record<TrustState, number> = {
-  trusted: 0.88,
-  known: 0.42,
-  decayed: 0.16,
-};
 
 /**
  * Pointy-top hexagon vertices (SVG polygon points).
@@ -151,7 +144,6 @@ export function computeTrustLayout(
     y: cy,
     radius: SELF_CORE_RADIUS,
     opacity: 1,
-    edgeOpacity: 0,
     daysLeft: 0,
   };
 
@@ -181,7 +173,6 @@ export function computeTrustLayout(
       y: seed?.y ?? cy,
       radius: NODE_RADIUS[state],
       opacity: disclosureDepth(edge),
-      edgeOpacity: EDGE_OPACITY[state],
       daysLeft: state === 'trusted' ? daysUntilDecay(edge) : 0,
     };
   });

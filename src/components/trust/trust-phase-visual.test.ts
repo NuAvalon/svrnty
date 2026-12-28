@@ -57,7 +57,7 @@ describe('trust-phase visual map — white IFF mutual', () => {
     assert.equal(v.svgDasharray, undefined);
   });
 
-  it('outbound shares the mutual hex — no core, Known spoke; PRE-WIRE label is Trusted', () => {
+  it('outbound shares the mutual hex — no core, a gold line; PRE-WIRE label is Trusted', () => {
     const v = trustPhaseVisual({ status: status({ trust: 'outbound' }) });
     const mutual = trustPhaseVisual({ status: status({ trust: 'mutual' }) });
     const known = trustPhaseVisual({ status: status({ trust: 'none' }) });
@@ -83,7 +83,7 @@ describe('trust-phase visual map — white IFF mutual', () => {
     assert.equal(v.spokeDasharray, undefined);
     assert.equal(usesWhite(v), false);
     assert.equal(v.spokeStyle, known.spokeStyle);
-    assert.equal(v.spokeStroke, known.spokeStroke);
+    assert.equal(v.spokeStroke, known.spokeStroke); // one gold; the strength differs (centerLinePaint, below)
   });
 
   it('one-way and mutual share the hex; only mutual has the core and the lit bond', () => {

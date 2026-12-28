@@ -33,7 +33,6 @@ type EdgeBag = TrustEdge & {
     connection_status?: string;
     pending_intro?: unknown;
     method_delivery?: MethodDeliveryPhase;
-    trust_outbound?: boolean;
     trust_probe?: 'pending' | 'no-ack' | 'reciprocal' | 'fleet-pending';
     last_moment?: string;
     last_moment_at?: string;
@@ -79,15 +78,12 @@ export function livingEdgeStatus(edge: TrustEdge): LivingEdgeStatus {
   else if (isPending(e)) connection = 'pending';
   else connection = 'linked';
 
-  const outboundFlag = e.metadata?.trust_outbound === true || e.metadata?.trust_probe === 'pending';
-
   // #593: 'mutual' / 'inbound' are NO LONGER derived from a device-held mutual.{reciprocal,they_trust_me}
   // bit — the affirm-wire was removed (a device-held "they trust me" is false security, defeated by
   // inspection). Only the owner's OWN sovereign trust (e.trusted) phases an edge here. MUTUAL is
   // re-grounded on the blind PSI intersection (#588); until that lands, an edge never surfaces as mutual.
-  let trust: LivingTrustPhase = 'none';
-  if (e.trusted) trust = 'outbound';
-  else if (outboundFlag) trust = 'outbound';
+  // The leftovers of that wire on a contact (metadata.trust_outbound, metadata.trust_probe) say nothing here: nothing writes them.
+  const trust: LivingTrustPhase = e.trusted ? 'outbound' : 'none';
 
   const methodDelivery = deliveryOf(e);
   const canCommunicate = living && connection === 'linked';
