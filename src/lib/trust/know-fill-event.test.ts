@@ -17,6 +17,8 @@
 //  - EV13: a key read that names a viewer with no plan in progress gets nothing, also while another viewer's plan is in progress.
 //  - EV14: PIN. The settings rows that a key-set read, "linked" and the hold's reader read are the compared ones, or named here with
 //    what covers them. A reader that starts to read another row fails this test.
+//  - EV15: a key row written BETWEEN two events: the second event reads again and the one whose pair key went gets no letter. (With
+//    the drop at a nudge and the clearing at an event's end both planted out, the compare alone has to hold this.)
 // NOT here: two tabs (the key rows' compare is the same read either way, but no second tab is driven), and the arrival side that will
 // send 'held' (nothing in the app writes a hold record on arrival yet).
 // Run: npx tsx --test src/lib/trust/know-fill-event.test.ts
@@ -418,9 +420,22 @@ test('EV14 PIN: the settings rows read for a key list, for "linked" and by the h
   const covered: Array<[RegExp, string]> = [
     [new RegExp(`^${HOLD_ROW_FAMILY}`), 'a hold record: every write of one seals the hold\'s index again, and the index is compared'],
     [/^beacon_latch:/, 'a latch row: a nudge drops the shared read, the viewer\'s own latch is read new at their own plan, and the age limit bounds the rest'],
-    [/^index_v2:/, 'the marker that says which key gives the row ids: written once, by the move at unlock, never rewritten; a lock moves the lock counter'],
   ];
   const other = [...seen].filter((k) => !compared.has(k) && !covered.some(([re]) => re.test(k))).map((k) => k.split(A()).join('<owner>')).sort();
   assert.deepEqual(other, [], 'a settings row is read that the compare does not cover');
   assert.ok([...compared].filter((k) => seen.has(k)).length >= 4, 'CONTROL: the compared rows were really read');
+});
+
+test('EV15 a key row written between two events: the second event reads again and the one whose pair key went gets no letter', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const c = counted();
+  const k = keeping();
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.deepEqual([...new Set(k.sent)].sort(), [...ids].sort(), 'CONTROL: the first event sends to all three');
+  assert.equal(await deletePairKey(A(), ids[1]), 'deleted'); // between the events; the clock stands
+  k.sent.length = 0; c.reads.book = 0;
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(c.reads.book, 1, 'the second event read the book for itself');
+  assert.equal(k.sent.includes(ids[1]), false, 'the one whose pair key went gets no letter in the second event');
 });

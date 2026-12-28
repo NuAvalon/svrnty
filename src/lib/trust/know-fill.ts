@@ -26,10 +26,11 @@
 //  - A shared key set is handed out only through the hold's guard, with "unsettled" from the book of the same plan.
 //  - Every nudge drops the shared read first: a new event never starts from an older one's, and a plan that starts after a nudge
 //    reads again. A read that was under way when the nudge came is used by the plan that made it and never kept for the next.
-//  - At every plan five stored rows are compared, sealed form against sealed form, with what they were when the shared read
-//    began: the four the key list and "linked" come from (pair keys, second sets, passes issued, passes held) and the identity
-//    hold's index. A write of any of them, by any tab, seals it again (every hold record's write seals the index again), so the
-//    next plan sees a difference and reads again. The forms are taken BEFORE the shared read, never after.
+//  - At every plan six stored rows are compared, stored form against stored form, with what they were when the shared read
+//    began: the four the key list and "linked" come from (pair keys, second sets, passes issued, passes held), the identity
+//    hold's index, and the marker that says which key gives the row ids. A write of a sealed one, by any tab, seals it again
+//    (every hold record's write seals the index again), so the next plan sees a difference and reads again. The forms are
+//    taken BEFORE the shared read, never after.
 //  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read began reads again. That limit alone covers a
 //    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
 //  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
@@ -193,7 +194,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   const sharedNow = async (): Promise<Shared> => {
     const kept = shared;
     if (kept && current(kept) && now() - kept.at <= KNOW_EVENT_READ_MAX_AGE_MS) {
-      // The key rows and the hold's index, absent ones included, as one string. A compare that can't be read counts as changed.
+      // The six compared rows, absent ones included, as one string. A compare that can't be read counts as changed.
       const same = await knowSharedReadStamp(owner).then((stamp) => stamp === kept.stamp, () => false);
       if (same && current(kept)) return kept;
     }
