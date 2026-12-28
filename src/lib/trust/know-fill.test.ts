@@ -2,7 +2,9 @@
 // Gate for createKnowFill's readers over the real client-store against fake-indexeddb (a test double: real-browser behaviour is not
 // covered here): what the book says about a linked, a hidden, a latched and a blocked contact, what "unsettled" answers for somebody
 // with no identity on their row and for somebody who is not in the book, and that a locked session fails every read.
-// NOT here: a letter sent or taken (the carrier below records its listeners and sends nothing), and a hold record that waits.
+// KF5: a contact WITH a pair key and an identity on their row, and a hold record that waits for that identity: the key list gives no
+// key sets while it waits, and gives them again after the compare.
+// NOT here: a letter sent or taken (the carrier below records its listeners and sends nothing).
 // Run: npx tsx --test src/lib/trust/know-fill.test.ts
 import 'fake-indexeddb/auto';
 import { test, before, beforeEach } from 'node:test';
@@ -16,6 +18,14 @@ import { applyVisibility } from '@/lib/contacts/contact-visibility';
 import { createKnowFill, type KnowFillCarrier } from './know-fill';
 import { KNOW_FEATURE, KNOW_FULL_FEATURE, knowAdmitted, knowShown } from './know-wiring';
 import { KnowFillerLockedError } from './know-filler';
+import { generateKey, readPrivateKey } from 'openpgp';
+import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
+import { extractRawSign } from '@/lib/identity/raw-sign';
+import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
+import { encodeFirst, readFirst } from '@/lib/identity/identity-chain';
+import { createIdentityHoldPorts, recordFirstIdentity, setPairKey } from '@/lib/identity/client-store';
+import { planHoldWrite, readHold, readHoldIndex, type HoldRecord } from '@/lib/identity/identity-hold-store';
+import { H2, start } from '@/lib/identity/identity-hold-test-kit';
 
 let alice: HybridRecipient; let bob: HybridRecipient; let carol: HybridRecipient; let dave: HybridRecipient;
 before(async () => { [alice, bob, carol, dave] = await Promise.all([mintHybridRecipient(), mintHybridRecipient(), mintHybridRecipient(), mintHybridRecipient()]); });
@@ -85,7 +95,7 @@ test('KF3 unsettled: a contact with no identity on their row is settled; somebod
   assert.equal(await fill.unsettled(bob.fingerprint), false);
   assert.equal(await fill.unsettled(carol.fingerprint), true, 'not in the book: nothing is sent to them and nothing is taken from them');
   // For somebody unsettled the key list gives no key sets. This line does NOT show the hold is in front: carol has no keys at all, so the
-  // bare key list answers the same. That needs a person WITH keys and a waiting hold record (not in this file yet).
+  // bare key list answers the same. KF5 shows it, with a person who has keys.
   assert.equal(await fill.keySets(carol.fingerprint), null);
 });
 
@@ -97,4 +107,55 @@ test('KF4 locked: the book, unsettled and a nudge all fail; none reads as an emp
   await assert.rejects(fill.book(), /^Error: know fill: the session is locked$/);
   await assert.rejects(fill.unsettled(bob.fingerprint), /^Error: know fill: the session is locked$/);
   await assert.rejects(fill.filler.nudge({ kind: 'shown' }), KnowFillerLockedError);
+});
+
+/** One person's keys as the identity chain wants them, and the card a contact row is made from. */
+async function chainKeys() {
+  // @ts-expect-error OpenPGP accepts this curve at runtime
+  const { privateKey, publicKey } = await generateKey({ type: 'ecc', curve: 'ed25519', userIDs: [{ name: 'test' }], format: 'armored' });
+  const key = await readPrivateKey({ armoredKey: privateKey });
+  const { kem, signing } = generatePQKeypairBundle();
+  const { fingerprint, signPub, encPub } = await mintCanonicalFingerprint({ decryptedIdentityKey: key, kemPublicKey: kem.publicKey, sigPublicKey: signing.publicKey });
+  return {
+    bytes: Buffer.concat([signPub, encPub, kem.publicKey, signing.publicKey]),
+    secret: { sign: extractRawSign(key).seed, sig: signing.secretKey },
+    pubs: Buffer.concat([signPub, signing.publicKey]),
+    card: { fingerprint, public_key: publicKey, pq_kem_public_key: uint8ToBase64(kem.publicKey), pq_sig_public_key: uint8ToBase64(signing.publicKey), name: 'Erin', email: '', trust_level: 'unverified' as const },
+  };
+}
+async function writeHold(...records: HoldRecord[]): Promise<void> {
+  const ports = createIdentityHoldPorts(A());
+  const index = await readHoldIndex(ports.deps);
+  const reads = [];
+  for (const r of records) reads.push({ read: await readHold(ports.deps, r.did, index), record: r });
+  assert.equal(await ports.commit(await planHoldWrite(ports.deps, index, reads)), true);
+}
+
+test('KF5 the hold is in front of the key list: a contact with a pair key has key sets, none while their identity waits, and again after the compare', { timeout: 120_000 }, async () => {
+  const [daily, root, authority] = await Promise.all([chainKeys(), chainKeys(), chainKeys()]);
+  const made = encodeFirst({ rootKeys: root.bytes, rootSecret: root.secret, everydayKeys: daily.bytes, everydaySecret: daily.secret, authorityPubs: authority.pubs });
+  assert.ok(made.ok);
+  const parsed = readFirst(made.value.first);
+  assert.ok(parsed.ok);
+  const did = Buffer.from(parsed.value.did).toString('hex');
+  const erin = daily.card.fingerprint;
+
+  await addContact(A(), daily.card as never);
+  assert.equal(await recordFirstIdentity(A(), made.value.first, made.value.firstKeys), 'recorded');
+  assert.equal((await getContactByFingerprint(A(), erin))!.did, did, 'the row carries the identity');
+  await issueGatePass(A(), erin);
+  assert.equal(await setPairKey(A(), erin, '11'.repeat(32)), 'stored');
+
+  const fill = createKnowFill(A(), quietCarrier().carrier);
+  assert.equal(await fill.unsettled(erin), false, 'no hold record yet');
+  const before = await fill.keySets(erin);
+  assert.ok(before && before.current !== null, 'CONTROL: this person has key sets, so a null below is the hold and not a missing key');
+
+  await writeHold({ did, input: start(), owesAsk: true, leftOut: [H2], leftOutMore: false });
+  assert.equal(await fill.unsettled(erin), true);
+  assert.equal(await fill.keySets(erin), null, 'while the identity waits, no key set: nothing is sealed to them and nothing of theirs is opened');
+
+  await writeHold({ did, input: start({ mark: true }), owesAsk: false, leftOut: [H2], leftOutMore: false });
+  assert.equal(await fill.unsettled(erin), false);
+  assert.deepEqual(await fill.keySets(erin), before, 'after the compare the same key sets are back');
 });
