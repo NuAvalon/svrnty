@@ -571,6 +571,7 @@ test('L16 NO PERSON-STEP WORD: the new Linked and carrier-reading sections carry
   assert.ok(holder.length > 0 && gate.length > 0 && reading.length > 0, 'the guarded sections were found');
   assert.equal(linked.includes(needle), false);
   assert.equal(reading.includes(needle), false);
+});
 
 const id = (b: number): string => b.toString(16).padStart(2, '0').repeat(32);
 const out = (peer: string) => ({ peer, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${peer}`, seq: 1 });
