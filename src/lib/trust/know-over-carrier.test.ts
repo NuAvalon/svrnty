@@ -319,6 +319,7 @@ test('DELAY, every cell kept back 45 seconds by the relay: the first contact and
   const steps = [await w.phase('first contact', () => w.epochsSet(a, b)), await fullRun(w, a, b, 'first way'), await fullRun(w, b, a, 'second way')];
   for (const m of steps) {
     fault(`every cell 45 s late: ${m.label}`, w, m, { book: 150 });
+    assert.ok(w.relay.count.delayed > 0, 'the fault fired: cells were kept back');
     assert.ok(m.reached && m.clean, `${m.label}: ${m.left}`);
   }
   await assertEndState(w, [[a, b], [b, a]]);
@@ -426,6 +427,7 @@ test('FAULT, the handler throws once before the engine sees a cell (the last ini
     (who === 'responder' ? b : a).faults.handlerBefore = 2;
     const m = await fullRun(w, a, b, `the ${who}'s handler throws once`);
     fault(`handler throws once before the engine (${who})`, w, m, { book: 150 });
+    assert.equal((who === 'responder' ? b : a).fired.handlerThrown, 1, 'the fault fired');
     assert.ok(m.reached && m.clean, m.left);
     assert.ok(m.msToGoal! >= RETRY_MS, 'handed over again after the carrier\'s retry time');
     await assertEndState(w, [[a, b]], 1); // the one body handed over again
@@ -437,6 +439,7 @@ test('FAULT, the send port fails once while the responder answers a run of two i
   b.faults.send = 1;
   const m = await fullRun(w, a, b, 'the stored answer goes out when the last cell comes again');
   fault('send fails once while answering (2 initiate cells)', w, m, { book: 150, results: b.results.join(',') });
+  assert.equal(b.fired.sendFailed, 1, 'the fault fired');
   assert.ok(m.reached && m.clean, m.left);
   const row = (await b.runs.get(A))!;
   assert.equal(row.answered.length, 1, 'one answer, stored once');
@@ -451,6 +454,7 @@ test('FAULT, the send port fails once while the responder answers a run of ONE i
   b.faults.send = 1;
   const m = await fullRun(w, a, b, 'the stored answer goes out a minute later');
   fault('send fails once while answering (1 initiate cell)', w, m, { book: 60, results: b.results.join(',') });
+  assert.equal(b.fired.sendFailed, 1, 'the fault fired');
   assert.ok(m.reached && m.clean, m.left);
   await assertEndState(w, [[a, b]], 1);
 });
@@ -462,6 +466,7 @@ test('FAULT, the overlap consumer throws once when the run completes: the result
     assert.equal(await a.engine.start(B, 'full'), 'started');
   });
   fault('overlap consumer throws once', w, m, { book: 150, results: a.results.join(',') });
+  assert.equal(a.fired.consumerThrown, 1, 'the fault fired');
   assert.equal(m.reached, true);
   assert.equal(a.overlaps.filter((o) => o.peer === B && o.kind === 'full').length, 2, 'handed over twice: the throw, then the owed report');
   assert.deepEqual([...a.learned.get(B)!].sort(), shared(a, b).sort());
@@ -481,6 +486,7 @@ test('FAULT, a nudge whose phone ack the relay refused is still tracked when the
     assert.equal(await a.engine.nudge(B), 'sent');
   });
   w.relay.rules.refuse = null;
+  assert.ok(w.relay.count.refused > 0, 'the fault fired: acks were refused');
   fault('nudge twice: nudge and rerun with the acks refused', w, first, { book: 150 });
   assert.ok(first.reached, first.left);
   assert.deepEqual(held(b, a), shared(b, a));
