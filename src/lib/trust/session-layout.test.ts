@@ -162,8 +162,8 @@ test('bondPartners and forgetChangedNodes: order- and case-independent; a self b
 test('[static] the trust map reaches layout memory only through recallLayout / rememberLayout with the live flag', () => {
   const src = readFileSync(join(process.cwd(), 'src/components/TrustMap.tsx'), 'utf8');
   assert.doesNotMatch(src, /loadLayoutMemory|saveLayoutMemory|mutualTopologySignature|localStorage/);
-  assert.match(src, /recallLayout\(ownerFingerprint, mutualBonds, glass, isTrustLinesLive\(\)\)/);
-  assert.match(src, /rememberLayout\(\s*ownerFingerprint,[\s\S]{0,120}layout\.bonds,\s*layout\.glass,\s*isTrustLinesLive\(\),\s*epoch,\s*\)/);
+  assert.match(src, /recallLayout\(ownerFingerprint, mutualBonds, glass, isTrustLinesLive\(\) \|\| isKnowLinesLive\(\)\)/);
+  assert.match(src, /rememberLayout\(\s*ownerFingerprint,[\s\S]{0,120}layout\.bonds,\s*layout\.glass,\s*isTrustLinesLive\(\) \|\| isKnowLinesLive\(\),\s*epoch,\s*\)/);
 });
 
 test('a save scheduled before a lock is dropped, on both paths (the session epoch)', () => {

@@ -20,6 +20,7 @@ import { isDevBuild } from './satellite/satellite-base-url';
 export { isBiometricSeamLive } from '../components/biometric/biometric-seam';
 // Trust lines as the trust map's trust layer: its body lives beside the pure chord code that reads it (see that module).
 export { isTrustLinesLive } from './trust/trust-lines-live';
+export { isKnowLinesLive } from './trust/know-lines-live';
 
 /**
  * ML-KEM-1024 post-quantum ENCRYPTION (encapsulation) is wired into the send/seal path.

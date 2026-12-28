@@ -75,6 +75,13 @@ export function blockedPersonIndex(rows: readonly unknown[]): (row: unknown) => 
   };
 }
 
+/** The rows without anyone who is blocked: a blocked person leaves with ALL their rows. Ask it of the whole list. A list the flagged rows were already
+ *  taken out of has forgotten the block, and the person's other row would read as open. */
+export function withoutBlockedPeople<T>(rows: readonly T[]): T[] {
+  const blockedOf = blockedPersonIndex(rows);
+  return rows.filter((r) => !blockedOf(r));
+}
+
 /**
  * The person a STORED row belongs to, for a site that looks a row up before anything is verified (a contact update is verified against the
  * looked-up row's own keys, so the row's keys ARE the sender): the 64-hex id derived from the row's stored keys. If they cannot be read, the row's
