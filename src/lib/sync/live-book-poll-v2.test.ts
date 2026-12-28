@@ -650,7 +650,7 @@ test('W1 the persisted store is OFF unless asked: a poller state is in-memory by
   releaseV2PollerState(asked);
   const src = noComments(readFileSync(join(REPO, 'src/lib/sync/live-book-poll.ts'), 'utf8'));
   assert.match(src, /opts\.v2\.state\.persisted \? \{ persisted: getGateClaimStore\(fingerprint\) \} : \{ dedupe: opts\.v2\.state\.dedupe \}/, 'one store or the other, never both');
-  assert.equal((src.match(/getGateClaimStore\(/g) ?? []).length, 2, 'the registry is reached in two places only: the gate session and the sweep after a cycle');
+  assert.equal((src.match(/getGateClaimStore\(/g) ?? []).length, 3, 'the registry is reached in three places only: the gate session, the sweep and the tidy after a cycle');
   assert.equal(isMailboxV2Live(), false, 'the live flag is still a constant false');
 });
 
@@ -709,6 +709,12 @@ test('W3 source pin: the v2 cycle sweeps only for a persisted state, only AFTER 
   assert.match(body, /state\.persisted \? runSweepTrigger\(state, \(\) => getGateClaimStore\(built\.owner\.fingerprint\)\)/, 'and only for a persisted state, the store fetched INSIDE the trigger (a throwing fetch is the trigger\'s to catch)');
   assert.doesNotMatch(body, /await (runSweepTrigger|sweepAfterCycle)/, 'and it is not awaited');
   assert.doesNotMatch(body, /\bsweepAfterCycle\(/, 'the cycle goes through the catching trigger, never the bare one');
+  const iTidy = body.indexOf('if (state.persisted) void tidyAfterCycle(built.owner.fingerprint, opts.v2!.gate.epochMs, atMs, summary);');
+  assert.ok(iTidy > iSweep, 'the tidy, too: only for a persisted state, after the consume, never awaited, by the gate\'s own epoch');
+  assert.match(body, /const atMs = Date\.now\(\);\s*const summary = await consumeInboundContactUpdates\(built\);/, 'and by the clock read right before the poll the relay judged');
+  assert.equal((src.match(/listLiveGatePasses\(/g) ?? []).length, 3, 'the gate session, the tidy and the key of the passes read ONE list');
+  assert.match(src, /book: \(\) => listLiveGatePasses\(fingerprint\)/);
+  assert.match(src, /passIds: async \(\) => \(await listLiveGatePasses\(fingerprint\)\)\.map/);
 });
 
 test('W4 ClaimSaltStale through the REAL gate session, toConsumeV2 and the consume loop: the envelope is HELD (a fault), NOT acked, RETRIED next cycle; the retry wins once and is settled BEFORE it is acked', async () => {

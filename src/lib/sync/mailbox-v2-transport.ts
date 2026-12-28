@@ -159,9 +159,9 @@ export function createGateReplayStore(cap = 100_000): GateDedupeStore {
   };
 }
 
-export type GateReason = GateDropReason | 'not-hybrid' | 'not-opened';
+export type GateReason = GateDropReason | 'not-hybrid' | 'not-opened' | 'pass-full' /* the sealed replay store is under pressure and this pass holds its share of it */;
 /** POLICY: the envelope is refused for what it is (ack it, count it, keep no record). FAULT: this device could not decide (do NOT ack; the next cycle retries). */
-export type GateVerdict = { kind: 'policy'; reason: GateReason } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
+export type GateVerdict = { kind: 'policy'; reason: GateReason; passId?: string /* only with 'epoch-window' and 'pass-full': whose letter it is, for the bound per pass; never logged or stored */ } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
 
 /** What the session says about a blob it has decided: the verdict, or {kind:'accepted'} when the gate CLEARED it. null (from verdictOf) means the session never decided it. */
 export type GateAnswer = GateVerdict | { kind: 'accepted' };
@@ -183,10 +183,10 @@ export interface GateSession {
 
 /**
  * The persisted replay store, by SHAPE (the owner's real persisted store satisfies it; this module imports nothing of it). claim answers 'won' (this envelope owns the row now), 'duplicate' (a record holds it: ack,
- * never apply) or 'busy' (another envelope's lease is live: not acked, retried) and THROWS on a fault (a stale salt, a locked store, a full one); settle turns a pending row into done.
+ * never apply), 'busy' (another envelope's lease is live: not acked, retried) or 'pass-full' (this contact holds its share of a store under pressure: waits, under the bound per pass) and THROWS on a fault (a stale salt, a locked store, a full one); settle turns a pending row into done.
  */
 export interface PersistedReplay {
-  claim(a: { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number; keepUntilEpoch: number }): Promise<'won' | 'duplicate' | 'busy'>;
+  claim(a: { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number; keepUntilEpoch: number }): Promise<'won' | 'duplicate' | 'busy' | 'pass-full'>;
   settle(a: { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number }): Promise<void>;
 }
 
@@ -267,7 +267,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
         };
     try {
       const r = gate({ plaintext: bytes, mailboxId: a.mailboxId, nowEpoch, epochMs: config.epochMs, envelopeTtlMs: config.envelopeTtlMs, book, dedupe });
-      if (!r.accept) return { verdict: { kind: 'policy', reason: r.reason } };
+      if (!r.accept) return { verdict: r.reason === 'epoch-window' ? { kind: 'policy', reason: r.reason, passId: r.passId } : { kind: 'policy', reason: r.reason } };
       if (!persisted) return { body: r.body, passId: r.passId };
       // Persisted: ONLY NOW (the gate accepted) is the persisted claim asked. No env bound = fail CLOSED, the claim is never asked.
       const env = envs.get(keyOf(pkg));
@@ -276,13 +276,14 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       const parsed = parseRecordedKey(rec.key);
       if (!parsed) return { verdict: { kind: 'fault', cause: 'gate' } }; // the gate's key format moved: held, never claimed under garbage bytes
       const { passId, nonce } = parsed;
-      let answer: 'won' | 'duplicate' | 'busy';
+      let answer: 'won' | 'duplicate' | 'busy' | 'pass-full';
       try {
         answer = await persisted.claim({ passId, nonce, env, nowEpoch: rec.n, keepUntilEpoch: rec.u });
       } catch {
         return { verdict: { kind: 'fault', cause: 'dedupe' } }; // a stale salt, a locked store, a full one: held, retried, NOT acked
       }
       if (answer === 'duplicate') return { verdict: { kind: 'policy', reason: 'duplicate' } };
+      if (answer === 'pass-full') return { verdict: { kind: 'policy', reason: 'pass-full', passId: r.passId } };
       if (answer !== 'won') return { verdict: { kind: 'fault', cause: 'dedupe' } }; // busy, or anything we do not know: not acked, retried
       claimed.set(keyOf(pkg), { passId, nonce, env, nowEpoch: rec.n, settled: false });
       return { body: r.body, passId: r.passId };

@@ -947,6 +947,26 @@ export function runSweepTrigger(state: Pick<V2PollerState, 'swept'>, getStore: (
   }
 }
 
+/** Between two pieces of a tidy. */
+const TIDY_PAUSE_MS = 20;
+type TidyStore = Pick<ReturnType<typeof getGateClaimStore>, 'tidy'>;
+/**
+ * After a cycle: the replay store drops the records of passes that have left the book and counts the others per pass (its `tidy`; the store knows whether it is owed). FIRE-AND-FORGET and
+ * CAUGHT, as the sweep above: a store that cannot be fetched, a lock or a book that cannot be read costs nothing but this try, and the next cycle asks again. The promise is for tests.
+ *  - EXPIRY ONLY AFTER A POLL THE RELAY ACCEPTED (`round` is that poll's summary), by the clock read BEFORE it (`atMs`): a phone clock far ahead would make every record look expired, and the relay refuses a
+ *    poll whose time is outside its own window. After a refused one the records of passes that have left still go: that needs no clock, so a Block clears while the clock is wrong.
+ *  - THE LIST IS THE GATE'S OWN: the gate session of buildConsumeDeps reads listLiveGatePasses too, so no pass the gate still accepts letters under can be missing here.
+ */
+export function tidyAfterCycle(fingerprint: string, epochMs: number, atMs: number, round: Pick<ConsumeSummary, 'rejected'>, getStore: () => TidyStore = () => getGateClaimStore(fingerprint)): Promise<void> {
+  return (async () => {
+    await getStore().tidy({
+      nowEpoch: round.rejected === undefined ? epochOf(atMs, epochMs) : null,
+      passIds: async () => (await listLiveGatePasses(fingerprint)).map((p) => p.passId),
+      pause: () => new Promise((r) => setTimeout(r, TIDY_PAUSE_MS)),
+    });
+  })().catch(() => undefined);
+}
+
 /** A store-reset means EVERY replay record was lost and a salt-stale means a claim was held for a retry: neither is ever silent. Numbers only, fixed names, no id or key. */
 function reportStoreCounts(counts: Record<string, number>): void {
   const reset = counts['store-reset'] ?? 0;
@@ -1103,9 +1123,11 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
           // Waiting links that are over go before any letter of this round is opened. A failure costs one round and never stops the poll.
           try { await (opts.endWaiting ?? endWaitingSetsForOwner)(built.owner.fingerprint); } catch { /* the next round tries again */ }
           built.walk = { startedAt, share: shares.v2, memory: state.walk, whole };
+          const atMs = Date.now();
           const summary = await consumeInboundContactUpdates(built);
           const storeCounts = state.persisted ? runSweepTrigger(state, () => getGateClaimStore(built.owner.fingerprint)) : {};
           reportStoreCounts(storeCounts);
+          if (state.persisted) void tidyAfterCycle(built.owner.fingerprint, opts.v2!.gate.epochMs, atMs, summary);
           return { status: pollStatusOf(summary, built.owner.cycle?.ended), polled: summary.polled, acked: summary.acked, rejected: summary.rejected, ...(Object.keys(storeCounts).length > 0 ? { storeCounts } : {}) };
         } finally {
           built.owner.cycle?.drop(); // zeroes the own mailbox's secrets with the cycle

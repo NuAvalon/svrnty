@@ -93,7 +93,7 @@ export interface GateDedupeStore {
   claim(key: string, nowEpoch: number, keepUntilEpoch: number): boolean;
 }
 
-export type GateDecision = { accept: true; passId: string; body: Uint8Array } | { accept: false; reason: GateDropReason };
+export type GateDecision = { accept: true; passId: string; body: Uint8Array } | { accept: false; reason: Exclude<GateDropReason, 'epoch-window'> } | { accept: false; reason: 'epoch-window'; passId: string /* whose it is: the MAC was right */ };
 
 export function decideGated(args: {
   plaintext: unknown;
@@ -119,7 +119,7 @@ export function decideGated(args: {
 
   if (!verifyGateInnerMac(entry.pass, mailboxId, frame.epoch, frame.msgNonce, frame.body, frame.mac)) return { accept: false, reason: 'no-match' };
 
-  if (frame.epoch < Math.max(0, nowEpoch - back) || frame.epoch > nowEpoch + 1) return { accept: false, reason: 'epoch-window' };
+  if (frame.epoch < Math.max(0, nowEpoch - back) || frame.epoch > nowEpoch + 1) return { accept: false, reason: 'epoch-window', passId: idHex };
 
   if (!dedupe.claim(`${idHex}.${bytesToHex(frame.msgNonce)}`, nowEpoch, frame.epoch + back + 1)) return { accept: false, reason: 'duplicate' };
 

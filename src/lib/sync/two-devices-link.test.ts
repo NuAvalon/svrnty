@@ -19,8 +19,8 @@ import { sendNoteToPeer } from '../messaging/transport';
 import { loadOwnerNoteSender } from '../../components/notes/notes-keys';
 import { loadOwnerRatchetIdentity, peerRatchetFromCard } from '../messaging/ratchet-keys';
 import { recipientGateFromBook } from './contact-update-gate';
-import { consumeInboundContactUpdates, type ConsumeSummary } from './consume-mailbox';
-import { _buildConsumeDepsV2WithForTests, createV2PollerState, releaseV2PollerState } from './live-book-poll';
+import { consumeInboundContactUpdates, MISDATED_MAX, type ConsumeSummary } from './consume-mailbox';
+import { _buildConsumeDepsV2WithForTests, createV2PollerState, releaseV2PollerState, tidyAfterCycle } from './live-book-poll';
 import { _routeV2SendWithLiveForTests } from './v2-send-route';
 import { deriveOwnMailboxV2, type V2GateConfig } from './mailbox-v2-transport';
 import { getNote, initNotesStore, notesStoreOwner } from '../messaging/store';
@@ -159,8 +159,17 @@ async function mailboxIdOf(phone: Phone): Promise<string> {
 
 /** The relay's own route handlers, called as the server calls them. Every phone has its own address there. */
 const seen = { posts: [] as string[], polls: [] as string[], acks: 0, refused: 0 };
+/** How far the PHONE's clock is off, in ms. */
+const clock = { off: 0 };
+const realNow = Date.now.bind(Date);
+Date.now = () => realNow() + clock.off;
 const relay = {
   fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const phoneIsOff = clock.off;
+    clock.off = 0; // the relay has its own clock
+    try { return await relay.answer(input, init); } finally { clock.off = phoneIsOff; }
+  },
+  answer: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input), 'http://relay.test');
     const req = new Request(url, { method: init?.method ?? 'GET', headers: init?.headers, body: init?.body });
     const res = await (async () => {
@@ -250,7 +259,7 @@ const pairKey = async (me: Phone, other: Phone): Promise<string | null> => { awa
 const rowOf = async (me: Phone, other: Phone) => { await enter(me); const c = await store.getContactByFingerprint(me.fingerprint, other.fingerprint); assert.ok(c); return c; };
 
 /** Send one letter through the real send site planner, with the test-only live flag at the same seam existing tests use. */
-async function sendLetter(sender: Phone, recipient: Phone, body: string): Promise<string> {
+async function sendLetter(sender: Phone, recipient: Phone, body: string, gate: V2GateConfig = GATE): Promise<string> {
   await enter(sender);
   const identity = await store.loadIdentity(sender.fingerprint);
   assert.ok(identity, `${sender.label}'s identity is stored`);
@@ -282,7 +291,7 @@ async function sendLetter(sender: Phone, recipient: Phone, body: string): Promis
     ownerRatchet,
     peerRatchet,
     fetchImpl: relay.fetchImpl as typeof fetch,
-    v2: { gate: GATE },
+    v2: { gate },
     io: {
       route: (args) => _routeV2SendWithLiveForTests(args, true),
     },
@@ -292,11 +301,11 @@ async function sendLetter(sender: Phone, recipient: Phone, body: string): Promis
 }
 
 /** Poll one phone's v2 mailbox once through the real builder and consumer. */
-async function pollOnce(phone: Phone): Promise<ConsumeSummary> {
+async function pollOnce(phone: Phone, own?: ReturnType<typeof createV2PollerState>): Promise<ConsumeSummary> {
   await enter(phone);
   const identity = await store.loadIdentity(phone.fingerprint);
   assert.ok(identity, `${phone.label}'s identity is stored`);
-  const state = createV2PollerState();
+  const state = own ?? createV2PollerState();
   let deps: Awaited<ReturnType<typeof _buildConsumeDepsV2WithForTests>> = null;
   try {
     deps = await _buildConsumeDepsV2WithForTests(identity, { fetchImpl: relay.fetchImpl as typeof fetch, gate: GATE, state }, true);
@@ -304,7 +313,7 @@ async function pollOnce(phone: Phone): Promise<ConsumeSummary> {
     return await consumeInboundContactUpdates(deps);
   } finally {
     deps?.owner.cycle?.drop();
-    releaseV2PollerState(state);
+    if (!own) releaseV2PollerState(state);
   }
 }
 
@@ -382,6 +391,7 @@ test('M5b Remove on one side ends it there, and a second link gives both phones 
 
 test('M5b2 the GIVER removes and invites again: the same, from her side', async () => {
   const before = await pairKey(ann, bo);
+  const hers = await passIdsOf(ann);
   const row = await rowOf(ann, bo);
   await removeContactWithLatch(ann.fingerprint, row.id, bo.fingerprint);
   assert.deepEqual([await linked(ann, bo), await pairKey(ann, bo)], [false, null]);
@@ -391,6 +401,9 @@ test('M5b2 the GIVER removes and invites again: the same, from her side', async 
   assert.ok(now);
   assert.notEqual(now, before);
   assert.equal(await pairKey(bo, ann), now);
+  const again = await passIdsOf(ann);
+  assert.ok(hers.length > 0 && again.length > 0, 'control: he had a pass from her before, and has one now');
+  assert.deepEqual(again.filter((id) => hers.includes(id)), [], 'and it is a new one');
   const n = await sendLetter(ann, bo, 'and back');
   await pollOnce(bo);
   await expectLetter(bo, n, 'and back', ann);
@@ -425,6 +438,46 @@ test('M5d a third link while they are linked, with a card change in between: the
   await expectLetter(ann, n, 'under the newer key', bo);
 });
 
+test('M5e a linked person whose letters are dated far ahead can\'t fill the mailbox: the first ones wait, the later ones go, and a letter dated now gets in', async (t) => {
+  const AHEAD: V2GateConfig = { ...GATE, epochMs: GATE.epochMs / 2 }; // her phone counts epochs twice as fast
+  const room = process.env.RELAY_MAILBOX_CAP;
+  const cap = MISDATED_MAX + 3;
+  process.env.RELAY_MAILBOX_CAP = String(cap);
+  t.after(() => { if (room === undefined) delete process.env.RELAY_MAILBOX_CAP; else process.env.RELAY_MAILBOX_CAP = room; });
+  const first = await sendLetter(ann, bo, 'dated far ahead', AHEAD);
+  for (let i = 1; i < cap; i++) await sendLetter(ann, bo, `dated far ahead ${i}`, AHEAD);
+  await assert.rejects(sendLetter(ann, bo, 'no room'), 'control: the mailbox is full');
+  assert.equal(await pending(bo), cap);
+  const s = await pollOnce(bo);
+  assert.deepEqual([s.notes, s.gateRefused], [0, { 'epoch-window': cap, 'window-full': 3 }]);
+  assert.equal(await pending(bo), MISDATED_MAX, 'his phone let the later ones go');
+  const now = await sendLetter(ann, bo, 'dated now');
+  await pollOnce(bo);
+  await expectLetter(bo, now, 'dated now', ann);
+  await expectNoLetter(bo, first);
+  assert.equal(await pending(bo), MISDATED_MAX, 'and no letter that was kept went later');
+  // He removes her: they go, too. Then a new link, for the test below.
+  await removeContactWithLatch(bo.fingerprint, (await rowOf(bo, ann)).id, ann.fingerprint);
+  await pollOnce(bo);
+  assert.equal(await pending(bo), 0);
+  await grow(ann, bo, 'invite-5');
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true]);
+});
+
+test('M5f a phone whose clock is a year behind: the relay refuses its poll, so more letters than may wait outside the window are all still there, and all arrive once the clock is right', async (t) => {
+  t.after(() => { clock.off = 0; });
+  const sent: string[] = [];
+  for (let i = 0; i < MISDATED_MAX + 3; i++) sent.push(await sendLetter(ann, bo, `honest ${i}`));
+  clock.off = -365 * 24 * 60 * 60 * 1000;
+  const s = await pollOnce(bo);
+  clock.off = 0;
+  assert.deepEqual([s.rejected, s.polled], [401, 0]);
+  assert.equal(await pending(bo), sent.length, 'nothing was let go');
+  await pollOnce(bo);
+  for (const [i, id] of sent.entries()) await expectLetter(bo, id, `honest ${i}`, ann);
+  assert.equal(await pending(bo), 0);
+});
+
 test('M5c Block on one side: not linked there at once, and nothing the other sends shows', async () => {
   const before = await sendLetter(ann, bo, 'before the Block');
   await pollOnce(bo);
@@ -439,4 +492,88 @@ test('M5c Block on one side: not linked there at once, and nothing the other sen
   await expectNoLetter(bo, n);
   assert.deepEqual([polled.polled, polled.notes, polled.gateRefused], [1, 0, { 'unknown-pass': 1 }], 'his phone took it and the gate refused it: her pass has left his book');
   assert.equal(await pending(bo), 0, 'and the relay does not keep it');
+});
+
+// ---- The SEALED replay store, made small: one contact can't use it up, and what a person leaves behind in it goes with them. ----
+
+/** Six rows in all: from three on, one contact may hold one. */
+const SMALL = 6;
+const sealed = createV2PollerState({ persisted: true });
+/** A poll as the app makes it with the sealed store. The switch between phones locks, so each one starts as after an unlock: `tidyAfterCycle` stands before it for the round before. */
+async function pollSealed(phone: Phone, roundBefore = true): Promise<ConsumeSummary> {
+  await enter(phone);
+  store.getGateClaimStore(phone.fingerprint, { cap: SMALL });
+  if (roundBefore) await tidyAfterCycle(phone.fingerprint, GATE.epochMs, realNow(), {});
+  const atMs = Date.now();
+  const s = await pollOnce(phone, sealed);
+  await tidyAfterCycle(phone.fingerprint, GATE.epochMs, atMs, s);
+  return s;
+}
+const recordsOf = async (phone: Phone): Promise<number> => { await enter(phone); return store.gateClaimDeps(phone.fingerprint).rows.count(`gc:${phone.fingerprint}:`); };
+const passIdsOf = async (phone: Phone): Promise<string[]> => { await enter(phone); return (await store.listLiveGatePasses(phone.fingerprint)).map((p) => p.passId); };
+
+let cy: Phone;
+let dan: Phone;
+let eve: Phone;
+test('M5g a contact who writes a lot does not use up the replay store: that contact waits, another one still gets through', async () => {
+  [cy, dan, eve] = [await mintPhone('Cy', 'cy phone passphrase for this test'), await mintPhone('Dan', 'dan phone passphrase for this test'), await mintPhone('Eve', 'eve phone passphrase for this test')];
+  await grow(cy, eve, 'invite-c');
+  await grow(dan, eve, 'invite-d');
+  await grow(ann, eve, 'invite-a');
+  const c1 = await sendLetter(cy, eve, 'one from Cy');
+  const d1 = await sendLetter(dan, eve, 'one from Dan');
+  const d2 = await sendLetter(dan, eve, 'two from Dan');
+  await pollSealed(eve);
+  await expectLetter(eve, c1, 'one from Cy', cy);
+  await expectLetter(eve, d1, 'one from Dan', dan);
+  await expectLetter(eve, d2, 'two from Dan', dan);
+  assert.equal(await recordsOf(eve), 3);
+
+  const more: string[] = [];
+  for (let i = 3; i <= 8; i++) more.push(await sendLetter(dan, eve, `${i} from Dan`));
+  const s = await pollSealed(eve);
+  assert.deepEqual([s.notes, s.gateRefused, s.gateFaults ?? {}], [0, { 'pass-full': 6 }, {}]);
+  assert.deepEqual([await recordsOf(eve), await pending(eve)], [3, 6], 'six letters wait at the relay, and none of them took a place in the store');
+
+  // Cy leaves: her record goes, there is room, and Dan's letters arrive as far as it reaches.
+  await removeContactWithLatch(eve.fingerprint, (await rowOf(eve, cy)).id, cy.fingerprint);
+  await pollSealed(eve);
+  await expectLetter(eve, more[0], '3 from Dan', dan);
+  assert.equal(await pending(eve), 5);
+  const a1 = await sendLetter(ann, eve, 'one from Ann');
+  await pollSealed(eve);
+  await expectLetter(eve, a1, 'one from Ann', ann);
+  assert.equal(await pending(eve), 5, 'control: Dan is still over his share');
+});
+
+test('M5g2 a phone clock a year ahead for one poll: the relay refuses the poll, and no replay record goes', async (t) => {
+  t.after(() => { clock.off = 0; });
+  const rows = await recordsOf(eve);
+  assert.ok(rows >= 3, `control: records exist (${rows})`);
+  clock.off = 365 * 24 * 60 * 60 * 1000;
+  const s = await pollSealed(eve);
+  clock.off = 0;
+  assert.equal(s.rejected, 401, 'control: refused');
+  assert.equal(await recordsOf(eve), rows);
+});
+
+test('M5h after a Block that contact\'s records are gone, nobody else\'s, also while the clock is wrong; Unblock does not bring the old pass back', async (t) => {
+  t.after(() => { clock.off = 0; releaseV2PollerState(sealed); });
+  const before = await passIdsOf(eve);
+  const rows = await recordsOf(eve);
+  const row = await rowOf(eve, dan);
+  assert.equal((await setContactBlocked(eve.fingerprint, dan.fingerprint, true, () => blockContactWithSets(eve.fingerprint, row.id, dan.fingerprint))).finished, true);
+  const blocked = await passIdsOf(eve);
+  assert.ok(blocked.length < before.length, 'control: his pass has left the book');
+  assert.equal(await recordsOf(eve), rows, 'control: the Block itself opens no record');
+  clock.off = 365 * 24 * 60 * 60 * 1000;
+  const refused = await pollSealed(eve, false);
+  clock.off = 0;
+  assert.equal(refused.rejected, 401, 'control: with a clock a year ahead the relay refuses the poll');
+  assert.deepEqual([rows, await recordsOf(eve)], [4, 1], 'his records go all the same, and Ann\'s one record is left');
+  await pollSealed(eve);
+  assert.equal(await pending(eve), 0, 'and the letters that waited are gone from the relay');
+  assert.equal((await setContactBlocked(eve.fingerprint, dan.fingerprint, false, () => store.unblockPerson(eve.fingerprint, row.id))).finished, true);
+  const back = await passIdsOf(eve);
+  assert.deepEqual(before.filter((id) => !blocked.includes(id) && back.includes(id)), []);
 });

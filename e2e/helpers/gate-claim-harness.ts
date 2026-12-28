@@ -5,7 +5,7 @@
 import { initSessionKey, lockSession, listIdentities, exportAll, getGateClaimStore, purgeGateClaims, GATE_CLAIM_SALT_RECORD_ID } from '@/lib/identity/client-store';
 import { buildContactAAD, CONTACT_ENC_VERSION } from '@/lib/identity/contact-crypto';
 
-type Answer = 'won' | 'duplicate' | 'busy';
+type Answer = 'won' | 'duplicate' | 'busy' | 'pass-full';
 
 declare global {
   interface Window {

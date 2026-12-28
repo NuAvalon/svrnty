@@ -220,7 +220,7 @@ test('G1 a frame that passes the gate returns its BODY (not the frame); every re
   for (const [name, bytes, reason] of cases) {
     const p = pkg();
     assert.equal(await s.wrap(opens(bytes))(p), null, name);
-    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason }, name);
+    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason, ...(reason === 'epoch-window' ? { passId: bytesToHex(PASS_ID) } : {}) }, `${name}: only a date outside the window says whose letter it is`);
     seen[reason] = (seen[reason] ?? 0) + 1;
   }
   assert.deepEqual(s.takeCounts(), seen, 'counts by reason, numbers only');
@@ -413,7 +413,7 @@ test('G11 the verdict says WHICH: an accepted blob is {kind:\'accepted\'}, a ref
   const flt = pkg();
   assert.equal(await bad.wrap(opens(frame('x')))(flt), null);
   assert.deepEqual(s.verdictOf(blobOf(acc)), { kind: 'accepted' });
-  assert.deepEqual(s.verdictOf(blobOf(ref)), { kind: 'policy', reason: 'epoch-window' });
+  assert.deepEqual(s.verdictOf(blobOf(ref)), { kind: 'policy', reason: 'epoch-window', passId: bytesToHex(PASS_ID) });
   assert.deepEqual(bad.verdictOf(blobOf(flt)), { kind: 'fault', cause: 'book' });
   assert.equal(s.verdictOf(blobOf(unseen)), null, 'never decided: unseen');
   assert.deepEqual(s.takeCounts(), { 'epoch-window': 1 }, 'only the refusal was counted');
@@ -534,7 +534,7 @@ test('V7 a session from the SHIPPED createGateSession refuses exactly what decid
     const s = createGateSession({ mailboxId: MB, config: CFG, book: book(entries), dedupe: createGateReplayStore() });
     const p = pkg();
     assert.equal(await s.wrap(opens(plaintext))(p), null, why);
-    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason: (d as { reason: string }).reason }, `${why}: the same reason the gate gives`);
+    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason: (d as { reason: string }).reason, ...('passId' in d ? { passId: d.passId } : {}) }, `${why}: the same reason the gate gives, and the same pass where it names one`);
   }
   // a replay: the same frame twice through ONE session's store is a duplicate, exactly as the gate says on a shared store
   const f = frame('once', nowEpoch);
@@ -589,8 +589,8 @@ test('E1 persisted: a claim WON is accepted and returns the BODY; the persisted 
   assert.deepEqual([`${bytesToHex(c.passId)}.${bytesToHex(c.nonce)}`, c.nowEpoch, c.keepUntilEpoch], seen[0], 'the key and the epochs are exactly what the gate asks of the in-memory store');
 });
 
-test('E2 persisted: a DUPLICATE is a policy drop (acked, counted), exactly as the in-memory store; BUSY and a THROWN claim (a stale salt, a locked store) are FAULTS: held, not acked, never a refusal', async () => {
-  for (const [answer, expected] of [['duplicate', { kind: 'policy', reason: 'duplicate' }], ['busy', { kind: 'fault', cause: 'dedupe' }], [new ClaimSaltStale(), { kind: 'fault', cause: 'dedupe' }], [new Error('the replay store is locked'), { kind: 'fault', cause: 'dedupe' }]] as const) {
+test('E2 persisted: a DUPLICATE is a policy drop (acked, counted), exactly as the in-memory store; PASS-FULL says whose letter it is, so it can wait under the bound; BUSY and a THROWN claim (a stale salt, a locked store) are FAULTS: held, not acked, never a refusal', async () => {
+  for (const [answer, expected] of [['duplicate', { kind: 'policy', reason: 'duplicate' }], ['pass-full', { kind: 'policy', reason: 'pass-full', passId: bytesToHex(PASS_ID) }], ['busy', { kind: 'fault', cause: 'dedupe' }], [new ClaimSaltStale(), { kind: 'fault', cause: 'dedupe' }], [new Error('the replay store is locked'), { kind: 'fault', cause: 'dedupe' }]] as const) {
     const s = psession(fakePersisted(answer as ClaimAnswer | Error));
     const p = pkg();
     bound(s, p);

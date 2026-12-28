@@ -587,7 +587,7 @@ test('G33 the REAL port: add and cas under a salt row that CHANGED return stale 
   const quiet = `gc:${o}:${'0'.repeat(16)}:`;
   assert.equal(await deps.salt.rotateIfEmpty(quiet, l0.salt, bytes(2, 32)), true); // the salt row is a NEW sealed row now
   const k1 = `${quiet}${'a'.repeat(64)}`;
-  const rec = { st: 'pending' as const, until: NOW + 10, leaseUntil: 0, env: 'x' };
+  const rec = { st: 'pending' as const, until: NOW + 10, leaseUntil: 0, env: 'x', by: '0'.repeat(16) };
   const sealed1 = await deps.seal(rec, k1);
   assert.equal(await deps.rows.add(k1, sealed1, l0.token), 'stale', 'the salt row is no longer the token');
   assert.equal((await claimRowsOf(o)).length, 0, 'and nothing was written');
