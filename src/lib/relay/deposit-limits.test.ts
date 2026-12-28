@@ -14,7 +14,7 @@ import { deriveMailboxId } from './mailbox-auth';
 import { deriveMailboxIdV2, generateMailboxAuthKeypair } from './mailbox-auth-v2';
 import { checkMailboxRateLimit, mailboxLimiterSize } from './mailbox-rate-limit';
 
-const ENV = ['RELAY_RATE_LIMIT_MAX', 'RELAY_RATE_LIMIT_IP_CAP', 'RELAY_MAILBOX_BYTES_CAP', 'RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW', 'RELAY_MAILBOX_CAP', 'RELAY_MAX_PAYLOAD_BYTES'] as const;
+const ENV = ['RELAY_RATE_LIMIT_MAX', 'RELAY_RATE_LIMIT_BYTES', 'RELAY_RATE_LIMIT_IP_CAP', 'RELAY_MAILBOX_BYTES_CAP', 'RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW', 'RELAY_MAILBOX_CAP', 'RELAY_MAX_PAYLOAD_BYTES'] as const;
 const realNow = Date.now;
 let clock = 9_000_000;
 const MB = deriveMailboxId('A'.repeat(64));
@@ -26,6 +26,7 @@ const realWarn = console.warn;
 beforeEach(async () => {
   for (const k of ENV) delete process.env[k];
   process.env.RELAY_RATE_LIMIT_MAX = '1000000';
+  process.env.RELAY_RATE_LIMIT_BYTES = String(1024 ** 3);
   globalThis.__mailboxRateLimits = undefined;
   resetMailboxStore();
   const budget = await import('./deposit-budget').catch(() => null);
@@ -172,7 +173,8 @@ test('P4 the global budget caps accepted bytes per window, from any address to a
 });
 
 test('one network can use half of the mail budget and no more: somebody on another network still gets through in the same minute', async () => {
-  delete process.env.RELAY_RATE_LIMIT_MAX; // the default, 10 a minute for each /64
+  delete process.env.RELAY_RATE_LIMIT_BYTES;
+  delete process.env.RELAY_RATE_LIMIT_MAX; // the default, 120 a minute for each /64, and 640 KiB: ten of these
   process.env.RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW = String(2 * 1024 * 1024);
   const blob = 'x'.repeat(60_000);
   const flood = async () => {
@@ -247,18 +249,18 @@ test('P5 a mailbox past its byte cap refuses more, another mailbox is unaffected
 });
 
 test('P5 a mailbox can be filled exactly to its byte cap', async () => {
-  process.env.RELAY_MAILBOX_BYTES_CAP = '2000';
-  const blob = 'x'.repeat(1000);
+  process.env.RELAY_MAILBOX_BYTES_CAP = '4000';
+  const blob = 'x'.repeat(2000);
   assert.equal((await deposit(MB, blob)).status, 200);
   assert.equal((await deposit(MB, blob)).status, 200);
   assert.equal((await deposit(MB, 'y')).status, 429);
 });
 
-test('P5 the byte cap has a 16 MiB default and the count cap is unchanged', async () => {
+test('P5 the defaults: a mailbox of 128 MiB without a limit in letters', async () => {
   const { mailboxConfig } = await import('./mailbox-config');
   const cfg = mailboxConfig() as unknown as Record<string, number>;
-  assert.equal(cfg.mailboxBytesCap, 16 * 1024 * 1024);
-  assert.equal(cfg.cap, 1000);
+  assert.equal(cfg.mailboxBytesCap, 128 * 1024 * 1024);
+  assert.equal(cfg.cap, 0, '0 means they are not counted');
   assert.equal(cfg.globalDepositBytesPerWindow, 0, '0 means derive it from this disk');
   assert.equal(cfg.rateLimitIpCap, 50_000);
 });
@@ -479,9 +481,10 @@ test('a deposit above the floor is charged what it is', async () => {
 });
 
 test('the mailbox byte cap counts bytes, not characters', async () => {
-  process.env.RELAY_MAILBOX_BYTES_CAP = '10';
-  assert.equal((await deposit(MB, 'é'.repeat(5))).status, 200);
-  assert.equal((await deposit(MB, 'a')).status, 429);
+  process.env.RELAY_MAILBOX_BYTES_CAP = '4000';
+  assert.equal((await deposit(MB, 'é'.repeat(1000))).status, 200);
+  assert.equal((await deposit(MB, 'é'.repeat(1001))).status, 429, '2000 + 2002 bytes');
+  assert.equal((await deposit(MB, 'é'.repeat(1000))).status, 200, '2000 + 2000 bytes');
 });
 
 test('SQLite here has octet_length (3.43 or newer): older, and every deposit would answer 500', () => {
@@ -492,7 +495,7 @@ test('SQLite here has octet_length (3.43 or newer): older, and every deposit wou
 
 test('the byte count takes each length from the record header, never reading the blob', () => {
   const src = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-store.ts'), 'utf8');
-  assert.match(src, /SUM\(octet_length\(blob\)\)/);
+  assert.match(src, /MAX\(octet_length\(\$\{blob\}\), /);
   assert.doesNotMatch(src, /[^_]length\((NEW\.|OLD\.)?blob\)/);
   assert.doesNotMatch(src, /CAST\(blob/);
 });

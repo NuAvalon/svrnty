@@ -1,6 +1,6 @@
 // app/api/relay/queue/route.ts
 // Return-channel POLL. GET ?mailbox_id=… → owner-only, NON-destructive list [{envelope_id, blob, expires_at}] (expires_at = ISO time the relay deletes it).
-// With &after=<envelope_id> (or an empty one, for the start): one page of what came in after that envelope. Without it: the whole mailbox.
+// With &after=<envelope_id> (or an empty one, for the start): one page of what came in after that envelope. Without it: the mailbox from its start, at most 16 MiB of it (mailbox-store.ts).
 //
 // I-4 ANTI-EXISTENCE-ORACLE (the load-bearing gate): owner-auth is verified FIRST, before any store
 // access, so a non-owner never reaches the store and the response cannot depend on the mailbox's

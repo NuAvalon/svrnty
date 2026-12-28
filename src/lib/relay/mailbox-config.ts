@@ -25,7 +25,7 @@ function boolEnv(name: string, def: boolean): boolean {
 }
 
 export interface MailboxConfig {
-  /** Per-mailbox envelope cap → 429 at-cap (documented bounded I-4 residual). */
+  /** Most envelopes one mailbox may hold → 429 at-cap. 0, the default = no count: the bytes below are the limit, and every envelope is charged at least LETTER_MIN_BYTES of them (mailbox-store.ts). */
   cap: number;
   /** Per-envelope TTL backstop GC in ms (ack-delete is primary; an on-demand hook shortens this). */
   envelopeTtlMs: number;
@@ -33,6 +33,8 @@ export interface MailboxConfig {
   maxPayloadBytes: number;
   /** Per-IP deposit rate ceiling within the window. */
   rateLimitMax: number;
+  /** Bytes one IP may hand in within the same window, asked per deposit: one that no longer fits is refused, a smaller one still goes. Never less than one deposit of the largest size. */
+  rateLimitBytes: number;
   rateLimitWindowMs: number;
   /** Owner-auth (signed poll/ack) freshness window in ms — bounds replay of a captured request. */
   ownerAuthWindowMs: number;
@@ -63,7 +65,7 @@ export interface MailboxConfig {
   inviteRequired: boolean;
   /** L4: refuse NEW deposits (429) once the relay's data filesystem is at least this % used. Polls/acks never refused. */
   diskWatermarkPct: number;
-  /** Bytes one mailbox may hold, alongside the message count. Same 429 as the count cap. */
+  /** Bytes one mailbox may hold. Same 429 as the count cap. */
   mailboxBytesCap: number;
   /** Most deposit addresses tracked at once. Past it, expired ones are swept, then new ones share one overflow bucket. */
   rateLimitIpCap: number;
@@ -73,10 +75,11 @@ export interface MailboxConfig {
 
 export function mailboxConfig(): MailboxConfig {
   return {
-    cap: intEnv('RELAY_MAILBOX_CAP', 1000),
+    cap: intEnv('RELAY_MAILBOX_CAP', 0),
     envelopeTtlMs: intEnv('RELAY_ENVELOPE_TTL_MS', RELAY_ENVELOPE_HOLD_MS),
     maxPayloadBytes: intEnv('RELAY_MAX_PAYLOAD_BYTES', 64 * 1024),
-    rateLimitMax: intEnv('RELAY_RATE_LIMIT_MAX', 10),
+    rateLimitMax: intEnv('RELAY_RATE_LIMIT_MAX', 120),
+    rateLimitBytes: Math.max(intEnv('RELAY_RATE_LIMIT_BYTES', 640 * 1024), intEnv('RELAY_MAX_PAYLOAD_BYTES', 64 * 1024)),
     rateLimitWindowMs: intEnv('RELAY_RATE_LIMIT_WINDOW_MS', 60_000),
     ownerAuthWindowMs: intEnv('RELAY_OWNER_AUTH_WINDOW_MS', 60_000),
     ownerRateLimitMax: intEnv('RELAY_OWNER_RATE_LIMIT_MAX', 300),
@@ -86,7 +89,7 @@ export function mailboxConfig(): MailboxConfig {
     ownerV2Enabled: boolEnv('RELAY_OWNER_V2_ENABLED', false),
     inviteRequired: boolEnv('INVITE_REQUIRED', false),
     diskWatermarkPct: Math.min(intEnv('RELAY_DISK_WATERMARK_PCT', 80), 100),
-    mailboxBytesCap: intEnv('RELAY_MAILBOX_BYTES_CAP', 16 * 1024 * 1024),
+    mailboxBytesCap: intEnv('RELAY_MAILBOX_BYTES_CAP', 128 * 1024 * 1024),
     rateLimitIpCap: intEnv('RELAY_RATE_LIMIT_IP_CAP', 50_000),
     globalDepositBytesPerWindow: intEnv('RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW', 0),
   };

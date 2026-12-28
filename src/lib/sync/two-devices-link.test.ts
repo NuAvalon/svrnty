@@ -8,6 +8,7 @@
 process.env.RELAY_DB_PATH = ':memory:';
 process.env.RELAY_OWNER_V2_ENABLED = 'true';
 process.env.RELAY_RATE_LIMIT_MAX = '10000';
+process.env.RELAY_RATE_LIMIT_BYTES = String(1024 ** 3); // both phones send from one address, and the clock stands still
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';

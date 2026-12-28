@@ -17,7 +17,7 @@ import { resetDiskWatermarkCache } from './disk-watermark';
 import { resetDepositBudget } from './deposit-budget';
 import { resetDeposit429Counts } from './deposit-429-log';
 
-const ENV = ['RELAY_RATE_LIMIT_MAX', 'RELAY_MAILBOX_CAP', 'RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW', 'RELAY_DISK_WATERMARK_PCT'] as const;
+const ENV = ['RELAY_RATE_LIMIT_MAX', 'RELAY_RATE_LIMIT_BYTES', 'RELAY_MAILBOX_CAP', 'RELAY_GLOBAL_DEPOSIT_BYTES_PER_WINDOW', 'RELAY_DISK_WATERMARK_PCT'] as const;
 const realNow = Date.now;
 const realWarn = console.warn;
 const realError = console.error;
@@ -66,6 +66,11 @@ const REASONS: Record<string, () => Promise<Response>> = {
     assert.equal((await deposit(MB('A'), 'x', '203.0.113.1')).status, 200);
     return deposit(MB('A'), 'x', '203.0.113.1');
   },
+  rate_bytes: async () => {
+    process.env.RELAY_RATE_LIMIT_BYTES = '65536'; // the least it can be: one deposit of the largest size
+    assert.equal((await deposit(MB('F'), 'x'.repeat(60_000), '203.0.113.7')).status, 200);
+    return deposit(MB('F'), 'x'.repeat(60_000), '203.0.113.7');
+  },
   disk_full: async () => {
     process.env.RELAY_DB_PATH = join(mkdtempSync(join(tmpdir(), 'relay-uniform-')), 'mailbox.sqlite');
     process.env.RELAY_DISK_WATERMARK_PCT = '1'; // any real filesystem is at least 1% used
@@ -97,7 +102,7 @@ test('every refusal reason gives the depositor the IDENTICAL response (status, b
     assert.equal(logged.length, 1, `${reason}: exactly one log line`);
     assert.match(logged[0], new RegExp(`reason=${reason}\\b`), `${reason}: the log names the reason that fired`);
   }
-  assert.deepEqual(Object.keys(got), ['rate_limit', 'disk_full', 'global_budget', 'network_budget', 'mailbox_cap']);
+  assert.deepEqual(Object.keys(got), ['rate_limit', 'rate_bytes', 'disk_full', 'global_budget', 'network_budget', 'mailbox_cap']);
   const first = got.rate_limit;
   assert.equal(first.status, 429);
   assert.deepEqual(JSON.parse(first.body), { error: 'Rate limit exceeded.' });

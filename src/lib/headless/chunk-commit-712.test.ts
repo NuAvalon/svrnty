@@ -334,18 +334,17 @@ test('C1 bound: in a scope NO listing covers, an entry is kept as long as the re
   }
 });
 
-test('C1 PIN: a poll without `after` still lists a mailbox WHOLE for older clients (no LIMIT/OFFSET, no slice in /queue), and this client, which asks by page, prunes on absence only after a COMPLETE walk', () => {
+test('C1 PIN: a poll without `after` lists the mailbox from its start in the order of arrival, for older clients (what was listed once stays listed until it is gone: mailbox-size.test.ts S9), and this client, which asks by page, prunes on absence only after a COMPLETE walk', () => {
   const store = readFileSync(join(process.cwd(), 'src/lib/relay/mailbox-store.ts'), 'utf8');
   const from = store.indexOf('export function pollMailbox(');
   const to = store.indexOf('export const POLL_PAGE_ROWS');
   assert.ok(from >= 0 && to > from, 'found the plain listing, which ends where the paged one starts');
   const fn = store.slice(from, to).split('\n').filter((l) => !/^\s*(\/?\*|\/\/)/.test(l)).join('\n');
-  assert.ok(fn.includes('SELECT envelope_id, blob, expires_at FROM envelopes WHERE mailbox_id = ?'), 'found the listing query');
-  assert.doesNotMatch(fn, /\bLIMIT\b|\bOFFSET\b/i, 'pollMailbox must not page or cap: #712 C1 prunes on absence from this listing');
+  assert.ok(fn.includes('let from = 0;') && fn.includes('nextInOrder(d, mailboxId, from, now, '), 'from the first letter on, in the one order: older clients prune on absence from this listing');
 
   const choice = '(after === null ? pollMailbox(mailboxId, now) : pollMailboxPage(mailboxId, after, now)).map(';
   const route = readFileSync(join(process.cwd(), 'app/api/relay/queue/route.ts'), 'utf8').split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
-  assert.ok(route.includes(`const list = ${choice}`), 'without `after` the route returns the whole listing');
+  assert.ok(route.includes(`const list = ${choice}`), 'without `after` the route returns that listing as it is');
   assert.ok(route.includes("const after = searchParams.get('after');"), 'a page only when the request asks for one: no default');
   const rest = route.replace(choice, '').replace('pollMailbox, pollMailboxPage', '');
   assert.doesNotMatch(rest, /\.slice\(|\.splice\(|\.filter\(|limit|cursor|page/i, 'nothing else in the route may page, cap or filter the listing (C1)');

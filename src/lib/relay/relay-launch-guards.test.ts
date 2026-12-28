@@ -44,14 +44,14 @@ test('C3: the rate limiter keys on the header: two real clients behind ONE Cloud
   assert.equal(rateLimitGetClientIP, getClientIP, 'one function, one rule');
   const now = 1_000_000;
   const edge = { 'x-forwarded-for': '172.70.1.1' }; // what the app saw before #707: the same CF edge for both
-  for (let i = 0; i < 10; i++) assert.equal(checkMailboxRateLimit(getClientIP(req({ ...edge, [CLIENT_IP_HEADER]: '203.0.113.1' })), now), true);
+  for (let i = 0; i < 120; i++) assert.equal(checkMailboxRateLimit(getClientIP(req({ ...edge, [CLIENT_IP_HEADER]: '203.0.113.1' })), now), true);
   assert.equal(checkMailboxRateLimit(getClientIP(req({ ...edge, [CLIENT_IP_HEADER]: '203.0.113.1' })), now), false, 'A is over its own budget');
   assert.equal(checkMailboxRateLimit(getClientIP(req({ ...edge, [CLIENT_IP_HEADER]: '203.0.113.2' })), now), true, 'B is not throttled by A');
 });
 
 test('C3 NEG: varying a forged X-Forwarded-For does NOT buy a fresh budget', () => {
   const now = 2_000_000;
-  for (let i = 0; i < 10; i++) checkMailboxRateLimit(getClientIP(req({ 'x-forwarded-for': `198.51.100.${i}` })), now);
+  for (let i = 0; i < 120; i++) checkMailboxRateLimit(getClientIP(req({ 'x-forwarded-for': `198.51.100.${i}` })), now);
   assert.equal(checkMailboxRateLimit(getClientIP(req({ 'x-forwarded-for': '198.51.100.99' })), now), false);
 });
 

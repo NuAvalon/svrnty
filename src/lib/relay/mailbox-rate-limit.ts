@@ -10,6 +10,7 @@ import { budgetKeyOf } from './client-ip';
 
 interface Bucket {
   count: number;
+  bytes: number;
   resetAt: number;
 }
 
@@ -31,8 +32,8 @@ function buckets(): Map<string, Bucket> {
 // #707: the client IP comes ONLY from the header Caddy sets (client-ip.ts); kept exported here for the existing import path.
 export { getClientIP } from './client-ip';
 
-/** True if the deposit is allowed; false if the IP is over its per-window ceiling. */
-export function checkMailboxRateLimit(ip: string, now: number): boolean {
+/** The running window of this address, a new one if it has none or its minute is over. */
+function bucketOf(ip: string, now: number): Bucket {
   const cfg = mailboxConfig();
   const b = buckets();
   let key = budgetKeyOf(ip); // an IPv6 address counts by its /64, so a subscriber's whole block is one budget
@@ -43,13 +44,29 @@ export function checkMailboxRateLimit(ip: string, now: number): boolean {
     }
     if (b.size >= cfg.rateLimitIpCap) key = OVERFLOW;
   }
-  const entry = b.get(key);
-  if (!entry || now > entry.resetAt) {
-    b.set(key, { count: 1, resetAt: now + cfg.rateLimitWindowMs });
-    return true;
-  }
-  if (entry.count >= cfg.rateLimitMax) return false;
+  const held = b.get(key);
+  if (held && now <= held.resetAt) return held;
+  const fresh = { count: 0, bytes: 0, resetAt: now + cfg.rateLimitWindowMs };
+  b.set(key, fresh);
+  return fresh;
+}
+
+/** True if the deposit is allowed; false if the IP is over its per-window ceiling. */
+export function checkMailboxRateLimit(ip: string, now: number): boolean {
+  const entry = bucketOf(ip, now);
+  if (entry.count >= mailboxConfig().rateLimitMax) return false;
   entry.count++;
+  return true;
+}
+
+/**
+ * True if a deposit of this size still fits what the IP may hand in within the window, and then it is charged, WHATEVER the mailbox answers afterwards: charged only when taken, what is left
+ * here would tell a sender whether a mailbox was full. One that doesn't fit is not charged, so a refused large deposit leaves the room for small ones.
+ */
+export function chargeMailboxRateBytes(ip: string, bytes: number, now: number): boolean {
+  const entry = bucketOf(ip, now);
+  if (entry.bytes + bytes > mailboxConfig().rateLimitBytes) return false;
+  entry.bytes += bytes;
   return true;
 }
 
