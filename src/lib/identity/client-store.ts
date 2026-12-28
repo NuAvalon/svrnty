@@ -18,6 +18,7 @@ import { keyRecordOpens, restoreDomainDecision, restoreDomainPartial, RestoreDom
 // Type-only (erased at compile — no runtime import, no cycle): the shape importVaultContents persists.
 import type { VaultContents } from '../sync/vault';
 import { createSealedCarrierStores, type CarrierKV, type CarrierSealer, type SealedCarrierStores } from '../carrier/carrier-store';
+import { carrierRelinkReading } from '../carrier/update-carrier';
 import { holdIndexKey, holdRowAad, holdRowPrefix, type HoldDeps, type HoldSealer, type HoldWritePlan } from './identity-hold-store';
 import type { CarrierKeyDeps } from '../carrier/carrier-keys';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
@@ -553,6 +554,38 @@ export function isSessionUnlocked(): boolean {
   return _sessionKey !== null;
 }
 
+/**
+ * The carrier stores Linked may read, keyed by the owner they were built for. `not-expected` is the default: no carrier start has said the
+ * reading exists, so the relink fact says nothing. `expected` with no stores for the asked owner means the reading cannot be done.
+ */
+export type LinkedCarrierStoresHolder =
+  | { readonly state: 'not-expected' }
+  | { readonly state: 'expected'; readonly owner: null }
+  | { readonly state: 'expected'; readonly owner: string; readonly stores: SealedCarrierStores; readonly heldRowIds: (peer: string) => Promise<string[]> };
+
+let _linkedCarrierStoresHolder: LinkedCarrierStoresHolder = { state: 'not-expected' };
+
+/** Filled by the app's carrier start: first expected-empty, then with this owner's stores. Tests may return it to not-expected. */
+export function setLinkedCarrierStoresHolder(holder: LinkedCarrierStoresHolder): void {
+  if (holder.state === 'not-expected') {
+    _linkedCarrierStoresHolder = { state: 'not-expected' };
+  } else if (holder.owner === null) {
+    _linkedCarrierStoresHolder = { state: 'expected', owner: null };
+  } else {
+    if (!holder.stores || typeof holder.heldRowIds !== 'function' || typeof holder.stores.store?.getRelink !== 'function' || typeof holder.stores.store?.getRow !== 'function') {
+      throw new Error('linked carrier stores: a malformed store holder');
+    }
+    _linkedCarrierStoresHolder = { state: 'expected', owner: holder.owner, stores: holder.stores, heldRowIds: holder.heldRowIds };
+  }
+}
+
+function linkedCarrierStoresFor(ownerFingerprint: string): { stores: SealedCarrierStores; heldRowIds: (peer: string) => Promise<string[]> } | null {
+  const holder = _linkedCarrierStoresHolder;
+  if (holder.state === 'not-expected') return null;
+  if (holder.owner !== ownerFingerprint) throw new Error('linked carrier stores expected, but none are filled for this owner');
+  return { stores: holder.stores, heldRowIds: holder.heldRowIds };
+}
+
 /** Lock the session — clear the key from memory. */
 export function lockSession(): void {
   revokeSnapshot('lock'); // the same synchronous step as clearing the key: no operation that holds the snapshot can write after this
@@ -567,6 +600,7 @@ export function lockSession(): void {
   _gateDocumentRowIdKeys = new Map();
   _unlockVerifiedOwners = new Set();
   _keyBindChecked = new Map();
+  if (_linkedCarrierStoresHolder.state === 'expected') _linkedCarrierStoresHolder = { state: 'expected', owner: null }; // a lock empties it, but the expectation stands
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
 }
 
@@ -4761,30 +4795,41 @@ export async function listIssuedGatePassPeers(ownerFingerprint: string): Promise
   return r.state === 'ok' ? [...new Set(r.value.map((e) => e.peer))] : [];
 }
 
-/** The three facts LINKED reads. Injected only by tests; the default reads the sealed records. */
+/** The four facts LINKED reads. Injected only by tests; the default reads the sealed records. */
 export interface LinkedPorts {
   /** My own Block or Remove, or their removal of me: any latch on this device. Throws when it can't be read. */
   latched(peer: string): Promise<boolean>;
+  /** True only when the carrier's state for this pair is relink: they cannot reach each other on their current keys. Throws when it can't be read. */
+  relink(peer: string): Promise<boolean>;
   /** Their pass + v2 mailbox, held by me. Throws when it can't be read. */
   hasOutbound(peer: string): Promise<boolean>;
   /** Everyone I have issued a live pass to. Throws when it can't be read. */
   issuedPeers(): Promise<string[]>;
 }
 
+/** The relink fact, read ONE way for both sets of ports. */
+async function relinkReadingFor(ownerFingerprint: string, peer: string): Promise<boolean> {
+  const held = linkedCarrierStoresFor(ownerFingerprint);
+  if (held === null) return false; // no carrier start has said this reading exists: it says nothing
+  return carrierRelinkReading(peer, held.stores.store, held.heldRowIds, (row) => held.stores.store.getRow(row));
+}
+
 const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
   latched: (peer) => isPeerLatchedAnySource(ownerFingerprint, peer),
+  relink: (peer) => relinkReadingFor(ownerFingerprint, peer),
   hasOutbound: async (peer) => (await getOutboundGatePass(ownerFingerprint, peer)) !== null,
   issuedPeers: () => listIssuedGatePassPeers(ownerFingerprint),
 });
 
 /**
- * The three facts LINKED reads, for ONE pass over many people (a read of the whole book): each of the two pass lists is read once, at the first ask, and each person's latch
- * once, so a caller that asks linkedOrThrow and then the latch for the same person reads that latch one time. The rule itself is still linkedOrThrow; this only changes how
- * often the records behind it are opened. Build one per pass and let it go with it: what it holds is as old as its first ask, and nothing in it is ever written back. A read
- * that fails is kept as a failure for that pass, so it throws at every ask and never turns into an answer.
+ * The four facts LINKED reads, for ONE pass over many people (a read of the whole book): each of the two pass lists is read once, at the first ask, and each person's latch
+ * and relink fact once, so a caller that asks linkedOrThrow and then the latch for the same person reads that latch one time. The rule itself is still linkedOrThrow; this
+ * only changes how often the records behind it are opened. Build one per pass and let it go with it: what it holds is as old as its first ask, and nothing in it is ever
+ * written back. A read that fails is kept as a failure for that pass, so it throws at every ask and never turns into an answer.
  */
 export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
   const latches = new Map<string, Promise<boolean>>();
+  const relinks = new Map<string, Promise<boolean>>();
   let outbound: Promise<Set<string>> | null = null;
   let issued: Promise<string[]> | null = null;
   return {
@@ -4793,6 +4838,14 @@ export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
       if (!p) {
         p = isPeerLatchedAnySource(ownerFingerprint, peer);
         latches.set(peer, p);
+      }
+      return p;
+    },
+    relink(peer) {
+      let p = relinks.get(peer);
+      if (!p) {
+        p = relinkReadingFor(ownerFingerprint, peer);
+        relinks.set(peer, p);
       }
       return p;
     },
@@ -4831,6 +4884,7 @@ export async function isLinked(ownerFingerprint: string, peer: string, ports: Li
 export async function linkedOrThrow(ownerFingerprint: string, peer: string, ports: LinkedPorts = linkedPortsFor(ownerFingerprint)): Promise<boolean> {
   if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
   if ((await ports.latched(peer)) !== false) return false;
+  if ((await ports.relink(peer)) !== false) return false;
   if ((await ports.hasOutbound(peer)) !== true) return false;
   return (await ports.issuedPeers()).includes(peer);
 }

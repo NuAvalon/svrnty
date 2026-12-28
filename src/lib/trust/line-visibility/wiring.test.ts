@@ -53,6 +53,7 @@ class FakeUpdateCarrier implements UpdateCarrier {
   async announce(): Promise<boolean> { return false; }
   onRelinkNeeded(): void {}
   async relinkNeeded(): Promise<boolean> { return false; }
+  async heldRowIds(): Promise<string[]> { return []; }
   onPeerRestored(): void {}
   async linkState(): Promise<LinkState> { return 'ok'; }
   onRowReset(): void {}
