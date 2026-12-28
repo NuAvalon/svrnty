@@ -46,6 +46,7 @@
 // BOUNDS: this half shows one table per sender at KNOW_WIRED_TABLE_PLACES places; a larger table needs a FULL in parts, which is not
 // built. The ASK count is kept by the caller's budget; the default one lives in memory and starts again with the app.
 
+import { bytesToHex } from '@noble/hashes/utils.js';
 import type { CarrierIncoming, CarrierKeySets, UpdateCarrier } from '@/lib/carrier/update-carrier';
 import { KNOW_SLOT_BYTES } from './know-slot';
 import type { KnowContactSets } from './know-slot-sets';
@@ -53,7 +54,7 @@ import { KNOW_LETTER_FIELD_BYTES, packKnowLetter, readKnowLetter } from './know-
 import { applySmall, type SmallResult } from './know-small';
 import { KnowTableError } from './know-table';
 import { KnowTableUnreadableError, type KnowTablePosition, type KnowTableStore } from './know-table-store';
-import { decodeKnowTable } from './know-tables';
+import { decodeKnowTable, knowDigestDue, knowDigestOffset, knowTableDigest } from './know-tables';
 import type { createKnowTies } from './know-ties';
 import { planKnowViewer, type KnowRandom, type KnowViewerRow } from './know-viewer-plan';
 
@@ -115,6 +116,8 @@ export interface KnowReceiver {
   /** ASKs that were due and not sent because the day's count was used up, since this receiver started. */
   asksDropped(): number;
 }
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
 const newer = (at: KnowTablePosition, kept: KnowTablePosition | null): boolean =>
   kept === null || at.era > kept.era || (at.era === kept.era && at.seq > kept.seq);
@@ -178,6 +181,14 @@ export function createKnowReceiver(d: KnowReceiverDeps): KnowReceiver {
     if (read.part.kind === 'ask') return d.onAsk(msg.peer);
     const row = await standing(msg.peer);
     if (row === null || !newer(at, row.at)) return; // not in the book, or this letter was used already
+    if (read.part.kind === 'digest') {
+      // The periodic check. An empty row is owed a table already (its own road asks). A table that is the one the sender means: nothing,
+      // and nothing is written. Any other, or one of ours that can't be read as a table: it goes like a part that can't be used.
+      if (row.table === null) return;
+      let same = false;
+      try { same = sameBytes(knowTableDigest(row.table), read.part.digest); } catch { /* our own table is damaged */ }
+      return same ? undefined : unusable(msg.peer, at);
+    }
     if (read.part.kind === 'unusable' || row.table === null) return unusable(msg.peer, at);
     let result: SmallResult;
     try {
@@ -292,12 +303,17 @@ export interface KnowSenderDeps {
   onUnreadable?(viewer: string, contacts: readonly string[]): void;
 }
 
+/** The periodic check's window: a viewer whose instant lies after `since` and not after `now` is due. */
+export interface KnowDigestWindow { since: number; now: number }
+
 /** How a run ended: `waiting` is true when it stopped at its round limit, so a letter may still wait for this viewer. A run that fails throws. */
 export interface KnowRunEnd { waiting: boolean }
 
 export interface KnowSender {
   /** Plans and sends for one viewer until nothing waits. Runs for one viewer never overlap; a call during a run makes it go once more. */
-  run(viewer: string, opts?: { ask?: boolean }): Promise<KnowRunEnd>;
+  run(viewer: string, opts?: { ask?: boolean; digest?: KnowDigestWindow }): Promise<KnowRunEnd>;
+  /** Whether one of this viewer's periodic-check instants lies in the window. No pair key: false. Throws when the key list can't be read. */
+  digestDue(viewer: string, window: KnowDigestWindow): Promise<boolean>;
   /** The Trust field as last sent to `viewer`; zeros before the first letter. */
   fieldFor(viewer: string): Promise<Uint8Array>;
 }
@@ -306,7 +322,7 @@ export interface KnowSender {
 const KNOW_SEND_ROUNDS = 8;
 
 export function createKnowSender(d: KnowSenderDeps): KnowSender {
-  const running = new Map<string, { again: boolean; ask: boolean; done: Promise<KnowRunEnd> }>();
+  const running = new Map<string, { again: boolean; ask: boolean; digest: KnowDigestWindow | null; done: Promise<KnowRunEnd> }>();
 
   /** The stored letters, in order: each to the carrier, then cleared. Returns whether any went. */
   async function sendPending(viewer: string): Promise<boolean> {
@@ -322,7 +338,7 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
     return true;
   }
 
-  async function plan(viewer: string, ask: boolean): Promise<void> {
+  async function plan(viewer: string, ask: boolean, digest: KnowDigestWindow | null): Promise<void> {
     let cut: readonly string[] = [];
     let unreadable: readonly string[] = [];
     await d.sendRows(viewer, async (row) => {
@@ -353,18 +369,31 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       });
       cut = [...left, ...planned.cut];
       unreadable = book.filter((e) => knowAdmitted(e) && e.visibility === 'unreadable').map((e) => e.peer);
-      return planned.row;
+      return digest && knowDigestDue(knowDigestOffset(own.current.key, d.me, viewer), digest.since, digest.now) ? withDigest(planned.row) : planned.row;
     });
     if (cut.length > 0) d.onCut?.(viewer, cut);
     if (unreadable.length > 0) d.onUnreadable?.(viewer, unreadable);
   }
 
+  /**
+   * The periodic check's letter, added to the waiting letters in the plan's own commit. Not when a SMALL or a FULL waits: each lets the
+   * viewer check the table itself (a SMALL ends in the hash of the table it leads to). A field-only letter checks nothing, so a digest
+   * still goes after it. The digest is of the table as it stands after this plan, an empty one too: a lost withdrawal is what it finds.
+   */
+  function withDigest(row: KnowViewerRow): KnowViewerRow {
+    if (row.pending.some((p) => p.carrierClass === 'bulk' || p.bytes[0] === 1)) return row;
+    let digest: Uint8Array;
+    try { digest = knowTableDigest(row.table); } catch { return row; } // our own table can't be read: the next FULL mends it, no digest of it
+    const letter = { batchId: bytesToHex(d.random.bytes(16)), carrierClass: 'letter' as const, bytes: packKnowLetter({ kind: 4, field: row.field, digest }), breakKind: false };
+    return { ...row, pending: [...row.pending, letter] };
+  }
+
   /** Returns whether it stopped at the round limit (a letter may still wait). */
-  async function once(viewer: string, ask: boolean): Promise<boolean> {
+  async function once(viewer: string, ask: boolean, digest: KnowDigestWindow | null): Promise<boolean> {
     // What a stop left behind goes first, then the plan; after every clear the plan runs again until it has no letter.
     await sendPending(viewer);
     for (let round = 0; round < KNOW_SEND_ROUNDS; round++) {
-      await plan(viewer, ask && round === 0);
+      await plan(viewer, ask && round === 0, round === 0 ? digest : null);
       if (!(await sendPending(viewer))) return false;
     }
     return true;
@@ -376,18 +405,22 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       if (state) {
         state.again = true;
         state.ask = state.ask || !!opts.ask;
+        state.digest = state.digest ?? opts.digest ?? null;
         return state.done;
       }
-      const next = { again: false, ask: false, done: Promise.resolve<KnowRunEnd>({ waiting: false }) };
+      const next = { again: false, ask: false, digest: null as KnowDigestWindow | null, done: Promise.resolve<KnowRunEnd>({ waiting: false }) };
       next.done = (async () => {
         try {
           let ask = !!opts.ask;
+          let digest = opts.digest ?? null;
           for (;;) {
-            const waiting = await once(viewer, ask);
+            const waiting = await once(viewer, ask, digest);
             if (!next.again) return { waiting };
             ask = next.ask;
+            digest = next.digest;
             next.again = false;
             next.ask = false;
+            next.digest = null;
           }
         } finally {
           running.delete(viewer);
@@ -395,6 +428,11 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
       })();
       running.set(viewer, next);
       return next.done;
+    },
+    async digestDue(viewer, window) {
+      const own = await d.keySets(viewer, viewer);
+      if (!own || own.current === null) return false;
+      return knowDigestDue(knowDigestOffset(own.current.key, d.me, viewer), window.since, window.now);
     },
     async fieldFor(viewer) {
       return (await d.readRow(viewer))?.field ?? new Uint8Array(KNOW_LETTER_FIELD_BYTES);

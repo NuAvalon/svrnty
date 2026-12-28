@@ -68,6 +68,41 @@ export function decodeKnowTable(bytes: Uint8Array): KnowTable {
   return { edition: bytes.slice(0, KNOW_EDITION_BYTES), places: bytes.slice(HEAD) };
 }
 
+const DIGEST_DOMAIN = 'svrnty:know-digest:v1';
+/**
+ * The digest of one viewer's table for the periodic check: SHA-256(domain | the table's whole byte form), 32 bytes. The byte form
+ * begins with the edition, so the digest binds the places AND which table they are. It is worked out from the table as that viewer
+ * gets it, so two viewers' digests say nothing about each other.
+ */
+export function knowTableDigest(table: Uint8Array): Uint8Array {
+  decodeKnowTable(table); // not a table: throws, never a digest of something else
+  return sha256(concatBytes(lpStr(DIGEST_DOMAIN), lpBin(table)));
+}
+
+/** The periodic check's period: each viewer is due once in it. */
+export const KNOW_DIGEST_PERIOD_MS = 14 * 24 * 60 * 60 * 1000;
+const OFFSET_DOMAIN = 'svrnty:know-digest-offset:v1';
+
+/**
+ * Where in each period viewer `viewerFp` is due: a keyed hash under the pair key with that viewer, so nobody who holds only the two
+ * fingerprints can work out the instants (a relay could otherwise test who gets letters at whose instants). A new pair key moves the
+ * offset: one digest early or one missed, nothing worse.
+ */
+export function knowDigestOffset(pairKey: Uint8Array, myFp: string, viewerFp: string): number {
+  if (!(pairKey instanceof Uint8Array) || pairKey.length === 0) throw new Error('know-tables: a digest offset needs the pair key');
+  const h = hmac(sha256, pairKey, concatBytes(lpStr(OFFSET_DOMAIN), lpBin(hexToBytes(myFp)), lpBin(hexToBytes(viewerFp))));
+  // 48 bits are enough and stay exact in a number.
+  let n = 0;
+  for (let i = 0; i < 6; i++) n = n * 256 + h[i];
+  return n % KNOW_DIGEST_PERIOD_MS;
+}
+
+/** True when one of the instants k x period + offset lies after `since` and not after `now`. However many lie there, it is one answer. */
+export function knowDigestDue(offset: number, since: number, now: number): boolean {
+  if (!(now > since)) return false;
+  return Math.floor((now - offset) / KNOW_DIGEST_PERIOD_MS) > Math.floor((since - offset) / KNOW_DIGEST_PERIOD_MS);
+}
+
 /** The padding of one place: HMAC-SHA256(pad key, domain | viewer | edition | place | writes), 32 bytes. */
 export function knowPadding({ padKey, viewerFp, edition, place, writes }: {
   padKey: Uint8Array;

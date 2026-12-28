@@ -26,6 +26,18 @@ test('11 all kinds round trip through the letter carrier without inner padding',
   }
 });
 
+test('16 a digest letter: the field and 32 bytes of digest, in the same cell as any letter', () => {
+  const d = Uint8Array.from({ length: 32 }, (_, i) => i * 3);
+  const bytes = packKnowLetter({ kind: 4, field, digest: d });
+  assert.equal(bytes.length, 135);
+  assert.deepEqual([bytes[0], bytes[101], bytes[102]], [4, 0, 32]);
+  assert.equal(frameBody(bytes, 'letter').length, 1024);
+  assert.deepEqual(readKnowLetter(unframeBody(frameBody(bytes, 'letter'))), { state: 'read', field, part: { kind: 'digest', digest: d } });
+  for (const bad of [undefined, new Uint8Array(31), new Uint8Array(33)]) assert.throws(() => packKnowLetter({ kind: 4, field, digest: bad }));
+  assert.throws(() => packKnowLetter({ kind: 4, field, digest: d, small: large }));
+  for (const kind of [1, 2, 3] as const) assert.throws(() => packKnowLetter({ kind, field, small: kind === 1 ? large : undefined, digest: d }));
+});
+
 test('packer rejects bad fields, absent or oversized parts and unexpected parts', () => {
   for (const length of [99, 101]) assert.throws(() => packKnowLetter({ kind: 2, field: new Uint8Array(length) }));
   for (const small of [undefined, new Uint8Array(), new Uint8Array(866)]) {
@@ -41,7 +53,11 @@ function frame(kind: number, length: number, actual = length) {
 }
 
 const cases: [string, Uint8Array][] = [
-  ['unknown kind', frame(4, 0)],
+  ['unknown kind', frame(5, 0)],
+  ['a digest letter without a digest', frame(4, 0)],
+  ['a digest one byte short', frame(4, 31)],
+  ['a digest one byte long', frame(4, 33)],
+  ['a digest length under another kind', frame(3, 32)],
   ['length 866', frame(1, 866)],
   ['length 5 with ask', frame(2, 5)],
   ['extra byte', frame(1, 5, 6)],

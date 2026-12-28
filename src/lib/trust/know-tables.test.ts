@@ -12,6 +12,7 @@ import {
   buildKnowFull,
   decodeKnowTable,
   decodeKnowViewerState,
+  knowTableDigest,
   drawKnowPlaces,
   encodeKnowTable,
   encodeKnowViewerState,
@@ -258,4 +259,22 @@ test('sizes: a reader takes 3,840 places; the sender never builds or keeps more 
   assert.throws(() => drawKnowPlaces([], 3840, seeded(1)));
   assert.throws(() => newKnowViewerState(ED, 3840, new Map()));
   assert.throws(() => knowPadding({ padKey: KEY, viewerFp: VIEWER, edition: ED, place: 1920, writes: 0 }));
+});
+
+test('the digest of a table binds the places and the edition, and is of a table only', () => {
+  const places = Uint8Array.from({ length: 240 * 32 }, (_, i) => (i * 5) & 0xff);
+  const t = encodeKnowTable({ edition: ED, places });
+  const d = knowTableDigest(t);
+  assert.equal(d.length, 32);
+  assert.deepEqual(knowTableDigest(t.slice()), d, 'the same bytes, the same digest');
+  // Worked out by hand from the rule: SHA-256(lp(domain) | lp(table)), each length as 4 bytes big endian.
+  const lp = (b: Uint8Array) => { const out = new Uint8Array(4 + b.length); new DataView(out.buffer).setUint32(0, b.length, false); out.set(b, 4); return out; };
+  const domain = new TextEncoder().encode('svrnty:know-digest:v1');
+  const whole = new Uint8Array([...lp(domain), ...lp(t)]);
+  assert.equal(bytesToHex(d), bytesToHex(sha256(whole)));
+  const onePlace = places.slice(); onePlace[32 * 7] ^= 1;
+  assert.notDeepEqual(knowTableDigest(encodeKnowTable({ edition: ED, places: onePlace })), d, 'one place differs');
+  assert.notDeepEqual(knowTableDigest(encodeKnowTable({ edition: new Uint8Array(16).fill(0x12), places })), d, 'another edition, the same places');
+  assert.throws(() => knowTableDigest(t.slice(0, t.length - 1)), 'not a table: no digest');
+  assert.throws(() => knowTableDigest(new Uint8Array(0)));
 });

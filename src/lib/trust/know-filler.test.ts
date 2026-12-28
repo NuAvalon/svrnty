@@ -8,8 +8,9 @@ import assert from 'node:assert/strict';
 import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
 import {
   createKnowFiller, holdGuardedDeliver, holdGuardedKeySets, KnowFillerLockedError, KnowKeyUnsettledError,
-  KNOW_FILLER_MAX_WAIT_LOOKS, KNOW_FILLER_REPAIR_SLICE,
+  KNOW_DIGEST_ROUND_GAP_MS, KNOW_FILLER_MAX_WAIT_LOOKS, KNOW_FILLER_REPAIR_SLICE,
 } from './know-filler';
+import { knowDigestDue } from './know-tables';
 
 const A = '12'.repeat(32), B = 'fe'.repeat(32), C = '77'.repeat(32), V = 'c4'.repeat(32);
 
@@ -342,4 +343,245 @@ test('a nudge that fails still closes its event', async () => {
   });
   await assert.rejects(filler.nudge({ kind: 'shown' }), /unreadable/);
   assert.deepEqual(calls, ['drop', 'event>', '<event']);
+});
+
+// The periodic check's rounds. A world of its own: the clock row, the time, and which viewers are due in which window.
+function digestWorld(people: string[] = [A, B, C]) {
+  const s = {
+    locked: false,
+    now: 1_000_000_000,
+    stored: null as number | null,
+    clockFails: false,
+    /** Due when the viewer is in this set; the window each was asked with is kept. */
+    due: new Set<string>(),
+    lockAfterRuns: -1,
+    /** How many clock writes still fail; the viewers whose next digestDue, or next run with a digest, throws once. */
+    writeFails: 0,
+    dueThrows: new Set<string>(),
+    runThrows: new Set<string>(),
+    /** When set, each viewer's own instants decide (offset in ms); a viewer in `alwaysThrows` never answers. */
+    offsets: null as Map<string, number> | null,
+    alwaysThrows: new Set<string>(),
+  };
+  const asked: Array<{ viewer: string; since: number; now: number }> = [];
+  const runs: Array<{ viewer: string; digest: { since: number; now: number } | null }> = [];
+  const writes: number[] = [];
+  let reads = 0;
+  const filler = createKnowFiller({
+    sender: {
+      async run(viewer, opts) {
+        runs.push({ viewer, digest: opts?.digest ?? null });
+        if (runs.length === s.lockAfterRuns) s.locked = true;
+        if (opts?.digest && s.runThrows.delete(viewer)) throw new Error('the run failed');
+        return { waiting: false };
+      },
+      async digestDue(viewer, window) {
+        asked.push({ viewer, ...window });
+        if (s.dueThrows.delete(viewer) || s.alwaysThrows.has(viewer)) throw new Error('the key set is unreadable');
+        if (s.offsets) return knowDigestDue(s.offsets.get(viewer)!, window.since, window.now);
+        return s.due.has(viewer);
+      },
+    },
+    receiver: { async openKnowRow() { return 'open' as const; }, async forgetKnowPeer() {}, async askForEmptyKnowRows() {} },
+    unlocked: () => !s.locked,
+    viewers: async () => [...people],
+    latched: async () => false,
+    forgetRow: async () => {},
+    pause: async () => {},
+    now: () => s.now,
+    digestClock: {
+      async read() { reads += 1; if (s.clockFails) throw new Error('the clock row is unreadable'); return s.stored; },
+      async write(at) {
+        if (s.writeFails > 0) { s.writeFails -= 1; throw new Error('the clock row could not be written'); }
+        writes.push(at);
+        s.stored = at;
+      },
+    },
+  });
+  return { s, asked, runs, writes, filler, reads: () => reads };
+}
+
+test('FD1 periodic check, first run: no stored time means store now and send nothing; a stored time LATER than now counts the same', async () => {
+  const w = digestWorld();
+  w.s.due = new Set([A, B, C]);
+  await w.filler.look();
+  assert.deepEqual(w.writes, [w.s.now]);
+  assert.equal(w.runs.length, 0);
+  assert.equal(w.asked.length, 0);
+  // A clock that was wrong, then put right: the stored time lies ahead. Without this one day of a wrong clock silences the check.
+  const v = digestWorld();
+  v.s.stored = v.s.now + 5 * 24 * 3600_000;
+  v.s.due = new Set([A]);
+  await v.filler.look();
+  assert.deepEqual(v.writes, [v.s.now]);
+  assert.equal(v.runs.length, 0);
+});
+
+test('FD2 a round stores the time it BEGAN, asks every viewer for that one window, and plans only the due ones, with a digest', async () => {
+  const w = digestWorld();
+  const begin = w.s.now;
+  w.s.stored = begin - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.due = new Set([B]);
+  // The clock moves while the round runs: the stored time must be the begin, or whoever fell due meanwhile is skipped.
+  const run = w.filler.look();
+  w.s.now += 60_000;
+  await run;
+  assert.deepEqual(w.asked.map((a) => a.viewer), [A, B, C]);
+  assert.ok(w.asked.every((a) => a.since === begin - KNOW_DIGEST_ROUND_GAP_MS && a.now === begin));
+  assert.deepEqual(w.runs, [{ viewer: B, digest: { since: begin - KNOW_DIGEST_ROUND_GAP_MS, now: begin } }]);
+  assert.deepEqual(w.writes, [begin]);
+});
+
+test('FD3 a look before the gap has passed reads the clock once, then nothing until the gap is over', async () => {
+  const w = digestWorld();
+  w.s.stored = w.s.now - 1000;
+  w.s.due = new Set([A]);
+  await w.filler.look();
+  await w.filler.look();
+  await w.filler.look();
+  assert.equal(w.reads(), 1);
+  assert.equal(w.runs.length, 0);
+  w.s.now = w.s.stored + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  assert.equal(w.reads(), 2);
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A]);
+});
+
+test('FD4 however many periods passed since the stored time, one window per round, so one digest per viewer at that look', async () => {
+  const w = digestWorld();
+  w.s.stored = w.s.now - 200 * 24 * 3600_000;
+  w.s.due = new Set([A, C]);
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A, C]);
+  assert.equal(w.asked.filter((a) => a.viewer === A).length, 1);
+});
+
+test('FD5 a round cut short by a lock stores nothing, so the next round goes again; a clock that can not be read stops nothing else', async () => {
+  const w = digestWorld();
+  w.s.stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.due = new Set([A, B, C]);
+  w.s.lockAfterRuns = 1;
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A]);
+  assert.deepEqual(w.writes, []);
+  // Unlocked again, the very next look goes again with the same window: a lock does not wait out the gap.
+  w.s.locked = false;
+  await w.filler.look();
+  assert.deepEqual(w.runs.slice(1).map((r) => r.viewer), [A, B, C]);
+  assert.deepEqual(w.writes, [w.s.now]);
+  const v = digestWorld();
+  v.s.clockFails = true;
+  await v.filler.look();
+  assert.equal(v.runs.length, 0);
+  assert.deepEqual(v.writes, []);
+});
+
+test('FD6 the unlock repair ends with a round; without a clock there is no round and a look with nothing marked reads nothing', async () => {
+  const w = digestWorld();
+  w.s.stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.due = new Set([C]);
+  await w.filler.repair();
+  assert.deepEqual(w.runs.filter((r) => r.digest !== null).map((r) => r.viewer), [C]);
+  assert.deepEqual(w.writes, [w.s.now]);
+  const plain = world();
+  await plain.filler.look();
+  assert.deepEqual(plain.calls, []);
+});
+
+test('FD7 a clock write that fails after a round does not send the digests again at the next look: the round waits out the gap, then goes once', async () => {
+  const w = digestWorld();
+  const stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.stored = stored;
+  w.s.due = new Set([A]);
+  w.s.writeFails = 1;
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A], 'CONTROL: the round ran');
+  assert.deepEqual(w.writes, [], 'and its write failed');
+  const begin = w.s.now;
+  for (let i = 1; i <= 3; i++) {
+    w.s.now = begin + i * 5000;
+    await w.filler.look();
+  }
+  assert.equal(w.runs.length, 1, 'no digest again inside the gap');
+  assert.equal(w.reads(), 1, 'nor a clock read');
+  w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  assert.equal(w.reads(), 2, 'after the gap, one round');
+  assert.deepEqual(w.runs.slice(1).map((r) => r.viewer), [A], 'the stored time is still the old one, so A is due once more (the bound)');
+  assert.deepEqual(w.writes, [w.s.now]);
+});
+
+test('FD8 a viewer whose digestDue throws is asked again at the next round, from the window it missed; the others go on and the time is stored', async () => {
+  const w = digestWorld();
+  const stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.stored = stored;
+  w.s.due = new Set([A, B, C]);
+  w.s.dueThrows = new Set([B]);
+  const begin = w.s.now;
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A, C], 'B could not be asked');
+  assert.deepEqual(w.writes, [begin], 'the others are done: the time is stored');
+  w.s.due = new Set([B]);
+  w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  const second = w.asked.slice(3);
+  assert.deepEqual(second.map((a) => [a.viewer, a.since]), [[A, begin], [B, stored], [C, begin]], 'B is asked from the window it missed');
+  assert.deepEqual(w.runs.slice(2), [{ viewer: B, digest: { since: stored, now: w.s.now } }]);
+});
+
+test('FD9 a viewer whose digest run throws is planned again at the next round, from the window it missed', async () => {
+  const w = digestWorld();
+  const stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.stored = stored;
+  w.s.due = new Set([A, B]);
+  w.s.runThrows = new Set([B]);
+  const begin = w.s.now;
+  await w.filler.look();
+  // The same look then tries the marked B again WITHOUT a digest (the mark's retry): that run can't carry it.
+  assert.deepEqual(w.runs.filter((r) => r.digest !== null).map((r) => r.viewer), [A, B], 'CONTROL: B was planned with a digest, and that run threw');
+  assert.deepEqual(w.writes, [begin]);
+  const firstLook = w.runs.length;
+  w.s.due = new Set([B]);
+  w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  const digests = w.runs.slice(firstLook).filter((r) => r.digest !== null);
+  assert.deepEqual(digests, [{ viewer: B, digest: { since: stored, now: w.s.now } }]);
+});
+
+test('FD10 a clock that was a year ahead, then put right, does not silence the check while the app stays open: a time in memory further than one gap away counts as unknown', async () => {
+  const w = digestWorld();
+  const right = w.s.now;
+  w.s.now = right + 365 * 24 * 3600_000;
+  await w.filler.look();
+  assert.deepEqual(w.writes, [w.s.now], 'CONTROL: the wrong clock is stored as a first run');
+  w.s.now = right;
+  w.s.due = new Set([A]);
+  await w.filler.look();
+  assert.deepEqual(w.writes.slice(1), [right], 'put right: the stored time is read again and, lying ahead, counts as a first run');
+  assert.equal(w.runs.length, 0);
+  for (let day = 1; day <= 3; day++) {
+    w.s.now = right + day * KNOW_DIGEST_ROUND_GAP_MS;
+    await w.filler.look();
+  }
+  assert.deepEqual(w.runs.filter((r) => r.digest !== null).map((r) => r.viewer), [A, A, A], 'a round on each day after');
+});
+
+test('FD11 one viewer who always fails does not hold the clock still: in 14 daily looks each other viewer gets exactly one digest', async () => {
+  const day = KNOW_DIGEST_ROUND_GAP_MS;
+  const w = digestWorld();
+  const start = 100 * 14 * day;
+  w.s.now = start;
+  w.s.stored = start - day;
+  w.s.offsets = new Map([[A, 2 * day + 5], [B, 6 * day], [C, 9 * day + 7]]);
+  w.s.alwaysThrows = new Set([B]);
+  for (let i = 0; i < 14; i++) {
+    w.s.now = start + i * day;
+    await w.filler.look();
+  }
+  const digests = w.runs.filter((r) => r.digest !== null).map((r) => r.viewer);
+  assert.deepEqual(digests.filter((v) => v === A).length, 1, 'A once');
+  assert.deepEqual(digests.filter((v) => v === C).length, 1, 'C once');
+  assert.equal(digests.includes(B), false);
+  assert.equal(w.writes.length, 14, 'the time is stored at every round');
+  assert.ok(w.asked.filter((a) => a.viewer === B).every((a) => a.since === start - day), 'B is always asked from the window it first missed');
 });

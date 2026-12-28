@@ -5,7 +5,7 @@ import type { CarrierIncoming, CarrierOutgoing } from '@/lib/carrier/update-carr
 import { createSealedKnowTableStore, KnowTableError, type KnowTableStore } from './know-table-store';
 import { KNOW_SLOT_BYTES, myKnowSlot } from './know-slot';
 import { createKnowTies } from './know-ties';
-import { decodeKnowTable, encodeKnowTable } from './know-tables';
+import { decodeKnowTable, encodeKnowTable, knowTableDigest } from './know-tables';
 import { buildSmall } from './know-small';
 import { KNOW_LETTER_FIELD_BYTES, packKnowLetter } from './know-letter';
 import { KNOW_ASKS_PER_DAY, KNOW_FEATURE, KNOW_FULL_FEATURE, KNOW_WIRED_TABLE_PLACES, createKnowAskBudget, createKnowReceiver } from './know-wiring';
@@ -385,4 +385,116 @@ test('the repair runs while the session is locked: openKnowRow throws and a row 
   assert.equal(await w.receiver.openKnowRow(A), 'open');
   assert.equal(digest(await w.tables.tableOf(A)), digest(a));
   assert.deepEqual(w.ties.ties(), [[A, B]]);
+});
+
+// The periodic check: a letter with the digest of the table the reader should hold.
+const check = (of: Uint8Array, f = field()) => packKnowLetter({ kind: 4, field: f, digest: knowTableDigest(of) });
+
+test('DG1 a digest letter that names the table held: nothing is written and nothing is asked, and its Trust field counts', async () => {
+  const w = await world();
+  const { a, b } = await w.lit();
+  const before = new Map(w.rows);
+  await w.letter(A, 2, check(a, field(6)));
+  assert.deepEqual(w.rows, before, 'no row was written');
+  assert.deepEqual(w.fields.at(-1), [A, 6]);
+  assert.deepEqual(w.ties.ties(), [[A, B]]);
+  assert.equal(w.sent.length, 0);
+  // The table still takes the next SMALL: the digest letter did not move the order.
+  await w.letter(A, 3, hideOf(a).letter);
+  assert.deepEqual(w.ties.ties(), []);
+  assert.equal(digest(await w.tables.tableOf(B)), digest(b));
+});
+
+test('DG2 a digest that names another table: that sender\'s table goes and one ASK goes; nobody else\'s table is touched; the FULL brings it back', async () => {
+  const cases: Array<[string, (a: Uint8Array) => Uint8Array]> = [
+    ['another edition, the same places', (a) => check(encodeKnowTable({ edition: new Uint8Array(16).fill(8), places: decodeKnowTable(a).places }))],
+    ['the same edition, one place differs', (a) => check(hideOf(a).after)],
+    ['a digest of nothing we know', () => packKnowLetter({ kind: 4, field: field(), digest: new Uint8Array(32).fill(1) })],
+  ];
+  for (const [name, bad] of cases) {
+    const w = await world();
+    const { a, b } = await w.lit();
+    await w.letter(A, 2, bad(a));
+    assert.equal(await w.tables.tableOf(A), null, `${name}: the sender's table is dropped`);
+    assert.equal(digest(await w.tables.tableOf(B)), digest(b), `${name}: the other sender's table stands`);
+    assert.deepEqual(w.ties.ties(), [], `${name}: the tie is dark`);
+    assert.deepEqual(w.sent.map((o) => [o.peer, o.feature, o.ref]), [[A, KNOW_FEATURE, 'ask-1']], `${name}: one ASK, to that sender`);
+    await w.full(A, 3, a);
+    assert.equal(digest(await w.tables.tableOf(A)), digest(a), `${name}: the table is back`);
+    assert.deepEqual(w.ties.ties(), [[A, B]], name);
+  }
+});
+
+test('DG3 an old digest letter handed over after the table moved on changes nothing, the first time and again', async () => {
+  const w = await world();
+  const { a } = await w.lit();
+  const old = check(a);
+  const hide = hideOf(a);
+  await w.letter(A, 3, hide.letter); // the table moved on before the digest letter (number 2) came
+  const after = new Map(w.rows);
+  await w.letter(A, 2, old);
+  await w.letter(A, 2, old);
+  assert.deepEqual(w.rows, after, 'the digest of the table before the change wrote nothing');
+  assert.equal(digest(await w.tables.tableOf(A)), digest(hide.after));
+  assert.equal(w.sent.length, 0);
+  // And one that was used once (it named the table held) is handed over again after a later change: nothing.
+  await w.letter(A, 4, check(hide.after));
+  const show = small(hide.after, slotOf(A, B));
+  await w.letter(A, 5, show.letter);
+  await w.letter(A, 4, check(hide.after));
+  assert.equal(digest(await w.tables.tableOf(A)), digest(show.after));
+  assert.equal(w.sent.length, 0);
+});
+
+test('DG7 a digest letter that overtakes a SMALL still on its way: the table goes and ONE ask goes; the late SMALL asks nothing again; the FULL mends it', async () => {
+  const w = await world();
+  const { a } = await w.lit();
+  const hide = hideOf(a);
+  // The sender sent the SMALL (number 3) and then, at a round, the digest of the table it leads to (number 4). The digest comes first.
+  await w.letter(A, 4, check(hide.after));
+  assert.equal(await w.tables.tableOf(A), null, 'the table that does not match is dropped');
+  assert.deepEqual(w.sent.map((o) => [o.peer, o.ref]), [[A, 'ask-1']]);
+  const after = new Map(w.rows);
+  await w.letter(A, 3, hide.letter);
+  await w.letter(A, 3, hide.letter);
+  assert.deepEqual(w.rows, after, 'the late SMALL, older than the drop, writes nothing');
+  assert.equal(w.sent.length, 1, 'and asks nothing again');
+  await w.full(A, 5, hide.after);
+  assert.equal(digest(await w.tables.tableOf(A)), digest(hide.after));
+});
+
+test('DG4 an empty row and no row: a digest letter asks nothing itself and writes nothing', async () => {
+  const w = await world();
+  await w.receiver.openKnowRow(A);
+  const before = new Map(w.rows);
+  await w.letter(A, 1, check(table(1, null)));
+  await w.letter(C, 1, check(table(1, null)));
+  assert.deepEqual(w.rows, before);
+  assert.equal(w.sent.length, 0);
+  assert.equal(await w.tables.tableOf(A), null);
+});
+
+test('DG5 a contact who sends a wrong digest again and again uses no more than the day\'s ASKs and never touches another\'s table', async () => {
+  const w = await world();
+  const { a, b } = await w.lit();
+  let seq = 2;
+  for (let round = 0; round < KNOW_ASKS_PER_DAY + 2; round++) {
+    await w.letter(A, seq++, packKnowLetter({ kind: 4, field: field(), digest: new Uint8Array(32).fill(round + 1) }));
+    assert.equal(await w.tables.tableOf(A), null, 'their own table is dark');
+    await w.full(A, seq++, a); // the answer to the ASK, or the sender's next whole table
+    assert.equal(digest(await w.tables.tableOf(B)), digest(b));
+  }
+  assert.equal(w.sent.length, KNOW_ASKS_PER_DAY, 'the day\'s count holds');
+  assert.equal(w.sent.every((o) => o.peer === A), true);
+  assert.equal(w.receiver.asksDropped(), 2);
+});
+
+test('DG6 our own table can not be read as a table when a digest letter comes: it goes and is asked for, and the handler does not throw', async () => {
+  const w = await world();
+  const { a } = await w.lit();
+  const rowOf = w.tables.rowOf.bind(w.tables);
+  w.tables.rowOf = async (peer) => { const row = await rowOf(peer); return row && row.table ? { ...row, table: row.table.slice(0, 100) } : row; };
+  await w.letter(A, 2, check(a));
+  assert.equal(await w.tables.tableOf(A), null);
+  assert.equal(w.sent.length, 1);
 });
