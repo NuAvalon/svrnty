@@ -146,6 +146,8 @@ function tablesOf(owner: string): KnowTableStore {
 export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: KnowFillOptions = {}): KnowFill {
   // The book as the plan in progress read it. The wiring asks for the book once per plan and then for each contact's key sets, in
   // the same callback; those key reads take "unsettled" from this, not from a read of their own.
+  // The rule a caller keeps: key sets are asked only inside a plan, after that plan's own book read. Then this is never older than
+  // the asking plan's book read: two plans that overlap can only replace it with a newer one.
   let planned: Map<string, Person> | null = null;
   const book = async (): Promise<KnowBookEntry[]> => {
     opts.onRead?.('book');
