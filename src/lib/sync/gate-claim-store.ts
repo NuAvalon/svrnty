@@ -6,9 +6,20 @@
 //        nowhere else once the message is gone, so a stored K cannot be joined to the book even by someone who holds the salt and the book. No pass id, nonce, sender or body is ever stored.
 //   row  `gc:<owner>:<tag>:<K>`, owner = the canonical 64-hex fingerprint, tag = first 8 bytes of HMAC(salt, tag label): one owner's rows under one salt are one key range, and without the salt a
 //        tag names no one. The owner is in clear (as in gc_salt:<owner>) so that this owner's rows under ANOTHER tag are computable without any old salt: that is what lets an orphan sweep exist.
-//   value (sealed by the caller's seal, never read here in the clear): { st: 'pending' | 'done', until: keep-until epoch, leaseUntil: ms, env: the envelope that took the claim }.
+//   value (sealed by the caller's seal, never read here in the clear): { st: 'pending' | 'done', until: keep-until epoch, leaseUntil: ms, env: the envelope that took the claim, by: the pass's tag }.
+//   by   = first 8 bytes of HMAC(salt, own label || pass id), INSIDE the sealed value: a copied, locked disk shows a row count per owner, as before, and nothing per contact. It goes with the salt.
 //
-// claim() answers 'won' | 'duplicate' | 'busy' and THROWS on every fault. It never answers a bare false: false would read as "duplicate", be acked, and lose a legitimate message.
+// NO CONTACT CAN USE THE STORE UP. A full store refuses everybody's mail, so from HALF full on one pass may hold at most a SHARE of the rows; a new message over it is answered 'pass-full' BEFORE its row
+// is written (or the refusals themselves would fill the store). Under half nobody is refused. The count per pass is in memory only and is made by tidy(), which opens every row once per unlock; until
+// it has run nobody is refused. Two tabs count apart, so the share may be passed by a little.
+//
+// tidy() ALSO FREES the rows no pass can use any more: those of a pass that is not in the owner's book (a Block, a Remove, a set that ended), and the expired ones. THE ORDER MATTERS: it opens a piece of rows
+// FIRST and reads the book AFTER that, right before the delete. A pass is in the book before its first row exists, so a row whose pass is missing then belongs to a pass that has left; a pass id is 16 fresh
+// random bytes and never comes back by an Unblock or a new link. (A backup from before the Remove, loaded on the same phone, does bring it back: a restored phone has no rows for anybody either.)
+// Expired is judged by the caller's epoch over the WHOLE range, so a clock far ahead would empty the store: without a clock somebody has checked the caller gives null (live-book-poll.ts).
+// It asks the BOOK, not the button, so no Remove or Block has to tell it anything, and nothing is written down: stopped by a lock or a reload, the first tidy after the next unlock does it all.
+//
+// claim() answers 'won' | 'duplicate' | 'busy' | 'pass-full' and THROWS on every fault. It never answers a bare false: false would read as "duplicate", be acked, and lose a legitimate message.
 //   absent                                  -> add() one pending row: 'won'. Of two concurrent add()s exactly one wins; that is the whole cross-tab atomicity.
 //   past its keep-until epoch (any state)   -> free again: taken over, 'won' (an expired record never blocks).
 //   done                                    -> 'duplicate' (safe to ack).
@@ -22,10 +33,11 @@
 
 import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex, concatBytes, utf8ToBytes } from '@noble/hashes/utils.js';
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 
 export const CLAIM_KEY_LABEL = 'svrnty:gate-claim:v1';
 export const CLAIM_TAG_LABEL = 'svrnty:gate-claim-tag:v1';
+export const CLAIM_PASS_LABEL = 'svrnty:gate-claim-pass:v1';
 export const CLAIM_ROW_PREFIX = 'gc:';
 /** The owner segment of every row key: the CANONICAL fingerprint (strict 64 lower-case hex), so a mistyped owner can never open a second range that a sweep would not see. */
 export const CLAIM_OWNER_PATTERN = /^[0-9a-f]{64}$/;
@@ -39,15 +51,25 @@ export const CLAIM_LEASE_MS = 5 * 60 * 1000;
 export const CLAIM_MAX_ATTEMPTS = 5;
 /** The most rows one prune opens: each row is sealed, so a prune pays one decrypt per row it looks at. */
 export const CLAIM_PRUNE_BUDGET = 2_000;
+/** From cap / CLAIM_PRESSURE rows on, one pass may hold at most cap / CLAIM_SHARE of them (50,000 and 10,000 with the default cap). */
+export const CLAIM_PRESSURE = 2;
+export const CLAIM_SHARE = 10;
+/** The longest listing a database takes (an unsigned 32-bit count): tidy asks for every row. */
+const ALL_ROWS = 0xffffffff;
+/** How many rows tidy opens before it pauses: opening 500 at a time held a slowed browser for over a second. */
+export const CLAIM_TIDY_PIECE = 50;
 const ENV_MAX_CHARS = 512;
 
-export type ClaimAnswer = 'won' | 'duplicate' | 'busy';
+/** 'pass-full' = the store is under pressure and this pass holds its share: nothing was written, and it is not a fault of this device. */
+export type ClaimAnswer = 'won' | 'duplicate' | 'busy' | 'pass-full';
 
 export interface ClaimRecord {
   st: 'pending' | 'done';
   until: number;
   leaseUntil: number;
   env: string;
+  /** Whose row it is: claimPassTagHex, 16 hex. Never the pass id. */
+  by: string;
 }
 
 /** The rows. `raw` is whatever the store returned for a row: it is the compare token of cas()/remove(), never interpreted here. */
@@ -146,6 +168,15 @@ export interface ClaimArgs {
 
 export type SettleArgs = Omit<ClaimArgs, 'keepUntilEpoch'>;
 
+export interface TidyArgs {
+  /** null = nobody has checked this phone's clock now: nothing counts as expired, and only the rows of passes that have left go. */
+  nowEpoch: number | null;
+  /** The ids of the passes in the owner's book NOW, 32 lower-case hex each. Asked again for every piece. It must THROW when the book cannot be read: an unreadable book is never an empty one. */
+  passIds: () => Promise<readonly string[]>;
+  /** Between two pieces: lets the screen breathe. */
+  pause: () => Promise<void>;
+}
+
 export interface GateClaimStore {
   claim(a: ClaimArgs): Promise<ClaimAnswer>;
   settle(a: SettleArgs): Promise<void>;
@@ -165,6 +196,11 @@ export interface GateClaimStore {
    * row still being the token the prefix was read with, so a tab holding a STALE salt cannot delete a NEWER tag's live rows: it throws ClaimSaltStale and deletes nothing.
    */
   sweepOrphans(): Promise<{ removed: number; more: boolean }>;
+  /**
+   * Open every row once, in pieces: delete the rows whose pass is not in the book, the expired and the corrupt ones, and count the rest per pass. It runs only when it is OWED: the first time after an unlock,
+   * in a new epoch, or when a pass that holds rows has left the book. null = not owed, or already running. A throw deletes nothing more and leaves it owed.
+   */
+  tidy(a: TidyArgs): Promise<{ freed: number; expired: number; kept: number } | null>;
   /** Delete this owner's rows and salt, then lock. */
   purge(): Promise<void>;
   /** Lock: drop the salt from memory. The rows stay sealed on disk; a new store over the same ports reads them again. */
@@ -179,6 +215,13 @@ export function claimKeyHex(salt: Uint8Array, passId: Uint8Array, nonce: Uint8Ar
   if (!(passId instanceof Uint8Array) || passId.length !== CLAIM_PASS_ID_BYTES) throw new Error(`the pass id must be exactly ${CLAIM_PASS_ID_BYTES} bytes`);
   if (!(nonce instanceof Uint8Array) || nonce.length !== CLAIM_NONCE_BYTES) throw new Error(`the message nonce must be exactly ${CLAIM_NONCE_BYTES} bytes`);
   return bytesToHex(hmac(sha256, salt, concatBytes(utf8ToBytes(CLAIM_KEY_LABEL), passId, nonce)));
+}
+
+/** Which pass a row belongs to, 16 hex: fixed width, its own label, and nobody can join it to a pass id without the salt. */
+export function claimPassTagHex(salt: Uint8Array, passId: Uint8Array): string {
+  if (!(salt instanceof Uint8Array) || salt.length !== CLAIM_SALT_BYTES) throw new Error(`the claim salt must be exactly ${CLAIM_SALT_BYTES} bytes`);
+  if (!(passId instanceof Uint8Array) || passId.length !== CLAIM_PASS_ID_BYTES) throw new Error(`the pass id must be exactly ${CLAIM_PASS_ID_BYTES} bytes`);
+  return bytesToHex(hmac(sha256, salt, concatBytes(utf8ToBytes(CLAIM_PASS_LABEL), passId)).slice(0, 8));
 }
 
 /** The owner's range tag, 16 hex. */
@@ -209,11 +252,11 @@ export function claimOwnerPrefix(owner: string): string {
 function parseRecord(x: unknown): ClaimRecord {
   if (!x || typeof x !== 'object' || Array.isArray(x)) throw new Error('a replay record is unreadable');
   const r = x as Record<string, unknown>;
-  if (Object.keys(r).length !== 4) throw new Error('a replay record is unreadable');
-  if ((r.st !== 'pending' && r.st !== 'done') || !isWhole(r.until) || !isWhole(r.leaseUntil) || typeof r.env !== 'string' || r.env.length === 0 || r.env.length > ENV_MAX_CHARS) {
+  if (Object.keys(r).length !== 5) throw new Error('a replay record is unreadable');
+  if ((r.st !== 'pending' && r.st !== 'done') || !isWhole(r.until) || !isWhole(r.leaseUntil) || typeof r.env !== 'string' || r.env.length === 0 || r.env.length > ENV_MAX_CHARS || typeof r.by !== 'string' || !/^[0-9a-f]{16}$/.test(r.by)) {
     throw new Error('a replay record is unreadable');
   }
-  return { st: r.st, until: r.until, leaseUntil: r.leaseUntil, env: r.env };
+  return { st: r.st, until: r.until, leaseUntil: r.leaseUntil, env: r.env, by: r.by };
 }
 
 /**
@@ -276,6 +319,17 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
   let cachedToken: ClaimSaltToken = null; // the salt row as it was loaded: the claim's write is atomic with it
   let locked = false;
   let counts: Record<string, number> = {};
+  const pressure = Math.max(1, Math.floor(cap / CLAIM_PRESSURE));
+  const share = Math.max(1, Math.floor(cap / CLAIM_SHARE));
+  /** Rows per pass tag, in memory only: null until tidy has walked the whole range in this unlock. */
+  let held: { epoch: number | null; prefix: string; of: Map<string, number> } | null = null;
+  /** The rows added while tidy walks (key -> pass tag): its listing may or may not hold them, so they are counted from here and skipped there. */
+  let meanwhile: Map<string, string> | null = null;
+  const one = (of: Map<string, number>, by: string, n: 1 | -1): void => {
+    const next = (of.get(by) ?? 0) + n;
+    if (next > 0) of.set(by, next);
+    else of.delete(by);
+  };
 
   // The store's OWN salt buffer never leaves this closure. ensureSalt() makes sure it is loaded and returns nothing; withSalt() is the way to READ it (a detached copy, strings out); takeSaltCopy()
   // is the one raw exit (rotateSalt's port takes bytes). unload, purge and rotateSalt zero the cached buffer in place, which is safe because nobody else holds it.
@@ -375,6 +429,73 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     }
   }
 
+  async function tidy(a: TidyArgs): Promise<{ freed: number; expired: number; kept: number } | null> {
+    if (!a || (a.nowEpoch !== null && !isWhole(a.nowEpoch))) throw new Error('the current epoch must be a whole number, 0 or more');
+    const { nowEpoch } = a;
+    const lives = (rec: ClaimRecord): boolean => nowEpoch === null || rec.until > nowEpoch;
+    if (meanwhile) return null;
+    const added = new Map<string, string>();
+    meanwhile = added; // before the first await: a second caller finds it running, and no row added from here on is missed
+    try {
+      await ensureSalt();
+      /** The tags of the passes in the book at this moment, under the salt this walk started with. */
+      const inBook = async (): Promise<ReadonlySet<string>> => {
+        const ids = await a.passIds();
+        if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && /^[0-9a-f]{32}$/.test(id))) throw new Error('the pass book is unreadable');
+        return new Set(withSalt((s) => ids.map((id) => claimPassTagHex(s, hexToBytes(id)))).value);
+      };
+      const { value: prefix, token } = withSalt((s) => claimPrefix(owner, s));
+      if (held && held.prefix === prefix && (nowEpoch === null || held.epoch === nowEpoch)) {
+        const live = await inBook();
+        if ([...held.of.keys()].every((by) => live.has(by))) return null;
+      }
+      const of = new Map<string, number>();
+      const seen = { freed: 0, expired: 0, kept: 0 };
+      const keys = await rows.keys(prefix, ALL_ROWS);
+      for (let at = 0; at < keys.length; at += CLAIM_TIDY_PIECE) {
+        if (at > 0) await a.pause();
+        const opened: Array<{ key: string; raw: unknown; rec: ClaimRecord | null }> = [];
+        for (const key of keys.slice(at, at + CLAIM_TIDY_PIECE)) {
+          const raw = added.has(key) ? null : await rows.get(key);
+          if (raw === null) continue;
+          const plain = await deps.open(raw, key); // a throw here is a FAULT: this piece deletes nothing
+          let rec: ClaimRecord | null = null;
+          try {
+            rec = plain === null ? null : parseRecord(plain);
+          } catch {
+            rec = null; // opens, but is not a record: corrupt
+          }
+          opened.push({ key, raw, rec });
+        }
+        const live = await inBook(); // AFTER the rows were read, right before the delete (see the header)
+        if (cachedToken !== token) staleFault(token); // the salt was reloaded under the walk: the tags above are not of these rows
+        const gone = opened.filter((r) => r.rec !== null && lives(r.rec) && !live.has(r.rec.by));
+        if (gone.length > 0) {
+          if ((await rows.removeAllIfSalt(gone.map((r) => r.key), token)) === 'stale') staleFault(token);
+          seen.freed += gone.length;
+        }
+        for (const r of opened) {
+          if (r.rec !== null && lives(r.rec)) {
+            if (live.has(r.rec.by)) {
+              one(of, r.rec.by, 1);
+              seen.kept++;
+            }
+          } else if (await rows.remove(r.key, r.raw)) { // compared: an expired row a claim has just taken over stays
+            if (r.rec === null) counts['pruned-corrupt'] = (counts['pruned-corrupt'] ?? 0) + 1;
+            else seen.expired++;
+          }
+        }
+      }
+      if (locked) throw new Error('the replay store is locked');
+      if (cachedToken !== token) staleFault(token);
+      for (const by of added.values()) one(of, by, 1);
+      held = { epoch: nowEpoch, prefix, of };
+      return seen;
+    } finally {
+      meanwhile = null;
+    }
+  }
+
   async function prune(nowEpoch: number): Promise<number> {
     if (!isWhole(nowEpoch)) throw new Error('the current epoch must be a whole number, 0 or more');
     await ensureSalt();
@@ -397,7 +518,10 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
           removed++;
           counts['pruned-corrupt'] = (counts['pruned-corrupt'] ?? 0) + 1;
         }
-      } else if (rec.until <= nowEpoch && (await rows.remove(key, raw))) removed++;
+      } else if (rec.until <= nowEpoch && (await rows.remove(key, raw))) {
+        removed++;
+        if (held) one(held.of, rec.by, -1);
+      }
     }
     return removed;
   }
@@ -407,17 +531,24 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
       checkArgs(a, true);
       await ensureSalt();
       // the key, the prefix and the token come out of ONE withSalt call: the write below is atomic with that very salt row
-      const { value: { key, prefix }, token } = withSalt((s) => ({ key: `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`, prefix: claimPrefix(owner, s) }));
-      const born = async (): Promise<unknown> => deps.seal({ st: 'pending', until: a.keepUntilEpoch, leaseUntil: deps.now() + leaseMs, env: a.env }, key);
+      const { value: { key, prefix, by }, token } = withSalt((s) => ({ key: `${claimPrefix(owner, s)}${claimKeyHex(s, a.passId, a.nonce)}`, prefix: claimPrefix(owner, s), by: claimPassTagHex(s, a.passId) }));
+      const born = async (): Promise<unknown> => deps.seal({ st: 'pending', until: a.keepUntilEpoch, leaseUntil: deps.now() + leaseMs, env: a.env, by }, key);
 
-      if ((await rows.count(prefix)) >= cap) {
+      const total = await rows.count(prefix);
+      // A message that already has its row goes on to its own answer below: only a NEW row is refused.
+      if (total >= pressure && held?.prefix === prefix && (held.of.get(by) ?? 0) >= share && (await rows.get(key)) === null) return 'pass-full';
+      if (total >= cap) {
         await prune(a.nowEpoch);
         if ((await rows.count(prefix)) >= cap) throw new Error('the replay store is full of live records');
       }
 
       for (let attempt = 0; attempt < CLAIM_MAX_ATTEMPTS; attempt++) {
         const added = await rows.add(key, await born(), token);
-        if (added === 'added') return 'won';
+        if (added === 'added') {
+          if (meanwhile) meanwhile.set(key, by);
+          else if (held?.prefix === prefix) one(held.of, by, 1);
+          return 'won';
+        }
         if (added === 'stale') staleFault(token);
         const raw = await rows.get(key);
         if (raw === null) continue; // pruned between the add and the read: try the add again
@@ -453,6 +584,7 @@ export function createGateClaimStore(deps: ClaimDeps): GateClaimStore {
     },
 
     prune,
+    tidy,
 
     async rotateSalt(nowEpoch) {
       await prune(nowEpoch);
