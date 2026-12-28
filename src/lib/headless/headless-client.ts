@@ -31,6 +31,7 @@ import { admitContact } from '@/lib/trust/admit-contact';
 import { admitPerson } from '@/lib/trust/admit-person';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { headlessDeadLetterSink } from './headless-dead-letter';
+import { fileWalkMemory, type PlaceFault } from './mailbox-place-file';
 import { emitDeliveredReceipt } from '@/lib/messaging/receipt-emit';
 import { parseReceiptWireV1, type ReceiptWireV1 } from '@/lib/messaging/receipt-wire-v1';
 import { newReceiptKey, receiptKeyFromHex, receiptKeyToHex, verifyReceiptTag } from '@/lib/crypto/receipt-mac';
@@ -58,6 +59,10 @@ export interface HeadlessOpts {
   /** #713: the agent dir's dead-letter file. Present → a loss is RECORDED (metadata row) before its envelope is acked, and a failed write
    *  leaves the envelope on the relay. Absent → the old behaviour: the loss is only counted (summary.lost). */
   deadLetterPath?: string;
+  /** The agent dir that keeps where the poll stands in a mailbox that doesn't fit in one round (mailbox-place-file.ts). Absent → every poll begins at the
+   *  front. Present → a round also takes in at most WALK_MAX_BYTES (16 MiB) of letters, and its first turn half of that. */
+  mailboxPlaceDir?: string;
+  onPlaceFault?: (fault: PlaceFault) => void;
   /** Layer 3: the agent dir that holds hop-trail.jsonl. Absent → no trail (FE, tests). The trail never affects a send or a poll. */
   hopTrailDir?: string;
   /** G-RO-9 (b): receipts sent per poll. Absent → receiptsPerPoll() (SVRNTY_RECEIPTS_PER_POLL, default 1). Tests pass it explicitly. */
@@ -353,6 +358,7 @@ export async function buildHeadlessConsumeDeps(owner: HeadlessOwner, store: Head
     relayBase: opts.relayBase,
     fetchImpl: opts.fetchImpl,
     now,
+    walk: opts.mailboxPlaceDir ? { memory: fileWalkMemory(opts.mailboxPlaceDir, opts.relayBase ?? '/api/relay', opts.onPlaceFault) } : undefined,
     // #712: one store write per ack chunk, before its ack; a redelivered envelope the store already holds is acked unopened (C1)
     chunk: store.asChunkTxn(now),
     outOfTime: deadline(opts),

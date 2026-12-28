@@ -124,6 +124,7 @@ test('sweepAtomicTmpOrphans: only allow-listed dead-pid pre-start exact tmp name
     'gate.json.tmp.100',
     'decrypt-attempts.json.tmp.100',
     'dead-letters.json.tmp.100',
+    `mailbox-place-${'0a'.repeat(16)}.json.tmp.100`,
     'send-attempts.jsonl.tmp.100',
     'send-attempts.jsonl.bak.tmp.100',
   ];
@@ -131,6 +132,9 @@ test('sweepAtomicTmpOrphans: only allow-listed dead-pid pre-start exact tmp name
     'ratchet-sessions.json.tmp.200',
     'gate.json.tmp.300',
     'other-state.json.tmp.100',
+    `mailbox-place-${'0a'.repeat(15)}.json.tmp.100`,
+    `x-mailbox-place-${'0a'.repeat(16)}.json.tmp.100`,
+    `mailbox-place-${'0a'.repeat(16)}.json`,
     'store.json.tmp.abc',
     'store.json.tmp.0100',
     'store.json.tmp.100.extra',
@@ -270,6 +274,7 @@ test('the reaper allow-list matches every production writeFileAtomic call site',
     ['scripts/devin-comm.ts', 5],
     ['src/lib/headless/headless-dead-letter.ts', 1],
     ['src/lib/headless/headless-store.ts', 1],
+    ['src/lib/headless/mailbox-place-file.ts', 1],
   ]);
 
   const comm = readFileSync(join(root, 'scripts/devin-comm.ts'), 'utf8');

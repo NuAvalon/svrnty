@@ -41,7 +41,7 @@ function unlinkQuiet(path: string): void {
 // The reaper is deliberately name-based, never a directory-wide "*.tmp.*" sweep: these are the live
 // writeFileAtomic targets in a headless agent dir, plus send-attempts.jsonl as a legacy writer whose
 // orphans are still present in fleet agent dirs. For a target F both F.tmp.<pid> and F.bak.tmp.<pid>
-// are recognized; nothing else is.
+// are recognized; nothing else is, except the mailbox places' files below.
 export const ATOMIC_TMP_REAPER_CURRENT_FILES = Object.freeze([
   'store.json',
   'ratchet-sessions.json',
@@ -56,6 +56,8 @@ export const ATOMIC_TMP_REAPER_FILES = Object.freeze([
   ...ATOMIC_TMP_REAPER_LEGACY_FILES,
 ] as const);
 const ATOMIC_TMP_REAPER_FILE_SET: ReadonlySet<string> = new Set(ATOMIC_TMP_REAPER_FILES);
+/** One file per relay and mailbox (mailbox-place-file.ts), so a pattern and not a name. */
+export const ATOMIC_TMP_REAPER_PLACE_FILE = /^mailbox-place-[0-9a-f]{32}\.json$/;
 const ATOMIC_TMP_NAME = /^(.+?)(\.bak)?\.tmp\.([1-9]\d{0,15})$/;
 
 function pidIsRunning(pid: number): boolean {
@@ -98,7 +100,7 @@ export function sweepAtomicTmpOrphans(
   let totalBytes = 0;
   for (const name of names) {
     const match = ATOMIC_TMP_NAME.exec(name);
-    if (!match || !ATOMIC_TMP_REAPER_FILE_SET.has(match[1])) continue;
+    if (!match || !(ATOMIC_TMP_REAPER_FILE_SET.has(match[1]) || ATOMIC_TMP_REAPER_PLACE_FILE.test(match[1]))) continue;
     const pid = Number(match[3]);
     if (!Number.isSafeInteger(pid) || isRunning(pid)) continue;
     const path = join(dir, name);
@@ -135,11 +137,12 @@ export function sweepAtomicTmpOrphans(
  * backupTransform: rewrite the PREVIOUS file's text before it is kept as <path>.bak (e.g. seal it). Without it the
  * backup is a byte copy, so a store that just switched from plaintext to encrypted would leave its old plaintext
  * book sitting in <path>.bak (Flint R3 on #275).
+ * durable:false leaves out both fsyncs (each can take 30 ms and more): only for a file whose loss, or an older copy after a power cut, costs nothing.
  */
 export function writeFileAtomic(
   path: string,
   data: string,
-  opts: { mode?: number; backup?: boolean; backupTransform?: (previousText: string) => string } = {},
+  opts: { mode?: number; backup?: boolean; durable?: boolean; backupTransform?: (previousText: string) => string } = {},
 ): void {
   const mode = opts.mode ?? 0o600;
   const dir = dirname(path);
@@ -149,7 +152,7 @@ export function writeFileAtomic(
   const fd = openSync(tmp, 'wx', mode);                   // O_CREAT|O_EXCL: no symlink follow
   try {
     writeFileSync(fd, data);                              // loops until every byte is written
-    fsyncSync(fd);
+    if (opts.durable ?? true) fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
@@ -184,6 +187,7 @@ export function writeFileAtomic(
     unlinkQuiet(tmp);
     throw e;
   }
+  if (!(opts.durable ?? true)) return;
   try {
     const dfd = openSync(dir, 'r');
     try { fsyncSync(dfd); } finally { closeSync(dfd); }
