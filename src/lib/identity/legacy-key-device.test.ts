@@ -594,6 +594,7 @@ test('P2 every sealed settings family is accounted for: the owner records and th
     if (id === 'knowAad') return 'NOT counted: the Know session rows, a cache, reset when unreadable (know-session-store.ts)';
     if (id === 'holdAad') return READ + ': the identity hold rows';
     if (id === 'carrierAad') return 'NOT counted: the carrier rows, device-only transport state, reset one row at a time by the carrier\'s guard (carrier-store.ts)';
+    if (id === 'OWED_UPDATES_RECORD_ID') return 'NOT counted: the owed contact-method updates, a work queue, empty with a line when unreadable (owner-sealed-settings.test.ts S1)';
     const name = listed.get(id);
     if (name && settingsNames.has(name)) return READ;
     if (name && cacheNames.has(name)) return 'NOT counted: a cache, reset when unreadable';

@@ -34,16 +34,24 @@ const sources = (dir: string): string[] => readdirSync(dir).flatMap((f) => {
   return /\.(ts|tsx)$/.test(f) && !/\.test\.(ts|tsx)$/.test(f) ? [p] : [];
 });
 
-test('S1 every encryptContactRecord(<the snapshot key>, <RESERVED_ID>, ...) call site in src/ uses an id that is in the list', () => {
+test('S1 every encryptContactRecord(<the snapshot key>, <RESERVED_ID>, ...) call site in src/ uses an id whose class is stated', () => {
   const ids = new Set([...listed, ...caches].map((l) => l.recordId));
+  // Owner work queue: holds an owner's pending choice; empty with a line when unreadable; never in the held set; in no backup;
+  // owner and row name sealed in; deleted with the identity and by Forget who I told. It is deliberately neither an owner record
+  // the restore passphrase check enumerates nor a disposable cache.
+  const workQueues = new Set(['OWED_UPDATES_RECORD_ID']);
   const used = new Set<string>();
   for (const file of sources(root)) {
     const text = readFileSync(file, 'utf8');
     for (const m of text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)) used.add(m[1]);
   }
   assert.ok(used.size >= 6, `the reserved ids are found at their call sites (found ${used.size})`);
-  for (const id of used) assert.ok(ids.has(id), `${id} seals a record but is not in OWNER_SEALED_SETTINGS or OWNER_SEALED_CACHES`);
+  for (const id of used) assert.ok(ids.has(id) || workQueues.has(id), `${id} seals a record but is not in OWNER_SEALED_SETTINGS, OWNER_SEALED_CACHES or the stated work-queue class`);
   for (const id of ids) assert.ok(used.has(id), `${id} is listed but no call site seals it (a stale entry)`);
+  for (const id of workQueues) {
+    assert.ok(used.has(id), `${id} is classified but no call site seals it`);
+    assert.equal(ids.has(id), false, `${id} is a work queue: never in the held-set record list or the cache list`);
+  }
 });
 
 test('S1b the cache list holds ONLY the trust-line tables, shares nothing with the record list, and neither the held set nor an export reads it', () => {

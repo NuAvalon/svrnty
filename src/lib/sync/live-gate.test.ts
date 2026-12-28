@@ -85,7 +85,13 @@ const CALLERS: Record<string, { defined: string; users: Record<string, RegExp[] 
   startLiveBookPolling: { defined: 'src/lib/sync/live-book-poll.ts', users: { 'app/page.tsx': [/startLiveBookPolling\(identity, pollGate\(\)\)/] } },
   pollLiveBookOnce: { defined: 'src/lib/sync/live-book-poll.ts', users: { 'app/page.tsx': [/pollLiveBookOnce\(identity, pollGate\(\)\)/] } },
   sendUnansweredSets: { defined: 'src/lib/sync/send-giver-set.ts', users: { 'src/lib/trust/giver-set-again.ts': [/^ {2}get gate\(\) \{ return liveGate\(\); \},/m] } },
-  sendContactUpdate: { defined: 'src/lib/sync/send-contact-update.ts', users: { 'src/components/SoverentityFrontend.tsx': [/await sendContactUpdate\([^;]*?\n\s+admit,\n\s+sendGate\(\),\n\s+\);/] } },
+  sendContactUpdate: {
+    defined: 'src/lib/sync/send-contact-update.ts',
+    users: {
+      'src/components/SoverentityFrontend.tsx': [/await sendContactUpdate\([^;]*?\n\s+admit,\n\s+sendGate\(\),\n\s+\);/],
+      'src/lib/sync/owed-live.ts': [/sendContactUpdate\(change, owner, \[recipient\], admit, sendGate\(\)\)/],
+    },
+  },
   sendNoteToPeer: {
     defined: 'src/lib/messaging/transport.ts',
     users: {

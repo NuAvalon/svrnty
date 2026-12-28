@@ -1683,6 +1683,7 @@ export function TrustMap({
               <MethodHistoryPanel
                 ownerFingerprint={ownerFingerprint}
                 peerFingerprint={focusEdge.peer_fingerprint}
+                peerName={focusEdge.peer_name}
                 revisions={revisionsForPeer(
                   methodHistory ?? loadMethodHistory(ownerFingerprint),
                   focusEdge.peer_fingerprint

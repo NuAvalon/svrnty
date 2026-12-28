@@ -21,6 +21,7 @@ import { openpgpEnvelopeDecryptor, parseContactUpdateWire } from './contact-upda
 import { mintHybridRecipient, openerFor, type HybridRecipient } from './hybrid-test-fixture';
 import { verifyIncomingContactUpdate, type KnownContactIdentity } from '../trust/contact-update';
 import { deriveMailboxId } from '../relay/mailbox-auth';
+import type { routeV2Send } from './v2-send-route';
 
 
 let owner: ContactUpdateOwner;
@@ -249,4 +250,36 @@ test('sendContactUpdate: no POST for a blocked recipient; the result says so', a
   assert.deepEqual(posted.map((b) => b.mailbox_id), [deriveMailboxId(carol.fingerprint)]);
   assert.deepEqual(r.deposited, [deriveMailboxId(carol.fingerprint)]);
   assert.deepEqual(r.skipped, [{ fingerprint: bob.fingerprint, reason: 'blocked' }]);
+});
+
+
+test('R9-GATE-PARITY with the gate on, the first send and its retry deposit the same v2 way', async () => {
+  const gate = { epochMs: 60_000, envelopeTtlMs: 10_000 };
+  const v2Mailbox = 'ab'.repeat(32);
+  const route = async (args: Parameters<typeof routeV2Send>[0]) => {
+    assert.equal(args.gate, gate, 'the caller hands the live gate through unchanged');
+    return { kind: 'v2' as const, mailboxId: v2Mailbox, plaintext: args.body };
+  };
+  const posted: string[] = [];
+  const fetchImpl = mockFetch((_u, body) => { posted.push(body.mailbox_id); return { ok: true, status: 200 }; });
+  const opts = { fetchImpl, v2: { gate }, route };
+  const first = await sendWithGate({ version: 3, delta: { display_name: 'A' } }, owner, [bob], ALLOW, opts);
+  const retry = await sendWithGate({ version: 4, delta: { display_name: 'A' } }, owner, [bob], ALLOW, opts);
+  assert.deepEqual(first.failed, []);
+  assert.deepEqual(retry.failed, []);
+  assert.deepEqual(posted, [v2Mailbox, v2Mailbox], 'G5 pins owed-live to pass this same gate; with it, both deposits take the v2 road');
+  assert.deepEqual(first.deposited, [v2Mailbox]);
+  assert.deepEqual(retry.deposited, [v2Mailbox]);
+});
+
+test('sendContactUpdate: a relay that never answers counts as a refusal at the hard deposit limit', async () => {
+  const fetchImpl = (() => new Promise<Response>(() => undefined)) as unknown as typeof fetch;
+  const started = Date.now();
+  const r = await sendContactUpdate({ version: 1, delta: { display_name: 'A' } }, owner, [bob], {
+    fetchImpl,
+    depositTimeoutMs: 5,
+  });
+  assert.deepEqual(r.failed, [{ mailbox_id: deriveMailboxId(bob.fingerprint), status: 'timeout' }]);
+  assert.equal(r.deposited.length, 0);
+  assert.ok(Date.now() - started < 5_000, 'the test does not wait for the production 30 s limit');
 });

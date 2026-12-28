@@ -14,6 +14,7 @@ import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { emptySuppression } from '@/lib/trust/suppression';
 import { seedKey } from '@/lib/identity/beacon-seeds';
+import { prepareOwedSend } from '@/lib/sync/owed-live';
 
 const PASS = 'key-epoch-snapshot-passphrase';
 const ROOT = join(__dirname, '..', '..', '..');
@@ -278,6 +279,23 @@ test('T5b removeContact refuses once the epoch has moved: KeyEpochMoved, and the
   try {
     await assert.rejects(store.removeContact(c.id), (e: unknown) => isMoved(e));
     assert.equal((await all<Record<string, unknown>>('contacts')).filter((r) => r.owner_fingerprint === o).length, 1, 'the contact is still there');
+  } finally { await deleteRaw('settings', 'key_epoch'); }
+});
+
+test('T5c a Remove on a book that cannot be sealed carries the owed row in the same epoch: a key change before the commit writes nothing', { timeout: 120_000 }, async () => {
+  await unlockAbsent();
+  const o = owner(); const k = await keyset('t5c'); const person = peer('e'); const id = 'owed-remove-' + o.slice(0, 8);
+  await prepareOwedSend(o, { method: 'email', value: 'owed@example.com', people: [person], at: new Date(2_000).toISOString() });
+  await putRaw('contacts', { id, owner_fingerprint: o, name: 'Old', email: '', ...k, trust_level: 'known', metadata: {}, added_at: '2026-01-01T00:00:00Z' });
+  const contactsBefore = await all<Record<string, unknown>>('contacts');
+  const owedBefore = (await settings()).find((r) => r.key === `owed_updates:${o}`);
+  assert.ok(owedBefore, 'control: the owed row exists before the Remove');
+  const out = await hold(() => store.removeContact(id, { personSetsOf: person }), async () => { await moveEpoch(2); });
+  try {
+    assert.equal(out.ok, false, 'the moved epoch refuses the whole removal');
+    if (!out.ok) assert.ok(isMoved(out.error) || isLocked(out.error), `a typed epoch refusal, not a raw failure: ${String(out.error)}`);
+    assert.deepEqual(await all<Record<string, unknown>>('contacts'), contactsBefore, 'the plaintext contact is not deleted');
+    assert.deepEqual((await settings()).find((r) => r.key === `owed_updates:${o}`), owedBefore, 'the owed row is not rewritten or dropped');
   } finally { await deleteRaw('settings', 'key_epoch'); }
 });
 

@@ -26,6 +26,19 @@ export type ContactMethodSendResult =
       deposited: number; // relay accepted (E2E-encrypted deposit landed)
       skipped: number; // recipient had no usable key — never sent to in a downgraded form
       failed: number; // POST failed (retryable — re-send is version-floor idempotent)
+      /** Canonical people in this send's first n, when the production sender resolved duplicate contact rows. */
+      owedPeople?: string[];
+      /** Canonical people already accepted in the first batch. The live count needs the identities, not only a number, so a person who is later blocked or removed leaves both the numerator and the denominator. */
+      owedAcceptedPeople?: string[];
+      /** Canonical people still owed just after the first batch. */
+      owedWaitingPeople?: string[];
+      /** How many of those people counted in this send's first n. */
+      owedTotal?: number;
+      /** People still owed just after the first batch's answers (before the live row count takes over). */
+      owedInitial?: number;
+      /** The exact method/value this status belongs to, so the live count never reads another change's row. */
+      owedMethod?: string;
+      owedValue?: string;
       message: string;
     }
   | { ok: false; reason: 'empty-value' | 'no-recipients' | 'stub' | string; message: string };

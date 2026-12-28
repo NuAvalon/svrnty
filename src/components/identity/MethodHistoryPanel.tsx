@@ -14,14 +14,34 @@ import {
   requestRestorePrevious,
   summarizeRevision,
 } from './method-history';
-import { FORGET_OLDER_KEPT, OWNER_DATA_COPY, START_OVER_NOTHING, forgetAlso, historyClosedLine, refusedSaveLine } from './owner-data-copy';
+import { FORGET_NOT_FINISHED, FORGET_OLDER_KEPT, OWNER_DATA_COPY, START_OVER_NOTHING, forgetAlso, historyClosedLine, refusedSaveLine } from './owner-data-copy';
+import { OWED_GIVE_UP_DAYS } from '@/lib/contacts/owed-updates';
 import { StartOverNotice } from './StartOverNotice';
 import type { SealedRow } from '@/lib/identity/client-store';
 import { ownerRowCannot, readOwnerRow } from '@/lib/identity/owner-data';
 
+
+function owedFieldOf(kind: MethodRevision['kind']): string {
+  if (kind === 'email') return 'email';
+  if (kind === 'site') return 'website';
+  if (kind === 'signal') return 'Signal number';
+  return `${kind} number`;
+}
+
+/** H1/H2/H3. The name is supplied from the book at render time; neither the owed row nor the history row stores it. */
+function owedOutcomeLine(r: MethodRevision, bookName: string | undefined): string | null {
+  if (!r.owedOutcome) return null;
+  const field = owedFieldOf(r.kind);
+  if (r.owedOutcome.result === 'sent') return `Sent your new ${field} to ${bookName || 'Unnamed'}.`;
+  if (r.owedOutcome.result === 'not-sent') return `Not sent your new ${field} to ${bookName || 'Unnamed'}.`;
+  const people = r.owedOutcome.people ?? r.recipientFingerprints.length;
+  return `svrnty stopped trying after ${OWED_GIVE_UP_DAYS} days. ${people} people didn't get your new ${field}.`;
+}
+
 export function MethodHistoryPanel({
   ownerFingerprint,
   peerFingerprint,
+  peerName,
   revisions,
   peerWireVersion,
   onHistoryChange,
@@ -29,6 +49,8 @@ export function MethodHistoryPanel({
   ownerFingerprint: string;
   peerFingerprint?: string;
   revisions: MethodRevision[];
+  /** The fresh book name for peerFingerprint, used only at draw time for owed outcome lines. */
+  peerName?: string;
   /** Peer's last accepted wire version (bookkeeping) — display only. */
   peerWireVersion?: number | null;
   onHistoryChange?: () => void;
@@ -39,7 +61,7 @@ export function MethodHistoryPanel({
   const [confirmForget, setConfirmForget] = useState<{ id: string; older: SealedRow | null | undefined } | null>(null);
   const confirmForgetId = confirmForget?.id ?? null;
 
-  // "Forget who I told": one sealed write empties that revision's recipient list. Nothing is sent.
+  // "Forget who I told": the recipient list is pending until the owed row is clear, then the forgotten mark lands. Nothing is sent.
   const [noticeTurn, setNoticeTurn] = useState(0); // a new turn makes the notice look again: Forget may have deleted what it shows
   // The look comes first, so the question never rests on one that isn't back yet.
   const askForget = async (id: string) => {
@@ -57,6 +79,11 @@ export function MethodHistoryPanel({
     }
     if (ended === 'not-written') {
       setStatus(START_OVER_NOTHING);
+      return;
+    }
+    if (ended === 'not-finished') {
+      setStatus(FORGET_NOT_FINISHED);
+      onHistoryChange?.(); // the names are gone already, so the list is drawn again
       return;
     }
     setStatus(ended === 'forgotten' ? OWNER_DATA_COPY.forgotten : FORGET_OLDER_KEPT);
@@ -181,9 +208,11 @@ export function MethodHistoryPanel({
               <div style={{ marginTop: 4, color: E.muted, lineHeight: 1.4 }}>
                 {summarizeRevision(r)}
               </div>
-              {r.note && (
+              {owedOutcomeLine(r, peerName) ? (
+                <div style={{ marginTop: 2, fontSize: 10, color: E.dim }}>{owedOutcomeLine(r, peerName)}</div>
+              ) : r.note ? (
                 <div style={{ marginTop: 2, fontSize: 10, color: E.dim }}>{r.note}</div>
-              )}
+              ) : null}
               <div style={{ marginTop: 6, fontSize: 10, color: E.dim }}>
                 {new Date(r.created_at).toLocaleString()}
                 {r.recipientsForgotten
@@ -192,7 +221,7 @@ export function MethodHistoryPanel({
                     ? ` · ${OWNER_DATA_COPY.told(r.recipientFingerprints.length)}`
                     : null /* nobody told: nothing is said (never "told 0 people") */}
               </div>
-              {!r.recipientsForgotten && r.recipientFingerprints.length > 0 && confirmForgetId !== r.id && (
+              {!r.recipientsForgotten && (r.recipientFingerprints.length > 0 || r.recipientsForgetPending === true) && confirmForgetId !== r.id && (
                 <button
                   type="button"
                   data-testid="forget-who-i-told"
