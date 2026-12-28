@@ -2,6 +2,8 @@
 // Gate for createKnowTablePorts: the received Know tables over the real client-store against fake-indexeddb (a test double: real-browser
 // behaviour is not covered here). The store's own rules are tested in know-table-store.test.ts; this file shows the real wiring of it:
 // rows per owner, the row-id key, and that a locked session fails the call instead of reading as a damaged row.
+// What the last line does NOT show: that the port's own unlocked() is wired. With the session locked before the call, the row-id key refuses first;
+// unlocked() only decides for a lock that lands mid-call, and that case is tested with ports in memory (know-table-store.test.ts).
 // Run: npx tsx --test src/lib/identity/know-table-ports.test.ts
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
