@@ -161,7 +161,9 @@ export function createGateReplayStore(cap = 100_000): GateDedupeStore {
 
 export type GateReason = GateDropReason | 'not-hybrid' | 'not-opened' | 'pass-full' /* the sealed replay store is under pressure and this pass holds its share of it */;
 /** POLICY: the envelope is refused for what it is (ack it, count it, keep no record). FAULT: this device could not decide (do NOT ack; the next cycle retries). */
-export type GateVerdict = { kind: 'policy'; reason: GateReason; passId?: string /* only with 'epoch-window' and 'pass-full': whose letter it is, for the bound per pass; never logged or stored */ } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
+export type GateVerdict = { kind: 'policy'; reason: GateReason; passId?: string /* only with 'epoch-window' and 'pass-full': whose letter it is, for the bound per pass; never logged or stored */ } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' }
+  /** LEFT: the gate would take it, but this tab can't apply its type now (SessionArgs.takes). Nothing was claimed and nothing is held against anybody: it stays for the tab that can. */
+  | { kind: 'left' };
 
 /** What the session says about a blob it has decided: the verdict, or {kind:'accepted'} when the gate CLEARED it. null (from verdictOf) means the session never decided it. */
 export type GateAnswer = GateVerdict | { kind: 'accepted' };
@@ -179,6 +181,8 @@ export interface GateSession {
   bind(blob: string, env: string): void;
   /** After the envelope's apply is DURABLE and before its ack: settle the persisted claim this session made for the blob (pending -> done). A blob this session did not claim is a no-op; a failure REJECTS (the caller must not ack). */
   settle(blob: string): Promise<void>;
+  /** True when this tab can take letters of a type it was given a question for (SessionArgs.takes), now: the same questions that decide 'left', so the two can't say different things. */
+  takesLeft(): boolean;
 }
 
 /**
@@ -197,6 +201,12 @@ interface SessionArgs {
   /** EXACTLY ONE of the two replay stores: the in-memory one (every existing caller) or the persisted one. */
   dedupe?: GateDedupeStore;
   persisted?: PersistedReplay;
+  /**
+   * "Can THIS TAB apply a letter of this type now?", for the types that only one tab at a time may apply. Asked after the gate accepted and BEFORE the replay claim: a letter claimed by a tab that
+   * can't apply it would look busy to the tab that can, for minutes. The question gets no argument: nothing in a letter decides which tab takes it. Anything but `true`, a throw too, is "no".
+   * It is a hint: whoever applies asks again under its own lock. ONE lock for all types in here: with two, a yes for one would bring a full round per poll for the letters of the other. Only with the persisted store: the in-memory one has claimed by then. A type that is not in here is never asked about.
+   */
+  takes?: ReadonlyMap<string, () => boolean>;
 }
 
 const hexBytes = (h: string): Uint8Array => Uint8Array.from(h.match(/../g) ?? [], (x) => parseInt(x, 16));
@@ -209,6 +219,30 @@ function parseRecordedKey(key: string): { passId: Uint8Array; nonce: Uint8Array 
 }
 
 type Decision = { body: Uint8Array; passId: string } | { verdict: GateVerdict };
+/** The `type` of an accepted body, or null when it is not a JSON object with one. */
+function typeOfBody(body: Uint8Array): string | null {
+  try {
+    const wire = JSON.parse(new TextDecoder().decode(body)) as { type?: unknown } | null;
+    return wire && typeof wire === 'object' && typeof wire.type === 'string' ? wire.type : null;
+  } catch {
+    return null;
+  }
+}
+/** Only exactly `true` is a yes. */
+function saysYes(ask: () => boolean): boolean {
+  try {
+    return ask() === true;
+  } catch {
+    return false;
+  }
+}
+/** False for a type somebody registered whose question does not answer yes. */
+function takenHere(takes: ReadonlyMap<string, () => boolean>, body: Uint8Array): boolean {
+  const type = typeOfBody(body);
+  const ask = type === null ? undefined : takes.get(type);
+  return !ask || saysYes(ask);
+}
+
 /** A clock fault decided nothing about the envelope, so the session decides it again on the next ask. */
 const isClockFault = (d: Decision): boolean => 'verdict' in d && d.verdict.kind === 'fault' && d.verdict.cause === 'clock';
 
@@ -221,6 +255,8 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
     if (a.dedupe !== undefined) throw new Error('the gate takes ONE replay store: the in-memory one or the persisted one, not both');
     if (!persisted || typeof persisted.claim !== 'function' || typeof persisted.settle !== 'function') throw new Error('the gate needs a replay store with claim and settle');
   } else if (!a.dedupe || typeof a.dedupe.claim !== 'function') throw new Error('the gate needs a replay store');
+  const takes = a.takes && a.takes.size > 0 ? a.takes : null;
+  if (takes && !persisted) throw new Error('a letter can only be left for another tab with the persisted replay store');
   const memo = new Map<string, Decision>();
   const envs = new Map<string, string>(); // the applied-envelope id the consume side bound per blob (persisted mode)
   const claimed = new Map<string, { passId: Uint8Array; nonce: Uint8Array; env: string; nowEpoch: number; settled: boolean }>();
@@ -275,6 +311,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       if (!env || !rec) return { verdict: { kind: 'fault', cause: 'gate' } };
       const parsed = parseRecordedKey(rec.key);
       if (!parsed) return { verdict: { kind: 'fault', cause: 'gate' } }; // the gate's key format moved: held, never claimed under garbage bytes
+      if (takes && !takenHere(takes, r.body)) return { verdict: { kind: 'left' } };
       const { passId, nonce } = parsed;
       let answer: 'won' | 'duplicate' | 'busy' | 'pass-full';
       try {
@@ -333,6 +370,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
       const d = pkg ? memo.get(keyOf(pkg)) : undefined;
       return d && 'body' in d ? d.passId : null;
     },
+    takesLeft: () => takes !== null && [...takes.values()].some(saysYes),
     takeCounts() {
       const out = counts;
       counts = {};

@@ -729,3 +729,113 @@ test('E9 persisted: the recorded key is PARSED strictly, exactly two lower-case 
     assert.equal(r.pf.claims.length, 0, `${why}: the persisted claim is never asked`);
   }
 });
+
+// ---- a letter that only one tab at a time may apply: a tab that can't take it leaves it BEFORE the replay claim ----
+
+type Takes = ReadonlyMap<string, () => boolean>;
+const tsession = (persisted: unknown, takes?: Takes) => _createGateSessionWithClockForTests({ mailboxId: MB, config: CFG, book: book(), persisted, ...(takes ? { takes } : {}) } as never, () => NOW_MS);
+const cell = (x = 1): string => JSON.stringify({ type: 'cell-test', x });
+
+test('L1 a tab that can\'t take a type leaves the letter, and the replay claim is never asked: "no", a throw, and anything that is not exactly true', async () => {
+  const no: Array<[string, () => boolean]> = [
+    ['false', () => false],
+    ['a throw', () => { throw new Error('no lock manager'); }],
+    ['undefined', () => undefined as never],
+    ['1', () => 1 as never],
+    ['a promise', () => Promise.resolve(true) as never],
+  ];
+  for (const [why, ask] of no) {
+    const pf = fakePersisted('won');
+    const s = tsession(pf, new Map([['cell-test', ask]]));
+    const p = pkg();
+    bound(s, p);
+    assert.equal(await s.wrap(opens(frame(cell())))(p), null, why);
+    assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'left' }, why);
+    assert.equal(pf.claims.length, 0, `${why}: nothing was claimed`);
+    await (s as unknown as { settle(b: string): Promise<void> }).settle(blobOf(p));
+    assert.equal(pf.settles.length, 0, `${why}: and there is nothing to settle`);
+    assert.deepEqual(s.takeCounts(), {}, `${why}: it is no refusal`);
+    assert.equal(s.passOf(blobOf(p)), null, why);
+  }
+  const pf = fakePersisted('won');
+  const s = tsession(pf, new Map([['cell-test', () => true]]));
+  const p = pkg();
+  bound(s, p);
+  assert.equal(decode(await s.wrap(opens(frame(cell())))(p)), cell(), 'control: with a yes it is claimed and opened');
+  assert.equal(pf.claims.length, 1);
+});
+
+test('L2 the question is told nothing about the letter', async () => {
+  const seen: number[] = [];
+  const ask = function (...a: unknown[]) { seen.push(a.length); return true; } as () => boolean;
+  const s = tsession(fakePersisted('won'), new Map([['cell-test', ask]]));
+  const p = pkg();
+  bound(s, p);
+  await s.wrap(opens(frame(cell())))(p);
+  assert.deepEqual(seen, [0]);
+});
+
+test('L3 only a registered type is asked about: every other body is claimed as before, in a tab that takes nothing', async () => {
+  let asked = 0;
+  const takes: Takes = new Map([['cell-test', () => { asked++; return false; }]]);
+  for (const body of [JSON.stringify({ type: 'svrnty-note-v1' }), JSON.stringify({ type: 'cell-test-2' }), JSON.stringify({ type: ['cell-test'] }), JSON.stringify({ x: 'cell-test' }), JSON.stringify([cell()]), 'null', 'not json', '']) {
+    const pf = fakePersisted('won');
+    const s = tsession(pf, takes);
+    const p = pkg();
+    bound(s, p);
+    assert.equal(decode(await s.wrap(opens(frame(body)))(p)), body, body);
+    assert.equal(pf.claims.length, 1, body);
+  }
+  assert.equal(asked, 0);
+});
+
+test('L4 a letter the gate refuses is refused, whatever this tab takes: the question comes after the gate', async () => {
+  let asked = 0;
+  const pf = fakePersisted('won');
+  const s = tsession(pf, new Map([['cell-test', () => { asked++; return false; }]]));
+  const p = pkg();
+  bound(s, p);
+  assert.equal(await s.wrap(opens(frame(cell(), 50)))(p), null);
+  assert.deepEqual(s.verdictOf(blobOf(p)), { kind: 'policy', reason: 'epoch-window', passId: bytesToHex(PASS_ID) });
+  assert.deepEqual([asked, pf.claims.length], [0, 0]);
+});
+
+test('L5 a session that may leave letters needs the persisted store: with the in-memory one the gate has claimed before the question', () => {
+  const base = { mailboxId: MB, config: CFG, book: book() };
+  const takes: Takes = new Map([['cell-test', () => true]]);
+  assert.throws(() => _createGateSessionWithClockForTests({ ...base, dedupe: createGateReplayStore(), takes }, () => NOW_MS), /persisted replay store/);
+  assert.doesNotThrow(() => _createGateSessionWithClockForTests({ ...base, dedupe: createGateReplayStore(), takes: new Map() }, () => NOW_MS), 'control: nothing to leave');
+});
+
+test('L6 two tabs, the REAL store: the tab without the lock leaves the letter, and the tab with it wins the claim at once; without the question it would be busy', async () => {
+  await initSessionKey(PASS);
+  const real = getGateClaimStore(owner());
+  const run = async (takes: Takes | undefined, f: Uint8Array, p: ReturnType<typeof pkg>) => {
+    const s = tsession(real, takes);
+    bound(s, p);
+    const body = decode(await s.wrap(opens(f))(p));
+    return { body, verdict: s.verdictOf(blobOf(p)) };
+  };
+  const [f, p] = [frame(cell(1)), pkg()];
+  assert.deepEqual(await run(new Map([['cell-test', () => false]]), f, p), { body: null, verdict: { kind: 'left' } });
+  assert.deepEqual(await run(new Map([['cell-test', () => true]]), f, p), { body: cell(1), verdict: { kind: 'accepted' } });
+  const [g, q] = [frame(cell(2)), pkg()];
+  assert.equal((await run(undefined, g, q)).body, cell(2), 'control: a tab that doesn\'t ask takes the claim');
+  assert.deepEqual((await run(new Map([['cell-test', () => true]]), g, q)).verdict, { kind: 'fault', cause: 'dedupe' }, 'control: and the tab that could apply it waits');
+  lockSession();
+});
+
+test('L7 whether this tab takes what it left is answered by the same questions, now: the two never say different things', async () => {
+  let here: () => boolean = () => false;
+  const s = tsession(fakePersisted('won'), new Map([['cell-test', () => here()]]));
+  const answers: Array<[string, () => boolean, boolean]> = [['no', () => false, false], ['yes', () => true, true], ['a throw', () => { throw new Error('no lock manager'); }, false], ['1', () => 1 as never, false], ['no again', () => false, false]];
+  for (const [why, ask, yes] of answers) {
+    here = ask;
+    const p = pkg();
+    bound(s, p);
+    const body = await s.wrap(opens(frame(cell())))(p);
+    assert.deepEqual([s.takesLeft(), body !== null], [yes, yes], why);
+  }
+  assert.equal(tsession(fakePersisted('won')).takesLeft(), false, 'a session that leaves nothing');
+  assert.equal(session().takesLeft(), false, 'nor one with the in-memory store');
+});

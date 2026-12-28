@@ -868,7 +868,7 @@ export function setAnsweredBy(owner: string, session: Pick<GateSession, 'passOf'
 }
 
 /** The consume side's view of one v2 cycle: the own mailbox's id and signers, the gate session's verdicts and counts, the poller's attribution book. */
-export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts' | 'bind' | 'settle'>, attribution: AttributionBook, answered?: (blob: string) => Promise<void>): ConsumeV2 {
+export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | 'signAck'>, session: Pick<GateSession, 'verdictOf' | 'takeCounts' | 'bind' | 'settle' | 'takesLeft'>, attribution: AttributionBook, answered?: (blob: string) => Promise<void>): ConsumeV2 {
   return {
     mailboxId: own.mailboxId,
     signPoll: (now) => own.signPoll(now),
@@ -880,6 +880,7 @@ export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | '
       await answered?.(blob);
     },
     takeCounts: () => session.takeCounts(),
+    takesLeft: () => session.takesLeft(),
     attribution,
   };
 }

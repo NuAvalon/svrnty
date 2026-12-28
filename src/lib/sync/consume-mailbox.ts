@@ -405,8 +405,9 @@ export interface ConsumeDeps {
 /**
  * What the v2 gate decided about one blob (the transport's verdict, by shape: consume never imports the transport). POLICY: refused for what it is
  * (acked, counted, no record) except the reasons 'epoch-window' and 'pass-full', which are counted and NOT acked up to MISDATED_MAX letters of one pass, both kinds together (`passId`: whose it is). FAULT: this device could not decide (never acked, retried).
+ * LEFT: another tab of this device takes letters of this type (never acked; no refusal and no fault, so it is held against nobody).
  */
-export type ConsumeV2Verdict = { kind: 'accepted' } | { kind: 'policy'; reason: string; passId?: string } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
+export type ConsumeV2Verdict = { kind: 'accepted' } | { kind: 'policy'; reason: string; passId?: string } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } | { kind: 'left' };
 
 /** The v2 mailbox seam of one poll cycle: its id, its two signers, and the gate's verdict per blob. Absent = the v1 mailbox exactly as before. */
 export interface ConsumeV2 {
@@ -431,6 +432,8 @@ export interface ConsumeV2 {
   readonly holdUnknownPass?: boolean;
   /** The epoch a letter's date is judged by, now. Absent = letters outside the window simply wait for the next full round. */
   epoch?(): number;
+  /** True when this tab can take letters it left for another one: they are asked for again at once, not at the next full round. It is the gate session's own answer, never a second question. Absent or a throw = no. */
+  takesLeft?(): boolean;
   /**
    * The persisted replay claim (optional: absent = the in-memory store, nothing to bind or settle). bind tells the session which APPLIED-ENVELOPE id (relay, mailbox, relay envelope id, blob hash) a blob
    * has, BEFORE the verdict is asked: the claim's env. settle turns the claim pending -> done for a blob, called AFTER the envelope's apply is durable and BEFORE its ack; it REJECTS on failure, and
@@ -524,7 +527,7 @@ type Outcome =
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
   | { kind: 'terminal'; cls: TerminalClass; replay?: { code: string; key: 'spent' | 'forged' | 'failed' } } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
-  | { kind: 'retryable'; unknownPass?: true; misdatedOf?: string /* outside the date window, or over its share of the replay store, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
+  | { kind: 'retryable'; left?: true /* for another tab: moves no counter */; unknownPass?: true; misdatedOf?: string /* outside the date window, or over its share of the replay store, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
 /** Layer 3: tell the optional hop-trail hook. Fail-open: it can never affect consume. */
@@ -932,6 +935,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // v2: letters outside the date window that stay, by id; carried like the ones above, so a round that doesn't begin at the start gives a pass no new room.
   const misdated = new Map<string, MisdatedLetter>(short ? rest!.misdated : places?.misdated);
   const undecided = kept?.undecided ?? new Set<string>();
+  const leftNow = new Set<string>(); // letters of this round that are for another tab
   /** The room a letter of this pass has, or gets now; null = none is left. */
   const roomOf = (id: string, passId: string): Pick<MisdatedLetter, 'passId' | 'spare'> | null => {
     const had = misdated.get(id);
@@ -1002,7 +1006,9 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       v2c.refused['window-full'] = (v2c.refused['window-full'] ?? 0) + 1;
       outcome = { kind: 'terminal', cls: { benign: 'gate-refused' } };
     }
-    if (backoff && Number.isFinite(nowMs)) {
+    const left = outcome.kind === 'retryable' && outcome.left === true;
+    if (left) leftNow.add(env.envelope_id);
+    if (backoff && Number.isFinite(nowMs) && !left) {
       if (outcome.kind === 'held' && outcome.cause === LONG_WALK_WAITS) {
         backoff.untried?.(env.envelope_id, outcome.fp, nowMs);
         outcome = { ...outcome, cause: 'ratchet-receive-failed' }; // recorded like any letter that isn't due yet
@@ -1023,7 +1029,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
         undecided.delete(env.envelope_id);
       } else {
         stillThere(env.envelope_id); // a fault of this device, or held for another reason: it is still at the relay, and keeps its room
-        if (outcome.kind === 'retryable' && !outcome.unknownPass && !deps.owner.cycle?.ended) undecided.add(env.envelope_id);
+        if (outcome.kind === 'retryable' && !outcome.unknownPass && !left && !deps.owner.cycle?.ended) undecided.add(env.envelope_id);
       }
       if (outcome.kind === 'retryable' && outcome.needsKey) needsKey.add(env.envelope_id);
     }
@@ -1345,7 +1351,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   const heldBy = new Map(stillHeld.map((h) => [h.id, h]));
   for (const { envelope_id: id } of listed.filter((e) => typeof e?.envelope_id === 'string')) {
     const h = heldBy.get(id);
-    const why = heldUnknown.has(id) ? 'pass' : h?.reason === 'missing-key' || needsKey.has(id) ? 'key' : h?.reason === 'ratchet-desync' && deps.holdBackoff?.fpOf(id) !== undefined ? 'timed' : 'soon';
+    const why = leftNow.has(id) ? 'left' : heldUnknown.has(id) ? 'pass' : h?.reason === 'missing-key' || needsKey.has(id) ? 'key' : h?.reason === 'ratchet-desync' && deps.holdBackoff?.fpOf(id) !== undefined ? 'timed' : 'soon';
     staying.set(id, { why, held: h !== undefined, expiresAt: h?.expiresAt, past: Date.parse(earliestExpiry([h?.expiresAt]) ?? '') <= Date.parse(now()) });
   }
   const pauseAfter = (): Pick<RestPlace, 'pause' | 'restartedAt' | 'helpAt' | 'helpedAt'> => {
@@ -1433,8 +1439,11 @@ async function wantsFullRound(rest: RestPlace, deps: ConsumeDeps, atMs: number, 
   const since = atMs - rest.fullAt;
   if (since >= FULL_ROUND_EVERY_MS) return true;
   const epochMoved = deps.v2?.epoch !== undefined && deps.v2.epoch() !== rest.epoch;
+  let takesLeft = false;
+  try { takesLeft = deps.v2?.takesLeft?.() === true; } catch { /* no */ }
   let needsKey = false;
   for (const [id, l] of rest.letters) {
+    if (l.why === 'left' && takesLeft) return true;
     if (l.why === 'soon' && (epochMoved || since >= rest.pause || atMs >= rest.helpAt)) return true;
     if (l.why === 'timed' && (deps.holdBackoff?.due(id, nowMs) ?? true)) return true;
     if (!l.past && Date.parse(earliestExpiry([l.expiresAt]) ?? '') <= nowMs) return true; // the relay has deleted it: the count is no longer true
@@ -1518,6 +1527,7 @@ function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle, hol
     if (v.reason === 'unknown-pass' && holdUnknownPass) return { kind: 'retryable', unknownPass: true };
     return v.reason === 'epoch-window' || v.reason === 'pass-full' ? { kind: 'retryable', ...(v.passId !== undefined ? { misdatedOf: v.passId } : {}) } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
   }
+  if (v.kind === 'left') return { kind: 'retryable', left: true };
   cycle.faults[v.cause] = (cycle.faults[v.cause] ?? 0) + 1;
   if (v.cause === 'book' || v.cause === 'dedupe') cycle.healthy = true; // these happen AFTER a successful open
   return { kind: 'retryable', v2fault: v.cause };
@@ -1532,6 +1542,7 @@ function v2Ungated(v: ConsumeV2Verdict | null, cycle: V2Cycle): Outcome | null {
     cycle.healthy = true;
     return null;
   }
+  if (v !== null && v.kind === 'left') return { kind: 'retryable', left: true };
   cycle.faults['ungated'] = (cycle.faults['ungated'] ?? 0) + 1;
   return { kind: 'terminal', cls: { benign: 'gate-refused' } };
 }

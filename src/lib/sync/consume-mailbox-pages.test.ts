@@ -1264,3 +1264,88 @@ test('pass-full: a letter that waited arrives once its pass has room again', asy
   await p.round();
   assert.equal(box.length, 0);
 });
+
+// ---- a letter for another tab of this device ----
+
+/** `c…` = a letter only one tab at a time may apply. `lock.here`: this tab may. */
+function twoTabs(box: Env[], o: { asks?: () => boolean; note?: () => NoteResponseSeam; dated?: boolean } = {}) {
+  const lock = { here: false };
+  const noted: string[] = [];
+  const book = createAttributionBook();
+  const attribution: ConsumeV2['attribution'] = { note: (id, cause) => { noted.push(id); book.note(id, cause); }, settle: (x) => book.settle(x) };
+  const opens = (b: string) => (b[0] === 'c' ? lock.here : b[0] === 'n');
+  const q = quiet(box, {
+    verdictOf: (b) => (b[0] === 'c' ? (lock.here ? { kind: 'accepted' } : { kind: 'left' }) : (o.dated ? dated : verdict)(b)),
+    v2: () => ({ attribution, takesLeft: o.asks ?? (() => lock.here) }), over: () => ({ note: o.note?.() ?? desync(new Set(), [], opens) }),
+  });
+  return { ...q, lock, noted };
+}
+
+test('left: a hundred rounds without the lock move nothing, and the letter arrives in the first round with it', async () => {
+  const box = letters('c', 1, 1);
+  const q = twoTabs(box);
+  const touched: string[] = [];
+  for (const k of ['forget', 'attempted'] as const) { const was = q.hb[k] as (...a: unknown[]) => void; q.hb[k] = ((...a: unknown[]) => { touched.push(k); was(...a); }) as never; }
+  for (let i = 0; i < 100; i++) {
+    const { s } = await q.round();
+    assert.deepEqual([s.acked, s.notes, s.held, s.heldUnknownPass ?? 0, s.deadLettered, s.gateRefused, s.gateFaults], [0, 0, 0, 0, 0, {}, {}]);
+    assert.equal(pollStatusOf(s), 'checked-waiting', 'never "Caught up." while it is there');
+  }
+  assert.deepEqual([q.noted, touched, q.r.acked()], [[], [], []]);
+  assert.ok(q.told.every((x) => x.n === 0), 'no notice about it');
+  q.lock.here = true;
+  const got = await q.round();
+  assert.deepEqual([got.full, got.s.notes, q.r.acked()], [true, 1, ['c1']]);
+  assert.equal((await q.round()).s.notes, 0, 'once');
+});
+
+test('left: a letter for another tab costs no full round before the 15 minutes are up; one that comes meanwhile is looked at, once', async () => {
+  const box = letters('c', 1, 2);
+  const q = twoTabs(box);
+  assert.equal((await q.round()).full, true);
+  assert.equal(await q.fullIn(10 * 60_000), 0);
+  box.push(...letters('c', 3, 3));
+  assert.deepEqual([(await q.round()).s.polled, (await q.round()).polls], [1, ['c3']]);
+  assert.equal(await q.fullIn(FULL_ROUND_EVERY_MS), 1, 'control: that one still comes');
+});
+
+test('left: a question that throws is "no"; the next round is no full one', async () => {
+  const q = twoTabs(letters('c', 1, 1), { asks: () => { throw new Error('no lock manager'); } });
+  await q.round();
+  assert.deepEqual((await q.round()).polls, ['c1']);
+});
+
+test('left: with the lock, but nothing left behind, the other letters bring no full round', async () => {
+  const q = twoTabs(letters('u', 1, 2), { asks: () => true });
+  await q.round();
+  assert.equal(await q.fullIn(10 * 60_000), 0);
+});
+
+test('left: a chat message behind such a letter arrives in the tab without the lock, and the letter stays', async () => {
+  const box = [...letters('c', 1, 1), ...letters('n', 1, 1), ...letters('c', 2, 2)];
+  const q = twoTabs(box);
+  const { s } = await q.round();
+  assert.deepEqual([s.notes, q.r.acked(), ids(box)], [1, ['n1'], ['c1', 'c2']]);
+});
+
+test('left: a held letter keeps its own schedule while another tab has the lock', async () => {
+  const q = twoTabs(letters('c', 1, 1), { note: () => desync(new Set(['c1']), [], () => q.lock.here) });
+  failedOften(q.hb, 'c1', FROM, Date.parse(NOW) - 2 * 3600_000);
+  await q.round();
+  assert.equal(q.hb.fpOf('c1'), FROM, 'left, and not forgotten');
+  q.lock.here = true;
+  await q.round();
+  assert.equal(q.hb.due('c1', Date.parse(NOW) + q.t.ms + 30 * 60_000), false, 'its next failure is one more, not the first');
+});
+
+test('left: a letter that was left has no spare room under the bound of its pass', async () => {
+  const box = [...letters('a', 1, N), ...letters('c', 1, 1)];
+  let late = false;
+  const p = poller(box, { verdictOf: (b) => (b[0] === 'c' ? (late ? { kind: 'policy', reason: 'epoch-window', passId: 'a'.repeat(32) } : { kind: 'left' }) : dated(b)) });
+  await p.round();
+  assert.equal(box.length, N + 1, 'control: the pass has all it may have, and the letter was left');
+  late = true;
+  p.t.ms += FULL_ROUND_EVERY_MS + 1;
+  await p.round();
+  assert.deepEqual(ids(box), ids(letters('a', 1, N)));
+});
