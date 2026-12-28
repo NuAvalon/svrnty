@@ -578,7 +578,7 @@ test('the app: a package goes to the file only when the caller asks for it, and 
   } finally { globalThis.fetch = was; }
 });
 
-test('only the Grow sheet asks for it', () => {
+test('only the Grow sheet and the invite maker ask for it, never a recovery piece', () => {
   const root = join(__dirname, '..', '..', '..');
   const calls: string[] = [];
   for (const top of ['src', 'app']) for (const f of readdirSync(join(root, top), { recursive: true, encoding: 'utf8' })) {
@@ -591,6 +591,7 @@ test('only the Grow sheet asks for it', () => {
     'components/ContactShareDialog.tsx: not kept',
     'components/GrowSheet.tsx: kept',
     'components/ShardGiveDialog.tsx: not kept',
+    'lib/invite/invite-relay.ts: kept',
   ]);
 });
 
