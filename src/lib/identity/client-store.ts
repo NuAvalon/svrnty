@@ -4778,6 +4778,37 @@ const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
 });
 
 /**
+ * The three facts LINKED reads, for ONE pass over many people (a read of the whole book): each of the two pass lists is read once, at the first ask, and each person's latch
+ * once, so a caller that asks linkedOrThrow and then the latch for the same person reads that latch one time. The rule itself is still linkedOrThrow; this only changes how
+ * often the records behind it are opened. Build one per pass and let it go with it: what it holds is as old as its first ask, and nothing in it is ever written back. A read
+ * that fails is kept as a failure for that pass, so it throws at every ask and never turns into an answer.
+ */
+export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
+  const latches = new Map<string, Promise<boolean>>();
+  let outbound: Promise<Set<string>> | null = null;
+  let issued: Promise<string[]> | null = null;
+  return {
+    latched(peer) {
+      let p = latches.get(peer);
+      if (!p) {
+        p = isPeerLatchedAnySource(ownerFingerprint, peer);
+        latches.set(peer, p);
+      }
+      return p;
+    },
+    async hasOutbound(peer) {
+      outbound ??= listOutboundGatePassPeers(ownerFingerprint).then((peers) => new Set(peers));
+      return (await outbound).has(peer);
+    },
+    issuedPeers() {
+      issued ??= listIssuedGatePassPeers(ownerFingerprint);
+      // A copy per ask, as the single ports give: a caller that changes its list changes nobody else's answer in this pass.
+      return issued.then((peers) => peers.slice());
+    },
+  };
+}
+
+/**
  * LINKED: the owner and this person have an established channel. The ONE authoritative reading, from the sealed records at the time of the call (never the in-memory mirror):
  * not latched on either side, AND their outbound row is held (I can reach them), AND I have issued them a live pass (they can reach me). Keyed by the canonical fingerprint only,
  * never a name or an alias. Locked, unreadable, a non-canonical id or any throw reads NOT linked. The latch is read first, so a blocked or removed person is never linked
@@ -11319,7 +11350,6 @@ export function createIdentityHoldPorts(ownerFingerprint: string): { deps: HoldD
   return { deps, commit };
 }
 
-/** The update carrier's key provider readers for one owner (carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
 /**
  * The stored rows that one Know event's shared read is worked out from, apart from the contact rows and the latch: the four that the key list and
  * "linked" are read from (pair keys, second sets, passes issued, passes held), the identity hold's index, which every write of a hold record
@@ -11344,6 +11374,7 @@ export async function knowSharedReadStamp(ownerFingerprint: string): Promise<str
   return JSON.stringify(rows.map((r) => (r !== null && typeof r === 'object' ? (r as { value?: unknown }).value ?? null : null)));
 }
 
+/** The update carrier's key provider readers for one owner (carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
 export function createCarrierKeyPorts(ownerFingerprint: string): CarrierKeyDeps {
   return {
     pairKey: (peer) => getPairKey(ownerFingerprint, peer),
