@@ -39,7 +39,7 @@ async function world() {
   };
   const secret = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
   const encode = (s: string) => new TextEncoder().encode(s);
-  const state = { locked: false, onRefuse: null as null | (() => void) };
+  const state = { locked: false, onRefuse: null as null | (() => void), onOpen: null as null | (() => void) };
   const sealer: KnowSealer = {
     async seal(aad, value) {
       const iv = randomBytes(12);
@@ -47,6 +47,7 @@ async function world() {
       return Buffer.concat([iv, new Uint8Array(cipher)]).toString('base64');
     },
     async open(aad, blob) {
+      state.onOpen?.();
       if (state.locked) { state.onRefuse?.(); throw new Error('locked'); }
       const bytes = Buffer.from(blob, 'base64');
       const plain = await crypto.subtle.decrypt({
@@ -402,6 +403,14 @@ test('a locked session is a storage fault, never a damaged row: every read and u
   await assert.rejects(store.tableOf(low), storage);
   state.onRefuse = null;
   assert.equal(state.locked, false, 'the unlock happened inside that call');
+  assert.equal([...rows.entries()].join(), before);
+  assert.ok(same(await store.tableOf(low), table(1)));
+  // The session locks after the call began, so the store saw it unlocked first: still a storage fault, and the row is whole after the unlock.
+  state.onOpen = () => { state.locked = true; };
+  await assert.rejects(store.tableOf(low), storage);
+  state.onOpen = null;
+  assert.equal(state.locked, true, 'the lock landed inside that call');
+  state.locked = false;
   assert.equal([...rows.entries()].join(), before);
   assert.ok(same(await store.tableOf(low), table(1)));
   assert.equal(await store.take(low, table(2), at(2)), 'stored');
