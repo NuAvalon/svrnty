@@ -61,7 +61,7 @@ export interface KnowFill {
   sender: KnowSender;
   /** The key list with the hold in front of it. Whoever builds the carrier gives it THIS as its key provider. */
   keySets(peer: string): Promise<CarrierKeySets | null>;
-  /** The key list as the wiring's plan reads it: answered from the book that plan read. Outside a plan it throws. */
+  /** The key list as the wiring's plan reads it: answered from the book that plan read. Outside a plan: no key sets. */
   planKeySets(peer: string): Promise<CarrierKeySets | null>;
   /** The book as it is now. Throws when any part of it can't be read. */
   book(): Promise<KnowBookEntry[]>;
@@ -149,7 +149,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   // A book read by a plan in progress. The wiring asks for the book once per plan and then for each contact's key sets, in the
   // same callback; those key reads take "unsettled" from this, not from a read of their own. With two plans at once it is the read
   // that finished last, which one of them really made. When the last plan in progress ends it is set back to null, so a key read
-  // outside a plan throws and can never answer from an old book.
+  // outside a plan has no book: its guard reads that as unsettled and gives no key sets, never an answer from an old book.
   let planned: Map<string, Person> | null = null;
   let plansInProgress = 0;
   const readBook = async (): Promise<Map<string, Person>> => {
@@ -175,7 +175,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
 
   const rawKeySets = createCarrierKeys(createCarrierKeyPorts(owner));
   const keySets = holdGuardedKeySets(rawKeySets, unsettled);
-  // The same guard for the wiring's plan, answered from the book that plan just read. Without such a book it throws: never "settled".
+  // The same guard for the wiring's plan, answered from the book that plan just read. Without such a book the reader throws, and the guard reads a failed answer as unsettled: no key sets, never "settled".
   const plannedKeySets = holdGuardedKeySets(rawKeySets, async (peer) => {
     if (!planned) throw new Error('know fill: key sets were asked for outside a plan');
     const person = planned.get(peer);

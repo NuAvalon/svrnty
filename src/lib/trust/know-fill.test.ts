@@ -179,18 +179,22 @@ test('KF6 cost: an event that runs every viewer reads the whole book a few times
   assert.ok(reads.book <= 1 + 4 * N, `the whole book is read a few times per viewer, not once per contact per viewer (${reads.book} reads for ${N} viewers)`);
 });
 
-test('KF8 the plan\'s key reader answers only inside a plan: it throws before the first plan, and again after a run has ended', { timeout: 120_000 }, async () => {
+test('KF8 the plan\'s key reader answers only inside a plan: no key sets before the first plan, after a book read that is not a plan\'s, and after a run has ended', { timeout: 120_000 }, async () => {
   const [bo, cy] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]);
   for (const [i, p] of [bo, cy].entries()) { await addContact(A(), body(p, `Q${i}`) as never); await link(p); await show(p); }
+  assert.equal(await setPairKey(A(), bo.fingerprint, '11'.repeat(32)), 'stored');
   const reads = { book: 0, rows: 0 };
   const fill = createKnowFill(A(), quietCarrier().carrier, { onRead: (kind) => { reads[kind] += 1; }, pause: async () => {} });
-  await assert.rejects(fill.planKeySets(bo.fingerprint), /outside a plan/, 'before any plan');
+  const sets = await fill.keySets(bo.fingerprint);
+  assert.ok(sets && sets.current !== null, 'CONTROL: this person has key sets and their key is settled, so a null below is the missing plan');
+  // Outside a plan the reader of "unsettled" throws, and the hold guard reads a failed answer as unsettled: no key sets.
+  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'before any plan');
   await fill.book();
-  await assert.rejects(fill.planKeySets(bo.fingerprint), /outside a plan/, 'a book read that is not a plan\'s does not feed the plan\'s reader');
+  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'a book read that is not a plan\'s does not feed the plan\'s reader');
   reads.book = 0;
   await fill.filler.nudge({ kind: 'shown' });
   assert.ok(reads.book >= 2, `CONTROL: plans ran and read the book (${reads.book} reads)`);
-  await assert.rejects(fill.planKeySets(bo.fingerprint), /outside a plan/, 'after the run the old book is gone: no answer from it');
+  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'after the run the old book is gone: no answer from it');
 });
 
 test('KF7 why no identity on the row reads settled: the store refuses another person\'s keys on such a contact, so the keys under that id can not change', async () => {
