@@ -161,7 +161,7 @@ export function createGateReplayStore(cap = 100_000): GateDedupeStore {
 
 export type GateReason = GateDropReason | 'not-hybrid' | 'not-opened';
 /** POLICY: the envelope is refused for what it is (ack it, count it, keep no record). FAULT: this device could not decide (do NOT ack; the next cycle retries). */
-export type GateVerdict = { kind: 'policy'; reason: GateReason } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
+export type GateVerdict = { kind: 'policy'; reason: GateReason; passId?: string /* only with 'epoch-window': whose letter it is, for the bound per pass; never logged or stored */ } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
 
 /** What the session says about a blob it has decided: the verdict, or {kind:'accepted'} when the gate CLEARED it. null (from verdictOf) means the session never decided it. */
 export type GateAnswer = GateVerdict | { kind: 'accepted' };
@@ -267,7 +267,7 @@ function makeSession(a: SessionArgs, now: () => number, gate: typeof decideGated
         };
     try {
       const r = gate({ plaintext: bytes, mailboxId: a.mailboxId, nowEpoch, epochMs: config.epochMs, envelopeTtlMs: config.envelopeTtlMs, book, dedupe });
-      if (!r.accept) return { verdict: { kind: 'policy', reason: r.reason } };
+      if (!r.accept) return { verdict: r.reason === 'epoch-window' ? { kind: 'policy', reason: r.reason, passId: r.passId } : { kind: 'policy', reason: r.reason } };
       if (!persisted) return { body: r.body, passId: r.passId };
       // Persisted: ONLY NOW (the gate accepted) is the persisted claim asked. No env bound = fail CLOSED, the claim is never asked.
       const env = envs.get(keyOf(pkg));

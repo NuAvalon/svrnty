@@ -19,7 +19,7 @@ import { sendNoteToPeer } from '../messaging/transport';
 import { loadOwnerNoteSender } from '../../components/notes/notes-keys';
 import { loadOwnerRatchetIdentity, peerRatchetFromCard } from '../messaging/ratchet-keys';
 import { recipientGateFromBook } from './contact-update-gate';
-import { consumeInboundContactUpdates, type ConsumeSummary } from './consume-mailbox';
+import { consumeInboundContactUpdates, MISDATED_MAX, type ConsumeSummary } from './consume-mailbox';
 import { _buildConsumeDepsV2WithForTests, createV2PollerState, releaseV2PollerState } from './live-book-poll';
 import { _routeV2SendWithLiveForTests } from './v2-send-route';
 import { deriveOwnMailboxV2, type V2GateConfig } from './mailbox-v2-transport';
@@ -159,8 +159,17 @@ async function mailboxIdOf(phone: Phone): Promise<string> {
 
 /** The relay's own route handlers, called as the server calls them. Every phone has its own address there. */
 const seen = { posts: [] as string[], polls: [] as string[], acks: 0, refused: 0 };
+/** How far the PHONE's clock is off, in ms. */
+const clock = { off: 0 };
+const realNow = Date.now.bind(Date);
+Date.now = () => realNow() + clock.off;
 const relay = {
   fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const phoneIsOff = clock.off;
+    clock.off = 0; // the relay has its own clock
+    try { return await relay.answer(input, init); } finally { clock.off = phoneIsOff; }
+  },
+  answer: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input), 'http://relay.test');
     const req = new Request(url, { method: init?.method ?? 'GET', headers: init?.headers, body: init?.body });
     const res = await (async () => {
@@ -250,7 +259,7 @@ const pairKey = async (me: Phone, other: Phone): Promise<string | null> => { awa
 const rowOf = async (me: Phone, other: Phone) => { await enter(me); const c = await store.getContactByFingerprint(me.fingerprint, other.fingerprint); assert.ok(c); return c; };
 
 /** Send one letter through the real send site planner, with the test-only live flag at the same seam existing tests use. */
-async function sendLetter(sender: Phone, recipient: Phone, body: string): Promise<string> {
+async function sendLetter(sender: Phone, recipient: Phone, body: string, gate: V2GateConfig = GATE): Promise<string> {
   await enter(sender);
   const identity = await store.loadIdentity(sender.fingerprint);
   assert.ok(identity, `${sender.label}'s identity is stored`);
@@ -282,7 +291,7 @@ async function sendLetter(sender: Phone, recipient: Phone, body: string): Promis
     ownerRatchet,
     peerRatchet,
     fetchImpl: relay.fetchImpl as typeof fetch,
-    v2: { gate: GATE },
+    v2: { gate },
     io: {
       route: (args) => _routeV2SendWithLiveForTests(args, true),
     },
@@ -423,6 +432,46 @@ test('M5d a third link while they are linked, with a card change in between: the
   const n = await sendLetter(bo, ann, 'under the newer key');
   await pollOnce(ann);
   await expectLetter(ann, n, 'under the newer key', bo);
+});
+
+test('M5e a linked person whose letters are dated far ahead can\'t fill the mailbox: the first ones wait, the later ones go, and a letter dated now gets in', async (t) => {
+  const AHEAD: V2GateConfig = { ...GATE, epochMs: GATE.epochMs / 2 }; // her phone counts epochs twice as fast
+  const room = process.env.RELAY_MAILBOX_CAP;
+  const cap = MISDATED_MAX + 3;
+  process.env.RELAY_MAILBOX_CAP = String(cap);
+  t.after(() => { if (room === undefined) delete process.env.RELAY_MAILBOX_CAP; else process.env.RELAY_MAILBOX_CAP = room; });
+  const first = await sendLetter(ann, bo, 'dated far ahead', AHEAD);
+  for (let i = 1; i < cap; i++) await sendLetter(ann, bo, `dated far ahead ${i}`, AHEAD);
+  await assert.rejects(sendLetter(ann, bo, 'no room'), 'control: the mailbox is full');
+  assert.equal(await pending(bo), cap);
+  const s = await pollOnce(bo);
+  assert.deepEqual([s.notes, s.gateRefused], [0, { 'epoch-window': cap, 'window-full': 3 }]);
+  assert.equal(await pending(bo), MISDATED_MAX, 'his phone let the later ones go');
+  const now = await sendLetter(ann, bo, 'dated now');
+  await pollOnce(bo);
+  await expectLetter(bo, now, 'dated now', ann);
+  await expectNoLetter(bo, first);
+  assert.equal(await pending(bo), MISDATED_MAX, 'and no letter that was kept went later');
+  // He removes her: they go, too. Then a new link, for the test below.
+  await removeContactWithLatch(bo.fingerprint, (await rowOf(bo, ann)).id, ann.fingerprint);
+  await pollOnce(bo);
+  assert.equal(await pending(bo), 0);
+  await grow(ann, bo, 'invite-5');
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true]);
+});
+
+test('M5f a phone whose clock is a year behind: the relay refuses its poll, so more letters than may wait outside the window are all still there, and all arrive once the clock is right', async (t) => {
+  t.after(() => { clock.off = 0; });
+  const sent: string[] = [];
+  for (let i = 0; i < MISDATED_MAX + 3; i++) sent.push(await sendLetter(ann, bo, `honest ${i}`));
+  clock.off = -365 * 24 * 60 * 60 * 1000;
+  const s = await pollOnce(bo);
+  clock.off = 0;
+  assert.deepEqual([s.rejected, s.polled], [401, 0]);
+  assert.equal(await pending(bo), sent.length, 'nothing was let go');
+  await pollOnce(bo);
+  for (const [i, id] of sent.entries()) await expectLetter(bo, id, `honest ${i}`, ann);
+  assert.equal(await pending(bo), 0);
 });
 
 test('M5c Block on one side: not linked there at once, and nothing the other sends shows', async () => {
