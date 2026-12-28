@@ -46,7 +46,7 @@ import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
 import {
   createCarrierKeyPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts, isPeerLatchedAnySource, isSessionUnlocked,
-  knowSharedReadStamp, linkedOrThrow, onSessionLock, sendKnowViewerRows,
+  knowSharedReadStamp, linkedOrThrow, linkedPortsForMany, onSessionLock, sendKnowViewerRows,
 } from '@/lib/identity/client-store';
 import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
 import { blockedPersonIndex } from './admit-person';
@@ -138,9 +138,11 @@ async function readPeople(owner: string): Promise<Map<string, Person>> {
   const waits = new Set<string>();
   if (dids.length > 0) (await keysUnsettled(owner, dids)).forEach((u, i) => { if (u) waits.add(dids[i]); });
   const people = new Map<string, Person>();
+  // One set of ports for this pass: the two pass lists are opened once for the whole book, and each person's latch once (the link asks it, then the line below).
+  const ports = linkedPortsForMany(owner);
   for (const [peer, r] of rows) {
-    const linked = await linkedOrThrow(owner, peer);
-    const latched = await isPeerLatchedAnySource(owner, peer);
+    const linked = await linkedOrThrow(owner, peer, ports);
+    const latched = await ports.latched(peer);
     people.set(peer, { entry: { peer, linked, blocked: r.blocked, latched, visibility: r.visibility }, dids: r.dids, unsettled: r.dids.some((d) => waits.has(d)) });
   }
   return people;
