@@ -71,6 +71,8 @@ export interface WorldOptions {
    * requests" today, which does not. The default is 'refused'. The two are counted apart (count.refused, count.deferred).
    */
   spentMinute?: 'refused' | 'deferred';
+  /** More feature tags the carrier declares beside the protocol's own, for a test that registers its own handlers on a phone's carrier. */
+  features?: string[];
 }
 
 /** The relay: mailboxes, the per-sender rate, and the three things a test may make it do to a stored cell. */
@@ -248,7 +250,7 @@ export function makeWorld<X extends object>(o: WorldOptions & { feature: string;
       gOf: async () => 0,
       now: () => t.now,
       mono: () => t.mono,
-      features: [o.feature],
+      features: [o.feature, ...(o.features ?? [])],
     });
     c.onDeliver(o.feature, async (m) => {
       const k = `${m.peer}:${bytesToHex(sha256(m.body))}`;
