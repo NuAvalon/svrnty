@@ -10616,7 +10616,7 @@ export function createKnowViewerPorts(ownerFingerprint: string): KnowViewerStore
 /** The tables received from contacts (know-table-store.ts) over the app's IndexedDB for one owner, sealed like the Know session rows (same sealer, same row-id key, own
  *  family). Build one per operation: its seals and swaps share one pinned snapshot. A session locked BEFORE a call is refused first by the row-id key (knowRowIdKey
  *  throws, the store answers 'storage'); `unlocked` is the second net, for a lock that lands between the row id and the open, so that row is never taken for a
- *  damaged one. Nothing calls this yet. */
+ *  damaged one. Only know-fill.ts builds it, and nothing in the app calls that yet. */
 export function createKnowTablePorts(ownerFingerprint: string): KnowTableStore {
   const snapshot = pinnedSnapshot();
   return createSealedKnowTableStore({
