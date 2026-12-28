@@ -5,7 +5,8 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { blockLatchPortsFor, initSessionKey, isLinked, issueGatePass, linkedOrThrow, lockSession, setOutboundGatePass, type LinkedPorts } from '@/lib/identity/client-store';
+import { readFileSync } from 'node:fs';
+import { blockLatchPortsFor, initSessionKey, isLinked, issueGatePass, linkedOrThrow, linkedPortsForMany, lockSession, setOutboundGatePass, type LinkedPorts } from '@/lib/identity/client-store';
 
 const PASS = 'is-linked-test-passphrase';
 let n = 0;
@@ -122,4 +123,57 @@ test('L8 REAL STORE, the throwing read: linked reads true unlocked; with the ses
   lockSession();
   await assert.rejects(linkedOrThrow(o, P), 'locked is not an answer');
   assert.equal(await isLinked(o, P), false);
+});
+
+const id = (b: number): string => b.toString(16).padStart(2, '0').repeat(32);
+const out = (peer: string) => ({ peer, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${peer}`, seq: 1 });
+
+test('L9 REAL STORE, the ports for many: one set of ports gives every person the answer the single read gives, each state beside the others', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  const [LINKED, ISSUED_ONLY, OUT_ONLY, LOCAL, REMOTE, NOBODY, LINKED2] = [0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7].map(id);
+  for (const p of [LINKED, ISSUED_ONLY, LOCAL, REMOTE, LINKED2]) await issueGatePass(o, p);
+  for (const p of [LINKED, OUT_ONLY, LOCAL, REMOTE, LINKED2]) await setOutboundGatePass(o, out(p), NOT_LATCHED);
+  const { pairIdFor, latch } = blockLatchPortsFor(o);
+  await latch.setLatched(await pairIdFor(LOCAL), 'local');
+  await latch.setLatched(await pairIdFor(REMOTE), 'remote');
+  const many = linkedPortsForMany(o);
+  const want: Array<[string, boolean]> = [[LINKED, true], [ISSUED_ONLY, false], [OUT_ONLY, false], [LOCAL, false], [REMOTE, false], [NOBODY, false], [LINKED2, true]];
+  for (const [p, linked] of want) {
+    assert.equal(await linkedOrThrow(o, p), linked, `CONTROL, the single read: ${p.slice(0, 2)}`);
+    assert.equal(await linkedOrThrow(o, p, many), linked, `the ports for many: ${p.slice(0, 2)}`);
+  }
+  // Asked a second time and in another order, the same ports give the same answers.
+  for (const [p, linked] of [...want].reverse()) assert.equal(await linkedOrThrow(o, p, many), linked, `again: ${p.slice(0, 2)}`);
+});
+
+test('L10 REAL STORE, the ports for many are ONE reading: a latch set later shows in new ports; a locked session rejects and never reads as not linked', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await issueGatePass(o, P);
+  await setOutboundGatePass(o, out(P), NOT_LATCHED);
+  await issueGatePass(o, OTHER);
+  await setOutboundGatePass(o, out(OTHER), NOT_LATCHED);
+  const first = linkedPortsForMany(o);
+  assert.equal(await linkedOrThrow(o, P, first), true, 'CONTROL: linked');
+  const { pairIdFor, latch } = blockLatchPortsFor(o);
+  await latch.setLatched(await pairIdFor(P), 'local');
+  await latch.setLatched(await pairIdFor(OTHER), 'local');
+  // What these ports read stays what they read; a person they have not read yet is read now. So a caller makes new ports for every pass.
+  assert.equal(await linkedOrThrow(o, P, first), true, 'the first ports keep their one reading of this person');
+  assert.equal(await linkedOrThrow(o, OTHER, first), false, 'a person not read before is read now, latched');
+  assert.equal(await linkedOrThrow(o, P, linkedPortsForMany(o)), false, 'new ports read the latch');
+  const o2 = owner();
+  await issueGatePass(o2, P);
+  await setOutboundGatePass(o2, out(P), NOT_LATCHED);
+  lockSession();
+  await assert.rejects(linkedOrThrow(o2, P, linkedPortsForMany(o2)), 'locked is not an answer through the ports for many either');
+});
+
+test('L11 static: the ports for many are made inside one book read and never kept (know-fill.ts makes them once, as a local of the pass)', () => {
+  const fill = readFileSync(new URL('../trust/know-fill.ts', import.meta.url), 'utf8');
+  const uses = fill.split('\n').filter((l) => /\blinkedPortsForMany\b/.test(l));
+  assert.equal(uses.length, 2, 'the import and one call');
+  assert.ok(uses.includes('  const ports = linkedPortsForMany(owner);'), 'made as a local of the book read, new for every pass');
+  assert.doesNotMatch(fill, /\bports\b[^\n]*=>[^\n]*\bports\b|return \{[^}]*\bports\b/, 'and not handed out of it');
 });
