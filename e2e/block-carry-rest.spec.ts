@@ -142,7 +142,7 @@ async function restoreOnNewDevice(browser: Browser, vaultPath: string) {
 
 /**
  * A stored fingerprint the KEY BINDING accepts (it strips every non-hex character) but the person-id rule refuses (it strips only white space, colon, dash, underscore and dot): commas between the
- * pairs. addContact keeps the string it is given, so this is a keyed contact whose row, and the block-list entry an older Block wrote from it, are not a person id.
+ * pairs. An older row keeps the spelling it was saved under (the helper brings it in by the owner's own restore), so this is a keyed contact whose row, and the block-list entry an older Block wrote from it, are not a person id.
  */
 const commaForm = (fp: string): string => fp.replace(/(..)/g, '$1,').slice(0, -1);
 
