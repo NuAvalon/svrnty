@@ -16,9 +16,25 @@
 //  - The Trust field is a stand-in: zeros at the full fixed width in every letter, never a break. The real field is its own change.
 //
 // COST: a plan reads the whole book once (the rows, each person's link and latch, the hold asked once for all) and takes every
-// contact's "unsettled" from that read. So one plan costs in proportion to the book, and an event that runs every viewer costs in
-// proportion to its square; nothing here costs its cube. A letter that arrives, and the carrier's key list, ask about ONE person:
-// that reads the contact rows once and nobody's link or latch.
+// contact's "unsettled" from that read. A letter that arrives, and the carrier's key list, ask about ONE person: that reads the
+// contact rows once and nobody's link or latch.
+//
+// ONE EVENT, ONE READ. An event is one nudge of the filler and every viewer it runs. Inside it the book is read ONCE and each
+// contact's key sets are read ONCE, and every viewer's plan takes them from that shared read, so an event costs in proportion to the
+// book and no longer to its square. What keeps an old answer out:
+//  - The viewer's OWN link, latch, hold and key sets are read new at their own plan, never taken from the shared read.
+//  - A shared key set is handed out only through the hold's guard, with "unsettled" from the book of the same plan.
+//  - Every nudge drops the shared read first: a new event never starts from an older one's, and a plan that starts after a nudge
+//    reads again. A read that was under way when the nudge came is used by the plan that made it and never kept for the next.
+//  - At every plan the four stored rows the key list and "linked" come from (pair keys, second sets, passes issued, passes held)
+//    are compared, sealed form against sealed form, with what they were when the shared read began. A write of any of them, by
+//    any tab, seals it again, so the next plan sees a difference and reads again.
+//  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read began reads again. That limit alone covers a
+//    contact row, a latch or a hold record written with no nudge (another tab, or a caller that does not nudge yet).
+//  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
+//  - It lives in memory, in this one owner's fill: gone when the last event in progress ends, and never used after a lock or an
+//    identity switch.
+// Outside an event (a look's retry, the unlock repair, one viewer run alone) nothing is shared: a book per plan, as before.
 //
 // Each store object is built per operation, because each pins one session snapshot at its first use.
 import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
@@ -27,7 +43,7 @@ import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
 import {
   createCarrierKeyPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts, isPeerLatchedAnySource, isSessionUnlocked,
-  linkedOrThrow, sendKnowViewerRows,
+  knowSharedReadStamp, linkedOrThrow, onSessionLock, sendKnowViewerRows,
 } from '@/lib/identity/client-store';
 import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
 import { blockedPersonIndex } from './admit-person';
@@ -39,6 +55,11 @@ import type { KnowRandom } from './know-viewer-plan';
 import { createKnowAskBudget, createKnowWiring, knowAdmitted, type KnowBookEntry, type KnowReceiver, type KnowSender } from './know-wiring';
 
 const PERSON_ID = /^[0-9a-f]{64}$/;
+/** Inside an event, a plan that starts later than this after the shared read began reads again. */
+export const KNOW_EVENT_READ_MAX_AGE_MS = 3_000;
+// Moved by every lock and every identity switch. A shared read made before a move is never used after it.
+let lockEpoch = 0;
+onSessionLock(() => { lockEpoch += 1; });
 const STRICTER = { visible: 0, hidden: 1, unreadable: 2 } as const;
 
 export type KnowFillCarrier = Pick<UpdateCarrier, 'onDeliver' | 'onRowReset' | 'send' | 'onPhoneAcked'>;
@@ -51,8 +72,10 @@ export interface KnowFillOptions {
   /** Yields between two slices of the unlock repair. Default: the next task. */
   pause?(): Promise<void>;
   now?(): number;
-  /** Told at every read of the contacts: 'book' = the whole book with each person's link, latch and hold; 'rows' = the contact rows alone. For a count in a test. */
-  onRead?(kind: 'book' | 'rows'): void;
+  /** Told at every read: 'book' = the whole book with each person's link, latch and hold; 'rows' = the contact rows alone; 'own' = one viewer's own link, latch and hold at their plan in an event; 'sets' = one contact's key sets read for the shared read. For a count in a test. */
+  onRead?(kind: 'book' | 'rows' | 'own' | 'sets'): void;
+  /** A test seam: stands in for the read of one person's key sets from the key list. Whatever it answers still passes the hold's guard. */
+  rawKeySets?(peer: string): Promise<CarrierKeySets | null>;
 }
 
 export interface KnowFill {
@@ -61,8 +84,10 @@ export interface KnowFill {
   sender: KnowSender;
   /** The key list with the hold in front of it. Whoever builds the carrier gives it THIS as its key provider. */
   keySets(peer: string): Promise<CarrierKeySets | null>;
-  /** The key list as the wiring's plan reads it: answered from the book that plan read. Outside a plan: no key sets. */
-  planKeySets(peer: string): Promise<CarrierKeySets | null>;
+  /** The key list as the wiring's plan for `viewer` reads it: "unsettled" from the book that plan read. No such plan in progress: no key sets. */
+  planKeySets(peer: string, viewer?: string): Promise<CarrierKeySets | null>;
+  /** Drops the shared read of any event in progress. The filler calls it at every nudge; a writer of something a plan shares may call it too. */
+  drop(): void;
   /** The book as it is now. Throws when any part of it can't be read. */
   book(): Promise<KnowBookEntry[]>;
   /** True while this person's key is unsettled, or they are not in the book. Throws when locked or unreadable. */
@@ -71,6 +96,10 @@ export interface KnowFill {
 
 interface Row { blocked: boolean; visibility: KnowBookEntry['visibility']; dids: string[] }
 interface Person { entry: KnowBookEntry; dids: string[]; unsettled: boolean }
+/** What one event's plans share. `gen` and `lock` say when it was made; `stamp` is the key rows' sealed form when the read began. */
+interface Shared { people: Map<string, Person>; sets: Map<string, CarrierKeySets | null>; at: number; stamp: string; gen: number; lock: number }
+/** One plan in progress: the book it read, and the shared read it came from (null outside an event). */
+interface Plan { people: Map<string, Person>; from: Shared | null }
 
 /** The contact rows alone, per person: one read of the contacts and nothing per row. */
 async function readRows(owner: string): Promise<Map<string, Row>> {
@@ -146,21 +175,68 @@ function tablesOf(owner: string): KnowTableStore {
 }
 
 export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: KnowFillOptions = {}): KnowFill {
-  // A book read by a plan in progress. The wiring asks for the book once per plan and then for each contact's key sets, in the
-  // same callback; those key reads take "unsettled" from this, not from a read of their own. With two plans at once it is the read
-  // that finished last, which one of them really made. When the last plan in progress ends it is set back to null, so a key read
-  // outside a plan has no book: its guard reads that as unsettled and gives no key sets, never an answer from an old book.
-  let planned: Map<string, Person> | null = null;
-  let plansInProgress = 0;
+  const now = opts.now ?? (() => Date.now());
   const readBook = async (): Promise<Map<string, Person>> => {
     opts.onRead?.('book');
     return readPeople(owner);
   };
   const book = async (): Promise<KnowBookEntry[]> => [...(await readBook()).values()].map((p) => p.entry);
-  // The wiring's own book read, inside its plan.
-  const planBook = async (): Promise<KnowBookEntry[]> => {
-    const people = await readBook();
-    if (plansInProgress > 0) planned = people;
+
+  // The shared read of the events in progress (the header says what keeps an old answer out of it).
+  let shared: Shared | null = null;
+  let generation = 0;
+  let events = 0;
+  const drop = (): void => { generation += 1; shared = null; };
+  const current = (s: Shared): boolean => s.gen === generation && s.lock === lockEpoch;
+  /** The shared read for a plan that starts now: the kept one while it is current, young and the key rows are as they were; else a new one. */
+  const sharedNow = async (): Promise<Shared> => {
+    const kept = shared;
+    if (kept && current(kept) && now() - kept.at <= KNOW_EVENT_READ_MAX_AGE_MS && (await knowSharedReadStamp(owner)) === kept.stamp && current(kept)) return kept;
+    const gen = generation;
+    const lock = lockEpoch;
+    const at = now();
+    const stamp = await knowSharedReadStamp(owner); // BEFORE the reads: a write that lands during them shows at the next plan's compare
+    const made: Shared = { people: await readBook(), sets: new Map(), at, stamp, gen, lock };
+    // A read that a nudge, a lock or the event's end overtook serves the plan that made it and is never kept.
+    if (events > 0 && current(made)) shared = made;
+    return made;
+  };
+  const event = async <T,>(run: () => Promise<T>): Promise<T> => {
+    events += 1;
+    try {
+      return await run();
+    } finally {
+      events -= 1;
+      if (events === 0) shared = null;
+    }
+  };
+
+  // The plans in progress, by viewer: the book each read, for its key reads. With two plans for one viewer at once it is the book the
+  // later one read, which a plan in progress really read. Gone when that viewer's last plan ends, so a key read outside a plan has no
+  // book: its guard reads that as unsettled and gives no key sets, never an answer from an old book.
+  const plans = new Map<string, Plan>();
+  const planning = new Map<string, number>();
+  // The wiring's own book read, inside its plan for this viewer.
+  const planBook = async (viewer?: string): Promise<KnowBookEntry[]> => {
+    if (typeof viewer !== 'string') return book();
+    let people: Map<string, Person>;
+    let from: Shared | null = null;
+    if (events > 0) {
+      from = await sharedNow();
+      people = new Map(from.people);
+      const had = people.get(viewer);
+      if (had) {
+        // The viewer's own answers are never the shared ones.
+        opts.onRead?.('own');
+        const linked = await linkedOrThrow(owner, viewer);
+        const latched = await isPeerLatchedAnySource(owner, viewer);
+        const unsettled = had.dids.length > 0 && (await keysUnsettled(owner, had.dids)).some(Boolean);
+        people.set(viewer, { entry: { ...had.entry, linked, latched }, dids: had.dids, unsettled });
+      }
+    } else {
+      people = await readBook();
+    }
+    if (planning.has(viewer)) plans.set(viewer, { people, from });
     return [...people.values()].map((p) => p.entry);
   };
 
@@ -173,14 +249,27 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     return (await keysUnsettled(owner, person.dids)).some(Boolean);
   };
 
-  const rawKeySets = createCarrierKeys(createCarrierKeyPorts(owner));
+  const rawKeySets = opts.rawKeySets ?? createCarrierKeys(createCarrierKeyPorts(owner));
   const keySets = holdGuardedKeySets(rawKeySets, unsettled);
-  // The same guard for the wiring's plan, answered from the book that plan just read. Without such a book the reader throws, and the guard reads a failed answer as unsettled: no key sets, never "settled".
-  const plannedKeySets = holdGuardedKeySets(rawKeySets, async (peer) => {
-    if (!planned) throw new Error('know fill: key sets were asked for outside a plan');
-    const person = planned.get(peer);
-    return !person || person.unsettled;
-  });
+  /** A contact's key sets for a plan: the viewer's own always read new; another contact's once per shared read. A read that throws is never kept. */
+  const setsFor = async (plan: Plan | undefined, peer: string, viewer: string | undefined): Promise<CarrierKeySets | null> => {
+    const s = plan?.from;
+    if (!s || peer === viewer || !current(s)) return rawKeySets(peer);
+    if (s.sets.has(peer)) return s.sets.get(peer) ?? null;
+    opts.onRead?.('sets');
+    const got = await rawKeySets(peer);
+    if (current(s)) s.sets.set(peer, got);
+    return got;
+  };
+  // The same guard for the wiring's plan, answered from the book that plan read. Without such a plan the reader throws, and the guard reads a failed answer as unsettled: no key sets, never "settled".
+  const plannedKeySets = (peer: string, viewer?: string): Promise<CarrierKeySets | null> => {
+    const plan = typeof viewer === 'string' ? plans.get(viewer) : undefined;
+    return holdGuardedKeySets((p) => setsFor(plan, p, viewer), async (p) => {
+      if (!plan) throw new Error('know fill: key sets were asked for outside a plan');
+      const person = plan.people.get(p);
+      return !person || person.unsettled;
+    })(peer);
+  };
 
   // True unless in the book, not blocked and not latched. Every read behind it throws when it fails. The latch is read for this one person.
   const receiverLatched = async (peer: string): Promise<boolean> => {
@@ -206,17 +295,18 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     latched: receiverLatched,
     onTrustField: async () => {},
     budget: createKnowAskBudget(),
-    now: opts.now ?? (() => Date.now()),
+    now,
     newRef: () => bytesToHex(randomBytes(16)),
     book: planBook,
     keySets: plannedKeySets,
     async sendRows(viewer, decide) {
-      plansInProgress += 1;
+      planning.set(viewer, (planning.get(viewer) ?? 0) + 1);
       try {
         return await sendKnowViewerRows(owner, viewer, decide);
       } finally {
-        plansInProgress -= 1;
-        if (plansInProgress === 0) planned = null;
+        const left = (planning.get(viewer) ?? 1) - 1;
+        if (left > 0) planning.set(viewer, left);
+        else { planning.delete(viewer); plans.delete(viewer); }
       }
     },
     async readRow(viewer) {
@@ -235,11 +325,13 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     sender,
     receiver,
     unlocked: isSessionUnlocked,
-    viewers: async () => (await book()).filter(knowAdmitted).map((e) => e.peer),
+    // Inside an event the list comes from the shared read; each viewer's own link and latch are read again at their plan.
+    viewers: async () => [...(events > 0 ? (await sharedNow()).people : await readBook()).values()].map((p) => p.entry).filter(knowAdmitted).map((e) => e.peer),
+    shared: { event, drop },
     latched: (peer) => isPeerLatchedAnySource(owner, peer),
     forgetRow,
     pause: opts.pause ?? (() => new Promise<void>((r) => setTimeout(r, 0))),
   });
 
-  return { filler, receiver, sender, keySets, planKeySets: plannedKeySets, book, unsettled };
+  return { filler, receiver, sender, keySets, planKeySets: plannedKeySets, book, unsettled, drop };
 }

@@ -13,6 +13,10 @@
 //  - An event runs every viewer who gets letters now, one at a time. A Block or a Remove sends NOTHING to that person, of any kind:
 //    their own row with its waiting letters is deleted and never run; the others go out at once.
 //  - The latch is read before anything of a person is forgotten, and "could not be read" is never "latched": it throws.
+//  - An event (one nudge and every viewer it runs) may share one read of the book and of the contacts' key sets, when the one who
+//    builds this hands it `shared`. EVERY nudge drops that shared read before it does anything else, so no plan after a change takes
+//    an answer from before it. 'held' is the event of the identity hold: whoever writes a hold record for a contact, or clears one,
+//    nudges with it, and every viewer is planned again. A look and the unlock repair are no events: each plan reads for itself.
 //  - A viewer whose run ends with a letter still waiting, WHATEVER the reason (its round limit, a send that was refused or failed, a
 //    throw of any kind), is marked. A look runs only the marked viewers, so a look with nothing marked reads no stored row. The wait
 //    for a marked viewer doubles in looks (1, 2, 4 ...) up to KNOW_FILLER_MAX_WAIT_LOOKS; an event for that viewer or an unlock
@@ -67,7 +71,17 @@ export type KnowFillerEvent =
   /** This contact is linked now. */
   | { kind: 'linked'; contact: string }
   /** Block or Remove of this contact. The caller has latched first. */
-  | { kind: 'gone'; contact: string };
+  | { kind: 'gone'; contact: string }
+  /** The identity hold wrote a record for this contact, or cleared one: their key became unsettled, or settled. Whoever writes a hold record tells the filler. */
+  | { kind: 'held'; contact: string };
+
+/** What one event's plans share, in the fill. Left out: nothing is shared and every plan reads for itself. */
+export interface KnowSharedRead {
+  /** Runs one event: plans started inside it may take the book and the contacts' key sets from one shared read. */
+  event<T>(run: () => Promise<T>): Promise<T>;
+  /** Drops the shared read: the next plan reads again. */
+  drop(): void;
+}
 
 export interface KnowFillerDeps {
   sender: Pick<KnowSender, 'run'>;
@@ -82,6 +96,8 @@ export interface KnowFillerDeps {
   forgetRow(viewer: string): Promise<void>;
   /** Yields between two slices of the unlock repair. */
   pause(): Promise<void>;
+  /** The shared read of one event. EVERY nudge drops it before anything else, then runs as one event. A look and the repair are no events. */
+  shared?: KnowSharedRead;
 }
 
 export interface KnowFiller {
@@ -119,25 +135,32 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
     }
   }
 
+  async function handle(event: KnowFillerEvent): Promise<void> {
+    if (event.kind === 'gone') {
+      // Nothing goes to this person at this moment, of any kind: their row is deleted, never run.
+      if ((await d.latched(event.contact)) !== true) throw new Error('a Block or a Remove latches before the Know filler is told');
+      marks.delete(event.contact);
+      await d.forgetRow(event.contact);
+      await d.receiver.forgetKnowPeer(event.contact);
+      await runAll(event.contact);
+      return;
+    }
+    if (event.kind === 'linked') {
+      if ((await d.receiver.openKnowRow(event.contact)) === 'open') {
+        // An ASK that can't be sent now (no key yet, the carrier refuses) must not stop the tables: the empty row stays the sign that one is owed.
+        try { await d.receiver.askForEmptyKnowRows([event.contact]); } catch { /* the repair after the next unlock asks again */ }
+      }
+    }
+    // 'shown' and 'held' change nothing here themselves: every viewer is planned again from what is stored now.
+    await runAll(null);
+  }
+
   return {
     async nudge(event) {
       requireUnlocked();
-      if (event.kind === 'gone') {
-        // Nothing goes to this person at this moment, of any kind: their row is deleted, never run.
-        if ((await d.latched(event.contact)) !== true) throw new Error('a Block or a Remove latches before the Know filler is told');
-        marks.delete(event.contact);
-        await d.forgetRow(event.contact);
-        await d.receiver.forgetKnowPeer(event.contact);
-        await runAll(event.contact);
-        return;
-      }
-      if (event.kind === 'linked') {
-        if ((await d.receiver.openKnowRow(event.contact)) === 'open') {
-          // An ASK that can't be sent now (no key yet, the carrier refuses) must not stop the tables: the empty row stays the sign that one is owed.
-          try { await d.receiver.askForEmptyKnowRows([event.contact]); } catch { /* the repair after the next unlock asks again */ }
-        }
-      }
-      await runAll(null);
+      // Something changed: no plan from here on may take its answers from a read made before this.
+      d.shared?.drop();
+      await (d.shared ? d.shared.event(() => handle(event)) : handle(event));
     },
 
     async look() {

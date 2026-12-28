@@ -271,10 +271,10 @@ export const knowShown = (e: KnowBookEntry | undefined): boolean => knowAdmitted
 export interface KnowSenderDeps {
   me: string;
   carrier: Pick<UpdateCarrier, 'send'>;
-  /** The book as it is NOW. Called inside the store's commit, after the counter was read. Throws when it can't be read. */
-  book(): Promise<readonly KnowBookEntry[]>;
-  /** A contact's key sets as the carrier's key list gives them; throws when the list can't be read. */
-  keySets(peer: string): Promise<CarrierKeySets | null>;
+  /** The book as it is NOW, for this viewer's plan. Called inside the store's commit, after the counter was read. Throws when it can't be read. */
+  book(viewer: string): Promise<readonly KnowBookEntry[]>;
+  /** A contact's key sets as the carrier's key list gives them, asked by this viewer's plan (the viewer's own included); throws when the list can't be read. */
+  keySets(peer: string, viewer: string): Promise<CarrierKeySets | null>;
   /** Step 1 of a send (the store's sendKnowViewerRows): the counter, the row, then `decide`, in one commit. */
   sendRows(viewer: string, decide: (row: KnowViewerRow | null) => Promise<KnowViewerRow | null>): Promise<KnowViewerRow | null>;
   /** The viewer's row as stored, or null (absent or unreadable). */
@@ -326,11 +326,11 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
     let cut: readonly string[] = [];
     let unreadable: readonly string[] = [];
     await d.sendRows(viewer, async (row) => {
-      const book = await d.book(); // throws when the book can't be read at all: then nothing is planned
+      const book = await d.book(viewer); // throws when the book can't be read at all: then nothing is planned
       const to = book.find((e) => e.peer === viewer);
       if (!knowAdmitted(to)) return null; // not linked, blocked or latched: no row, no letter
       const showsOthers = knowShown(to); // a private viewer's table holds padding only
-      const own = await d.keySets(viewer);
+      const own = await d.keySets(viewer, viewer);
       if (!own || own.current === null) return row; // no pair key: nothing computed, nothing sent
       // The table this wiring sends holds KNOW_WIRED_TABLE_PLACES places. More shown contacts than that: the first by fingerprint keep
       // their place (the same ones at every plan, so no place changes hands), the rest are left out and the owner's app says so.
@@ -342,7 +342,7 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
         if (e.peer === viewer) continue;
         if (!kept.has(e.peer)) { contacts.push({ peer: e.peer, kind: 'emptied' }); continue; }
         try {
-          contacts.push({ peer: e.peer, kind: 'sets', sets: await d.keySets(e.peer) });
+          contacts.push({ peer: e.peer, kind: 'sets', sets: await d.keySets(e.peer, viewer) });
         } catch {
           contacts.push({ peer: e.peer, kind: 'unreadable' });
         }
