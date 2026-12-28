@@ -24,6 +24,7 @@ import { contactRecordToEdge } from '@/lib/trust/contact-edge';
 import { starsOnly } from '@/lib/trust/grow-gate';
 import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { startLiveBookPolling } from '@/lib/sync/live-book-poll';
+import { pollGate } from '@/lib/sync/live-gate';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 import { consentFromRecord, NO_CONSENT } from '@/lib/contacts/share-settings-patch';
 import { distressWentHeldPatch, acceptIntroHeldPatch, addLabelHeldPatch, trustMapEditPatch } from '@/lib/contacts/metadata-patches';
@@ -396,7 +397,7 @@ export default function Home() {
   const livePollRef = useRef<{ burst: (ms?: number) => void; keepSteady: (on: boolean) => void } | null>(null);
   useEffect(() => {
     if (!identity?.identity?.fingerprint) return;
-    const handle = startLiveBookPolling(identity);
+    const handle = startLiveBookPolling(identity, pollGate());
     livePollRef.current = handle;
     handle.burst(12_000);
     // Dark until the pass exchange is live: my side of a new link goes out again on the same events, until it is answered.
@@ -844,7 +845,7 @@ export default function Home() {
                 onGrow={() => setGrowOpen(true)}
                 onRefresh={async () => {
                   const { pollLiveBookOnce } = await import('@/lib/sync/live-book-poll');
-                  const status = await pollLiveBookOnce(identity);
+                  const status = await pollLiveBookOnce(identity, pollGate());
                   await refreshContacts();
                   return status;
                 }}

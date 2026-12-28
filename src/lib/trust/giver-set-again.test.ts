@@ -73,7 +73,7 @@ test('A3b a tap for one person asks for nobody else, also when another person\'s
 
 test('A4 the app sends on open, on coming back and on the network; the Gate sends after the commit without waiting for it', () => {
   const page = readFileSync('app/page.tsx', 'utf8'), gate = readFileSync('src/components/GrowGatePanel.tsx', 'utf8');
-  const effect = page.slice(page.indexOf('const handle = startLiveBookPolling(identity);'), page.indexOf('handle.stop();'));
+  const effect = page.slice(page.indexOf('const handle = startLiveBookPolling(identity, pollGate());'), page.indexOf('handle.stop();'));
   assert.equal(effect.match(/void sendSetsOnEvent\(owner\);/g)?.length, 2);
   assert.match(effect, /=== 'visible'\) onWake\(\);/);
   assert.match(effect, /addEventListener\('focus', onWake\);\s*window\.addEventListener\('online', onWake\);/);

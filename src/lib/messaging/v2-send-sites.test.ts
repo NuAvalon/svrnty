@@ -363,7 +363,7 @@ function walkAll(dir: string, out: string[]): void {
     else out.push(full);
   }
 }
-test('D1 DARK: no shipped file passes a `v2` option to sendNoteToPeer or emitDeliveredReceipt, none passes the `route` test seam, the headless client never touches the route helper, and live-book-poll.ts / headless-client.ts / notes-send.ts do not name it', () => {
+test('D1 DARK: a shipped caller takes its gate from live-gate.ts or passes none, none passes the `route` test seam, the headless client never touches the route helper, and live-book-poll.ts / headless-client.ts / notes-send.ts do not name it', () => {
   const files: string[] = [];
   for (const r of ['src', 'app']) walkAll(join(REPO, r), files);
   const shipped = files.filter((f) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f) && !/\.test\.(ts|tsx|js|jsx|mjs|cjs)$/.test(f)).map((f) => f.slice(REPO.length + 1));
@@ -375,7 +375,7 @@ test('D1 DARK: no shipped file passes a `v2` option to sendNoteToPeer or emitDel
       while (from >= 0) {
         const end = t.indexOf(');', from);
         const region = t.slice(from, end < 0 ? from + 600 : end);
-        assert.doesNotMatch(region, /\bv2\s*:/, `${f}: ${fn} is called without a v2 option`);
+        assert.doesNotMatch(region, /\bv2\s*:/, `${f}: ${fn} writes no gate of its own (live-gate.ts gives it, and live-gate.test.ts holds every caller to it)`);
         assert.doesNotMatch(region, /\broute\s*:/, `${f}: ${fn} is called without the route test seam`);
         from = t.indexOf(`${fn}(`, from + 1);
       }
@@ -385,7 +385,7 @@ test('D1 DARK: no shipped file passes a `v2` option to sendNoteToPeer or emitDel
   const routeUsers = shipped.filter((f) => /v2-send-route|routeV2Send/.test(text(f)) && !f.endsWith('src/lib/sync/v2-send-route.ts'));
   // FLIPPED by 4d-3a (was the two sites: receipt-emit, transport): the contact-update send is the third user of the route helper
   assert.deepEqual(routeUsers.sort(), ['src/lib/messaging/receipt-emit.ts', 'src/lib/messaging/transport.ts', 'src/lib/sync/send-contact-update.ts', 'src/lib/sync/send-giver-set.ts'], 'only the four sites so far use the route helper (4d-3a added send-contact-update.ts, M3 send-giver-set.ts)');
-  // M3: the giver's set has no v1 road at all, and its one shipped caller passes no gate config: nothing leaves until the config is there.
+  // M3: the giver's set has no v1 road at all, and its one shipped caller takes the gate from live-gate.ts: nothing leaves while that gives none.
   assert.match(text('src/lib/sync/send-giver-set.ts'), /if \(route\.kind !== 'v2'\) return \{ refused: 'no-v2-road' \};/);
-  assert.match(text('src/lib/trust/giver-set-again.ts'), /^ {2}gate: undefined,/m);
+  assert.match(text('src/lib/trust/giver-set-again.ts'), /^ {2}get gate\(\) \{ return liveGate\(\); \},/m);
 });

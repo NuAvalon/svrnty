@@ -124,7 +124,7 @@ test('static wiring: pull-to-refresh is always a full round, and the v2 poll say
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('./live-book-poll.ts', import.meta.url), 'utf8');
   assert.match(src, /walk: \{ share: shares\.v1, memory: pullMemory, whole: true \}/);
-  assert.match(src, /runV2Cycle\(identity, opts, \(pollOnceV2State \?\?= createV2PollerState\(\)\), true\)/);
+  assert.match(src, /runV2Cycle\(identity, opts, \(pollOnceV2State \?\?= createV2PollerState\(\{ persisted: opts\.v2\.persisted \}\)\), true\)/);
   assert.match(src, /memory: state\.walk, whole \}/);
   assert.match(src, /epoch: \(\) => epochOf\(Date\.now\(\), opts\.v2!\.gate\.epochMs\)/);
 });

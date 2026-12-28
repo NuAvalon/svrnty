@@ -9,6 +9,7 @@ import { getEncryptedSetting, getNote, notesStoreOwner, updateEncryptedSetting }
 import { NoteSendError, sendNoteToPeer } from '@/lib/messaging/transport';
 import type { NoteRecord } from '@/lib/messaging/types';
 import { recipientGateFromBook } from './contact-update-gate';
+import { sendGate, type GateSource } from './live-gate';
 
 export interface SendAgainOwner {
   fingerprint: string;
@@ -24,6 +25,7 @@ export interface SendOneReads {
   key: typeof loadKey;
   ownRatchet: typeof loadOwnerRatchetIdentity;
   send: typeof sendNoteToPeer;
+  gate?: GateSource;
 }
 const REAL: SendOneReads = { book: (o) => getAllContacts(o), contact: getContactByFingerprint, key: loadKey, ownRatchet: loadOwnerRatchetIdentity, send: sendNoteToPeer };
 
@@ -47,7 +49,6 @@ export async function sendOneAgain(owner: SendAgainOwner, note: NoteRecord, peer
   ]);
   if (!key?.privateKey || !ownerRatchet || !peerRatchet) return 'stop'; // locked, or no keys for the new chat
   try {
-    // No `v2` route here: whoever switches the new mailboxes on for ordinary notes has to add it to this call too.
     const r = await io.send({
       sender: { fingerprint: owner.fingerprint, participant_kind: note.participant_kind },
       senderPublicKeyArmored: owner.publicKeyArmored,
@@ -64,6 +65,7 @@ export async function sendOneAgain(owner: SendAgainOwner, note: NoteRecord, peer
       ownerRatchet,
       peerRatchet,
       fetchImpl,
+      ...sendGate(io.gate),
     });
     return r.deposited ? 'taken' : 'refused';
   } catch (e) {

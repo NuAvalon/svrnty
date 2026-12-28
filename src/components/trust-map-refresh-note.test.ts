@@ -101,7 +101,7 @@ test('TrustMap renders the note from refreshNoteAfter, never a hard-coded "Caugh
   assert.ok(src.includes('setRefreshNote(await refreshNoteAfter(onRefresh))'));
   assert.ok(!src.includes("'Caught up.'"), 'no literal "Caught up." in TrustMap');
   const page = readFileSync(join(here, '..', '..', 'app', 'page.tsx'), 'utf8');
-  assert.match(page, /const status = await pollLiveBookOnce\(identity\);[\s\S]{0,80}return status;/);
+  assert.match(page, /const status = await pollLiveBookOnce\(identity, pollGate\(\)\);[\s\S]{0,80}return status;/);
 });
 
 // ── copy v2: 'checked-waiting' (the relay answered with a list, but envelopes are still on it) ──
