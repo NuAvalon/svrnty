@@ -10,6 +10,7 @@ import {
   createKnowFiller, holdGuardedDeliver, holdGuardedKeySets, KnowFillerLockedError, KnowKeyUnsettledError,
   KNOW_DIGEST_ROUND_GAP_MS, KNOW_FILLER_MAX_WAIT_LOOKS, KNOW_FILLER_REPAIR_SLICE,
 } from './know-filler';
+import { knowDigestDue } from './know-tables';
 
 const A = '12'.repeat(32), B = 'fe'.repeat(32), C = '77'.repeat(32), V = 'c4'.repeat(32);
 
@@ -358,6 +359,9 @@ function digestWorld(people: string[] = [A, B, C]) {
     writeFails: 0,
     dueThrows: new Set<string>(),
     runThrows: new Set<string>(),
+    /** When set, each viewer's own instants decide (offset in ms); a viewer in `alwaysThrows` never answers. */
+    offsets: null as Map<string, number> | null,
+    alwaysThrows: new Set<string>(),
   };
   const asked: Array<{ viewer: string; since: number; now: number }> = [];
   const runs: Array<{ viewer: string; digest: { since: number; now: number } | null }> = [];
@@ -373,7 +377,8 @@ function digestWorld(people: string[] = [A, B, C]) {
       },
       async digestDue(viewer, window) {
         asked.push({ viewer, ...window });
-        if (s.dueThrows.delete(viewer)) throw new Error('the key set is unreadable');
+        if (s.dueThrows.delete(viewer) || s.alwaysThrows.has(viewer)) throw new Error('the key set is unreadable');
+        if (s.offsets) return knowDigestDue(s.offsets.get(viewer)!, window.since, window.now);
         return s.due.has(viewer);
       },
     },
@@ -539,4 +544,42 @@ test('FD9 a viewer whose digest run throws is planned again at the next round, f
   await w.filler.look();
   const digests = w.runs.slice(2).filter((r) => r.digest !== null);
   assert.deepEqual(digests, [{ viewer: B, digest: { since: stored, now: w.s.now } }]);
+});
+
+test('FD10 a clock that was a year ahead, then put right, does not silence the check while the app stays open: a time in memory further than one gap away counts as unknown', async () => {
+  const w = digestWorld();
+  const right = w.s.now;
+  w.s.now = right + 365 * 24 * 3600_000;
+  await w.filler.look();
+  assert.deepEqual(w.writes, [w.s.now], 'CONTROL: the wrong clock is stored as a first run');
+  w.s.now = right;
+  w.s.due = new Set([A]);
+  await w.filler.look();
+  assert.deepEqual(w.writes.slice(1), [right], 'put right: the stored time is read again and, lying ahead, counts as a first run');
+  assert.equal(w.runs.length, 0);
+  for (let day = 1; day <= 3; day++) {
+    w.s.now = right + day * KNOW_DIGEST_ROUND_GAP_MS;
+    await w.filler.look();
+  }
+  assert.deepEqual(w.runs.filter((r) => r.digest !== null).map((r) => r.viewer), [A, A, A], 'a round on each day after');
+});
+
+test('FD11 one viewer who always fails does not hold the clock still: in 14 daily looks each other viewer gets exactly one digest', async () => {
+  const day = KNOW_DIGEST_ROUND_GAP_MS;
+  const w = digestWorld();
+  const start = 100 * 14 * day;
+  w.s.now = start;
+  w.s.stored = start - day;
+  w.s.offsets = new Map([[A, 2 * day + 5], [B, 6 * day], [C, 9 * day + 7]]);
+  w.s.alwaysThrows = new Set([B]);
+  for (let i = 0; i < 14; i++) {
+    w.s.now = start + i * day;
+    await w.filler.look();
+  }
+  const digests = w.runs.filter((r) => r.digest !== null).map((r) => r.viewer);
+  assert.deepEqual(digests.filter((v) => v === A).length, 1, 'A once');
+  assert.deepEqual(digests.filter((v) => v === C).length, 1, 'C once');
+  assert.equal(digests.includes(B), false);
+  assert.equal(w.writes.length, 14, 'the time is stored at every round');
+  assert.ok(w.asked.filter((a) => a.viewer === B).every((a) => a.since === start - day), 'B is always asked from the window it first missed');
 });
