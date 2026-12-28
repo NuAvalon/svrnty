@@ -7,6 +7,12 @@ export type MethodKind = 'email' | 'phone' | 'signal' | 'site' | 'name' | 'note'
 
 export type MethodRevisionStatus = 'local-only' | 'queued-stub';
 
+export interface MethodOwedOutcome {
+  result: 'sent' | 'not-sent' | 'give-up';
+  /** H3 only: how many people the give-up covered. H1/H2 are one revision per recipient. */
+  people?: number;
+}
+
 export interface MethodRevision {
   id: string;
   /** Local monotonic counter for this owner's log (UI). Wire version is set by the crypto layer. */
@@ -22,6 +28,10 @@ export interface MethodRevision {
   note?: string;
   /** Set when the owner chose "Forget who I told" for this revision: the list above was emptied on purpose. */
   recipientsForgotten?: true;
+  /** Set only while that Forget is unfinished: the list was emptied, but the owed row has not yet been written clear. */
+  recipientsForgetPending?: true;
+  /** Structured owed-update outcome. Rendered with a fresh book name; the row itself never stores that name. */
+  owedOutcome?: MethodOwedOutcome;
 }
 
 /** Reader for a stored log (the sealed row, and the old plaintext key when it is moved in). Not an array: refused (null). Malformed revisions are dropped, as before. */
@@ -44,6 +54,14 @@ export function parseMethodHistory(x: unknown): MethodRevision[] | null {
     if (typeof v.previousValue === 'string') rev.previousValue = v.previousValue;
     if (typeof v.note === 'string') rev.note = v.note;
     if (v.recipientsForgotten === true) rev.recipientsForgotten = true;
+    if (v.recipientsForgetPending === true) rev.recipientsForgetPending = true;
+    if (v.owedOutcome && typeof v.owedOutcome === 'object' && !Array.isArray(v.owedOutcome)) {
+      const o = v.owedOutcome as Record<string, unknown>;
+      if (o.result === 'sent' || o.result === 'not-sent' || o.result === 'give-up') {
+        rev.owedOutcome = { result: o.result };
+        if (typeof o.people === 'number' && Number.isInteger(o.people) && o.people > 0) rev.owedOutcome.people = o.people;
+      }
+    }
     out.push(rev);
   }
   return out;

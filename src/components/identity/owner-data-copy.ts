@@ -90,6 +90,8 @@ export const FORGET_ALSO_OLDER = "It also deletes the older change history kept 
 export function forgetAlso(older: unknown): string {
   return older ? ` ${FORGET_ALSO_OLDER}` : '';
 }
+/** The names are gone from the history, but a later write of the same Forget failed. Trying again ends it. */
+export const FORGET_NOT_FINISHED = "Forgetting didn't finish. Try again.";
 /** The list was emptied, and an older history is still kept. */
 export const FORGET_OLDER_KEPT = "Who you told: forgotten here. The older change history wasn't deleted, and it may hold the same names.";
 

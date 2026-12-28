@@ -21,16 +21,23 @@ import {
   type ContactMethodSendFn,
   type ContactMethodSendResult,
 } from './contact-method-send';
-import { historyForSend, recordMethodRevision, METHOD_HISTORY_ROW } from './method-history';
+import { acceptedAnswerPeopleForLiveCount, historyForSend, recordMethodRevision, METHOD_HISTORY_ROW } from './method-history';
 import { LOCAL_METHODS_ROW } from './local-methods';
 import { OWNER_DATA_COPY, refusedDraftLine, refusedSaveLine } from './owner-data-copy';
 import { StartOverNotice } from './StartOverNotice';
 import { readOwnerRow, whenOwnerRowWritten } from '@/lib/identity/owner-data';
-import { methodSaveFailureMessage, methodSendFailureMessage } from './method-revise-copy';
+import { methodSaveFailureMessage, methodSendFailureMessage, owedAnswerFailureLine, type OwedAnswerFailureCopy } from './method-revise-copy';
 import { METHOD_SAVE_FAILED } from './method-revise-copy'; // a sealed draft write that did not commit: the same save sentence, with no error to classify
 import { METHOD_VALUE_TOO_LONG } from './method-revise-copy';
-import { cleanMethodValue, methodValueProblem } from '@/lib/contacts/method-send-delta';
+import { cleanMethodValue, methodValueLimit, methodValueProblem } from '@/lib/contacts/method-send-delta';
 import { solarEmber as E } from '../recovery/solar-ember';
+import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
+import { emptyOwedUpdatesRow, owedLiveCounts, owedValueAllowed, storedRetryTimeDue, unselectedOwedCount, type OwedUpdatesRow } from '@/lib/contacts/owed-updates';
+import { keepSendingOwed, readOwedUpdatesForUi, stopSendingOwed, stopSendingOwedValues, type OwedAnswerWriteResult } from '@/lib/sync/owed-live';
+import { canonicalPersonId } from '@/lib/trust/person-id';
+import { getAllContacts } from '@/lib/identity/client-store';
+import { admitContact } from '@/lib/trust/admit-contact';
+import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 
 export type AudienceContact = {
   fingerprint: string;
@@ -59,6 +66,27 @@ export type ContactMethodReviseDialogProps = {
   sendFn?: ContactMethodSendFn;
 };
 
+
+/** The stored queue retry time only when it is a real future wait. A corrected-clock time that the queue counts as due now draws no future line. */
+export function owedRetryDisplayAt(row: OwedUpdatesRow, nowMs: number): string | undefined {
+  return row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs) ? row.queue_next_at : undefined;
+}
+
+export function formatNextTryIn(at: string, nowMs: number): string {
+  const seconds = Math.max(1, Math.ceil((Date.parse(at) - nowMs) / 1000));
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+  return `${Math.ceil(minutes / 60)} hours`;
+}
+
+/** The paused-retry line, separated so a render test can drive the stored-time decision rather than read this source. */
+export function OwedRetryNotice({ row, nowMs }: { row: OwedUpdatesRow; nowMs: number }) {
+  const retryAt = owedRetryDisplayAt(row, nowMs);
+  if (!retryAt) return null;
+  return <div>Paused: the relay isn&apos;t taking more right now. svrnty tries again in {formatNextTryIn(retryAt, nowMs)}.</div>;
+}
+
 export function ContactMethodReviseDialog({
   open,
   kind,
@@ -79,7 +107,12 @@ export function ContactMethodReviseDialog({
   const [notInHistory, setNotInHistory] = useState(false); // the save just done has no history entry
   const saveCount = useRef(0);
   const [noRecord, setNoRecord] = useState(false); // the send now running, or just done, has no history entry
+  const [owed, setOwed] = useState<{ row: OwedUpdatesRow; unreadable: boolean; admittedPeople: Set<string> | null }>({ row: emptyOwedUpdatesRow(), unreadable: false, admittedPeople: null });
+  const [owedAnswer, setOwedAnswer] = useState<null | { method: string; owedValue: string; people: number; action: 'save' | 'standing'; cardValue: string }>(null);
+  const [stopRestAsked, setStopRestAsked] = useState(false);
+  const [owedAnswerNote, setOwedAnswerNote] = useState<null | { where: 'answer' | 'rest'; line: string }>(null);
   const sendCount = useRef(0);
+  const owedQuestionAnswered = useRef(false);
   const primed = useRef(false);
 
   const sorted = useMemo(() => {
@@ -123,6 +156,39 @@ export function ContactMethodReviseDialog({
     }
     setSelected(preset);
   }, [open, initialValue, preselectedFingerprints, contacts]);
+
+  useEffect(() => {
+    if (!open || !ownerFingerprint) return;
+    let live = true;
+    const read = async () => {
+      const held = await readOwedUpdatesForUi(ownerFingerprint);
+      // The live a/b audience is rebuilt from the book as it stands now. Rows are grouped by the person their keys make,
+      // because duplicate rows can carry different stored spellings; one blocked row excludes the person.
+      let admittedPeople: Set<string> | null = null;
+      try {
+        const rows = await getAllContacts(ownerFingerprint);
+        const byPerson = new Map<string, { present: boolean; blocked: boolean }>();
+        for (const row of rows) {
+          const person = await derivedIdOfStoredRow(row);
+          if (!person) continue;
+          const held = byPerson.get(person) ?? { present: false, blocked: false };
+          held.present = true;
+          if (!admitContact(row)) held.blocked = true;
+          byPerson.set(person, held);
+        }
+        admittedPeople = new Set([...byPerson].filter(([, held]) => held.present && !held.blocked).map(([person]) => person));
+      } catch {
+        admittedPeople = null;
+      }
+      if (!live) return;
+      if (held.state === 'ok') setOwed({ row: held.value, unreadable: false, admittedPeople });
+      else if (held.state === 'absent') setOwed({ row: emptyOwedUpdatesRow(), unreadable: false, admittedPeople });
+      else setOwed({ row: emptyOwedUpdatesRow(), unreadable: true, admittedPeople });
+    };
+    void read().catch(() => undefined);
+    const timer = setInterval(() => void read().catch(() => undefined), 1000);
+    return () => { live = false; clearInterval(timer); };
+  }, [open, ownerFingerprint]);
 
   const toggle = (fp: string) => {
     setSelected((prev) => {
@@ -172,7 +238,7 @@ export function ContactMethodReviseDialog({
       value: next,
       previousValue: prev || undefined,
       recipientFingerprints: recipients,
-      note: recipients.length ? 'Sent update to selected contacts' : 'Saved locally',
+      note: recipients.length ? undefined : 'Saved locally',
     });
     onHistoryChange?.();
     return kept;
@@ -194,8 +260,105 @@ export function ContactMethodReviseDialog({
     return null;
   };
 
+  const fieldName = kind === 'signal' ? 'Signal number' : kind === 'email' ? 'email' : 'website';
+  const cardValue = (initialValue || '').trim();
+  const questionAgainst = (shownOnCard: string) => {
+    const people = new Set<string>();
+    let owedValue: string | null = null;
+    for (const person of owed.row.people) {
+      const held = person.methods[kind];
+      if (!held || owedValueAllowed(held, shownOnCard)) continue;
+      if (owedValue === null) owedValue = held.value;
+      if (owedValue === held.value) people.add(person.person);
+    }
+    return owedValue === null ? null : { method: kind, owedValue, people: people.size };
+  };
+  const owedQuestion = ownerFingerprint ? questionAgainst(cardValue) : null;
+  const shownOwedAnswer = owedAnswer ?? (owedQuestion ? { ...owedQuestion, action: 'standing' as const, cardValue } : null);
+  const selectedPeopleCount = new Set([...selected].map((fp) => canonicalPersonId(fp)).filter((fp): fp is string => fp !== null)).size;
+  const owedForKind = owed.row.people.filter((p) => p.methods[kind]);
+  const owedCount = owedForKind.length;
+  const notSelectedEarlier = unselectedOwedCount(owed.row, kind, [...selected]);
+  const holdDays = Math.floor(RELAY_ENVELOPE_HOLD_MS / (24 * 60 * 60 * 1000));
+  const nowMs = Date.now();
+  const nextRetryAt = owedRetryDisplayAt(owed.row, nowMs);
+  const liveStatusCounts = (() => {
+    if (!status?.ok || status.status !== 'sent') return null;
+    const canonicalSelected = [...new Set([...selected].map((fp) => canonicalPersonId(fp)).filter((fp): fp is string => fp !== null))];
+    const method = status.owedMethod ?? kind;
+    const acceptedAnswerPeople = ownerFingerprint
+      ? acceptedAnswerPeopleForLiveCount(readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).value, method, status.owedValue)
+      : [];
+    return owedLiveCounts({
+      row: owed.row,
+      method,
+      value: status.owedValue,
+      people: status.owedPeople ?? canonicalSelected,
+      acceptedPeople: status.owedAcceptedPeople,
+      acceptedAnswerPeople,
+      waitingPeople: status.owedWaitingPeople,
+      total: status.owedTotal,
+      initial: status.owedInitial,
+      admittedPeople: owed.admittedPeople,
+    });
+  })();
+
+  const showOwedAnswerFailure = (write: OwedAnswerWriteResult, method: string, retryWords: 'answer again' | 'try again') => {
+    if (write.ok) return;
+    const limit = methodValueLimit(method);
+    const failure: OwedAnswerFailureCopy = write.reason === 'too-long' && limit
+      ? { reason: 'too-long', limit: limit.limit, unit: limit.unit }
+      : write.reason === 'locked'
+        ? { reason: 'locked' }
+        : { reason: 'other' };
+    setOwedAnswerNote({ where: retryWords === 'answer again' ? 'answer' : 'rest', line: owedAnswerFailureLine(failure, retryWords) });
+  };
+
+  const answerOwedQuestion = async (keep: boolean) => {
+    if (!ownerFingerprint || !shownOwedAnswer) return;
+    setOwedAnswerNote(null);
+    let write: OwedAnswerWriteResult;
+    try {
+      write = keep
+        ? await keepSendingOwed(ownerFingerprint, { method: shownOwedAnswer.method, owedValue: shownOwedAnswer.owedValue, cardValue: shownOwedAnswer.cardValue })
+        : await stopSendingOwed(ownerFingerprint, { method: shownOwedAnswer.method, owedValue: shownOwedAnswer.owedValue });
+    } catch {
+      write = { ok: false, reason: 'failed' };
+    }
+    if (!write.ok) {
+      // Nothing was saved: the question stays exactly where it is, with the reason beside its buttons.
+      showOwedAnswerFailure(write, shownOwedAnswer.method, 'answer again');
+      return;
+    }
+    if (!keep) setLocalNote(`${shownOwedAnswer.people} people won't get it. They keep the details they had.`);
+    const action = shownOwedAnswer.action;
+    setOwedAnswer(null);
+    owedQuestionAnswered.current = true;
+    if (action === 'save') void handleSaveLocal();
+  };
+
+  const stopRest = async () => {
+    if (!ownerFingerprint) return;
+    setOwedAnswerNote(null);
+    const values = [...new Set(owedForKind.flatMap((p) => p.methods[kind] ? [p.methods[kind].value] : []))];
+    let write: OwedAnswerWriteResult;
+    try {
+      write = await stopSendingOwedValues(ownerFingerprint, { method: kind, owedValues: values });
+    } catch {
+      write = { ok: false, reason: 'failed' };
+    }
+    if (!write.ok) {
+      // One row write covers the whole "rest": a refusal means none of the values was stopped.
+      showOwedAnswerFailure(write, kind, 'try again');
+      return;
+    }
+    setStopRestAsked(false);
+  };
+
   const handleSaveLocal = async () => {
     setNotInHistory(false);
+    const answered = owedQuestionAnswered.current;
+    owedQuestionAnswered.current = false;
     const blocked = ownerDataBlock();
     if (blocked !== null) {
       setLocalNote(blocked);
@@ -210,6 +373,14 @@ export function ContactMethodReviseDialog({
       setLocalNote(METHOD_VALUE_TOO_LONG);
       setBusy(false);
       return;
+    }
+    if (!answered) {
+      const waiting = questionAgainst(cleaned);
+      if (waiting) {
+        setOwedAnswer({ ...waiting, action: 'save', cardValue: cleaned });
+        setBusy(false);
+        return;
+      }
     }
     try {
       await onLocalSave(kind, cleaned);
@@ -234,6 +405,8 @@ export function ContactMethodReviseDialog({
 
   const handleSend = async () => {
     setNotInHistory(false);
+    owedQuestionAnswered.current = false;
+    // No keep-sending question belongs to Send: L7 already says who is dropped. The question belongs to Save and to a card changed elsewhere.
     setStatus(null); // the result of an earlier send must not stand over a refusal
     const history = ownerFingerprint ? historyForSend(readOwnerRow(METHOD_HISTORY_ROW, ownerFingerprint).state) : 'record';
     if (history === 'wait') {
@@ -261,12 +434,13 @@ export function ContactMethodReviseDialog({
       // Always persist draft first so the card reflects the revise.
       await onLocalSave(kind, cleaned);
       const recipients = [...selected];
-      const kept = skipRecord ? Promise.resolve(true) : recordHistory(recipients, cleaned);
       const result = await sendFn({
         kind,
         value: cleaned,
         recipientFingerprints: recipients,
       });
+      // History is written only after the relay answers. It must never claim a send before the answer exists.
+      const kept = skipRecord ? Promise.resolve(true) : recordHistory(recipients, cleaned);
       if (result.ok) {
         setStatus(result); // the result never waits for the disk
         setBusy(false);
@@ -481,7 +655,47 @@ export function ContactMethodReviseDialog({
             <p style={{ margin: '8px 0 0', fontSize: 11, color: E.dim }}>
               {selected.size} selected
             </p>
+            {notSelectedEarlier > 0 ? (
+              <p data-testid="owed-not-selected" style={{ margin: '6px 0 0', fontSize: 11, color: E.muted, lineHeight: 1.45 }}>
+                {notSelectedEarlier} people you&apos;re not sending this to haven&apos;t got your earlier change either. They&apos;ll keep your old details.
+              </p>
+            ) : null}
+            {owedCount > 0 ? (
+              <div data-testid="owed-waiting" style={{ marginTop: 8, fontSize: 11, color: E.muted, lineHeight: 1.45 }}>
+                <div>Not sent yet to {owedCount}. Keep svrnty open to finish.</div>
+                {nextRetryAt ? <OwedRetryNotice row={owed.row} nowMs={nowMs} /> : null}
+                {!stopRestAsked ? (
+                  <button type="button" onClick={() => setStopRestAsked(true)} style={{ ...ghostBtn, marginTop: 6 }}>Don&apos;t send to the rest</button>
+                ) : (
+                  <div style={{ marginTop: 6 }}>
+                    <div>{owedCount} people won&apos;t get this change. They keep your old details.</div>
+                    <button type="button" onClick={() => void stopRest()} style={{ ...ghostBtn, marginTop: 4 }}>Don&apos;t send to the rest</button>
+                    {owedAnswerNote?.where === 'rest' ? <div data-testid="owed-rest-refused" style={{ marginTop: 4, color: E.danger }}>{owedAnswerNote.line}</div> : null}
+                  </div>
+                )}
+              </div>
+            ) : null}
+            {owed.unreadable ? (
+              <p data-testid="owed-unreadable" style={{ margin: '6px 0 0', fontSize: 11, color: E.danger }}>
+                The list of updates still to send could not be opened here. It starts empty on this screen.
+              </p>
+            ) : null}
           </div>
+
+          {shownOwedAnswer ? (
+            <div data-testid="owed-question" style={{ border: `1px solid ${E.border}`, borderRadius: 10, padding: 10, fontSize: 12, color: E.text, lineHeight: 1.5 }}>
+              {shownOwedAnswer.action === 'save' ? (
+                <div>{shownOwedAnswer.people} people are still waiting for your {fieldName} {shownOwedAnswer.owedValue}. Keep sending it to them?</div>
+              ) : (
+                <div>Waiting for your answer: keep sending your {fieldName} {shownOwedAnswer.owedValue}?</div>
+              )}
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <button type="button" onClick={() => void answerOwedQuestion(true)} style={ghostBtn}>Keep sending</button>
+                <button type="button" onClick={() => void answerOwedQuestion(false)} style={ghostBtn}>Stop sending it</button>
+              </div>
+              {owedAnswerNote?.where === 'answer' ? <div data-testid="owed-answer-refused" style={{ marginTop: 6, color: E.danger }}>{owedAnswerNote.line}</div> : null}
+            </div>
+          ) : null}
 
           {(status || localNote) && (
             <p
@@ -496,6 +710,14 @@ export function ContactMethodReviseDialog({
               {!status && notInHistory ? (
                 <span data-testid="change-not-recorded" style={{ display: 'block', marginTop: 4 }}>
                   {OWNER_DATA_COPY.changeNotRecorded}
+                </span>
+              ) : null}
+              {status?.ok && status.status === 'sent' ? (
+                <span data-testid="owed-sent-count" style={{ display: 'block', marginTop: 4 }}>
+                  Sent to {liveStatusCounts?.accepted ?? status.deposited} of {liveStatusCounts?.total ?? (status.owedTotal ?? selectedPeopleCount)}. The other {liveStatusCounts?.waiting ?? Math.max(0, (status.owedTotal ?? selectedPeopleCount) - status.deposited)} are sent while svrnty is open.
+                  <span style={{ display: 'block', fontSize: 11, color: E.dim, marginTop: 2 }}>
+                    Sent means it&apos;s waiting in their mailbox. A phone that stays off for more than {holdDays} days misses it.
+                  </span>
                 </span>
               ) : null}
               {noRecord && status?.ok && status.status === 'sent' ? (

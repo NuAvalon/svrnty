@@ -14,7 +14,7 @@
 // The curated handle-key set is the SHARED CONTACT_HANDLE_KEYS (single source with verify + apply —
 // no drift): a kind IN that set routes to `handles`, everything else to its list field.
 
-import { CONTACT_HANDLE_KEYS, contactValueProblem, normalizeOutgoingValue, type ContactValueKind } from '../trust/contact-update';
+import { CONTACT_HANDLE_KEYS, contactValueLimit, contactValueProblem, normalizeOutgoingValue, type ContactValueKind } from '../trust/contact-update';
 
 /** The receiver's value kind for a method kind, or null for a kind contact.update does not carry. */
 function methodValueKind(kind: string): ContactValueKind | null {
@@ -43,6 +43,12 @@ export function cleanMethodValue(kind: string, value: string): string {
 export function methodValueProblem(kind: string, cleaned: string): MethodValueRejected['problem'] | null {
   const k = methodValueKind(kind);
   return k ? contactValueProblem(k, cleaned) : null;
+}
+
+/** The value bound for a method kind, taken from the same check that refuses an over-long value. */
+export function methodValueLimit(kind: string): { limit: number; unit: 'characters' } | null {
+  const k = methodValueKind(kind);
+  return k ? contactValueLimit(k) : null;
 }
 
 /** Empty, or whitespace only: every character is whitespace other than BOM (U+FEFF), LINE SEPARATOR (U+2028) and PARAGRAPH SEPARATOR (U+2029). */

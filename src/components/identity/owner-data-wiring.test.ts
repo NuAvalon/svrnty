@@ -92,11 +92,11 @@ test('W4 every reader of the owner data follows the owner-data version', () => {
   }
 });
 
-test('W5 forget: offered only for a revision that told someone and was not forgotten, behind a confirm; the row then says forgotten', () => {
+test('W5 forget: offered only for a revision that told someone or is unfinished and was not forgotten, behind a confirm; the row then says forgotten', () => {
   const p = src('src/components/identity/MethodHistoryPanel.tsx');
-  assert.match(p, /\{!r\.recipientsForgotten && r\.recipientFingerprints\.length > 0 && confirmForgetId !== r\.id && \(/, 'the action shows only for a told, unforgotten revision');
+  assert.match(p, /\{!r\.recipientsForgotten && \(r\.recipientFingerprints\.length > 0 \|\| r\.recipientsForgetPending === true\) && confirmForgetId !== r\.id && \(/, 'the action shows only for a told or unfinished, unforgotten revision');
   assert.match(p, /\{confirmForgetId === r\.id && \([\s\S]{0,400}OWNER_DATA_COPY\.forgetConfirm/, 'a confirm with the words first');
-  assert.match(p, /onClick=\{\(\) => forget\(r\.id\)\}/, 'the confirm button forgets');
+  assert.match(p, /onClick=\{\(\) => (?:void )?forget\(r\.id\)\}/, 'the confirm button forgets');
   assert.match(p, /r\.recipientsForgotten\s*\? ` · \$\{OWNER_DATA_COPY\.forgotten\}`/, 'the row says forgotten');
   assert.match(p, /\$\{OWNER_DATA_COPY\.told\(r\.recipientFingerprints\.length\)\}`\s*: null/, 'nobody told: nothing is said');
   assert.doesNotMatch(p, /no audience/, 'the old "no audience" line is gone');

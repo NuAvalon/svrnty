@@ -6,6 +6,8 @@ import 'fake-indexeddb/auto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToString } from 'react-dom/server';
 import {
   KeyEpochMoved, deleteSetAsideRow, exportAll, getSetAsideRow, initSessionKey, lockSession, OWNER_SEALED_SETTINGS, passphraseOpensEveryHeldKeyRecord, setOwnerRowAside, storeKey, updateOwnerDataRow,
   type SealedRow, type SetAsideOutcome,
@@ -15,13 +17,15 @@ import { decryptContactRecord, encryptContactRecord } from '@/lib/identity/conta
 import { __resetOwnerDataForTests, loadOwnerRow, mayStartOver, ownerRowCannot, readOwnerRow, saveOwnerRow, startOwnerRowOver, whenOwnerRowWritten, type OwnerRowSpec } from '@/lib/identity/owner-data';
 import { LOCAL_METHODS_ROW } from '@/components/identity/local-methods';
 import { forgetRecipientsAndOlder, lookForOlderHistory, METHOD_HISTORY_ROW, type MethodRevision } from '@/components/identity/method-history';
-import { FORGET_ALSO_OLDER, FORGET_OLDER_KEPT, forgetAlso, START_OVER_ALREADY, START_OVER_COPY, START_OVER_KEYS_CHANGED, START_OVER_NOTHING, START_OVER_NOT_REMOVED } from '@/components/identity/owner-data-copy';
+import { MethodHistoryPanel } from '@/components/identity/MethodHistoryPanel';
+import { FORGET_ALSO_OLDER, FORGET_NOT_FINISHED, FORGET_OLDER_KEPT, forgetAlso, OWNER_DATA_COPY, START_OVER_ALREADY, START_OVER_COPY, START_OVER_KEYS_CHANGED, START_OVER_NOTHING, START_OVER_NOT_REMOVED } from '@/components/identity/owner-data-copy';
 import { emptyOwnerCard, hydrateOwnerCard, OWNER_CARD_ROW, type OwnerCardBag } from '@/components/identity/owner-card';
 import { withNewLensIds } from '@/lib/identity/owner-data-rows';
 import { DefaultLensChanged, lensGrantMoreRows } from '@/lib/lenses/lens-grant-rows';
 import { parseLensGrantBook, setRecipientLens } from '@/lib/lenses/lens-grants';
 import { planLensReassign } from '@/lib/lenses/lens-plan';
 import { lensForSend, methodsForSend } from '@/lib/lenses/lens-send';
+import { prepareOwedSend, readOwedUpdatesForUi } from '@/lib/sync/owed-live';
 
 const PASS = 'owner-data-test-passphrase';
 const OTHER_PASS = 'a-different-passphrase-for-this-device';
@@ -499,6 +503,7 @@ async function historyWithOlder(): Promise<string> {
   assert.equal(await startOwnerRowOver(METHOD_HISTORY_ROW, o), 'done');
   assert.equal(saveOwnerRow(METHOD_HISTORY_ROW, o, () => [TOLD]).accepted, true);
   assert.equal(await whenOwnerRowWritten(METHOD_HISTORY_ROW, o), true);
+  await prepareOwedSend(o, { method: TOLD.kind, value: TOLD.value, people: TOLD.recipientFingerprints });
   return o;
 }
 
@@ -555,9 +560,102 @@ test('T21 "Forget who I told": the write fails (disk full): nothing older is del
     await loadOwnerRow(METHOD_HISTORY_ROW, o); // what a reload shows
     assert.equal(said, full ? 'not-written' : 'forgotten');
     assert.deepEqual(readOwnerRow(METHOD_HISTORY_ROW, o).value.map((r) => r.recipientFingerprints), full ? [TOLD.recipientFingerprints] : [[]]);
+    const owed = await readOwedUpdatesForUi(o);
+    const owedLeft = owed.state === 'ok' ? owed.value.people.flatMap((p) => Object.values(p.methods).map((m) => m.value)) : [];
+    assert.deepEqual(owedLeft, full ? [TOLD.value] : [], 'a failed history write drops no owed entry');
     assert.deepEqual(await raw(`set_aside:method-history:${o}`), withOlder && full ? BAD : undefined);
   }
 });
+
+test('T21b a failed owed write leaves the panel retryable, and the second Forget through that action finishes with nobody owed', async () => {
+  const o = await historyWithOlder();
+  const proto = IDBObjectStore.prototype, put = proto.put;
+  let failed = 0;
+  proto.put = function (this: IDBObjectStore, v: { key?: string }, ...rest: []) {
+    if (v?.key === `owed_updates:${o}`) { failed += 1; throw new DOMException('full', 'QuotaExceededError'); }
+    return put.call(this, v, ...rest);
+  } as never;
+  let first: string;
+  try { first = await forgetRecipientsAndOlder(o, 'rev_told', null); } finally { proto.put = put; }
+  assert.equal(first, 'not-finished', 'the names are gone, so it may not say that nothing was changed');
+  assert.ok(failed > 0, 'control: the owed write was really tried and failed');
+  const unresolved = readOwnerRow(METHOD_HISTORY_ROW, o).value.find((r) => r.id === 'rev_told');
+  assert.deepEqual(unresolved?.recipientFingerprints, [], 'the first history write emptied the names');
+  assert.equal(unresolved?.recipientsForgetPending, true, 'the unfinished Forget is marked pending');
+  assert.equal(unresolved?.recipientsForgotten, undefined, 'planted fault: the forgotten mark is written before the owed row is clear');
+  const still = await readOwedUpdatesForUi(o);
+  assert.equal(still.state, 'ok');
+  if (still.state === 'ok') assert.deepEqual(still.value.people.flatMap((p) => Object.values(p.methods).map((m) => m.value)), [TOLD.value], 'the owed write did not land');
+
+  __resetOwnerDataForTests();
+  await loadOwnerRow(METHOD_HISTORY_ROW, o);
+  const storedUnresolved = readOwnerRow(METHOD_HISTORY_ROW, o).value.find((r) => r.id === 'rev_told');
+  assert.equal(storedUnresolved?.recipientsForgetPending, true, 'the pending mark is read back from the sealed row');
+  assert.equal(storedUnresolved?.recipientsForgotten, undefined, 'the sealed row still does not call it forgotten');
+  const drawn = renderToString(createElement(MethodHistoryPanel, { ownerFingerprint: o, revisions: readOwnerRow(METHOD_HISTORY_ROW, o).value }));
+  assert.match(drawn, /data-testid="forget-who-i-told"/, 'the panel still offers the action while anybody is owed');
+  assert.equal(drawn.includes(OWNER_DATA_COPY.forgotten), false, 'the panel does not claim forgotten while anybody is owed');
+
+  const panelSource = readFileSync('src/components/identity/MethodHistoryPanel.tsx', 'utf8');
+  assert.match(panelSource, /onClick=\{\(\) => forget\(r\.id\)\}/, 'the drawn button confirms this revision');
+  assert.match(panelSource, /const ended = await forgetRecipientsAndOlder\(ownerFingerprint, revisionId, older\);[\s\S]*?void forgetAndSay\(revisionId, older\);/, 'that button action is the forget run below');
+  assert.equal(await forgetRecipientsAndOlder(o, 'rev_told', null), 'forgotten');
+  const after = await readOwedUpdatesForUi(o);
+  assert.equal(after.state, 'ok');
+  if (after.state === 'ok') assert.deepEqual(after.value.people, [], 'the second Forget finishes the job');
+  const finished = readOwnerRow(METHOD_HISTORY_ROW, o).value.find((r) => r.id === 'rev_told');
+  assert.deepEqual(finished?.recipientFingerprints, []);
+  assert.equal(finished?.recipientsForgetPending, undefined);
+  assert.equal(finished?.recipientsForgotten, true);
+});
+
+async function lookAtForget(o: string) {
+  const html = renderToString(createElement(MethodHistoryPanel, { ownerFingerprint: o, revisions: readOwnerRow(METHOD_HISTORY_ROW, o).value }));
+  const owed = await readOwedUpdatesForUi(o);
+  return { owed: owed.state === 'ok' ? owed.value.people.length : owed.state, button: html.includes('data-testid="forget-who-i-told"'), saysForgotten: html.includes(OWNER_DATA_COPY.forgotten) };
+}
+/** Fails every put of `key` from the nth on, while fn runs. */
+async function failPut<T>(key: string, from: number, fn: () => Promise<T>): Promise<{ out: T; failed: number }> {
+  const proto = IDBObjectStore.prototype, put = proto.put;
+  let seen = 0, failed = 0;
+  proto.put = function (this: IDBObjectStore, v: { key?: string }, ...rest: []) {
+    if (v?.key === key) { seen += 1; if (seen >= from) { failed += 1; throw new DOMException('full', 'QuotaExceededError'); } }
+    return put.call(this, v, ...rest);
+  } as never;
+  try { return { out: await fn(), failed }; } finally { proto.put = put; }
+}
+
+test('T21c only the last write fails (the forgotten mark): it says not finished, nobody is owed, "forgotten" is not said after a reload either, and a second Forget ends it', async () => {
+  const o = await historyWithOlder();
+  await dropRow(`set_aside:method-history:${o}`);
+  const { out, failed } = await failPut(`method_history:${o}`, 2, () => forgetRecipientsAndOlder(o, 'rev_told', null));
+  assert.ok(failed > 0, 'control: the last write was really tried and failed');
+  assert.equal(out, 'not-finished', 'the names are gone, so it may not say that nothing was changed');
+  __resetOwnerDataForTests();
+  await loadOwnerRow(METHOD_HISTORY_ROW, o);
+  assert.deepEqual(readOwnerRow(METHOD_HISTORY_ROW, o).value.map((r) => r.recipientFingerprints), [[]]);
+  assert.deepEqual(await lookAtForget(o), { owed: 0, button: true, saysForgotten: false });
+  assert.equal(await forgetRecipientsAndOlder(o, 'rev_told', null), 'forgotten');
+  assert.deepEqual(await lookAtForget(o), { owed: 0, button: false, saysForgotten: true });
+});
+
+for (const tap of ['rev_told', 'rev_again'] as const)
+  test(`T21d the same value sent again, to one more person, while a Forget is unfinished; then Forget from the line ${tap}: everybody goes, on every line`, async () => {
+    const o = await historyWithOlder();
+    await dropRow(`set_aside:method-history:${o}`);
+    const { failed } = await failPut(`owed_updates:${o}`, 1, () => forgetRecipientsAndOlder(o, 'rev_told', null));
+    assert.ok(failed > 0, 'control: the owed write was really tried and failed');
+    const again = [...TOLD.recipientFingerprints, 'cd'.repeat(32)];
+    saveOwnerRow(METHOD_HISTORY_ROW, o, (h) => [...h, { ...TOLD, id: 'rev_again', localVersion: 2, recipientFingerprints: again }]);
+    assert.equal(await whenOwnerRowWritten(METHOD_HISTORY_ROW, o), true);
+    await prepareOwedSend(o, { method: TOLD.kind, value: TOLD.value, people: again });
+    assert.deepEqual(await lookAtForget(o), { owed: 2, button: true, saysForgotten: false }, 'control: two people are owed and one line is unfinished');
+    assert.equal(await forgetRecipientsAndOlder(o, tap, null), 'forgotten');
+    __resetOwnerDataForTests();
+    await loadOwnerRow(METHOD_HISTORY_ROW, o);
+    assert.deepEqual(readOwnerRow(METHOD_HISTORY_ROW, o).value.map((r) => [r.id, r.recipientFingerprints.length, r.recipientsForgotten, r.recipientsForgetPending]), [['rev_told', 0, true, undefined], ['rev_again', 0, true, undefined]]);
+    assert.deepEqual(await lookAtForget(o), { owed: 0, button: false, saysForgotten: true });
+  });
 
 test('T22 the "Forget who I told" question promises to delete an older history only when one was seen; a look that fails promises nothing and deletes nothing older', async () => {
   const o = await historyWithOlder();
@@ -586,6 +684,8 @@ test('T20 the screens hand over the record of the question, not the newest look 
   assert.match(panel, /const older = await lookForOlderHistory\(ownerFingerprint\);\s*setConfirmForget\(\{ id, older \}\);/, 'the look is back before the question stands');
   assert.match(panel, /const older = confirmForget\?\.older;[^\n]*\n\s*setConfirmForget\(null\);\s*void forgetAndSay\(revisionId, older\);/);
   assert.match(panel, /if \(ended === 'not-written'\) \{\s*setStatus\(START_OVER_NOTHING\);\s*return;/, 'a failed write never reads "forgotten"');
+  assert.match(panel, /if \(ended === 'not-finished'\) \{\s*setStatus\(FORGET_NOT_FINISHED\);\s*onHistoryChange\?\.\(\);[^\n]*\n\s*return;/, 'a Forget that stopped halfway has its own line, and the list is drawn again');
+  assert.equal(FORGET_NOT_FINISHED, "Forgetting didn't finish. Try again.");
   assert.match(panel, /\{OWNER_DATA_COPY\.forgetConfirm\}\{forgetAlso\(confirmForget\?\.older\)\}/);
   assert.match(panel, /setNoticeTurn\(\(n\) => n \+ 1\);[\s\S]*<StartOverNotice key=\{`\$\{ownerFingerprint\}:\$\{noticeTurn\}`\}/, 'after a Forget the notice looks again');
 });

@@ -179,7 +179,7 @@ test('N2 locked: every getter is empty, every save is refused and writes nothing
   assert.deepEqual(saveLocalMethods(a, { signal: 'locked-save' }), {}, 'refused');
   assert.equal(appendMethodRevision(a, { kind: 'email', value: 'locked@x.example' }), null, 'refused');
   saveOwnerCard(a, addOwnerMethod(CARD, 'email', 'locked-card@x.example'));
-  assert.equal(forgetRecipients(a, 'rev_b'), false, 'forget is refused');
+  assert.equal(await forgetRecipients(a, 'rev_b'), false, 'forget is refused');
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(JSON.stringify(await rawSettings()), before, 'nothing was written while locked');
 });
@@ -567,8 +567,8 @@ test('FORGET who I told: one write sets that revision\'s recipients to []; the c
   const r1 = appendMethodRevision(a, { kind: 'phone', value: '+15550123', recipientFingerprints: [p1, p2] });
   const r2 = appendMethodRevision(a, { kind: 'phone', value: '+15550124', previousValue: '+15550123', recipientFingerprints: [p1] });
   assert.ok(r1 && r2);
-  assert.equal(forgetRecipients(a, r1.id), true);
-  assert.equal(forgetRecipients(a, 'rev_not_there'), false, 'an unknown revision is refused');
+  assert.equal(await forgetRecipients(a, r1.id), true);
+  assert.equal(await forgetRecipients(a, 'rev_not_there'), false, 'an unknown revision is refused');
   const list = loadMethodHistory(a);
   assert.deepEqual(list.find((r) => r.id === r1.id)?.recipientFingerprints, [], 'who was told: forgotten');
   assert.equal(list.find((r) => r.id === r1.id)?.recipientsForgotten, true, 'marked forgotten (the row then says so, never a "told 0" line)');

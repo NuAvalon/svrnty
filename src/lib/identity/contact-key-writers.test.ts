@@ -58,7 +58,9 @@ test('W1b no writer hides behind another spelling: an operation names its store 
   // A raw transaction can name its store in a variable too. So the places that open one for writing are counted, whatever they name: a new one is looked at, then added here.
   assert.deepEqual(perFile(files, /['"`]readwrite['"`]/g), { [STORE]: 1, 'src/lib/messaging/store.ts': 7, 'src/components/biometric/biometric-seam.ts': 2 },
     'a new place opens a write transaction: show that it writes no contact row, or that it can\'t replace a stored key');
-  assert.equal(count(textOf(files, STORE), /\brwTx\(/g), 10, 'the one function that opens the app\'s store for writing, and its nine callers');
+  assert.equal(count(textOf(files, STORE), /\brwTx\(/g), 11, 'the one function that opens the app\'s store for writing, and its ten callers');
+  const bump = textOf(files, STORE).slice(textOf(files, STORE).indexOf('export async function bumpIdentityCardVersion('));
+  assert.match(bump.slice(0, bump.indexOf('\n}')), /rwTx\(db, 'identities'\)/, 'the raise of the card version opens the identities store only: no contact row, no stored key');
 });
 
 test('W2 every update passes the one guard: the fingerprint never changes, and the keys must fit it', () => {

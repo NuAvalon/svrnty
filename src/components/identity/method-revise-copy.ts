@@ -14,6 +14,20 @@ export const METHOD_SEND_FAILED = "Your update wasn't sent. Try again.";
 /** Shown instead of saving or sending when the value is over the limit your contacts' apps accept (nothing was saved or sent). */
 export const METHOD_VALUE_TOO_LONG = "This is too long to send. Shorten it and try again.";
 
+export type OwedAnswerFailureCopy =
+  | { reason: 'too-long'; limit: number; unit: string }
+  | { reason: 'locked' }
+  | { reason: 'other' };
+
+/** The owed-answer refusal line. Nothing is retried by itself, so these lines never promise a later send. */
+export function owedAnswerFailureLine(failure: OwedAnswerFailureCopy, retryWords: 'answer again' | 'try again'): string {
+  if (failure.reason === 'too-long') return `Not sent: this is longer than ${failure.limit} ${failure.unit}. Shorten it on your card, then ${retryWords}.`;
+  if (failure.reason === 'locked') return `Not sent: the app locked. Unlock it and ${retryWords}.`;
+  return retryWords === 'answer again'
+    ? 'Not sent. Nothing was changed; your answer is still here, so you can try again.'
+    : 'Not sent. Nothing was changed, so you can try again.';
+}
+
 /** The sentence for a failed save: the blocked-upgrade sentence for that coded stop, else the fixed one (the real error is logged by tag only). */
 export function methodSaveFailureMessage(err: unknown): string {
   const blocked = dbUpgradeBlockedMessage(err);

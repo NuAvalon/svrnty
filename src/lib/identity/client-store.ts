@@ -6,6 +6,7 @@
 // a fail-closed fingerprint↔key binding check so no caller can persist a forged contact,
 // and the same rule for the owner's OWN key rows: stored key material must bind to the store key it sits under.
 import { canonicalClaimMatches, derivedIdIfKeyMatches, fingerprintMatchesKey } from './fingerprint';
+import { withCardVersionLock, type LockManagerLike } from './card-version-lock';
 import { ownerIsCanonical, publicsBindTo, classicalSecretMatches, pqSecretsMatch, pqPublicsOfBundle, type ClassicalMaterial, type KeyBindRefusal, type PqPublicsB64 } from './key-bind';
 import { canonicalPersonId } from '../trust/person-id';
 import { restoreWritesVerdict, tagRestoreWrites, type OwnerSnapshot } from './restore-writes';
@@ -38,6 +39,7 @@ import { dropSender, parseTables, serializeTables } from '../trust/trust-line-re
 import { mergeCarriedGate, parseCarriedGateDocuments, type CarriedGate, type CarriedGateDocuments, type GateLists, type WaitingFate } from './gate-backup';
 import { mergeCarriedLinks, NO_LINKS, type CarriedLinks, type LinkLists, type LinksMergeReport } from './links-backup';
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
+import { parseOwedUpdatesRow, removeOwedPeople, type OwedUpdatesRow } from '../contacts/owed-updates';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
 import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './beacon-key-record';
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
@@ -1062,6 +1064,32 @@ export async function storeIdentity(fingerprint: string, data: any): Promise<voi
   if (isNew && _contactKeys) await migrateIndexKeysForOwner(fingerprint, { count: false }).catch(() => undefined);
 }
 
+/**
+ * Raise only card_version on the stored identity, in ONE IndexedDB readwrite transaction. The row is read and written in that transaction,
+ * so an email or any other identity field saved by another writer in between is never put back. Null = no readable stored identity.
+ */
+export async function bumpIdentityCardVersion(fingerprint: string): Promise<IdentityRecord['data'] | null> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    let updated: IdentityRecord['data'] | null = null;
+    try {
+      const tx = rwTx(db, 'identities');
+      tx.oncomplete = () => { db.close(); resolve(updated); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('transaction aborted')); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      const store = tx.objectStore('identities');
+      const read = store.get(fingerprint);
+      read.onsuccess = () => {
+        const row = read.result as IdentityRecord | undefined;
+        if (!row?.data?.identity?.fingerprint) return;
+        const version = (typeof row.data.card_version === 'number' ? row.data.card_version : 0) + 1;
+        updated = { ...row.data, card_version: version };
+        store.put({ ...row, data: updated });
+      };
+    } catch (e) { db.close(); reject(e); }
+  });
+}
+
 export async function loadIdentity(fingerprint: string): Promise<any | null> {
   const record = await txGet<IdentityRecord>('identities', fingerprint);
   const data = record?.data ?? null;
@@ -1148,6 +1176,10 @@ const RESTORED_FROM_OLD_BACKUP_RECORD_ID = 'owner:restored-from-old-backup'; // 
 function restoredFromOldBackupSettingKey(ownerFingerprint: string): string {
   return `restored_from_old_backup:${ownerFingerprint}`;
 }
+const OWED_UPDATES_RECORD_ID = 'owner:owed-updates'; // reserved AAD id. Owner-local retry state; never a contact row and never on the wire.
+function owedUpdatesSettingKey(ownerFingerprint: string): string {
+  return `owed_updates:${ownerFingerprint}`;
+}
 
 export type SealedRow = { key: string; value: { iv: string; ciphertext: string; enc_version?: number } };
 
@@ -1201,7 +1233,7 @@ export interface SealedRowDeps<T> {
 /**
  * The storage under the atomic update (makeUpdate, in ../trust/suppression-restore.ts, is the loop): `read` returns the stored row as the token and its decoded state; `commit` seals the new
  * value and writes it only if the row is STILL exactly the token (commitIfUnchanged: the compare and the write are one transaction, the same commit the contact writes use). A row that could
- * not be read is never overwritten (makeUpdate refuses a write decided on it). The dependencies are injected so the glue can be tested against a fake database.
+ * not be read is never overwritten. The dependencies are injected so the glue can be tested against a fake database.
  */
 export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
   return makeUpdate<T>({
@@ -1238,7 +1270,7 @@ export function sealedRowUpdate<T>(deps: SealedRowDeps<T>): Update<T> {
       const payload = await deps.seal(value, snap);
       return sealedCommit(await deps.openDb(), [{ store: 'settings', key: deps.settingKey, expected: token as StoredRow }, epochExpectOf(snap)], [{ store: 'settings', value: { key: deps.settingKey, value: payload } }], deps.onDisk);
     },
-  });
+  }, UPDATE_MAX_ATTEMPTS);
 }
 
 function updateSealed<T>(ownerFingerprint: string, settingKey: string, recordId: string, parse: (x: unknown) => T | null, seal: (value: T, snap: SessionSnapshot) => Promise<unknown>): Update<T> {
@@ -1250,6 +1282,117 @@ function updateSealed<T>(ownerFingerprint: string, settingKey: string, recordId:
     seal,
     snapshot: sealSnapshot,
   });
+}
+
+/** Read the owner's owed contact-method update queue. Absent is the empty queue; an unreadable row stays distinct and is never read as owed work. */
+export const readOwedUpdates = (ownerFingerprint: string): Promise<SealedRead<OwedUpdatesRow>> =>
+  readSealed(ownerFingerprint, owedUpdatesSettingKey(ownerFingerprint), OWED_UPDATES_RECORD_ID, parseOwedUpdatesRow);
+
+/** The one atomic update of the owed-updates queue: compare-and-swap, never read-then-replace. This ordinary mutation path never replaces unreadable bytes; only updateOwedUpdatesForSend may do that after the key/byte proof. */
+export const updateOwedUpdates = (ownerFingerprint: string): Update<OwedUpdatesRow> => {
+  const update = updateSealed<OwedUpdatesRow>(ownerFingerprint, owedUpdatesSettingKey(ownerFingerprint), OWED_UPDATES_RECORD_ID, parseOwedUpdatesRow, async (v, snap) => {
+    if (!_sessionKey) throw new Error('Session locked — refusing to store owed updates unencrypted (fail-closed)');
+    return encryptContactRecord(snap.key, OWED_UPDATES_RECORD_ID, ownerFingerprint, v);
+  });
+  return async <R,>(decide: (held: SealedRead<OwedUpdatesRow>) => Decision<OwedUpdatesRow, R>): Promise<R> =>
+    update<R>((held) => {
+      const decision = decide(held);
+      if (held.state === 'unreadable' && 'write' in decision) throw new Error('Refusing to overwrite unreadable owed updates outside a new Send');
+      if ('write' in decision && parseOwedUpdatesRow(decision.write) === null) throw new Error('Refusing to write an owed-updates row its reader would refuse');
+      return decision;
+    });
+};
+
+/** The per-row rules for setting an unreadable sealed row aside. One line per row that may do it; every other row is never overwritten unreadable. */
+export const OWED_UPDATE_SET_ASIDE_RULES = [
+  'owed-updates: only a new Send may set aside exact unreadable sealed bytes after the owner key is proven; Forget, Keep sending and Stop sending never do.',
+] as const;
+
+/** The owed row could not be judged well enough to replace it: locked, a session/key change during the read, no proven owner key, or no exact sealed bytes. */
+export class OwedRowNotCheckable extends Error {
+  readonly code = 'owed-row-not-checkable' as const;
+  constructor() { super('The list of updates still to send could not be opened here. Nothing was queued.'); this.name = 'OwedRowNotCheckable'; }
+}
+
+function exactSealedBytes(row: SealedRow | null): boolean {
+  return !!row?.value && typeof row.value.iv === 'string' && typeof row.value.ciphertext === 'string';
+}
+
+/** Where exact unreadable owed-row bytes are set aside before a new Send replaces them. The iv is unique for practical purposes and makes repeat replacement idempotent. */
+function owedUpdatesAsideKey(ownerFingerprint: string, row: SealedRow): string {
+  return `owed_updates_aside:${ownerFingerprint}:${row.value.iv}`;
+}
+
+function setAsideSealedRow(ownerFingerprint: string, row: SealedRow): TxOp {
+  return { store: 'settings', value: { key: owedUpdatesAsideKey(ownerFingerprint, row), value: JSON.parse(JSON.stringify(row.value)) } };
+}
+
+/**
+ * The ONE owed-row update a new Send uses. It differs from ordinary queue mutations in exactly one way: exact sealed bytes that were judged
+ * unreadable under the proven owner key may be set aside and replaced. The judgement and the compare token belong to the same attempt; a lost
+ * compare retries and judges the newer bytes. Ordinary forget/keep/stop mutations never use this function.
+ */
+export async function updateOwedUpdatesForSend<R>(ownerFingerprint: string, decide: (held: SealedRead<OwedUpdatesRow>) => Decision<OwedUpdatesRow, R>): Promise<R> {
+  const key = owedUpdatesSettingKey(ownerFingerprint);
+  for (let attempt = 1; attempt <= UPDATE_MAX_ATTEMPTS; attempt += 1) {
+    let snap: SessionSnapshot;
+    try {
+      snap = sealSnapshot(); // BEFORE the read/decision/commit of this attempt: one session judges all three
+    } catch {
+      throw new OwedRowNotCheckable();
+    }
+    const decodeWithSnap = async (row: SealedRow | null): Promise<SealedRead<OwedUpdatesRow>> => {
+      try {
+        if (!row?.value) return row ? { state: 'absent', emptied: true } : { state: 'absent' };
+        const parsed = parseOwedUpdatesRow(await decryptContactRecord<unknown>(snap.key, OWED_UPDATES_RECORD_ID, ownerFingerprint, row.value));
+        return parsed === null ? { state: 'unreadable' } : { state: 'ok', value: parsed };
+      } catch {
+        return { state: 'unreadable' };
+      }
+    };
+    let row: SealedRow | null;
+    try {
+      row = await txGet<SealedRow>('settings', key);
+    } catch {
+      throw new OwedRowNotCheckable();
+    }
+    const held = await decodeWithSnap(row);
+    if (held.state === 'unreadable') {
+      if (!exactSealedBytes(row)) throw new OwedRowNotCheckable();
+      if (!(await provenOwnerKeyOpens(ownerFingerprint))) throw new OwedRowNotCheckable();
+      if (!_sessionKey || snap.revoked !== false) throw new OwedRowNotCheckable();
+      // Decode the exact bytes again only after the owner key has been proven. They must still be bytes that do not open.
+      const judged = await decodeWithSnap(row);
+      if (judged.state !== 'unreadable' || snap.revoked !== false) throw new OwedRowNotCheckable();
+    }
+    const decision = decide(held);
+    if (!('write' in decision)) return decision.result;
+    if (parseOwedUpdatesRow(decision.write) === null) throw new Error('Refusing to write an owed-updates row its reader would refuse');
+    const payload = await encryptContactRecord(snap.key, OWED_UPDATES_RECORD_ID, ownerFingerprint, decision.write);
+    const expects: Expect[] = [{ store: 'settings', key, expected: row as StoredRow }, epochExpectOf(snap)];
+    const put = { store: 'settings', value: { key, value: payload } } as TxOp;
+    // The exact unreadable bytes are set aside first in the same commit; the replacement lands only if the row is still those bytes.
+    const ops: TxOp[] = held.state === 'unreadable' && row !== null ? [setAsideSealedRow(ownerFingerprint, row), { store: 'settings', delete: key }, put] : [put];
+    if (await sealedCommit(await openDB(), expects, ops)) return decision.result;
+  }
+  throw new Error('The owed updates changed too often while a send was being queued; nothing was written');
+}
+
+/**
+ * Rows for taking one person out of the owed-updates queue, built to join the SAME compare-and-commit as a Block or Remove.
+ * An unreadable queue row is pinned but never overwritten here (only a new Send may replace it); absent/no-entry writes nothing but is still pinned.
+ */
+export async function owedPersonLeaveRows(ownerFingerprint: string, peer: string, snap: SessionSnapshot): Promise<ContactWriteExtra> {
+  const person = canonicalPersonId(peer);
+  if (!person) return { expects: [], ops: [] };
+  const key = owedUpdatesSettingKey(ownerFingerprint);
+  const row = (await txGet<SealedRow>('settings', key)) ?? null;
+  const expects: Expect[] = [{ store: 'settings', key, expected: row as StoredRow }];
+  const held = await decodeSealed(row, ownerFingerprint, OWED_UPDATES_RECORD_ID, parseOwedUpdatesRow);
+  if (held.state !== 'ok' || !held.value.people.some((p) => p.person === person)) return { expects, ops: [] };
+  const next = removeOwedPeople(held.value, [person]);
+  const payload = await encryptContactRecord(snap.key, OWED_UPDATES_RECORD_ID, ownerFingerprint, next);
+  return { expects, ops: [{ store: 'settings', value: { key, value: payload } }] };
 }
 
 async function writePendingGlobalOff(ownerFingerprint: string, marker: PendingGlobalOff): Promise<void> {
@@ -5325,6 +5468,32 @@ export async function deleteSetAsideRow(ownerFingerprint: string, row: SetAsideR
 }
 
 /**
+ * Stronger proof for the one owed-row replacement exception: the session must open the owner's classical key record AND that record must bind to the owner.
+ * An encrypted row that merely opens proves only that somebody sealed it under this device key; it does not prove that it is this owner's key.
+ */
+async function provenOwnerKeyOpens(ownerFingerprint: string): Promise<boolean> {
+  const owner = ownerDataOwner(ownerFingerprint);
+  const key = _sessionKey;
+  if (!owner || !key) return false;
+  const forms = owner === ownerFingerprint ? [owner] : [owner, ownerFingerprint];
+  try {
+    for (const f of forms) {
+      const row = await txGet<StoredKeyRow>('keys', f);
+      if (!row) continue;
+      const contents = row.enc_version === ENC_VERSION
+        ? await decryptKeyData(row as EncryptedKeyRecord)
+        : { privateKey: row.privateKey, passphrase: row.passphrase };
+      await assertKeyRowBinds('keys', f, row, contents, 'before-use');
+      if (_sessionKey !== key) return false; // a lock or another unlock during the check makes it a no
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * EVERY owner-sealed record in `settings`: a payload under the session key, a reserved id, and the owner as authenticated data. This list is the one place
  * that names them: the restore's passphrase check opens each one that is present, and its before/after snapshot compares each one. A new sealed record MUST be
  * added here; a static test fails when an encryptContactRecord(_sessionKey, <ID>, ...) call site uses an id that is not listed.
@@ -6576,6 +6745,24 @@ export async function initDeviceMailboxAtGenesis(fingerprint: string, masterSecr
   }
 }
 
+/**
+ * Cache the public mailbox block on the identity wrapper. The identity row is one blob, so the read and write stay inside
+ * the card-version lock: a send that bumps card_version cannot land in the gap and then be put back by this cache write.
+ */
+export async function cacheDeviceMailboxPublicBlock(fingerprint: string, pub: DeviceMailboxPublic, io?: {
+  load?: typeof loadIdentity;
+  store?: typeof storeIdentity;
+  locks?: LockManagerLike;
+}): Promise<boolean> {
+  return withCardVersionLock(fingerprint, async () => {
+    const data = await (io?.load ?? loadIdentity)(fingerprint);
+    if (!data) return false;
+    data.device_mailbox = pub;
+    await (io?.store ?? storeIdentity)(fingerprint, data);
+    return true;
+  }, io?.locks);
+}
+
 // ── mailbox_auth: the mailbox AUTH root at rest ──
 // The root of the CURRENT generation, with the generation and the counter. It is a SECRET: sealed at rest exactly like the vault (fail-closed when locked), written
 // CREATE-IF-ABSENT (a second write can never overwrite a root: a blind put at generation 0 over a record already moved to a later generation would hand back the
@@ -6670,11 +6857,7 @@ async function ensureDeviceMailboxesOnUnlock(): Promise<void> {
       // The card takes its block from the sealed row, never from that copy (own-card.ts).
       const pub = await initDeviceMailboxAtGenesis(fp);
       try {
-        const data = await loadIdentity(fp);
-        if (data) {
-          data.device_mailbox = pub;
-          await storeIdentity(fp, data);
-        }
+        await cacheDeviceMailboxPublicBlock(fp, pub);
       } catch (e) {
         // The secret is persisted; only the public-block cache failed → card build omits until next
         // unlock heals it (under-reveal, fail-closed). Non-fatal.
@@ -7672,11 +7855,21 @@ async function casWithin(
       return { row, expects: [...index.expects, ...expects], ops: index.ops };
     },
     // The contact's own compare set comes first: it carries the snapshot the row was sealed under, and that one judges the whole commit.
-    commit: async (expects, ops) => { const x = await extra(attemptSnap as SessionSnapshot); return sealedCommit(await openDB(), [...expects, ...x.expects], [...ops, ...x.ops]); },
+    commit: async (expects, ops) => {
+      const x = await extra(attemptSnap as SessionSnapshot);
+      const owed = blockedWrite
+        ? await owedPersonLeaveRows(blockedWrite.owner, (await derivedIdOfStoredRow(blockedWrite.row)) ?? '', attemptSnap as SessionSnapshot)
+        : { expects: [], ops: [] };
+      return sealedCommit(await openDB(), [...expects, ...x.expects, ...owed.expects], [...ops, ...x.ops, ...owed.ops]);
+    },
   };
+  let blockedWrite: { owner: string; row: ContactRecord } | null = null;
   const r = await casUpdateWith(io, id, (existing) => {
+    blockedWrite = null;
     const patch = decide(existing);
-    return patch === null ? null : mergeContactUpdate(existing, patch);
+    const next = patch === null ? null : mergeContactUpdate(existing, patch);
+    blockedWrite = next !== null && existing.blocked !== true && next.blocked === true ? { owner: existing.owner_fingerprint, row: existing } : null;
+    return next;
   });
   return { applied: r.applied };
 }
@@ -7899,7 +8092,7 @@ async function removalBlock(owner: string, rows: ContactRecord[], gone: ContactR
 
 // A plaintext delete cannot carry a sealed put. Write the list first, then
 // compare the resulting row again with the book when deleting the contact.
-async function preparePlainRemoval(owner: string, id: string): Promise<ContactWriteExtra | 'retry'> {
+async function preparePlainRemoval(owner: string, id: string, owedPerson?: string): Promise<ContactWriteExtra | 'retry'> {
   const snap = sealSnapshot();
   const memory = _people;
   const key = contactManifestSettingKey(owner);
@@ -7921,7 +8114,14 @@ async function preparePlainRemoval(owner: string, id: string): Promise<ContactWr
     pins.push(change.row ? { ...change.pin, expected: change.row } : change.pin);
   }
   const left = await identitiesAfterRemoval(owner, id, rows, book, snap, memory);
-  return { expects: [...pins, ...left.expects, epochExpectOf(snap)], ops: [{ store: 'contacts', delete: id }, ...left.ops] };
+  const expects = [...pins, ...left.expects];
+  const ops: TxOp[] = [{ store: 'contacts', delete: id }, ...left.ops];
+  if (owedPerson && !(await anotherEntryOfSamePerson(rows, gone))) {
+    const owed = await owedPersonLeaveRows(owner, owedPerson, snap);
+    expects.push(...owed.expects);
+    ops.push(...owed.ops);
+  }
+  return { expects: [...expects, epochExpectOf(snap)], ops };
 }
 
 /** releaseJoinerFp: the person also leaves every issued-code row. personSetsOf: the person's whole set (both passes, K, a waiting or leaving set) leaves in the same commit (M4,
@@ -7939,10 +8139,11 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
     throw new Error('Session locked — removeContact needs the session to update the book manifest (enc-b fail-closed)');
   }
   const owner = rec.owner_fingerprint ?? '';
+  const owedPerson = opts?.personSetsOf;
   if ((await healOwnerBook(owner).catch(() => 'lost' as const)) === 'lost') {
     for (let attempt = 0; attempt < UPDATE_MAX_ATTEMPTS; attempt++) {
       if (!await txGet('contacts', id)) return { inviteDeferred: false }; // already gone: removing is idempotent
-      const removal = await preparePlainRemoval(owner, id);
+      const removal = await preparePlainRemoval(owner, id, owedPerson);
       if (removal === 'retry' || !await plainCommit(await openDB(), removal.expects, removal.ops)) continue;
       // Pair sets on an old book still leave in a separate commit after the delete.
       if (opts?.personSetsOf) {
@@ -7985,7 +8186,8 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
       expected.push(change.pin, ...change.read.filter((e) => e !== gonePin));
       if (change.row) ops.push({ store: 'settings', value: change.row });
     }
-    const keepPerson = goneContact !== undefined && (opts?.releaseJoinerFp || opts?.personSetsOf) ? await anotherEntryOfSamePerson(bookNow, goneContact) : false;
+    const samePersonStays = goneContact !== undefined ? await anotherEntryOfSamePerson(bookNow, goneContact) : false;
+    const keepPerson = goneContact !== undefined && (opts?.releaseJoinerFp || opts?.personSetsOf) ? samePersonStays : false;
     // M4: the person's whole set leaves in this commit (all or nothing with the delete; every record pinned, so a concurrent Grow or issue makes this retry, never lose).
     if (opts?.personSetsOf && !keepPerson) {
       const sets = await personSetsLeaveRows(owner, opts.personSetsOf, undefined, snap);
@@ -8006,6 +8208,11 @@ export async function removeContact(id: string, opts?: RemoveContactOpts): Promi
         expected.push(...rows.expects);
         ops.push(...rows.ops);
       }
+    }
+    if (owedPerson && !samePersonStays) {
+      const owed = await owedPersonLeaveRows(owner, owedPerson, snap);
+      expected.push(...owed.expects);
+      ops.push(...owed.ops);
     }
     const committed = await sealedCommit(await openDB(), expected, ops);
     if (committed) inviteDeferred = deferredThisAttempt;

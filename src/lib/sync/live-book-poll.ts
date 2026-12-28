@@ -100,6 +100,8 @@ import { getDeadLetter, pruneDeadLetters, putDeadLetter, releasedByReset, remove
 import { assertNotesStoreOpenFor } from '@/lib/messaging/notes-owner-guard';
 import type { NoteWireV0 } from '@/lib/messaging/types';
 import { createRequestShare, createWalkMemory, monotonicMs, type RequestShare, type WalkMemory } from './mailbox-walk';
+import { pumpOwedUpdates } from './owed-live';
+import { recordOwedGiveUp, recordOwedOutcome } from './owed-history';
 
 /** Steady cadence once the book is caught up. Fast enough for Gate without hammering. */
 export const DEFAULT_POLL_INTERVAL_MS = 1_500;
@@ -1292,6 +1294,9 @@ export function startLiveBookPolling(
         if (status === 'locked' || status === 'busy') counts = false; // a shed poll says nothing about whether the mailbox is idle
         if (status === 'locked') locked = true;
         active = summary.acked > 0; // only a letter we finished with, as for v2 below: those that stay come back on every poll and would keep the phone at full pace
+        // The owed contact-method queue takes its turn beside the living-book poll. It is fire-and-forget here: a slow relay
+        // answer must not hold the mailbox poll hostage, and the queue's own round lock keeps overlapping ticks to one round.
+        void pumpOwedUpdates(deps.owner.fingerprint, { outcome: (event) => recordOwedOutcome(deps.owner.fingerprint, event), giveUp: async (people) => { recordOwedGiveUp(deps.owner.fingerprint, { people }); } }).catch(() => undefined);
       } finally {
         deps.owner.cycle?.drop();
       }

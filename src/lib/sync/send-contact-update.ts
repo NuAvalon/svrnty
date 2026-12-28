@@ -156,6 +156,9 @@ export async function buildContactUpdateDeposits(
   return { deposits, skipped };
 }
 
+/** Hard limit for one relay deposit. A relay that never answers counts as a refusal instead of stopping the queue until a reload. */
+export const CONTACT_UPDATE_DEPOSIT_TIMEOUT_MS = 30_000;
+
 /** Outcome of actually POSTing the deposits — honest per-recipient accounting for a "sent to N of M" UI. */
 export interface SendContactUpdateResult {
   /** mailbox_ids that accepted the deposit (relay 200). */
@@ -178,7 +181,7 @@ export async function sendContactUpdate(
   owner: ContactUpdateOwner,
   recipients: ContactUpdateRecipient[],
   admit: RecipientGate,
-  opts: { fetchImpl?: typeof fetch; relayBase?: string } & ContactUpdateRouteOpts = {},
+  opts: { fetchImpl?: typeof fetch; relayBase?: string; depositTimeoutMs?: number } & ContactUpdateRouteOpts = {},
 ): Promise<SendContactUpdateResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const relayBase = opts.relayBase ?? '/api/relay';
@@ -188,16 +191,29 @@ export async function sendContactUpdate(
   const deposited: string[] = [];
   const failed: SendContactUpdateResult['failed'] = [];
   for (const d of deposits) {
+    const timeoutMs = opts.depositTimeoutMs ?? CONTACT_UPDATE_DEPOSIT_TIMEOUT_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const res = await doFetch(`${relayBase}/envelope`, {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller?.abort();
+          reject(new Error('deposit-timeout'));
+        }, timeoutMs);
+      });
+      const posted = doFetch(`${relayBase}/envelope`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mailbox_id: d.mailbox_id, blob: d.blob }),
+        signal: controller?.signal,
       });
+      const res = await Promise.race([posted, timeout]);
       if (res.ok) deposited.push(d.mailbox_id);
       else failed.push({ mailbox_id: d.mailbox_id, status: res.status });
-    } catch {
-      failed.push({ mailbox_id: d.mailbox_id, status: 'network-error' });
+    } catch (e) {
+      failed.push({ mailbox_id: d.mailbox_id, status: e instanceof Error && e.message === 'deposit-timeout' ? 'timeout' : 'network-error' });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 

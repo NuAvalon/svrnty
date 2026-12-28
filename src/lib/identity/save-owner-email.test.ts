@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { saveOwnerEmail } from './save-owner-email';
+import { withCardVersionLock } from './card-version-lock';
 
 function fake(stored: unknown) {
   const writes: Array<[string, unknown]> = [];
@@ -69,4 +70,37 @@ test('a failed write is not swallowed', async () => {
     load: async () => STORED,
     store: async () => { throw new Error('quota'); },
   }), /quota/);
+});
+
+
+test('a retry bump between the email save\'s load and store cannot be put back, so the next send takes a fresh number', async () => {
+  type Id = { identity: { fingerprint: string; email: string }; card_version: number };
+  let stored: Id = { identity: { fingerprint: 'F', email: 'old@x' }, card_version: 5 };
+  const taken: number[] = [];
+  let tellStoreStarted!: () => void;
+  let releaseStore!: () => void;
+  const storeStarted = new Promise<void>((resolve) => { tellStoreStarted = resolve; });
+  const storeMayFinish = new Promise<void>((resolve) => { releaseStore = resolve; });
+  const save = saveOwnerEmail('F', 'new@x', stored, {
+    load: async () => structuredClone(stored),
+    store: async (_fp, next: Id) => {
+      tellStoreStarted();
+      await storeMayFinish;
+      stored = next;
+    },
+  });
+  await storeStarted;
+  const takeVersion = () => withCardVersionLock('F', async () => {
+    stored = { ...stored, card_version: stored.card_version + 1 };
+    taken.push(stored.card_version);
+  });
+  const retryBump = takeVersion(); // before the fix this lands inside the store gap and is then overwritten back to 5
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseStore();
+  await save;
+  await retryBump;
+  await takeVersion(); // the next send's number
+  assert.deepEqual(taken, [6, 7], 'no send may take the same version twice');
+  assert.equal(stored.card_version, 7);
+  assert.equal(stored.identity.email, 'new@x');
 });

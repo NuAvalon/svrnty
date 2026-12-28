@@ -141,6 +141,11 @@ const VALUE_MAX_LEN: Record<ContactValueKind, number> = {
   handle: HANDLE_VALUE_MAX_LEN,
 };
 
+/** The bound contactValueProblem itself applies, in the unit it checks: JavaScript string characters. */
+export function contactValueLimit(kind: ContactValueKind): { limit: number; unit: 'characters' } {
+  return { limit: VALUE_MAX_LEN[kind], unit: 'characters' };
+}
+
 /**
  * THE value rule, one source for both ends: verify (5b) refuses any value this flags, and the sender runs the same
  * check before it signs, so an owner can never sign an update that every recipient would refuse. null = acceptable.

@@ -15,7 +15,7 @@ import type { SovereignBackup } from '@/lib/identity/client-store';
 import { offersPqMigration } from '@/lib/identity/pq-migrate-gate';
 import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 import { RestoreThrow } from '@/lib/crypto/coded-error';
-import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts } from '@/lib/identity/client-store';
+import { DEVICE_PASSWORD_MIN, assertRestoreKeepsOwnerDomain, checkKeyFileRestore, purgeGateClaims, loadKey, storeKey, storePQKeys, loadPQKeys, loadIdentity, initSessionKey, isSessionUnlocked, storeIdentity, renewInstall, markDeliveryRestored, getAllContacts, formatPlaintextImportReport, importPlaintextContacts, openSessionStamp } from '@/lib/identity/client-store';
 import { isRestoreDomainRefusal, restoreDomainRefusalMessage } from '@/lib/identity/restore-domain';
 import { ContactInputError, contactFailureMessage } from './contact-management-copy';
 import { frontendFailureMessage, commitFailureMessage, SIGNUP_CHANGED } from './soverentity-frontend-copy';
@@ -27,8 +27,12 @@ import { saveOwnerEmail } from '@/lib/identity/save-owner-email';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { admitContact } from '@/lib/trust/admit-contact';
 import { buildMethodDelta } from '@/lib/contacts/method-send-delta';
+import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
+import { nextCardVersionLocked, partitionOwedAudience,
+  prepareOwedSend, pumpOwedUpdates, resolveOwedAudience, settleInitialOwedSend, withInitialOwedSendLock } from '@/lib/sync/owed-live';
+import { recordDirectOwedAnswers, recordOwedGiveUp, recordOwedOutcome } from '@/lib/sync/owed-history';
 import { CARD_UPDATES_SIGN_PQ, pqSigningSecretForSend } from '@/lib/identity/pq-signing-secret';
-import type { ContactMethodSendFn } from '@/components/identity/contact-method-send';
+import type { ContactMethodSendFn, ContactMethodSendResult } from '@/components/identity/contact-method-send';
 import { downloadOwnVCard } from '@/lib/contacts/own-vcard';
 import { EntropyMeter } from '@/components/recovery/EntropyMeter';
 import { SoulSeedReveal, watchRecoveryPage } from '@/components/recovery/SoulSeedReveal';
@@ -1952,16 +1956,6 @@ export function SoverentityFrontend({
       /* classical-only today, whatever the PQ half reads: never block the send on it */
     }
 
-    // Monotonic card_version — PERSIST-FIRST (before any deposit). Read the freshly-persisted identity
-    // (loadIdentity, not the possibly-stale React closure) so a just-saved email edit is not clobbered
-    // and the version reflects durable truth.
-    const fresh = (await loadIdentity(fp)) || identity;
-    const nextVersion = (typeof fresh?.card_version === 'number' ? fresh.card_version : 0) + 1;
-    const bumped = { ...fresh, card_version: nextVersion };
-    await storeIdentity(fp, bumped); // persist BEFORE the deposit — crash-safety
-    setIdentity(bumped);
-    onIdentityUpdate?.(bumped); // the parent's copy replaces ours on a remount, so it has to carry the new version too
-
     const owner = {
       fingerprint: fp,
       epoch: 0, // no key-rotation yet — recipients hold the card at epoch 0
@@ -1969,39 +1963,104 @@ export function SoverentityFrontend({
       passphrase: key.passphrase,
       pqSigningSecretKey,
     };
-    // Map chosen recipients → {fingerprint, pubkey}. A missing key is passed as '' so the composer
-    // SKIPS it (reason: no-public-key) — never a downgraded/cleartext send.
-    const byFp = new Map(audience.map((c) => [c.fingerprint, c]));
-    const recipients = req.recipientFingerprints.map((rfp) => ({
-      fingerprint: rfp,
-      publicKeyArmored: byFp.get(rfp)?.public_key ?? '',
-      // HNDL: thread the recipient's ML-KEM-1024 pubkey → hybrid seal; a recipient without it is
-      // fail-closed-SKIPPED by buildContactUpdateDeposits (reason 'no-pq-kem'), never downgraded.
-      pqKemPublicKey: byFp.get(rfp)?.pq_kem_public_key,
-    }));
 
+    // Decided here, from the book as it stands now, not from the list the dialog was opened with. Duplicate rows of one person
+    // collapse to ONE canonical recipient before anything is queued or signed. The admission check itself is built from a fresh book read,
+    // so a store failure can never become a send.
+    let book: Awaited<ReturnType<typeof getAllContacts>> = [];
+    let admit: ReturnType<typeof recipientGateFromBook>;
     try {
-      // Decided here, from the book as it stands now, not from the list the dialog was opened with.
-      const admit = recipientGateFromBook(await getAllContacts(fp));
-      const result = await sendContactUpdate(
-        { version: nextVersion, delta: buildMethodDelta(req.kind, value) },
-        owner,
-        recipients,
-        admit,
-        sendGate(),
-      );
-      const deposited = result.deposited.length;
-      const skipped = result.skipped.length;
-      const failed = result.failed.length;
-      // S14: a 'no-pq-kem' skip says "needs a security upgrade", never "no key" (contactUpdateSendMessage).
-      const { message } = contactUpdateSendMessage(result);
-      if (deposited === 0) {
-        return { ok: false, reason: 'not-delivered', message };
-      }
-      return { ok: true, status: 'sent', deposited, skipped, failed, message };
+      admit = recipientGateFromBook(await getAllContacts(fp).then((rows) => { book = rows; return rows; }));
     } catch (e) {
       return { ok: false, reason: 'error', message: frontendFailureMessage(e, 'sendUpdate') };
     }
+    const resolved = await resolveOwedAudience(book, req.recipientFingerprints);
+    // A person without the key material needed for an encrypted update is not queued and is not counted in {n}: no version is burned for them.
+    const partitioned = partitionOwedAudience(resolved, admit);
+    const people = partitioned.people;
+    // The composer still sees the whole resolved selection, so a no-key or blocked person keeps the skip words today's sender had for them.
+    const recipients = resolved.recipients;
+    if (people.length === 0) {
+      const skipped = partitioned.skipped;
+      if (skipped.length === 0) return { ok: false, reason: 'no-recipients', message: 'Pick at least one person who already has your card.' };
+      const { message } = contactUpdateSendMessage({ deposited: [], skipped, failed: [] });
+      return { ok: false, reason: 'not-delivered', message };
+    }
+    // The first batch takes the round exclusion BEFORE its durable row becomes visible, then holds it through deposits
+    // and settlement. A background round therefore cannot read the new untried people and deposit to them at the same time.
+    type LockedSendFailure = Extract<ContactMethodSendResult, { ok: false }>;
+    type LockedInitialOutcome =
+      | { early: ContactMethodSendResult }
+      | { locked: true }
+      | LockedSendFailure
+      | {
+          result: Awaited<ReturnType<typeof sendContactUpdate>>;
+          accepted: Set<string>;
+          refused: Set<string>;
+          dropped: Set<string>;
+          settled: { accepted: string[]; refused: string[] };
+        };
+    const lockedOutcome: LockedInitialOutcome = await withInitialOwedSendLock(fp, async () => {
+      // The durable queue is written BEFORE the version is taken and before the first deposits. Accepted people are settled out of it
+      // after the relay answers; refused people are already safe if the app crashes or closes in between.
+      const prepared = await prepareOwedSend(fp, { method: req.kind, value, people });
+      if (prepared.refused === 'uncheckable') return { early: { ok: false as const, reason: 'error', message: 'The list of updates still to send could not be opened here. Nothing was queued.' } };
+
+      // Monotonic card_version — PERSIST-FIRST and inside the same lock the background queue uses. The store raises that one field
+      // in one readwrite transaction, so another identity field saved meanwhile cannot be put back.
+      const bumpedVersion = await nextCardVersionLocked(fp).then((x) => x, () => null);
+      if (!bumpedVersion) return { early: { ok: false as const, reason: 'error', message: frontendFailureMessage(new Error('active identity is not stored'), 'sendUpdate') } };
+      const nextVersion = bumpedVersion.version;
+      const bumped = bumpedVersion.record;
+      setIdentity(bumped);
+      onIdentityUpdate?.(bumped); // the parent's copy replaces ours on a remount, so it has to carry the new version too
+
+      try {
+        const attemptStamp = openSessionStamp();
+        const result = await sendContactUpdate(
+          { version: nextVersion, delta: buildMethodDelta(req.kind, value) },
+          owner,
+          recipients,
+          admit,
+          sendGate(),
+        );
+        if (openSessionStamp() !== attemptStamp) return { locked: true as const };
+        const accepted = new Set(people.filter((person) => result.deposited.includes(deriveMailboxId(person))));
+        const refused = new Set(people.filter((person) => result.failed.some((f) => f.mailbox_id === deriveMailboxId(person))));
+        const dropped = new Set(people.filter((person) => result.skipped.some((skip) => skip.fingerprint === person && skip.reason === 'blocked')));
+        let settled = { accepted: [] as string[], refused: [] as string[] };
+        try {
+          settled = await settleInitialOwedSend(fp, { people, method: req.kind, value, accepted, refused, dropped });
+        } catch {
+          // A row write failure never turns an answered deposit into a screen failure: the row is retried from what is stored.
+        }
+        return { result, accepted, refused, dropped, settled };
+      } catch (e) {
+        return { ok: false, reason: 'error', message: frontendFailureMessage(e, 'sendUpdate') } as LockedSendFailure;
+      }
+    });
+    if ('early' in lockedOutcome) return lockedOutcome.early;
+    if ('ok' in lockedOutcome) return lockedOutcome;
+    if ('locked' in lockedOutcome) {
+      // The prepared row is the pre-answer state. A lock or identity change while the deposit was under way means
+      // this late answer writes nothing and keeps nothing in memory; the next unlock continues from that row.
+      return { ok: false, reason: 'locked', message: 'Unlock your identity to continue sending the update.' };
+    }
+    const { result, accepted, dropped, settled } = lockedOutcome;
+    await recordDirectOwedAnswers(fp, { method: req.kind, value, accepted: new Set(settled.accepted), refused: new Set(settled.refused) }).catch(() => undefined);
+    void pumpOwedUpdates(fp, { outcome: (event) => recordOwedOutcome(fp, event), giveUp: async (people) => { recordOwedGiveUp(fp, { people }); } }).catch(() => undefined);
+    const deposited = result.deposited.length;
+    const skipped = result.skipped.length;
+    const failed = result.failed.length;
+    // S14: a 'no-pq-kem' skip says "needs a security upgrade", never "no key" (contactUpdateSendMessage).
+    const { message: copyMessage } = contactUpdateSendMessage(result);
+    const waiting = people.length - dropped.size;
+    const message = deposited === 0 && waiting > 0 ? `Not sent yet to ${waiting}. Keep svrnty open to finish.` : copyMessage;
+    if (deposited === 0) {
+      return { ok: false, reason: 'not-delivered', message };
+    }
+    const waitingPeople = people.filter((person) => !accepted.has(person) && !dropped.has(person));
+    return { ok: true, status: 'sent', deposited, skipped, failed, owedPeople: people, owedAcceptedPeople: [...accepted], owedWaitingPeople: waitingPeople, owedTotal: people.length, owedInitial: waitingPeople.length, owedMethod: req.kind, owedValue: value, message };
   };
 
   if (!identity) return null;
