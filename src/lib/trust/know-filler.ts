@@ -132,7 +132,10 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
         return;
       }
       if (event.kind === 'linked') {
-        if ((await d.receiver.openKnowRow(event.contact)) === 'open') await d.receiver.askForEmptyKnowRows([event.contact]);
+        if ((await d.receiver.openKnowRow(event.contact)) === 'open') {
+          // An ASK that can't be sent now (no key yet, the carrier refuses) must not stop the tables: the empty row stays the sign that one is owed.
+          try { await d.receiver.askForEmptyKnowRows([event.contact]); } catch { /* the repair after the next unlock asks again */ }
+        }
       }
       await runAll(null);
     },

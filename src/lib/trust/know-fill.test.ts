@@ -18,6 +18,7 @@ import { applyVisibility } from '@/lib/contacts/contact-visibility';
 import { createKnowFill, type KnowFillCarrier } from './know-fill';
 import { KNOW_FEATURE, KNOW_FULL_FEATURE, knowAdmitted, knowShown } from './know-wiring';
 import { KnowFillerLockedError } from './know-filler';
+import { ContactUpdateRefused } from '@/lib/identity/contact-identity';
 import { generateKey, readPrivateKey } from 'openpgp';
 import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { extractRawSign } from '@/lib/identity/raw-sign';
@@ -174,4 +175,22 @@ test('KF6 cost: an event that runs every viewer reads the whole book a few times
   assert.equal(reads.rows, 0, 'no key read inside a plan looks a single person up');
   assert.ok(reads.book >= N, `CONTROL: every viewer was planned for (${reads.book} book reads)`);
   assert.ok(reads.book <= 1 + 4 * N, `the whole book is read a few times per viewer, not once per contact per viewer (${reads.book} reads for ${N} viewers)`);
+});
+
+test('KF7 why no identity on the row reads settled: the store refuses another person\'s keys on such a contact, so the keys under that id can not change', async () => {
+  // A contact in the book is filed under the full id its keys give. Without an identity there is no road for a key change: the store's
+  // key guard (contact-identity.ts keepSamePerson, pinned by key-guard.test.ts) refuses other keys on the row, whichever field carries them.
+  const fill = createKnowFill(A(), quietCarrier().carrier);
+  await addContact(A(), body(bob, 'Bob') as never); await link(bob);
+  const row = await rowOf(bob);
+  assert.equal(row.did, undefined);
+  assert.equal(await fill.unsettled(bob.fingerprint), false);
+  for (const keys of [
+    { public_key: carol.publicKeyArmored },
+    { pq_kem_public_key: carol.pqKemPublicKey },
+    { pq_sig_public_key: carol.pqSigPublicKey },
+    { public_key: carol.publicKeyArmored, pq_kem_public_key: carol.pqKemPublicKey, pq_sig_public_key: carol.pqSigPublicKey },
+  ]) await assert.rejects(updateContact(row.id, keys as never), ContactUpdateRefused);
+  const after = await rowOf(bob);
+  assert.deepEqual([after.public_key, after.pq_kem_public_key, after.pq_sig_public_key], [row.public_key, row.pq_kem_public_key, row.pq_sig_public_key], 'the keys are as they were');
 });

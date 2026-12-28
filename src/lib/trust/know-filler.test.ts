@@ -19,6 +19,7 @@ function world(people: string[] = [A, B, C]) {
     locked: false,
     viewers: [...people],
     viewersFail: false,
+    askFails: false,
     latched: new Map<string, boolean | 'x'>(),
     /** What the next runs of a viewer answer: 'wait' (round limit), 'throw', or nothing = sent, nothing waits. */
     runs: new Map<string, Array<'wait' | 'throw'>>(),
@@ -44,7 +45,7 @@ function world(people: string[] = [A, B, C]) {
         return a;
       },
       async forgetKnowPeer(peer) { calls.push(`forgetPeer ${peer}`); },
-      async askForEmptyKnowRows(peers) { calls.push(`ask ${peers.join(',')}`); },
+      async askForEmptyKnowRows(peers) { calls.push(`ask ${peers.join(',')}`); if (s.askFails) throw new Error('the ask could not be sent'); },
     },
     unlocked: () => !s.locked,
     viewers: async () => { calls.push('viewers'); if (s.viewersFail) throw new Error('the book is unreadable'); return [...s.viewers]; },
@@ -105,6 +106,14 @@ test('linked: the row is opened, an ASK goes for the empty row, then everybody r
   await l.filler.nudge({ kind: 'linked', contact: A });
   assert.ok(!l.calls.some((c) => c.startsWith('ask ')));
   assert.deepEqual(l.ran(), [B, C]);
+});
+
+test('linked, and the ASK can not be sent: the nudge does not fail and everybody still runs', async () => {
+  const w = world();
+  w.s.askFails = true;
+  await w.filler.nudge({ kind: 'linked', contact: A });
+  assert.deepEqual(w.calls.slice(0, 2), [`open ${A}`, `ask ${A}`], 'CONTROL: the ask was tried');
+  assert.deepEqual(w.ran(), [A, B, C], 'the table with the new contact goes to every viewer');
 });
 
 test('locked plans nothing: a nudge and the repair throw before the book is read, and a look returns without a read', async () => {
