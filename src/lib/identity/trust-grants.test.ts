@@ -465,6 +465,18 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   assert.match(back, /if \(await sealedCommit\([^\n]*\n\s*fireTrustEvidenceChange\(ownerFingerprint\);/, 'and tells the mirror after its commit');
   assert.doesNotMatch(stampKeys + stampRead, /sealedCommit|commitExtra|txPut|txAdd|txDelete|\bseal[A-Z]\w*\(/, "Know's stamp writes nothing and seals nothing");
   assert.equal((src.match(/\bknowSharedReadStampKeys\(/g) ?? []).length, 2, "the stamp's key list: its definition and the stamp reader, nothing else in the store");
+  assert.equal(lines.filter((x) => x.trim() === STAMP_KEYS_LINE).length, 1, "the stamp's key line stands once in the store");
+  assert.ok(stampKeys.split('\n').some((x) => x.trim() === STAMP_KEYS_LINE), 'and that once is inside knowSharedReadStampKeys');
+  // The key names leave the list only into the one read: the reader hands them to txGetTogether and to nothing else, and no shipped file outside the store names the list.
+  assert.equal((stampRead.match(/\bknowSharedReadStampKeys\(/g) ?? []).length, 1);
+  assert.ok(stampRead.includes("await txGetTogether(knowSharedReadStampKeys(ownerFingerprint).map((key) => ({ store: 'settings', key })));"), 'the reader hands the keys to the one read');
+  assert.equal((stampKeys.match(/\b[A-Za-z_]\w*\(/g) ?? []).filter((c) => !/SettingKey\($|^holdIndexKey\($|^indexV2MarkerKey\($|^knowSharedReadStampKeys\($/.test(c)).length, 0, 'the list calls nothing but the key names');
+  const shipped = (dir: string): string[] => readdirSync(join(REPO, dir), { withFileTypes: true }).flatMap((e) => {
+    const rel = `${dir}/${e.name}`;
+    if (e.isDirectory()) return shipped(rel);
+    return /\.(ts|tsx)$/.test(e.name) && !/\.test\.tsx?$/.test(e.name) ? [rel] : [];
+  });
+  assert.deepEqual(shipped('src').filter((f) => /\bknowSharedReadStampKeys\b/.test(readFileSync(join(REPO, f), 'utf8'))), ['src/lib/identity/client-store.ts'], "no shipped file outside the store names the stamp's key list");
   const vaultRead = src.slice(src.indexOf('export async function readLinksForVault('), src.indexOf('\n}\n', src.indexOf('export async function readLinksForVault(')));
   assert.doesNotMatch(vaultRead, /sealedCommit|txPut|txAdd|txDelete/, 'the export writes nothing');
   const setRows = src.slice(src.indexOf('export async function joinerSetRows('), src.indexOf('\n}\n', src.indexOf('export async function joinerSetRows(')));
