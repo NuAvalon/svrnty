@@ -238,7 +238,7 @@ test(`a Remove: the remover keeps no row and no tie of the removed one, a later 
   // A does not know yet and hides B from C: the letter arrives at a phone that has latched its sender.
   const log0 = w.relay.log.length;
   a.know.book.set(B, entry(B, { visibility: 'hidden' }));
-  const late = await w.phase('a letter from the removed one', async () => (await w.unsettled()) === '', 2 * HOUR_MS, () => a.know.sender.run(C));
+  const late = await w.phase('a letter from the removed one', async () => (await w.unsettled()) === '', 2 * HOUR_MS, async () => { await a.know.sender.run(C); });
   assert.ok(late.reached, late.left);
   assert.ok(w.relay.log.length > log0, 'the letter went');
   assert.equal(await c.know.tables.rowOf(A), null, 'no row comes back');
@@ -306,7 +306,7 @@ test(`a Trust field alone: it arrives in a letter of the same sealed length, and
   const table = digest(await c.know.tables.tableOf(A));
   const log0 = w.relay.log.length;
   a.know.fieldOut = new Uint8Array(KNOW_LETTER_FIELD_BYTES).fill(9);
-  const m = await w.phase('the field arrives', () => c.know.fields.some(([peer, f]) => peer === A && f === 9), 2 * HOUR_MS, () => a.know.sender.run(C));
+  const m = await w.phase('the field arrives', () => c.know.fields.some(([peer, f]) => peer === A && f === 9), 2 * HOUR_MS, async () => { await a.know.sender.run(C); });
   assert.ok(m.reached && m.clean, m.left);
   assert.equal(digest(await c.know.tables.tableOf(A)), table);
   assert.equal(w.relay.log.slice(log0).filter((p) => isBulk(p.sealed)).length, 0, 'no table went');

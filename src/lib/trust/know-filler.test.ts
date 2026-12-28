@@ -259,7 +259,7 @@ test('key unsettled, on the way in: the handler is not called and the delivery f
     if (v === 'x') throw new Error('locked');
     return v as boolean;
   });
-  const msg = (peer: string) => ({ peer, era: 0, seq: 1n, g: 0, cut: false, feature: 'know', body: new Uint8Array(4) }) as CarrierIncoming;
+  const msg = (peer: string) => ({ peer, era: 0, seq: BigInt(1), g: 0, cut: false, feature: 'know', body: new Uint8Array(4) }) as CarrierIncoming;
   await assert.rejects(guarded(msg(A)), KnowKeyUnsettledError);
   await assert.rejects(guarded(msg(C)), KnowKeyUnsettledError);
   await guarded(msg(B));
