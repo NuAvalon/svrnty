@@ -36,9 +36,11 @@
 //    The clock is read once per app run and then only when a round is due, so a look with nothing marked reads no stored row else.
 //
 // BOUNDS: the marks live in memory and start again with the app; the repair then finds what waits. So do the viewers a round missed:
-// after a restart they wait for their next instant. A viewer may get a digest once more at the next round: after a clock write that
-// failed (the old time stays), after a lock cut the round short (those already served), and when a run threw after its plan had
-// stored the digest. Nothing here spreads letters in time: after an event they leave as fast as the carrier takes them.
+// after a restart they wait for their next instant. Both hold viewer ids for the life of this one filler, one owner's, and are never
+// stored or logged: whoever wires it drops the filler whole at an identity switch. A viewer may get a digest once more at the next
+// round: after a clock write that failed (the old time stays), after a lock cut the round short (those already served), and when a
+// run threw after its plan had stored the digest. Nothing here spreads letters in time: after an event they leave as fast as the
+// carrier takes them.
 
 import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
 import type { KnowDigestWindow, KnowReceiver, KnowSender } from './know-wiring';
