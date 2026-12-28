@@ -191,9 +191,9 @@ test('[static] the four places that draw trust chords pass no read today, so wit
     for (const m of readFileSync(p, 'utf8').matchAll(/\b(witnessedPeerChords|peerTrustNeighbors)\(([^)]*)\)/g)) calls.push(`${rel}: ${m[0]}`);
   }
   assert.deepEqual(calls.sort(), [
-    'components/TrustMap.tsx: witnessedPeerChords(visibleContacts)',
-    'components/TrustMap.tsx: witnessedPeerChords(visibleContacts)',
+    'components/TrustMap.tsx: witnessedPeerChords(visibleContacts, undefined, undefined, knowSource)',
+    'components/TrustMap.tsx: witnessedPeerChords(visibleContacts, undefined, undefined, knowSource)',
     'lib/trust/constellation.ts: peerTrustNeighbors(focusId, contacts)',
-    'lib/trust/trust-map-layout.ts: witnessedPeerChords(contacts)',
+    'lib/trust/trust-map-layout.ts: witnessedPeerChords(contacts, undefined, undefined, opts.know)',
   ]);
 });
