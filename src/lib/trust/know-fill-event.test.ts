@@ -417,6 +417,8 @@ test('EV14 PIN: the settings rows read for a key list, for "linked" and by the h
   // Read, and not compared, each with what covers it. A new entry here is a decision, not a fix.
   const covered: Array<[RegExp, string]> = [
     [new RegExp(`^${HOLD_ROW_FAMILY}`), 'a hold record: every write of one seals the hold\'s index again, and the index is compared'],
+    [/^beacon_latch:/, 'a latch row: a nudge drops the shared read, the viewer\'s own latch is read new at their own plan, and the age limit bounds the rest'],
+    [/^index_v2:/, 'the marker that says which key gives the row ids: written once, by the move at unlock, never rewritten; a lock moves the lock counter'],
   ];
   const other = [...seen].filter((k) => !compared.has(k) && !covered.some(([re]) => re.test(k))).map((k) => k.split(A()).join('<owner>')).sort();
   assert.deepEqual(other, [], 'a settings row is read that the compare does not cover');
