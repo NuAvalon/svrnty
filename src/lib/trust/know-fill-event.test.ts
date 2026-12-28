@@ -99,7 +99,7 @@ function counted(opts: KnowFillOptions = {}) {
 
 test('EV1 one event reads the book once and each contact\'s key sets once; its store transactions grow with the book, not with its square', { timeout: 600_000 }, async (t) => {
   const tx: number[] = [];
-  for (const N of [6, 12]) {
+  for (const N of [6, 12, 24]) {
     lockSession(); (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
     await initSessionKey('session-pass'); await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase); await setActiveFingerprint(alice.fingerprint);
     const ids = await people(N);
@@ -126,6 +126,8 @@ test('EV1 one event reads the book once and each contact\'s key sets once; its s
   // In proportion to the book: twice the contacts, at most twice the transactions and a little. A square would be four times.
   assert.ok(tx[1] <= 2 * tx[0] + 24, `twice the book costs about twice the transactions (${tx[0]} at 6, ${tx[1]} at 12)`);
   assert.ok(tx[1] < 3 * tx[0], `not the square (${tx[0]} at 6, ${tx[1]} at 12)`);
+  assert.ok(tx[2] <= 2 * tx[1] + 24, `and again at the third size (${tx[1]} at 12, ${tx[2]} at 24)`);
+  assert.ok(tx[2] < 3 * tx[1], `not the square (${tx[1]} at 12, ${tx[2]} at 24)`);
 });
 
 test('EV2 a viewer latched after the event\'s book read gets no letter: their own link and latch are read at their own plan', { timeout: 300_000 }, async () => {
