@@ -28,12 +28,17 @@
 //  - THE PERIODIC CHECK (when the one who builds this hands it `digestClock`): one stored time per owner. At the unlock repair's end,
 //    and at a look once KNOW_DIGEST_ROUND_GAP_MS has passed since that time, a round asks each viewer whether one of its instants
 //    (know-tables.ts knowDigestDue) lies after the stored time and not after the round's begin; only those are planned, with a digest.
-//    No stored time, or one later than now (a clock that was wrong): store now, send nothing. After a round the time it BEGAN is
-//    stored, so nobody who fell due while it ran is skipped. A round cut short by a lock stores nothing: the next one goes again.
+//    No stored time, or one later than now (a clock that was wrong): store now, send nothing; a time kept in memory further than one
+//    gap away counts the same. After a round the time it BEGAN is stored, so nobody who fell due while it ran is skipped. A round
+//    cut short by a lock stores nothing: the next one goes again. Any other failure part way (the list, the clock write) waits out
+//    the gap: it never goes again at every look. A viewer the round could not ask, or whose run threw, is kept with the window it
+//    missed and asked from there at the next round; the others go on.
 //    The clock is read once per app run and then only when a round is due, so a look with nothing marked reads no stored row else.
 //
-// BOUNDS: the marks live in memory and start again with the app; the repair then finds what waits. Nothing here spreads letters in
-// time: after an event they leave as fast as the carrier takes them.
+// BOUNDS: the marks live in memory and start again with the app; the repair then finds what waits. So do the viewers a round missed:
+// after a restart they wait for their next instant. A viewer may get a digest once more at the next round: after a clock write that
+// failed (the old time stays), after a lock cut the round short (those already served), and when a run threw after its plan had
+// stored the digest. Nothing here spreads letters in time: after an event they leave as fast as the carrier takes them.
 
 import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
 import type { KnowDigestWindow, KnowReceiver, KnowSender } from './know-wiring';
@@ -129,26 +134,31 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
 
   const requireUnlocked = (): void => { if (!d.unlocked()) throw new KnowFillerLockedError(); };
 
-  /** One viewer; a letter that still waits afterwards marks them. `fresh` starts the wait again at one look. */
-  async function runOne(viewer: string, fresh: boolean, digest?: KnowDigestWindow): Promise<void> {
+  /** One viewer; a letter that still waits afterwards marks them. `fresh` starts the wait again at one look. False when the run threw. */
+  async function runOne(viewer: string, fresh: boolean, digest?: KnowDigestWindow): Promise<boolean> {
     let waiting: boolean;
-    try { waiting = (await (digest ? d.sender.run(viewer, { digest }) : d.sender.run(viewer))).waiting; } catch { waiting = true; }
+    let ran = true;
+    try { waiting = (await (digest ? d.sender.run(viewer, { digest }) : d.sender.run(viewer))).waiting; } catch { waiting = true; ran = false; }
     const had = marks.get(viewer);
-    if (!waiting) { marks.delete(viewer); return; }
+    if (!waiting) { marks.delete(viewer); return ran; }
     const wait = fresh || !had ? 1 : Math.min(had.wait * 2, KNOW_FILLER_MAX_WAIT_LOOKS);
     marks.set(viewer, { wait, left: wait });
+    return ran;
   }
 
   /** When the next round may start: unknown until the clock was read once. */
   let roundAt: number | null = null;
   let rounding = false;
+  /** Viewers a round could not ask or plan, each with the start of the oldest window they missed. In memory only: after a restart they wait for their next instant. */
+  const missed = new Map<string, number>();
 
   /** One periodic-check round, if one is due. Never throws: a clock or a list that can't be read waits for the next try. */
   async function round(): Promise<void> {
     const clock = d.digestClock;
     if (!clock || !d.now || !d.sender.digestDue || rounding) return;
     const begin = d.now();
-    if (roundAt !== null && begin < roundAt) return;
+    // A time further away than one gap came from a clock that was ahead: it counts as unknown, so the stored time is read again.
+    if (roundAt !== null && begin < roundAt && roundAt - begin <= KNOW_DIGEST_ROUND_GAP_MS) return;
     rounding = true;
     try {
       const stored = await clock.read();
@@ -159,17 +169,28 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
       }
       roundAt = stored + KNOW_DIGEST_ROUND_GAP_MS;
       if (begin < roundAt) return;
-      const window = { since: stored, now: begin };
+      // Set before anything here can fail: a round that fails part way waits out the gap instead of going again at every look.
+      roundAt = begin + KNOW_DIGEST_ROUND_GAP_MS;
       const viewers = await d.viewers();
       for (let i = 0; i < viewers.length; i++) {
         if (i > 0 && i % KNOW_FILLER_REPAIR_SLICE === 0) await d.pause();
-        if (!d.unlocked()) return; // cut short: nothing stored, the next round goes again
-        let due = false;
-        try { due = await d.sender.digestDue(viewers[i], window); } catch { continue; }
-        if (due) await runOne(viewers[i], true, window);
+        if (!d.unlocked()) {
+          roundAt = null; // cut short: nothing stored, the next round goes again
+          return;
+        }
+        const viewer = viewers[i];
+        const window = { since: missed.get(viewer) ?? stored, now: begin };
+        let due: boolean;
+        try { due = await d.sender.digestDue(viewer, window); } catch {
+          missed.set(viewer, window.since);
+          continue;
+        }
+        if (due && !(await runOne(viewer, true, window))) missed.set(viewer, window.since);
+        else missed.delete(viewer);
       }
+      const still = new Set(viewers);
+      for (const viewer of [...missed.keys()]) if (!still.has(viewer)) missed.delete(viewer);
       await clock.write(begin);
-      roundAt = begin + KNOW_DIGEST_ROUND_GAP_MS;
     } catch {
       // the clock or the book could not be read: the next look tries again
     } finally {
