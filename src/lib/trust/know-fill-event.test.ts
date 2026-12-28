@@ -22,6 +22,10 @@
 //    the drop at a nudge and the clearing at an event's end both planted out, the compare alone has to hold this.)
 //  - EV16: each of the six compared rows, written, changes the compared form; with no write between, two forms are equal.
 //  - EV17: a clock set back in the middle of an event: the next plan reads again (a negative age counts as too old).
+//  - EV18: the age counts from the END of the shared read: a read that took longer than the limit is still used by the next plan;
+//    exactly the limit after its end it is used, one millisecond later the next plan reads again.
+//  - EV19: a long read does not cover what happened during it: a key row written during it, and a drop during it, each make the
+//    next plan read again.
 // NOT here: two tabs (the key rows' compare is the same read either way, but no second tab is driven), and the arrival side that will
 // send 'held' (nothing in the app writes a hold record on arrival yet).
 // Run: npx tsx --test src/lib/trust/know-fill-event.test.ts
@@ -501,4 +505,65 @@ test('EV17 a clock set back in the middle of an event: the next plan reads again
   await fill.filler.nudge({ kind: 'shown' });
   assert.equal(moved, true);
   assert.equal(c.reads.book, 2, 'a read that the clock says was made in the future is too old: the next plan read again');
+});
+
+const READ_TAKES = KNOW_EVENT_READ_MAX_AGE_MS + 2_000; // one book read, by the test's clock: longer than the limit
+
+test('EV18 the age counts from the end of the shared read: a read slower than the limit is still used; at the limit after its end it is used, a millisecond later it is read again', { timeout: 300_000 }, async () => {
+  await people(3);
+  // (i) a read that takes longer than the limit, and nothing else moves the clock
+  let c = counted();
+  c.hooks.onRead = (kind) => { if (kind === 'book') c.clock.at += READ_TAKES; };
+  await createKnowFill(A(), keeping().carrier, c.options).filler.nudge({ kind: 'shown' });
+  assert.equal(c.reads.book, 1, 'a read slower than the limit is not too old the moment it ends: every plan of the event used it');
+  // (ii) the same, and exactly the limit passes after the read's end
+  c = counted();
+  let moved = false;
+  let step = KNOW_EVENT_READ_MAX_AGE_MS;
+  c.hooks.onRead = (kind) => {
+    if (kind === 'book') c.clock.at += READ_TAKES;
+    if (kind === 'own' && !moved) { moved = true; c.clock.at += step; }
+  };
+  await createKnowFill(A(), keeping().carrier, c.options).filler.nudge({ kind: 'shown' });
+  assert.equal(moved, true);
+  assert.equal(c.reads.book, 1, 'exactly the limit after the read\'s end it is still used');
+  // (iii) one millisecond more
+  const d = counted();
+  moved = false; step = KNOW_EVENT_READ_MAX_AGE_MS + 1;
+  d.hooks.onRead = (kind) => {
+    if (kind === 'book') d.clock.at += READ_TAKES;
+    if (kind === 'own' && !moved) { moved = true; d.clock.at += step; }
+  };
+  await createKnowFill(A(), keeping().carrier, d.options).filler.nudge({ kind: 'shown' });
+  assert.equal(moved, true);
+  assert.equal(d.reads.book, 2, 'a millisecond past the limit after the read\'s end the next plan reads again, and that read serves the rest');
+});
+
+test('EV19 a long read does not cover what happened during it: a key row written during it, and a drop during it, each make the next plan read again', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  // (a) a pair key deleted while the long read is under way
+  const c = counted();
+  let wrote = false;
+  c.hooks.onRead = async (kind) => {
+    if (kind !== 'book') return;
+    c.clock.at += READ_TAKES;
+    if (wrote) return;
+    wrote = true;
+    assert.equal(await deletePairKey(A(), ids[2]), 'deleted');
+  };
+  await createKnowFill(A(), keeping().carrier, c.options).filler.nudge({ kind: 'shown' });
+  assert.equal(wrote, true);
+  assert.equal(c.reads.book, 2, 'the row changed during the read, so the next plan read again, however new the read\'s end time');
+  // (b) a drop while the long read is under way
+  const d = counted();
+  const fill = createKnowFill(A(), keeping().carrier, d.options);
+  let dropped = false;
+  d.hooks.onRead = (kind) => {
+    if (kind !== 'book') return;
+    d.clock.at += READ_TAKES;
+    if (!dropped) { dropped = true; fill.drop(); }
+  };
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(dropped, true);
+  assert.equal(d.reads.book, 2, 'the read the drop overtook was not kept, however new its end time');
 });

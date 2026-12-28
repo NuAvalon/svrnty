@@ -31,7 +31,8 @@
 //    hold's index, and the marker that says which key gives the row ids. A write of a sealed one, by any tab, seals it again
 //    (every hold record's write seals the index again), so the next plan sees a difference and reads again. The forms are
 //    taken BEFORE the shared read, never after.
-//  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read began, or before it by the clock, reads again. That limit alone covers a
+//  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read ENDED, or before it by the clock, reads again. So a row
+//    in use is at most that limit plus the time one book read took old. That limit alone covers a
 //    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
 //  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
 //  - It lives in memory, in this one owner's fill: gone when the last event in progress ends, and never used after a lock or an
@@ -57,7 +58,7 @@ import type { KnowRandom } from './know-viewer-plan';
 import { createKnowAskBudget, createKnowWiring, knowAdmitted, type KnowBookEntry, type KnowReceiver, type KnowSender } from './know-wiring';
 
 const PERSON_ID = /^[0-9a-f]{64}$/;
-/** Inside an event, a plan that starts later than this after the shared read began reads again. */
+/** Inside an event, a plan that starts later than this after the shared read ended reads again. */
 export const KNOW_EVENT_READ_MAX_AGE_MS = 3_000;
 // Moved by every lock and every identity switch. A shared read made before a move is never used after it.
 let lockEpoch = 0;
@@ -201,9 +202,11 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     }
     const gen = generation;
     const lock = lockEpoch;
-    const at = now();
     const stamp = await knowSharedReadStamp(owner); // BEFORE the reads: a write that lands during them shows at the next plan's compare
-    const made: Shared = { people: await readBook(), sets: new Map(), at, stamp, gen, lock };
+    const people = await readBook();
+    // The age counts from the END of the read, taken after its last row. Counted from the start, a read slower than the limit would
+    // be too old before anybody used it, and every plan would read the book for itself.
+    const made: Shared = { people, sets: new Map(), at: now(), stamp, gen, lock };
     // A read that a nudge, a lock or the event's end overtook serves the plan that made it and is never kept.
     if (events > 0 && current(made)) shared = made;
     return made;
