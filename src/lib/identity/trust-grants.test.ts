@@ -463,7 +463,7 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const back = src.slice(src.indexOf('export async function restoreCarriedLinks('), src.indexOf('\n}\n', src.indexOf('export async function restoreCarriedLinks(')));
   assert.equal((back.match(/\bseal(Outbound)?GatePasses\(/g) ?? []).length, 2, 'the restore seals each list once');
   assert.match(back, /if \(await sealedCommit\([^\n]*\n\s*fireTrustEvidenceChange\(ownerFingerprint\);/, 'and tells the mirror after its commit');
-  assert.doesNotMatch(stampKeys + stampRead, /sealedCommit|commitExtra|txPut|txAdd|txDelete|\bseal[A-Z]\w*\(/, "Know's stamp writes nothing and seals nothing");
+  assert.doesNotMatch(stampKeys + stampRead, /sealedCommit|commitExtra|txPut|txAdd|txDelete|\bseal[A-Z]\w*\(|objectStore\(|readwrite|openDB\(/, "Know's stamp writes nothing and seals nothing");
   assert.equal((src.match(/\bknowSharedReadStampKeys\(/g) ?? []).length, 2, "the stamp's key list: its definition and the stamp reader, nothing else in the store");
   assert.equal(lines.filter((x) => x.trim() === STAMP_KEYS_LINE).length, 1, "the stamp's key line stands once in the store");
   assert.ok(stampKeys.split('\n').some((x) => x.trim() === STAMP_KEYS_LINE), 'and that once is inside knowSharedReadStampKeys');
