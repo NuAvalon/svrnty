@@ -170,6 +170,29 @@ test('L10 REAL STORE, the ports for many are ONE reading: a latch set later show
   await assert.rejects(linkedOrThrow(o2, P, linkedPortsForMany(o2)), 'locked is not an answer through the ports for many either');
 });
 
+/** Puts a value that can't be opened where a sealed list is stored (the row is there, its contents are not a sealed record). */
+async function plantUnreadable(key: string): Promise<void> {
+  const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+  await new Promise<void>((res, rej) => { const tx = db.transaction('settings', 'readwrite'); tx.objectStore('settings').put({ key, value: 'not a sealed record' }); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+  db.close();
+}
+
+test('L10b REAL STORE, each pass list alone: with the latch readable, a list that can not be opened REJECTS through the ports for many, as through the single read; never an empty list', async () => {
+  for (const key of ['gate_outbound', 'gate_passes']) {
+    await initSessionKey(PASS);
+    const o = owner();
+    await issueGatePass(o, P);
+    await setOutboundGatePass(o, out(P), NOT_LATCHED);
+    assert.equal(await linkedOrThrow(o, P, linkedPortsForMany(o)), true, `CONTROL (${key}): linked while both lists open`);
+    await plantUnreadable(`${key}:${o}`);
+    await assert.rejects(linkedOrThrow(o, P), /unreadable/, `CONTROL (${key}): the single read rejects`);
+    const many = linkedPortsForMany(o);
+    assert.equal(await many.latched(P), false, `CONTROL (${key}): the latch still reads`);
+    await assert.rejects(linkedOrThrow(o, P, many), /unreadable/, `${key}: the ports for many reject`);
+    await assert.rejects(linkedOrThrow(o, OTHER, many), /unreadable/, `${key}: and again for the next person, from the one reading`);
+  }
+});
+
 test('L11 static: the ports for many are made inside one book read and never kept (know-fill.ts makes them once, as a local of the pass)', () => {
   const fill = readFileSync(new URL('../trust/know-fill.ts', import.meta.url), 'utf8');
   const uses = fill.split('\n').filter((l) => /\blinkedPortsForMany\b/.test(l));
