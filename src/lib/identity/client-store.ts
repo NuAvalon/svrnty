@@ -4802,7 +4802,8 @@ export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
     },
     issuedPeers() {
       issued ??= listIssuedGatePassPeers(ownerFingerprint);
-      return issued;
+      // A copy per ask, as the single ports give: a caller that changes its list changes nobody else's answer in this pass.
+      return issued.then((peers) => peers.slice());
     },
   };
 }

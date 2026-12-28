@@ -194,6 +194,22 @@ test('L10b REAL STORE, each pass list alone: with the latch readable, a list tha
   }
 });
 
+test('L10c REAL STORE, the ports for many hand out a COPY of the issued list: a caller that empties its list or adds to it changes no later answer of that pass', async () => {
+  await initSessionKey(PASS);
+  const o = owner();
+  await issueGatePass(o, P);
+  await setOutboundGatePass(o, out(P), NOT_LATCHED);
+  await setOutboundGatePass(o, out(OTHER), NOT_LATCHED); // OTHER holds an outbound row and NO issued pass: not linked
+  const many = linkedPortsForMany(o);
+  const first = await many.issuedPeers();
+  assert.deepEqual(first, [P], 'CONTROL: the list as stored');
+  first.length = 0;
+  assert.equal(await linkedOrThrow(o, P, many), true, 'emptied by its caller: the next person still reads linked');
+  (await many.issuedPeers()).push(OTHER);
+  assert.equal(await linkedOrThrow(o, OTHER, many), false, 'an id pushed by a caller: nobody reads linked from it');
+  assert.deepEqual(await many.issuedPeers(), [P], 'and the list handed out next is the stored one');
+});
+
 test('L11 static: the ports for many are made inside one book read and never kept (know-fill.ts makes them once, as a local of the pass)', () => {
   const fill = readFileSync(new URL('../trust/know-fill.ts', import.meta.url), 'utf8');
   const uses = fill.split('\n').filter((l) => /\blinkedPortsForMany\b/.test(l));
