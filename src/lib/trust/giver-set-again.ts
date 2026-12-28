@@ -7,6 +7,7 @@ import { isPassExchangeLive } from '@/lib/claim-gates';
 import { ownBuildOrigin } from '@/lib/config/domain';
 import { getContactByFingerprint, giverSetToSend, isPeerLatched, markSetDelivered, onSessionUnlock, readUnansweredSets, type GiverSetDecision } from '@/lib/identity/client-store';
 import { admitContact } from './admit-contact';
+import { liveGate } from '@/lib/sync/live-gate';
 import { deriveOwnMailboxV2 } from '@/lib/sync/mailbox-v2-transport';
 import { sendUnansweredSets, type SendUnansweredDeps } from '@/lib/sync/send-giver-set';
 
@@ -35,7 +36,7 @@ const realSend: SendUnansweredDeps = {
     return id;
   },
   relayOrigin: () => ownBuildOrigin(),
-  gate: undefined, // the v2 road has no shipped config yet; whoever switches it on passes the same one here as to the poll. Without it nothing leaves ('no-v2-road').
+  get gate() { return liveGate(); }, // the same source as the poll's. None while dark, and then nothing leaves ('no-v2-road').
   unanswered: async (owner) => {
     const r = await readUnansweredSets(owner);
     if (r.state === 'unreadable') throw new Error('the unanswered sets are unreadable');

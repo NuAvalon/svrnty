@@ -9,7 +9,7 @@ const src = readFileSync(join(__dirname, 'SoverentityFrontend.tsx'), 'utf8');
 
 test('the send reads the book at send time and hands the check to the builder', () => {
   assert.match(src, /recipientGateFromBook\(await getAllContacts\(/);
-  assert.match(src, /sendContactUpdate\(\s*\{ version: nextVersion, delta: buildMethodDelta\(req\.kind, value\) \},\s*owner,\s*recipients,\s*admit,\s*\)/);
+  assert.match(src, /sendContactUpdate\(\s*\{ version: nextVersion, delta: buildMethodDelta\(req\.kind, value\) \},\s*owner,\s*recipients,\s*admit,\s*sendGate\(\),\s*\)/);
 });
 
 test('the check is read inside the try, so a store failure can never become a send', () => {

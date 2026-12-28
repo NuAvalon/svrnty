@@ -5,6 +5,7 @@ import { loadOwnerRatchetIdentity, peerRatchetFromCard } from '@/lib/messaging/r
 import { keyRefusalLine } from '@/lib/identity/key-epoch-copy';
 import { NOTES_COPY } from './notes-copy';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
+import { sendGate, type GateSource } from '@/lib/sync/live-gate';
 import type { OwnerNoteSender } from './notes-keys';
 
 export type SendNoteResult =
@@ -36,6 +37,8 @@ export async function sendNoteFromInbox(args: {
   threadId?: string;
   /** Test seam. */
   send?: typeof sendNoteToPeer;
+  /** Test seam. */
+  gate?: GateSource;
 }): Promise<SendNoteResult> {
   try {
     const admit = await args.loadRecipientGate();
@@ -64,6 +67,7 @@ export async function sendNoteFromInbox(args: {
       threadId: args.threadId,
       ownerRatchet: ownerRatchet ?? undefined,
       peerRatchet: peerRatchet ?? undefined,
+      ...sendGate(args.gate),
     });
     return {
       ok: true,

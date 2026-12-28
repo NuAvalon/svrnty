@@ -67,6 +67,7 @@ import { deriveOwnerHybridSecretsFromKey } from '@/lib/crypto/living-book-receiv
 // compose HERE, once per seam, off the owner's derived mailbox secrets (openMailboxEnvelope).
 import { makeHybridOpener, dualReadOpener, asGatedEnvelopePackage, restoreV1, type GatedEnvelopeOpener, type WireParser } from '@/lib/sync/hybrid-dual-read';
 import { emitDeliveredReceipt } from '@/lib/messaging/receipt-emit';
+import { receiptGate } from '@/lib/sync/live-gate';
 import { receiptOutbox, type ReceiptOutbox } from '@/lib/sync/receipt-outbox';
 import { receiptAllowedNow } from '@/lib/sync/receipt-allowed';
 import { holdBackoff } from '@/lib/sync/hold-backoff';
@@ -800,7 +801,7 @@ export async function buildConsumeDeps(
     // S62: after a note is durably stored (acceptInboundNote returned), answer its sender with the hybrid MAC receipt. Best-effort:
     // the send is QUEUED (receipt-outbox.ts), never awaited, so a failed or slow receipt cannot fail or delay the note.
     note: buildNoteSeam(owner, undefined, hybrid, async (wire) => {
-      await emitDeliveredReceipt(wire, { fetchImpl: opts.fetchImpl });
+      await emitDeliveredReceipt(wire, { fetchImpl: opts.fetchImpl, ...receiptGate(fingerprint) });
     }, legs, adoptCounts, gate),
     receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
     giverSet: gate ? buildGiverSetSeam(owner, hybrid, gate, legs, ownBuildOrigin, (blob) => letters.add(blob)) : undefined, // v2 only
@@ -887,7 +888,7 @@ export function toConsumeV2(own: Pick<OwnMailboxV2, 'mailboxId' | 'signPoll' | '
 export interface V2PollerState {
   attribution: AttributionBook;
   dedupe: ReturnType<typeof createGateReplayStore>;
-  /** The gate claims through the persisted, sealed replay store (getGateClaimStore) instead of `dedupe`. OFF unless asked; nothing in the app asks while the live flag is false. */
+  /** The gate claims through the persisted, sealed replay store (getGateClaimStore) instead of `dedupe`. OFF unless asked; the app's gate asks for it (live-gate.ts), and there is none while the live flag is false. */
   persisted: boolean;
   /** Where this poller stands in a mailbox that doesn't fit in one round. */
   walk: WalkMemory;
@@ -1057,7 +1058,7 @@ interface V2PollOpts {
   fetchImpl?: typeof fetch;
   buildDepsV2?: typeof buildConsumeDepsV2; // injection for tests; the default builds nothing while the live flag is false
   endWaiting?: (owner: string) => Promise<unknown>; // injection for tests; the default ends the owner's waiting links that are over
-  v2?: { gate: V2GateConfig }; // an EXPLICIT gate config switches the v2 cycle on (nothing in the app passes it); no default
+  v2?: { gate: V2GateConfig; persisted?: boolean }; // an EXPLICIT gate config switches the v2 cycle on (the app's comes from live-gate.ts, none while dark); no default. persisted: see V2PollerState
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   v2Deadline?: (ms: number) => Promise<void>; // injection for tests: resolves when the cycle's deadline is up; the default is a timer
@@ -1140,7 +1141,7 @@ export interface V2CycleSummary {
 
 let pollOnceV2State: V2PollerState | undefined;
 
-/** TESTS ONLY: one v2 cycle with a chosen poller state (the shipped poll's own state is module-private and never persisted). No shipped file references it. */
+/** TESTS ONLY: one v2 cycle with a chosen poller state (the shipped poll's own state is module-private). No shipped file references it. */
 export function _runV2CycleForTests(identity: unknown, opts: V2PollOpts, state: V2PollerState): Promise<V2CycleSummary | null> {
   return runV2Cycle(identity, opts, state);
 }
@@ -1164,7 +1165,7 @@ async function pullOnce(identity: unknown, opts: { fetchImpl?: typeof fetch; bui
     v1Error = err;
   }
   if (v1 === 'locked') return v1; // no identity: neither mailbox is polled
-  const v2 = await runV2Cycle(identity, opts, (pollOnceV2State ??= createV2PollerState()), true);
+  const v2 = await runV2Cycle(identity, opts, (pollOnceV2State ??= createV2PollerState({ persisted: opts.v2.persisted })), true);
   if (v1Threw) throw v1Error;
   return v2 ? worseStatus(v1 as PollOnceStatus, v2.status) : (v1 as PollOnceStatus); // "ok" (Caught up) only if BOTH cycles are ok
 }
@@ -1210,7 +1211,7 @@ export function startLiveBookPolling(
     random?: () => number;
     timers?: PollTimers;
     buildDepsV2?: typeof buildConsumeDepsV2;
-    v2?: { gate: V2GateConfig };
+    v2?: { gate: V2GateConfig; persisted?: boolean };
     sleep?: (ms: number) => Promise<void>;
     v2Deadline?: (ms: number) => Promise<void>;
   } = {},
@@ -1228,7 +1229,7 @@ export function startLiveBookPolling(
   let idleTicks = 0; // consecutive polls that found nothing; reset by any non-empty poll, a burst, or a keepSteady change
   let busyStreak = 0; // consecutive polls the relay shed (429/503); any other answer resets it
   const v1Memory = walkMemory();
-  const v2State = opts.v2 ? createV2PollerState() : undefined; // the v2 cycle's replay claims and attribution counts: this poller's, cleared on a lock
+  const v2State = opts.v2 ? createV2PollerState({ persisted: opts.v2.persisted }) : undefined; // the v2 cycle's replay claims and attribution counts: this poller's, cleared on a lock
 
   // The burst cadence stays exact; every other delay is jittered.
   const nextDelay = () => {
