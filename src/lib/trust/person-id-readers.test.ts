@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { mintHybridRecipient, type HybridRecipient } from '../sync/hybrid-test-fixture';
-import { initSessionKey, lockSession, storeKey, addContact, getAllContacts, updateContact, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap } from '../identity/client-store';
+import { initSessionKey, lockSession, storeKey, addContactFromProvenRestore, getAllContacts, updateContact, recordIssuedGrowCode, recordAcceptedJoiner, loadIssuedCodeMap } from '../identity/client-store';
 import { blockPatch } from '../contacts/metadata-patches';
 import { setContactBlocked } from './block-latch-wiring';
 import { admitPerson, isFrozenPerson, isBlockedPerson, blockedPersonIndex, derivedIdOfStoredRow, unblockRowIds } from './admit-person';
@@ -74,7 +74,8 @@ async function fresh(): Promise<void> {
   await initSessionKey('pw-person-id-readers');
   await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase);
 }
-const addContactSavedAs = (who: HybridRecipient, saved: string) => addContact(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: saved, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', metadata: {} } as never);
+// An older row keeps the spelling it was saved under. An add of today files a person under the full id, so the row comes in by the owner's own restore, which puts it back as it was.
+const addContactSavedAs = (who: HybridRecipient, saved: string) => addContactFromProvenRestore(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: saved, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', metadata: {} } as never);
 const acceptedOn = async (code: string): Promise<string[]> => ((await loadIssuedCodeMap(alice.fingerprint))[alice.fingerprint]?.[code] as { accepted?: string[] } | undefined)?.accepted ?? [];
 const flagWrite = (contactId: string) => async (): Promise<void> => { await updateContact(contactId, (fresh2) => blockPatch(fresh2, true)); };
 
@@ -143,7 +144,7 @@ const filesUsing = (word: RegExp): string[] => nonTest.filter((f) => word.test(s
 
 /** The loose cleaner, by what each file uses it for. A new file has to be added here on purpose, under the job it does. */
 const LOOSE_CLEANER_BY_JOB: Record<string, string[]> = {
-  'binding a claimed id to a key': ['src/lib/identity/fingerprint.ts', 'src/lib/identity/key-bind.ts'],
+  'binding a claimed id to a key': ['src/lib/identity/contact-identity.ts', 'src/lib/identity/fingerprint.ts', 'src/lib/identity/key-bind.ts'],
   'strings that are part of signed or authenticated bytes': ['src/lib/crypto/contact-message-group.ts', 'src/lib/crypto/contact-message.ts', 'src/lib/identity/did-peer.ts', 'src/lib/lenses/lens-wire.ts'],
   'look-up and block (a person is found by any spelling; the error is toward blocking). admit-person.ts also holds two places where a stored spelling must still reach the same person: the fallback of derivedIdOfStoredRow (Block) and whoseRow (which rows an Unblock clears)': ['src/lib/contacts/person-lookup.ts', 'src/lib/sync/contact-update-gate.ts', 'src/lib/trust/admit-person.ts'],
   'display, and text the owner types or scans': ['src/components/encrypt-decrypt/encrypt-decrypt-contacts.ts', 'src/components/held/HeldMessagesSection.tsx', 'src/components/held/held-port.ts', 'src/components/notes/NotesInbox.tsx', 'src/components/notes/cant-open-notice.ts', 'src/components/notes/notes-contacts.ts', 'src/components/notes/notes-keys.ts', 'src/components/verify/fingerprint-from-scan.ts'],

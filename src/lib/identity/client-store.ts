@@ -57,7 +57,7 @@ import { casUpdateWith, casRetry, sameStoredRow, ContactConflictError, type CasI
 import { readFirst, readFirstKeys } from './identity-chain';
 import { trustGrantRefused, oldMarkStandsInOwnBackup, ownerVerifyPersistPatch, carryStamp, currentFingerprintOf, VerificationKeyChanged, type OwnerLocalVerify } from '../trust/trust-recipe';
 import { stripOwnerMadeState, carriesOwnerStamp, ownerStampChanged, withoutVerifyAndTrust } from '../trust/owner-made-state';
-import { assertFingerprintUnchanged, ContactUpdateRefused } from './contact-identity';
+import { assertFingerprintUnchanged, ContactUpdateRefused, keepSamePerson } from './contact-identity';
 import { isExactBlockUpdate } from '../contacts/block-exception';
 import { answersBefore, beforeAdd, idFromKeys, personRowOf, spellingOf, whoAnswers, type PersonRow } from '../contacts/person-lookup';
 import { collectLegacy, joinLegacy, removeAllOwnerDataPlaintext, type OwnerRowRules } from './owner-data-legacy';
@@ -6769,6 +6769,9 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     owner_fingerprint: ownerFingerprint,
     added_at: new Date().toISOString(),
   };
+  // A NEW person is filed under the id their KEYS give, never under the spelling they came with (`contact.fingerprint` keeps that one for the questions below that ask by spelling).
+  // The owner's own restore puts a row back as it was: the Verify stamp names the spelling the row had, and under another one it would no longer count.
+  if (person && !keepStamp) record.fingerprint = person;
   // Keyless/gray contacts (vCard import) have no fingerprint. buildStoredContact omits the (blinded)
   // fingerprint field for keyless records → they skip the UNIQUE index (IndexedDB skips ABSENT keys),
   // so multiple grays coexist. Normalize the logical record the same way (absent fp/pk = keyless).
@@ -6869,9 +6872,9 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const held = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint);
       const plain = held.filter((r) => !openedWithKey(r));
       const unused = plain.length > 0 && record.fingerprint && (await bookWasEverSealed(ownerFingerprint, held)) ? plain : [];
-      // Named = it carries their spelling, or its keys give their id.
+      // Named = it carries their id or the spelling they came with, or its keys give their id.
       const named: typeof unused = [];
-      for (const r of unused) if (spellingOf(r.fingerprint) === spellingOf(record.fingerprint) || (await idFromKeys(r)) === person) named.push(r);
+      for (const r of unused) if ([person, spellingOf(contact.fingerprint)].includes(spellingOf(r.fingerprint)) || (await idFromKeys(r)) === person) named.push(r);
       const gone = unused.filter((r) => named.includes(r) || r.fingerprint === stored.row.fingerprint);
       if (named.some((r) => r.blocked === true || (r.metadata as { blocked?: unknown } | undefined)?.blocked === true)) {
         record = { ...record, ...blockPatch(record, true) };
@@ -6945,6 +6948,8 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
   const pk = (next.public_key || '').trim();
   // Invariant-1 back-stop: no key ⇒ no fingerprint (impossible to construct keyless fp).
   if (!pk) {
+    // No road takes the key off a contact: a row without one could be given somebody else's next, and would keep the name and the notes.
+    if ((existing.public_key || '').trim()) throw new ContactUpdateRefused('identity-immutable', 'contact identity is immutable: refusing to take the key off this contact');
     next.public_key = '';
     delete (next as { fingerprint?: string }).fingerprint;
   } else {
@@ -6958,6 +6963,7 @@ export async function finalizeContactUpdate(existing: ContactRecord, next: Conta
       if (failure) throw failure.thrown;
       throw new ContactUpdateRefused('binding', 'fingerprint↔key binding failed — refusing to update a contact whose fingerprint does not match its public key');
     }
+    if (bound) next = await keepSamePerson(existing, next, idFromKeys);
   }
   // The owner's verification is written by ONE entry (ownerVerifyContact, which sets stampEntry). Any other write that adds, removes or changes a
   // stamp (equality on its named fields) is a programming fault and is refused loudly.

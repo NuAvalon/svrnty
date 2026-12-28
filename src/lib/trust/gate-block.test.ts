@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs';
 import { mintHybridRecipient, type HybridRecipient } from '../sync/hybrid-test-fixture';
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, enqueueGateArrival, getGateArrival, getAllContacts, getContactByFingerprint,
-  getSuppressionRecord, setSuppressionRecord, writeVisibilityDefault, updateContact, addContact,
+  getSuppressionRecord, setSuppressionRecord, writeVisibilityDefault, updateContact, addContact, addContactFromProvenRestore,
   AdmitBlockedError, loadIssuedCodeMap, readHeldAnswers, recordIssuedGrowCode,
 } from '../identity/client-store';
 import { readVisibility, readKnowChoice } from '@/lib/contacts/contact-visibility';
@@ -169,7 +169,8 @@ test('T10 the words, byte for byte; the title clamps the name the arrival gave',
 
 test('T11 somebody in the book under another spelling of the same id (capitals): still one row, THAT row, blocked; the person is not admitted', async () => {
   const upper = { ...buildAdmitRecord(arrivalOf(bob, { displayName: 'Bob Upper' }) as never, {}), fingerprint: bob.fingerprint.toUpperCase() };
-  await addContact(A(), upper as never);
+  // An older row keeps the spelling it was saved under. An add of today files a person under the full id, so the row comes in by the owner's own restore, which puts it back as it was.
+  await addContactFromProvenRestore(A(), upper as never);
   const all0 = await getAllContacts(A());
   assert.equal(all0.length, 1, 'control: one row');
   const storedAs = all0[0].fingerprint;

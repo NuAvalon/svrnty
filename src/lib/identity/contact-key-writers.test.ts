@@ -39,14 +39,26 @@ const STORE = 'src/lib/identity/client-store.ts';
 test('W1 a contact row is written to the app\'s store in eight known places by a sealed commit, in one by a raw transaction, and nowhere else', () => {
   const files = sources();
   // One operation of a sealed commit that stores a contact row.
-  assert.deepEqual(perFile(files, /\{\s*store:\s*'contacts'\s*,\s*value\b/g), { 'src/lib/identity/contact-cas.ts': 1, [STORE]: 7 },
+  assert.deepEqual(perFile(files, /\{\s*store:\s*['"`]contacts['"`](\s+as\s+const)?\s*,\s*value\b/g), { 'src/lib/identity/contact-cas.ts': 1, [STORE]: 7 },
     'a new place writes a contact row: show it can\'t replace a stored key (or writes the identity hold in the same commit), then add it here');
   // The other shape: a raw transaction on the contacts object store. One place opens it by name: the index migration, which gives each
   // row a new index value and no key. One place clears every store: the owner's "delete everything".
-  assert.deepEqual(perFile(files, /objectStore\(\s*['"]contacts['"]\s*\)/g), { [STORE]: 1 }, 'a raw transaction on the contacts store goes round every guard');
+  assert.deepEqual(perFile(files, /objectStore\(\s*['"`]contacts['"`]\s*\)/g), { [STORE]: 1 }, 'a raw transaction on the contacts store goes round every guard');
   assert.deepEqual(perFile(files, /objectStore\(name\)\.clear\(\)/g), { [STORE]: 1 }, 'one place clears every store');
   // The generic write helpers are never called with the contacts store.
-  assert.deepEqual(perFile(files, /\btx(Put|PutIfAbsent|Add|Delete)(<[^>]*>)?\(\s*['"]contacts['"]/g), {}, 'a generic write helper on the contacts store goes round every guard');
+  assert.deepEqual(perFile(files, /\btx(Put|PutIfAbsent|Add|Delete)(<[^>]*>)?\(\s*['"`]contacts['"`]/g), {}, 'a generic write helper on the contacts store goes round every guard');
+});
+
+test('W1b no writer hides behind another spelling: an operation names its store first and as plain text, and every place that opens a write transaction is known', () => {
+  const files = sources();
+  // W1 looks for `{ store: 'contacts', value`. The same operation with its parts the other way round, or with the store's name in a variable, would pass it unseen.
+  assert.deepEqual(perFile(files, /,\s*store:\s*['"`]contacts['"`]/g), {}, 'an operation on the contacts store names the store first, so that W1 can see it');
+  assert.deepEqual(perFile(files, /\{\s*store(:(?!\s*['"`]\w+['"`](\s+as\s+const)?\s*,)[^,{}]+)?\s*,\s*value\b/g), {}, 'an operation that stores a value spells the name of its store out, as one plain word in quotes');
+  assert.deepEqual(perFile(files, /\{\s*value\b[^;]{0,400}?,\s*store\b/g), {}, 'an operation that stores a value names the store before the value');
+  // A raw transaction can name its store in a variable too. So the places that open one for writing are counted, whatever they name: a new one is looked at, then added here.
+  assert.deepEqual(perFile(files, /['"`]readwrite['"`]/g), { [STORE]: 1, 'src/lib/messaging/store.ts': 7, 'src/components/biometric/biometric-seam.ts': 2 },
+    'a new place opens a write transaction: show that it writes no contact row, or that it can\'t replace a stored key');
+  assert.equal(count(textOf(files, STORE), /\brwTx\(/g), 10, 'the one function that opens the app\'s store for writing, and its nine callers');
 });
 
 test('W2 every update passes the one guard: the fingerprint never changes, and the keys must fit it', () => {
@@ -57,6 +69,7 @@ test('W2 every update passes the one guard: the fingerprint never changes, and t
   assert.match(body, /assertFingerprintUnchanged\(existing\.fingerprint, next\.fingerprint\);/, 'the fingerprint of a row is never replaced');
   assert.match(body, /fingerprintMatchesKey\(next\.fingerprint, pk, \{ kem_public_key: next\.pq_kem_public_key, sig_public_key: next\.pq_sig_public_key \}\)/, 'all the keys of the new row must fit the fingerprint');
   assert.match(body, /if \(!bound && !isExactBlockUpdate\(existing, next\)\)/, 'the one exception is exactly the Block patch');
+  assert.match(body, /if \(bound\) next = await keepSamePerson\(existing, next, idFromKeys\);/, 'the new keys must give the same person as the old ones');
   // The guard has three callers: the two generic updates' finalize, and the update of several rows in one commit.
   assert.equal(count(store, /finalizeContactUpdate\(/g), 4, 'the guard itself and its three callers');
   const cas = textOf(files, 'src/lib/identity/contact-cas.ts');

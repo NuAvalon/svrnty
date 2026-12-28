@@ -154,7 +154,7 @@ test('REAL UI: a colon-form contact blocked by a click, another removed by a cli
   await page.evaluate((p) => window.__bl.init(p), PASS);
   const owner = await page.evaluate(() => window.__bl.ownerFp());
   await page.evaluate((o) => window.__bl.initRecord(o), owner);
-  // A KEYED contact whose row carries the fingerprint in colon form, the spelling an older import left (addContact keeps the string it is given); the keys come from a real signed card.
+  // A KEYED contact whose row carries the fingerprint in colon form, the spelling an older import left (brought in by the owner's own restore, which keeps it); the keys come from a real signed card.
   const aliceId = await page.evaluate(([o, c, f]) => window.__ck.addKeyed(o, c, f), [owner, alice.card, colonForm(alice.fingerprint)] as const);
   const dump = await page.evaluate((o) => window.__bl.dump(o), owner);
   expect(dump.length).toBe(2);

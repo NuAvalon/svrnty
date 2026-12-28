@@ -3,7 +3,7 @@
 // store (one unlocked session), plus a read of the beacon latch. Nothing here stands in for the thing under test.
 import './block-latch-harness';
 import './suppression-restore-harness';
-import { addContact, isPeerLatched } from '@/lib/identity/client-store';
+import { addContactFromProvenRestore, isPeerLatched } from '@/lib/identity/client-store';
 import { heldContact } from './held-contact';
 import { admitContact } from '@/lib/trust/admit-contact';
 
@@ -20,11 +20,11 @@ declare global {
   }
 }
 window.__lat = { latched: (owner, id) => isPeerLatched(owner, id) };
-// A KEYED contact whose row carries the fingerprint exactly as given (addContact accepts any spelling the key binding normalises, and stores the string it was handed). The keys come from a real signed card.
+// A KEYED contact whose row carries the fingerprint exactly as given: an older row. An add of today files a person under the full id, so the row comes in by the owner's own restore, which puts it back as it was. The keys come from a real signed card.
 window.__ck = {
   addKeyed: async (owner, signedCardJson, fingerprintAsGiven) => {
     const id = (JSON.parse(signedCardJson) as { identity: { display_name: string; public_key: string; pq_kem_public_key: string; pq_sig_public_key: string } }).identity;
-    return (await addContact(owner, { name: id.display_name, email: '', public_key: id.public_key, fingerprint: fingerprintAsGiven, pq_kem_public_key: id.pq_kem_public_key, pq_sig_public_key: id.pq_sig_public_key, trust_level: 'unverified' } as never)).id;
+    return (await addContactFromProvenRestore(owner, { name: id.display_name, email: '', public_key: id.public_key, fingerprint: fingerprintAsGiven, pq_kem_public_key: id.pq_kem_public_key, pq_sig_public_key: id.pq_sig_public_key, trust_level: 'unverified' } as never)).id;
   },
   admits: async (id) => admitContact(await heldContact(id)),
   corruptRemoved: (owner) => new Promise<void>((resolve, reject) => {

@@ -79,7 +79,8 @@ const T = { timeout: 120_000 };
 for (const [label, spell] of [['capitals and colons', typed], ['a 20-character prefix', prefix]] as const) {
   test(`stored under ${label}: found by the plain id and by that spelling, and an add makes no second row`, T, async () => {
     const [ann, bob] = await keys; await fresh();
-    const a = await store.addContact(O, card('Ann', { ...ann, fingerprint: spell(ann.fingerprint) })) as { id: string }; await store.addContact(O, card('Bob', bob));
+    // an add files a new person under the full id; a row from before that comes in by the owner's own restore, which keeps its spelling
+    const a = await store.addContactFromProvenRestore(O, card('Ann', { ...ann, fingerprint: spell(ann.fingerprint) })) as { id: string }; await store.addContact(O, card('Bob', bob));
     for (const when of ['in the session', 'after an unlock']) {
       assert.equal((await ask(ann.fingerprint))?.id, a.id, `${when}: not found by the plain id`);
       assert.equal((await ask(spell(ann.fingerprint)))?.id, a.id, `${when}: not found by the stored spelling`);
