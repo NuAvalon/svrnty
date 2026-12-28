@@ -23,7 +23,7 @@ import type { CarrierKeyDeps } from '../carrier/carrier-keys';
 // enc-b crypto seam (Flint ◆5701/◆5702, KB#89159): per-contact encryption. deriveContactCryptoKeys
 // returns ONLY the two HMAC subkeys {index, manifest}; contact-record AES reuses _sessionKey (below).
 import { withTextFields } from '../contacts/contact-text';
-import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, deriveHoldRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
+import { CONTACT_ENC_VERSION, decryptOwnerKit, OWNER_KIT_ENC_VERSION, type OwnerKitStore, deriveContactCryptoKeys, deriveOwnerIndexKey, deriveKnowRowIdKey, deriveCarrierRowIdKey, deriveHoldRowIdKey, deriveGateDocumentRowIdKey, encryptContactRecord, decryptContactRecord, encryptHeldShardRecord, decryptHeldShardRecord, HELD_SHARD_ENC_VERSION, blindFingerprint, computeManifestMAC, verifyManifestMAC, type ContactCryptoKeys, type ManifestEntry } from './contact-crypto';
 import { KEY_EPOCH_UNREADABLE_COPY, keyRefusalReasonProves } from './key-epoch-copy';
 import { isSuppressionRecord, type SuppressionRecord } from '../trust/suppression';
 import type { CarriedSuppression } from '../trust/suppression-carry';
@@ -34,7 +34,7 @@ import { parseVisibilityDefault, startKnowChoice, type KnowChoice, type Visibili
 import { isHeldAffirmatives, type HeldAffirmatives } from '../trust/held-affirmatives';
 import { acceptTable, advanceRoll, litLines, type AcceptOutcome, type HeldTable, type LitLine, type MatcherState } from '../trust/trust-line-matcher';
 import { dropSender, parseTables, serializeTables } from '../trust/trust-line-record';
-import { mergeCarriedGate, type CarriedGate, type GateLists, type WaitingFate } from './gate-backup';
+import { mergeCarriedGate, parseCarriedGateDocuments, type CarriedGate, type CarriedGateDocuments, type GateLists, type WaitingFate } from './gate-backup';
 import { mergeCarriedLinks, NO_LINKS, type CarriedLinks, type LinkLists, type LinksMergeReport } from './links-backup';
 import { parseRestoredFromOldBackup, type RestoredFromOldBackup } from './restored-from-old-backup';
 import { isBeaconSeeds, type BeaconSeeds } from './beacon-seeds';
@@ -128,6 +128,8 @@ let _knowRowIdKeys = new Map<string, Promise<CryptoKey>>();
 let _carrierRowIdKeys = new Map<string, Promise<CryptoKey>>();
 // each owner's identity hold row-id key (deriveHoldRowIdKey), the same way.
 let _holdRowIdKeys = new Map<string, Promise<CryptoKey>>();
+// each owner's Gate waiting-document row-id key (deriveGateDocumentRowIdKey), the same way.
+let _gateDocumentRowIdKeys = new Map<string, Promise<CryptoKey>>();
 
 // ── the device's key epoch ─────────────────────────────────────────────────────────────────────────────────────────────────────
 // The settings row `key_epoch` is read ONCE, at unlock, and kept exactly as read: null = the row is absent (epoch 0, every device today), an object = the row. Every write
@@ -346,6 +348,7 @@ export async function initSessionKey(passphrase: string): Promise<void> {
   _knowRowIdKeys = new Map();
   _carrierRowIdKeys = new Map();
   _holdRowIdKeys = new Map();
+  _gateDocumentRowIdKeys = new Map();
   // Check if we have an existing salt stored for this browser
   const setting = await txGet<{ key: string; value: string }>('settings', 'key_encryption_salt');
   // The device key epoch, read in the same step as the salt and BEFORE anything is written: a row that is not exactly what a re-key writes refuses the unlock (and leaves
@@ -561,6 +564,7 @@ export function lockSession(): void {
   _knowRowIdKeys = new Map();
   _carrierRowIdKeys = new Map();
   _holdRowIdKeys = new Map();
+  _gateDocumentRowIdKeys = new Map();
   _unlockVerifiedOwners = new Set();
   _keyBindChecked = new Map();
   fireSessionLockHooks(); // P1#1: drop the notes-store key (+ any registered session-scoped key) on lock
@@ -1452,6 +1456,11 @@ async function releaseLatchedJoinersForOwner(ownerFingerprint: string): Promise<
 /** At unlock, for every owner this session verifies: the forward repair, then the reverse pass. Best effort, never throws into unlock; the log carries counts only, never an id. */
 async function repairBlocksOnUnlock(): Promise<void> {
   for (const owner of _unlockVerifiedOwners) {
+    // The Gate-document sweep has its own guard: an earlier latch repair that fails must never skip it.
+    try {
+      const gateDocuments = await sweepGateDocumentsForOwner(owner).catch(() => ({ outcome: 'error' as const, swept: 0 }));
+      console.info(`[beacon-latch] unlock repair: gate documents ${gateDocuments.outcome} (${gateDocuments.swept} swept)`);
+    } catch { /* counts only; unlock must go on */ }
     try {
       const record = await repairSuppressionRecord(owner).catch(() => 'error' as const);
       const latches = await relatchBlocksForOwner(owner);
@@ -2833,7 +2842,7 @@ async function retainedIdentities(owner: string, entries: ProvenIdentity[] | nul
   return { expects, ops: [await identityOp(owner, entries ?? [], keeping, snap)] };
 }
 
-type RecordIdentityResult = 'recorded' | 'same' | 'conflict' | 'no-contact' | { refused: string };
+type RecordIdentityResult = 'recorded' | 'same' | 'conflict' | 'no-contact' | { refused: string; heldId?: string };
 
 export interface FirstDocument { first: Uint8Array; firstKeys: Uint8Array }
 
@@ -2846,7 +2855,7 @@ function checkedIdentity({ first, firstKeys }: FirstDocument): ProvenIdentity | 
   return { did: bytesToHex(doc.value.did), current_fp: bytesToHex(doc.value.fingerprint), root: bytesToHex(doc.value.stateHash) };
 }
 
-type IdentityCollision = 'held-did' | 'held-number' | 'own-did';
+export type IdentityCollision = 'held-did' | 'held-number' | 'own-did';
 type IdentityDecision = Exclude<RecordIdentityResult, 'recorded'> |
   { collision: IdentityCollision; heldId?: string } | { next: ProvenIdentity[]; answer: { id: string } };
 
@@ -2879,13 +2888,26 @@ async function decideIdentity(owner: string, entry: ProvenIdentity, people: Pers
 // Only a card can ask for this write. A collision stops the add, while a block or
 // an unreadable list leaves the ordinary contact and its manifest to commit alone.
 async function identityForAdd(record: ContactRecord, entry: ProvenIdentity, remaining: PersonRow[],
-  standing: BlockStanding, expects: Expect[], snap: SessionSnapshot): Promise<TxOp[]> {
+  standing: BlockStanding, expects: Expect[], snap: SessionSnapshot, admit?: AdmitDocumentSource): Promise<TxOp[]> {
   const owner = record.owner_fingerprint;
   const people = [...remaining, await personRowOf(record.id, record)];
   const decision = await decideIdentity(owner, entry, people, expects, { id: record.id, standing });
-  if (typeof decision === 'string' || 'refused' in decision) return [];
-  if ('collision' in decision) throw new ContactRefused(decision.collision, 'Identity conflict', decision.heldId);
+  if (typeof decision === 'string' || 'refused' in decision) {
+    admit?.decided?.({ kind: 'none' });
+    return [];
+  }
+  if ('collision' in decision) {
+    if (admit) throw new AdmitIdentityCollisionError(decision.collision, decision.heldId);
+    throw new ContactRefused(decision.collision, 'Identity conflict', decision.heldId);
+  }
+  admit?.decided?.({ kind: 'recorded' });
   return [await identityOp(owner, decision.next, people, snap)];
+}
+
+let recordFirstIdentityBeforeWriteForTests: (() => Promise<void>) | null = null;
+/** Test seam: runs after an identity decision and before its write is built, on every recordFirstIdentity attempt. */
+export function setRecordFirstIdentityBeforeWriteForTests(hook: (() => Promise<void>) | null): void {
+  recordFirstIdentityBeforeWriteForTests = hook;
 }
 
 export async function recordFirstIdentity(owner: string, first: Uint8Array, firstKeys: Uint8Array): Promise<RecordIdentityResult> {
@@ -2904,8 +2926,9 @@ export async function recordFirstIdentity(owner: string, first: Uint8Array, firs
     const people = await peopleInBook(book, expects, memory);
     const decision = await decideIdentity(owner, entry, people, expects);
     if (typeof decision === 'string' || 'refused' in decision) return decision;
-    if ('collision' in decision) return { refused: decision.collision };
+    if ('collision' in decision) return { refused: decision.collision, ...(decision.heldId !== undefined ? { heldId: decision.heldId } : {}) };
     const { next, answer } = decision;
+    if (recordFirstIdentityBeforeWriteForTests) await recordFirstIdentityBeforeWriteForTests();
     const extra = async (snap: SessionSnapshot) => {
       assertLive(session);
       return { expects, ops: [await identityOp(owner, next, people, snap)] };
@@ -2924,6 +2947,206 @@ export async function recordFirstIdentity(owner: string, first: Uint8Array, firs
     }
   }
   throw new ContactConflictError('record identity', UPDATE_MAX_ATTEMPTS);
+}
+
+
+// ── The waiting person's FIRST-identity document rows ─────────────────────────────────────────────────────────────────────────────────────────────
+// One sealed settings row per person waiting at the Gate. The row id is `gate_document:<owner>:<rowId>`, rowId = HMAC(the owner's own Gate-document row-id
+// key, the person's canonical id). That key is derived from indexBase/indexSalt under its own label (never the index key), so the index migration never moves
+// these rows. The whole row key is the AAD, so the sealed bytes cannot be moved to another person or owner. The collection is row-local operational Gate state:
+// it rides only the passphrase-sealed vault beside `gate`, never a plaintext export.
+export type AdmitIdentityOutcome =
+  | { kind: 'recorded' }
+  | { kind: 'none' }
+  | { kind: 'collision'; collision: IdentityCollision; heldId?: string };
+
+/** The named refusal of an Admit of somebody new whose document collides with an identity already held. Nothing of the Admit was written. */
+export class AdmitIdentityCollisionError extends Error {
+  readonly code = 'admit-identity-collision' as const;
+  constructor(public readonly collision: IdentityCollision, public readonly heldId?: string) {
+    super('the identity in the answer collides with one already held; the person was not admitted');
+    this.name = 'AdmitIdentityCollisionError';
+  }
+}
+
+interface GateDocumentValue { v: 1; first: string; firstKeys: string }
+
+/** The strict reader of one plaintext document row: exactly {v:1,first,firstKeys}, both base64 strings. Anything else is unreadable, never partly used. */
+export function parseGateDocumentValue(x: unknown): GateDocumentValue | null {
+  if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
+  const r = x as Record<string, unknown>;
+  if (Object.keys(r).sort().join() !== 'first,firstKeys,v') return null;
+  if (r.v !== 1 || typeof r.first !== 'string' || typeof r.firstKeys !== 'string') return null;
+  try {
+    if (toBase64(fromBase64(r.first)) !== r.first || toBase64(fromBase64(r.firstKeys)) !== r.firstKeys) return null;
+  } catch { return null; }
+  return { v: 1, first: r.first, firstKeys: r.firstKeys };
+}
+
+function gateDocumentRowPrefix(ownerFingerprint: string): string {
+  return `gate_document:${ownerFingerprint}:`;
+}
+
+async function gateDocumentRowIdKey(ownerFingerprint: string): Promise<CryptoKey> {
+  const keys = _contactKeys;
+  if (!keys) throw new Error('Session locked — refusing to derive a Gate document row id. Call initSessionKey() first.');
+  let p = _gateDocumentRowIdKeys.get(ownerFingerprint);
+  if (!p) {
+    const map = _gateDocumentRowIdKeys;
+    p = deriveGateDocumentRowIdKey(keys, ownerFingerprint);
+    map.set(ownerFingerprint, p);
+    p.catch(() => map.delete(ownerFingerprint));
+  }
+  return p;
+}
+
+/** The full settings key of one person's waiting-document row. Capitals and separators in `peer` canonicalize to the same person. Throws when locked. */
+export async function gateDocumentRowKey(ownerFingerprint: string, peer: string): Promise<string> {
+  const person = canonicalPersonId(peer);
+  if (!person) throw new Error('not a canonical person id; no Gate document row');
+  const mac = await crypto.subtle.sign('HMAC', await gateDocumentRowIdKey(ownerFingerprint), new TextEncoder().encode(person));
+  return `${gateDocumentRowPrefix(ownerFingerprint)}${bytesToHex(new Uint8Array(mac))}`;
+}
+
+/** The document is cryptographically good and about exactly this canonical person. */
+function firstDocumentForPerson(document: FirstDocument | null | undefined, person: string): boolean {
+  if (!document) return false;
+  const checked = checkedIdentity(document);
+  return !('refused' in checked) && checked.current_fp === person;
+}
+
+async function sealGateDocument(ownerFingerprint: string, key: string, document: FirstDocument, snap: SessionSnapshot): Promise<TxOp> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store a Gate document row unencrypted (fail-closed)');
+  const value: GateDocumentValue = { v: 1, first: toBase64(document.first), firstKeys: toBase64(document.firstKeys) };
+  // The identity-hold sealer is the one existing row-key-AAD sealer in this store; reusing it keeps every collection's encryption path classified by the static tests.
+  const blob = await holdSealer(ownerFingerprint, () => snap).seal(key, value);
+  return { store: 'settings', value: { key, value: blob } };
+}
+
+let gateAnswerDocumentReadForTests: ((read: GateDocumentRowRead, person: string) => Promise<void>) | null = null;
+/** Test seam: runs immediately after a verified answer reads its Gate-document row, inside that answer's attempt. */
+export function setGateAnswerDocumentReadForTests(hook: ((read: GateDocumentRowRead, person: string) => Promise<void>) | null): void {
+  gateAnswerDocumentReadForTests = hook;
+}
+
+export interface GateDocumentRowRead {
+  key: string;
+  /** The exact stored row read, null when absent. This is what every delete or overwrite pins. */
+  row: StoredRow | null;
+  /** Present only when the row opens, parses strictly, and its document is good for this person. */
+  document?: FirstDocument;
+}
+
+/** Read one waiting-document row. Absent, damaged, wrongly sealed, malformed and cryptographically bad are told apart from LOCKED: the first four yield no document; locked throws. */
+export async function readGateDocumentRow(ownerFingerprint: string, peer: string): Promise<GateDocumentRowRead> {
+  const person = canonicalPersonId(peer);
+  if (!person) throw new Error('not a canonical person id; no Gate document row');
+  if (!_sessionKey) throw new Error('Session locked — cannot read a Gate document row');
+  const key = await gateDocumentRowKey(ownerFingerprint, person);
+  const row = ((await txGet<StoredRow>('settings', key)) ?? null) as StoredRow | null;
+  if (!row || typeof (row as { value?: unknown }).value !== 'string') return { key, row };
+  try {
+    const plain = parseGateDocumentValue(await holdSealer(ownerFingerprint, pinnedSnapshot()).open(key, (row as { value: string }).value));
+    if (!plain) return { key, row };
+    const document = { first: fromBase64(plain.first), firstKeys: fromBase64(plain.firstKeys) };
+    return firstDocumentForPerson(document, person) ? { key, row, document } : { key, row };
+  } catch (e) {
+    if (e instanceof KeyEpochMoved || !_sessionKey) throw e;
+    return { key, row };
+  }
+}
+
+/** What one Admit attempt chose: the document to use (the card's first when good, otherwise the Gate's), and the exact Gate row bytes read in that same attempt. */
+export interface AdmitDocumentRead {
+  document?: FirstDocument;
+  /** True when `document` is the card document that won precedence, false when it came from the Gate row. */
+  fromCard?: boolean;
+  gateRow: { key: string; row: StoredRow | null };
+}
+
+/** The per-attempt document source handed to the add. `decided` hears the outcome of the identity decision made in that attempt. */
+export interface AdmitDocumentSource {
+  read(person: string, snap: SessionSnapshot): Promise<AdmitDocumentRead>;
+  decided?(outcome: AdmitIdentityOutcome): void;
+}
+
+/** The document choice for an Admit: a good card document counts first; when the card has none or a bad one, a good document at the Gate counts. The Gate row is returned either way. */
+export function makeAdmitDocumentSource(ownerFingerprint: string, card?: FirstDocument | null): AdmitDocumentSource {
+  return {
+    async read(person) {
+      const gateRow = await readGateDocumentRow(ownerFingerprint, person);
+      const canonical = canonicalPersonId(person) as string;
+      const cardGood = firstDocumentForPerson(card, canonical);
+      const document = cardGood ? card as FirstDocument : gateRow.document;
+      return { ...(document ? { document, fromCard: cardGood } : {}), gateRow: { key: gateRow.key, row: gateRow.row } };
+    },
+  };
+}
+
+/** The pin and delete of exactly the row bytes read. A null row is pinned too, so one written between the look and the commit is never deleted unseen. */
+function gateDocumentDeleteRows(key: string, row: StoredRow | null): ContactWriteExtra {
+  return {
+    expects: [{ store: 'settings', key, expected: row }],
+    ops: row ? [{ store: 'settings', delete: key }] : [],
+  };
+}
+
+/** Read and pin/delete a person's waiting-document row when no caller already carries the exact read. */
+async function readGateDocumentDeleteRows(ownerFingerprint: string, peer: string): Promise<ContactWriteExtra> {
+  // A legacy Gate id need not be a canonical person id. Such an id can never have a document row (the writer canonicalizes first), so cleanup has nothing to pin or delete for it.
+  if (!canonicalPersonId(peer)) return { expects: [], ops: [] };
+  const read = await readGateDocumentRow(ownerFingerprint, peer);
+  return gateDocumentDeleteRows(read.key, read.row);
+}
+
+/** Rows whose person no longer waits are swept once after an unlock. If the Gate record itself cannot be read, nothing is swept. Each delete is in ONE commit that pins both Gate rows
+ * and every document row it deletes: an answer landing between the look and the delete loses the commit, never its document.
+ */
+let gateDocumentSweepBeforeCommitForTests: ((rows: ReadonlyArray<{ key: string; row: StoredRow | null }>, ownerFingerprint: string) => Promise<void>) | null = null;
+/** Test seam: runs after the sweep has read the rows it will delete and before it writes their compare-and-commit. */
+export function setGateDocumentSweepBeforeCommitForTests(hook: ((rows: ReadonlyArray<{ key: string; row: StoredRow | null }>, ownerFingerprint: string) => Promise<void>) | null): void {
+  gateDocumentSweepBeforeCommitForTests = hook;
+}
+
+export async function sweepGateDocumentsForOwner(ownerFp: string): Promise<{ outcome: 'swept' | 'nothing-to-do' | 'unreadable'; swept: number }> {
+  let outcome: 'swept' | 'nothing-to-do' | 'unreadable' = 'nothing-to-do';
+  let swept = 0;
+  await casRetry('gate-documents-sweep', async () => {
+    outcome = 'nothing-to-do';
+    swept = 0;
+    const snap = sealSnapshot();
+    const gateKey = atrestGateSettingKey(ownerFp);
+    const gateRow = (await txGet<Record<string, unknown>>('settings', gateKey)) ?? null;
+    const legacyGateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
+    let bag: Record<string, GateArrival>;
+    try {
+      bag = (await readGateBagForWrite(ownerFp, gateRow, legacyGateRow)).bag;
+    } catch (e) {
+      if (e instanceof AtRestUnreadableError) { outcome = 'unreadable'; return true; }
+      throw e;
+    }
+    const waitingRows = new Set<string>();
+    for (const id of Object.keys(bag)) {
+      const person = canonicalPersonId(id);
+      if (person) waitingRows.add(await gateDocumentRowKey(ownerFp, person));
+    }
+    const rows: Array<{ key: string; row: StoredRow | null }> = [];
+    for (const key of (await txKeysWithPrefix('settings', gateDocumentRowPrefix(ownerFp))).slice().sort()) {
+      if (waitingRows.has(key)) continue;
+      rows.push({ key, row: ((await txGet<StoredRow>('settings', key)) ?? null) as StoredRow | null });
+    }
+    swept = rows.length;
+    if (rows.length === 0) return true;
+    if (gateDocumentSweepBeforeCommitForTests) await gateDocumentSweepBeforeCommitForTests(rows, ownerFp);
+    outcome = 'swept';
+    return sealedCommit(await openDB(), [
+      { store: 'settings', key: gateKey, expected: gateRow },
+      { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow },
+      ...rows.map(({ key, row }) => ({ store: 'settings' as const, key, expected: row })),
+      epochExpectOf(snap),
+    ], rows.map(({ key }) => ({ store: 'settings' as const, delete: key })));
+  });
+  return { outcome, swept };
 }
 
 // ── The owner's PAIR KEYS (K: one secret per person, made at the joiner's Admit, carried once in the joiner-response) ───────────────────────────────────
@@ -3710,6 +3933,8 @@ export interface VaultLinkMembers {
   gate?: CarriedGate;
   /** Who waits, the saved choices or the codes could not be read: none of it is in this backup. */
   gate_left_out?: true;
+  /** The waiting people's first-identity documents, as a member of its own BESIDE `gate`. */
+  gate_documents?: CarriedGateDocuments;
 }
 
 /**
@@ -4935,6 +5160,8 @@ export async function deleteSetAsideRow(ownerFingerprint: string, row: SetAsideR
  *  - 'atrest-codes', 'atrest-gate': owner-local contact data, not a stop. The issued-code bag is how a redelivery is recognised and the Gate bag is who is still waiting.
  *    Both are in the passphrase-sealed vault only (readLinksForVault) and come back beside what this device holds (restoreCarriedGate). They are row-local operational state here: an
  *    unreadable one never stops the restore check or the rest of the device.
+ *  - 'gate-document' rows: one per waiting person, a COLLECTION outside this singleton list but accounted here with them. Row-local operational Gate state like atrest-gate; carried
+ *    only by the passphrase-sealed vault as keys.gate_documents, never by exportAll or a plaintext backup.
  */
 const PENDING_VISIBILITY_RECORD_ID = 'piece2:pending-visibility'; // reserved AAD id (contacts use random UUIDs, never this)
 // The index of the identity hold rows (identity-hold-store.ts): which row ids exist and how many unchecked copies each holds. A device record: in NO export, NO backup;
@@ -5749,7 +5976,7 @@ type HeldForm = 'encrypted' | 'legacy' | 'malformed';
 
 /** One record this device holds for an owner, and where the key that opens it comes from. */
 interface HeldRecord {
-  kind: 'key' | 'contact' | 'sealed' | 'beacon' | 'hold';
+  kind: 'key' | 'contact' | 'sealed' | 'beacon' | 'hold' | 'gate-document';
   /** Row-local invite state: enumerated so the shape is accounted for, but excluded from key-domain blocking until backup carriage is designed. */
   rowLocal?: true;
   /** This is the identity's own key row (the `keys` store), not one of the other key stores. */
@@ -5850,6 +6077,16 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
     const form: HeldForm = holdAad === null ? 'malformed' : sealedPayloadForm(payload);
     held.push({ kind: 'hold', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, holdAad!, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
   }
+  // The waiting-document rows are a collection too, and row-local like the Gate itself: one damaged row is operational invite state and never refuses a restore or an unlock.
+  for (const key of await txKeysWithPrefix('settings', gateDocumentRowPrefix(fingerprint))) {
+    const row = await txGet<{ key: string; value?: unknown }>('settings', key);
+    if (!row) continue;
+    const raw = row.value;
+    let payload: { iv?: unknown; ciphertext?: unknown; enc_version?: number } | null = null;
+    if (typeof raw === 'string') { try { payload = JSON.parse(raw); } catch { payload = null; } }
+    const form = sealedPayloadForm(payload);
+    held.push({ kind: 'gate-document', keySource: 'settings-salt', form, rowLocal: true, open: async (k) => { await decryptContactRecord(k, key, fingerprint, { enc_version: payload!.enc_version, iv: payload!.iv as string, ciphertext: payload!.ciphertext as string }); return true; } });
+  }
   return held;
 }
 
@@ -5896,6 +6133,10 @@ export async function snapshotOwnerRows(fingerprint: string): Promise<OwnerSnaps
   const holdRows: unknown[] = [];
   for (const key of (await txKeysWithPrefix('settings', holdRowPrefix(fingerprint))).slice().sort()) holdRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
   await put('identity-hold-rows', holdRows);
+  // The waiting-document rows, the same way. They are a collection of their own: a restore may write them through `gate_documents`, and a change is accounted as such.
+  const documentRows: unknown[] = [];
+  for (const key of (await txKeysWithPrefix('settings', gateDocumentRowPrefix(fingerprint))).slice().sort()) documentRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
+  await put('gate-document-rows', documentRows);
   return out;
 }
 
@@ -6707,14 +6948,30 @@ export type ContactWriteExtra = { expects: Expect[]; ops: TxOp[] };
  * passed, and is handed the record as it will be stored (its fingerprint is the key-bound one). `created` is false when a concurrent add of the same person won: that
  * record is returned and `extra` was NOT written.
  */
+export interface AddContactWithinOptions {
+  /** The Admit's per-attempt document source. Its Gate row bytes are read inside the attempt that uses them. */
+  document?: AdmitDocumentSource;
+  /** The SAME block-list answer the Admit is judged by. Never a second question of the document's own. */
+  askBlockList?: (person: string) => Promise<BlockStanding>;
+}
+
 export async function addContactWithin(
   ownerFingerprint: string,
   contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>,
   extra: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>,
-): Promise<{ record: ContactRecord; created: boolean }> {
+  options?: AddContactWithinOptions,
+): Promise<{ record: ContactRecord; created: boolean; identity?: AdmitIdentityOutcome }> {
   let newId: string | null = null;
-  const record = await addContactChecked(ownerFingerprint, contact, false, undefined, undefined, (r, snap) => { newId = r.id; return extra(r, snap); });
-  return { record, created: record.id === newId };
+  let identity: AdmitIdentityOutcome | undefined;
+  const source: AdmitDocumentSource | undefined = options?.document ? {
+    read: (person: string, snap: SessionSnapshot) => {
+      identity = undefined; // a retried attempt must never inherit the outcome of one whose pin lost
+      return options.document!.read(person, snap);
+    },
+    decided: (outcome: AdmitIdentityOutcome) => { identity = outcome; options.document!.decided?.(outcome); },
+  } : undefined;
+  const record = await addContactChecked(ownerFingerprint, contact, false, undefined, undefined, (r, snap) => { newId = r.id; return extra(r, snap); }, undefined, options?.askBlockList, undefined, source);
+  return { record, created: record.id === newId, ...(source && identity ? { identity } : {}) };
 }
 
 /**
@@ -6737,7 +6994,7 @@ function claimsTrust(record: ContactRecord): boolean {
   return record.trust_level === 'trusted' || record.trust_level === 'verified' || (record as { trusted?: boolean }).trusted === true;
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>, document?: FirstDocument): Promise<ContactRecord> {
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>, document?: FirstDocument, admitDocument?: AdmitDocumentSource): Promise<ContactRecord> {
   // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
   // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
   if (!_sessionKey || !_contactKeys) {
@@ -6847,6 +7104,10 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
       // The hand road asks the owner's block list, in every attempt, and what it read is pinned below. A Block is said before "already here"; a doubt only stops somebody who would be NEW.
       const standing = person && askBlockList ? await askBlockList(person) : null;
+      const admitRead = person && admitDocument ? await admitDocument.read(person, snap) : null;
+      const admitChecked = admitRead?.document ? checkedIdentity(admitRead.document) : undefined;
+      const admitEntry = admitChecked && !('refused' in admitChecked) && admitChecked.current_fp === person ? admitChecked : undefined;
+      if (admitRead) identityPins.push({ store: 'settings', key: admitRead.gateRow.key, expected: admitRead.gateRow.row });
       if (person && standing?.kind === 'on-list') throw new AddBlockedError('on-list', person);
       if (person) {
         // Is the person here already? Asked in every attempt, so an add that lost to another tab's add of the same person finds them. A row with unreadable keys is not "here already":
@@ -6869,7 +7130,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const forgotten: ContactWriteExtra = !keepStamp && !extra ? await forgetGateEntry(ownerFingerprint, [person, contact.fingerprint], snap) : { expects: [], ops: [] };
       const bookPins: Expect[] = [];
       // Only the document decision needs to retain the opened rows and compare their seals.
-      const book = entry ? await getAllContacts(ownerFingerprint, bookPins, 'stored') : null;
+      const book = (entry || admitEntry) ? await getAllContacts(ownerFingerprint, bookPins, 'stored') : null;
       const priorEntries = book ? book.map(toManifestEntry) : await storedEntries(ownerFingerprint);
       const postAddEntries = [
         ...priorEntries,
@@ -6893,11 +7154,12 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const index = await freeIndexFor(ownerFingerprint, stored.row, record, new Set(gone.map((r) => String(r.id))));
       const x = extra ? await extra(sealed(record), snap) : { expects: [], ops: [] };
       let identityOps: TxOp[] = [];
-      if (entry && standing && book) {
+      const additionEntry = entry ?? admitEntry;
+      if (additionEntry && standing && book) {
         identityPins.push(...bookPins);
         const removed = new Set(gone.map(r => String(r.id)));
         const remaining = (await peopleInBook(book, bookPins, null)).filter(p => !removed.has(p.id));
-        identityOps = await identityForAdd(record, entry, remaining, standing, identityPins, snap);
+        identityOps = await identityForAdd(record, additionEntry, remaining, standing, identityPins, snap, admitEntry ? admitDocument : undefined);
       }
       return sealedCommit(
         await openDB(),
@@ -8569,7 +8831,7 @@ export async function importVaultContentsReport(
   const latches = await relatchBlocksForOwner(fp).then(relatchReport, () => RELATCH_ERROR);
   await restoreEndedInvites(fp, carriedKeys?.ended_invites, carriedKeys?.links).catch(() => undefined); // after the links and the latches: both decide whether a mark is still true
   // Who waits at the Gate, after the book and the block list: both decide who comes back. All of it or nothing, and it never stops the rest of the restore.
-  const gate: GateRestoreReport = await restoreCarriedGate(fp, carriedKeys?.gate, carriedKeys?.gate_left_out, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression)
+  const gate: GateRestoreReport = await restoreCarriedGate(fp, carriedKeys?.gate, carriedKeys?.gate_left_out, (contents.trustGraph as unknown as { suppression?: unknown } | null)?.suppression, Date.now(), carriedKeys?.gate_documents)
     .catch(() => ({ state: 'refused' as const, ...NO_GATE_CHANGE }));
   // THE ROOT LAST, and only when the links are back (restoreCarriedMailboxRoot says why). A failure leaves no root, which is reported.
   const mailboxRoot = links.state === 'other-mailbox' ? 'refused' : links.rootReplaced ? 'restored'
@@ -9814,7 +10076,7 @@ async function gateArrivalsPutOp(ownerFp: string, bag: Record<string, GateArriva
  * The ONE write path for this owner's Gate bag, outside the admit cleanup composition. The read, decision and seal are
  * compare-and-committed in ONE transaction exactly as for the issued codes: a lost compare decides again on the newer row.
  */
-async function updateGateBag(ownerFp: string, mutate: (bag: Record<string, GateArrival>) => boolean): Promise<boolean> {
+async function updateGateBag(ownerFp: string, mutate: (bag: Record<string, GateArrival>) => boolean, more?: (snap: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<boolean> {
   if (!ownerFp) return false;
   if (!_sessionKey) throw new AtRestLockedError(ATREST_GATE_RECORD_ID);
   await casRetry('gate-arrivals', async () => {
@@ -9829,11 +10091,13 @@ async function updateGateBag(ownerFp: string, mutate: (bag: Record<string, GateA
     if (!mutate(next)) return true;
     const op = await gateArrivalsPutOp(ownerFp, next, snap);
     const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyRow, ownerFp);
+    const x = more ? await more(snap) : { expects: [], ops: [] };
     const committed = await sealedCommit(await openDB(), [
       { store: 'settings', key, expected: row },
       { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyRow },
+      ...x.expects,
       epochExpectOf(snap),
-    ], [op, ...(clearLegacy ? [clearLegacy] : [])]);
+    ], [op, ...(clearLegacy ? [clearLegacy] : []), ...x.ops]);
     if (committed) logLegacyMigrationDrop(ATREST_GATE_RECORD_ID, migrationRead.dropped);
     return committed;
   });
@@ -9997,6 +10261,35 @@ async function makePassAhead(ownerFp: string): Promise<{ mine?: MadePass }> {
   return { mine: { passId: freshPassId(new Set(passes.map((e) => e.passId))), pass: bytesToHex(newGatePass()), seq: nextGatePassSeq(hwm, realNowSeconds()) } };
 }
 
+/** A repeat cannot write through the invite commit (NothingToWrite is exactly "no invite row may move"). Its document therefore goes in this small commit of its own:
+ * both Gate rows are pinned, the person is asked about again, and the document row is pinned ABSENT (`expected null`), so one written in between stays.
+ */
+async function writeRepeatGateDocument(ownerFp: string, peer: string, document: FirstDocument): Promise<void> {
+  await casRetry('gate-document-repeat', async () => {
+    const snap = sealSnapshot();
+    const gateKey = atrestGateSettingKey(ownerFp);
+    const gateRow = (await txGet<Record<string, unknown>>('settings', gateKey)) ?? null;
+    const legacyGateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
+    let waiting = false;
+    try {
+      waiting = Object.hasOwn((await readGateBagForWrite(ownerFp, gateRow, legacyGateRow)).bag, peer);
+    } catch (e) {
+      if (e instanceof AtRestUnreadableError) return true; // cannot ask whether they still wait: nothing is written
+      throw e;
+    }
+    if (!waiting) return true;
+    const read = await readGateDocumentRow(ownerFp, peer);
+    if (read.row) return true; // a row is never overwritten on a repeat
+    const op = await sealGateDocument(ownerFp, read.key, document, snap);
+    return sealedCommit(await openDB(), [
+      { store: 'settings', key: gateKey, expected: gateRow },
+      { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow },
+      { store: 'settings', key: read.key, expected: null },
+      epochExpectOf(snap),
+    ], [op]);
+  });
+}
+
 /**
  * Take a VERIFIED answer at the Gate in ONE compare-and-commit: the place on the invite, the Gate entry, the held set and the used answers. While a person waits their NEWEST answer counts, by
  * whatever invite it comes, the same one included (plan v8 :96). Whether they wait is decided here, on the Gate row pinned in this commit: an Admit, a Dismiss or a Block that lands
@@ -10005,10 +10298,12 @@ async function makePassAhead(ownerFp: string): Promise<{ mine?: MadePass }> {
  * pinned on the exact bytes that were read.
  * `onlyIfWaiting`: the answer was recognised as a REPEAT before this commit. A Dismiss in between releases the person from the invite, and without this the repeat would put them back.
  */
-export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, code: string, verifiedJoinerFp: string, carried: GiverCarriedSet | null, onlyIfWaiting = false): Promise<GateAnswerResult> {
+export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, code: string, verifiedJoinerFp: string, carried: GiverCarriedSet | null, onlyIfWaiting = false, document?: FirstDocument | null): Promise<GateAnswerResult> {
   if (!ownerFp || !code || !verifiedJoinerFp) throw new IssuedCodeAcceptRefusedError('missing');
   const normalized = normalizeArrival(arrival);
   if (!normalized || normalized.fingerprint !== verifiedJoinerFp || normalized.inviteNonce !== code) throw new IssuedCodeAcceptRefusedError('missing');
+  // A2's check, against the verified joiner and BEFORE any commit. A bad one is exactly "this answer has none".
+  const goodDocument = firstDocumentForPerson(document, verifiedJoinerFp) ? document as FirstDocument : undefined;
   let decision: ReturnType<typeof acceptJoinerDecision> = 'missing';
   let standing!: BlockStanding;
   let blocked = false as boolean;
@@ -10037,17 +10332,23 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
         const usedKey = consumedAnswersSettingKey(ownerFp);
         const usedRow = (await txGet<SealedRow>('settings', usedKey)) ?? null;
         const used = await decodeSealed(usedRow, ownerFp, CONSUMED_ANSWERS_RECORD_ID, parseConsumedAnswers);
+        const documentRow = await readGateDocumentRow(ownerFp, verifiedJoinerFp);
+        if (gateAnswerDocumentReadForTests) await gateAnswerDocumentReadForTests(documentRow, verifiedJoinerFp);
+        const documentPut = goodDocument ? await sealGateDocument(ownerFp, documentRow.key, goodDocument, snap) : null;
         const expects: Expect[] = [
           { store: 'settings', key: gateKey, expected: gateRow },
           { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow },
           { store: 'settings', key: heldKey, expected: heldRow as StoredRow },
           { store: 'settings', key: usedKey, expected: usedRow as StoredRow },
+          { store: 'settings', key: documentRow.key, expected: documentRow.row },
           ...standing.pins,
         ];
         const nothing = (taken: GateAnswerTaken): ContactWriteExtra => {
           out.taken = taken;
-          if (repeat) throw new NothingToWrite(); // no place to record either
-          return { expects, ops: [] }; // the place on this other invite is used all the same, as before
+          if (repeat) throw new NothingToWrite(); // no place to record either, and no invite row may move
+          // An answer that changes nothing for the person still fills an ABSENT document row; a row already there is unchanged. 'not-waiting' writes nothing.
+          const fill = taken !== 'not-waiting' && documentRow.row === null && documentPut ? [documentPut] : [];
+          return { expects, ops: fill }; // the place on this other invite is used all the same, as before
         };
         const bag = migrationRead.bag;
         const waiting = Object.hasOwn(bag, verifiedJoinerFp) ? bag[verifiedJoinerFp] : null;
@@ -10082,12 +10383,17 @@ export async function takeAnswerAtGate(ownerFp: string, arrival: GateArrival, co
           out.startedAfresh = held.state === 'unreadable';
         }
         if (mine) ops.push({ store: 'settings', value: { key: usedKey, value: await sealConsumedAnswers(ownerFp, withUsedAnswer(usedList, { peer: verifiedJoinerFp, set: mine.passId }), snap) } });
+        // The document of THIS answer takes the place of any older row; without one (or with a bad one) an older row goes.
+        if (documentPut) ops.push(documentPut);
+        else if (documentRow.row) ops.push({ store: 'settings', delete: documentRow.key });
         out.taken = !waiting ? 'new' : mine ? 'replaced' : 'refilled';
         return { expects, ops };
       },
     });
   } catch (e) {
     if (!(e instanceof NothingToWrite)) throw e;
+    const repeat = onlyIfWaiting || String(decision) === 'already-accepted';
+    if (repeat && goodDocument && out.taken !== 'not-waiting') await writeRepeatGateDocument(ownerFp, verifiedJoinerFp, goodDocument);
     return out;
   }
   if (blocked) return { taken: 'blocked', pinConflict: false, startedAfresh: false };
@@ -10117,7 +10423,7 @@ async function openGateRows(ownerFp: string, rows: ReadonlyArray<SealedRow | nul
   };
 }
 
-async function gateMemberOf(ownerFp: string, rows: ReadonlyArray<SealedRow | null>): Promise<Pick<VaultLinkMembers, 'gate' | 'gate_left_out'>> {
+async function gateMemberOf(ownerFp: string, rows: ReadonlyArray<SealedRow | null>): Promise<Pick<VaultLinkMembers, 'gate' | 'gate_left_out' | 'gate_documents'>> {
   let open: Awaited<ReturnType<typeof openGateRows>>;
   try { open = await openGateRows(ownerFp, rows); } catch (e) {
     if (e instanceof AtRestUnreadableError) return { gate_left_out: true };
@@ -10125,7 +10431,16 @@ async function gateMemberOf(ownerFp: string, rows: ReadonlyArray<SealedRow | nul
   }
   const { waiting, codes, choices, answers, used } = open;
   const blocks = await readSuppressionCarryStatus(ownerFp);
+  // Documents ride as a member of their own, never inside `gate`. Only people who still wait are carried; one row that cannot be opened is simply left out.
+  const documents: CarriedGateDocuments['entries'] = Object.create(null);
+  for (const peer of Object.keys(waiting)) {
+    const person = canonicalPersonId(peer);
+    if (!person) continue;
+    const read = await readGateDocumentRow(ownerFp, person);
+    if (read.document) documents[person] = { v: 1, first: toBase64(read.document.first), firstKeys: toBase64(read.document.firstKeys) };
+  }
   return {
+    ...(Object.keys(documents).length > 0 ? { gate_documents: { v: 1 as const, entries: documents } } : {}),
     gate: {
       v: 1, waiting, codes, choices: { v: 1, entries: choices.map, ...(choices.lostAt === null ? {} : { lost_at: choices.lostAt }) },
       // An answer without the list of the used ones could be used twice.
@@ -10173,7 +10488,7 @@ const NO_GATE_CHANGE: Omit<GateRestoreReport, 'state'> = { back: 0, here: 0, inB
  * does not open THROWS (never written over). Nobody comes back who is in the book, or blocked in the file or here (blockStanding, whose pins are in this commit). If it cannot be told who
  * is blocked, nobody comes back; the codes and the choices do. A phone that never had a block list is not in doubt when the file has none either.
  */
-export async function restoreCarriedGate(ownerFp: string, carried: unknown, leftOut: unknown, carriedSuppression: unknown, nowMs: number = Date.now()): Promise<GateRestoreReport> {
+export async function restoreCarriedGate(ownerFp: string, carried: unknown, leftOut: unknown, carriedSuppression: unknown, nowMs: number = Date.now(), carriedDocuments?: unknown): Promise<GateRestoreReport> {
   requireUnlockedBook();
   if (carried === undefined) return { state: leftOut === undefined ? 'missing' : 'left-out', ...NO_GATE_CHANGE };
   const file = parseCarriedGate(carried);
@@ -10188,6 +10503,18 @@ export async function restoreCarriedGate(ownerFp: string, carried: unknown, left
     ...file, choices: prunePendingVisibility(file.choices, nowMs), lostAt: pendingChoicesLost(file.lostAt, nowMs) ? file.lostAt : null,
     codes: pruneIssuedCodes(Object.assign(Object.create(null), { [ownerFp]: file.codes }), nowMs)[ownerFp] ?? {},
   };
+  // CHECK FIRST: every carried document is cryptographically checked against the person named in the file BEFORE the first restore attempt. One bad one drops alone;
+  // a malformed member as a whole means nobody has a document. Inside an attempt only the fate is asked.
+  const carriedDocumentMember = carriedDocuments === undefined ? null : parseCarriedGateDocuments(carriedDocuments);
+  const checkedDocuments = new Map<string, FirstDocument>();
+  if (carriedDocumentMember) {
+    for (const [peer, raw] of Object.entries(carriedDocumentMember.entries)) {
+      try {
+        const document = { first: fromBase64(raw.first), firstKeys: fromBase64(raw.firstKeys) };
+        if (firstDocumentForPerson(document, peer)) checkedDocuments.set(peer, document);
+      } catch { /* one bad document drops alone */ }
+    }
+  }
   let report: GateRestoreReport = { state: 'restored', ...NO_GATE_CHANGE };
   await casRetry('gate-restore', () => commitExtra(async (snap) => {
     const keys = gateSettingKeys(ownerFp);
@@ -10229,6 +10556,14 @@ export async function restoreCarriedGate(ownerFp: string, carried: unknown, left
     const changed = (a: unknown, b: unknown): boolean => JSON.stringify(a) !== JSON.stringify(b);
     const ops: TxOp[] = [];
     const clear = (op: TxOp | null): void => { if (op) ops.push(op); };
+    // DECIDE INSIDE: only this attempt's fate counts. `back` writes also over a leftover row; `here` writes only into an absent row. Every row read is pinned, absent as null.
+    for (const [peer, document] of checkedDocuments) {
+      const what = fate.get(peer);
+      if (what !== 'back' && what !== 'here') continue;
+      const read = await readGateDocumentRow(ownerFp, peer);
+      pins.push({ store: 'settings', key: read.key, expected: read.row });
+      if (what === 'back' || read.row === null) ops.push(await sealGateDocument(ownerFp, read.key, document, snap));
+    }
     if (changed(held.waiting, next.waiting)) {
       ops.push(await gateArrivalsPutOp(ownerFp, next.waiting, snap));
       clear(legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, rows[1] as unknown as StoredRow, ownerFp));
@@ -10274,7 +10609,7 @@ export async function removeGateArrival(ownerFp: string, peerFp: string): Promis
     if (!Object.hasOwn(bag, peerFp)) return false;
     delete bag[peerFp];
     return true;
-  });
+  }, async () => readGateDocumentDeleteRows(ownerFp, peerFp));
 }
 
 /**
@@ -10287,20 +10622,21 @@ export async function blockedLeavesGateRows(ownerFp: string, peer: string, snap:
   const key = atrestGateSettingKey(ownerFp);
   const row = (await txGet<Record<string, unknown>>('settings', key)) ?? null;
   const legacyRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
-  const expects: Expect[] = [{ store: 'settings', key, expected: row }, { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyRow }];
+  const documentRows = await readGateDocumentDeleteRows(ownerFp, person);
+  const expects: Expect[] = [{ store: 'settings', key, expected: row }, { store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyRow }, ...documentRows.expects];
   let bag: Record<string, GateArrival>;
   try {
     bag = (await readGateBagForWrite(ownerFp, row, legacyRow)).bag;
   } catch (e) {
-    if (e instanceof AtRestUnreadableError) return { expects, ops: [] };
+    if (e instanceof AtRestUnreadableError) return { expects, ops: documentRows.ops };
     throw e;
   }
   const stay = Object.entries(bag).filter(([id]) => canonicalPersonId(id) !== person);
-  if (stay.length === Object.keys(bag).length) return { expects, ops: [] };
+  if (stay.length === Object.keys(bag).length) return { expects, ops: documentRows.ops };
   const next: Record<string, GateArrival> = Object.create(null);
   for (const [id, arrival] of stay) next[id] = arrival;
   const clearLegacy = legacyOwnerSliceDeleteOp(ATREST_GATE_RECORD_ID, GROW_GATE_ARRIVALS_KEY, legacyRow, ownerFp);
-  return { expects, ops: [await gateArrivalsPutOp(ownerFp, next, snap), ...(clearLegacy ? [clearLegacy] : [])] };
+  return { expects, ops: [await gateArrivalsPutOp(ownerFp, next, snap), ...(clearLegacy ? [clearLegacy] : []), ...documentRows.ops] };
 }
 
 /**
@@ -10309,7 +10645,7 @@ export async function blockedLeavesGateRows(ownerFp: string, peer: string, snap:
  * dropped too). Each row is expected to be exactly what was read here. A pending record that will not open is left as it is
  * (expected unchanged, not rewritten): admitting never needs it, and rewriting it would drop every other entry.
  */
-export async function admitCleanupRows(ownerFp: string, peerFp: string, now: number = Date.now(), judge?: (pending: PendingVisibilityRecordRead) => void, snap?: SessionSnapshot): Promise<ContactWriteExtra> {
+export async function admitCleanupRows(ownerFp: string, peerFp: string, now: number = Date.now(), judge?: (pending: PendingVisibilityRecordRead) => void, snap?: SessionSnapshot, documentRow?: { key: string; row: StoredRow | null }): Promise<ContactWriteExtra> {
   snap = snap ?? sealSnapshot(); // a composed caller passes the attempt's own; a direct caller's snapshot is fixed before the reads below
   const expects: Expect[] = [];
   const ops: TxOp[] = [];
@@ -10318,6 +10654,10 @@ export async function admitCleanupRows(ownerFp: string, peerFp: string, now: num
   expects.push({ store: 'settings', key: gateKey, expected: gateRow });
   const legacyGateRow = (await txGet<Record<string, unknown>>('settings', GROW_GATE_ARRIVALS_KEY)) ?? null;
   expects.push({ store: 'settings', key: GROW_GATE_ARRIVALS_KEY, expected: legacyGateRow });
+  const documentRows = peerFp
+    ? (documentRow ? gateDocumentDeleteRows(documentRow.key, documentRow.row) : await readGateDocumentDeleteRows(ownerFp, peerFp))
+    : { expects: [], ops: [] };
+  expects.push(...documentRows.expects);
   if (peerFp) {
     // The bytes decrypted here are exactly the rows pinned above. A legacy plaintext bag can answer only while that sealed row is absent.
     const bag = (await readGateBagForWrite(ownerFp, gateRow, legacyGateRow)).bag;
@@ -10347,7 +10687,7 @@ export async function admitCleanupRows(ownerFp: string, peerFp: string, now: num
     delete kept[peerFp];
     if (changed) ops.push(await pendingVisibilityPutOp(ownerFp, kept, pending.lostAt, snap));
   }
-  return { expects, ops };
+  return { expects, ops: [...ops, ...documentRows.ops] };
 }
 
 // ── The joiner's pending visibility choice, ONE sealed per-owner record ───────────────────────────────────────────────────────────

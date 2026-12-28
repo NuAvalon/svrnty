@@ -25,7 +25,7 @@ const realDeps: GiverAdmitDeps = { rows: heldSetAdmitRows, evidenceChanged: fire
 export async function admitWithGiverSet(
   owner: string,
   person: GiverAdmitPerson,
-  write: (more: (snap?: SessionSnapshot, standing?: BlockStanding) => Promise<ContactWriteExtra>) => Promise<void>,
+  write: (more: (snap?: SessionSnapshot, standing?: BlockStanding) => Promise<ContactWriteExtra>) => Promise<unknown>,
   deps: GiverAdmitDeps = realDeps,
 ): Promise<GiverSetDecision | null> {
   let last: { road: GiverSetDecision; why?: NoLinkReason } | null = null;

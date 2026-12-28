@@ -88,3 +88,26 @@ export function mergeCarriedGate(
     used: usedElsewhere.length > 0 ? [...usedElsewhere, ...held.used] : held.used, // the older ones first: the store lets the oldest go when a person has too many
   };
 }
+
+/** The `gate_documents` member of the vault's keys: the documents of waiting people, BESIDE `gate` so its strict reader never sees them. */
+export interface CarriedGateDocuments {
+  v: 1;
+  entries: Record<string, { v: 1; first: string; firstKeys: string }>;
+}
+
+/** The strict reader of the whole member: exact shape, canonical person ids, exact document fields. One unknown or malformed field makes the member unreadable as a whole. */
+export function parseCarriedGateDocuments(x: unknown): CarriedGateDocuments | null {
+  const plain = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  if (!plain(x)) return null;
+  const r = x;
+  if (r.v !== 1 || Object.keys(r).sort().join() !== 'entries,v') return null;
+  if (!plain(r.entries)) return null;
+  const entries: CarriedGateDocuments['entries'] = Object.create(null);
+  for (const [peer, raw] of Object.entries(r.entries)) {
+    if (!/^[0-9a-f]{64}$/.test(peer) || !plain(raw)) return null;
+    if (Object.keys(raw).sort().join() !== 'first,firstKeys,v') return null;
+    if (raw.v !== 1 || typeof raw.first !== 'string' || typeof raw.firstKeys !== 'string') return null;
+    entries[peer] = { v: 1, first: raw.first, firstKeys: raw.firstKeys };
+  }
+  return { v: 1, entries };
+}

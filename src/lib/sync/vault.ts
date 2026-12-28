@@ -196,6 +196,8 @@ export interface VaultKeys {
   gate?: CarriedGate;
   /** Set when they could not all be read, so none of it is here. */
   gate_left_out?: true;
+  /** The waiting people's first-identity documents, as a member of its own BESIDE gate (never inside it). OPTIONAL and additive; strictly validated on restore. */
+  gate_documents?: unknown;
   /** The mailbox auth root. Restored last, and never without the links. */
   mailbox_auth?: { generation: number; counter: number; root: string };
   /** The device mailbox, so a restored card names the mailbox contacts already know. */

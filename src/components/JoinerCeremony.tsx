@@ -61,12 +61,14 @@ import { giverBlockedState, runKnownGiverTail, type GiverBlockedState } from './
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { emailFromOutside, nameFromOutside } from '@/lib/contacts/contact-text';
 import { cardIdentity, classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import type { DocumentResult } from '@/lib/identity/identity-document-carry';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
 import { publicKeyOf as beaconPublicKeyOf } from '@/lib/identity/beacon-key-record';
 import { ownBeaconFrom, knownBeaconOf, decideBeaconIntake } from '@/lib/trust/beacon-contact-key';
 import { backfillContactBeaconKey, backfillContactBeaconSigner, replaceContactBeaconKey } from '@/lib/trust/beacon-key-intake-real';
 import { rowDerivedId, rowKeysOf } from '@/lib/trust/beacon-row-id';
+import { cardDocumentAllowed } from '@/lib/trust/card-document-intake';
 import { replaceNotice } from '@/lib/trust/beacon-key-replace-copy';
 import { beaconKeyConflictMessage } from '@/lib/identity/beacon-key-copy';
 import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
@@ -75,6 +77,8 @@ import { isPQEncapLive } from '@/lib/claim-gates';
 import { clampArrivalName, mergeArrivalPin } from '@/lib/trust/grow-gate';
 import { joinerFailureMessage, JOINER_FAILURE_MESSAGES, SHARD_KEEP_COPY } from './joiner-ceremony-copy';
 import { subscribeSessionLock } from '@/lib/identity/session-lock-listeners';
+import { AdmitIdentityCollisionError, type AdmitIdentityOutcome, type ContactRecord } from '@/lib/identity/client-store';
+import { joinerExistingIdentityLine, joinerHeldIdentityLine, joinerOwnIdentityLine } from '@/lib/contacts/identity-collision-copy';
 import { admitWithVisibility, savedChoicesRow } from '@/lib/contacts/pending-visibility';
 import { isStaleTab, joinerVisibilityStart, type VisibilityStart } from '@/lib/contacts/visibility-start';
 import { acceptEnabled, anewLine, doneLines, doneLinesNew, JOINER_SHEET_COPY, sheetLead, sheetRow, wideningWarnings, type LensOutcome, type SheetRow } from './joiner-sheet';
@@ -128,6 +132,8 @@ interface PeerCard {
   deviceMailbox: StoredMailbox | null;
   // #787: the card's authority pin, non-null ONLY under a valid signature (branch 4). Kept on an already-known contact that holds none (first write wins).
   authorityPin: string | null;
+  // The identity document carried by the signed card, when the import classifier proved it good.
+  document?: DocumentResult;
   // The parsed card, kept so the beacon key can be checked at PERSIST time: that needs my own key and the key this contact holds, and reading my own key needs
   // the unlocked session, which this screen only has after the person unlocks.
   card: unknown;
@@ -139,6 +145,21 @@ type Phase = 'loading' | 'card' | 'done';
 /** Errors are told apart by their code, never by their text. */
 const codeOf = (e: unknown): unknown => (typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined);
 const methodLabel = (kind: string): string => methodKindLabel(kind as OwnerMethodKind);
+
+async function heldCollisionName(ownerFp: string, err: AdmitIdentityCollisionError): Promise<string> {
+  if (!err.heldId) return '';
+  const book = await getAllContacts(ownerFp).catch(() => []);
+  return book.find((row) => row.id === err.heldId)?.name ?? '';
+}
+
+function joinerCollisionLine(err: AdmitIdentityCollisionError, heldName: string): string {
+  return err.collision === 'own-did' ? joinerOwnIdentityLine : joinerHeldIdentityLine(heldName);
+}
+
+function joinerExistingCollisionLine(err: AdmitIdentityOutcome, name: string): string | null {
+  if (err?.kind !== 'collision') return null;
+  return joinerExistingIdentityLine(name);
+}
 
 // R1 return-channel deposit. After the joiner adds the giver, deposit a signed
 // joiner-response to the GIVER's mailbox so the giver learns of us and the edge becomes MUTUAL — closing
@@ -264,6 +285,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
   const [joinStop, setJoinStop] = useState<JoinStop | null>(null);
   // Set only when the reply to the giver could not be signed because this device's key was gone by the time of the deposit, AFTER the Gate write (replyNoteFor): the done screen then says so.
   const [replyNote, setReplyNote] = useState<string | null>(null);
+  const [identityCollisionNote, setIdentityCollisionNote] = useState<string | null>(null);
 
   // Shard ("the tear") landing on this device.
   // The lines before Accept, made from the link at mount; until then the wording that claims nothing (no name from the link).
@@ -334,6 +356,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           pq: d.pq,
           deviceMailbox: d.deviceMailbox,
           authorityPin: d.authorityPin,
+          document: d.document,
           card: parsed,
           alarm: d.alarm === 'reject' ? 'quiet' : d.alarm,
         });
@@ -505,6 +528,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     setAdding(true);
     setError(null);
     setSheetNote(null);
+    setIdentityCollisionNote(null);
     setBlockedAccept(null);
     // This tab holds a key that no longer fits what is open on this device: it locks and begins again. Nobody was added.
     const startAgain = () => { lockSession(); onStartOver(); };
@@ -526,6 +550,12 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       const arrival = sheetArrival(peer, clampArrivalName(peer.name), code, pin, new Date());
       const lens = lensChoice(kind);
       const pick: SheetPick = row === 'new' ? (kind === 'defaults' ? { kind: 'defaults' } : { kind: 'switch', on: switchOn }) : { kind: 'keep' };
+      const documentInput = {
+        card: peer.document && typeof peer.document === 'object' && 'first' in peer.document ? { first: peer.document.first, firstKeys: peer.document.firstKeys } : null,
+        cardAuthorityPin: peer.authorityPin,
+        // The tap's own check again, for the row this attempt would use: a card that has become loud may not ride in under cover of the Accept.
+        allowExistingRecord: (fresh: ContactRecord) => cardDocumentAllowed(fresh, peer, () => ownBeaconFrom(() => readBeaconKeyRecord(ownerFp), beaconPublicKeyOf)),
+      };
       const end = await acceptSheet(pick, row, drawn, {
         read: () => joinerVisibilityStart(ownerFp, peer),
         savedRow: () => savedChoicesRow(ownerFp),
@@ -534,7 +564,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           if (!sameOwner) startAgain(); // another tab opened another identity while this one waited
           return sameOwner;
         },
-        commit: sheetCommit(ownerFp, arrival, lens, { accept: acceptJoinerSheet, acceptDeps: (admit) => realJoinerAcceptDeps(admit, anewLine(row, isPassExchangeLive(), '') !== null, arrival.inviteNonce), admit: admitWithVisibility, lensRows: lensGrantMoreRows }),
+        commit: sheetCommit(ownerFp, arrival, lens, { accept: acceptJoinerSheet, acceptDeps: (admit) => realJoinerAcceptDeps(admit, anewLine(row, isPassExchangeLive(), '') !== null, arrival.inviteNonce), admit: admitWithVisibility, lensRows: lensGrantMoreRows }, documentInput),
       });
       if (end.step === 'stopped') return;
       if (end.step === 'redraw') {
@@ -552,11 +582,18 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           setSheetNote(why === 'default-lens-changed' ? JOINER_SHEET_COPY.defaultLensChanged : JOINER_SHEET_COPY.sheetChanged);
           return;
         }
+        if (end.error instanceof AdmitIdentityCollisionError) {
+          setError(joinerCollisionLine(end.error, await heldCollisionName(ownerFp, end.error)));
+          return;
+        }
         if (refusedByList(end.error)) return;
         setError(visibilityStopMessage(end.error) ?? joinerFailureMessage(end.error, 'accept'));
         return;
       }
-      // Committed. Only the set this commit stored and read back rides in the answer.
+      // Committed. Only the set this commit stored and read back rides in the answer. A collision refusal after the commit is said beside the done lines.
+      const admittedContact = await getContactByFingerprint(ownerFp, peer.fingerprint).catch(() => null);
+      const collisionLine = joinerExistingCollisionLine(end.result.identity as AdmitIdentityOutcome, admittedContact?.name ?? existingRow?.name ?? '');
+      if (collisionLine) setIdentityCollisionNote(collisionLine);
       const carried = end.result.carried;
       const lensName = lens ? lensById(lens.bag, lens.plan.toLensId)?.name ?? null : null;
       if (row === 'new') {
@@ -1058,6 +1095,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
               {keyNotice && <p style={subStyle}>{keyNotice}</p>}
             </>
           ) : null}
+          {identityCollisionNote && <p role="status" style={subStyle} data-testid="join-identity-collision-note">{identityCollisionNote}</p>}
           {replyNote && <p style={subStyle} data-testid="join-reply-note">{replyNote}</p>}
           <a href="/" style={linkBtnStyle}>Open SVRNTY</a>
         </div>

@@ -5,7 +5,7 @@
 //
 // Every outside call is injected, so a test can see exactly which arguments reach the store.
 import type { ContactWriteExtra, GateArrival, SessionSnapshot } from '@/lib/identity/client-store';
-import type { AdmitAnswer, AdmitVisibilityFields, ExpectedVisibility } from '@/lib/contacts/pending-visibility';
+import type { AdmitAnswer, AdmitDocumentInput, AdmitVisibilityFields, ExpectedVisibility } from '@/lib/contacts/pending-visibility';
 import type { JoinerAcceptDeps, JoinerAcceptResult } from '@/lib/trust/joiner-accept';
 import type { LensReassignPlan } from '@/lib/lenses/lens-plan';
 import type { OwnerCardBag } from './identity/owner-card';
@@ -48,7 +48,7 @@ export interface SheetLensChoice {
 export interface SheetCommitDeps {
   accept(owner: string, peer: string, deps: JoinerAcceptDeps, lensRows?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<JoinerAcceptResult>;
   acceptDeps(admit: JoinerAcceptDeps['admit']): JoinerAcceptDeps;
-  admit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>): Promise<void>;
+  admit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: (snap?: SessionSnapshot) => Promise<ContactWriteExtra>, document?: AdmitDocumentInput): ReturnType<JoinerAcceptDeps['admit']>;
   lensRows(owner: string, bag: OwnerCardBag, plan: LensReassignPlan, defaultShown?: string): (snap?: SessionSnapshot) => Promise<ContactWriteExtra>;
 }
 
@@ -56,12 +56,14 @@ export interface SheetCommitDeps {
  * The `commit` for acceptSheet: one call per attempt, with that attempt's visibility answer. `lens` null = no lens is given (Keep as it is, or nothing to give).
  * The lens rows are built again in every attempt, so a retry plans against the book as stored then.
  */
-export function sheetCommit(owner: string, arrival: GateArrival, lens: SheetLensChoice | null, deps: SheetCommitDeps): (go: SheetGo) => Promise<JoinerAcceptResult> {
+export function sheetCommit(owner: string, arrival: GateArrival, lens: SheetLensChoice | null, deps: SheetCommitDeps, document?: AdmitDocumentInput): (go: SheetGo) => Promise<JoinerAcceptResult> {
   return (go) =>
     deps.accept(
       owner,
       arrival.fingerprint,
-      deps.acceptDeps((more) => deps.admit(arrival, go.on, { name: arrival.displayName, tags: [], notes: '' }, go.expected, go.answer, more)),
+      deps.acceptDeps((more) => document === undefined
+        ? deps.admit(arrival, go.on, { name: arrival.displayName, tags: [], notes: '' }, go.expected, go.answer, more)
+        : deps.admit(arrival, go.on, { name: arrival.displayName, tags: [], notes: '' }, go.expected, go.answer, more, document)),
       lens ? deps.lensRows(owner, lens.bag, lens.plan, lens.defaultShown) : undefined,
     );
 }

@@ -28,6 +28,10 @@ import {
   type GateArrival,
   type PendingVisibilityRecordRead,
   type SessionSnapshot,
+  makeAdmitDocumentSource,
+  recordFirstIdentity,
+  type AdmitIdentityOutcome,
+  type FirstDocument,
 } from '@/lib/identity/client-store';
 import { casRetry, sameStoredRow, type StoredRow } from '@/lib/identity/contact-cas';
 import { fingerprintMatchesKey } from '@/lib/identity/fingerprint';
@@ -35,6 +39,7 @@ import { buildAdmitRecord } from '@/lib/trust/grow-gate';
 import { emitContactChange } from './contact-events';
 import { applyVisibility, holdsAnswer, readHeldKind, readKnowChoice, readVisibility, type HeldKind } from './contact-visibility';
 import { knowChoiceFor, type VisibilityDefaultLabel } from './visibility-default';
+import { canonicalAuthorityPin } from '@/lib/identity/authority-pin';
 import { realDeps, setContactVisibility } from './set-contact-visibility';
 
 /**
@@ -124,8 +129,9 @@ async function choiceRows(owner: string, fp: string, visible: boolean, expected:
  * transaction as the contact. These screens only ever make a contact MORE private: "show" over a private one is refused with nothing written. Reopening is done on the
  * contact's own card, the one place for it.
  */
-async function setExisting(owner: string, existing: ContactRecord, visible: boolean, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, kind?: HeldKind): Promise<void> {
+async function setExisting(owner: string, existing: ContactRecord, visible: boolean, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, kind?: HeldKind, see?: (now: ContactRecord) => void): Promise<void> {
   const decide = (now: ContactRecord): Partial<ContactRecord> | null => {
+    see?.(now);
     if (kind !== undefined && !sameKind(now, kind)) throw new VisibilityChoiceChanged();
     if (holdsAnswer(now.metadata, visible)) return null; // "private" over pending or unasked is NOT this: it reads hidden, but the owner's No still has to be written
     if (visible) {
@@ -227,8 +233,9 @@ function assertUnansweredStillSame(stored: ExpectedVisibility, expected: Expecte
  * Somebody who already is a contact meets an Admit nobody answered (another tab's add won): nothing is written on the contact. If they are not what the screen showed, nobody tapped
  * the change, so it is refused (choice-changed) and the screen is drawn again. The arrival and the saved choice still go in the same commit.
  */
-async function keepAsTheyAre(owner: string, existing: ContactRecord, visible: boolean, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, kind?: HeldKind): Promise<void> {
+async function keepAsTheyAre(owner: string, existing: ContactRecord, visible: boolean, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, kind?: HeldKind, see?: (now: ContactRecord) => void): Promise<void> {
   const decide = (now: ContactRecord): Partial<ContactRecord> | null => {
+    see?.(now);
     if (kind !== undefined && !sameKind(now, kind)) throw new VisibilityChoiceChanged();
     if (readVisibility(now.metadata) !== (visible ? 'visible' : 'hidden')) throw new VisibilityChoiceChanged();
     return null;
@@ -240,26 +247,39 @@ async function keepAsTheyAre(owner: string, existing: ContactRecord, visible: bo
 /** Rows that a caller adds to the Admit's commit (the joiner's set). It is handed the answer about a Block that the whole Admit is judged by. */
 type AdmitMore = (snap: SessionSnapshot, standing: BlockStanding) => Promise<ContactWriteExtra>;
 /** The rows of one Admit attempt. The block list is asked FIRST, for every person and with or without a set: refused = nothing is read further or written, and what the answer rests on is in the commit. Then `extra`, then `more`: one set of rows, judged and committed together. */
-async function admitRows(owner: string, person: string, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, more: AdmitMore | undefined, lifted: (yes: boolean) => void, snap: SessionSnapshot): Promise<ContactWriteExtra> {
-  const standing = await admitStanding(owner, person);
+type AdmitStandingAnswer = Awaited<ReturnType<typeof admitStanding>>;
+async function admitRows(owner: string, person: string, extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, more: AdmitMore | undefined, lifted: (yes: boolean) => void, snap: SessionSnapshot, given?: AdmitStandingAnswer): Promise<ContactWriteExtra> {
+  const standing = given ?? await admitStanding(owner, person);
   lifted(standing.lift.length > 0);
   const a = await extra(snap);
   const b = more ? await more(snap, standing) : { expects: [], ops: [] };
   return { expects: [...standing.pins, ...a.expects, ...b.expects], ops: [...a.ops, ...b.ops, ...standing.lift] };
 }
 
+/** The first-identity material available to one Admit. It rides as its own parameter/path: never in `more`, never on `GateArrival`. */
+export interface AdmitDocumentInput {
+  /** A document parsed from the joiner's card. A cryptographically good card document counts before one waiting at the Gate. */
+  card?: FirstDocument | null;
+  /** The card's authority pin, already canonicalized by its intake when it is valid. */
+  cardAuthorityPin?: string | null;
+  /** A pure recheck of the contact row as it is now, for somebody who is already here (for example a beacon recheck). Returning false means no document is recorded. */
+  allowExistingRecord?: (row: ContactRecord) => Promise<boolean>;
+}
+
 /**
- * The Admit sheet: ONE call instead of Admit followed by the switch. A failed or refused write leaves everything as it was.
+ * The Admit sheet: ONE call instead of Admit followed by the switch. Except for the existing-contact road's first-identity record — made before the
+ * Admit's own checks — a failed or refused write leaves everything as it was.
  * `more` (the joiner's set): rows committed in the SAME transaction as whatever this call commits, on every road (a new contact, a contact who is
  * already here, or no change to the contact at all). It runs once per attempt; if no attempt commits, none of its rows is written.
  */
-export async function admitWithVisibility(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: AdmitMore): Promise<void> {
+export async function admitWithVisibility(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, more?: AdmitMore, document?: AdmitDocumentInput): Promise<AdmitIdentityOutcome | undefined> {
   let lifted = false as boolean;
-  await admitCommit(arrival, visible, fields, expected, answer, (yes) => { lifted = yes; }, more);
+  const identity = await admitCommit(arrival, visible, fields, expected, answer, (yes) => { lifted = yes; }, more, document);
   if (lifted) fireTrustEvidenceChange((await whoAndWhose(arrival)).owner); // the latch went in that commit: whoever draws trust hears of it, as after any other latch change
+  return identity;
 }
 
-async function admitCommit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, lifted: (yes: boolean) => void, more?: AdmitMore): Promise<void> {
+async function admitCommit(arrival: GateArrival, visible: boolean, fields: AdmitVisibilityFields, expected: ExpectedVisibility, answer: AdmitAnswer, lifted: (yes: boolean) => void, more?: AdmitMore, document?: AdmitDocumentInput): Promise<AdmitIdentityOutcome | undefined> {
   const shownDefault = answer.defaultState;
   // Discarding the saved entry and carrying a saved No from it contradict each other: refused before anything is read.
   if (answer.discardSaved && answer.savedNo) throw new Error('pending-visibility: discardSaved cannot carry a saved No');
@@ -271,9 +291,68 @@ async function admitCommit(arrival: GateArrival, visible: boolean, fields: Admit
   // written on them, so there is no default to say.
   if (!answer.answered && expected === 'none' && shownDefault === undefined) throw new Error('pending-visibility: an admit nobody answered must say which default the screen showed (defaultState) and that nothing was stored');
   const { owner, fp } = await whoAndWhose(arrival);
-  const plus = (extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, m?: AdmitMore) => (snap: SessionSnapshot) => admitRows(owner, fp, extra, m, lifted, snap);
+
+  // The document is read and decided per attempt. The Gate row bytes read by that same attempt are remembered by the attempt's snapshot and handed to cleanup, which pins/deletes exactly those bytes.
+  const baseSource = document ? makeAdmitDocumentSource(owner, document.card ?? null) : undefined;
+  // SessionSnapshot is one object for the whole unlock, so it cannot key an attempt. `currentRead` is replaced by EVERY read below;
+  // the add road reads inside its own attempt before `extra`, and the existing road reads at the start of every cleanup attempt.
+  let currentRead: { document?: FirstDocument; gateRow: { key: string; row: StoredRow | null } } | undefined;
+  const source = baseSource ? {
+    async read(person: string, snap: SessionSnapshot) {
+      identityOutcome = undefined; // a new attempt must never inherit the outcome of one whose pin lost
+      const read = await baseSource.read(person, snap);
+      currentRead = read;
+      return read;
+    },
+    decided(outcome: AdmitIdentityOutcome) {
+      identityOutcome = outcome;
+    },
+  } : undefined;
+  let identityOutcome: AdmitIdentityOutcome | undefined;
+  const readDocument = async (snap: SessionSnapshot) => {
+    if (!source) return undefined;
+    return await source.read(fp, snap); // exactly once per cleanup attempt: never a row read for an attempt whose pin already lost
+  };
+  const doneOutcome = () => (source ? identityOutcome ?? { kind: 'none' as const } : undefined);
+
+  // The same block-list answer is never asked twice: somebody new is added by the answer this Admit itself already made, and that answer is handed to admitRows below.
+  let sharedStanding: AdmitStandingAnswer | undefined;
+  const askBlockList = source ? async (person: string) => {
+    sharedStanding = await admitStanding(owner, person);
+    return sharedStanding;
+  } : undefined;
+  const plus = (extra: (snap: SessionSnapshot) => Promise<ContactWriteExtra>, m?: AdmitMore, standing?: () => AdmitStandingAnswer | undefined) =>
+    (snap: SessionSnapshot) => admitRows(owner, fp, extra, m, lifted, snap, standing?.());
+
   await readPendingVisibilityRecord(owner); // rejects when locked, before the book is asked
   let existing = await getContactByFingerprint(owner, fp);
+  let currentRow: ContactRecord | undefined = existing ?? undefined;
+  const seeRow = (now: ContactRecord): void => { currentRow = now; };
+
+  const recordExistingDocument = async (read: { document?: FirstDocument; fromCard?: boolean }): Promise<void> => {
+    if (!read.document) return;
+    // Pin conflict: compare the card/arrival pin with what is written on the contact row as it is NOW, never with only what was read before the sheet stayed open.
+    const pin = read.fromCard ? canonicalAuthorityPin(document?.cardAuthorityPin) : canonicalAuthorityPin(arrival.nextAuthorityCommitment);
+    if (pin && currentRow?.next_authority_commitment && currentRow.next_authority_commitment !== pin) return;
+    if (document?.allowExistingRecord && !(await document.allowExistingRecord(currentRow as ContactRecord))) return;
+    const result = await recordFirstIdentity(owner, read.document.first, read.document.firstKeys);
+    if (result === 'recorded' || result === 'same') identityOutcome = { kind: 'recorded' };
+    else if (typeof result === 'object' && (result.refused === 'held-did' || result.refused === 'held-number' || result.refused === 'own-did')) {
+      identityOutcome = { kind: 'collision', collision: result.refused, ...((result as { heldId?: string }).heldId !== undefined ? { heldId: (result as { heldId?: string }).heldId } : {}) };
+    } else identityOutcome = { kind: 'none' };
+  };
+
+  // Cleanup on the existing road. The recordFirstIdentity write runs BEFORE the Gate-clear commit is attempted; its answer is the one belonging to this attempt.
+  const existingCleanup = (judge?: (pending: PendingVisibilityRecordRead) => void) => async (snap: SessionSnapshot) => {
+    let gateRow: { key: string; row: StoredRow | null } | undefined;
+    if (source) {
+      const read = await readDocument(snap);
+      gateRow = read?.gateRow;
+      if (read) await recordExistingDocument(read);
+    }
+    return admitCleanupRows(owner, fp, Date.now(), judge, snap, gateRow);
+  };
+
   if (!existing) {
     // The decision was about a contact (a kind, or an unanswered admit with something stored): they are gone, so it is drawn again and nobody is added. Whatever was saved for them since stays.
     if (answer.kind !== undefined || (!answer.answered && expected !== 'none')) throw new VisibilityChoiceChanged();
@@ -288,11 +367,17 @@ async function admitCommit(arrival: GateArrival, visible: boolean, fields: Admit
         const stored = answer.discardSaved ? expected : choiceIn(pending, fp, Date.now());
         if (answer.answered) assertStillExpected(visible, stored, expected);
         else assertUnansweredStillSame(stored, expected, rec, shownDefault as VisibilityDefaultLabel);
-      }, snap), more)(attemptSnap));
-    if (res.created) return emitContactChange({ ids: [res.record.id], reason: 'ui-edit' });
+      }, snap, currentRead?.gateRow), more, () => sharedStanding)(attemptSnap),
+    source || askBlockList ? { ...(source ? { document: source } : {}), ...(askBlockList ? { askBlockList } : {}) } : undefined);
+    if (res.created) {
+      identityOutcome = res.identity ?? identityOutcome;
+      emitContactChange({ ids: [res.record.id], reason: 'ui-edit' });
+      return doneOutcome();
+    }
     existing = res.record; // somebody else's add of the same person won: the rule for a contact applies to that row
+    currentRow = existing;
   }
-  if (answer.answered) await setExisting(owner, existing, visible, plus((snap) => admitCleanupRows(owner, fp, Date.now(), sameAsTapped, snap), more), answer.kind);
+  if (answer.answered) await setExisting(owner, existing, visible, plus(existingCleanup(sameAsTapped), more), answer.kind, seeRow);
   else {
     // Nobody tapped, and the same commit removes the saved choice for this person. For a contact the screen shows what is stored on the contact, so the saved choice rides along as `savedNo`.
     // A saved "private" is the owner's answer: it goes onto a contact who has none, in the same commit that removes it. A saved "on" never does (nobody is shown without a tap), and a
@@ -302,9 +387,10 @@ async function admitCommit(arrival: GateArrival, visible: boolean, fields: Admit
     // Compared unless the screen was filled from a contact who HAS a private answer (kept whatever an old row says, and a row left behind must not stop the Admit). Somebody who was new on the
     // screen (no kind) is compared too: a No saved and the person added from a file since then is a No that would otherwise be deleted unseen.
     const noAnswer = answer.kind !== 'private';
-    const sameSaved = plus((snap) => admitCleanupRows(owner, fp, Date.now(), (pending) => { sameAsTapped(pending); if (!answer.discardSaved && noAnswer && (choiceIn(pending, fp, Date.now()) === 'off') !== carried) throw new VisibilityChoiceChanged(); }, snap), more);
-    if (carried) await setExisting(owner, existing, false, sameSaved, answer.kind);
-    else await keepAsTheyAre(owner, existing, visible, sameSaved, answer.kind);
+    const sameSaved = plus(existingCleanup((pending) => { sameAsTapped(pending); if (!answer.discardSaved && noAnswer && (choiceIn(pending, fp, Date.now()) === 'off') !== carried) throw new VisibilityChoiceChanged(); }), more);
+    if (carried) await setExisting(owner, existing, false, sameSaved, answer.kind, seeRow);
+    else await keepAsTheyAre(owner, existing, visible, sameSaved, answer.kind, seeRow);
   }
   emitContactChange({ ids: [existing.id], reason: 'ui-edit' });
+  return doneOutcome();
 }
