@@ -12,11 +12,15 @@ import {
   CLAIM_CAP,
   CLAIM_LEASE_MS,
   CLAIM_MAX_ATTEMPTS,
+  CLAIM_PRESSURE,
   CLAIM_PRUNE_BUDGET,
+  CLAIM_SHARE,
+  CLAIM_TIDY_PIECE,
   ClaimSaltCorrupt,
   ClaimSaltStale,
   claimKeyHex,
   claimOwnerPrefix,
+  claimPassTagHex,
   claimPrefix,
   claimTagHex,
   createGateClaimStore,
@@ -46,6 +50,8 @@ const K_A = 'd49ca5f0b710d101837d8e50d97e9c393200e994642085b0ed9f1f54112168de';
 const K_B = '53ca27359ef6e66b3f8969f349f2198d42fca2036ba910cacc6fb34ea570d21e';
 const K_NO_LABEL = 'aad0db2fa440441a63503bcd95647f87d9188355a4a423233d97db1c70ec6953';
 const TAG_A = 'e35bb79902792d15';
+const BY_A = 'fe83b4379a13cefc';
+const BY_NO_LABEL = 'dee060bb05d70ed8';
 
 interface Sealer {
   seal(v: ClaimRecord, rowKey: string): Promise<unknown>;
@@ -255,7 +261,7 @@ test('C1 won, then busy while the lease is live, then duplicate once settled', a
   const w = world();
   const s = storeOf(w);
   assert.equal(await s.claim(claimArgs('env-1')), 'won');
-  assert.deepEqual(await recordOf(w), { st: 'pending', until: NOW + 10, leaseUntil: w.t.ms + CLAIM_LEASE_MS, env: 'env-1' });
+  assert.deepEqual(await recordOf(w), { st: 'pending', until: NOW + 10, leaseUntil: w.t.ms + CLAIM_LEASE_MS, env: 'env-1', by: BY_A });
   assert.equal(await s.claim(claimArgs('env-1')), 'busy', 'the same envelope, lease live: another tab mid-apply');
   await s.settle({ passId: PASS, nonce: NONCE, env: 'env-1', nowEpoch: NOW });
   assert.equal((await recordOf(w)).st, 'done');
@@ -307,9 +313,9 @@ test('C4 every fault THROWS: a failed add, get, cas or count, an unreadable row,
     await s.claim(claimArgs('e'));
     w.rows.set(rowKeyA, { iv: '00', ct: '00' }); // does not open
     await assert.rejects(s.claim(claimArgs('e')), /unreadable/);
-    w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', extra: 1 } as unknown as ClaimRecord, rowKeyA)); // opens, wrong shape
+    w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', by: BY_A, extra: 1 } as unknown as ClaimRecord, rowKeyA)); // opens, wrong shape
     await assert.rejects(s.claim(claimArgs('e')), /unreadable/);
-    w.rows.set(rowKeyA, await seal({ st: 'maybe', until: NOW + 10, leaseUntil: 1, env: 'e' } as unknown as ClaimRecord, rowKeyA));
+    w.rows.set(rowKeyA, await seal({ st: 'maybe', until: NOW + 10, leaseUntil: 1, env: 'e', by: BY_A } as unknown as ClaimRecord, rowKeyA));
     await assert.rejects(s.claim(claimArgs('e')), /unreadable/);
   }
   {
@@ -391,7 +397,7 @@ test('S2 settle THROWS on a fault, so the caller does not ack', async () => {
   w.fail.get = false;
   w.rows.set(rowKeyA, { iv: '00', ct: '00' });
   await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /unreadable/);
-  w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e' }, rowKeyA));
+  w.rows.set(rowKeyA, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', by: BY_A }, rowKeyA));
   w.ports.rows.cas = async () => 'lost';
   await assert.rejects(s.settle({ passId: PASS, nonce: NONCE, env: 'e', nowEpoch: NOW }), /kept changing/);
 });
@@ -513,7 +519,7 @@ test('P1 prune deletes expired rows only, within its budget, and counts them', a
   const pre = claimPrefix(OWNER_A, SALT_A);
   for (let i = 0; i < CLAIM_PRUNE_BUDGET + 5; i++) {
     const k = `${pre}${String(i).padStart(64, '0')}`;
-    big.rows.set(k, await seal({ st: 'done', until: 1, leaseUntil: 1, env: 'e' }, k));
+    big.rows.set(k, await seal({ st: 'done', until: 1, leaseUntil: 1, env: 'e', by: BY_A }, k));
   }
   const removed = await storeOf(big).prune(NOW);
   assert.ok(removed <= CLAIM_PRUNE_BUDGET && removed > 0, `one prune opens at most ${CLAIM_PRUNE_BUDGET} rows (removed ${removed})`);
@@ -525,7 +531,7 @@ test('P2 a prune that meets a CORRUPT row (it does not authenticate, or it is no
   await s.claim(claimArgs('e'));
   w.rows.set(`${claimPrefix(OWNER_A, SALT_A)}${'a'.repeat(64)}`, { iv: '00', ct: '00' }); // does not authenticate
   const notARecord = `${claimPrefix(OWNER_A, SALT_A)}${'b'.repeat(64)}`;
-  w.rows.set(notARecord, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', extra: 1 } as unknown as ClaimRecord, notARecord)); // opens, not a record
+  w.rows.set(notARecord, await seal({ st: 'pending', until: NOW + 10, leaseUntil: 1, env: 'e', by: BY_A, extra: 1 } as unknown as ClaimRecord, notARecord)); // opens, not a record
   assert.equal(await s.prune(NOW), 2, 'the two corrupt rows go; the live one stays');
   assert.equal(w.rows.size, 1);
   assert.ok(w.rows.has(rowKeyA));
@@ -723,6 +729,7 @@ test('N1 nothing identifying is stored: no pass id, nonce or envelope appears in
   for (let i = 0; i < 2; i++) await s.claim(claimArgs(envs[i], { passId: bytes(0x10 * (i + 1), 16), nonce: bytes(0x60 + i, 16) }));
   const dump = JSON.stringify([...w.rows.entries()]);
   for (const b of [bytes(0x10, 16), bytes(0x20, 16), bytes(0x60, 16), bytes(0x61, 16)]) assert.ok(!dump.includes(hex(b)), `the bytes ${hex(b)} are not stored`);
+  for (const p of [bytes(0x10, 16), bytes(0x20, 16)]) assert.ok(!dump.includes(claimPassTagHex(SALT_A, p)), 'nor is the tag of a pass: it is inside the seal');
   for (const e of envs) assert.ok(!dump.includes(e), `the envelope identity ${e} is not stored in the clear`);
   assert.ok(!dump.includes('pending') && !dump.includes('leaseUntil'), 'the record fields are inside the seal');
   for (const [k, v] of w.rows) {
@@ -793,6 +800,7 @@ test('D4 the constants are what the plan says', () => {
   assert.equal(CLAIM_LEASE_MS, 300_000);
   assert.equal(CLAIM_MAX_ATTEMPTS, 5);
   assert.equal(CLAIM_PRUNE_BUDGET, 2_000);
+  assert.deepEqual([CLAIM_CAP / CLAIM_PRESSURE, CLAIM_CAP / CLAIM_SHARE, CLAIM_TIDY_PIECE], [50_000, 10_000, 50]);
 });
 
 
@@ -1152,13 +1160,13 @@ test('SD9 source pin: saltBytes is gone, every claimKeyHex( / claimPrefix( call 
     }
     spans.push([m.index!, i]);
   }
-  assert.equal(spans.length, 5, 'withSalt is the way in: prune, claim, settle, rotateSalt, sweepOrphans (purge reads no salt: it deletes the owner range)');
-  for (const m of src.matchAll(/\b(claimKeyHex|claimPrefix)\(/g)) {
+  assert.equal(spans.length, 7, 'withSalt is the way in: tidy (its prefix, and the tags of the book), prune, claim, settle, rotateSalt, sweepOrphans (purge reads no salt: it deletes the owner range)');
+  for (const m of src.matchAll(/\b(claimKeyHex|claimPassTagHex|claimPrefix)\(/g)) {
     if (/function\s*$/.test(src.slice(Math.max(0, m.index! - 16), m.index!))) continue; // the exported definitions
     assert.ok(spans.some(([a, b]) => m.index! > a && m.index! < b), `${m[1]}( at ${m.index} is outside every withSalt callback`);
   }
   assert.equal((src.match(/\btakeSaltCopy\(/g) ?? []).length, 2, 'declared once, called once (rotateSalt)');
-  assert.match(src, /const \{ value: \{ key, prefix \}, token \} = withSalt\(/, 'the key, the prefix and the token come out of ONE withSalt call');
+  assert.match(src, /const \{ value: \{ key, prefix, by \}, token \} = withSalt\(/, 'the key, the prefix, the pass tag and the token come out of ONE withSalt call');
   assert.match(src, /rows\.add\(key, await born\(\), token\)/);
   assert.equal((src.match(/rows\.cas\(key, raw, await born\(\), token\)/g) ?? []).length, 2);
 });
@@ -1566,4 +1574,243 @@ test('O14 a stale tab\'s settle UPDATES an old-tag row in the gap between the sw
   assert.ok(updated, 'the old-tag row was updated in the gap');
   assert.ok(!w.rows.has(oldRow), 'and the sweep deleted it anyway');
   for (const k of current) assert.ok(w.rows.has(k), 'the current tag\'s row is untouched');
+});
+
+// ---- no contact can use the store up, and the rows of a pass that has left go (tidy) -------------------------------------------------
+// cap 20: under pressure from 10 rows on, and then a pass may hold 2.
+
+const ANN = bytes(0x10, 16);
+const CY = bytes(0x20, 16);
+const DEE = bytes(0x30, 16);
+const CAP20 = { cap: 20 };
+let nonceSeed = 0;
+const from = (passId: Uint8Array, over: Parameters<typeof claimArgs>[1] = {}): ReturnType<typeof claimArgs> => {
+  const nonce = new Uint8Array(16);
+  new DataView(nonce.buffer).setUint32(0, ++nonceSeed);
+  return claimArgs(`env-${nonceSeed}`, { passId, nonce, ...over });
+};
+const fill = async (s: GateClaimStore, passId: Uint8Array, n: number, over: Parameters<typeof claimArgs>[1] = {}): Promise<void> => {
+  for (let i = 0; i < n; i++) assert.equal(await s.claim(from(passId, over)), 'won');
+};
+/** The owner's book, and what tidy needs of it. `book` can be changed while a tidy runs. */
+const bookOf = (...passes: Uint8Array[]) => {
+  const book = new Set(passes.map(hex));
+  return { book, args: (nowEpoch: number | null = NOW, pause: () => Promise<void> = tick) => ({ nowEpoch, passIds: async () => { await tick(); return [...book]; }, pause }) };
+};
+const rowsBy = async (w: World, passId: Uint8Array): Promise<number> => {
+  let n = 0;
+  for (const k of w.rows.keys()) if ((await recordOf(w, k)).by === claimPassTagHex(SALT_A, passId)) n++;
+  return n;
+};
+
+test('H1 the tag of a pass matches a value computed outside the module; its label and the salt are in it; one width only', () => {
+  assert.equal(claimPassTagHex(SALT_A, PASS), BY_A);
+  assert.notEqual(BY_A, BY_NO_LABEL);
+  assert.notEqual(claimPassTagHex(SALT_B, PASS), BY_A);
+  assert.throws(() => claimPassTagHex(bytes(1, 31), PASS), /salt must be exactly 32/);
+  assert.throws(() => claimPassTagHex(SALT_A, bytes(0, 15)), /pass id must be exactly 16/);
+});
+
+test('H2 under half full nobody is refused, however many rows one pass holds', async () => {
+  const s = storeOf(world(), CAP20);
+  const { args } = bookOf(ANN);
+  await fill(s, ANN, 3);
+  await s.tidy(args());
+  await fill(s, ANN, 7); // the tenth is still asked at nine rows
+});
+
+test('H3 from half full on a pass that holds its share is refused BEFORE its row is written; another pass is not, and gets its own share', async () => {
+  const w = world();
+  const s = storeOf(w, CAP20);
+  const { args } = bookOf(ANN, CY);
+  await s.tidy(args());
+  const first = from(ANN);
+  assert.equal(await s.claim(first), 'won');
+  await fill(s, ANN, 9);
+  const sealed = keysSeen.seal.length;
+  for (let i = 0; i < 30; i++) assert.equal(await s.claim(from(ANN)), 'pass-full');
+  assert.deepEqual([w.rows.size, keysSeen.seal.length], [10, sealed], 'thirty refusals wrote and sealed nothing: they can not fill the store either');
+  assert.equal(await s.claim(first), 'busy', 'a message that has its row gets its own answer');
+  await s.settle(first);
+  assert.equal(await s.claim(first), 'duplicate');
+  await fill(s, CY, 2);
+  assert.equal(await s.claim(from(CY)), 'pass-full', 'the share is per pass');
+});
+
+test('H4 until tidy has run in this unlock nobody is refused by the share; the rows it finds on disk count', async () => {
+  const w = world();
+  await fill(storeOf(w, CAP20), ANN, 12);
+  const s = storeOf(w, CAP20); // after a reload
+  await fill(s, ANN, 1);
+  await s.tidy(bookOf(ANN).args());
+  assert.equal(await s.claim(from(ANN)), 'pass-full');
+});
+
+test('H5 tidy frees exactly the rows whose pass is not in the book, in pieces with a pause between them, and one more contact fits again', async () => {
+  const w = world();
+  const s = storeOf(w, { cap: 130 });
+  await fill(s, ANN, 125);
+  await fill(s, CY, 5);
+  await assert.rejects(s.claim(from(CY)), /full of live records/, 'control: full, and CY pays for it');
+  let pauses = 0;
+  const got = await s.tidy(bookOf(CY).args(NOW, async () => { pauses++; }));
+  assert.deepEqual(got, { freed: 125, expired: 0, kept: 5 });
+  assert.equal(pauses, 2, '130 rows are three pieces of at most 50');
+  assert.deepEqual([await rowsBy(w, ANN), await rowsBy(w, CY)], [0, 5]);
+  assert.equal(await s.claim(from(CY)), 'won');
+});
+
+test('H6 stopped after the first piece (a closed tab): the first tidy of the next store does the rest, and nothing had to be written down for it', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await fill(s, ANN, 120);
+  await fill(s, CY, 3);
+  await assert.rejects(s.tidy(bookOf(CY).args(NOW, async () => { throw new Error('tab closed'); })), /tab closed/);
+  const left = await rowsBy(w, ANN);
+  assert.ok(left > 0 && left < 120, `some went, some did not (${left} left)`);
+  await storeOf(w).tidy(bookOf(CY).args());
+  assert.deepEqual([await rowsBy(w, ANN), await rowsBy(w, CY)], [0, 3]);
+});
+
+test('H7 the book is asked again before EVERY delete: a pass that is back in it at the second piece loses no further row', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await fill(s, ANN, 120);
+  const { book, args } = bookOf();
+  let left = -1;
+  await s.tidy(args(NOW, async () => { if (left < 0) { left = await rowsBy(w, ANN); book.add(hex(ANN)); } }));
+  assert.equal(left, 70);
+  assert.equal(await rowsBy(w, ANN), 70);
+});
+
+test('H8 the rows are read BEFORE the book, piece by piece: a pass issued while the walk runs, whose first row another tab writes, keeps that row', async () => {
+  const w = world();
+  const s = storeOf(w);
+  const tabB = storeOf(w);
+  await fill(s, CY, 1);
+  const { book, args } = bookOf(CY);
+  const realKeys = w.ports.rows.keys;
+  w.ports.rows.keys = async (p, l) => {
+    book.add(hex(DEE)); // the pass is in the book first, then its first row
+    await fill(tabB, DEE, 1);
+    return realKeys(p, l);
+  };
+  const order: string[] = [];
+  const realGet = w.ports.rows.get;
+  w.ports.rows.get = async (k) => { order.push('row'); return realGet(k); };
+  const a = args();
+  await s.tidy({ ...a, passIds: () => { order.push('book'); return a.passIds(); } });
+  assert.deepEqual(order, ['row', 'row', 'book']);
+  assert.equal(await rowsBy(w, DEE), 1);
+});
+
+test('H9 another tab changed the salt under the walk: ClaimSaltStale, and nothing is deleted', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await fill(s, ANN, 3);
+  const a = bookOf().args();
+  await assert.rejects(s.tidy({ ...a, passIds: async () => { w.saltRaw.ver = (w.saltRaw.ver ?? 0) + 1; return []; } }), stale);
+  assert.equal(w.rows.size, 3);
+});
+
+test('H10 a book that cannot be read, or gives something that is no pass id, deletes nothing and leaves the walk owed', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await fill(s, ANN, 3);
+  const a = bookOf().args();
+  await assert.rejects(s.tidy({ ...a, passIds: async () => { throw new Error('locked'); } }), /locked/);
+  for (const bad of [null, ['zz'], [hex(ANN).toUpperCase()], [7]]) await assert.rejects(s.tidy({ ...a, passIds: async () => bad as unknown as string[] }), /pass book is unreadable/);
+  assert.equal(w.rows.size, 3);
+  assert.deepEqual(await s.tidy(bookOf(ANN).args()), { freed: 0, expired: 0, kept: 3 });
+});
+
+test('H11 owed once per unlock, then only when a pass with rows has left the book or the epoch changed; a new contact owes nothing', async () => {
+  const w = world();
+  const s = storeOf(w);
+  const { book, args } = bookOf(ANN, CY);
+  assert.deepEqual(await s.tidy(args()), { freed: 0, expired: 0, kept: 0 });
+  await fill(s, ANN, 2);
+  await fill(s, CY, 1);
+  assert.equal(await s.tidy(args()), null);
+  book.add(hex(DEE));
+  assert.equal(await s.tidy(args()), null, 'one more contact');
+  book.delete(hex(DEE));
+  assert.equal(await s.tidy(args()), null, 'one that never wrote has no rows to free');
+  book.delete(hex(ANN));
+  assert.deepEqual(await s.tidy(args()), { freed: 2, expired: 0, kept: 1 });
+  assert.equal(await s.tidy(args()), null);
+  assert.deepEqual(await s.tidy(args(NOW + 1)), { freed: 0, expired: 0, kept: 1 }, 'a new epoch');
+});
+
+test('H12 in a new epoch the expired rows go, and a pass that was refused gets its room back', async () => {
+  const s = storeOf(world(), CAP20);
+  const { args } = bookOf(ANN);
+  await s.tidy(args());
+  await fill(s, ANN, 10, { keepUntilEpoch: NOW + 3 });
+  assert.equal(await s.claim(from(ANN)), 'pass-full');
+  assert.deepEqual(await s.tidy(args(NOW + 3)), { freed: 0, expired: 10, kept: 0 });
+  assert.equal(await s.claim(from(ANN, { nowEpoch: NOW + 3 })), 'won');
+});
+
+test('H12b without a checked clock nothing expires, the rows of a pass that has left go all the same, and the next checked epoch still owes its walk', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await fill(s, ANN, 3, { keepUntilEpoch: NOW + 1 });
+  await fill(s, CY, 2, { keepUntilEpoch: NOW + 1 });
+  const { book, args } = bookOf(ANN, CY);
+  assert.deepEqual(await s.tidy(args(null)), { freed: 0, expired: 0, kept: 5 });
+  assert.equal(await s.tidy(args(null)), null);
+  book.delete(hex(ANN));
+  assert.deepEqual(await s.tidy(args(null)), { freed: 3, expired: 0, kept: 2 });
+  assert.deepEqual(await s.tidy(args(NOW + 1)), { freed: 0, expired: 2, kept: 0 });
+});
+
+test('H13 rows claimed while the walk runs are counted once and stay; a second tidy meanwhile does nothing', async () => {
+  const w = world();
+  const s = storeOf(w, CAP20);
+  await fill(s, ANN, 8);
+  const { args } = bookOf(ANN, CY);
+  const realKeys = w.ports.rows.keys;
+  w.ports.rows.keys = async (p, l) => {
+    w.ports.rows.keys = realKeys; // once: a second walk that did run must fail here, not start a third
+    await fill(s, CY, 1); // before the listing: listed AND claimed meanwhile
+    const listed = await realKeys(p, l);
+    await fill(s, CY, 1); // after it
+    assert.equal(await s.tidy(args()), null);
+    return listed;
+  };
+  assert.deepEqual(await s.tidy(args()), { freed: 0, expired: 0, kept: 8 });
+  assert.equal(await rowsBy(w, CY), 2);
+  assert.equal(await s.claim(from(CY)), 'pass-full', 'two rows are its share: both were counted');
+});
+
+test('H13b counted once, not twice: one row claimed before the listing leaves room for a second', async () => {
+  const w = world();
+  const s = storeOf(w, CAP20);
+  await fill(s, ANN, 9);
+  const realKeys = w.ports.rows.keys;
+  w.ports.rows.keys = async (p, l) => { await fill(s, CY, 1); return realKeys(p, l); };
+  await s.tidy(bookOf(ANN, CY).args());
+  assert.equal(await s.claim(from(CY)), 'won');
+  assert.equal(await s.claim(from(CY)), 'pass-full');
+});
+
+test('H14 a lock in the middle of the walk stops it: it throws and deletes nothing more', async () => {
+  const w = world();
+  const s = storeOf(w);
+  await fill(s, ANN, 60);
+  await assert.rejects(s.tidy(bookOf().args(NOW, async () => { s.unload(); })), /locked/);
+  assert.equal(w.rows.size, 10, 'the first piece went, the second did not');
+});
+
+test('H15 an expired row that a claim takes over between the read and the delete stays', async () => {
+  const w = world();
+  const s = storeOf(w);
+  const old = from(ANN, { keepUntilEpoch: NOW + 1 });
+  assert.equal(await s.claim(old), 'won');
+  const { args } = bookOf(ANN);
+  const a = args(NOW + 1);
+  const got = await s.tidy({ ...a, passIds: async () => { assert.equal(await s.claim({ ...old, nowEpoch: NOW + 1, keepUntilEpoch: NOW + 9 }), 'won'); return a.passIds(); } });
+  assert.deepEqual(got, { freed: 0, expired: 0, kept: 0 });
+  assert.equal(w.rows.size, 1);
 });

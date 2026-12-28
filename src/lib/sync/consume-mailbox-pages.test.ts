@@ -1244,3 +1244,23 @@ test('misdated, over many rounds: a kept letter that fits later but is HELD keep
   for (let i = 0; i < 12; i++) await p.round({ note });
   assert.deepEqual(ids(box).filter((id) => id[0] === 'a'), ids(letters('a', 1, N)));
 });
+
+test('pass-full waits like a letter outside the date window: both kinds share the one room of their pass, and another pass has its own', async () => {
+  const kinds = (blob: string): ConsumeV2Verdict => (blob[0] === 'a' && Number(blob.slice(1)) % 2 === 0 ? { kind: 'policy', reason: 'pass-full', passId: 'a'.repeat(32) } : blob[0] === 'b' ? { kind: 'policy', reason: 'pass-full', passId: 'b'.repeat(32) } : dated(blob));
+  const r = relay([...letters('a', 1, N + 4), ...letters('b', 1, N + 2), ...letters('n', 1, 1)]);
+  const s = await consumeInboundContactUpdates(setup(r, { v2: v2({ verdictOf: kinds }) }).deps);
+  assert.deepEqual(r.acked().sort(), [...ids(letters('a', N + 1, N + 4)), ...ids(letters('b', N + 1, N + 2)), 'n1'].sort());
+  assert.deepEqual([s.notes, s.gateRefused?.['window-full']], [1, 6]);
+});
+
+test('pass-full: a letter that waited arrives once its pass has room again', async () => {
+  let room = false;
+  const box = letters('a', 1, 3);
+  const p = poller(box, { verdictOf: (b) => (room ? { kind: 'accepted' } : { kind: 'policy', reason: 'pass-full', passId: b[0].repeat(32) }) });
+  await p.round();
+  assert.equal(box.length, 3);
+  room = true;
+  p.t.ms += FULL_ROUND_EVERY_MS + 1;
+  await p.round();
+  assert.equal(box.length, 0);
+});

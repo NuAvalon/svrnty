@@ -404,7 +404,7 @@ export interface ConsumeDeps {
 
 /**
  * What the v2 gate decided about one blob (the transport's verdict, by shape: consume never imports the transport). POLICY: refused for what it is
- * (acked, counted, no record) except reason 'epoch-window', which is counted and NOT acked up to MISDATED_MAX letters of one pass (`passId`: whose it is). FAULT: this device could not decide (never acked, retried).
+ * (acked, counted, no record) except the reasons 'epoch-window' and 'pass-full', which are counted and NOT acked up to MISDATED_MAX letters of one pass, both kinds together (`passId`: whose it is). FAULT: this device could not decide (never acked, retried).
  */
 export type ConsumeV2Verdict = { kind: 'accepted' } | { kind: 'policy'; reason: string; passId?: string } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
 
@@ -445,7 +445,7 @@ export const HELD_UNKNOWN_MAX = 500;
 export const HELD_UNKNOWN_MAX_BYTES = 8 * 1024 * 1024;
 
 /**
- * So many letters of ONE pass may wait at the relay because their date is outside the window; every later one of that pass is acked unread. Without it one
+ * So many letters of ONE pass may wait at the relay because their date is outside the window, or because that pass holds its share of a replay store under pressure ('pass-full'); every later one of that pass is acked unread. Without it one
  * linked person could fill the mailbox with letters dated ahead, and nobody else's would get in. The FIRST ones stay, in the relay's order: a letter that
  * was kept is not let go later for a newer one, and a round from the start finds the same ones again. A letter this device could not judge for a while gets
  * room beside those, for as many again: whoever came in meanwhile stays, too, and a fault that hit the whole mailbox does not switch the bound off.
@@ -524,7 +524,7 @@ type Outcome =
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
   | { kind: 'terminal'; cls: TerminalClass; replay?: { code: string; key: 'spent' | 'forged' | 'failed' } } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
-  | { kind: 'retryable'; unknownPass?: true; misdatedOf?: string /* outside the date window, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
+  | { kind: 'retryable'; unknownPass?: true; misdatedOf?: string /* outside the date window, or over its share of the replay store, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
 /** Layer 3: tell the optional hop-trail hook. Fail-open: it can never affect consume. */
@@ -1495,7 +1495,7 @@ interface V2Cycle {
  * the blob went through the wrapped opener, so the verdict should exist. null here = the caller goes on to the v1 loss path, and that happens ONLY for an
  * ACCEPTED blob (a live, unblocked pass holder whose body is malformed: its row is the v1 behavior). A blob the gate never SAW (verdict null) is never cleared:
  * it writes no row (it may be a blocked sender's), is not attributed to the envelope, and does not prove the opener healthy.
- * POLICY => benign 'gate-refused' (acked, counted by the session, NO row), except 'epoch-window': counted, NOT acked (a receiver clock that is wrong in
+ * POLICY => benign 'gate-refused' (acked, counted by the session, NO row), except 'epoch-window' and 'pass-full': counted, NOT acked (a receiver clock that is wrong in
  * either direction must not destroy mail; the relay deletes it at its own TTL; the round acks those over MISDATED_MAX of one pass.
  * That a wrong clock HERE destroys none even so rests on the relay: it refuses a poll signed outside its own window, RELAY_OWNER_AUTH_WINDOW_MS, a setting), and 'unknown-pass' while a restore is recent (ConsumeV2.holdUnknownPass). FAULT => retryable, never acked.
  */
@@ -1516,7 +1516,7 @@ function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle, hol
   if (v.kind === 'policy') {
     if (v.reason !== 'not-hybrid') cycle.healthy = true; // anything but "not even a package" means the opener ran
     if (v.reason === 'unknown-pass' && holdUnknownPass) return { kind: 'retryable', unknownPass: true };
-    return v.reason === 'epoch-window' ? { kind: 'retryable', ...(v.passId !== undefined ? { misdatedOf: v.passId } : {}) } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
+    return v.reason === 'epoch-window' || v.reason === 'pass-full' ? { kind: 'retryable', ...(v.passId !== undefined ? { misdatedOf: v.passId } : {}) } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
   }
   cycle.faults[v.cause] = (cycle.faults[v.cause] ?? 0) + 1;
   if (v.cause === 'book' || v.cause === 'dedupe') cycle.healthy = true; // these happen AFTER a successful open
