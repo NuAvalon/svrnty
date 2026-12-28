@@ -589,6 +589,8 @@ export interface UpdateCarrier {
   onRelinkNeeded(handler: (peer: string) => Promise<void>): void;
   /** Standing: true unless linkState is 'ok' (never show it as linked); a read that fails = true. */
   relinkNeeded(peer: string): Promise<boolean>;
+  /** The ids of the rows of the key sets this phone's keys name for the contact now. It only reads the keys: asking it does not register the contact or change what the carrier visits. Throws when the keys cannot be read. */
+  heldRowIds(peer: string): Promise<string[]>;
   /** 'relink' (only a new pass exchange repairs it) / 'reconnecting' (restored, the current set not proved since) / 'ok'. A read that fails is never 'ok'. */
   linkState(peer: string): Promise<LinkState>;
   /** Called after a contact's row was reset: this phone's features resend their current state to that contact (an unacked block still arrives). */
@@ -791,6 +793,23 @@ function freshState(): PeerState {
     ackOwedAt: null,
     ended: false,
   };
+}
+
+/**
+ * The pair's relink reading and nothing else: yes when the contact's standing relink row is present or one of the pair's held rows owes that report.
+ * A row that cannot be opened, or any other read failure, THROWS here; the caller decides what its own fail-closed answer is.
+ */
+export async function carrierRelinkReading(
+  peer: string,
+  store: CarrierStore,
+  rowsOf: (peer: string) => Promise<string[]>,
+  readRow: (row: string) => Promise<PeerState | undefined> = (row) => store.getRow(row),
+): Promise<boolean> {
+  if ((await store.getRelink(peer)) !== null) return true;
+  for (const row of await rowsOf(peer)) {
+    if ((await readRow(row))?.relinkOwed) return true;
+  }
+  return false;
 }
 
 /** Marker payload: my epoch (16) || the contact epoch it is addressed to, zero = none (16) || the proof (16) || the challenge (16). */
@@ -1077,8 +1096,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
    * The rows this phone can use for a contact: the current key first (if any), then every other set, newest first.
    * More sets of one state than a contact may hold throws: the provider is wrong, and no set is silently left out.
    */
-  async function heldRows(peer: string): Promise<Row[]> {
-    known.add(peer);
+  async function keyRows(peer: string): Promise<Row[]> {
     const ks = await deps.keys(peer);
     if (!ks) return [];
     for (const state of ['waiting', 'leaving'] as const) {
@@ -1091,6 +1109,16 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       if (!rows.some((r) => r.id === id)) rows.push({ peer, id, key: o.key, passId: o.passId, role: o.state });
     }
     return rows;
+  }
+
+  async function heldRows(peer: string): Promise<Row[]> {
+    known.add(peer);
+    return keyRows(peer);
+  }
+
+  /** The exported read-only form: the same rows heldRows names, without touching the set of contacts the carrier visits. */
+  async function heldRowIdsOf(peer: string): Promise<string[]> {
+    return (await keyRows(peer)).map((r) => r.id);
   }
 
   /** Only the current set ever sends updates. */
@@ -2505,9 +2533,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
 
   async function linkStateOf(peer: string): Promise<LinkState> {
     try {
-      if ((await deps.store.getRelink(peer)) !== null) return 'relink';
-      // A restore taken on a leaving set whose flag the row's next tick has not written yet.
-      for (const r of await heldRows(peer)) if ((await getRow(r.id))?.relinkOwed) return 'relink';
+      // A restore taken on a leaving set whose flag the row's next tick has not written yet is read inside the same one reading.
+      if (await carrierRelinkReading(peer, deps.store, async (p) => (await heldRows(p)).map((r) => r.id), getRow)) return 'relink';
     } catch {
       return 'relink'; // can't tell: never "linked"
     }
@@ -2704,6 +2731,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     },
 
     linkState: linkStateOf,
+
+    heldRowIds: heldRowIdsOf,
 
     async relinkNeeded(peer) {
       return (await linkStateOf(peer)) !== 'ok';
