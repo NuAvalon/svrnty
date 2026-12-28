@@ -179,6 +179,20 @@ test('KF6 cost: an event that runs every viewer reads the whole book a few times
   assert.ok(reads.book <= 1 + 4 * N, `the whole book is read a few times per viewer, not once per contact per viewer (${reads.book} reads for ${N} viewers)`);
 });
 
+test('KF8 the plan\'s key reader answers only inside a plan: it throws before the first plan, and again after a run has ended', { timeout: 120_000 }, async () => {
+  const [bo, cy] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]);
+  for (const [i, p] of [bo, cy].entries()) { await addContact(A(), body(p, `Q${i}`) as never); await link(p); await show(p); }
+  const reads = { book: 0, rows: 0 };
+  const fill = createKnowFill(A(), quietCarrier().carrier, { onRead: (kind) => { reads[kind] += 1; }, pause: async () => {} });
+  await assert.rejects(fill.planKeySets(bo.fingerprint), /outside a plan/, 'before any plan');
+  await fill.book();
+  await assert.rejects(fill.planKeySets(bo.fingerprint), /outside a plan/, 'a book read that is not a plan\'s does not feed the plan\'s reader');
+  reads.book = 0;
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.ok(reads.book >= 2, `CONTROL: plans ran and read the book (${reads.book} reads)`);
+  await assert.rejects(fill.planKeySets(bo.fingerprint), /outside a plan/, 'after the run the old book is gone: no answer from it');
+});
+
 test('KF7 why no identity on the row reads settled: the store refuses another person\'s keys on such a contact, so the keys under that id can not change', async () => {
   // A contact in the book is filed under the full id its keys give. Without an identity there is no road for a key change: the store's
   // key guard (contact-identity.ts keepSamePerson, pinned by key-guard.test.ts) refuses other keys on the row, whichever field carries them.

@@ -61,6 +61,8 @@ export interface KnowFill {
   sender: KnowSender;
   /** The key list with the hold in front of it. Whoever builds the carrier gives it THIS as its key provider. */
   keySets(peer: string): Promise<CarrierKeySets | null>;
+  /** The key list as the wiring's plan reads it: answered from the book that plan read. Outside a plan it throws. */
+  planKeySets(peer: string): Promise<CarrierKeySets | null>;
   /** The book as it is now. Throws when any part of it can't be read. */
   book(): Promise<KnowBookEntry[]>;
   /** True while this person's key is unsettled, or they are not in the book. Throws when locked or unreadable. */
@@ -144,15 +146,21 @@ function tablesOf(owner: string): KnowTableStore {
 }
 
 export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: KnowFillOptions = {}): KnowFill {
-  // The book as the plan in progress read it. The wiring asks for the book once per plan and then for each contact's key sets, in
-  // the same callback; those key reads take "unsettled" from this, not from a read of their own.
-  // The rule a caller keeps: key sets are asked only inside a plan, after that plan's own book read. Then this is never older than
-  // the asking plan's book read: two plans that overlap can only replace it with a newer one.
+  // A book read by a plan in progress. The wiring asks for the book once per plan and then for each contact's key sets, in the
+  // same callback; those key reads take "unsettled" from this, not from a read of their own. With two plans at once it is the read
+  // that finished last, which one of them really made. When the last plan in progress ends it is set back to null, so a key read
+  // outside a plan throws and can never answer from an old book.
   let planned: Map<string, Person> | null = null;
-  const book = async (): Promise<KnowBookEntry[]> => {
+  let plansInProgress = 0;
+  const readBook = async (): Promise<Map<string, Person>> => {
     opts.onRead?.('book');
-    const people = await readPeople(owner);
-    planned = people;
+    return readPeople(owner);
+  };
+  const book = async (): Promise<KnowBookEntry[]> => [...(await readBook()).values()].map((p) => p.entry);
+  // The wiring's own book read, inside its plan.
+  const planBook = async (): Promise<KnowBookEntry[]> => {
+    const people = await readBook();
+    if (plansInProgress > 0) planned = people;
     return [...people.values()].map((p) => p.entry);
   };
 
@@ -200,9 +208,17 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     budget: createKnowAskBudget(),
     now: opts.now ?? (() => Date.now()),
     newRef: () => bytesToHex(randomBytes(16)),
-    book,
+    book: planBook,
     keySets: plannedKeySets,
-    sendRows: (viewer, decide) => sendKnowViewerRows(owner, viewer, decide),
+    async sendRows(viewer, decide) {
+      plansInProgress += 1;
+      try {
+        return await sendKnowViewerRows(owner, viewer, decide);
+      } finally {
+        plansInProgress -= 1;
+        if (plansInProgress === 0) planned = null;
+      }
+    },
     async readRow(viewer) {
       const r = await createKnowViewerPorts(owner).read(viewer);
       return r.state === 'read' ? r.row : null;
@@ -225,5 +241,5 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     pause: opts.pause ?? (() => new Promise<void>((r) => setTimeout(r, 0))),
   });
 
-  return { filler, receiver, sender, keySets, book, unsettled };
+  return { filler, receiver, sender, keySets, planKeySets: plannedKeySets, book, unsettled };
 }
