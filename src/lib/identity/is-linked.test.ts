@@ -697,3 +697,30 @@ test('L28 REAL STORE, the ports for many hear the relink fact as the single read
     setLinkedCarrierStoresHolder({ state: 'not-expected' });
   }
 });
+
+test('L29 REAL STORE, the ports for many read the relink fact ONCE per person, and one person\'s failure is never another\'s answer', async () => {
+  await initSessionKey(PASS);
+  try {
+    const o = owner();
+    await realLinkedOwner(o, P);
+    await realLinkedOwner(o, OTHER);
+    const h = await carrierHolder(P);
+    await h.store.setRelink(OTHER, 'pass1');
+    const reads = new Map<string, number>();
+    const getRelink = h.store.getRelink.bind(h.store);
+    h.store.getRelink = async (peer) => {
+      reads.set(peer, (reads.get(peer) ?? 0) + 1);
+      if (peer === P) throw new Error('unreadable relink row');
+      return getRelink(peer);
+    };
+    setLinkedCarrierStoresHolder({ state: 'expected', owner: o, stores: h.stores, heldRowIds: h.carrier.heldRowIds });
+    const many = linkedPortsForMany(o);
+    await assert.rejects(linkedOrThrow(o, P, many), /unreadable relink row/);
+    await assert.rejects(linkedOrThrow(o, P, many), /unreadable relink row/, 'the failure is kept for the pass: it throws again, it never turns into an answer');
+    assert.equal(await linkedOrThrow(o, OTHER, many), false, 'the other person: their own relink row, not linked');
+    assert.equal(await linkedOrThrow(o, OTHER, many), false);
+    assert.deepEqual([reads.get(P), reads.get(OTHER)], [1, 1], 'one read of the relink fact per person in one pass');
+  } finally {
+    setLinkedCarrierStoresHolder({ state: 'not-expected' });
+  }
+});
