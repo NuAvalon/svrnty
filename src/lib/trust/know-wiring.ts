@@ -53,7 +53,7 @@ import { KNOW_LETTER_FIELD_BYTES, packKnowLetter, readKnowLetter } from './know-
 import { applySmall, type SmallResult } from './know-small';
 import { KnowTableError } from './know-table';
 import { KnowTableUnreadableError, type KnowTablePosition, type KnowTableStore } from './know-table-store';
-import { decodeKnowTable } from './know-tables';
+import { decodeKnowTable, knowTableDigest } from './know-tables';
 import type { createKnowTies } from './know-ties';
 import { planKnowViewer, type KnowRandom, type KnowViewerRow } from './know-viewer-plan';
 
@@ -115,6 +115,8 @@ export interface KnowReceiver {
   /** ASKs that were due and not sent because the day's count was used up, since this receiver started. */
   asksDropped(): number;
 }
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((v, i) => v === b[i]);
 
 const newer = (at: KnowTablePosition, kept: KnowTablePosition | null): boolean =>
   kept === null || at.era > kept.era || (at.era === kept.era && at.seq > kept.seq);
@@ -178,6 +180,14 @@ export function createKnowReceiver(d: KnowReceiverDeps): KnowReceiver {
     if (read.part.kind === 'ask') return d.onAsk(msg.peer);
     const row = await standing(msg.peer);
     if (row === null || !newer(at, row.at)) return; // not in the book, or this letter was used already
+    if (read.part.kind === 'digest') {
+      // The periodic check. An empty row is owed a table already (its own road asks). A table that is the one the sender means: nothing,
+      // and nothing is written. Any other, or one of ours that can't be read as a table: it goes like a part that can't be used.
+      if (row.table === null) return;
+      let same = false;
+      try { same = sameBytes(knowTableDigest(row.table), read.part.digest); } catch { /* our own table is damaged */ }
+      return same ? undefined : unusable(msg.peer, at);
+    }
     if (read.part.kind === 'unusable' || row.table === null) return unusable(msg.peer, at);
     let result: SmallResult;
     try {

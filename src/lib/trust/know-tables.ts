@@ -68,6 +68,17 @@ export function decodeKnowTable(bytes: Uint8Array): KnowTable {
   return { edition: bytes.slice(0, KNOW_EDITION_BYTES), places: bytes.slice(HEAD) };
 }
 
+const DIGEST_DOMAIN = 'svrnty:know-digest:v1';
+/**
+ * The digest of one viewer's table for the periodic check: SHA-256(domain | the table's whole byte form), 32 bytes. The byte form
+ * begins with the edition, so the digest binds the places AND which table they are. It is worked out from the table as that viewer
+ * gets it, so two viewers' digests say nothing about each other.
+ */
+export function knowTableDigest(table: Uint8Array): Uint8Array {
+  decodeKnowTable(table); // not a table: throws, never a digest of something else
+  return sha256(concatBytes(lpStr(DIGEST_DOMAIN), lpBin(table)));
+}
+
 /** The padding of one place: HMAC-SHA256(pad key, domain | viewer | edition | place | writes), 32 bytes. */
 export function knowPadding({ padKey, viewerFp, edition, place, writes }: {
   padKey: Uint8Array;
