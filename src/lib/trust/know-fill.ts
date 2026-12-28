@@ -191,7 +191,11 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   /** The shared read for a plan that starts now: the kept one while it is current, young and the key rows are as they were; else a new one. */
   const sharedNow = async (): Promise<Shared> => {
     const kept = shared;
-    if (kept && current(kept) && now() - kept.at <= KNOW_EVENT_READ_MAX_AGE_MS && (await knowSharedReadStamp(owner)) === kept.stamp && current(kept)) return kept;
+    if (kept && current(kept) && now() - kept.at <= KNOW_EVENT_READ_MAX_AGE_MS) {
+      // The four key rows, absent ones included, as one string. A compare that can't be read counts as changed.
+      const same = await knowSharedReadStamp(owner).then((stamp) => stamp === kept.stamp, () => false);
+      if (same && current(kept)) return kept;
+    }
     const gen = generation;
     const lock = lockEpoch;
     const at = now();

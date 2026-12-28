@@ -188,8 +188,9 @@ test('KF8 the plan\'s key reader answers only inside a plan: no key sets before 
     pause: async () => {},
     onRead: (kind) => {
       reads[kind] += 1;
-      // A contact's key sets are being read: one of the two plans is in progress. Ask through the plan's reader for both, now.
-      if (kind === 'sets') inside.push(fill.planKeySets(bo.fingerprint, cy.fingerprint), fill.planKeySets(cy.fingerprint, bo.fingerprint));
+      // A contact's key sets are being read: one of the two plans is in progress. Ask through the plan's reader for both, ONCE
+      // (the asking reads key sets itself, so asking at every such read would never end).
+      if (kind === 'sets' && inside.length === 0) inside.push(fill.planKeySets(bo.fingerprint, cy.fingerprint), fill.planKeySets(cy.fingerprint, bo.fingerprint));
     },
   });
   const sets = await fill.keySets(bo.fingerprint);

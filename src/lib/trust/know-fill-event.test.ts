@@ -107,6 +107,7 @@ test('EV1 one event reads the book once and each contact\'s key sets once; its s
     assert.equal(c.reads.sets, N, 'each contact\'s key sets are read once for the event');
     assert.ok(c.reads.own >= N, 'every plan reads its own viewer');
     assert.equal(c.reads.rows, 0, 'no key read inside a plan looks a single person up in the rows');
+    assert.ok(TX - t0 <= 60 * N + 24, `at most 60 store transactions per viewer and a few (${TX - t0} for ${N})`);
     const again = TX;
     c.reads.book = 0; c.reads.sets = 0;
     await fill.filler.nudge({ kind: 'shown' });
