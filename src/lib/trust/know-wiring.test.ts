@@ -446,6 +446,23 @@ test('DG3 an old digest letter handed over after the table moved on changes noth
   assert.equal(w.sent.length, 0);
 });
 
+test('DG7 a digest letter that overtakes a SMALL still on its way: the table goes and ONE ask goes; the late SMALL asks nothing again; the FULL mends it', async () => {
+  const w = await world();
+  const { a } = await w.lit();
+  const hide = hideOf(a);
+  // The sender sent the SMALL (number 3) and then, at a round, the digest of the table it leads to (number 4). The digest comes first.
+  await w.letter(A, 4, check(hide.after));
+  assert.equal(await w.tables.tableOf(A), null, 'the table that does not match is dropped');
+  assert.deepEqual(w.sent.map((o) => [o.peer, o.ref]), [[A, 'ask-1']]);
+  const after = new Map(w.rows);
+  await w.letter(A, 3, hide.letter);
+  await w.letter(A, 3, hide.letter);
+  assert.deepEqual(w.rows, after, 'the late SMALL, older than the drop, writes nothing');
+  assert.equal(w.sent.length, 1, 'and asks nothing again');
+  await w.full(A, 5, hide.after);
+  assert.equal(digest(await w.tables.tableOf(A)), digest(hide.after));
+});
+
 test('DG4 an empty row and no row: a digest letter asks nothing itself and writes nothing', async () => {
   const w = await world();
   await w.receiver.openKnowRow(A);
