@@ -407,6 +407,10 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   // The sweep of waiting sets that are over: their passes leave the book in its one commit, and it tells the mirror itself.
   const sweepRows = body('export async function endWaitingSetsForOwner(');
   const SWEEP_KEY_LINE = 'const passBookKey = gatePassesSettingKey(ownerFingerprint);';
+  // Know's stamp of a shared read: the keys of the rows it compares, named on ONE line inside its own function. Pinned below: neither it nor its one reader writes or seals.
+  const stampKeys = body('export function knowSharedReadStampKeys(');
+  const stampRead = body('export async function knowSharedReadStamp(');
+  const STAMP_KEYS_LINE = 'pairKeysSettingKey(ownerFingerprint), secondSetsSettingKey(ownerFingerprint), gatePassesSettingKey(ownerFingerprint), gateOutboundSettingKey(ownerFingerprint),';
   assert.ok(sweepRows.includes('if (report.ended > 0) fireTrustEvidenceChange(ownerFingerprint);'), 'the sweep tells the mirror after a commit that took passes');
   const onlyIn = (fn: string, l: string): boolean => fn.split('\n').includes(l) && lines.filter((x) => x === l).length === 1;
   const uses = (name: string): string[] => lines.filter((l) => new RegExp(`\\b${name}\\b`).test(l));
@@ -429,6 +433,8 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
       // The giver retiring a leaving set (its pass leaves the book). Pinned below: its one caller tells the mirror.
       if (keyFn === 'gatePassesSettingKey' && l.trim() === RETIRE_KEYS_LINE && onlyIn(retireRows, l)) continue;
       if (keyFn === 'gatePassesSettingKey' && l.trim() === SWEEP_KEY_LINE && onlyIn(sweepRows, l)) continue;
+      // Know's stamp only READS the stored forms of the pass book and the outbound list, to tell whether a read it shares is still good.
+      if ((keyFn === 'gatePassesSettingKey' || keyFn === 'gateOutboundSettingKey') && l.trim() === STAMP_KEYS_LINE && onlyIn(stampKeys, l)) continue;
       const ok = new RegExp(`^function ${keyFn}\\(`).test(l) || /readSealed\(/.test(l) || /notifyingUpdate\(/.test(l) || /settingKey: /.test(l) || (keyFn === 'trustGrantsSettingKey' && /const key = trustGrantsSettingKey\(/.test(l));
       assert.ok(ok, `${keyFn} is used outside a definition, a read, the notifying factory, the list or the reset: ${l.trim().slice(0, 110)}`);
     }
@@ -457,6 +463,8 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const back = src.slice(src.indexOf('export async function restoreCarriedLinks('), src.indexOf('\n}\n', src.indexOf('export async function restoreCarriedLinks(')));
   assert.equal((back.match(/\bseal(Outbound)?GatePasses\(/g) ?? []).length, 2, 'the restore seals each list once');
   assert.match(back, /if \(await sealedCommit\([^\n]*\n\s*fireTrustEvidenceChange\(ownerFingerprint\);/, 'and tells the mirror after its commit');
+  assert.doesNotMatch(stampKeys + stampRead, /sealedCommit|commitExtra|txPut|txAdd|txDelete|\bseal[A-Z]\w*\(/, "Know's stamp writes nothing and seals nothing");
+  assert.equal((src.match(/\bknowSharedReadStampKeys\(/g) ?? []).length, 2, "the stamp's key list: its definition and the stamp reader, nothing else in the store");
   const vaultRead = src.slice(src.indexOf('export async function readLinksForVault('), src.indexOf('\n}\n', src.indexOf('export async function readLinksForVault(')));
   assert.doesNotMatch(vaultRead, /sealedCommit|txPut|txAdd|txDelete/, 'the export writes nothing');
   const setRows = src.slice(src.indexOf('export async function joinerSetRows('), src.indexOf('\n}\n', src.indexOf('export async function joinerSetRows(')));
