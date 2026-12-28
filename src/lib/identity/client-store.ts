@@ -42,6 +42,7 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
 import { type ExactLatch, createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
+import { createSealedKnowTableStore, type KnowTableStore } from '../trust/know-table-store';
 import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
 import type { KnowViewerRow } from '../trust/know-viewer-plan';
 import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
@@ -10610,6 +10611,17 @@ export function createKnowSessionPorts(ownerFingerprint: string, record: (r: Kno
 export function createKnowViewerPorts(ownerFingerprint: string): KnowViewerStore {
   const snapshot = pinnedSnapshot();
   return createSealedKnowViewerStore({ owner: ownerFingerprint, rowIdOf: (v) => knowRowIdOf(ownerFingerprint, v), kv: knowSettingsKV(snapshot), sealer: knowSessionSealer(ownerFingerprint, snapshot) });
+}
+
+/** The tables received from contacts (know-table-store.ts) over the app's IndexedDB for one owner, sealed like the Know session rows (same sealer, same row-id key, own
+ *  family). Build one per operation: its seals and swaps share one pinned snapshot. `unlocked` is the session's state at each call, so a row that can't be opened
+ *  while the session is locked fails the call and is never taken for a damaged row. Nothing calls this yet. */
+export function createKnowTablePorts(ownerFingerprint: string): KnowTableStore {
+  const snapshot = pinnedSnapshot();
+  return createSealedKnowTableStore({
+    owner: ownerFingerprint, rowIdOf: (c) => knowRowIdOf(ownerFingerprint, c), kv: knowSettingsKV(snapshot), sealer: knowSessionSealer(ownerFingerprint, snapshot),
+    unlocked: () => _sessionKey !== null,
+  });
 }
 
 function knowViewerDeps(ownerFingerprint: string, snap: SessionSnapshot): KnowViewerLeaveDeps {
