@@ -12,17 +12,19 @@ test.describe.configure({ mode: 'serial' });
 
 /**
  * A MEASUREMENT, started by hand, not a gate: what ONE Know filler event costs in a REAL browser (real IndexedDB, real AES-GCM, the real
- * contact store and the real Know fill; a carrier that keeps and sends nothing), at 10, 40 and 240 contacts who are all linked, shown and
+ * contact store and the real Know fill; a carrier that keeps and sends nothing), at 10, 40, 80, 120 and 240 contacts who are all linked, shown and
  * hold a pair key. For each size it prints one line "KNOW-EVENT-COST {...}" with: the store transactions and the milliseconds of the
  * first event (every viewer gets a letter) and of the same event again (nothing changed), the reads the fill reports, and how many
- * transactions the page opens by itself in five idle seconds (the app's own, which the event's count includes).
+ * transactions the page opens by itself in five idle seconds (the app's own, which the event's count includes), and the time and the
+ * transactions of one read of the whole book alone. While an event runs, the page prints "KNOW-EVENT-PROGRESS {...}" every 30 seconds,
+ * so a run that is stopped still says how far it came.
  * It asserts only that every contact was planned as a viewer. The numbers are for a person to read.
  * Skipped in the suite: 240 contacts takes minutes. To run it, take the skip line out in a commit that is never pushed.
  */
 test.skip(true, 'a measurement started by hand; see the comment above');
 
 const PASS = 'e2e-passphrase-for-this-run';
-const SIZES = [10, 40, 240];
+const SIZES = [10, 40, 80, 120, 240];
 
 const bundle = (file: string): string =>
   execFileSync('node_modules/.bin/esbuild', [file, '--bundle', '--format=iife', '--platform=browser', '--alias:@=./src', '--external:circomlibjs'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
@@ -51,6 +53,7 @@ async function card(i: number): Promise<KnowCostCard> {
 for (const n of SIZES) {
   test(`one Know event at ${n} contacts: store transactions and time, first and repeated`, async ({ page }) => {
     test.setTimeout(90 * 60_000);
+    page.on('console', (m) => { if (m.text().startsWith('KNOW-EVENT-PROGRESS')) console.log(`n=${n} ${m.text()}`); });
     await genesis(page, 'Gina');
     await page.addScriptTag({ content: bundle('e2e/helpers/know-event-cost-harness.ts') });
     await page.evaluate((p) => window.__kc.init(p), PASS);
@@ -63,9 +66,11 @@ for (const n of SIZES) {
     }
 
     const idle5s = await page.evaluate(() => window.__kc.idle(5_000));
+    const book = await page.evaluate(() => window.__kc.book());
+    console.log(`KNOW-EVENT-BOOK ${JSON.stringify({ n, book })}`);
     const first: KnowCostEvent = await page.evaluate(() => window.__kc.event(true));
     const again: KnowCostEvent = await page.evaluate(() => window.__kc.event(false));
-    const line = `KNOW-EVENT-COST ${JSON.stringify({ n, idle5s, first, again })}`;
+    const line = `KNOW-EVENT-COST ${JSON.stringify({ n, idle5s, book, first, again })}`;
     console.log(line);
     test.info().annotations.push({ type: 'know-event-cost', description: line });
 

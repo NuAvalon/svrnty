@@ -19,6 +19,8 @@ declare global {
       seed(cards: KnowCostCard[], from: number): Promise<number>;
       /** One filler event ('shown') over everybody. `fresh` builds a new fill first; otherwise the one from the last call is used again. */
       event(fresh: boolean): Promise<KnowCostEvent>;
+      /** One read of the whole book alone (every contact with link, latch and hold): its time and its store transactions. */
+      book(): Promise<{ ms: number; tx: number; people: number }>;
       /** Store transactions the page opens by itself in this many milliseconds, with no event running. */
       idle(ms: number): Promise<number>;
     };
@@ -76,8 +78,22 @@ window.__kc = {
     sends = 0; sent = new Set(); reads = {};
     const tx0 = TX;
     const t0 = performance.now();
-    await fill.filler.nudge({ kind: 'shown' } as never);
-    return { ms: Math.round(performance.now() - t0), tx: TX - tx0, sends, viewers: sent.size, reads: { ...reads } };
+    const state = (): KnowCostEvent => ({ ms: Math.round(performance.now() - t0), tx: TX - tx0, sends, viewers: sent.size, reads: { ...reads } });
+    // Every 30 s while the event runs, so a run that is stopped still says how far it came.
+    const tick = setInterval(() => console.log(`KNOW-EVENT-PROGRESS ${JSON.stringify(state())}`), 30_000);
+    try {
+      await fill.filler.nudge({ kind: 'shown' } as never);
+    } finally {
+      clearInterval(tick);
+    }
+    return state();
+  },
+  async book() {
+    const f = fill ?? createKnowFill(owner, { async send() { return { seq: BigInt(0) }; }, onDeliver() {}, onRowReset() {}, onPhoneAcked() {} } as never, {} as never);
+    const tx0 = TX;
+    const t0 = performance.now();
+    const people = (await f.book()).length;
+    return { ms: Math.round(performance.now() - t0), tx: TX - tx0, people };
   },
   async idle(ms) {
     const tx0 = TX;
