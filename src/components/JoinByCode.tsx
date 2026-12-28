@@ -24,6 +24,7 @@ import { createPortal } from 'react-dom';
 import { JoinerCeremony } from '@/components/JoinerCeremony';
 import { ScanToJoin } from '@/components/ScanToJoin';
 import { parseInviteUrl, type ParsedInvite } from '@/lib/invite/parseInviteUrl';
+import { OTHER_SERVER } from '@/lib/invite/meeting-copy';
 import { solarEmber as E } from '@/components/recovery/solar-ember';
 
 type Props = {
@@ -69,6 +70,10 @@ export function JoinByCode({ open, onClose, embedded = false }: Props) {
   const handleJoin = () => {
     // INV-4: the untrusted paste crosses the trust boundary here and only here.
     const parsed = parseInviteUrl(input);
+    if (parsed === 'other-server') {
+      setError(OTHER_SERVER);
+      return;
+    }
     if (!parsed) {
       // INV-5: fixed message — NEVER echo `input` (it carries the #key). Surface no fragment.
       setError(

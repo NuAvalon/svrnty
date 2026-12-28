@@ -9,6 +9,7 @@
 // Error strings are compile-time constants — no input interpolation.
 
 import { parseInviteUrl, type ParsedInvite } from './parseInviteUrl';
+import { OTHER_SERVER } from './meeting-copy';
 
 /** Fixed — camera API missing, insecure context, or a non-permission failure. */
 export const SCAN_ERROR_CAMERA =
@@ -32,6 +33,7 @@ export type ScanInviteResult =
  */
 export function inviteFromScannedText(raw: unknown): ScanInviteResult {
   const parsed = parseInviteUrl(raw);
+  if (parsed === 'other-server') return { ok: false, error: OTHER_SERVER };
   if (!parsed) return { ok: false, error: SCAN_ERROR_NOT_INVITE };
   return { ok: true, invite: parsed };
 }

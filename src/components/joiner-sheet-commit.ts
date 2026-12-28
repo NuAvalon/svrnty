@@ -75,11 +75,36 @@ export const ANSWER_WAIT_MS = 15_000;
  * The send's outcome, or 'not-delivered' once `ms` has passed: the done screen then says the answer didn't reach them, never that it was sent. The send itself goes on;
  * if it lands late, opening the link again sends the same set again, which the giver's side already expects.
  */
-export function answerWithin<T extends string>(send: Promise<T>, ms: number = ANSWER_WAIT_MS, timer: (fn: () => void, ms: number) => unknown = setTimeout): Promise<T | 'not-delivered'> {
+export function answerWithin<T>(send: Promise<T>, ms: number = ANSWER_WAIT_MS, timer: (fn: () => void, ms: number) => unknown = setTimeout): Promise<T | 'not-delivered'> {
   return new Promise((resolve) => {
     let settled = false;
     const finish = (v: T | 'not-delivered') => { if (!settled) { settled = true; resolve(v); } };
     timer(() => finish('not-delivered'), ms);
     send.then(finish, () => finish('not-delivered'));
   });
+}
+
+export interface TimedMeetingAnswerResult {
+  state: 'sent' | 'waiting' | 'expired' | 'withheld' | 'failed';
+  recordKept: boolean;
+}
+
+/**
+ * The meeting answer's local record step is not relay time. Wait for that step itself to end (the record callback, or the
+ * send ending before any record can exist); only then start the ordinary 15 second limit around the POST. A slow local
+ * write therefore shows nothing final, while a relay still hanging after the record exists is honestly "waiting".
+ */
+export async function meetAnswerOutcomeWithin<T extends TimedMeetingAnswerResult>(
+  start: (afterRecord: () => void) => Promise<T>,
+  ms: number = ANSWER_WAIT_MS,
+  timer: (fn: () => void, ms: number) => unknown = setTimeout,
+): Promise<T> {
+  let recordWritten = false;
+  let markRecord!: () => void;
+  const recordStep = new Promise<void>((resolve) => { markRecord = resolve; });
+  const send = start(() => { recordWritten = true; markRecord(); });
+  await Promise.race([recordStep, send.then(() => undefined, () => undefined)]);
+  if (!recordWritten) return send;
+  const outcome = await answerWithin(send, ms, timer);
+  return outcome === 'not-delivered' ? { state: 'waiting', recordKept: true } as T : outcome;
 }

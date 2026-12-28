@@ -198,7 +198,7 @@ test('wrapper follows the same paste and kept link classification', async () => 
   delete stripped.identity.identity_first_hash;
   assert.equal((await classifyImportedCard({ ...stripped, signature: undefined })).branch, 2);
   const link = readFileSync('src/components/JoinerCeremony.tsx', 'utf8');
-  assert.match(link, /card: parsed,/, 'keep wrapper through second classification');
+  assert.match(link, /card: invitePkg \?\? parsed,/, 'keep the wrapper, or the whole package from a meeting, through second classification');
   assert.match(link, /classifyImportedCard\(peer\.card,/);
   assert.match(readFileSync('src/components/ContactManagement.tsx', 'utf8'), /cardIdentity\(card\)/);
 });
@@ -435,5 +435,7 @@ test('nobody sends a document yet', () => {
     }
   };
   walk('src');
-  assert.deepEqual(callers.sort(), ['src/lib/identity/identity-card-sign.ts', 'src/lib/identity/identity-document-carry.ts', 'src/lib/invite/meeting-answer.ts', 'src/lib/invite/meeting.ts']);
+  assert.deepEqual(callers.sort(), ['src/lib/identity/identity-card-sign.ts', 'src/lib/identity/identity-document-carry.ts', 'src/lib/invite/meeting-answer.ts', 'src/lib/invite/meeting.ts', 'src/lib/sync/send-meet-answer.ts']);
+  // The joiner's answer from a meeting builds one, but hands no document and no first message along.
+  assert.doesNotMatch(readFileSync('src/lib/sync/send-meet-answer.ts', 'utf8'), /\bdocument\b|identity_first|firstMessage/);
 });

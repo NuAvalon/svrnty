@@ -29,6 +29,7 @@ import {
   getActiveFingerprint,
   loadIdentity,
   loadKey,
+  loadPQKeys,
   updateContact,
   getContactByFingerprint,
   storeHeldShard,
@@ -50,6 +51,11 @@ import {
   assertBookOpens,
 } from '@/lib/identity/client-store';
 import { sendJoinerResponse } from '@/lib/sync/send-joiner-response';
+import { pqSigningSecretForMeetAnswer, realMeetAnswerDeps, sendMeetAnswer, sendMeetAnswersOnEvent, type MeetAnswerSendResult } from '@/lib/sync/send-meet-answer';
+import { parseInvitePackage, verifyInvitePackage, type InvitePackage, type MeetBlock } from '@/lib/invite/meeting';
+import { INVITE_EXPIRED, INVITE_FRESH_LINK, meetAnswerDoneLines, OTHER_SERVER } from '@/lib/invite/meeting-copy';
+import { ownBuildOrigin } from '@/lib/config/domain';
+import { isMeetingInviteLive } from '@/lib/claim-gates';
 import { blockedInBook } from '@/lib/sync/contact-update-gate';
 import { admitsPersonOfRow } from '@/lib/trust/admit-person';
 import { alreadyKnownCopy } from './joiner-done-copy';
@@ -60,7 +66,7 @@ import { BlockedAddNotice, type BlockedAdd } from './contacts/BlockedAddNotice';
 import { giverBlockedState, runKnownGiverTail, type GiverBlockedState } from './joiner-known-giver';
 import { emitContactChange } from '@/lib/contacts/contact-events';
 import { emailFromOutside, nameFromOutside } from '@/lib/contacts/contact-text';
-import { cardIdentity, classifyImportedCard } from '@/lib/identity/identity-card-sign';
+import { cardIdentity, classifyDetachedCard, classifyImportedCard } from '@/lib/identity/identity-card-sign';
 import type { DocumentResult } from '@/lib/identity/identity-document-carry';
 import { knownCardBackfill } from '@/lib/contacts/known-card-backfill';
 import { authorityPinConflictMessage, gateAuthorityPinConflictMessage } from '@/lib/identity/authority-pin-copy';
@@ -83,7 +89,7 @@ import { admitWithVisibility, savedChoicesRow } from '@/lib/contacts/pending-vis
 import { isStaleTab, joinerVisibilityStart, type VisibilityStart } from '@/lib/contacts/visibility-start';
 import { acceptEnabled, anewLine, doneLines, doneLinesNew, JOINER_SHEET_COPY, sheetLead, sheetRow, wideningWarnings, type LensOutcome, type SheetRow } from './joiner-sheet';
 import { acceptSheet, type SheetPick } from './joiner-sheet-accept';
-import { answerWithin, sheetArrival, sheetCommit, type SheetLensChoice } from './joiner-sheet-commit';
+import { answerWithin, meetAnswerOutcomeWithin, sheetArrival, sheetCommit, type SheetLensChoice } from './joiner-sheet-commit';
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { acceptJoinerSheet } from '@/lib/trust/joiner-accept';
 import { realJoinerAcceptDeps } from '@/lib/trust/joiner-accept-real';
@@ -138,6 +144,8 @@ interface PeerCard {
   // the unlocked session, which this screen only has after the person unlocks.
   card: unknown;
   alarm: 'quiet' | 'loud' | 'soft-info';
+  /** A one-time meeting invite's verified block; null for the ordinary Grow card. */
+  meet: MeetBlock | null;
 }
 
 type Phase = 'loading' | 'card' | 'done';
@@ -145,6 +153,7 @@ type Phase = 'loading' | 'card' | 'done';
 /** Errors are told apart by their code, never by their text. */
 const codeOf = (e: unknown): unknown => (typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined);
 const methodLabel = (kind: string): string => methodKindLabel(kind as OwnerMethodKind);
+const textField = (v: unknown): string => typeof v === 'string' ? v : '';
 
 async function heldCollisionName(ownerFp: string, err: AdmitIdentityCollisionError): Promise<string> {
   if (!err.heldId) return '';
@@ -228,6 +237,44 @@ async function depositJoinerResponse(ownerFp: string, peer: PeerCard, code: stri
   } catch (err) {
     console.warn('[joiner-response] deposit failed (gate entry stands locally):', err);
     return 'not-delivered';
+  }
+}
+
+/**
+ * The meeting-invite answer. It never falls back to the giver's ordinary mailbox: only the verified block's box and keys are used.
+ * The same sheet commit's carried pass goes into the signed answer; a key/identity/read failure happens before the waiting record can exist.
+ */
+async function depositMeetAnswer(ownerFp: string, peer: PeerCard, code: string, carried: JoinerCarriedPass | null, afterRecord?: () => void): Promise<MeetAnswerSendResult> {
+  const failed = (status: string): MeetAnswerSendResult => ({ state: 'failed', status, recordKept: false });
+  try {
+    if (!peer.meet) return failed('no-meet');
+    const got = await keyForDeposit(ownerFp, { loadKey });
+    if (got.stop) return failed(got.stop);
+    const [id, pq] = await Promise.all([loadIdentity(ownerFp), loadPQKeys(ownerFp)]);
+    const ownPub: string = id?.identity?.public_key || '';
+    const displayName: string = id?.identity?.display_name || id?.identity?.name || '';
+    const ownPin = canonicalAuthorityPin(id?.next_authority_commitment ?? id?.identity?.next_authority_commitment);
+    const relayOrigin = ownBuildOrigin();
+    if (!ownPub || !id?.post_quantum?.kem_public_key || !id?.post_quantum?.sig_public_key || !relayOrigin) return failed('identity-unreadable');
+    return await sendMeetAnswer(
+      {
+        fingerprint: ownerFp,
+        epoch: 0,
+        publicKeyArmored: ownPub,
+        displayName,
+        privateKeyArmored: got.key.privateKey,
+        passphrase: got.key.passphrase,
+        pqKemPublicKey: id.post_quantum.kem_public_key,
+        pqSigPublicKey: id.post_quantum.sig_public_key,
+        pqSigningSecret: pqSigningSecretForMeetAnswer(pq),
+        ...(ownPin ? { nextAuthorityCommitment: ownPin } : {}),
+        ...(carried ? { carriedPass: carried } : {}),
+      },
+      { meet: peer.meet, code, relayOrigin },
+      afterRecord ? { ...realMeetAnswerDeps, afterRecord } : realMeetAnswerDeps,
+    );
+  } catch {
+    return failed('identity-unreadable');
   }
 }
 
@@ -333,32 +380,64 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
           return;
         }
 
-        const p = cardIdentity(parsed);
-        // C2 / Invariant-1 + signature: classify the card BEFORE showing the reassuring fingerprint box or
-        // persisting anything. Branch 1 (fp↔key fail / malformed) refuses the card — otherwise the
-        // out-of-band "is this your fingerprint?" ritual would falsely pass while the stored key is an
-        // attacker's. Branches 2/3/4 import the classical contact; the pq sub-disposition decides whether
-        // the authenticated pq_kem/pq_sig is stored (spec §4). THIS IS THE ANTI-SPOOF GATE — unchanged.
-        const d = await classifyImportedCard(parsed); // beacon-key: unused here (checked at persist time, with my own key and the held key)
-        if (cancelled) return;
+        // A meeting invite is the signed package {card, meet}; an ordinary Grow card keeps the old road. The block is verified
+        // BEFORE the reassuring card is drawn: a true card with a forged or expired block must not become an answer somewhere else.
+        const invitePkg = parseInvitePackage(decrypted);
+        let cardPayload: unknown = parsed;
+        let meet: MeetBlock | null = null;
+        let d: Awaited<ReturnType<typeof classifyImportedCard>>;
+        if (invitePkg) {
+          if (!isMeetingInviteLive()) {
+            setError(INVITE_FRESH_LINK);
+            return;
+          }
+          const origin = ownBuildOrigin();
+          const verdict = origin ? await verifyInvitePackage(invitePkg, { relayOrigin: origin, now: Date.now() }) : { refused: 'bad-card' as const };
+          if (cancelled) return;
+          if ('refused' in verdict) {
+            setError(verdict.refused === 'other-server' ? OTHER_SERVER : verdict.refused === 'expired' ? INVITE_EXPIRED : INVITE_FRESH_LINK);
+            return;
+          }
+          d = verdict.card;
+          cardPayload = invitePkg.card;
+          meet = invitePkg.meet;
+        } else {
+          if (isMeetingInviteLive()) {
+            // The meeting format is the invite format: a bare card is not an invite any more. A recovery piece returned above;
+            // anything else stops here with nothing written and nothing sent.
+            setError(INVITE_FRESH_LINK);
+            return;
+          }
+          // C2 / Invariant-1 + signature: classify the card BEFORE showing the reassuring fingerprint box or
+          // persisting anything. Branch 1 (fp↔key fail / malformed) refuses the card — otherwise the
+          // out-of-band "is this your fingerprint?" ritual would falsely pass while the stored key is an
+          // attacker's. Branches 2/3/4 import the classical contact; the pq sub-disposition decides whether
+          // the authenticated pq_kem/pq_sig is stored (spec §4). THIS IS THE ANTI-SPOOF GATE — unchanged.
+          d = await classifyImportedCard(parsed); // beacon-key: unused here (checked at persist time, with my own key and the held key)
+          if (cancelled) return;
+        }
         if (!d.importClassical) {
-          setError(
-            'This card could not be verified — its fingerprint does not match its key, so it was not imported. Ask them to send you a fresh link.',
-          );
+          setError(invitePkg
+            ? INVITE_FRESH_LINK
+            : 'This card could not be verified — its fingerprint does not match its key, so it was not imported. Ask them to send you a fresh link.');
           return;
         }
+        const p = (invitePkg ? invitePkg.card.identity : cardIdentity(cardPayload)) as Record<string, unknown>;
         setKind('card');
         setPeer({
           name: nameFromOutside(p.display_name, p.name, p.peer_name),
-          fingerprint: p.fingerprint || p.peer_fingerprint || '',
-          publicKey: p.public_key || p.publicKey || '',
+          fingerprint: textField(p.fingerprint) || textField(p.peer_fingerprint),
+          publicKey: textField(p.public_key) || textField(p.publicKey),
           email: emailFromOutside(p.email),
           pq: d.pq,
           deviceMailbox: d.deviceMailbox,
           authorityPin: d.authorityPin,
           document: d.document,
-          card: parsed,
+          // A meeting card is in the detached signature format. Keep its whole verified package so the known-contact checks reclassify it
+          // through the detached-card path, with whatever identity-document fields it truly carries; never invent undefined document fields.
+          card: invitePkg ?? parsed,
           alarm: d.alarm === 'reject' ? 'quiet' : d.alarm,
+          meet,
         });
         setPhase('card');
       } catch (err: any) {
@@ -379,6 +458,19 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
   useEffect(() => {
     return subscribeSessionLock(() => { setRow('unknown'); setDrawn(null); setStage('choose'); setPickKind(null); setConfirmed(new Set()); });
   }, []);
+
+  // Unlock/app-open/foreground/online retry of waiting meeting answers. The module itself is dark while isMeetingInviteLive is false.
+  useEffect(() => {
+    if (!ownerFp || !isMeetingInviteLive()) return;
+    const again = () => { if (document.visibilityState === 'visible') void sendMeetAnswersOnEvent(ownerFp); };
+    again();
+    window.addEventListener('online', again);
+    document.addEventListener('visibilitychange', again);
+    return () => {
+      window.removeEventListener('online', again);
+      document.removeEventListener('visibilitychange', again);
+    };
+  }, [ownerFp]);
 
   // --- The joiner's sheet. It is the joiner's Admit: Accept makes the giver a contact, with what the sheet shows, in ONE commit, and only then sends the answer. ---
   // Drawn only from an open session: a locked book can't say whether this person is already a contact (row 'unknown' = the unlock comes first).
@@ -446,10 +538,15 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
     if (!peer || !ownerFp) return false;
     // The beacon key (the shared decision): checked against my own key and the key this contact holds, now that the session is unlocked.
     const ownBeacon = await ownBeaconFrom(() => readBeaconKeyRecord(ownerFp), beaconPublicKeyOf);
-    const beaconDisposition = await classifyImportedCard(peer.card, {
-      ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
-      knownBeacon: knownBeaconOf(existing),
-    });
+    const beaconDisposition = peer.meet
+      ? await classifyDetachedCard((peer.card as InvitePackage).card, peer.card as InvitePackage, {
+        ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
+        knownBeacon: knownBeaconOf(existing),
+      })
+      : await classifyImportedCard(peer.card, {
+        ownBeaconPublicKey: ownBeacon.state === 'readable' ? ownBeacon.publicKey : undefined,
+        knownBeacon: knownBeaconOf(existing),
+      });
     const rowId = await rowDerivedId(existing); // the id the ROW's own keys hash to: a key is stored only for the identity this row IS
     const rowKeys = rowKeysOf(existing); // the keys that id came from: the writes below refuse a row whose keys are not these
     const beaconIntake = decideBeaconIntake(existing, beaconDisposition, ownBeacon, rowId);
@@ -596,6 +693,13 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       if (collisionLine) setIdentityCollisionNote(collisionLine);
       const carried = end.result.carried;
       const lensName = lens ? lensById(lens.bag, lens.plan.toLensId)?.name ?? null : null;
+      if (row === 'new' && peer.meet) {
+        // The local write of the waiting record is not relay time: the done screen waits for it, then bounds only the POST.
+        const result = await meetAnswerOutcomeWithin((afterRecord) => depositMeetAnswer(ownerFp, peer, code, carried, afterRecord));
+        setDoneText(meetAnswerDoneLines(result.state, peer.name, result.recordKept));
+        setPhase('done');
+        return;
+      }
       if (row === 'new') {
         // The done line says whether the answer went, so it waits for the send, but never longer than answerWithin allows (the person is a contact already).
         const outcome = await answerWithin(depositJoinerResponse(ownerFp, peer, code, carried));
@@ -607,15 +711,19 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
       }
       // Somebody already in the book: the Block is read again at send time (the known-giver tail); only a fresh 'not-blocked' read sends.
       const sending: { outcome?: Promise<DepositOutcome> } = {};
+      const meetingSending: { outcome?: Promise<MeetAnswerSendResult> } = {};
       const state = await runKnownGiverTail({
         readBook: () => getAllContacts(ownerFp),
         admits: admitsPersonOfRow,
         existing: existingRow,
         show: setGiverState,
-        deposit: () => { sending.outcome = depositJoinerResponse(ownerFp, peer, code, carried); },
+        deposit: () => { if (peer.meet) meetingSending.outcome = meetAnswerOutcomeWithin((afterRecord) => depositMeetAnswer(ownerFp, peer, code, carried, afterRecord)); else sending.outcome = depositJoinerResponse(ownerFp, peer, code, carried); },
         done: () => undefined,
       });
-      if (state === 'not-blocked' && sending.outcome) {
+      if (state === 'not-blocked' && peer.meet && meetingSending.outcome) {
+        const result = await meetingSending.outcome;
+        setDoneText(meetAnswerDoneLines(result.state, existingRow?.name ?? peer.name, result.recordKept));
+      } else if (state === 'not-blocked' && !peer.meet && sending.outcome) {
         const outcome = await answerWithin(sending.outcome);
         const before = lensBook ? lensForRecipient(lensBook, peer.fingerprint) : null;
         const changedTo = lens && lens.plan.toLensId !== before ? lensName : null;
@@ -649,7 +757,7 @@ function OneJoin({ code, keyFragment, onStartOver }: { code: string; keyFragment
         admits: admitsPersonOfRow,
         existing: existingRow,
         show: setGiverState,
-        deposit: () => void depositJoinerResponse(ownerFp, peer, code, null),
+        deposit: () => { if (!peer.meet) void depositJoinerResponse(ownerFp, peer, code, null); },
         done: () => setPhase('done'),
       });
     } catch (err: any) {
