@@ -354,6 +354,10 @@ function digestWorld(people: string[] = [A, B, C]) {
     /** Due when the viewer is in this set; the window each was asked with is kept. */
     due: new Set<string>(),
     lockAfterRuns: -1,
+    /** How many clock writes still fail; the viewers whose next digestDue, or next run with a digest, throws once. */
+    writeFails: 0,
+    dueThrows: new Set<string>(),
+    runThrows: new Set<string>(),
   };
   const asked: Array<{ viewer: string; since: number; now: number }> = [];
   const runs: Array<{ viewer: string; digest: { since: number; now: number } | null }> = [];
@@ -364,9 +368,14 @@ function digestWorld(people: string[] = [A, B, C]) {
       async run(viewer, opts) {
         runs.push({ viewer, digest: opts?.digest ?? null });
         if (runs.length === s.lockAfterRuns) s.locked = true;
+        if (opts?.digest && s.runThrows.delete(viewer)) throw new Error('the run failed');
         return { waiting: false };
       },
-      async digestDue(viewer, window) { asked.push({ viewer, ...window }); return s.due.has(viewer); },
+      async digestDue(viewer, window) {
+        asked.push({ viewer, ...window });
+        if (s.dueThrows.delete(viewer)) throw new Error('the key set is unreadable');
+        return s.due.has(viewer);
+      },
     },
     receiver: { async openKnowRow() { return 'open' as const; }, async forgetKnowPeer() {}, async askForEmptyKnowRows() {} },
     unlocked: () => !s.locked,
@@ -377,7 +386,11 @@ function digestWorld(people: string[] = [A, B, C]) {
     now: () => s.now,
     digestClock: {
       async read() { reads += 1; if (s.clockFails) throw new Error('the clock row is unreadable'); return s.stored; },
-      async write(at) { writes.push(at); s.stored = at; },
+      async write(at) {
+        if (s.writeFails > 0) { s.writeFails -= 1; throw new Error('the clock row could not be written'); }
+        writes.push(at);
+        s.stored = at;
+      },
     },
   });
   return { s, asked, runs, writes, filler, reads: () => reads };
@@ -446,6 +459,11 @@ test('FD5 a round cut short by a lock stores nothing, so the next round goes aga
   await w.filler.look();
   assert.deepEqual(w.runs.map((r) => r.viewer), [A]);
   assert.deepEqual(w.writes, []);
+  // Unlocked again, the very next look goes again with the same window: a lock does not wait out the gap.
+  w.s.locked = false;
+  await w.filler.look();
+  assert.deepEqual(w.runs.slice(1).map((r) => r.viewer), [A, B, C]);
+  assert.deepEqual(w.writes, [w.s.now]);
   const v = digestWorld();
   v.s.clockFails = true;
   await v.filler.look();
@@ -463,4 +481,62 @@ test('FD6 the unlock repair ends with a round; without a clock there is no round
   const plain = world();
   await plain.filler.look();
   assert.deepEqual(plain.calls, []);
+});
+
+test('FD7 a clock write that fails after a round does not send the digests again at the next look: the round waits out the gap, then goes once', async () => {
+  const w = digestWorld();
+  const stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.stored = stored;
+  w.s.due = new Set([A]);
+  w.s.writeFails = 1;
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A], 'CONTROL: the round ran');
+  assert.deepEqual(w.writes, [], 'and its write failed');
+  const begin = w.s.now;
+  for (let i = 1; i <= 3; i++) {
+    w.s.now = begin + i * 5000;
+    await w.filler.look();
+  }
+  assert.equal(w.runs.length, 1, 'no digest again inside the gap');
+  assert.equal(w.reads(), 1, 'nor a clock read');
+  w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  assert.equal(w.reads(), 2, 'after the gap, one round');
+  assert.deepEqual(w.runs.slice(1).map((r) => r.viewer), [A], 'the stored time is still the old one, so A is due once more (the bound)');
+  assert.deepEqual(w.writes, [w.s.now]);
+});
+
+test('FD8 a viewer whose digestDue throws is asked again at the next round, from the window it missed; the others go on and the time is stored', async () => {
+  const w = digestWorld();
+  const stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.stored = stored;
+  w.s.due = new Set([A, B, C]);
+  w.s.dueThrows = new Set([B]);
+  const begin = w.s.now;
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A, C], 'B could not be asked');
+  assert.deepEqual(w.writes, [begin], 'the others are done: the time is stored');
+  w.s.due = new Set([B]);
+  w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  const second = w.asked.slice(3);
+  assert.deepEqual(second.map((a) => [a.viewer, a.since]), [[A, begin], [B, stored], [C, begin]], 'B is asked from the window it missed');
+  assert.deepEqual(w.runs.slice(2), [{ viewer: B, digest: { since: stored, now: w.s.now } }]);
+});
+
+test('FD9 a viewer whose digest run throws is planned again at the next round, from the window it missed', async () => {
+  const w = digestWorld();
+  const stored = w.s.now - KNOW_DIGEST_ROUND_GAP_MS;
+  w.s.stored = stored;
+  w.s.due = new Set([A, B]);
+  w.s.runThrows = new Set([B]);
+  const begin = w.s.now;
+  await w.filler.look();
+  assert.deepEqual(w.runs.map((r) => r.viewer), [A, B], 'CONTROL: B was planned, and its run threw');
+  assert.deepEqual(w.writes, [begin]);
+  w.s.due = new Set([B]);
+  w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
+  await w.filler.look();
+  const digests = w.runs.slice(2).filter((r) => r.digest !== null);
+  assert.deepEqual(digests, [{ viewer: B, digest: { since: stored, now: w.s.now } }]);
 });
