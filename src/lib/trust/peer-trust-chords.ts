@@ -45,11 +45,17 @@
  * A lit line is NOT a theyTrustSet source and is not routed through
  * held-affirmatives gateEdgeTransitiveSets: its consent is the line itself (both
  * ends derived it for this viewer) plus the read's allowed-sender filter.
+ *
+ * KNOW LINES (isKnowLinesLive): the same for the Know layer. When live it comes only from the ties and REPLACES the
+ * disclosed_circle path; the switch is in ONE place (knowLayerChords). The open-visibility settings above are not asked
+ * for a tie: a tie is there only when BOTH people show the other to this viewer, so each end's consent is in the tie.
  */
 
 import type { TrustEdge } from '@/lib/trust/types';
 import { admitContact } from '@/lib/trust/admit-contact';
 import { blockedPersonIndex } from './admit-person';
+import { isKnowLinesLive } from './know-lines-live';
+import { canonicalPersonId } from './person-id';
 import type { LitLine } from '@/lib/trust/trust-line-matcher';
 import { isTrustLinesLive } from '@/lib/trust/trust-lines-live';
 
@@ -329,20 +335,77 @@ function trustLayerChords(
   return source.live ? trustLineChords(source.lit, contacts) : witnessedPeerTrustChords(contacts, globals);
 }
 
+/** Two people who know each other, by person id (the full 64-hex fingerprint): one entry of createKnowTies().ties(). */
+export type KnowPair = readonly [string, string];
+
+/** Where the Know layer comes from. `live` is isKnowLinesLive(). Live with no pairs means NO Know chords, never disclosed_circle. */
+export interface KnowLayerSource {
+  readonly live: boolean;
+  readonly pairs: readonly KnowPair[];
+}
+
+/** What the app knows about the ties now: 'unreadable' covers a locked session and the time until they are rebuilt after unlock. */
+export type KnowPairsRead = { state: 'ok'; value: readonly KnowPair[] } | { state: 'unreadable' };
+
+/** The only way callers build a source. Only an 'ok' read gives pairs, so nothing old is drawn in place of ties that can't be read. */
+export function knowLayerSource(read?: KnowPairsRead): KnowLayerSource {
+  const live = isKnowLinesLive();
+  return { live, pairs: live && read?.state === 'ok' ? read.value : [] };
+}
+
+/**
+ * Know chords from ties: one per pair whose two people are both in MY book, chord-eligible (not blocked) and not pending.
+ * A person is matched by the full 64-hex id only, never by a prefix or a name. An id with ANY ineligible record, or with
+ * two records, is out (fail closed). Nothing is inferred for a person I don't hold.
+ */
+export function knowTieChords(pairs: readonly KnowPair[], contacts: TrustEdge[]): WitnessedPeerChord[] {
+  const out = new Set<string>();
+  const byId = new Map<string, TrustEdge>();
+  const blockedOf = blockedPersonIndex(contacts);
+  for (const c of contacts) {
+    const id = canonicalPersonId(c.peer_fingerprint);
+    if (id === null) continue;
+    if (byId.has(id) || !chordEligible(c) || blockedOf(c) || isPendingStar(c)) out.add(id); // per person
+    else byId.set(id, c);
+  }
+  const chords: WitnessedPeerChord[] = [];
+  const seen = new Set<string>();
+  for (const [p, q] of pairs) {
+    const [x, y] = p < q ? [p, q] : [q, p];
+    if (x === y || out.has(x) || out.has(y)) continue;
+    const X = byId.get(x);
+    const Y = byId.get(y);
+    if (!X || !Y || seen.has(`${x}|${y}`)) continue;
+    seen.add(`${x}|${y}`);
+    chords.push({ a: X.peer_fingerprint, b: Y.peer_fingerprint });
+  }
+  return chords;
+}
+
+/** THE switch: ties when live, the disclosed_circle path when dark. Nothing else picks the Know layer's source. */
+function knowLayerChords(
+  contacts: TrustEdge[],
+  globals: GlobalOpenVisibility | undefined,
+  source: KnowLayerSource,
+): WitnessedPeerChord[] {
+  return source.live ? knowTieChords(source.pairs, contacts) : witnessedPeerKnowChords(contacts, globals);
+}
+
 /**
  * Consent mesh: Know filaments plus Trust filaments.
  * A Trust chord supersedes Know for the same pair (don't double-draw).
- * The trust layer's source is `source` (default: the live flag, no lines).
+ * Each layer's source defaults to its live flag with nothing read.
  */
 export function witnessedPeerChords(
   contacts: TrustEdge[],
   globals?: GlobalOpenVisibility,
   source: TrustLayerSource = trustLayerSource(),
+  know: KnowLayerSource = knowLayerSource(),
 ): LayeredPeerChord[] {
   const trust = trustLayerChords(contacts, globals, source);
   const trustKeys = new Set(trust.map((c) => chordKey(c.a, c.b)));
   const out: LayeredPeerChord[] = trust.map((c) => ({ ...c, layer: 'trust' as const }));
-  for (const c of witnessedPeerKnowChords(contacts, globals)) {
+  for (const c of knowLayerChords(contacts, globals, know)) {
     if (trustKeys.has(chordKey(c.a, c.b))) continue;
     out.push({ ...c, layer: 'know' });
   }

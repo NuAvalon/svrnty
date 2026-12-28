@@ -28,7 +28,9 @@ import {
   type LaidOutNode,
   type TrustState,
 } from '@/lib/trust/trust-map-layout';
-import { witnessedPeerChords } from '@/lib/trust/peer-trust-chords';
+import { withoutBlockedPeople } from '@/lib/trust/admit-person';
+import { knowLayerSource, witnessedPeerChords, type KnowPairsRead } from '@/lib/trust/peer-trust-chords';
+import { isKnowLinesLive } from '@/lib/trust/know-lines-live';
 import { graphKey, latticeChords, relaxGraphNodes, tagMembership } from '@/lib/trust/graph-forces';
 import { gateEdgeTransitiveSets, type HeldAffirmatives } from '@/lib/trust/held-affirmatives';
 import { isPiece2MutualBlockLive } from '@/lib/claim-gates';
@@ -116,6 +118,8 @@ interface TrustMapProps {
   contacts: TrustEdge[];
   /** A row of the owner's book doesn't open: draw people only, no lines (a blocked person's readable twin must not reappear joined to anyone). */
   linesWithheld?: boolean;
+  /** Who of my contacts know each other, as my contacts' tables say now. Drawn only when Know lines are live; not given = no Know lines then. */
+  knowPairs?: KnowPairsRead;
   /** Empty galaxy CTA — opens Grow (share / in-person). */
   onGrow?: () => void;
   /** Assign a local group label (tag) to selected peers */
@@ -210,6 +214,7 @@ export function TrustMap({
   ownerName,
   contacts,
   linesWithheld = false,
+  knowPairs,
   onGrow,
   onAssignGroup,
   onTrustToggle,
@@ -294,14 +299,15 @@ export function TrustMap({
     return () => { cancelled = true; unsub(); window.clearInterval(poll); };
   }, [ownerFingerprint]);
 
-  // Blocked contacts stay off the lattice (local owner filter — not a disclosure gate).
+  // Blocked contacts stay off the lattice (local owner filter — not a disclosure gate). Per PERSON, and asked of the whole list:
+  // with only the flagged row taken out, a second row of the same person would stay and draw lines.
   const visibleContacts = useMemo(() => {
-    const filtered = contacts.filter(
-      (c) => !isContactBlocked(c as EdgeExtras & { blocked?: boolean; metadata?: { blocked?: boolean } }),
-    );
+    const filtered = withoutBlockedPeople(contacts);
     // Gate the transitive reveal upstream of every surfacing reader (chords / positions / layout).
     return isPiece2MutualBlockLive() ? gateEdgeTransitiveSets(filtered, heldAffirms, affirmNow) : filtered;
   }, [contacts, heldAffirms, affirmNow]);
+  // One source for the springs, the seed layout and the drawn lines, so they can't disagree.
+  const knowSource = useMemo(() => knowLayerSource(knowPairs), [knowPairs]);
   const starKey = visibleContacts.map((c) => graphKey(c)).join('\n');
 
   // Must live above every paint path (labels, glow, dim). A later const is a
@@ -399,8 +405,9 @@ export function TrustMap({
       width: world,
       height: world,
       noBonds: linesWithheld,
+      know: knowSource,
     });
-    const mutualBonds = (linesWithheld ? [] : witnessedPeerChords(visibleContacts)).map((c) => ({
+    const mutualBonds = (linesWithheld ? [] : witnessedPeerChords(visibleContacts, undefined, undefined, knowSource)).map((c) => ({
       a: c.a,
       b: c.b,
     }));
@@ -411,8 +418,9 @@ export function TrustMap({
         verified: ownerHasVerified(c),
       })),
     );
-    // Trust lines live: nothing of the layout is written to this device (layout-memory.ts recallLayout).
-    const { memory, topologyChanged, stateChanged } = recallLayout(ownerFingerprint, mutualBonds, glass, isTrustLinesLive());
+    // Nothing of the layout is written to this device. Trust or Know lines live: a star whose lines changed is placed anew, so its
+    // old place can't tell of a line that is gone (layout-memory.ts recallLayout).
+    const { memory, topologyChanged, stateChanged } = recallLayout(ownerFingerprint, mutualBonds, glass, isTrustLinesLive() || isKnowLinesLive());
     const blended = applyLayoutMemory(raw.nodes, memory, 0.55, topologyChanged, stateChanged);
     const n = blended.length;
     const density = Math.sqrt(Math.max(n, 1));
@@ -439,7 +447,7 @@ export function TrustMap({
       margin: 22,
     });
     return { ...raw, nodes, bonds: mutualBonds, glass };
-  }, [ownerFingerprint, ownerName, visibleContacts, world, linesWithheld]);
+  }, [ownerFingerprint, ownerName, visibleContacts, world, linesWithheld, knowSource]);
 
   useEffect(() => {
     if (!ownerFingerprint || layout.nodes.length === 0) return;
@@ -450,7 +458,7 @@ export function TrustMap({
         layout.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })),
         layout.bonds,
         layout.glass,
-        isTrustLinesLive(),
+        isTrustLinesLive() || isKnowLinesLive(),
         epoch,
       );
     }, 400);
@@ -502,8 +510,8 @@ export function TrustMap({
     [visibleContacts, posById, linesWithheld],
   );
   const peerChords = useMemo(
-    () => (linesWithheld ? [] : witnessedPeerChords(visibleContacts)),
-    [visibleContacts, linesWithheld],
+    () => (linesWithheld ? [] : witnessedPeerChords(visibleContacts, undefined, undefined, knowSource)),
+    [visibleContacts, linesWithheld, knowSource],
   );
   const edgeByFp = useMemo(() => {
     const m = new Map<string, EdgeExtras>();

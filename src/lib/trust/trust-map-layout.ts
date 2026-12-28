@@ -23,7 +23,7 @@
 import { isDecayed, daysUntilDecay } from './types';
 import type { TrustEdge } from './types';
 import { graphKey, relaxGraphNodes, seedEgocentric, tagMembership } from './graph-forces';
-import { witnessedPeerChords } from './peer-trust-chords';
+import { witnessedPeerChords, type KnowLayerSource } from './peer-trust-chords';
 
 export type TrustState = 'trusted' | 'known' | 'decayed';
 
@@ -54,6 +54,8 @@ export interface TrustLayout {
 export type LayoutOptions = {
   /** Lines withheld (a row of the book doesn't open): no bond gravity between people. */
   noBonds?: boolean;
+  /** The Know layer's source, the same one the map draws from. */
+  know?: KnowLayerSource;
   width?: number;
   height?: number;
   /** Extra margin reserved for labels near the frame edge. */
@@ -189,7 +191,7 @@ export function computeTrustLayout(
   const density = Math.sqrt(Math.max(n, 1));
   const pad = Math.min(38, Math.round(18 + density * 1.8));
   // No bonds while the owner's book has a row that doesn't open: a blocked person's readable twin must not be pulled toward anyone (lines are withheld too).
-  const mutualBonds = (opts.noBonds ? [] : witnessedPeerChords(contacts)).map((c) => ({
+  const mutualBonds = (opts.noBonds ? [] : witnessedPeerChords(contacts, undefined, undefined, opts.know)).map((c) => ({
     a: c.a,
     b: c.b,
   }));
