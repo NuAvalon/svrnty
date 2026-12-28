@@ -3,7 +3,7 @@
 // LOCAL latch createBeaconWire writes while the wire is OFF; when the beacon client gets its first importer that moves to wire.client.removeAtTap, a go-live gate).
 //
 // It lives here and not in client-store.ts because block-suppression.ts already imports client-store: importing it back would be a cycle.
-import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, clearKnowViewerGoneSoon, fireTrustEvidenceChange, getAllContacts, getContact, getContactByFingerprint, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, unblockPerson, updateContactIfWithin } from '@/lib/identity/client-store';
+import { AtRestUnreadableError, blockedLeavesGateRows, blockLatchPortsFor, clearKnowViewerGoneSoon, deleteMeetAnswerWaitingForGiver, fireTrustEvidenceChange, getAllContacts, getContact, getContactByFingerprint, personSetsLeaveRows, recordRemovedContact, releaseAcceptedJoiner, removeContact, unblockPerson, updateContactIfWithin } from '@/lib/identity/client-store';
 import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 import { blockPatch } from '@/lib/contacts/metadata-patches';
 import { applyBlockSuppression, type BlockSuppressionResult } from '@/lib/trust/block-suppression';
@@ -15,6 +15,17 @@ import { canonicalPersonId } from '@/lib/trust/person-id';
 import { withSafetyWrite } from '@/lib/contacts/safety-write';
 
 export { BlockUnfinishedError } from '@/lib/trust/block-latch';
+
+/** A Block/Remove also ends every meeting answer waiting for that giver. Never let this local cleanup make the Block or Remove itself fail. */
+async function endMeetingAnswersFor(ownerFingerprint: string, person: string | null | undefined): Promise<void> {
+  if (!person) return;
+  const canonical = canonicalPersonId(person) ?? person;
+  try {
+    await deleteMeetAnswerWaitingForGiver(ownerFingerprint, canonical);
+  } catch {
+    // The retry path reads the book again before it posts, so a cleanup failure cannot make a blocked or removed giver receive an answer.
+  }
+}
 
 /** Remove a contact: record the removal, set the latch, then delete, then drop their outbound pass (a keyless contact is simply deleted). The caller wraps this in withSafetyWrite; the result says whether the drop finished (no screen reads it yet: the unlock sweep is the guarantee). */
 export async function removeContactWithLatch(ownerFingerprint: string, contactId: string, durableId: string | null | undefined): Promise<RemoveLatchResult> {
@@ -31,6 +42,7 @@ export async function removeContactWithLatch(ownerFingerprint: string, contactId
     // M4: their whole set (both passes, K, a waiting or leaving set) leaves in that same commit too (personSetsLeaveRows).
     removeContactRecord: async () => { inviteDeferred = (await removeContact(contactId, { releaseJoinerFp: durableId ?? undefined, personSetsOf: person ?? undefined })).inviteDeferred; },
   });
+  await endMeetingAnswersFor(ownerFingerprint, person);
   return inviteDeferred ? { ...result, inviteDeferred: true } : result;
 }
 
@@ -48,6 +60,14 @@ export async function blockContactWithSets(ownerFingerprint: string, contactId: 
     const gate = await blockedLeavesGateRows(ownerFingerprint, durableId ?? '', snap);
     return { expects: [...sets.expects, ...gate.expects], ops: [...sets.ops, ...gate.ops] };
   });
+  let person = durableId ?? null;
+  try {
+    const row = await getContact(contactId, ownerFingerprint);
+    person = (row ? await derivedIdOfStoredRow(row) : null) ?? durableId ?? null;
+  } catch {
+    // The cleanup is best-effort; the retry path's fresh book read is the guarantee.
+  }
+  await endMeetingAnswersFor(ownerFingerprint, person);
   if (setsWrote) fireTrustEvidenceChange(ownerFingerprint);
   if (counted) clearKnowViewerGoneSoon(ownerFingerprint);
 }

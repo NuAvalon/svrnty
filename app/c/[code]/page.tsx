@@ -23,7 +23,8 @@ export default function RelayCeremonyPage({ params }: { params: Promise<{ code: 
       if (cancelled) return;
       // ONE parser: the route validates its own full URL through the shared boundary.
       // The key lives only in the URL fragment — parseInviteUrl reads it, never logs it.
-      setInvite(parseInviteUrl(window.location.href));
+      const parsed = parseInviteUrl(window.location.href);
+      setInvite(parsed === 'other-server' ? null : parsed);
       setReady(true);
     })();
     return () => {

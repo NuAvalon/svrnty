@@ -80,3 +80,38 @@ test('S5 the done screen waits for the send only so long: a send that hangs read
   late!('sent');
   assert.equal(await p, 'not-delivered');
 });
+
+test('R2-2-RECORD-STEP the meeting answer timer starts only after the waiting-record step ends', async () => {
+  const { meetAnswerOutcomeWithin } = await import('./joiner-sheet-commit');
+  type R = { state: 'sent' | 'waiting' | 'expired' | 'withheld' | 'failed'; recordKept: boolean };
+  let afterRecord!: () => void;
+  let timerArms = 0;
+  let fire: (() => void) | undefined;
+  const outcome = meetAnswerOutcomeWithin<R>((mark) => {
+    afterRecord = mark;
+    return new Promise<R>(() => undefined);
+  }, 10, (fn) => { timerArms += 1; fire = fn; });
+  let settled = false;
+  void outcome.then(() => { settled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(settled, false, 'a slow local record step shows nothing final');
+  assert.equal(timerArms, 0, 'the relay time limit is not running during the local record step');
+
+  afterRecord();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(timerArms, 1, 'the relay time limit starts once the record exists');
+  fire!();
+  assert.deepEqual(await outcome, { state: 'waiting', recordKept: true });
+});
+
+test('R2-2-RECORD-FAILED a meeting answer that ends before the record exists is final without arming the relay timer', async () => {
+  const { meetAnswerOutcomeWithin } = await import('./joiner-sheet-commit');
+  let timerArms = 0;
+  const result = await meetAnswerOutcomeWithin(
+    () => Promise.resolve({ state: 'failed' as const, recordKept: false }),
+    10,
+    () => { timerArms += 1; },
+  );
+  assert.deepEqual(result, { state: 'failed', recordKept: false });
+  assert.equal(timerArms, 0);
+});

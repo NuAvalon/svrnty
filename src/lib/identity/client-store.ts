@@ -1610,6 +1610,118 @@ export async function markDeliveryDefaultUnknown(ownerFingerprint: string): Prom
   await writeDeliveryDefaultIfAbsent(ownerFingerprint, { v: 1, value: 'unknown' });
 }
 
+// ── Meeting-answer waiting record: ONE sealed, device-only record per invite mailbox ──────────────
+// The joiner's answer is written here BEFORE its first POST. Later unlock/open/foreground events POST the same sealed
+// bytes again until the relay takes them, the invite expires, or the giver is blocked/removed; then this record is deleted.
+// It lives in `settings` under encryptContactRecord with the mailbox in its AAD id. It is never in an export or backup.
+export interface MeetAnswerWaitingRecord {
+  v: 1;
+  /** The giver's canonical fingerprint (the person who must not have been blocked or removed). */
+  giver: string;
+  /** The invite's one-time v2 mailbox id. Also part of the settings key and the encryption AAD. */
+  box: string;
+  /** Digest of the invite's two one-time sealing public keys; a mailbox id alone never authorizes these bytes. */
+  key_digest: string;
+  /** The exact v2 envelope JSON to POST again (never rebuilt on a resend). */
+  sealed: string;
+  /** Expiry in milliseconds since 1970, from the invite's signed block. */
+  expires: number;
+}
+
+const MEET_ANSWER_RECORD_ID_PREFIX = 'meet:answer:';
+const MEET_ANSWER_SETTING_PREFIX = 'meet_answer:';
+const HEX64 = /^[0-9a-f]{64}$/;
+const MAILBOX_V2 = /^mbx2_[0-9a-f]{64}$/;
+
+function meetAnswerRecordId(box: string): string {
+  return `${MEET_ANSWER_RECORD_ID_PREFIX}${box}`;
+}
+function meetAnswerSettingKey(ownerFingerprint: string, box: string): string {
+  return `${MEET_ANSWER_SETTING_PREFIX}${ownerFingerprint}:${box}`;
+}
+function meetAnswerSettingPrefix(ownerFingerprint: string): string {
+  return `${MEET_ANSWER_SETTING_PREFIX}${ownerFingerprint}:`;
+}
+
+function meetAnswerBoxFromSettingKey(ownerFingerprint: string, key: string): string | null {
+  const prefix = meetAnswerSettingPrefix(ownerFingerprint);
+  return key.startsWith(prefix) && MAILBOX_V2.test(key.slice(prefix.length)) ? key.slice(prefix.length) : null;
+}
+
+function parseMeetAnswerWaitingRecord(value: unknown): MeetAnswerWaitingRecord | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const r = value as Record<string, unknown>;
+  if (Object.keys(r).sort().join() !== 'box,expires,giver,key_digest,sealed,v') return null;
+  if (r.v !== 1) return null;
+  if (typeof r.giver !== 'string' || !HEX64.test(r.giver)) return null;
+  if (typeof r.box !== 'string' || !MAILBOX_V2.test(r.box)) return null;
+  if (typeof r.key_digest !== 'string' || !HEX64.test(r.key_digest)) return null;
+  if (typeof r.sealed !== 'string' || r.sealed.length === 0 || r.sealed.length > 160_000) return null;
+  if (typeof r.expires !== 'number' || !Number.isSafeInteger(r.expires) || r.expires <= 0) return null;
+  return value as MeetAnswerWaitingRecord;
+}
+
+function assertMeetAnswerWaitingRecord(rec: MeetAnswerWaitingRecord): void {
+  if (parseMeetAnswerWaitingRecord(rec) !== rec) throw new Error('the meeting-answer waiting record is not exact; nothing was written');
+}
+
+/** Read one waiting answer. Absent is null; locked, undecryptable or malformed THROWS (never mistaken for absent). */
+export async function readMeetAnswerWaiting(ownerFingerprint: string, box: string): Promise<MeetAnswerWaitingRecord | null> {
+  if (!_sessionKey) throw new Error('Session locked');
+  const row = await txGet<{ key: string; value: { iv: string; ciphertext: string; enc_version?: number } }>('settings', meetAnswerSettingKey(ownerFingerprint, box));
+  if (!row?.value) return null;
+  const plain = await decryptContactRecord<unknown>(_sessionKey, meetAnswerRecordId(box), ownerFingerprint, row.value);
+  const rec = parseMeetAnswerWaitingRecord(plain);
+  if (!rec || rec.box !== box) throw new Error('the meeting-answer waiting record is unreadable');
+  return rec;
+}
+
+/**
+ * Write the waiting record only if this invite has none, then return the record that must be sent. A link opened again
+ * after a crash therefore reuses the SAME sealed bytes instead of making a second waiting answer.
+ */
+export async function putMeetAnswerWaitingIfAbsent(ownerFingerprint: string, rec: MeetAnswerWaitingRecord): Promise<MeetAnswerWaitingRecord> {
+  if (!_sessionKey) throw new Error('Session locked — refusing to store a meeting answer unencrypted');
+  assertMeetAnswerWaitingRecord(rec);
+  const snap = sealSnapshot();
+  const payload = await encryptContactRecord(snap.key, meetAnswerRecordId(rec.box), ownerFingerprint, rec);
+  await txAdd('settings', { key: meetAnswerSettingKey(ownerFingerprint, rec.box), value: payload }, { snap });
+  const stored = await readMeetAnswerWaiting(ownerFingerprint, rec.box);
+  if (!stored) throw new Error('the meeting-answer waiting record could not be read back; nothing was sent');
+  return stored;
+}
+
+/** Every waiting answer of this owner. Any unreadable row throws, so one corrupt record cannot make another record send on a guess. */
+export async function listMeetAnswerWaiting(ownerFingerprint: string): Promise<MeetAnswerWaitingRecord[]> {
+  if (!_sessionKey) throw new Error('Session locked');
+  const prefix = meetAnswerSettingPrefix(ownerFingerprint);
+  const rows = await txGetAll<{ key?: unknown; value?: { iv: string; ciphertext: string; enc_version?: number } }>('settings');
+  const out: MeetAnswerWaitingRecord[] = [];
+  for (const row of rows) {
+    if (typeof row.key !== 'string' || !row.key.startsWith(prefix)) continue;
+    const box = row.key.slice(prefix.length);
+    if (!row.value || !MAILBOX_V2.test(box)) throw new Error('a meeting-answer waiting record is unreadable');
+    const rec = parseMeetAnswerWaitingRecord(await decryptContactRecord<unknown>(_sessionKey, meetAnswerRecordId(box), ownerFingerprint, row.value));
+    if (!rec || rec.box !== box) throw new Error('a meeting-answer waiting record is unreadable');
+    out.push(rec);
+  }
+  return out;
+}
+
+/** Delete the waiting record after a 2xx, after expiry, or when the giver is blocked/removed. */
+export async function deleteMeetAnswerWaiting(ownerFingerprint: string, box: string): Promise<void> {
+  if (!_sessionKey) throw new Error('Session locked');
+  await txDelete('settings', meetAnswerSettingKey(ownerFingerprint, box), { snap: sealSnapshot() });
+}
+
+/** Best-effort deletion used by Block/Remove: try every waiting answer for this giver. A store fault is reported to the caller, never swallowed here. */
+export async function deleteMeetAnswerWaitingForGiver(ownerFingerprint: string, giverFingerprint: string): Promise<void> {
+  const rows = await listMeetAnswerWaiting(ownerFingerprint);
+  for (const row of rows) {
+    if (row.giver === giverFingerprint) await deleteMeetAnswerWaiting(ownerFingerprint, row.box);
+  }
+}
+
 // An install belongs to the owner on THIS device only. Keep it off the
 // plaintext identity wrapper and out of every export, including the vault.
 const INSTALL_RECORD_ID = 'piece2:install';
@@ -6050,6 +6162,16 @@ async function readHeldSet(fingerprint: string): Promise<HeldRecord[]> {
     const rowLocal = sealed.recordId === ATREST_CODES_RECORD_ID || sealed.recordId === ATREST_GATE_RECORD_ID ? true as const : undefined;
     held.push({ kind: 'sealed', keySource: 'settings-salt', form: sealedPayloadForm(value), ...(rowLocal ? { rowLocal } : {}), open: async (key) => { await decryptContactRecord(key, sealed.recordId, fingerprint, { enc_version: value!.enc_version, iv: value!.iv as string, ciphertext: value!.ciphertext as string }); return true; } });
   }
+  // Meeting-answer waiting rows are a device-only COLLECTION: one sealed settings row per invite mailbox. Each must count as held, or a restore under
+  // another passphrase would leave an answer it cannot open that a later event could mistake for absent. The mailbox in the settings key is also its AAD.
+  for (const key of await txKeysWithPrefix('settings', meetAnswerSettingPrefix(fingerprint))) {
+    const row = await txGet<{ key: string; value?: { iv?: unknown; ciphertext?: unknown; enc_version?: number } }>('settings', key);
+    const box = meetAnswerBoxFromSettingKey(fingerprint, key);
+    if (!row) continue;
+    const aad = box === null ? null : meetAnswerRecordId(box);
+    const form: HeldForm = aad === null ? 'malformed' : sealedPayloadForm(row.value);
+    held.push({ kind: 'sealed', keySource: 'settings-salt', form, open: async (k) => { await decryptContactRecord(k, aad!, fingerprint, { enc_version: row.value!.enc_version, iv: row.value!.iv as string, ciphertext: row.value!.ciphertext as string }); return true; } });
+  }
   // The beacon pair and latch rows (beacon-ports.ts) are COLLECTIONS, so each row is a member, not one per collection. A pair id is derived from the passphrase, so a restore
   // that changed the passphrase-derived keys on a device holding them would orphan every row (the lookups find nothing, read "no latch", and a Block would silently stop
   // applying). They count by themselves: a device with latch rows and NO contacts (a Remove deletes the contact and keeps the latch) is held.
@@ -6120,6 +6242,10 @@ export async function snapshotOwnerRows(fingerprint: string): Promise<OwnerSnaps
     const row = await txGet<unknown>('settings', sealed.settingKey(fingerprint));
     await put(`sealed:${sealed.name}`, row ? [row] : []);
   }
+  // Meeting-answer waiting rows are a COLLECTION too. A restore never writes them; the snapshot sees their exact keys and sealed values.
+  const meetRows: unknown[] = [];
+  for (const key of (await txKeysWithPrefix('settings', meetAnswerSettingPrefix(fingerprint))).slice().sort()) meetRows.push({ key, value: (await txGet<{ value?: unknown }>('settings', key))?.value });
+  await put('meet-answer-waiting-rows', meetRows);
   // The beacon pair and latch rows are COLLECTIONS: one entry per prefix, the count and the digest of the key-sorted key + value rows. A restore never writes them, so an
   // entry that did not change is a runtime check of "a restore does not touch a Block", not only a test assertion; one that did change is read like any other place.
   const [pairPrefix, latchPrefix] = beaconRowPrefixes(fingerprint);

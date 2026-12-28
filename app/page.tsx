@@ -77,6 +77,7 @@ import {
 import { subscribeNoteArrivals } from '@/lib/notes/note-events';
 import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { sendSetsOnEvent } from '@/lib/trust/giver-set-again';
+import { sendMeetAnswersOnEvent } from '@/lib/sync/send-meet-answer';
 import { TabActivityEmber } from '@/components/activity/TabActivityEmber';
 import { galaxyActivitySignature, shouldMarkGalaxyActivity } from '@/components/activity/tab-activity';
 
@@ -403,6 +404,7 @@ export default function Home() {
     // Dark until the pass exchange is live: my side of a new link goes out again on the same events, until it is answered.
     const owner = identity.identity.fingerprint;
     void sendSetsOnEvent(owner);
+    void sendMeetAnswersOnEvent(owner);
     const onVis = () => {
       if (document.visibilityState === 'visible') onWake();
     };
@@ -411,6 +413,7 @@ export default function Home() {
     const onWake = () => {
       handle.burst(8_000);
       void sendSetsOnEvent(owner);
+      void sendMeetAnswersOnEvent(owner);
     };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('focus', onWake);

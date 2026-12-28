@@ -108,8 +108,17 @@ test('S3 the sealed writes that are NOT a listed record are exactly six: the con
   assert.doesNotMatch(store.slice(held, store.indexOf('\n}\n', held)), /gc:|gc_salt|GateClaim/, 'and the held set does not enumerate it: that exemption is the classification above, stated, not an oversight');
 });
 
-test('S4 every encryptContactRecord( call in src/ is one S1 or S3 recognises (a call with another key variable, or a lowercase id, cannot slip past them)', () => {
-  let all = 0, s1 = 0, s3 = 0;
+test('S3b the one sealed write whose record id is computed at the call is the waiting answer of a meeting (one row per invite mailbox): it is IN the held set and in the restore snapshot, never in an export', () => {
+  const m = [...store.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*\([^()]*\))\s*,/g)].map((x) => x[1]);
+  assert.deepEqual(m, ['meetAnswerRecordId(rec.box)'], 'another one needs a review: is it an owner record, a cache or device-only state?');
+  const body = (head: string) => { const at = store.indexOf(head); assert.ok(at >= 0, head); return store.slice(at, store.indexOf('\n}\n', at)); };
+  assert.match(body('async function readHeldSet('), /txKeysWithPrefix\('settings', meetAnswerSettingPrefix\(fingerprint\)\)/, 'a restore under another passphrase is refused while one waits');
+  assert.match(body('export async function snapshotOwnerRows('), /meetAnswerSettingPrefix\(fingerprint\)/);
+  assert.doesNotMatch(body('export async function exportAll('), /meet_answer|[mM]eetAnswer/);
+});
+
+test('S4 every encryptContactRecord( call in src/ is one S1, S3 or S3b recognises (a call with another key variable, or a lowercase id, cannot slip past them)', () => {
+  let all = 0, s1 = 0, s3 = 0, s3b = 0;
   for (const file of sources(root)) {
     // code only: a comment that names the function is not a call
     const text = readFileSync(file, 'utf8').split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
@@ -117,9 +126,10 @@ test('S4 every encryptContactRecord( call in src/ is one S1 or S3 recognises (a 
     all += [...text.matchAll(/\bencryptContactRecord\(/g)].length - [...text.matchAll(/function\s+encryptContactRecord\(/g)].length;
     s1 += [...text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([A-Z][A-Z0-9_]*)\s*,/g)].length;
     s3 += [...text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*([a-z][A-Za-z0-9_]*)\s*,/g)].length;
+    s3b += [...text.matchAll(/encryptContactRecord\(\s*(?:snap\.key|snapshot\(\)\.key)\s*,\s*[a-z][A-Za-z0-9_]*\([^()]*\)\s*,/g)].length;
   }
   assert.ok(all >= 7, `the calls are found (found ${all})`);
-  assert.equal(all, s1 + s3, `${all} encryptContactRecord( calls in src/ but S1 and S3 recognise ${s1 + s3}: a sealed record written another way is not covered by the list`);
+  assert.equal(all, s1 + s3 + s3b, `${all} encryptContactRecord( calls in src/ but S1, S3 and S3b recognise ${s1 + s3 + s3b}: a sealed record written another way is not covered by the list`);
 });
 
 // ---- the restore's passphrase check also opens EVERY beacon pair and latch row (collections, not single records) ----

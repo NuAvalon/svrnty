@@ -16,7 +16,6 @@ test('accepts a scheme-less known-host paste', () => {
 
 test('rejects off-host, missing key, bad path, and non-strings — TOTAL, no throw', () => {
   const bad = [
-    'https://evil.example/c/abc#k',
     'https://svrnty.is/c/abc',
     'https://svrnty.is/join/abc#k',
     'https://svrnty.is/c/abc#',
@@ -27,4 +26,17 @@ test('rejects off-host, missing key, bad path, and non-strings — TOTAL, no thr
   for (const input of bad) {
     assert.equal(parseInviteUrl(input), null);
   }
+});
+
+test('a well-formed foreign-host link answers other-server, while a malformed foreign link stays null', () => {
+  assert.equal(parseInviteUrl('https://evil.example/c/abc#k'), 'other-server');
+  assert.equal(parseInviteUrl('evil.example/c/abc#k'), 'other-server');
+  assert.equal(parseInviteUrl('https://evil.example/join/abc#k'), null);
+  assert.equal(parseInviteUrl('https://evil.example/c/abc'), null);
+});
+
+test('www and the bare name of one host count as one host', () => {
+  assert.deepEqual(parseInviteUrl('https://www.svrnty.is/c/abc#k'), { code: 'abc', keyFragment: 'k' });
+  assert.deepEqual(parseInviteUrl('https://www.dev.svrnty.is/c/abc#k'), { code: 'abc', keyFragment: 'k' });
+  assert.equal(parseInviteUrl('https://www.evil.example/c/abc#k'), 'other-server');
 });

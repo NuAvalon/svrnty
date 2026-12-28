@@ -176,3 +176,14 @@ export function isRelayMigrateLive(): boolean {
 export function isPassExchangeLive(): boolean {
   return false;
 }
+
+/**
+ * One-time meeting-mailbox invites: the joiner answers through the invite's own mailbox.
+ *
+ * FALSE today: the joiner-side implementation is built behind this switch, but the giver's minting/collection side is not
+ * shipped, so no production path may use it yet. Flip only with the giver side and its two-browser proof, and update
+ * claim-gates.test.ts in the same change.
+ */
+export function isMeetingInviteLive(): boolean {
+  return false;
+}

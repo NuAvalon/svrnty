@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { OTHER_SERVER } from './meeting-copy';
 import {
   SCAN_ERROR_CAMERA,
   SCAN_ERROR_NOT_INVITE,
@@ -27,11 +28,10 @@ test('valid invite QR text parses through parseInviteUrl (single join path)', ()
   }
 });
 
-test('malformed / off-host / missing-key scans fail closed with the FIXED error', () => {
+test('malformed / missing-key scans fail closed with the FIXED error', () => {
   const bad = [
     '',
     'not a url',
-    'https://evil.example/c/abc123#' + SECRET,
     'javascript:alert(1)',
     'https://svrnty.is/c/abc123', // no key
     42,
@@ -45,12 +45,18 @@ test('malformed / off-host / missing-key scans fail closed with the FIXED error'
   }
 });
 
+test('a well-formed off-host scan gets only the other-server sentence', () => {
+  const r = inviteFromScannedText('https://evil.example/c/abc123#' + SECRET);
+  assert.equal(r.ok, false);
+  if (!r.ok) assert.equal(r.error, OTHER_SERVER);
+});
+
 test('INV-5: error text never interpolates the raw scan or the key fragment', () => {
   const poisoned = `https://evil.example/c/abc#${SECRET}`;
   const r = inviteFromScannedText(poisoned);
   assert.equal(r.ok, false);
   if (!r.ok) {
-    assert.equal(r.error, SCAN_ERROR_NOT_INVITE);
+    assert.equal(r.error, OTHER_SERVER);
     assert.equal(r.error.includes(SECRET), false);
     assert.equal(r.error.includes(poisoned), false);
     assert.equal(r.error.includes('evil.example'), false);

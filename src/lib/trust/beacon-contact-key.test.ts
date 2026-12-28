@@ -433,17 +433,17 @@ test('KV1 no other file can fabricate a replace verdict: only the decision modul
 // cannot run. A call that does not use the beacon key must SAY so on its line: that is reviewable, and the next pin stops it being misused.
 /** comments replaced by spaces of the same length, so every position (and line number) still matches the raw text */
 const mask = (t: string) => t.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' ')).replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length));
-function callsOf(raw: string): { args: string; line: string }[] {
+function callsOf(raw: string, name = 'classifyImportedCard'): { args: string; line: string }[] {
   const out: { args: string; line: string }[] = [];
   const code = mask(raw);
   const lines = raw.split('\n');
   let from = 0;
   for (;;) {
-    const i = code.indexOf('classifyImportedCard(', from);
+    const i = code.indexOf(name + '(', from);
     if (i < 0) break;
     from = i + 1;
     if (/function\s*$/.test(code.slice(Math.max(0, i - 24), i))) continue; // the definition
-    let depth = 0, j = i + 'classifyImportedCard'.length;
+    let depth = 0, j = i + name.length;
     for (; j < code.length; j++) { if (code[j] === '(') depth++; else if (code[j] === ')') { depth--; if (depth === 0) break; } }
     out.push({ args: code.slice(i, j + 1), line: lines[code.slice(0, i).split('\n').length - 1] ?? '' }); // the call's OWN raw line
   }
@@ -466,6 +466,18 @@ test('K16 every classifyImportedCard call passes BOTH ownBeaconPublicKey and kno
   assert.deepEqual(badCallers(SRC), [], 'no real caller consumes the beacon key without both inputs');
   const real = SRC.flatMap((f) => callsOf(f.text).map(() => rel(f.path))).sort();
   assert.deepEqual(real, ['components/ContactManagement.tsx', 'components/JoinerCeremony.tsx', 'components/JoinerCeremony.tsx', 'lib/trust/card-document-intake.ts'], 'the four real call sites (a fifth must be reviewed)');
+});
+
+test('K16b the same for classifyDetachedCard, the format of a card from a meeting: the two callers that use the beacon key pass BOTH inputs, the other two only hand their own options on', () => {
+  const both = (args: string) => /\bownBeaconPublicKey\b/.test(args) && /\bknownBeacon\b/.test(args);
+  assert.deepEqual(callsOf('const d = await classifyDetachedCard(c, p, { knownBeacon: k });', 'classifyDetachedCard').map((c) => both(c.args)), [false], 'CONTROL: the guard fires');
+  const real = SRC.flatMap((f) => callsOf(f.text, 'classifyDetachedCard').map((c) => `${rel(f.path)} ${both(c.args) ? 'both' : c.args}`)).sort();
+  assert.deepEqual(real, [
+    'components/JoinerCeremony.tsx both',
+    'lib/identity/identity-card-sign.ts classifyDetachedCard(card.card, card, opts)',
+    'lib/invite/meeting.ts classifyDetachedCard(pkg.card, pkg, options)',
+    'lib/trust/card-document-intake.ts both',
+  ], 'the four real call sites (a fifth must be reviewed)');
 });
 
 test('K17 nothing outside the decision module and the confirm rule reads a disposition\'s .beaconKey: a call marked "unused here" cannot be misused', () => {
