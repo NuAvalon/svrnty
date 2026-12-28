@@ -278,3 +278,68 @@ test('key unsettled, on the way in: the handler is not called and the delivery f
   assert.deepEqual(taken, [B, A]);
   assert.throws(() => holdGuardedDeliver(async () => {}, undefined as never), TypeError);
 });
+
+/** A filler with the shared-read port, every call noted in order. */
+function sharing(people: string[] = [A, B]) {
+  const calls: string[] = [];
+  let open = 0;
+  const filler = createKnowFiller({
+    sender: { async run(viewer) { calls.push(`run ${viewer} ${open > 0 ? 'in' : 'out'}`); return { waiting: false }; } },
+    receiver: {
+      async openKnowRow(peer) { calls.push(`open ${peer}`); return 'open'; },
+      async forgetKnowPeer(peer) { calls.push(`forgetPeer ${peer}`); },
+      async askForEmptyKnowRows(peers) { calls.push(`ask ${peers.join(',')}`); },
+    },
+    unlocked: () => true,
+    viewers: async () => { calls.push(`viewers ${open > 0 ? 'in' : 'out'}`); return [...people]; },
+    latched: async (peer) => { calls.push(`latched ${peer}`); return true; },
+    forgetRow: async (viewer) => { calls.push(`forgetRow ${viewer}`); },
+    pause: async () => {},
+    shared: {
+      async event(run) { calls.push('event>'); open += 1; try { return await run(); } finally { open -= 1; calls.push('<event'); } },
+      drop() { calls.push('drop'); },
+    },
+  });
+  return { calls, filler };
+}
+
+test('every nudge drops the shared read FIRST and then runs as one event; a look and the repair are no events', async () => {
+  for (const event of [{ kind: 'shown' }, { kind: 'linked', contact: A }, { kind: 'gone', contact: C }, { kind: 'held', contact: B }] as const) {
+    const w = sharing();
+    await w.filler.nudge(event);
+    assert.equal(w.calls[0], 'drop', `${event.kind}: the drop comes before any read`);
+    assert.equal(w.calls[1], 'event>', `${event.kind}: then the event opens`);
+    assert.equal(w.calls[w.calls.length - 1], '<event', `${event.kind}: and everything it does is inside`);
+    assert.equal(w.calls.filter((c) => c === 'drop').length, 1);
+    assert.ok(w.calls.includes('viewers in'), `${event.kind}: the viewers are listed inside the event`);
+    assert.deepEqual(w.calls.filter((c) => c.startsWith('run ')), [`run ${A} in`, `run ${B} in`], `${event.kind}: every viewer runs inside it`);
+  }
+  const w = sharing();
+  await w.filler.repair();
+  await w.filler.look();
+  assert.deepEqual(w.calls.filter((c) => c === 'drop' || c === 'event>'), [], 'the repair and a look neither drop nor open an event');
+  assert.deepEqual(w.calls.filter((c) => c.startsWith('run ')), [`run ${A} out`, `run ${B} out`], 'the repair runs each viewer outside any event');
+});
+
+test('the hold\'s event plans every viewer again, the held contact too: who gets nothing is decided by the key reader, not here', async () => {
+  const w = world();
+  await w.filler.nudge({ kind: 'held', contact: B });
+  assert.deepEqual(w.ran(), [A, B, C]);
+  assert.equal(w.calls.some((c) => c.startsWith('forget') || c.startsWith('open') || c.startsWith('latched')), false, 'nothing is forgotten, opened or asked of the latch');
+});
+
+test('a nudge that fails still closes its event', async () => {
+  const calls: string[] = [];
+  const filler = createKnowFiller({
+    sender: { async run() { return { waiting: false }; } },
+    receiver: { async openKnowRow() { return 'open'; }, async forgetKnowPeer() {}, async askForEmptyKnowRows() {} },
+    unlocked: () => true,
+    viewers: async () => { throw new Error('the book is unreadable'); },
+    latched: async () => true,
+    forgetRow: async () => {},
+    pause: async () => {},
+    shared: { async event(run) { calls.push('event>'); try { return await run(); } finally { calls.push('<event'); } }, drop() { calls.push('drop'); } },
+  });
+  await assert.rejects(filler.nudge({ kind: 'shown' }), /unreadable/);
+  assert.deepEqual(calls, ['drop', 'event>', '<event']);
+});

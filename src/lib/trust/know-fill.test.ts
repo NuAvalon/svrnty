@@ -161,40 +161,50 @@ test('KF5 the hold is in front of the key list: a contact with a pair key has ke
   assert.deepEqual(await fill.keySets(erin), before, 'after the compare the same key sets are back');
 });
 
-test('KF6 cost: an event that runs every viewer reads the whole book a few times per viewer and asks about no single person; its reads do not grow with the square of the book per plan', { timeout: 300_000 }, async (t) => {
+test('KF6 cost: an event that runs every viewer reads the whole book once and asks about no single person in the rows', { timeout: 300_000 }, async (t) => {
   const N = 20;
   const people = await Promise.all(Array.from({ length: N }, () => mintHybridRecipient()));
   for (const [i, p] of people.entries()) { await addContact(A(), body(p, `P${i}`) as never); await link(p); await show(p); }
-  const reads = { book: 0, rows: 0 };
+  const reads = { book: 0, rows: 0, own: 0, sets: 0 };
   const fill = createKnowFill(A(), quietCarrier().carrier, { onRead: (kind) => { reads[kind] += 1; }, pause: async () => {} });
   assert.equal((await fill.book()).filter(knowAdmitted).length, N, 'CONTROL: every one of them is a viewer');
   reads.book = 0;
-  const t0 = performance.now();
   await fill.filler.nudge({ kind: 'shown' });
-  t.diagnostic(`KF6 one event over ${N} viewers: ${reads.book} reads of the whole book, ${reads.rows} single-person reads, ${Math.round(performance.now() - t0)} ms on fake-indexeddb`);
-  // Each plan asks for the key sets of the viewer and of the other N-1 contacts. Answered per person, that would be N reads of the
-  // rows per plan, N * N for the event. Answered from the plan's own book it is none.
+  t.diagnostic(`KF6 one event over ${N} viewers: ${reads.book} reads of the whole book, ${reads.own} plans, ${reads.rows} single-person reads`);
+  // Each plan asks for the key sets of the viewer and of the other N-1 contacts. Answered per person from the rows, that would be N
+  // reads of the rows per plan, N * N for the event. Answered from the plan's own book it is none. (These contacts have no pair key,
+  // so a plan stops before the others' key sets; know-fill-event.test.ts counts an event where every viewer has one.)
   assert.equal(reads.rows, 0, 'no key read inside a plan looks a single person up');
-  assert.ok(reads.book >= N, `CONTROL: every viewer was planned for (${reads.book} book reads)`);
-  assert.ok(reads.book <= 1 + 4 * N, `the whole book is read a few times per viewer, not once per contact per viewer (${reads.book} reads for ${N} viewers)`);
+  assert.ok(reads.own >= N, `CONTROL: every viewer was planned for (${reads.own} plans)`);
+  assert.equal(reads.book, 1, 'the whole book is read once for the event, not once per plan');
 });
 
 test('KF8 the plan\'s key reader answers only inside a plan: no key sets before the first plan, after a book read that is not a plan\'s, and after a run has ended', { timeout: 120_000 }, async () => {
   const [bo, cy] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]);
-  for (const [i, p] of [bo, cy].entries()) { await addContact(A(), body(p, `Q${i}`) as never); await link(p); await show(p); }
-  assert.equal(await setPairKey(A(), bo.fingerprint, '11'.repeat(32)), 'stored');
-  const reads = { book: 0, rows: 0 };
-  const fill = createKnowFill(A(), quietCarrier().carrier, { onRead: (kind) => { reads[kind] += 1; }, pause: async () => {} });
+  for (const [i, p] of [bo, cy].entries()) { await addContact(A(), body(p, `Q${i}`) as never); await link(p); await show(p); assert.equal(await setPairKey(A(), p.fingerprint, `${i + 1}${i + 1}`.repeat(32)), 'stored'); }
+  const reads = { book: 0, rows: 0, own: 0, sets: 0 };
+  const inside: Array<Promise<unknown>> = [];
+  const fill = createKnowFill(A(), quietCarrier().carrier, {
+    pause: async () => {},
+    onRead: (kind) => {
+      reads[kind] += 1;
+      // A contact's key sets are being read: one of the two plans is in progress. Ask through the plan's reader for both, now.
+      if (kind === 'sets') inside.push(fill.planKeySets(bo.fingerprint, cy.fingerprint), fill.planKeySets(cy.fingerprint, bo.fingerprint));
+    },
+  });
   const sets = await fill.keySets(bo.fingerprint);
   assert.ok(sets && sets.current !== null, 'CONTROL: this person has key sets and their key is settled, so a null below is the missing plan');
   // Outside a plan the reader of "unsettled" throws, and the hold guard reads a failed answer as unsettled: no key sets.
-  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'before any plan');
+  assert.equal(await fill.planKeySets(bo.fingerprint, cy.fingerprint), null, 'before any plan');
+  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'asked for no plan at all');
   await fill.book();
-  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'a book read that is not a plan\'s does not feed the plan\'s reader');
+  assert.equal(await fill.planKeySets(bo.fingerprint, cy.fingerprint), null, 'a book read that is not a plan\'s does not feed the plan\'s reader');
   reads.book = 0;
   await fill.filler.nudge({ kind: 'shown' });
-  assert.ok(reads.book >= 2, `CONTROL: plans ran and read the book (${reads.book} reads)`);
-  assert.equal(await fill.planKeySets(bo.fingerprint), null, 'after the run the old book is gone: no answer from it');
+  assert.ok(reads.own >= 2, `CONTROL: plans ran (${reads.own})`);
+  assert.ok((await Promise.all(inside)).some((x) => x !== null), 'CONTROL: asked inside a plan, the plan\'s reader answers');
+  assert.equal(await fill.planKeySets(bo.fingerprint, cy.fingerprint), null, 'after the run the plan\'s book is gone: no answer from it');
+  assert.equal(await fill.planKeySets(cy.fingerprint, bo.fingerprint), null, 'for the other viewer too');
 });
 
 test('KF7 why no identity on the row reads settled: the store refuses another person\'s keys on such a contact, so the keys under that id can not change', async () => {

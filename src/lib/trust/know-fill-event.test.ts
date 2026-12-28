@@ -1,0 +1,315 @@
+// src/lib/trust/know-fill-event.test.ts
+// Gate for the SHARED READ of one event in createKnowFill, over the real client-store against fake-indexeddb (a test double: it says
+// nothing about a browser's time). An event is one nudge of the filler and every viewer it runs.
+//  - EV1: one event reads the whole book once and each contact's key sets once, and its store transactions grow in proportion to the
+//    book, not to its square (counted by patching the database's transaction call; no time is asserted or quoted).
+//  - EV2: a viewer latched after the event's book read gets no letter: their own link and latch are read at their own plan.
+//  - EV3: a plan that starts later than the age limit after the shared read began reads again; at the limit it does not.
+//  - EV4: a drop makes the next plan read again; a read that was under way when the drop came is not kept; two events never share.
+//  - EV5: a write of one of the key rows in the middle of an event makes the next plan read again.
+//  - EV6: a key-set read that fails is not kept: the next plan asks again.
+//  - EV7: the viewer's own key sets are read at every one of their plans, never taken from the shared read.
+//  - EV8: the hold's event: after a hold record for a contact, 'held' plans everybody again and sends that contact nothing.
+//  - EV9: outside an event nothing is shared: one viewer run alone, and the unlock repair, read the book at every plan.
+//  - EV10: a lock and unlock in the middle of an event: the read made before the lock is not used after it.
+// NOT here: two tabs (the key rows' compare is the same read either way, but no second tab is driven), and the arrival side that will
+// send 'held' (nothing in the app writes a hold record on arrival yet).
+// Run: npx tsx --test src/lib/trust/know-fill-event.test.ts
+import 'fake-indexeddb/auto';
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-test-fixture';
+import {
+  initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
+  issueGatePass, setOutboundGatePass, blockLatchPortsFor, setPairKey, deletePairKey, createCarrierKeyPorts,
+  createIdentityHoldPorts, recordFirstIdentity,
+} from '@/lib/identity/client-store';
+import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
+import { applyVisibility } from '@/lib/contacts/contact-visibility';
+import { createKnowFill, KNOW_EVENT_READ_MAX_AGE_MS, type KnowFillCarrier, type KnowFillOptions } from './know-fill';
+import { generateKey, readPrivateKey } from 'openpgp';
+import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
+import { extractRawSign } from '@/lib/identity/raw-sign';
+import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
+import { encodeFirst, readFirst } from '@/lib/identity/identity-chain';
+import { planHoldWrite, readHold, readHoldIndex, type HoldRecord } from '@/lib/identity/identity-hold-store';
+import { H2, start } from '@/lib/identity/identity-hold-test-kit';
+
+// Store transactions opened, whoever opens them.
+let TX = 0;
+{
+  const proto = (globalThis as unknown as { IDBDatabase: { prototype: { transaction: (...a: unknown[]) => unknown } } }).IDBDatabase.prototype;
+  const open = proto.transaction;
+  proto.transaction = function (this: unknown, ...a: unknown[]) { TX += 1; return open.apply(this, a); };
+}
+
+let alice: HybridRecipient;
+const A = () => alice.fingerprint;
+const NOT_LATCHED = async () => false;
+beforeEach(async () => {
+  alice = await mintHybridRecipient();
+  lockSession(); (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
+  await initSessionKey('session-pass'); await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase); await setActiveFingerprint(alice.fingerprint);
+});
+const body = (p: HybridRecipient, name: string) => ({ name, email: '', fingerprint: p.fingerprint, public_key: p.publicKeyArmored, pq_kem_public_key: p.pqKemPublicKey, pq_sig_public_key: p.pqSigPublicKey, trust_level: 'unverified' as const });
+const show = async (fp: string) => { const r = (await getContactByFingerprint(A(), fp))!; await updateContact(r.id, { metadata: applyVisibility(r.metadata, true) } as never); };
+let passes = 0;
+const link = async (fp: string) => {
+  await issueGatePass(A(), fp);
+  const n = (++passes % 250).toString(16).padStart(2, '0');
+  await setOutboundGatePass(A(), { peer: fp, passId: n.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${n.repeat(32)}`, seq: 1 }, NOT_LATCHED);
+};
+const keyOf = (i: number) => (i + 1).toString(16).padStart(2, '0').repeat(32);
+/** N contacts, each linked, shown and with a pair key: every one a viewer who is planned to the end. */
+async function people(n: number): Promise<string[]> {
+  const made = await Promise.all(Array.from({ length: n }, () => mintHybridRecipient()));
+  for (const [i, p] of made.entries()) {
+    await addContact(A(), body(p, `P${i}`) as never); await link(p.fingerprint); await show(p.fingerprint);
+    assert.equal(await setPairKey(A(), p.fingerprint, keyOf(i)), 'stored');
+  }
+  return made.map((p) => p.fingerprint);
+}
+
+/** A carrier that keeps what it is handed and sends nothing; `onSend` runs inside each send. */
+function keeping(onSend?: (peer: string, nth: number) => Promise<void>) {
+  const sent: string[] = [];
+  const carrier: KnowFillCarrier = {
+    async send(out) { sent.push(out.peer); await onSend?.(out.peer, sent.length); return { seq: BigInt(sent.length) }; },
+    onDeliver() {},
+    onRowReset() {},
+    onPhoneAcked() {},
+  };
+  return { carrier, sent };
+}
+function counted(opts: KnowFillOptions = {}) {
+  const reads = { book: 0, rows: 0, own: 0, sets: 0 };
+  const clock = { at: 1_700_000_000_000 };
+  const hooks: { onRead: null | ((kind: keyof typeof reads) => void) } = { onRead: null };
+  const options: KnowFillOptions = { pause: async () => {}, now: () => clock.at, ...opts, onRead: (kind) => { reads[kind] += 1; hooks.onRead?.(kind); } };
+  return { reads, clock, hooks, options };
+}
+
+test('EV1 one event reads the book once and each contact\'s key sets once; its store transactions grow with the book, not with its square', { timeout: 600_000 }, async (t) => {
+  const tx: number[] = [];
+  for (const N of [6, 12]) {
+    lockSession(); (globalThis as unknown as { indexedDB: unknown }).indexedDB = new (indexedDB.constructor as new () => IDBFactory)();
+    await initSessionKey('session-pass'); await storeKey(alice.fingerprint, alice.privateKeyArmored, alice.passphrase); await setActiveFingerprint(alice.fingerprint);
+    const ids = await people(N);
+    const c = counted();
+    const k = keeping();
+    const fill = createKnowFill(A(), k.carrier, c.options);
+    const t0 = TX;
+    await fill.filler.nudge({ kind: 'shown' });
+    tx.push(TX - t0);
+    t.diagnostic(`EV1 N=${N}: ${TX - t0} store transactions; book reads ${c.reads.book}, key-set reads ${c.reads.sets}, own reads ${c.reads.own}, single-person reads ${c.reads.rows}; letters ${k.sent.length}`);
+    assert.deepEqual([...new Set(k.sent)].sort(), [...ids].sort(), 'CONTROL: every viewer was planned to the end and got a letter');
+    assert.equal(c.reads.book, 1, 'the whole book is read once for the event');
+    assert.equal(c.reads.sets, N, 'each contact\'s key sets are read once for the event');
+    assert.ok(c.reads.own >= N, 'every plan reads its own viewer');
+    assert.equal(c.reads.rows, 0, 'no key read inside a plan looks a single person up in the rows');
+    const again = TX;
+    c.reads.book = 0; c.reads.sets = 0;
+    await fill.filler.nudge({ kind: 'shown' });
+    t.diagnostic(`EV1 N=${N}, the same event again with nothing changed: ${TX - again} store transactions; book reads ${c.reads.book}, key-set reads ${c.reads.sets}`);
+    assert.equal(c.reads.book, 1, 'a second event reads for itself, once');
+    assert.equal(c.reads.sets, N, 'and each contact\'s key sets once again');
+  }
+  // In proportion to the book: twice the contacts, at most twice the transactions and a little. A square would be four times.
+  assert.ok(tx[1] <= 2 * tx[0] + 24, `twice the book costs about twice the transactions (${tx[0]} at 6, ${tx[1]} at 12)`);
+  assert.ok(tx[1] < 3 * tx[0], `not the square (${tx[0]} at 6, ${tx[1]} at 12)`);
+});
+
+test('EV2 a viewer latched after the event\'s book read gets no letter: their own link and latch are read at their own plan', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const c = counted();
+  let latched = '';
+  const k = keeping(async (peer, nth) => {
+    if (nth !== 1) return;
+    latched = ids.find((p) => p !== peer)!;
+    const { pairIdFor, latch } = blockLatchPortsFor(A());
+    await latch.setLatched(await pairIdFor(latched), 'local'); // no nudge, no key row written, the clock stands: only their own read can see it
+  });
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.notEqual(latched, '', 'CONTROL: a first letter went and the latch was set in the middle');
+  assert.equal(c.reads.book, 1, 'CONTROL: the book was not read again, so the shared read still says linked and not latched');
+  assert.equal(k.sent.includes(latched), false, 'no letter for the one latched in the middle');
+  assert.equal(new Set(k.sent).size, 2, 'the other two got theirs');
+});
+
+test('EV3 the age limit: a plan that starts later than the limit after the shared read began reads again; at the limit it does not', { timeout: 300_000 }, async () => {
+  await people(3);
+  const c = counted();
+  const fill = createKnowFill(A(), keeping().carrier, c.options);
+  let step = KNOW_EVENT_READ_MAX_AGE_MS;
+  let moved = false;
+  c.hooks.onRead = (kind) => { if (kind === 'own' && !moved) { moved = true; c.clock.at += step; } };
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(moved, true);
+  assert.equal(c.reads.book, 1, 'exactly at the limit the shared read is still used');
+  c.reads.book = 0; moved = false; step = KNOW_EVENT_READ_MAX_AGE_MS + 1;
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(moved, true);
+  assert.equal(c.reads.book, 2, 'one millisecond past the limit the next plan reads again, and that read serves the rest');
+});
+
+test('EV4 a drop: the next plan reads again; a read under way when the drop came is not kept; two events never share a read', { timeout: 300_000 }, async () => {
+  await people(3);
+  const c = counted();
+  const fill = createKnowFill(A(), keeping().carrier, c.options);
+  // (a) a drop between two plans
+  let done = false;
+  c.hooks.onRead = (kind) => { if (kind === 'own' && !done) { done = true; fill.drop(); } };
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(done, true);
+  assert.equal(c.reads.book, 2, 'after the drop the next plan read the book again');
+  // (b) a drop while the event's first read is under way: that read lists the viewers and is not kept
+  c.reads.book = 0; done = false;
+  c.hooks.onRead = (kind) => { if (kind === 'book' && !done) { done = true; fill.drop(); } };
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(done, true);
+  assert.equal(c.reads.book, 2, 'the read the drop overtook was not kept: the first plan read again');
+  // (c) two events, nothing in between
+  c.reads.book = 0; c.hooks.onRead = null;
+  await fill.filler.nudge({ kind: 'shown' });
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(c.reads.book, 2, 'each event reads for itself');
+});
+
+test('EV5 a key row written in the middle of an event: the next plan reads again', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const c = counted();
+  let gone = '';
+  const k = keeping(async (peer, nth) => {
+    if (nth !== 1) return;
+    gone = ids.find((p) => p !== peer)!;
+    assert.equal(await deletePairKey(A(), gone), 'deleted'); // no nudge; the clock stands
+  });
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.notEqual(gone, '');
+  assert.equal(c.reads.book, 2, 'the pair keys\' row changed, so the next plan read again');
+  assert.equal(k.sent.includes(gone), false, 'the one whose pair key went gets no letter');
+});
+
+test('EV6 a key-set read that fails is not kept: the next plan asks again', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const real = createCarrierKeys(createCarrierKeyPorts(A()));
+  const asked = new Map<string, number>();
+  let failed = '';
+  const c = counted({
+    rawKeySets: async (peer) => {
+      asked.set(peer, (asked.get(peer) ?? 0) + 1);
+      if (failed === '' && asked.get(peer) === 1 && c.reads.sets > 0) { failed = peer; throw new Error('the key list could not be read'); }
+      return real(peer);
+    },
+  });
+  const k = keeping();
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.notEqual(failed, '', 'CONTROL: one contact\'s key sets failed once');
+  assert.equal(c.reads.book, 1, 'CONTROL: one shared read for the whole event');
+  assert.equal(c.reads.sets, ids.length + 1, 'the failed answer was not kept: that contact was asked once more, the others once');
+});
+
+test('EV7 the viewer\'s own key sets are read at every one of their plans, never taken from the shared read', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const real = createCarrierKeys(createCarrierKeyPorts(A()));
+  let asked = 0;
+  const c = counted({ rawKeySets: async (peer) => { asked += 1; return real(peer); } });
+  const fill = createKnowFill(A(), keeping().carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(c.reads.sets, ids.length, 'CONTROL: each contact once for the shared read');
+  assert.ok(c.reads.own >= ids.length, 'CONTROL: every viewer was planned');
+  assert.equal(asked, c.reads.sets + c.reads.own, 'one more read of the key list for every plan: the viewer\'s own');
+});
+
+/** One person's keys as the identity chain wants them, and the card a contact row is made from. */
+async function chainKeys() {
+  // @ts-expect-error OpenPGP accepts this curve at runtime
+  const { privateKey, publicKey } = await generateKey({ type: 'ecc', curve: 'ed25519', userIDs: [{ name: 'test' }], format: 'armored' });
+  const key = await readPrivateKey({ armoredKey: privateKey });
+  const { kem, signing } = generatePQKeypairBundle();
+  const { fingerprint, signPub, encPub } = await mintCanonicalFingerprint({ decryptedIdentityKey: key, kemPublicKey: kem.publicKey, sigPublicKey: signing.publicKey });
+  return {
+    bytes: Buffer.concat([signPub, encPub, kem.publicKey, signing.publicKey]),
+    secret: { sign: extractRawSign(key).seed, sig: signing.secretKey },
+    pubs: Buffer.concat([signPub, signing.publicKey]),
+    card: { fingerprint, public_key: publicKey, pq_kem_public_key: uint8ToBase64(kem.publicKey), pq_sig_public_key: uint8ToBase64(signing.publicKey), name: 'Erin', email: '', trust_level: 'unverified' as const },
+  };
+}
+async function writeHold(...records: HoldRecord[]): Promise<void> {
+  const ports = createIdentityHoldPorts(A());
+  const index = await readHoldIndex(ports.deps);
+  const reads = [];
+  for (const r of records) reads.push({ read: await readHold(ports.deps, r.did, index), record: r });
+  assert.equal(await ports.commit(await planHoldWrite(ports.deps, index, reads)), true);
+}
+
+test('EV8 the hold\'s event: after a hold record for a contact, \'held\' plans everybody again and sends that contact nothing; cleared, the others are planned again', { timeout: 300_000 }, async () => {
+  const ids = await people(2);
+  const [daily, root, authority] = await Promise.all([chainKeys(), chainKeys(), chainKeys()]);
+  const made = encodeFirst({ rootKeys: root.bytes, rootSecret: root.secret, everydayKeys: daily.bytes, everydaySecret: daily.secret, authorityPubs: authority.pubs });
+  assert.ok(made.ok);
+  const parsed = readFirst(made.value.first);
+  assert.ok(parsed.ok);
+  const did = Buffer.from(parsed.value.did).toString('hex');
+  const erin = daily.card.fingerprint;
+  await addContact(A(), daily.card as never);
+  assert.equal(await recordFirstIdentity(A(), made.value.first, made.value.firstKeys), 'recorded');
+  await link(erin); await show(erin);
+  assert.equal(await setPairKey(A(), erin, 'ee'.repeat(32)), 'stored');
+
+  const c = counted();
+  const k = keeping();
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.deepEqual([...new Set(k.sent)].sort(), [...ids, erin].sort(), 'CONTROL: with no hold record all three get a letter, the held-to-be one too');
+
+  await writeHold({ did, input: start(), owesAsk: true, leftOut: [H2], leftOutMore: false });
+  k.sent.length = 0; c.reads.book = 0;
+  await fill.filler.nudge({ kind: 'held', contact: erin });
+  assert.equal(c.reads.book, 1, 'the event read the book for itself');
+  assert.equal(k.sent.includes(erin), false, 'nothing is sealed to the one whose key is unsettled');
+  assert.deepEqual([...new Set(k.sent)].sort(), [...ids].sort(), 'the other two are sent a table without that contact');
+
+  await writeHold({ did, input: start({ mark: true }), owesAsk: false, leftOut: [H2], leftOutMore: false });
+  k.sent.length = 0;
+  await fill.filler.nudge({ kind: 'held', contact: erin });
+  assert.deepEqual([...new Set(k.sent.filter((p) => p !== erin))].sort(), [...ids].sort(), 'settled again: the other two are sent a table with that contact back');
+});
+
+test('EV9 outside an event nothing is shared: one viewer run alone, and the unlock repair, read the book at every plan', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const c = counted();
+  const fill = createKnowFill(A(), keeping().carrier, c.options);
+  await fill.sender.run(ids[0]);
+  const first = c.reads.book;
+  assert.ok(first >= 1, 'CONTROL: the run planned');
+  await fill.sender.run(ids[0]);
+  assert.equal(c.reads.book, first + 1, 'a second run alone, with nothing to send, is one plan and one more read of the book');
+  assert.equal(c.reads.sets, 0, 'no key sets are read for a shared read');
+  assert.equal(c.reads.own, 0, 'and no viewer is read apart from the book');
+  c.reads.book = 0;
+  await fill.filler.repair();
+  assert.ok(c.reads.book >= 1 + ids.length, `the repair lists the viewers and then every plan reads for itself (${c.reads.book} reads for ${ids.length} viewers)`);
+  assert.equal(c.reads.sets, 0);
+  assert.equal(c.reads.own, 0);
+});
+
+test('EV10 a lock and an unlock in the middle of an event: the read made before the lock is not used after it', { timeout: 300_000 }, async () => {
+  await people(3);
+  const c = counted();
+  let relocked = false;
+  const k = keeping(async (_peer, nth) => {
+    if (nth !== 1) return;
+    lockSession();
+    await initSessionKey('session-pass');
+    await setActiveFingerprint(alice.fingerprint);
+    relocked = true; // the clock stands and no key row was written: only the lock itself can tell
+  });
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(relocked, true);
+  assert.ok(c.reads.book >= 2, `the first plan after the unlock read the book again (${c.reads.book} reads)`);
+});
