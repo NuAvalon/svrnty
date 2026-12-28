@@ -159,3 +159,19 @@ test('KF5 the hold is in front of the key list: a contact with a pair key has ke
   assert.equal(await fill.unsettled(erin), false);
   assert.deepEqual(await fill.keySets(erin), before, 'after the compare the same key sets are back');
 });
+
+test('KF6 cost: an event that runs every viewer reads the whole book a few times per viewer and asks about no single person; its reads do not grow with the square of the book per plan', { timeout: 300_000 }, async () => {
+  const N = 10;
+  const people = await Promise.all(Array.from({ length: N }, () => mintHybridRecipient()));
+  for (const [i, p] of people.entries()) { await addContact(A(), body(p, `P${i}`) as never); await link(p); await show(p); }
+  const reads = { book: 0, rows: 0 };
+  const fill = createKnowFill(A(), quietCarrier().carrier, { onRead: (kind) => { reads[kind] += 1; }, pause: async () => {} });
+  assert.equal((await fill.book()).filter(knowAdmitted).length, N, 'CONTROL: every one of them is a viewer');
+  reads.book = 0;
+  await fill.filler.nudge({ kind: 'shown' });
+  // Each plan asks for the key sets of the viewer and of the other N-1 contacts. Answered per person, that would be N reads of the
+  // rows per plan, N * N for the event. Answered from the plan's own book it is none.
+  assert.equal(reads.rows, 0, 'no key read inside a plan looks a single person up');
+  assert.ok(reads.book >= N, `CONTROL: every viewer was planned for (${reads.book} book reads)`);
+  assert.ok(reads.book <= 1 + 4 * N, `the whole book is read a few times per viewer, not once per contact per viewer (${reads.book} reads for ${N} viewers)`);
+});

@@ -15,6 +15,11 @@
 //    must use the same spelling, or a record is never found here.
 //  - The Trust field is a stand-in: zeros at the full fixed width in every letter, never a break. The real field is its own change.
 //
+// COST: a plan reads the whole book once (the rows, each person's link and latch, the hold asked once for all) and takes every
+// contact's "unsettled" from that read. So one plan costs in proportion to the book, and an event that runs every viewer costs in
+// proportion to its square; nothing here costs its cube. A letter that arrives, and the carrier's key list, ask about ONE person:
+// that reads the contact rows once and nobody's link or latch.
+//
 // Each store object is built per operation, because each pins one session snapshot at its first use.
 import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
 import type { CarrierIncoming, CarrierKeySets, UpdateCarrier } from '@/lib/carrier/update-carrier';
@@ -46,6 +51,8 @@ export interface KnowFillOptions {
   /** Yields between two slices of the unlock repair. Default: the next task. */
   pause?(): Promise<void>;
   now?(): number;
+  /** Told at every read of the contacts: 'book' = the whole book with each person's link, latch and hold; 'rows' = the contact rows alone. For a count in a test. */
+  onRead?(kind: 'book' | 'rows'): void;
 }
 
 export interface KnowFill {
@@ -60,14 +67,15 @@ export interface KnowFill {
   unsettled: KnowUnsettled;
 }
 
-interface Person { entry: KnowBookEntry; dids: string[] }
+interface Row { blocked: boolean; visibility: KnowBookEntry['visibility']; dids: string[] }
+interface Person { entry: KnowBookEntry; dids: string[]; unsettled: boolean }
 
-/** The book and each person's identities, in one read of the contacts. */
-async function readPeople(owner: string): Promise<Map<string, Person>> {
+/** The contact rows alone, per person: one read of the contacts and nothing per row. */
+async function readRows(owner: string): Promise<Map<string, Row>> {
   if (!isSessionUnlocked()) throw new Error('know fill: the session is locked');
   const rows = await getAllContacts(owner);
   const blockedOf = blockedPersonIndex(rows);
-  const people = new Map<string, Person>();
+  const people = new Map<string, Row>();
   for (const row of rows) {
     const peer = row.fingerprint;
     if (typeof peer !== 'string' || !PERSON_ID.test(peer)) continue;
@@ -76,14 +84,30 @@ async function readPeople(owner: string): Promise<Map<string, Person>> {
     const did = typeof row.did === 'string' && row.did.length > 0 ? row.did : null;
     const had = people.get(peer);
     if (had) {
-      had.entry.blocked = had.entry.blocked || blocked;
-      if (STRICTER[visibility] > STRICTER[had.entry.visibility]) had.entry.visibility = visibility;
+      had.blocked = had.blocked || blocked;
+      if (STRICTER[visibility] > STRICTER[had.visibility]) had.visibility = visibility;
       if (did && !had.dids.includes(did)) had.dids.push(did);
       continue;
     }
+    people.set(peer, { blocked, visibility, dids: did ? [did] : [] });
+  }
+  return people;
+}
+
+/**
+ * The whole book in one pass: the rows, each person's link and latch, and the hold asked ONCE for every identity in the book. A plan
+ * reads this once and takes every answer from it, so the cost of a plan grows with the book and not with its square.
+ */
+async function readPeople(owner: string): Promise<Map<string, Person>> {
+  const rows = await readRows(owner);
+  const dids = [...new Set([...rows.values()].flatMap((r) => r.dids))];
+  const waits = new Set<string>();
+  if (dids.length > 0) (await keysUnsettled(owner, dids)).forEach((u, i) => { if (u) waits.add(dids[i]); });
+  const people = new Map<string, Person>();
+  for (const [peer, r] of rows) {
     const linked = await linkedOrThrow(owner, peer);
     const latched = await isPeerLatchedAnySource(owner, peer);
-    people.set(peer, { entry: { peer, linked, blocked, latched, visibility }, dids: did ? [did] : [] });
+    people.set(peer, { entry: { peer, linked, blocked: r.blocked, latched, visibility: r.visibility }, dids: r.dids, unsettled: r.dids.some((d) => waits.has(d)) });
   }
   return people;
 }
@@ -120,21 +144,39 @@ function tablesOf(owner: string): KnowTableStore {
 }
 
 export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: KnowFillOptions = {}): KnowFill {
-  const book = async (): Promise<KnowBookEntry[]> => [...(await readPeople(owner)).values()].map((p) => p.entry);
+  // The book as the plan in progress read it. The wiring asks for the book once per plan and then for each contact's key sets, in
+  // the same callback; those key reads take "unsettled" from this, not from a read of their own.
+  let planned: Map<string, Person> | null = null;
+  const book = async (): Promise<KnowBookEntry[]> => {
+    opts.onRead?.('book');
+    const people = await readPeople(owner);
+    planned = people;
+    return [...people.values()].map((p) => p.entry);
+  };
 
+  // For ONE person, outside a plan (a letter that arrives, the carrier's key list): the rows are read, the link and latch of nobody.
   const unsettled: KnowUnsettled = async (peer) => {
-    const person = (await readPeople(owner)).get(peer);
+    opts.onRead?.('rows');
+    const person = (await readRows(owner)).get(peer);
     if (!person) return true;
     if (person.dids.length === 0) return false;
     return (await keysUnsettled(owner, person.dids)).some(Boolean);
   };
 
-  const keySets = holdGuardedKeySets(createCarrierKeys(createCarrierKeyPorts(owner)), unsettled);
+  const rawKeySets = createCarrierKeys(createCarrierKeyPorts(owner));
+  const keySets = holdGuardedKeySets(rawKeySets, unsettled);
+  // The same guard for the wiring's plan, answered from the book that plan just read. Without such a book it throws: never "settled".
+  const plannedKeySets = holdGuardedKeySets(rawKeySets, async (peer) => {
+    if (!planned) throw new Error('know fill: key sets were asked for outside a plan');
+    const person = planned.get(peer);
+    return !person || person.unsettled;
+  });
 
-  // True unless in the book, not blocked and not latched. Every read behind it throws when it fails.
+  // True unless in the book, not blocked and not latched. Every read behind it throws when it fails. The latch is read for this one person.
   const receiverLatched = async (peer: string): Promise<boolean> => {
-    const person = (await readPeople(owner)).get(peer);
-    return !person || person.entry.blocked || person.entry.latched;
+    opts.onRead?.('rows');
+    const person = (await readRows(owner)).get(peer);
+    return !person || person.blocked || (await isPeerLatchedAnySource(owner, peer));
   };
 
   const forgetRow = (viewer: string) => createKnowViewerPorts(owner).forget(viewer);
@@ -157,7 +199,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     now: opts.now ?? (() => Date.now()),
     newRef: () => bytesToHex(randomBytes(16)),
     book,
-    keySets,
+    keySets: plannedKeySets,
     sendRows: (viewer, decide) => sendKnowViewerRows(owner, viewer, decide),
     async readRow(viewer) {
       const r = await createKnowViewerPorts(owner).read(viewer);
