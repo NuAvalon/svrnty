@@ -32,14 +32,14 @@ function status(p: Partial<LivingEdgeStatus> & Pick<LivingEdgeStatus, 'trust'>):
   };
 }
 
-/** White light = core / spoke / halo. Shared hex chrome may reuse the cream stroke. */
+/** White light = core / SOLID spoke / halo. Shared hex chrome may reuse the cream stroke; a dashed white spoke says pending, not mutual. */
 function usesWhite(v: TrustPhaseVisual): boolean {
   return (
     v.white ||
     v.lit ||
     v.coreFill === TRUST_VISUAL_WHITE_CORE ||
     v.haloStroke === TRUST_VISUAL_WHITE_HALO ||
-    v.spokeStroke === TRUST_VISUAL_WHITE_SPOKE
+    (v.spokeStroke === TRUST_VISUAL_WHITE_SPOKE && !v.spokeDasharray)
   );
 }
 
@@ -57,7 +57,7 @@ describe('trust-phase visual map — white IFF mutual', () => {
     assert.equal(v.svgDasharray, undefined);
   });
 
-  it('outbound shares the mutual hex — no core, a gold line; PRE-WIRE label is Trusted', () => {
+  it('outbound shares the mutual hex — no core, a dashed white line; PRE-WIRE label is Trusted', () => {
     const v = trustPhaseVisual({ status: status({ trust: 'outbound' }) });
     const mutual = trustPhaseVisual({ status: status({ trust: 'mutual' }) });
     const known = trustPhaseVisual({ status: status({ trust: 'none' }) });
@@ -80,10 +80,11 @@ describe('trust-phase visual map — white IFF mutual', () => {
     assert.notEqual(v.coreFill, mutual.coreFill);
     assert.equal(v.spokeGlow, false);
     assert.equal(v.svgDasharray, undefined);
-    assert.equal(v.spokeDasharray, undefined);
+    assert.ok(v.spokeDasharray, 'the line is dashed: they haven\'t confirmed');
     assert.equal(usesWhite(v), false);
     assert.equal(v.spokeStyle, known.spokeStyle);
-    assert.equal(v.spokeStroke, known.spokeStroke); // one gold; the strength differs (centerLinePaint, below)
+    assert.equal(v.spokeStroke, mutual.spokeStroke); // the same white: only the dashes say that it isn't mutual
+    assert.equal(mutual.spokeDasharray, undefined);
   });
 
   it('one-way and mutual share the hex; only mutual has the core and the lit bond', () => {

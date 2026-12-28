@@ -7,7 +7,7 @@
  * `edge.trusted` / `edge.mutual`.
  *
  * WHITE / LIT if and only if `trust === 'mutual'`.
- * One-way trust shares the mutual hex chrome — no core. Its line to the center is the strong gold one (centerLinePaint).
+ * One-way trust shares the mutual hex chrome — no core. Its line to the center is white and DASHED: pending (centerLinePaint).
  */
 
 import {
@@ -31,7 +31,7 @@ export type TrustBondShape =
   | 'solid-filled'
   | 'struck';
 
-/** Spoke paint. Mutual is the only thick-bright line. Outbound is a single gold line, stronger than Know. */
+/** Spoke paint. Mutual is the only thick-bright line, and the only solid white one. Outbound is a single dashed white line. */
 export type TrustSpokeStyle = 'single' | 'dual-thin' | 'thick-bright';
 
 export const TRUST_VISUAL_LABELS = {
@@ -65,7 +65,7 @@ const MUTUAL_CANVAS_FILL = 'rgba(255,122,26,0.55)';
 const KNOWN_STROKE = 'rgba(249,168,37,0.55)';
 const BLOCKED_STROKE = 'rgba(143,117,80,0.45)';
 
-/** Intro-handshake dash — connection axis only. Not unverified. One-way trust is never dashed. */
+/** Intro-handshake dash — connection axis only. Not unverified. A star of one-way trust is never dashed (its line to the center is). */
 export const INTRO_PENDING_DASH = '3 2';
 export const ONE_WAY_SPOKE_WIDTH = 0.85;
 
@@ -74,8 +74,11 @@ export type LinePaint = { stroke: string; opacity: number; width: number; dash?:
 const LINE_GOLD = 'var(--se-accent)';
 /** A Know line: between two people, and from a person to me at the center. One paint for both, so they can't drift apart. */
 export const KNOW_LINE: LinePaint = { stroke: LINE_GOLD, opacity: 0.55, width: 1.2 };
-/** My own trust, as the line to the center. Gold, never white: white says mutual. */
-export const TRUST_TO_CENTER_LINE: LinePaint = { stroke: LINE_GOLD, opacity: 0.95, width: 2.1 };
+/** An introduction that is still pending: to me at the center, and to the person who made it. Know's strength, dashed. */
+export const INTRO_LINE: LinePaint = { ...KNOW_LINE, dash: '5 4' };
+/** My own trust, as the line to the center: white and dashed, because the other side hasn't confirmed it. A SOLID white line says mutual.
+ *  The map draws round line ends, which take the line's width off every gap: the gap here is wide enough to stay open on a small map. */
+export const TRUST_TO_CENTER_LINE: LinePaint = { stroke: TRUST_VISUAL_WHITE_SPOKE, opacity: 0.95, width: 2.4, dash: '6 8' };
 /** The opacity a line settles at after it fades in. Not per person: a faint line reads as no line. */
 export const LINE_SETTLED = 0.95;
 
@@ -256,7 +259,7 @@ export function trustPhaseVisual(input: {
       coreFill: null,
       haloStroke: null,
       spokeStroke: TRUST_TO_CENTER_LINE.stroke,
-      spokeDasharray: undefined,
+      spokeDasharray: TRUST_TO_CENTER_LINE.dash,
       spokeStyle: 'single',
       spokeGlow: false,
       chipColorCss: bond === 'trust-received' ? 'var(--se-accent)' : 'var(--se-muted)',
@@ -283,8 +286,8 @@ export function trustPhaseVisual(input: {
     canvasDash: pendingIntroPaint ? [3, 2] : null,
     coreFill: null,
     haloStroke: null,
-    spokeStroke: pendingIntroPaint ? '#f9a825' : KNOW_LINE.stroke,
-    spokeDasharray: pendingIntroPaint ? '5 4' : undefined,
+    spokeStroke: pendingIntroPaint ? INTRO_LINE.stroke : KNOW_LINE.stroke,
+    spokeDasharray: pendingIntroPaint ? INTRO_LINE.dash : undefined,
     spokeStyle: 'single',
     spokeGlow: false,
     chipColorCss: pendingIntroPaint ? 'var(--se-accent)' : 'var(--se-dim)',

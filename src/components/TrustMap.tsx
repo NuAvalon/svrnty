@@ -93,6 +93,7 @@ import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { REFRESH_NOTE, refreshNoteAfter } from '@/components/trust-map-refresh-note';
 import type { PollOnceStatus } from '@/lib/sync/live-book-poll';
 import {
+  INTRO_LINE,
   KNOW_LINE,
   LINE_SETTLED,
   ONE_WAY_SPOKE_WIDTH,
@@ -162,7 +163,6 @@ const T = {
   selfDot: E.text,
   label: E.muted,
   caption: E.dim,
-  pending: E.accent,
   cluster: E.muted,
 } as const;
 
@@ -1119,7 +1119,7 @@ export function TrustMap({
 
           {/* Pending intro chords (introducer → introducee) — authored metadata */}
           <g>
-            {contacts.map((c) => {
+            {(linesWithheld ? [] : contacts).map((c) => {
               const pe = c as EdgeExtras;
               const intro = pe.pending_intro;
               if (!intro?.introduced_by_fp) return null;
@@ -1129,16 +1129,17 @@ export function TrustMap({
               return (
                 <line
                   key={`intro-${c.id}`}
-                  className="tm-cluster tm-pending"
+                  className="tm-edge"
                   data-testid="trust-intro-edge"
                   x1={from.x}
                   y1={from.y}
                   x2={to.x}
                   y2={to.y}
-                  stroke={T.pending}
-                  strokeOpacity={0.55}
-                  strokeWidth={1}
-                  strokeDasharray="4 3"
+                  stroke={INTRO_LINE.stroke}
+                  strokeOpacity={INTRO_LINE.opacity}
+                  strokeWidth={INTRO_LINE.width}
+                  strokeDasharray={INTRO_LINE.dash}
+                  style={{ ['--tm-o' as string]: LINE_SETTLED }}
                 >
                   <title>{`Introduction · ${intro.introduced_by} → ${c.peer_name}`}</title>
                 </line>
