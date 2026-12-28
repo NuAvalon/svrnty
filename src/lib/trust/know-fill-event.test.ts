@@ -17,8 +17,11 @@
 //  - EV13: a key read that names a viewer with no plan in progress gets nothing, also while another viewer's plan is in progress.
 //  - EV14: PIN. The settings rows that a key-set read, "linked" and the hold's reader read are the compared ones, or named here with
 //    what covers them. A reader that starts to read another row fails this test.
+//    It also fails when one of those readers reads any other store, or any index.
 //  - EV15: a key row written BETWEEN two events: the second event reads again and the one whose pair key went gets no letter. (With
 //    the drop at a nudge and the clearing at an event's end both planted out, the compare alone has to hold this.)
+//  - EV16: each of the six compared rows, written, changes the compared form; with no write between, two forms are equal.
+//  - EV17: a clock set back in the middle of an event: the next plan reads again (a negative age counts as too old).
 // NOT here: two tabs (the key rows' compare is the same read either way, but no second tab is driven), and the arrival side that will
 // send 'held' (nothing in the app writes a hold record on arrival yet).
 // Run: npx tsx --test src/lib/trust/know-fill-event.test.ts
@@ -29,7 +32,8 @@ import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-tes
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
   issueGatePass, setOutboundGatePass, blockLatchPortsFor, setPairKey, deletePairKey, createCarrierKeyPorts,
-  createIdentityHoldPorts, recordFirstIdentity, knowSharedReadStampKeys, linkedOrThrow,
+  createIdentityHoldPorts, recordFirstIdentity, knowSharedReadStampKeys, linkedOrThrow, knowSharedReadStamp, readIssuedGatePasses,
+  removeGatePassesOfPeer, deleteOutboundGatePass, _writeSecondSetsForTests,
 } from '@/lib/identity/client-store';
 import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { applyVisibility } from '@/lib/contacts/contact-visibility';
@@ -402,14 +406,21 @@ test('EV14 PIN: the settings rows read for a key list, for "linked" and by the h
   const erin = await withIdentity();
   await writeHold({ did: erin.did, input: start(), owesAsk: true, leftOut: [H2], leftOutMore: false });
   const seen = new Set<string>();
-  type Store = { name: string; get: (k: unknown) => unknown; getAll: (...a: unknown[]) => unknown; getAllKeys: (...a: unknown[]) => unknown; openCursor: (...a: unknown[]) => unknown };
+  const elsewhere = new Set<string>(); // any other store, and any index of any store
+  type Fn = (...a: unknown[]) => unknown;
+  type Store = { name: string } & Record<string, Fn>;
   const proto = (globalThis as unknown as { IDBObjectStore: { prototype: Store } }).IDBObjectStore.prototype;
-  const real = { get: proto.get, getAll: proto.getAll, getAllKeys: proto.getAllKeys, openCursor: proto.openCursor };
+  const READS = ['get', 'getAll', 'getAllKeys', 'getKey', 'openCursor', 'openKeyCursor', 'count', 'index'] as const;
+  const real = Object.fromEntries(READS.map((m) => [m, proto[m]])) as Record<(typeof READS)[number], Fn>;
   const lower = (q: unknown) => (q && typeof q === 'object' && 'lower' in q ? `${String((q as { lower: unknown }).lower)}*` : q === undefined ? '*' : String(q));
-  proto.get = function (this: Store, key: unknown) { if (this.name === 'settings') seen.add(String(key)); return real.get.call(this, key); };
-  proto.getAll = function (this: Store, ...a: unknown[]) { if (this.name === 'settings') seen.add(lower(a[0])); return real.getAll.apply(this, a); };
-  proto.getAllKeys = function (this: Store, ...a: unknown[]) { if (this.name === 'settings') seen.add(lower(a[0])); return real.getAllKeys.apply(this, a); };
-  proto.openCursor = function (this: Store, ...a: unknown[]) { if (this.name === 'settings') seen.add(lower(a[0])); return real.openCursor.apply(this, a); };
+  for (const m of READS) {
+    proto[m] = function (this: Store, ...a: unknown[]) {
+      if (m === 'index') elsewhere.add(`${this.name}.index(${String(a[0])})`);
+      else if (this.name !== 'settings') elsewhere.add(`${this.name}.${m}`);
+      else seen.add(lower(a[0]));
+      return real[m].apply(this, a);
+    };
+  }
   try {
     const sets = createCarrierKeys(createCarrierKeyPorts(A()));
     for (const p of [...ids, erin.fp]) { assert.notEqual(await sets(p), null, 'CONTROL: a key list is read'); assert.equal(await linkedOrThrow(A(), p), true, 'CONTROL: linked is read'); }
@@ -425,6 +436,7 @@ test('EV14 PIN: the settings rows read for a key list, for "linked" and by the h
   ];
   const other = [...seen].filter((k) => !compared.has(k) && !covered.some(([re]) => re.test(k))).map((k) => k.split(A()).join('<owner>')).sort();
   assert.deepEqual(other, [], 'a settings row is read that the compare does not cover');
+  assert.deepEqual([...elsewhere].sort(), [], 'a reader went to another store or through an index: the compare covers settings rows only');
   assert.ok([...compared].filter((k) => seen.has(k)).length >= 4, 'CONTROL: the compared rows were really read');
 });
 
@@ -440,4 +452,53 @@ test('EV15 a key row written between two events: the second event reads again an
   await fill.filler.nudge({ kind: 'shown' });
   assert.equal(c.reads.book, 1, 'the second event read the book for itself');
   assert.equal(k.sent.includes(ids[1]), false, 'the one whose pair key went gets no letter in the second event');
+});
+
+test('EV16 each of the six compared rows, written, changes the compared form; with no write between, two forms are equal', { timeout: 300_000 }, async () => {
+  const ids = await people(2);
+  const erin = await withIdentity();
+  const keys = knowSharedReadStampKeys(A());
+  assert.equal(keys.length, 6);
+  const forms = async () => JSON.parse(await knowSharedReadStamp(A())) as unknown[];
+  assert.equal(await knowSharedReadStamp(A()), await knowSharedReadStamp(A()), 'CONTROL: with no write between, two forms are equal');
+  const changes = async (row: number, label: string, write: () => Promise<unknown>) => {
+    const before = await forms();
+    await write();
+    const after = await forms();
+    assert.notDeepEqual(after[row], before[row], `${label}: the write changed that row's form`);
+    assert.equal(await knowSharedReadStamp(A()), JSON.stringify(after), `${label}: and it then stands still`);
+  };
+  const issued = await readIssuedGatePasses(A());
+  assert.equal(issued.state, 'ok');
+  const passId = issued.state === 'ok' ? issued.value.find((e) => e.peer === ids[0])!.passId : '';
+  await changes(0, 'pair keys', async () => assert.equal(await deletePairKey(A(), ids[0]), 'deleted'));
+  // The app's writers of this row are not exported; this one seals through the same sealer.
+  await changes(1, 'second sets', () => _writeSecondSetsForTests(A(), [{ peer: ids[0], passId, key: 'ab'.repeat(32), state: 'leaving' }]));
+  await changes(2, 'passes issued', async () => assert.ok((await removeGatePassesOfPeer(A(), ids[1])) >= 1));
+  await changes(3, 'passes held', () => deleteOutboundGatePass(A(), ids[0]));
+  await changes(4, 'the hold\'s index', () => writeHold({ did: erin.did, input: start(), owesAsk: true, leftOut: [H2], leftOutMore: false }));
+  // The marker's own writer runs once, at unlock. Here the row is taken away or put by hand: the form must show either.
+  await changes(5, 'the row-id marker', async () => {
+    const db = await new Promise<IDBDatabase>((res, rej) => { const r = indexedDB.open('svrnty'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    try {
+      await new Promise<void>((res, rej) => {
+        const tx = db.transaction('settings', 'readwrite');
+        const store = tx.objectStore('settings');
+        const got = store.get(keys[5]);
+        got.onsuccess = () => { if (got.result === undefined) store.put({ key: keys[5], value: 2 }); else store.delete(keys[5]); };
+        tx.oncomplete = () => res(); tx.onabort = () => rej(tx.error);
+      });
+    } finally { db.close(); }
+  });
+});
+
+test('EV17 a clock set back in the middle of an event: the next plan reads again', { timeout: 300_000 }, async () => {
+  await people(3);
+  const c = counted();
+  const fill = createKnowFill(A(), keeping().carrier, c.options);
+  let moved = false;
+  c.hooks.onRead = (kind) => { if (kind === 'own' && !moved) { moved = true; c.clock.at -= 10_000; } };
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(moved, true);
+  assert.equal(c.reads.book, 2, 'a read that the clock says was made in the future is too old: the next plan read again');
 });

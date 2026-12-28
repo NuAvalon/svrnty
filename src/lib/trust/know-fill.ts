@@ -31,7 +31,7 @@
 //    hold's index, and the marker that says which key gives the row ids. A write of a sealed one, by any tab, seals it again
 //    (every hold record's write seals the index again), so the next plan sees a difference and reads again. The forms are
 //    taken BEFORE the shared read, never after.
-//  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read began reads again. That limit alone covers a
+//  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read began, or before it by the clock, reads again. That limit alone covers a
 //    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
 //  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
 //  - It lives in memory, in this one owner's fill: gone when the last event in progress ends, and never used after a lock or an
@@ -193,7 +193,8 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   /** The shared read for a plan that starts now: the kept one while it is current, young and the key rows are as they were; else a new one. */
   const sharedNow = async (): Promise<Shared> => {
     const kept = shared;
-    if (kept && current(kept) && now() - kept.at <= KNOW_EVENT_READ_MAX_AGE_MS) {
+    const age = kept ? now() - kept.at : -1; // a clock set back gives a negative age: that counts as too old
+    if (kept && current(kept) && age >= 0 && age <= KNOW_EVENT_READ_MAX_AGE_MS) {
       // The six compared rows, absent ones included, as one string. A compare that can't be read counts as changed.
       const same = await knowSharedReadStamp(owner).then((stamp) => stamp === kept.stamp, () => false);
       if (same && current(kept)) return kept;
