@@ -4807,25 +4807,29 @@ export interface LinkedPorts {
   issuedPeers(): Promise<string[]>;
 }
 
+/** The relink fact, read ONE way for both sets of ports. */
+async function relinkReadingFor(ownerFingerprint: string, peer: string): Promise<boolean> {
+  const held = linkedCarrierStoresFor(ownerFingerprint);
+  if (held === null) return false; // no carrier start has said this reading exists: it says nothing
+  return carrierRelinkReading(peer, held.stores.store, held.heldRowIds, (row) => held.stores.store.getRow(row));
+}
+
 const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
   latched: (peer) => isPeerLatchedAnySource(ownerFingerprint, peer),
-  relink: async (peer) => {
-    const held = linkedCarrierStoresFor(ownerFingerprint);
-    if (held === null) return false; // no carrier start has said this reading exists: it says nothing
-    return carrierRelinkReading(peer, held.stores.store, held.heldRowIds, (row) => held.stores.store.getRow(row));
-  },
+  relink: (peer) => relinkReadingFor(ownerFingerprint, peer),
   hasOutbound: async (peer) => (await getOutboundGatePass(ownerFingerprint, peer)) !== null,
   issuedPeers: () => listIssuedGatePassPeers(ownerFingerprint),
 });
 
 /**
- * The three facts LINKED reads, for ONE pass over many people (a read of the whole book): each of the two pass lists is read once, at the first ask, and each person's latch
- * once, so a caller that asks linkedOrThrow and then the latch for the same person reads that latch one time. The rule itself is still linkedOrThrow; this only changes how
- * often the records behind it are opened. Build one per pass and let it go with it: what it holds is as old as its first ask, and nothing in it is ever written back. A read
- * that fails is kept as a failure for that pass, so it throws at every ask and never turns into an answer.
+ * The four facts LINKED reads, for ONE pass over many people (a read of the whole book): each of the two pass lists is read once, at the first ask, and each person's latch
+ * and relink fact once, so a caller that asks linkedOrThrow and then the latch for the same person reads that latch one time. The rule itself is still linkedOrThrow; this
+ * only changes how often the records behind it are opened. Build one per pass and let it go with it: what it holds is as old as its first ask, and nothing in it is ever
+ * written back. A read that fails is kept as a failure for that pass, so it throws at every ask and never turns into an answer.
  */
 export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
   const latches = new Map<string, Promise<boolean>>();
+  const relinks = new Map<string, Promise<boolean>>();
   let outbound: Promise<Set<string>> | null = null;
   let issued: Promise<string[]> | null = null;
   return {
@@ -4834,6 +4838,14 @@ export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
       if (!p) {
         p = isPeerLatchedAnySource(ownerFingerprint, peer);
         latches.set(peer, p);
+      }
+      return p;
+    },
+    relink(peer) {
+      let p = relinks.get(peer);
+      if (!p) {
+        p = relinkReadingFor(ownerFingerprint, peer);
+        relinks.set(peer, p);
       }
       return p;
     },
