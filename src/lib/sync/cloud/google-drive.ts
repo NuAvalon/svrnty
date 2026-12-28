@@ -5,6 +5,8 @@
 // Scopes needed: https://www.googleapis.com/auth/drive.file (app-created files only)
 
 import type { CloudAdapter, CloudConfig, CloudFile } from './adapter';
+import { BACKUP_FILE_MAX_BYTES_PLACEHOLDER, CLOUD_LISTING_MAX_BYTES, CLOUD_TOKEN_MAX_BYTES } from './size-limits';
+import { listingTooLarge, readJsonWithin, readWithin, requireStringField } from './within';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -90,12 +92,15 @@ export class GoogleDriveAdapter implements CloudAdapter {
 
     if (!res.ok) throw new Error(`Token exchange failed: ${res.status}`);
 
-    const data = await res.json();
+    const failure = 'Token exchange failed: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    const expiresIn = data.expires_in;
+    if (expiresIn !== undefined && typeof expiresIn !== 'number') throw new Error(failure);
     return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      expiresAt: data.expires_in
-        ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+      accessToken: requireStringField(data, 'access_token', failure),
+      refreshToken: data.refresh_token === undefined ? undefined : requireStringField(data, 'refresh_token', failure),
+      expiresAt: typeof expiresIn === 'number'
+        ? new Date(Date.now() + expiresIn * 1000).toISOString()
         : undefined,
     };
   }
@@ -113,13 +118,19 @@ export class GoogleDriveAdapter implements CloudAdapter {
 
     if (!res.ok) throw new Error(`Failed to list files: ${res.status}`);
 
-    const data = await res.json();
-    return (data.files || []).map((f: any) => ({
+    const failure = 'Failed to list files: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_LISTING_MAX_BYTES, failure, listingTooLarge);
+    const files = data.files;
+    if (!Array.isArray(files)) throw new Error(failure);
+    for (const file of files) {
+      if (file === null || typeof file !== 'object' || typeof file.name !== 'string') throw new Error(failure);
+    }
+    return files.map((f: any) => ({
       id: f.id,
       name: f.name,
       size: parseInt(f.size || '0'),
-      lastModified: f.modifiedTime,
-      mimeType: f.mimeType,
+      lastModified: typeof f.modifiedTime === 'string' ? f.modifiedTime : '',
+      mimeType: typeof f.mimeType === 'string' ? f.mimeType : 'application/octet-stream',
     }));
   }
 
@@ -164,8 +175,9 @@ export class GoogleDriveAdapter implements CloudAdapter {
 
     if (!res.ok) throw new Error(`Failed to upload file: ${res.status}`);
 
-    const result = await res.json();
-    return result.id;
+    const failure = 'Failed to upload file: unreadable response';
+    const result = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    return requireStringField(result, 'id', failure);
   }
 
   async download(fileId: string): Promise<ArrayBuffer> {
@@ -176,7 +188,7 @@ export class GoogleDriveAdapter implements CloudAdapter {
     });
 
     if (!res.ok) throw new Error(`Failed to download file: ${res.status}`);
-    return res.arrayBuffer();
+    return readWithin(res, BACKUP_FILE_MAX_BYTES_PLACEHOLDER, { missingBodyMessage: 'Failed to download file: unreadable response' });
   }
 
   async delete(fileId: string): Promise<void> {
@@ -211,8 +223,9 @@ export class GoogleDriveAdapter implements CloudAdapter {
     });
 
     if (!res.ok) throw new Error(`Token refresh failed: ${res.status}`);
-    const data = await res.json();
-    return { accessToken: data.access_token };
+    const failure = 'Token refresh failed: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    return { accessToken: requireStringField(data, 'access_token', failure) };
   }
 }
 
