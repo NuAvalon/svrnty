@@ -537,12 +537,14 @@ test('FD9 a viewer whose digest run throws is planned again at the next round, f
   w.s.runThrows = new Set([B]);
   const begin = w.s.now;
   await w.filler.look();
-  assert.deepEqual(w.runs.map((r) => r.viewer), [A, B], 'CONTROL: B was planned, and its run threw');
+  // The same look then tries the marked B again WITHOUT a digest (the mark's retry): that run can't carry it.
+  assert.deepEqual(w.runs.filter((r) => r.digest !== null).map((r) => r.viewer), [A, B], 'CONTROL: B was planned with a digest, and that run threw');
   assert.deepEqual(w.writes, [begin]);
+  const firstLook = w.runs.length;
   w.s.due = new Set([B]);
   w.s.now = begin + KNOW_DIGEST_ROUND_GAP_MS;
   await w.filler.look();
-  const digests = w.runs.slice(2).filter((r) => r.digest !== null);
+  const digests = w.runs.slice(firstLook).filter((r) => r.digest !== null);
   assert.deepEqual(digests, [{ viewer: B, digest: { since: stored, now: w.s.now } }]);
 });
 
