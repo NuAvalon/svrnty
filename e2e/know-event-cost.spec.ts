@@ -16,7 +16,8 @@ test.describe.configure({ mode: 'serial' });
  * hold a pair key. For each size it prints one line "KNOW-EVENT-COST {...}" with: the store transactions and the milliseconds of the
  * first event (every viewer gets a letter) and of the same event again (nothing changed), the reads the fill reports, and how many
  * transactions the page opens by itself in five idle seconds (the app's own, which the event's count includes), and the time and the
- * transactions of one read of the whole book alone. While an event runs, the page prints "KNOW-EVENT-PROGRESS {...}" every 30 seconds,
+ * transactions of one read of the whole book alone, and of three smaller parts alone (the six compared rows, one contact's link and
+ * latch, one contact's key sets). Each event also carries `parts`: its time by where it went (the harness says how the parts are cut). While an event runs, the page prints "KNOW-EVENT-PROGRESS {...}" every 30 seconds,
  * so a run that is stopped still says how far it came.
  * It asserts only that every contact was planned as a viewer. The numbers are for a person to read.
  * Skipped in the suite: 240 contacts takes minutes. To run it, take the skip line out in a commit that is never pushed.
@@ -67,10 +68,11 @@ for (const n of SIZES) {
 
     const idle5s = await page.evaluate(() => window.__kc.idle(5_000));
     const book = await page.evaluate(() => window.__kc.book());
-    console.log(`KNOW-EVENT-BOOK ${JSON.stringify({ n, book })}`);
+    const alone = await page.evaluate(() => window.__kc.alone(5));
+    console.log(`KNOW-EVENT-BOOK ${JSON.stringify({ n, book, alone })}`);
     const first: KnowCostEvent = await page.evaluate(() => window.__kc.event(true));
     const again: KnowCostEvent = await page.evaluate(() => window.__kc.event(false));
-    const line = `KNOW-EVENT-COST ${JSON.stringify({ n, idle5s, book, first, again })}`;
+    const line = `KNOW-EVENT-COST ${JSON.stringify({ n, idle5s, book, alone, first, again })}`;
     console.log(line);
     test.info().annotations.push({ type: 'know-event-cost', description: line });
 
