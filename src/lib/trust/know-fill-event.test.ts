@@ -12,6 +12,11 @@
 //  - EV8: the hold's event: after a hold record for a contact, 'held' plans everybody again and sends that contact nothing.
 //  - EV9: outside an event nothing is shared: one viewer run alone, and the unlock repair, read the book at every plan.
 //  - EV10: a lock and unlock in the middle of an event: the read made before the lock is not used after it.
+//  - EV11: a key row written between the moment the compared forms are taken and the shared read: the next plan reads again.
+//  - EV12: a hold record written in the middle of an event with no nudge (as another tab would): the next plan reads again.
+//  - EV13: a key read that names a viewer with no plan in progress gets nothing, also while another viewer's plan is in progress.
+//  - EV14: PIN. The settings rows that a key-set read, "linked" and the hold's reader read are the compared ones, or named here with
+//    what covers them. A reader that starts to read another row fails this test.
 // NOT here: two tabs (the key rows' compare is the same read either way, but no second tab is driven), and the arrival side that will
 // send 'held' (nothing in the app writes a hold record on arrival yet).
 // Run: npx tsx --test src/lib/trust/know-fill-event.test.ts
@@ -22,7 +27,7 @@ import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-tes
 import {
   initSessionKey, lockSession, storeKey, setActiveFingerprint, getContactByFingerprint, addContact, updateContact,
   issueGatePass, setOutboundGatePass, blockLatchPortsFor, setPairKey, deletePairKey, createCarrierKeyPorts,
-  createIdentityHoldPorts, recordFirstIdentity,
+  createIdentityHoldPorts, recordFirstIdentity, knowSharedReadStampKeys, linkedOrThrow,
 } from '@/lib/identity/client-store';
 import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { applyVisibility } from '@/lib/contacts/contact-visibility';
@@ -32,7 +37,8 @@ import { mintCanonicalFingerprint } from '@/lib/identity/fingerprint';
 import { extractRawSign } from '@/lib/identity/raw-sign';
 import { generatePQKeypairBundle, uint8ToBase64 } from '@/lib/crypto/pq';
 import { encodeFirst, readFirst } from '@/lib/identity/identity-chain';
-import { planHoldWrite, readHold, readHoldIndex, type HoldRecord } from '@/lib/identity/identity-hold-store';
+import { planHoldWrite, readHold, readHoldIndex, HOLD_ROW_FAMILY, type HoldRecord } from '@/lib/identity/identity-hold-store';
+import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
 import { H2, start } from '@/lib/identity/identity-hold-test-kit';
 
 // Store transactions opened, whoever opens them.
@@ -84,8 +90,8 @@ function keeping(onSend?: (peer: string, nth: number) => Promise<void>) {
 function counted(opts: KnowFillOptions = {}) {
   const reads = { book: 0, rows: 0, own: 0, sets: 0 };
   const clock = { at: 1_700_000_000_000 };
-  const hooks: { onRead: null | ((kind: keyof typeof reads) => void) } = { onRead: null };
-  const options: KnowFillOptions = { pause: async () => {}, now: () => clock.at, ...opts, onRead: (kind) => { reads[kind] += 1; hooks.onRead?.(kind); } };
+  const hooks: { onRead: null | ((kind: keyof typeof reads) => void | Promise<void>) } = { onRead: null };
+  const options: KnowFillOptions = { pause: async () => {}, now: () => clock.at, ...opts, onRead: (kind) => { reads[kind] += 1; return hooks.onRead?.(kind); } };
   return { reads, clock, hooks, options };
 }
 
@@ -313,4 +319,106 @@ test('EV10 a lock and an unlock in the middle of an event: the read made before 
   await fill.filler.nudge({ kind: 'shown' });
   assert.equal(relocked, true);
   assert.ok(c.reads.book >= 2, `the first plan after the unlock read the book again (${c.reads.book} reads)`);
+});
+
+/** A contact with a recorded identity (so a hold record can stand for them), linked, shown, with a pair key. */
+async function withIdentity(): Promise<{ fp: string; did: string }> {
+  const [daily, root, authority] = await Promise.all([chainKeys(), chainKeys(), chainKeys()]);
+  const made = encodeFirst({ rootKeys: root.bytes, rootSecret: root.secret, everydayKeys: daily.bytes, everydaySecret: daily.secret, authorityPubs: authority.pubs });
+  assert.ok(made.ok);
+  const parsed = readFirst(made.value.first);
+  assert.ok(parsed.ok);
+  await addContact(A(), daily.card as never);
+  assert.equal(await recordFirstIdentity(A(), made.value.first, made.value.firstKeys), 'recorded');
+  await link(daily.card.fingerprint); await show(daily.card.fingerprint);
+  assert.equal(await setPairKey(A(), daily.card.fingerprint, 'ee'.repeat(32)), 'stored');
+  return { fp: daily.card.fingerprint, did: Buffer.from(parsed.value.did).toString('hex') };
+}
+
+test('EV11 a key row written after the compared forms are taken and before the shared read: the next plan reads again', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const c = counted();
+  let wrote = false;
+  c.hooks.onRead = async (kind) => {
+    if (kind !== 'book' || wrote) return;
+    wrote = true;
+    assert.equal(await deletePairKey(A(), ids[2]), 'deleted'); // lands inside the event's first shared read; no nudge
+  };
+  const k = keeping();
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(wrote, true);
+  assert.equal(c.reads.book, 2, 'the forms were taken before the write, so the second plan saw a difference and read again');
+});
+
+test('EV12 a hold record written in the middle of an event with no nudge: the next plan reads again and nothing more is sealed to that contact', { timeout: 300_000 }, async () => {
+  const ids = await people(2);
+  const erin = await withIdentity();
+  const c = counted();
+  let held = false;
+  const k = keeping(async (_peer, nth) => {
+    if (nth !== 1) return;
+    await writeHold({ did: erin.did, input: start(), owesAsk: true, leftOut: [H2], leftOutMore: false }); // as another tab would: no nudge; the clock stands
+    held = true;
+  });
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(held, true);
+  assert.equal(c.reads.book, 2, 'the hold\'s index changed, so the next plan read again');
+  assert.equal(k.sent.slice(1).includes(erin.fp), false, 'after the hold record nothing is sealed to the one whose key is unsettled');
+  assert.ok(ids.every((p) => k.sent.includes(p)), 'CONTROL: the other two still get their letters');
+});
+
+test('EV13 a key read that names a viewer with no plan in progress gets nothing, also while another viewer\'s plan is in progress', { timeout: 300_000 }, async () => {
+  const ids = await people(3);
+  const stranger = 'f'.repeat(40);
+  const c = counted();
+  const k = keeping();
+  const fill = createKnowFill(A(), k.carrier, c.options);
+  const asked: Array<Promise<{ viewer: string; got: unknown }>> = [];
+  let once = false;
+  c.hooks.onRead = (kind) => {
+    if (kind !== 'sets' || once) return; // inside a plan's key-set read: some viewer's plan is in progress now
+    once = true;
+    for (const viewer of [...ids, stranger]) asked.push(fill.planKeySets(ids[0], viewer).then((got) => ({ viewer, got })));
+    asked.push(fill.planKeySets(ids[0]).then((got) => ({ viewer: '(none)', got })));
+  };
+  await fill.filler.nudge({ kind: 'shown' });
+  assert.equal(once, true);
+  const answers = await Promise.all(asked);
+  const given = answers.filter((a) => a.got !== null).map((a) => a.viewer);
+  assert.ok(given.length >= 1, 'CONTROL: the viewer whose plan was in progress is answered');
+  assert.ok(given.length < ids.length, 'a contact with no plan in progress is not answered from another viewer\'s book');
+  assert.equal(given.includes(stranger), false, 'a name that is nobody\'s plan gets nothing');
+  assert.equal(given.includes('(none)'), false, 'no viewer named gets nothing');
+});
+
+test('EV14 PIN: the settings rows read for a key list, for "linked" and by the hold\'s reader are the compared ones, or named here with what covers them', { timeout: 300_000 }, async () => {
+  const ids = await people(2);
+  const erin = await withIdentity();
+  await writeHold({ did: erin.did, input: start(), owesAsk: true, leftOut: [H2], leftOutMore: false });
+  const seen = new Set<string>();
+  type Store = { name: string; get: (k: unknown) => unknown; getAll: (...a: unknown[]) => unknown; getAllKeys: (...a: unknown[]) => unknown; openCursor: (...a: unknown[]) => unknown };
+  const proto = (globalThis as unknown as { IDBObjectStore: { prototype: Store } }).IDBObjectStore.prototype;
+  const real = { get: proto.get, getAll: proto.getAll, getAllKeys: proto.getAllKeys, openCursor: proto.openCursor };
+  const lower = (q: unknown) => (q && typeof q === 'object' && 'lower' in q ? `${String((q as { lower: unknown }).lower)}*` : q === undefined ? '*' : String(q));
+  proto.get = function (this: Store, key: unknown) { if (this.name === 'settings') seen.add(String(key)); return real.get.call(this, key); };
+  proto.getAll = function (this: Store, ...a: unknown[]) { if (this.name === 'settings') seen.add(lower(a[0])); return real.getAll.apply(this, a); };
+  proto.getAllKeys = function (this: Store, ...a: unknown[]) { if (this.name === 'settings') seen.add(lower(a[0])); return real.getAllKeys.apply(this, a); };
+  proto.openCursor = function (this: Store, ...a: unknown[]) { if (this.name === 'settings') seen.add(lower(a[0])); return real.openCursor.apply(this, a); };
+  try {
+    const sets = createCarrierKeys(createCarrierKeyPorts(A()));
+    for (const p of [...ids, erin.fp]) { assert.notEqual(await sets(p), null, 'CONTROL: a key list is read'); assert.equal(await linkedOrThrow(A(), p), true, 'CONTROL: linked is read'); }
+    assert.deepEqual(await keysUnsettled(A(), [erin.did]), [true], 'CONTROL: the hold is read');
+  } finally {
+    Object.assign(proto, real);
+  }
+  const compared = new Set(knowSharedReadStampKeys(A()));
+  // Read, and not compared, each with what covers it. A new entry here is a decision, not a fix.
+  const covered: Array<[RegExp, string]> = [
+    [new RegExp(`^${HOLD_ROW_FAMILY}`), 'a hold record: every write of one seals the hold\'s index again, and the index is compared'],
+  ];
+  const other = [...seen].filter((k) => !compared.has(k) && !covered.some(([re]) => re.test(k))).map((k) => k.split(A()).join('<owner>')).sort();
+  assert.deepEqual(other, [], 'a settings row is read that the compare does not cover');
+  assert.ok([...compared].filter((k) => seen.has(k)).length >= 4, 'CONTROL: the compared rows were really read');
 });

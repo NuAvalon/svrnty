@@ -26,11 +26,12 @@
 //  - A shared key set is handed out only through the hold's guard, with "unsettled" from the book of the same plan.
 //  - Every nudge drops the shared read first: a new event never starts from an older one's, and a plan that starts after a nudge
 //    reads again. A read that was under way when the nudge came is used by the plan that made it and never kept for the next.
-//  - At every plan the four stored rows the key list and "linked" come from (pair keys, second sets, passes issued, passes held)
-//    are compared, sealed form against sealed form, with what they were when the shared read began. A write of any of them, by
-//    any tab, seals it again, so the next plan sees a difference and reads again.
+//  - At every plan five stored rows are compared, sealed form against sealed form, with what they were when the shared read
+//    began: the four the key list and "linked" come from (pair keys, second sets, passes issued, passes held) and the identity
+//    hold's index. A write of any of them, by any tab, seals it again (every hold record's write seals the index again), so the
+//    next plan sees a difference and reads again. The forms are taken BEFORE the shared read, never after.
 //  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read began reads again. That limit alone covers a
-//    contact row, a latch or a hold record written with no nudge (another tab, or a caller that does not nudge yet).
+//    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
 //  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
 //  - It lives in memory, in this one owner's fill: gone when the last event in progress ends, and never used after a lock or an
 //    identity switch.
@@ -73,7 +74,7 @@ export interface KnowFillOptions {
   pause?(): Promise<void>;
   now?(): number;
   /** Told at every read: 'book' = the whole book with each person's link, latch and hold; 'rows' = the contact rows alone; 'own' = one viewer's own link, latch and hold at their plan in an event; 'sets' = one contact's key sets read for the shared read. For a count in a test. */
-  onRead?(kind: 'book' | 'rows' | 'own' | 'sets'): void;
+  onRead?(kind: 'book' | 'rows' | 'own' | 'sets'): void | Promise<void>;
   /** A test seam: stands in for the read of one person's key sets from the key list. Whatever it answers still passes the hold's guard. */
   rawKeySets?(peer: string): Promise<CarrierKeySets | null>;
 }
@@ -96,7 +97,7 @@ export interface KnowFill {
 
 interface Row { blocked: boolean; visibility: KnowBookEntry['visibility']; dids: string[] }
 interface Person { entry: KnowBookEntry; dids: string[]; unsettled: boolean }
-/** What one event's plans share. `gen` and `lock` say when it was made; `stamp` is the key rows' sealed form when the read began. */
+/** What one event's plans share. `gen` and `lock` say when it was made; `stamp` is the compared rows' sealed form just before the read began. */
 interface Shared { people: Map<string, Person>; sets: Map<string, CarrierKeySets | null>; at: number; stamp: string; gen: number; lock: number }
 /** One plan in progress: the book it read, and the shared read it came from (null outside an event). */
 interface Plan { people: Map<string, Person>; from: Shared | null }
@@ -177,7 +178,7 @@ function tablesOf(owner: string): KnowTableStore {
 export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: KnowFillOptions = {}): KnowFill {
   const now = opts.now ?? (() => Date.now());
   const readBook = async (): Promise<Map<string, Person>> => {
-    opts.onRead?.('book');
+    await opts.onRead?.('book'); // awaited, so a test can put a write between the stamp and the read
     return readPeople(owner);
   };
   const book = async (): Promise<KnowBookEntry[]> => [...(await readBook()).values()].map((p) => p.entry);
@@ -192,7 +193,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   const sharedNow = async (): Promise<Shared> => {
     const kept = shared;
     if (kept && current(kept) && now() - kept.at <= KNOW_EVENT_READ_MAX_AGE_MS) {
-      // The four key rows, absent ones included, as one string. A compare that can't be read counts as changed.
+      // The key rows and the hold's index, absent ones included, as one string. A compare that can't be read counts as changed.
       const same = await knowSharedReadStamp(owner).then((stamp) => stamp === kept.stamp, () => false);
       if (same && current(kept)) return kept;
     }

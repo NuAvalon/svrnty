@@ -11321,14 +11321,22 @@ export function createIdentityHoldPorts(ownerFingerprint: string): { deps: HoldD
 
 /** The update carrier's key provider readers for one owner (carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
 /**
- * The four stored rows that the Know key list and "linked" are read from (pair keys, second sets, passes issued, passes held), as ONE string of
- * their sealed forms, read in one transaction. Every write of such a row seals it again under a new nonce, so two equal stamps mean that no tab
- * wrote any of the four in between. It opens nothing. Throws when locked. Only know-fill.ts calls it, to tell whether a read it shares is still good.
+ * The stored rows that one Know event's shared read is worked out from, apart from the contact rows and the latch: the four that the key list and
+ * "linked" are read from (pair keys, second sets, passes issued, passes held) and the identity hold's index, which every write of a hold record
+ * seals again. Their settings keys, in the order the stamp reads them.
+ */
+export function knowSharedReadStampKeys(ownerFingerprint: string): string[] {
+  return [pairKeysSettingKey(ownerFingerprint), secondSetsSettingKey(ownerFingerprint), gatePassesSettingKey(ownerFingerprint), gateOutboundSettingKey(ownerFingerprint), holdIndexKey(ownerFingerprint)];
+}
+
+/**
+ * Those rows as ONE string of their sealed forms, read in one transaction. Every write of such a row seals it again under a new nonce, so two
+ * equal stamps mean that no tab wrote any of them in between. It opens nothing. Throws when locked. Only know-fill.ts calls it, to tell whether
+ * a read it shares is still good.
  */
 export async function knowSharedReadStamp(ownerFingerprint: string): Promise<string> {
   requireUnlockedBook();
-  const keys = [pairKeysSettingKey(ownerFingerprint), secondSetsSettingKey(ownerFingerprint), gatePassesSettingKey(ownerFingerprint), gateOutboundSettingKey(ownerFingerprint)];
-  const rows = await txGetTogether(keys.map((key) => ({ store: 'settings', key })));
+  const rows = await txGetTogether(knowSharedReadStampKeys(ownerFingerprint).map((key) => ({ store: 'settings', key })));
   return JSON.stringify(rows.map((r) => (r !== null && typeof r === 'object' ? (r as { value?: unknown }).value ?? null : null)));
 }
 
