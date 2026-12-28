@@ -84,7 +84,8 @@ test('KF3 unsettled: a contact with no identity on their row is settled; somebod
   assert.equal((await rowOf(bob)).did, undefined, 'this row carries no identity, so no hold record can exist for it');
   assert.equal(await fill.unsettled(bob.fingerprint), false);
   assert.equal(await fill.unsettled(carol.fingerprint), true, 'not in the book: nothing is sent to them and nothing is taken from them');
-  // The key list has the hold in front of it: for somebody unsettled it gives no key sets, so the sender has nothing to send under.
+  // For somebody unsettled the key list gives no key sets. This line does NOT show the hold is in front: carol has no keys at all, so the
+  // bare key list answers the same. That needs a person WITH keys and a waiting hold record (not in this file yet).
   assert.equal(await fill.keySets(carol.fingerprint), null);
 });
 
@@ -92,7 +93,8 @@ test('KF4 locked: the book, unsettled and a nudge all fail; none reads as an emp
   const fill = createKnowFill(A(), quietCarrier().carrier);
   await addContact(A(), body(bob, 'Bob') as never); await link(bob); await show(bob);
   lockSession();
-  await assert.rejects(fill.book(), /locked/);
-  await assert.rejects(fill.unsettled(bob.fingerprint), /locked/);
+  // The fill's own check comes first, before any contact is read (the store would refuse too, with its own words).
+  await assert.rejects(fill.book(), /^Error: know fill: the session is locked$/);
+  await assert.rejects(fill.unsettled(bob.fingerprint), /^Error: know fill: the session is locked$/);
   await assert.rejects(fill.filler.nudge({ kind: 'shown' }), KnowFillerLockedError);
 });
