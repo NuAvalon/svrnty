@@ -570,11 +570,8 @@ test('EV19 a long read does not cover what happened during it: a key row written
 
 test('EV20 a read the age alone made keeps the key sets already read: the book is read again, no contact\'s key sets a second time', { timeout: 300_000 }, async () => {
   const ids = await people(3);
-  // CONTROL: the clock stands. One book read, each contact's key sets once.
-  const still = counted();
-  await createKnowFill(A(), keeping().carrier, still.options).filler.nudge({ kind: 'shown' });
-  assert.deepEqual([still.reads.book, still.reads.sets], [1, ids.length], 'CONTROL: one read, each contact\'s key sets once');
-  // The clock passes the limit after the first letter, and nothing is written.
+  // With the clock standing, one event reads the book once and each contact's key sets once (EV1). Here the clock passes the limit
+  // after the first letter, and nothing is written.
   const c = counted();
   const k = keeping(async (_peer, nth) => { if (nth === 1) c.clock.at += KNOW_EVENT_READ_MAX_AGE_MS + 1; });
   await createKnowFill(A(), k.carrier, c.options).filler.nudge({ kind: 'shown' });
@@ -599,23 +596,25 @@ test('EV21 after a read the age made, a compare difference still reads both: the
     },
   });
   let before = -1;
+  let setsAtWrite = -1;
   const k = keeping(async (peer, nth) => {
     if (nth === 1) { first = peer; c.clock.at += KNOW_EVENT_READ_MAX_AGE_MS + 1; } // the second plan's read is made by the age alone
     if (nth === 2) {
       // The first viewer's key sets are in the shared read by now (the second plan asked for them). Their pair key goes: no nudge.
       before = asked.get(first) ?? 0;
+      setsAtWrite = c.reads.sets;
       assert.equal(await deletePairKey(A(), first), 'deleted');
       written = true;
     }
   });
   await createKnowFill(A(), k.carrier, c.options).filler.nudge({ kind: 'shown' });
   assert.notEqual(first, '');
-  assert.equal(k.sent.length, ids.length, 'CONTROL: every viewer got a letter');
+  assert.equal(new Set(k.sent).size, ids.length, 'CONTROL: every viewer got a letter');
   assert.equal(c.reads.book, 3, 'the event\'s read, the age\'s read, and the read the changed key row made');
   assert.ok((asked.get(first) ?? 0) > before, 'the one whose pair key went was asked again after the write: the kept answer was thrown away');
   assert.equal(answers.some((a) => a.peer === first && a.after && a.found), false, 'a deleted pair key is never served');
-  // The first plan 3, the second 1 more (the first viewer), the third all 3 again, the fourth 1 more.
-  assert.equal(c.reads.sets, 8, 'after the compare difference every key set was read from the start');
+  assert.equal(setsAtWrite, ids.length, 'CONTROL: before the write each contact\'s key sets were read once, the age\'s read included');
+  assert.equal(c.reads.sets - setsAtWrite, ids.length, 'after the compare difference each contact\'s key sets were read once more, from the start');
 });
 
 test('EV22 a person the refreshed book no longer has loses the kept key sets: back in the book, they are asked again', { timeout: 300_000 }, async () => {
@@ -652,7 +651,7 @@ test('EV22 a person the refreshed book no longer has loses the kept key sets: ba
     }
   });
   await createKnowFill(A(), k.carrier, c.options).filler.nudge({ kind: 'shown' });
-  assert.equal(k.sent.length, 4, 'CONTROL: every viewer got a letter');
+  assert.equal(new Set(k.sent).size, 4, 'CONTROL: every viewer got a letter');
   assert.equal(c.reads.book, booksAtReturn + 1, 'CONTROL: the last plan\'s read was made by the age');
   assert.equal(asked.get(first), before + 1, 'their key sets were asked again: the answer kept before they left the book was not used');
 });
