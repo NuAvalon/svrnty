@@ -5,7 +5,7 @@
 import 'fake-indexeddb/auto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { blockLatchPortsFor, initSessionKey, isLinked, issueGatePass, lockSession, setOutboundGatePass, type LinkedPorts } from '@/lib/identity/client-store';
+import { blockLatchPortsFor, initSessionKey, isLinked, issueGatePass, linkedOrThrow, lockSession, setOutboundGatePass, type LinkedPorts } from '@/lib/identity/client-store';
 
 const PASS = 'is-linked-test-passphrase';
 let n = 0;
@@ -84,4 +84,42 @@ test('L6 REAL STORE, their side: a person who removed ME (a remote latch row on 
   const { pairIdFor, latch } = blockLatchPortsFor(o);
   await latch.setLatched(await pairIdFor(P), 'remote');
   assert.equal(await isLinked(o, P), false, 'a bond the other side ended is not a channel');
+});
+
+test('L7 THE THROWING READ, one rule: the same answers as isLinked when every fact reads; each fact that can not be read REJECTS instead of answering not linked', async () => {
+  const o = owner();
+  const reads: Array<[Parameters<typeof ports>[0], boolean]> = [
+    [{ latched: false, outbound: true, issued: [P] }, true],
+    [{ latched: true, outbound: true, issued: [P] }, false],
+    [{ latched: false, outbound: false, issued: [P] }, false],
+    [{ latched: false, outbound: true, issued: [OTHER] }, false],
+  ];
+  for (const [f, want] of reads) {
+    assert.equal(await linkedOrThrow(o, P, ports(f)), want, JSON.stringify(f));
+    assert.equal(await isLinked(o, P, ports(f)), want, `isLinked agrees: ${JSON.stringify(f)}`);
+  }
+  const fails: Array<Parameters<typeof ports>[0]> = [
+    { latched: 'x', outbound: true, issued: [P] },
+    { latched: false, outbound: 'x', issued: [P] },
+    { latched: false, outbound: true, issued: 'x' },
+  ];
+  for (const f of fails) {
+    await assert.rejects(linkedOrThrow(o, P, ports(f)), /unreadable/, JSON.stringify(f));
+    assert.equal(await isLinked(o, P, ports(f)), false, `isLinked still answers false: ${JSON.stringify(f)}`);
+  }
+  // A latched person's lists are not read here either: unreadable lists behind a latch still answer, not linked.
+  assert.equal(await linkedOrThrow(o, P, ports({ latched: true, outbound: 'x', issued: 'x' })), false);
+  // An id that is not canonical reads nothing and is not linked.
+  assert.equal(await linkedOrThrow(o, 'not-an-id', ports({ latched: 'x', outbound: 'x', issued: 'x' })), false);
+});
+
+test('L8 REAL STORE, the throwing read: linked reads true unlocked; with the session LOCKED it rejects, where isLinked answers false', async () => {
+  const o = owner();
+  await initSessionKey(PASS);
+  await issueGatePass(o, P);
+  await setOutboundGatePass(o, { peer: P, passId: 'ab'.repeat(16), pass: 'cd'.repeat(32), peerMailboxId: `mbx2_${'ef'.repeat(32)}`, seq: 1 }, NOT_LATCHED);
+  assert.equal(await linkedOrThrow(o, P), true, 'control: linked while unlocked');
+  lockSession();
+  await assert.rejects(linkedOrThrow(o, P), 'locked is not an answer');
+  assert.equal(await isLinked(o, P), false);
 });
