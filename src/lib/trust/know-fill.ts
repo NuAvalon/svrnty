@@ -35,9 +35,10 @@
 //    in use is at most that limit plus the time one book read took old. That limit alone covers a
 //    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
 //  - A key-set read that fails is never kept; the next plan asks again. No pair key (null) is an answer and is kept.
-//  - When the age ALONE made a read (the compare said the six rows are as they were, and no nudge, lock or event's end came), the
+//  - When the age ALONE made a read (the compare said the six rows are as they were, and no nudge or lock came), the
 //    key sets already read go to the new read: a key set comes from compared rows only, so "same" covers it. Only for people the
-//    new book still has. Any other reason for a read starts with none.
+//    new book still has. Any other reason for a read starts with none. A key row written while such a read is under way is seen
+//    by the next plan, not by the one that made the read.
 //  - It lives in memory, in this one owner's fill: gone when the last event in progress ends, and never used after a lock or an
 //    identity switch.
 // Outside an event (a look's retry, the unlock repair, one viewer run alone) nothing is shared: a book per plan, as before.
@@ -209,7 +210,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     // BEFORE the reads: a write that lands during them shows at the next plan's compare. The compare just made serves when it was "same".
     const stamp = same && seen !== null ? seen : await knowSharedReadStamp(owner);
     const people = await readBook();
-    // ONLY the age made this read (the compare said "same", and no nudge, lock or event's end came since): the key sets already read stay,
+    // ONLY the age made this read (the compare said "same", and no nudge or lock came since): the key sets already read stay,
     // for the people the new book still has (a read that failed was never among them). Any other reason starts with none.
     const sets = new Map<string, CarrierKeySets | null>();
     if (kept && same && current(kept)) {
@@ -218,7 +219,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     // The age counts from the END of the read, taken after its last row. Counted from the start, a read slower than the limit would
     // be too old before anybody used it, and every plan would read the book for itself.
     const made: Shared = { people, sets, at: now(), stamp, gen, lock };
-    // A read that a nudge, a lock or the event's end overtook serves the plan that made it and is never kept.
+    // A read that a nudge or a lock overtook, or that ends with no event in progress, serves the plan that made it and is never kept.
     if (events > 0 && current(made)) shared = made;
     return made;
   };
