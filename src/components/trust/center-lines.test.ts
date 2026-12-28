@@ -2,7 +2,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { centerLinePaint, KNOW_LINE, LINE_SETTLED, TRUST_TO_CENTER_LINE, visualForEdge, type LinePaint } from './trust-phase-visual';
+import { centerLinePaint, INTRO_LINE, KNOW_LINE, LINE_SETTLED, TRUST_TO_CENTER_LINE, TRUST_VISUAL_WHITE_SPOKE, trustPhaseVisual, visualForEdge, type LinePaint } from './trust-phase-visual';
+import { livingEdgeStatus } from '@/lib/trust/living-edge-status';
 import { isDecayed, type TrustEdge } from '@/lib/trust/types';
 
 const edge = (over: Record<string, unknown> = {}): TrustEdge => ({
@@ -20,12 +21,14 @@ describe('the line to the center', () => {
     assert.deepEqual({ ...line(), dash: undefined }, { ...KNOW_LINE, dash: undefined });
     assert.equal(line().dash, undefined);
   });
-  it('C2 Trust, by my own mark: clearly stronger than Know, gold and not white', () => {
+  it('C2 Trust, by my own mark: clearly stronger than Know, white and dashed (pending)', () => {
     const t = line({ trusted: true });
     assert.deepEqual(t, TRUST_TO_CENTER_LINE);
     assert.ok(strength(t) >= 1.5 * strength(line()), 'stronger');
     assert.ok(t.width >= 1.5 * line().width, 'thicker');
-    assert.equal(t.stroke, KNOW_LINE.stroke);
+    assert.equal(t.stroke, TRUST_VISUAL_WHITE_SPOKE);
+    assert.ok(t.dash, 'dashed: a solid white line would say that they trust me too');
+    assert.ok(Number(t.dash.split(' ')[1]) - t.width >= 2 * t.width, 'the round line ends leave a clear gap');
   });
   it('C3 nobody on the map gets a line too faint to see', () => {
     for (const l of [line(), line({ trusted: true }), line({}, { verified: true }), line({ connection_status: 'pending' }), line(QUIET)]) {
@@ -59,7 +62,7 @@ describe('the line to the center', () => {
     }
   });
 
-  it('C5 how long ago we were in touch changes nothing; only a pending introduction is dashed, at Know strength', () => {
+  it('C5 how long ago we were in touch changes nothing; a pending introduction is dashed, at Know strength', () => {
     assert.ok(isDecayed(edge(QUIET)), 'the case is real');
     assert.deepEqual(line(QUIET), TRUST_TO_CENTER_LINE);
     const pending = line({ connection_status: 'pending' });
@@ -67,11 +70,33 @@ describe('the line to the center', () => {
     assert.ok(pending.dash);
     assert.equal(line().dash, undefined);
   });
+  it('C9 a solid white line is for mutual trust alone', () => {
+    const e = edge({ trusted: true });
+    const mutual = centerLinePaint(trustPhaseVisual({ status: { ...livingEdgeStatus(e), trust: 'mutual' } }));
+    assert.deepEqual([mutual.stroke, mutual.dash], [TRUST_VISUAL_WHITE_SPOKE, undefined], 'control: mutual is solid white');
+    for (const over of [{}, { trusted: true }, { trusted: true, mutual: { reciprocal: true, they_trust_me: true } }, { connection_status: 'pending' }, QUIET]) {
+      const l = line(over);
+      assert.ok(l.stroke !== TRUST_VISUAL_WHITE_SPOKE || l.dash, JSON.stringify(over));
+    }
+    // Their trust in me, should anything ever produce it: exactly the line of somebody I know.
+    assert.deepEqual(centerLinePaint(trustPhaseVisual({ status: { ...livingEdgeStatus(edge()), trust: 'inbound' } })), line());
+  });
   it('C6 the map draws both Know lines and the center line from this paint, with no number of its own', () => {
     const code = MAP.replace(/\s+/g, ' ');
     assert.match(code, /const line = centerLinePaint\(visual\);/);
     assert.match(code, /stroke=\{line\.stroke\} strokeOpacity=\{line\.opacity\} strokeWidth=\{line\.width\} strokeDasharray=\{line\.dash\}/);
     assert.match(code, /strokeOpacity=\{trust \? 0\.92 : KNOW_LINE\.opacity\} strokeWidth=\{trust \? 2\.05 : KNOW_LINE\.width\}/);
-    assert.equal(code.split("['--tm-o' as string]: LINE_SETTLED").length - 1, 2);
+    assert.equal(code.split("['--tm-o' as string]: LINE_SETTLED").length - 1, 3);
+  });
+  it('C8 a pending introduction: the same dashed line to me and to the person who made it, and a dashed hexagon', () => {
+    const intro = { pending_intro: { introduced_by: 'Bea', introduced_by_fp: 'ef'.repeat(32), context: '' } };
+    assert.deepEqual(line(intro), INTRO_LINE);
+    assert.ok(INTRO_LINE.dash && strength(INTRO_LINE) >= 0.5);
+    const v = visualForEdge(edge(intro));
+    assert.equal(v.shape, 'dashed-hollow');
+    assert.ok(v.svgDasharray);
+    const chord = MAP.replace(/\s+/g, ' ').match(/<line key=\{`intro-\$\{c\.id\}`\}.*?<\/line>/)?.[0] ?? '';
+    assert.match(chord, /className="tm-edge"/); // it doesn't pulse: a pulse takes the line below what can be seen
+    assert.match(chord, /stroke=\{INTRO_LINE\.stroke\} strokeOpacity=\{INTRO_LINE\.opacity\} strokeWidth=\{INTRO_LINE\.width\} strokeDasharray=\{INTRO_LINE\.dash\}/);
   });
 });
