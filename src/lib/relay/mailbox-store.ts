@@ -72,6 +72,8 @@ function db(): DatabaseSync {
   // For the clean-up, which asks by time alone: the index above starts with the mailbox and can't answer it, so without this one
   // every sweep read the whole table.
   d.exec('CREATE INDEX IF NOT EXISTS idx_envelopes_exp ON envelopes(expires_at);');
+  // For a page of a poll, which asks for the next envelopes of one mailbox in the order of arrival: every index row ends in the rowid, so this one holds them in that order and a page needs no sort.
+  d.exec('CREATE INDEX IF NOT EXISTS idx_mailbox_arrival ON envelopes(mailbox_id);');
   keepTotals(d, path);
   if (path !== ':memory:') {
     try { chmodSync(path, 0o600); } catch { /* best-effort; dir is 0700 */ }
@@ -89,8 +91,14 @@ declare global {
   var __mailboxTotalsCounted: string | undefined;
 }
 
+/** What the smallest letter counts for: a mailbox has a limit in bytes and none in letters, and near-empty ones cost a row each all the same. */
+export const LETTER_MIN_BYTES = 1024;
+/** What one letter counts for. ONE rule for the total, the count at start, the expired ones and the deposit (letterCharge): a second version of it would let them drift apart. */
+const chargeSql = (blob: string) => `MAX(octet_length(${blob}), ${LETTER_MIN_BYTES})`;
+const letterCharge = (blob: string) => Math.max(Buffer.byteLength(blob), LETTER_MIN_BYTES);
+
 /**
- * One row per mailbox that holds a letter: the bytes it holds, so that a deposit costs the same whatever is held. Two triggers change it in the statement that adds or removes the letter, so no
+ * One row per mailbox that holds a letter: the bytes it is charged for, so that a deposit costs the same whatever is held. Two triggers change it in the statement that adds or removes the letter, so no
  * writer can forget it. The row of an emptied mailbox goes with its last letter: this must not become a list of every mailbox that ever got mail.
  * A letter that has expired is in it until the clean-up takes it; mailboxBytesHeld takes those off. The first opening in a process makes both triggers new and counts again from the letters,
  * in one transaction: so a file whose triggers count by another version's rule goes by this one's.
@@ -102,15 +110,15 @@ function keepTotals(d: DatabaseSync, path: string): void {
     if (first) d.exec('DROP TRIGGER IF EXISTS envelopes_total_add; DROP TRIGGER IF EXISTS envelopes_total_take;');
     d.exec('CREATE TABLE IF NOT EXISTS mailbox_totals (mailbox_id TEXT PRIMARY KEY NOT NULL, bytes INTEGER NOT NULL) WITHOUT ROWID;');
     d.exec(`CREATE TRIGGER IF NOT EXISTS envelopes_total_add AFTER INSERT ON envelopes BEGIN
-      INSERT INTO mailbox_totals (mailbox_id, bytes) VALUES (NEW.mailbox_id, octet_length(NEW.blob)) ON CONFLICT (mailbox_id) DO UPDATE SET bytes = bytes + excluded.bytes;
+      INSERT INTO mailbox_totals (mailbox_id, bytes) VALUES (NEW.mailbox_id, ${chargeSql('NEW.blob')}) ON CONFLICT (mailbox_id) DO UPDATE SET bytes = bytes + excluded.bytes;
     END;`);
     d.exec(`CREATE TRIGGER IF NOT EXISTS envelopes_total_take AFTER DELETE ON envelopes BEGIN
-      UPDATE mailbox_totals SET bytes = bytes - octet_length(OLD.blob) WHERE mailbox_id = OLD.mailbox_id;
+      UPDATE mailbox_totals SET bytes = bytes - ${chargeSql('OLD.blob')} WHERE mailbox_id = OLD.mailbox_id;
       DELETE FROM mailbox_totals WHERE mailbox_id = OLD.mailbox_id AND bytes <= 0;
     END;`);
     if (first) {
       d.exec('DELETE FROM mailbox_totals');
-      d.exec('INSERT INTO mailbox_totals (mailbox_id, bytes) SELECT mailbox_id, SUM(octet_length(blob)) FROM envelopes GROUP BY mailbox_id');
+      d.exec(`INSERT INTO mailbox_totals (mailbox_id, bytes) SELECT mailbox_id, SUM(${chargeSql('blob')}) FROM envelopes GROUP BY mailbox_id`);
     }
     d.exec('COMMIT');
   } catch (e) {
@@ -120,14 +128,25 @@ function keepTotals(d: DatabaseSync, path: string): void {
   globalThis.__mailboxTotalsCounted = path;
 }
 
-/** The expired letters the clean-up hasn't taken yet: found by date in the index of this mailbox, so it costs what has expired, not what is held. */
-export const EXPIRED_SQL = 'SELECT COALESCE(SUM(octet_length(blob)), 0) AS b FROM envelopes WHERE mailbox_id = ? AND expires_at <= ?';
+/** Most expired letters one deposit adds up. */
+export const EXPIRED_MAX = 1024;
+/** The expired letters the clean-up hasn't taken yet, the oldest EXPIRED_MAX of them: found by date in the index of this mailbox, so it costs neither what is held nor what has piled up. */
+export const EXPIRED_SQL = `SELECT COALESCE(SUM(c), 0) AS b FROM (SELECT ${chargeSql('blob')} AS c FROM envelopes WHERE mailbox_id = ? AND expires_at <= ? ORDER BY expires_at LIMIT ${EXPIRED_MAX})`;
 
-/** The bytes of the letters this mailbox holds that have not expired. 0 for one that is empty or was never used. */
+/**
+ * What the letters this mailbox holds that have not expired are charged for, in bytes. 0 for one that is empty or was never used.
+ * With more than EXPIRED_MAX expired ones it says too much, until the clean-up has caught up: never too little.
+ */
 export function mailboxBytesHeld(mailboxId: string, now: number): number {
   const d = db();
   const row = d.prepare('SELECT bytes FROM mailbox_totals WHERE mailbox_id = ?').get(mailboxId) as { bytes: number } | undefined;
   return row ? row.bytes - (d.prepare(EXPIRED_SQL).get(mailboxId, now) as { b: number }).b : 0;
+}
+
+/** Whether a letter charged `bytes` fits. The expired ones are only asked about when it does not fit with them counted in. */
+function hasRoom(d: DatabaseSync, mailboxId: string, bytes: number, now: number, cap: number): boolean {
+  const all = d.prepare('SELECT bytes FROM mailbox_totals WHERE mailbox_id = ?').get(mailboxId) as { bytes: number } | undefined;
+  return (all?.bytes ?? 0) + bytes <= cap || mailboxBytesHeld(mailboxId, now) + bytes <= cap;
 }
 
 /** True while the write-ahead log may still hold letters that were deleted. */
@@ -264,13 +283,10 @@ export function depositEnvelope(
     .get(mailboxId, envId) as { expires_at: number } | undefined;
   if (existing && existing.expires_at > now) return { ok: true };
 
-  // Per-mailbox cap → 429 at-cap (documented bounded I-4 residual). Count only the non-expired.
-  const row = d
-    .prepare('SELECT COUNT(*) AS c FROM envelopes WHERE mailbox_id = ? AND expires_at > ?')
-    .get(mailboxId, now) as { c: number };
-  if (row.c >= cfg.cap) return { ok: false, status: 429 };
-  // The same limit in bytes: a thousand full-size blobs is a lot more disk than a thousand notes. Same 429, so the same bounded residual as the count cap.
-  if (mailboxBytesHeld(mailboxId, now) + Buffer.byteLength(blob) > cfg.mailboxBytesCap) return { ok: false, status: 429 };
+  // Per-mailbox cap in bytes → 429 at-cap (documented bounded I-4 residual).
+  if (!hasRoom(d, mailboxId, letterCharge(blob), now, cfg.mailboxBytesCap)) return { ok: false, status: 429 };
+  // And in envelopes, only where the operator asks for it: it counts every one that is held, so it costs more the fuller the mailbox is. Same 429.
+  if (cfg.cap > 0 && (d.prepare('SELECT COUNT(*) AS c FROM envelopes WHERE mailbox_id = ? AND expires_at > ?').get(mailboxId, now) as { c: number }).c >= cfg.cap) return { ok: false, status: 429 };
 
   // The same id, expired but not cleaned up yet, is gone for everybody: it makes room for the new one.
   if (existing) d.prepare('DELETE FROM envelopes WHERE mailbox_id = ? AND envelope_id = ? AND expires_at <= ?').run(mailboxId, envId, now);
@@ -282,23 +298,49 @@ export function depositEnvelope(
 
 /**
  * Non-destructive poll (owner-only — the route enforces owner-auth BEFORE calling this).
- * Returns the pending envelopes as `{envelope_id, blob, expires_at}` (oldest first). `expires_at` (ms) is the stored column every
+ * Returns the pending envelopes as `{envelope_id, blob, expires_at}` in the order of arrival, the first WHOLE_POLL_BYTES of them: a caller that asks without a place (an older client) gets the
+ * rest once it has acked these. Never the whole of a full mailbox: that would be one answer of its limit in bytes, made on the relay's one thread. `expires_at` (ms) is the stored column every
  * read and the clean-up go by, so it IS the moment the relay stops handing the envelope out; a client must show this, never its own first-poll time + TTL
  * (the TTL runs from deposit). A never-used mailbox reads as empty (`[]`), indistinguishable to the owner from a drained one —
  * and never reachable by a non-owner at all.
  */
-export function pollMailbox(
-  mailboxId: string,
-  now: number,
-): Array<{ envelope_id: string; blob: string; expires_at: number }> {
+export function pollMailbox(mailboxId: string, now: number): Array<{ envelope_id: string; blob: string; expires_at: number }> {
   const d = db();
-  const rows = d
-    .prepare(
-      'SELECT envelope_id, blob, expires_at FROM envelopes WHERE mailbox_id = ? AND expires_at > ? ORDER BY deposited_at ASC, rowid ASC',
-    )
-    .all(mailboxId, now) as Array<{ envelope_id: string; blob: string; expires_at: number }>;
-  return rows.map((r) => ({ envelope_id: r.envelope_id, blob: r.blob, expires_at: r.expires_at }));
+  const all: Array<{ envelope_id: string; blob: string; expires_at: number }> = [];
+  let from = 0;
+  let bytes = 0;
+  for (;;) {
+    const next = nextInOrder(d, mailboxId, from, now, all.length > 0 ? WHOLE_POLL_BYTES - bytes : Infinity);
+    if (next.page.length === 0) return all;
+    all.push(...next.page);
+    from = next.last;
+    bytes += next.bytes;
+  }
 }
+
+/** The next envelopes in the order of arrival. The index is named, so that the choice is not SQLite's: by the date index each page would read and sort everything the mailbox holds. */
+export const PAGE_SQL = 'SELECT rowid AS r, octet_length(blob) AS b FROM envelopes INDEXED BY idx_mailbox_arrival WHERE mailbox_id = ? AND expires_at > ? AND rowid > ? ORDER BY rowid LIMIT ?';
+
+/** One page of what came in after the rowid `from`: `last` is the rowid it ends on. Nothing that takes it past `room` bytes, not even the first one. */
+function nextInOrder(d: DatabaseSync, mailboxId: string, from: number, now: number, room = Infinity): { page: Array<{ envelope_id: string; blob: string; expires_at: number }>; last: number; bytes: number } {
+  // Sizes first (octet_length reads a header, not the letter), then only the letters that fit.
+  const next = d.prepare(PAGE_SQL).all(mailboxId, now, from, POLL_PAGE_ROWS) as Array<{ r: number; b: number }>;
+  const read = d.prepare('SELECT envelope_id, blob, expires_at FROM envelopes WHERE rowid = ?');
+  const page: Array<{ envelope_id: string; blob: string; expires_at: number }> = [];
+  let last = from;
+  let bytes = 0;
+  for (const { r, b } of next) {
+    if (bytes + b > room || (page.length > 0 && bytes + b > POLL_PAGE_BYTES)) break;
+    const e = read.get(r) as { envelope_id: string; blob: string; expires_at: number };
+    page.push({ envelope_id: e.envelope_id, blob: e.blob, expires_at: e.expires_at });
+    last = r;
+    bytes += b;
+  }
+  return { page, last, bytes };
+}
+
+/** Most bytes a poll without a place hands out, unless the first envelope alone is larger. */
+export const WHOLE_POLL_BYTES = 16 * 1024 * 1024;
 
 /** One page of {@link pollMailboxPage}: at most this many envelopes, and at most this many bytes unless the first one alone is larger. */
 export const POLL_PAGE_ROWS = 48;
@@ -315,20 +357,7 @@ export const POLL_PAGE_BYTES = 1024 * 1024;
 export function pollMailboxPage(mailboxId: string, after: string, now: number): Array<{ envelope_id: string; blob: string; expires_at: number }> {
   const d = db();
   const place = d.prepare('SELECT rowid AS r FROM envelopes WHERE mailbox_id = ? AND envelope_id = ? AND expires_at > ?').get(mailboxId, after, now) as { r: number } | undefined;
-  // Sizes first (octet_length reads a header, not the letter), then only the letters that fit.
-  const next = d
-    .prepare('SELECT rowid AS r, octet_length(blob) AS b FROM envelopes WHERE mailbox_id = ? AND expires_at > ? AND rowid > ? ORDER BY rowid LIMIT ?')
-    .all(mailboxId, now, place?.r ?? 0, POLL_PAGE_ROWS) as Array<{ r: number; b: number }>;
-  const read = d.prepare('SELECT envelope_id, blob, expires_at FROM envelopes WHERE rowid = ?');
-  const page: Array<{ envelope_id: string; blob: string; expires_at: number }> = [];
-  let bytes = 0;
-  for (const { r, b } of next) {
-    bytes += b;
-    if (page.length > 0 && bytes > POLL_PAGE_BYTES) break;
-    const e = read.get(r) as { envelope_id: string; blob: string; expires_at: number };
-    page.push({ envelope_id: e.envelope_id, blob: e.blob, expires_at: e.expires_at });
-  }
-  return page;
+  return nextInOrder(d, mailboxId, place?.r ?? 0, now).page;
 }
 
 /** The `+` keeps SQLite from walking the whole mailbox by date: each letter is looked up by its id, so an ack costs the same whatever else is held. */

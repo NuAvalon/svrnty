@@ -440,7 +440,7 @@ export interface ConsumeV2 {
   settle?(blob: string): Promise<void>;
 }
 
-/** At most half of a mailbox (1000 letters, 16 MiB) may be letters held under an unknown pass, so letters under a known pass always have room. */
+/** At most half of the smallest mailbox a relay gives (an older one: 1000 letters, 16 MiB) may be letters held under an unknown pass, so letters under a known pass always have room. */
 export const HELD_UNKNOWN_MAX = 500;
 export const HELD_UNKNOWN_MAX_BYTES = 8 * 1024 * 1024;
 

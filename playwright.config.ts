@@ -26,12 +26,12 @@ export default defineConfig({
         // sqlite path for the relay e2e; the #225 branch's SKIP_WEBSERVER/BASE_URL overrides
         // are preserved around it.
         // RELAY_RATE_LIMIT_MAX: every e2e deposit comes from ONE client IP, so the notes specs and
-        // return-channel's setup share one 10-per-60 s bucket and overflow it when timing lines up (#630
-        // condition 3). Raised here only, by env; production keeps 10, pinned by mailbox-rate-limit.test.ts.
+        // return-channel's setup share one address's limit for the minute and could overflow it when timing lines up.
+        // Raised here only, by env, with RELAY_RATE_LIMIT_BYTES beside it; the product's defaults are pinned by mailbox-rate-limit.test.ts.
         // GROW_CREATE_RATE_MAX: the same reason, for the share links the specs create. The product default stays 10 a minute.
         // RELAY_DISK_WATERMARK_PCT=95: test servers only, so a nearly full dev machine doesn't refuse e2e deposits (429 disk_full).
         // The product default stays 80 (mailbox-config.ts).
-        command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_RATE_LIMIT_MAX=1000 GROW_CREATE_RATE_MAX=1000 RELAY_DISK_WATERMARK_PCT=95 npm run dev',
+        command: 'RELAY_DB_PATH=/tmp/svrnty-e2e-relay/mailbox.sqlite RELAY_RATE_LIMIT_MAX=1000 RELAY_RATE_LIMIT_BYTES=1073741824 GROW_CREATE_RATE_MAX=1000 RELAY_DISK_WATERMARK_PCT=95 npm run dev',
         url: process.env.PLAYWRIGHT_BASE_URL || 'http://localhost:3000',
         reuseExistingServer: !process.env.CI,
         timeout: 120_000,

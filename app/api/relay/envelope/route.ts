@@ -2,14 +2,14 @@
 // Return-channel DEPOSIT. POST {mailbox_id, blob} → UNIFORM ack (I-4 deposit-side): the response
 // reveals nothing about R's mailbox state (exists/empty/full). Any writer may deposit (demo:
 // rate-limited); the relay verifies NO sender identity (that's content-auth inside the opaque blob).
-// Every REFUSAL is uniform too: whatever the reason (per-IP rate, disk watermark, deposit budget, mailbox at cap), the depositor gets the
+// Every REFUSAL is uniform too: whatever the reason (per-IP rate or bytes, disk watermark, deposit budget, mailbox at cap), the depositor gets the
 // one refusal below, the same status, body and headers. The reason is only in the operator's log (deposit-429-log.ts).
 // Sibling of the single-use relay at ../route.ts — the dead-drop is left untouched.
 
 import { NextResponse } from 'next/server';
 import { depositEnvelope } from '@/lib/relay/mailbox-store';
 import { mailboxConfig } from '@/lib/relay/mailbox-config';
-import { checkMailboxRateLimit, getClientIP } from '@/lib/relay/mailbox-rate-limit';
+import { chargeMailboxRateBytes, checkMailboxRateLimit, getClientIP } from '@/lib/relay/mailbox-rate-limit';
 import { relayDiskFull } from '@/lib/relay/disk-watermark';
 import { dbPath } from '@/lib/relay/mailbox-store';
 import { logDeposit429 } from '@/lib/relay/deposit-429-log';
@@ -24,7 +24,7 @@ const UNIFORM_ACK = { status: 'queued' as const };
 // like a busy relay. The body is the one the owner routes already send for their 429 (owner-route-budget.ts), so one client handling covers both.
 const DEPOSIT_REFUSAL_STATUS = 429;
 const DEPOSIT_REFUSAL_BODY = { error: 'Rate limit exceeded.' } as const;
-type DepositRefusalReason = 'rate_limit' | 'disk_full' | 'global_budget' | 'network_budget' | 'mailbox_cap';
+type DepositRefusalReason = 'rate_limit' | 'rate_bytes' | 'disk_full' | 'global_budget' | 'network_budget' | 'mailbox_cap';
 
 function refuseDeposit(reason: DepositRefusalReason, now: number): NextResponse {
   logDeposit429(reason, now); // the reason, for the operator only
@@ -57,6 +57,9 @@ export async function POST(request: Request) {
     const mailboxId = body?.mailbox_id;
     const blob = body?.blob;
     if (!isValidMailboxId(mailboxId)) return NextResponse.json({ error: 'Missing or invalid field.' }, { status: 400 });
+
+    // The same limit in bytes, for what this address sent: asked before anything about the mailbox, and charged whatever the mailbox answers.
+    if (!chargeMailboxRateBytes(ip, raw.byteLength, now)) return refuseDeposit('rate_bytes', now);
 
     // One budget for everyone: refusing for the rest of this window beats filling the disk and refusing until the TTLs expire. Never per-mailbox (I-4).
     // The same answer when only this sender's network has had its share, so nobody learns what a neighbour does.

@@ -70,9 +70,9 @@ export interface HeadlessOpts {
  * G-RO-9 (b), Archie lane:svrnty #3234: at most this many "delivered" receipts per poll, chosen fairly by SENDER at random (pickReceipts;
  * never by the sender's sent_at, Archie #3241/#3244); the rest are counted as
  * receipts_capped and DROPPED (not retried yet: the sender just sees no Delivered, never a false one). Why: receipts share the relay's
- * per-IP deposit bucket (RELAY_RATE_LIMIT_MAX, default 10 per 60 s) with the cells' REAL sends, and our cells share one egress IP, so an
+ * per-IP deposit bucket (RELAY_RATE_LIMIT_MAX, default 120 per 60 s) with the cells' REAL sends, and our cells share one egress IP, so an
  * uncapped backlog drain could make the next real send fail with 429 (Apollo F-RL #3227). With k=1 and the cron intervals (bare-metal
- * every 1 min, docker every 2 min) the fleet sends at most 2*1 + 3*0.5 = 3.5 receipts/min, leaving >= 6/min for real sends. A change to
+ * every 1 min, docker every 2 min) the fleet sends at most 2*1 + 3*0.5 = 3.5 receipts/min, leaving >= 116/min for real sends. A change to
  * poll frequency MOVES that bound. Env: SVRNTY_RECEIPTS_PER_POLL, digits only, 0-10 (0 = send none, just count); anything else = 1.
  */
 export const RECEIPTS_PER_POLL_DEFAULT = 1;
