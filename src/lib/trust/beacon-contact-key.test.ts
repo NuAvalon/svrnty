@@ -465,7 +465,7 @@ test('K16 every classifyImportedCard call passes BOTH ownBeaconPublicKey and kno
   ]), ['a.ts', 'b.ts', 'f.ts']);
   assert.deepEqual(badCallers(SRC), [], 'no real caller consumes the beacon key without both inputs');
   const real = SRC.flatMap((f) => callsOf(f.text).map(() => rel(f.path))).sort();
-  assert.deepEqual(real, ['components/ContactManagement.tsx', 'components/JoinerCeremony.tsx', 'components/JoinerCeremony.tsx'], 'the three real call sites (a fourth must be reviewed)');
+  assert.deepEqual(real, ['components/ContactManagement.tsx', 'components/JoinerCeremony.tsx', 'components/JoinerCeremony.tsx', 'lib/trust/card-document-intake.ts'], 'the four real call sites (a fifth must be reviewed)');
 });
 
 test('K17 nothing outside the decision module and the confirm rule reads a disposition\'s .beaconKey: a call marked "unused here" cannot be misused', () => {

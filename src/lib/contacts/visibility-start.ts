@@ -233,7 +233,7 @@ export interface SettleSteps extends ConfirmOptions {
   /** Asked after every read: is this still the same screen, for the same owner? False = stop, and nothing is written. */
   still(): Promise<boolean>;
   /** Everything this tap writes about the switch. It rejects when nothing was written. */
-  write(go: GoVisibility): Promise<void>;
+  write(go: GoVisibility): Promise<unknown>;
 }
 
 /** 'unread' = nothing could be read, so the value on the screen may be wrong. 'unsaved' = read, but not written. 'stopped' = `still` said no. */

@@ -16,7 +16,7 @@ import {
   parseTagList,
 } from '@/lib/trust/grow-gate';
 import { currentFingerprintOf, formatFingerprintForVerify, TRUST_RECIPE_COPY } from '@/lib/trust/trust-recipe';
-import { ATREST_COPY, AtRestLockedError, blockStanding, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
+import { ATREST_COPY, AtRestLockedError, blockStanding, describeAtRestError, describeAtRestUnchangedError, getActiveFingerprint, getAllContacts, getContactByFingerprint, inviteRecordsUnreadable, MAILBOX_ROOT_LOST_COPY, mailboxRootLost, readRestoredLinksLine, loadGateArrivals, lockSession, subscribeInviteRecordFaults, type GateArrival } from '@/lib/identity/client-store';
 import { isPassExchangeLive } from '@/lib/claim-gates';
 import { subscribeSessionLock, subscribeSessionUnlock } from '@/lib/identity/session-lock-listeners';
 import { admitWithVisibility } from '@/lib/contacts/pending-visibility';
@@ -42,6 +42,8 @@ import { subscribeContactChanges } from '@/lib/contacts/contact-events';
 import { contactLabel } from '@/lib/contacts/contact-label';
 import { growGateFailureMessage } from './grow-gate-copy';
 import { blockGateArrival } from '@/lib/trust/gate-block';
+import { AdmitIdentityCollisionError, type AdmitIdentityOutcome } from '@/lib/identity/client-store';
+import { gateExistingIdentityLine, gateHeldIdentityLine, gateOwnIdentityLine } from '@/lib/contacts/identity-collision-copy';
 
 type Props = {
   ownerFp: string;
@@ -96,6 +98,21 @@ function RestoredLinksLine({ ownerFp }: { ownerFp: string }) {
 /** Another owner is another Gate: nothing opened or chosen by one is carried over to the next. */
 export function GrowGatePanel(props: Props) {
   return <OneGate key={props.ownerFp} {...props} />;
+}
+
+async function heldCollisionName(ownerFp: string, err: AdmitIdentityCollisionError): Promise<string> {
+  if (!err.heldId) return '';
+  const book = await getAllContacts(ownerFp).catch(() => []);
+  return book.find((row) => row.id === err.heldId)?.name ?? '';
+}
+
+function gateCollisionLine(err: AdmitIdentityCollisionError, heldName: string): string {
+  return err.collision === 'own-did' ? gateOwnIdentityLine : gateHeldIdentityLine(heldName);
+}
+
+async function gateExistingCollisionLine(ownerFp: string, person: GateArrival): Promise<string> {
+  const contact = await getContactByFingerprint(ownerFp, person.fingerprint).catch(() => null);
+  return gateExistingIdentityLine(contact?.name ?? '');
 }
 
 function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
@@ -266,6 +283,7 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       window.location.reload();
     };
     const shownAtTap = !vis.touched && lockInvalidatedSheet.current ? VISIBILITY_UNKNOWN : vis;
+    let identityOutcome: AdmitIdentityOutcome | undefined;
     const end = await settleVisibility(shownAtTap, {
       visibleAtOnce: true,
       read: () => {
@@ -281,8 +299,10 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       // ONE call: the contact with the sheet's fields AND the switch, the arrival's removal and the saved choice's removal land together or not at all.
       write: ({ on, expected, answered, defaultState, kind, savedNo }) => {
         setBusy('writing');
-        // M2: the set held for the joiner commits in the SAME transaction as the contact, read again in every attempt (giver-admit.ts).
-        return admitWithGiverSet(ownerFp, person, (more) => admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more)).then((road) => {
+        // M2: the set held for the joiner commits in the SAME transaction as the contact, read again in every attempt (giver-admit.ts). `{}` turns on the Gate-document road; no card exists on this screen.
+        return admitWithGiverSet(ownerFp, person, async (more) => {
+          identityOutcome = await admitWithVisibility(person, on, { name, tags: parseTagList(tags), notes }, expected, { answered, defaultState, kind, savedNo }, more, {});
+        }).then((road) => {
           void sendSetAfterAdmit(ownerFp, road); // after the commit, never awaited: the person is admitted whether it leaves now or at the next event
         });
       },
@@ -297,6 +317,12 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
         return;
       }
       if (isStaleTab(end.error)) return startAgain();
+      if (end.error instanceof AdmitIdentityCollisionError) {
+        setError(gateCollisionLine(end.error, await heldCollisionName(ownerFp, end.error)));
+        setVisSaveError(false);
+        setBusy('no');
+        return;
+      }
       // Not read: the value on the screen may be wrong by now, so it goes. Read but not saved: the owner's choice stays. Nobody was admitted either way.
       if (end.step === 'unread') setVis(VISIBILITY_UNKNOWN);
       const own = admitBlockedMessage(end.error) ?? describeAtRestError(end.error) ?? visibilityStopMessage(end.error);
@@ -305,11 +331,18 @@ function OneGate({ ownerFp, variant = 'grow', onClose, onAdmitted }: Props) {
       setBusy('no');
       return;
     }
-    // They are admitted, so the list and the star follow. The sheet and the overlay close only if this is still the sheet that asked.
+    // They are admitted, so the list and the star follow. A collision sentence after the commit stays on this sheet; otherwise the sheet and the overlay close only if this is still the sheet that asked.
     const stillHere = turn.current === mine;
-    if (stillHere) closeSheet();
+    const collision = identityOutcome?.kind === 'collision' ? identityOutcome : undefined;
+    if (stillHere && !collision) closeSheet();
     await refresh();
     onAdmitted?.(person.fingerprint);
+    if (collision && stillHere) {
+      setError(await gateExistingCollisionLine(ownerFp, person));
+      setVisSaveError(false);
+      setBusy('no');
+      return;
+    }
     if (stillHere) onClose?.();
   };
 

@@ -576,8 +576,8 @@ test('L3 (static): admit cleanup is sealed under the attempt\'s own snapshot, ne
   const add = src.slice(src.indexOf('export async function addContactWithin('), src.indexOf('async function forgetGateEntry('));
   assert.match(add, /extra\(r, snap\)/, 'an add hands its attempt snapshot through');
   const pending = readFileSync(new URL('../contacts/pending-visibility.ts', import.meta.url), 'utf8');
-  assert.match(pending, /admitCleanupRows\(owner, fp, Date\.now\(\), sameAsTapped, snap\)/, 'the existing-contact admit cleanup uses the attempt snapshot');
-  assert.match(pending, /\}, snap\), more\)\(attemptSnap\)/, 'the new-contact admit cleanup uses the add attempt snapshot');
+  assert.match(pending, /admitCleanupRows\(owner, fp, Date\.now\(\), [^,]+, snap(?:, gateRow)?\)/, 'the existing-contact admit cleanup uses the attempt snapshot');
+  assert.match(pending, /\}, snap(?:, currentRead\?\.gateRow)?\), more(?:, \(\) => sharedStanding)?\)\(attemptSnap\)/, 'the new-contact admit cleanup uses the add attempt snapshot');
   const gate = readFileSync(new URL('../trust/grow-gate.ts', import.meta.url), 'utf8');
   assert.match(gate, /commitExtra\(\(snap\) => admitCleanupRows\(ownerFp, peerFp, Date\.now\(\), undefined, snap\)\)/, 'dismiss cleanup uses the commit attempt snapshot too');
   const cleanup = src.slice(src.indexOf('export async function admitCleanupRows('), src.indexOf('// ── The joiner\'s pending visibility choice'));

@@ -77,7 +77,7 @@ test('A4 the app sends on open, on coming back and on the network; the Gate send
   assert.equal(effect.match(/void sendSetsOnEvent\(owner\);/g)?.length, 2);
   assert.match(effect, /=== 'visible'\) onWake\(\);/);
   assert.match(effect, /addEventListener\('focus', onWake\);\s*window\.addEventListener\('online', onWake\);/);
-  assert.match(gate, /more\)\)\.then\(\(road\) => \{\s*void sendSetAfterAdmit\(ownerFp, road\);/);
+  assert.match(gate, /more, \{\}\);\s*\}\)\.then\(\(road\) => \{\s*void sendSetAfterAdmit\(ownerFp, road\);/);
   assert.doesNotMatch(readFileSync('src/lib/trust/giver-set-again.ts', 'utf8'), /setInterval/);
 });
 

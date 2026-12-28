@@ -281,7 +281,7 @@ test('a block takes precedence over the owner DID', async () => {
 });
 
 test('T4 replays and three conflicts never rewrite the sealed bytes', async () => {
-  const { o, record } = await setup();
+  const { o, id, record } = await setup();
   const other = await packet(3);
   await store.addContact(o, other.card);
   assert.equal(await record(), 'recorded');
@@ -289,7 +289,7 @@ test('T4 replays and three conflicts never rewrite the sealed bytes', async () =
   assert.equal(await record(), 'same');
   assert.deepEqual(await raw(o), before);
   for (const [conflict, expected] of [
-    [other, { refused: 'held-did' }], [await packet(0, 1, 3), 'conflict'], [await packet(0, 3), 'conflict'],
+    [other, { refused: 'held-did', heldId: id }], [await packet(0, 1, 3), 'conflict'], [await packet(0, 3), 'conflict'],
   ] as const) {
     assert.deepEqual(await conflict.record(o), expected);
     assert.deepEqual(await raw(o), before);

@@ -330,7 +330,7 @@ for (const reason of ['held-did', 'held-number', 'own-did'] as const) {
     assert.deepEqual(await store.getContact(held.id, o), trusted);
     await store.addContact(o, candidate.contact);
     const saved = await snapshot();
-    assert.deepEqual(await candidate.record(o), { refused: reason });
+    assert.deepEqual(await candidate.record(o), { refused: reason, ...(reason === 'own-did' ? {} : { heldId: held.id }) });
     assert.deepEqual(await paste(o, wrapper), { message: lineB, records: 1 });
     assert.deepEqual(await snapshot(), saved);
     assert.deepEqual(await store.getContact(held.id, o), trusted);
