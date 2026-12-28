@@ -4778,6 +4778,36 @@ const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
 });
 
 /**
+ * The three facts LINKED reads, for ONE pass over many people (a read of the whole book): each of the two pass lists is read once, at the first ask, and each person's latch
+ * once, so a caller that asks linkedOrThrow and then the latch for the same person reads that latch one time. The rule itself is still linkedOrThrow; this only changes how
+ * often the records behind it are opened. Build one per pass and let it go with it: what it holds is as old as its first ask, and nothing in it is ever written back. A read
+ * that fails is kept as a failure for that pass, so it throws at every ask and never turns into an answer.
+ */
+export function linkedPortsForMany(ownerFingerprint: string): LinkedPorts {
+  const latches = new Map<string, Promise<boolean>>();
+  let outbound: Promise<Set<string>> | null = null;
+  let issued: Promise<string[]> | null = null;
+  return {
+    latched(peer) {
+      let p = latches.get(peer);
+      if (!p) {
+        p = isPeerLatchedAnySource(ownerFingerprint, peer);
+        latches.set(peer, p);
+      }
+      return p;
+    },
+    async hasOutbound(peer) {
+      outbound ??= listOutboundGatePassPeers(ownerFingerprint).then((peers) => new Set(peers));
+      return (await outbound).has(peer);
+    },
+    issuedPeers() {
+      issued ??= listIssuedGatePassPeers(ownerFingerprint);
+      return issued;
+    },
+  };
+}
+
+/**
  * LINKED: the owner and this person have an established channel. The ONE authoritative reading, from the sealed records at the time of the call (never the in-memory mirror):
  * not latched on either side, AND their outbound row is held (I can reach them), AND I have issued them a live pass (they can reach me). Keyed by the canonical fingerprint only,
  * never a name or an alias. Locked, unreadable, a non-canonical id or any throw reads NOT linked. The latch is read first, so a blocked or removed person is never linked
