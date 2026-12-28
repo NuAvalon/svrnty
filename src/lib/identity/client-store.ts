@@ -42,6 +42,7 @@ import { isBeaconKeyRecord, newBeaconKeyRecord, type BeaconKeyRecord } from './b
 import { parseCarriedSuppression, refusedPersonsWithoutRow } from '../trust/suppression-carry';
 import { type ExactLatch, createBeaconStore, createBeaconLatch, beaconRowPrefixes, beaconRowAad, isPairRecord, type BeaconKV, type Sealer } from '../trust/beacon-ports';
 import { createKnowSessionStore, type KnowKV, type KnowSealer, type KnowRecord, type KnowSessionStore } from '../trust/know-session-store';
+import { createSealedKnowTableStore, type KnowTableStore } from '../trust/know-table-store';
 import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanRow, knowViewerClearPass, knowViewerLeave, knowViewerPassStart, knowViewerRowKeys, knowViewerSendRows, type KnowViewerLeaveDeps, type KnowViewerSend, type KnowViewerStore } from '../trust/know-viewer-store';
 import type { KnowViewerRow } from '../trust/know-viewer-plan';
 import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
@@ -4447,14 +4448,23 @@ const linkedPortsFor = (ownerFingerprint: string): LinkedPorts => ({
  * reading is the screen's words over two of these facts and never gates anything. Linked is not Verify: Trust stays behind Verify before Trust.
  */
 export async function isLinked(ownerFingerprint: string, peer: string, ports: LinkedPorts = linkedPortsFor(ownerFingerprint)): Promise<boolean> {
-  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
   try {
-    if ((await ports.latched(peer)) !== false) return false;
-    if ((await ports.hasOutbound(peer)) !== true) return false;
-    return (await ports.issuedPeers()).includes(peer);
+    return await linkedOrThrow(ownerFingerprint, peer, ports);
   } catch {
     return false;
   }
+}
+
+/**
+ * The same reading as isLinked, the rule written ONCE, for a caller that must tell "not linked" from "could not be read": a read that fails THROWS here instead of answering false.
+ * isLinked is this inside a catch. A caller that would act on "not linked" (drop a person from a table it sends, forget what it holds of them) uses this one, so a locked session
+ * or an unreadable record stops it instead of reading as an answer. A non-canonical id is still plainly not linked: nothing is read for it.
+ */
+export async function linkedOrThrow(ownerFingerprint: string, peer: string, ports: LinkedPorts = linkedPortsFor(ownerFingerprint)): Promise<boolean> {
+  if (typeof peer !== 'string' || !CANONICAL_PEER_ID.test(peer)) return false;
+  if ((await ports.latched(peer)) !== false) return false;
+  if ((await ports.hasOutbound(peer)) !== true) return false;
+  return (await ports.issuedPeers()).includes(peer);
 }
 
 export type GrantTrustResult = { ok: true; changed: boolean } | { ok: false; reason: 'bad-peer' | 'not-mutual' };
@@ -10601,6 +10611,18 @@ export function createKnowSessionPorts(ownerFingerprint: string, record: (r: Kno
 export function createKnowViewerPorts(ownerFingerprint: string): KnowViewerStore {
   const snapshot = pinnedSnapshot();
   return createSealedKnowViewerStore({ owner: ownerFingerprint, rowIdOf: (v) => knowRowIdOf(ownerFingerprint, v), kv: knowSettingsKV(snapshot), sealer: knowSessionSealer(ownerFingerprint, snapshot) });
+}
+
+/** The tables received from contacts (know-table-store.ts) over the app's IndexedDB for one owner, sealed like the Know session rows (same sealer, same row-id key, own
+ *  family). Build one per operation: its seals and swaps share one pinned snapshot. A session locked BEFORE a call is refused first by the row-id key (knowRowIdKey
+ *  throws, the store answers 'storage'); `unlocked` is the second net, for a lock that lands between the row id and the open, so that row is never taken for a
+ *  damaged one. Only know-fill.ts builds it, and nothing in the app calls that yet. */
+export function createKnowTablePorts(ownerFingerprint: string): KnowTableStore {
+  const snapshot = pinnedSnapshot();
+  return createSealedKnowTableStore({
+    owner: ownerFingerprint, rowIdOf: (c) => knowRowIdOf(ownerFingerprint, c), kv: knowSettingsKV(snapshot), sealer: knowSessionSealer(ownerFingerprint, snapshot),
+    unlocked: () => _sessionKey !== null,
+  });
 }
 
 function knowViewerDeps(ownerFingerprint: string, snap: SessionSnapshot): KnowViewerLeaveDeps {

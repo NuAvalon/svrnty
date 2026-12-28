@@ -87,7 +87,7 @@ export interface KnowReceiverDeps {
   carrier: Pick<UpdateCarrier, 'onDeliver' | 'onRowReset' | 'send'>;
   tables: KnowTableStore;
   ties: ReturnType<typeof createKnowTies>;
-  /** True unless the contact is in the book, not blocked and not latched; a read that fails is true. */
+  /** True unless the contact is in the book, not blocked and not latched. A read that fails THROWS: "could not be read" is never "latched". */
   latched(peer: string): Promise<boolean>;
   /** The Trust field of a letter from `peer`, handed on before its table part. Called again when a letter is handed over twice. */
   onTrustField(peer: string, field: Uint8Array, at: KnowTablePosition): Promise<void>;
@@ -105,6 +105,7 @@ export interface KnowReceiver {
   /**
    * The ONLY road that makes a row, for linking and for the unlock repair: the row is opened FIRST, then the latch is read, and a
    * latched contact's row is forgotten again. So a Remove that lands between a repair's read of the book and its open leaves no row.
+   * A latch that can't be read fails the call: a row that was already there keeps what it holds, and a row made by this call goes again.
    */
   openKnowRow(peer: string): Promise<'open' | 'latched'>;
   /** Remove, Block: the caller has latched first. The row and the contact's ties go. */
@@ -210,16 +211,29 @@ export function createKnowReceiver(d: KnowReceiverDeps): KnowReceiver {
 
   return {
     async openKnowRow(peer) {
+      let made: 'opened' | 'present';
       try {
-        await tables.open(peer);
+        made = await tables.open(peer);
       } catch (e) {
         if (!(e instanceof KnowTableUnreadableError)) throw e;
         // A row that can't be read is replaced here and nowhere else: this road reads the latch after it.
         await tables.forget(peer);
         ties.removeTable(peer);
         await tables.open(peer);
+        made = 'opened';
       }
-      if (!(await d.latched(peer))) return 'open';
+      let latched: boolean;
+      try {
+        latched = await d.latched(peer);
+      } catch (e) {
+        // The latch could not be read: that is not "latched". A row that was already there is left as it is; only the row made just now goes.
+        if (made === 'opened') {
+          await tables.forget(peer);
+          ties.removeTable(peer);
+        }
+        throw e;
+      }
+      if (!latched) return 'open';
       await tables.forget(peer);
       ties.removeTable(peer);
       return 'latched';
@@ -278,9 +292,12 @@ export interface KnowSenderDeps {
   onUnreadable?(viewer: string, contacts: readonly string[]): void;
 }
 
+/** How a run ended: `waiting` is true when it stopped at its round limit, so a letter may still wait for this viewer. A run that fails throws. */
+export interface KnowRunEnd { waiting: boolean }
+
 export interface KnowSender {
   /** Plans and sends for one viewer until nothing waits. Runs for one viewer never overlap; a call during a run makes it go once more. */
-  run(viewer: string, opts?: { ask?: boolean }): Promise<void>;
+  run(viewer: string, opts?: { ask?: boolean }): Promise<KnowRunEnd>;
   /** The Trust field as last sent to `viewer`; zeros before the first letter. */
   fieldFor(viewer: string): Promise<Uint8Array>;
 }
@@ -289,7 +306,7 @@ export interface KnowSender {
 const KNOW_SEND_ROUNDS = 8;
 
 export function createKnowSender(d: KnowSenderDeps): KnowSender {
-  const running = new Map<string, { again: boolean; ask: boolean; done: Promise<void> }>();
+  const running = new Map<string, { again: boolean; ask: boolean; done: Promise<KnowRunEnd> }>();
 
   /** The stored letters, in order: each to the carrier, then cleared. Returns whether any went. */
   async function sendPending(viewer: string): Promise<boolean> {
@@ -342,13 +359,15 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
     if (unreadable.length > 0) d.onUnreadable?.(viewer, unreadable);
   }
 
-  async function once(viewer: string, ask: boolean): Promise<void> {
+  /** Returns whether it stopped at the round limit (a letter may still wait). */
+  async function once(viewer: string, ask: boolean): Promise<boolean> {
     // What a stop left behind goes first, then the plan; after every clear the plan runs again until it has no letter.
     await sendPending(viewer);
     for (let round = 0; round < KNOW_SEND_ROUNDS; round++) {
       await plan(viewer, ask && round === 0);
-      if (!(await sendPending(viewer))) return;
+      if (!(await sendPending(viewer))) return false;
     }
+    return true;
   }
 
   return {
@@ -359,13 +378,13 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
         state.ask = state.ask || !!opts.ask;
         return state.done;
       }
-      const next = { again: false, ask: false, done: Promise.resolve() };
+      const next = { again: false, ask: false, done: Promise.resolve<KnowRunEnd>({ waiting: false }) };
       next.done = (async () => {
         try {
           let ask = !!opts.ask;
           for (;;) {
-            await once(viewer, ask);
-            if (!next.again) return;
+            const waiting = await once(viewer, ask);
+            if (!next.again) return { waiting };
             ask = next.ask;
             next.again = false;
             next.ask = false;
@@ -396,7 +415,7 @@ export function createKnowWiring(d: Omit<KnowReceiverDeps, 'onAsk' | 'fieldFor' 
   // the carrier owes for our refs are taken and don't pile up in its row.
   d.carrier.onPhoneAcked(async () => {});
   const sender = createKnowSender(d);
-  const receiver = createKnowReceiver({ ...d, onAsk: (peer) => sender.run(peer, { ask: true }), fieldFor: (peer) => sender.fieldFor(peer) });
+  const receiver = createKnowReceiver({ ...d, onAsk: async (peer) => { await sender.run(peer, { ask: true }); }, fieldFor: (peer) => sender.fieldFor(peer) });
   // A reset row lost what this phone had sent under it: the viewer starts again with a FULL from the book as it is.
   d.carrier.onRowReset(async (peer) => {
     await d.forgetRow(peer);
