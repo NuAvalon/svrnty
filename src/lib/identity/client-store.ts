@@ -11349,7 +11349,6 @@ export function createIdentityHoldPorts(ownerFingerprint: string): { deps: HoldD
   return { deps, commit };
 }
 
-/** The update carrier's key provider readers for one owner (carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
 /**
  * The stored rows that one Know event's shared read is worked out from, apart from the contact rows and the latch: the four that the key list and
  * "linked" are read from (pair keys, second sets, passes issued, passes held), the identity hold's index, which every write of a hold record
@@ -11374,6 +11373,7 @@ export async function knowSharedReadStamp(ownerFingerprint: string): Promise<str
   return JSON.stringify(rows.map((r) => (r !== null && typeof r === 'object' ? (r as { value?: unknown }).value ?? null : null)));
 }
 
+/** The update carrier's key provider readers for one owner (carrier-keys.ts). Each throws when locked or unreadable; none writes. Nothing calls it yet. */
 export function createCarrierKeyPorts(ownerFingerprint: string): CarrierKeyDeps {
   return {
     pairKey: (peer) => getPairKey(ownerFingerprint, peer),
