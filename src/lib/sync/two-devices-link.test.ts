@@ -1,0 +1,442 @@
+// src/lib/sync/two-devices-link.test.ts
+// M5 of the pass exchange: two phones, each with its own store, over the REAL relay routes (envelope, queue, ack and their mailbox store, with the owner's own
+// v2 switch on). fake-indexeddb is a test double and no browser runs; minting, sealing, the gate, the poll, the giver's send and Block/Remove are the shipped code.
+// Both live switches are constants false in the app, so the live flag is forced through the test-only doors the other v2 tests use. This file turns nothing on.
+// NOT covered: the two sheets' own drawing, the invite link itself, a real browser, a second relay.
+// Run: npx tsx --test src/lib/sync/two-devices-link.test.ts
+
+process.env.RELAY_DB_PATH = ':memory:';
+process.env.RELAY_OWNER_V2_ENABLED = 'true';
+process.env.RELAY_RATE_LIMIT_MAX = '10000';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { BrowserIdentity } from '../identity/browser-identity';
+import * as store from '../identity/client-store';
+import type { ContactRecord } from '../identity/client-store';
+import { blockContactWithSets, removeContactWithLatch, setContactBlocked } from '../trust/block-latch-wiring';
+import { sendNoteToPeer } from '../messaging/transport';
+import { loadOwnerNoteSender } from '../../components/notes/notes-keys';
+import { loadOwnerRatchetIdentity, peerRatchetFromCard } from '../messaging/ratchet-keys';
+import { recipientGateFromBook } from './contact-update-gate';
+import { consumeInboundContactUpdates, type ConsumeSummary } from './consume-mailbox';
+import { _buildConsumeDepsV2WithForTests, createV2PollerState, releaseV2PollerState } from './live-book-poll';
+import { _routeV2SendWithLiveForTests } from './v2-send-route';
+import { deriveOwnMailboxV2, type V2GateConfig } from './mailbox-v2-transport';
+import { getNote, initNotesStore, notesStoreOwner } from '../messaging/store';
+
+import '../trust/piece2-genesis-register'; // as the app's entry does: a new identity gets its (empty) block list at the mint
+import { admitWithVisibility } from '../contacts/pending-visibility';
+import { visibilityStart } from '../contacts/visibility-start';
+import { admitWithGiverSet } from '../trust/giver-admit';
+import { acceptJoinerSheet } from '../trust/joiner-accept';
+import { realJoinerAcceptDeps } from '../trust/joiner-accept-real';
+import type { GateArrival } from '../trust/grow-gate';
+import { RELAY_ENVELOPE_HOLD_MS } from '../relay/relay-hold'; // how long the relay really holds a letter: the gate's own value must be that number
+import { sendContactUpdate } from './send-contact-update';
+import { sendUnansweredSets } from './send-giver-set';
+import { admitContact } from '../trust/admit-contact';
+import { ownBuildOrigin } from '../config/domain';
+
+Object.assign(globalThis, { IDBKeyRange });
+
+function memoryStorage() {
+  const m = new Map<string, string>();
+  return {
+    getItem: (k: string) => m.get(k) ?? null,
+    setItem: (k: string, v: string) => { m.set(k, v); },
+    removeItem: (k: string) => { m.delete(k); },
+    clear: () => m.clear(),
+    key: () => null,
+    length: 0,
+  };
+}
+type MemoryStorage = ReturnType<typeof memoryStorage>;
+type Minted = Awaited<ReturnType<BrowserIdentity['generateIdentity']>>;
+type IdentityData = Minted['identity'];
+type ContactInput = Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>;
+
+const ANN_PASS = 'ann phone passphrase for this test';
+const BO_PASS = 'bo phone passphrase for this test';
+const GATE: V2GateConfig = { epochMs: 24 * 60 * 60 * 1000, envelopeTtlMs: RELAY_ENVELOPE_HOLD_MS };
+
+interface Phone {
+  label: string;
+  pass: string;
+  idb: IDBFactory;
+  local: MemoryStorage;
+  session: MemoryStorage;
+  fingerprint: string;
+  seedPhrase: string;
+  identity?: IdentityData;
+  mailboxId: string;
+}
+
+function newPhoneShell(label: string, pass: string): Phone {
+  return {
+    label,
+    pass,
+    idb: new IDBFactory(),
+    local: memoryStorage(),
+    session: memoryStorage(),
+    fingerprint: '',
+    seedPhrase: '',
+    mailboxId: '',
+  };
+}
+
+function installPhoneStorage(phone: Phone): void {
+  Object.assign(globalThis, {
+    indexedDB: phone.idb,
+    localStorage: phone.local,
+    sessionStorage: phone.session,
+  });
+}
+
+let activePhone: Phone | null = null;
+
+/** Open one phone. The store has only one session, so the other phone is locked first. */
+async function enter(phone: Phone): Promise<void> {
+  if (activePhone !== phone) {
+    store.lockSession();
+    installPhoneStorage(phone);
+    await store.initSessionKey(phone.pass);
+    activePhone = phone;
+  } else if (!store.isSessionUnlocked()) {
+    await store.initSessionKey(phone.pass);
+  }
+  if (!phone.fingerprint) return;
+  const key = await store.loadKey(phone.fingerprint).catch(() => null);
+  if (key && notesStoreOwner() !== phone.fingerprint) {
+    await initNotesStore(key.passphrase, phone.fingerprint, { reconcile: false });
+  }
+}
+
+async function mintPhone(label: string, pass: string): Promise<Phone> {
+  const phone = newPhoneShell(label, pass);
+  store.lockSession();
+  installPhoneStorage(phone);
+  const minted = await new BrowserIdentity().generateIdentity(
+    { name: label, email: `${label.toLowerCase()}@example.test` },
+    { unlockPassphrase: pass },
+  );
+  phone.fingerprint = minted.fingerprint;
+  phone.seedPhrase = minted.seedPhrase;
+  phone.identity = minted.identity;
+  activePhone = phone;
+  return phone;
+}
+
+function contactCard(phone: Phone): ContactInput {
+  const identity = phone.identity;
+  assert.ok(identity, `${phone.label} has an identity`);
+  return {
+    fingerprint: phone.fingerprint,
+    name: identity.identity.name,
+    email: identity.identity.email,
+    public_key: identity.identity.public_key,
+    pq_kem_public_key: identity.post_quantum?.kem_public_key,
+    pq_sig_public_key: identity.post_quantum?.sig_public_key,
+    trust_level: 'unverified',
+  };
+}
+
+async function deriveCurrentMailboxId(phone: Phone): Promise<string> {
+  await enter(phone);
+  const own = await deriveOwnMailboxV2(phone.fingerprint);
+  assert.ok(own, `${phone.label} has a mailbox root`);
+  try {
+    return own.mailboxId;
+  } finally {
+    own.drop();
+  }
+}
+
+async function mailboxIdOf(phone: Phone): Promise<string> {
+  if (!phone.mailboxId) phone.mailboxId = await deriveCurrentMailboxId(phone);
+  return phone.mailboxId;
+}
+
+/** The relay's own route handlers, called as the server calls them. Every phone has its own address there. */
+const seen = { posts: [] as string[], polls: [] as string[], acks: 0, refused: 0 };
+const relay = {
+  fetchImpl: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input), 'http://relay.test');
+    const req = new Request(url, { method: init?.method ?? 'GET', headers: init?.headers, body: init?.body });
+    const res = await (async () => {
+      if (url.pathname === '/api/relay/envelope') { seen.posts.push(String((JSON.parse(String(init?.body)) as { mailbox_id: string }).mailbox_id)); return (await import('../../../app/api/relay/envelope/route')).POST(req); }
+      if (url.pathname === '/api/relay/queue') { seen.polls.push(url.searchParams.get('mailbox_id') ?? ''); return (await import('../../../app/api/relay/queue/route')).GET(req); }
+      if (url.pathname === '/api/relay/ack') { seen.acks++; return (await import('../../../app/api/relay/ack/route')).POST(req); }
+      throw new Error(`the test met a relay path it does not know: ${url.pathname}`);
+    })();
+    if (!res.ok) seen.refused++;
+    return res;
+  },
+};
+/** What the relay still holds for this mailbox, read from its store, not from the phone. */
+async function pending(phone: Phone): Promise<number> {
+  const { pollMailbox } = await import('../relay/mailbox-store');
+  return pollMailbox(await mailboxIdOf(phone), Date.now()).length;
+}
+
+/** Somebody at the door of `to`, as the invite page (the joiner's) or the Gate (the giver's) holds them. */
+const arrivalOf = (from: Phone, invite: string, direction: GateArrival['direction']): GateArrival => {
+  const c = contactCard(from);
+  return {
+    fingerprint: from.fingerprint, displayName: from.label, publicKeyArmored: c.public_key!, pqKemPublicKey: c.pq_kem_public_key, pqSigPublicKey: c.pq_sig_public_key,
+    epoch: 0, inviteNonce: invite, mintChannel: 'remote', arrivedAt: new Date().toISOString(), direction,
+  };
+};
+/** The one admit both screens make, with the set's rows in the same commit. It is this step that lets a removed person in again (their removal mark goes in it). */
+async function admitAs(owner: Phone, a: GateArrival, name: string, more?: Parameters<typeof admitWithVisibility>[5]): Promise<void> {
+  const s = await visibilityStart(owner.fingerprint, a);
+  await admitWithVisibility(a, s.visible, { name, tags: [], notes: '' }, s.expected, { answered: false, defaultState: s.defaultState }, more);
+}
+
+/** JOINER: the sheet's Accept, by its own rules (acceptJoinerSheet), with the switch forced on. The set goes to the giver inside his answer. */
+async function joinerAccepts(joiner: Phone, giver: Phone, invite: string) {
+  await enter(joiner);
+  const a = arrivalOf(giver, invite, 'scanned_giver');
+  const deps = { ...realJoinerAcceptDeps((more) => admitAs(joiner, a, giver.label, more), false, invite), live: () => true };
+  const got = await acceptJoinerSheet(joiner.fingerprint, giver.fingerprint, deps);
+  assert.ok(got.carried, `the Accept made a set (${got.why})`);
+  return got.carried;
+}
+
+/** GIVER: his answer comes to the Gate with the set, and she admits him. */
+async function giverAdmits(giver: Phone, joiner: Phone, set: Awaited<ReturnType<typeof joinerAccepts>>, invite: string): Promise<void> {
+  await enter(giver);
+  await store.recordIssuedGrowCode(giver.fingerprint, invite, 1, 'remote'); // her invite, as the Grow sheet writes it
+  const taken = await store.takeAnswerAtGate(giver.fingerprint, arrivalOf(joiner, invite, 'inbound_joiner'), invite, joiner.fingerprint, set);
+  assert.equal(taken.taken, 'new', 'the answer waits at the Gate');
+  const a = await store.getGateArrival(giver.fingerprint, joiner.fingerprint);
+  assert.ok(a);
+  const road = await admitWithGiverSet(giver.fingerprint, { fingerprint: a.fingerprint, publicKeyArmored: a.publicKeyArmored }, (more) => admitAs(giver, a, joiner.label, more));
+  assert.ok(road === 'new' || road === 'new-leaving', `the Admit made the link (${road})`);
+}
+async function giverSends(giver: Phone): Promise<number> {
+  await enter(giver);
+  return sendUnansweredSets(giver.fingerprint, {
+    recipient: async (o, peer) => {
+      const c = await store.getContactByFingerprint(o, peer);
+      return c ? { publicKeyArmored: c.public_key!, pqKemPublicKey: c.pq_kem_public_key, admitted: admitContact(c) } : null;
+    },
+    isLatched: store.isPeerLatched,
+    readSet: store.giverSetToSend,
+    mailboxId: () => mailboxIdOf(giver),
+    relayOrigin: () => ownBuildOrigin(),
+    gate: GATE,
+    route: (a) => _routeV2SendWithLiveForTests(a, true),
+    fetchImpl: relay.fetchImpl as typeof fetch,
+    unanswered: async (o) => { const r = await store.readUnansweredSets(o); assert.notEqual(r.state, 'unreadable'); return r.state === 'ok' ? r.value : []; },
+    delivered: store.markSetDelivered,
+  });
+}
+/** Whose set does the giver still hold as not answered? Read from her store: a send count of 0 can also mean "too soon to repeat". */
+async function waitingFor(giver: Phone): Promise<string[]> {
+  await enter(giver);
+  const r = await store.readUnansweredSets(giver.fingerprint);
+  assert.equal(r.state, 'ok', 'the record is there and readable');
+  return r.state === 'ok' ? r.value.map((e) => e.peer) : [];
+}
+async function grow(giver: Phone, joiner: Phone, invite: string): Promise<void> {
+  const set = await joinerAccepts(joiner, giver, invite);
+  await giverAdmits(giver, joiner, set, invite);
+  assert.equal(await giverSends(giver), 1, 'the relay took the giver\'s set');
+  await pollOnce(joiner);
+}
+const linked = async (me: Phone, other: Phone): Promise<boolean> => { await enter(me); return store.isLinked(me.fingerprint, other.fingerprint); };
+const pairKey = async (me: Phone, other: Phone): Promise<string | null> => { await enter(me); return store.getPairKey(me.fingerprint, other.fingerprint); };
+const rowOf = async (me: Phone, other: Phone) => { await enter(me); const c = await store.getContactByFingerprint(me.fingerprint, other.fingerprint); assert.ok(c); return c; };
+
+/** Send one letter through the real send site planner, with the test-only live flag at the same seam existing tests use. */
+async function sendLetter(sender: Phone, recipient: Phone, body: string): Promise<string> {
+  await enter(sender);
+  const identity = await store.loadIdentity(sender.fingerprint);
+  assert.ok(identity, `${sender.label}'s identity is stored`);
+  const noteSender = await loadOwnerNoteSender(sender.fingerprint, identity);
+  assert.ok(noteSender?.canonical, `${sender.label} is a canonical sender`);
+  const [ownerRatchet, peerRatchet] = await Promise.all([
+    loadOwnerRatchetIdentity(sender.fingerprint, identity),
+    peerRatchetFromCard({
+      publicKeyArmored: contactCard(recipient).public_key,
+      pqKemPublicKey: contactCard(recipient).pq_kem_public_key,
+      pqSigPublicKey: contactCard(recipient).pq_sig_public_key,
+    }),
+  ]);
+  assert.ok(ownerRatchet, `${sender.label}'s ratchet identity is present`);
+  assert.ok(peerRatchet, `${recipient.label}'s ratchet public keys are present`);
+  const admit = recipientGateFromBook(await store.getAllContacts(sender.fingerprint));
+  const sent = await sendNoteToPeer({
+    sender: { fingerprint: sender.fingerprint, participant_kind: 'human' },
+    senderPublicKeyArmored: noteSender.publicKeyArmored,
+    senderPrivateKeyArmored: noteSender.privateKeyArmored,
+    passphrase: noteSender.passphrase,
+    senderPqKemPublicKey: noteSender.pqKemPublicKey,
+    senderPqSigPublicKey: noteSender.pqSigPublicKey,
+    peerFingerprint: recipient.fingerprint,
+    peerPublicKeyArmored: contactCard(recipient).public_key,
+    peerPqKemPublicKey: contactCard(recipient).pq_kem_public_key,
+    admit,
+    body,
+    ownerRatchet,
+    peerRatchet,
+    fetchImpl: relay.fetchImpl as typeof fetch,
+    v2: { gate: GATE },
+    io: {
+      route: (args) => _routeV2SendWithLiveForTests(args, true),
+    },
+  });
+  assert.equal(sent.deposited, true, 'the relay accepted the letter');
+  return sent.note_id;
+}
+
+/** Poll one phone's v2 mailbox once through the real builder and consumer. */
+async function pollOnce(phone: Phone): Promise<ConsumeSummary> {
+  await enter(phone);
+  const identity = await store.loadIdentity(phone.fingerprint);
+  assert.ok(identity, `${phone.label}'s identity is stored`);
+  const state = createV2PollerState();
+  let deps: Awaited<ReturnType<typeof _buildConsumeDepsV2WithForTests>> = null;
+  try {
+    deps = await _buildConsumeDepsV2WithForTests(identity, { fetchImpl: relay.fetchImpl as typeof fetch, gate: GATE, state }, true);
+    assert.ok(deps, `${phone.label}'s v2 poll can be built`);
+    return await consumeInboundContactUpdates(deps);
+  } finally {
+    deps?.owner.cycle?.drop();
+    releaseV2PollerState(state);
+  }
+}
+
+async function noteOn(phone: Phone, noteId: string) {
+  await enter(phone);
+  return getNote(noteId);
+}
+
+async function expectLetter(phone: Phone, noteId: string, body: string, from: Phone): Promise<void> {
+  const note = await noteOn(phone, noteId);
+  assert.ok(note, `the letter is stored on ${phone.label}'s phone`);
+  assert.equal(note.direction, 'inbound');
+  assert.equal(note.body, body);
+  assert.equal(note.from_fingerprint, from.fingerprint);
+}
+
+async function expectNoLetter(phone: Phone, noteId: string): Promise<void> {
+  assert.equal(await noteOn(phone, noteId), null, 'the letter is not shown on this phone');
+}
+
+
+let ann: Phone; // the giver
+let bo: Phone; // the joiner
+test('M5a one link over the real relay: both phones say linked, both hold the same pair key, a letter goes each way, and the relay keeps nothing', async () => {
+  ann = await mintPhone('Ann', ANN_PASS);
+  bo = await mintPhone('Bo', BO_PASS);
+  const set = await joinerAccepts(bo, ann, 'invite-1');
+  assert.equal(await linked(bo, ann), false, 'an Accept alone is not a link');
+  await giverAdmits(ann, bo, set, 'invite-1');
+  assert.equal(await linked(ann, bo), true, 'the giver holds both halves at her Admit');
+  assert.equal(await linked(bo, ann), false, 'and the joiner not before her set has come');
+  assert.equal(await giverSends(ann), 1);
+  assert.deepEqual(seen.posts, [await mailboxIdOf(bo)], 'one deposit, to his v2 mailbox');
+  await pollOnce(bo);
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true]);
+  const k = await pairKey(ann, bo);
+  assert.ok(k);
+  assert.equal(await pairKey(bo, ann), k);
+
+  assert.deepEqual(await waitingFor(ann), [bo.fingerprint], 'control: her set counts as not answered until a letter of his comes');
+  const n1 = await sendLetter(bo, ann, 'hello Ann');
+  await pollOnce(ann);
+  await expectLetter(ann, n1, 'hello Ann', bo);
+  const n2 = await sendLetter(ann, bo, 'hello Bo');
+  await pollOnce(bo);
+  await expectLetter(bo, n2, 'hello Bo', ann);
+  assert.deepEqual([await pending(ann), await pending(bo)], [0, 0], 'everything taken was acked');
+  assert.equal(seen.refused, 0, 'the relay refused no request');
+  assert.ok(seen.polls.every((m) => m.startsWith('mbx2_')), 'only v2 mailboxes were asked for');
+  assert.deepEqual(await waitingFor(ann), [], 'his first letter under the new set answers it');
+  assert.equal(await giverSends(ann), 0, 'and her set is not sent again');
+});
+
+test('M5b Remove on one side ends it there, and a second link gives both phones one new pair key', async () => {
+  const before = await pairKey(ann, bo);
+  const row = await rowOf(bo, ann);
+  await removeContactWithLatch(bo.fingerprint, row.id, ann.fingerprint);
+  assert.deepEqual([await linked(bo, ann), await pairKey(bo, ann)], [false, null], 'his side is gone');
+  const late = await sendLetter(ann, bo, 'after the Remove');
+  assert.equal(await pending(bo), 1, 'control: her letter is at the relay for him');
+  const polled = await pollOnce(bo);
+  assert.deepEqual([polled.polled, polled.notes, polled.gateRefused], [1, 0, { 'unknown-pass': 1 }], 'his phone took it and the gate refused it: her pass has left his book');
+  await expectNoLetter(bo, late);
+  assert.equal(await pending(bo), 0, 'and the relay does not keep it');
+  await grow(ann, bo, 'invite-2');
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true]);
+  const now = await pairKey(ann, bo);
+  assert.ok(now);
+  assert.notEqual(now, before, 'a new key, not the old one');
+  assert.equal(await pairKey(bo, ann), now);
+  const n = await sendLetter(bo, ann, 'linked again');
+  await pollOnce(ann);
+  await expectLetter(ann, n, 'linked again', bo);
+});
+
+test('M5b2 the GIVER removes and invites again: the same, from her side', async () => {
+  const before = await pairKey(ann, bo);
+  const row = await rowOf(ann, bo);
+  await removeContactWithLatch(ann.fingerprint, row.id, bo.fingerprint);
+  assert.deepEqual([await linked(ann, bo), await pairKey(ann, bo)], [false, null]);
+  await grow(ann, bo, 'invite-3');
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true]);
+  const now = await pairKey(ann, bo);
+  assert.ok(now);
+  assert.notEqual(now, before);
+  assert.equal(await pairKey(bo, ann), now);
+  const n = await sendLetter(ann, bo, 'and back');
+  await pollOnce(bo);
+  await expectLetter(bo, n, 'and back', ann);
+});
+
+test('M5d a third link while they are linked, with a card change in between: the change arrives, and both end on the newer key', async () => {
+  const before = await pairKey(ann, bo);
+  const set = await joinerAccepts(bo, ann, 'invite-4');
+  await giverAdmits(ann, bo, set, 'invite-4');
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true], 'nobody is unlinked while the new set is on its way');
+  // Her new set has not reached him yet, so this goes out under the link he already has.
+  await enter(bo);
+  const key = await store.loadKey(bo.fingerprint);
+  assert.ok(key);
+  const version = 1 + Number((await rowOf(ann, bo)).metadata?.card_version ?? 0);
+  await enter(bo);
+  const sent = await sendContactUpdate({ version, delta: { display_name: 'Bo Newname' } }, { fingerprint: bo.fingerprint, epoch: 0, privateKeyArmored: key.privateKey, passphrase: key.passphrase },
+    [{ fingerprint: ann.fingerprint, publicKeyArmored: contactCard(ann).public_key!, pqKemPublicKey: contactCard(ann).pq_kem_public_key }], recipientGateFromBook(await store.getAllContacts(bo.fingerprint)),
+    { fetchImpl: relay.fetchImpl as typeof fetch, v2: { gate: GATE }, route: (a) => _routeV2SendWithLiveForTests(a, true) });
+  assert.deepEqual([sent.deposited, sent.skipped, sent.failed], [[await mailboxIdOf(ann)], [], []], 'one deposit, to her v2 mailbox');
+  assert.doesNotMatch(JSON.stringify(await rowOf(ann, bo)), /Bo Newname/, 'control: not there before her poll');
+  await pollOnce(ann);
+  assert.match(JSON.stringify(await rowOf(ann, bo)), /Bo Newname/, 'the change arrived');
+  assert.equal(await giverSends(ann), 1);
+  await pollOnce(bo);
+  const now = await pairKey(ann, bo);
+  assert.notEqual(now, before);
+  assert.equal(await pairKey(bo, ann), now);
+  assert.deepEqual([await linked(ann, bo), await linked(bo, ann)], [true, true]);
+  const n = await sendLetter(bo, ann, 'under the newer key');
+  await pollOnce(ann);
+  await expectLetter(ann, n, 'under the newer key', bo);
+});
+
+test('M5c Block on one side: not linked there at once, and nothing the other sends shows', async () => {
+  const before = await sendLetter(ann, bo, 'before the Block');
+  await pollOnce(bo);
+  await expectLetter(bo, before, 'before the Block', ann); // control: this road shows her letters until the Block
+  const row = await rowOf(bo, ann);
+  const done = await setContactBlocked(bo.fingerprint, ann.fingerprint, true, () => blockContactWithSets(bo.fingerprint, row.id, ann.fingerprint));
+  assert.equal(done.finished, true);
+  assert.equal(await linked(bo, ann), false);
+  const n = await sendLetter(ann, bo, 'can you read this');
+  assert.equal(await pending(bo), 1, 'control: her letter is at the relay for him');
+  const polled = await pollOnce(bo);
+  await expectNoLetter(bo, n);
+  assert.deepEqual([polled.polled, polled.notes, polled.gateRefused], [1, 0, { 'unknown-pass': 1 }], 'his phone took it and the gate refused it: her pass has left his book');
+  assert.equal(await pending(bo), 0, 'and the relay does not keep it');
+});
