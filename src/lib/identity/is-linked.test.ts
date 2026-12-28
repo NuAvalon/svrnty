@@ -665,3 +665,35 @@ test('L27 static: the ports for many are made inside one book read and never kep
   assert.ok(uses.includes('  const ports = linkedPortsForMany(owner);'), 'made as a local of the book read, new for every pass');
   assert.doesNotMatch(fill, /\bports\b[^\n]*=>[^\n]*\bports\b|return \{[^}]*\bports\b/, 'and not handed out of it');
 });
+
+test('L28 REAL STORE, the ports for many hear the relink fact as the single read does: the same answer, or the same refusal, in every carrier state', async () => {
+  await initSessionKey(PASS);
+  /** What a read gives: its answer, or 'throws' when it rejects. */
+  const said = (p: Promise<boolean>): Promise<boolean | 'throws'> => p.then((v) => v, () => 'throws' as const);
+  const cases: Array<{ name: string; opts?: Parameters<typeof carrierHolder>[1]; holder?: 'not-expected' | 'other-owner'; want: boolean | 'throws' }> = [
+    { name: 'nothing stored', want: true },
+    { name: 'relink row present', opts: { relinkRow: true }, want: false },
+    { name: 'held row owing relink', opts: { relinkOwed: true }, want: false },
+    { name: 'reconnecting', opts: { restoredAt: 1 }, want: true },
+    { name: 'ok', opts: { restoredAt: 1, proved: true }, want: true },
+    { name: 'relink row unreadable', opts: { relinkUnreadable: true }, want: 'throws' },
+    { name: 'carrier row unreadable', opts: { rowUnreadable: true }, want: 'throws' },
+    { name: 'no carrier expected', opts: { relinkRow: true }, holder: 'not-expected', want: true },
+    { name: 'holder of another owner', holder: 'other-owner', want: 'throws' },
+  ];
+  try {
+    for (const c of cases) {
+      const o = owner();
+      await realLinkedOwner(o);
+      const h = await carrierHolder(P, c.opts);
+      if (c.holder === 'not-expected') setLinkedCarrierStoresHolder({ state: 'not-expected' });
+      else setLinkedCarrierStoresHolder({ state: 'expected', owner: c.holder === 'other-owner' ? owner() : o, stores: h.stores, heldRowIds: h.carrier.heldRowIds });
+      assert.equal(await said(linkedOrThrow(o, P)), c.want, `CONTROL, the single read: ${c.name}`);
+      const many = linkedPortsForMany(o);
+      assert.equal(await said(linkedOrThrow(o, P, many)), c.want, `the ports for many: ${c.name}`);
+      assert.equal(await said(linkedOrThrow(o, P, many)), c.want, `the same ports asked again: ${c.name}`);
+    }
+  } finally {
+    setLinkedCarrierStoresHolder({ state: 'not-expected' });
+  }
+});
