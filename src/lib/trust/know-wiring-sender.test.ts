@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { CarrierKeySets, CarrierOutgoing } from '@/lib/carrier/update-carrier';
 import { KNOW_SLOT_BYTES, myKnowSlot } from './know-slot';
-import { decodeKnowTable } from './know-tables';
+import { KNOW_DIGEST_PERIOD_MS, decodeKnowTable, knowDigestDue, knowDigestOffset, knowTableDigest } from './know-tables';
 import { applySmall } from './know-small';
-import { KNOW_LETTER_FIELD_BYTES, readKnowLetter } from './know-letter';
+import { KNOW_LETTER_FIELD_BYTES, packKnowLetter, readKnowLetter } from './know-letter';
 import { createSealedKnowViewerStore, knowViewerSendRows, type KnowViewerLeaveDeps } from './know-viewer-store';
-import { KNOW_ASK_ANSWERS_PER_DAY, type KnowViewerRow } from './know-viewer-plan';
+import { KNOW_ASK_ANSWERS_PER_DAY, cleanKnowRow, type KnowViewerRow } from './know-viewer-plan';
 import { createKnowTies } from './know-ties';
 import type { KnowTableStore } from './know-table-store';
 import { KNOW_FEATURE, KNOW_FULL_FEATURE, KNOW_WIRED_TABLE_PLACES, createKnowAskBudget, createKnowSender, createKnowWiring, type KnowBookEntry, type KnowSenderDeps } from './know-wiring';
@@ -395,4 +395,117 @@ test('one contact whose setting cannot be understood counts as hidden: that view
   assert.deepEqual([w.sent[before + 1].peer, w.sent[before + 1].kind, w.sent[before + 1].breakKind], [A, 'letter', true]);
   await w.sender.run(A);
   assert.equal(w.sent.length, before + 2);
+});
+
+// The periodic check, the sender's side. V's instants are k x period + offset; a window (o - 1, o] holds the instant k = 0.
+const kindOf = (out: CarrierOutgoing) => out.body[0];
+function windows() {
+  const o = knowDigestOffset(keyOf(V), me, V);
+  return { due: { since: o - 1, now: o }, notDue: { since: o, now: o + 1 } };
+}
+
+test('DS1 a due viewer with nothing else to send gets one digest letter: its Trust field and the digest of the table it holds; not due, nothing', async () => {
+  const w = await world();
+  await w.sender.run(V);
+  const before = w.sent.length;
+  const { due, notDue } = windows();
+  assert.equal(await w.sender.digestDue(V, notDue), false);
+  await w.sender.run(V, { digest: notDue });
+  assert.equal(w.sent.length, before);
+  assert.equal(await w.sender.digestDue(V, due), true);
+  await w.sender.run(V, { digest: due });
+  const fresh = w.sent.slice(before);
+  assert.equal(fresh.length, 1);
+  assert.equal(kindOf(fresh[0]), 4);
+  assert.equal(fresh[0].feature, KNOW_FEATURE);
+  assert.equal(fresh[0].breakKind, false);
+  const read = readKnowLetter(fresh[0].body);
+  assert.ok(read.state === 'read' && read.part.kind === 'digest');
+  if (read.state === 'read' && read.part.kind === 'digest') {
+    assert.equal(digest(read.part.digest), digest(knowTableDigest(w.viewerTable())));
+    assert.equal(digest(read.field), digest(w.state.field));
+  }
+  assert.equal((await w.rowOf(V))?.pending.length, 0);
+});
+
+test('DS2 a viewer who gets a SMALL at that run gets no digest: the SMALL ends in the hash of the table it leads to', async () => {
+  const w = await world();
+  await w.sender.run(V);
+  const before = w.sent.length;
+  w.book.set(A, entry(A, { visibility: 'hidden' }));
+  await w.sender.run(V, { digest: windows().due });
+  assert.deepEqual(w.sent.slice(before).map(kindOf), [1]);
+});
+
+test('DS3 a field-only letter checks nothing, so the digest still goes after it, carrying the same field', async () => {
+  const w = await world();
+  await w.sender.run(V);
+  const before = w.sent.length;
+  w.state.field = new Uint8Array(KNOW_LETTER_FIELD_BYTES).fill(7);
+  await w.sender.run(V, { digest: windows().due });
+  const fresh = w.sent.slice(before);
+  assert.deepEqual(fresh.map(kindOf), [3, 4]);
+  const read = readKnowLetter(fresh[1].body);
+  assert.ok(read.state === 'read' && read.field.every((b) => b === 7));
+});
+
+test('DS4 a lost withdrawal: the letter that emptied the table never arrived; the next round\'s digest is of the EMPTY table, so the viewer\'s check fails and it asks', async () => {
+  const w = await world();
+  await w.sender.run(V);
+  const held = w.viewerTable(); // what V holds: A and B shown
+  assert.ok(holds(held, slotFor(A)) && holds(held, slotFor(B)));
+  w.book.set(A, entry(A, { visibility: 'hidden' }));
+  w.book.set(B, entry(B, { visibility: 'hidden' }));
+  await w.sender.run(V);
+  const emptied = w.viewerTable();
+  assert.ok(!holds(emptied, slotFor(A)) && !holds(emptied, slotFor(B)));
+  w.sent.splice(1); // the emptying letter is lost on the way: V still holds A and B
+  await w.sender.run(V, { digest: windows().due });
+  const last = w.sent[w.sent.length - 1];
+  assert.equal(kindOf(last), 4);
+  const read = readKnowLetter(last.body);
+  assert.ok(read.state === 'read' && read.part.kind === 'digest');
+  if (read.state === 'read' && read.part.kind === 'digest') {
+    assert.equal(digest(read.part.digest), digest(knowTableDigest(emptied)));
+    assert.notEqual(digest(read.part.digest), digest(knowTableDigest(held))); // the reader's DG2: that table goes and one ASK goes
+  }
+});
+
+test('DS5 no pair key for the viewer: not due and nothing sent; a FULL that waits (first letter) takes no digest beside it', async () => {
+  const w = await world();
+  w.sets.set(V, null);
+  assert.equal(await w.sender.digestDue(V, windows().due), false);
+  await w.sender.run(V, { digest: windows().due });
+  assert.equal(w.sent.length, 0);
+  const v = await world();
+  await v.sender.run(V, { digest: windows().due });
+  assert.equal(v.sent.length, 1);
+  assert.equal(v.sent[0].feature, KNOW_FULL_FEATURE);
+});
+
+test('DS6 the offset is a keyed hash under the pair key: the same two fingerprints with another pair key give another offset', () => {
+  const k1 = new Uint8Array(32).fill(1), k2 = new Uint8Array(32).fill(2);
+  const a = knowDigestOffset(k1, me, V), b = knowDigestOffset(k2, me, V);
+  assert.notEqual(a, b);
+  assert.ok(a >= 0 && a < KNOW_DIGEST_PERIOD_MS && b >= 0 && b < KNOW_DIGEST_PERIOD_MS);
+  assert.equal(knowDigestOffset(k1, me, V), a);
+  // Due: one answer however many instants lie in the window; none in a window that holds none; none when the window runs backwards.
+  assert.equal(knowDigestDue(a, a - 1 - 30 * KNOW_DIGEST_PERIOD_MS, a), true);
+  assert.equal(knowDigestDue(a, a, a + KNOW_DIGEST_PERIOD_MS - 1), false);
+  assert.equal(knowDigestDue(a, a + 5, a - 5), false);
+});
+
+test('DS7 a waiting digest letter becomes a field-only letter when the cleaning takes somebody out of that row (cleanKnowRow, by name)', async () => {
+  const w = await world();
+  await w.sender.run(V);
+  const row = (await w.rowOf(V))!;
+  const field = new Uint8Array(KNOW_LETTER_FIELD_BYTES).fill(9);
+  const waiting = { batchId: 'b1', carrierClass: 'letter' as const, bytes: packKnowLetter({ kind: 4, field, digest: knowTableDigest(row.table) }), breakKind: false };
+  const r = cleanKnowRow({ ...row, pending: [waiting] }, [{ person: A, at: 2 }], 1);
+  assert.equal(r.took, true);
+  assert.equal(r.row.pending.length, 1);
+  assert.equal(r.row.pending[0].batchId, 'b1');
+  const read = readKnowLetter(r.row.pending[0].bytes);
+  assert.ok(read.state === 'read' && read.part.kind === 'field-only' && read.field.every((b) => b === 9));
+  assert.equal(r.row.fullOwed, true);
 });

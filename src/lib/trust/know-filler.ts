@@ -25,16 +25,25 @@
 //    message can be handled while it is in the middle. For each: the row is opened (the wiring reads the latch after), an ASK goes
 //    if the row is empty, and the viewer is run, which also sends what a stop left behind.
 //
+//  - THE PERIODIC CHECK (when the one who builds this hands it `digestClock`): one stored time per owner. At the unlock repair's end,
+//    and at a look once KNOW_DIGEST_ROUND_GAP_MS has passed since that time, a round asks each viewer whether one of its instants
+//    (know-tables.ts knowDigestDue) lies after the stored time and not after the round's begin; only those are planned, with a digest.
+//    No stored time, or one later than now (a clock that was wrong): store now, send nothing. After a round the time it BEGAN is
+//    stored, so nobody who fell due while it ran is skipped. A round cut short by a lock stores nothing: the next one goes again.
+//    The clock is read once per app run and then only when a round is due, so a look with nothing marked reads no stored row else.
+//
 // BOUNDS: the marks live in memory and start again with the app; the repair then finds what waits. Nothing here spreads letters in
 // time: after an event they leave as fast as the carrier takes them.
 
 import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
-import type { KnowReceiver, KnowSender } from './know-wiring';
+import type { KnowDigestWindow, KnowReceiver, KnowSender } from './know-wiring';
 
 /** A marked viewer waits at most this many looks between two tries (36 looks of 5 s = 3 minutes). */
 export const KNOW_FILLER_MAX_WAIT_LOOKS = 36;
 /** Contacts handled between two pauses of the unlock repair. */
 export const KNOW_FILLER_REPAIR_SLICE = 8;
+/** A look starts a periodic-check round at most this often. */
+export const KNOW_DIGEST_ROUND_GAP_MS = 24 * 60 * 60 * 1000;
 
 export class KnowFillerLockedError extends Error {
   constructor() { super('the session is locked'); this.name = 'KnowFillerLockedError'; }
@@ -84,7 +93,7 @@ export interface KnowSharedRead {
 }
 
 export interface KnowFillerDeps {
-  sender: Pick<KnowSender, 'run'>;
+  sender: Pick<KnowSender, 'run'> & Partial<Pick<KnowSender, 'digestDue'>>;
   receiver: Pick<KnowReceiver, 'openKnowRow' | 'forgetKnowPeer' | 'askForEmptyKnowRows'>;
   /** The real session's state. */
   unlocked(): boolean;
@@ -98,6 +107,9 @@ export interface KnowFillerDeps {
   pause(): Promise<void>;
   /** The shared read of one event. EVERY nudge drops it before anything else, then runs as one event. A look and the repair are no events. */
   shared?: KnowSharedRead;
+  /** The periodic check's one stored time for this owner. Left out: no periodic check. Read throws when it can't be read. */
+  digestClock?: { read(): Promise<number | null>; write(at: number): Promise<void> };
+  now?(): number;
 }
 
 export interface KnowFiller {
@@ -118,13 +130,51 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
   const requireUnlocked = (): void => { if (!d.unlocked()) throw new KnowFillerLockedError(); };
 
   /** One viewer; a letter that still waits afterwards marks them. `fresh` starts the wait again at one look. */
-  async function runOne(viewer: string, fresh: boolean): Promise<void> {
+  async function runOne(viewer: string, fresh: boolean, digest?: KnowDigestWindow): Promise<void> {
     let waiting: boolean;
-    try { waiting = (await d.sender.run(viewer)).waiting; } catch { waiting = true; }
+    try { waiting = (await (digest ? d.sender.run(viewer, { digest }) : d.sender.run(viewer))).waiting; } catch { waiting = true; }
     const had = marks.get(viewer);
     if (!waiting) { marks.delete(viewer); return; }
     const wait = fresh || !had ? 1 : Math.min(had.wait * 2, KNOW_FILLER_MAX_WAIT_LOOKS);
     marks.set(viewer, { wait, left: wait });
+  }
+
+  /** When the next round may start: unknown until the clock was read once. */
+  let roundAt: number | null = null;
+  let rounding = false;
+
+  /** One periodic-check round, if one is due. Never throws: a clock or a list that can't be read waits for the next try. */
+  async function round(): Promise<void> {
+    const clock = d.digestClock;
+    if (!clock || !d.now || !d.sender.digestDue || rounding) return;
+    const begin = d.now();
+    if (roundAt !== null && begin < roundAt) return;
+    rounding = true;
+    try {
+      const stored = await clock.read();
+      if (stored === null || stored > begin) {
+        await clock.write(begin);
+        roundAt = begin + KNOW_DIGEST_ROUND_GAP_MS;
+        return;
+      }
+      roundAt = stored + KNOW_DIGEST_ROUND_GAP_MS;
+      if (begin < roundAt) return;
+      const window = { since: stored, now: begin };
+      const viewers = await d.viewers();
+      for (let i = 0; i < viewers.length; i++) {
+        if (i > 0 && i % KNOW_FILLER_REPAIR_SLICE === 0) await d.pause();
+        if (!d.unlocked()) return; // cut short: nothing stored, the next round goes again
+        let due = false;
+        try { due = await d.sender.digestDue(viewers[i], window); } catch { continue; }
+        if (due) await runOne(viewers[i], true, window);
+      }
+      await clock.write(begin);
+      roundAt = begin + KNOW_DIGEST_ROUND_GAP_MS;
+    } catch {
+      // the clock or the book could not be read: the next look tries again
+    } finally {
+      rounding = false;
+    }
   }
 
   async function runAll(except: string | null): Promise<void> {
@@ -164,6 +214,8 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
     },
 
     async look() {
+      if (!d.unlocked()) return;
+      await round();
       if (marks.size === 0 || !d.unlocked()) return;
       for (const [viewer, m] of [...marks]) {
         m.left -= 1;
@@ -187,6 +239,7 @@ export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
         try { await d.receiver.askForEmptyKnowRows([viewer]); } catch { /* the empty row stays the sign that a table is owed */ }
         await runOne(viewer, true);
       }
+      if (d.unlocked()) await round();
     },
 
     marked() {
