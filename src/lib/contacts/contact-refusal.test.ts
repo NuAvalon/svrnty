@@ -129,7 +129,8 @@ test('E1 the update path throws typed refusals only: no plain Error that says "r
   const store = read('lib/identity/client-store.ts');
   const fn = store.slice(store.indexOf('export async function finalizeContactUpdate'), store.indexOf('Write `ops` in one transaction'));
   assert.ok(fn.length > 500, 'sliced the function');
-  assert.equal((fn.match(/throw new ContactUpdateRefused\(/g) || []).length, 4);
+  assert.equal((fn.match(/throw new ContactUpdateRefused\(/g) || []).length, 5);
+  assert.match(fn, /throw new ContactUpdateRefused\('identity-immutable', 'contact identity is immutable: refusing to take the key off/, 'taking the key off a contact carries its reason');
   assert.match(fn, /throw new ContactUpdateRefused\('hand-not-linked', 'hand-not-linked: refusing to show/, 'showing a hand-added contact before the phones are linked carries its reason');
   assert.match(fn, /throw new ContactUpdateRefused\('owner-stamp', 'owner-stamp: refusing to change/, 'the stamp refusal carries its own reason');
   assert.match(fn, /throw new ContactUpdateRefused\('binding', 'fingerprint↔key binding failed/, 'the binding refusal carries the binding reason');

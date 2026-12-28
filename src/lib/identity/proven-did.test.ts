@@ -357,24 +357,24 @@ test('T7 only the answering twin carries a stamp, both can Verify, the last remo
   assert.deepEqual(await list(o), []);
 });
 
-test('T7 losing and linking keys cannot restore a verification', async () => {
+/** The row loses its keys underneath the store: no update can do it. */
+const loseKeys = (row: store.ContactRecord) => putContact({ ...row, public_key: '', fingerprint: undefined as never });
+
+test('T7 no update takes the keys off, and removing and adding the same keys cannot restore a verification', async () => {
   const { o, id, read, verify, entry, record } = await setup();
   await verify();
   assert.equal(await record(), 'recorded');
-  const unlink = () => store.updateContact(id, { public_key: '' });
-  await unlink();
-  assert.equal((await read()).did, undefined);
-  assert.equal(await record(), 'no-contact');
-  await store.updateContact(id, (await fixtures)[3].card);
-  assert.equal((await read()).did, undefined);
-  await unlink();
-  await store.updateContact(id, (await proof).card);
-  assert.equal((await read()).did, entry.did);
-  assert.equal(ownerHasVerified(await read()), false);
-  await unlink();
-  const other = await store.addContact(o, (await fixtures)[3].card);
-  await store.removeContact(other.id);
+  const before = await read();
+  for (const public_key of ['', '  ', undefined]) await assert.rejects(store.updateContact(id, { public_key }), /refusing to take the key off/);
+  assert.deepEqual(await read(), before);
+  assert.equal(ownerHasVerified(before), true);
+  await store.removeContact(id);
   assert.deepEqual(await list(o), []);
+  const back = await store.addContact(o, (await proof).card);
+  assert.equal(await record(), 'recorded');
+  const again = (await store.getContact(back.id, o))!;
+  assert.equal(again.did, entry.did);
+  assert.equal(ownerHasVerified(again), false);
 });
 
 test('T7 a Remove that takes an entry out rechecks a key loss on the way', async () => {
@@ -383,7 +383,8 @@ test('T7 a Remove that takes an entry out rechecks a key loss on the way', async
   const other = await packet(3, 2, 1);
   const gone = await store.addContact(o, other.card);
   assert.equal(await other.record(o), 'recorded');
-  await duringSeal(() => store.removeContact(gone.id), () => store.updateContact(id, { public_key: '' }));
+  const row = (await store.getContact(id, o))!;
+  await duringSeal(() => store.removeContact(gone.id), () => loseKeys(row));
   assert.deepEqual(await list(o), []);
 });
 
@@ -423,7 +424,7 @@ test('T7 recording prunes orphaned entries and a Block leaves the list intact', 
   await store.updateContact(id, { blocked: true });
   assert.equal(await record(), 'no-contact');
   assert.deepEqual(await raw(o), before);
-  await store.updateContact(id, { public_key: '' });
+  await loseKeys((await store.getContact(id, o))!);
   const other = await packet(3, 2, 1);
   await store.addContact(o, other.card);
   assert.equal(await other.record(o), 'recorded');

@@ -18,6 +18,7 @@ import {
   storePQKeys,
   storeIdentity,
   addContact,
+  addContactFromProvenRestore,
   getContactByFingerprint,
   getAllContacts,
   recordIssuedGrowCode,
@@ -394,7 +395,8 @@ test('D14 the order does not matter, and a FULL link does not turn a redelivery 
   }
 });
 
-const addContactSavedAs = (who: HybridRecipient, saved: string) => addContact(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: saved, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', epoch: 0, version: 0 } as never);
+// An older row keeps the spelling it was saved under. An add of today files a person under the full id, so the row comes in by the owner's own restore, which puts it back as it was.
+const addContactSavedAs = (who: HybridRecipient, saved: string) => addContactFromProvenRestore(alice.fingerprint, { name: 'Joiner', email: '', fingerprint: saved, public_key: who.publicKeyArmored, pq_kem_public_key: who.pqKemPublicKey, pq_sig_public_key: who.pqSigPublicKey, trust_level: 'known', epoch: 0, version: 0 } as never);
 /** Bob's id written the way an old or imported contact may carry it. Called inside a test, after `before` has minted him. */
 function bobSpelling(kind: 'upper' | 'colons' | 'short'): () => string {
   return () => (kind === 'upper' ? bob.fingerprint.toUpperCase() : kind === 'colons' ? (bob.fingerprint.match(/.{1,2}/g) || []).join(':') : bob.fingerprint.slice(0, 20));
