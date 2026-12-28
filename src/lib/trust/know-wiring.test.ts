@@ -354,6 +354,27 @@ test('the session locks while a letter is handled: the handler throws, the row i
   assert.equal(w.sent.length, 0);
 });
 
+test('the latch can not be read: openKnowRow fails, a row that holds a table keeps it and its ties, and a row made by that call is gone again', async () => {
+  let fail = false;
+  const w = await world({ latched: async () => { if (fail) throw new Error('latch unreadable'); return false; } });
+  const { a } = await w.lit();
+  fail = true;
+  // A's row was there before and holds a table: it is left as it is.
+  await assert.rejects(w.receiver.openKnowRow(A), /latch unreadable/);
+  assert.equal(digest(await w.tables.tableOf(A)), digest(a), 'the table is still there');
+  assert.deepEqual(w.ties.ties(), [[A, B]], 'and so are its ties');
+  // C has no row: the one this call makes does not stay behind a latch nobody could read.
+  const before = w.rows.size;
+  await assert.rejects(w.receiver.openKnowRow(C), /latch unreadable/);
+  assert.equal(w.rows.size, before, 'no row was left for C');
+  // Control: once the latch reads again, the same two calls answer open and nothing was lost.
+  fail = false;
+  assert.equal(await w.receiver.openKnowRow(A), 'open');
+  assert.equal(digest(await w.tables.tableOf(A)), digest(a));
+  assert.equal(await w.receiver.openKnowRow(C), 'open');
+  assert.equal(w.rows.size, before + 1);
+});
+
 test('the repair runs while the session is locked: openKnowRow throws and a row that holds a table keeps it', async () => {
   const w = await world();
   const { a } = await w.lit();
