@@ -8,6 +8,8 @@
 // the server admin sees a binary blob, nothing more.
 
 import type { CloudAdapter, CloudConfig, CloudFile } from './adapter';
+import { BACKUP_FILE_MAX_BYTES_PLACEHOLDER, CLOUD_LISTING_MAX_BYTES } from './size-limits';
+import { listingTooLarge, readTextWithin, readWithin } from './within';
 
 const VAULT_DIR = '/svrnty/';
 
@@ -68,7 +70,10 @@ export class WebDAVAdapter implements CloudAdapter {
       throw new Error(`Failed to list files: ${res.status}`);
     }
 
-    const xml = await res.text();
+    const xml = await readTextWithin(res, CLOUD_LISTING_MAX_BYTES, {
+      makeTooLarge: listingTooLarge,
+      missingBodyMessage: 'Failed to list files: unreadable response',
+    });
     return this.parsePropfindResponse(xml);
   }
 
@@ -94,7 +99,7 @@ export class WebDAVAdapter implements CloudAdapter {
     const res = await this.request('GET', fileId);
 
     if (!res.ok) throw new Error(`Failed to download file: ${res.status}`);
-    return res.arrayBuffer();
+    return readWithin(res, BACKUP_FILE_MAX_BYTES_PLACEHOLDER, { missingBodyMessage: 'Failed to download file: unreadable response' });
   }
 
   async delete(fileId: string): Promise<void> {
@@ -160,41 +165,84 @@ export class WebDAVAdapter implements CloudAdapter {
    */
   private parsePropfindResponse(xml: string): CloudFile[] {
     const files: CloudFile[] = [];
+    const openTag = '<d:response>';
+    const closeTag = '</d:response>';
+    let at = 0;
 
-    // Simple regex-based XML parsing for WebDAV.
-    // Avoids DOMParser dependency for Node.js compatibility.
-    const responseRegex = /<d:response>([\s\S]*?)<\/d:response>/gi;
-    let match;
-
-    while ((match = responseRegex.exec(xml)) !== null) {
-      const block = match[1];
-
-      // Extract href
-      const hrefMatch = block.match(/<d:href>(.*?)<\/d:href>/i);
-      const href = hrefMatch ? decodeURIComponent(hrefMatch[1]) : '';
-
-      // Skip the directory itself
-      if (href.endsWith('/')) continue;
-
-      // Only include .svrnty files
-      if (!href.endsWith('.svrnty')) continue;
-
-      // Extract properties
-      const sizeMatch = block.match(/<d:getcontentlength>(.*?)<\/d:getcontentlength>/i);
-      const modifiedMatch = block.match(/<d:getlastmodified>(.*?)<\/d:getlastmodified>/i);
-      const typeMatch = block.match(/<d:getcontenttype>(.*?)<\/d:getcontenttype>/i);
-
-      const name = href.split('/').pop() || href;
-
-      files.push({
-        id: href, // WebDAV uses the path as the ID
-        name,
-        size: sizeMatch ? parseInt(sizeMatch[1]) : 0,
-        lastModified: modifiedMatch ? new Date(modifiedMatch[1]).toISOString() : '',
-        mimeType: typeMatch ? typeMatch[1] : 'application/octet-stream',
-      });
+    for (;;) {
+      const open = indexOfTag(xml, openTag, at);
+      if (open === -1) break;
+      const contentStart = open + openTag.length;
+      const close = indexOfTag(xml, closeTag, contentStart);
+      if (close === -1) break;
+      const entry = this.parsePropfindEntry(xml.slice(contentStart, close));
+      if (entry) files.push(entry);
+      at = close + closeTag.length;
     }
 
     return files;
   }
+
+  private parsePropfindEntry(block: string): CloudFile | null {
+    try {
+      const hrefValue = tagValue(block, 'href');
+      if (hrefValue === null) return null;
+
+      let href: string;
+      try {
+        href = decodeURIComponent(hrefValue);
+      } catch {
+        return null;
+      }
+
+      if (href.endsWith('/')) return null;
+      if (!href.endsWith('.svrnty')) return null;
+
+      const sizeValue = tagValue(block, 'getcontentlength');
+      const modifiedValue = tagValue(block, 'getlastmodified');
+      const typeValue = tagValue(block, 'getcontenttype');
+      const name = href.split('/').pop() || href;
+
+      return {
+        id: href,
+        name,
+        size: sizeValue !== null ? parseInt(sizeValue) || 0 : 0,
+        lastModified: this.parsePropfindDate(modifiedValue ?? undefined),
+        mimeType: typeValue ?? 'application/octet-stream',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private parsePropfindDate(value: string | undefined): string {
+    if (!value) return '';
+    const time = new Date(value).getTime();
+    return Number.isFinite(time) ? new Date(time).toISOString() : '';
+  }
+}
+
+const TAG_SEARCHES = new Map<string, RegExp>();
+
+function indexOfTag(text: string, tag: string, from: number): number {
+  let search = TAG_SEARCHES.get(tag);
+  if (!search) {
+    const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    search = new RegExp(escaped, 'gi');
+    TAG_SEARCHES.set(tag, search);
+  }
+  search.lastIndex = Math.max(0, from);
+  const found = search.exec(text);
+  return found ? found.index : -1;
+}
+
+function tagValue(block: string, name: string): string | null {
+  const openTag = `<d:${name}>`;
+  const closeTag = `</d:${name}>`;
+  const open = indexOfTag(block, openTag, 0);
+  if (open === -1) return null;
+  const valueStart = open + openTag.length;
+  const close = indexOfTag(block, closeTag, valueStart);
+  if (close === -1) return null;
+  return block.slice(valueStart, close);
 }

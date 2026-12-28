@@ -5,6 +5,8 @@
 // Scopes: files.content.write, files.content.read
 
 import type { CloudAdapter, CloudConfig, CloudFile } from './adapter';
+import { BACKUP_FILE_MAX_BYTES_PLACEHOLDER, CLOUD_LISTING_MAX_BYTES, CLOUD_TOKEN_MAX_BYTES } from './size-limits';
+import { listingTooLarge, readJsonWithin, readWithin, requireStringField } from './within';
 
 const API_URL = 'https://api.dropboxapi.com/2';
 const CONTENT_URL = 'https://content.dropboxapi.com/2';
@@ -91,12 +93,15 @@ export class DropboxAdapter implements CloudAdapter {
 
     if (!res.ok) throw new Error(`Token exchange failed: ${res.status}`);
 
-    const data = await res.json();
+    const failure = 'Token exchange failed: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    const expiresIn = data.expires_in;
+    if (expiresIn !== undefined && typeof expiresIn !== 'number') throw new Error(failure);
     return {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      expiresAt: data.expires_in
-        ? new Date(Date.now() + data.expires_in * 1000).toISOString()
+      accessToken: requireStringField(data, 'access_token', failure),
+      refreshToken: data.refresh_token === undefined ? undefined : requireStringField(data, 'refresh_token', failure),
+      expiresAt: typeof expiresIn === 'number'
+        ? new Date(Date.now() + expiresIn * 1000).toISOString()
         : undefined,
     };
   }
@@ -122,14 +127,20 @@ export class DropboxAdapter implements CloudAdapter {
       throw new Error(`Failed to list files: ${res.status}`);
     }
 
-    const data = await res.json();
-    return (data.entries || [])
+    const failure = 'Failed to list files: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_LISTING_MAX_BYTES, failure, listingTooLarge);
+    const entries = data.entries;
+    if (!Array.isArray(entries)) throw new Error(failure);
+    for (const entry of entries) {
+      if (entry === null || typeof entry !== 'object' || typeof entry.name !== 'string') throw new Error(failure);
+    }
+    return entries
       .filter((e: any) => e['.tag'] === 'file' && e.name.endsWith('.svrnty'))
       .map((f: any) => ({
         id: f.id,
         name: f.name,
-        size: f.size,
-        lastModified: f.server_modified,
+        size: typeof f.size === 'number' ? f.size : 0,
+        lastModified: typeof f.server_modified === 'string' ? f.server_modified : '',
         mimeType: 'application/octet-stream',
       }));
   }
@@ -156,8 +167,9 @@ export class DropboxAdapter implements CloudAdapter {
 
     if (!res.ok) throw new Error(`Failed to upload file: ${res.status}`);
 
-    const result = await res.json();
-    return result.id;
+    const failure = 'Failed to upload file: unreadable response';
+    const result = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    return requireStringField(result, 'id', failure);
   }
 
   async download(fileId: string): Promise<ArrayBuffer> {
@@ -176,7 +188,7 @@ export class DropboxAdapter implements CloudAdapter {
     });
 
     if (!res.ok) throw new Error(`Failed to download file: ${res.status}`);
-    return res.arrayBuffer();
+    return readWithin(res, BACKUP_FILE_MAX_BYTES_PLACEHOLDER, { missingBodyMessage: 'Failed to download file: unreadable response' });
   }
 
   async delete(fileId: string): Promise<void> {
@@ -230,8 +242,11 @@ export class DropboxAdapter implements CloudAdapter {
     });
 
     if (!res.ok) throw new Error(`Failed to get file metadata: ${res.status}`);
-    const data = await res.json();
-    return { path: data.path_display || data.path_lower };
+    const failure = 'Failed to get file metadata: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    const path = typeof data.path_display === 'string' ? data.path_display : data.path_lower;
+    if (typeof path !== 'string') throw new Error(failure);
+    return { path };
   }
 
   private async refreshAccessToken(config: CloudConfig): Promise<{ accessToken: string }> {
@@ -247,7 +262,8 @@ export class DropboxAdapter implements CloudAdapter {
     });
 
     if (!res.ok) throw new Error(`Token refresh failed: ${res.status}`);
-    const data = await res.json();
-    return { accessToken: data.access_token };
+    const failure = 'Token refresh failed: unreadable response';
+    const data = await readJsonWithin(res, CLOUD_TOKEN_MAX_BYTES, failure);
+    return { accessToken: requireStringField(data, 'access_token', failure) };
   }
 }

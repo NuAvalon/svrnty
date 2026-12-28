@@ -17,6 +17,8 @@
 //        enable CloudKit JS, get the container ID and API token.
 
 import type { CloudAdapter, CloudConfig, CloudFile } from './adapter';
+import { BACKUP_FILE_MAX_BYTES_PLACEHOLDER } from './size-limits';
+import { FileTooLarge, readWithin } from './within';
 
 const CLOUDKIT_CDN = 'https://cdn.apple-cloudkit.com/ck/2/cloudkit.min.js';
 
@@ -174,8 +176,9 @@ export class ICloudAdapter implements CloudAdapter {
       const res = await fetch(assetUrl);
       if (!res.ok) throw new Error(`Failed to download vault: ${res.status}`);
 
-      return res.arrayBuffer();
+      return await readWithin(res, BACKUP_FILE_MAX_BYTES_PLACEHOLDER, { missingBodyMessage: 'unreadable response' });
     } catch (err: any) {
+      if (err instanceof FileTooLarge) throw err;
       throw new Error(`Failed to download from iCloud: ${err.message}`);
     }
   }

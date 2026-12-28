@@ -24,6 +24,8 @@ import { mergeProvenance, type ChannelChange } from '@/lib/contacts/import-diff'
 import { getAllContacts, addContactFromFile, addKeylessContactsFromFile, updateContact } from '@/lib/identity/client-store';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
 import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage } from './import-contacts-copy';
+import { PHONE_ADDRESS_BOOK_MAX_BYTES_PLACEHOLDER } from '@/lib/sync/cloud/size-limits';
+import { openWithin } from '@/lib/sync/cloud/within';
 
 interface ImportContactsDialogProps {
   ownerFingerprint: string;
@@ -76,7 +78,7 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
     reset();
     let incoming: ReturnType<typeof fromVCard>;
     try {
-      const text = await file.text();                 // in-browser read — nothing leaves the device
+      const text = new TextDecoder().decode(await openWithin(file, PHONE_ADDRESS_BOOK_MAX_BYTES_PLACEHOLDER)); // in-browser read — nothing leaves the device
       incoming = fromVCard(text);
     } catch (err) {
       setError(vcfReadFailureMessage(err));

@@ -73,7 +73,7 @@ test('IC4 THE DIALOG imports the three helpers once, calls each at its own catch
   assert.ok(!/catch \(err: any\)/.test(c), 'the catches are not typed any');
 });
 
-test('IC5 THE GUARD (row 256): a file-read throw shows the file sentence and a book-read throw shows the book sentence, each never the other: file.text() and the parser sit in the FIRST try, getAllContacts and the plan in the SECOND, each with its own catch', () => {
+test('IC5 THE GUARD (row 256): a file-read throw shows the file sentence and a book-read throw shows the book sentence, each never the other: openWithin() and the parser sit in the FIRST try, getAllContacts and the plan in the SECOND, each with its own catch', () => {
   const c = dialog();
   const fn = c.slice(c.indexOf('const handleFile = async'), c.indexOf('const handleConfirm = async'));
   assert.equal((fn.match(/\btry \{/g) ?? []).length, 2, 'two steps');
@@ -82,7 +82,7 @@ test('IC5 THE GUARD (row 256): a file-read throw shows the file sentence and a b
   const iC1 = fn.indexOf('catch (err)'), iC2 = fn.indexOf('catch (err)', iC1 + 1);
   assert.ok(iT1 < iC1 && iC1 < iT2 && iT2 < iC2, 'order: try, catch, try, catch');
   const fileStep = fn.slice(iT1, iC1), fileCatch = fn.slice(iC1, iT2), bookStep = fn.slice(iT2, iC2), bookCatch = fn.slice(iC2);
-  assert.ok(fileStep.includes('await file.text()') && fileStep.includes('fromVCard(text)'), 'the first step reads the file and parses it');
+  assert.ok(fileStep.includes('await openWithin(file, PHONE_ADDRESS_BOOK_MAX_BYTES_PLACEHOLDER)') && fileStep.includes('fromVCard(text)'), 'the first step reads the file within the cap and parses it');
   assert.ok(!fileStep.includes('getAllContacts') && !fileStep.includes('dedupeContacts'), 'a book failure cannot reach the file catch');
   assert.ok(/setError\(vcfReadFailureMessage\(err\)\);\s*return;\s*\}/.test(fileCatch), 'the file catch shows the file sentence and then stops (the plan is never built without a parsed file)');
   assert.ok(bookStep.includes('await getAllContacts(') && bookStep.includes('dedupeContacts('), 'the second step reads the book and builds the plan');

@@ -9,6 +9,8 @@
 // The adapter never sees plaintext — it moves opaque blobs.
 
 import type { CloudAdapter, CloudConfig, CloudFile } from './adapter';
+import { BACKUP_FILE_MAX_BYTES_PLACEHOLDER } from './size-limits';
+import { FileTooLarge, openWithin } from './within';
 
 export class LocalFileAdapter implements CloudAdapter {
   readonly name = 'Local File';
@@ -103,7 +105,7 @@ export class LocalFileAdapter implements CloudAdapter {
     if (this.fileHandle) {
       try {
         const file = await this.fileHandle.getFile();
-        const data = await file.arrayBuffer();
+        const data = await openWithin(file, BACKUP_FILE_MAX_BYTES_PLACEHOLDER);
         this.lastFile = {
           name: file.name,
           size: file.size,
@@ -111,7 +113,8 @@ export class LocalFileAdapter implements CloudAdapter {
           data,
         };
         return data;
-      } catch {
+      } catch (err) {
+        if (err instanceof FileTooLarge) throw err;
         // Handle invalidated — fall through to file picker
       }
     }
@@ -128,7 +131,7 @@ export class LocalFileAdapter implements CloudAdapter {
         });
 
         const file = await handle.getFile();
-        const data = await file.arrayBuffer();
+        const data = await openWithin(file, BACKUP_FILE_MAX_BYTES_PLACEHOLDER);
         this.fileHandle = handle;
         this.lastFile = {
           name: file.name,
@@ -138,6 +141,7 @@ export class LocalFileAdapter implements CloudAdapter {
         };
         return data;
       } catch (err: any) {
+        if (err instanceof FileTooLarge) throw err;
         if (err.name === 'AbortError') throw new Error('Import cancelled');
       }
     }
@@ -151,7 +155,7 @@ export class LocalFileAdapter implements CloudAdapter {
         const file = input.files?.[0];
         if (!file) { reject(new Error('No file selected')); return; }
         try {
-          const data = await file.arrayBuffer();
+          const data = await openWithin(file, BACKUP_FILE_MAX_BYTES_PLACEHOLDER);
           this.lastFile = {
             name: file.name,
             size: file.size,
