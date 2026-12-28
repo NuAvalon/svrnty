@@ -84,8 +84,8 @@ test('KF3 unsettled: a contact with no identity on their row is settled; somebod
   assert.equal((await rowOf(bob)).did, undefined, 'this row carries no identity, so no hold record can exist for it');
   assert.equal(await fill.unsettled(bob.fingerprint), false);
   assert.equal(await fill.unsettled(carol.fingerprint), true, 'not in the book: nothing is sent to them and nothing is taken from them');
-  // The key list has the hold in front of it: for somebody unsettled it throws, and never answers "no keys".
-  await assert.rejects(fill.keySets(carol.fingerprint), { name: 'KnowKeyUnsettledError' });
+  // The key list has the hold in front of it: for somebody unsettled it gives no key sets, so the sender has nothing to send under.
+  assert.equal(await fill.keySets(carol.fingerprint), null);
 });
 
 test('KF4 locked: the book, unsettled and a nudge all fail; none reads as an empty book', async () => {
