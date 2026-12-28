@@ -35,6 +35,8 @@ export function createRequestShare(max: number = REQUESTS_PER_MINUTE, clock: () 
 
 /** A letter under a pass this book does not have, remembered by id and size only. `lap` = the last lap it was seen in. */
 export interface CarriedLetter { id: string; bytes: number; lap: number }
+/** A letter that stays because its date is outside the window, and the pass it came under. In memory only, like everything here. `lap` as above. */
+export interface MisdatedLetter { passId: string; lap: number; spare?: true /* beside the pass's own room, see `undecided` */ }
 
 /**
  * Where the rounds stand in a mailbox that doesn't fit in one. Both places name the last letter HANDLED that is still at the relay ('' = the start).
@@ -46,6 +48,7 @@ export interface WalkPlaces {
   lapNo: number;
   lapFirst: boolean; // the last round began at the tail and did not get to its lap: the next one begins with the lap. In turn, so neither starves the other
   carried: ReadonlyMap<string, CarriedLetter>;
+  misdated: ReadonlyMap<string, MisdatedLetter>; // by letter id
   passKey: string; // the passes this was judged under; any other key = all of it is void
 }
 
@@ -70,6 +73,7 @@ export interface RestPlace {
   tail: string; // the last of them
   letters: ReadonlyMap<string, StayingLetter>;
   carried: ReadonlyMap<string, CarriedLetter>;
+  misdated: ReadonlyMap<string, MisdatedLetter>;
   passKey: string;
   fullAt: number; // when the last full round ended, by the walk's clock (never the wall clock: one that is set back would switch the net off)
   pause: number; // how long the 'soon' letters wait for the next full round
@@ -81,7 +85,9 @@ export interface RestPlace {
 
 export interface WalkMemory {
   /** The places kept for this mailbox, and the way to replace them (null = the mailbox fits in one round, or nothing kept is true any more). */
-  open(mailboxId: string): { places: WalkPlaces | null; save(next: WalkPlaces | null): void; rest: RestPlace | null; saveRest(next: RestPlace | null): void };
+  open(mailboxId: string): { places: WalkPlaces | null; save(next: WalkPlaces | null): void; rest: RestPlace | null; saveRest(next: RestPlace | null): void;
+    /** Ids of letters this device could not judge in some round (a local fault). A newer letter may have taken their room then, so later they get one beside it. Kept until a lock, whatever else is dropped. */
+    undecided: Set<string> };
 }
 /**
  * In memory only. `stamp` changes at every session lock: what was kept before is gone, and a round that began before can write nothing after.
@@ -90,11 +96,14 @@ export interface WalkMemory {
  */
 export function createWalkMemory(stamp: () => number = () => 0, looked: () => number = () => 0): WalkMemory {
   let kept: { mailboxId: string; stamp: number; looked: number; places: WalkPlaces | null; rest: RestPlace | null } | null = null; // one of the two, never both
+  let undecided: { mailboxId: string; stamp: number; ids: Set<string> } | null = null;
   return {
     open: (mailboxId) => {
       const at = stamp();
+      if (!undecided || undecided.mailboxId !== mailboxId || undecided.stamp !== at) undecided = { mailboxId, stamp: at, ids: new Set() };
       const seen = looked();
       return {
+        undecided: undecided.ids,
         places: kept && kept.mailboxId === mailboxId && kept.stamp === at ? kept.places : null,
         rest: kept && kept.mailboxId === mailboxId && kept.stamp === at && kept.looked === seen ? kept.rest : null,
         save: (places) => {

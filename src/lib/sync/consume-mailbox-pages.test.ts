@@ -12,7 +12,7 @@ import { __resetHeldEventsForTest, getHeldReport, reportHeld } from '@/lib/notes
 import { createAttributionBook } from './attribution-book';
 import { createHoldBackoff } from './hold-backoff';
 import {
-  consumeInboundContactUpdates, HELD_UNKNOWN_MAX, MAILBOX_PAGE_ROWS, placeParam,
+  consumeInboundContactUpdates, HELD_UNKNOWN_MAX, MAILBOX_PAGE_ROWS, MISDATED_MAX, placeParam,
   type ChunkTxn, type ConsumeDeps, type ConsumeV2, type ConsumeV2Verdict, type ListingScope, type NoteResponseSeam,
 } from './consume-mailbox';
 import { pollStatusOf } from './live-book-poll';
@@ -700,7 +700,7 @@ for (const [name, perLetter, tried] of [['time is left: the held letter is tried
 
 test('the tail is gone and a lap comes to the end of the mailbox: the last letter is the tail, and nothing is collected from the start', async () => {
   const p = poller(letters('w', 1, 40));
-  p.memory.open('mbx2_pages').save({ tail: 'gone', lap: 'w30', lapNo: 1, lapFirst: true, carried: new Map(), passKey: 'k' });
+  p.memory.open('mbx2_pages').save({ tail: 'gone', lap: 'w30', lapNo: 1, lapFirst: true, carried: new Map(), misdated: new Map(), passKey: 'k' });
   const { polls, s } = await p.round();
   assert.deepEqual(polls, ['w30', 'w40', 'w40']);
   assert.equal(s.polled, 10);
@@ -709,7 +709,7 @@ test('the tail is gone and a lap comes to the end of the mailbox: the last lette
 
 test('new letters take at most half of the requests of a round: the lap has its turn although new ones never end', async () => {
   const p = poller([...letters('w', 1, 100), ...letters('n', 1, 3000)], { share: true });
-  p.memory.open('mbx2_pages').save({ tail: 'w100', lap: '', lapNo: 1, lapFirst: false, carried: new Map(), passKey: 'k' });
+  p.memory.open('mbx2_pages').save({ tail: 'w100', lap: '', lapNo: 1, lapFirst: false, carried: new Map(), misdated: new Map(), passKey: 'k' });
   const { polls, requests } = await p.round();
   const lapAt = polls.indexOf('');
   assert.ok(lapAt > 0, 'the lap was begun');
@@ -1087,4 +1087,160 @@ test('S23 one good message after a long quiet time: one look at the letters that
   box.push(...letters('n', 1, 1));
   assert.equal((await q.round()).s.notes, 1);
   assert.equal(await q.fullIn(10 * 60_000), 1);
+});
+
+// ---- letters dated outside the window: at most MISDATED_MAX of one pass stay ----
+
+/** `a…` and `b…` = two linked people whose letters are dated outside the window; everything else as in `verdict`. */
+const dated = (blob: string): ConsumeV2Verdict => (blob[0] === 'a' || blob[0] === 'b' ? { kind: 'policy', reason: 'epoch-window', passId: blob[0].repeat(32) } : verdict(blob));
+const ids = (l: readonly Env[]) => l.map((e) => e.envelope_id);
+const N = MISDATED_MAX;
+
+test('misdated: the first ones of a pass stay, the later ones are acked with no record, and a letter behind them arrives', async (t) => {
+  const said: string[] = [];
+  for (const k of ['log', 'info', 'warn', 'error'] as const) t.mock.method(console, k, (...x: unknown[]) => { said.push(x.map(String).join(' ')); });
+  const r = relay([...letters('a', 1, N + 3), ...letters('n', 1, 1)]);
+  const { deps } = setup(r, { v2: v2({ verdictOf: dated }) });
+  const s = await consumeInboundContactUpdates(deps);
+  assert.deepEqual(r.acked(), [...ids(letters('a', N + 1, N + 3)), 'n1']);
+  assert.equal(s.notes, 1);
+  assert.equal(s.gateRefused?.['window-full'], 3);
+  assert.equal(s.deadLettered, 0);
+  assert.equal(`${JSON.stringify(s)} ${said.join(' ')}`.includes('a'.repeat(32)), false, 'neither the summary nor a log line names the pass');
+});
+
+test('misdated: each pass has its own room, over all pages', async () => {
+  const r = relay([...letters('a', 1, 60), ...letters('b', 1, 60)]); // one after the other: one room for both would leave b nothing
+  await consumeInboundContactUpdates(setup(r, { v2: v2({ verdictOf: dated }) }).deps);
+  assert.deepEqual(r.acked().sort(), [...ids(letters('a', N + 1, 60)), ...ids(letters('b', N + 1, 60))].sort());
+});
+
+test('misdated: rounds with and without a memory keep the SAME letters, and none that was kept goes later', async () => {
+  const box = letters('a', 1, N + 5);
+  const p = poller(box, { verdictOf: dated });
+  await p.round();
+  assert.deepEqual(ids(box), ids(letters('a', 1, N)));
+  box.push(...letters('a', 100, 103));
+  await p.round({}, { memory: undefined, whole: true }); // "check now"
+  assert.deepEqual(ids(box), ids(letters('a', 1, N)));
+  p.t.ms += FULL_ROUND_EVERY_MS + 1;
+  await p.round();
+  assert.deepEqual(ids(box), ids(letters('a', 1, N)));
+});
+
+test('misdated: a SHORT round gives a pass no new room', async () => {
+  const box = letters('a', 1, N);
+  const p = poller(box, { verdictOf: dated });
+  await p.round();
+  box.push(...letters('a', 100, 102), ...letters('b', 1, 1));
+  const s = await p.round();
+  assert.deepEqual(s.polls[0], `a${N}`, 'control: it was a short round');
+  assert.deepEqual(ids(box), [...ids(letters('a', 1, N)), 'b1']);
+});
+
+test('misdated: a mailbox that takes many rounds: the count holds over laps, and a place that is free again is given again', async () => {
+  const box = [...letters('a', 1, 10), ...letters('w', 1, 600), ...letters('a', 11, N + 6)];
+  const p = poller(box, { perLetter: 80, verdictOf: dated }); // 250 letters a round
+  for (let i = 0; i < 12; i++) await p.round();
+  const ofA = () => ids(box).filter((id) => id[0] === 'a');
+  assert.ok(p.places(), 'control: it does not fit in one round');
+  assert.deepEqual(ofA(), ids(letters('a', 1, N)));
+  box.splice(0, 4); // expired at the relay
+  const lap = p.places()!.lapNo;
+  for (let i = 0; i < 20 && p.places()!.lapNo < lap + 2; i++) await p.round();
+  box.push(...letters('a', 100, 105));
+  for (let i = 0; i < 6; i++) await p.round();
+  assert.deepEqual(ofA(), [...ids(letters('a', 5, N)), ...ids(letters('a', 100, 103))]);
+});
+
+test('misdated: a kept letter that fits later arrives, and its room is free', async () => {
+  let mode: 'early' | 'fault' | 'fits' = 'early';
+  const box = letters('a', 1, N);
+  const p = poller(box, { verdictOf: (b) => (b === 'a1' && mode !== 'early' ? (mode === 'fits' ? { kind: 'accepted' } : { kind: 'fault', cause: 'book' }) : dated(b)) });
+  await p.round();
+  mode = 'fault';
+  p.t.ms += FULL_ROUND_EVERY_MS + 1;
+  await p.round();
+  assert.equal(box.length, N);
+  mode = 'fits';
+  p.t.ms += FULL_ROUND_EVERY_MS + 1;
+  await p.round();
+  assert.deepEqual(ids(box), ids(letters('a', 2, N)), 'it was cleared by the gate and left the relay');
+  box.push(...letters('a', 50, 51));
+  p.t.ms += FULL_ROUND_EVERY_MS + 1;
+  await p.round();
+  assert.deepEqual(ids(box), [...ids(letters('a', 2, N)), 'a50']);
+});
+
+test('misdated, over many rounds: a fault of this device costs a kept letter nothing, and the room of one that opened is free at once', async () => {
+  let mode: 'early' | 'fault' | 'fits' = 'early';
+  let faults = 0;
+  const box = [...letters('a', 1, N), ...letters('w', 1, 600)];
+  const p = poller(box, { perLetter: 80, verdictOf: (b) => {
+    if (b !== 'a1' || mode === 'early') return dated(b);
+    return mode === 'fits' ? { kind: 'accepted' } : (faults++, { kind: 'fault', cause: 'book' });
+  } });
+  const rounds = async (until: () => boolean) => { for (let i = 0; i < 20 && !until(); i++) await p.round(); assert.ok(until(), 'control: it came to that'); };
+  const has = (id: string) => ids(box).includes(id);
+  for (let i = 0; i < 4; i++) await p.round();
+  assert.ok(p.places(), 'control: it does not fit in one round');
+  mode = 'fault';
+  await rounds(() => faults > 0);
+  box.push(...letters('a', 100, 100));
+  await rounds(() => !has('a100')); // no room: a1 still has its own
+  mode = 'early';
+  for (let i = 0; i < 8; i++) await p.round();
+  assert.ok(has('a1'), 'the kept letter is still there');
+  mode = 'fits';
+  await rounds(() => !has('a1'));
+  box.push(...letters('a', 101, 102));
+  await rounds(() => !has('a102'));
+  assert.ok(has('a101'), 'it took the room of the one that opened');
+});
+
+test('misdated: this device could not judge a kept letter for a round: neither it nor the one that came in meanwhile is let go', async () => {
+  let fault = false;
+  const box = letters('a', 1, N);
+  const p = poller(box, { verdictOf: (b) => (b === 'a1' && fault ? { kind: 'fault', cause: 'book' } : dated(b)) });
+  const full = () => { p.t.ms += FULL_ROUND_EVERY_MS + 1; return p.round(); };
+  await full();
+  fault = true;
+  box.push(...letters('a', 100, 101));
+  await full();
+  assert.deepEqual(ids(box), [...ids(letters('a', 1, N)), 'a100'], 'control: a1 was not counted, so one more stays');
+  fault = false;
+  for (let i = 0; i < 3; i++) await full();
+  assert.deepEqual(ids(box), [...ids(letters('a', 1, N)), 'a100']);
+  box.push(...letters('a', 102, 102));
+  await full();
+  assert.deepEqual(ids(box), [...ids(letters('a', 1, N)), 'a100'], 'and there is no more room than that');
+});
+
+test('misdated: a fault that hits the WHOLE mailbox does not switch the bound off: at most as many again stay', async () => {
+  let fault = true;
+  const box = letters('a', 1, 90);
+  const p = poller(box, { verdictOf: (b) => (fault ? { kind: 'fault', cause: 'book' } : dated(b)) });
+  await p.round();
+  assert.equal(box.length, 90, 'control: a fault lets nothing go');
+  fault = false;
+  for (let i = 0; i < 3; i++) { p.t.ms += FULL_ROUND_EVERY_MS + 1; await p.round(); }
+  assert.deepEqual(ids(box), ids(letters('a', 1, 2 * N)));
+});
+
+test('misdated, over many rounds: a kept letter that fits later but is HELD keeps its room, it is still at the relay', async () => {
+  let fits = false;
+  let held = 0;
+  const box = [...letters('a', 1, N), ...letters('w', 1, 600)];
+  const p = poller(box, { perLetter: 80, verdictOf: (b) => (b === 'a1' && fits ? { kind: 'accepted' } : dated(b)) });
+  const note = {
+    verify: async (b: string) => (b === 'a1' && fits ? ({ type: NOTE_WIRE_TYPE, note_id: b, thread_id: 't', from_fingerprint: FROM, sent_at: NOW, body: 'x', participant_kind: 'human' } as never) : null),
+    accept: async () => { held++; return { dropped: 'ratchet-local', fp: FROM } as never; },
+  } as NoteResponseSeam;
+  for (let i = 0; i < 4; i++) await p.round({ note });
+  fits = true;
+  for (let i = 0; i < 20 && held === 0; i++) await p.round({ note });
+  assert.ok(held > 0 && p.places(), 'control: it was opened and held, in a mailbox of many rounds');
+  box.push(...letters('a', 100, 100));
+  for (let i = 0; i < 12; i++) await p.round({ note });
+  assert.deepEqual(ids(box).filter((id) => id[0] === 'a'), ids(letters('a', 1, N)));
 });

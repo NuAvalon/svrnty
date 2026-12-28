@@ -49,7 +49,7 @@ import { isFutureWireType } from './future-type';
 import type { AttributionBook } from './attribution-book';
 import { admitContact } from '@/lib/trust/admit-contact';
 import type { GiverSetWire } from '@/lib/trust/giver-set-wire';
-import { monotonicMs, PAGE_COST, WALK_BUDGET_MS, WALK_MAX_BYTES, type CarriedLetter, type WalkControl, FULL_ROUND_EVERY_MS, OFFER_AGAIN_MS, RESTART_PAUSE_MS, type RestPlace, type StayingLetter } from './mailbox-walk';
+import { monotonicMs, PAGE_COST, WALK_BUDGET_MS, WALK_MAX_BYTES, type CarriedLetter, type MisdatedLetter, type WalkControl, FULL_ROUND_EVERY_MS, OFFER_AGAIN_MS, RESTART_PAUSE_MS, type RestPlace, type StayingLetter } from './mailbox-walk';
 
 /** The mailbox owner's identity — needed to sign poll/ack requests (owner-auth). */
 export interface OwnerIdentity {
@@ -404,9 +404,9 @@ export interface ConsumeDeps {
 
 /**
  * What the v2 gate decided about one blob (the transport's verdict, by shape: consume never imports the transport). POLICY: refused for what it is
- * (acked, counted, no record) except reason 'epoch-window', which is counted and NOT acked. FAULT: this device could not decide (never acked, retried).
+ * (acked, counted, no record) except reason 'epoch-window', which is counted and NOT acked up to MISDATED_MAX letters of one pass (`passId`: whose it is). FAULT: this device could not decide (never acked, retried).
  */
-export type ConsumeV2Verdict = { kind: 'accepted' } | { kind: 'policy'; reason: string } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
+export type ConsumeV2Verdict = { kind: 'accepted' } | { kind: 'policy'; reason: string; passId?: string } | { kind: 'fault'; cause: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' };
 
 /** The v2 mailbox seam of one poll cycle: its id, its two signers, and the gate's verdict per blob. Absent = the v1 mailbox exactly as before. */
 export interface ConsumeV2 {
@@ -443,6 +443,14 @@ export interface ConsumeV2 {
 /** At most half of a mailbox (1000 letters, 16 MiB) may be letters held under an unknown pass, so letters under a known pass always have room. */
 export const HELD_UNKNOWN_MAX = 500;
 export const HELD_UNKNOWN_MAX_BYTES = 8 * 1024 * 1024;
+
+/**
+ * So many letters of ONE pass may wait at the relay because their date is outside the window; every later one of that pass is acked unread. Without it one
+ * linked person could fill the mailbox with letters dated ahead, and nobody else's would get in. The FIRST ones stay, in the relay's order: a letter that
+ * was kept is not let go later for a newer one, and a round from the start finds the same ones again. A letter this device could not judge for a while gets
+ * room beside those, for as many again: whoever came in meanwhile stays, too, and a fault that hit the whole mailbox does not switch the bound off.
+ */
+export const MISDATED_MAX = 20;
 
 /** Which held letters are over the bound: the oldest first (the relay lists a mailbox oldest first), until the rest fits. Pure. */
 export function heldUnknownOverflow<T extends { bytes: number }>(oldestFirst: readonly T[], max: number = HELD_UNKNOWN_MAX, maxBytes: number = HELD_UNKNOWN_MAX_BYTES): T[] {
@@ -488,7 +496,7 @@ export interface ConsumeSummary {
   deduped?: number; // #712 C1: redelivered envelopes a previous commit already holds, acked WITHOUT opening (present when chunk is wired)
   incomplete?: true; // this poll did not see the whole mailbox (more is waiting, or a later page was refused): never "Caught up."
   deferred?: number; // #712: envelopes left on the relay because the pass ran out of time (present when outOfTime is wired)
-  gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'undecodable' = dropped after K attributed throws)
+  gateRefused?: Record<string, number>; // v2 only: envelopes the gate refused this poll, by reason (numbers only; 'epoch-window' is counted but NOT acked, 'window-full' = those of them that were acked, over MISDATED_MAX, 'undecodable' = dropped after K attributed throws)
   gateFaults?: Record<string, number>; // v2 only: envelopes this device could not decide this poll, by cause (numbers only; never acked)
   heldUnknownPass?: number; // v2 only, after a restore: letters left on the relay because this backup has no pass for them (a number only)
   rejected?: number; // HTTP status when the poll request itself was refused (e.g. 401 owner-auth), or a 2xx whose body was not a list; absent on a clean poll — a rejected poll is NOT an empty mailbox
@@ -516,7 +524,7 @@ type Outcome =
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
   | { kind: 'terminal'; cls: TerminalClass; replay?: { code: string; key: 'spent' | 'forged' | 'failed' } } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
-  | { kind: 'retryable'; unknownPass?: true; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
+  | { kind: 'retryable'; unknownPass?: true; misdatedOf?: string /* outside the date window, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
 /** Layer 3: tell the optional hop-trail hook. Fail-open: it can never affect consume. */
@@ -921,6 +929,23 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   const healed = new Set<string>(); // lower-cased fingerprints of the contacts a note from whom was stored this poll
   // v2, after a restore: letters under a pass this book does not have, oldest first; those of earlier rounds are carried, so the bound counts over all of them.
   const heldUnknown = new Map<string, CarriedLetter>(short ? rest!.carried : places?.carried);
+  // v2: letters outside the date window that stay, by id; carried like the ones above, so a round that doesn't begin at the start gives a pass no new room.
+  const misdated = new Map<string, MisdatedLetter>(short ? rest!.misdated : places?.misdated);
+  const undecided = kept?.undecided ?? new Set<string>();
+  /** The room a letter of this pass has, or gets now; null = none is left. */
+  const roomOf = (id: string, passId: string): Pick<MisdatedLetter, 'passId' | 'spare'> | null => {
+    const had = misdated.get(id);
+    if (had?.passId === passId) return had;
+    let own = 0;
+    let spare = 0;
+    for (const m of misdated.values()) if (m.passId === passId) { if (m.spare) spare++; else own++; }
+    if (undecided.has(id) && spare < MISDATED_MAX) return { passId, spare: true };
+    return own < MISDATED_MAX ? { passId } : null;
+  };
+  const stillThere = (id: string) => {
+    const m = misdated.get(id);
+    if (m) misdated.set(id, { ...m, lap: lapNo });
+  };
   const needsKey = new Set<string>(); // v2: letters that wait for this device's hybrid key (not `held`: nothing is recorded about them)
   const handle = async (env: Envelope, forced: boolean): Promise<'ended' | 'skipped' | Outcome['kind']> => {
     // N10: the poll-cycle unlock ended (identity locked/switched mid-tick). Everything left is UNDECIDED, not
@@ -954,6 +979,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (!forced && backoff && Number.isFinite(nowMs) && !backoff.due(env.envelope_id, nowMs)) {
       heldNow.push({ id: env.envelope_id, blob: env.blob, expiresAt: env.expires_at, reason: 'ratchet-desync', fp: backoff.fpOf(env.envelope_id), cause: 'ratchet-receive-failed' });
       summary.dropped++;
+      stillThere(env.envelope_id);
       return 'skipped';
     }
     txn?.enter(key); // only an envelope that is actually opened this pass belongs to the chunk (a not-yet-due hold returned above)
@@ -972,6 +998,10 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     // A cycle that died DURING this blob makes it look undecryptable (decryptors throw → terminal → ack-delete).
     // That is a lock/switch artefact, not a verdict on the blob: downgrade so it is never ack-deleted.
     if (outcome.kind === 'terminal' && deps.owner.cycle?.ended) outcome = { kind: 'retryable' };
+    if (v2c && !deps.owner.cycle?.ended && outcome.kind === 'retryable' && outcome.misdatedOf !== undefined && roomOf(env.envelope_id, outcome.misdatedOf) === null) {
+      v2c.refused['window-full'] = (v2c.refused['window-full'] ?? 0) + 1;
+      outcome = { kind: 'terminal', cls: { benign: 'gate-refused' } };
+    }
     if (backoff && Number.isFinite(nowMs)) {
       if (outcome.kind === 'held' && outcome.cause === LONG_WALK_WAITS) {
         backoff.untried?.(env.envelope_id, outcome.fp, nowMs);
@@ -985,6 +1015,16 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       else if (outcome.kind === 'retryable' && outcome.v2fault) deps.v2!.attribution.note(env.envelope_id, outcome.v2fault);
       if (outcome.kind === 'retryable' && outcome.unknownPass) heldUnknown.set(env.envelope_id, { id: env.envelope_id, bytes: env.blob.length, lap: lapNo });
       else heldUnknown.delete(env.envelope_id);
+      if (outcome.kind === 'retryable' && outcome.misdatedOf !== undefined) {
+        const room = roomOf(env.envelope_id, outcome.misdatedOf);
+        if (room) misdated.set(env.envelope_id, { ...room, lap: lapNo }); // none = the cycle ended under it: nothing was decided
+      } else if (outcome.kind !== 'retryable' && outcome.kind !== 'held') {
+        misdated.delete(env.envelope_id);
+        undecided.delete(env.envelope_id);
+      } else {
+        stillThere(env.envelope_id); // a fault of this device, or held for another reason: it is still at the relay, and keeps its room
+        if (outcome.kind === 'retryable' && !outcome.unknownPass && !deps.owner.cycle?.ended) undecided.add(env.envelope_id);
+      }
       if (outcome.kind === 'retryable' && outcome.needsKey) needsKey.add(env.envelope_id);
     }
     if (txn && key && (outcome.kind === 'applied' || outcome.kind === 'note' || outcome.kind === 'receipt')) txn.stored(key);
@@ -1066,7 +1106,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
     if (!kept || short || deps.owner.cycle?.ended) return;
     setPlaces();
     const keep = tailPlace !== '' && !oldRelay && passKey !== null;
-    kept.save(keep ? { tail: tailPlace, lap: lapPlace, lapNo: Math.max(1, lapNo), lapFirst, carried: new Map(heldUnknown), passKey } : null);
+    kept.save(keep ? { tail: tailPlace, lap: lapPlace, lapNo: Math.max(1, lapNo), lapFirst, carried: new Map(heldUnknown), misdated: new Map(misdated), passKey } : null);
   };
   let first: Envelope[] | null = envelopes;
   /** The page behind `place`, or null when there is no room or time for it, it is refused, unreadable or never comes: what was done stands. */
@@ -1170,6 +1210,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
           setPlaces();
           if (page.length === 0 && lapPlace !== '') tailPlace = lapPlace; // the end came without the tail: that letter is gone, and this is the last one
           for (const [id, c] of heldUnknown) if (c.lap < lapNo) heldUnknown.delete(id); // not seen in a whole lap: acked elsewhere, or expired
+          for (const [id, m] of misdated) if (m.lap < lapNo) misdated.delete(id);
           lapNo++;
           lapPlace = '';
           trail.lap.length = 0;
@@ -1221,6 +1262,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
 
   // T2b: forget the schedule of every envelope the relay no longer holds (acked, expired, released), so the map stays as small as the mailbox.
   // Only after a complete walk: a letter this walk did not reach is still there.
+  if (complete && !deps.owner.cycle?.ended) for (const id of undecided) if (!listedById.has(id)) undecided.delete(id);
   if (complete && deps.holdBackoff && !deps.owner.cycle?.ended) deps.holdBackoff.keepOnly(new Set(listed.map((e) => e.envelope_id)));
 
   // v2: the end of the cycle settles WHO IS BLAMED for a throw. An envelope whose open or gate threw is dropped as undecodable only after K attributed throws,
@@ -1360,7 +1402,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       for (const id of ackedIds) staying.delete(id);
       const tail = [...staying.keys()].at(-1);
       const usable = !deps.walk?.whole && tail !== undefined && placeParam(tail) !== null && passKey !== null && (short || (complete && sawEnd));
-      kept.saveRest(usable ? { tail, letters: staying, carried: new Map(heldUnknown), passKey, fullAt: short ? rest!.fullAt : clock(), ...pauseAfter(), epoch: short ? rest!.epoch : epochAtStart } : null);
+      kept.saveRest(usable ? { tail, letters: staying, carried: new Map(heldUnknown), misdated: new Map(misdated), passKey, fullAt: short ? rest!.fullAt : clock(), ...pauseAfter(), epoch: short ? rest!.epoch : epochAtStart } : null);
     }
   } else keepPlaces(); // again after the last acks: a place must be a letter that is still there
   if (complete && txn?.prune && !deps.owner.cycle?.ended) {
@@ -1454,7 +1496,8 @@ interface V2Cycle {
  * ACCEPTED blob (a live, unblocked pass holder whose body is malformed: its row is the v1 behavior). A blob the gate never SAW (verdict null) is never cleared:
  * it writes no row (it may be a blocked sender's), is not attributed to the envelope, and does not prove the opener healthy.
  * POLICY => benign 'gate-refused' (acked, counted by the session, NO row), except 'epoch-window': counted, NOT acked (a receiver clock that is wrong in
- * either direction must not destroy mail; the relay deletes it at its own TTL), and 'unknown-pass' while a restore is recent (ConsumeV2.holdUnknownPass). FAULT => retryable, never acked.
+ * either direction must not destroy mail; the relay deletes it at its own TTL; the round acks those over MISDATED_MAX of one pass.
+ * That a wrong clock HERE destroys none even so rests on the relay: it refuses a poll signed outside its own window, RELAY_OWNER_AUTH_WINDOW_MS, a setting), and 'unknown-pass' while a restore is recent (ConsumeV2.holdUnknownPass). FAULT => retryable, never acked.
  */
 function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle, holdUnknownPass = false): Outcome | null {
   if (v === null) {
@@ -1473,7 +1516,7 @@ function v2Outcome(v: ConsumeV2Verdict | null, blob: string, cycle: V2Cycle, hol
   if (v.kind === 'policy') {
     if (v.reason !== 'not-hybrid') cycle.healthy = true; // anything but "not even a package" means the opener ran
     if (v.reason === 'unknown-pass' && holdUnknownPass) return { kind: 'retryable', unknownPass: true };
-    return v.reason === 'epoch-window' ? { kind: 'retryable' } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
+    return v.reason === 'epoch-window' ? { kind: 'retryable', ...(v.passId !== undefined ? { misdatedOf: v.passId } : {}) } : { kind: 'terminal', cls: { benign: 'gate-refused' } };
   }
   cycle.faults[v.cause] = (cycle.faults[v.cause] ?? 0) + 1;
   if (v.cause === 'book' || v.cause === 'dedupe') cycle.healthy = true; // these happen AFTER a successful open
