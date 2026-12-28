@@ -95,6 +95,7 @@ function fakeGate(opener: GatedEnvelopeOpener = async () => null) {
     bind: () => undefined,
     settle: async () => undefined,
     takeCounts: () => ({}),
+    takesLeft: () => false,
   };
   return { gate, calls };
 }
@@ -157,7 +158,7 @@ test('B4 contact-update decrypt: with a gate the classical leg is a REFUSING leg
 test('B5 toConsumeV2: id and signers pass through, the verdict is the session\'s own answer (accepted, refused, fault, unseen) read ONCE per call, counts pass through, the book is the poller\'s', async () => {
   const asked: string[] = [];
   const answers: Record<string, ConsumeV2Verdict | null> = { a: { kind: 'accepted' }, p: { kind: 'policy', reason: 'no-match' }, f: { kind: 'fault', cause: 'book' }, u: null };
-  const session = { verdictOf: (b: string) => (asked.push(b), answers[b] ?? null), takeCounts: () => ({ 'no-match': 1 }) };
+  const session = { verdictOf: (b: string) => (asked.push(b), answers[b] ?? null), takeCounts: () => ({ 'no-match': 1 }), takesLeft: () => asked.length === 4 };
   const own = { mailboxId: V2ID, signPoll: async () => ({ h: 'poll' }), signAck: async (ids: string[]) => ({ h: `ack:${ids.length}` }) };
   const book = createAttributionBook();
   const c: ConsumeV2 = toConsumeV2(own, session as never, book);
@@ -166,6 +167,9 @@ test('B5 toConsumeV2: id and signers pass through, the verdict is the session\'s
   assert.deepEqual(await c.signAck(['x', 'y'], 1), { h: 'ack:2' });
   for (const k of ['a', 'p', 'f', 'u']) assert.deepEqual(c.verdictOf(k), answers[k], k);
   assert.deepEqual(asked, ['a', 'p', 'f', 'u'], 'one read per call, none added');
+  assert.equal(c.takesLeft?.(), true, 'and so is whether this tab takes what it left');
+  asked.pop();
+  assert.equal(c.takesLeft?.(), false, 'asked anew each time');
   assert.deepEqual(c.takeCounts(), { 'no-match': 1 });
   assert.equal(c.attribution, book);
 });

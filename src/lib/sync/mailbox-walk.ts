@@ -68,7 +68,7 @@ export const RESTART_PAUSE_MS = 60_000;
  * `why` a letter stays says what brings a full round back: 'timed' = its own retry schedule, 'key' = this device's hybrid key was missing,
  * 'pass' = a pass this book doesn't have (`passKey` covers it), 'soon' = anything else.
  */
-export interface StayingLetter { why: 'timed' | 'key' | 'pass' | 'soon'; held: boolean; expiresAt?: unknown; past?: boolean /* its date had passed when it was last seen: the relay still had it, so the date brings no further round */ }
+export interface StayingLetter { why: 'timed' | 'key' | 'pass' | 'soon' | 'left' /* for another tab: asked for again when this one can take it */; held: boolean; expiresAt?: unknown; past?: boolean /* its date had passed when it was last seen: the relay still had it, so the date brings no further round */ }
 export interface RestPlace {
   tail: string; // the last of them
   letters: ReadonlyMap<string, StayingLetter>;

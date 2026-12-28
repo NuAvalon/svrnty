@@ -623,3 +623,29 @@ test('V2-R2 the held letters never take more than half the box: over the bound t
   assert.deepEqual(heldUnknownOverflow([{ bytes: 5 }, { bytes: 3 }, { bytes: 3 }], 10, 6), [{ bytes: 5 }], 'the bound in bytes: the oldest goes, the rest fits');
   assert.deepEqual(heldUnknownOverflow([{ bytes: 5 }], 10, 6), []);
 });
+
+test('V2-L1 a letter that was left for another tab is never acked, although a seam opens it past the gate, and it is counted as neither a refusal nor a fault', async () => {
+  const run = async (v: ConsumeV2Verdict) => {
+    const w = world([E('c1')]);
+    const s = await consumeInboundContactUpdates(deps({ v2: fakeV2(() => v).v2, fetchImpl: w.fetchImpl, deadLetter: w.sink, note: acceptsNotes(['c1']) }));
+    return { acked: acked(w.events), records: recorded(w.events), notes: s.notes, refused: s.gateRefused, faults: s.gateFaults };
+  };
+  assert.deepEqual(await run({ kind: 'left' }), { acked: [], records: [], notes: 0, refused: {}, faults: {} });
+  assert.deepEqual((await run(accepted)).acked, ['c1'], 'control: accepted, the same seam delivers it');
+  assert.deepEqual((await run(fault('opener'))).faults, { ungated: 1 }, 'control: this seam does open past the gate');
+});
+
+test('V2-L2 a left letter says nothing about the opener: a letter that can\'t be opened beside it is not given up for it', async () => {
+  const run = async (beside: ConsumeV2Verdict) => {
+    const book = createAttributionBook();
+    const out: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const w = world([E('bad'), E('c1')]);
+      await consumeInboundContactUpdates(deps({ v2: fakeV2((b) => (b === 'bad' ? fault('opener') : beside), book).v2, fetchImpl: w.fetchImpl, deadLetter: w.sink }));
+      out.push(...acked(w.events));
+    }
+    return out;
+  };
+  assert.deepEqual(await run({ kind: 'left' }), []);
+  assert.ok((await run(policy('unknown-pass'))).includes('bad'), 'control: beside a letter the gate refused it is given up');
+});
