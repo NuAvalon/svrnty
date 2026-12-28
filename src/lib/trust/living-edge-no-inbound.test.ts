@@ -54,7 +54,7 @@ test("livingEdgeStatus never returns 'inbound' or 'mutual' for any edge shape (i
   const shapes = allShapes();
   for (const { e, why } of shapes) {
     const s = livingEdgeStatus(e);
-    assert.ok(s.trust === 'none' || s.trust === 'outbound', `trust=${s.trust} for ${why}`);
+    assert.equal(s.trust, e.trusted ? 'outbound' : 'none', `only my own mark: trust=${s.trust} for ${why}`);
     assert.notEqual(livingStatusChip(s), 'Mutual');
     assert.doesNotMatch(s.statusLine, /mutual|trusts you/i);
   }

@@ -93,7 +93,10 @@ import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { REFRESH_NOTE, refreshNoteAfter } from '@/components/trust-map-refresh-note';
 import type { PollOnceStatus } from '@/lib/sync/live-book-poll';
 import {
+  KNOW_LINE,
+  LINE_SETTLED,
   ONE_WAY_SPOKE_WIDTH,
+  centerLinePaint,
   trustLifecycleLegendItems,
   trustVisualLane,
   visualForEdge,
@@ -1154,7 +1157,8 @@ export function TrustMap({
                 : visual.verifiedMark
                   ? 'tm-edge tm-spoke-verified'
                   : 'tm-edge tm-spoke-known';
-              const delay = { ['--tm-o' as string]: n.edgeOpacity, animationDelay: `${0.08 + i * 0.02}s` };
+              const line = centerLinePaint(visual);
+              const delay = { ['--tm-o' as string]: LINE_SETTLED, animationDelay: `${0.08 + i * 0.02}s` };
               return (
                 <g key={`e-${n.id}`}>
                   {visual.spokeGlow && (
@@ -1200,10 +1204,10 @@ export function TrustMap({
                       y1={layout.self.y}
                       x2={n.x}
                       y2={n.y}
-                      stroke={visual.spokeStroke}
-                      strokeOpacity={visual.lit ? 0.95 : visual.verifiedMark ? 0.58 : 0.48}
-                      strokeWidth={visual.lit ? 2.4 : visual.verifiedMark ? 1.25 : 1.05}
-                      strokeDasharray={visual.spokeDasharray || (n.state === 'decayed' ? '3 3' : undefined)}
+                      stroke={line.stroke}
+                      strokeOpacity={line.opacity}
+                      strokeWidth={line.width}
+                      strokeDasharray={line.dash}
                       style={delay}
                     />
                   )}
@@ -1242,10 +1246,10 @@ export function TrustMap({
                     y1={a.y}
                     x2={b.x}
                     y2={b.y}
-                    stroke={trust ? '#fff6e8' : T.myEdge}
-                    strokeOpacity={trust ? 0.92 : 0.55}
-                    strokeWidth={trust ? 2.05 : 1.2}
-                    style={{ ['--tm-o' as string]: 0.95, animationDelay: `${0.08 + i * 0.02}s` }}
+                    stroke={trust ? '#fff6e8' : KNOW_LINE.stroke}
+                    strokeOpacity={trust ? 0.92 : KNOW_LINE.opacity}
+                    strokeWidth={trust ? 2.05 : KNOW_LINE.width}
+                    style={{ ['--tm-o' as string]: LINE_SETTLED, animationDelay: `${0.08 + i * 0.02}s` }}
                   >
                     <title>
                       {trust ? TRUST_RECIPE_COPY.peerTrustChord : TRUST_RECIPE_COPY.peerKnowChord}
