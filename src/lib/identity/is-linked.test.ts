@@ -183,6 +183,7 @@ test('L10b REAL STORE, each pass list alone: with the latch readable, a list tha
     const o = owner();
     await issueGatePass(o, P);
     await setOutboundGatePass(o, out(P), NOT_LATCHED);
+    await setOutboundGatePass(o, out(OTHER), NOT_LATCHED); // the rule reads the pass book only for a person whose outbound row is held
     assert.equal(await linkedOrThrow(o, P, linkedPortsForMany(o)), true, `CONTROL (${key}): linked while both lists open`);
     await plantUnreadable(`${key}:${o}`);
     await assert.rejects(linkedOrThrow(o, P), /unreadable/, `CONTROL (${key}): the single read rejects`);
