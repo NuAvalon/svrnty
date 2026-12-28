@@ -1,0 +1,271 @@
+// src/lib/trust/know-filler.test.ts
+// Gate for the Know filler: which viewers run after which event, what a Block or a Remove must never send, the marks and their
+// doubling wait, the unlock repair in slices, and the two guards for a person whose key is unsettled. Every port is a fake here;
+// the wiring itself is tested in know-wiring*.test.ts.
+// Run: npx tsx --test src/lib/trust/know-filler.test.ts
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
+import {
+  createKnowFiller, holdGuardedDeliver, holdGuardedKeySets, KnowFillerLockedError, KnowKeyUnsettledError,
+  KNOW_FILLER_MAX_WAIT_LOOKS, KNOW_FILLER_REPAIR_SLICE,
+} from './know-filler';
+
+const A = '12'.repeat(32), B = 'fe'.repeat(32), C = '77'.repeat(32), V = 'c4'.repeat(32);
+
+function world(people: string[] = [A, B, C]) {
+  const calls: string[] = [];
+  const s = {
+    locked: false,
+    viewers: [...people],
+    viewersFail: false,
+    latched: new Map<string, boolean | 'x'>(),
+    /** What the next runs of a viewer answer: 'wait' (round limit), 'throw', or nothing = sent, nothing waits. */
+    runs: new Map<string, Array<'wait' | 'throw'>>(),
+    openAnswers: new Map<string, 'open' | 'latched' | 'x'>(),
+    onRun: null as null | ((viewer: string) => void | Promise<void>),
+    pauses: 0,
+  };
+  const filler = createKnowFiller({
+    sender: {
+      async run(viewer) {
+        calls.push(`run ${viewer}`);
+        if (s.onRun) await s.onRun(viewer);
+        const next = s.runs.get(viewer)?.shift();
+        if (next === 'throw') throw new Error('send failed');
+        return { waiting: next === 'wait' };
+      },
+    },
+    receiver: {
+      async openKnowRow(peer) {
+        calls.push(`open ${peer}`);
+        const a = s.openAnswers.get(peer) ?? 'open';
+        if (a === 'x') throw new Error('latch unreadable');
+        return a;
+      },
+      async forgetKnowPeer(peer) { calls.push(`forgetPeer ${peer}`); },
+      async askForEmptyKnowRows(peers) { calls.push(`ask ${peers.join(',')}`); },
+    },
+    unlocked: () => !s.locked,
+    viewers: async () => { calls.push('viewers'); if (s.viewersFail) throw new Error('the book is unreadable'); return [...s.viewers]; },
+    latched: async (peer) => {
+      calls.push(`latched ${peer}`);
+      const l = s.latched.get(peer) ?? false;
+      if (l === 'x') throw new Error('latch unreadable');
+      return l;
+    },
+    forgetRow: async (viewer) => { calls.push(`forgetRow ${viewer}`); },
+    pause: async () => { s.pauses += 1; calls.push('pause'); },
+  });
+  const ran = () => calls.filter((c) => c.startsWith('run ')).map((c) => c.slice(4));
+  return { s, calls, filler, ran };
+}
+
+test('a visibility change runs every viewer who gets letters, one at a time, in the book\'s order', async () => {
+  const w = world();
+  let inRun = 0, most = 0;
+  w.s.onRun = async () => { inRun += 1; most = Math.max(most, inRun); await new Promise((r) => setImmediate(r)); inRun -= 1; };
+  await w.filler.nudge({ kind: 'shown' });
+  assert.deepEqual(w.ran(), [A, B, C]);
+  assert.equal(most, 1, 'never two runs at once');
+  assert.deepEqual(w.filler.marked(), []);
+});
+
+test('a Block or a Remove sends NOTHING to that person: their row is deleted and never run, and the others go out at once', async () => {
+  const w = world([A, B, C]); // the book no longer names V as a viewer, or still does: neither may run V
+  w.s.latched.set(V, true);
+  for (const viewers of [[A, B, C], [A, V, B, C]]) {
+    w.calls.length = 0;
+    w.s.viewers = viewers;
+    await w.filler.nudge({ kind: 'gone', contact: V });
+    assert.ok(!w.ran().includes(V), 'no run for the person who went');
+    assert.deepEqual(w.ran(), [A, B, C], 'the others at once');
+    const order = w.calls.filter((c) => !c.startsWith('run ') && c !== 'viewers');
+    assert.deepEqual(order, [`latched ${V}`, `forgetRow ${V}`, `forgetPeer ${V}`], 'the latch is read first, then both rows go');
+    assert.ok(w.calls.indexOf(`forgetRow ${V}`) < w.calls.indexOf(`run ${A}`), 'their waiting letters are gone before anybody runs');
+  }
+});
+
+test('a person to forget whose latch can not be read, or reads not latched: nothing is forgotten and nobody runs', async () => {
+  for (const latch of ['x', false] as const) {
+    const w = world();
+    w.s.latched.set(V, latch);
+    await assert.rejects(w.filler.nudge({ kind: 'gone', contact: V }));
+    assert.deepEqual(w.calls, [`latched ${V}`]);
+  }
+});
+
+test('linked: the row is opened, an ASK goes for the empty row, then everybody runs; a latched contact gets no ASK', async () => {
+  const w = world();
+  await w.filler.nudge({ kind: 'linked', contact: A });
+  assert.deepEqual(w.calls.slice(0, 2), [`open ${A}`, `ask ${A}`]);
+  assert.deepEqual(w.ran(), [A, B, C]);
+  const l = world([B, C]);
+  l.s.openAnswers.set(A, 'latched');
+  await l.filler.nudge({ kind: 'linked', contact: A });
+  assert.ok(!l.calls.some((c) => c.startsWith('ask ')));
+  assert.deepEqual(l.ran(), [B, C]);
+});
+
+test('locked plans nothing: a nudge and the repair throw before the book is read, and a look returns without a read', async () => {
+  const w = world();
+  w.s.runs.set(A, ['wait']);
+  await w.filler.nudge({ kind: 'shown' });
+  assert.deepEqual(w.filler.marked(), [A]);
+  w.calls.length = 0;
+  w.s.locked = true;
+  await assert.rejects(w.filler.nudge({ kind: 'shown' }), KnowFillerLockedError);
+  await assert.rejects(w.filler.nudge({ kind: 'gone', contact: V }), KnowFillerLockedError);
+  await assert.rejects(w.filler.repair(), KnowFillerLockedError);
+  await w.filler.look();
+  assert.deepEqual(w.calls, [], 'no port was called while locked');
+  assert.deepEqual(w.filler.marked(), [A], 'the mark waits for the unlock');
+});
+
+test('the book can not be read: a nudge fails and nobody runs', async () => {
+  const w = world();
+  w.s.viewersFail = true;
+  await assert.rejects(w.filler.nudge({ kind: 'shown' }), /unreadable/);
+  assert.deepEqual(w.ran(), []);
+});
+
+test('a send fails once and no event follows: the letter leaves at a later look', async () => {
+  const w = world();
+  w.s.runs.set(B, ['throw']);
+  await w.filler.nudge({ kind: 'shown' });
+  assert.deepEqual(w.ran(), [A, B, C], 'a failed viewer does not stop the ones after');
+  assert.deepEqual(w.filler.marked(), [B]);
+  w.calls.length = 0;
+  await w.filler.look();
+  assert.deepEqual(w.calls, [`run ${B}`], 'only the marked viewer, and no read of the book');
+  assert.deepEqual(w.filler.marked(), []);
+});
+
+test('nothing marked: a look calls no port at all', async () => {
+  const w = world();
+  await w.filler.nudge({ kind: 'shown' });
+  w.calls.length = 0;
+  for (let i = 0; i < 5; i++) await w.filler.look();
+  assert.deepEqual(w.calls, []);
+});
+
+test('a send that always fails: the tries get fewer, the wait doubles in looks up to the limit, and an event starts it again at one', async () => {
+  const w = world([A]);
+  w.s.runs.set(A, Array(200).fill('throw'));
+  await w.filler.nudge({ kind: 'shown' });
+  const triedAt: number[] = [];
+  for (let look = 1; look <= 200; look++) {
+    const before = w.ran().length;
+    await w.filler.look();
+    if (w.ran().length > before) triedAt.push(look);
+  }
+  const gaps = triedAt.map((t, i) => t - (i === 0 ? 0 : triedAt[i - 1]));
+  assert.deepEqual(gaps.slice(0, 7), [1, 2, 4, 8, 16, 32, KNOW_FILLER_MAX_WAIT_LOOKS]);
+  assert.ok(gaps.slice(6).every((g) => g === KNOW_FILLER_MAX_WAIT_LOOKS), 'never longer than the limit');
+  // Twelve looks are a minute: the first minute has more tries than any later one.
+  const perMinute = (from: number) => triedAt.filter((t) => t > from && t <= from + 12).length;
+  assert.ok(perMinute(0) > perMinute(60) && perMinute(60) <= 1);
+  // A real event for that viewer: the next look tries again at once.
+  await w.filler.nudge({ kind: 'shown' });
+  const before = w.ran().length;
+  await w.filler.look();
+  assert.equal(w.ran().length, before + 1);
+  // Control: the send works again, the mark goes.
+  w.s.runs.set(A, []);
+  await w.filler.look(); await w.filler.look();
+  assert.deepEqual(w.filler.marked(), []);
+});
+
+test('a run that stops at its round limit marks the viewer as well', async () => {
+  const w = world([A]);
+  w.s.runs.set(A, ['wait']);
+  await w.filler.nudge({ kind: 'shown' });
+  assert.deepEqual(w.filler.marked(), [A]);
+});
+
+test('the unlock repair: every contact once, in slices with a pause, a row opened, an ASK for the empty one, then the run', async () => {
+  const people = Array.from({ length: 2 * KNOW_FILLER_REPAIR_SLICE + 3 }, (_, i) => (i + 16).toString(16).padStart(2, '0').repeat(32));
+  const w = world(people);
+  await w.filler.repair();
+  assert.deepEqual(w.ran(), people);
+  assert.equal(w.s.pauses, 2, 'one pause between two slices');
+  assert.deepEqual(w.calls.slice(0, 4), ['viewers', `open ${people[0]}`, `ask ${people[0]}`, `run ${people[0]}`]);
+  assert.equal(w.calls.filter((c) => c === 'viewers').length, 1, 'the book is walked once');
+  assert.equal(w.calls.indexOf('pause'), 1 + 3 * KNOW_FILLER_REPAIR_SLICE);
+});
+
+test('the repair and a latch: a latched contact is not asked and not run; one whose latch can not be read is left for the next unlock, and the rest go on', async () => {
+  const w = world([A, B, C]);
+  w.s.openAnswers.set(A, 'latched');
+  w.s.openAnswers.set(B, 'x');
+  await w.filler.repair();
+  assert.deepEqual(w.ran(), [C]);
+  assert.deepEqual(w.calls.filter((c) => c.startsWith('ask ')), [`ask ${C}`]);
+  assert.ok(!w.calls.some((c) => c.startsWith('forget')), 'the repair forgets nothing itself');
+});
+
+test('a message is handled while the repair is in the middle: the repair holds nothing across its awaits', async () => {
+  const w = world([A, B, C]);
+  const seen: string[] = [];
+  let handled = false, started = false;
+  w.s.onRun = async (viewer) => {
+    if (viewer !== A || started) return;
+    started = true;
+    // While A's run is awaited, something else uses the same wiring: a nudge for a Block of V.
+    w.s.latched.set(V, true);
+    await w.filler.nudge({ kind: 'gone', contact: V });
+    handled = true;
+    seen.push(...w.ran());
+  };
+  await w.filler.repair();
+  assert.ok(handled, 'the other call finished inside the repair');
+  assert.ok(seen.includes(B) && seen.includes(C), 'and it ran the others without waiting for the repair');
+  assert.ok(w.calls.includes(`forgetRow ${V}`));
+});
+
+test('the session locks in the middle of the repair: it stops before the next contact', async () => {
+  const w = world([A, B, C]);
+  w.s.onRun = (viewer) => { if (viewer === A) w.s.locked = true; };
+  await w.filler.repair();
+  assert.deepEqual(w.ran(), [A]);
+  assert.ok(!w.calls.includes(`open ${B}`));
+});
+
+const SETS: CarrierKeySets = { current: { key: new Uint8Array(32).fill(7), passId: 'p' }, others: [] } as unknown as CarrierKeySets;
+
+test('key unsettled, on the way out: no key sets for that person; settled, the inner answer; a hold that can not be read counts as unsettled', async () => {
+  const state = new Map<string, boolean | 'x'>([[A, true], [B, false], [C, 'x']]);
+  let innerCalls = 0;
+  const guarded = holdGuardedKeySets(async () => { innerCalls += 1; return SETS; }, async (peer) => {
+    const v = state.get(peer);
+    if (v === 'x') throw new Error('locked');
+    return v as boolean;
+  });
+  assert.equal(await guarded(A), null);
+  assert.equal(await guarded(C), null);
+  assert.equal(innerCalls, 0, 'the key list is not even read for them');
+  assert.equal(await guarded(B), SETS);
+  // After the compare the same person has their keys again.
+  state.set(A, false);
+  assert.equal(await guarded(A), SETS);
+  assert.throws(() => holdGuardedKeySets(async () => SETS, undefined as never), TypeError);
+});
+
+test('key unsettled, on the way in: the handler is not called and the delivery fails, so nothing is written and the letter comes again', async () => {
+  const state = new Map<string, boolean | 'x'>([[A, true], [B, false], [C, 'x']]);
+  const taken: string[] = [];
+  const guarded = holdGuardedDeliver(async (msg) => { taken.push(msg.peer); }, async (peer) => {
+    const v = state.get(peer);
+    if (v === 'x') throw new Error('locked');
+    return v as boolean;
+  });
+  const msg = (peer: string) => ({ peer, era: 0, seq: 1n, g: 0, cut: false, feature: 'know', body: new Uint8Array(4) }) as CarrierIncoming;
+  await assert.rejects(guarded(msg(A)), KnowKeyUnsettledError);
+  await assert.rejects(guarded(msg(C)), KnowKeyUnsettledError);
+  await guarded(msg(B));
+  assert.deepEqual(taken, [B]);
+  state.set(A, false);
+  await guarded(msg(A));
+  assert.deepEqual(taken, [B, A]);
+  assert.throws(() => holdGuardedDeliver(async () => {}, undefined as never), TypeError);
+});

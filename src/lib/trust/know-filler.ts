@@ -1,0 +1,170 @@
+// src/lib/trust/know-filler.ts
+// The Know filler: WHEN the Know wiring's letters leave this phone. The wiring (know-wiring.ts) knows how to plan and send for one
+// viewer and how to take a table; this module decides which viewers run, after which event, and how often. DARK: nothing ships that
+// calls it. It takes no lock and holds no carrier of its own: it runs only with the wiring it is handed, by the one who holds the
+// carrier for this owner.
+//
+// RULES:
+//  - Locked plans nothing. Every entry that would read the book first asks unlocked(); when it answers false the entry throws
+//    (a look returns without reading: a timer is not an error).
+//  - A person whose key is unsettled (the identity hold says so, or the hold can't be read) is treated on the way OUT as having no
+//    key: holdGuardedKeySets answers null, so no letter is planned for them as a viewer and their place is emptied in other tables.
+//    On the way IN, holdGuardedDeliver fails the handler, so their letter writes nothing and is handed over again later.
+//  - An event runs every viewer who gets letters now, one at a time. A Block or a Remove sends NOTHING to that person, of any kind:
+//    their own row with its waiting letters is deleted and never run; the others go out at once.
+//  - The latch is read before anything of a person is forgotten, and "could not be read" is never "latched": it throws.
+//  - A viewer whose run ends with a letter still waiting, WHATEVER the reason (its round limit, a send that was refused or failed, a
+//    throw of any kind), is marked. A look runs only the marked viewers, so a look with nothing marked reads no stored row. The wait
+//    for a marked viewer doubles in looks (1, 2, 4 ...) up to KNOW_FILLER_MAX_WAIT_LOOKS; an event for that viewer or an unlock
+//    starts it again at one.
+//  - The unlock repair walks the book once, in slices with a pause between them, one contact at a time and with no lock held, so a
+//    message can be handled while it is in the middle. For each: the row is opened (the wiring reads the latch after), an ASK goes
+//    if the row is empty, and the viewer is run, which also sends what a stop left behind.
+//
+// BOUNDS: the marks live in memory and start again with the app; the repair then finds what waits. Nothing here spreads letters in
+// time: after an event they leave as fast as the carrier takes them.
+
+import type { CarrierIncoming, CarrierKeySets } from '@/lib/carrier/update-carrier';
+import type { KnowReceiver, KnowSender } from './know-wiring';
+
+/** A marked viewer waits at most this many looks between two tries (36 looks of 5 s = 3 minutes). */
+export const KNOW_FILLER_MAX_WAIT_LOOKS = 36;
+/** Contacts handled between two pauses of the unlock repair. */
+export const KNOW_FILLER_REPAIR_SLICE = 8;
+
+export class KnowFillerLockedError extends Error {
+  constructor() { super('the session is locked'); this.name = 'KnowFillerLockedError'; }
+}
+export class KnowKeyUnsettledError extends Error {
+  constructor() { super("this person's key is unsettled"); this.name = 'KnowKeyUnsettledError'; }
+}
+
+/** "Is this person's key unsettled": required, never defaulted. A read that fails counts as unsettled. */
+export type KnowUnsettled = (peer: string) => Promise<boolean>;
+
+async function unsettledOrFailed(unsettled: KnowUnsettled, peer: string): Promise<boolean> {
+  try { return (await unsettled(peer)) !== false; } catch { return true; }
+}
+
+/** The key provider the wiring is handed: no key sets while the person's key is unsettled, as a viewer and as a contact in a table. */
+export function holdGuardedKeySets(inner: (peer: string) => Promise<CarrierKeySets | null>, unsettled: KnowUnsettled): (peer: string) => Promise<CarrierKeySets | null> {
+  if (typeof unsettled !== 'function') throw new TypeError('the Know filler needs the reader of unsettled keys');
+  return async (peer) => ((await unsettledOrFailed(unsettled, peer)) ? null : inner(peer));
+}
+
+/** Wraps a carrier handler: a letter from a person whose key is unsettled fails here, before anything is read or written. */
+export function holdGuardedDeliver(handler: (msg: CarrierIncoming) => Promise<void>, unsettled: KnowUnsettled): (msg: CarrierIncoming) => Promise<void> {
+  if (typeof unsettled !== 'function') throw new TypeError('the Know filler needs the reader of unsettled keys');
+  return async (msg) => {
+    if (await unsettledOrFailed(unsettled, msg.peer)) throw new KnowKeyUnsettledError();
+    await handler(msg);
+  };
+}
+
+export type KnowFillerEvent =
+  /** One contact's visibility, or the default, changed: every table may differ. */
+  | { kind: 'shown' }
+  /** This contact is linked now. */
+  | { kind: 'linked'; contact: string }
+  /** Block or Remove of this contact. The caller has latched first. */
+  | { kind: 'gone'; contact: string };
+
+export interface KnowFillerDeps {
+  sender: Pick<KnowSender, 'run'>;
+  receiver: Pick<KnowReceiver, 'openKnowRow' | 'forgetKnowPeer' | 'askForEmptyKnowRows'>;
+  /** The real session's state. */
+  unlocked(): boolean;
+  /** Everyone who gets Know letters now (linked, not blocked, not latched), read from the book. Throws when it can't be read. */
+  viewers(): Promise<string[]>;
+  /** True when latched, false when not; THROWS when it can't be read. */
+  latched(peer: string): Promise<boolean>;
+  /** Deletes this person's own sender row, waiting letters included. */
+  forgetRow(viewer: string): Promise<void>;
+  /** Yields between two slices of the unlock repair. */
+  pause(): Promise<void>;
+}
+
+export interface KnowFiller {
+  /** Something the owner did. Throws when locked, and when the latch of a person to forget can't be read. */
+  nudge(event: KnowFillerEvent): Promise<void>;
+  /** One look of the carrier's runtime: runs the marked viewers whose wait is over. Reads nothing when nothing is marked. */
+  look(): Promise<void>;
+  /** Once after an unlock. */
+  repair(): Promise<void>;
+  /** The marked viewers, for tests and for a screen that wants to say "still sending". */
+  marked(): string[];
+}
+
+export function createKnowFiller(d: KnowFillerDeps): KnowFiller {
+  /** viewer -> looks to wait after a failed try, and looks left until the next. */
+  const marks = new Map<string, { wait: number; left: number }>();
+
+  const requireUnlocked = (): void => { if (!d.unlocked()) throw new KnowFillerLockedError(); };
+
+  /** One viewer; a letter that still waits afterwards marks them. `fresh` starts the wait again at one look. */
+  async function runOne(viewer: string, fresh: boolean): Promise<void> {
+    let waiting: boolean;
+    try { waiting = (await d.sender.run(viewer)).waiting; } catch { waiting = true; }
+    const had = marks.get(viewer);
+    if (!waiting) { marks.delete(viewer); return; }
+    const wait = fresh || !had ? 1 : Math.min(had.wait * 2, KNOW_FILLER_MAX_WAIT_LOOKS);
+    marks.set(viewer, { wait, left: wait });
+  }
+
+  async function runAll(except: string | null): Promise<void> {
+    for (const viewer of await d.viewers()) {
+      if (viewer === except) continue;
+      if (!d.unlocked()) return; // locked meanwhile: the unlock repair takes it from here
+      await runOne(viewer, true);
+    }
+  }
+
+  return {
+    async nudge(event) {
+      requireUnlocked();
+      if (event.kind === 'gone') {
+        // Nothing goes to this person at this moment, of any kind: their row is deleted, never run.
+        if ((await d.latched(event.contact)) !== true) throw new Error('a Block or a Remove latches before the Know filler is told');
+        marks.delete(event.contact);
+        await d.forgetRow(event.contact);
+        await d.receiver.forgetKnowPeer(event.contact);
+        await runAll(event.contact);
+        return;
+      }
+      if (event.kind === 'linked') {
+        if ((await d.receiver.openKnowRow(event.contact)) === 'open') await d.receiver.askForEmptyKnowRows([event.contact]);
+      }
+      await runAll(null);
+    },
+
+    async look() {
+      if (marks.size === 0 || !d.unlocked()) return;
+      for (const [viewer, m] of [...marks]) {
+        m.left -= 1;
+        if (m.left > 0) continue;
+        if (!d.unlocked()) return;
+        await runOne(viewer, false);
+      }
+    },
+
+    async repair() {
+      requireUnlocked();
+      const viewers = await d.viewers();
+      for (let i = 0; i < viewers.length; i++) {
+        if (i > 0 && i % KNOW_FILLER_REPAIR_SLICE === 0) await d.pause();
+        if (!d.unlocked()) return;
+        const viewer = viewers[i];
+        // One contact at a time, nothing held across the awaits: a message can be handled in between.
+        let row: 'open' | 'latched';
+        try { row = await d.receiver.openKnowRow(viewer); } catch { continue; } // a latch or a row that can't be read now: the next unlock tries again
+        if (row !== 'open') continue;
+        try { await d.receiver.askForEmptyKnowRows([viewer]); } catch { /* the empty row stays the sign that a table is owed */ }
+        await runOne(viewer, true);
+      }
+    },
+
+    marked() {
+      return [...marks.keys()];
+    },
+  };
+}

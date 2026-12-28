@@ -292,9 +292,12 @@ export interface KnowSenderDeps {
   onUnreadable?(viewer: string, contacts: readonly string[]): void;
 }
 
+/** How a run ended: `waiting` is true when it stopped at its round limit, so a letter may still wait for this viewer. A run that fails throws. */
+export interface KnowRunEnd { waiting: boolean }
+
 export interface KnowSender {
   /** Plans and sends for one viewer until nothing waits. Runs for one viewer never overlap; a call during a run makes it go once more. */
-  run(viewer: string, opts?: { ask?: boolean }): Promise<void>;
+  run(viewer: string, opts?: { ask?: boolean }): Promise<KnowRunEnd>;
   /** The Trust field as last sent to `viewer`; zeros before the first letter. */
   fieldFor(viewer: string): Promise<Uint8Array>;
 }
@@ -303,7 +306,7 @@ export interface KnowSender {
 const KNOW_SEND_ROUNDS = 8;
 
 export function createKnowSender(d: KnowSenderDeps): KnowSender {
-  const running = new Map<string, { again: boolean; ask: boolean; done: Promise<void> }>();
+  const running = new Map<string, { again: boolean; ask: boolean; done: Promise<KnowRunEnd> }>();
 
   /** The stored letters, in order: each to the carrier, then cleared. Returns whether any went. */
   async function sendPending(viewer: string): Promise<boolean> {
@@ -356,13 +359,15 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
     if (unreadable.length > 0) d.onUnreadable?.(viewer, unreadable);
   }
 
-  async function once(viewer: string, ask: boolean): Promise<void> {
+  /** Returns whether it stopped at the round limit (a letter may still wait). */
+  async function once(viewer: string, ask: boolean): Promise<boolean> {
     // What a stop left behind goes first, then the plan; after every clear the plan runs again until it has no letter.
     await sendPending(viewer);
     for (let round = 0; round < KNOW_SEND_ROUNDS; round++) {
       await plan(viewer, ask && round === 0);
-      if (!(await sendPending(viewer))) return;
+      if (!(await sendPending(viewer))) return false;
     }
+    return true;
   }
 
   return {
@@ -373,13 +378,13 @@ export function createKnowSender(d: KnowSenderDeps): KnowSender {
         state.ask = state.ask || !!opts.ask;
         return state.done;
       }
-      const next = { again: false, ask: false, done: Promise.resolve() };
+      const next = { again: false, ask: false, done: Promise.resolve<KnowRunEnd>({ waiting: false }) };
       next.done = (async () => {
         try {
           let ask = !!opts.ask;
           for (;;) {
-            await once(viewer, ask);
-            if (!next.again) return;
+            const waiting = await once(viewer, ask);
+            if (!next.again) return { waiting };
             ask = next.ask;
             next.again = false;
             next.ask = false;
@@ -410,7 +415,7 @@ export function createKnowWiring(d: Omit<KnowReceiverDeps, 'onAsk' | 'fieldFor' 
   // the carrier owes for our refs are taken and don't pile up in its row.
   d.carrier.onPhoneAcked(async () => {});
   const sender = createKnowSender(d);
-  const receiver = createKnowReceiver({ ...d, onAsk: (peer) => sender.run(peer, { ask: true }), fieldFor: (peer) => sender.fieldFor(peer) });
+  const receiver = createKnowReceiver({ ...d, onAsk: async (peer) => { await sender.run(peer, { ask: true }); }, fieldFor: (peer) => sender.fieldFor(peer) });
   // A reset row lost what this phone had sent under it: the viewer starts again with a FULL from the book as it is.
   d.carrier.onRowReset(async (peer) => {
     await d.forgetRow(peer);

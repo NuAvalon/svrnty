@@ -205,6 +205,22 @@ test('made private while a letter waits: the waiting letter goes, and the emptyi
   assert.ok(holdsNone(w.viewerTable(), [A, B, P]));
 });
 
+test('a run says how it ended: waiting is false when the plan had no more letter, true when it stopped at its round limit', async () => {
+  const w = await world();
+  assert.deepEqual(await w.sender.run(V), { waiting: false }, 'the first table went and nothing waits');
+  // Every letter that leaves flips A's setting, so every plan after it has one more letter: the run stops at its round limit.
+  let hidden = false;
+  w.state.onSend = () => { hidden = !hidden; w.book.set(A, entry(A, hidden ? { visibility: 'hidden' } : {})); };
+  hidden = true;
+  w.book.set(A, entry(A, { visibility: 'hidden' }));
+  const before = w.sent.length;
+  assert.deepEqual(await w.sender.run(V), { waiting: true });
+  assert.equal(w.sent.length - before, 8, 'eight rounds, one letter each');
+  // Control: the flipping stops; the next run sends what is still owed and ends with nothing waiting.
+  w.state.onSend = null;
+  assert.deepEqual(await w.sender.run(V), { waiting: false });
+});
+
 test('no pair key for the viewer: nothing is computed and nothing is sent', async () => {
   for (const none of [null, { current: null, others: [{ key: keyOf(V), state: 'waiting' as const, passId: 'w' }] }]) {
     const w = await world();
