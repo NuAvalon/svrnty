@@ -1934,6 +1934,10 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
             continue;
           }
         }
+        // Set only when THIS removal took the update out and the row, after drain and its save, is not ended and holds nothing: then the
+        // next pass would only read it to find it empty. A row gone, an update already gone (another tab) or an ended row goes round
+        // the loop as before, which stops at ended and never deletes an ended row.
+        let emptied = false;
         try {
           await locked(async () => {
             const cur = await getRow(id);
@@ -1946,12 +1950,14 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
             if (!(role === 'leaving' && (await newerRowUsed(id, peer)))) await drain({ id, peer }, cur);
             if (cur.recvHighest !== highest) cur.ackOwedAt = cur.ackOwedAt ?? deps.now();
             await save(id, cur, role ?? undefined);
+            emptied = !cur.ended && (cur.inbox?.length ?? 0) === 0;
           });
         } catch {
           // The update was handed over but could not be taken out of the row: it is handed over again, after a wait, not in a loop.
           tagRetryAt.set(`${id}\n${e.feature}`, deps.now() + RETRY_MS);
           return;
         }
+        if (emptied) return dropIfSpent(id, peer);
         removed = true;
         break; // the row changed: read it again
       }
@@ -2309,14 +2315,21 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       if (st.ended) return 'refused';
       const opened = await openOn(r, st, sealed);
       if (!opened) continue;
+      // Taken before receiveOn, which changes this same object. The mark is only ever set (noteProved), never cleared, and nothing in
+      // a receive replaces the row under this lock: once it is set, the re-read below for an update or an ack (both open as `inner`)
+      // would only find it set again. A marker (it announces a new key epoch: rare) keeps its re-read as before.
+      const wasProved = !!st.proved;
+      let isUpdate = false;
       let result: ReceiveResult;
-      if ('inner' in opened && opened.inner) result = await receiveOn(r, st, opened.inner, now);
-      else {
+      if ('inner' in opened && opened.inner) {
+        isUpdate = true;
+        result = await receiveOn(r, st, opened.inner, now);
+      } else {
         const m = opened.marker;
         if (!m || m.type !== 'restore') return 'refused'; // the restore key carries markers only
         result = await applyMarker(r, st, m, now);
       }
-      if (result !== 'refused') await noteProved(r, (await getRow(r.id)) ?? st);
+      if (result !== 'refused' && !(isUpdate && wasProved)) await noteProved(r, (await getRow(r.id)) ?? st);
       return result;
     }
     return 'refused';
