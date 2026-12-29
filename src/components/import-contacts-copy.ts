@@ -32,10 +32,48 @@ export function vcfBookReadFailureMessage(err: unknown): string {
   return VCF_BOOK_READ_FAILED;
 }
 
-/** The sentence for an import that stopped part-way: the blocked-upgrade sentence for that coded stop, else the contact book's own import sentence (the real error is logged by tag only). */
-export function vcfImportFailureMessage(err: unknown): string {
+/** How far the adding of new contacts got: `done` are written and stay, `total` were to be added. */
+export interface AddProgress { done: number; total: number }
+
+/**
+ * The sentence for an import that stopped part-way: the blocked-upgrade sentence for that coded stop; the count when it stopped between two groups of new contacts, because then the count is known;
+ * else the contact book's own import sentence (the real error is logged by tag only).
+ */
+export function vcfImportFailureMessage(err: unknown, at?: AddProgress): string {
   const blocked = dbUpgradeBlockedMessage(err);
   if (blocked !== null) return blocked;
   console.error('Contacts import failed:', errorTag(err));
+  if (at && at.done > 0 && at.done < at.total) {
+    return `Stopped after ${at.done} of ${at.total}. ${at.done === 1 ? 'The one added is' : `The ${at.done} added are`} kept. Import the file again to add the rest; any added as separate contacts will be added again.`;
+  }
   return CONTACT_IO_MESSAGES.importUnknown;
+}
+
+/** While new contacts are written: only what is written counts. */
+export const vcfProgressLine = (at: AddProgress): string => `Adding contacts: ${at.done} of ${at.total}`;
+
+/** What an import did, one line for each thing that happened to somebody. `separate` = kept apart from the people they might be. */
+export function vcfDoneLines(n: { added: number; merged: number; separate: number }): string[] {
+  const lines: string[] = [];
+  if (n.added > 0) lines.push(`Added ${n.added} new contact${n.added === 1 ? '' : 's'}.`);
+  if (n.merged > 0) lines.push(`${n.merged} ${n.merged === 1 ? 'was' : 'were'} already in your book.`);
+  if (n.separate === 1) lines.push("1 was added as a separate contact, because it matched more than one person or would add a new number, email or handle to a trusted contact. Importing this file again adds it again.");
+  if (n.separate > 1) lines.push(`${n.separate} were added as separate contacts, because each matched more than one person or would add a new number, email or handle to a trusted contact. Importing this file again adds them again.`);
+  return lines;
+}
+
+/** How many rows of a long list are drawn. Everybody is imported, drawn or not. */
+export const VCF_ROWS_SHOWN = 100;
+
+/** The line under a list that is longer than what is drawn, or null. A row of the first list is merged into somebody; a row of the second is added. */
+export function vcfMoreLine(shown: number, total: number, list: 'merge' | 'review'): string | null {
+  if (total <= shown) return null;
+  return `Showing ${shown} of ${total}. Import ${list === 'merge' ? 'updates' : 'takes'} all ${total}.`;
+}
+
+/** The rows that are drawn: every row to warn about, however many, and then others up to the limit. The order is otherwise the file's. */
+export function vcfRowsShown<T>(rows: readonly T[], warn: (row: T) => boolean): T[] {
+  if (rows.length <= VCF_ROWS_SHOWN) return [...rows];
+  const warned = rows.filter(warn);
+  return [...warned, ...rows.filter((r) => !warn(r)).slice(0, Math.max(0, VCF_ROWS_SHOWN - warned.length))];
 }

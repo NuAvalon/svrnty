@@ -51,6 +51,14 @@ const asSource = (e: Partial<TrustEdge>): ChannelSource => ({
 /** Trusted-living = rank 2 (dedup.ts rank()): a linked svrnty identity (fingerprint) AND trusted. */
 const isTrustedLiving = (e: TrustEdge): boolean => !!e.peer_fingerprint && e.trusted;
 
+/** Does a value hold anything at all? Raw values count: a phone number that can't be normalized is still something. */
+const holds = (v: unknown): boolean =>
+  Array.isArray(v) ? v.some(holds) : v && typeof v === 'object' ? Object.values(v).some(holds) : v !== undefined && v !== null && v !== '';
+
+/** Somebody known by a name and nothing else (a note may stand beside it): no key, no email, no number, no handle. null for everybody else, and for somebody without a name. */
+const nameOnlyKey = (e: Partial<TrustEdge>): string | null =>
+  !e.peer_name || e.peer_fingerprint || e.peer_public_key || e.peer_email || holds(e.contact_info) ? null : JSON.stringify([e.peer_name, e.notes || '']);
+
 /** The keys a match is made of, each once. */
 const matchKeys = (e: ChannelSource): Set<string> =>
   new Set(edgeChannels(e).map(dedupKey).filter((k): k is string => k !== null));
@@ -77,13 +85,24 @@ function matcher(existing: TrustEdge[]): (src: ChannelSource) => TrustEdge[] {
 /**
  * Classify each imported contact against the existing living book.
  * Idempotent: re-importing the same card re-matches its own channel → auto-merge, never a new fresh row.
+ * Somebody with only a name has no channel to match. They are matched by exactly that name and note, against a book entry that holds nothing else either, and each entry answers for ONE
+ * imported row: two people of one name in a file stay two people, and the same file again adds neither.
  */
 export function dedupeContacts(incoming: Partial<TrustEdge>[], existing: TrustEdge[]): DedupPlan {
   const plan: DedupPlan = { autoMerge: [], review: [], fresh: [] };
   if (incoming.length === 0) return plan;
   const matchesOf = matcher(existing);
+  const byName = new Map<string, TrustEdge[]>();
+  for (const e of existing) {
+    const k = nameOnlyKey(e);
+    if (k === null) continue;
+    const list = byName.get(k);
+    if (list) list.push(e); else byName.set(k, [e]);
+  }
   for (const inc of incoming) {
-    const matches = matchesOf(asSource(inc));
+    const nameKey = nameOnlyKey(inc);
+    const sameName = nameKey === null ? undefined : byName.get(nameKey)?.shift();
+    const matches = sameName ? [sameName] : matchesOf(asSource(inc));
     if (matches.length === 1) {
       const target = matches[0];
       const survivor = livingWinsMerge(target, inc);
