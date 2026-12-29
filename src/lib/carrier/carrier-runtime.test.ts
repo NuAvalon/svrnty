@@ -74,7 +74,7 @@ function lockManager() {
 }
 
 /** One tab: a runtime over a fake carrier that records its ticks and repairs. */
-function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, opts: { verified?: (o: string) => boolean; tick?: () => Promise<void>; repair?: () => Promise<'none'> } = {}) {
+function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, opts: { verified?: (o: string) => boolean; tick?: () => Promise<void>; repair?: () => Promise<'none'>; due?: (now: number) => Promise<void> } = {}) {
   const ticks: number[] = [];
   const repairs: string[][] = [];
   const built: string[] = [];
@@ -85,6 +85,7 @@ function tab(lm: ReturnType<typeof lockManager>, c: ReturnType<typeof clock>, op
       return {
         tick: opts.tick ?? (async (now: number) => { ticks.push(now); }),
         repair: opts.repair ?? (async (peers: string[]) => { repairs.push(peers); return 'none' as const; }),
+        ...(opts.due ? { due: opts.due } : {}),
       };
     },
     knownPeers: async () => ['c3'.repeat(32), 'd4'.repeat(32)],
@@ -355,4 +356,40 @@ test('R16 a ring DURING the start\'s repair looks nothing until the repair has e
   await c.advance(DOORBELL_GAP_MS);
   assert.equal(looks.length, n + 1, 'a ring after the start looks at once');
   t.rt.onLock();
+});
+
+test('R16 DUE: asked at every look, after the tick, with the time; a tick that throws does not skip it', async () => {
+  const lm = lockManager(); const c = clock();
+  const order: string[] = [];
+  const t = tab(lm, c, { tick: async () => { order.push('tick'); throw new Error('boom'); }, due: async (now) => { order.push(now === c.now() ? 'due' : 'wrong time'); } });
+  t.rt.onUnlock(A);
+  await c.advance(2 * TICK_MS);
+  assert.deepEqual(order, ['tick', 'due', 'tick', 'due', 'tick', 'due']);
+});
+
+test('R17 a DUE that throws, at once or later, never stops the next look', async () => {
+  for (const due of [async () => { throw new Error('late'); }, (() => { throw new Error('sync'); }) as unknown as () => Promise<void>]) {
+    const lm = lockManager(); const c = clock();
+    const t = tab(lm, c, { due });
+    t.rt.onUnlock(A);
+    await c.advance(3 * TICK_MS);
+    assert.deepEqual([t.ticks.length, t.rt.dueDropped()], [4, 4], 'every look ran, and every failure is counted');
+  }
+});
+
+test('R18 DUE in two tabs: only the lock holder asks; a lock during the tick means it is not asked any more', async () => {
+  const lm = lockManager(); const c = clock();
+  const asked = [0, 0];
+  let release: (() => void) | null = null;
+  let looks = 0;
+  const t1 = tab(lm, c, { due: async () => { asked[0] += 1; }, tick: async () => { looks += 1; if (looks === 3) await new Promise<void>((r) => { release = r; }); } });
+  const t2 = tab(lm, c, { due: async () => { asked[1] += 1; } });
+  t1.rt.onUnlock(A); t2.rt.onUnlock(A);
+  await c.advance(2 * TICK_MS);
+  assert.deepEqual([looks, ...asked], [3, 2, 0], 'the third look is held open in its tick');
+  t1.rt.onLock();
+  release!();
+  await c.advance(TICK_MS);
+  assert.equal(asked[0], 2, 'locked: nothing more is asked');
+  assert.ok(asked[1] >= 1, 'the other tab took over');
 });

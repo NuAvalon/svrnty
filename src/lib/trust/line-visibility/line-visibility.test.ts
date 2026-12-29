@@ -9,7 +9,7 @@ import { createLinePublisher, type LinePublisherArgs } from './publisher';
 import { createLineViewer } from './viewer';
 import { decodeLineCell, encodeFillerCell, encodeLineCell, encodeLineCells, LINE_CELL_BYTES, type LineCellPayload } from './wire';
 import { DELETE_GROUP_NOTICE_COPY, KEY_ONLY_STATUS_COPY, KNOW_COMPARING_COPY, KNOW_HIDE_EFFECT_COPY, NEUTRAL_UNSHARED_COPY, excludeToggleNotice, formatLastSeen, knowRunStateCopy, linkStatusCopy, notLinkedNotice, viewerLineScreen } from './copy';
-import type { Bonds, Carrier, CarrierIncoming, CarrierOutgoing, ContactRelation, IsLinked, KnowEngine, KnowRunState, LitBond, LineSlotItem } from './types';
+import type { Bonds, Carrier, CarrierIncoming, CarrierOutgoing, ContactRelation, IsLinked, KnowEngine, KnowRunState, LitBond, LineSlotItem, PublisherPersistedState } from './types';
 
 const DAY = 86_400_000;
 const NOW = 1_800_000_000_000;
@@ -1658,4 +1658,447 @@ test('V2 a new era drops a chunk held from the old era: a chunk of the new era w
   await f.viewer.handleIncoming({ peer: A, era: 0, seq: next, g: 0, feature: 'line', body: half(0) }); // held, waiting for chunk 1
   await f.viewer.handleIncoming({ peer: A, era: 1, seq: BigInt(1), g: 0, feature: 'line', body: half(1) }); // the new era's chunk 1
   assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1, 'no set assembled across eras: what was drawn stays');
+});
+
+// E: my own epoch for a bond never goes back, whoever raised it last.
+const lineHoldsBetween = (as: Uint8Array[], bs: Uint8Array[]) => as.some((x) => bs.some((y) => lineHolds(x, A, y, B) || lineHolds(y, B, x, A)));
+async function epochPair(e = 0) {
+  const kAB = key32('epochs');
+  const carrierA = new FakeCarrier();
+  const carrierB = new FakeCarrier();
+  const contactsA = [rel(B), rel(V)];
+  const contactsB = [rel(A), rel(V), rel(X), rel(C)];
+  const { publisher: pA } = makePublisher({ myFp: A, carrier: carrierA, bonds: new FakeBonds([bondWith(B, kAB, { e })]), getContacts: () => contactsA });
+  const { publisher: pB } = makePublisher({ myFp: B, carrier: carrierB, bonds: new FakeBonds([bondWith(A, kAB, { e }), bondWith(C, key32('epochs-c'))]), getContacts: () => contactsB });
+  const seen = { A: 0, B: 0 };
+  /** Hands the partner every letter not handed over yet and returns the epochs in them. */
+  const flush = async (who: 'A' | 'B'): Promise<number[]> => {
+    const [from, to, me, you] = who === 'A' ? [carrierA, pB, A, B] : [carrierB, pA, B, A];
+    const told: number[] = [];
+    while (seen[who] < from.batches.length) {
+      for (const out of from.batches[seen[who]++].filter((o) => o.peer === you)) {
+        told.push(...(payload(out.body).eBumps ?? []).map((bump) => bump.e));
+        await to.handleIncomingControl({ peer: me, seq: BigInt(1), g: 0, feature: 'line', body: out.body });
+      }
+    }
+    return told;
+  };
+  const settle = async () => { for (let i = 0; i < 4; i += 1) { await flush('A'); await flush('B'); } };
+  const slotsTo = async (publisher: typeof pA, carrier: FakeCarrier, viewer: string): Promise<Uint8Array[]> => {
+    const n = carrier.batches.length;
+    await publisher.publish({ forceFull: true });
+    return payloadsFor(carrier.batches.slice(n).flat(), viewer).flatMap((p) => (p.adds ?? []).map((item) => item.slot));
+  };
+  const lineAtV = async () => lineHoldsBetween(await slotsTo(pA, carrierA, V), await slotsTo(pB, carrierB, V));
+  const nameToB = (n: number) => pB.handleIncomingControl({
+    peer: A, seq: BigInt(9), g: 0, feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [], eBumps: [{ peer: B, e: n }] }),
+  });
+  await pA.publish();
+  await pB.publish();
+  await settle();
+  return { pA, pB, carrierA, carrierB, flush, settle, slotsTo, lineAtV, nameToB };
+}
+
+const EPOCH_ROADS: Array<[string, (p: ReturnType<typeof createLinePublisher>) => Promise<unknown>]> = [
+  ['a Block of somebody else', (p) => p.onRemoveOrBlock(X)],
+  ['leaving somebody out', (p) => p.onExcludePerson(X)],
+  ['hiding this bond', (p) => p.onHideBond(A)],
+  ['raising this bond', (p) => p.onRaiseLevel(A)],
+];
+for (const [name, act] of EPOCH_ROADS) {
+  test(`E1 ${name}, after the partner named epoch 50: mine is 51 on both sides, and the line still holds`, async () => {
+    const w = await epochPair();
+    await w.nameToB(50);
+    await w.flush('B');
+    await act(w.pB);
+    assert.deepStrictEqual(await w.flush('B'), [51]);
+    await w.settle();
+    assert.ok(await w.lineAtV());
+  });
+  test(`E2 control: ${name}, the partner named nothing: mine goes up by one each time`, async () => {
+    const w = await epochPair();
+    await act(w.pB);
+    assert.deepStrictEqual(await w.flush('B'), [1]);
+    await w.pB.onHideBond(A);
+    assert.deepStrictEqual(await w.flush('B'), [2]);
+    await w.settle();
+    assert.ok(await w.lineAtV());
+  });
+}
+
+test('E3 the ordinary case: A changes the epoch three times, then B blocks X: a new epoch, no old line mark comes back', async () => {
+  const w = await epochPair();
+  const old: Uint8Array[] = await w.slotsTo(w.pB, w.carrierB, V);
+  for (let i = 0; i < 3; i += 1) {
+    await w.pA.onHideBond(B);
+    await w.settle();
+    old.push(...await w.slotsTo(w.pB, w.carrierB, V));
+  }
+  await w.settle();
+  await w.pB.onRemoveOrBlock(X);
+  assert.deepStrictEqual(await w.flush('B'), [4]);
+  await w.settle();
+  const known = new Set(old.map((slot) => bytesToHex(slot)));
+  const now = await w.slotsTo(w.pB, w.carrierB, V);
+  assert.ok(now.length > 0 && now.every((slot) => !known.has(bytesToHex(slot))));
+  assert.ok(await w.lineAtV());
+});
+
+test('E4 a number too far above mine is not taken; the furthest allowed one is', async () => {
+  for (const [named, next] of [[0xffffffff, 1], [2 ** 20 + 1, 1], [2 ** 20, 2 ** 20 + 1]]) {
+    const w = await epochPair();
+    await w.nameToB(named);
+    await w.flush('B');
+    await w.pB.onRemoveOrBlock(X);
+    assert.deepStrictEqual(await w.flush('B'), [next], `named ${named}`);
+  }
+});
+
+test('E5 a bond whose epoch can rise no further goes dark alone: the viewer loses that line, a Block still reaches everybody, the other half stays', async () => {
+  const w = await epochPair(0xfffffffd);
+  const viewer = createLineViewer({
+    myFp: V, carrier: new FakeCarrier(), getContacts: () => [rel(A), rel(B), rel(C)], settings: createVisibilitySettings(), knowEngine: new FakeKnow(),
+    verifyLitStamp: (s) => verifyStamp(s), nowMs: () => NOW, isLinked: async () => true, trialInstantReleaseEnabled: false,
+  });
+  const seqs = new Map<string, bigint>();
+  const read = { A: 0, B: 0 };
+  /** Every letter either side wrote since the last look goes to the viewer, in order; then: how many lines it draws. */
+  const drawn = async (): Promise<number> => {
+    for (; read.A < w.carrierA.batches.length; read.A += 1) await deliverCells(viewer, seqs, A, w.carrierA.batches[read.A], V);
+    for (; read.B < w.carrierB.batches.length; read.B += 1) await deliverCells(viewer, seqs, B, w.carrierB.batches[read.B], V);
+    return (await viewer.drawnLines(NOW)).length;
+  };
+  assert.equal(await drawn(), 1, 'control: near the end the line is drawn');
+  await w.pB.onHideBond(A); // 0xfffffffe, the last epoch in use
+  await w.settle();
+  assert.equal(await drawn(), 1, 'control: the last epoch still draws it');
+  await w.pB.onHideBond(A);
+  assert.deepStrictEqual(await w.flush('B'), [0xffffffff]);
+  assert.equal(await drawn(), 0, 'the viewer keeps no old half of it');
+  await w.settle();
+  assert.equal(await drawn(), 0, 'nor once both sides know');
+  await w.pB.onHideBond(A); // once more: still nothing thrown
+  const n = w.carrierB.batches.length;
+  await w.pB.onRemoveOrBlock(X);
+  const last = w.carrierB.batches.slice(n).flat();
+  assert.deepStrictEqual(new Set(last.map((out) => out.peer)), new Set([A, V, X, C]));
+  assert.ok(payloadsFor(last, V).some((p) => (p.adds ?? []).length > 0), 'the half of the bond with C is still shown');
+  await w.settle();
+  assert.equal(await drawn(), 0);
+});
+
+test('E6 a spent bond stays dark after a restart, also while the partner goes on; only a new bond brings the line back', async () => {
+  let saved: PublisherPersistedState | null = null;
+  const stateStore = { load: async () => saved, save: async (s: PublisherPersistedState) => { saved = structuredClone(s); } };
+  const make = (over: Partial<LitBond>) => {
+    const carrier = new FakeCarrier();
+    const bonds = new FakeBonds([bondWith(A, key32('epochs'), over)]);
+    return { carrier, publisher: makePublisher({ myFp: B, carrier, bonds, getContacts: () => [rel(A), rel(V)], stateStore }).publisher };
+  };
+  const shown = async (w: ReturnType<typeof make>) => {
+    const n = w.carrier.batches.length;
+    await w.publisher.publish({ forceFull: true });
+    return payloadsFor(w.carrier.batches.slice(n).flat(), V).flatMap((p) => p.adds ?? []).length;
+  };
+  const partner = (w: ReturnType<typeof make>, e: number) => w.publisher.handleIncomingControl({
+    peer: A, seq: BigInt(3), g: 0, feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [], eBumps: [{ peer: B, e }] }),
+  });
+  const first = make({ e: 0xfffffffe });
+  assert.ok(await shown(first) > 0, 'control: shown before');
+  await first.publisher.onHideBond(A);
+  assert.equal(await shown(first), 0);
+  const again = make({ e: 0xfffffffe });
+  assert.equal(await shown(again), 0, 'after a restart');
+  await partner(again, 0xfffffffe);
+  assert.equal(await shown(again), 0, 'the partner still uses the old epoch');
+  const fresh = make({ g: 2, e: 0, kAB: key32('epochs-new') });
+  assert.ok(await shown(fresh) > 0, 'a new bond is shown');
+  await fresh.publisher.onHideBond(A);
+  const told = payloadsFor(fresh.carrier.batches.flat(), A).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e);
+  assert.deepStrictEqual(told, [1], 'and counts from its own start');
+});
+
+test('E7 one bond whose store throws stops nobody: the Block goes out, every bond gets a new epoch', async () => {
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(A, key32('epochs'), { e: 7 }), bondWith(C, key32('epochs-c'), { e: 2 })]);
+  const count = bonds.bumpE.bind(bonds);
+  bonds.bumpE = async (peer: string) => { if (peer === A) throw new Error('planned'); return count(peer); };
+  const { publisher } = makePublisher({ myFp: B, carrier, bonds, getContacts: () => [rel(A), rel(C), rel(V), rel(X)] });
+  await publisher.publish();
+  const n = carrier.batches.length;
+  assert.equal((await publisher.onRemoveOrBlock(X)).cutRecorded, true);
+  const last = carrier.batches.slice(n).flat();
+  assert.deepStrictEqual(new Set(last.map((out) => out.peer)), new Set([A, C, V, X]));
+  const told = (peer: string) => payloadsFor(last, peer).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e);
+  assert.deepStrictEqual([told(A), told(C)], [[8], [3]]);
+});
+
+for (const road of ['Block', 'hide'] as const) {
+  for (const fails of [false, true]) {
+    test(`E8 a partner's letter whose store ${fails ? 'fails' : 'works'} while my own ${road} raises the epoch: mine never goes back`, async () => {
+      let hold: Promise<void> | null = null;
+      let waiting = false;
+      const stateStore = {
+        load: async () => null,
+        save: async () => {
+          const until = hold;
+          if (!until) return;
+          hold = null;
+          waiting = true;
+          await until;
+          if (fails) throw new Error('planned');
+        },
+      };
+      const carrier = new FakeCarrier();
+      const { publisher } = makePublisher({ myFp: B, carrier, bonds: new FakeBonds([bondWith(A, key32('epochs'))]), getContacts: () => [rel(A), rel(V), rel(X)], stateStore });
+      await publisher.publish();
+      let open = () => {};
+      hold = new Promise<void>((done) => { open = done; });
+      const letter = publisher.handleIncomingControl({
+        peer: A, seq: BigInt(1), g: 0, feature: 'line',
+        body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [], eBumps: [{ peer: B, e: 50 }] }),
+      }).then(() => 'took', () => 'threw');
+      while (!waiting) await new Promise((next) => setTimeout(next, 1)); // the test's own time limit ends it if the letter never gets there
+      const marks = async () => {
+        const n = carrier.batches.length;
+        await publisher.publish({ forceFull: true });
+        return payloadsFor(carrier.batches.slice(n).flat(), V).flatMap((p) => itemKeys(p.adds));
+      };
+      await (road === 'Block' ? publisher.onRemoveOrBlock(X) : publisher.onHideBond(A));
+      const after = await marks();
+      open();
+      assert.equal(await letter, fails ? 'threw' : 'took', 'control');
+      assert.deepStrictEqual(await marks(), after, 'the marks after my own act are still the ones shown');
+      await publisher.onHideBond(A);
+      assert.deepStrictEqual(payloadsFor(carrier.batches.flat(), A).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e), [51, 52]);
+    });
+  }
+}
+
+test('E9 the bond list cannot be read at a Block: after a restart the next publish still sends the cut', async () => {
+  let saved: PublisherPersistedState | null = null;
+  const stateStore = { load: async () => saved, save: async (s: PublisherPersistedState) => { saved = structuredClone(s); } };
+  const bonds = new FakeBonds([bondWith(A, key32('epochs'))]);
+  let blocked = false; // what the address book says about X
+  const make = () => {
+    const carrier = new FakeCarrier();
+    return { carrier, publisher: makePublisher({ myFp: B, carrier, bonds, getContacts: () => [rel(A), rel(V), rel(X, { knows: !blocked, mutualTrust: !blocked })], stateStore }).publisher };
+  };
+  const cutTo = (w: ReturnType<typeof make>, peer: string) => payloadsFor(w.carrier.batches.flat(), peer).some((p) => p.cut === true);
+  const first = make();
+  await first.publisher.publish();
+  const list = bonds.listLit.bind(bonds);
+  blocked = true;
+  bonds.listLit = async () => { bonds.listLit = list; throw new Error('planned'); };
+  await assert.rejects(first.publisher.onRemoveOrBlock(X), /planned/);
+  assert.equal(cutTo(first, X), false, 'control: nothing went out');
+  const again = make();
+  await again.publisher.publish();
+  assert.equal(cutTo(again, X), true);
+  assert.equal(cutTo(again, V), false, 'control: only for that person');
+});
+
+test('E10 a bond list that still shows the old bond once does not bring its generation back', async () => {
+  const fresh = bondWith(A, key32('epochs-new'), { g: 2 });
+  const old = bondWith(A, key32('epochs'), { g: 1, e: 0 });
+  const bonds = new FakeBonds([fresh]);
+  const carrier = new FakeCarrier();
+  const { publisher } = makePublisher({ myFp: B, carrier, bonds, getContacts: () => [rel(A), rel(V)] });
+  await publisher.publish();
+  await publisher.onHideBond(A);
+  bonds.bonds.splice(0, 1, old);
+  await publisher.onHideBond(A);
+  bonds.bonds.splice(0, 1, fresh);
+  await publisher.onHideBond(A);
+  const told = payloadsFor(carrier.batches.flat(), A).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e);
+  assert.deepStrictEqual(told, [1, 2, 3]);
+});
+
+// W: many new epochs from one partner make one publish per window, not one each: every publish is a letter to every contact.
+const WINDOW = 10 * 60_000;
+function windowed(over: { stateStore?: LinePublisherArgs['stateStore']; at?: number } = {}) {
+  const clock = { now: over.at ?? NOW };
+  const carrier = new FakeCarrier();
+  const bonds = new FakeBonds([bondWith(A, key32('epochs')), bondWith(C, key32('epochs-c'))]);
+  const contacts = [rel(A), rel(C), rel(V), rel(X)];
+  const { publisher } = makePublisher({
+    myFp: B, carrier, bonds, getContacts: () => contacts, nowMs: () => clock.now, ...(over.stateStore ? { stateStore: over.stateStore } : {}),
+  });
+  const letter = (peer: string, more: Partial<LineCellPayload>) => publisher.handleIncomingControl({
+    peer, seq: BigInt(1), g: 0, feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [], ...more }),
+  });
+  const bump = (peer: string, e: number) => letter(peer, { eBumps: [{ peer: B, e }] });
+  const toV = () => carrier.batches.flat().filter((out) => out.peer === V).length;
+  const marksAtV = async () => {
+    const n = carrier.batches.length;
+    await publisher.publish({ forceFull: true });
+    return payloadsFor(carrier.batches.slice(n).flat(), V).flatMap((p) => itemKeys(p.adds)).sort();
+  };
+  return { clock, carrier, publisher, letter, bump, toV, marksAtV };
+}
+function memoryStore() {
+  let saved: PublisherPersistedState | null = null;
+  return { load: async () => saved && structuredClone(saved), save: async (s: PublisherPersistedState) => { saved = structuredClone(s); }, now: () => saved };
+}
+
+for (const n of [1, 5, 20]) {
+  test(`W1 ${n} new epochs from one partner, a second apart: a third person gets one letter at once and at most one more at the window's end`, async () => {
+    const w = windowed();
+    await w.publisher.publish();
+    const before = w.toV();
+    for (let e = 1; e <= n; e += 1) {
+      await w.bump(A, e);
+      await w.publisher.publishDue(w.clock.now);
+      w.clock.now += 1000;
+    }
+    assert.equal(w.toV() - before, 1);
+    w.clock.now = NOW + WINDOW - 1;
+    await w.publisher.publishDue(w.clock.now);
+    assert.equal(w.toV() - before, 1, 'not before the end');
+    w.clock.now = NOW + WINDOW;
+    for (let i = 0; i < 3; i += 1) await w.publisher.publishDue(w.clock.now + i);
+    assert.equal(w.toV() - before, n > 1 ? 2 : 1);
+    const fresh = windowed();
+    await fresh.publisher.publish();
+    await fresh.bump(A, n);
+    assert.deepStrictEqual(await w.marksAtV(), await fresh.marksAtV(), 'and the last epoch is the one shown');
+  });
+}
+
+test('W2 the window is per partner, and starts again with the publish that served the one waiting', async () => {
+  const w = windowed();
+  await w.publisher.publish();
+  const n = w.toV();
+  await w.bump(A, 1);
+  await w.bump(C, 1);
+  assert.equal(w.toV() - n, 2, 'another partner has a window of their own');
+  await w.bump(A, 2);
+  w.clock.now += WINDOW;
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV() - n, 3);
+  w.clock.now += 1000;
+  await w.bump(A, 3);
+  assert.equal(w.toV() - n, 3, 'served a second ago: this one waits');
+  w.clock.now += WINDOW;
+  await w.bump(A, 4);
+  assert.equal(w.toV() - n, 4, 'the window is over: at once');
+});
+
+test('W3 while one waits, other letters from that partner start nothing either', async () => {
+  const w = windowed();
+  await w.publisher.publish();
+  await w.bump(A, 1);
+  await w.bump(A, 2);
+  const n = w.toV();
+  for (let i = 0; i < 5; i += 1) {
+    await w.letter(A, {});
+    await w.bump(A, 2);
+  }
+  assert.equal(w.toV(), n);
+});
+
+test('W4 a cut from a partner and my own acts never wait, and take the waiting one along', async () => {
+  const acts: Array<[string, (w: ReturnType<typeof windowed>) => Promise<unknown>]> = [
+    ['their cut', (w) => w.letter(A, { cut: true })],
+    ['my Block', (w) => w.publisher.onRemoveOrBlock(X)],
+    ['my hide', (w) => w.publisher.onHideBond(A)],
+    ['any publish', (w) => w.publisher.publish()],
+  ];
+  for (const [name, act] of acts) {
+    const w = windowed();
+    await w.publisher.publish();
+    await w.bump(A, 1);
+    await w.bump(A, 2);
+    const n = w.toV();
+    await act(w);
+    assert.equal(w.toV(), n + 1, name);
+    w.clock.now += WINDOW;
+    await w.publisher.publishDue(w.clock.now);
+    assert.equal(w.toV(), n + 1, `${name}: nothing is owed after it`);
+  }
+});
+
+test('W5 the app closes while one waits: after a restart it goes at the window\'s end, or at the first look if that has passed', async () => {
+  for (const [away, atOnce] of [[1000, false], [WINDOW + 1, true]] as const) {
+    const stateStore = memoryStore();
+    const first = windowed({ stateStore });
+    await first.publisher.publish();
+    await first.bump(A, 1);
+    await first.bump(A, 2);
+    const again = windowed({ stateStore, at: NOW + away });
+    await again.publisher.publishDue(again.clock.now);
+    assert.equal(again.toV(), atOnce ? 1 : 0, `${away}`);
+    again.clock.now = NOW + WINDOW;
+    await again.publisher.publishDue(Math.max(again.clock.now, NOW + away));
+    assert.equal(again.toV(), 1);
+    assert.equal(stateStore.now()?.publishOwed, false);
+  }
+});
+
+test('W6 new epochs that arrive while a publish is going start no chain of publishes', async () => {
+  const w = windowed();
+  await w.publisher.publish();
+  const n = w.toV();
+  const send = w.carrier.sendBatch.bind(w.carrier);
+  let e = 1;
+  w.carrier.sendBatch = async (outs) => {
+    if (e < 20) await w.bump(A, ++e); // the carrier runs handlers from inside a publish's own send
+    return send(outs);
+  };
+  await w.bump(A, 1);
+  for (let i = 0; i < 50; i += 1) await new Promise((next) => setImmediate(next));
+  assert.equal(w.toV() - n, 1);
+  w.clock.now += WINDOW;
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV() - n, 2);
+});
+
+test('W7 a publish that fails stays owed: the same letter makes it at once, publishDue tries again only after a minute', async () => {
+  const w = windowed();
+  await w.publisher.publish();
+  const n = w.toV();
+  w.carrier.failNextBatch = true;
+  await assert.rejects(w.bump(A, 1), /batch failed/);
+  await w.bump(A, 1);
+  assert.equal(w.toV() - n, 1, 'the letter came again');
+  await w.bump(A, 2);
+  w.clock.now += WINDOW;
+  w.carrier.failNextBatch = true;
+  await assert.rejects(w.publisher.publishDue(w.clock.now), /batch failed/);
+  w.clock.now += 5000;
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV() - n, 1, 'not at every look');
+  w.clock.now += 60_000;
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV() - n, 2);
+});
+
+test('W8 the clock is set back while one waits: it goes, rather than waiting for a time far off', async () => {
+  const w = windowed();
+  await w.publisher.publish();
+  await w.bump(A, 1);
+  await w.bump(A, 2);
+  const n = w.toV();
+  w.clock.now -= 30 * DAY;
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV(), n + 1);
+});
+
+test('W9 a waiting letter whose store fails leaves no mark: once the window is over it goes at once when it comes again', async () => {
+  const stateStore = memoryStore();
+  const w = windowed({ stateStore });
+  await w.publisher.publish();
+  await w.bump(A, 1);
+  const save = stateStore.save;
+  stateStore.save = async () => { throw new Error('planned'); };
+  await assert.rejects(w.bump(A, 2), /planned/);
+  stateStore.save = save;
+  w.clock.now += WINDOW;
+  await w.bump(C, 1); // somebody else's publish
+  const n = w.toV();
+  await w.bump(A, 2);
+  assert.equal(w.toV(), n + 1);
 });
