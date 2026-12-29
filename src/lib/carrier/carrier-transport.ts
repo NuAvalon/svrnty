@@ -33,6 +33,12 @@ export interface CarrierTransportDeps {
   /** What the relay stores for a cell of this sealed length; handed to the carrier as the transport's storedSize. */
   storedSize(sealedLength: number): number;
   maxPerWindow: number;
+  /** The largest sealed length that counts as SMALL (an update or a letter). A longer cell is bulk. */
+  smallSealedMax: number;
+  /** The largest request body a small cell can make, as posted. */
+  smallBodyMaxBytes: number;
+  /** How many small cells every window keeps room for: a bulk cell leaves only if that many requests and small bodies still fit after it. At least 1. No default. */
+  smallReserveCells: number;
   /** The relay's second limit per window: the bytes of the request bodies as posted. A body larger than this is never sent ('too-large'). No default. */
   maxBytesPerWindow: number;
   windowMs: number;
@@ -63,6 +69,11 @@ function* inOrder(queues: Map<string, number[]>, cells: Cell[], busy: Map<string
 }
 
 export function createCarrierTransport(deps: CarrierTransportDeps) {
+  // A reserve that can't be kept would hold every bulk cell for ever, or none: refused here, at the start.
+  const whole = (n: number, min: number) => Number.isInteger(n) && n >= min;
+  if (!whole(deps.smallReserveCells, 1) || !whole(deps.smallBodyMaxBytes, 1) || !whole(deps.smallSealedMax, 0)) throw new Error('the small-cell reserve needs whole numbers');
+  if (deps.maxPerWindow <= deps.smallReserveCells) throw new Error('the request limit cannot hold a bulk cell and the reserve');
+  if (deps.maxBytesPerWindow <= deps.smallReserveCells * deps.smallBodyMaxBytes) throw new Error('the byte limit cannot hold a bulk cell and the reserve');
   const expired = Symbol();
   const resting = new Map<string, number>();
   /** How often in a row a mailbox answered "busy". */
@@ -138,19 +149,22 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
 
   // The one way a request leaves, for both doors: one window, one request shape, one reading of the answers.
   // `allowed` is asked right before each request. `charged` runs once a request is about to leave.
-  async function send(box: string, body: string, allowed: () => Promise<boolean>, call: Call, charged: () => void): Promise<Sent> {
+  // `small`: a small cell may use the whole window; a bulk cell leaves only if the reserve still fits after it.
+  async function send(box: string, body: string, allowed: () => Promise<boolean>, call: Call, charged: () => void, small: boolean): Promise<Sent> {
     for (const repeat of [false, true]) {
       if (!(await allowed())) break;
       // Check and charge synchronously with fetch, including on a retry.
       const at = call.time();
       const rest = resting.get(box) ?? at;
       const size = new TextEncoder().encode(body).length;
-      // Larger than a whole window: putting it off would put it off for ever, so it is not sent, and said so.
-      if (size > deps.maxBytesPerWindow) {
+      const keepCells = small ? 0 : deps.smallReserveCells;
+      const keepBytes = keepCells * deps.smallBodyMaxBytes;
+      // Larger than a whole window (less the reserve, for bulk): putting it off would put it off for ever, so it is not sent, and said so.
+      if (size + keepBytes > deps.maxBytesPerWindow) {
         count('too-large');
         return { mailboxAck: false };
       }
-      const noRoom = (now: number) => full(now) || (now < windowEnd && usedBytes + size > deps.maxBytesPerWindow);
+      const noRoom = (now: number) => full(now) || (now < windowEnd && (used + 1 + keepCells > deps.maxPerWindow || usedBytes + size + keepBytes > deps.maxBytesPerWindow));
       if (noRoom(at) || at < rest) {
         if (repeat) break;
         count('deferred');
@@ -285,7 +299,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
           continue;
         }
 
-        const sent = await send(box, body, () => allowed(cell.peer), call, () => pending.delete(index));
+        const sent = await send(box, body, () => allowed(cell.peer), call, () => pending.delete(index), cell.sealed.length <= deps.smallSealedMax);
         pending.delete(index);
         Object.assign(reply, sent);
         if (sent.mailboxAck) failed.delete(box);
@@ -360,7 +374,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
           count('seal-error');
           continue;
         }
-        const sent = await send(box, body, allowed, call, () => pending.delete(index));
+        const sent = await send(box, body, allowed, call, () => pending.delete(index), true); // a last letter counts as small
         pending.delete(index);
         replies[index] = sent;
         if (sent.mailboxAck) failed.delete(box);

@@ -27,6 +27,7 @@ function rig(over: Partial<CarrierTransportDeps> = {}) {
     isLatched: async () => false,
     sealForBox: () => bytes(envelope),
     storedSize: (n) => n,
+    smallSealedMax: 1180, smallBodyMaxBytes: 200, smallReserveCells: 1,
     ...over,
     async fetch(url, options) {
       const { mailbox_id, blob } = JSON.parse(String(options.body));
@@ -291,11 +292,13 @@ test('each throwing dependency still leaves a reply for every input', async () =
 });
 
 test('deferred cells never count as refusals and refused cells are never deferred', async () => {
-  const t = rig({ maxPerWindow: 1, fetch: async () => ({ status: 413 }) });
-  const [first, second] = await t.depositBatch(batch(2));
+  // Two places (the reserve of one needs a request limit above it): both are spent on refusals, the third cell waits.
+  const t = rig({ maxPerWindow: 2, fetch: async () => ({ status: 413 }) });
+  const [first, second, third] = await t.depositBatch(batch(3));
   assert.equal('deferred' in first, false);
-  assert.equal(second.deferred, true);
-  assert.deepEqual(t.counters, ['refused', 'deferred']);
+  assert.equal('deferred' in second, false);
+  assert.equal(third.deferred, true);
+  assert.deepEqual(t.counters, ['refused', 'refused', 'deferred']);
 });
 
 test('counts and failure details reveal no input or adapter text', async () => {
@@ -309,10 +312,13 @@ test('counts and failure details reveal no input or adapter text', async () => {
 });
 
 test('a spent last place prevents retry without relabelling the attempted cell', async () => {
-  const t = rig({ maxPerWindow: 1, fetch: async () => { throw new Error(); } });
-  const [r] = await t.depositBatch(batch(1));
-  assert.equal(t.posts.length, 1);
-  assert.deepEqual(r, { peer: '1', mailboxAck: false });
+  // Two places: the first is spent on an answered request, so the failing one has the last place and is not tried again.
+  let calls = 0;
+  const t = rig({ maxPerWindow: 2, fetch: async () => { if (calls++ === 0) return { status: 200 }; throw new Error(); } });
+  assert.equal((await t.depositBatch(batch(1)))[0].mailboxAck, true);
+  const [r] = await t.depositBatch([cell('2')]);
+  assert.equal(t.posts.length, 2);
+  assert.deepEqual(r, { peer: '2', mailboxAck: false });
 });
 
 test('a stalled route cannot outlive the call budget or start a late request', async () => {
@@ -521,4 +527,58 @@ test('W4 a body larger than the whole window is never sent and never deferred: c
   }
   assert.equal(t.posts.length, 0);
   assert.deepEqual(t.counters.filter((c) => c === 'too-large'), ['too-large', 'too-large']);
+});
+
+// ── R: room kept in every window for small cells (a Block must not wait behind bulk) ─────────────────────────────────────
+const BULK = 8348;
+const bulk = (peer: string) => cell(peer, BULK);
+
+test('R1 the request reserve: bulk stops while room for the reserved small cells is left, and that many small cells for others leave in the same window', async () => {
+  const t = rig({ maxPerWindow: 4, smallReserveCells: 2 });
+  const out = await t.depositBatch(['1', '2', '3', '4'].map(bulk));
+  assert.deepEqual(out.map((r) => r.mailboxAck), [true, true, false, false], 'two bulk cells leave, two keep the reserve free');
+  assert.deepEqual(out.slice(2).map((r) => [r.deferred, r.holdUntil]), [[true, 60100], [true, 60100]], 'the held bulk cells wait for the window end, not a refusal');
+  const blocks = await t.depositBatch([cell('b1'), cell('b2')]);
+  assert.deepEqual(blocks.map((r) => r.mailboxAck), [true, true], 'the reserved small cells leave in the same window');
+  assert.equal(t.posts.length, 4);
+});
+
+test('R2 the byte reserve: a bulk body leaves only if the reserved small bodies still fit after it', async () => {
+  const sizes: Record<string, number> = { '1': 3000, '2': 3000, '3': 3000, '4': 3000, b1: 100, b2: 100 };
+  const env = (p: string) => new TextDecoder().decode(sized(sizes)({ peer: p }));
+  const B = bodyLen('1', env('1')), S = Math.max(bodyLen('b1', env('b1')), bodyLen('b2', env('b2')));
+  // three bulk bodies and two small ones fit; a fourth bulk body fits too if the reserve is ignored, and then only one small one would
+  const room = 3 * B + 2 * S + (B - 1);
+  assert.ok(4 * B <= room && 4 * B + S <= room && 4 * B + 2 * S > room, 'the window is sized so that only the reserve tells the cases apart');
+  const t = rig({ maxPerWindow: 100, maxBytesPerWindow: room, smallReserveCells: 2, smallBodyMaxBytes: S, sealForBox: sized(sizes) });
+  const out = await t.depositBatch(['1', '2', '3', '4'].map(bulk));
+  assert.deepEqual(out.map((r) => r.mailboxAck), [true, true, true, false], 'the fourth bulk body would eat the reserve: it waits');
+  assert.deepEqual([out[3].deferred, out[3].holdUntil], [true, 60100]);
+  const blocks = await t.depositBatch([cell('b1'), cell('b2')]);
+  assert.deepEqual(blocks.map((r) => r.mailboxAck), [true, true], 'both reserved small bodies leave in the same window');
+});
+
+test('R3 a small cell may use the whole window, the reserve included; a bulk cell held for the reserve does not stop small cells behind it in the same call', async () => {
+  const t = rig({ maxPerWindow: 3, smallReserveCells: 2 });
+  const out = await t.depositBatch([bulk('1'), bulk('2'), cell('a1'), cell('a2')]);
+  // the small heads rank first and take two requests; the one left is within the reserve of two, so no bulk cell may take it
+  assert.deepEqual(out.map((r) => r.mailboxAck), [false, false, true, true], 'the two small cells leave, the bulk ones wait');
+  assert.ok(out.slice(0, 2).every((r) => r.deferred === true), 'held, not refused');
+  assert.deepEqual((await t.depositBatch([cell('a3')])).map((r) => r.mailboxAck), [true], 'and a third small cell uses the last request');
+});
+
+test('R4 construction refuses a reserve that is not a whole number of at least one, a request limit not above it, and a reserve that fills the bytes', () => {
+  for (const over of [{ smallReserveCells: 0 }, { smallReserveCells: 1.5 }, { smallReserveCells: Number.NaN }, { maxPerWindow: 2, smallReserveCells: 2 },
+    { smallBodyMaxBytes: 0 }, { smallBodyMaxBytes: 2.5 }, { maxBytesPerWindow: 400, smallBodyMaxBytes: 200, smallReserveCells: 2 }, { smallSealedMax: -1 }]) {
+    assert.throws(() => rig(over as Partial<CarrierTransportDeps>), `refused: ${JSON.stringify(over)}`);
+  }
+  assert.doesNotThrow(() => rig({ maxPerWindow: 3, smallReserveCells: 2, maxBytesPerWindow: 401, smallBodyMaxBytes: 200 }));
+});
+
+test('R5 a last letter counts as small: after a bulk burst that left only the reserve, it still leaves in the same window', async () => {
+  const t = rig({ maxPerWindow: 3, smallReserveCells: 1 });
+  const out = await t.depositBatch(['1', '2', '3'].map(bulk));
+  assert.deepEqual(out.map((r) => r.mailboxAck), [true, true, false]);
+  const [r] = await t.depositPrepared([letter('c0')]);
+  assert.equal(r.mailboxAck, true, 'the last letter used the reserve');
 });

@@ -46,7 +46,9 @@ export interface CarrierBindingPorts {
   now(): number;
   count: CarrierTransportDeps['count'];
   maxPerWindow: number;
-  /** The relay's byte limit per window. Must hold the largest body this binding can post (carrierLargestBody), else nothing is built. */
+  /** How many small cells every window keeps room for (the transport's smallReserveCells). At least 1. No default. */
+  smallReserveCells: number;
+  /** The relay's byte limit per window. Must hold the largest body plus the reserve (carrierMinBytesPerWindow), else nothing is built. */
   maxBytesPerWindow: number;
   windowMs: number;
   postTimeoutMs: number;
@@ -70,11 +72,23 @@ export function carrierLargestBody(sizes: Readonly<Record<number, number>> = CAR
   return wrapper + 2 * Math.max(...Object.values(sizes));
 }
 
+/** The sealed length up to which a cell is small: the letter class. */
+export const CARRIER_SMALL_SEALED_MAX = 1180;
+/** The same upper bound for the largest SMALL cell's body. */
+export function carrierSmallBody(sizes: Readonly<Record<number, number>> = CARRIER_ENVELOPE_SIZE): number {
+  return carrierLargestBody(Object.fromEntries(Object.entries(sizes).filter(([n]) => Number(n) <= CARRIER_SMALL_SEALED_MAX)));
+}
+/** The smallest byte limit this binding accepts: its largest body and, after it, the reserved small bodies. */
+export function carrierMinBytesPerWindow(reserve: number, sizes: Readonly<Record<number, number>> = CARRIER_ENVELOPE_SIZE): number {
+  return carrierLargestBody(sizes) + reserve * carrierSmallBody(sizes);
+}
+
 export function carrierTransportDepsFor(owner: string, p: CarrierBindingPorts): CarrierTransportDeps {
   const route = p.route ?? routeV2Send;
   const sizes = p.envelopeSizes ?? CARRIER_ENVELOPE_SIZE;
   // A limit smaller than the largest body would put that cell off every window, unheard of: refused here, at the start.
-  if (!Number.isInteger(p.maxBytesPerWindow) || p.maxBytesPerWindow < carrierLargestBody(sizes)) throw new Error('the byte limit cannot hold the largest body');
+  if (!Number.isInteger(p.smallReserveCells) || p.smallReserveCells < 1) throw new Error('the reserve must be at least one small cell');
+  if (!Number.isInteger(p.maxBytesPerWindow) || p.maxBytesPerWindow < carrierMinBytesPerWindow(p.smallReserveCells, sizes)) throw new Error('the byte limit cannot hold the largest body and the reserve');
   const storedSize = (sealedLength: number): number => {
     const size = Object.prototype.hasOwnProperty.call(sizes, sealedLength) ? sizes[sealedLength] : undefined;
     if (typeof size !== 'number' || !Number.isInteger(size) || size < sealedLength) throw new Error('no envelope size for this cell length');
@@ -106,6 +120,9 @@ export function carrierTransportDepsFor(owner: string, p: CarrierBindingPorts): 
     now: p.now,
     count: p.count,
     maxPerWindow: p.maxPerWindow,
+    smallSealedMax: CARRIER_SMALL_SEALED_MAX,
+    smallBodyMaxBytes: carrierSmallBody(sizes),
+    smallReserveCells: p.smallReserveCells,
     maxBytesPerWindow: p.maxBytesPerWindow,
     windowMs: p.windowMs,
     postTimeoutMs: p.postTimeoutMs,

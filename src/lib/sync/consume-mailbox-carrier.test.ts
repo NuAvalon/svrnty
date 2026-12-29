@@ -9,7 +9,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { CARRIER_LETTER_V1_TYPE, CARRIER_SEALED_SIZES, carrierLetter } from '@/lib/carrier/carrier-letter';
-import { carrierLargestBody, carrierTransportDepsFor } from '@/lib/carrier/carrier-binding';
+import { carrierMinBytesPerWindow, carrierTransportDepsFor } from '@/lib/carrier/carrier-binding';
 import { createCarrierTransport } from '@/lib/carrier/carrier-transport';
 import { carrierTakes, createCarrierSeam, type CarrierSeam, type RunningCarrier } from '@/lib/carrier/carrier-seam';
 import type { ReceiveResult } from '@/lib/carrier/update-carrier';
@@ -242,7 +242,7 @@ test('S17 the whole road: the binding\'s own transport posts the cell, and Bob\'
     route: (async ({ body }: { body: Uint8Array }) => ({ kind: 'v2', mailboxId: BOX, plaintext: buildGatedPlaintext(hexToBytes(set.pass), hexToBytes(set.passId), BOX, epochOf(Date.now(), GATE.epochMs), newMsgNonce(), body) })) as never,
     fetch: async (_url, init) => { posted.push(JSON.parse(String(init.body))); return { status: 200 }; },
     relayBase: 'http://relay.test/api/relay', now: () => Date.now(), count: () => {},
-    maxPerWindow: 8, maxBytesPerWindow: carrierLargestBody(), windowMs: 60_000, postTimeoutMs: 1000, callBudgetMs: 3000, restMs: 60_000, holdMs: 60_000,
+    maxPerWindow: 8, smallReserveCells: 1, maxBytesPerWindow: carrierMinBytesPerWindow(1), windowMs: 60_000, postTimeoutMs: 1000, callBudgetMs: 3000, restMs: 60_000, holdMs: 60_000,
   }));
   const replies = await t.depositBatch([{ peer: bob.fingerprint, sealed: CELL }]);
   assert.deepEqual(replies.map((r) => r.mailboxAck), [true], 'posted and acked by the relay stub');
