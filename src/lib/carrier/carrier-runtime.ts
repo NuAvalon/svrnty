@@ -110,16 +110,17 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
           again = false;
           arm(soon ? last + DOORBELL_GAP_MS : last + TICK_MS);
         };
-        ringNow = () => {
-          if (!live()) return;
-          arm(Math.max(d.now(), last + DOORBELL_GAP_MS)); // a ring during a look lands in look(): one more after it
-        };
         try {
           await carrier.repair(await d.knownPeers(owner), d.now());
         } catch {
           // a failed repair pass leaves the rows to the guard on each visit
         }
         if (!live()) return;
+        // The doorbell is answered only from here on: a ring during the repair above is dropped, and nothing is lost, the first look runs next.
+        ringNow = () => {
+          if (!live()) return;
+          arm(Math.max(d.now(), last + DOORBELL_GAP_MS)); // a ring during a look lands in look(): one more after it
+        };
         void look();
         await held;
         await current; // a look still in flight finishes under the lock: never two carriers for one owner
