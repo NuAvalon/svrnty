@@ -727,9 +727,9 @@ test('O14 an update recorded while the counter hook was still running leaves as 
 // ── a relink flag ends only by a take on the current set ────────────────────────────────────────────────────────────────────
 
 /**
- * The contact restores on the first key set and its hello is answered; the relay keeps what it sends next (its marker with the proof). A
- * new pass exchange follows: the new set is current on both phones, the first one leaving, and updates flow both ways. Then the relay
- * hands the kept proof over: the row of the set this phone is leaving takes it, and the relink flag is raised for that pair.
+ * A pass exchange has happened: the new set is current on both phones, the first one leaving, and updates flow both ways. A phone of the
+ * contact restored from a backup with the first key only is answered; the relay keeps what it sends next (its marker with the proof), and
+ * the contact's own phone goes on. Then the relay hands the kept proof over: the row of the set this phone is leaving takes it, and the relink flag is raised for that pair.
  */
 async function strandedPair() {
   const w = world();
@@ -739,20 +739,21 @@ async function strandedPair() {
   const b = w.makePhone(B, A, { g: 2, keys: async () => kb });
   await w.send(a, 'a0');
   await w.pump();
-  const mark = w.wire.length;
-  const b2 = await w.restore(b, { g: 2, keys: async () => kb });
-  const hello = w.from(B, mark)[0];
-  const kept = await w.pump((cell) => cell.from === B && cell.n > hello.n);
-  assert.ok(kept.length >= 1, 'the relay holds the proof');
   for (const k of [ka, kb]) {
     k.current = { key: K2, passId: 'p2' };
     k.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   }
   await a.c.keysChanged(B);
-  await b2.c.keysChanged(A);
+  await b.c.keysChanged(A);
   await w.send(a, 'on the new set');
-  await w.send(b2, 'back on the new set');
+  await w.send(b, 'back on the new set');
   await w.pump();
+  const mark = w.wire.length;
+  await w.restore(b, { g: 2 }); // the first key only
+  const hello = w.from(B, mark)[0];
+  const kept = await w.pump((cell) => cell.from === B && cell.n > hello.n);
+  assert.ok(kept.length >= 1, 'the relay holds the proof');
+  const b2 = w.reopen(b);
   assert.deepEqual([w.texts(b2).at(-1), w.texts(a).at(-1)], ['on the new set', 'back on the new set']);
   assert.equal(await a.c.linkState(B), 'ok');
   const at = a.events.length;
@@ -841,16 +842,17 @@ test('O22 A NEW PASS EXCHANGE: once its set is proved, the new set\'s hello hand
   const b = w.makePhone(B, A, { keys: async () => kb });
   await w.send(a, 'a0');
   await w.pump();
-  let mark = w.wire.length;
-  const b2 = await w.restore(b, { keys: async () => kb }); // its backup holds the first set only
-  const hello = w.from(B, mark)[0];
-  const proofOnOld = await w.pump((cell) => cell.from === B && cell.n > hello.n); // the relay keeps its marker with the proof
   // A new pass exchange: the new set is current on both phones, the first one leaving.
   for (const k of [ka, kb]) {
     k.current = { key: K2, passId: 'p2' };
     k.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
   }
   await a.c.keysChanged(B);
+  let mark = w.wire.length;
+  await w.restore(b); // a phone from a backup that holds the first set only
+  const hello = w.from(B, mark)[0];
+  const proofOnOld = await w.pump((cell) => cell.from === B && cell.n > hello.n); // the relay keeps its marker with the proof
+  const b2 = w.reopen(b);
   await b2.c.keysChanged(A);
   mark = w.wire.length;
   await b2.c.tick((w.t.now += 1_000)); // the new set's row says hello
