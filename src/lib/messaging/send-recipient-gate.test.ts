@@ -49,7 +49,7 @@ async function flow(admit: unknown) {
     peerRatchet: peerOf(ratchetIdentity()),
     fetchImpl,
     admit: (typeof admit === 'function' ? (fp: string) => { calls.push(fp); return (admit as (f: string) => boolean)(fp); } : admit) as SendNoteToPeerArgs['admit'],
-    io: { ratchet: ratchet.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {} },
+    io: { ratchet: ratchet.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {}, listNotes: async () => [] },
   });
   return { call, stored, posts, ratchet, calls, peerFingerprint };
 }

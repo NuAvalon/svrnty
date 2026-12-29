@@ -33,6 +33,16 @@ let _notesDbName: string | null = null;
 // The owner the CURRENTLY UNLOCKED notes key/DB belong to. Set together with _notesKey, cleared on lock/switch.
 // Lets a caller assert "unlocked FOR this identity" (not just "unlocked") before writing — N10 cross-tab hardening.
 let _notesOwner: string | null = null;
+// Waiting-note id cache (retry-cost): built once after unlock, maintained by successful note writes/deletes, and dropped at lock.
+// Null means unknown/unbuilt; never treat it as "nobody waits".
+let _waitingNoteIds: Set<string> | null = null;
+let _noteMutationVersion = 0;
+// The ciphertext envelope a decrypted NoteRecord came from. This lets a retry write compare the row it actually read,
+// inside the same IndexedDB transaction, instead of overwriting a receipt/delete/reset that landed during a relay POST.
+const _noteRowCipher = new WeakMap<NoteRecord, EncryptedBlob>();
+// Cross-tab waiting-index invalidation. The note id and its waiting bit never leave this device; this is only IndexedDB's
+// missing change notice, not a replication or sync channel.
+let _noteEvents: BroadcastChannel | null = null;
 
 function toBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -156,6 +166,7 @@ async function txCommitIfUnchanged(
   expects: Array<{ store: string; key: string; enc: EncryptedBlob | null }>,
   puts: Array<{ store: string; value: unknown }>,
   deletes: Array<{ store: 'notes'; key: string }> = [],
+  stillCurrent?: () => boolean,
 ): Promise<boolean> {
   if (expects.length === 0) throw new Error('txCommitIfUnchanged needs at least one row to compare');
   for (const e of expects) if (e.store === 'settings' && !isAllowedSettingsRowKey(e.key)) throw new Error('settings row key not allowed');
@@ -174,7 +185,7 @@ async function txCommitIfUnchanged(
         const same = e.enc === null ? cur === undefined : !!cur?.enc && cur.enc.iv === e.enc.iv && cur.enc.ciphertext === e.enc.ciphertext;
         if (!same) allSame = false;
         // No await anywhere here: the last read answers, and the writes go out in the same callback, inside the same transaction.
-        if (--pending === 0 && allSame) {
+        if (--pending === 0 && allSame && (stillCurrent?.() ?? true)) {
           for (const p of puts) tx.objectStore(p.store).put(p.value);
           for (const d of deletes) tx.objectStore(d.store).delete(d.key);
           wrote = true;
@@ -192,7 +203,14 @@ async function txDelete(store: string, key: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(store, 'readwrite');
     tx.objectStore(store).delete(key);
-    tx.oncomplete = () => resolve();
+    tx.oncomplete = () => {
+      if (store === 'notes') {
+        _noteMutationVersion++;
+        _waitingNoteIds?.delete(key);
+        broadcastWaitingWrite(key, false);
+      }
+      resolve();
+    };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -241,6 +259,53 @@ async function decryptJson<T>(blob: EncryptedBlob): Promise<T> {
   return JSON.parse(new TextDecoder().decode(decrypted)) as T;
 }
 
+function rememberNoteRow(note: NoteRecord, enc: EncryptedBlob): NoteRecord {
+  _noteRowCipher.set(note, enc);
+  return note;
+}
+
+async function decryptNoteRow(row: NoteRow): Promise<NoteRecord> {
+  return rememberNoteRow(await decryptJson<NoteRecord>(row.enc), row.enc);
+}
+
+function noteIsWaitingOutbound(note: NoteRecord): boolean {
+  return note.direction === 'outbound' && note.relay === 'waiting' && note.to_fingerprints.length === 1;
+}
+
+function noteEvents(): BroadcastChannel | null {
+  if (_noteEvents || typeof BroadcastChannel === 'undefined') return _noteEvents;
+  _noteEvents = new BroadcastChannel('svrnty-notes-waiting-v1');
+  (_noteEvents as BroadcastChannel & { unref?: () => void }).unref?.();
+  _noteEvents.onmessage = (event) => {
+    const data = event.data as { owner?: unknown; note_id?: unknown; waiting?: unknown } | undefined;
+    if (!data || data.owner !== _notesOwner || typeof data.note_id !== 'string') return;
+    _noteMutationVersion++;
+    if (!_waitingNoteIds) return;
+    if (data.waiting === true) _waitingNoteIds.add(data.note_id);
+    else _waitingNoteIds.delete(data.note_id);
+  };
+  return _noteEvents;
+}
+
+function broadcastWaitingWrite(noteId: string, waiting: boolean): void {
+  const owner = _notesOwner;
+  if (!owner) return;
+  try {
+    noteEvents()?.postMessage({ owner, note_id: noteId, waiting });
+  } catch {
+    // A missing or closed channel only means the other tab's next rebuild/full scan decides; this tab's write is already durable.
+  }
+}
+
+function rememberWaitingWrite(note: NoteRecord): void {
+  const waiting = noteIsWaitingOutbound(note);
+  if (_waitingNoteIds) {
+    if (waiting) _waitingNoteIds.add(note.note_id);
+    else _waitingNoteIds.delete(note.note_id);
+  }
+  broadcastWaitingWrite(note.note_id, waiting);
+}
+
 /**
  * The salt of this notes database, made on first use. Read and write are ONE readwrite transaction, and the answer is what the row holds afterwards: the chat screen, the mail poll
  * and another tab may all open a new database at once, and they must all work with the one salt that is stored.
@@ -281,8 +346,14 @@ export async function initNotesStore(passphrase: string, ownerFingerprint: strin
   _notesKey = key;
   _notesSalt = salt;
   _notesOwner = ownerFingerprint;
+  noteEvents();
   // Off the receive path: put the held-count row right from the notes (it also CREATES the row for everyone, so its presence says nothing about who is frozen).
   if (opts?.reconcile !== false) scheduleHeldMaintenance();
+  void rebuildWaitingNoteIds()
+    .catch(() => undefined)
+    .finally(() => {
+      void import('./retry-live').then((m) => m.startWaitingRetryLoop(ownerFingerprint)).catch(() => undefined);
+    });
 }
 
 export function isNotesStoreUnlocked(): boolean {
@@ -306,6 +377,11 @@ export function lockNotesStore(): void {
     _db = null;
   }
   _notesDbName = null;
+  _waitingNoteIds = null;
+  if (_noteEvents) {
+    _noteEvents.close();
+    _noteEvents = null;
+  }
 }
 
 // P1#1 (cross-identity notes-leak): drop the notes key on every session-lock AND identity-switch.
@@ -405,7 +481,9 @@ function serializeNoteWrite<T>(run: () => Promise<T>): Promise<T> {
  * scheduled; a prior row that cannot be decrypted may have been held, so the count row goes dirty then too. Returns whether THIS write created the row (existing and unreadable rows
  * both count as existing, so no receipt for them).
  */
-async function writeNote(note: NoteRecord): Promise<boolean> {
+async function writeNote(note: NoteRecord, guard?: { owner: string; generation: number }): Promise<boolean | 'stale'> {
+  const current = () => _notesGeneration === guard?.generation && _notesOwner === guard?.owner && _notesKey !== null;
+  if (guard && !current()) return 'stale';
   const after = heldInboundSender(note);
   for (let attempt = 0; attempt < NOTE_WRITE_ATTEMPTS; attempt++) {
     const priorRow = await txGet<NoteRow>('notes', note.note_id);
@@ -430,7 +508,10 @@ async function writeNote(note: NoteRecord): Promise<boolean> {
       wroteDirty = usable === null;
       puts.push({ store: 'settings', value: { key: HELD_COUNTS_KEY, enc: await encryptJson(sealedShape(next)) } satisfies SettingsRow });
     }
-    if (await txCommitIfUnchanged(expects, puts)) {
+    if (guard && !current()) return 'stale';
+    if (await txCommitIfUnchanged(expects, puts, [], guard ? current : undefined)) {
+      _noteMutationVersion++;
+      rememberWaitingWrite(note);
       if (wroteDirty) scheduleHeldCountsReconcile();
       return priorRow === undefined;
     }
@@ -449,7 +530,91 @@ export async function putNote(note: NoteRecord): Promise<void> {
  * (so no receipt for it), the safe side.
  */
 export async function putNoteReportingCreated(note: NoteRecord): Promise<boolean> {
-  return serializeNoteWrite(() => writeNote(note));
+  const wrote = await serializeNoteWrite(() => writeNote(note));
+  if (wrote === 'stale') throw new Error('unreachable: an unguarded note write cannot go stale');
+  return wrote;
+}
+
+
+/** Current store generation. Retry writes capture it before an answer and refuse to commit after a lock/identity change. */
+export function notesStoreGeneration(): number {
+  return _notesGeneration;
+}
+
+/**
+ * Write an OUTBOUND note only if its encrypted row is still exactly the row `expected` was decrypted from. The compare and put are one
+ * readwrite transaction. Retry uses this for every write derived across an await: a receipt, delete, reset or rewrite that landed meanwhile
+ * invalidates the decision instead of being overwritten. Outbound notes never move the held-count row, so that count is not involved here.
+ */
+export async function putNoteIfUnchangedSinceRead(note: NoteRecord, expected: NoteRecord, owner: string, generation: number): Promise<boolean> {
+  const current = () => _notesGeneration === generation && _notesOwner === owner && _notesKey !== null;
+  if (!current() || note.direction !== 'outbound' || expected.direction !== 'outbound' || note.note_id !== expected.note_id) return false;
+  const expectedEnc = _noteRowCipher.get(expected);
+  if (!expectedEnc) return false;
+  const enc = await encryptJson(note);
+  if (!current()) return false;
+  const wrote = await txCommitIfUnchanged(
+    [{ store: 'notes', key: note.note_id, enc: expectedEnc }],
+    [{ store: 'notes', value: { note_id: note.note_id, thread_id: note.thread_id, enc } satisfies NoteRow }],
+    [],
+    current,
+  );
+  if (wrote) {
+    _noteMutationVersion++;
+    rememberNoteRow(note, enc);
+    rememberWaitingWrite(note);
+  }
+  return wrote;
+}
+
+/** Rebuild the in-memory waiting-id set once for this unlock. If notes move during the scan, the scan is tried again rather than cached half-fresh. */
+export async function rebuildWaitingNoteIds(): Promise<void> {
+  const owner = _notesOwner;
+  const generation = _notesGeneration;
+  if (!owner || !_notesKey) return;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const version = _noteMutationVersion;
+    const ids = new Set<string>();
+    for (const thread of await listThreadsIncludingHeld()) {
+      for (const note of await listNotesIncludingHeld(thread.thread_id)) {
+        if (noteIsWaitingOutbound(note)) ids.add(note.note_id);
+      }
+    }
+    if (_notesOwner === owner && _notesGeneration === generation && _notesKey && version === _noteMutationVersion) {
+      _waitingNoteIds = ids;
+      return;
+    }
+  }
+}
+
+/**
+ * The waiting outbound notes, using the in-memory id set once it exists. Before that first scan completes this falls back to the full encrypted scan;
+ * a null/unbuilt cache is never read as "nobody waits". Rows are re-read by id, so a terminal/deleted row leaves the cache rather than being tried.
+ */
+export async function listWaitingStoredNotes(): Promise<NoteRecord[]> {
+  if (!_waitingNoteIds) {
+    const out: NoteRecord[] = [];
+    for (const thread of await listThreadsIncludingHeld()) {
+      for (const note of await listNotesIncludingHeld(thread.thread_id)) if (noteIsWaitingOutbound(note)) out.push(note);
+    }
+    return out;
+  }
+  const out: NoteRecord[] = [];
+  for (const id of [..._waitingNoteIds]) {
+    const note = await getNote(id);
+    if (note && noteIsWaitingOutbound(note)) out.push(note);
+    else _waitingNoteIds.delete(id);
+  }
+  return out;
+}
+
+/**
+ * Write a note only while the SAME owner's store generation is still live. The check is repeated inside the compare-and-write
+ * retry loop and in the commit callback, so a lock/identity switch that lands while crypto or IndexedDB is in flight prevents the write.
+ */
+export async function putNoteIfCurrent(note: NoteRecord, owner: string, generation: number): Promise<boolean> {
+  if (_notesOwner !== owner || _notesGeneration !== generation || !_notesKey) return false;
+  return (await serializeNoteWrite(() => writeNote(note, { owner, generation }))) !== 'stale';
 }
 
 /** Fetch one stored note by id (any thread), or null if absent/corrupt. Used by the delivery-receipt
@@ -458,7 +623,7 @@ export async function getNote(noteId: string): Promise<NoteRecord | null> {
   const row = await txGet<NoteRow>('notes', noteId);
   if (!row) return null;
   try {
-    return await decryptJson<NoteRecord>(row.enc);
+    return await decryptNoteRow(row);
   } catch {
     return null; // wrong key / corrupt — treat as absent (fail-safe: no receipt match ⇒ no false delivered)
   }
@@ -486,7 +651,7 @@ async function readNotesForThread(threadId: string, includeHeld: boolean): Promi
   const now = Date.now();
   for (const row of rows) {
     try {
-      const note = await decryptJson<NoteRecord>(row.enc);
+      const note = await decryptNoteRow(row);
       if (noteExpired(note, now)) {   // a HELD note never expires on the sender's retention (the sender chooses it)
         await txDelete('notes', note.note_id);
         continue;

@@ -110,7 +110,7 @@ test('W2 static: the reset defaults to the OWNER-BOUND store and the real store 
   assert.match(ds, /realRatchetIO: RatchetIO = \{[^}]*remove: deleteRatchetSession/);
   assert.match(ds, /remove: async \(peerFp\) => \{ assertNotesStoreOpenFor\(openOwner\(\), ownerFingerprint\); return inner\.remove\(peerFp\); \}/);
   const body = ds.slice(ds.indexOf('export async function resetRatchetSession'));
-  assert.match(body.slice(0, 400), /lockSession\(io, peerFingerprint\)[\s\S]*try \{[\s\S]*io\.remove\(peerFingerprint\)[\s\S]*finally \{\s*release\(\)/);
+  assert.match(body.slice(0, 700), /lockSession\(io, peerFingerprint\)[\s\S]*try \{[\s\S]*io\.remove\(peerFingerprint\)[\s\S]*finally \{\s*release\(\)/);
 });
 
 test('W3 static: deleteRatchetSession touches ONLY the ratchet_sessions store, deletes by the one peer key, in a single readwrite transaction', () => {

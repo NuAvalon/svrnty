@@ -8,6 +8,7 @@
 // src/lib/messaging/send-outcomes.test.ts (CODEOWNERS; not retouched here).
 
 import { isKeyRecordNotYetCheckable, keyRefusalLine } from '@/lib/identity/key-epoch-copy';
+import { RETRY_DROP, RETRY_KEEP, RETRY_REMIND, RETRY_STILL_PENDING_LINE } from '@/lib/messaging/retry-policy';
 
 export const NOTES_COPY = {
   tabLabel: 'Chat',
@@ -21,6 +22,18 @@ export const NOTES_COPY = {
   noConfirmation: 'No confirmation after 30 days. The relay keeps a message for 30 days, so this one may never have arrived.',
   // A row saved before rows carried what the relay answered: nothing in it says whether the relay took it.
   savedOnly: 'Saved on this device.',
+  waiting: 'Waiting. Your phone tries again while the app is open.',
+  notDelivered: 'Not delivered.',
+  notDeliveredSentAgain: 'Not delivered. Sent again.',
+  sendAgainUnclear: "Sent again. Your phone couldn't tell if the relay took it.",
+  triedUnclear: "Your phone tried to send this and couldn't tell if the relay took it.",
+  sendAgainWriteFailed: "Not delivered. Send again didn't go through, and the app couldn't offer it again for this message.",
+  sendAgain: 'Send again',
+  stillPending: RETRY_STILL_PENDING_LINE,
+  retryKeep: RETRY_KEEP,
+  retryRemind: RETRY_REMIND,
+  retryDrop: RETRY_DROP,
+  waitingInfo: "Messages that can't get through right away wait on this phone and are tried again while the app is open. While it's closed, they wait too.",
   notSentTooLong: "Not sent: too long for the relay. It's still in the box: shorten it, then send.",
   sizeLeft,
   sizeOver,

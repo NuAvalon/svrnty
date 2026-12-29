@@ -131,6 +131,7 @@ async function noteFlow(a: { rows?: OutboundGatePass[]; ports?: ReturnType<typeo
       putNote: async (n: NoteRecord) => { stored.push(n); },
       listThreads: async () => [],
       putThread: async () => {},
+      listNotes: async () => [],
       route: liveRoute(log, a.routeHook),
     },
   } as SendNoteToPeerArgs);
@@ -214,6 +215,9 @@ test('N5 a v2 POST that FAILS (a 4xx refusal, a 5xx unconfirmed, a hung relay): 
   assert.equal(r4.deposited, false, 'a 4xx: resolves deposited:false and keeps the local copy, as v1 does');
   assert.equal(f4.posts.length, 1, 'ONE POST');
   assert.equal(f4.stored.length, 1);
+  assert.equal(r4.waiting, undefined, 'a v2 send never enters the v1 retry queue: resealing would use the old mailbox path');
+  assert.equal(f4.stored[0].relay, 'not-sent', 'it keeps the definite not-sent state');
+  assert.equal(f4.stored[0].retry, undefined, 'and no retry bytes');
   const f5 = await noteFlow({ relayStatus: 502 });
   const e5 = await failure(f5.call);
   assert.equal(e5.kind, 'unconfirmed', 'a 5xx may have been stored: never "not sent"');
@@ -223,6 +227,16 @@ test('N5 a v2 POST that FAILS (a 4xx refusal, a 5xx unconfirmed, a hung relay): 
   assert.equal(eh.kind, 'unconfirmed');
   assert.equal(fh.posts.length, 1, 'ONE POST for a hung relay too');
   for (const f of [f4, f5, fh]) assert.equal(f.posts.every((p) => p.mailbox_id !== deriveMailboxId(f.peerFp)), true, 'none of them went to the v1 id');
+  // Even when the planner chooses the no-pass v1 route, a call made with the v2 argument does not enter the retry queue:
+  // the retry seam cannot re-run the route decision, so waiting would freeze the path the first try happened to take.
+  const noPass = await noteFlow({ ports: portsFor([]), relayStatus: 429 });
+  const rNoPass = await noPass.call();
+  assert.equal(rNoPass.deposited, false);
+  assert.equal(rNoPass.waiting, undefined);
+  assert.equal(noPass.posts.length, 1);
+  assert.equal(noPass.posts[0].mailbox_id, deriveMailboxId(noPass.peerFp), 'control: this really was the v1 no-pass POST');
+  assert.equal(noPass.stored[0].relay, 'not-sent');
+  assert.equal(noPass.stored[0].retry, undefined);
 });
 
 test('N6 the ORDER, by spy: admit -> pre-flight route (empty body) -> ratchet -> real route (the signed bytes) -> POST; and with no `v2` option the route helper is NEVER called (dark: zero reads) and the order is today\'s', async () => {

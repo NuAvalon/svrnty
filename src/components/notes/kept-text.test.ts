@@ -79,8 +79,8 @@ test('K9 the end of a send asks whether its own visit is still open before it to
   const guard = end.indexOf('if (visitRef.current !== visit) {');
   assert.ok(guard > 0);
   for (const touch of ['setStatus(', 'setActiveThreadId(', 'await loadThreads()']) assert.ok(end.indexOf(touch) > guard, `${touch} only after the question`);
-  assert.match(end, /if \(visitRef\.current === visit\) setDraft\(''\);\s*return;/);
-  assert.match(end, /if \(visitRef\.current === visit\) \{\s*setError\(result\.error\);\s*return;/);
+  assert.match(end, /if \(opts\.clearDraft && visitRef\.current === visit\) setDraft\(''\);\s*return(?: outcome)?;/);
+  assert.match(end, /if \(visitRef\.current === visit\) \{\s*setError\(result\.error\);\s*return(?: outcome)?;/);
   assert.match(end, /if \(visitRef\.current === visit\) await loadNotes\(result\.thread_id\);/);
 });
 

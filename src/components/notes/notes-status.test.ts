@@ -4,6 +4,7 @@
 // may render ONLY for a VERIFIED delivered status. Every unverified path stays the floor.
 
 import { test } from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { outboundStatus, statusLabel, statusIsHonest, statusIsHonestFloor, storedNoteStatus } from './notes-status.js';
 import { NOTES_COPY } from './notes-copy.js';
@@ -21,6 +22,8 @@ test('statusLabel maps delivered → the delivered copy; floor otherwise', () =>
   assert.equal(statusLabel('delivered'), NOTES_COPY.delivered);
   assert.equal(statusLabel('sent-unconfirmed'), NOTES_COPY.sentToRelay);
   assert.equal(statusLabel('not-sent'), NOTES_COPY.notSent);
+  assert.equal(statusLabel('waiting'), NOTES_COPY.waiting);
+  assert.equal(statusLabel('not-delivered'), NOTES_COPY.notDelivered.replace('{N}', '5'));
   assert.equal(statusLabel('inbound'), '');
 });
 
@@ -30,6 +33,7 @@ test('statusIsHonest: "Delivered" is honest ONLY for the verified delivered stat
   // no-receipt → floor status + floor copy → honest
   assert.equal(statusIsHonest('sent-unconfirmed', NOTES_COPY.sentToRelay), true);
   assert.equal(statusIsHonest('not-sent', NOTES_COPY.notSent), true);
+  assert.equal(statusIsHonest('not-delivered', NOTES_COPY.notDeliveredSentAgain), true);
   // forged/unverified trying to show Delivered on a NON-delivered status → DISHONEST (rejected → floor)
   assert.equal(statusIsHonest('sent-unconfirmed', 'Delivered'), false);
   assert.equal(statusIsHonest('sent-unconfirmed', NOTES_COPY.delivered), false);
@@ -44,6 +48,8 @@ test('storedNoteStatus: from the row alone; without a mark it claims neither a s
   const out = (o: Record<string, unknown> = {}) => storedNoteStatus({ direction: 'outbound', ...o });
   assert.equal(out({ relay: 'taken' }), 'sent-unconfirmed');
   assert.equal(out({ relay: 'not-sent' }), 'not-sent');
+  assert.equal(out({ relay: 'waiting' }), 'waiting');
+  assert.equal(out({ relay: 'not-delivered' }), 'not-delivered');
   assert.equal(out(), 'saved', 'saved before rows carried the mark');
   assert.equal(statusLabel('saved'), 'Saved on this device.');
   for (const relay of [null, true, 1, 'yes', 'TAKEN', {}]) assert.equal(out({ relay }), 'saved', `${JSON.stringify(relay)} is no mark`);
@@ -73,6 +79,29 @@ test('no confirmation: only a note the relay took, past the relay\'s hold, uncon
   assert.equal(at(PAST, { direction: 'inbound' }), 'inbound');
   for (const sent_at of [undefined, null, '', 'yesterday', 0, {}]) assert.equal(at(PAST, { sent_at }), 'sent-unconfirmed', `${JSON.stringify(sent_at)} is no date`);
   assert.equal(storedNoteStatus({ direction: 'outbound', relay: 'taken', sent_at: new Date(0).toISOString() }), 'sent-unconfirmed', 'no clock given: the floor');
+});
+
+
+test('R5-3a after a Send again the relay took, the 30-day clock starts at that acceptance, not the first sent_at', () => {
+  const T0 = Date.parse('2026-11-01T12:00:00.000Z');
+  const PAST = RELAY_ENVELOPE_HOLD_MS + 1;
+  const row = {
+    direction: 'outbound', relay: 'taken', sent_at: new Date(T0).toISOString(),
+    send_again_taken_at: new Date(T0 + PAST - 1000).toISOString(),
+  };
+  assert.equal(storedNoteStatus(row, { nowMs: T0 + PAST, agentContact: false }), 'sent-unconfirmed', 'the re-send is only one second past the hold here');
+  assert.equal(storedNoteStatus({ ...row, send_again_taken_at: new Date(T0).toISOString() }, { nowMs: T0 + PAST, agentContact: false }), 'no-confirmation', 'an old re-send is past the hold');
+  assert.equal(storedNoteStatus({ ...row, send_again_taken_at: 'not-a-date' }, { nowMs: T0 + PAST, agentContact: false }), 'sent-unconfirmed', 'an unreadable acceptance date cannot start the clock');
+  assert.equal(storedNoteStatus({ ...row, delivered: true }, { nowMs: T0 + PAST, agentContact: false }), 'delivered', 'a verified receipt still wins');
+});
+
+test('no confirmation is only drawn: the stored row has no such state, so nothing can start from it', () => {
+  const types = readFileSync(new URL('../../lib/messaging/types.ts', import.meta.url), 'utf8');
+  const relay = types.match(/relay\?:([^;]+);/)?.[1] ?? '';
+  assert.ok(relay.includes("'taken'"), 'the test reads the relay-state union');
+  assert.doesNotMatch(relay, /no-confirmation|no_confirmation/);
+  assert.doesNotMatch(types, /no-confirmation|no_confirmation/, 'no stored column or payload key carries the view-only state');
+  assert.equal('write' in storedNoteStatus || 'save' in storedNoteStatus, false, 'the status reader has no write side');
 });
 
 test('no confirmation: its words belong to it alone, claim no failure, and name the relay\'s own number of days', () => {

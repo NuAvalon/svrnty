@@ -8,6 +8,7 @@ import { MAX_SKIP, TripleRatchet, type RatchetIdentity, type RatchetPacket, type
 import { readRatchetSession, putRatchetSession, deleteRatchetSession, notesStoreOwner, type RatchetSessionRead } from './store';
 import { assertNotesStoreOpenFor } from './notes-owner-guard';
 import { acquirePeerSessionLock, peerSessionLockName, type LockRelease } from './peer-session-lock';
+import { markWaitingReseal } from './retry-queue';
 
 export const TRIPLE_RATCHET_BODY = 'svrnty-tr-v1';
 
@@ -93,7 +94,11 @@ export function ownerBoundRatchetIO(
 export async function resetRatchetSession(ownerFingerprint: string, peerFingerprint: string, io: RatchetIO = ownerBoundRatchetIO(ownerFingerprint)): Promise<boolean> {
   const release = await lockSession(io, peerFingerprint);
   try {
-    return await io.remove(peerFingerprint);
+    // The chat is starting anew: mark and strip every waiting note BEFORE the session row can disappear. A stop or throw
+    // in between must leave the old session in place rather than bytes of it waiting to be posted.
+    if (notesStoreOwner() === ownerFingerprint) await markWaitingReseal(peerFingerprint);
+    const removed = await io.remove(peerFingerprint);
+    return removed;
   } finally {
     release();
   }
@@ -135,13 +140,13 @@ export async function peerRatchetStatus(ownerFingerprint: string, peerFingerprin
 }
 
 /** Seal plaintext for one peer. Persists the session (CAS on the version it read). The CALLER holds the per-peer lock (R5); see chooseWireBody. Null if the ratchet cannot start. */
-export async function sealDirectNote(
+export async function sealDirectNoteWithSessionMarkers(
   peerFingerprint: string,
   plaintext: string,
   self: RatchetIdentity,
   peer: RatchetPeer,
   io: RatchetIO = realRatchetIO,
-): Promise<string | null> {
+): Promise<{ body: string; session: { dhPublicKey?: string; kemPublicKey?: string } } | null> {
   const cur = await io.read(peerFingerprint);
   if (cur.state === 'unreadable') return null; // R3: a row exists but cannot be read: fail closed, never start a parallel session over it
   let session = cur.state === 'ok' ? TripleRatchet.importState(cur.snapshot) : null;
@@ -150,8 +155,26 @@ export async function sealDirectNote(
     session = TripleRatchet.initiate(self, peer);
   }
   const packet = await session.send(plaintext);
-  await io.put(peerFingerprint, session.exportState(), cur.state === 'ok' ? cur.version : 0);
-  return encodeBody(packet);
+  const next = session.exportState();
+  await io.put(peerFingerprint, next, cur.state === 'ok' ? cur.version : 0);
+  return {
+    body: encodeBody(packet),
+    session: {
+      ...(next.myDhPk ? { dhPublicKey: next.myDhPk } : {}),
+      ...(next.myKemPk ? { kemPublicKey: next.myKemPk } : {}),
+    },
+  };
+}
+
+export async function sealDirectNote(
+  peerFingerprint: string,
+  plaintext: string,
+  self: RatchetIdentity,
+  peer: RatchetPeer,
+  io: RatchetIO = realRatchetIO,
+): Promise<string | null> {
+  const sealed = await sealDirectNoteWithSessionMarkers(peerFingerprint, plaintext, self, peer, io);
+  return sealed?.body ?? null;
 }
 
 /**
@@ -329,15 +352,15 @@ export async function openDirectNote(
 export async function chooseWireBody(
   a: { body: string; peerFingerprint: string; canDeposit: boolean; ownerRatchet?: RatchetIdentity; peerRatchet?: RatchetPeer },
   io: RatchetIO = realRatchetIO,
-): Promise<{ wireBody: string; ratcheted: boolean }> {
+): Promise<{ wireBody: string; ratcheted: boolean; session?: { dhPublicKey?: string; kemPublicKey?: string } }> {
   if (!a.canDeposit || !a.ownerRatchet || !a.peerRatchet) return { wireBody: a.body, ratcheted: false };
   // R5: the capability check, the advance and the persist are ONE read-modify-write; two tabs must not both advance from the same state.
   const unlock = await lockSession(io, a.peerFingerprint);
   try {
     if (!(await ratchetCapabilityObserved(a.peerFingerprint, io))) return { wireBody: a.body, ratcheted: false };
-    const sealed = await sealDirectNote(a.peerFingerprint, a.body, a.ownerRatchet, a.peerRatchet, io);
+    const sealed = await sealDirectNoteWithSessionMarkers(a.peerFingerprint, a.body, a.ownerRatchet, a.peerRatchet, io);
     if (!sealed) throw new Error('direct ratchet could not seal');
-    return { wireBody: sealed, ratcheted: true };
+    return { wireBody: sealed.body, ratcheted: true, session: sealed.session };
   } finally {
     unlock();
   }

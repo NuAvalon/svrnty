@@ -95,10 +95,10 @@ import { parseGiverSetWire } from '@/lib/trust/giver-set-wire';
 import { acceptGiverSetWire } from '@/lib/trust/giver-set-accept';
 import { ownBuildOrigin } from '@/lib/config/domain';
 import { receiptKeyFromHex, verifyReceiptTag } from '@/lib/crypto/receipt-mac';
-import { initNotesStore, isNotesStoreUnlocked, notesStoreOwner, getNote, putNote } from '@/lib/messaging/store';
+import { initNotesStore, isNotesStoreUnlocked, notesStoreOwner, notesStoreGeneration, getNote, putNote, putNoteIfUnchangedSinceRead } from '@/lib/messaging/store';
 import { getDeadLetter, pruneDeadLetters, putDeadLetter, releasedByReset, removeDeadLetter } from '@/lib/messaging/dead-letter-store';
 import { assertNotesStoreOpenFor } from '@/lib/messaging/notes-owner-guard';
-import type { NoteWireV0 } from '@/lib/messaging/types';
+import type { NoteRecord, NoteWireV0 } from '@/lib/messaging/types';
 import { createRequestShare, createWalkMemory, monotonicMs, type RequestShare, type WalkMemory } from './mailbox-walk';
 import { pumpOwedUpdates } from './owed-live';
 import { recordOwedGiveUp, recordOwedOutcome } from './owed-history';
@@ -390,12 +390,16 @@ export function buildNoteSeam(
         onSessionReplaced: async (fp) => {
           const { markSessionReset } = await import('@/lib/messaging/dead-letter-store');
           await markSessionReset(fp);
+          const { markWaitingReseal } = await import('@/lib/messaging/retry-queue');
+          await markWaitingReseal(fp);
         },
         // L-318a: this open started the session (a first frame, or a replacement): its signed sent_at becomes the contact's adopt floor, so deleting the
         // conversation can no longer lower the replay guard.
         onSessionStarted: async (fp, signedSentAt) => {
           const { raiseAdoptFloor } = await import('@/lib/messaging/adopt-floor-store');
           await raiseAdoptFloor(fp, signedSentAt);
+          const { markWaitingReseal } = await import('@/lib/messaging/retry-queue');
+          await markWaitingReseal(fp);
         },
         // R4: a frame from this contact opened, so "this device reset them and has received no frame since" is over.
         onFrameOpened: async (fp) => {
@@ -482,6 +486,8 @@ export function buildGiverSetSeam(
 export interface ReceiptSeamDeps {
   getNote: typeof getNote;
   putNote: typeof putNote;
+  /** Compare-and-write the receipt mark over the exact row the key was read from. Production wires this to the notes store's ciphertext compare. */
+  writeNoteIfUnchanged?: (next: NoteRecord, expected: NoteRecord) => Promise<boolean>;
 }
 
 export function buildReceiptSeam(
@@ -510,9 +516,25 @@ export function buildReceiptSeam(
       if (!peerFp) return null;
       if (!verifyReceiptTag(rk, note.note_id, wire.code, wire.tag)) return null; // forged / transplanted / wrong code: floor holds, NO false Delivered
       // ★ THE ONE LINE: a VERIFIED receipt → mark the note delivered and let the key go. Idempotent on redelivery (a second receipt finds no key).
-      const { receipt_key: _spent, ...rest } = note;
-      void _spent;
-      await deps.putNote({ ...rest, delivered: true });
+      // The write is a compare-and-write against the row the key came from: a Send again take-back landing meanwhile is merged, never undone.
+      let current = note;
+      for (let tries = 0; tries < 4; tries++) {
+        if (current.direction !== 'outbound') break;
+        if (current.delivered === true && !current.receipt_key) break;
+        const { receipt_key: _spent, ...rest } = current;
+        void _spent;
+        const delivered = { ...rest, delivered: true } as NoteRecord;
+        if (deps.writeNoteIfUnchanged) {
+          if (await deps.writeNoteIfUnchanged(delivered, current)) break;
+        } else {
+          await deps.putNote(delivered);
+          break;
+        }
+        if (tries === 3) break;
+        const fresh = await deps.getNote(wire.note_id);
+        if (!fresh) break;
+        current = fresh;
+      }
       return { note_id: note.note_id, thread_id: note.thread_id, from_fingerprint: peerFp };
     },
   };
@@ -805,7 +827,11 @@ export async function buildConsumeDeps(
     note: buildNoteSeam(owner, undefined, hybrid, async (wire) => {
       await emitDeliveredReceipt(wire, { fetchImpl: opts.fetchImpl, ...receiptGate(fingerprint) });
     }, legs, adoptCounts, gate),
-    receipt: buildReceiptSeam(owner, hybrid, undefined, legs, gate),
+    receipt: buildReceiptSeam(owner, hybrid, {
+      getNote,
+      putNote,
+      writeNoteIfUnchanged: (next, expected) => putNoteIfUnchangedSinceRead(next, expected, fingerprint, notesStoreGeneration()),
+    }, legs, gate),
     giverSet: gate ? buildGiverSetSeam(owner, hybrid, gate, legs, ownBuildOrigin, (blob) => letters.add(blob)) : undefined, // v2 only
     ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass, epoch: () => epochOf(Date.now(), opts.v2!.gate.epochMs), passKey: () => passKeyOf(fingerprint) } } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but

@@ -49,18 +49,38 @@ async function sendWithRelayStatus(status: number) {
       putNote: async (note: NoteRecord) => { stored.push(note); },
       listThreads: async () => [],
       putThread: async () => {},
+      listNotes: async () => [],
     },
   });
   return { result, stored };
 }
 
-test('T3 definite refusals carry their HTTP status on the deposited:false result', async () => {
-  for (const status of [400, 413, 429]) {
+test('T3 definite relay answers carry their HTTP status on the deposited:false result', async () => {
+  for (const status of [400, 403, 404, 413, 429]) {
     const { result, stored } = await sendWithRelayStatus(status);
     const resolved = await result;
     assert.equal(resolved.deposited, false);
     assert.equal(resolved.refusedStatus, status);
     assert.equal(stored.length, 1, 'the local not-sent copy is still kept');
+  }
+});
+
+test('R7 first-send retryable refusals: 403 and 404 start waiting with a scheduled next try; 400/413 still end as Not sent', async () => {
+  for (const status of [403, 404]) {
+    const { result, stored } = await sendWithRelayStatus(status);
+    const resolved = await result;
+    assert.equal(resolved.deposited, false);
+    assert.equal(resolved.waiting, true, `${status} starts the waiting queue like 429`);
+    assert.equal(resolved.refusedStatus, status);
+    assert.equal(stored[0]?.relay, 'waiting');
+    assert.match(stored[0]?.retry?.next_try_at ?? '', /^\d{4}-\d{2}-\d{2}T/, `${status} schedules the next try`);
+  }
+  for (const status of [400, 413]) {
+    const { result, stored } = await sendWithRelayStatus(status);
+    const resolved = await result;
+    assert.equal(resolved.waiting, undefined, `${status} does not wait`);
+    assert.equal(stored[0]?.relay, 'not-sent');
+    assert.equal(stored[0]?.retry, undefined);
   }
 });
 
@@ -105,6 +125,7 @@ test('T3 an over-cap body is refused before any relay fetch', async () => {
       putNote: async (note: NoteRecord) => { stored.push(note); },
       listThreads: async () => [],
       putThread: async () => {},
+      listNotes: async () => [],
     },
   });
   await assert.rejects(result, (error) => {

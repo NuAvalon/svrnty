@@ -8,7 +8,7 @@ import { signNoteWire, verifiedNoteSenderId } from './note-auth';
 import { NOTE_WIRE_TYPE } from './domains';
 import type { NoteWireV0, ParticipantKind } from './types';
 import { aliasThatFits, freshThreadIdFor, threadHasParticipant, type ThreadAliasPort } from './thread-alias';
-import { newNoteId, putNote, putNoteReportingCreated, putThread, listThreads, listThreadsIncludingHeld, newThreadId, newReceiptNonce, getNote, countHeldFrom, countHeldFromFast } from './store';
+import { newNoteId, putNote, putNoteReportingCreated, putThread, listThreads, listThreadsIncludingHeld, newThreadId, newReceiptNonce, getNote, countHeldFrom, countHeldFromFast, listWaitingStoredNotes } from './store';
 import { HOLD_CAP_PER_SENDER, isHeldNote, isHeldThread, clearedHeld, heldStampsFor } from './held-note';
 import { newReceiptKey, receiptKeyToHex } from '@/lib/crypto/receipt-mac';
 import type { NoteRecord } from './types';
@@ -19,6 +19,9 @@ import { FUTURE_SLACK_MS, parseSentAtMs } from './session-adopt-policy';
 import type { RecipientGate } from '@/lib/sync/contact-update-gate';
 import { routeV2Send, sameRouteClass, frameFromPlan, type RoutePorts, type RouteGate, type SiteRoute } from '@/lib/sync/v2-send-route';
 import { noteBodyCap, noteFits } from './note-size';
+import { DEFAULT_RELAY_BASE, POST_TIMEOUT_MS, RETRY_SEALED_CAP_BYTES, retryWaitMs, type PreparedRetrySeal } from './retry-queue';
+import { waitingRelayRefusal } from './retry-policy';
+export { POST_TIMEOUT_MS } from './retry-queue';
 
 export interface NoteSenderIdentity {
   fingerprint: string;
@@ -56,8 +59,7 @@ export class NoteSendError extends Error {
 type SendStage = 'before-post' | 'posting' | 'refused' | 'after-deposit';
 type SendProgress = { stage: SendStage; note_id: string; thread_id: string };
 
-/** How long the deposit POST may take before the send is called UNCONFIRMED instead of hanging. */
-export const POST_TIMEOUT_MS = 30_000;
+/** How long the deposit POST may take before the send is called UNCONFIRMED instead of hanging. POST_TIMEOUT_MS lives in retry-queue.ts and is re-exported here. */
 
 const FAILURE_KIND_BY_STAGE: Record<SendStage, NoteSendFailureKind> = {
   'before-post': 'not-sent',
@@ -83,6 +85,9 @@ export type SendNoteToPeerArgs = {
   /** The RECIPIENT's verified ML-KEM-1024 pubkey (base64). Present ⇒ the note is sealed PQ-hybrid (HNDL).
    *  ABSENT ⇒ fail-closed: the note is NOT deposited (never downgraded to classical). */
   peerPqKemPublicKey?: string;
+  /** The recipient's ML-DSA key as read when the note was sealed. It is not used by today's note seal, but a retry
+   *  compares all three recipient keys before reusing bytes. */
+  peerPqSigPublicKey?: string;
   /** Required: may this recipient be sent anything, per the address book as it stands at send time? A note to a blocked person hands them a message from someone hiding from them. */
   admit: RecipientGate;
   body: string;
@@ -100,19 +105,30 @@ export type SendNoteToPeerArgs = {
   again?: NoteRecord;
   /** Test seam: shortens the deposit POST wait (default POST_TIMEOUT_MS). */
   postTimeoutMs?: number;
+  /** Test seam for the secure random draw used by the first waiting retry's jitter. */
+  retryRandom?: () => number;
   /**
    * DARK (4d-2): the explicit switch for a v2 (gated) send. Absent = today's v1 send, byte for byte, and the route helper is never called. Nothing in the app passes it; it also needs the live
    * flag, which is a constant false. `ports` is a test seam for the store and latch readers.
    */
   v2?: { gate: RouteGate; ports?: RoutePorts };
   /** Test seam: the stores this flow writes through. Defaults are the real encrypted IndexedDB stores. */
-  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; route?: typeof routeV2Send };
+  io?: { ratchet?: RatchetIO; putNote?: typeof putNote; putThread?: typeof putThread; listThreads?: typeof listThreads; listNotes?: () => Promise<NoteRecord[]>; route?: typeof routeV2Send };
 };
 
-type SendNoteToPeerResult = { note_id: string; thread_id: string; deposited: boolean; refusedStatus?: number };
+export type SendNoteToPeerResult = {
+  note_id: string;
+  thread_id: string;
+  deposited: boolean;
+  refusedStatus?: number;
+  waiting?: boolean;
+  /** Freshly sealed v0 bytes from a Send again try the relay definitely refused, so the take-back can keep them for the next try. */
+  sendAgainSealed?: NoteRecord['send_again_sealed'];
+};
 
-/** Send one note. Resolves {deposited:true} when the relay accepted it and the local copy is saved; {deposited:false} when the relay refused
- *  it (or there is no verified kem) and the local copy is kept as "not sent". Anything else THROWS a {@link NoteSendError} naming the kind. */
+/** Send one note. Resolves {deposited:true} when the relay accepted it and the local copy is saved; {deposited:false, waiting:true} when
+ *  a 429 or another non-terminal 4xx made it wait for the retry queue; and {deposited:false} when a 400/413 (or no verified kem) left it finally "not sent".
+ *  Anything else THROWS a {@link NoteSendError} naming the kind. */
 export async function sendNoteToPeer(args: SendNoteToPeerArgs): Promise<SendNoteToPeerResult> {
   const prog: SendProgress = { stage: 'before-post', note_id: '', thread_id: '' };
   try {
@@ -121,6 +137,127 @@ export async function sendNoteToPeer(args: SendNoteToPeerArgs): Promise<SendNote
     if (e instanceof NoteSendError) throw e;
     throw new NoteSendError(FAILURE_KIND_BY_STAGE[prog.stage], e, prog);
   }
+}
+
+async function earlierWaitingForPeer(args: SendNoteToPeerArgs, peerFingerprint: string): Promise<boolean> {
+  const notes = args.io?.listNotes ? await args.io.listNotes() : await listWaitingStoredNotes();
+  return notes.some((n) => n.direction === 'outbound' && n.relay === 'waiting' && n.to_fingerprints.length === 1 && n.to_fingerprints[0] === peerFingerprint);
+}
+
+async function saveOutboundCopy(
+  args: SendNoteToPeerArgs,
+  ids: { note_id: string; thread_id: string; sent_at: string; body: string },
+  outcome: Pick<NoteRecord, 'relay' | 'retry' | 'receipt_key' | 'receipt_nonce'>,
+): Promise<void> {
+  const local: NoteRecord = {
+    note_id: ids.note_id,
+    thread_id: ids.thread_id,
+    direction: 'outbound',
+    from_fingerprint: args.sender.fingerprint,
+    to_fingerprints: [args.peerFingerprint],
+    sent_at: ids.sent_at,
+    body: ids.body,
+    participant_kind: args.sender.participant_kind,
+    retention: { expires_at: null },
+    wire_type: NOTE_WIRE_TYPE,
+    ...(outcome.receipt_nonce ? { receipt_nonce: outcome.receipt_nonce } : {}),
+    ...(outcome.receipt_key ? { receipt_key: outcome.receipt_key } : {}),
+    ...(outcome.relay ? { relay: outcome.relay } : {}),
+    ...(outcome.retry ? { retry: outcome.retry } : {}),
+  };
+  await (args.io?.putNote ?? putNote)(local);
+
+  const threads = await (args.io?.listThreads ?? listThreads)();
+  let thread = threads.find((t) => t.thread_id === ids.thread_id);
+  if (!thread) {
+    thread = {
+      thread_id: ids.thread_id,
+      kind: 'direct',
+      participants: [
+        {
+          fingerprint: args.peerFingerprint,
+          kind: 'human', // display kind; peer's self-claim arrives on inbound
+          display_name: args.peerFingerprint.slice(0, 8),
+        },
+      ],
+      created_at: ids.sent_at,
+      last_activity_at: nextLastActivity(undefined, ids.sent_at, Date.now()),
+      retention: { expires_at: null },
+    };
+  } else {
+    thread = { ...thread, last_activity_at: nextLastActivity(thread.last_activity_at, ids.sent_at, Date.now()) };
+  }
+  await (args.io?.putThread ?? putThread)(thread);
+}
+
+/** Give an outbound row the S62 receipt material it needs for the user-visible fresh-try path. Existing material is never rotated. */
+export function noteWithReceiptMaterial(note: NoteRecord): NoteRecord {
+  if (note.receipt_nonce && note.receipt_key) return note;
+  const fresh = { receipt_nonce: newReceiptNonce(), receipt_key: receiptKeyToHex(newReceiptKey()) };
+  return {
+    ...note,
+    receipt_nonce: note.receipt_nonce ?? fresh.receipt_nonce,
+    receipt_key: note.receipt_key ?? fresh.receipt_key,
+  };
+}
+
+/** Seal (or reseal) a stored waiting note under the recipient keys read for THIS try. The note id, thread, time,
+ *  body and any existing receipt key/nonce stay the note's own; only the ratchet/wire sealing is made fresh here. */
+export async function sealStoredNoteForRetry(args: {
+  note: NoteRecord;
+  senderPublicKeyArmored: string;
+  senderPrivateKeyArmored: string;
+  passphrase: string;
+  senderPqKemPublicKey?: string;
+  senderPqSigPublicKey?: string;
+  peerFingerprint: string;
+  peerPublicKeyArmored: string;
+  peerPqKemPublicKey?: string;
+  ownerRatchet?: RatchetIdentity;
+  peerRatchet?: RatchetPeer;
+  ratchet?: RatchetIO;
+}): Promise<PreparedRetrySeal> {
+  if (!args.peerPqKemPublicKey) throw new Error('recipient has no verified pq kem key');
+  const receipt_nonce = args.note.receipt_nonce ?? newReceiptNonce();
+  const receipt_key = args.note.receipt_key ?? receiptKeyToHex(newReceiptKey());
+  const ratchetIo = args.ratchet ?? ownerBoundRatchetIO(args.note.from_fingerprint);
+  const { wireBody, ratcheted, session: sealedRatchetSession } = await chooseWireBody(
+    {
+      body: args.note.body,
+      peerFingerprint: args.peerFingerprint,
+      canDeposit: true,
+      ownerRatchet: args.ownerRatchet,
+      peerRatchet: args.peerRatchet,
+    },
+    ratchetIo,
+  );
+  const session = ratcheted ? sealedRatchetSession : undefined;
+  const unsignedWire: NoteWireV0 = {
+    type: NOTE_WIRE_TYPE,
+    note_id: args.note.note_id,
+    thread_id: args.note.thread_id,
+    from_fingerprint: args.note.from_fingerprint,
+    sent_at: args.note.sent_at,
+    body: wireBody,
+    participant_kind: args.note.participant_kind,
+    receipt_nonce,
+    receipt_key,
+  };
+  const wire = await signNoteWire(
+    unsignedWire,
+    args.senderPublicKeyArmored,
+    args.senderPrivateKeyArmored,
+    args.passphrase,
+    args.senderPqKemPublicKey,
+    args.senderPqSigPublicKey,
+  );
+  return {
+    blob: await sealNoteTo(wire, args.peerPublicKeyArmored, args.peerPqKemPublicKey),
+    mailbox_id: deriveMailboxId(args.peerFingerprint),
+    receipt_nonce,
+    receipt_key,
+    ...(session ? { session } : {}),
+  };
 }
 
 async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress): Promise<SendNoteToPeerResult> {
@@ -135,7 +272,7 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     throw new NoteSendError('not-sent', new Error(`note body exceeds ${noteBodyCap()} byte cap`), { note_id: '', thread_id: args.threadId ?? '' });
   }
   const fetchImpl = args.fetchImpl ?? fetch;
-  const relayBase = args.relayBase ?? '/api/relay';
+  const relayBase = args.relayBase ?? DEFAULT_RELAY_BASE;
   const thread_id = again?.thread_id ?? args.threadId ?? newThreadId();
   const note_id = again?.note_id ?? newNoteId();
   prog.note_id = note_id;
@@ -154,6 +291,11 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   // ONE predicate decides "can this note be deposited" for BOTH the ratchet policy and the deposit gate below. Two copies of it would
   // let R1 regress silently if one changed (Flint #769).
   const canDeposit = !!args.peerPqKemPublicKey;
+  // A new note to someone with any waiting note goes behind that queue and is not sealed yet.
+  if (!again && await earlierWaitingForPeer(args, args.peerFingerprint)) {
+    await saveOutboundCopy(args, { note_id, thread_id, sent_at, body }, { relay: 'waiting' });
+    return { note_id, thread_id, deposited: false, waiting: true };
+  }
   // 4d-2 (DARK): the v2 PRE-FLIGHT. It sits right after `admit` and BEFORE the ratchet: a latched person or a held send must leave no trace (no ratchet write, no signature, no local row, no
   // POST). Its answer fixes the route CLASS for this message; the real call below only frames the signed bytes, and a different class there HOLDS (never a path switch).
   const route = args.io?.route ?? routeV2Send;
@@ -164,42 +306,66 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     if (preflight.kind === 'blocked') throw new NoteSendError('blocked', new Error('recipient is latched (blocked or removed)'), { note_id: '', thread_id: args.threadId ?? '' });
     if (preflight.kind === 'hold') throw new Error(`v2 send held: ${preflight.reason}`);
   }
+  // Send again prefers the ciphertext the waiting queue already sealed for THIS note. Reposting those bytes uses no ratchet
+  // step; resealing every refused tap would walk the session until the friend's side could no longer open it. A v2 send never
+  // uses this v1-kept blob and takes the ordinary seal path instead.
+  const ratchetIo = args.io?.ratchet ?? ownerBoundRatchetIO(args.sender.fingerprint);   // R2: every session read/write is checked against the acting owner
+  let repost = !args.v2 && again?.send_again_sealed?.sealed_blob && again.send_again_sealed.mailbox_id ? again.send_again_sealed : undefined;
+  if (repost) {
+    const clean = (v: unknown) => (typeof v === 'string' ? v : '');
+    const sameKeys = clean(repost.peer_public_key_armored) === clean(args.peerPublicKeyArmored)
+      && clean(repost.peer_pq_kem_public_key) === clean(args.peerPqKemPublicKey)
+      && clean(repost.peer_pq_sig_public_key) === clean(args.peerPqSigPublicKey);
+    const sealedDh = clean(repost.ratchet_dh_public_key);
+    const sealedKem = clean(repost.ratchet_kem_public_key);
+    let sameSession = !sealedDh && !sealedKem; // a plain inner body does not depend on the chat session
+    if (!sameSession) {
+      const current = await ratchetIo.read(args.peerFingerprint);
+      sameSession = current.state === 'ok' && clean(current.snapshot.myDhPk) === sealedDh && clean(current.snapshot.myKemPk) === sealedKem;
+    }
+    if (!sameKeys || !sameSession) repost = undefined; // bytes made for other keys or another chat instance are not available for this message
+  }
   // R1 + D1: the wire-body policy is one function, in the only safe order (gate -> ratchet -> sign -> seal -> POST). A note that
   // cannot be deposited (no verified ML-KEM key) touches NO ratchet state, and a peer not yet observed to send ratchet frames
   // gets the plain body. See chooseWireBody (direct-session.ts).
-  const { wireBody } = await chooseWireBody(
-    {
-      body,
-      peerFingerprint: args.peerFingerprint,
-      canDeposit,
-      ownerRatchet: args.ownerRatchet,
-      peerRatchet: args.peerRatchet,
-    },
-    args.io?.ratchet ?? ownerBoundRatchetIO(args.sender.fingerprint),   // R2: every session read/write is checked against the acting owner
-  );
+  let sealedSession: { dhPublicKey?: string; kemPublicKey?: string } | undefined;
+  let wire: NoteWireV0 | undefined;
+  if (!repost) {
+    const { wireBody, ratcheted, session: chosenRatchetSession } = await chooseWireBody(
+      {
+        body,
+        peerFingerprint: args.peerFingerprint,
+        canDeposit,
+        ownerRatchet: args.ownerRatchet,
+        peerRatchet: args.peerRatchet,
+      },
+      ratchetIo,
+    );
+    sealedSession = ratcheted ? chosenRatchetSession : undefined;
 
-  const unsignedWire: NoteWireV0 = {
-    type: NOTE_WIRE_TYPE,
-    note_id,
-    thread_id,
-    from_fingerprint: args.sender.fingerprint,
-    sent_at,
-    body: wireBody,
-    participant_kind: args.sender.participant_kind,
-    ...(receipt_nonce ? { receipt_nonce } : {}),
-    ...(receipt_key ? { receipt_key } : {}),
-  };
+    const unsignedWire: NoteWireV0 = {
+      type: NOTE_WIRE_TYPE,
+      note_id,
+      thread_id,
+      from_fingerprint: args.sender.fingerprint,
+      sent_at,
+      body: wireBody,
+      participant_kind: args.sender.participant_kind,
+      ...(receipt_nonce ? { receipt_nonce } : {}),
+      ...(receipt_key ? { receipt_key } : {}),
+    };
 
-  // Sign BEFORE sealing so the recipient can authenticate the sender (not just decrypt). The
-  // signature travels inside the sealed blob — confidentiality is unchanged; authenticity is added.
-  const wire = await signNoteWire(
-    unsignedWire,
-    args.senderPublicKeyArmored,
-    args.senderPrivateKeyArmored,
-    args.passphrase,
-    args.senderPqKemPublicKey, // §5: canonical-fp binding (both must be present to bind; else classical path)
-    args.senderPqSigPublicKey,
-  );
+    // Sign BEFORE sealing so the recipient can authenticate the sender (not just decrypt). The
+    // signature travels inside the sealed blob — confidentiality is unchanged; authenticity is added.
+    wire = await signNoteWire(
+      unsignedWire,
+      args.senderPublicKeyArmored,
+      args.senderPrivateKeyArmored,
+      args.passphrase,
+      args.senderPqKemPublicKey, // §5: canonical-fp binding (both must be present to bind; else classical path)
+      args.senderPqSigPublicKey,
+    );
+  }
   // fail-closed: no pq_kem → skip, never downgrade (HNDL). A recipient without a verified ML-KEM-1024
   // pubkey is NOT deposited to in a classical/downgraded form; the local copy is kept as "not sent".
   // 4d-2 (DARK): the REAL route call, with the signed bytes. It must be the SAME class the pre-flight returned (a pre-flight exists only when the note can be deposited): any difference HOLDS,
@@ -207,16 +373,23 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
   let plan: Extract<SiteRoute, { kind: 'v2' }> | undefined;
   let plannedBody: Uint8Array | undefined;
   if (preflight) {
-    plannedBody = noteWireBytes(wire);
+    plannedBody = noteWireBytes(wire!);
     const real = await route(v2Args(plannedBody));
     if (!sameRouteClass(preflight, real)) throw new Error('v2 send held: the route changed between the pre-flight and the send');
     if (real.kind === 'v2') plan = real;
   }
   let deposited = false;
   let refusedStatus: number | undefined;
+  let sealedBlob: string | undefined;
+  let sealedMailboxId: string | undefined;
+  let sealedAt: string | undefined;
+  let firstTryAt: string | undefined;
   if (canDeposit) {
-    const blob = await sealNoteTo(wire, args.peerPublicKeyArmored, args.peerPqKemPublicKey!, plan ? frameFromPlan(plan, plannedBody!) : undefined);
-    const mailbox_id = plan ? plan.mailboxId : deriveMailboxId(args.peerFingerprint);
+    const blob = repost ? repost.sealed_blob : await sealNoteTo(wire!, args.peerPublicKeyArmored, args.peerPqKemPublicKey!, plan ? frameFromPlan(plan, plannedBody!) : undefined);
+    const mailbox_id = repost ? repost.mailbox_id : plan ? plan.mailboxId : deriveMailboxId(args.peerFingerprint);
+    sealedBlob = blob;
+    sealedMailboxId = mailbox_id;
+    sealedAt = new Date().toISOString();
     // From here a throw means the relay MAY hold the note (unconfirmed). A bounded wait turns a hang into that same outcome.
     prog.stage = 'posting';
     // A hard race, not just an abort signal: a fetch implementation that ignores the signal must not be able to hang the send.
@@ -228,6 +401,7 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
         reject(new Error('the relay did not answer in time'));
       }, args.postTimeoutMs ?? POST_TIMEOUT_MS);
     });
+    firstTryAt = new Date().toISOString();
     const posted = fetchImpl(`${relayBase}/envelope`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -247,9 +421,9 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     if (refused) {
       refusedStatus = res.status;
     }
-    // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". Only a 4xx (but 408) is a DEFINITE refusal (400/413/429-at-cap: the
-    // relay looked at it and stored nothing), and it is its own stage ('refused'): the sealed message did reach the relay, so it is not
-    // "nothing left this device". Anything else without a 2xx (a 5xx, and especially a 502/504 from the gateway in front of the relay) can
+    // 2xx: the relay holds it, so a failure to save locally is "sent, not saved". A 4xx (but 408) is the relay's definite answer to this
+    // deposit: only 400/413 end the letter here, while 429 and the other 4xx answers wait below; either way it is the 'refused' stage because
+    // the sealed message did reach the relay, so it is not "nothing left this device". Anything else without a 2xx (a 5xx, and especially a 502/504 from the gateway in front of the relay) can
     // come back AFTER the relay stored the envelope (an upstream timeout, a crash after insert), so it is UNCONFIRMED, never "not sent":
     // "not sent, still in the box" would invite a resend that duplicates, with no relay-side dedupe yet (Flint #852).
     if (!res.ok && !refused) {
@@ -260,50 +434,54 @@ async function sendNoteToPeerStaged(args: SendNoteToPeerArgs, prog: SendProgress
     console.warn('[notes] fail-closed: recipient has no pq_kem — note NOT deposited (never downgrade, HNDL)');
   }
 
-  if (again) return { note_id, thread_id, deposited, refusedStatus }; // the row stands as it is: writing it here would lose a Delivered that arrived meanwhile
+  const freshAgainSealed: NoteRecord['send_again_sealed'] | undefined =
+    again && !args.v2 && !repost && refusedStatus !== undefined && sealedBlob && sealedMailboxId
+      ? {
+          sealed_blob: sealedBlob,
+          mailbox_id: sealedMailboxId,
+          sealed_at: sealedAt,
+          ...(args.peerPublicKeyArmored ? { peer_public_key_armored: args.peerPublicKeyArmored } : {}),
+          ...(args.peerPqKemPublicKey ? { peer_pq_kem_public_key: args.peerPqKemPublicKey } : {}),
+          ...(args.peerPqSigPublicKey ? { peer_pq_sig_public_key: args.peerPqSigPublicKey } : {}),
+          ...(sealedSession?.dhPublicKey ? { ratchet_dh_public_key: sealedSession.dhPublicKey } : {}),
+          ...(sealedSession?.kemPublicKey ? { ratchet_kem_public_key: sealedSession.kemPublicKey } : {}),
+        }
+      : undefined;
+  if (again) {
+    // The row stands as it is: writing it here would lose a Delivered that arrived meanwhile. The fresh bytes travel back
+    // to the caller, whose take-back compare-and-write is allowed to keep them on the row.
+    return { note_id, thread_id, deposited, refusedStatus, ...(freshAgainSealed ? { sendAgainSealed: freshAgainSealed } : {}) };
+  }
 
   // Local outbound copy (encrypted at rest in notes store — caller must have unlocked it)
-  const local: NoteRecord = {
-    note_id,
-    thread_id,
-    direction: 'outbound',
-    from_fingerprint: args.sender.fingerprint,
-    to_fingerprints: [args.peerFingerprint],
-    sent_at,
-    body: args.body,
-    participant_kind: args.sender.participant_kind,
-    retention: { expires_at: null },
-    wire_type: NOTE_WIRE_TYPE,
-    receipt_nonce, // source-of-truth for verifying the recipient's delivery receipt (delivered stays unset until then)
-    // S62: the only secret that verifies the recipient's MAC receipt; encrypted at rest with the note, never shown or exported. A note that was not sent can never be confirmed: it keeps no key.
-    ...(deposited ? { receipt_key } : {}),
-    relay: deposited ? 'taken' : 'not-sent', // every unclear result has thrown above
-  };
-  await (args.io?.putNote ?? putNote)(local);
+  const retryableRefusal = refusedStatus !== undefined && waitingRelayRefusal(refusedStatus);
+  const retryBlobOk = !!sealedBlob && new TextEncoder().encode(sealedBlob).length <= RETRY_SEALED_CAP_BYTES;
+  const waiting = retryableRefusal && retryBlobOk && !args.v2;
+  await saveOutboundCopy(
+    args,
+    { note_id, thread_id, sent_at, body },
+    {
+      relay: deposited ? 'taken' : waiting ? 'waiting' : 'not-sent',
+      retry: waiting ? {
+        sealed_blob: sealedBlob,
+        mailbox_id: sealedMailboxId,
+        first_try_at: firstTryAt,
+        sealed_at: sealedAt,
+        next_try_at: new Date(Date.parse(firstTryAt ?? new Date().toISOString()) + retryWaitMs(0, args.retryRandom)).toISOString(),
+        tries: 1,
+        step: 1,
+        peer_public_key_armored: args.peerPublicKeyArmored,
+        peer_pq_kem_public_key: args.peerPqKemPublicKey,
+        peer_pq_sig_public_key: args.peerPqSigPublicKey,
+        ...(sealedSession?.dhPublicKey ? { ratchet_dh_public_key: sealedSession.dhPublicKey } : {}),
+        ...(sealedSession?.kemPublicKey ? { ratchet_kem_public_key: sealedSession.kemPublicKey } : {}),
+      } : undefined,
+      receipt_nonce,
+      receipt_key: deposited || waiting ? receipt_key : undefined,
+    },
+  );
 
-  const threads = await (args.io?.listThreads ?? listThreads)();
-  let thread = threads.find((t) => t.thread_id === thread_id);
-  if (!thread) {
-    thread = {
-      thread_id,
-      kind: 'direct',
-      participants: [
-        {
-          fingerprint: args.peerFingerprint,
-          kind: 'human', // display kind; peer's self-claim arrives on inbound
-          display_name: args.peerFingerprint.slice(0, 8),
-        },
-      ],
-      created_at: sent_at,
-      last_activity_at: nextLastActivity(undefined, sent_at, Date.now()),
-      retention: { expires_at: null },
-    };
-  } else {
-    thread = { ...thread, last_activity_at: nextLastActivity(thread.last_activity_at, sent_at, Date.now()) };
-  }
-  await (args.io?.putThread ?? putThread)(thread);
-
-  return { note_id, thread_id, deposited, refusedStatus };
+  return { note_id, thread_id, deposited, refusedStatus, ...(waiting ? { waiting } : {}) };
 }
 
 /**

@@ -3,7 +3,7 @@
 // field `missing` of a note, and this phone sends each of them once more, under its old id, time, thread and text, in the new chat.
 //
 // The rule, pure, and the round that applies it. A named id is only ever a question about OUR OWN sent notes to exactly this person: an unknown id, somebody
-// else's, a received one, one the relay refused, or one older than the relay's hold is passed over without a word.
+// else's, a received one, one the relay refused, or one whose acceptance is older than the relay's hold is passed over without a word.
 //   per letter   taken by the relay (2xx) = done, never again. Anything else = it may go again at a LATER request, SEND_AGAIN_TRIES tries in all. A try is
 //                counted in the store BEFORE the sending, in one compare-and-write, so two tabs or a closed app can never lose or double a count.
 //   per person   one round per SEND_AGAIN_ROUND_MS, whatever is asked. A definite refusal (4xx) ends the round. Fewest tries go first, then the oldest, so a
@@ -52,10 +52,11 @@ export function askedIds(missing: unknown): string[] {
 
 /** Is this one of OUR notes, sent to exactly this person, that the relay may have taken and could still be holding? */
 export function mayGoAgain(note: NoteRecord | null, peerFp: string, nowMs: number): note is NoteRecord {
-  if (!note || note.direction !== 'outbound' || note.relay === 'not-sent') return false;
+  if (!note || note.direction !== 'outbound' || (note.relay !== undefined && note.relay !== 'taken')) return false;
   const peer = normalizeResetFp(peerFp);
   if (!peer || note.to_fingerprints.length !== 1 || normalizeResetFp(note.to_fingerprints[0]) !== peer) return false;
-  const at = parseSentAtMs(note.sent_at);
+  const acceptedAt = typeof note.send_again_taken_at === 'string' ? parseSentAtMs(note.send_again_taken_at) : NaN;
+  const at = Number.isFinite(acceptedAt) ? acceptedAt : parseSentAtMs(note.sent_at);
   return Number.isFinite(at) && nowMs - at <= RELAY_ENVELOPE_HOLD_MS;
 }
 

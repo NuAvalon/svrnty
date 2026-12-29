@@ -15,7 +15,7 @@ function between(s: string, from: string, to: string): string {
 }
 
 test('Notes: Send hands sendNoteFromInbox a loader that reads the book then', () => {
-  const body = between(src('src/components/notes/NotesInbox.tsx'), 'const onSend = async', 'const onComposeKey');
+  const body = between(src('src/components/notes/NotesInbox.tsx'), 'const sendBody = async', 'const sendAgainOnce');
   assert.match(body, /loadRecipientGate:\s*async \(\) => recipientGateFromBook\(await getAllContacts\(fp\)\)/);
 });
 

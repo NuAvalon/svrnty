@@ -43,7 +43,9 @@ import { getPollRefusedReport, subscribePollRefused, type PollRefusedReport } fr
 import { pollRefusedNotice } from './poll-refused-notice';
 import { cantOpenNotices } from './cant-open-notice';
 import { composeJoinerReplyNotices, formatNoticeDay } from './joiner-reply-notice';
-import { notesStoreOwner } from '@/lib/messaging/store';
+import { getNote, listWaitingStoredNotes, notesStoreGeneration, notesStoreOwner, putNoteIfUnchangedSinceRead } from '@/lib/messaging/store';
+import { sendNotDeliveredAgainOnce, type SendAgainOutcome } from './send-again-once';
+import { answerRetryFloorAsk, dropWaitingNote, retryFloorAskVisible } from '@/lib/messaging/retry-queue';
 import { readIfStillOwner } from './read-if-still-owner';
 import { getCantOpenSDismissedAt, listDeadLetters, setCantOpenSDismissedAt } from '@/lib/messaging/dead-letter-store';
 import type { DeadLetterRow } from '@/lib/sync/dead-letter';
@@ -62,12 +64,12 @@ import {
   type FieldName,
 } from './notes-field';
 import { loadOwnerNoteSender, type OwnerNoteSender } from './notes-keys';
-import { sendNoteFromInbox } from './notes-send';
+import { sendAgainOutcome, sendNoteFromInbox, type SendNoteResult } from './notes-send';
 import { allKept, forgetText, keepText, keptEpoch, lineBesideText, subscribeKept, takeForBox } from './kept-text';
 import './kept-text-lock';
 import { recipientGateFromBook } from '@/lib/sync/contact-update-gate';
 import { MessageStatus, SendLine } from './MessageStatus';
-import { storedNoteStatus, peerSendsReceipts, showAwaitingHint, showRatchetOffLine } from './notes-status';
+import { storedNoteStatus, sendAgainNotSentLine, peerSendsReceipts, showAwaitingHint, showRatchetOffLine } from './notes-status';
 import { boundDisplayText, formatFingerprintShort } from './notes-text';
 import { noteBodyCap, noteBodyBytes, noteFits } from '@/lib/messaging/note-size';
 
@@ -197,6 +199,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
   const [senderProblem, setSenderProblem] = useState<{ send: string; notice: string } | null>(null); // why the keys didn't load (refused, or the session is locked); Send and the notice say it instead of "missing keys"
   const [mobilePane, setMobilePane] = useState<'people' | 'thread'>('people');
   const [query, setQuery] = useState('');
+  const [sendAgainWriteFailed, setSendAgainWriteFailed] = useState<Record<string, true>>({});
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const previewSig = useRef('');
 
@@ -514,30 +517,30 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
     setDraft('');
   };
 
-  const onSend = async () => {
+  const sendBody = async (input: string, opts: { clearDraft: boolean; threadId?: string; again?: import('@/lib/messaging/types').NoteRecord; captureResult?: (result: Extract<SendNoteResult, { ok: true }>) => void }): Promise<SendAgainOutcome> => {
     setError(null);
     setStatus(null);
-    const body = boundDisplayText(draft, NOTES_BOUNDS.body);
+    const body = boundDisplayText(input, NOTES_BOUNDS.body);
     if (!body) {
       setError(NOTES_COPY.emptyBody);
-      return;
+      return 'definite-no';
     }
-    if (!noteFits(body)) return;
+    if (!noteFits(body)) return 'definite-no';
     if (!selected) {
       setError(rows.length === 0 ? NOTES_COPY.noSendableContacts : NOTES_COPY.noContactSelected);
-      return;
+      return 'definite-no';
     }
     if (senderProblem) {
       setError(senderProblem.send);
-      return;
+      return 'definite-no';
     }
     if (!sender) {
       setError(NOTES_COPY.identityKeysMissing);
-      return;
+      return 'definite-no';
     }
     if (!sender.canonical) {
       setError(NOTES_COPY.needCanonical);
-      return;
+      return 'definite-no';
     }
     setBusy(true);
     setSending({ owner: fp, peer: selected.fingerprint, body });
@@ -557,52 +560,119 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
         peerPqSigPublicKey: selected.pqSigPublicKey,
         loadRecipientGate: async () => recipientGateFromBook(await getAllContacts(fp)),
         body,
-        threadId: existing?.thread_id,
+        threadId: opts.threadId ?? existing?.thread_id,
+        again: opts.again,
       });
+      if (result.ok) opts.captureResult?.(result);
       setSending(null);
       if (!result.ok) {
+        const outcome: SendAgainOutcome = sendAgainOutcome(result);
         if (result.kind === 'sent-not-saved') {
-          // Sent, not saved: do NOT keep it in the compose box (a second Send would deliver a duplicate); show it read-only instead.
-          keepText(epoch, { ...to, text: body, line: NOTES_COPY.sentNotSaved, relayMayHaveIt: true });
-          if (visitRef.current === visit) setDraft('');
-          return;
+          if (!opts.again) {
+            // Sent, not saved: do NOT keep it in the compose box (a second Send would deliver a duplicate); show it read-only instead.
+            keepText(epoch, { ...to, text: body, line: NOTES_COPY.sentNotSaved, relayMayHaveIt: true });
+            if (opts.clearDraft && visitRef.current === visit) setDraft('');
+            return outcome;
+          }
+          return outcome;
+        }
+        if (opts.again) {
+          // The note already has its own row, so a failed fresh try never parks the text as though it were still a draft.
+          if (visitRef.current === visit) setError(outcome === 'unclear' ? NOTES_COPY.sendUnconfirmed : sendAgainNotSentLine(opts.again));
+          return outcome;
         }
         // 'not-sent' (nothing left this device) and 'unconfirmed' (the relay may have it) both keep the draft in the box.
         if (visitRef.current === visit) {
           setError(result.error);
-          return;
+          return outcome;
         }
         // Another chat was opened meanwhile, so the box was emptied: the text waits for the person it was written to. After an unclear end it waits under the box.
         keepText(epoch, { ...to, text: body, line: result.error, relayMayHaveIt: result.kind === 'unconfirmed' });
         if (openRef.current.owner === to.owner && openRef.current.peer === to.peer) bringBack(to.owner, to.peer);
-        return;
+        return outcome;
       }
+      const outcome: SendAgainOutcome = sendAgainOutcome(result);
       if (visitRef.current !== visit) {
         // The saved message says how it ended, in its own chat. Nothing on this screen is touched.
         emitNoteArrival({ note_id: result.note_id, thread_id: result.thread_id });
-        return;
+        return outcome;
       }
       if (!result.deposited) {
-        // deposited:false = the relay refused it (a 4xx) or the recipient was skipped (S14, no verified PQ KEM key). Either way it is not sent.
-        if (result.refusedStatus === 413) {
+        if (opts.again) {
+          setError(sendAgainNotSentLine(opts.again));
+        } else if (result.waiting) {
+          setStatus({ taken: result.deposited, text: NOTES_COPY.waiting });
+          if (opts.clearDraft) setDraft('');
+        } else if (result.refusedStatus === 413) {
           setStatus({ taken: result.deposited, text: NOTES_COPY.notSentTooLong });
         } else {
+          // deposited:false without waiting = a final refusal (400/413) or the recipient was skipped (S14, no verified PQ KEM key).
           setStatus({ taken: result.deposited, text: notSentMessage(selected) });
-          setDraft('');
+          if (opts.clearDraft) setDraft('');
         }
       } else {
-        setDraft('');
+        if (opts.clearDraft) setDraft('');
         setStatus({ taken: result.deposited, text: NOTES_COPY.sentToRelay });
       }
       setActiveThreadId(result.thread_id);
       emitNoteArrival({ note_id: result.note_id, thread_id: result.thread_id });
       await loadThreads();
       if (visitRef.current === visit) await loadNotes(result.thread_id);
+      return outcome;
     } finally {
       setSending(null);
       setBusy(false);
     }
   };
+
+  const sendAgainOnce = async (n: import('@/lib/messaging/types').NoteRecord) => {
+    if (!fp) return;
+    let result: Awaited<ReturnType<typeof sendNotDeliveredAgainOnce>>;
+    try {
+      result = await sendNotDeliveredAgainOnce(n, {
+        writeIfUnchanged: (next, expected) => putNoteIfUnchangedSinceRead(next, expected, fp, notesStoreGeneration()),
+        reload: (threadId) => loadNotes(threadId),
+        readNote: () => getNote(n.note_id),
+        sendAgain: async (original) => {
+          let sendAgainSealed: import('@/lib/messaging/types').NoteRecord['send_again_sealed'] | undefined;
+          const outcome = await sendBody(original.body, {
+            clearDraft: false,
+            threadId: original.thread_id,
+            again: original,
+            captureResult: (sent) => { sendAgainSealed = sent.sendAgainSealed; },
+          });
+          return { outcome, ...(sendAgainSealed ? { sendAgainSealed } : {}) };
+        },
+      });
+    } catch {
+      result = 'write-failed';
+    }
+    if (result === 'offline') setError(sendAgainNotSentLine(n));
+    if (result === 'write-failed') setSendAgainWriteFailed((rows) => ({ ...rows, [n.note_id]: true }));
+  };
+
+  const writeNoteRow = (next: NoteRecord, expected?: NoteRecord) => expected ? putNoteIfUnchangedSinceRead(next, expected, fp, notesStoreGeneration()) : Promise.resolve(false);
+
+  const answerRetryAsk = async (n: NoteRecord, choice: 'keep' | 'remind') => {
+    try {
+      await writeNoteRow(answerRetryFloorAsk(n, choice, Date.now()), n);
+    } finally {
+      await loadNotes(n.thread_id);
+    }
+  };
+
+  const dropWaitingOnce = async (n: NoteRecord) => {
+    try {
+      await dropWaitingNote(n, {
+        listNotes: listWaitingStoredNotes,
+        writeNote: writeNoteRow,
+      });
+    } finally {
+      await loadNotes(n.thread_id);
+    }
+  };
+
+  const onSend = async () => sendBody(draft, { clearDraft: true });
 
   const onComposeKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key !== 'Enter' || e.shiftKey) return;
@@ -958,7 +1028,7 @@ export function NotesInbox({ identity, focusFingerprint, focusName, onOpenGalaxy
                     <p className="notes-bubble-body" style={{ margin: '0 0 6px', whiteSpace: 'pre-wrap', fontSize: 14 }}>
                       {boundDisplayText(n.body, NOTES_BOUNDS.body)}
                     </p>
-                    <MessageStatus status={status} time={formatNoteClock(n.sent_at)} />
+                    <MessageStatus status={status} time={formatNoteClock(n.sent_at)} sendAgainUsed={n.send_again_used === true} sendAgainLast={n.send_again_last} sendAgainWriteFailed={sendAgainWriteFailed[n.note_id] === true} onSendAgain={(status === 'not-delivered' || (status === 'not-sent' && n.dropped_waiting === true)) && n.send_again_used !== true && sendAgainWriteFailed[n.note_id] !== true ? () => void sendAgainOnce(n) : undefined} floorAsk={retryFloorAskVisible(n, statusView.nowMs)} onRetryKeep={() => void answerRetryAsk(n, 'keep')} onRetryRemind={() => void answerRetryAsk(n, 'remind')} onRetryDrop={() => void dropWaitingOnce(n)} maybeTaken={n.maybe_taken === true} />
                     {awaitingDelivery ? (
                       <p
                         data-testid="notes-awaiting-delivery"

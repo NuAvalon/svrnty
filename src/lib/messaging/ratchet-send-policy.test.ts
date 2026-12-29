@@ -134,7 +134,7 @@ async function flowArgs(over: { kem: boolean; io: RatchetIO }) {
     ownerRatchet: me,
     peerRatchet: peerOf(them),
     fetchImpl: (async (url: string) => { fetched.push(String(url)); return new Response('{"ok":true}', { status: 200 }); }) as typeof fetch,
-    io: { ratchet: over.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {} },
+    io: { ratchet: over.io, putNote: async (n: NoteRecord) => { stored.push(n); }, listThreads: async () => [], putThread: async () => {}, listNotes: async () => [] },
   });
   return { call, stored, fetched, me, them };
 }
@@ -194,5 +194,5 @@ test("sendNoteToPeer computes canDeposit ONCE and uses it for both the ratchet p
   const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'transport.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
   assert.equal((src.match(/!!args\.peerPqKemPublicKey/g) ?? []).length, 1, 'a single copy of the predicate');
   assert.match(src, /canDeposit,\s*\n\s*ownerRatchet/);
-  assert.match(src, /if \(canDeposit\) \{\s*\n\s*const blob = await sealNoteTo\(/);
+  assert.match(src, /if \(canDeposit\) \{\s*\n\s*const blob = repost \? repost\.sealed_blob : await sealNoteTo\(/);
 });
