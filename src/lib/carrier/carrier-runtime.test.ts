@@ -329,3 +329,30 @@ test('R15 a tick that throws SYNCHRONOUSLY (not a rejected promise) is dropped l
   assert.ok(calls >= 3, `looks kept running after a synchronous throw (${calls})`);
   t1.rt.onLock();
 });
+
+test('R16 a ring DURING the start\'s repair looks nothing until the repair has ended; then exactly the start\'s one look, and rings work after it', async () => {
+  const lm = lockManager(); const c = clock();
+  let release: () => void = () => {};
+  const repairDone = new Promise<void>((r) => { release = r; });
+  let repairing = false;
+  const looks: { at: number; repairing: boolean }[] = [];
+  const t = tab(lm, c, {
+    repair: async () => { repairing = true; await repairDone; repairing = false; return 'none'; },
+    tick: async () => { looks.push({ at: c.now(), repairing }); },
+  });
+  t.rt.onUnlock(A);
+  await c.advance(0);
+  assert.equal(repairing, true, 'the start is in its repair');
+  for (let i = 0; i < 5; i++) { t.rt.ring(); await c.advance(DOORBELL_GAP_MS); }
+  assert.equal(looks.length, 0, 'no look runs while the start repairs, however often it rings');
+  release();
+  await c.advance(0);
+  assert.equal(t.rt.running(), A);
+  assert.deepEqual(looks.map((l) => l.repairing), [false], 'right after the repair: exactly the start\'s one look');
+  await c.advance(DOORBELL_GAP_MS);
+  const n = looks.length;
+  t.rt.ring();
+  await c.advance(DOORBELL_GAP_MS);
+  assert.equal(looks.length, n + 1, 'a ring after the start looks at once');
+  t.rt.onLock();
+});
