@@ -22,7 +22,10 @@ export interface CarrierRuntimeDeps {
   /** Did this session's unlock verify the owner (their records open under the key)? */
   verified(owner: string): boolean;
   /** A carrier for this owner, over this unlock's ports. */
-  build(owner: string): Pick<UpdateCarrier, 'tick' | 'repair'>;
+  build(owner: string): Pick<UpdateCarrier, 'tick' | 'repair'> & {
+    /** Other work of this owner that waits for its time, asked at every look after the tick. Must cost next to nothing when none is due. */
+    due?(now: number): Promise<void>;
+  };
   /** The owner's known contacts, for the one repair pass at start. */
   knownPeers(owner: string): Promise<string[]>;
   locks: CarrierLocks;
@@ -40,12 +43,15 @@ export interface CarrierRuntime {
   ring(): void;
   /** The owner this tab is running the carrier for, or null (waiting for the lock counts as not running). */
   running(): string | null;
+  /** How often `due` threw since this tab opened. A number only: no screen shows an error's text. */
+  dueDropped(): number;
 }
 
 export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
   let gen = 0;
   let wanted: string | null = null;
   let holder: string | null = null;
+  let dueDropped = 0;
   let stop: (() => void) | null = null;
   let ringNow: (() => void) | null = null;
 
@@ -101,6 +107,9 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
           current = Promise.resolve().then(() => carrier.tick(d.now())).then(
             () => undefined,
             () => undefined, // dropped: the next look runs on time
+          ).then(() => (live() ? carrier.due?.(d.now()) : undefined)).then(
+            () => undefined,
+            () => { dueDropped += 1; }, // dropped on its own, and counted: neither the tick nor this one stops the other
           );
           await current;
           inFlight = false;
@@ -147,6 +156,9 @@ export function createCarrierRuntime(d: CarrierRuntimeDeps): CarrierRuntime {
     },
     running() {
       return holder;
+    },
+    dueDropped() {
+      return dueDropped;
     },
   };
 }

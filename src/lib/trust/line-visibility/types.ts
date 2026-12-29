@@ -40,6 +40,7 @@ export interface LitBond {
 
 export interface Bonds {
   listLit(): Promise<LitBond[]>;
+  /** One more than this phone's own raises so far for that bond. It isn't told of the partner's epoch: the publisher adds that (raiseEpoch). */
   bumpE(peer: string): Promise<number>;
   onChange(handler: (peer: string) => Promise<void>): void;
 }
@@ -87,10 +88,14 @@ export interface PublisherPersistedState {
   cutPeers: string[];
   peerConfirmedTrustTrust: string[];
   adoptedE: Record<string, number>;
+  /** The generation of the bond each of those epochs belongs to. Missing reads as the present bond. */
+  adoptedG?: Record<string, number>;
   /** Ended contacts whose cut was not recorded yet: it is sent again, with the flag, until recorded or the contact is ended. Missing reads as none. */
   cutOwed?: string[];
   /** A change that came in is stored, but the publish it calls for has not gone through yet. Missing reads as false. */
   publishOwed?: boolean;
+  /** When that publish may go (ms): the end of a partner's window. Missing or 0 reads as at once. */
+  publishOwedFrom?: number;
 }
 
 export interface PublisherStateStore {
