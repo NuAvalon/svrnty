@@ -1,6 +1,7 @@
 // src/lib/contacts/owed-updates.ts
 // The pure model of the owed contact-method updates queue. Storage, signing and depositing live elsewhere; this file only
-// decides what the durable row means and how its order, backoff, give-up and keep-sending answers change. No names are ever
+// decides what the durable row means and how its order, backoff, keep-sending and still-pending answers change. Nobody is ever given up
+// by themselves: an entry ends by the relay's yes, a block or removal, Forget who I told, or the sender's own choice. No names are ever
 // held here: `person` is the full canonical id the person's keys give.
 
 // Row class rule: owner work queue: holds an owner's pending choice; empty with a line when unreadable; never in the held set;
@@ -8,21 +9,25 @@
 
 import { canonicalPersonId } from '../trust/person-id';
 import { buildMethodDelta, type MethodDelta } from './method-send-delta';
+import { RETRY_ASK_AGAIN_DAYS, RETRY_REMIND_DAYS } from '../messaging/retry-policy';
 
 /** Placeholder deposit budget for THIS queue only. A later shared counter joins it with waiting-message retries. */
 export const QUEUE_PER_MINUTE = 4;
-/** Days a person is retried before svrnty gives up. */
-export const OWED_GIVE_UP_DAYS = 14;
 
 export const OWED_BACKOFF_MIN_MS = 30_000;
-export const OWED_BACKOFF_MAX_MS = 60 * 60 * 1000;
+/** The longest step between two tries for one PERSON: about once a day, for as long as they are owed something. */
+export const OWED_PERSON_BACKOFF_MAX_MS = 24 * 60 * 60 * 1000;
+/** The longest step of the SHARED pause after rounds in which nobody got through. Short, so everybody goes on soon after an outage ends. */
+export const OWED_QUEUE_BACKOFF_MAX_MS = 60 * 60 * 1000;
+/** Which of the two waits a stored time is. The row says it by the field: `next_try_at` is the person's, `queue_next_at` the shared one. */
+export type OwedWaitKind = 'person' | 'queue';
 export const OWED_REFUSALS_STOP_ROUND = 3;
 export const OWED_JITTER_FRACTION = 0.25;
 
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 const METHOD = /^[a-z][a-z0-9-]{0,31}$/;
 /** The writer and reader share this one cap. It is deliberately above any ordinary contact book; a Send above it is refused before a row write. */
-export const OWED_MAX_PEOPLE = 5000;
+export const OWED_MAX_PEOPLE = 9000;
 const MAX_PEOPLE = OWED_MAX_PEOPLE;
 const MAX_METHODS_PER_PERSON = 32;
 const MAX_VALUE_LEN = 512;
@@ -34,7 +39,19 @@ export interface OwedMethodValue {
   at: string;
   /** The card value for which the owner answered "Keep sending" to this owed value. Absent = no such answer. */
   keep_for?: string;
+  /**
+   * Whether an earlier try may have delivered this value without this phone knowing. 'no' = every try so far was clearly refused, or none was made;
+   * 'trying' = a try is under way (or was, when the app stopped); 'maybe' = a try ended without a clear answer, which no later refusal undoes.
+   * Absent = a row from before this member existed, which can't say and is read as 'maybe'.
+   */
+  reached?: OwedReached;
+  /** The owner's last answer to the still-pending question about THIS value, and when it may be asked again. Absent = not answered: the queue goes on. */
+  asked?: { choice: OwedAskChoice; again_at: string };
 }
+
+export type OwedReached = 'no' | 'trying' | 'maybe';
+/** The two answers that are stored. Stopping is not one of them: it removes the entries. */
+export type OwedAskChoice = 'keep' | 'remind';
 
 export interface OwedPerson {
   /** Full canonical person id (64 lower-case hex), never a name and never a contact-row id. */
@@ -45,9 +62,9 @@ export interface OwedPerson {
   first_at: string;
   /** A relay deposit has been attempted for them at least once. Untried people go first. */
   ever_tried: boolean;
-  /** Refusal attempts that count personally: only rounds where somebody got through. Accepted people leave the row, so they need no count. */
+  /** Tries that count personally (see finishOwedRound). Accepted people leave the row, so they need no count. */
   tries: number;
-  /** Refusals that count for this person's backoff (only rounds where somebody got through). */
+  /** Refusals that count for this person's backoff (see finishOwedRound). */
   counted_refusals: number;
   /** ISO time before which this person is not due, or null. */
   next_try_at: string | null;
@@ -76,12 +93,22 @@ function parseMethodValue(x: unknown): OwedMethodValue | null {
   if (!x || typeof x !== 'object' || Array.isArray(x)) return null;
   const m = x as Record<string, unknown>;
   const keys = Object.keys(m);
-  if (!keys.includes('value') || !keys.includes('at') || keys.some((k) => k !== 'value' && k !== 'at' && k !== 'keep_for')) return null;
+  if (!keys.includes('value') || !keys.includes('at') || keys.some((k) => k !== 'value' && k !== 'at' && k !== 'keep_for' && k !== 'reached' && k !== 'asked')) return null;
   if (typeof m.value !== 'string' || m.value.length > MAX_VALUE_LEN || !iso(m.at)) return null;
   const out: OwedMethodValue = { value: m.value, at: m.at };
   if (m.keep_for !== undefined) {
     if (typeof m.keep_for !== 'string' || m.keep_for.length > MAX_VALUE_LEN) return null;
     out.keep_for = m.keep_for;
+  }
+  if (m.reached !== undefined) {
+    if (m.reached !== 'no' && m.reached !== 'trying' && m.reached !== 'maybe') return null;
+    out.reached = m.reached;
+  }
+  if (m.asked !== undefined) {
+    if (!m.asked || typeof m.asked !== 'object' || Array.isArray(m.asked)) return null;
+    const a = m.asked as Record<string, unknown>;
+    if (Object.keys(a).length !== 2 || (a.choice !== 'keep' && a.choice !== 'remind') || !iso(a.again_at)) return null;
+    out.asked = { choice: a.choice, again_at: a.again_at };
   }
   return out;
 }
@@ -153,6 +180,7 @@ function personWithMethods(p: OwedPerson, methods: Record<string, OwedMethodValu
 /**
  * A Send of `method=value` to `people`: selected people are owed THIS value (replacing any older one for that method), while a person
  * owed an older value of that method and not selected now loses that older entry. Other methods they are owed are untouched.
+ * The first deposits follow this write, so the value starts as 'trying'; the same value sent again keeps what an earlier try may have done.
  */
 export function mergeOwedSend(row: OwedUpdatesRow, input: { method: string; value: string; people: readonly string[]; at: string }): { row: OwedUpdatesRow; dropped: string[] } {
   if (!METHOD.test(input.method) || !iso(input.at)) throw new Error('invalid owed send');
@@ -163,13 +191,18 @@ export function mergeOwedSend(row: OwedUpdatesRow, input: { method: string; valu
     if (!selected.includes(person)) selected.push(person);
   }
   const chosen = new Set(selected);
+  const fresh = (before?: OwedMethodValue): OwedMethodValue => ({
+    value: input.value,
+    at: input.at,
+    reached: before && before.value === input.value && before.reached !== 'no' ? 'maybe' : 'trying',
+  });
   const dropped: string[] = [];
   const next: OwedPerson[] = [];
   for (const p of row.people) {
     const methods = { ...p.methods };
     let freshValue = false;
     if (chosen.has(p.person)) {
-      methods[input.method] = { value: input.value, at: input.at };
+      methods[input.method] = fresh(methods[input.method]);
       freshValue = true;
     } else if (methods[input.method] && methods[input.method].value !== input.value) {
       delete methods[input.method];
@@ -180,11 +213,12 @@ export function mergeOwedSend(row: OwedUpdatesRow, input: { method: string; valu
       next.push(freshValue ? { ...personWithMethods(p, methods), first_at: input.at, counted_refusals: 0, next_try_at: null } : personWithMethods(p, methods));
     }
   }
+  const already = new Set(next.map((p) => p.person));
   for (const person of selected) {
-    if (next.some((p) => p.person === person)) continue;
+    if (already.has(person)) continue;
     next.push({
       person,
-      methods: { [input.method]: { value: input.value, at: input.at } },
+      methods: { [input.method]: fresh() },
       first_at: input.at,
       ever_tried: false,
       tries: 0,
@@ -220,8 +254,17 @@ export function removeOwedEntries(row: OwedUpdatesRow, input: { method: string; 
 
 /** People owed `method` who are NOT in the current send selection. This is L7's count. */
 export function unselectedOwedCount(row: OwedUpdatesRow, method: string, selected: readonly string[]): number {
+  return unselectedOwed(row, method, selected).length;
+}
+
+/** Whether an earlier try may have reached one of those people without this phone knowing. */
+export function unselectedMayHaveIt(row: OwedUpdatesRow, method: string, selected: readonly string[]): boolean {
+  return unselectedOwed(row, method, selected).some((p) => p.methods[method].reached !== 'no');
+}
+
+function unselectedOwed(row: OwedUpdatesRow, method: string, selected: readonly string[]): OwedPerson[] {
   const chosen = new Set(selected.map((p) => canonicalPersonId(p)).filter((p): p is string => p !== null));
-  return row.people.filter((p) => p.methods[method] && !chosen.has(p.person)).length;
+  return row.people.filter((p) => p.methods[method] && !chosen.has(p.person));
 }
 
 /** Record one relay POST in the durable rolling-minute budget. Only the newest few are needed; no person or value is attached. */
@@ -248,15 +291,46 @@ export function markRelayTried(row: OwedUpdatesRow, person: string, at: string):
   return withPeople(row, row.people.map((p) => p.person === person ? { ...p, ever_tried: true } : p));
 }
 
-/** +0–25% jitter, never content-keyed. Upward-only jitter keeps the 14-day retry count bounded below 350. */
-export function jitteredBackoffMs(failures: number, random: () => number = Math.random): number {
-  const base = Math.min(OWED_BACKOFF_MIN_MS * 2 ** Math.max(0, failures - 1), OWED_BACKOFF_MAX_MS);
-  return Math.round(base * (1 + random() * OWED_JITTER_FRACTION));
+/** Set the 'trying' mark on exactly these values before a deposit. A mark left over from a try that never ended becomes 'maybe'. */
+export function markOwedTrying(row: OwedUpdatesRow, person: string, methods: Record<string, OwedMethodValue>): OwedUpdatesRow {
+  return mapReached(row, person, methods, (now) => (now === 'no' ? 'trying' : 'maybe'));
 }
 
-/** Apply the end-of-round outcome: personal backoff only when somebody got through; queue backoff only when nobody did. */
+/** End a try. Only a clear refusal, or a try that never left the phone, takes the 'trying' mark back; 'maybe' stays whatever comes later. */
+export function settleOwedTrying(row: OwedUpdatesRow, person: string, methods: Record<string, OwedMethodValue>, ended: 'refused' | 'unanswered' | 'not-sent'): OwedUpdatesRow {
+  return mapReached(row, person, methods, (now) => (now === 'trying' ? (ended === 'unanswered' ? 'maybe' : 'no') : now));
+}
+
+function mapReached(row: OwedUpdatesRow, person: string, methods: Record<string, OwedMethodValue>, change: (now: OwedReached) => OwedReached): OwedUpdatesRow {
+  return withPeople(row, row.people.map((p) => {
+    if (p.person !== person) return p;
+    const next = { ...p.methods };
+    for (const [method, owed] of Object.entries(methods)) {
+      const held = next[method];
+      if (held && held.value === owed.value) next[method] = { ...held, reached: change(held.reached ?? 'maybe') };
+    }
+    return personWithMethods(p, next);
+  }));
+}
+
+const stepMs = (failures: number, kind: OwedWaitKind) =>
+  Math.min(OWED_BACKOFF_MIN_MS * 2 ** Math.max(0, failures - 1), kind === 'person' ? OWED_PERSON_BACKOFF_MAX_MS : OWED_QUEUE_BACKOFF_MAX_MS);
+
+/** The doubling wait with its own ceiling per kind, and +0–25% jitter, never content-keyed. */
+export function jitteredBackoffMs(failures: number, kind: OwedWaitKind, random: () => number = Math.random): number {
+  return Math.round(stepMs(failures, kind) * (1 + random() * OWED_JITTER_FRACTION));
+}
+
+/**
+ * Apply the end-of-round outcome. A clear refusal says something about that one mailbox, so it always counts for the person. A try without an
+ * answer says more about the relay or the network, so it counts for the person only when somebody else got through in the same round.
+ * The shared pause grows only when nobody got through.
+ */
 export function finishOwedRound(row: OwedUpdatesRow, input: {
+  /** Everybody whose deposit was tried and not accepted. */
   refused: readonly string[];
+  /** Those of `refused` whose try ended without a clear answer. */
+  unanswered?: readonly string[];
   /** Local compose/encrypt failures: personally backed off like a refusal, but never evidence about the relay or queue. */
   localFailed?: readonly string[];
   someoneAccepted: boolean;
@@ -268,12 +342,13 @@ export function finishOwedRound(row: OwedUpdatesRow, input: {
   const nowMs = Date.parse(input.now);
   let next = { ...row, after: input.lastTried ?? row.after };
   const personalBackoff = new Set(input.localFailed ?? []);
-  if (input.someoneAccepted) for (const person of input.refused) personalBackoff.add(person);
+  const unanswered = new Set(input.unanswered ?? []);
+  for (const person of input.refused) if (input.someoneAccepted || !unanswered.has(person)) personalBackoff.add(person);
   if (personalBackoff.size > 0) {
     next = withPeople(next, next.people.map((p) => {
       if (!personalBackoff.has(p.person)) return p;
       const counted = p.counted_refusals + 1;
-      return { ...p, tries: p.tries + 1, counted_refusals: counted, next_try_at: new Date(nowMs + jitteredBackoffMs(counted, random)).toISOString() };
+      return { ...p, tries: p.tries + 1, counted_refusals: counted, next_try_at: new Date(nowMs + jitteredBackoffMs(counted, 'person', random)).toISOString() };
     }));
   }
   if (input.refused.length > 0) {
@@ -281,7 +356,7 @@ export function finishOwedRound(row: OwedUpdatesRow, input: {
       next = { ...next, queue_failures: 0, queue_next_at: null };
     } else {
       const failures = next.queue_failures + 1;
-      next = { ...next, queue_failures: failures, queue_next_at: new Date(nowMs + jitteredBackoffMs(failures, random)).toISOString() };
+      next = { ...next, queue_failures: failures, queue_next_at: new Date(nowMs + jitteredBackoffMs(failures, 'queue', random)).toISOString() };
     }
   } else if (input.someoneAccepted) {
     next = { ...next, queue_failures: 0, queue_next_at: null };
@@ -289,19 +364,22 @@ export function finishOwedRound(row: OwedUpdatesRow, input: {
   return next;
 }
 
-/** The longest wait backoff can legitimately store: one hour plus the upward-only jitter. A farther future time is a corrected clock, due now. */
-export const OWED_MAX_STORED_WAIT_MS = Math.round(OWED_BACKOFF_MAX_MS * (1 + OWED_JITTER_FRACTION));
+/** The longest wait each kind can legitimately store: its ceiling plus the upward-only jitter. A farther future time is a corrected clock, due now. */
+export const OWED_MAX_STORED_WAIT_MS: Readonly<Record<OwedWaitKind, number>> = {
+  person: Math.round(OWED_PERSON_BACKOFF_MAX_MS * (1 + OWED_JITTER_FRACTION)),
+  queue: Math.round(OWED_QUEUE_BACKOFF_MAX_MS * (1 + OWED_JITTER_FRACTION)),
+};
 
-/** Whether a stored retry time is due now. Times beyond the longest possible wait count as due: they can only come from a clock that stood ahead. */
-export function storedRetryTimeDue(at: string | null, nowMs: number): boolean {
+/** Whether a stored retry time is due now. Times beyond the longest possible wait of ITS kind count as due: they can only come from a clock that stood ahead. */
+export function storedRetryTimeDue(at: string | null, nowMs: number, kind: OwedWaitKind): boolean {
   if (at === null) return true;
   const then = Date.parse(at);
-  return then <= nowMs || then - nowMs > OWED_MAX_STORED_WAIT_MS;
+  return then <= nowMs || then - nowMs > OWED_MAX_STORED_WAIT_MS[kind];
 }
 
 /** The order of one round: untried people first; tried people circularly behind `after`; only people due now. */
 export function owedRoundOrder(row: OwedUpdatesRow, nowMs: number, already: ReadonlySet<string> = new Set()): OwedPerson[] {
-  const due = (p: OwedPerson) => !already.has(p.person) && storedRetryTimeDue(p.next_try_at, nowMs);
+  const due = (p: OwedPerson) => !already.has(p.person) && storedRetryTimeDue(p.next_try_at, nowMs, 'person');
   const untried = row.people.filter((p) => !p.ever_tried && due(p));
   const after = row.after ? row.people.findIndex((p) => p.person === row.after) : -1;
   const rotated = after >= 0 ? [...row.people.slice(after + 1), ...row.people.slice(0, after + 1)] : row.people;
@@ -309,31 +387,59 @@ export function owedRoundOrder(row: OwedUpdatesRow, nowMs: number, already: Read
   return [...untried, ...tried];
 }
 
-/** One owed VALUE is over its own fourteen days. A newer value restarts only its own clock; a future timestamp never counts as elapsed. */
-export function owedValueIsOverGiveUp(owed: OwedMethodValue, nowMs: number): boolean {
-  const at = Date.parse(owed.at);
-  return at <= nowMs && nowMs - at >= OWED_GIVE_UP_DAYS * 24 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Whether this person's tries have slowed to the longest step. */
+export function owedPersonAtFloor(p: OwedPerson): boolean {
+  return stepMs(p.counted_refusals, 'person') >= OWED_PERSON_BACKOFF_MAX_MS;
 }
 
-export function personIsOverGiveUp(p: OwedPerson, nowMs: number): boolean {
-  return Object.values(p.methods).every((owed) => owedValueIsOverGiveUp(owed, nowMs));
+/** One still-pending question: a changed detail and the people it is about. */
+export interface OwedPendingAsk {
+  method: string;
+  value: string;
+  /** Everybody the question counts. An answer acts on exactly these people, never on somebody who joined later. */
+  people: string[];
+  /** Those of `people` an earlier try may have reached without this phone knowing. */
+  mayHave: string[];
 }
 
-/** Give up method values by their own Send times. A person with a younger value still owed stays in the row; `givenUp` carries only the expired methods. */
-export function splitOwedGiveUps(row: OwedUpdatesRow, nowMs: number): { row: OwedUpdatesRow; givenUp: OwedPerson[] } {
-  const kept: OwedPerson[] = [];
-  const givenUp: OwedPerson[] = [];
+/**
+ * The questions to show now, one per changed detail. It counts the people whose tries have slowed to the longest step and who are still in the
+ * book and not blocked (`admitted`; null = the book could not be read, and then nothing is asked). An answer holds the question about that
+ * value back until its time; a time farther ahead than an answer can set comes from a corrected clock and holds nothing back.
+ */
+export function owedPendingAsks(row: OwedUpdatesRow, nowMs: number, admitted: ReadonlySet<string> | null): OwedPendingAsk[] {
+  if (!admitted) return [];
+  const asks = new Map<string, OwedPendingAsk>();
+  const answered = new Set<string>();
   for (const p of row.people) {
-    const young: Record<string, OwedMethodValue> = {};
-    const old: Record<string, OwedMethodValue> = {};
+    if (!admitted.has(p.person)) continue;
     for (const [method, owed] of Object.entries(p.methods)) {
-      if (owedValueIsOverGiveUp(owed, nowMs)) old[method] = owed;
-      else young[method] = owed;
+      const key = `${method}\0${owed.value}`;
+      if (owed.asked) {
+        const wait = Date.parse(owed.asked.again_at) - nowMs;
+        if (wait > 0 && wait <= RETRY_ASK_AGAIN_DAYS * DAY_MS) answered.add(key);
+      }
+      if (!owedPersonAtFloor(p)) continue;
+      const ask = asks.get(key) ?? { method, value: owed.value, people: [], mayHave: [] };
+      ask.people.push(p.person);
+      if (owed.reached !== 'no') ask.mayHave.push(p.person);
+      asks.set(key, ask);
     }
-    if (Object.keys(old).length > 0) givenUp.push({ ...p, methods: old });
-    if (Object.keys(young).length > 0) kept.push({ ...p, methods: young });
   }
-  return { row: withPeople(row, kept), givenUp };
+  return [...asks].filter(([key]) => !answered.has(key)).map(([, ask]) => ask).sort((a, b) => a.method.localeCompare(b.method));
+}
+
+/** Record Keep trying or Remind me on the people the question counted. The tries themselves don't change. */
+export function answerOwedPendingAsk(row: OwedUpdatesRow, input: { method: string; value: string; people: readonly string[]; choice: OwedAskChoice; nowMs: number }): OwedUpdatesRow {
+  const counted = new Set(input.people);
+  const again_at = new Date(input.nowMs + (input.choice === 'keep' ? RETRY_ASK_AGAIN_DAYS : RETRY_REMIND_DAYS) * DAY_MS).toISOString();
+  return withPeople(row, row.people.map((p) => {
+    const held = p.methods[input.method];
+    if (!counted.has(p.person) || !held || held.value !== input.value) return p;
+    return personWithMethods(p, { ...p.methods, [input.method]: { ...held, asked: { choice: input.choice, again_at } } });
+  }));
 }
 
 /** Whether this owed value may go out against the card value. The card can stop a value; it never supplies one. */

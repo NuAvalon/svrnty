@@ -15,7 +15,6 @@ import {
   summarizeRevision,
 } from './method-history';
 import { FORGET_NOT_FINISHED, FORGET_OLDER_KEPT, OWNER_DATA_COPY, START_OVER_NOTHING, forgetAlso, historyClosedLine, refusedSaveLine } from './owner-data-copy';
-import { OWED_GIVE_UP_DAYS } from '@/lib/contacts/owed-updates';
 import { StartOverNotice } from './StartOverNotice';
 import type { SealedRow } from '@/lib/identity/client-store';
 import { ownerRowCannot, readOwnerRow } from '@/lib/identity/owner-data';
@@ -35,7 +34,8 @@ function owedOutcomeLine(r: MethodRevision, bookName: string | undefined): strin
   if (r.owedOutcome.result === 'sent') return `Sent your new ${field} to ${bookName || 'Unnamed'}.`;
   if (r.owedOutcome.result === 'not-sent') return `Not sent your new ${field} to ${bookName || 'Unnamed'}.`;
   const people = r.owedOutcome.people ?? r.recipientFingerprints.length;
-  return `svrnty stopped trying after ${OWED_GIVE_UP_DAYS} days. ${people} people didn't get your new ${field}.`;
+  // Only a list from before the app stopped giving up holds this entry; no new one is written.
+  return `svrnty stopped trying after 14 days. ${people} people didn't get your new ${field}.`;
 }
 
 export function MethodHistoryPanel({

@@ -23,17 +23,17 @@ test('W2-COPY the seven screen lines and three history lines are present exactly
     "Paused: the relay isn&apos;t taking more right now. svrnty tries again in {formatNextTryIn(retryAt, nowMs)}.",
     'Not sent yet to {owedCount}. Keep svrnty open to finish.',
     "Don&apos;t send to the rest",
-    "{owedCount} people won&apos;t get this change. They keep your old details.",
+    "{owedCount} people won&apos;t get this change. {someMayHaveIt ? mayAlreadyHaveLine('details') : 'They keep your old details.'}",
     ' people are still waiting for your {fieldName} ',
     'Keep sending it to them?',
-    " people won't get it. They keep the details they had.",
+    " people won't get it. ${someMayHaveIt ? mayAlreadyHaveLine('details') : 'They keep the details they had.'}",
     'Waiting for your answer: keep sending your {fieldName} ',
-    " people you&apos;re not sending this to haven&apos;t got your earlier change either. They&apos;ll keep your old details.",
+    '{unselectedWaitingLine(notSelectedEarlier, notSelectedMayHaveIt)}',
   ]) assert.ok(dialog.includes(needle), needle);
   assert.ok(dialog.includes('RELAY_ENVELOPE_HOLD_MS'), 'the day count is read from the named constant');
   assert.ok(historyPanel.includes("`Sent your new ${field} to ${bookName || 'Unnamed'}.`"));
   assert.ok(historyPanel.includes("`Not sent your new ${field} to ${bookName || 'Unnamed'}.`"));
-  assert.ok(historyPanel.includes("`svrnty stopped trying after ${OWED_GIVE_UP_DAYS} days. ${people} people didn't get your new ${field}.`"));
+  assert.ok(historyPanel.includes("`svrnty stopped trying after 14 days. ${people} people didn't get your new ${field}.`"));
   assert.ok(history.includes('owedOutcome: { result:'), 'history stores structured outcomes, not rendered names');
   assert.doesNotMatch(history, /nameOf|getAllContacts|Sent your new|Not sent your new/, 'neither owed row nor history row stores a rendered contact name');
 });
@@ -49,9 +49,8 @@ test('R8-L-ESCAPED-SHOWN-WORDS every escaped shown line decodes to the agreed pl
   walk(source);
   assert.deepEqual(shown, [
     "Paused: the relay isn't taking more right now. svrnty tries again in",
-    "people you're not sending this to haven't got your earlier change either. They'll keep your old details.",
     "Don't send to the rest",
-    "people won't get this change. They keep your old details.",
+    "people won't get this change.",
     "Don't send to the rest",
     "Sent means it's waiting in their mailbox. A phone that stays off for more than",
   ]);
@@ -66,7 +65,8 @@ test('W2-LOGS the queue implementation has no console/log call that could carry 
 
 test('W2-SEAMS the named constants, row-first send, lock-shared version bump, poll pump and identity-data deletion are wired', () => {
   assert.match(model, /export const QUEUE_PER_MINUTE = 4;/);
-  assert.match(model, /export const OWED_GIVE_UP_DAYS = 14;/);
+  assert.doesNotMatch(model + live, /GIVE_UP|giveUp|givenUp/, 'nobody is given up by themselves');
+  assert.ok(/<OwedStillPending key=\{identity\.identity\.fingerprint\} ownerFingerprint=/.test(frontend), 'the still-pending question is on the identity panel, one per identity');
   assert.match(readFileSync('src/lib/sync/send-contact-update.ts', 'utf8'), /export const CONTACT_UPDATE_DEPOSIT_TIMEOUT_MS = 30_000;/);
   const prepare = frontend.indexOf('await prepareOwedSend(');
   const deposit = frontend.indexOf('await sendContactUpdate(', prepare);
@@ -115,9 +115,11 @@ test('W2-R3-SEAMS round-three invariants stay wired: first-batch lock, filtered 
   const prepareAt = frontend.indexOf('await prepareOwedSend(', lockAt);
   const depositAt = frontend.indexOf('await sendContactUpdate(', prepareAt);
   const settleAt = frontend.indexOf('await settleInitialOwedSend(', depositAt);
+  assert.match(frontend.slice(depositAt, settleAt), /const notSent = new Set\(people\.filter\(\(person\) => result\.skipped\.some\(\(skip\) => skip\.fingerprint === person\)\)\);/, 'only a skip the send reports is a letter that never left');
+  assert.match(frontend.slice(settleAt, settleAt + 160), /unanswered, notSent, dropped \}\)/);
   assert.ok(lockAt >= 0 && prepareAt > lockAt && depositAt > prepareAt && settleAt > depositAt, 'the row write, deposits and settlement are inside that lock');
   assert.ok(frontend.includes('settled.accepted') && frontend.includes('settled.refused'), 'first-batch history writes only outcomes whose exact row entry still existed');
-  assert.ok(dialog.includes('return row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs)'), 'a corrected-clock stored retry time follows the queue rule and is not shown as a future wait');
+  assert.ok(dialog.includes('return row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs, \'queue\')'), 'a corrected-clock stored retry time follows the queue rule and is not shown as a future wait');
   const ordinary = store.slice(store.indexOf('export const updateOwedUpdates'), store.indexOf('export const OWED_UPDATE_SET_ASIDE_RULES'));
   const forSend = store.slice(store.indexOf('export async function updateOwedUpdatesForSend'), store.indexOf('function owedUpdatesSettingKey', store.indexOf('export async function updateOwedUpdatesForSend')));
   assert.ok(ordinary.includes('parseOwedUpdatesRow(decision.write)'), 'the ordinary writer runs the reader over every row before sealing');

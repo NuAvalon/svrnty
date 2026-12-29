@@ -29,8 +29,9 @@ import { admitContact } from '@/lib/trust/admit-contact';
 import { buildMethodDelta } from '@/lib/contacts/method-send-delta';
 import { deriveMailboxId } from '@/lib/relay/mailbox-auth';
 import { nextCardVersionLocked, partitionOwedAudience,
-  prepareOwedSend, pumpOwedUpdates, resolveOwedAudience, settleInitialOwedSend, withInitialOwedSendLock } from '@/lib/sync/owed-live';
-import { recordDirectOwedAnswers, recordOwedGiveUp, recordOwedOutcome } from '@/lib/sync/owed-history';
+  isClearRefusal, prepareOwedSend, pumpOwedUpdates, resolveOwedAudience, settleInitialOwedSend, withInitialOwedSendLock } from '@/lib/sync/owed-live';
+import { OwedStillPending } from '@/components/identity/OwedStillPending';
+import { recordDirectOwedAnswers, recordOwedOutcome } from '@/lib/sync/owed-history';
 import { CARD_UPDATES_SIGN_PQ, pqSigningSecretForSend } from '@/lib/identity/pq-signing-secret';
 import type { ContactMethodSendFn, ContactMethodSendResult } from '@/components/identity/contact-method-send';
 import { downloadOwnVCard } from '@/lib/contacts/own-vcard';
@@ -2027,10 +2028,12 @@ export function SoverentityFrontend({
         if (openSessionStamp() !== attemptStamp) return { locked: true as const };
         const accepted = new Set(people.filter((person) => result.deposited.includes(deriveMailboxId(person))));
         const refused = new Set(people.filter((person) => result.failed.some((f) => f.mailbox_id === deriveMailboxId(person))));
+        const unanswered = new Set(people.filter((person) => result.failed.some((f) => f.mailbox_id === deriveMailboxId(person) && !isClearRefusal(f.status))));
+        const notSent = new Set(people.filter((person) => result.skipped.some((skip) => skip.fingerprint === person)));
         const dropped = new Set(people.filter((person) => result.skipped.some((skip) => skip.fingerprint === person && skip.reason === 'blocked')));
         let settled = { accepted: [] as string[], refused: [] as string[] };
         try {
-          settled = await settleInitialOwedSend(fp, { people, method: req.kind, value, accepted, refused, dropped });
+          settled = await settleInitialOwedSend(fp, { people, method: req.kind, value, accepted, refused, unanswered, notSent, dropped });
         } catch {
           // A row write failure never turns an answered deposit into a screen failure: the row is retried from what is stored.
         }
@@ -2048,7 +2051,7 @@ export function SoverentityFrontend({
     }
     const { result, accepted, dropped, settled } = lockedOutcome;
     await recordDirectOwedAnswers(fp, { method: req.kind, value, accepted: new Set(settled.accepted), refused: new Set(settled.refused) }).catch(() => undefined);
-    void pumpOwedUpdates(fp, { outcome: (event) => recordOwedOutcome(fp, event), giveUp: async (people) => { recordOwedGiveUp(fp, { people }); } }).catch(() => undefined);
+    void pumpOwedUpdates(fp, { outcome: (event) => recordOwedOutcome(fp, event) }).catch(() => undefined);
     const deposited = result.deposited.length;
     const skipped = result.skipped.length;
     const failed = result.failed.length;
@@ -2105,6 +2108,7 @@ export function SoverentityFrontend({
             </button>
           </div>
         )}
+        <OwedStillPending key={identity.identity.fingerprint} ownerFingerprint={identity.identity.fingerprint} />
         <SovereignIdentityCard
           name={ownerFace.displayName || identity.identity.name}
           fingerprint={identity.identity.fingerprint}

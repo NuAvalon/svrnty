@@ -14,7 +14,7 @@ test('Y/R4 a stored retry time counted as due now renders no future wait line', 
   const control = renderToStaticMarkup(createElement(OwedRetryNotice, { row: future, nowMs: now }));
   assert.match(control, /svrnty tries again in 1 minute\./, 'control: a real future wait is shown');
 
-  const corrected = { ...emptyOwedUpdatesRow(), queue_next_at: new Date(now + OWED_MAX_STORED_WAIT_MS + 1).toISOString() };
+  const corrected = { ...emptyOwedUpdatesRow(), queue_next_at: new Date(now + OWED_MAX_STORED_WAIT_MS.queue + 1).toISOString() };
   const html = renderToStaticMarkup(createElement(OwedRetryNotice, { row: corrected, nowMs: now }));
   assert.equal(html, '', 'planted fault: a corrected-clock time is drawn as a future "in {time}" wait');
 });

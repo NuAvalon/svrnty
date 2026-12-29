@@ -7,7 +7,9 @@ import {
   OWED_REFUSALS_STOP_ROUND,
   buildOwedDelta,
   emptyOwedUpdatesRow,
+  answerOwedPendingAsk,
   finishOwedRound,
+  markOwedTrying,
   markRelayTried,
   mergeOwedSend,
   movePersonToEnd,
@@ -17,15 +19,17 @@ import {
   recordOwedAttempt,
   removeOwedEntries,
   removeOwedPeople,
-  splitOwedGiveUps,
+  settleOwedTrying,
   storedRetryTimeDue,
   keepSendingOwedValue,
+  type OwedAskChoice,
   type OwedMethodValue,
   type OwedPerson,
   type OwedUpdatesRow,
 } from '../contacts/owed-updates';
 import { canonicalPersonId } from '../trust/person-id';
 import { derivedIdOfStoredRow } from '../trust/admit-person';
+import { admitContact } from '../trust/admit-contact';
 import { recipientGateFromBook } from './contact-update-gate';
 import { sendGate } from './live-gate';
 import { sendContactUpdate, type ContactUpdateOwner, type ContactUpdateRecipient, type SendContactUpdateResult } from './send-contact-update';
@@ -56,7 +60,6 @@ export interface OwedRoundReport {
   tried: number;
   accepted: number;
   refused: number;
-  givenUp: number;
 }
 
 type OwedRowDecision<R> = { row: OwedUpdatesRow; result: R } | { result: R; unchanged?: true };
@@ -79,6 +82,23 @@ export async function mutateOwedRow<R>(ownerFingerprint: string, decide: (row: O
 /** Read the queue for UI: absent is an empty row; unreadable stays distinct. */
 export function readOwedUpdatesForUi(ownerFingerprint: string): Promise<Awaited<ReturnType<typeof readOwedUpdates>>> {
   return readOwedUpdates(ownerFingerprint);
+}
+
+/**
+ * The people in the book now who are not blocked, by the person their keys make: duplicate rows can carry different stored spellings, and one
+ * blocked row excludes the person. Null = the book could not be read.
+ */
+export async function admittedPeopleNow(ownerFingerprint: string): Promise<Set<string> | null> {
+  try {
+    const blockedBy = new Map<string, boolean>();
+    for (const row of await getAllContacts(ownerFingerprint)) {
+      const person = await derivedIdOfStoredRow(row);
+      if (person) blockedBy.set(person, (blockedBy.get(person) ?? false) || !admitContact(row));
+    }
+    return new Set([...blockedBy].filter(([, blocked]) => !blocked).map(([person]) => person));
+  } catch {
+    return null;
+  }
 }
 
 /** Record a Send in the queue BEFORE the first deposits. Atomic with other sends; never read-then-replace. */
@@ -141,6 +161,10 @@ export async function settleInitialOwedSend(ownerFingerprint: string, input: {
   value: string;
   accepted: ReadonlySet<string>;
   refused: ReadonlySet<string>;
+  /** Those of `refused` whose deposit ended without a clear answer. */
+  unanswered?: ReadonlySet<string>;
+  /** Those the send reports as skipped: no letter was built for them. */
+  notSent?: ReadonlySet<string>;
   dropped?: ReadonlySet<string>;
   now?: string;
   random?: () => number;
@@ -163,12 +187,15 @@ export async function settleInitialOwedSend(ownerFingerprint: string, input: {
         lastTried = person;
       } else if (input.refused.has(person)) {
         next = movePersonToEnd(markRelayTried(recordOwedAttempt(next, now), person, now), person);
+        next = settleOwedTrying(next, person, { [input.method]: { value: input.value, at: now } }, input.unanswered?.has(person) ? 'unanswered' : 'refused');
         refused.push(person);
         outcomeRefused.push(person);
         lastTried = person;
+      } else {
+        next = settleOwedTrying(next, person, { [input.method]: { value: input.value, at: now } }, input.notSent?.has(person) ? 'not-sent' : 'unanswered'); // in no set at all: nobody can say that no letter left
       }
     }
-    next = finishOwedRound(next, { refused, someoneAccepted: outcomeAccepted.length > 0, lastTried, now, random: input.random });
+    next = finishOwedRound(next, { refused, unanswered: refused.filter((person) => input.unanswered?.has(person)), someoneAccepted: outcomeAccepted.length > 0, lastTried, now, random: input.random });
     return { row: next, result: { accepted: outcomeAccepted, refused: outcomeRefused } };
   });
   return settled.result ?? { accepted: [], refused: [] };
@@ -195,6 +222,11 @@ export async function forgetOwedEntries(ownerFingerprint: string, input: { metho
     return { row: removed.row, result: undefined };
   });
   return { unreadable: out.unreadable };
+}
+
+/** A relay answer that clearly did not take the deposit. No answer, a timeout, 408 and every 5xx are not: the relay may have stored it before it failed. */
+export function isClearRefusal(status: number | string): boolean {
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
 }
 
 export type OwedAnswerWriteResult =
@@ -233,6 +265,23 @@ export async function stopSendingOwedValues(ownerFingerprint: string, input: { m
       for (const owedValue of input.owedValues) next = removeOwedEntries(next, { method: input.method, value: owedValue }).row;
       return { row: next, result: undefined };
     });
+    return out.unreadable ? { ok: false, reason: 'unreadable' } : { ok: true };
+  } catch (e) {
+    return owedAnswerWriteFailure(e);
+  }
+}
+
+/** Answer the still-pending question for exactly the people it counted. Stop removes their entries of that value; the other two only move the next question. */
+export async function answerOwedPending(ownerFingerprint: string, input: { method: string; value: string; people: readonly string[]; choice: OwedAskChoice | 'stop'; nowMs?: number }): Promise<OwedAnswerWriteResult> {
+  if (!isSessionUnlocked()) return { ok: false, reason: 'locked' };
+  const { choice } = input;
+  try {
+    const out = await mutateOwedRow(ownerFingerprint, (row) => ({
+      row: choice === 'stop'
+        ? removeOwedEntries(row, { method: input.method, value: input.value, people: input.people }).row
+        : answerOwedPendingAsk(row, { method: input.method, value: input.value, people: input.people, choice, nowMs: input.nowMs ?? Date.now() }),
+      result: undefined,
+    }));
     return out.unreadable ? { ok: false, reason: 'unreadable' } : { ok: true };
   } catch (e) {
     return owedAnswerWriteFailure(e);
@@ -412,7 +461,6 @@ export interface OwedRoundPorts {
   roundLock<T>(fn: () => Promise<T>): Promise<T | { kind: 'busy' }>;
   budget?(): Promise<void>;
   outcome?(event: { kind: 'accepted' | 'refused'; person: OwedPerson }): Promise<void>;
-  giveUp?(people: readonly OwedPerson[]): Promise<void>;
 }
 
 /**
@@ -427,12 +475,12 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
     const processed = new Set<string>();
     const derivedIds: DerivedIdCache = new Map();
     const refusedThisRound: string[] = [];
+    const unansweredThisRound: string[] = [];
     const localFailedThisRound: string[] = [];
     const roundCardValues = new Map<string, string>();
     const roundCardFailures = new Set<string>();
     let tried = 0;
     let accepted = 0;
-    let givenUp = 0;
     let lastTried: string | null = null;
     let consecutiveRefusals = 0;
     let interrupted = false;
@@ -459,21 +507,7 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
       const row = read.state === 'ok' ? read.value : emptyOwedUpdatesRow();
       const nowMs = ports.now();
 
-      const split = splitOwedGiveUps(row, nowMs);
-      if (split.givenUp.length > 0) {
-        await ports.mutateRow((current) => {
-          const again = splitOwedGiveUps(current, ports.now());
-          return again.givenUp.length > 0
-            ? { row: again.row, result: again.givenUp }
-            : { result: [] as OwedPerson[] };
-        }).then(async ({ result }) => {
-          if ((result ?? []).length > 0) await ports.giveUp?.(result ?? []);
-          givenUp += (result ?? []).length;
-        });
-        continue;
-      }
-
-      if (row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs)) break; // never wait inside the round lock: the next poll starts this work when it is due
+      if (row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs, 'queue')) break; // never wait inside the round lock: the next poll starts this work when it is due
       if (owedQueueBudgetWaitMs(row, nowMs) > 0) break; // the rolling-minute budget is a durable wait, not a lock held open
 
       const order = owedRoundOrder(row, nowMs, processed);
@@ -556,6 +590,16 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
             return { permissionStopped: true as const };
           }
           if (!owedPersonMayGoOut(currentPerson, (method) => currentCardValues.get(method) ?? '')) return { permissionStopped: true as const };
+          // The mark is durable before the deposit leaves: if the app stops now, the row still says that this try may have arrived.
+          const marked = await ports.mutateRow<'marked' | 'changed'>((current) => {
+            const exact = exactMethodsStillHeld(current, currentPerson);
+            const now = current.people.find((p) => p.person === currentPerson.person);
+            if (!now || Object.keys(exact).length !== Object.keys(currentPerson.methods).length || Object.keys(now.methods).length !== Object.keys(exact).length) return { result: 'changed' };
+            return { row: markOwedTrying(current, currentPerson.person, exact), result: 'marked' };
+          });
+          if (marked.unreadable) return { unreadable: true as const };
+          if (marked.result === 'changed') return { empty: true as const }; // the row moved on meanwhile: the next poll starts from what it holds now
+          if (!alive()) return { interrupted: true as const };
           const sent = await ports.send({ version, delta: buildOwedDelta(currentPerson.methods) }, owner, recipient, admit);
           return { sent };
         });
@@ -573,7 +617,7 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
         await ports.mutateRow((current) => {
           const exact = exactMethodsStillHeld(current, person);
           if (Object.keys(exact).length === 0) return { result: undefined };
-          const moved = movePersonToEnd(markRelayTried(current, person.person, isoNow()), person.person);
+          const moved = settleOwedTrying(movePersonToEnd(markRelayTried(current, person.person, isoNow()), person.person), person.person, exact, 'not-sent');
           return {
             row: finishOwedRound(moved, { refused: [], localFailed: [person.person], someoneAccepted: false, lastTried: person.person, now: isoNow(), random: ports.random }),
             result: undefined,
@@ -601,11 +645,14 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
         lastTried = person.person;
         consecutiveRefusals = 0;
       } else if (wasRefused) {
+        const ended = result.failed.every((f) => isClearRefusal(f.status)) ? 'refused' as const : 'unanswered' as const;
         const settled = await ports.mutateRow((current) => {
           const exact = exactMethodsStillHeld(current, person);
           if (Object.keys(exact).length === 0) return { result: exact };
-          return { row: movePersonToEnd(markRelayTried(recordOwedAttempt(current, isoNow()), person.person, isoNow()), person.person), result: exact };
+          const moved = movePersonToEnd(markRelayTried(recordOwedAttempt(current, isoNow()), person.person, isoNow()), person.person);
+          return { row: settleOwedTrying(moved, person.person, exact, ended), result: exact };
         });
+        if (ended === 'unanswered') unansweredThisRound.push(person.person);
         if (Object.keys(settled.result ?? {}).length > 0) await ports.outcome?.({ kind: 'refused', person: { ...person, methods: settled.result ?? {} } });
         refusedThisRound.push(person.person);
         tried += 1;
@@ -618,7 +665,7 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
         await ports.mutateRow((current) => {
           const exact = exactMethodsStillHeld(current, person);
           if (Object.keys(exact).length === 0) return { result: undefined };
-          const moved = movePersonToEnd(markRelayTried(current, person.person, isoNow()), person.person);
+          const moved = settleOwedTrying(movePersonToEnd(markRelayTried(current, person.person, isoNow()), person.person), person.person, exact, 'not-sent');
           return {
             row: finishOwedRound(moved, { refused: [], localFailed: [person.person], someoneAccepted: false, lastTried: person.person, now: isoNow(), random: ports.random }),
             result: undefined,
@@ -631,13 +678,14 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
       // Other local skips produced no relay answer: no tries, no history, no movement.
     }
 
-    if (interrupted) return { kind: 'interrupted' as const, tried, accepted, refused: refusedThisRound.length, givenUp };
-    if (unreadable) return { kind: 'unreadable' as const, tried, accepted, refused: refusedThisRound.length, givenUp };
+    if (interrupted) return { kind: 'interrupted' as const, tried, accepted, refused: refusedThisRound.length };
+    if (unreadable) return { kind: 'unreadable' as const, tried, accepted, refused: refusedThisRound.length };
 
     if (refusedThisRound.length > 0 || localFailedThisRound.length > 0 || lastTried !== null) {
       await ports.mutateRow((current) => ({
         row: finishOwedRound(current, {
           refused: refusedThisRound,
+          unanswered: unansweredThisRound,
           someoneAccepted: accepted > 0,
           lastTried,
           now: isoNow(),
@@ -646,10 +694,10 @@ export async function runOwedRound(ownerFingerprint: string, ports: OwedRoundPor
         result: undefined,
       }));
     }
-    return { kind: 'done' as const, tried, accepted, refused: refusedThisRound.length, givenUp };
+    return { kind: 'done' as const, tried, accepted, refused: refusedThisRound.length };
   });
   return typeof locked === 'object' && locked !== null && 'kind' in locked && locked.kind === 'busy'
-    ? { kind: 'busy', tried: 0, accepted: 0, refused: 0, givenUp: 0 }
+    ? { kind: 'busy', tried: 0, accepted: 0, refused: 0 }
     : locked as OwedRoundReport;
 }
 
@@ -687,8 +735,8 @@ export function productionOwedRoundPorts(ownerFingerprint: string, opts: Partial
 }
 
 /** Run one round against production storage/signing. Called by the live-book poll and after sends. */
-export async function pumpOwedUpdates(ownerFingerprint: string, hooks: Pick<Partial<OwedRoundPorts>, 'outcome' | 'giveUp'> = {}): Promise<OwedRoundReport> {
+export async function pumpOwedUpdates(ownerFingerprint: string, hooks: Pick<Partial<OwedRoundPorts>, 'outcome'> = {}): Promise<OwedRoundReport> {
   const active = await getActiveFingerprint();
-  if (active !== ownerFingerprint || !openSessionStamp()) return { kind: 'interrupted', tried: 0, accepted: 0, refused: 0, givenUp: 0 };
+  if (active !== ownerFingerprint || !openSessionStamp()) return { kind: 'interrupted', tried: 0, accepted: 0, refused: 0 };
   return runOwedRound(ownerFingerprint, productionOwedRoundPorts(ownerFingerprint, hooks));
 }
