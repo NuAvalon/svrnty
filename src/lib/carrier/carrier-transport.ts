@@ -88,6 +88,20 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     return now < windowEnd && (stopped || used >= deps.maxPerWindow);
   }
 
+  // The one room question, asked by send() before each request and by depositBatch before a large cell is sealed:
+  // no room now for a body of `size` bytes with room for `keepCells` small cells kept after it.
+  function noRoom(now: number, size: number, keepCells: number) {
+    return full(now) || (now < windowEnd && (used + 1 + keepCells > deps.maxPerWindow || usedBytes + size + keepCells * deps.smallBodyMaxBytes > deps.maxBytesPerWindow));
+  }
+
+  // The shortest large cell send() held for lack of room, and the window it was held in. Room only shrinks inside a window,
+  // so while that window is the current one a large cell of that length or longer is put off unsealed. Tied to the window
+  // itself, not to a time: a clock set back ends the window, and the memory with it.
+  let heldLarge: { windowEnd: number; length: number } | undefined;
+  function heldBefore(length: number) {
+    return heldLarge !== undefined && heldLarge.windowEnd === windowEnd && length >= heldLarge.length;
+  }
+
   function count(reason: Reason) {
     try {
       void Promise.resolve(deps.count(reason)).catch(() => {});
@@ -150,7 +164,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
   // The one way a request leaves, for both doors: one window, one request shape, one reading of the answers.
   // `allowed` is asked right before each request. `charged` runs once a request is about to leave.
   // `small`: a small cell may use the whole window; a bulk cell leaves only if the reserve still fits after it.
-  async function send(box: string, body: string, allowed: () => Promise<boolean>, call: Call, charged: () => void, small: boolean): Promise<Sent> {
+  async function send(box: string, body: string, allowed: () => Promise<boolean>, call: Call, charged: () => void, small: boolean, sealedLength = 0): Promise<Sent> {
     for (const repeat of [false, true]) {
       if (!(await allowed())) break;
       // Check and charge synchronously with fetch, including on a retry.
@@ -164,11 +178,14 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
         count('too-large');
         return { mailboxAck: false };
       }
-      const noRoom = (now: number) => full(now) || (now < windowEnd && (used + 1 + keepCells > deps.maxPerWindow || usedBytes + size + keepBytes > deps.maxBytesPerWindow));
-      if (noRoom(at) || at < rest) {
+      const roomless = noRoom(at, size, keepCells);
+      if (roomless || at < rest) {
         if (repeat) break;
+        if (roomless && !small && !full(at)) {
+          heldLarge = heldLarge?.windowEnd === windowEnd ? { windowEnd, length: Math.min(heldLarge.length, sealedLength) } : { windowEnd, length: sealedLength };
+        }
         count('deferred');
-        return { mailboxAck: false, deferred: true, holdUntil: noRoom(at) ? windowEnd : rest };
+        return { mailboxAck: false, deferred: true, holdUntil: roomless ? windowEnd : rest };
       }
       if (at >= windowEnd) {
         windowEnd = at + deps.windowMs;
@@ -287,6 +304,22 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
           pending.delete(index);
           continue;
         }
+        // A large cell that can't fit is put off before it is sealed: a seal costs the phone time. storedSize is a lower bound of
+        // the posted body (which adds the mailbox id and the JSON) while a real seal is never shorter than its class, as today; if
+        // one were shorter, a large cell could be put off although it would just have fitted. No answer from it, no early question.
+        const large = cell.sealed.length > deps.smallSealedMax;
+        if (large) {
+          const at = time();
+          let lower: number | undefined;
+          try {
+            const n = deps.storedSize(cell.sealed.length);
+            if (Number.isInteger(n) && n >= 0) lower = n;
+          } catch { /* no early answer */ }
+          if (lower !== undefined && at < windowEnd && (heldBefore(cell.sealed.length) || noRoom(at, lower, deps.smallReserveCells))) {
+            defer(index, windowEnd);
+            continue;
+          }
+        }
         let body: string;
         try {
           const bytes = await Promise.race([deps.sealForBox(cell, box), budget]);
@@ -299,7 +332,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
           continue;
         }
 
-        const sent = await send(box, body, () => allowed(cell.peer), call, () => pending.delete(index), cell.sealed.length <= deps.smallSealedMax);
+        const sent = await send(box, body, () => allowed(cell.peer), call, () => pending.delete(index), !large, cell.sealed.length);
         pending.delete(index);
         Object.assign(reply, sent);
         if (sent.mailboxAck) failed.delete(box);
