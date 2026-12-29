@@ -69,6 +69,9 @@ class FakeCarrier implements Carrier {
     this.sent.push(out);
     return { seq: this.next(out.peer) };
   }
+  async sendEach(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]> {
+    return this.sendBatch(outs);
+  }
   async sendBatch(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]> {
     if (this.failNextBatch) {
       this.failNextBatch = false;
@@ -479,7 +482,7 @@ test('S8 first contact: a newly eligible contact immediately receives the curren
   const { publisher } = makePublisher({ myFp: A, carrier, bonds, getContacts: () => contacts });
   await publisher.publish();
   const out = carrier.batches[0].find((o) => o.peer === V);
-  assert.strictEqual(out?.kind, 'update');
+  assert.strictEqual(out?.kind, 'letter');
   assert.strictEqual(out?.body.length, LINE_CELL_BYTES);
   const cell = payload(out?.body ?? new Uint8Array());
   assert.strictEqual(cell.kind, 'full-chunk');
@@ -497,7 +500,7 @@ test('S9 resync recovery: a resync request is answered with a full set, not a gu
   await publisher.handleIncomingControl({ peer: V, seq: BigInt(1), g: 0, feature: 'line', body: req });
   assert.strictEqual(carrier.batches.length, 2);
   const out = carrier.batches[1].find((candidate) => candidate.peer === V);
-  assert.strictEqual(out?.kind, 'update');
+  assert.strictEqual(out?.kind, 'letter');
   assert.strictEqual(out?.body.length, LINE_CELL_BYTES);
   assert.strictEqual(payload(out?.body ?? new Uint8Array()).kind, 'full-chunk');
   assert.ok((payload(out?.body ?? new Uint8Array()).adds ?? []).length > 0);
@@ -514,7 +517,7 @@ test('publisher delivery failure does not commit full-set state: the retry remai
   assert.strictEqual(carrier.batches.length, 0);
   await publisher.publish();
   const out = carrier.batches[0].find((candidate) => candidate.peer === V);
-  assert.strictEqual(out?.kind, 'update');
+  assert.strictEqual(out?.kind, 'letter');
   assert.strictEqual(out?.body.length, LINE_CELL_BYTES);
   assert.strictEqual(payload(out?.body ?? new Uint8Array()).kind, 'full-chunk');
 });
@@ -1089,7 +1092,7 @@ test('S8/S9 a contact reappearing after absence gets a fresh full set rather tha
   await publisher.publish();
   const finalBatch = carrier.batches.at(-1) ?? [];
   const out = finalBatch.find((cell) => cell.peer === V);
-  assert.strictEqual(out?.kind, 'update');
+  assert.strictEqual(out?.kind, 'letter');
   assert.strictEqual(out?.body.length, LINE_CELL_BYTES);
   assert.strictEqual(payload((out as CarrierOutgoing).body).kind, 'full-chunk');
 });
@@ -1143,9 +1146,9 @@ test('S5 mixed publish: ordinary deltas and first-contact full sets are all upda
   assert.strictEqual(kinds, 'delta');
   assert.strictEqual(payload(batch.find((out) => out.peer === W)?.body ?? new Uint8Array()).kind, 'full-chunk');
   assert.ok(batch.length >= 3);
-  assert.ok(batch.every((out) => out.kind === 'update'));
+  assert.ok(batch.every((out) => out.kind === 'letter'));
   assert.ok(batch.every((out) => out.body.length === LINE_CELL_BYTES));
-  assert.ok((carrier.batches[0]).every((out) => out.kind === 'update' && out.body.length === LINE_CELL_BYTES));
+  assert.ok((carrier.batches[0]).every((out) => out.kind === 'letter' && out.body.length === LINE_CELL_BYTES));
 });
 
 function passStore() {
