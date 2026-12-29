@@ -1,7 +1,7 @@
 import { bytesToHex } from '@noble/hashes/utils.js';
 import { lineHolds, voucherKeyFor, TRUST_LINE_BIND_BYTES } from '../trust-line-slot';
 import { formatLastSeen, knowRunStateCopy } from './copy';
-import { decodeLineCell, encodeLineCell, LINE_CELL_BYTES, type LineCellPayload } from './wire';
+import { decodeLineCell, encodeLineCell, LINE_CELL_BYTES, RESYNC_WINDOW_MS, type LineCellPayload } from './wire';
 import type { OwnerVisibilitySettings } from './settings';
 import type {
   Carrier,
@@ -26,10 +26,12 @@ interface SenderState {
   /** The carrier's order for this sender is (era, seq), compared in that order: seq starts again in a new era (a new key set's row). */
   lastEra: number;
   lastSeq: bigint;
-  fullEpoch: number;
+  /** The set the lines stand on: moves only when a full set was applied completely; null = none (start, a new era, a filler, a set only begun). */
+  held: number | null;
   pendingChunks: Map<number, PendingChunk>;
   activeSlots: Map<string, LineSlotItem>;
-  needsResync: boolean;
+  /** When this phone last asked the sender for a full set. Nothing the sender does sets it back, so they can't make this phone ask more often. */
+  askedAt: number | null;
   lastUpdateMs: number;
 }
 
@@ -39,10 +41,10 @@ function emptyState(): SenderState {
   return {
     lastEra: 0,
     lastSeq: BigInt(0),
-    fullEpoch: 0,
+    held: null,
     pendingChunks: new Map(),
     activeSlots: new Map(),
-    needsResync: false,
+    askedAt: null,
     lastUpdateMs: 0,
   };
 }
@@ -101,6 +103,14 @@ export function createLineViewer(args: {
     });
   }
 
+  /** One ask per sender and window. An ask or its answer can be lost, so it counts for one window only; a send that throws was no ask. */
+  async function askForFullSet(peer: string, state: SenderState): Promise<void> {
+    const now = args.nowMs();
+    if (state.askedAt !== null && now >= state.askedAt && now - state.askedAt < RESYNC_WINDOW_MS) return;
+    await requestResync(peer);
+    state.askedAt = now;
+  }
+
   function combineChunks(state: SenderState, first: LineCellPayload): LineCellPayload | null {
     if (state.pendingChunks.size !== first.chunkCount) return null;
     const ordered = [...state.pendingChunks.entries()].sort(([a], [b]) => a - b).map(([, chunk]) => chunk.payload);
@@ -117,16 +127,16 @@ export function createLineViewer(args: {
   function applyPayload(state: SenderState, cell: LineCellPayload): void {
     if (cell.kind === 'full-chunk') {
       state.activeSlots = new Map((cell.adds ?? []).map((item) => [bytesToHex(item.slot), item]));
-      state.fullEpoch = cell.fullEpoch;
-      state.needsResync = false;
+      state.held = cell.fullEpoch;
       return;
     }
     if (cell.kind !== 'delta') return;
-    // A delta older than the latest full set applies to state that no longer exists and draws nothing.
-    if (cell.fullEpoch < state.fullEpoch && !cell.cut) return;
     for (const slot of cell.removes ?? []) state.activeSlots.delete(bytesToHex(slot));
     for (const item of cell.adds ?? []) state.activeSlots.set(bytesToHex(item.slot), item);
-    if (cell.cut) state.activeSlots.clear();
+    if (cell.cut) {
+      state.activeSlots.clear();
+      state.held = null;
+    }
   }
 
   async function handleIncoming(msg: CarrierIncoming): Promise<void> {
@@ -142,30 +152,30 @@ export function createLineViewer(args: {
     const era = typeof msg.era === 'number' ? msg.era : 0; // a message without an era reads as era 0
     if (era < state.lastEra) return; // an older era: stale, draws nothing
     if (era > state.lastEra) {
-      // A new era: its seq starts again. Its first update is taken as the era's start, as the very first update ever is; the gap rule runs from it.
+      // A new era: its seq starts again. Its first update is taken as the era's start, as the very first update ever is; no set of it is held yet.
       state.lastEra = era;
       state.lastSeq = BigInt(0);
+      state.held = null;
       state.pendingChunks.clear(); // a chunk held from the old era never joins one of the new (a set number can come again after a restore)
     }
     if (msg.seq <= state.lastSeq) return; // replay or stale data draws nothing
-    const selfContained = (cell.kind === 'full-chunk' && cell.chunkCount === 1) || cell.kind === 'filler' || cell.cut === true;
-    if (state.lastSeq > BigInt(0) && msg.seq > state.lastSeq + BigInt(1)) {
-      state.needsResync = true;
+    // A jump in the numbers says nothing: all features share them, and inside one era the carrier hands over in number order and holds what
+    // comes after a real gap. What is missing shows in the set a delta belongs to.
+    state.lastSeq = msg.seq;
+    state.lastUpdateMs = args.nowMs();
+    if (cell.kind === 'delta' && !cell.cut && cell.fullEpoch !== state.held) {
       state.pendingChunks.clear();
-      state.lastSeq = msg.seq; // accept the replacement full set when it is the next sequence after the gap witness
-      state.lastUpdateMs = args.nowMs();
-      await requestResync(msg.peer);
-      if (!selfContained) return;
-    } else {
-      state.lastSeq = msg.seq;
-      state.lastUpdateMs = args.nowMs();
+      // A delta older than the held set applies to state that no longer exists: it draws nothing and nothing is missing. Any other one
+      // belongs to a set this phone doesn't hold: never guess missing history, ask for the whole set.
+      if (state.held === null || cell.fullEpoch > state.held) await askForFullSet(msg.peer, state);
+      return;
     }
-    if (state.needsResync && cell.kind === 'delta' && !cell.cut) return; // never guess missing history; wait for the full replacement
 
     if (cell.kind === 'filler') {
       // Lost permission is fail-closed: filler replaces the item set rather than leaving old halves matchable.
       state.activeSlots.clear();
-      state.needsResync = false;
+      state.held = null;
+      state.pendingChunks.clear();
       return;
     }
     if (cell.kind === 'resync-req') return;
@@ -175,6 +185,7 @@ export function createLineViewer(args: {
         state.pendingChunks.clear();
       }
       state.pendingChunks.set(cell.chunkIndex, { payload: cell });
+      if (cell.kind === 'full-chunk') state.held = null; // a new set has begun: until it is complete no delta fits (the old lines stay drawn)
       const combined = combineChunks(state, cell);
       if (!combined) return;
       state.pendingChunks.clear();
@@ -183,7 +194,6 @@ export function createLineViewer(args: {
       applyPayload(state, cell);
     }
     if (cell.cut) {
-      state.needsResync = false;
       overlaps.delete(msg.peer);
       for (const [peer, overlap] of overlaps) overlaps.set(peer, overlap.filter((fp) => fp !== msg.peer));
     }

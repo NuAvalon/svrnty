@@ -3,6 +3,8 @@ import type { LineSlotItem, VisibilityLevel } from './types';
 
 // The carrier frames a body with a 2-byte length, so a line cell is the letter class's 1,024-byte body less those two bytes.
 export const LINE_CELL_BYTES = 1022;
+/** How long one ask for a full set counts. At most one ask per sender goes out in it; the publisher answers a contact at most once in it. */
+export const RESYNC_WINDOW_MS = 10 * 60_000;
 const MAX_PAYLOAD_BYTES = LINE_CELL_BYTES - 2;
 const KINDS = ['filler', 'delta', 'full-chunk', 'resync-req'] as const;
 const LEVELS: VisibilityLevel[] = ['private', 'know-trust', 'trust-trust'];

@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { CarrierRowUnreadableError, carrierRowId, createUpdateCarrier, memoryCarrierStore, memoryDeviceStore, type CarrierOutgoing, type PeerState, type SendOutcome } from '../../carrier/update-carrier';
 import { pairKeyId } from '../../carrier/update-seal';
 import { createVisibilitySettings } from './settings';
-import { decodeLineCell, encodeFillerCell } from './wire';
+import { decodeLineCell, encodeLineCell } from './wire';
 import { wireLineVisibility } from './wiring';
 
 const PAIR = new Uint8Array(32).fill(9);
@@ -280,9 +280,9 @@ test('R12 an owed cut does not go to a person the book shows known and linked ag
   assert.equal(cutTo(back.p, back.X), false, 'known and linked again: no old cut');
 });
 
-test('R13 the viewer sees a gap in the numbers and its ask for a full set reaches the relay, over the real carrier', async () => {
+test('R13 the viewer gets a delta of a set it does not hold and its ask for a full set reaches the relay, over the real carrier', async () => {
   const p = await phone({ linked: 2 }); const X = p.linked[0];
-  for (const seq of [1, 3]) await p.viewer.handleIncoming({ peer: X, era: 1, seq: BigInt(seq), g: 0, feature: 'line', body: encodeFillerCell() });
+  await p.viewer.handleIncoming({ peer: X, era: 1, seq: BigInt(1), g: 0, feature: 'line', body: encodeLineCell({ v: 2, kind: 'delta', classId: '', fullEpoch: 2, chunkIndex: 0, chunkCount: 1 }) });
   assert.deepEqual(peersOf(p.deposits), [X], 'the ask for a full set was posted to that friend');
 });
 
