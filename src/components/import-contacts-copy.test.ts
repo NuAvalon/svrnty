@@ -10,7 +10,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DB_UPGRADE_BLOCKED_MESSAGE, DbUpgradeBlocked } from '@/lib/db-upgrade-blocked';
 import { CONTACT_IO_MESSAGES } from '@/lib/contacts/contact-io-errors';
-import { VCF_READ_FAILED, VCF_BOOK_READ_FAILED, vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage } from './import-contacts-copy';
+import {
+  VCF_READ_FAILED, VCF_BOOK_READ_FAILED, VCF_ROWS_SHOWN, vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage, vcfProgressLine, vcfDoneLines, vcfMoreLine, vcfRowsShown,
+} from './import-contacts-copy';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const stripComments = (s: string): string => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
@@ -62,10 +64,10 @@ test('IC3 a blocked database upgrade keeps its own sentence in all three places,
 test('IC4 THE DIALOG imports the three helpers once, calls each at its own catch, reads no caught error\'s text, retypes no sentence, and the old fallbacks are gone', () => {
   const c = dialog();
   const once = (needle: string): void => assert.equal(c.split(needle).length - 1, 1, `exactly once in the dialog: ${needle}`);
-  once("import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage } from './import-contacts-copy';");
+  once("import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage, vcfProgressLine, vcfDoneLines, vcfMoreLine, vcfRowsShown, type AddProgress } from './import-contacts-copy';");
   once('setError(vcfReadFailureMessage(err));');
   once('setError(vcfBookReadFailureMessage(err));');
-  once('setError(vcfImportFailureMessage(err));');
+  once('setError(vcfImportFailureMessage(err, at));');
   for (const n of ['vcfReadFailureMessage', 'vcfBookReadFailureMessage', 'vcfImportFailureMessage']) assert.equal((c.match(new RegExp(`${n}\\(`, 'g')) ?? []).length, 1, n);
   assert.ok(!/\b(?:e|err)\??\.message\b/.test(c) && !c.includes('instanceof Error'), 'no caught error\'s own text is read');
   assert.ok(!c.includes('Could not read that file.') && !c.includes('Import failed.'), 'the old fallbacks are gone');
@@ -99,4 +101,52 @@ test('IC6 THE PREMISES: neither read step writes (so "nothing was imported" is t
   assert.equal((imp.match(/\btry \{/g) ?? []).length, 1);
   assert.ok(!/public_?key/i.test(vcard()), 'the vCard parser does not read a public key');
   assert.ok(!c.includes('ContactRefused'), 'the dialog maps no refusal today, because none can reach it');
+});
+
+test('IC7 the count is said only when it is known: between two groups of new contacts; with nothing written, or all of them, the import sentence stays; a blocked upgrade keeps its own', () => {
+  const say = (done: number, total: number) => quiet(() => vcfImportFailureMessage(new Error('SECRET-4242'), { done, total })).out;
+  assert.equal(say(250, 600), 'Stopped after 250 of 600. The 250 added are kept. Import the file again to add the rest; any added as separate contacts will be added again.');
+  assert.ok(say(1, 2).startsWith('Stopped after 1 of 2. The one added is kept. '));
+  assert.equal(say(0, 600), IMPORT_SENTENCE);
+  assert.equal(say(600, 600), IMPORT_SENTENCE); // every new contact is in, a merge failed: how many merges are written isn't counted
+  assert.equal(quiet(() => vcfImportFailureMessage(new DbUpgradeBlocked(), { done: 250, total: 600 })).out, DB_UPGRADE_BLOCKED_MESSAGE);
+});
+
+test('IC8 the progress line and the end lines: one line for each thing that happened to somebody, none for what did not, one person in the singular', () => {
+  assert.equal(vcfProgressLine({ done: 250, total: 600 }), 'Adding contacts: 250 of 600');
+  assert.deepEqual(vcfDoneLines({ added: 600, merged: 0, separate: 0 }), ['Added 600 new contacts.']);
+  assert.deepEqual(vcfDoneLines({ added: 0, merged: 300, separate: 0 }), ['300 were already in your book.']);
+  assert.deepEqual(vcfDoneLines({ added: 1, merged: 1, separate: 1 }), [
+    'Added 1 new contact.', '1 was already in your book.',
+    "1 was added as a separate contact, because it matched more than one person or would add a new number, email or handle to a trusted contact. Importing this file again adds it again.",
+  ]);
+  assert.equal(vcfDoneLines({ added: 0, merged: 0, separate: 2 })[0],
+    "2 were added as separate contacts, because each matched more than one person or would add a new number, email or handle to a trusted contact. Importing this file again adds them again.");
+});
+
+test('IC9 a long list draws 100 and says so; every row to warn about is drawn, before the others, also when there are more than 100', () => {
+  assert.equal(vcfMoreLine(VCF_ROWS_SHOWN, VCF_ROWS_SHOWN, 'merge'), null);
+  assert.equal(vcfMoreLine(100, 101, 'merge'), 'Showing 100 of 101. Import updates all 101.');
+  assert.equal(vcfMoreLine(100, 101, 'review'), 'Showing 100 of 101. Import takes all 101.');
+  const rows = Array.from({ length: 150 }, (_, i) => i);
+  const shown = vcfRowsShown(rows, (n) => n === 149 || n === 120);
+  assert.equal(shown.length, 100);
+  assert.deepEqual(shown.slice(0, 4), [120, 149, 0, 1]);
+  assert.deepEqual(vcfRowsShown([3, 1, 2], (n) => n === 2), [3, 1, 2], 'a short list keeps the order of the file');
+  const many = vcfRowsShown(rows, (n) => n >= 30);
+  assert.deepEqual(many, rows.slice(30), '120 warnings: all of them, and nothing else');
+  assert.equal(vcfMoreLine(many.length, rows.length, 'merge'), 'Showing 120 of 150. Import updates all 150.');
+  assert.equal(vcfMoreLine(150, 150, 'merge'), null, 'nothing is behind the cut');
+});
+
+test('IC10 THE DIALOG after a stop: the plan is gone (used again it would add the written people a second time) and the book is shown again; the button counts everybody it takes; both lists are cut by the one helper', () => {
+  const c = dialog();
+  const imp = c.slice(c.indexOf('const handleConfirm = async'), c.indexOf('const applyCount'));
+  const stop = imp.slice(imp.indexOf('catch (err)'), imp.indexOf('finally'));
+  assert.ok(stop.includes('setPlan(null);') && stop.includes('onImported();'));
+  assert.ok(/addKeylessContactsFromFile\([^;]*, wrote\);/.test(imp), 'the count comes from the store, after each group');
+  assert.ok(c.includes('plan.fresh.length + plan.autoMerge.length + plan.review.length'));
+  assert.ok(!/plan\.(?:autoMerge|review)\.map\(/.test(c));
+  assert.equal(c.split('vcfRowsShown(plan.').length - 1, 2);
+  assert.ok(c.includes('vcfRowsShown(plan.review, warnsOfTrusted)') && c.includes('const injection = warnsOfTrusted(row);'), 'what is drawn first and what is amber is one rule');
 });

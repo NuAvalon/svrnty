@@ -23,7 +23,7 @@ import { applyImportPlan, infoFieldsOf } from '@/lib/contacts/import-apply';
 import { mergeProvenance, type ChannelChange } from '@/lib/contacts/import-diff';
 import { getAllContacts, addContactFromFile, addKeylessContactsFromFile, updateContact } from '@/lib/identity/client-store';
 import { reconcileAllowedOnConsentChange } from '@/lib/sync/reconcile-allowed-hook';
-import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage } from './import-contacts-copy';
+import { vcfReadFailureMessage, vcfBookReadFailureMessage, vcfImportFailureMessage, vcfProgressLine, vcfDoneLines, vcfMoreLine, vcfRowsShown, type AddProgress } from './import-contacts-copy';
 import { PHONE_ADDRESS_BOOK_MAX_BYTES_PLACEHOLDER } from '@/lib/sync/cloud/size-limits';
 import { openWithin } from '@/lib/sync/cloud/within';
 
@@ -60,6 +60,13 @@ function recordToEdge(c: any): TrustEdge {
   } as TrustEdge;
 }
 
+/** Would this merge give a trusted contact something new? Shown in amber, and drawn before the rest of a long list. */
+const addsToTrusted = (am: DedupPlan['autoMerge'][number]): boolean => am.existing.trusted && mergeProvenance(am.existing, am.incoming).added.length > 0;
+
+/** Is this review row about a trusted contact that would get something new? Drawn in amber, and before the rest of a long list. */
+const warnsOfTrusted = (row: DedupPlan['review'][number]): boolean =>
+  row.reason === 'trusted-net-new' || (row.candidates.length === 1 && row.candidates[0].trusted);
+
 /** Format channels for the preview: "phone +1..., signal @handle". */
 const fmtChannels = (cs: ChannelChange[]): string => cs.map((c) => `${c.type} ${c.value}`).join(', ');
 
@@ -67,10 +74,11 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
   const [plan, setPlan] = useState<DedupPlan | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [importedCount, setImportedCount] = useState<number | null>(null);
+  const [doneLines, setDoneLines] = useState<string[] | null>(null);
+  const [progress, setProgress] = useState<AddProgress | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const reset = () => { setPlan(null); setError(null); setImportedCount(null); setLoading(false); };
+  const reset = () => { setPlan(null); setError(null); setDoneLines(null); setProgress(null); setLoading(false); };
   const close = (o: boolean) => { if (!o) reset(); onOpenChange(o); };
 
   // Parse the chosen .vcf LOCALLY and build the dedup plan against the current book.
@@ -98,13 +106,18 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
   const handleConfirm = async () => {
     if (!plan) return;
     setLoading(true); setError(null);
+    const at: AddProgress = { done: 0, total: 0 };
+    const wrote = (done: number) => { at.done = done; setProgress({ ...at }); };
     try {
       const ops = applyImportPlan(plan);
       const adds = ops.adds.map((add) => ({ ...infoFieldsOf(add), trust_level: 'unverified' }) as any); // unverified = the book shows them gray
       const keyed = (c: { public_key?: string; fingerprint?: string }) => !!(c.public_key || '').trim() || !!(c.fingerprint || '').trim();
-      await addKeylessContactsFromFile(ownerFingerprint, adds.filter((c) => !keyed(c))); // an address book: many at once, the book is opened once per group
+      at.total = adds.length;
+      if (at.total > 0) wrote(0);
+      await addKeylessContactsFromFile(ownerFingerprint, adds.filter((c) => !keyed(c)), wrote); // an address book: many at once, the book is opened once per group
       for (const add of adds.filter(keyed)) {
         await addContactFromFile(ownerFingerprint, add);
+        wrote(at.done + 1);
       }
       for (const up of ops.updates) {
         // #572 (B) trust-integrity: an import merges CONTACT-INFO only — never the trust decision.
@@ -125,16 +138,23 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
           },
         });
       }
-      setImportedCount(ops.adds.length + ops.updates.length);
+      setDoneLines(vcfDoneLines({ added: plan.fresh.length, merged: ops.updates.length, separate: ops.adds.length - plan.fresh.length }));
       onImported();
     } catch (err) {
-      setError(vcfImportFailureMessage(err));
+      setError(vcfImportFailureMessage(err, at));
+      setPlan(null); // the plan was made against the book as it was: used again, it would add the people who are written now a second time
+      onImported();  // whoever is written is in the book: show them
     } finally {
       setLoading(false);
+      setProgress(null);
     }
   };
 
-  const applyCount = plan ? plan.fresh.length + plan.autoMerge.length : 0;
+  const applyCount = plan ? plan.fresh.length + plan.autoMerge.length + plan.review.length : 0; // a row that needs a closer look is imported too, as a separate contact
+  const mergeRows = plan ? vcfRowsShown(plan.autoMerge, addsToTrusted) : [];
+  const reviewRows = plan ? vcfRowsShown(plan.review, warnsOfTrusted) : [];
+  const moreMerges = plan && vcfMoreLine(mergeRows.length, plan.autoMerge.length, 'merge');
+  const moreReviews = plan && vcfMoreLine(reviewRows.length, plan.review.length, 'review');
 
   return (
     <Dialog open={open} onOpenChange={close}>
@@ -154,11 +174,11 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
           </Alert>
         )}
 
-        {importedCount !== null ? (
+        {doneLines !== null ? (
           <Alert data-testid="import-done">
             <Users className="h-4 w-4" />
-            <AlertTitle>Imported {importedCount} contact{importedCount === 1 ? '' : 's'}</AlertTitle>
-            <AlertDescription>Your address book has them now.</AlertDescription>
+            <AlertTitle>Import finished</AlertTitle>
+            <AlertDescription>{doneLines.map((line) => <p key={line}>{line}</p>)}</AlertDescription>
           </Alert>
         ) : plan ? (
           <div className="space-y-3" data-testid="import-preview">
@@ -176,10 +196,10 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
                   matched. A channel injected onto a TRUSTED contact renders amber with a warning icon. */}
               {plan.autoMerge.length > 0 && (
                 <ul className="pl-6 space-y-1 max-h-[30vh] overflow-y-auto" data-testid="merge-details">
-                  {plan.autoMerge.map((am, i) => {
+                  {mergeRows.map((am, i) => {
                     const prov = mergeProvenance(am.existing, am.incoming);
                     const name = am.existing.peer_name || am.incoming.peer_name || 'this contact';
-                    const toTrusted = am.existing.trusted && prov.added.length > 0;
+                    const toTrusted = addsToTrusted(am);
                     return (
                       <li key={am.existing.id || i} className="text-xs" data-testid="merge-row">
                         <span className="text-slate-300">{name}</span>
@@ -200,6 +220,7 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
                   })}
                 </ul>
               )}
+              {moreMerges && <p className="pl-6 text-xs text-slate-400" data-testid="merge-more">{moreMerges}</p>}
             </div>
 
             {plan.review.length > 0 && (
@@ -212,11 +233,8 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
                     trusted-target + net-new-channel merge here (candidates:[target]); the ambiguous
                     (>1 match) case also lands here. Both show matched-on + what WOULD be added. */}
                 <div className="pl-6 space-y-2 max-h-[30vh] overflow-y-auto" data-testid="review-details">
-                  {plan.review.map((row, i) => {
-                    const reason = (row as { reason?: string }).reason;
-                    const injection =
-                      reason === 'trusted-net-new' ||
-                      (row.candidates.length === 1 && row.candidates.some((c) => c.trusted));
+                  {reviewRows.map((row, i) => {
+                    const injection = warnsOfTrusted(row);
                     const name = row.incoming.peer_name || row.incoming.peer_email || 'this contact';
                     return (
                       <div key={i} className="rounded border border-amber-500/30 p-2 text-xs" data-testid="review-row">
@@ -249,13 +267,15 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
                             );
                           })}
                         </ul>
-                        <div className="mt-1 text-slate-500 italic">Kept as a separate contact unless you confirm the merge.</div>
+                        <div className="mt-1 text-slate-500 italic">Will be added as a separate contact.</div>
                       </div>
                     );
                   })}
                 </div>
+                {moreReviews && <p className="pl-6 text-xs text-slate-400" data-testid="review-more">{moreReviews}</p>}
               </div>
             )}
+            {progress && <p className="text-sm text-slate-300" role="status" data-testid="import-progress">{vcfProgressLine(progress)}</p>}
           </div>
         ) : (
           <div className="py-6 flex flex-col items-center gap-3">
@@ -274,13 +294,13 @@ export function ImportContactsDialog({ ownerFingerprint, open, onOpenChange, onI
         )}
 
         <DialogFooter>
-          {plan && importedCount === null && (
+          {plan && doneLines === null && (
             <Button onClick={handleConfirm} disabled={loading} data-testid="import-confirm">
               {loading ? 'Importing…' : `Import ${applyCount} contact${applyCount === 1 ? '' : 's'}`}
             </Button>
           )}
           <Button variant="outline" onClick={() => close(false)}>
-            {importedCount !== null ? 'Done' : 'Cancel'}
+            {doneLines !== null ? 'Done' : 'Cancel'}
           </Button>
         </DialogFooter>
       </DialogContent>

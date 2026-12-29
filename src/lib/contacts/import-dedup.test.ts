@@ -175,3 +175,33 @@ test('a large book is read once, not once per imported row', () => {
   assert.equal(dedupeContacts(rows, book).fresh.length, 300);
   assert.ok(reads <= 300 * 4, `the book's entries were read ${reads} times`);
 });
+
+const nameOnly = (id: string, name: string, over: Partial<TrustEdge> = {}): TrustEdge => edge({ id, peer_name: name, peer_fingerprint: '', ...over });
+const card = (name: string, over: Partial<TrustEdge> = {}): Partial<TrustEdge> => ({ peer_name: name, contact_info: { phones: [], emails: [], handles: {}, urls: [], extras: [] }, ...over });
+
+test('somebody with only a name is found again by exactly that name, so the same file twice adds nobody', () => {
+  const plan = dedupeContacts([card('Aunt May'), card('Ben')], [nameOnly('a', 'Aunt May'), nameOnly('b', 'Ben')]);
+  assert.deepEqual(plan.autoMerge.map((m) => m.existing.id), ['a', 'b']);
+  assert.equal(plan.fresh.length + plan.review.length, 0);
+});
+
+test('two people of one name in a file stay two people: each book entry answers for one row', () => {
+  assert.equal(dedupeContacts([card('Ben'), card('Ben')], []).fresh.length, 2);
+  const again = dedupeContacts([card('Ben'), card('Ben')], [nameOnly('a', 'Ben'), nameOnly('b', 'Ben')]);
+  assert.deepEqual(again.autoMerge.map((m) => m.existing.id), ['a', 'b']);
+  assert.equal(dedupeContacts([card('Ben'), card('Ben')], [nameOnly('a', 'Ben')]).fresh.length, 1);
+});
+
+test('a name is never enough when either side holds anything else', () => {
+  const book = (over: Partial<TrustEdge>) => dedupeContacts([card('Ben')], [nameOnly('a', 'Ben', over)]).fresh.length;
+  assert.equal(book({ peer_fingerprint: 'FP' }), 1);
+  assert.equal(book({ peer_public_key: 'KEY' }), 1);
+  assert.equal(book({ peer_email: 'ben@x.com' }), 1);
+  assert.equal(book({ contact_info: { phones: ['555-0100'], emails: [] } }), 1); // no key can be made of it, and it is still a number
+  assert.equal(book({ contact_info: { phones: [], emails: [], handles: { signal: '@ben' } } }), 1);
+  assert.equal(book({ notes: 'the plumber' }), 1);
+  assert.equal(dedupeContacts([card('Ben', { contact_info: { phones: ['555-0100'], emails: [] } })], [nameOnly('a', 'Ben')]).fresh.length, 1);
+  assert.equal(dedupeContacts([card('ben')], [nameOnly('a', 'Ben')]).fresh.length, 1);
+  assert.equal(dedupeContacts([card('')], [nameOnly('a', '')]).fresh.length, 1);
+  assert.equal(dedupeContacts([card('Ben', { notes: 'the plumber' })], [nameOnly('a', 'Ben', { notes: 'the plumber' })]).autoMerge.length, 1);
+});

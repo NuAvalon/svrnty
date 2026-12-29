@@ -60,10 +60,27 @@ test('a whole address book again: the list of matches scrolls and Import stays i
   await choose();
   await expect(page.getByTestId('fresh-count')).toHaveText('300');
   await page.getByTestId('import-confirm').click();
-  await expect(page.getByTestId('import-done')).toBeVisible({ timeout: 20_000 }); // it took 12 seconds when every add opened the whole book
+  await expect(page.getByTestId('import-done')).toContainText('Added 300 new contacts.', { timeout: 20_000 }); // it took 12 seconds when every add opened the whole book
   await page.getByRole('button', { name: /^Done$/ }).click();
   await choose();
   await expect(page.getByTestId('merge-count')).toHaveText('300');
+  await expect(page.getByTestId('merge-row')).toHaveCount(100);
+  await expect(page.getByTestId('merge-more')).toHaveText('Showing 100 of 300. Import updates all 300.');
   await page.getByTestId('import-confirm').click({ timeout: 10_000 });
-  await expect(page.getByTestId('import-done')).toBeVisible();
+  await expect(page.getByTestId('import-done')).toContainText('300 were already in your book.');
+});
+
+test('people with only a name: two of one name come in as two, and the same file again adds nobody', async ({ page }) => {
+  await createIdentity(page);
+  await page.getByRole('tab', { name: 'Contacts', exact: true }).click();
+  const book = ['Ben', 'Ben', 'Aunt May'].map((n) => `BEGIN:VCARD\r\nVERSION:3.0\r\nFN:${n}\r\nEND:VCARD\r\n`).join('');
+  const bring = async (line: string) => {
+    await page.getByTestId('import-contacts-trigger').click();
+    await page.getByTestId('vcf-input').setInputFiles({ name: 'names.vcf', mimeType: 'text/vcard', buffer: Buffer.from(book) });
+    await page.getByTestId('import-confirm').click();
+    await expect(page.getByTestId('import-done')).toContainText(line);
+    await page.getByRole('button', { name: /^Done$/ }).click();
+  };
+  await bring('Added 3 new contacts.');
+  await bring('3 were already in your book.');
 });
