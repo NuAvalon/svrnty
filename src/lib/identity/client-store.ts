@@ -50,6 +50,7 @@ import { KNOW_VIEWER_COUNT_FAMILY, createSealedKnowViewerStore, knowViewerCleanR
 import type { KnowViewerRow } from '../trust/know-viewer-plan';
 import { blockedPersonIndex, derivedIdOfStoredRow, blocksByPrefixOnly, personIdsOfRow, rowBlocksPerson, unblockRowIds } from '../trust/admit-person';
 import { CLAIM_CAP, createGateClaimStore, ClaimSaltCorrupt, type ClaimDeps, type ClaimRows, type ClaimSalt, type GateClaimStore } from '../sync/gate-claim-store';
+import { createInboxQueue, queueSealedAs, queueStateKey, type InboxQueue, type QueuePorts } from '../sync/inbox-queue';
 import { dropRemoved, type RemovedDrop } from '../trust/readd-removed';
 import { relatchFromRecord, repairBlockedButUnsuppressed, relatchReport, RELATCH_ERROR, BlocksIncompleteError, latchTargets, type RepairOutcome, type RelatchReport } from '../trust/block-latch';
 import { isBeaconConfirmed, withConfirmed, createConfirmedPort, type BeaconConfirmed, type PairGateFn, type GateReporter, type ConfirmedPortWithFaults } from '../trust/beacon-confirmed';
@@ -7719,7 +7720,8 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
     tx.onabort = () => {
       db.close();
       if (conflict && firstError === null) resolve(false);
-      else reject(firstError ?? tx.error ?? new Error('transaction aborted'));
+      // A disk that turns out to be full while writes are still open: those report an AbortError first, and the reason stands only on the transaction.
+      else reject(isDiskFull(tx.error) ? tx.error : firstError ?? tx.error ?? new Error('transaction aborted'));
     };
     tx.onerror = () => { firstError = firstError ?? tx.error; };
   });
@@ -7731,10 +7733,10 @@ export function commitIfUnchanged(db: IDBDatabase, expects: Expect[], ops: TxOp[
  * the answer is a typed refusal that retrying cannot fix (KeyEpochMoved), never an ordinary lost race. plainCommit is the deliberate exception: a plaintext counter that
  * holds no sealed data.
  */
-async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[], onDisk = false): Promise<boolean> {
+async function sealedCommit(db: IDBDatabase, expects: Expect[], ops: TxOp[], onDisk = false, lost: Expect[] = []): Promise<boolean> {
   // The epoch compare rides in the compare set the caller built from its snapshot. None there = no snapshot carried = locked; a revoked one = refused before a transaction opens.
+  // `lost`: a caller that must know which of its rows had moved hands in the list.
   assertLive(expects.find(isEpochExpect)?.snap);
-  const lost: Expect[] = [];
   if (await commitIfUnchanged(db, expects, ops, lost, onDisk)) return true;
   // The same transaction says WHICH compares failed: if the epoch row was one of them, this whole context is stale (a typed refusal, not a lost race to retry).
   if (lost.some((e) => e.store === 'settings' && e.key === KEY_EPOCH_KEY)) throw new KeyEpochMoved();
@@ -12308,3 +12310,60 @@ onSessionLock(() => {
     _gateClaimStores.clear();
   }
 });
+
+// ── The queue of fetched letters ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+// The pure half is ../sync/inbox-queue.ts; this is its IndexedDB, beside the replay store because the two share ONE commit. DARK: nothing outside tests calls getInboxQueue.
+//  - `settings` rows { key, value: <JSON of { iv, ciphertext, enc_version }> }, as the replay store's: no new object store, so no database version bump. They are in no export, backup or vault.
+//  - Sealed under the session key, with the kind and the number of the row as the record id and the owner beside it.
+//  - Unlike a replay mark, a queue row may be the ONLY copy of a letter: once the mailbox was told to delete it, it is nowhere else. So the commit asks for the data to be on disk, and nothing here deletes
+//    or resets a row that does not open. Whoever changes the session key (a new passphrase) must have the queue empty, or seal it again, first.
+
+/** The pass book as the page check needs it: the passes AND the row they were read from, in one read. Hand `row` to append() with the letters that were checked against `passes`. Locked or unreadable THROWS. */
+export async function passBookForPage(ownerFingerprint: string): Promise<{ passes: IssuedGatePass[]; row: unknown | null }> {
+  requireUnlockedBook();
+  const row = (await txGet<SealedRow>('settings', gatePassesSettingKey(ownerFingerprint))) ?? null;
+  const held = await decodeSealed(row, ownerFingerprint, GATE_PASSES_RECORD_ID, parseGateBook);
+  if (held.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
+  return { passes: held.state === 'ok' ? held.value.passes : [], row };
+}
+
+/** A full disk, by the name the browsers give it. */
+const isDiskFull = (e: unknown): boolean => (e as { name?: string } | null)?.name === 'QuotaExceededError';
+
+function inboxQueuePorts(ownerFingerprint: string): QueuePorts {
+  const read = async (key: string, sealedAs: string): Promise<{ raw: unknown; value: unknown | null } | null> => {
+    const raw = await txGet<Record<string, unknown>>('settings', key);
+    return raw ? { raw, value: await openGateClaimRow(sealedAs, ownerFingerprint, raw) } : null;
+  };
+  return {
+    owner: ownerFingerprint,
+    readState: (key) => read(key, queueSealedAs('state', 0)),
+    readRow: read,
+    count: (prefix) => txCountPrefix('settings', prefix),
+    seal: (key, sealedAs, value) => sealGateClaimRow(sealedAs, ownerFingerprint, key, value),
+    async commit(c) {
+      const rows = [...c.marks.map((m) => m.sealed), c.state.sealed, c.row.sealed] as object[];
+      // Every row must be sealed in ONE session: the commit compares one epoch, so a row from an older session among them would go in unseen.
+      const snap = _claimRowSealedUnder.get(rows[0]);
+      if (!snap || rows.some((r) => _claimRowSealedUnder.get(r) !== snap)) throw new Error('Session locked — the page was not sealed in one session; nothing was written');
+      const salt: Expect = { store: 'settings', key: gateClaimSaltKey(ownerFingerprint), expected: c.salt as StoredRow };
+      const book: Expect = { store: 'settings', key: gatePassesSettingKey(ownerFingerprint), expected: c.book as StoredRow };
+      const state: Expect = { store: 'settings', key: queueStateKey(ownerFingerprint), expected: c.state.was as StoredRow };
+      const row: Expect = { store: 'settings', key: c.row.key, expected: null };
+      const marks = c.marks.map((m): Expect => ({ store: 'settings', key: m.key, expected: m.expected as StoredRow }));
+      const lost: Expect[] = [];
+      try {
+        if (await sealedCommit(await openDB(), [epochExpectOf(snap), salt, book, state, row, ...marks], rows.map((value) => ({ store: 'settings', value })), true, lost)) return 'ok';
+      } catch (e) {
+        if (isDiskFull(e)) return 'disk-full';
+        throw e;
+      }
+      return lost.map((e) => (e === salt ? 'salt' : e === book ? 'book' : e === state ? 'state' : e === row ? 'row' : 'mark'));
+    },
+  };
+}
+
+/** The queue of one owner. It holds nothing in memory, so a lock has nothing to drop here; the marks go through the owner's one registered replay store. `claims` is a test seam (a second tab). DARK. */
+export function getInboxQueue(ownerFingerprint: string, claims: Pick<GateClaimStore, 'takePage'> = { takePage: (a) => getGateClaimStore(ownerFingerprint).takePage(a) }): InboxQueue {
+  return createInboxQueue(inboxQueuePorts(ownerFingerprint), claims);
+}

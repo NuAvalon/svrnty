@@ -411,6 +411,13 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
   const stampKeys = body('export function knowSharedReadStampKeys(');
   const stampRead = body('export async function knowSharedReadStamp(');
   const STAMP_KEYS_LINE = 'pairKeysSettingKey(ownerFingerprint), secondSetsSettingKey(ownerFingerprint), gatePassesSettingKey(ownerFingerprint), gateOutboundSettingKey(ownerFingerprint),';
+  // The queue of fetched letters READS the pass book and compares its row in the page's commit: one line in each of two functions, and neither seals or writes it.
+  const pageBook = body('export async function passBookForPage(');
+  const queuePorts = body('function inboxQueuePorts(');
+  const PAGE_BOOK_LINES = ["const row = (await txGet<SealedRow>('settings', gatePassesSettingKey(ownerFingerprint))) ?? null;", "const book: Expect = { store: 'settings', key: gatePassesSettingKey(ownerFingerprint), expected: c.book as StoredRow };"];
+  assert.doesNotMatch(pageBook, /sealGatePasses|updateGatePasses|sealedCommit|txPut|value:/);
+  assert.doesNotMatch(queuePorts, /sealGatePasses|updateGatePasses/);
+  assert.ok(queuePorts.includes("const rows = [...c.marks.map((m) => m.sealed), c.state.sealed, c.row.sealed] as object[];") && queuePorts.includes("rows.map((value) => ({ store: 'settings', value }))"), 'the commit writes the marks, the state and the page, and nothing else');
   assert.ok(sweepRows.includes('if (report.ended > 0) fireTrustEvidenceChange(ownerFingerprint);'), 'the sweep tells the mirror after a commit that took passes');
   const onlyIn = (fn: string, l: string): boolean => fn.split('\n').includes(l) && lines.filter((x) => x === l).length === 1;
   const uses = (name: string): string[] => lines.filter((l) => new RegExp(`\\b${name}\\b`).test(l));
@@ -433,6 +440,7 @@ test('G17 static: EVERY writer of the three sealed lists tells the mirror (the f
       // The giver retiring a leaving set (its pass leaves the book). Pinned below: its one caller tells the mirror.
       if (keyFn === 'gatePassesSettingKey' && l.trim() === RETIRE_KEYS_LINE && onlyIn(retireRows, l)) continue;
       if (keyFn === 'gatePassesSettingKey' && l.trim() === SWEEP_KEY_LINE && onlyIn(sweepRows, l)) continue;
+      if (keyFn === 'gatePassesSettingKey' && ((l.trim() === PAGE_BOOK_LINES[0] && onlyIn(pageBook, l)) || (l.trim() === PAGE_BOOK_LINES[1] && onlyIn(queuePorts, l)))) continue;
       // Know's stamp only READS the stored forms of the pass book and the outbound list, to tell whether a read it shares is still good.
       if ((keyFn === 'gatePassesSettingKey' || keyFn === 'gateOutboundSettingKey') && l.trim() === STAMP_KEYS_LINE && onlyIn(stampKeys, l)) continue;
       const ok = new RegExp(`^function ${keyFn}\\(`).test(l) || /readSealed\(/.test(l) || /notifyingUpdate\(/.test(l) || /settingKey: /.test(l) || (keyFn === 'trustGrantsSettingKey' && /const key = trustGrantsSettingKey\(/.test(l));
