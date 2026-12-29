@@ -31,6 +31,10 @@
 //    hold's index, and the marker that says which key gives the row ids. A write of a sealed one, by any tab, seals it again
 //    (every hold record's write seals the index again), so the next plan sees a difference and reads again. The forms are
 //    taken BEFORE the shared read, never after.
+//  - "linked" may also come from the carrier's rows: once something fills the relink holder (nothing in the app does yet), the
+//    linked read also reads them, and they are NOT among the six compared rows. So a carrier write with no nudge is seen only after
+//    KNOW_EVENT_READ_MAX_AGE_MS: for that long a line can be drawn, or missing, on an old "linked". The piece that fills the holder
+//    adds those rows to the compare (a seventh stamp key) with an event test that fills the holder and is red without that key.
 //  - A plan that starts more than KNOW_EVENT_READ_MAX_AGE_MS after the shared read ENDED, or before it by the clock, reads again. So a row
 //    in use is at most that limit plus the time one book read took old. That limit alone covers a
 //    contact row or a latch written with no nudge (another tab, or a caller that does not nudge yet).
