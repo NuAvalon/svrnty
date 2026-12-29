@@ -104,9 +104,10 @@ interface PhoneOptions {
   extra?: Record<string, unknown>;
 }
 
-/** Lets pending work run until the condition holds (no clock involved). */
+/** Lets pending work run until the condition holds. The patience is real time, not a number of rounds: a round takes no time, so on a busy machine 5,000 of them were over before the encryption was. */
 async function until(cond: () => boolean | Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 5_000; i++) {
+  const end = performance.now() + 40_000;
+  while (performance.now() < end) {
     if (await cond()) return;
     await new Promise((resolve) => setImmediate(resolve));
   }

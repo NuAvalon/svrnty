@@ -367,8 +367,10 @@ test('S13 the carrier\'s WHOLE suite passes over the sealed store (CARRIER_STORE
   });
   const n = (k: string) => Number(new RegExp(`^# ${k} (\\d+)$`, 'm').exec(r.stdout)?.[1] ?? NaN);
   assert.ok(declared >= suite.length && n('tests') >= declared, `the suite ran (tests ${n('tests')} of ${declared} declared)`);
-  assert.equal(n('fail'), 0, r.stdout.split('\n').filter((l) => l.startsWith('not ok')).join('\n'));
-  assert.equal(n('cancelled'), 0);
+  // Each failed test with its own error and place: its title alone does not say what went wrong.
+  const failed = r.stdout.split(/^(?=(?:not )?ok \d+ - |# Subtest: )/m).filter((part) => part.startsWith('not ok')).map((part) => part.slice(0, 1_500));
+  assert.equal(n('fail'), 0, failed.join('\n'));
+  assert.equal(n('cancelled'), 0, failed.join('\n')); // a test that hit its own time limit: counted here and not as failed, but printed as "not ok" too
   // A test that runs only when asked (the simulation's shrinker and planted-fault runs) is skipped by name, never failed or dropped.
   assert.equal(n('pass') + n('skipped'), n('tests'), r.stdout.split('\n').filter((l) => / # SKIP/.test(l)).join('\n'));
 });
