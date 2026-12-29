@@ -38,7 +38,6 @@ export interface LinePublisherArgs {
 export interface PublishOptions {
   breakKind?: boolean;
   forceFull?: boolean;
-  eBumpsToPartners?: Map<string, number>;
   cutTarget?: string;
   /** Hand over cells for this one contact only; everybody else's state stays as it is. */
   onlyTo?: string;
@@ -50,6 +49,10 @@ const EPOCH_SPENT = 0xffffffff;
 const EPOCH_MAX_STEP = 2 ** 20;
 /** After a publishDue that failed, the next one waits this long: a look every few seconds must not seal everybody's letters each time. */
 const DUE_RETRY_MS = 60_000;
+/** A partner's change goes to everybody at once. Only against an app running wild or a hostile one: past this many in a row from one partner,
+ *  one in ten minutes goes, with everything that came until then merged into it. */
+const BUMP_BURST = 30;
+const BUMP_EVERY_MS = 10 * 60_000;
 
 function sortedPair(fpA: string, fpB: string): [string, string] {
   return fpA < fpB ? [fpA, fpB] : [fpB, fpA];
@@ -75,14 +78,17 @@ export function createLinePublisher(args: LinePublisherArgs) {
   let publishOwed = false;
   let owedBreak = false;
   let owedCount = 0;
-  const owedBumps = new Map<string, number>();
-  // WHEN the owed publish may go: 0 = at once, later = the end of a partner's window. The publish going takes what is owed at its start
+  /** Bond partners who don't know my present epoch yet: stored, until a letter that carried it was recorded. */
+  const epochUntold = new Set<string>();
+  /** Above 0 while a bond store is being asked to count: a publish that ends meanwhile carried the old epoch and settles nothing. */
+  let raising = 0;
+  // WHEN the owed publish may go: 0 = at once, later = when a partner past the ceiling has their next one free. The publish going takes what is owed at its start
   // (goingFrom), so owedFrom then tells only of what came after it.
   let owedFrom = 0;
   let goingFrom = Infinity;
-  // A partner's new epoch means a letter to every contact, so each partner starts at most one publish per window; a later one waits for its end.
-  // In memory only: after a restart a partner's first one goes at once again.
-  const bumpPublishedAt = new Map<string, number>();
+  // A partner's new epoch means a letter to every contact, and the relay's own limit is far too wide to guard them. Kept per partner: the time
+  // until which their changes are used up (each adds BUMP_EVERY_MS). In memory only: a restart of this app isn't in a partner's hands.
+  const bumpUsedUntil = new Map<string, number>();
   const bumpWaiting = new Set<string>();
   let dueFailedAt = -Infinity;
   const fullEpochs = new Map<string, number>();
@@ -111,6 +117,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
             publishOwed = owedBreak = true;
             owedFrom = state.publishOwedFrom ?? 0;
           }
+          for (const fp of state.epochUntold ?? []) epochUntold.add(fp);
           for (const fp of state.peerConfirmedTrustTrust ?? []) peerConfirmedTrustTrust.add(fp);
           for (const [peer, e] of Object.entries(state.adoptedE ?? {})) {
             adoptedE.set(peer, Math.max(adoptedE.get(peer) ?? 0, e));
@@ -135,6 +142,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
       adoptedG: Object.fromEntries([...adoptedG.entries()].sort()),
       cutOwed: [...cutOwed].sort(),
       publishOwed,
+      epochUntold: [...epochUntold].sort(),
       publishOwedFrom: Number.isFinite(Math.min(owedFrom, goingFrom)) ? Math.min(owedFrom, goingFrom) : 0,
     });
   }
@@ -180,13 +188,27 @@ export function createLinePublisher(args: LinePublisherArgs) {
     return e;
   }
 
-  async function bumpLitBonds(except?: string): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
-    for (const bond of await args.bonds.listLit()) {
-      if (bond.peer === except) continue;
-      out.set(bond.peer, await raiseEpoch(bond));
+  /** The bond store has answered, or failed: what a publish took meanwhile is due again. Not before: a store that hangs must not make this phone
+   *  write to everybody at every look. */
+  function raised(): void {
+    raising -= 1;
+    if (raising === 0 && publishOwed) owedFrom = 0;
+  }
+
+  /** A new epoch for every lit bond but one. False if there was none. Who has to hear it is stored before the bond store counts: a stop in
+   *  between must not leave a partner behind on the old number. */
+  async function bumpLitBonds(except?: string): Promise<boolean> {
+    const bonds = (await args.bonds.listLit()).filter((bond) => bond.peer !== except);
+    if (bonds.length === 0) return false;
+    raising += 1;
+    try {
+      for (const bond of bonds) epochUntold.add(bond.peer);
+      await persistState();
+      for (const bond of bonds) await raiseEpoch(bond);
+    } finally {
+      raised();
     }
-    return out;
+    return true;
   }
 
   function baseClass(contact: ContactRelation): 'T' | 'K' {
@@ -288,15 +310,23 @@ export function createLinePublisher(args: LinePublisherArgs) {
     else mine.catch(() => {});
   }
 
-  /** May the owed publish go now? Infinity: the one going has taken it. An end further off than a window means the clock was set back. */
+  /** May the owed publish go now? Infinity: the one going has taken it. A time further off than one step means the clock was set back. */
   function owedIsDue(now: number): boolean {
-    return publishOwed && owedFrom !== Infinity && (now >= owedFrom || owedFrom - now > RESYNC_WINDOW_MS);
+    return publishOwed && owedFrom !== Infinity && (now >= owedFrom || owedFrom - now > BUMP_EVERY_MS);
   }
 
-  /** The end of this partner's window, or 0 when none is running. */
-  function windowEnd(peer: string, now: number): number {
-    const at = bumpPublishedAt.get(peer);
-    return at === undefined || now < at || now - at >= RESYNC_WINDOW_MS ? 0 : at + RESYNC_WINDOW_MS;
+  /** When this partner's next change may go: 0 = at once. */
+  function bumpFreeAt(peer: string, now: number): number {
+    const until = bumpUsedUntil.get(peer) ?? 0;
+    const free = until - (BUMP_BURST - 1) * BUMP_EVERY_MS;
+    return free <= now || free - now > BUMP_EVERY_MS ? 0 : free; // further off than one step: the clock was set back
+  }
+
+  /** Counts one change of this partner that goes now. Never more than a full burst: the next one is at most one step away. */
+  function countBump(peer: string, now: number): void {
+    const full = now + BUMP_BURST * BUMP_EVERY_MS;
+    const until = bumpUsedUntil.get(peer) ?? 0;
+    bumpUsedUntil.set(peer, until > full ? now + BUMP_EVERY_MS : Math.min(full, Math.max(until, now) + BUMP_EVERY_MS));
   }
 
   async function publishNow(asked: PublishOptions) {
@@ -307,7 +337,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
     if (owed === null) return sendNow(asked, null);
     goingFrom = owedFrom;
     owedFrom = Infinity;
-    for (const peer of bumpWaiting) bumpPublishedAt.set(peer, args.nowMs()); // served now: their next one waits a window again
+    for (const peer of bumpWaiting) countBump(peer, args.nowMs()); // served now
     bumpWaiting.clear();
     try {
       return await sendNow(asked, owed);
@@ -324,7 +354,6 @@ export function createLinePublisher(args: LinePublisherArgs) {
       ...asked,
       breakKind: asked.breakKind === true || owedBreak,
       forceFull: asked.forceFull === true || owedBreak,
-      eBumpsToPartners: new Map([...owedBumps, ...(asked.eBumpsToPartners ?? [])]),
     };
     const contacts = (await args.getContacts()).filter((c) => c.fp !== args.myFp);
     // The cut goes to this publish's target and to every ended contact whose cut was not recorded yet.
@@ -374,6 +403,11 @@ export function createLinePublisher(args: LinePublisherArgs) {
       if (!itemsByTargetClass.has(plan.targetClass)) itemsByTargetClass.set(plan.targetClass, itemsForClass(plan.targetClass, lit, contactByFp, linkedByFp));
     }
 
+    const epochOf = (fp: string) => {
+      const bond = lit.find((candidate) => candidate.peer === fp);
+      return Math.min(EPOCH_SPENT, bond ? eFor(bond) : adoptedE.get(fp) ?? 0); // a store may have counted past the last number
+    };
+    const told = new Map<string, number>();
     const outs: CarrierOutgoing[] = [];
     for (const contact of contacts) {
       if (opts.onlyTo && contact.fp !== opts.onlyTo) continue;
@@ -403,9 +437,8 @@ export function createLinePublisher(args: LinePublisherArgs) {
       const epoch = (fullEpochDraft.get(contact.fp) ?? 0) + (mustFull ? 1 : 0);
       if (mustFull) fullEpochDraft.set(contact.fp, epoch);
       const currentEpoch = fullEpochDraft.get(contact.fp) ?? epoch;
-      const eBumps = opts.eBumpsToPartners?.has(contact.fp)
-        ? [{ peer: contact.fp, e: opts.eBumpsToPartners.get(contact.fp) as number }]
-        : undefined;
+      const eBumps = epochUntold.has(contact.fp) ? [{ peer: contact.fp, e: epochOf(contact.fp) }] : undefined;
+      if (eBumps) told.set(contact.fp, eBumps[0].e);
       const levelConfirms = classState.confirmPeers.has(contact.fp)
         ? [{ peer: contact.fp, level: 'trust-trust' as const }]
         : undefined;
@@ -443,6 +476,12 @@ export function createLinePublisher(args: LinePublisherArgs) {
       if (!skipped.has(fp) || ended) owedChanged = cutOwed.delete(fp) || owedChanged;
       else if (!cutOwed.has(fp)) { cutOwed.add(fp); owedChanged = true; }
     }
+    // An epoch stays untold until a letter that carried it was recorded: a skipped partner, or one who got only the filler, hears it later. One
+    // raised again meanwhile stays too. A partner who is cut is never told; one who is only missing from this read of the book is kept.
+    for (const fp of [...epochUntold]) {
+      const heard = raising === 0 && told.has(fp) && !skipped.has(fp) && told.get(fp) === epochOf(fp);
+      if (heard || cutPeers.has(fp)) owedChanged = epochUntold.delete(fp) || owedChanged;
+    }
     if (owedChanged) await persistState();
     for (const peer of skipped) {
       if (cutTargets.has(peer)) continue; // owed a cut, never a full set
@@ -470,10 +509,10 @@ export function createLinePublisher(args: LinePublisherArgs) {
       const id = wireClassIdsDraft.get(key);
       if (id) wireClassIds.set(key, id);
     }
-    if (owed !== null && owed === owedCount) { // a letter that came meanwhile owes one more
+    // A letter that came meanwhile owes one more. While a bond store counts, nothing is settled and nothing repeated either (raised()).
+    if (owed !== null && raising === 0 && owed === owedCount) {
       publishOwed = false;
       owedBreak = false;
-      owedBumps.clear();
       goingFrom = Infinity;
       await persistState().catch(() => {}); // the flag left in the store costs one full set too many after a restart, nothing else
     }
@@ -497,12 +536,12 @@ export function createLinePublisher(args: LinePublisherArgs) {
     const controlBond = hasEbumps || hasTrustTrustConfirm
       ? (await args.bonds.listLit()).find((candidate) => candidate.peer === msg.peer)
       : undefined;
-    const bumps = cell.cut && !cutPeers.has(msg.peer) ? await bumpLitBonds(msg.peer) : null; // may run twice, an epoch only ever grows
+    const newCut = cell.cut === true && !cutPeers.has(msg.peer);
+    if (newCut) await bumpLitBonds(msg.peer); // may run twice, an epoch only ever grows
     const undo: Array<() => void> = [];
     let atOnce = false;
     let raised = false;
-    if (bumps && !cutPeers.has(msg.peer)) {
-      for (const [peer, e] of bumps) owedBumps.set(peer, e);
+    if (newCut && !cutPeers.has(msg.peer)) {
       cutPeers.add(msg.peer);
       undo.push(() => cutPeers.delete(msg.peer));
       firstContactDone.delete(msg.peer);
@@ -536,14 +575,14 @@ export function createLinePublisher(args: LinePublisherArgs) {
       const was = publishOwed;
       const wasFrom = owedFrom;
       const now = args.nowMs();
-      const from = atOnce ? 0 : windowEnd(msg.peer, now);
+      const from = atOnce ? 0 : bumpFreeAt(msg.peer, now);
       if (from > 0) {
         if (!bumpWaiting.has(msg.peer)) undo.push(() => bumpWaiting.delete(msg.peer));
         bumpWaiting.add(msg.peer);
       } else if (raised) {
-        const at = bumpPublishedAt.get(msg.peer);
-        bumpPublishedAt.set(msg.peer, now);
-        undo.push(() => { if (at === undefined) bumpPublishedAt.delete(msg.peer); else bumpPublishedAt.set(msg.peer, at); });
+        const until = bumpUsedUntil.get(msg.peer);
+        countBump(msg.peer, now);
+        undo.push(() => { if (until === undefined) bumpUsedUntil.delete(msg.peer); else bumpUsedUntil.set(msg.peer, until); });
       }
       owedFrom = was ? Math.min(owedFrom, from) : from;
       publishOwed = true;
@@ -579,6 +618,37 @@ export function createLinePublisher(args: LinePublisherArgs) {
     }
   }
 
+  /** One of my own acts is owed like a partner's change, from its first store write until a publish went through: if that publish fails or the
+   *  app stops, the next look makes it. Said again after the bonds were read: a publish going meanwhile may have settled the first. */
+  async function oweMine(): Promise<void> {
+    publishOwed = true;
+    owedFrom = 0;
+    owedCount += 1;
+    await persistState();
+  }
+
+  /** One bond's new epoch: owed and to be told first, then counted, then stored. */
+  async function raiseMine(peer: string): Promise<void> {
+    raising += 1;
+    try {
+      epochUntold.add(peer);
+      await oweMine();
+      await raiseEpochOf(peer);
+    } finally {
+      raised();
+    }
+    await oweMine();
+  }
+
+  async function publishMine(opts: PublishOptions) {
+    try {
+      return await publish(opts);
+    } catch (e) {
+      owedBreak = true;
+      throw e;
+    }
+  }
+
   return {
     publish,
     /** For the app's regular look (carrier-runtime's `due`): makes the publish that is owed once its time has come, also after a restart. With
@@ -607,10 +677,9 @@ export function createLinePublisher(args: LinePublisherArgs) {
       cutOwed.add(peer); // stored before the send, so a stop before it is recorded still owes the cut
       firstContactDone.delete(peer);
       previousSlots.delete(peer);
-      await persistState(); // the marks first: if reading the bonds fails, a restart still knows that the cut is owed
-      const bumps = await bumpLitBonds(peer);
-      await persistState();
-      const answers = await publish({ forceFull: true, breakKind: true, eBumpsToPartners: bumps, cutTarget: peer });
+      await oweMine(); // the marks first: if reading the bonds fails, a restart still knows that the cut is owed
+      if (await bumpLitBonds(peer)) await oweMine();
+      const answers = await publishMine({ forceFull: true, breakKind: true, cutTarget: peer });
       // Recorded only if every cell for that person was recorded; an ended contact gets no cut at all.
       const theirs = answers.filter((a) => a.peer === peer);
       return { cutRecorded: theirs.length > 0 && theirs.every((a) => 'seq' in a || 'recorded' in a) };
@@ -633,21 +702,19 @@ export function createLinePublisher(args: LinePublisherArgs) {
     async onExcludePerson(fp: string) {
       await ensureHydrated();
       args.settings.setExcluded(fp, true);
-      const bumps = await bumpLitBonds();
-      await persistState();
-      await publish({ forceFull: true, breakKind: true, eBumpsToPartners: bumps });
+      await oweMine();
+      if (await bumpLitBonds()) await oweMine();
+      await publishMine({ forceFull: true, breakKind: true });
     },
     async onHideBond(bondPeer: string) {
       await ensureHydrated();
-      const e = await raiseEpochOf(bondPeer);
-      await persistState();
-      await publish({ breakKind: true, eBumpsToPartners: new Map([[bondPeer, e]]) });
+      await raiseMine(bondPeer);
+      await publishMine({ breakKind: true });
     },
     async onRaiseLevel(bondPeer: string) {
       await ensureHydrated();
-      const e = await raiseEpochOf(bondPeer);
-      await persistState();
-      await publish({ breakKind: true, eBumpsToPartners: new Map([[bondPeer, e]]) });
+      await raiseMine(bondPeer);
+      await publishMine({ breakKind: true });
     },
     handleIncomingControl(msg: CarrierIncoming) {
       return publishAfterControl(msg);
