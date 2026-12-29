@@ -33,6 +33,8 @@ const BOX = 'mbx2_' + 'b'.repeat(64);
 const letter: CarrierPollPort['letter'] = carrierLetter;
 const TYPE = CARRIER_LETTER_V1_TYPE;
 const SIZE = CARRIER_SEALED_SIZES[0];
+/** The letter's spelling of a cell (RFC 4648 base64, padded), from node's own encoder. */
+const b64 = (b: Uint8Array): string => Buffer.from(b).toString('base64');
 const CELL = Uint8Array.from({ length: SIZE }, (_, i) => (i * 7) & 0xff);
 
 before(async () => { [alice, bob, carol] = await Promise.all([mintHybridRecipient(), mintHybridRecipient(), mintHybridRecipient()]); });
@@ -53,7 +55,7 @@ beforeEach(async () => {
 });
 
 /** A letter of Alice's under the pass Bob issued to her. */
-async function sealed(body: unknown = { type: TYPE, cell: bytesToHex(CELL) }): Promise<string> {
+async function sealed(body: unknown = { type: TYPE, cell: b64(CELL) }): Promise<string> {
   return sealLivingBookHybrid(buildGatedPlaintext(hexToBytes(set.pass), hexToBytes(set.passId), BOX, epochOf(Date.now(), GATE.epochMs), newMsgNonce(), new TextEncoder().encode(JSON.stringify(body))), bob.publicKeyArmored, bob.pqKemPublicKey);
 }
 type Got = { peer: string; cell: string };
@@ -99,7 +101,7 @@ test('S2 the contact is the one the pass was issued to, not the first in the boo
   const c = carrier();
   await poll([await sealed()], () => c.run);
   assert.deepEqual(c.got.map((g) => g.peer), [alice.fingerprint]);
-  const r = await poll([await sealed({ type: TYPE, cell: bytesToHex(CELL), peer: carol.fingerprint })], () => c.run, { ids: ['named'] });
+  const r = await poll([await sealed({ type: TYPE, cell: b64(CELL), peer: carol.fingerprint })], () => c.run, { ids: ['named'] });
   assert.deepEqual([r.acked, c.got.length], [['named'], 1]);
 });
 
@@ -178,9 +180,9 @@ test('S8 a tab that doesn\'t run the carrier leaves the letter unclaimed: anothe
 
 test('S9 the carrier\'s type without a cell of its form is consumed quietly and never handed over', async () => {
   const c = carrier();
-  const bad = [{ type: TYPE }, { type: TYPE, cell: '' }, { type: TYPE, cell: 'zz' }, { type: TYPE, cell: bytesToHex(CELL) + '00' }, { type: TYPE, cell: 7 }];
+  const bad = [{ type: TYPE }, { type: TYPE, cell: '' }, { type: TYPE, cell: 'zz' }, { type: TYPE, cell: b64(CELL) + 'AAAA' }, { type: TYPE, cell: bytesToHex(CELL) }, { type: TYPE, cell: 7 }];
   const r = await poll(await Promise.all(bad.map((b) => sealed(b))), () => c.run);
-  assert.deepEqual([r.acked.sort(), r.rows, c.got.length], [['e0', 'e1', 'e2', 'e3', 'e4'], [], 0]);
+  assert.deepEqual([r.acked.sort(), r.rows, c.got.length], [['e0', 'e1', 'e2', 'e3', 'e4', 'e5'], [], 0]);
 });
 
 test('S10 the question needs the persisted replay store: a session with the in-memory one refuses to be made', () => {
