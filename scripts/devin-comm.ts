@@ -27,6 +27,7 @@ import { sendNoteFromHeadless, buildHeadlessConsumeDeps, pollHeadlessAllRelays, 
 import { parseRelayList, relayBudgetShare, unconfirmedReason } from '../src/lib/sync/relay-tiers';
 import { readHopTrail, renderHop } from '../src/lib/headless/hop-trail';
 import { DEAD_LETTER_FILE } from '../src/lib/headless/headless-dead-letter';
+import type { PlaceFault } from '../src/lib/headless/mailbox-place-file';
 import { blockedInBook, recipientGateFromBook } from '../src/lib/sync/contact-update-gate';
 import { canonicalAuthorityPin } from '../src/lib/identity/authority-pin';
 import { resolvePeerKemForSend, formatNotSent, formatUnconfirmed, depositFailureLine, trackedFetch, sendThrowLine } from '../src/lib/headless/peer-kem';
@@ -188,11 +189,16 @@ const CONSUME_BUDGET_MS = (() => {
   return /^[0-9]{1,6}$/.test(v) ? Math.min(600_000, Math.max(1_000, Number(v))) : 40_000;
 })();
 
+/** On stderr, like a relay that refuses: the keys of the report on stdout are an allow-list elsewhere. */
+const sayPlaceFault = (fault: PlaceFault): void => console.error(`[poll] the place in the mailbox: ${fault}`);
+
 async function pollRelay(owner: HeadlessOwner, store: HeadlessStore, relayBase: string, budgetMs: number = CONSUME_BUDGET_MS): Promise<ConsumeSummary & ReceiptCounts> {
   // #713: record every loss (metadata only) in the agent dir before its envelope is acked (Flint #189046).
   const deps = await buildHeadlessConsumeDeps(owner, store, {
     relayBase,
     budgetMs,
+    mailboxPlaceDir: DIR, // where the last poll stood in a mailbox that doesn't fit in one
+    onPlaceFault: sayPlaceFault,
     hopTrailDir: DIR, // layer 3: LOCAL hop trail in this agent's own dir
     deadLetterPath: `${DIR}/${DEAD_LETTER_FILE}`,
   });
