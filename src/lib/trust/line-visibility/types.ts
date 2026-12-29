@@ -94,8 +94,10 @@ export interface PublisherPersistedState {
   cutOwed?: string[];
   /** A change that came in is stored, but the publish it calls for has not gone through yet. Missing reads as false. */
   publishOwed?: boolean;
-  /** When that publish may go (ms): the end of a partner's window. Missing or 0 reads as at once. */
+  /** When that publish may go (ms): when a partner past the ceiling has their next one free. Missing or 0 reads as at once. */
   publishOwedFrom?: number;
+  /** Bond partners who have not been told this phone's present epoch yet. Missing reads as none. */
+  epochUntold?: string[];
 }
 
 export interface PublisherStateStore {

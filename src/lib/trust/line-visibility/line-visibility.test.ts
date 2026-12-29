@@ -1916,8 +1916,9 @@ test('E10 a bond list that still shows the old bond once does not bring its gene
   assert.deepStrictEqual(told, [1, 2, 3]);
 });
 
-// W: many new epochs from one partner make one publish per window, not one each: every publish is a letter to every contact.
-const WINDOW = 10 * 60_000;
+// W: a partner's change goes to everybody at once. Past a number no person reaches, one in ten minutes goes, merged.
+const BURST = 30;
+const EVERY = 10 * 60_000;
 function windowed(over: { stateStore?: LinePublisherArgs['stateStore']; at?: number } = {}) {
   const clock = { now: over.at ?? NOW };
   const carrier = new FakeCarrier();
@@ -1944,58 +1945,77 @@ function memoryStore() {
   return { load: async () => saved && structuredClone(saved), save: async (s: PublisherPersistedState) => { saved = structuredClone(s); }, now: () => saved };
 }
 
-for (const n of [1, 5, 20]) {
-  test(`W1 ${n} new epochs from one partner, a second apart: a third person gets one letter at once and at most one more at the window's end`, async () => {
+/** Uses up partner A's changes at one moment, then sends one more, which waits. */
+async function pastTheCeiling(w: ReturnType<typeof windowed>) {
+  await w.publisher.publish();
+  for (let e = 1; e <= BURST; e += 1) await w.bump(A, e);
+  const n = w.toV();
+  await w.bump(A, BURST + 1);
+  assert.equal(w.toV(), n, 'control: this one waits');
+}
+
+for (const n of [1, 5, 20, BURST]) {
+  test(`W1 ${n} changes of one partner, a second apart: each goes to a third person at once, and nothing after them`, async () => {
     const w = windowed();
     await w.publisher.publish();
-    const before = w.toV();
     for (let e = 1; e <= n; e += 1) {
+      const before = w.toV();
       await w.bump(A, e);
-      await w.publisher.publishDue(w.clock.now);
+      assert.equal(w.toV(), before + 1);
       w.clock.now += 1000;
     }
-    assert.equal(w.toV() - before, 1);
-    w.clock.now = NOW + WINDOW - 1;
+    const before = w.toV();
+    w.clock.now += 60 * EVERY;
     await w.publisher.publishDue(w.clock.now);
-    assert.equal(w.toV() - before, 1, 'not before the end');
-    w.clock.now = NOW + WINDOW;
-    for (let i = 0; i < 3; i += 1) await w.publisher.publishDue(w.clock.now + i);
-    assert.equal(w.toV() - before, n > 1 ? 2 : 1);
-    const fresh = windowed();
-    await fresh.publisher.publish();
-    await fresh.bump(A, n);
-    assert.deepStrictEqual(await w.marksAtV(), await fresh.marksAtV(), 'and the last epoch is the one shown');
+    assert.equal(w.toV(), before);
   });
 }
 
-test('W2 the window is per partner, and starts again with the publish that served the one waiting', async () => {
+test('W1b 3,600 changes of one partner in an hour: the burst and one in ten minutes, and the last epoch is the one shown', async () => {
   const w = windowed();
   await w.publisher.publish();
-  const n = w.toV();
-  await w.bump(A, 1);
-  await w.bump(C, 1);
-  assert.equal(w.toV() - n, 2, 'another partner has a window of their own');
-  await w.bump(A, 2);
-  w.clock.now += WINDOW;
+  const before = w.toV();
+  for (let e = 1; e <= 3600; e += 1) {
+    await w.bump(A, e);
+    await w.publisher.publishDue(w.clock.now);
+    w.clock.now += 1000;
+  }
+  const sent = w.toV() - before;
+  assert.ok(sent >= BURST + 5 && sent <= BURST + 6, `${sent}`);
+  w.clock.now += EVERY;
   await w.publisher.publishDue(w.clock.now);
-  assert.equal(w.toV() - n, 3);
-  w.clock.now += 1000;
-  await w.bump(A, 3);
-  assert.equal(w.toV() - n, 3, 'served a second ago: this one waits');
-  w.clock.now += WINDOW;
-  await w.bump(A, 4);
-  assert.equal(w.toV() - n, 4, 'the window is over: at once');
+  const fresh = windowed();
+  await fresh.publisher.publish();
+  await fresh.bump(A, 3600);
+  assert.deepStrictEqual(await w.marksAtV(), await fresh.marksAtV());
+});
+
+test('W2 the ceiling is per partner, the one that waits goes one step later, and it counts too', async () => {
+  const w = windowed();
+  await pastTheCeiling(w);
+  let n = w.toV();
+  await w.bump(C, 1);
+  assert.equal(w.toV(), n + 1, 'another partner goes at once'); // and takes the waiting one along
+  w.clock.now += EVERY / 2;
+  await w.bump(A, BURST + 2);
+  await w.publisher.publish(); // served by mine, half a step on
+  n = w.toV();
+  w.clock.now += EVERY / 2;
+  await w.bump(A, BURST + 3);
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV(), n, 'served half a step ago');
+  w.clock.now += EVERY / 2;
+  await w.publisher.publishDue(w.clock.now);
+  assert.equal(w.toV(), n + 1);
 });
 
 test('W3 while one waits, other letters from that partner start nothing either', async () => {
   const w = windowed();
-  await w.publisher.publish();
-  await w.bump(A, 1);
-  await w.bump(A, 2);
+  await pastTheCeiling(w);
   const n = w.toV();
   for (let i = 0; i < 5; i += 1) {
     await w.letter(A, {});
-    await w.bump(A, 2);
+    await w.bump(A, BURST + 1);
   }
   assert.equal(w.toV(), n);
 });
@@ -2009,50 +2029,41 @@ test('W4 a cut from a partner and my own acts never wait, and take the waiting o
   ];
   for (const [name, act] of acts) {
     const w = windowed();
-    await w.publisher.publish();
-    await w.bump(A, 1);
-    await w.bump(A, 2);
+    await pastTheCeiling(w);
     const n = w.toV();
     await act(w);
     assert.equal(w.toV(), n + 1, name);
-    w.clock.now += WINDOW;
+    w.clock.now += 2 * EVERY;
     await w.publisher.publishDue(w.clock.now);
     assert.equal(w.toV(), n + 1, `${name}: nothing is owed after it`);
   }
 });
 
-test('W5 the app closes while one waits: after a restart it goes at the window\'s end, or at the first look if that has passed', async () => {
-  for (const [away, atOnce] of [[1000, false], [WINDOW + 1, true]] as const) {
+test('W5 the app closes while one waits: after a restart it goes when its time has come, or at the first look if that has passed', async () => {
+  for (const [away, atOnce] of [[1000, false], [EVERY + 1, true]] as const) {
     const stateStore = memoryStore();
-    const first = windowed({ stateStore });
-    await first.publisher.publish();
-    await first.bump(A, 1);
-    await first.bump(A, 2);
+    await pastTheCeiling(windowed({ stateStore }));
     const again = windowed({ stateStore, at: NOW + away });
     await again.publisher.publishDue(again.clock.now);
     assert.equal(again.toV(), atOnce ? 1 : 0, `${away}`);
-    again.clock.now = NOW + WINDOW;
-    await again.publisher.publishDue(Math.max(again.clock.now, NOW + away));
+    await again.publisher.publishDue(NOW + Math.max(away, EVERY));
     assert.equal(again.toV(), 1);
     assert.equal(stateStore.now()?.publishOwed, false);
   }
 });
 
-test('W6 new epochs that arrive while a publish is going start no chain of publishes', async () => {
+test('W6 changes that arrive while a publish is going are merged into the one after it', async () => {
   const w = windowed();
   await w.publisher.publish();
   const n = w.toV();
   const send = w.carrier.sendBatch.bind(w.carrier);
-  let e = 1;
   w.carrier.sendBatch = async (outs) => {
-    if (e < 20) await w.bump(A, ++e); // the carrier runs handlers from inside a publish's own send
+    w.carrier.sendBatch = send;
+    for (let e = 2; e <= 20; e += 1) await w.bump(A, e); // the carrier runs handlers from inside a publish's own send
     return send(outs);
   };
   await w.bump(A, 1);
   for (let i = 0; i < 50; i += 1) await new Promise((next) => setImmediate(next));
-  assert.equal(w.toV() - n, 1);
-  w.clock.now += WINDOW;
-  await w.publisher.publishDue(w.clock.now);
   assert.equal(w.toV() - n, 2);
 });
 
@@ -2064,8 +2075,8 @@ test('W7 a publish that fails stays owed: the same letter makes it at once, publ
   await assert.rejects(w.bump(A, 1), /batch failed/);
   await w.bump(A, 1);
   assert.equal(w.toV() - n, 1, 'the letter came again');
-  await w.bump(A, 2);
-  w.clock.now += WINDOW;
+  w.carrier.failNextBatch = true;
+  await assert.rejects(w.bump(A, 2), /batch failed/);
   w.carrier.failNextBatch = true;
   await assert.rejects(w.publisher.publishDue(w.clock.now), /batch failed/);
   w.clock.now += 5000;
@@ -2076,29 +2087,324 @@ test('W7 a publish that fails stays owed: the same letter makes it at once, publ
   assert.equal(w.toV() - n, 2);
 });
 
-test('W8 the clock is set back while one waits: it goes, rather than waiting for a time far off', async () => {
+test('W8 the clock is set back while one waits: it goes, and so does the next, rather than waiting for a time far off', async () => {
   const w = windowed();
-  await w.publisher.publish();
-  await w.bump(A, 1);
-  await w.bump(A, 2);
+  await pastTheCeiling(w);
   const n = w.toV();
   w.clock.now -= 30 * DAY;
   await w.publisher.publishDue(w.clock.now);
   assert.equal(w.toV(), n + 1);
+  await w.bump(A, BURST + 2);
+  assert.equal(w.toV(), n + 2);
 });
 
-test('W9 a waiting letter whose store fails leaves no mark: once the window is over it goes at once when it comes again', async () => {
+test('W9 a waiting letter whose store fails leaves no mark: when it comes again one step later it goes at once', async () => {
   const stateStore = memoryStore();
   const w = windowed({ stateStore });
   await w.publisher.publish();
-  await w.bump(A, 1);
+  for (let e = 1; e <= BURST; e += 1) await w.bump(A, e);
   const save = stateStore.save;
   stateStore.save = async () => { throw new Error('planned'); };
-  await assert.rejects(w.bump(A, 2), /planned/);
+  await assert.rejects(w.bump(A, BURST + 1), /planned/);
   stateStore.save = save;
-  w.clock.now += WINDOW;
+  w.clock.now += EVERY;
   await w.bump(C, 1); // somebody else's publish
   const n = w.toV();
-  await w.bump(A, 2);
+  await w.bump(A, BURST + 1);
   assert.equal(w.toV(), n + 1);
+});
+
+test('W10 however often my own publishes take a waiting one along, the partner\'s next is at most one step away', async () => {
+  const stateStore = memoryStore();
+  const w = windowed({ stateStore });
+  await pastTheCeiling(w);
+  for (let e = BURST + 2; e < BURST + 12; e += 1) {
+    await w.publisher.publish();
+    await w.bump(A, e);
+  }
+  assert.equal(stateStore.now()?.publishOwedFrom, w.clock.now + EVERY);
+});
+
+test('W11 a partner\'s changes are used up and none waits: their cut and their confirmation still go at once', async () => {
+  for (const more of [{ cut: true }, { levelConfirms: [{ peer: B, level: 'trust-trust' as const }] }] as Array<Partial<LineCellPayload>>) {
+    const w = windowed();
+    await w.publisher.publish();
+    for (let e = 1; e <= BURST; e += 1) await w.bump(A, e);
+    const n = w.toV();
+    await w.letter(A, more);
+    assert.equal(w.toV(), n + 1, Object.keys(more)[0]);
+  }
+});
+
+// M: my own Block, hide, raise and leaving somebody out are owed like a partner's change when their publish fails.
+function mine(stateStore: ReturnType<typeof memoryStore>, gone: Set<string>, at = NOW, bonds = new FakeBonds([bondWith(A, key32('epochs')), bondWith(C, key32('epochs-c'))])) {
+  const clock = { now: at };
+  const carrier = new FakeCarrier();
+  const book = { empty: false };
+  const { publisher, settings } = makePublisher({
+    myFp: B, carrier, bonds, stateStore, nowMs: () => clock.now,
+    getContacts: () => (book.empty ? [] : [A, C, V, X]).map((p) => rel(p, gone.has(p) ? { knows: false, linked: false } : {})),
+  });
+  const look = async (times = 3) => { for (let i = 0; i < times; i += 1) { clock.now += 5000; await publisher.publishDue(clock.now); } };
+  const since = (n: number, peer: string) => payloadsFor(carrier.batches.slice(n).flat(), peer);
+  const told = (n: number, peer: string) => since(n, peer).flatMap((p) => p.eBumps ?? []).map((bump) => bump.e);
+  return { clock, carrier, bonds, book, publisher, settings, look, since, told };
+}
+type Mine = ReturnType<typeof mine>;
+const MY_ACTS: Array<[string, string | null, (w: Mine) => Promise<unknown>]> = [
+  ['Block', X, (w) => w.publisher.onRemoveOrBlock(X)],
+  ['leaving out', null, (w) => w.publisher.onExcludePerson(X)],
+  ['hide', null, (w) => w.publisher.onHideBond(A)],
+  ['raise', null, (w) => w.publisher.onRaiseLevel(A)],
+];
+/** The marks somebody holds after these letters, taken in order. */
+function holds(letters: LineCellPayload[]): string[] {
+  const held = new Set<string>();
+  for (const p of letters) {
+    if (p.kind === 'full-chunk' && p.chunkIndex === 0) held.clear();
+    for (const slot of p.removes ?? []) held.delete(bytesToHex(slot));
+    for (const key of itemKeys(p.adds)) held.add(key);
+  }
+  return [...held].sort();
+}
+
+for (const [name, cut, act] of MY_ACTS) {
+  for (const restart of [false, true]) {
+    test(`M1 my own ${name} whose publish fails goes out at the next look${restart ? ', also after a restart' : ''}`, async () => {
+      const gone = new Set<string>(cut ? [cut] : []);
+      const good = mine(memoryStore(), gone);
+      await good.publisher.publish();
+      await act(good);
+      const stateStore = memoryStore();
+      let w = mine(stateStore, gone);
+      await w.publisher.publish();
+      const before = holds(w.since(0, V));
+      let n = w.carrier.batches.length;
+      w.carrier.failNextBatch = true;
+      await assert.rejects(act(w), /batch failed/);
+      assert.equal(w.carrier.batches.length, n, 'control: nothing went out');
+      if (restart) {
+        const excluded = w.settings.excluded(X);
+        w = mine(stateStore, gone, NOW + 1000);
+        if (excluded) w.settings.setExcluded(X, true);
+        n = 0;
+      }
+      await w.look();
+      assert.equal(w.since(n, V).length, 1, 'one letter to a third person, not one per look');
+      const now = holds(w.since(0, V));
+      assert.deepStrictEqual(now, holds(good.since(0, V)), 'the marks are those of an act that went well');
+      assert.notDeepStrictEqual(now, before);
+      assert.deepStrictEqual(w.told(n, A), [1], 'the partner is told');
+      if (cut) assert.equal(w.since(n, cut).filter((p) => p.cut === true).length, 1);
+      assert.ok(w.carrier.batches.slice(n).flat().every((out) => out.breakKind === true), 'as a break');
+      assert.deepStrictEqual([stateStore.now()?.publishOwed, stateStore.now()?.epochUntold], [false, []]);
+    });
+  }
+}
+
+test('M2 the app stops while a Block reads the bonds: the next start sends the cut by itself', async () => {
+  const stateStore = memoryStore();
+  const gone = new Set([X]);
+  const w = mine(stateStore, gone);
+  await w.publisher.publish();
+  w.bonds.listLit = () => new Promise(() => {});
+  void w.publisher.onRemoveOrBlock(X);
+  await new Promise((next) => setImmediate(next));
+  const again = mine(stateStore, gone, NOW + 1000);
+  await again.look();
+  assert.equal(again.since(0, X).filter((p) => p.cut === true).length, 1);
+});
+
+test('M3 another publish goes through while a Block reads the bonds, then the Block\'s own fails: the partners still hear their new epoch', async () => {
+  const w = mine(memoryStore(), new Set([X]));
+  await w.publisher.publish();
+  const list = w.bonds.listLit.bind(w.bonds);
+  let open = () => {};
+  const held = new Promise<void>((done) => { open = done; });
+  w.bonds.listLit = async () => { w.bonds.listLit = list; await held; return list(); };
+  const block = w.publisher.onRemoveOrBlock(X).then(() => 'went', () => 'failed');
+  while (w.bonds.listLit !== list) await new Promise((next) => setImmediate(next));
+  await w.publisher.publish();
+  const n = w.carrier.batches.length;
+  w.carrier.failNextBatch = true;
+  open();
+  assert.equal(await block, 'failed', 'control');
+  await w.look();
+  assert.deepStrictEqual([w.told(n, A), w.told(n, C)], [[1], [1]]);
+});
+
+test('M4 an epoch stays untold until a letter that carried it was recorded: a partner skipped, left out, or raised again meanwhile', async () => {
+  const skipped = mine(memoryStore(), new Set());
+  await skipped.publisher.publish();
+  const each = skipped.carrier.sendEach.bind(skipped.carrier);
+  skipped.carrier.sendEach = async (outs) => {
+    skipped.carrier.sendEach = each;
+    const went = await each(outs.filter((out) => out.peer !== A));
+    return [...went, { peer: A, skipped: 'full' }] as unknown as typeof went;
+  };
+  await skipped.publisher.onHideBond(A);
+  let n = skipped.carrier.batches.length;
+  await skipped.publisher.publish();
+  await skipped.publisher.publish();
+  assert.deepStrictEqual(skipped.told(n, A), [1], 'skipped: told by the next publish, once');
+
+  const out = mine(memoryStore(), new Set());
+  await out.publisher.publish();
+  await out.publisher.onExcludePerson(A);
+  await out.publisher.publish();
+  assert.deepStrictEqual(out.told(0, A), [], 'left out: only the filler');
+  out.settings.setExcluded(A, false);
+  await out.publisher.publish();
+  assert.deepStrictEqual(out.told(0, A), [1], 'told when they are back');
+
+  const twice = mine(memoryStore(), new Set());
+  await twice.publisher.publish();
+  n = twice.carrier.batches.length;
+  const send = twice.carrier.sendBatch.bind(twice.carrier);
+  let second: Promise<unknown> | null = null;
+  twice.carrier.sendBatch = async (outs) => {
+    if (!second) {
+      twice.carrier.sendBatch = async () => { throw new Error('planned'); };
+      second = twice.publisher.onHideBond(A).catch(() => 'failed');
+      await new Promise((next) => setImmediate(next));
+    }
+    return send(outs);
+  };
+  await twice.publisher.onHideBond(A);
+  await second;
+  twice.carrier.sendBatch = send;
+  await twice.look();
+  assert.deepStrictEqual(twice.told(n, A), [1, 2]);
+});
+
+test('M5 a partner who is blocked is not told an epoch, nor kept as one to tell', async () => {
+  const stateStore = memoryStore();
+  const gone = new Set<string>();
+  const w = mine(stateStore, gone);
+  await w.publisher.publish();
+  w.settings.setExcluded(A, true);
+  await w.publisher.onHideBond(A);
+  assert.deepStrictEqual(stateStore.now()?.epochUntold, [A], 'control');
+  gone.add(A);
+  await w.publisher.onRemoveOrBlock(A);
+  assert.deepStrictEqual([stateStore.now()?.epochUntold, w.told(0, A)], [[], []]);
+});
+
+for (const [name, cut, act] of MY_ACTS) {
+  test(`M6 the app stops right after the bond store counted for my own ${name}: the partner is still told, and the act is made up for`, async () => {
+    const stateStore = memoryStore();
+    const gone = new Set<string>(cut ? [cut] : []);
+    const w = mine(stateStore, gone);
+    await w.publisher.publish();
+    const before = holds(w.since(0, V));
+    const count = w.bonds.bumpE.bind(w.bonds);
+    w.bonds.bumpE = async (peer: string) => { await count(peer); return new Promise<number>(() => {}); };
+    void act(w);
+    for (let i = 0; i < 5; i += 1) await new Promise((next) => setImmediate(next));
+    w.bonds.bumpE = count;
+    const again = mine(stateStore, gone, NOW + 1000, w.bonds);
+    if (w.settings.excluded(X)) again.settings.setExcluded(X, true);
+    await again.look();
+    assert.deepStrictEqual(again.told(0, A), [1]);
+    assert.notDeepStrictEqual(holds(again.since(0, V)), before);
+  });
+}
+
+test('M7 a publish goes through while the bond store is counting, then the app stops: the partner is not taken for told', async () => {
+  const stateStore = memoryStore();
+  const w = mine(stateStore, new Set());
+  await w.publisher.publish();
+  const count = w.bonds.bumpE.bind(w.bonds);
+  let counting = false;
+  w.bonds.bumpE = () => { counting = true; return new Promise<number>(() => {}); };
+  void w.publisher.onHideBond(A);
+  while (!counting) await new Promise((next) => setImmediate(next));
+  await w.publisher.publish();
+  assert.deepStrictEqual([stateStore.now()?.publishOwed, stateStore.now()?.epochUntold], [true, [A]]);
+  w.bonds.bumpE = count;
+  await count(A); // it had counted after all
+  const again = mine(stateStore, new Set(), NOW + 1000, w.bonds);
+  await again.look();
+  assert.deepStrictEqual(again.told(0, A), [1]);
+});
+
+test('M8 the bond list throws while another publish goes through: the act fails, and the next look makes up for it', async () => {
+  const w = mine(memoryStore(), new Set());
+  await w.publisher.publish();
+  const list = w.bonds.listLit.bind(w.bonds);
+  let fail = () => {};
+  w.bonds.listLit = () => { w.bonds.listLit = list; return new Promise<LitBond[]>((_, no) => { fail = () => no(new Error('planned')); }); };
+  const hide = w.publisher.onHideBond(A).then(() => 'went', () => 'failed');
+  while (w.bonds.listLit !== list) await new Promise((next) => setImmediate(next));
+  await w.publisher.publish();
+  const n = w.carrier.batches.length;
+  fail();
+  assert.equal(await hide, 'failed');
+  await w.look();
+  assert.equal(w.carrier.batches.length, n + 1);
+});
+
+test('M9 one read of the book comes back empty: nobody who has yet to hear the new epoch is forgotten', async () => {
+  const w = mine(memoryStore(), new Set());
+  await w.publisher.publish();
+  w.carrier.failNextBatch = true;
+  await assert.rejects(w.publisher.onHideBond(A), /batch failed/);
+  w.book.empty = true;
+  await w.publisher.publish();
+  w.book.empty = false;
+  await w.publisher.publish();
+  assert.deepStrictEqual(w.told(0, A), [1]);
+});
+
+for (const [name, cut, act] of MY_ACTS) {
+  test(`M10 the bond store hangs at my own ${name}: one letter to a third person however long it takes, and one more when it answers`, async () => {
+    const w = mine(memoryStore(), new Set<string>(cut ? [cut] : []));
+    await w.publisher.publish();
+    const n = w.carrier.batches.length;
+    const count = w.bonds.bumpE.bind(w.bonds);
+    let answer = () => {};
+    const held = new Promise<void>((done) => { answer = done; });
+    w.bonds.bumpE = async (peer: string) => { await held; return count(peer); };
+    const going = act(w);
+    for (let i = 0; i < 5; i += 1) await new Promise((next) => setImmediate(next));
+    for (let i = 0; i < 120; i += 1) {
+      await w.look(1);
+      await w.publisher.handleIncomingControl({ // a plain letter of somebody's starts nothing either
+        peer: C, seq: BigInt(1), g: 0, feature: 'line',
+        body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [] }),
+      });
+    }
+    assert.equal(w.since(n, V).length, 1);
+    if (cut) assert.equal(w.since(n, cut).filter((p) => p.cut === true).length, 1, 'the cut did not wait');
+    answer();
+    await going;
+    await w.look();
+    assert.equal(w.since(n, V).length, 2);
+    assert.equal(w.told(n, A).at(-1), 1);
+  });
+}
+
+test('M11 the bond store hangs at a hide: a Block and a partner\'s change made meanwhile still go at once', async () => {
+  const gone = new Set<string>();
+  const w = mine(memoryStore(), gone);
+  await w.publisher.publish();
+  let hanging = false;
+  const count = w.bonds.bumpE.bind(w.bonds);
+  w.bonds.bumpE = (peer: string) => (peer === A ? new Promise<number>(() => { hanging = true; }) : count(peer));
+  void w.publisher.onHideBond(A);
+  while (!hanging) await new Promise((next) => setImmediate(next));
+  await w.look();
+  let n = w.carrier.batches.length;
+  await w.publisher.handleIncomingControl({
+    peer: C, seq: BigInt(1), g: 0, feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, adds: [], removes: [], eBumps: [{ peer: B, e: 4 }] }),
+  });
+  assert.equal(w.since(n, V).length, 1, 'the partner\'s change');
+  n = w.carrier.batches.length;
+  gone.add(X);
+  void w.publisher.onRemoveOrBlock(X);
+  for (let i = 0; i < 5; i += 1) await new Promise((next) => setImmediate(next));
+  await w.look();
+  assert.equal(w.since(n, X).filter((p) => p.cut === true).length, 1, 'the Block, although its own count hangs too');
+  assert.equal(w.since(n, V).length, 1);
 });
