@@ -1,7 +1,8 @@
 import { concatBytes, hexToBytes, bytesToHex, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js';
 import type { LineSlotItem, VisibilityLevel } from './types';
 
-export const LINE_CELL_BYTES = 1024;
+// The carrier frames a body with a 2-byte length, so a line cell is the letter class's 1,024-byte body less those two bytes.
+export const LINE_CELL_BYTES = 1022;
 const MAX_PAYLOAD_BYTES = LINE_CELL_BYTES - 2;
 const KINDS = ['filler', 'delta', 'full-chunk', 'resync-req'] as const;
 const LEVELS: VisibilityLevel[] = ['private', 'know-trust', 'trust-trust'];
@@ -150,7 +151,7 @@ export function encodeLineCells(payload: LineCellPayload): Uint8Array[] {
 }
 
 export function decodeLineCell(bytes: Uint8Array): LineCellPayload {
-  if (!(bytes instanceof Uint8Array) || bytes.length !== LINE_CELL_BYTES) throw new Error('line cell must be exactly 1024 bytes');
+  if (!(bytes instanceof Uint8Array) || bytes.length !== LINE_CELL_BYTES) throw new Error(`line cell must be exactly ${LINE_CELL_BYTES} bytes`);
   const len = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(0, false);
   if (len > MAX_PAYLOAD_BYTES) throw new Error('line cell length prefix out of range');
   const b = bytes.slice(2, 2 + len);

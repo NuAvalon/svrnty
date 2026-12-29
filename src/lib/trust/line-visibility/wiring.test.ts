@@ -150,7 +150,7 @@ test('W1 end-to-end: blocked/removed/latched/unlinked contacts get filler only a
   }
   // Every cell is a fixed-length update cell on the line feature.
   for (const out of batch) {
-    assert.strictEqual(out.kind, 'update');
+    assert.strictEqual(out.kind, 'letter');
     assert.strictEqual(out.feature, 'line');
   }
   // Know input for ALICE contains none of the blocked/removed/latched/unlinked contacts.
@@ -179,7 +179,7 @@ test('carrier seam: breakKind marks remove/block/hide/break publishes; Trust lin
   const breaking = carrier.batches.at(-1) ?? [];
   assert.ok(breaking.length > 0);
   assert.ok(breaking.every((out) => out.breakKind === true), 'remove/block publishes are break-kind');
-  assert.ok(breaking.every((out) => out.kind === 'update' && out.feature === 'line'));
+  assert.ok(breaking.every((out) => out.kind === 'letter' && out.feature === 'line'));
 
   await publisher.onHideBond(ALICE);
   const hidden = carrier.batches.at(-1) ?? [];

@@ -50,7 +50,7 @@ function sortedPair(fpA: string, fpB: string): [string, string] {
  *  are not; distinct hide rules make distinct sub-classes. Accepted limits: colluding viewers in one class can join
  *  their copies of that class key; a modified app can retain halves it already received; offline cuts are visible only
  *  after the partner next bumps e; e-bump timing says when a change happened, not who caused it; full sets go as one
- *  or more 'update' cells, every cell the identical LINE_CELL_BYTES length. Halves are authenticated only by the pair
+ *  or more 'letter' cells, every cell the identical LINE_CELL_BYTES length. Halves are authenticated only by the pair
  *  channel and are never signed. */
 export function createLinePublisher(args: LinePublisherArgs) {
   const peerConfirmedTrustTrust = new Set<string>();
@@ -58,6 +58,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
   const previousSlots = new Map<string, Map<string, LineSlotItem>>();
   const firstContactDone = new Set<string>();
   const cutPeers = new Set<string>();
+  const cutOwed = new Set<string>();
   const pendingResync = new Set<string>();
   const fullEpochs = new Map<string, number>();
   // Opaque random per audience+epoch, never derived from the hide set: the wire must not leak who is hidden.
@@ -80,6 +81,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
         const state = await args.stateStore.load();
         if (state) {
           for (const fp of state.cutPeers ?? []) cutPeers.add(fp);
+          for (const fp of state.cutOwed ?? []) cutOwed.add(fp);
           for (const fp of state.peerConfirmedTrustTrust ?? []) peerConfirmedTrustTrust.add(fp);
           for (const [peer, e] of Object.entries(state.adoptedE ?? {})) {
             adoptedE.set(peer, Math.max(adoptedE.get(peer) ?? 0, e));
@@ -100,6 +102,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
       cutPeers: [...cutPeers].sort(),
       peerConfirmedTrustTrust: [...peerConfirmedTrustTrust].sort(),
       adoptedE: Object.fromEntries([...adoptedE.entries()].sort()),
+      cutOwed: [...cutOwed].sort(),
     });
   }
 
@@ -205,12 +208,19 @@ export function createLinePublisher(args: LinePublisherArgs) {
   async function publish(opts: PublishOptions = {}) {
     await ensureHydrated();
     const contacts = (await args.getContacts()).filter((c) => c.fp !== args.myFp);
-    if (opts.cutTarget && opts.cutTarget !== args.myFp && !contacts.some((c) => c.fp === opts.cutTarget)) {
-      contacts.push({ fp: opts.cutTarget, knows: false, mutualTrust: false, handAdded: false, linked: false });
+    // The cut goes to this publish's target and to every ended contact whose cut was not recorded yet.
+    const cutTargets = new Set([...(opts.cutTarget ? [opts.cutTarget] : []), ...cutOwed]);
+    cutTargets.delete(args.myFp);
+    for (const fp of cutTargets) {
+      if (!contacts.some((c) => c.fp === fp)) contacts.push({ fp, knows: false, mutualTrust: false, handAdded: false, linked: false });
     }
     const lit = await args.bonds.listLit();
     // Resolved fresh on every publish (never cached): a fresh Block takes effect on the very next publish.
     const linkedByFp = await resolveLinked(contacts.map((c) => c.fp));
+    // An owed cut never goes to a person the book shows known and linked again (paired afresh); this publish's own target always gets it.
+    for (const fp of [...cutTargets]) {
+      if (fp !== opts.cutTarget && contacts.some((c) => c.fp === fp && c.knows) && linkedByFp.get(fp) === true) cutTargets.delete(fp);
+    }
     // Delivery state commits only after sendBatch succeeds; a failed send must not make the next publish skip a full set.
     const previousDraft = new Map(previousSlots);
     const firstContactDraft = new Set(firstContactDone);
@@ -248,16 +258,16 @@ export function createLinePublisher(args: LinePublisherArgs) {
     for (const contact of contacts) {
       const sendFiller = !contact.knows || linkedByFp.get(contact.fp) !== true || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp);
       const common = { peer: contact.fp, feature: 'line' as const, ...(opts.breakKind === true ? { breakKind: true } : {}) };
-      if (opts.cutTarget === contact.fp) {
+      if (cutTargets.has(contact.fp)) {
         // Remove and block deliberately produce the same control body; neither carries a timestamp.
         const body = encodeLineCells(cellPayload({ kind: 'delta', cut: true }, '', 0))[0];
-        outs.push({ ...common, kind: 'update', body });
+        outs.push({ ...common, kind: 'letter', cut: true, breakKind: true, body }); // a repeat by an ordinary publish keeps the 24-hour resend
         previousDraft.delete(contact.fp);
         firstContactDraft.delete(contact.fp);
         continue;
       }
       if (sendFiller) {
-        outs.push({ ...common, kind: 'update', body: encodeFillerCell() });
+        outs.push({ ...common, kind: 'letter', body: encodeFillerCell() });
         previousDraft.delete(contact.fp);
         firstContactDraft.delete(contact.fp);
         continue;
@@ -296,12 +306,33 @@ export function createLinePublisher(args: LinePublisherArgs) {
         payloads = [cellPayload({ kind: 'delta', adds, removes, ...(eBumps ? { eBumps } : {}), ...(levelConfirms ? { levelConfirms } : {}) }, classId, currentEpoch)];
       }
       previousDraft.set(contact.fp, current);
-      const kind = 'update' as const; // every line cell is an update cell; bulk shape is for Know batches only
+      const kind = 'letter' as const; // every line cell is a letter cell; bulk shape is for Know batches only
       for (const payload of payloads) {
         for (const body of encodeLineCells(payload)) outs.push({ ...common, kind, body });
       }
     }
-    const result = await args.carrier.sendBatch(outs);
+    // One contact that can't be sent to is skipped and the others go. Only a contact whose every cell was recorded is marked
+    // delivered; a skipped one keeps its old state and is owed a full set, so its next publish sends everything again.
+    const result = await args.carrier.sendEach(outs);
+    const skipped = new Set(result.filter((a) => !('seq' in a) && !('recorded' in a)).map((a) => a.peer));
+    // A cut stays owed until it is recorded, or the carrier says the contact is ended (then no cut can go any more).
+    let owedChanged = false;
+    for (const fp of cutTargets) {
+      const ended = result.some((a) => a.peer === fp && 'skipped' in a && a.skipped === 'ended');
+      if (!skipped.has(fp) || ended) owedChanged = cutOwed.delete(fp) || owedChanged;
+      else if (!cutOwed.has(fp)) { cutOwed.add(fp); owedChanged = true; }
+    }
+    if (owedChanged) await persistState();
+    for (const peer of skipped) {
+      if (cutTargets.has(peer)) continue; // owed a cut, never a full set
+      const slots = previousSlots.get(peer);
+      if (slots) previousDraft.set(peer, slots);
+      else previousDraft.delete(peer);
+      if (firstContactDone.has(peer)) firstContactDraft.add(peer);
+      else firstContactDraft.delete(peer);
+      // The epoch is not set back: a full set the friend may hold in part must never be sent again under the same epoch and class id.
+      pendingResyncDraft.add(peer);
+    }
     previousSlots.clear();
     for (const [peer, slots] of previousDraft) previousSlots.set(peer, slots);
     firstContactDone.clear();
@@ -386,11 +417,30 @@ export function createLinePublisher(args: LinePublisherArgs) {
     async onRemoveOrBlock(peer: string) {
       await ensureHydrated();
       cutPeers.add(peer);
+      cutOwed.add(peer); // stored before the send, so a stop before it is recorded still owes the cut
       firstContactDone.delete(peer);
       previousSlots.delete(peer);
       const bumps = await bumpLitBonds(peer);
       await persistState();
-      await publish({ forceFull: true, breakKind: true, eBumpsToPartners: bumps, cutTarget: peer });
+      const answers = await publish({ forceFull: true, breakKind: true, eBumpsToPartners: bumps, cutTarget: peer });
+      // Recorded only if every cell for that person was recorded; an ended contact gets no cut at all.
+      const theirs = answers.filter((a) => a.peer === peer);
+      return { cutRecorded: theirs.length > 0 && theirs.every((a) => 'seq' in a || 'recorded' in a) };
+    },
+    // The person was paired afresh after a Block: no old cut is owed to them and they are no longer marked cut. If the store
+    // throws, the marks are put back, so nothing is half done.
+    async onRePaired(peer: string) {
+      await ensureHydrated();
+      const wasCut = cutPeers.delete(peer);
+      const wasOwed = cutOwed.delete(peer);
+      if (!wasCut && !wasOwed) return;
+      try {
+        await persistState();
+      } catch (e) {
+        if (wasCut) cutPeers.add(peer);
+        if (wasOwed) cutOwed.add(peer);
+        throw e;
+      }
     },
     async onExcludePerson(fp: string) {
       await ensureHydrated();

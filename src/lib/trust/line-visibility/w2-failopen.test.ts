@@ -70,6 +70,9 @@ class FakeCarrier implements Carrier {
     this.sent.push(out);
     return { seq: this.next(out.peer) };
   }
+  async sendEach(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]> {
+    return this.sendBatch(outs);
+  }
   async sendBatch(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]> {
     if (this.failNextBatch) {
       this.failNextBatch = false;

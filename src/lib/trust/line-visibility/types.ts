@@ -1,10 +1,15 @@
 export interface CarrierOutgoing {
   peer: string;
-  kind: 'update' | 'bulk';
+  kind: 'update' | 'letter' | 'bulk';
   feature: string;
   breakKind?: boolean;
+  /** An update that ends the pair: the carrier sends it past a gap, and the receiver hands it over whatever its break counter. */
+  cut?: boolean;
   body: Uint8Array;
 }
+
+/** One answer per item of sendEach, in order (the carrier's SendOutcome): numbered, already recorded, or skipped and why. */
+export type SendOutcome = { peer: string; seq: bigint } | { peer: string; recorded: true } | { peer: string; skipped: string };
 
 export interface CarrierIncoming {
   peer: string;
@@ -20,6 +25,7 @@ export interface CarrierIncoming {
 export interface Carrier {
   send(out: CarrierOutgoing): Promise<{ seq: bigint }>;
   sendBatch(outs: CarrierOutgoing[]): Promise<{ peer: string; seq: bigint }[]>;
+  sendEach(outs: CarrierOutgoing[]): Promise<SendOutcome[]>;
   onDeliver(feature: string, handler: (msg: CarrierIncoming) => Promise<void>): void;
 }
 
@@ -81,6 +87,8 @@ export interface PublisherPersistedState {
   cutPeers: string[];
   peerConfirmedTrustTrust: string[];
   adoptedE: Record<string, number>;
+  /** Ended contacts whose cut was not recorded yet: it is sent again, with the flag, until recorded or the contact is ended. Missing reads as none. */
+  cutOwed?: string[];
 }
 
 export interface PublisherStateStore {

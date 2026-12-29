@@ -95,7 +95,7 @@ export function createLineViewer(args: {
   async function requestResync(peer: string): Promise<void> {
     await args.carrier.send({
       peer,
-      kind: 'update',
+      kind: 'letter',
       feature: 'line',
       body: encodeLineCell({ v: 2, kind: 'resync-req', classId: '', fullEpoch: 0, chunkIndex: 0, chunkCount: 1 }),
     });
