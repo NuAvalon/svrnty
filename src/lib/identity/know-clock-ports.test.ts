@@ -234,5 +234,5 @@ test('KC10 static: no other source file names the row; the filler is the one mea
   const files = sources(join(process.cwd(), 'src'));
   assert.ok(files.length > 100, 'the scan sees the sources');
   const naming = files.filter((f) => /know_clock|KNOW_CLOCK|createKnowClockPorts/.test(readFileSync(f, 'utf8')));
-  assert.deepEqual(naming.map((f) => f.slice(process.cwd().length + 1)), ['src/lib/identity/client-store.ts'], 'only the store names it until the wiring hands it to the filler');
+  assert.deepEqual(naming.map((f) => f.slice(process.cwd().length + 1)).sort(), ['src/lib/identity/client-store.ts', 'src/lib/trust/know-fill.ts'], 'only the store names it, and the Know fill that hands it to the filler');
 });

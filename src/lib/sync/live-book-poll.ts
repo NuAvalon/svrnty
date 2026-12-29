@@ -47,6 +47,7 @@ import {
   recordJoinerReplays,
   type JoinerReplayCounts,
   listLiveGatePasses,
+  peerOfIssuedGatePass,
   readRestoreMark, restoreIsRecent,
   isCodeOutstanding,
   codeUnderCap,
@@ -86,6 +87,7 @@ import { isHeldNote } from '@/lib/messaging/held-note';
 import type { StoredContact } from '@/lib/contacts/apply-contact-update';
 import { JoinerOracleUnavailableError, verifyJoinerResponse, type PendingJoiner, type JoinerReplay, type JoinerOracle } from '@/lib/trust/joiner-response';
 import { acceptJoinerAtGate } from '@/lib/trust/grow-gate';
+import { carrierTakes, createCarrierSeam, type CarrierSeam, type RunningCarrier } from '@/lib/carrier/carrier-seam';
 import type { ConsumeSummary, GiverSetSeam, JoinerResponseSeam, NoteResponseSeam, ReceiptResponseSeam } from './consume-mailbox';
 import { acceptInboundNote } from '@/lib/messaging/transport';
 import { threadAliasPort } from '@/lib/messaging/thread-alias-store';
@@ -473,6 +475,28 @@ export function buildGiverSetSeam(
   };
 }
 
+/** The update carrier as the poll sees it: what this tab runs now, and the one letter form. Dark: no caller in the app passes one. */
+export interface CarrierPollPort {
+  current(): RunningCarrier | null;
+  letter: {
+    type: string;
+    /** The opened body as a letter of this type: { cell }, cell null when it is not one of its cells; null for any other type. */
+    parse: WireParser<{ cell: Uint8Array | null }>;
+  };
+}
+
+/** Build the update carrier's seam bound to this owner: through the gate's opener only, and the contact comes from the pass book. */
+export function buildCarrierSeam(owner: OwnerIdentity, hybrid: HybridSecretsSource, gate: GateSession, port: CarrierPollPort, legs?: OpenLegCounter): CarrierSeam {
+  return createCarrierSeam({
+    owner: owner.fingerprint,
+    current: () => port.current(),
+    open: counted(cycleHybridOpener(owner, hybrid, gate, port.letter.parse), 'hybrid', legs),
+    passOf: (blob) => gate.passOf(blob),
+    peerOfPass: (passId) => peerOfIssuedGatePass(owner.fingerprint, passId),
+    now: () => Date.now(),
+  });
+}
+
 /**
  * Build the DELIVERY-RECEIPT seam bound to this owner (consume-mailbox ReceiptResponseSeam) — the SENDER side (S62, contract v7). The receipt
  * is the designated-verifier MAC receipt (receipt-wire-v1.ts): it names no sender and carries no signature, so the ONLY thing that can
@@ -727,7 +751,7 @@ export async function passKeyOf(fingerprint: string): Promise<string | null> {
 /** Assemble the consume deps from an unlocked identity, or null if it's locked / has no armored key. */
 export async function buildConsumeDeps(
   identity: unknown,
-  opts: { fetchImpl?: typeof fetch; v2?: { gate: V2GateConfig; state: V2PollerState; own: OwnMailboxV2 } } = {},
+  opts: { fetchImpl?: typeof fetch; v2?: { gate: V2GateConfig; state: V2PollerState; own: OwnMailboxV2; carrier?: CarrierPollPort } } = {},
 ): Promise<ConsumeDeps | null> {
   if (!opts.v2) receiptOutbox.pump(); // (the v2 cycle of a tick does not pump a second time) // S62 R3-3: every poll tick lets queued receipts start as the rate window allows (cheap; never awaits a send)
   const id = identity as {
@@ -809,7 +833,7 @@ export async function buildConsumeDeps(
   // v2: ONE gate session for THIS cycle (it holds the per-envelope decisions and the accepted bodies, so it never outlives the cycle); the pass book is
   // read fresh for every new envelope and THROWS when locked or unreadable (a fault, never an empty book); the replay store belongs to the poller.
   const gate: GateSession | undefined = opts.v2
-    ? createGateSession({ mailboxId: opts.v2.own.mailboxId, config: opts.v2.gate, book: () => listLiveGatePasses(fingerprint), ...(opts.v2.state.persisted ? { persisted: getGateClaimStore(fingerprint) } : { dedupe: opts.v2.state.dedupe }) })
+    ? createGateSession({ mailboxId: opts.v2.own.mailboxId, config: opts.v2.gate, book: () => listLiveGatePasses(fingerprint), ...(opts.v2.state.persisted ? { persisted: getGateClaimStore(fingerprint) } : { dedupe: opts.v2.state.dedupe }), ...(opts.v2.carrier ? { takes: carrierTakes(opts.v2.carrier.letter.type, fingerprint, () => opts.v2!.carrier!.current()) } : {}) })
     : undefined;
   // v2: for a while after a restore, a letter under a pass this book does not have waits at the relay instead of being refused there.
   const holdUnknownPass = opts.v2 ? await restoreIsRecent(fingerprint) : false;
@@ -833,6 +857,7 @@ export async function buildConsumeDeps(
       writeNoteIfUnchanged: (next, expected) => putNoteIfUnchangedSinceRead(next, expected, fingerprint, notesStoreGeneration()),
     }, legs, gate),
     giverSet: gate ? buildGiverSetSeam(owner, hybrid, gate, legs, ownBuildOrigin, (blob) => letters.add(blob)) : undefined, // v2 only
+    ...(gate && opts.v2?.carrier ? { carrier: buildCarrierSeam(owner, hybrid, gate, opts.v2.carrier, legs) } : {}), // v2 only, and only when asked
     ...(gate && opts.v2 ? { v2: { ...toConsumeV2(opts.v2.own, gate, opts.v2.state.attribution, setAnsweredBy(fingerprint, gate, giverSetAnswered, (blob) => letters.has(blob))), holdUnknownPass, epoch: () => epochOf(Date.now(), opts.v2!.gate.epochMs), passKey: () => passKeyOf(fingerprint) } } : {}),
     // ③ loud-not-silent (Flint #168225): a hybrid blob is never acked unopened. advertise-kem-pub but
     // the ML-KEM secret did NOT derive (loadPQKeys failed / transiently locked) ⇒ a hybrid blob is LEFT FOR
@@ -1006,7 +1031,7 @@ function reportStoreCounts(counts: Record<string, number>): void {
 /** TESTS ONLY: the v2 builder with a chosen live flag. No shipped file other than this one references it. */
 export async function _buildConsumeDepsV2WithForTests(
   identity: unknown,
-  opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState },
+  opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState; carrier?: CarrierPollPort },
   live: boolean,
 ): Promise<ConsumeDeps | null> {
   // ALL FOUR must hold, and the cheap ones are checked before any vault work: the live flag, an EXPLICIT gate config (no default), the hybrid identity, a stored root.
@@ -1018,13 +1043,13 @@ export async function _buildConsumeDepsV2WithForTests(
   if (own === null) return null;
   const gate = opts.gate;
   return guardOwnForBuild(own, async () => {
-    const deps = await buildConsumeDeps(identity, { fetchImpl: opts.fetchImpl, v2: { gate, state: opts.state, own } });
+    const deps = await buildConsumeDeps(identity, { fetchImpl: opts.fetchImpl, v2: { gate, state: opts.state, own, ...(opts.carrier ? { carrier: opts.carrier } : {}) } });
     return deps && { ...deps, holdBackoff: holdBackoffV2 }; // its own list: a clean v1 round forgets what v1 no longer holds, and must not forget v2's
   });
 }
 
 /** The v2 cycle's deps, or null (the flag is a constant false today, so this is null in every real run). */
-export function buildConsumeDepsV2(identity: unknown, opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState }): Promise<ConsumeDeps | null> {
+export function buildConsumeDepsV2(identity: unknown, opts: { fetchImpl?: typeof fetch; gate?: V2GateConfig; state: V2PollerState; carrier?: CarrierPollPort }): Promise<ConsumeDeps | null> {
   return _buildConsumeDepsV2WithForTests(identity, opts, isMailboxV2Live());
 }
 
@@ -1107,7 +1132,7 @@ interface V2PollOpts {
   fetchImpl?: typeof fetch;
   buildDepsV2?: typeof buildConsumeDepsV2; // injection for tests; the default builds nothing while the live flag is false
   endWaiting?: (owner: string) => Promise<unknown>; // injection for tests; the default ends the owner's waiting links that are over
-  v2?: { gate: V2GateConfig; persisted?: boolean }; // an EXPLICIT gate config switches the v2 cycle on (the app's comes from live-gate.ts, none while dark); no default. persisted: see V2PollerState
+  v2?: { gate: V2GateConfig; persisted?: boolean; carrier?: CarrierPollPort }; // an EXPLICIT gate config switches the v2 cycle on (the app's comes from live-gate.ts, none while dark); no default. persisted: see V2PollerState
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   v2Deadline?: (ms: number) => Promise<void>; // injection for tests: resolves when the cycle's deadline is up; the default is a timer
@@ -1141,7 +1166,7 @@ async function runV2Cycle(identity: unknown, opts: V2PollOpts, state: V2PollerSt
       let deps: Awaited<ReturnType<typeof buildConsumeDepsV2>> = null;
       let ended = false; // the deadline ended this cycle: whatever the builder yields late is dropped, never run
       const body = (async () => {
-        const built = await (opts.buildDepsV2 ?? buildConsumeDepsV2)(identity, { fetchImpl, gate: opts.v2!.gate, state });
+        const built = await (opts.buildDepsV2 ?? buildConsumeDepsV2)(identity, { fetchImpl, gate: opts.v2!.gate, state, ...(opts.v2!.carrier ? { carrier: opts.v2!.carrier } : {}) });
         if (ended) {
           built?.owner.cycle?.drop();
           return null;
@@ -1262,7 +1287,7 @@ export function startLiveBookPolling(
     random?: () => number;
     timers?: PollTimers;
     buildDepsV2?: typeof buildConsumeDepsV2;
-    v2?: { gate: V2GateConfig; persisted?: boolean };
+    v2?: { gate: V2GateConfig; persisted?: boolean; carrier?: CarrierPollPort };
     sleep?: (ms: number) => Promise<void>;
     v2Deadline?: (ms: number) => Promise<void>;
   } = {},

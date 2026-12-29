@@ -20,6 +20,7 @@
 // DROPPED unread. REJECTIONS ARE SILENT (I-1/I-2): reject reasons are local diagnostics, NEVER echoed
 // to the sender or relay — so the return channel can't be turned into a "are you my contact?" oracle.
 
+import type { CarrierLetter, CarrierSeam } from '@/lib/carrier/carrier-seam';
 import type { UnlockCycle } from '@/lib/crypto/unlock-cycle';
 import { deriveMailboxId, signMailboxPollRequest, signMailboxAckRequest } from '@/lib/relay/mailbox-auth';
 import {
@@ -367,6 +368,7 @@ export interface ConsumeDeps {
   joiner?: JoinerResponseSeam; // R1 return-channel (KNOWN tier); omit to disable joiner routing
   note?: NoteResponseSeam; // over-wire note routing; omit → notes fall to contact-update path (silent-loss)
   receipt?: ReceiptResponseSeam; // delivery-receipt routing; omit → receipts fall to contact-update path (silent-loss)
+  carrier?: CarrierSeam; // the update carrier's letters; v2 mailbox only (never asked without deps.v2); omit → a quiet non-message
   giverSet?: GiverSetSeam; // the giver's set; v2 mailbox only (never asked without deps.v2); omit → a quiet non-message
   lens?: LensResponseSeam; // lenses-v1.3 routing (flag-off draft); omit → lens cells drop via the contact-update path (the safe old-client behaviour, R7)
   relayBase?: string; // default '/api/relay'
@@ -1769,6 +1771,29 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
       }
       if (took === 'undecided') return { kind: 'retryable' };
       return { kind: 'terminal', cls: { benign: took === 'taken' ? 'giver-set-taken' : 'giver-set-refused' } };
+    }
+  }
+
+  // UPDATE CARRIER: v2 mailbox only, same discipline as the giver's set. Whatever the carrier answers is final; a throw or a lost turn leaves the letter on the relay.
+  if (deps.carrier && deps.v2 && v2c) {
+    let letter: CarrierLetter | null;
+    try {
+      letter = await deps.carrier.verify(blob);
+    } catch {
+      letter = null; // not this type → fall through; the gate's own verdict decides the blob below
+    }
+    if (letter) {
+      if (dead()) return { kind: 'retryable' };
+      const ungatedLetter = v2Ungated(v2verdict(), v2c);
+      if (ungatedLetter) return ungatedLetter;
+      let took: 'taken' | 'refused' | 'undecided';
+      try {
+        took = await deps.carrier.accept(letter);
+      } catch {
+        took = 'undecided';
+      }
+      if (took === 'undecided') return { kind: 'retryable' };
+      return { kind: 'terminal', cls: { benign: took === 'taken' ? 'carrier-letter-taken' : 'carrier-letter-refused' } };
     }
   }
 

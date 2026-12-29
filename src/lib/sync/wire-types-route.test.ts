@@ -108,8 +108,8 @@ test('R2 every seam consumeOne routes is listed: typed seams by their types, the
   const listed = new Set<string>([...Object.values(ROUTED_WIRE_TYPES), ...UNTYPED_SEAMS, ...V2_ONLY_SEAMS]);
   assert.deepEqual([...routed].sort(), [...listed].sort());
   for (const s of UNTYPED_SEAMS) assert.equal(Object.values(ROUTED_WIRE_TYPES).includes(s), false, `${s} is either typed or untyped, not both`);
-  // The giver's set: asked only with the v2 deps, and on no other list, so that on the v1 mailbox it goes quiet and is never counted as a message that couldn't be opened.
-  assert.deepEqual([...V2_ONLY_SEAMS], ['giverSet']);
+  // The giver's set and the update carrier's letters: asked only with the v2 deps, and on no other list, so that on the v1 mailbox it goes quiet and is never counted as a message that couldn't be opened.
+  assert.deepEqual([...V2_ONLY_SEAMS], ['giverSet', 'carrier']);
   for (const s of V2_ONLY_SEAMS) {
     assert.equal(Object.values(ROUTED_WIRE_TYPES).includes(s) || UNTYPED_SEAMS.includes(s), false, `${s} is on one list only`);
     assert.ok(body.includes(`if (deps.${s} && deps.v2 && v2c) {`), `${s} is asked only on the v2 mailbox`);
