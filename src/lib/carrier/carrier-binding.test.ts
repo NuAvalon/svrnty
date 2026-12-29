@@ -15,7 +15,7 @@ import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-tes
 import { restoreV1, type MailboxEnvelopePackageV2 } from '@/lib/sync/hybrid-dual-read';
 import type { SiteRoute, RouteArgs } from '@/lib/sync/v2-send-route';
 import { CARRIER_SEALED_SIZES, parseCarrierLetter } from './carrier-letter';
-import { carrierTransportDepsFor, carrierLargestBody, CARRIER_ENVELOPE_SIZE, type CarrierBindingPorts, type CarrierRecipient } from './carrier-binding';
+import { carrierTransportDepsFor, carrierLargestBody, carrierMinBytesPerWindow, carrierSmallBody, CARRIER_ENVELOPE_SIZE, CARRIER_SMALL_SEALED_MAX, type CarrierBindingPorts, type CarrierRecipient } from './carrier-binding';
 
 const OWNER = 'aa'.repeat(32);
 const PEER = 'bb'.repeat(32);
@@ -50,7 +50,7 @@ function setup(over: Over = {}) {
     relayBase: '/api/relay',
     now: () => EPOCH * 1000,
     count: (r) => counted.push(r),
-    maxPerWindow: 8, maxBytesPerWindow: 524_288, windowMs: 1000, callBudgetMs: 5000, restMs: 60_000, holdMs: 60_000, postTimeoutMs: 30_000,
+    maxPerWindow: 8, smallReserveCells: 1, maxBytesPerWindow: 524_288, windowMs: 1000, callBudgetMs: 5000, restMs: 60_000, holdMs: 60_000, postTimeoutMs: 30_000,
     ...over,
   };
   return { deps: carrierTransportDepsFor(OWNER, ports), counted, routeCalls, unsettledAsked };
@@ -198,7 +198,20 @@ test('B14 the byte limit must hold the largest body this binding can post (its l
   const blob = new TextDecoder().decode(await s.deps.sealForBox(cellOf(largest), MBX));
   const real = new TextEncoder().encode(JSON.stringify({ mailbox_id: MBX, blob })).length;
   assert.ok(carrierLargestBody() >= real, `the bound ${carrierLargestBody()} holds the real largest body ${real}`);
-  assert.throws(() => setup({ maxBytesPerWindow: carrierLargestBody() - 1 }), /./, 'one byte short: refused');
+  assert.throws(() => setup({ maxBytesPerWindow: carrierMinBytesPerWindow(1) - 1 }), /./, 'one byte short of the largest body and the reserve: refused');
   for (const bad of [0, -1, NaN, 1.5]) assert.throws(() => setup({ maxBytesPerWindow: bad }), /./, String(bad));
-  assert.equal(setup({ maxBytesPerWindow: carrierLargestBody() }).deps.maxBytesPerWindow, carrierLargestBody(), 'exactly enough: built, passed through');
+  assert.equal(setup({ maxBytesPerWindow: carrierMinBytesPerWindow(1) }).deps.maxBytesPerWindow, carrierMinBytesPerWindow(1), 'exactly enough: built, passed through');
+});
+
+test('B15 the reserve: small = up to the letter class, the small-body bound holds a real small seal, the reserve passes through, and a reserve below one cell is refused', async () => {
+  const s = setup({ smallReserveCells: 3, maxBytesPerWindow: carrierMinBytesPerWindow(3) });
+  assert.equal(s.deps.smallSealedMax, CARRIER_SMALL_SEALED_MAX);
+  assert.ok(CARRIER_SEALED_SIZES.filter((n) => n <= CARRIER_SMALL_SEALED_MAX).length === 2 && Math.max(...CARRIER_SEALED_SIZES) > CARRIER_SMALL_SEALED_MAX, 'two small classes, one bulk');
+  assert.equal(s.deps.smallReserveCells, 3);
+  assert.equal(s.deps.smallBodyMaxBytes, carrierSmallBody());
+  const blob = new TextDecoder().decode(await s.deps.sealForBox(cellOf(CARRIER_SMALL_SEALED_MAX), MBX));
+  const real = new TextEncoder().encode(JSON.stringify({ mailbox_id: MBX, blob })).length;
+  assert.ok(carrierSmallBody() >= real && carrierSmallBody() < carrierLargestBody(), `the small bound ${carrierSmallBody()} holds a real small body ${real}`);
+  assert.equal(carrierMinBytesPerWindow(3), carrierLargestBody() + 3 * carrierSmallBody());
+  for (const bad of [0, -1, 1.5, NaN]) assert.throws(() => setup({ smallReserveCells: bad }), /./, `reserve ${bad}`);
 });
