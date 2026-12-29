@@ -114,9 +114,9 @@ test('CM6 THE COMPONENT: no error text is read, the nine refusals are typed, the
   assert.equal((cm.match(/new ContactInputError\(/g) ?? []).length, 9);
   const expected = [
     "setError(contactFailureMessage(err, 'load'))", "setInviteError(contactFailureMessage(e, 'invite'))", "setError(contactFailureMessage(err, 'add'))",
-    "setError(contactFailureMessage(err, 'edit'))", "setError(describeSafetyWriteFailure(err, 'Remove') ?? contactFailureMessage(err, 'remove'))",
-    "setError(contactFailureMessage(err, 'trust'))", "setError(contactFailureMessage(err, 'verify'))",
-    "setError(describeSafetyWriteFailure(err, blocked ? 'Block' : 'Unblock') ?? contactFailureMessage(err, blocked ? 'block' : 'unblock'))",
+    "setError(contactFailureMessage(err, 'edit'))", "const words = describeSafetyWriteFailure(err, 'Remove') ?? contactFailureMessage(err, 'remove');\n      setError(words);",
+    "const words = contactFailureMessage(err, 'trust');\n      setError(words);", "setError(contactFailureMessage(err, 'verify'))",
+    "const words = describeSafetyWriteFailure(err, blocked ? 'Block' : 'Unblock') ?? contactFailureMessage(err, blocked ? 'block' : 'unblock');\n      setError(words);",
     "setError(contactFailureMessage(err, 'share'))", "message: contactFailureMessage(err, 'import')", "setError(contactFailureMessage(err, 'export'))",
     "setLinkError(contactFailureMessage(err, 'link'))", "setError(contactFailureMessage(err, 'renameGroup'))", "setError(contactFailureMessage(err, 'removeGroup'))",
     "setError(contactFailureMessage(err, 'assignGroup'))",

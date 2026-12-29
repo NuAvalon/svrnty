@@ -28,6 +28,7 @@ import { ShardGiveDialog } from '@/components/ShardGiveDialog';
 import { MasterAddressBookList } from '@/components/contacts/MasterAddressBookList';
 import { BOOK_SORTS, sortBookContacts, type BookSort } from '@/components/contacts/sort-book';
 import { ContactActionCard } from '@/components/contacts/ContactActionCard';
+import { bulkResultLines, deleteReach, runBulkAct, standsInBook, staySelected, type ActOutcome, type BulkAct } from '@/components/contacts/bulk-act';
 import { ContactVisibilityControl } from '@/components/contacts/ContactVisibilityControl';
 import { VivreCaution } from '@/components/VivreBurn';
 import { contactHasDistress } from '@/lib/trust/distress';
@@ -281,6 +282,9 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   /** Inline group label for multi-select (same local-tag model as Social Graph). */
   const [bulkGroupName, setBulkGroupName] = useState('');
   const [bulkGroupNote, setBulkGroupNote] = useState<string | null>(null);
+  /** One act on the whole selection: running, and what its result says. Its own state, because every single act and every reload clears `error`. */
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkSaid, setBulkSaid] = useState<{ owner: string; lines: string[]; failed: boolean } | null>(null);
   const [groupsOpen, setGroupsOpen] = useState(false);
   const [editingGroupTag, setEditingGroupTag] = useState<string | null>(null);
   const [editGroupTagName, setEditGroupTagName] = useState('');
@@ -621,7 +625,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
   };
 
   const handleDeleteContact = async (contactId: string) => {
-    if (!fingerprint) return;
+    if (!fingerprint) return { ok: false };
     try {
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
@@ -649,15 +653,18 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       await loadContacts();
       onContactsChange?.();
       if (removed.inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.remove);
+      return { ok: true, words: removed.inviteDeferred ? INVITE_STEP_DEFERRED_MESSAGES.remove : undefined };
     } catch (err) {
-      setError(describeSafetyWriteFailure(err, 'Remove') ?? contactFailureMessage(err, 'remove'));
+      const words = describeSafetyWriteFailure(err, 'Remove') ?? contactFailureMessage(err, 'remove');
+      setError(words);
+      return { ok: false, words };
     } finally {
       setLoading(false);
     }
   };
 
-  const handleToggleTrust = async (contact: Contact) => {
-    if (!fingerprint) return;
+  const handleToggleTrust = async (contact: Contact): Promise<ActOutcome> => {
+    if (!fingerprint) return { ok: false };
     const newLevel = isTrusted(contact) ? 'unverified' : 'trusted';
     try {
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
@@ -689,8 +696,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
         });
       }
       await loadContacts();
+      return { ok: true };
     } catch (err) {
-      setError(contactFailureMessage(err, 'trust'));
+      const words = contactFailureMessage(err, 'trust');
+      setError(words);
+      return { ok: false, words };
     } finally {
       setLoading(false);
     }
@@ -716,8 +726,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
     }
   };
 
-  const handleSetBlocked = async (contact: Contact, blocked: boolean) => {
-    if (!fingerprint) return;
+  const handleSetBlocked = async (contact: Contact, blocked: boolean): Promise<ActOutcome> => {
+    if (!fingerprint) return { ok: false };
     try {
       await assertBookOpens(fingerprint); // the whole book must open before a write (a row that doesn't could be a blocked person's)
       setLoading(true);
@@ -753,8 +763,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (unblock && unblock !== 'done') throw new UnblockUnfinishedError(unblock);
       if (!finished) throw new BlockUnfinishedError();
       if (blocked && inviteDeferred) setError(INVITE_STEP_DEFERRED_MESSAGES.block);
+      return { ok: true, words: blocked && inviteDeferred ? INVITE_STEP_DEFERRED_MESSAGES.block : undefined };
     } catch (err) {
-      setError(describeSafetyWriteFailure(err, blocked ? 'Block' : 'Unblock') ?? contactFailureMessage(err, blocked ? 'block' : 'unblock'));
+      const words = describeSafetyWriteFailure(err, blocked ? 'Block' : 'Unblock') ?? contactFailureMessage(err, blocked ? 'block' : 'unblock');
+      setError(words);
+      return { ok: false, words };
     } finally {
       setLoading(false);
     }
@@ -823,6 +836,30 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
       if (!result.ok) setError(result.message);
     } finally {
       setConfirmBusy(false);
+    }
+  };
+
+  // One act for everybody selected: person after person, then ONE result, and whoever it did not work for stays selected.
+  const actOnSelected = async (act: BulkAct) => {
+    if (!fingerprint || bulkRunning) return;
+    const people = act === 'delete' ? deleteReach(contacts, selectedIds, showBlocked) : contacts.filter((c) => selectedIds.has(c.id) && (act === 'block' || (isSvrnNetworkContact(c) && isTrusted(c) === (act === 'revoke'))));
+    setBulkSaid(null);
+    setBulkRunning(true);
+    try {
+      const result = await runBulkAct(
+        act,
+        people,
+        (c) => (act === 'block' ? handleSetBlocked(c, true) : act === 'delete' ? handleDeleteContact(c.id) : handleToggleTrust(c)),
+        async () => standsInBook(act, await listReadableContacts(fingerprint), (row) => isTrusted(recordToContact(row))),
+      );
+      await loadContacts(); // the last person's own sentence goes, the result below says it all; a book that can't be loaded still says so
+      const lines = bulkResultLines(result);
+      const stay = staySelected(result);
+      setBulkSaid(lines.length === 0 ? null : { owner: fingerprint, lines, failed: result.notDone.length + result.unfinished.length + result.unsure.length > 0 });
+      setSelectedIds(new Set(stay));
+      if (act === 'delete' && stay.length === 0) setSelectionMode(false);
+    } finally {
+      setBulkRunning(false);
     }
   };
 
@@ -1543,9 +1580,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           </button>
           <button
             type="button"
+            disabled={bulkRunning}
             onClick={() => {
               setSelectionMode((v) => !v);
               setSelectedIds(new Set());
+              setBulkSaid(null);
               setBulkGroupName('');
               setBulkGroupNote(null);
             }}
@@ -1802,6 +1841,11 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
           </div>
         ) : null}
 
+        {bulkSaid && bulkSaid.owner === fingerprint ? (
+          <Alert variant={bulkSaid.failed ? 'destructive' : 'default'} className="mb-4" data-testid="bulk-result">
+            <AlertDescription>{bulkSaid.lines.map((line) => <p key={line}>{line}</p>)}</AlertDescription>
+          </Alert>
+        ) : null}
         {selectionMode && (
           <div
             className="flex flex-col gap-2 mb-4 p-3 rounded-xl"
@@ -1819,7 +1863,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                   setBulkGroupNote(null);
                 }}
                 placeholder="Group label (local private tag)"
-                disabled={selectedIds.size === 0 || loading}
+                disabled={selectedIds.size === 0 || loading || bulkRunning}
                 style={{
                   flex: 1,
                   minWidth: 160,
@@ -1837,7 +1881,7 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                 size="sm"
                 variant="outline"
                 style={emberGhostBtn}
-                disabled={loading || selectedIds.size === 0 || !bulkGroupName.trim()}
+                disabled={loading || bulkRunning || selectedIds.size === 0 || !bulkGroupName.trim()}
                 onClick={() => {
                   const name = bulkGroupName.trim();
                   if (!name || selectedIds.size === 0) return;
@@ -1871,16 +1915,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                     size="sm"
                     variant="outline"
                     style={emberGhostBtn}
-                    disabled={loading || selectedIds.size === 0}
-                    onClick={() => {
-                      void (async () => {
-                        const targets = contacts.filter((c) => selectedIds.has(c.id) && isSvrnNetworkContact(c));
-                        for (const c of targets) {
-                          if (!isTrusted(c)) await handleToggleTrust(c);
-                        }
-                        setSelectedIds(new Set());
-                      })();
-                    }}
+                    disabled={loading || bulkRunning || selectedIds.size === 0}
+                    onClick={() => void actOnSelected('trust')}
                   >
                     Trust
                   </Button>
@@ -1888,18 +1924,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                     size="sm"
                     variant="outline"
                     style={emberGhostBtn}
-                    disabled={loading || selectedIds.size === 0}
-                    onClick={() => {
-                      void (async () => {
-                        const targets = contacts.filter(
-                          (c) => selectedIds.has(c.id) && isSvrnNetworkContact(c) && isTrusted(c),
-                        );
-                        for (const c of targets) {
-                          await handleToggleTrust(c);
-                        }
-                        setSelectedIds(new Set());
-                      })();
-                    }}
+                    disabled={loading || bulkRunning || selectedIds.size === 0}
+                    onClick={() => void actOnSelected('revoke')}
                   >
                     Revoke trust
                   </Button>
@@ -1909,16 +1935,8 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                 size="sm"
                 variant="outline"
                 style={emberGhostBtn}
-                disabled={loading || selectedIds.size === 0}
-                onClick={() => {
-                  void (async () => {
-                    const targets = contacts.filter((c) => selectedIds.has(c.id));
-                    for (const c of targets) {
-                      await handleSetBlocked(c, true);
-                    }
-                    setSelectedIds(new Set());
-                  })();
-                }}
+                disabled={loading || bulkRunning || selectedIds.size === 0}
+                onClick={() => void actOnSelected('block')}
               >
                 Block
               </Button>
@@ -1926,16 +1944,10 @@ export function ContactManagement({ identity, onContactsChange, onOpenChat, onSe
                 size="sm"
                 variant="outline"
                 style={emberGhostBtn}
-                disabled={loading || selectedIds.size === 0}
+                disabled={loading || bulkRunning || deleteReach(contacts, selectedIds, showBlocked).length === 0}
                 onClick={() => {
-                  if (!window.confirm(`Delete ${selectedIds.size} contact(s)? This cannot be undone.`)) return;
-                  void (async () => {
-                    for (const id of [...selectedIds]) {
-                      await handleDeleteContact(id);
-                    }
-                    setSelectedIds(new Set());
-                    setSelectionMode(false);
-                  })();
+                  if (!window.confirm(`Delete ${deleteReach(contacts, selectedIds, showBlocked).length} contact(s)? This cannot be undone.`)) return;
+                  void actOnSelected('delete');
                 }}
               >
                 Delete
