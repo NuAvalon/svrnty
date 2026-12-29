@@ -18,7 +18,7 @@ function rig(over: Partial<CarrierTransportDeps> = {}) {
   const posts: { url: string; options: RequestInit; id: string; blob: string }[] = [];
   let seals = 0;
   const deps: CarrierTransportDeps = {
-    maxPerWindow: 8, windowMs: 60_000, postTimeoutMs: 1000, callBudgetMs: 3000,
+    maxPerWindow: 8, maxBytesPerWindow: 10 * 1024 * 1024, windowMs: 60_000, postTimeoutMs: 1000, callBudgetMs: 3000,
     restMs: 15 * 60_000, holdMs: RELAY_ENVELOPE_HOLD_MS,
     relayBase: base,
     now: () => clock.now,
@@ -26,6 +26,7 @@ function rig(over: Partial<CarrierTransportDeps> = {}) {
     routeFor: peer => ({ route: 'v2', mailboxId: box(peer) }),
     isLatched: async () => false,
     sealForBox: () => bytes(envelope),
+    storedSize: (n) => n,
     ...over,
     async fetch(url, options) {
       const { mailbox_id, blob } = JSON.parse(String(options.body));
@@ -454,4 +455,70 @@ test('a silent relay cannot hold a prepared letter past the call limit, and lett
   const r = await t.depositPrepared([letter('1'), letter('2')]);
   assert.equal(t.posts.length, 1);
   assert.deepEqual(r.map(x => [x.mailboxAck, x.deferred]), [[false, undefined], [false, true]]);
+});
+
+// ---- the relay's second limit: bytes per window, counted as posted ----
+const bodyLen = (peer: string, env: string) => new TextEncoder().encode(JSON.stringify({ mailbox_id: box(peer), blob: env })).length;
+const sized = (sizes: Record<string, number>) => (c: { peer: string }) => bytes(JSON.stringify({ v: 2, ct: 'x'.repeat(sizes[c.peer] ?? 10) }));
+
+test('W1 a body that does not fit what is left of the window makes no request and waits for the window end; a smaller one after it still leaves', async () => {
+  const sizes = { a: 300, b: 3000, c: 300 };
+  const env = (p: string) => new TextDecoder().decode(sized(sizes)({ peer: p }));
+  const room = bodyLen('a', env('a')) + bodyLen('b', env('b')) - 1; // the big one fits a whole window, but not what is left after the first small one; the second small one does
+  const t = rig({ maxBytesPerWindow: room, sealForBox: sized(sizes) });
+  assert.ok((await t.depositBatch([cell('a')]))[0].mailboxAck, 'the first small one leaves');
+  const [big] = await t.depositBatch([cell('b')]);
+  assert.deepEqual(big, { peer: 'b', mailboxAck: false, deferred: true, holdUntil: 60100 }, 'the big one waits for the window end');
+  assert.equal(t.posts.length, 1, 'and made no request');
+  assert.ok((await t.depositBatch([cell('c')]))[0].mailboxAck, 'a small one after it still leaves');
+  assert.deepEqual(t.posts.map((p) => p.id), [box('a'), box('c')]);
+});
+
+test('W2 the bytes start again with the window: the big one leaves in the next window', async () => {
+  const sizes = { a: 300, b: 3000 };
+  const env = (p: string) => new TextDecoder().decode(sized(sizes)({ peer: p }));
+  const t = rig({ maxBytesPerWindow: bodyLen('b', env('b')) + 10, sealForBox: sized(sizes) });
+  await t.depositBatch([cell('a')]);
+  assert.equal((await t.depositBatch([cell('b')]))[0].deferred, true, 'no room left in this window');
+  t.clock.now += t.deps.windowMs;
+  assert.ok((await t.depositBatch([cell('b')]))[0].mailboxAck, 'room again in the next window');
+});
+
+test('W2b the bytes really start again: in the next window two bodies leave that fit together only if the old window\'s bytes are gone', async () => {
+  const sizes = { a: 1000, b: 1000, c: 1000, d: 1000 };
+  const env = (p: string) => new TextDecoder().decode(sized(sizes)({ peer: p }));
+  const t = rig({ maxBytesPerWindow: 2 * bodyLen('a', env('a')) + 10, sealForBox: sized(sizes) });
+  await t.depositBatch([cell('a')]);
+  await t.depositBatch([cell('b')]);
+  assert.equal((await t.depositBatch([cell('c')]))[0].deferred, true, 'this window is full');
+  t.clock.now += t.deps.windowMs;
+  assert.ok((await t.depositBatch([cell('c')]))[0].mailboxAck, 'the next window: the first leaves');
+  assert.ok((await t.depositBatch([cell('d')]))[0].mailboxAck, 'and a second one too: the old bytes were dropped');
+});
+
+test('W3 bytes are counted when the request goes out, not when it succeeds: a failed post still uses its room', async () => {
+  const sizes = { a: 1000, b: 1000 };
+  const env = (p: string) => new TextDecoder().decode(sized(sizes)({ peer: p }));
+  const one = bodyLen('a', env('a'));
+  let fail = true;
+  const t = rig({ maxBytesPerWindow: 2 * one + 10, sealForBox: sized(sizes), fetch: async () => { if (fail) throw new Error('down'); return { status: 200 }; } });
+  const [a] = await t.depositBatch([cell('a')]);
+  assert.equal(a.mailboxAck, false);
+  assert.equal(t.posts.length, 2, 'the network error and its one repeat: two requests');
+  fail = false;
+  assert.equal((await t.depositBatch([cell('b')]))[0].deferred, true, 'both failed requests used their room');
+  assert.equal(t.posts.length, 2);
+});
+
+test('W4 a body larger than the whole window is never sent and never deferred: counted too-large, every time', async () => {
+  const sizes = { a: 5000 };
+  const t = rig({ maxBytesPerWindow: 1000, sealForBox: sized(sizes) });
+  for (let i = 0; i < 2; i++) {
+    const [r] = await t.depositBatch([cell('a')]);
+    assert.equal(r.mailboxAck, false);
+    assert.notEqual(r.deferred, true, 'not put off: it would never fit');
+    t.clock.now += t.deps.windowMs;
+  }
+  assert.equal(t.posts.length, 0);
+  assert.deepEqual(t.counters.filter((c) => c === 'too-large'), ['too-large', 'too-large']);
 });

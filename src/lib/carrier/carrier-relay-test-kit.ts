@@ -33,6 +33,7 @@ import {
   type UpdateCarrier,
 } from './update-carrier';
 import { SEALED } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 import { decodeInner, deriveRestoreKey, openBlob, pairKeyId } from './update-seal';
 
 export const START = 2_000_000_000_000;
@@ -243,7 +244,7 @@ export function makeWorld<X extends object>(o: WorldOptions & { feature: string;
     const c = createUpdateCarrier({
       me: p.me,
       keys: async (peer) => keys.get(`${p.me}>${peer}`) ?? null,
-      transport: { depositBatch: async (cells) => relay.deposit(p.me, cells) },
+      transport: { storedSize: testStoredSize, depositBatch: async (cells) => relay.deposit(p.me, cells) },
       store: p.store,
       device: p.device,
       repairs,

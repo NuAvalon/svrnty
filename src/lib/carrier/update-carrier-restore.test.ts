@@ -17,6 +17,7 @@ import { unframeBody } from './body-frame';
 import { decodeInner, deriveRestoreKey, openBlob, pairKeyId } from './update-seal';
 
 import { A, B, C, D, PAIR, HOUR, DAY, R, PID, cur, world, send, cellsFrom, K2 } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 type World = ReturnType<typeof world>;
 
@@ -85,7 +86,7 @@ function started(w: World, me: string, t: { now: number }, repairs: Partial<Carr
   return createUpdateCarrier({
     me,
     keys: async (peer) => (w.keySets.has(`${me}>${peer}`) ? w.keySets.get(`${me}>${peer}`)! : { current: cur(PAIR), others: [] }),
-    transport: {
+    transport: { storedSize: testStoredSize,
       async depositBatch(cells) {
         return cells.map((x) => {
           w.deposits.push({ from: me, to: x.peer, blob: x.sealed });

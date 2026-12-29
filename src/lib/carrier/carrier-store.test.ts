@@ -17,6 +17,7 @@ import { CarrierRowUnreadableError, CARRIER_STORE_KEY_FAMILIES, createSealedCarr
 import { memKV, otherKeys, ownerOf, peerTagFor, sealedSide, sealerFor, type SealedSide } from './carrier-store-test-fixture';
 import { RekeyRequiredError, pairKeyId } from './update-seal';
 import { CarrierEraFloorUnreadableError, carrierRowId, createUpdateCarrier, type PeerState } from './update-carrier';
+import { testStoredSize } from './carrier-size-test-kit';
 
 const SRC = readFileSync(join(__dirname, 'carrier-store.ts'), 'utf8');
 const noComments = (t: string): string => t.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
@@ -92,7 +93,7 @@ test('S2 an UNREADABLE row throws, is never read as absent, and is never written
   tamper(s.kv, onlyKey(s.kv, P.relink));
   await assert.rejects(s.store.getRelink(PEER));
   await assert.rejects(s.store.setRelink(PEER, null), 'never cleared over bytes that cannot be opened');
-  const carrier = createUpdateCarrier({ me: 'a', keys: async () => null, transport: { depositBatch: async () => [] }, store: s.store, device: s.device, gOf: async () => 0, now: () => 0 });
+  const carrier = createUpdateCarrier({ me: 'a', keys: async () => null, transport: { storedSize: testStoredSize, depositBatch: async () => [] }, store: s.store, device: s.device, gOf: async () => 0, now: () => 0 });
   assert.equal(await carrier.relinkNeeded(PEER), true, 'unreadable = relink needed, never "linked"');
 });
 
@@ -689,7 +690,7 @@ test('S21 a row holds its own epoch and secret: the carrier\'s first send stores
   const pair = new Uint8Array(32).fill(9);
   const row = carrierRowId(PEER, pairKeyId(pair));
   const carrier = createUpdateCarrier({
-    me: OWNER, keys: async () => ({ current: { key: pair, passId: 'pass1' }, others: [] }), transport: { depositBatch: async (cells) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) },
+    me: OWNER, keys: async () => ({ current: { key: pair, passId: 'pass1' }, others: [] }), transport: { storedSize: testStoredSize, depositBatch: async (cells) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) },
     store: s.store, device: s.device, repairs: s.repairs, gOf: async () => 0, now: () => 1_000,
   });
   const send = () => carrier.send({ peer: PEER, kind: 'update', feature: 'know', body: new Uint8Array([1]) });

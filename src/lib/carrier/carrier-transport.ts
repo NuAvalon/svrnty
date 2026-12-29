@@ -6,7 +6,7 @@ type Cell = Parameters<CarrierTransport['depositBatch']>[0][number];
 type Route = { route: 'v2' | 'v1' | 'hold' | 'blocked'; mailboxId?: string };
 type Reply = Awaited<ReturnType<CarrierTransport['depositBatch']>>[number] & { deferred?: true };
 type Reason = 'v1' | 'hold' | 'blocked' | 'invalid-id' | 'route-error' | 'latched' | 'latch-error'
-  | 'seal-error' | 'network' | 'timeout' | 'refused' | 'busy' | 'deferred' | 'budget' | 'dependency-error' | 'withdrawn';
+  | 'seal-error' | 'network' | 'timeout' | 'refused' | 'busy' | 'deferred' | 'budget' | 'dependency-error' | 'withdrawn' | 'too-large';
 type Sent = Pick<Reply, 'mailboxAck' | 'holdUntil' | 'deferred'>;
 
 /** A letter that was sealed and addressed while its contact still existed. The transport can only wrap it afresh and post it. */
@@ -30,7 +30,11 @@ export interface CarrierTransportDeps {
   relayBase: string;
   now(): number;
   count(reason: Reason): void;
+  /** What the relay stores for a cell of this sealed length; handed to the carrier as the transport's storedSize. */
+  storedSize(sealedLength: number): number;
   maxPerWindow: number;
+  /** The relay's second limit per window: the bytes of the request bodies as posted. A body larger than this is never sent ('too-large'). No default. */
+  maxBytesPerWindow: number;
   windowMs: number;
   postTimeoutMs: number;
   callBudgetMs: number;
@@ -65,6 +69,7 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
   const busy = new Map<string, number>();
   let windowEnd = -Infinity;
   let used = 0;
+  let usedBytes = 0;
   let previous429: string | undefined;
   let stopped = false;
 
@@ -139,19 +144,28 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
       // Check and charge synchronously with fetch, including on a retry.
       const at = call.time();
       const rest = resting.get(box) ?? at;
-      if (full(at) || at < rest) {
+      const size = new TextEncoder().encode(body).length;
+      // Larger than a whole window: putting it off would put it off for ever, so it is not sent, and said so.
+      if (size > deps.maxBytesPerWindow) {
+        count('too-large');
+        return { mailboxAck: false };
+      }
+      const noRoom = (now: number) => full(now) || (now < windowEnd && usedBytes + size > deps.maxBytesPerWindow);
+      if (noRoom(at) || at < rest) {
         if (repeat) break;
         count('deferred');
-        return { mailboxAck: false, deferred: true, holdUntil: full(at) ? windowEnd : rest };
+        return { mailboxAck: false, deferred: true, holdUntil: noRoom(at) ? windowEnd : rest };
       }
       if (at >= windowEnd) {
         windowEnd = at + deps.windowMs;
         used = 0;
+        usedBytes = 0;
         stopped = false;
         previous429 = undefined;
       }
       const chargedWindow = windowEnd;
       used++;
+      usedBytes += size; // counted as it leaves: the relay counts a request that fails or times out too
       charged();
       const status = await post(body, call.deadline - at, call.budget);
       if (status === 'network' || status === 'timeout') {
@@ -362,6 +376,6 @@ export function createCarrierTransport(deps: CarrierTransportDeps) {
     return replies;
   }
 
-  const carrier = { depositBatch } satisfies CarrierTransport;
+  const carrier = { depositBatch, storedSize: (n: number) => deps.storedSize(n) } satisfies CarrierTransport;
   return { ...carrier, depositPrepared };
 }

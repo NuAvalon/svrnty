@@ -34,6 +34,7 @@ import {
 } from './update-carrier';
 import { ownerOf, sealedSide, serialized } from './carrier-store-test-fixture';
 import { SEALED } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 const PAIR = new Uint8Array(32).fill(7);
 const K2 = new Uint8Array(32).fill(9);
@@ -162,7 +163,7 @@ function world() {
     const deps: CarrierDeps = {
       me,
       keys: opt.keys ?? (async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] })),
-      transport: {
+      transport: { storedSize: testStoredSize,
         async depositBatch(cells) {
           if (stopped.v) throw new Error('stopped');
           for (const x of cells) wire.push({ n: wire.length, from: me, to: x.peer, sealed: x.sealed });

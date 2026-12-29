@@ -88,6 +88,7 @@ import {
 } from './update-carrier';
 import { ownerOf, sealedSide, serialized } from './carrier-store-test-fixture';
 import { SEALED } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 const MIN = 60_000;
 /** The highest number the format holds (a sequence number is 8 bytes). */
@@ -755,7 +756,7 @@ async function runSim(opt: SimOptions): Promise<SimResult> {
     p.c = (opt.create ?? createUpdateCarrier)({
       me: p.me,
       keys: async (peer) => keys[i][FP.indexOf(peer)] ?? null,
-      transport: { depositBatch: async (cells) => cells.map((x) => relayTakes(p, x.peer, x.sealed)) },
+      transport: { storedSize: testStoredSize, depositBatch: async (cells) => cells.map((x) => relayTakes(p, x.peer, x.sealed)) },
       store: p.store,
       device,
       repairs,

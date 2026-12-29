@@ -5,6 +5,7 @@ import { mintHybridRecipient, type HybridRecipient } from '@/lib/sync/hybrid-tes
 import { initSessionKey, lockSession, storeKey, setActiveFingerprint, addContact, issueGatePass, setOutboundGatePass, setPairKey, isOwnerVerifiedBySession, createCarrierStorePorts } from '@/lib/identity/client-store';
 import { createCarrierHost } from './carrier-host';
 import type { CarrierLocks } from '../carrier/carrier-runtime';
+import { testStoredSize } from '@/lib/carrier/carrier-size-test-kit';
 
 let alice: HybridRecipient, bob: HybridRecipient, other: HybridRecipient;
 before(async () => { [alice, bob, other] = await Promise.all([mintHybridRecipient(), mintHybridRecipient(), mintHybridRecipient()]); });
@@ -26,7 +27,7 @@ function host() {
   const k = locks(); const cells: string[] = []; let gate: Promise<void> | null = null;
   const h = createCarrierHost({ locks: k.l, now: () => Date.now(), schedule: (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); },
     gOf: () => async () => { if (gate) await gate; return 0; },
-    transportFor: () => ({ async depositBatch(cs: { peer: string }[]) { return cs.map((c) => { cells.push(c.peer); return { peer: c.peer, mailboxAck: true, holdUntil: Date.now() + 1e9 }; }); } }) as never });
+    transportFor: () => ({ storedSize: testStoredSize, async depositBatch(cs: { peer: string }[]) { return cs.map((c) => { cells.push(c.peer); return { peer: c.peer, mailboxAck: true, holdUntil: Date.now() + 1e9 }; }); } }) as never });
   return { h, k, cells, hold(p: Promise<void>) { gate = p; } };
 }
 const until = async (f: () => unknown) => { for (let i = 0; i < 400; i++) { if (f()) return; await wait(10); } throw new Error('never'); };

@@ -9,6 +9,8 @@ import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js';
 import { CARRIER_LETTER_V1_TYPE, CARRIER_SEALED_SIZES, carrierLetter } from '@/lib/carrier/carrier-letter';
+import { carrierLargestBody, carrierTransportDepsFor } from '@/lib/carrier/carrier-binding';
+import { createCarrierTransport } from '@/lib/carrier/carrier-transport';
 import { carrierTakes, createCarrierSeam, type CarrierSeam, type RunningCarrier } from '@/lib/carrier/carrier-seam';
 import type { ReceiveResult } from '@/lib/carrier/update-carrier';
 import { buildGatedPlaintext } from '@/lib/crypto/gate-frame';
@@ -227,4 +229,28 @@ test('S15 a pass that left the book between the gate and the hand-over (a Remove
   const unread = createCarrierSeam({ owner: bob.fingerprint, current: () => c.run, open: async () => ({ cell: CELL }), passOf: () => set.passId, peerOfPass: async () => { throw new Error('unreadable'); }, now: () => 0 });
   await assert.rejects(unread.accept({ blob: 'x', cell: CELL }), 'a book that can\'t be read is no answer');
   assert.equal(c.got.length, 0);
+});
+
+test('S17 the whole road: the binding\'s own transport posts the cell, and Bob\'s poll hands exactly that cell to his carrier, from Alice', async () => {
+  const posted: { mailbox_id: string; blob: string }[] = [];
+  const t = createCarrierTransport(carrierTransportDepsFor(alice.fingerprint, {
+    recipient: async (peer) => (peer === bob.fingerprint ? { publicKeyArmored: bob.publicKeyArmored, pqKemPublicKey: bob.pqKemPublicKey, dids: ['did:svrnty:bob'] } : null),
+    isLatched: async () => false,
+    keysUnsettled: async (dids) => dids.map(() => false),
+    gate: GATE as never,
+    // the plan Alice's planner makes from the pass Bob issued her (the planner itself is tested in v2-send-route): this seam stands in for it
+    route: (async ({ body }: { body: Uint8Array }) => ({ kind: 'v2', mailboxId: BOX, plaintext: buildGatedPlaintext(hexToBytes(set.pass), hexToBytes(set.passId), BOX, epochOf(Date.now(), GATE.epochMs), newMsgNonce(), body) })) as never,
+    fetch: async (_url, init) => { posted.push(JSON.parse(String(init.body))); return { status: 200 }; },
+    relayBase: 'http://relay.test/api/relay', now: () => Date.now(), count: () => {},
+    maxPerWindow: 8, maxBytesPerWindow: carrierLargestBody(), windowMs: 60_000, postTimeoutMs: 1000, callBudgetMs: 3000, restMs: 60_000, holdMs: 60_000,
+  }));
+  const replies = await t.depositBatch([{ peer: bob.fingerprint, sealed: CELL }]);
+  assert.deepEqual(replies.map((r) => r.mailboxAck), [true], 'posted and acked by the relay stub');
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].mailbox_id, BOX, 'to the box the plan named');
+  const c = carrier();
+  const r = await poll([posted[0].blob], () => c.run);
+  assert.deepEqual(c.got, [{ peer: alice.fingerprint, cell: bytesToHex(CELL) }], 'handed over once, to the pass\'s contact, byte for byte');
+  assert.deepEqual([r.acked, r.rows], [['e0'], []]);
+  assert.equal(new TextEncoder().encode(posted[0].blob).length, t.storedSize(CELL.length), 'the stored size the carrier counted is the envelope as posted');
 });

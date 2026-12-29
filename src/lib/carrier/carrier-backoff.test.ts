@@ -12,13 +12,13 @@ import {
   memoryCarrierStore,
   memoryDeviceStore,
   resendDueOf,
-  storedBytes,
   type CarrierKind,
   type PeerState,
 } from './update-carrier';
 import { ownerOf, sealedSide } from './carrier-store-test-fixture';
 import { CARRIER_STORE_KEY_FAMILIES, carrierStorePrefixes } from './carrier-store';
 import { decodeInner, deriveRestoreKey, openBlob, pairKeyId } from './update-seal';
+import { testStoredSize as storedBytes, testStoredSize } from './carrier-size-test-kit';
 
 const PAIR = new Uint8Array(32).fill(9);
 const ME = 'a1'.repeat(32);
@@ -46,7 +46,7 @@ function phone(policy: (cell: { peer: string; sealed: Uint8Array }, now: number)
   const c = createUpdateCarrier({
     me: ME,
     keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
-    transport: {
+    transport: { storedSize: testStoredSize,
       async depositBatch(cells) {
         batches.push(t.now);
         return cells.map((x) => {
@@ -251,7 +251,7 @@ test('B12 a PHONE ack starts the backoff over: an update refused 4 times waits 6
   const b = createUpdateCarrier({
     me: B,
     keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
-    transport: { async depositBatch(cells) { for (const c of cells) boxA.push(c.sealed); return cells.map((x) => ({ peer: x.peer, mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER })); } },
+    transport: { storedSize: testStoredSize, async depositBatch(cells) { for (const c of cells) boxA.push(c.sealed); return cells.map((x) => ({ peer: x.peer, mailboxAck: true, holdUntil: Number.MAX_SAFE_INTEGER })); } },
     store: storeB,
     device: memoryDeviceStore(),
     gOf: async () => 0,
