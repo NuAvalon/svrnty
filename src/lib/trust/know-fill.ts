@@ -53,7 +53,7 @@ import type { CarrierIncoming, CarrierKeySets, UpdateCarrier } from '@/lib/carri
 import { createCarrierKeys } from '@/lib/carrier/carrier-keys';
 import { readVisibility } from '@/lib/contacts/contact-visibility';
 import {
-  createCarrierKeyPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts, isPeerLatchedAnySource, isSessionUnlocked,
+  createCarrierKeyPorts, createKnowClockPorts, createKnowTablePorts, createKnowViewerPorts, getAllContacts, isPeerLatchedAnySource, isSessionUnlocked,
   knowSharedReadStamp, linkedOrThrow, linkedPortsForMany, onSessionLock, sendKnowViewerRows,
 } from '@/lib/identity/client-store';
 import { keysUnsettled } from '@/lib/identity/identity-hold-reader';
@@ -357,6 +357,8 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     latched: (peer) => isPeerLatchedAnySource(owner, peer),
     forgetRow,
     pause: opts.pause ?? (() => new Promise<void>((r) => setTimeout(r, 0))),
+    // The periodic check's one stored time (the 14-day digest round): without it the round never runs.
+    digestClock: createKnowClockPorts(owner),
   });
 
   return { filler, receiver, sender, keySets, planKeySets: plannedKeySets, book, unsettled, drop };

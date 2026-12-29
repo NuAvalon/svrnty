@@ -4940,6 +4940,14 @@ export async function listIssuedGatePassPeers(ownerFingerprint: string): Promise
   return r.state === 'ok' ? [...new Set(r.value.map((e) => e.peer))] : [];
 }
 
+/** Who one issued pass was issued to, by its id: the person's id only, never the pass. No such pass, or no book: null. Locked or unreadable THROWS. */
+export async function peerOfIssuedGatePass(ownerFingerprint: string, passId: string): Promise<string | null> {
+  requireUnlockedBook();
+  const r = await readIssuedGatePasses(ownerFingerprint);
+  if (r.state === 'unreadable') throw new Error('the pass book is unreadable; refusing to treat it as empty');
+  return r.state === 'ok' ? (r.value.find((e) => e.passId === passId)?.peer ?? null) : null;
+}
+
 /** The four facts LINKED reads. Injected only by tests; the default reads the sealed records. */
 export interface LinkedPorts {
   /** My own Block or Remove, or their removal of me: any latch on this device. Throws when it can't be read. */

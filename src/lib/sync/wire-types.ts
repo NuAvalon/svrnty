@@ -27,7 +27,7 @@ export const UNTYPED_SEAMS: ReadonlyArray<SeamKey> = Object.freeze(['joiner', 'l
  * Seams asked on the v2 mailbox only. The giver's set names a type (svrnty-giver-set-v1), and that type is NOT in the list above on purpose: on the v1 mailbox it is not routed, and
  * a listed type that no seam takes would be counted as a message that couldn't be opened. Unlisted, it goes quiet there (future-type.ts).
  */
-export const V2_ONLY_SEAMS: ReadonlyArray<SeamKey> = Object.freeze(['giverSet'] as SeamKey[]);
+export const V2_ONLY_SEAMS: ReadonlyArray<SeamKey> = Object.freeze(['giverSet', 'carrier'] as SeamKey[]);
 
 /** The types this build handles, read by the forward-compat check. */
 export const HANDLED_WIRE_TYPES: ReadonlySet<string> = new Set<string>(Object.keys(ROUTED_WIRE_TYPES));
