@@ -6,13 +6,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OWED_GIVE_UP_DAYS,
   OWED_MAX_PEOPLE,
   OWED_MAX_STORED_WAIT_MS,
   buildOwedDelta,
   emptyOwedUpdatesRow,
   finishOwedRound,
-  jitteredBackoffMs,
   mergeOwedSend,
   owedRoundOrder,
   owedPermissionQuestion,
@@ -24,7 +22,12 @@ import {
   unselectedOwedCount,
   recordOwedAttempt,
   removeOwedEntries,
-  splitOwedGiveUps,
+  answerOwedPendingAsk,
+  markOwedTrying,
+  owedPendingAsks,
+  owedPersonAtFloor,
+  removeOwedPeople,
+  settleOwedTrying,
   storedRetryTimeDue,
   type OwedUpdatesRow,
 } from '../contacts/owed-updates';
@@ -114,7 +117,8 @@ interface Harness {
   state: { row: OwedUpdatesRow };
   posts: Array<{ mailbox: string; version: number; delta: Record<string, unknown>; recipient: string }>;
   versions: number[];
-  setRefusing(person: string, n: number): void;
+  /** `status` 0 = the request itself fails, so no answer comes back. */
+  setRefusing(person: string, n: number, status?: number): void;
   lockDuringNextPost(): void;
   setTime(ms: number): void;
   time(): number;
@@ -130,6 +134,7 @@ function makeHarness(owner: HybridRecipient, recipients: HybridRecipient[], init
   const posts: Harness['posts'] = [];
   const versions: number[] = [];
   const refusing = new Map<string, number>();
+  const refuseWith = new Map<string, number>();
   let lockNextPost = false;
   let alive = true;
   const book = recipients.map((r) => rowOf(r));
@@ -154,7 +159,7 @@ function makeHarness(owner: HybridRecipient, recipients: HybridRecipient[], init
         const left = refusing.get(recipient.fingerprint) ?? 0;
         if (left > 0) {
           refusing.set(recipient.fingerprint, left - 1);
-          return { deposited: [], skipped: [], failed: [{ mailbox_id: deriveMailboxId(recipient.fingerprint), status: 429 }] };
+          return { deposited: [], skipped: [], failed: [{ mailbox_id: deriveMailboxId(recipient.fingerprint), status: refuseWith.get(recipient.fingerprint) || 'network-error' }] };
         }
         // Scale proof: still the real envelope builder and real signer, but not the O(n) recipient encryption or repeated test-key unlock.
         assert.equal(signer.pqSigningSecretKey, undefined, 'the scale fixture signs the classical suite');
@@ -171,7 +176,9 @@ function makeHarness(owner: HybridRecipient, recipients: HybridRecipient[], init
           const left = refusing.get(person) ?? 0;
           if (left > 0) {
             refusing.set(person, left - 1);
-            return new Response('busy', { status: 429 });
+            const status = refuseWith.get(person) ?? 429;
+            if (status === 0) throw new Error('no answer');
+            return new Response('busy', { status });
           }
           assert.ok(body.mailbox_id, 'the real composer addressed a mailbox');
           return new Response('ok', { status: 200 });
@@ -192,7 +199,7 @@ function makeHarness(owner: HybridRecipient, recipients: HybridRecipient[], init
     versions,
     book,
     card,
-    setRefusing(person, n) { refusing.set(person, n); },
+    setRefusing(person, n, status = 429) { refusing.set(person, n); refuseWith.set(person, status); },
     lockDuringNextPost() { lockNextPost = true; },
     setTime(ms) { now = ms; },
     time() { return now; },
@@ -282,18 +289,18 @@ test('R2b the retry carries its own date: a new number never stands beside the d
   assert.ok(toA[0].updated_at < between && toA[1].updated_at >= between, 'the date is of the attempt that carries it');
 });
 
-test('R3 every refusal in a round: personal waiting does not grow, the queue waits, and three refusals stop the round', async () => {
+test('R3 no answer for anybody in a round: personal waiting does not grow, the queue waits, and three in a row stop the round', async () => {
   const people = await Promise.all(Array.from({ length: 5 }, () => mintHybridRecipient()));
   const owner = await mintHybridRecipient();
   const h = makeHarness(owner, people, seed(emptyOwedUpdatesRow(), people));
-  for (const p of people) h.setRefusing(p.fingerprint, 10);
+  for (const p of people) h.setRefusing(p.fingerprint, 10, 503);
   const report = await runOwedRound(owner.fingerprint, h.ports);
   assert.equal(report.refused, 3, 'round stops after three consecutive refusals');
   assert.equal(report.accepted, 0);
   assert.equal(h.state.row.people.length, 5);
   for (const p of h.state.row.people) {
     assert.equal(p.next_try_at, null, 'nobody grows their own backoff when nobody got through');
-    assert.equal(p.tries, 0, 'a refusal does not count as a personal try when nobody got through');
+    assert.equal(p.tries, 0, 'an unanswered try does not count as a personal one when nobody got through');
   }
   assert.equal(h.state.row.queue_failures, 1);
   assert.ok(h.state.row.queue_next_at, 'the queue itself waits');
@@ -368,23 +375,231 @@ test('R8 two rows of one person resolve to one canonical owed recipient', async 
   assert.equal((await recipientForPerson([twin, row], a.fingerprint))?.fingerprint, a.fingerprint);
 });
 
-test('R9 the 14-day give-up removes the person and stays bounded far below 350 tries', async () => {
-  const a = { fingerprint: 'a'.repeat(64) } as HybridRecipient;
-  const row = seed(emptyOwedUpdatesRow(), [a]);
-  const split = splitOwedGiveUps(row, 1_000 + OWED_GIVE_UP_DAYS * day);
-  assert.equal(split.givenUp.length, 1);
-  assert.equal(split.row.people.length, 0);
-  let elapsed = 0;
-  let failures = 0;
-  let boundedTries = 0;
-  for (;;) {
-    const wait = jitteredBackoffMs(failures + 1, () => 0);
-    if (elapsed + wait > OWED_GIVE_UP_DAYS * day) break;
-    elapsed += wait;
-    boundedTries += 1;
-    failures += 1;
+test('R9 one person who is always refused is tried again and again: waits grow to about a day, stay there, differ, and never end by themselves', async () => {
+  const owner = await mintHybridRecipient();
+  const [a] = await mintCrowd(1);
+  const h = makeHarness(owner, [a], seed(emptyOwedUpdatesRow(), [a]), { signOnly: true });
+  let draw = 0;
+  h.ports.random = () => (draw = (draw + 0.37) % 1);
+  h.setRefusing(a.fingerprint, 10_000);
+  const start = h.time();
+  const waits: number[] = [];
+  let lastTry = -1;
+  let after15 = 0;
+  let after60 = 0;
+  for (let i = 0; i < 400 && h.time() < start + 75 * day; i += 1) {
+    const before = h.posts.length;
+    await runOwedRound(owner.fingerprint, h.ports);
+    if (h.posts.length > before) {
+      if (lastTry >= 0) waits.push(h.time() - lastTry);
+      lastTry = h.time();
+      if (h.time() > start + 15 * day) after15 += 1;
+      if (h.time() > start + 60 * day) after60 += 1;
+    }
+    const p = h.state.row.people[0];
+    h.setTime(Math.max(Date.parse(p.next_try_at!), Date.parse(h.state.row.queue_next_at!)) + 1);
   }
-  assert.ok(boundedTries < 350, `the counted tries are bounded (${boundedTries})`);
+  assert.ok(after15 >= 40 && after60 >= 10, `still tried after 15 and 60 days (${after15}, ${after60})`);
+  assert.ok(h.posts.length < 120, `and never often (${h.posts.length} tries in 75 days)`);
+  const slow = waits.slice(-10);
+  for (const w of slow) assert.ok(w >= day && w <= 1.25 * day + 2, `about a day: ${w}`);
+  assert.ok(new Set(slow).size > 5, 'the waits differ from each other');
+  assert.ok(waits[3] > waits[0] && waits[8] > waits[3], 'and they grew');
+  assert.equal(owedPersonAtFloor(h.state.row.people[0]), true, 'a single waiting person reaches the slow pace');
+});
+
+test('N1 an outage never makes the shared pause longer than about an hour, and nobody pays for it personally', async () => {
+  const [owner, ...people] = await mintCrowd(5);
+  const h = makeHarness(owner, people, seed(emptyOwedUpdatesRow(), people), { signOnly: true });
+  for (const p of people) h.setRefusing(p.fingerprint, 10_000, 0);
+  for (let i = 0; i < 40; i += 1) {
+    await runOwedRound(owner.fingerprint, h.ports);
+    const wait = Date.parse(h.state.row.queue_next_at!) - h.time();
+    assert.ok(wait <= 75 * 60_000, `the shared pause stays short: ${wait}`);
+    h.setTime(h.time() + wait + 60_001);
+  }
+  assert.ok(h.state.row.people.every((p) => p.next_try_at === null && p.counted_refusals === 0));
+  for (const p of people) h.setRefusing(p.fingerprint, 0);
+  await pumpHarness(owner.fingerprint, h);
+  assert.equal(h.state.row.people.length, 0, 'everybody gets it as soon as the outage is over');
+});
+
+test('N2 a try without an answer still slows the person down when somebody else got through', async () => {
+  const [owner, ...people] = await mintCrowd(3);
+  const h = makeHarness(owner, people, seed(emptyOwedUpdatesRow(), people), { signOnly: true });
+  h.setRefusing(people[0].fingerprint, 5, 504);
+  await runOwedRound(owner.fingerprint, h.ports);
+  assert.equal(h.state.row.people.length, 1);
+  assert.ok(h.state.row.people[0].next_try_at, 'not tried again at every poll');
+});
+
+test('N2b one person who never answers, while somebody else gets through every time, reaches the slow pace and the question', async () => {
+  const [owner, silent, reached] = await mintCrowd(3);
+  const h = makeHarness(owner, [silent, reached], seed(emptyOwedUpdatesRow(), [silent]), { signOnly: true });
+  h.setRefusing(silent.fingerprint, 10_000, 0);
+  const both = new Set([silent.fingerprint, reached.fingerprint]);
+  let rounds = 0;
+  for (; rounds < 30 && owedPendingAsks(h.state.row, h.time(), both).length === 0; rounds += 1) {
+    h.state.row = seed(h.state.row, [reached], 'email', 'old@example.com', h.time());
+    const before = h.posts.length;
+    await runOwedRound(owner.fingerprint, h.ports);
+    assert.equal(h.posts.length, before + 2, 'control: both were tried');
+    assert.deepEqual(h.state.row.people.map((p) => p.person), [silent.fingerprint], 'control: the other one got it');
+    assert.equal(h.state.row.queue_next_at, null, 'nobody else has to wait for the silent one');
+    h.setTime(Date.parse(h.state.row.people[0].next_try_at!) + 60_001);
+  }
+  assert.equal(rounds, 13, 'thirteen doublings from 30 seconds to a day');
+  assert.equal(owedPersonAtFloor(h.state.row.people[0]), true);
+  const [question] = owedPendingAsks(h.state.row, h.time(), both);
+  assert.deepEqual([question.people, question.mayHave], [[silent.fingerprint], [silent.fingerprint]]);
+});
+
+test('N3 what an earlier try may have done: both orders, a clear refusal alone, and a missing mark', async () => {
+  const owner = await mintHybridRecipient();
+  const [a] = await mintCrowd(1);
+  const run = async (statuses: number[], start = seed(emptyOwedUpdatesRow(), [a])) => {
+    const h = makeHarness(owner, [a], settleOwedTrying(start, a.fingerprint, start.people[0].methods, 'not-sent'), { signOnly: true });
+    for (const status of statuses) {
+      h.setRefusing(a.fingerprint, 1, status);
+      const before = h.posts.length;
+      await runOwedRound(owner.fingerprint, h.ports);
+      assert.equal(h.posts.length, before + 1, 'control: this round really tried');
+      h.setTime(h.time() + 2 * day);
+    }
+    return h.state.row.people[0].methods.signal.reached;
+  };
+  assert.equal(await run([429]), 'no');
+  assert.equal(await run([429, 413, 403]), 'no');
+  for (const unclear of [0, 408, 500, 503]) {
+    assert.equal(await run([unclear, 429]), 'maybe', `${unclear} then 429`);
+    assert.equal(await run([429, unclear]), 'maybe', `429 then ${unclear}`);
+  }
+  const old = seed(emptyOwedUpdatesRow(), [a]);
+  delete old.people[0].methods.signal.reached;
+  assert.equal(await run([429], old), 'maybe', 'a list from before the mark can not say, and a clear refusal does not make it say no');
+});
+
+test('N4 the mark is stored before the deposit leaves; if that write fails nothing is sent; if the app stops in between the person counts as maybe', async () => {
+  const owner = await mintHybridRecipient();
+  const [a] = await mintCrowd(1);
+  const start = seed(emptyOwedUpdatesRow(), [a]);
+  const clean = settleOwedTrying(start, a.fingerprint, start.people[0].methods, 'not-sent');
+  assert.equal(clean.people[0].methods.signal.reached, 'no', 'control');
+
+  const stopped = makeHarness(owner, [a], clean, { signOnly: true });
+  let atSend: string | undefined;
+  const send = stopped.ports.send;
+  stopped.ports.send = async (...args) => { atSend = stopped.state.row.people[0].methods.signal.reached; return send(...args); };
+  stopped.lockDuringNextPost();
+  assert.equal((await runOwedRound(owner.fingerprint, stopped.ports)).kind, 'interrupted');
+  assert.equal(atSend, 'trying', 'durable before the send');
+  const left = stopped.state.row;
+  assert.equal(owedPendingAsks(atFloor(left), 0, new Set([a.fingerprint]))[0].mayHave.length, 1, 'after the restart the person counts as maybe');
+  const next = makeHarness(owner, [a], left, { signOnly: true });
+  next.setRefusing(a.fingerprint, 1);
+  await runOwedRound(owner.fingerprint, next.ports);
+  assert.equal(next.state.row.people[0].methods.signal.reached, 'maybe', 'a later clear refusal does not undo it');
+
+  const failing = makeHarness(owner, [a], clean, { signOnly: true });
+  failing.ports.mutateRow = async () => { throw new Error('the disk is full'); };
+  await assert.rejects(runOwedRound(owner.fingerprint, failing.ports), /disk is full/);
+  assert.equal(failing.posts.length, 0, 'nothing was sent without its mark');
+});
+
+/** Everybody in the row slowed to the longest step. */
+function atFloor(row: OwedUpdatesRow): OwedUpdatesRow {
+  return { ...row, people: row.people.map((p) => ({ ...p, counted_refusals: 13 })) };
+}
+const person = (n: number) => n.toString(16).padStart(64, '0');
+const waitingFor = (method: string, value: string, people: string[], row = emptyOwedUpdatesRow()) => mergeOwedSend(row, { method, value, people, at: iso(1_000) }).row;
+
+test('N5 one question per changed detail with the people it counts; none before the slow pace, none for blocked people or an unreadable book', () => {
+  const people = [1, 2, 3].map(person);
+  const row = waitingFor('email', 'me@new.example', people);
+  const all = new Set(people);
+  assert.deepEqual(owedPendingAsks(row, 0, all), [], 'nobody has slowed down yet');
+  const step12 = { ...row, people: row.people.map((p) => ({ ...p, counted_refusals: 12 })) };
+  assert.deepEqual(owedPendingAsks(step12, 0, all), [], 'and not one step before it either');
+  const asks = owedPendingAsks(atFloor(row), 0, all);
+  assert.equal(asks.length, 1);
+  assert.deepEqual(asks[0].people, people);
+  assert.deepEqual(owedPendingAsks(atFloor(row), 0, new Set(people.slice(1)))[0].people, people.slice(1), 'a blocked or removed person is not in the number');
+  assert.deepEqual(owedPendingAsks(atFloor(row), 0, null), []);
+  assert.equal(owedPendingAsks(atFloor(waitingFor('signal', '+1', people, row)), 0, all).length, 2, 'two details, two questions');
+});
+
+test('N6 Keep trying asks again after 7 days, Remind me after 1; the tries go on; a clock that stood wrong does not silence the question', () => {
+  const people = [1, 2].map(person);
+  const row = atFloor(waitingFor('email', 'me@new.example', people));
+  const ask = { method: 'email', value: 'me@new.example', people };
+  for (const [choice, days] of [['keep', 7], ['remind', 1]] as const) {
+    const answered = answerOwedPendingAsk(row, { ...ask, choice, nowMs: 5_000 });
+    assert.deepEqual(answered.people.map((p) => [p.next_try_at, p.counted_refusals]), row.people.map((p) => [p.next_try_at, p.counted_refusals]), 'the schedule is untouched');
+    assert.equal(answered.people.length, 2, 'nobody is dropped');
+    assert.deepEqual(owedPendingAsks(answered, 5_000 + days * day - 1, new Set(people)), []);
+    assert.equal(owedPendingAsks(answered, 5_000 + days * day, new Set(people)).length, 1);
+    assert.equal(owedPendingAsks(answered, 5_000 - 1, new Set(people)).length, choice === 'keep' ? 1 : 0, 'an answer from the future counts as no answer once it is out of reach');
+    assert.ok(parseOwedUpdatesRow(JSON.parse(JSON.stringify(answered))), 'the reader takes what the answer wrote');
+  }
+});
+
+test('N7 stopping acts on the people the question counted, not on somebody who joined before the tap', () => {
+  const row = atFloor(waitingFor('email', 'me@new.example', [1, 2, 3].map(person)));
+  const [ask] = owedPendingAsks(row, 0, new Set([1, 2, 3].map(person)));
+  const grown = atFloor({ ...row, people: [...row.people, ...waitingFor('email', 'me@new.example', [4, 5].map(person)).people] });
+  const out = removeOwedEntries(grown, { method: ask.method, value: ask.value, people: ask.people }).row;
+  assert.deepEqual(out.people.map((p) => p.person), [4, 5].map(person));
+});
+
+test('N8 an answer belongs to one value: the next change of the same detail goes out and is asked about afresh, and other details keep theirs', () => {
+  const people = [person(1)];
+  let row = atFloor(waitingFor('signal', '+1', people, waitingFor('email', 'one@new.example', people)));
+  row = answerOwedPendingAsk(row, { method: 'email', value: 'one@new.example', people, choice: 'keep', nowMs: 0 });
+  assert.deepEqual(owedPendingAsks(row, 1, new Set(people)).map((a) => a.method), ['signal'], 'the number is still asked about');
+  const stopped = removeOwedEntries(row, { method: 'email', value: 'one@new.example', people }).row;
+  const again = waitingFor('email', 'two@new.example', people, stopped);
+  assert.equal(owedRoundOrder(again, 10_000).length, 1, 'the new value is due at once');
+  assert.equal(again.people[0].methods.email.asked, undefined);
+  assert.equal(again.people[0].methods.email.reached, 'trying', 'and it starts without the old mark');
+  assert.ok(owedPendingAsks(atFloor(again), 1, new Set(people)).some((a) => a.value === 'two@new.example'));
+});
+
+test('N9 the reader takes a closed set of values only, and still opens a list from before the two members', () => {
+  const row = waitingFor('email', 'me@new.example', [person(1)]);
+  const read = (extra: Record<string, unknown>) => {
+    const copy = JSON.parse(JSON.stringify(row));
+    copy.people[0].methods.email = { value: 'me@new.example', at: iso(1_000), ...extra };
+    return parseOwedUpdatesRow(copy);
+  };
+  assert.ok(read({}), 'today\'s stored list');
+  assert.ok(read({ reached: 'maybe', asked: { choice: 'remind', again_at: iso(5) } }), 'control');
+  for (const bad of [{ reached: 'yes' }, { reached: null }, { asked: 'stop' }, { asked: { choice: 'stop', again_at: iso(5) } }, { asked: { choice: 'keep' } }, { asked: { choice: 'keep', again_at: 'soon' } }, { asked: { choice: 'keep', again_at: iso(5), more: 1 } }, { other: 1 }]) {
+    assert.equal(read(bad), null, JSON.stringify(bad));
+  }
+});
+
+test('N10 a list from before the mark still says maybe after an ordinary write for somebody else', () => {
+  const people = [1, 2].map(person);
+  const old = waitingFor('email', 'me@new.example', people);
+  for (const p of old.people) { delete p.methods.email.reached; p.ever_tried = true; }
+  const written = parseOwedUpdatesRow(JSON.parse(JSON.stringify(settleOwedTrying(markOwedTrying(old, people[1], old.people[1].methods), people[1], old.people[1].methods, 'refused'))))!;
+  assert.deepEqual(owedPendingAsks(atFloor(written), 0, new Set(people))[0].mayHave, people);
+});
+
+test('N11 blocked, removed and forgotten people leave the list after 60 days too, also after Keep trying', async () => {
+  const owner = await mintHybridRecipient();
+  const people = await mintCrowd(2);
+  const ids = people.map((p) => p.fingerprint);
+  const kept = answerOwedPendingAsk(atFloor(seed(emptyOwedUpdatesRow(), people)), { method: 'signal', value: 'old-signal', people: ids, choice: 'keep', nowMs: 0 });
+  const h = makeHarness(owner, people, kept, { signOnly: true });
+  h.setTime(60 * day);
+  h.book[0] = rowOf(people[0], true);
+  h.setRefusing(ids[1], 5);
+  await runOwedRound(owner.fingerprint, h.ports);
+  assert.deepEqual(h.state.row.people.map((p) => p.person), [ids[1]], 'the blocked one left, the other one stays');
+  assert.equal(h.posts.length, 1, 'and nothing was sent to them');
+  assert.equal(removeOwedPeople(kept, [ids[0]]).people.length, 1);
+  assert.equal(removeOwedEntries(kept, { method: 'signal', value: 'old-signal' }).row.people.length, 0);
 });
 
 test('R10 exact method+value forget leaves another value of the same method in place', () => {
@@ -396,10 +611,12 @@ test('R10 exact method+value forget leaves another value of the same method in p
   assert.deepEqual(Object.keys(out.row.people[0].methods), ['email']);
 });
 
-test('R11 queue-level backoff doubles and personal backoff is applied only after a round with an acceptance', () => {
+test('R11 queue-level backoff doubles and an unanswered try counts for the person only after a round with an acceptance', () => {
   const a = 'a'.repeat(64);
   const row = seed(emptyOwedUpdatesRow(), [{ fingerprint: a } as HybridRecipient]);
-  const nobody = finishOwedRound(row, { refused: [a], someoneAccepted: false, lastTried: a, now: iso(10_000), random: () => 0 });
+  const clear = finishOwedRound(row, { refused: [a], someoneAccepted: false, lastTried: a, now: iso(10_000), random: () => 0 });
+  assert.equal(Date.parse(clear.people[0].next_try_at!) - 10_000, 30_000, 'a clear refusal counts for the person even when nobody got through');
+  const nobody = finishOwedRound(row, { refused: [a], unanswered: [a], someoneAccepted: false, lastTried: a, now: iso(10_000), random: () => 0 });
   assert.equal(nobody.queue_failures, 1);
   assert.equal(Date.parse(nobody.queue_next_at!) - 10_000, 30_000);
   assert.equal(nobody.people[0].next_try_at, null);
@@ -580,21 +797,6 @@ test('T18 two contact rows for one person still produce exactly one retry update
   assert.equal(h.posts.length, 1, 'the duplicate row did not become a second deposit');
   assert.equal(h.posts[0].recipient, a.fingerprint);
 });
-
-test('T21 one always-refused person has counted queue waits bounded far below 350 tries in 14 days', () => {
-  let elapsed = 0;
-  let failures = 0;
-  let boundedTries = 0;
-  for (;;) {
-    const wait = jitteredBackoffMs(failures + 1, () => 0);
-    if (elapsed + wait > OWED_GIVE_UP_DAYS * day) break;
-    elapsed += wait;
-    boundedTries += 1;
-    failures += 1;
-  }
-  assert.ok(boundedTries < 350, `the one-person queue retry count is bounded (${boundedTries})`);
-});
-
 
 test('R19 a missed Signal value and a newer email value are carried in the same retry update', async () => {
   const [owner, a] = await Promise.all([mintHybridRecipient(), mintHybridRecipient()]);
@@ -837,11 +1039,9 @@ test('R4-EARLY-BACKOFF a local failure keeps its backoff when the round then end
   const h = makeHarness(owner, [a], seed(emptyOwedUpdatesRow(), [a]), { signOnly: true });
   h.ports.send = async () => ({ deposited: [], skipped: [{ fingerprint: a.fingerprint, reason: 'encrypt-failed' }], failed: [] });
   const mutate = h.ports.mutateRow;
-  let writes = 0;
   h.ports.mutateRow = async (decide) => {
     const out = await mutate(decide);
-    writes += 1;
-    if (writes === 1) h.setAlive(false); // the write landed; the round only now discovers that this session is over
+    if (h.state.row.people[0]?.ever_tried) h.setAlive(false); // the write that records the failed try landed; the round only now discovers that this session is over
     return out;
   };
   const report = await runOwedRound(owner.fingerprint, h.ports);
@@ -1010,26 +1210,30 @@ test('R26 a legacy row entry without message keys leaves before a version is tak
   assert.equal(h.state.row.people.length, 0, 'the undeliverable legacy entry is not retried forever');
 });
 
-test('R27 writer and reader share the 5,000-person cap; 5,001 is refused before a row write', () => {
-  assert.ok(OWED_MAX_PEOPLE >= 5_000, 'the shared cap is at least five thousand people');
+test('R27 writer and reader share the 9,000-person cap; 9,001 is refused before a row write', () => {
+  assert.equal(OWED_MAX_PEOPLE, 9_000);
   const ids = (n: number) => Array.from({ length: n }, (_, i) => i.toString(16).padStart(64, '0'));
   const at = iso(0);
   const full = mergeOwedSend(emptyOwedUpdatesRow(), { method: 'signal', value: '+1', people: ids(OWED_MAX_PEOPLE), at }).row;
   assert.equal(full.people.length, OWED_MAX_PEOPLE);
-  assert.ok(parseOwedUpdatesRow(JSON.parse(JSON.stringify(full))), 'the shared reader accepts what the shared writer can write');
+  assert.deepEqual(parseOwedUpdatesRow(JSON.parse(JSON.stringify(full))), full, 'the shared reader accepts what the shared writer can write');
   assert.throws(() => mergeOwedSend(emptyOwedUpdatesRow(), { method: 'signal', value: '+1', people: ids(OWED_MAX_PEOPLE + 1), at }), /too many people/);
 });
 
 test('R28 a clock that stood ahead does not stop the queue; future attempt times do not count against the minute budget', () => {
   const now = 10_000_000;
-  assert.equal(storedRetryTimeDue(new Date(now + OWED_MAX_STORED_WAIT_MS - 1).toISOString(), now), false, 'a legitimate backoff still waits');
-  assert.equal(storedRetryTimeDue(new Date(now + OWED_MAX_STORED_WAIT_MS + 1).toISOString(), now), true, 'a farther stored time can only be a corrected clock');
+  for (const kind of ['person', 'queue'] as const) {
+    assert.equal(storedRetryTimeDue(iso(now + OWED_MAX_STORED_WAIT_MS[kind] - 1), now, kind), false, 'a legitimate backoff still waits');
+    assert.equal(storedRetryTimeDue(iso(now + OWED_MAX_STORED_WAIT_MS[kind] + 1), now, kind), true, 'a farther stored time can only be a corrected clock');
+  }
+  assert.equal(storedRetryTimeDue(iso(now + 22 * 60 * 60 * 1000), now, 'person'), false, 'a person\'s wait of a day is not due after two hours');
+  assert.equal(storedRetryTimeDue(iso(now + 22 * 60 * 60 * 1000), now, 'queue'), true, 'the same time as a shared pause can only be a corrected clock');
   const row = { ...emptyOwedUpdatesRow(), attempted_at: [iso(now + 24 * 60 * 60 * 1000), iso(now - 1)] };
   assert.equal(owedQueueBudgetWaitMs(row, now) < 60_000, true, 'the future attempt is ignored rather than blocking for a day');
 });
 
 
-test('R29 the fourteen days count per owed value, and a replacement value resets that value\'s waiting time', () => {
+test('R29 a replacement value starts its own waiting time', () => {
   const person = 'a'.repeat(64);
   const start = 1_000;
   const oldRow = seed(emptyOwedUpdatesRow(), [{ fingerprint: person } as HybridRecipient], 'signal', 'old', start);
@@ -1040,10 +1244,4 @@ test('R29 the fourteen days count per owed value, and a replacement value resets
   assert.equal(held.first_at, iso(day13), 'the replacement starts its own person waiting time');
   assert.equal(held.counted_refusals, 0);
   assert.equal(held.next_try_at, null);
-  const beforeNewExpires = splitOwedGiveUps(newer, day13 + 13 * day);
-  assert.equal(beforeNewExpires.givenUp.length, 0, 'the new value is not given up one day after it was sent');
-  assert.equal(beforeNewExpires.row.people.length, 1);
-  const afterNewExpires = splitOwedGiveUps(newer, day13 + 14 * day);
-  assert.equal(afterNewExpires.row.people.length, 0);
-  assert.equal(afterNewExpires.givenUp[0]?.methods.signal?.value, 'new');
 });

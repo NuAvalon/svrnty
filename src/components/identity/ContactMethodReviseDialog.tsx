@@ -28,16 +28,14 @@ import { StartOverNotice } from './StartOverNotice';
 import { readOwnerRow, whenOwnerRowWritten } from '@/lib/identity/owner-data';
 import { methodSaveFailureMessage, methodSendFailureMessage, owedAnswerFailureLine, type OwedAnswerFailureCopy } from './method-revise-copy';
 import { METHOD_SAVE_FAILED } from './method-revise-copy'; // a sealed draft write that did not commit: the same save sentence, with no error to classify
+import { mayAlreadyHaveLine, unselectedWaitingLine } from './method-revise-copy';
 import { METHOD_VALUE_TOO_LONG } from './method-revise-copy';
 import { cleanMethodValue, methodValueLimit, methodValueProblem } from '@/lib/contacts/method-send-delta';
 import { solarEmber as E } from '../recovery/solar-ember';
 import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
-import { emptyOwedUpdatesRow, owedLiveCounts, owedValueAllowed, storedRetryTimeDue, unselectedOwedCount, type OwedUpdatesRow } from '@/lib/contacts/owed-updates';
-import { keepSendingOwed, readOwedUpdatesForUi, stopSendingOwed, stopSendingOwedValues, type OwedAnswerWriteResult } from '@/lib/sync/owed-live';
+import { emptyOwedUpdatesRow, owedLiveCounts, owedValueAllowed, storedRetryTimeDue, unselectedMayHaveIt, unselectedOwedCount, type OwedUpdatesRow } from '@/lib/contacts/owed-updates';
+import { admittedPeopleNow, keepSendingOwed, readOwedUpdatesForUi, stopSendingOwed, stopSendingOwedValues, type OwedAnswerWriteResult } from '@/lib/sync/owed-live';
 import { canonicalPersonId } from '@/lib/trust/person-id';
-import { getAllContacts } from '@/lib/identity/client-store';
-import { admitContact } from '@/lib/trust/admit-contact';
-import { derivedIdOfStoredRow } from '@/lib/trust/admit-person';
 
 export type AudienceContact = {
   fingerprint: string;
@@ -69,7 +67,7 @@ export type ContactMethodReviseDialogProps = {
 
 /** The stored queue retry time only when it is a real future wait. A corrected-clock time that the queue counts as due now draws no future line. */
 export function owedRetryDisplayAt(row: OwedUpdatesRow, nowMs: number): string | undefined {
-  return row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs) ? row.queue_next_at : undefined;
+  return row.queue_next_at && !storedRetryTimeDue(row.queue_next_at, nowMs, 'queue') ? row.queue_next_at : undefined;
 }
 
 export function formatNextTryIn(at: string, nowMs: number): string {
@@ -162,24 +160,7 @@ export function ContactMethodReviseDialog({
     let live = true;
     const read = async () => {
       const held = await readOwedUpdatesForUi(ownerFingerprint);
-      // The live a/b audience is rebuilt from the book as it stands now. Rows are grouped by the person their keys make,
-      // because duplicate rows can carry different stored spellings; one blocked row excludes the person.
-      let admittedPeople: Set<string> | null = null;
-      try {
-        const rows = await getAllContacts(ownerFingerprint);
-        const byPerson = new Map<string, { present: boolean; blocked: boolean }>();
-        for (const row of rows) {
-          const person = await derivedIdOfStoredRow(row);
-          if (!person) continue;
-          const held = byPerson.get(person) ?? { present: false, blocked: false };
-          held.present = true;
-          if (!admitContact(row)) held.blocked = true;
-          byPerson.set(person, held);
-        }
-        admittedPeople = new Set([...byPerson].filter(([, held]) => held.present && !held.blocked).map(([person]) => person));
-      } catch {
-        admittedPeople = null;
-      }
+      const admittedPeople = await admittedPeopleNow(ownerFingerprint); // the live a/b audience, from the book as it stands now
       if (!live) return;
       if (held.state === 'ok') setOwed({ row: held.value, unreadable: false, admittedPeople });
       else if (held.state === 'absent') setOwed({ row: emptyOwedUpdatesRow(), unreadable: false, admittedPeople });
@@ -278,7 +259,9 @@ export function ContactMethodReviseDialog({
   const selectedPeopleCount = new Set([...selected].map((fp) => canonicalPersonId(fp)).filter((fp): fp is string => fp !== null)).size;
   const owedForKind = owed.row.people.filter((p) => p.methods[kind]);
   const owedCount = owedForKind.length;
+  const someMayHaveIt = owedForKind.some((p) => p.methods[kind].reached !== 'no');
   const notSelectedEarlier = unselectedOwedCount(owed.row, kind, [...selected]);
+  const notSelectedMayHaveIt = unselectedMayHaveIt(owed.row, kind, [...selected]);
   const holdDays = Math.floor(RELAY_ENVELOPE_HOLD_MS / (24 * 60 * 60 * 1000));
   const nowMs = Date.now();
   const nextRetryAt = owedRetryDisplayAt(owed.row, nowMs);
@@ -330,7 +313,7 @@ export function ContactMethodReviseDialog({
       showOwedAnswerFailure(write, shownOwedAnswer.method, 'answer again');
       return;
     }
-    if (!keep) setLocalNote(`${shownOwedAnswer.people} people won't get it. They keep the details they had.`);
+    if (!keep) setLocalNote(`${shownOwedAnswer.people} people won't get it. ${someMayHaveIt ? mayAlreadyHaveLine('details') : 'They keep the details they had.'}`);
     const action = shownOwedAnswer.action;
     setOwedAnswer(null);
     owedQuestionAnswered.current = true;
@@ -657,7 +640,7 @@ export function ContactMethodReviseDialog({
             </p>
             {notSelectedEarlier > 0 ? (
               <p data-testid="owed-not-selected" style={{ margin: '6px 0 0', fontSize: 11, color: E.muted, lineHeight: 1.45 }}>
-                {notSelectedEarlier} people you&apos;re not sending this to haven&apos;t got your earlier change either. They&apos;ll keep your old details.
+                {unselectedWaitingLine(notSelectedEarlier, notSelectedMayHaveIt)}
               </p>
             ) : null}
             {owedCount > 0 ? (
@@ -668,7 +651,7 @@ export function ContactMethodReviseDialog({
                   <button type="button" onClick={() => setStopRestAsked(true)} style={{ ...ghostBtn, marginTop: 6 }}>Don&apos;t send to the rest</button>
                 ) : (
                   <div style={{ marginTop: 6 }}>
-                    <div>{owedCount} people won&apos;t get this change. They keep your old details.</div>
+                    <div>{owedCount} people won&apos;t get this change. {someMayHaveIt ? mayAlreadyHaveLine('details') : 'They keep your old details.'}</div>
                     <button type="button" onClick={() => void stopRest()} style={{ ...ghostBtn, marginTop: 4 }}>Don&apos;t send to the rest</button>
                     {owedAnswerNote?.where === 'rest' ? <div data-testid="owed-rest-refused" style={{ marginTop: 4, color: E.danger }}>{owedAnswerNote.line}</div> : null}
                   </div>

@@ -43,3 +43,15 @@ export function methodSendFailureMessage(err: unknown): string {
   console.error('Method send failed:', errorTag(err));
   return METHOD_SEND_FAILED;
 }
+
+/** Said where the owner stops sending while an earlier try went unanswered: it must not promise that nobody has the new value. */
+export function mayAlreadyHaveLine(field: string): string {
+  return `Some of them may already have your new ${field}. Your phone couldn't tell if an earlier try got through.`;
+}
+
+/** People who still wait for an earlier change and aren't picked for this one. The list knows that they were waiting, not whether they have it. */
+export function unselectedWaitingLine(people: number, mayHaveIt: boolean): string {
+  return mayHaveIt
+    ? `${people} people you're not sending this to were still waiting for your earlier change. Some of them may already have it. Your phone couldn't tell if an earlier try got through.`
+    : `${people} people you're not sending this to haven't got your earlier change either. They'll keep your old details.`;
+}

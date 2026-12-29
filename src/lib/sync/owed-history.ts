@@ -24,27 +24,6 @@ export async function recordOwedOutcome(ownerFingerprint: string, event: { kind:
   }
 }
 
-/** H3, once per give-up sweep. `people.length` is the number of people who did not get the method change. */
-export function recordOwedGiveUp(ownerFingerprint: string, input: { people: readonly OwedPerson[] }): void {
-  const byMethodValue = new Map<string, { method: string; value: string; people: string[] }>();
-  for (const person of input.people) {
-    for (const [method, owed] of Object.entries(person.methods)) {
-      const key = `${method}\0${owed.value}`;
-      const held = byMethodValue.get(key) ?? { method, value: owed.value, people: [] };
-      held.people.push(person.person);
-      byMethodValue.set(key, held);
-    }
-  }
-  for (const held of byMethodValue.values()) {
-    upsertOwedOutcomeRevision(ownerFingerprint, {
-      kind: held.method as MethodKind,
-      value: held.value,
-      recipientFingerprints: held.people,
-      owedOutcome: { result: 'give-up', people: held.people.length },
-    });
-  }
-}
-
 /** H1/H2 for the first batch, once its relay answers exist. One structured revision per answered person. */
 export async function recordDirectOwedAnswers(ownerFingerprint: string, input: {
   method: string;

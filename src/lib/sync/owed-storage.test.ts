@@ -18,7 +18,7 @@ import {
   updateOwedUpdates,
 } from '../identity/client-store';
 import { mintFixtureOwner, type FixtureOwner } from '../identity/owner-keys-test-fixture';
-import { forgetOwedEntries, keepSendingOwed, prepareOwedSend, stopSendingOwed, stopSendingOwedValues } from './owed-live';
+import { answerOwedPending, forgetOwedEntries, isClearRefusal, keepSendingOwed, prepareOwedSend, settleInitialOwedSend, stopSendingOwed, stopSendingOwedValues } from './owed-live';
 import { OWED_MAX_PEOPLE, emptyOwedUpdatesRow } from '../contacts/owed-updates';
 import { methodValueLimit } from '../contacts/method-send-delta';
 
@@ -120,6 +120,60 @@ test('S6 a Send above the shared cap is refused before anything is written', asy
   assert.equal((await readOwedUpdates(OWNER_QUEUE_ONLY)).state, 'absent', 'the refused Send wrote no row');
 });
 
+
+const heldRow = async (owner: string) => {
+  const held = await readOwedUpdates(owner);
+  if (held.state !== 'ok') assert.fail(`the row reads ${held.state}`);
+  return held.value;
+};
+
+test('S8 a Send to 9,000 people is written and read back whole', async () => {
+  await initSessionKey(PASS);
+  const owner = 'e'.repeat(64);
+  const people = Array.from({ length: 9_000 }, (_, i) => i.toString(16).padStart(64, '0'));
+  await prepareOwedSend(owner, { method: 'signal', value: VALUE_1, people, at: new Date(9_000).toISOString() });
+  assert.deepEqual((await heldRow(owner)).people.map((p) => p.person), people);
+});
+
+test('S9 the first batch leaves the right mark behind: refused, unanswered, never sent, in no set at all, and unanswered in an earlier Send of the same value', async () => {
+  await initSessionKey(PASS);
+  const owner = 'f'.repeat(64);
+  const [refused, unanswered, notSent, accepted, unknown] = ['1', '2', '3', '4', '5'].map((c) => c.repeat(64));
+  const input = { method: 'signal', value: VALUE_1, people: [refused, unanswered, notSent, accepted, unknown] };
+  const skipped = new Set([notSent]);
+  const marks = async () => Object.fromEntries((await heldRow(owner)).people.map((p) => [p.person[0], p.methods.signal.reached]));
+  await prepareOwedSend(owner, { ...input, at: new Date(1_000).toISOString() });
+  assert.deepEqual(await marks(), { 1: 'trying', 2: 'trying', 3: 'trying', 4: 'trying', 5: 'trying' }, 'stored before the first deposit');
+  await settleInitialOwedSend(owner, { ...input, accepted: new Set([accepted]), refused: new Set([refused, unanswered]), unanswered: new Set([unanswered]), notSent: skipped });
+  assert.deepEqual(await marks(), { 1: 'no', 2: 'maybe', 3: 'no', 5: 'maybe' }, 'nobody answered for the fifth: that is not a no');
+  await prepareOwedSend(owner, { ...input, people: input.people.slice(0, 3), at: new Date(2_000).toISOString() });
+  await settleInitialOwedSend(owner, { ...input, people: input.people.slice(0, 3), accepted: new Set(), refused: new Set([refused, unanswered]), unanswered: new Set(), notSent: skipped });
+  assert.deepEqual(await marks(), { 1: 'no', 2: 'maybe', 3: 'no', 5: 'maybe' }, 'a clear refusal of the same value does not undo the earlier open try');
+  await prepareOwedSend(owner, { ...input, value: VALUE_2, people: [unanswered], at: new Date(3_000).toISOString() });
+  await settleInitialOwedSend(owner, { ...input, value: VALUE_2, people: [unanswered], accepted: new Set(), refused: new Set([unanswered]), unanswered: new Set() });
+  assert.equal((await marks())[2], 'no', 'another value starts without it');
+});
+
+test('S10 the still-pending answers are stored for the counted people only; Stop removes only them; a locked app stores nothing', async () => {
+  await initSessionKey(PASS);
+  const owner = '9'.repeat(64);
+  const later = '3'.repeat(64);
+  const ask = { method: 'signal', value: VALUE_1, people: [PERSON_1, PERSON_2] };
+  await prepareOwedSend(owner, { ...ask, people: [PERSON_1, PERSON_2, later], at: new Date(1_000).toISOString() });
+  assert.deepEqual(await answerOwedPending(owner, { ...ask, choice: 'remind', nowMs: 0 }), { ok: true });
+  assert.deepEqual((await heldRow(owner)).people.map((p) => p.methods.signal.asked?.choice), ['remind', 'remind', undefined]);
+  lockSession();
+  assert.deepEqual(await answerOwedPending(owner, { ...ask, choice: 'stop' }), { ok: false, reason: 'locked' });
+  await initSessionKey(PASS);
+  assert.equal((await heldRow(owner)).people.length, 3, 'nobody was stopped while locked');
+  assert.deepEqual(await answerOwedPending(owner, { ...ask, choice: 'stop' }), { ok: true });
+  assert.deepEqual((await heldRow(owner)).people.map((p) => p.person), [later]);
+});
+
+test('S11 only a 4xx other than 408 is a clear refusal', () => {
+  for (const status of [400, 403, 413, 429]) assert.equal(isClearRefusal(status), true, String(status));
+  for (const status of [0, 200, 302, 408, 500, 502, 503, 504, 'timeout', 'network-error']) assert.equal(isClearRefusal(status), false, String(status));
+});
 
 test('W/S7 the writer refuses a value or keep_for its reader would refuse, before anything is written', async () => {
   await initSessionKey(PASS);
