@@ -58,7 +58,7 @@ test('removing a contact takes the contact lock around its write, in both places
   const del = body(ui, 'const handleDeleteContact', 'const handleToggleTrust');
   // the removal itself runs INSIDE the contact lock, and nothing else holds it (no consent is read here: the owner's allowed set decides the satellite revoke)
   assert.match(del, /await withSafetyWrite\(contactId, \(\) => removeContactWithLatch\(fingerprint, contactId, removedFp\)\);/);
-  assert.match(del, /setError\(describeSafetyWriteFailure\(err, 'Remove'\) \?\? contactFailureMessage\(err, 'remove'\)\)/);
+  assert.match(del, /const words = describeSafetyWriteFailure\(err, 'Remove'\) \?\? contactFailureMessage\(err, 'remove'\);\s*setError\(words\);/);
   const page = noComments(src('../../../app/page.tsx'));
   assert.match(page, /await withSafetyWrite\(edge\.id, \(\) => removeContactWithLatch\(identity\.identity\.fingerprint, edge\.id, edge\.peer_fingerprint\)\);/);
   assert.doesNotMatch(page, /throw words \? new Error\(words\) : err;/);
@@ -84,7 +84,7 @@ test('no protecting write is nested inside another lock holder (a nested request
 test('a protecting write that could not be saved is told in plain words, not as a raw error', () => {
   const ui = src('../../components/ContactManagement.tsx');
   const block = body(ui, 'const handleSetBlocked', 'const confirmTarget');
-  assert.match(block, /setError\(describeSafetyWriteFailure\(err, blocked \? 'Block' : 'Unblock'\) \?\? contactFailureMessage\(err, blocked \? 'block' : 'unblock'\)\)/);
+  assert.match(block, /const words = describeSafetyWriteFailure\(err, blocked \? 'Block' : 'Unblock'\) \?\? contactFailureMessage\(err, blocked \? 'block' : 'unblock'\);\s*setError\(words\);/);
   const share = body(ui, 'const handleShareSettingsChange', '// --- Render ---');
   assert.match(share, /const words = describeSafetyWriteFailure\(err, 'Sharing setting'\);\s*if \(!words\) throw err;\s*setError\(words\);\s*return;/);
 });
