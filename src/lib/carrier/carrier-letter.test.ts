@@ -31,7 +31,10 @@ function rng(seed: number): () => number {
 }
 const cellOf = (len: number, fill = 7): Uint8Array => Uint8Array.from({ length: len }, (_, i) => (i * 31 + fill) & 0xff);
 const hex = (b: Uint8Array): string => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
-const bodyText = (cellHex: string): string => `{"type":"${CARRIER_LETTER_V1_TYPE}","cell":"${cellHex}"}`;
+/** The reference spelling, from node's own encoder (not the file under test): RFC 4648 section 4, standard alphabet, padded. */
+const b64 = (b: Uint8Array): string => Buffer.from(b).toString('base64');
+const b64Len = (n: number): number => 4 * Math.ceil(n / 3);
+const bodyText = (cellB64: string): string => `{"type":"${CARRIER_LETTER_V1_TYPE}","cell":"${cellB64}"}`;
 const body = (s: string): Uint8Array => enc.encode(s);
 
 // The gate's own test for a letter's type, copied (it is not exported). L7 pins that this copy and the transport's say the same.
@@ -58,16 +61,17 @@ test('L1 round trip at each size gives the same bytes, as a copy', () => {
   for (const n of CARRIER_SEALED_SIZES) {
     const cell = cellOf(n);
     const out = encodeCarrierLetter(cell);
-    assert.equal(dec.decode(out), bodyText(hex(cell)));
-    assert.equal(out.length, 45 + 2 * n);
+    assert.equal(dec.decode(out), bodyText(b64(cell)));
+    assert.equal(out.length, 45 + b64Len(n));
     const got = parseCarrierLetter(out);
     assert.ok(got && got.cell, `size ${n} parses`);
     assert.equal(got.cell.length, n);
     assert.equal(hex(got.cell), hex(cell));
     got.cell[0] ^= 0xff;
     assert.equal(hex(parseCarrierLetter(out)!.cell!), hex(cell), 'the answer is a copy: changing it changes neither the body nor the next answer');
-    assert.equal(dec.decode(out), bodyText(hex(cell)));
+    assert.equal(dec.decode(out), bodyText(b64(cell)));
   }
+  assert.deepEqual(CARRIER_SEALED_SIZES.map((n) => encodeCarrierLetter(cellOf(n)).length), [509, 1621, 11177], 'the three letter lengths');
 });
 
 test('L2 encode refuses every other length, and its message names no byte', () => {
@@ -84,7 +88,7 @@ test('L2 encode refuses every other length, and its message names no byte', () =
 });
 
 test('L3 not ours is null: another type, no type, a non-string type, an array, not JSON, broken UTF-8 (decoded as the opener does, then not JSON), empty', () => {
-  const cellHex = hex(cellOf(348));
+  const cellHex = b64(cellOf(348));
   const cases: Uint8Array[] = [
     body(`{"type":"svrnty-giver-set-v1","cell":"${cellHex}"}`),
     body(`{"type":"svrnty-receipt-v1"}`),
@@ -106,33 +110,69 @@ test('L3 not ours is null: another type, no type, a non-string type, an array, n
 
 test('L4 ours but not byte for byte what encode writes is { cell: null }', () => {
   const cell = cellOf(348);
-  const h = hex(cell);
+  const h = b64(cell);
   const t = CARRIER_LETTER_V1_TYPE;
   const cases = [
     `{"type":"${t}","cell":"${h}","x":1}`,
     `{"type":"${t}"}`,
     `{"cell":"${h}","type":"${t}"}`,
     `{"type": "${t}","cell":"${h}"}`,
-    `{"type":"${t}","cell":"${h.toUpperCase()}"}`,
     `{"type":"${t}","cell":"${h.slice(0, -1)}"}`,
-    `{"type":"${t}","cell":"${h.slice(0, -2)}zz"}`,
+    `{"type":"${t}","cell":"${h.slice(0, -2)}!!"}`,
     `{"type":"${t}","cell":"${h}"}\n`,
     `{"type":"${t}","cell":"${h}"} `,
     `{"type":"${t}","cell":null}`,
     `{"type":"${t}","cell":"${h}","type":"${t}"}`,
+    `{"type":"${t}","cell":"${hex(cell)}"}`,
   ];
   for (const s of cases) assert.deepEqual(parseCarrierLetter(body(s)), { cell: null }, s.slice(0, 50) + '…' + s.slice(-12));
 });
 
+test('L4b one spelling of the cell: padding, alphabet, trailing bits and whitespace each refused, per class', () => {
+  const t = CARRIER_LETTER_V1_TYPE;
+  const letter = (c: string) => body(`{"type":"${t}","cell":"${c}"}`);
+  for (const n of CARRIER_SEALED_SIZES) {
+    const cell = cellOf(n, 0xd3);
+    const good = b64(cell);
+    const pad = good.length - good.replace(/=+$/, '').length;
+    assert.equal(pad, [0, 2, 1][CARRIER_SEALED_SIZES.indexOf(n)], `class ${n}: ${pad} padding characters`);
+    assert.equal(hex(parseCarrierLetter(letter(good))!.cell!), hex(cell), `class ${n}: the one spelling reads`);
+    const bare = good.replace(/=+$/, '');
+    const wrong: Array<[string, string]> = [
+      ['padding missing', bare],
+      ['padding added', good + '='],
+      ['padding doubled', bare + '='.repeat(pad + 1)],
+      ['url-safe alphabet', good.replace(/\+/g, '-').replace(/\//g, '_')],
+      ['a space inside', good.slice(0, 8) + ' ' + good.slice(8)],
+      ['a newline inside', good.slice(0, 76) + '\\n' + good.slice(76)],
+    ];
+    if (pad > 0) {
+      // The last data character carries bits the decoder throws away: any other value of them is a second spelling of the same cell.
+      const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+      const last = bare.length - 1;
+      const v = A.indexOf(bare[last]);
+      const spare = pad === 2 ? 0b1111 : 0b11;
+      assert.equal(v & spare, 0, `class ${n}: canonical has its spare bits zero`);
+      for (let x = 1; x <= spare; x++) wrong.push([`spare bits ${x}`, bare.slice(0, last) + A[v | x] + '='.repeat(pad)]);
+      assert.equal(hex(Buffer.from(wrong[wrong.length - 1][1], 'base64')), hex(cell), `class ${n}: the lenient decoder gives the same cell for a spare-bit spelling`);
+    }
+    if (good.includes('+') || good.includes('/')) assert.notEqual(wrong[3][1], good);
+    for (const [why, c] of wrong) {
+      if (c === good) continue;
+      assert.deepEqual(parseCarrierLetter(letter(c)), { cell: null }, `class ${n}: ${why}`);
+    }
+  }
+});
+
 test('L5 ours, canonical, but a length no seal has is { cell: null }', () => {
   for (const n of [0, 1, 347, 349, 1179, 1181, 8347, 8349]) {
-    assert.deepEqual(parseCarrierLetter(body(bodyText(hex(cellOf(n))))), { cell: null }, `length ${n}`);
+    assert.deepEqual(parseCarrierLetter(body(bodyText(b64(cellOf(n))))), { cell: null }, `length ${n}`);
   }
-  const huge = body(bodyText('00'.repeat(9000)));
+  const huge = body(bodyText('AAAA'.repeat(3000)));
   assert.deepEqual(parseCarrierLetter(huge), { cell: null }, 'over the largest letter, our prefix');
-  const hugeSpaced = body(' ' + bodyText('00'.repeat(9000)));
+  const hugeSpaced = body(' ' + bodyText('AAAA'.repeat(3000)));
   assert.deepEqual(parseCarrierLetter(hugeSpaced), { cell: null }, 'over the largest letter, our type after a space: still ours (the gate says ours)');
-  const hugeOther = body(`{"type":"other","cell":"${'00'.repeat(9000)}"}`);
+  const hugeOther = body(`{"type":"other","cell":"${'AAAA'.repeat(3000)}"}`);
   assert.equal(parseCarrierLetter(hugeOther), null, 'over the largest letter, another prefix');
 });
 
@@ -164,10 +204,10 @@ test('L7 parse and the gate agree on whose letter it is', () => {
   const norm = (s: string) => s.replace(/\s+/g, '');
   assert.ok(mAt > 0);
   assert.equal(norm(mine), norm(theirs), 'the copy above is the transport\'s typeOfBody, word for word');
-  const cellHex = hex(cellOf(1180));
+  const cellHex = b64(cellOf(1180));
   const inputs = [
     bodyText(cellHex), `{"type":"${CARRIER_LETTER_V1_TYPE}"}`, `{"cell":"${cellHex}","type":"${CARRIER_LETTER_V1_TYPE}"}`,
-    `{"type":"${CARRIER_LETTER_V1_TYPE}","cell":"${cellHex.toUpperCase()}"}`, bodyText('00'), ' ' + bodyText('00'.repeat(9000)), `{"type":"svrnty-giver-set-v1"}`, '[]', '{', '',
+    `{"type":"${CARRIER_LETTER_V1_TYPE}","cell":"${cellHex.toUpperCase()}"}`, bodyText('AA=='), ' ' + bodyText('AAAA'.repeat(3000)), `{"type":"svrnty-giver-set-v1"}`, '[]', '{', '',
   ].map(body);
   for (const b of inputs) {
     assert.equal(typeOfBody(b) === CARRIER_LETTER_V1_TYPE, parseCarrierLetter(b) !== null, dec.decode(b).slice(0, 50));
@@ -178,7 +218,7 @@ test('L8 static: the name has no _WIRE_TYPE and the file imports nothing of iden
   const s = readFileSync(SRC, 'utf8');
   assert.ok(!/_WIRE_TYPE/.test(s));
   const froms = [...s.matchAll(/from '([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(froms.sort(), ['./body-frame', './update-seal', '@noble/hashes/utils.js']);
+  assert.deepEqual(froms.sort(), ['./body-frame', './update-seal']);
   assert.ok(!/\b(fetch|indexedDB|localStorage|crypto\.subtle)\b/.test(s), 'pure: no I/O');
 });
 

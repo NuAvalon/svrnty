@@ -58,10 +58,11 @@ export interface CarrierBindingPorts {
 }
 
 /**
- * The envelope the relay stores, per sealed cell length: a letter of the cell behind a gate frame, sealed for a v2 box. Fixed per class, measured on 3 recipients
- * x 20 seals each with a fresh pass, id and nonce (min = max). A test pins each answer against a real seal.
+ * The envelope the relay stores, per sealed cell length: a letter of the cell behind a gate frame, sealed for a v2 box. For the base64 letter each answer was
+ * measured on one real seal per class (one recipient); a test pins each answer against a real seal. That the length is fixed per class (min = max over fresh
+ * passes, ids and nonces) was measured for the earlier hex letter (3 recipients x 20 seals), not again for this one.
  */
-export const CARRIER_ENVELOPE_SIZE: Readonly<Record<number, number>> = Object.freeze({ 348: 3358, 1180: 5578, 8348: 24690 });
+export const CARRIER_ENVELOPE_SIZE: Readonly<Record<number, number>> = Object.freeze({ 348: 3050, 1180: 4530, 8348: 17274 });
 
 /**
  * An upper bound on the largest request body this binding can post: its largest envelope as the blob inside {mailbox_id, blob}. The envelope is JSON text, so
