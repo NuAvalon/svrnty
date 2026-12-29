@@ -9,6 +9,7 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import { createUpdateCarrier, memoryCarrierStore, memoryDeviceStore, type CarrierDeps, type CarrierKeySets, type CarrierStore, type PeerState, type UpdateCarrier } from './update-carrier';
 import { pairKeyId } from './update-seal';
 import { A, B, DAY, EPOCH, K2, PAIR, R, cur, world } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 type World = ReturnType<typeof world>;
 
@@ -23,7 +24,7 @@ function solo(me: string, peers: string[], over: Partial<CarrierDeps> = {}, stor
   const deps: CarrierDeps = {
     me, store, device: memoryDeviceStore(), now: () => t.now, gOf: async () => 0,
     keys: async () => ({ current: cur(PAIR), others: [] }),
-    transport: {
+    transport: { storedSize: testStoredSize,
       async depositBatch(cells) {
         return cells.map((c) => {
           wire.push({ to: c.peer, blob: c.sealed });
@@ -223,7 +224,7 @@ async function soloSets(me: string, peer: string, sets: CarrierKeySets) {
   const t = { now: 0 }; const net = { accepts: true }; const wire: Uint8Array[] = []; const store = memoryCarrierStore();
   const c = createUpdateCarrier({
     me, store, device: memoryDeviceStore(), now: () => t.now, gOf: async () => 0, keys: async () => sets,
-    transport: { async depositBatch(cells) { return cells.map((x) => { if (net.accepts) wire.push(x.sealed); return { peer: x.peer, mailboxAck: net.accepts, ...(net.accepts ? { holdUntil: t.now + 30 * DAY } : {}) }; }); } },
+    transport: { storedSize: testStoredSize, async depositBatch(cells) { return cells.map((x) => { if (net.accepts) wire.push(x.sealed); return { peer: x.peer, mailboxAck: net.accepts, ...(net.accepts ? { holdUntil: t.now + 30 * DAY } : {}) }; }); } },
   });
   await store.putRow(R(peer), linked(), Infinity);
   return { c, t, net, wire };
@@ -301,7 +302,7 @@ test('V6-N1 an ack owed again after its upload failed carries the same answer: s
       if (ctx.kind === 'ack') asked.push(ctx.answers ? bytesToHex(ctx.answers) : null);
       return new Uint8Array(80);
     },
-    transport: {
+    transport: { storedSize: testStoredSize,
       async depositBatch(cells) {
         if (down) throw new Error('offline');
         return cells.map((c) => ({ peer: c.peer, mailboxAck: true, holdUntil: DAY }));

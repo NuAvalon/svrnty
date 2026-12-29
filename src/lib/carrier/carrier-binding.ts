@@ -1,0 +1,117 @@
+// src/lib/carrier/carrier-binding.ts
+// The carrier's way out for ONE owner: the ports createCarrierTransport needs, and the size the relay stores for each cell.
+//
+//  • ONLY THE v2 ROAD. routeFor passes the planner's class through; the transport sends nothing but v2 and counts the rest. No gate config = dark = v1.
+//  • THE ROUTE IS ASKED TWICE. routeFor plans an empty body only to learn the box (the planner reads, it writes nothing). At the seal the letter itself is
+//    planned again, and it is sealed only if that answer is v2 for the very box the transport handed. Never a route remembered from the first ask.
+//  • THE LETTER BEHIND THE GATE FRAME, SEALED FOR A v2 BOX: the letter of the cell, framed by the plan built for exactly those bytes, then sealForV2Box.
+//    HYBRID ONLY: no ML-KEM key = nothing sealed, never a classical seal.
+//  • THEIR KEYS AT EVERY SEAL: the hold is asked first, for every DID on the person's contact rows. Unsettled, a throw, a wrong answer, or no DID at all = nothing
+//    leaves (stricter than Know, which treats a person with no DID as settled).
+//  • THE SIZE: one fixed envelope length per class, measured over real seals; any other length throws. A seal longer than its class's size is not sent, so a
+//    changed seal is a refused send, never a silent undercount of the relay's budget.
+//  • Every refusal is a throw: the transport counts it ('seal-error', 'latch-error', 'route-error') and the cell waits. No throw carries a key or a letter.
+//
+// NOT WIRED: nothing outside tests builds a transport from this yet.
+
+import { sealForV2Box } from '../crypto/living-book-sleeve';
+import { routeV2Send, frameFromPlan, type RouteGate, type RoutePorts } from '../sync/v2-send-route';
+import type { CarrierTransportDeps } from './carrier-transport';
+import { encodeCarrierLetter } from './carrier-letter';
+
+/** The person as the owner's book holds them now: their keys and every DID on their contact rows. */
+export interface CarrierRecipient {
+  publicKeyArmored: string;
+  /** ML-KEM-1024 public key (base64). Absent or empty = nothing is sealed. */
+  pqKemPublicKey?: string;
+  dids: readonly string[];
+}
+
+export interface CarrierBindingPorts {
+  /** The person read now, or null when they are not in the book. */
+  recipient(peer: string): Promise<CarrierRecipient | null>;
+  /** The store's latch; a throw is passed on (the transport counts latch-error and holds). */
+  isLatched(peer: string): Promise<boolean>;
+  /** The identity hold: one answer per DID, true = unsettled. */
+  keysUnsettled(dids: readonly string[]): Promise<boolean[]>;
+  /** The v2 road's gate config. Undefined = dark: every route is v1, which the transport never sends. No default. */
+  gate: RouteGate | undefined;
+  ports?: RoutePorts;
+  /** Test seam: the route helper. */
+  route?: (a: Parameters<typeof routeV2Send>[0]) => ReturnType<typeof routeV2Send>;
+  /** Test seam: the size table (the real one is CARRIER_ENVELOPE_SIZE). */
+  envelopeSizes?: Readonly<Record<number, number>>;
+  fetch: CarrierTransportDeps['fetch'];
+  relayBase: string;
+  now(): number;
+  count: CarrierTransportDeps['count'];
+  maxPerWindow: number;
+  /** The relay's byte limit per window. Must hold the largest body this binding can post (carrierLargestBody), else nothing is built. */
+  maxBytesPerWindow: number;
+  windowMs: number;
+  postTimeoutMs: number;
+  callBudgetMs: number;
+  restMs: number;
+  holdMs: number;
+}
+
+/**
+ * The envelope the relay stores, per sealed cell length: a letter of the cell behind a gate frame, sealed for a v2 box. Fixed per class, measured on 3 recipients
+ * x 20 seals each with a fresh pass, id and nonce (min = max). A test pins each answer against a real seal.
+ */
+export const CARRIER_ENVELOPE_SIZE: Readonly<Record<number, number>> = Object.freeze({ 348: 3358, 1180: 5578, 8348: 24690 });
+
+/**
+ * An upper bound on the largest request body this binding can post: its largest envelope as the blob inside {mailbox_id, blob}. The envelope is JSON text, so
+ * writing it as a JSON string at most doubles it (a quote or a backslash gains one backslash; it holds no raw control characters). A test checks it holds a real one.
+ */
+export function carrierLargestBody(sizes: Readonly<Record<number, number>> = CARRIER_ENVELOPE_SIZE): number {
+  const wrapper = new TextEncoder().encode(JSON.stringify({ mailbox_id: 'mbx2_' + '0'.repeat(64), blob: '' })).length;
+  return wrapper + 2 * Math.max(...Object.values(sizes));
+}
+
+export function carrierTransportDepsFor(owner: string, p: CarrierBindingPorts): CarrierTransportDeps {
+  const route = p.route ?? routeV2Send;
+  const sizes = p.envelopeSizes ?? CARRIER_ENVELOPE_SIZE;
+  // A limit smaller than the largest body would put that cell off every window, unheard of: refused here, at the start.
+  if (!Number.isInteger(p.maxBytesPerWindow) || p.maxBytesPerWindow < carrierLargestBody(sizes)) throw new Error('the byte limit cannot hold the largest body');
+  const storedSize = (sealedLength: number): number => {
+    const size = Object.prototype.hasOwnProperty.call(sizes, sealedLength) ? sizes[sealedLength] : undefined;
+    if (typeof size !== 'number' || !Number.isInteger(size) || size < sealedLength) throw new Error('no envelope size for this cell length');
+    return size;
+  };
+  return {
+    async routeFor(peer) {
+      const r = await route({ owner, peer, body: new Uint8Array(0), now: p.now(), gate: p.gate, ports: p.ports });
+      return r.kind === 'v2' ? { route: 'v2', mailboxId: r.mailboxId } : { route: r.kind };
+    },
+    isLatched: (peer) => p.isLatched(peer),
+    async sealForBox(cell, box) {
+      const to = await p.recipient(cell.peer);
+      if (!to) throw new Error('not in the book');
+      if (to.dids.length === 0) throw new Error('no identity to ask the hold for');
+      const unsettled = await p.keysUnsettled(to.dids);
+      if (unsettled.length !== to.dids.length || unsettled.some((u) => u !== false)) throw new Error('keys not settled');
+      if (typeof to.pqKemPublicKey !== 'string' || to.pqKemPublicKey.length === 0) throw new Error('no ML-KEM key');
+      const letter = encodeCarrierLetter(cell.sealed);
+      const plan = await route({ owner, peer: cell.peer, body: letter, now: p.now(), gate: p.gate, ports: p.ports });
+      if (plan.kind !== 'v2' || plan.mailboxId !== box) throw new Error('the route changed before the seal');
+      const blob = await sealForV2Box(frameFromPlan(plan, letter)(letter), to.publicKeyArmored, to.pqKemPublicKey);
+      const bytes = new TextEncoder().encode(blob);
+      if (bytes.length > storedSize(cell.sealed.length)) throw new Error('the envelope is longer than its class');
+      return bytes;
+    },
+    fetch: p.fetch,
+    relayBase: p.relayBase,
+    now: p.now,
+    count: p.count,
+    maxPerWindow: p.maxPerWindow,
+    maxBytesPerWindow: p.maxBytesPerWindow,
+    windowMs: p.windowMs,
+    postTimeoutMs: p.postTimeoutMs,
+    callBudgetMs: p.callBudgetMs,
+    restMs: p.restMs,
+    holdMs: p.holdMs,
+    storedSize,
+  };
+}

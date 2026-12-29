@@ -12,6 +12,7 @@ import { carrierRelinkReading, carrierRowId, createUpdateCarrier, memoryCarrierS
 import { pairKeyId } from '@/lib/carrier/update-seal';
 import { peerTagFor, sealedSide, type SealedSide } from '@/lib/carrier/carrier-store-test-fixture';
 import type { SealedCarrierStores } from '@/lib/carrier/carrier-store';
+import { testStoredSize } from '@/lib/carrier/carrier-size-test-kit';
 
 const PASS = 'is-linked-test-passphrase';
 let n = 0;
@@ -70,7 +71,7 @@ async function carrierHolder(peer: string, opts: { relinkRow?: boolean; relinkOw
   const carrier = createUpdateCarrier({
     me: OTHER,
     keys: async () => ({ current: { key: PAIR_KEY, passId: 'pass1' }, others: [] }),
-    transport: { depositBatch: async (cells: { peer: string; sealed: Uint8Array }[]) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) } as unknown as CarrierTransport,
+    transport: { storedSize: testStoredSize, depositBatch: async (cells: { peer: string; sealed: Uint8Array }[]) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) } as unknown as CarrierTransport,
     store,
     device: memoryDeviceStore(),
     repairs,
@@ -86,7 +87,7 @@ async function realLinkedOwner(o: string, peer = P): Promise<void> {
 }
 
 const OLD_PAIR_KEY = new Uint8Array(32).fill(7);
-const ackTransport = (): CarrierTransport => ({
+const ackTransport = (): CarrierTransport => ({ storedSize: testStoredSize,
   depositBatch: async (cells) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })),
 });
 
@@ -369,7 +370,7 @@ test('L15 REAL CARRIER STORES IN THE HOLDER: the carrier-held row reading carrie
     const carrier = createUpdateCarrier({
       me: o,
       keys: async () => ({ current: { key: PAIR_KEY, passId: 'pass1' }, others: [] }),
-      transport: { depositBatch: async (cells: { peer: string; sealed: Uint8Array }[]) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) } as unknown as CarrierTransport,
+      transport: { storedSize: testStoredSize, depositBatch: async (cells: { peer: string; sealed: Uint8Array }[]) => cells.map((c) => ({ peer: c.peer, mailboxAck: true })) } as unknown as CarrierTransport,
       store: stores.store,
       device: stores.device,
       repairs: stores.repairs,

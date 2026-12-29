@@ -21,6 +21,7 @@ import { unframeBody } from './body-frame';
 import { SLOT_BYTES, decodeInner, deriveRestoreKey, deriveUpdateKey, openBlob, pairKeyId } from './update-seal';
 import { ownerOf, sealedSide, serialized } from './carrier-store-test-fixture';
 import { A, B, PAIR, EPOCH, DAY, HOUR, K2, R, PID, SEALED, cur, world, send } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 type World = ReturnType<typeof world>;
 type Clock = { now: number };
@@ -57,7 +58,7 @@ function phoneWith(w: World, me: string, now: () => number, more: Partial<Carrie
   return createUpdateCarrier({
     me,
     keys: async (peer) => (w.keySets.has(`${me}>${peer}`) ? (w.keySets.get(`${me}>${peer}`) ?? null) : { current: cur(PAIR), others: [] }),
-    transport: {
+    transport: { storedSize: testStoredSize,
       async depositBatch(cells) {
         return cells.map((c) => {
           w.deposits.push({ from: me, to: c.peer, blob: c.sealed });

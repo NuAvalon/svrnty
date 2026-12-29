@@ -277,6 +277,11 @@ export interface CarrierTransport {
   depositBatch(
     cells: { peer: string; sealed: Uint8Array }[],
   ): Promise<{ peer: string; mailboxAck: boolean; holdUntil?: number; remaining?: number; deferred?: boolean }[]>;
+  /**
+   * What the relay stores for a cell of this sealed length (the envelope as posted): the carrier counts its hourly headroom in it. Told
+   * only the length. Anything but a whole number at least that length, or a throw, holds the cell for a retry (sizeFaults); no fallback.
+   */
+  storedSize(sealedLength: number): number;
   // `deferred: true` = the transport held the cell back, for its own window or because the relay said "too many requests"; holdUntil is
   // the time the transport gives. Never accepted, never counted as a refusal: like a cell held for our own headroom, the wait does not grow.
 }
@@ -611,6 +616,8 @@ export interface UpdateCarrier {
   onPhoneAcked(handler: (peer: string, ref: string) => Promise<void>): void;
   /** How often a slotFor hook threw, took too long or returned the wrong length since this carrier started (each time the carrier's filler went out). */
   slotFaults(): number;
+  /** How often the transport's storedSize threw or gave a size that is not a whole number at least the cell's length (each time that cell waited a minute). */
+  sizeFaults(): number;
   /** Since this carrier started: feature handlers that threw (the update stays in the row and is handed over again), and used updates dropped because this app version does not know their tag. */
   deliveryFaults(): { thrown: number; unknownTag: number; hooks: number };
   /** Times a parting cell could not be sealed, kept, read or written (see PARTING CELLS): counted, never thrown. */
@@ -635,8 +642,6 @@ export const BUDGET_WINDOW_MS = 3_600_000;
 export const HOURLY_BUDGET_BYTES = 128 * 1024 * 1024;
 /** Share of the hourly budget a bulk batch never uses, so a small update (a Block) still goes out that hour. PROPOSAL: the owner's number. */
 export const HEADROOM_FRACTION = 0.1;
-/** What the relay stores for a sealed cell of this length (base64: 4 bytes per 3). */
-export const storedBytes = (sealedLength: number): number => Math.ceil(sealedLength / 3) * 4;
 /** The byte budget never holds back a sealed cell up to the size of a full letter. */
 const UPDATE_SEALED_MAX = CLASS_BODY_SIZE.letter + SEAL_OVERHEAD_BYTES;
 /** Ordinary updates: no phone ack from anyone for this long raises the relay notice (placeholder). */
@@ -924,6 +929,8 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
   const ackLater = new Set<string>();
   /** slotFor failures since this carrier started. */
   let slotFaultCount = 0;
+  /** storedSize failures since this carrier started. */
+  let sizeFaultCount = 0;
   let eraFloorFaultCount = 0;
   /** Rows whose contact's era floor could not be read or raised: they stay in doubt although the row itself reads. */
   const floorDoubt = new Set<string>();
@@ -1504,6 +1511,24 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     if (cells.length === 0) return [];
     const go: Cell[] = [];
     const wait: Cell[] = [];
+    /** Cells whose size the transport could not give: held a minute, not a refusal; an ack among them is owed again. */
+    const sizeless: Cell[] = [];
+    /** One size per cell per look, asked once (the transport is told only the length). */
+    const sizes = new Map<Cell, number>();
+    const sizeOf = (c: Cell) => sizes.get(c)!;
+    for (const c of cells) {
+      let n: number;
+      try {
+        n = deps.transport.storedSize(c.sealed.length);
+      } catch {
+        n = NaN;
+      }
+      if (Number.isInteger(n) && n >= c.sealed.length) sizes.set(c, n);
+      else {
+        sizeFaultCount += 1;
+        sizeless.push(c);
+      }
+    }
     let sent: SentEntry[] = [];
     let full = false;
     // This upload's entry: corrected by its id after the replies (deferred cells were charged but never stored by the relay).
@@ -1538,13 +1563,14 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           : budget - sent.reduce((n, e) => n + e.bytes, 0);
       const floor = budget * HEADROOM_FRACTION;
       for (const c of cells) {
-        const b = storedBytes(c.sealed.length);
+        if (!sizes.has(c)) continue;
+        const b = sizeOf(c);
         if (c.sealed.length <= UPDATE_SEALED_MAX || left - b >= floor) {
           go.push(c);
           left -= b;
         } else wait.push(c);
       }
-      if (go.length > 0) mine = { at: now, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0), id: bytesToHex(crypto.getRandomValues(new Uint8Array(8))) };
+      if (go.length > 0) mine = { at: now, bytes: go.reduce((n, c) => n + sizeOf(c), 0), id: bytesToHex(crypto.getRandomValues(new Uint8Array(8))) };
       if (mine && deps.store.putSent && !full) {
         try {
           await deps.store.putSent([...sent, mine]);
@@ -1554,7 +1580,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           sentWriteFailed = true;
           full = true;
           for (let i = go.length - 1; i >= 0; i--) if (go[i].sealed.length > UPDATE_SEALED_MAX) wait.unshift(...go.splice(i, 1));
-          mine = go.length > 0 ? { ...mine, bytes: go.reduce((n, c) => n + storedBytes(c.sealed.length), 0) } : null;
+          mine = go.length > 0 ? { ...mine, bytes: go.reduce((n, c) => n + sizeOf(c), 0) } : null;
         }
       }
       if (mine && full && deps.store.putSent) {
@@ -1595,7 +1621,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     const deferred = (i: number) => replies[i]?.peer === go[i].peer && replies[i]?.deferred === true;
     // Deferred cells were charged before the upload but never stored by the relay (not posted, or answered "too many requests", which the relay does not charge): take their bytes back off THIS upload's entry (by id, never by time).
     // Refused and accepted cells stay charged. A failed correction leaves the charge (too much counted is the safe side).
-    const unsent = go.reduce((n, c, i) => (deferred(i) ? n + storedBytes(c.sealed.length) : n), 0);
+    const unsent = go.reduce((n, c, i) => (deferred(i) ? n + sizeOf(c) : n), 0);
     if (mine && unsent > 0) {
       const id = mine.id;
       await locked(async () => {
@@ -1652,15 +1678,24 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
           e.holdUntil = freesAt; // waited for our own headroom: not a refusal, so the backoff doesn't grow
         });
       }
+      for (const c of sizeless) {
+        await track(c, (e) => {
+          e.mailboxAck = false;
+          e.holdUntil = now + RETRY_MS; // no size to count it at: tried again in a minute, not a refusal
+        });
+      }
       // The mailbox answered for these rows: every entry's backoff starts over.
       for (const row of acked) for (const e of touched.get(row)?.out ?? []) delete e.refusals;
       await saveMany(touched);
     });
-    await oweAcksAgain(go.flatMap((c, i) => (c.ack && !accepted(i) ? [{ c, hold: replies[i]?.holdUntil }] : [])));
+    await oweAcksAgain([
+      ...go.flatMap((c, i) => (c.ack && !accepted(i) ? [{ c, hold: replies[i]?.holdUntil }] : [])),
+      ...sizeless.filter((c) => c.ack).map((c) => ({ c })),
+    ]);
     // Per contact: true only when the mailbox acked every cell of this upload for it (a cell held back for headroom counts as not).
     const said = new Map<string, boolean>();
     go.forEach((c, i) => said.set(c.peer, (said.get(c.peer) ?? true) && accepted(i)));
-    for (const c of wait) said.set(c.peer, false);
+    for (const c of [...wait, ...sizeless]) said.set(c.peer, false);
     return [...said].map(([peer, mailboxAck]) => ({ peer, mailboxAck }));
   }
 
@@ -2784,6 +2819,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     },
 
     slotFaults: () => slotFaultCount,
+    sizeFaults: () => sizeFaultCount,
 
     deliveryFaults: () => ({ thrown: handlerThrowCount, unknownTag: unknownTagCount, hooks: hookFaultCount }),
     partingFaults: () => partingFaultCount,

@@ -25,6 +25,7 @@ import {
 } from './update-seal';
 
 import { A, B, PAIR, EPOCH, DAY, big, R, PID, cur, world, send, cellsFrom, K2, setKeys } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 type World = ReturnType<typeof world>;
 
@@ -195,7 +196,7 @@ test('KEY SETS: keys that cannot be read right now leave the rows alone', async 
       return { current: cur(PAIR), others: [] };
     },
     device: w.devices.get(A)!,
-    transport: { depositBatch: async (cells) => cells.map((x) => ({ peer: x.peer, mailboxAck: true })) },
+    transport: { storedSize: testStoredSize, depositBatch: async (cells) => cells.map((x) => ({ peer: x.peer, mailboxAck: true })) },
     store,
     gOf: async () => 0,
     now: () => 0,

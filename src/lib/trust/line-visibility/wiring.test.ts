@@ -61,6 +61,7 @@ class FakeUpdateCarrier implements UpdateCarrier {
   async repair(): Promise<'none' | 'reset' | 'held'> { return 'none'; }
   onPhoneAcked(): void {}
   slotFaults(): number { return 0; }
+  sizeFaults(): number { return 0; }
   deliveryFaults(): { thrown: number; unknownTag: number; hooks: number } { return { thrown: 0, unknownTag: 0, hooks: 0 }; }
   partingFaults(): number { return 0; }
   eraFloorFaults(): number { return 0; }

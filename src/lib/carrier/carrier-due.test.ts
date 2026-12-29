@@ -21,6 +21,7 @@ import {
 } from './update-carrier';
 import { ownerOf, sealedSide } from './carrier-store-test-fixture';
 import { decodeInner, deriveRestoreKey, openBlob, pairKeyId } from './update-seal';
+import { testStoredSize } from './carrier-size-test-kit';
 
 const DAY = 86_400_000;
 const PAIR = new Uint8Array(32).fill(9);
@@ -65,7 +66,7 @@ async function phone(n: number, opts: { mailboxUp?: boolean; linked?: boolean } 
     const c = createUpdateCarrier({
       me: ME,
       keys: async (peer) => keys.get(peer) ?? { current: { key: PAIR, passId: 'p1' }, others: [] },
-      transport: {
+      transport: { storedSize: testStoredSize,
         async depositBatch(cells) {
           if (net.offline) throw new Error('offline');
           count.deposits++;
@@ -112,7 +113,7 @@ function contactOf(p: Phone, peer: string) {
   const c = createUpdateCarrier({
     me: peer,
     keys: async () => ({ current: { key: PAIR, passId: 'p1' }, others: [] }),
-    transport: {
+    transport: { storedSize: testStoredSize,
       async depositBatch(cells) {
         for (const x of cells) box.push(x.sealed);
         return cells.map((x) => ({ peer: x.peer, mailboxAck: true }));

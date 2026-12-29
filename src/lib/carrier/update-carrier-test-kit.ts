@@ -5,6 +5,7 @@ import { bytesToHex } from '@noble/hashes/utils.js';
 import { carrierRowId, createUpdateCarrier, memoryCarrierStore, memoryDeviceStore, type CarrierDeps, type UpdateCarrier } from './update-carrier';
 import { ownerOf, sealedSide, serialized } from './carrier-store-test-fixture';
 import { pairKeyId } from './update-seal';
+import { testStoredSize } from './carrier-size-test-kit';
 
 export const A = 'a'.repeat(64);
 export const B = 'b'.repeat(64);
@@ -68,6 +69,7 @@ export function world(holdMs = 30 * DAY) {
       },
       device,
       transport: {
+        storedSize: testStoredSize,
         async depositBatch(cells) {
           return cells.map((c) => {
             deposits.push({ from: me, to: c.peer, blob: c.sealed });

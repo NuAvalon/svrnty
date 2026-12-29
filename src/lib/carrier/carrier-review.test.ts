@@ -9,6 +9,7 @@ import { createUpdateCarrier, memoryCarrierStore, memoryDeviceStore, type Carrie
 import { sealedSide } from './carrier-store-test-fixture';
 import { pairKeyId } from './update-seal';
 import { A, B, C, D, E, DAY, HOUR, EPOCH, K2, PAIR, PID, R, cur, send, world } from './update-carrier-test-kit';
+import { testStoredSize } from './carrier-size-test-kit';
 
 const linked = (): PeerState => ({ nextSeq: '1', myEpoch: bytesToHex(EPOCH), rowSecret: 'a5'.repeat(16), opened: true, recvEpoch: bytesToHex(EPOCH), takes: 1, era: 1, ackSeq: '0', peerAckSeq: '0', out: [], recvHighest: '0', held: [], ackOwedAt: null, ended: false });
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -22,7 +23,7 @@ function solo(me: string, peers: string[], over: Partial<CarrierDeps> = {}, stor
   const deps: CarrierDeps = {
     me, store, device: memoryDeviceStore(), now: () => t.now, gOf: async () => 0,
     keys: async () => ({ current: cur(PAIR), others: [] }),
-    transport: { async depositBatch(cells) {
+    transport: { storedSize: testStoredSize, async depositBatch(cells) {
       if (net.mode === 'throws') throw new Error('offline');
       return cells.map((c) => { wire.push({ to: c.peer, blob: c.sealed }); return { peer: c.peer, mailboxAck: true, holdUntil: t.now + 30 * DAY }; });
     } },
@@ -89,7 +90,7 @@ test('P3 sendBatch is all or nothing: before anything is uploaded every contact 
   for (const failing of [false, true]) {
     const side = sealedSide('f'.repeat(64));
     let uploaded = false;
-    const s = solo(A, [B, C, D, E], { transport: { depositBatch: async (cells) => { uploaded = true; return cells.map((c) => ({ peer: c.peer, mailboxAck: true })); } } }, side.store);
+    const s = solo(A, [B, C, D, E], { transport: { storedSize: testStoredSize, depositBatch: async (cells) => { uploaded = true; return cells.map((c) => ({ peer: c.peer, mailboxAck: true })); } } }, side.store);
     await s.ready;
     const real = side.kv.swapAll.bind(side.kv);
     const before: number[] = []; // per row write before the upload: how many rows it holds

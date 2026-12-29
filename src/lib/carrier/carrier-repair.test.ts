@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { CarrierRowUnreadableError, RESETS_PER_DAY, carrierRowId, createUpdateCarrier, type CarrierKeySets, type ResetHeld, type UpdateCarrier } from './update-carrier';
 import { ownerOf, peerTagFor, sealedSide, sealerFor, type SealedSide } from './carrier-store-test-fixture';
 import { deriveRestoreKey, pairKeyId, sealKeyId } from './update-seal';
+import { testStoredSize } from './carrier-size-test-kit';
 
 const CODE = readFileSync(join(__dirname, 'update-carrier.ts'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:\w'"`])\/\/.*$/gm, '$1');
 
@@ -47,7 +48,7 @@ function world() {
     p.c = createUpdateCarrier({
       me,
       keys: async (peer) => keySets.get(`${me}>${peer}`) ?? { current: { key: PAIR, passId: 'p1' }, others: [] },
-      transport: {
+      transport: { storedSize: testStoredSize,
         async depositBatch(cells) {
           return cells.map((c) => {
             if (!mailboxUp) return { peer: c.peer, mailboxAck: false };
