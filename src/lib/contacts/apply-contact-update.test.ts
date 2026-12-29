@@ -8,6 +8,7 @@ import {
   applyVerifiedContactUpdate,
   ContactUpdateApplyRejected,
   CONTACT_UPDATE_ALLOWED_FIELDS,
+  placesWritten,
   type StoredContact,
   type VerifiedContactUpdate,
 } from './apply-contact-update';
@@ -302,4 +303,34 @@ test('apply allowlist ≡ verify allowlist (no drift — the lockstep guard)', a
     [...CONTACT_UPDATE_ALLOWED_FIELDS].sort(),
     [...verify.CONTACT_UPDATE_ALLOWED_FIELDS].sort(),
   );
+});
+
+// ── What an update writes: when may an older one be skipped? ────────────────
+
+test('placesWritten agrees with applying: an older update can be skipped exactly when a newer one writes every place it writes', () => {
+  const one: Array<Record<string, unknown>> = [
+    { display_name: 'A' }, { note: 'n' }, { emails: ['a@x.test'] }, { emails: ['b@x.test', 'c@x.test'] }, { emails: [] }, { phones: ['+1'] }, { phones: [] },
+    { urls: ['https://a.test'] }, { urls: [] }, { handles: { signal: 's' } }, { handles: { signal: '' } }, { handles: { telegram: 't' } }, { handles: { signal: 'q', telegram: 'r' } }, { handles: {} },
+  ];
+  assert.deepEqual(new Set(one.flatMap((d) => Object.keys(d))), new Set(CONTACT_UPDATE_ALLOWED_FIELDS), 'every field an update may carry is asked');
+  const field = (d: Record<string, unknown>) => Object.keys(d)[0];
+  const all = [...one, ...one.flatMap((x, i) => one.slice(i + 1).filter((y) => field(x) !== field(y)).map((y) => ({ ...x, ...y })))];
+  const bases = [
+    contact(),
+    contact({ notes: 'old', emails: ['alice@old.example'], phone: '+0', phones: ['+0'], contact_info: { handles: { signal: 'old', telegram: 'old' }, urls: ['https://old.test'] } }),
+  ];
+  const put = (c: StoredContact, delta: Record<string, unknown>, version: number) =>
+    applyVerifiedContactUpdate(c, update({ version, changed_fields: Object.keys(delta), delta }), NOW).next;
+  const same = (x: unknown, y: unknown) => { try { assert.deepEqual(x, y); return true; } catch { return false; } };
+  let skipped = 0;
+  // The newer one always carries other values, so that a place both write shows which of the two wrote it.
+  const other = (d: Record<string, unknown>) => JSON.parse(JSON.stringify(d).replaceAll('x.test', 'y.test').replaceAll('a.test', 'z.test').replaceAll('"A"', '"B"').replaceAll('"n"', '"m"').replaceAll('+1', '+2').replaceAll('"s"', '"u"').replaceAll('"t"', '"w"')) as Record<string, unknown>;
+  for (const older of all) for (const newer of all.map(other)) {
+    const have = new Set(placesWritten(newer));
+    const covered = placesWritten(older).every((p) => have.has(p));
+    if (covered) skipped += 1;
+    const equal = bases.every((c) => same(put(put(c, older, 2), newer, 3), put(c, newer, 3)));
+    assert.equal(equal, covered, `${JSON.stringify(older)} then ${JSON.stringify(newer)}`);
+  }
+  assert.ok(skipped > 100 && skipped < all.length ** 2 / 2, `control: both kinds of pairs were met (${skipped} of ${all.length ** 2})`);
 });

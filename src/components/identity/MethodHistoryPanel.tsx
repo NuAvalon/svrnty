@@ -43,7 +43,6 @@ export function MethodHistoryPanel({
   peerFingerprint,
   peerName,
   revisions,
-  peerWireVersion,
   onHistoryChange,
 }: {
   ownerFingerprint: string;
@@ -51,8 +50,6 @@ export function MethodHistoryPanel({
   revisions: MethodRevision[];
   /** The fresh book name for peerFingerprint, used only at draw time for owed outcome lines. */
   peerName?: string;
-  /** Peer's last accepted wire version (bookkeeping) — display only. */
-  peerWireVersion?: number | null;
   onHistoryChange?: () => void;
 }) {
   const [status, setStatus] = useState<string | null>(null);
@@ -144,11 +141,6 @@ export function MethodHistoryPanel({
         ) : historyState === 'ok' ? (
           <span style={{ fontSize: 11 }}>no local revisions yet</span>
         ) : null}
-        {typeof peerWireVersion === 'number' && peerWireVersion > 0 && (
-          <span style={{ fontSize: 11, color: E.dim }}>
-            peer card wire v{peerWireVersion}
-          </span>
-        )}
       </div>
 
       <p style={{ margin: 0, lineHeight: 1.45, fontSize: 11 }}>

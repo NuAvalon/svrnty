@@ -226,6 +226,20 @@ const FIELD_MAP: Readonly<Record<string, FieldSetter>> = {
  *  so that coverage check moves from runtime to CI (closes allowlist ≡ FIELD_MAP-domain). */
 export const CONTACT_UPDATE_FIELD_MAP_KEYS: ReadonlySet<string> = new Set(Object.keys(FIELD_MAP));
 
+/**
+ * The places of the stored contact that FIELD_MAP writes for this delta. When a newer update writes every place an older one writes, applying the
+ * older one first changes nothing in the end; otherwise it does, so the older one may not be dropped. Two setters write less than their field's name
+ * says: handles are merged one by one, and an EMPTY list of emails or phones leaves the primary one as it is. Kept beside the map, and compared with
+ * what applying really does in the tests.
+ */
+export function placesWritten(delta: Record<string, unknown>): string[] {
+  return Object.entries(delta).flatMap(([field, v]) => {
+    if (field === 'handles' && isPlainObject(v)) return [field, ...Object.keys(v).map((k) => `handles.${k}`)];
+    if ((field === 'emails' || field === 'phones') && Array.isArray(v) && v.length > 0) return [field, `${field}.primary`];
+    return [field];
+  });
+}
+
 function asString(v: unknown): string {
   if (typeof v !== 'string') throw new ContactUpdateApplyRejected('field-not-mappable', `expected string, got ${typeof v}`);
   return v;
