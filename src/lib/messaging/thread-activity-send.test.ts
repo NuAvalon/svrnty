@@ -50,6 +50,7 @@ async function flow() {
       ratchet,
       putNote: async (_n: NoteRecord) => {},
       listThreads: async () => threads,
+      listNotes: async () => [],
       putThread: async (t: NoteThread) => { puts.push(t); },
     },
   });

@@ -6,7 +6,7 @@ import { parseSentAtMs } from '@/lib/messaging/session-adopt-policy';
 import { RELAY_ENVELOPE_HOLD_MS } from '@/lib/relay/relay-hold';
 import { NOTES_COPY } from './notes-copy';
 
-export type NoteBubbleStatus = 'sent-unconfirmed' | 'no-confirmation' | 'inbound' | 'not-sent' | 'saved' | 'delivered';
+export type NoteBubbleStatus = 'sent-unconfirmed' | 'no-confirmation' | 'inbound' | 'not-sent' | 'saved' | 'delivered' | 'waiting' | 'not-delivered';
 
 /**
  * Outbound status. `delivered` is TRUE only when a cryptographically VERIFIED delivery receipt has
@@ -24,10 +24,15 @@ export function outboundStatus(deposited: boolean, delivered = false): NoteBubbl
  * 'no-confirmation' = the relay took it, longer ago than it holds a letter, and no receipt came. Nothing is stored for it, so a late receipt still shows Delivered.
  * It is only drawn: no sending again, no mark on the person, no Trust and no count may ever start from it. It goes by this device's clock. An agent contact never sends receipts, so there the silence means nothing and the floor stays; so does a date that can't be read.
  */
-export function storedNoteStatus(note: { direction: string; delivered?: unknown; relay?: unknown; sent_at?: unknown }, view?: { nowMs: number; agentContact: boolean }): NoteBubbleStatus {
+export function storedNoteStatus(note: { direction: string; delivered?: unknown; relay?: unknown; sent_at?: unknown; send_again_taken_at?: unknown }, view?: { nowMs: number; agentContact: boolean }): NoteBubbleStatus {
   if (note.direction !== 'outbound') return 'inbound';
   if (note.delivered === true) return 'delivered';
-  if (note.relay === 'taken') return view && !view.agentContact && view.nowMs - parseSentAtMs(note.sent_at) > RELAY_ENVELOPE_HOLD_MS ? 'no-confirmation' : outboundStatus(true);
+  if (note.relay === 'waiting') return 'waiting';
+  if (note.relay === 'not-delivered') return 'not-delivered';
+  if (note.relay === 'taken') {
+    const acceptedAt = typeof note.send_again_taken_at === 'string' ? note.send_again_taken_at : note.sent_at;
+    return view && !view.agentContact && view.nowMs - parseSentAtMs(acceptedAt) > RELAY_ENVELOPE_HOLD_MS ? 'no-confirmation' : outboundStatus(true);
+  }
   return note.relay === 'not-sent' ? outboundStatus(false) : 'saved';
 }
 
@@ -36,6 +41,8 @@ export function statusLabel(status: NoteBubbleStatus): string {
   if (status === 'sent-unconfirmed') return NOTES_COPY.sentToRelay;
   if (status === 'no-confirmation') return NOTES_COPY.noConfirmation;
   if (status === 'not-sent') return NOTES_COPY.notSent;
+  if (status === 'waiting') return NOTES_COPY.waiting;
+  if (status === 'not-delivered') return NOTES_COPY.notDelivered;
   if (status === 'saved') return NOTES_COPY.savedOnly;
   return '';
 }
@@ -81,6 +88,11 @@ export function showRatchetOffLine(a: {
 // claim-sweep:ok guard regex that blocks this claim (TG-1 annotation_ok, Hypatia v1.1.1)
 const FORBIDDEN_LIVE_STATUS = /\b(Delivered|Read|Expired)\b/;
 
+/** The line under the box when Send again did not go out. It speaks about the NOTE: an earlier try that may have arrived rules out "Not sent". */
+export function sendAgainNotSentLine(note: { maybe_taken?: true }): string {
+  return note.maybe_taken === true ? NOTES_COPY.triedUnclear : NOTES_COPY.notSent;
+}
+
 /**
  * Honesty enforcement (Flint [[green-only-if-enforced]]): a label carrying a live-delivery word
  * (Delivered/Read/Expired) is honest ONLY when the status is 'delivered' — i.e. backed by a VERIFIED
@@ -97,7 +109,7 @@ export function statusIsHonest(status: NoteBubbleStatus, text: string): boolean 
   if (FORBIDDEN_LIVE_STATUS.test(text)) return false;
   if (status === 'no-confirmation' || text === NOTES_COPY.noConfirmation) return status === 'no-confirmation' && text === NOTES_COPY.noConfirmation;
   if (status === 'saved' || text === NOTES_COPY.savedOnly) return status === 'saved' && text === NOTES_COPY.savedOnly; // it claims neither a send nor a refusal
-  return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === '';
+  return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === NOTES_COPY.waiting || text === NOTES_COPY.stillPending || text === NOTES_COPY.notDelivered || text === NOTES_COPY.notDeliveredSentAgain || text === NOTES_COPY.sendAgainUnclear || text === NOTES_COPY.triedUnclear || text === NOTES_COPY.sendAgainWriteFailed || text === '';
 }
 
 /**
@@ -107,5 +119,5 @@ export function statusIsHonest(status: NoteBubbleStatus, text: string): boolean 
  */
 export function statusIsHonestFloor(text: string): boolean {
   if (FORBIDDEN_LIVE_STATUS.test(text)) return false;
-  return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === NOTES_COPY.savedOnly || text === '';
+  return text === NOTES_COPY.sentToRelay || text === NOTES_COPY.notSent || text === NOTES_COPY.waiting || text === NOTES_COPY.stillPending || text === NOTES_COPY.notDelivered || text === NOTES_COPY.notDeliveredSentAgain || text === NOTES_COPY.sendAgainUnclear || text === NOTES_COPY.triedUnclear || text === NOTES_COPY.sendAgainWriteFailed || text === NOTES_COPY.savedOnly || text === '';
 }

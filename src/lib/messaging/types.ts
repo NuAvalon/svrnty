@@ -66,10 +66,63 @@ export interface NoteRecord {
    *  note (set on EXACTLY ONE line — the receipt consume seam, after verifyReceiptTag→true; NEVER from a
    *  bare ack, a relay flag, or any unverified signal). Drives the 'delivered' status (notes-status.ts). */
   delivered?: boolean;
-  /** OUTBOUND only: what came of the ONE try to give this note to the relay, written with the row itself from this phone's own result. 'taken' = the
+  /** OUTBOUND only: what the relay path can say about this note, written with the row itself from this phone's own result. 'taken' = the
    *  relay answered 2xx; 'not-sent' = it definitely refused it, or nothing was posted. Never why, never from the wire. Absent = this row can't say
    *  (saved before this field existed, or the result was unclear). Inside the sealed payload only: no plaintext column, index or key name carries it. */
-  relay?: 'taken' | 'not-sent';
+  relay?: 'taken' | 'not-sent' | 'waiting' | 'not-delivered';
+  /** OUTBOUND waiting notes only: the relay-sealed retry state, inside this encrypted record. The blob is the ONLY sealed copy for
+   *  this recipient, capped at 64 KB; it is never exported, backed up or logged. Absent `sealed_blob` means this note is waiting
+   *  behind an older one and has not been sealed yet. */
+  retry?: {
+    sealed_blob?: string;
+    mailbox_id?: string;
+    first_try_at?: string;
+    sealed_at?: string;
+    next_try_at?: string;
+    tries?: number;
+    peer_public_key_armored?: string;
+    peer_pq_kem_public_key?: string;
+    peer_pq_sig_public_key?: string;
+    /** Non-secret public ratchet keys identifying the session instance the inner body was sealed in. Never chain/root/key material. */
+    ratchet_dh_public_key?: string;
+    ratchet_kem_public_key?: string;
+    /** The PERSON queue's next exponential step (0 = RETRY_BASE_MS), handed from a leaving head to the next waiting note. */
+    step?: number;
+    /** At-the-floor sender choice state. It is part of the sealed note row only; no plaintext column or key carries it. */
+    floor?: {
+      asked_at: string;
+      choice?: 'keep' | 'remind';
+      ask_again_at?: string;
+    };
+    reseal?: true;
+    /** A try was posted and no definite refusal answered it: the relay may hold the note. Set before each POST. */
+    maybe_taken?: true;
+  };
+  /** OUTBOUND not-sent rows only: a try before the end may have arrived, so the line never says "Not sent". */
+  maybe_taken?: true;
+  /** OUTBOUND only: the owner-used-one-fresh-try marker for a not-delivered note. Inside this encrypted record, never a plaintext column. */
+  send_again_used?: true;
+  /** OUTBOUND only: how the last user-spent fresh try ended when the row still cannot say delivered. `refused` lets the button come
+   *  back without losing the true "Sent again" line; `unclear` keeps it spent because the bytes may have arrived. */
+  send_again_last?: 'refused' | 'unclear';
+  /** OUTBOUND only: when the relay took this note (ISO), whether that acceptance was the waiting queue's try or a user-spent
+   *  Send again try. The relay-hold clocks run from this acceptance, not from the original letter's sent_at. The field name is
+   *  kept for stored-row compatibility. */
+  send_again_taken_at?: string;
+  /** OUTBOUND only: the sender dropped this waiting note. Its relay state remains exactly 'not-sent'; this mark only lets the row offer the one fresh Send again path. */
+  dropped_waiting?: true;
+  /** OUTBOUND not-delivered notes only: the sealed letter kept on a terminal not-delivered row, so Send again can post the same bytes
+   *  without another ratchet step. This is ciphertext plus a mailbox id inside the encrypted note row only: never logged, rendered or exported. */
+  send_again_sealed?: {
+    sealed_blob: string;
+    mailbox_id: string;
+    sealed_at?: string;
+    peer_public_key_armored?: string;
+    peer_pq_kem_public_key?: string;
+    peer_pq_sig_public_key?: string;
+    ratchet_dh_public_key?: string;
+    ratchet_kem_public_key?: string;
+  };
   /** INBOUND only: present (and true) when the sender was FROZEN (in the book and blocked) as this note arrived, so it is kept as evidence and hidden from every
    *  default reader. Inside the sealed payload only: no plaintext column, index or key name carries it, and an ordinary note has no such key at all. */
   held?: true;

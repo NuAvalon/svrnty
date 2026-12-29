@@ -692,8 +692,8 @@
     },
     {
      "file": "src/lib/sync/receipt-seam.test.ts",
-     "test": "structure v7: the sender status enum has NO failure / couldn",
-     "invariant": "v7: no failure / couldn't-verify state",
+     "test": "the sender status list has no couldn't-verify state, and no copy reads a missing receipt as a failure",
+     "invariant": "v7: no couldn't-verify state. 'not-delivered' and 'waiting' report the relay's answer to a try, never a receipt that failed its check.",
      "resolved": true
     },
     {

@@ -87,6 +87,7 @@ test('T2 noteDepositEstimate covers real deposit bodies and stays inside the rel
           ratchet: memIO().io,
           putNote: async () => {},
           listThreads: async () => [],
+          listNotes: async () => [],
           putThread: async () => {},
         },
       });

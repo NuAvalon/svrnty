@@ -26,6 +26,7 @@ import { initNotesStore, putEncryptedSetting, updateEncryptedSetting } from './s
 import { acceptInboundNote, sendNoteToPeer } from './transport';
 import type { NoteRecord, NoteThread, NoteWireV0 } from './types';
 import { liveSendAgainPorts } from '../sync/send-again-live';
+import { sendNotDeliveredAgainOnce } from '../../components/notes/send-again-once';
 
 const OWNER = '9'.repeat(64);
 before(async () => { await initNotesStore('pw', OWNER, { reconcile: false }); });
@@ -49,8 +50,28 @@ async function party(): Promise<Party> {
 }
 const sign = (from: Party, w: NoteWireV0) => signNoteWire(w, from.id.public_key, from.m.secret_material.classicalPrivateKey, from.m.secret_material.classicalKpass, from.id.pq_kem_public_key, from.id.pq_sig_public_key);
 
+/** Test fixture for the legacy terminal row shape the user-spent Send again path accepts. Production no longer derives it from the waiting queue. */
+function legacyTerminalRow(row: NoteRecord): NoteRecord {
+  const retry = row.retry;
+  const next: NoteRecord = { ...row, relay: 'not-delivered' };
+  delete next.retry;
+  if (retry?.reseal !== true && retry?.sealed_blob && retry.mailbox_id) {
+    next.send_again_sealed = {
+      sealed_blob: retry.sealed_blob,
+      mailbox_id: retry.mailbox_id,
+      ...(retry.sealed_at ? { sealed_at: retry.sealed_at } : {}),
+      ...(retry.peer_public_key_armored ? { peer_public_key_armored: retry.peer_public_key_armored } : {}),
+      ...(retry.peer_pq_kem_public_key ? { peer_pq_kem_public_key: retry.peer_pq_kem_public_key } : {}),
+      ...(retry.peer_pq_sig_public_key ? { peer_pq_sig_public_key: retry.peer_pq_sig_public_key } : {}),
+      ...(retry.ratchet_dh_public_key ? { ratchet_dh_public_key: retry.ratchet_dh_public_key } : {}),
+      ...(retry.ratchet_kem_public_key ? { ratchet_kem_public_key: retry.ratchet_kem_public_key } : {}),
+    };
+  }
+  return next;
+}
+
 /** `from` sends for real; what the relay was handed comes back opened with the recipient's keys. */
-async function send(from: Party, to: Party, body: string, again?: NoteRecord, status = 200): Promise<{ wire: NoteWireV0; r: Awaited<ReturnType<typeof sendNoteToPeer>> }> {
+async function send(from: Party, to: Party, body: string, again?: NoteRecord, status = 200): Promise<{ wire: NoteWireV0; r: Awaited<ReturnType<typeof sendNoteToPeer>>; blob: string }> {
   let blob = '';
   const r = await sendNoteToPeer({
     admit: () => true, sender: { fingerprint: from.fp, participant_kind: 'human' }, senderPublicKeyArmored: from.id.public_key,
@@ -59,12 +80,12 @@ async function send(from: Party, to: Party, body: string, again?: NoteRecord, st
     peerFingerprint: to.fp, peerPublicKeyArmored: to.id.public_key, peerPqKemPublicKey: to.id.pq_kem_public_key,
     body, again, ownerRatchet: from.ratchet, peerRatchet: peerOf(to.ratchet),
     fetchImpl: (async (_u: string, i: RequestInit) => { blob = (JSON.parse(String(i.body)) as { blob: string }).blob; return new Response('{}', { status }); }) as typeof fetch,
-    io: { ratchet: from.sess.io, putNote: async (n) => { from.notes.set(n.note_id, n); }, listThreads: async () => [...from.threads.values()], putThread: async (t) => { from.threads.set(t.thread_id, t); } },
+    io: { ratchet: from.sess.io, putNote: async (n) => { from.notes.set(n.note_id, n); }, listThreads: async () => [...from.threads.values()], listNotes: async () => [], putThread: async (t) => { from.threads.set(t.thread_id, t); } },
   });
   const s = to.m.secret_material;
   const opened = await openLivingBookHybrid(blob, { x25519Sec: s.x25519Sec, mlkem1024Sec: s.mlkem1024Sec }, deriveMailboxFp(s.x25519Pub, s.mlkem1024Pub));
   assert.ok(opened);
-  return { wire: JSON.parse(new TextDecoder().decode(opened)) as NoteWireV0, r };
+  return { wire: JSON.parse(new TextDecoder().decode(opened)) as NoteWireV0, r, blob };
 }
 
 /** The request as the restored phone writes it: a signed note whose body opens a chat from ITS storage, naming the letters. */
@@ -73,9 +94,9 @@ async function request(from: Party, to: Party, id: string, missing: unknown, sen
   return sign(from, { type: NOTE_WIRE_TYPE, note_id: id, thread_id: 'thr-req', from_fingerprint: from.fp, sent_at: sentAt, body, participant_kind: 'human', missing } as NoteWireV0);
 }
 
-interface Got { r: NoteRecord | null; drops: string[]; accepted: unknown[][]; passed: number; order: string[] }
+interface Got { r: NoteRecord | null; drops: string[]; accepted: unknown[][]; passed: number; order: string[]; created: number }
 async function receive(rcv: Party, snd: Party, wire: NoteWireV0, o: { raise?: (fp: string, t: string) => Promise<boolean>; admitted?: boolean; frozen?: boolean; noPort?: boolean; commitFails?: boolean } = {}): Promise<Got> {
-  const g: Got = { r: null, drops: [], accepted: [], passed: 0, order: [] };
+  const g: Got = { r: null, drops: [], accepted: [], passed: 0, order: [], created: 0 };
   g.r = await acceptInboundNote({
     wire, isAdmitted: async () => o.admitted ?? !o.frozen, isFrozen: async () => !!o.frozen, onDrop: (x) => g.drops.push(x),
     io: {
@@ -91,6 +112,7 @@ async function receive(rcv: Party, snd: Party, wire: NoteWireV0, o: { raise?: (f
       const st = s as StagedOpen;
       return { ...st, commit: async () => { if (o.commitFails) throw new Error('app closed'); g.order.push('commit'); await st.commit(); } };
     },
+    onCreated: () => { g.created++; },
     onSessionStarted: async (fp, t) => { await raiseAdoptFloor(fp, t); },
     resendRequest: o.noPort ? undefined : {
       raiseFloor: o.raise ?? (async (fp, t) => { g.order.push('floor'); return raiseAdoptFloor(fp, t); }),
@@ -139,6 +161,98 @@ test('R1 the whole story: the request opens a new chat, the two letters go once 
     assert.equal(wires[i].receipt_key, l.wire.receipt_key, 'the old receipt key: her "delivered" is one Bob can check');
   }
   assert.equal(await runSendAgain(alice.fp, ids, { ...ports, now: () => Date.now() + 2 * 3_600_000 }), 0, 'taken once = never again');
+});
+
+
+test('R4-3/R4-5 Send again really reposts the already-sealed letter: same id, time and bytes, no ratchet step, and the friend opens it once', async () => {
+  const { alice, bob } = await chat();
+  const first = await send(bob, alice, 'letter after the busy relay', undefined, 429);
+  const row = bob.notes.get(first.wire.note_id)!;
+  assert.equal(row.relay, 'waiting');
+  assert.equal(row.retry?.sealed_blob, first.blob, 'the waiting row carries the exact bytes the relay refused');
+
+  // The terminal row is what the retry queue writes when the wait gives up: retry scheduling leaves, the sealed letter stays.
+  const terminal = legacyTerminalRow(row);
+  assert.equal(terminal.relay, 'not-delivered');
+  assert.equal(terminal.send_again_sealed?.sealed_blob, first.blob, 'the terminal write moves the exact sealed bytes to the one user try');
+  assert.equal(terminal.send_again_sealed?.mailbox_id, row.retry?.mailbox_id);
+  assert.equal('retry' in terminal, false);
+  bob.notes.set(row.note_id, terminal);
+
+  const ratchetBefore = session(bob, alice);
+  const refusedAgain = await send(bob, alice, 'this text is not read for a repost', terminal, 429);
+  assert.equal(refusedAgain.r.deposited, false);
+  assert.equal(refusedAgain.r.refusedStatus, 429);
+  assert.equal(refusedAgain.blob, first.blob, 'a refused Send again still posts the same bytes');
+  assert.equal(session(bob, alice), ratchetBefore, 'the refused repost uses no ratchet step');
+  const again = await send(bob, alice, 'this text is not read for a repost', terminal, 200);
+  assert.equal(again.r.deposited, true);
+  assert.equal(again.blob, first.blob, 'Send again posts the already-sealed bytes byte-for-byte');
+  assert.equal(session(bob, alice), ratchetBefore, 'the repost uses no step of the chat ratchet');
+  assert.equal(again.wire.note_id, first.wire.note_id);
+  assert.equal(again.wire.sent_at, first.wire.sent_at);
+  assert.equal(again.wire.receipt_key, row.receipt_key);
+
+  const opened = await receive(alice, bob, again.wire);
+  assert.equal(opened.created, 1);
+  assert.equal(opened.r?.note_id, first.wire.note_id);
+  assert.equal(opened.r?.sent_at, first.wire.sent_at);
+  assert.equal(opened.r?.body, 'letter after the busy relay');
+  const notesAfterFirst = alice.notes.size;
+  const redelivery = await receive(alice, bob, again.wire);
+  assert.equal(redelivery.created, 0, 'the same letter is not created twice');
+  assert.equal(alice.notes.size, notesAfterFirst);
+
+  const mismatched: NoteRecord = {
+    ...terminal,
+    send_again_sealed: { ...terminal.send_again_sealed!, peer_pq_kem_public_key: 'rotated-key' },
+  };
+  const beforeMismatch = session(bob, alice);
+  const resealed = await send(bob, alice, 'this text is not read for a repost', mismatched, 200);
+  assert.notEqual(resealed.blob, first.blob, 'bytes sealed to a key that is no longer the contact key are not reused');
+  assert.notEqual(session(bob, alice), beforeMismatch, 'only that invalid copy falls back to a fresh seal');
+});
+
+
+test('R5-1a seventy refused Send again taps with missing or stale bytes seal at most once and post one body', async () => {
+  for (const kind of ['missing', 'stale'] as const) {
+    const { alice, bob } = await chat();
+    const first = await send(bob, alice, 'letter kept for the user try', undefined, 429);
+    const row = bob.notes.get(first.wire.note_id)!;
+    const terminal = legacyTerminalRow(row);
+    if (kind === 'missing') delete terminal.send_again_sealed;
+    else terminal.send_again_sealed = { ...terminal.send_again_sealed!, peer_pq_kem_public_key: 'rotated-key' };
+
+    let current: NoteRecord = terminal;
+    const blobs: string[] = [];
+    const ports = {
+      writeIfUnchanged: async (next: NoteRecord, expected: NoteRecord) => {
+        if (expected !== current) return false;
+        current = next;
+        return true;
+      },
+      readNote: async () => current,
+      reload: async () => {},
+      sendAgain: async (original: NoteRecord) => {
+        const s = await send(bob, alice, 'this text is not read for a user try', original, 429);
+        blobs.push(s.blob);
+        return { outcome: 'definite-no' as const, sendAgainSealed: s.r.sendAgainSealed };
+      },
+    };
+
+    let ratchetChanges = 0;
+    let before = session(bob, alice);
+    for (let tap = 0; tap < 70; tap++) {
+      assert.equal(await sendNotDeliveredAgainOnce(current, ports), 'not-sent', `${kind} tap ${tap + 1}`);
+      const now = session(bob, alice);
+      if (now !== before) ratchetChanges++;
+      before = now;
+    }
+    assert.equal(blobs.length, 70, kind);
+    assert.equal(new Set(blobs).size, 1, `${kind}: every refused tap posts the same body`);
+    assert.ok(ratchetChanges <= 1, `${kind}: at most one ratchet step, got ${ratchetChanges}`);
+    assert.equal(current.send_again_used, undefined, `${kind}: a definite no leaves the button available`);
+  }
 });
 
 test('R2 a request is not a message: nothing stored, floor before commit; the same request again does not rewind the chat', async () => {
@@ -258,6 +372,9 @@ test('R9 sent again: the row and its thread are not written; a Delivered letter 
   const { alice, bob } = await chat();
   const first = await send(bob, alice, 'text');
   const row = bob.notes.get(first.wire.note_id)!;
+  const withKey = await send(bob, alice, 'ignored', row);
+  assert.equal(withKey.wire.receipt_key, row.receipt_key, 'the letter carries the receipt key the row holds');
+  assert.equal(withKey.wire.receipt_nonce, row.receipt_nonce);
   const delivered: NoteRecord = { ...row, delivered: true };
   delete delivered.receipt_key;
   bob.notes.set(row.note_id, delivered);

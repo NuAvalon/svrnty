@@ -7,7 +7,8 @@ import { seedAliceWithBob } from './fixtures/deposit-note';
  *
  * A failed send says WHERE it failed, because the cases need different things from the user:
  *   - the relay answers 5xx / the connection drops  -> UNCONFIRMED (the relay MAY have it): draft kept, no "not sent", nothing saved
- *   - the relay refuses with a 4xx (local save ok)  -> "Not sent. Saved on this device." (a definite refusal)
+ *   - the relay refuses for good, a 400 (local save ok) -> "Not sent. Saved on this device."
+ *   - the relay refuses for now, a 429 (local save ok)  -> "Waiting": the phone tries again by itself
  *   - the relay accepts (a REAL 200), then this device cannot save a copy -> SENT, NOT SAVED: the compose box clears (a second Send would
  *     duplicate) and the text moves to a read-only, copyable panel that only Dismiss clears.
  * The unit tests pin the mapping with fake stores; this proves the same behaviour through the real UI, real IndexedDB and the real relay.
@@ -41,6 +42,7 @@ async function aliceWritingToBob(page: Page) {
 const COPY = {
   unconfirmed: "Couldn't confirm it was sent. The relay may already have it.",
   savedNotSent: 'Not sent. Saved on this device.',
+  waiting: 'Waiting. Your phone tries again while the app is open.',
   sentNotSaved: "Sent to the relay, but this device couldn't save a copy. Don't send it again. Your text is below so you can copy it.",
 };
 
@@ -83,15 +85,28 @@ test.describe('chat send outcomes (real browser)', () => {
     await expect(panel.locator('[data-direction="outbound"]')).toHaveCount(0);
   });
 
-  test('REFUSED: a 429 (definite refusal) with a good local save says "Not sent. Saved on this device." and does not claim it reached anyone', async ({ page }) => {
+  test('REFUSED: a 400 (a refusal for good) with a good local save says "Not sent. Saved on this device." and does not claim it reached anyone', async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.route('**/api/relay/envelope', (route) =>
+      route.fulfill({ status: 400, contentType: 'application/json', body: '{"error":"Bad request."}' }));
+    const { panel } = await aliceWritingToBob(page);
+    await panel.getByTestId('notes-compose').fill('refused for good');
+    await panel.getByTestId('notes-send-btn').click();
+    await expect(panel.getByTestId('notes-send-status')).toHaveText(COPY.savedNotSent);
+    await expect(panel.getByTestId('notes-error')).toHaveCount(0);
+    await expect(panel.getByText(/^Delivered$/)).toHaveCount(0);
+  });
+
+  test('FULL MAILBOX: a 429 with a good local save waits, and claims neither "Not sent" nor that it reached anyone', async ({ page }) => {
     test.setTimeout(120_000);
     await page.route('**/api/relay/envelope', (route) =>
       route.fulfill({ status: 429, contentType: 'application/json', body: '{"error":"Mailbox at capacity."}' }));
     const { panel } = await aliceWritingToBob(page);
     await panel.getByTestId('notes-compose').fill('mailbox is full');
     await panel.getByTestId('notes-send-btn').click();
-    await expect(panel.getByTestId('notes-send-status')).toHaveText(COPY.savedNotSent);
+    await expect(panel.getByTestId('notes-send-status')).toHaveText(COPY.waiting);
     await expect(panel.getByTestId('notes-error')).toHaveCount(0);
+    await expect(panel.getByText(/Not sent/)).toHaveCount(0);
     await expect(panel.getByText(/^Delivered$/)).toHaveCount(0);
   });
 

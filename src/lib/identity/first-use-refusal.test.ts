@@ -135,7 +135,7 @@ test('PIN the notes inbox: a refused key at load is caught, remembered, and Send
   const f = src('components/notes/NotesInbox.tsx');
   assert.match(f, /setSenderProblem\(senderLoadProblem\(e, isSessionUnlocked\(\)\)\)/);
   assert.match(f, /\{senderProblem\?\.notice \?\? NOTES_COPY\.identityKeysMissing\}/, 'the notice above the inbox says the cause when it is known');
-  const s = f.slice(f.indexOf('const onSend = async'));
+  const s = f.slice(f.indexOf('const sendBody = async'));
   const iRef = s.indexOf('if (senderProblem)'), iMissing = s.indexOf('if (!sender)');
   assert.ok(iRef > 0 && iRef < iMissing);
   assert.match(s.slice(iRef, iMissing), /setError\(senderProblem\.send\)/);

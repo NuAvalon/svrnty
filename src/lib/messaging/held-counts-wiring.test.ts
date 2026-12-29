@@ -44,9 +44,9 @@ test('W1 the row is named only by held-counts.ts, store.ts and the allowed-prefi
 
 test('W2 no note row is put except through writeNote, and a note row is deleted at exactly two known sites: a new one must update the count in the same transaction', () => {
   assert.equal((code.match(/txPut\('notes'/g) ?? []).length, 0, 'no direct put into the notes store');
-  assert.equal((code.match(/store: 'notes', value:/g) ?? []).length, 3, 'writeNote is the one place a NEW or changed note is put; the others are heldAgeStep\'s STAMP (same held row, same sender, so no count moves) and the owner\'s RELEASE, which puts the ordinary note in the SAME commit as the count row dropping by one (commitCountedHeldRelease)');
+  assert.equal((code.match(/store: 'notes', value:/g) ?? []).length, 4, 'writeNote is the one place a NEW or changed note is put; the others are heldAgeStep\'s STAMP (same held row, same sender, so no count moves), the owner\'s RELEASE, which puts the ordinary note in the SAME commit as the count row dropping by one (commitCountedHeldRelease), and retry\'s OUTBOUND-only compare-and-write, which never changes held state or sender and therefore cannot move a held count');
   assert.equal((code.match(/objectStore\('notes'\)\.put\(/g) ?? []).length, 0, 'no raw put on the notes store object');
-  assert.equal((code.match(/txCommitIfUnchanged\(/g) ?? []).length, 7, 'the commit helper is defined once and called six times: by updateEncryptedSetting (one settings row, never a note: next line), by writeNote, by the reconcile, by heldAgeStep\'s stamp, by the shared COUNTED delete and by the owner\'s COUNTED release; a sixth caller is a new write path');
+  assert.equal((code.match(/txCommitIfUnchanged\(/g) ?? []).length, 8, 'the commit helper is defined once and called seven times: by updateEncryptedSetting (one settings row, never a note: next line), by writeNote, by the reconcile, by heldAgeStep\'s stamp, by the shared COUNTED delete, by the owner\'s COUNTED release, and by retry\'s OUTBOUND-only compare-and-write; an eighth caller is a new write path');
   assert.match(fn('export async function updateEncryptedSetting<T>('), /txCommitIfUnchanged\(\[\{ store: 'settings', key, enc: row\?\.enc \?\? null \}\], \[\{ store: 'settings', value: \{ key, enc \} satisfies SettingsRow \}\]\)/, 'it compares and writes that one settings row and nothing else');
   // The two delete sites: the read function's expiry of an ORDINARY note (a held note never expires on the sender's retention: pin S3), and deleteThread, which keeps every held note.
   assert.equal((code.match(/txDelete\('notes'/g) ?? []).length, 2, 'a third delete of a note row (the hold view, the 30-day expiry, an unfreeze) must go through the count row in the SAME transaction, then raise this number');
@@ -105,9 +105,10 @@ test('W7 a held row whose prior copy cannot be read, or a count row that cannot 
   assert.match(w, /wroteDirty = usable === null;/);
 });
 
-test('W8 the two exported note writers are the ONLY callers of writeNote and both go through the per-tab queue, so a burst of held writes cannot starve itself on the one count row', () => {
-  assert.equal((code.match(/\bwriteNote\(/g) ?? []).length, 3, 'the definition and exactly two calls');
+test('W8 the exported note writers are the ONLY callers of writeNote and all go through the per-tab queue, so a burst of held writes cannot starve itself on the one count row', () => {
+  assert.equal((code.match(/\bwriteNote\(/g) ?? []).length, 4, 'the definition and exactly three calls');
   assert.equal((code.match(/serializeNoteWrite\(\(\) => writeNote\(note\)\)/g) ?? []).length, 2, 'putNote and putNoteReportingCreated, each through the queue');
+  assert.equal((code.match(/serializeNoteWrite\(\(\) => writeNote\(note, \{ owner, generation \}\)\)/g) ?? []).length, 1, 'putNoteIfCurrent through the same queue');
   const q = fn('function serializeNoteWrite<T>(');
   assert.match(q, /_noteWriteTail\.then\(run, run\)/, 'a write waits for the one before it, whether that one worked or not');
   assert.match(q, /_noteWriteTail = mine\.catch\(\(\) => \{\}\)/, 'and a failed write never blocks the next one');

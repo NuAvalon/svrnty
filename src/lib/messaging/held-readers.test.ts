@@ -38,10 +38,10 @@ const body = (src: string, header: string): string => {
 
 test('S1 the include-held readers are used ONLY where they are meant to be: exact files and counts (a 5th caller fails)', () => {
   // store.ts: the definition + the replay guard (listInboundSentAtFrom) + the cap count (countHeldFrom) + deleteThread (it must SEE the held notes to leave them,
-  // and to keep the thread row they hang on). Nothing else reads a held note by name.
+  // and to keep the thread row they hang on) + the waiting-id rebuild/fallback scan (retry must see waiting outbound rows even on a held thread). Nothing else reads a held note by name.
   // When the hold view and the evidence export are built they add THEIR file here, in their own commit, with a reason.
-  assert.deepEqual(occurrences('listNotesIncludingHeld'), { 'src/lib/messaging/store.ts': 8 });   // +2: listHeldFrom and listHeldSenders (the hold view's two readers: one sender's held notes, and who has any) walk every thread's held notes once, user-initiated and off the receive path. +1: sweepHeldAge walks every thread's held notes once to apply the hold's age limit, OFF the receive path, at unlock (held-note.ts says what it does). +1: reconcileHeldCounts walks every note once, OFF the receive path, to rebuild the held-count row (held-counts.ts)
-  assert.deepEqual(occurrences('listThreadsIncludingHeld'), { 'src/lib/messaging/store.ts': 7, 'src/lib/messaging/transport.ts': 7 });   // store.ts +2: listHeldFrom and listHeldSenders list the threads to reach their held notes. +1: sweepHeldAge, like the reconcile, lists the threads to reach their held notes; // transport = the accept path reading threads INCLUDING held ones, twice: (1) the claimed thread's participants (thread membership: a sender who is not in the thread they name never joins it), (2) finding the note's thread. 1 import + 2 per read in the injectable io field (name, type) + 2 in the ONE call (injected, default)
+  assert.deepEqual(occurrences('listNotesIncludingHeld'), { 'src/lib/messaging/store.ts': 10, 'src/lib/messaging/retry-queue.ts': 2 });   // +2: listHeldFrom and listHeldSenders (the hold view's two readers: one sender's held notes, and who has any) walk every thread's held notes once, user-initiated and off the receive path. +1: sweepHeldAge walks every thread's held notes once to apply the hold's age limit, OFF the receive path, at unlock (held-note.ts says what it does). +1: reconcileHeldCounts walks every note once, OFF the receive path, to rebuild the held-count row (held-counts.ts)
+  assert.deepEqual(occurrences('listThreadsIncludingHeld'), { 'src/lib/messaging/store.ts': 9, 'src/lib/messaging/transport.ts': 7, 'src/lib/messaging/retry-queue.ts': 2 });   // store.ts +2: listHeldFrom and listHeldSenders list the threads to reach their held notes. +1: sweepHeldAge, like the reconcile, lists the threads to reach their held notes; // transport = the accept path reading threads INCLUDING held ones, twice: (1) the claimed thread's participants (thread membership: a sender who is not in the thread they name never joins it), (2) finding the note's thread. 1 import + 2 per read in the injectable io field (name, type) + 2 in the ONE call (injected, default)
   // countHeldFrom is the FULL SCAN. It is defined in store.ts and called there ONLY as the fallback of countHeldFromFast; transport.ts names it for its import and the io seam's type (tests swap the
   // count), and held-counts.ts only in a comment. The scan is no longer on the receive path unless the count row cannot be used.
   assert.deepEqual(occurrences('countHeldFrom'), { 'src/lib/messaging/held-counts.ts': 1, 'src/lib/messaging/store.ts': 2, 'src/lib/messaging/transport.ts': 4 });
@@ -118,6 +118,8 @@ test('S7 the modules that import the messaging store (or its index) are exactly 
     'src/lib/messaging/index.ts',
     'src/lib/messaging/ratchet-test-io.ts',
     'src/lib/messaging/reset-flag-store.ts',
+    'src/lib/messaging/retry-live.ts', // retry wiring: writes a waiting note only through the owner/generation-guarded note writer; never exports or searches notes
+    'src/lib/messaging/retry-queue.ts', // retry ordering: scans the owner's encrypted notes so held threads cannot bypass the per-recipient queue
     'src/lib/messaging/thread-alias-store.ts', // thread membership: the local (sender, claimed thread id) -> fresh thread id alias, one sealed row per sender; never exported
     'src/lib/messaging/transport.ts',
     'src/lib/sync/live-book-poll.ts',

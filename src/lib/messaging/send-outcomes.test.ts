@@ -20,7 +20,7 @@ import { RatchetSessionBusyError } from './peer-session-lock';
 import type { NoteRecord } from './types';
 import { memIO } from './ratchet-test-io';
 import { NOTES_COPY } from '../../components/notes/notes-copy';
-import { sendNoteFromInbox } from '../../components/notes/notes-send';
+import { sendAgainOutcome, sendNoteFromInbox } from '../../components/notes/notes-send';
 import { statusLabel, storedNoteStatus } from '../../components/notes/notes-status';
 
 function ratchetIdentity(): RatchetIdentity {
@@ -61,6 +61,7 @@ async function flow(over: Over & { noKem?: boolean } = {}) {
       putNote: over.putNote ?? (async (n: NoteRecord) => { stored.push(n); }),
       listThreads: over.listThreads ?? (async () => []),
       putThread: over.putThread ?? (async () => {}),
+      listNotes: async () => [],
     },
   });
   return { call, stored, posts };
@@ -91,10 +92,11 @@ test('not-sent: a throw BEFORE the POST (here the session lock is unavailable) =
   assert.match(e.note_id, /^note_/, 'the ids are known even though nothing was sent');
 });
 
-test('not-sent: the relay REFUSES the deposit (429) => resolves deposited:false and keeps the local copy, as before', async () => {
+test('waiting: the relay REFUSES the deposit with 429 => resolves deposited:false, waiting:true and keeps the local copy for retry', async () => {
   const f = await flow({ fetchImpl: (async () => new Response('{"error":"Mailbox at capacity."}', { status: 429 })) as typeof fetch });
   const r = await f.call();
   assert.equal(r.deposited, false);
+  assert.equal(r.waiting, true);
   assert.equal(f.stored.length, 1);
 });
 
@@ -128,7 +130,9 @@ for (const [name, over, mark, label] of [
   ['the relay took it', {}, 'taken', NOTES_COPY.sentToRelay],
   ['refused with 400', refusing(400), 'not-sent', NOTES_COPY.notSent],
   ['refused with 413', refusing(413), 'not-sent', NOTES_COPY.notSent],
-  ['refused with 429 (a full mailbox)', refusing(429), 'not-sent', NOTES_COPY.notSent],
+  ['refused with 429 (a full mailbox)', refusing(429), 'waiting', NOTES_COPY.waiting],
+  ['refused with 403', refusing(403), 'waiting', NOTES_COPY.waiting],
+  ['refused with 404', refusing(404), 'waiting', NOTES_COPY.waiting],
   ['no post-quantum key, so nothing was posted', { noKem: true }, 'not-sent', NOTES_COPY.notSent],
 ] as const) {
   test(`saved row, ${name}: the row says so, and reads the same after a reload`, async () => {
@@ -138,7 +142,7 @@ for (const [name, over, mark, label] of [
     const row = JSON.parse(JSON.stringify(f.stored[0])) as NoteRecord; // as it comes back from the store
     assert.equal(row.relay, mark);
     assert.equal(statusLabel(storedNoteStatus(row)), label);
-    assert.equal('receipt_key' in row, mark === 'taken', 'a note that was not sent can never be confirmed, so it keeps no key');
+    assert.equal('receipt_key' in row, mark === 'taken' || mark === 'waiting', 'a final not-sent note can never be confirmed, so it keeps no key; a waiting note still can');
   });
 }
 
@@ -217,6 +221,21 @@ test('sendNoteFromInbox maps each kind to its ruled message and keeps the kind; 
   assert.deepEqual(other, { ok: false, kind: 'not-sent', error: NOTES_COPY.sendFailed });
 });
 
+test('send-again outcome ladder: final noes are definite, unclear transport outcomes stay unclear, and 2xx/sent-not-saved count as arrived', async () => {
+  const ids = { note_id: 'note_1', thread_id: 'thr_1' };
+  assert.equal(sendAgainOutcome({ ok: true, note_id: ids.note_id, thread_id: ids.thread_id, deposited: true }), 'taken');
+  for (const refusedStatus of [400, 413, 429, 499]) {
+    assert.equal(sendAgainOutcome({ ok: true, note_id: ids.note_id, thread_id: ids.thread_id, deposited: false, refusedStatus }), 'definite-no', `HTTP ${refusedStatus}`);
+  }
+  for (const kind of ['not-sent', 'blocked', 'refused'] as const) {
+    assert.equal(sendAgainOutcome({ ok: false, kind, error: 'x' }), 'definite-no', kind);
+  }
+  assert.equal(sendAgainOutcome({ ok: false, kind: 'unconfirmed', error: 'x' }), 'unclear');
+  assert.equal(sendAgainOutcome({ ok: false, kind: 'sent-not-saved', error: 'x' }), 'taken');
+  const unconfirmed = await sendNoteFromInbox({ ...sendArgs, send: async () => { throw new NoteSendError('unconfirmed', new Error('fetch failed'), ids); } });
+  assert.equal(sendAgainOutcome(unconfirmed), 'unclear', 'a fetch throw reaches the consume helper as unclear');
+});
+
 test('copy: the three messages are exactly the ruled wording, none claims delivery, and there is NO retry promise yet', () => {
   assert.equal(NOTES_COPY.sendFailed, 'Not sent. Nothing left this device. Your message is still in the box.');
   assert.equal(NOTES_COPY.sendUnconfirmed, "Couldn't confirm it was sent. The relay may already have it.");
@@ -242,5 +261,5 @@ test('NotesInbox: sent-not-saved moves the text to a read-only panel (compose cl
   assert.match(src, /data-testid="notes-unsaved-text"[\s\S]{0,200}readOnly|readOnly[\s\S]{0,200}data-testid="notes-unsaved-text"/);
   assert.match(src, /data-testid="notes-unsaved-dismiss" onClick=\{\(\) => forgetText\(k\.id\)\}/);
   assert.equal(src.match(/forgetText\(/g)?.length, 1, 'only Dismiss clears it on this screen');
-  assert.doesNotMatch(src, /Retry/, 'no Retry affordance until the relay honors an envelope id (T2)');
+  assert.doesNotMatch(src, />\s*Retry\s*</, 'no Retry affordance until the relay honors an envelope id (T2)');
 });

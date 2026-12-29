@@ -106,6 +106,37 @@ test('A4 third-party non-transferability: the verifier needs the sender\'s key a
   assert.equal(buildReceiptSeam.length <= 3, true);
 });
 
+
+test('R5-3b: the Delivered write compare-and-writes against the row it read, so a Send again write landing meanwhile is merged, never undone', async () => {
+  let row = outbound({ relay: 'not-delivered', send_again_used: true });
+  const written: NoteRecord[] = [];
+  let raced = false;
+  const deps: ReceiptSeamDeps = {
+    getNote: (async () => row) as ReceiptSeamDeps['getNote'],
+    putNote: (async (r: NoteRecord) => { row = r; }) as ReceiptSeamDeps['putNote'],
+    writeNoteIfUnchanged: async (next, expected) => {
+      if (expected !== row) return false;
+      if (!raced) {
+        raced = true;
+        row = { ...row, relay: 'taken', send_again_taken_at: '2026-12-28T01:02:03.000Z' }; // the Send again take-back lands between read and write
+        return false;
+      }
+      row = next;
+      written.push(next);
+      return true;
+    },
+  };
+  const owner = { fingerprint: 'cd'.repeat(32), publicKeyArmored: '', privateKeyArmored: '', passphrase: '' } as OwnerIdentity;
+  const r = await buildReceiptSeam(owner, undefined, deps).accept(wire());
+  assert.equal(r?.note_id, NOTE_ID);
+  assert.equal(written.length, 1, 'the retried compare-and-write commits once');
+  assert.equal(row.delivered, true);
+  assert.equal(row.relay, 'taken', 'the relay mark written by Send again survives the receipt write');
+  assert.equal(row.send_again_taken_at, '2026-12-28T01:02:03.000Z');
+  assert.equal(row.send_again_used, true);
+  assert.equal('receipt_key' in row, false);
+});
+
 // ── END TO END with real hybrid sealing: S sends a note, R's client answers with the REAL emitter, S's seam turns it into Delivered ──
 test('E2E: sender stores the key, the recipient\'s real emitter seals a receipt to the sender\'s mailbox, the sender\'s real seam verifies it => Delivered', async () => {
   const S = await mintHybridRecipient();                        // the SENDER (owner of the seam), holds the ML-KEM secret
@@ -188,10 +219,11 @@ test('structure: `delivered: true` is written on exactly ONE line per seam (FE +
   assert.ok(hv >= 0 && hv < calls[0].i && calls[0].i - hv < 4, 'headless: markDelivered is called right after the tag check returned true');
 });
 
-test('structure v7: the sender status enum has NO failure / couldn\'t-verify state, and no copy infers failure from a missing receipt', () => {
+test("the sender status list has no couldn't-verify state, and no copy reads a missing receipt as a failure", () => {
   const status = readFileSync(join(process.cwd(), 'src/components/notes/notes-status.ts'), 'utf8');
   const union = status.match(/export type NoteBubbleStatus = ([^;]+);/)![1];
-  assert.deepEqual([...union.matchAll(/'([^']+)'/g)].map((m) => m[1]).sort(), ['delivered', 'inbound', 'no-confirmation', 'not-sent', 'saved', 'sent-unconfirmed']);
+  // 'waiting' and the terminal 'not-delivered' are relay-try states; neither is a receipt-verification failure state.
+  assert.deepEqual([...union.matchAll(/'([^']+)'/g)].map((m) => m[1]).sort(), ['delivered', 'inbound', 'no-confirmation', 'not-delivered', 'not-sent', 'saved', 'sent-unconfirmed', 'waiting']);
   assert.doesNotMatch(union, /verif|fail|invalid|could|error|unverified/i);
   const copy = readFileSync(join(process.cwd(), 'src/components/notes/notes-copy.ts'), 'utf8');
   assert.doesNotMatch(copy, /couldn['’]?t verify|could not verify|failed to verify/i);
