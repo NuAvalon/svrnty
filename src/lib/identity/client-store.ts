@@ -11383,6 +11383,56 @@ export function createKnowTablePorts(ownerFingerprint: string): KnowTableStore {
   });
 }
 
+// ── the periodic check's stored time (know-filler.ts): one sealed row per owner ──────────────────────────────────────────────────────────────────────────────
+// Row `know_clock:<owner>`: the time in ms at which the last periodic round began. Sealed by the Know sealer under its own AAD (know-clock:<owner>). Like the Know
+// session rows it is in no held set, no export, no vault, no backup and no import: on a new phone a restore is a first run. Unlike them it is never reset: a row that
+// will not open reads as absent only with proof (the bytes were read, the open was tried under a session this unlock verified for the owner, and that session is
+// still live after the open), and the next write replaces it. One write site, no clear, no only-forward rule. Only the periodic check reads it.
+const KNOW_CLOCK_FAMILY = 'know_clock:';
+const KNOW_CLOCK_AAD = 'know-clock:';
+
+/** The periodic check's stored time for one owner. Build one per round: its read and its write share one pinned snapshot, so a write after a lock or another unlock is
+ *  refused, and a write with no read before it on this port (or only a read that threw) is refused too: it never takes the current session as its own. A read
+ *  that found nothing does count (the first run). A session not verified for the owner can neither read nor write it. Nothing in the app hands it to the filler yet. */
+export function createKnowClockPorts(ownerFingerprint: string): { read(): Promise<number | null>; write(at: number): Promise<void> } {
+  const snapshot = pinnedSnapshot();
+  const sealer = knowSessionSealer(ownerFingerprint, snapshot);
+  const key = KNOW_CLOCK_FAMILY + ownerFingerprint;
+  const aad = KNOW_CLOCK_AAD + ownerFingerprint;
+  let span: SessionSnapshot | null = null; // set only by the last read, if it answered (a time, or null): the write is judged by that session and no other
+  const proved = (snap: SessionSnapshot): void => {
+    assertLive(snap);
+    if (!isOwnerVerifiedBySession(ownerFingerprint)) throw new Error('Know clock: this session is not proved for the owner; nothing was read or written');
+  };
+  return {
+    async read() {
+      span = null; // only the last read counts: one that throws leaves nothing to write on
+      const snap = snapshot();
+      proved(snap);
+      const row = await txGet<{ key: string; value: unknown }>('settings', key);
+      let value: unknown = null;
+      if (row) {
+        try {
+          if (typeof row.value === 'string') value = await sealer.open(aad, row.value);
+        } catch {
+          value = null; // judged by the proof below: a lock in between throws there, never reads as a damaged row
+        }
+      }
+      proved(snap);
+      span = snap;
+      return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+    },
+    async write(at) {
+      if (!Number.isSafeInteger(at) || at < 0) throw new Error('Know clock: a time is a whole, non-negative number of ms');
+      const snap = span;
+      if (!snap) throw new Error('Know clock: no read on this port before the write; nothing was written');
+      proved(snap);
+      const blob = await sealer.seal(aad, at);
+      if (!(await sealedCommit(await openDB(), [epochExpectOf(snap)], [{ store: 'settings', value: { key, value: blob } }]))) throw new Error('Know clock: the write did not land');
+    },
+  };
+}
+
 function knowViewerDeps(ownerFingerprint: string, snap: SessionSnapshot): KnowViewerLeaveDeps {
   return { owner: ownerFingerprint, rowIdOf: (v) => knowRowIdOf(ownerFingerprint, v), keys: (p) => txKeysWithPrefix('settings', p),
     get: async (key) => { const row = await txGet<{ key: string; value: unknown }>('settings', key); return row ? { value: row.value } : undefined; },
