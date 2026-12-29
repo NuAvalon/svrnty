@@ -1237,24 +1237,30 @@ test('E39 a hook that NEVER RETURNS stops nothing: a slot hook gets a bounded wa
 // ── a relink flag another set raised ends when an epoch is taken on the current set ─────────────────────────────────────────
 
 /**
- * The sequence: the contact restores on the old key set and its hello is answered; the relay keeps what it sends next (its proof). A
- * new pass exchange follows: the new set is current on both phones, the old one leaving, updates flow both ways. Returns the kept cells.
+ * A pass exchange has happened: the new set is current on both phones, the old one leaving, updates flow both ways. The relay holds a proof
+ * (`kept`) from a phone of the contact restored from a backup with the old key only. `made` says when that phone was answered: while the old
+ * set was already being left, or before that, while it was still current. The contact's own phone goes on as `b2`.
  */
-async function healthyPairWithAKeptProof() {
+async function healthyPairWithAKeptProof(made: 'while leaving' | 'before' = 'while leaving') {
   const w = world();
   const K2 = new Uint8Array(32).fill(9);
   type Held = { current: { key: Uint8Array; passId: string }; others: Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> };
   const ka: Held = { current: { key: PAIR, passId: 'p1' }, others: [] };
   const kb: Held = { current: { key: PAIR, passId: 'p1' }, others: [] };
   const a = w.makePhone(A, B, null, { keys: async () => ka });
-  w.makePhone(B, A, null, { keys: async () => kb });
+  let b2 = w.makePhone(B, A, null, { keys: async () => kb });
   await w.send(a, 'a0');
   await w.pump();
-  const mark = w.wire.length;
-  const b2 = await w.restore(B, { keys: async () => kb });
-  const hello = w.from(B, mark)[0];
-  const kept = await w.pump((cell) => cell.from === B && cell.n > hello.n);
-  assert.ok(kept.length >= 1, 'the relay holds the proof');
+  let kept: Cell[] = [];
+  const keepAProof = async () => {
+    const mark = w.wire.length;
+    await w.restore(B); // the old key only
+    const hello = w.from(B, mark)[0];
+    kept = await w.pump((cell) => cell.from === B && cell.n > hello.n);
+    assert.ok(kept.length >= 1, 'the relay holds the proof');
+    b2 = w.reopen(b2, { keys: async () => kb });
+  };
+  if (made === 'before') await keepAProof();
   for (const k of [ka, kb]) {
     k.current = { key: K2, passId: 'p2' };
     k.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
@@ -1264,10 +1270,46 @@ async function healthyPairWithAKeptProof() {
   await w.send(a, 'on the new set');
   await w.send(b2, 'back on the new set');
   await w.pump();
+  if (made === 'while leaving') await keepAProof();
   assert.deepEqual([w.texts(b2).at(-1), w.texts(a).at(-1)], ['on the new set', 'back on the new set']);
   assert.equal(await a.c.linkState(B), 'ok');
   return { w, a, b2, kept, ka, kb, K2 };
 }
+
+test('E90 a proof kept from while the old set was still CURRENT is worthless once that set is being left: handed over late it takes nothing and raises no flag', async () => {
+  const { w, a, b2, kept } = await healthyPairWithAKeptProof('before');
+  const before = (await w.row(a)).takes;
+  for (let i = 0; i < 3; i++) {
+    await w.replay(kept);
+    await w.pump();
+  }
+  assert.equal((await w.row(a)).takes, before, 'nothing was taken on the leaving set');
+  assert.deepEqual([a.relinks, await a.c.linkState(B), await a.store.getRelink(B)], [0, 'ok', null]);
+  await w.send(b2, 'still linked');
+  await w.pump();
+  assert.equal(w.texts(a).at(-1), 'still linked');
+});
+
+test('E91 a contact that REALLY restored the old key, its proof on the way when the set starts to be left: it is asked once more, and the flag is raised', async () => {
+  const w = world();
+  const ka = { current: { key: PAIR, passId: 'p1' }, others: [] as Array<{ key: Uint8Array; state: 'waiting' | 'leaving'; passId: string }> };
+  const a = w.makePhone(A, B, null, { keys: async () => ka });
+  await w.send(a, 'a0');
+  await w.pump();
+  const mark = w.wire.length;
+  await w.restore(B); // holds the old key only, now and later
+  const hello = w.from(B, mark)[0];
+  const late = await w.pump((cell) => cell.from === B && cell.n > hello.n);
+  assert.ok(late.length >= 1, 'its proof is on the way');
+  ka.current = { key: new Uint8Array(32).fill(9), passId: 'p2' };
+  ka.others = [{ key: PAIR, state: 'leaving', passId: 'p1' }];
+  await a.c.keysChanged(B);
+  const [first] = await w.replay(late);
+  assert.equal(first, 'pending', 'the late proof takes nothing');
+  assert.equal(a.relinks, 0);
+  await w.pump(); // the new challenge, and the phone's answer to it
+  assert.deepEqual([a.relinks, await a.c.linkState(B), await a.store.getRelink(B)], [1, 'relink', 'p1']);
+});
 
 test('E40 one kept proof from the OLD key set flags the pair once; an update or an ack on the current set does not end the flag (a relay could hand either back), the next epoch taken on the current set does', async () => {
   for (const cell of ['update', 'ack'] as const) {

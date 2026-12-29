@@ -825,9 +825,15 @@ function drawEpoch(st: PeerState): void {
   st.ackSeq = '0';
 }
 
-/** The challenge this row puts to a contact epoch NOW: bound to the row secret, the epoch and how many epochs the row has taken. */
-function challengeFor(st: PeerState, epoch: string): string {
-  const takes = new Uint8Array(4);
+/**
+ * The challenge this row puts to a contact epoch NOW: bound to the row secret, the epoch, how many epochs the row has taken, and whether
+ * the set is being left. So a proof kept from while the set was current is worthless once it is being left; a contact that really
+ * restored onto it answers a challenge made since. No set goes from being left back to current; a road that ever did that would have to
+ * draw a new row secret, or proofs from its first time as current would count again.
+ */
+function challengeFor(st: PeerState, epoch: string, role: 'current' | 'waiting' | 'leaving'): string {
+  const takes = new Uint8Array(5);
+  takes[4] = role === 'leaving' ? 1 : 0;
   new DataView(takes.buffer).setUint32(0, st.takes ?? 0);
   const mac = hmac(sha256, hexToBytes(st.rowSecret!), concatBytes(CHALLENGE_LABEL, hexToBytes(epoch), takes));
   return bytesToHex(mac.subarray(0, RESTORE_EPOCH_LEN));
@@ -1378,7 +1384,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
     if (st.myEpoch === undefined || st.rowSecret === undefined) throw new Error('marker without an epoch');
     const addressed = to ?? st.recvEpoch ?? ZERO_EPOCH;
     const returned = to === undefined ? st.proofOwed ?? ZERO_EPOCH : proof ?? ZERO_EPOCH;
-    const challenge = addressed === ZERO_EPOCH || addressed === st.recvEpoch ? ZERO_EPOCH : challengeFor(st, addressed);
+    const challenge = addressed === ZERO_EPOCH || addressed === st.recvEpoch ? ZERO_EPOCH : challengeFor(st, addressed, r.role);
     const position = st.out.filter((x) => !x.marker).reduce((m, x) => (BigInt(x.seq) < m ? BigInt(x.seq) : m), BigInt(st.nextSeq));
     const inner = encodeInner({
       type: 'restore',
@@ -1969,7 +1975,7 @@ export function createUpdateCarrier(deps: CarrierDeps): UpdateCarrier {
       return 'duplicate';
     }
 
-    const proved = st.rowSecret !== undefined && proof !== ZERO_EPOCH && ctEqual(hexToBytes(proof), hexToBytes(challengeFor(st, epoch)));
+    const proved = st.rowSecret !== undefined && proof !== ZERO_EPOCH && ctEqual(hexToBytes(proof), hexToBytes(challengeFor(st, epoch, r.role)));
     if (!proved && !(st.recvEpoch === null && echoesMine)) {
       // A candidate: nothing is taken. One answer, if the caps allow it; a waiting set sends nothing at all.
       if (r.role !== 'waiting' && spendAnswer(st, epoch, now)) {
