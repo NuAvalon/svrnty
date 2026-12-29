@@ -86,6 +86,15 @@ export function createDarkKnowEngineStub(deps?: {
   };
 }
 
+async function settled(run: () => Promise<void>): Promise<{ threw: false } | { threw: true; error: unknown }> {
+  try {
+    await run();
+    return { threw: false };
+  } catch (error) {
+    return { threw: true, error };
+  }
+}
+
 /** Wires publisher + viewer over the real UpdateCarrier shape. getContacts is re-evaluated on every publish/viewer
  *  call straight from the book, so there is no stale cached snapshot: a fresh Block bites on the very next call. */
 export function wireLineVisibility(args: {
@@ -132,6 +141,13 @@ export function wireLineVisibility(args: {
     verifyLitStamp: args.verifyLitStamp ?? createDarkLitStampVerifier(),
     nowMs,
     isLinked,
+  });
+  // Every 'line' letter goes to both, the viewer first (this takes the place of the handler the viewer registered: the carrier keeps one per
+  // feature). Each is called on its own, the publisher also when the viewer drops the letter as a replay; a throw from either leaves the
+  // letter with the carrier, and it comes again.
+  args.carrier.onDeliver('line', async (msg) => {
+    const [seen, heard] = [await settled(() => viewer.handleIncoming(msg)), await settled(() => publisher.handleIncomingControl(msg))];
+    for (const r of [seen, heard]) if (r.threw) throw r.error;
   });
   return { publisher, viewer, settings, refreshContacts: getContacts };
 }

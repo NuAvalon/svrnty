@@ -89,6 +89,8 @@ export interface PublisherPersistedState {
   adoptedE: Record<string, number>;
   /** Ended contacts whose cut was not recorded yet: it is sent again, with the flag, until recorded or the contact is ended. Missing reads as none. */
   cutOwed?: string[];
+  /** A change that came in is stored, but the publish it calls for has not gone through yet. Missing reads as false. */
+  publishOwed?: boolean;
 }
 
 export interface PublisherStateStore {

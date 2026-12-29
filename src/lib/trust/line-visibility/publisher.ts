@@ -1,7 +1,7 @@
 import { bytesToHex, randomBytes } from '@noble/hashes/utils.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bondRoles, classSlotFor, deriveBondLineKey, rolesForClass } from './slot-v2';
-import { encodeFillerCell, encodeLineCells, decodeLineCell, type LineCellPayload } from './wire';
+import { encodeFillerCell, encodeLineCells, decodeLineCell, RESYNC_WINDOW_MS, type LineCellPayload } from './wire';
 import type { OwnerVisibilitySettings } from './settings';
 import type {
   Bonds,
@@ -40,6 +40,8 @@ export interface PublishOptions {
   forceFull?: boolean;
   eBumpsToPartners?: Map<string, number>;
   cutTarget?: string;
+  /** Hand over cells for this one contact only; everybody else's state stays as it is. */
+  onlyTo?: string;
 }
 
 function sortedPair(fpA: string, fpB: string): [string, string] {
@@ -60,6 +62,12 @@ export function createLinePublisher(args: LinePublisherArgs) {
   const cutPeers = new Set<string>();
   const cutOwed = new Set<string>();
   const pendingResync = new Set<string>();
+  const resyncAnsweredAt = new Map<string, number>();
+  // What a letter that came in still calls for: stored as a flag with the change itself, kept until its publish went through.
+  let publishOwed = false;
+  let owedBreak = false;
+  let owedCount = 0;
+  const owedBumps = new Map<string, number>();
   const fullEpochs = new Map<string, number>();
   // Opaque random per audience+epoch, never derived from the hide set: the wire must not leak who is hidden.
   const wireClassIds = new Map<string, string>();
@@ -82,6 +90,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
         if (state) {
           for (const fp of state.cutPeers ?? []) cutPeers.add(fp);
           for (const fp of state.cutOwed ?? []) cutOwed.add(fp);
+          if (state.publishOwed === true) publishOwed = owedBreak = true;
           for (const fp of state.peerConfirmedTrustTrust ?? []) peerConfirmedTrustTrust.add(fp);
           for (const [peer, e] of Object.entries(state.adoptedE ?? {})) {
             adoptedE.set(peer, Math.max(adoptedE.get(peer) ?? 0, e));
@@ -103,6 +112,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
       peerConfirmedTrustTrust: [...peerConfirmedTrustTrust].sort(),
       adoptedE: Object.fromEntries([...adoptedE.entries()].sort()),
       cutOwed: [...cutOwed].sort(),
+      publishOwed,
     });
   }
 
@@ -205,11 +215,47 @@ export function createLinePublisher(args: LinePublisherArgs) {
     return { v: 2, classId, fullEpoch, chunkIndex: 0, chunkCount: 1, ...base };
   }
 
-  async function publish(opts: PublishOptions = {}) {
+  // One publish at a time, in the order asked: each works on a copy of the delivery state and puts it back at its end, so two at once would
+  // undo one another (a letter that comes in can call for one while the app is making another).
+  // A LETTER'S HANDLER NEVER WAITS FOR A PUBLISH IT DIDN'T START: the carrier runs handlers one at a time, also from inside a publish's own
+  // sendEach, so a handler waiting for that publish would stop both for good. It uses publishFromLetter.
+  let lastPublish: Promise<unknown> = Promise.resolve();
+  let going = 0;
+  let followUp = false; // a publish to everybody that a letter left behind the one going, not started yet: one is enough for all of them
+  function publish(opts: PublishOptions = {}) {
+    going += 1;
+    const mine = lastPublish.then(() => publishNow(opts)).finally(() => { going -= 1; });
+    lastPublish = mine.catch(() => {});
+    return mine;
+  }
+
+  /** With nothing going: publishes and waits, so a failure brings the letter again. With one going: leaves the publish to follow it and returns
+   *  at once; if that one fails, what it was for is still owed (publishOwed, pendingResync) and the next publish of any kind makes it. */
+  async function publishFromLetter(opts: PublishOptions = {}): Promise<void> {
+    const wait = going === 0;
+    if (!wait && !opts.onlyTo) {
+      if (followUp) return;
+      followUp = true;
+    }
+    const mine = publish(opts);
+    if (wait) await mine;
+    else mine.catch(() => {});
+  }
+
+  async function publishNow(asked: PublishOptions) {
+    if (!asked.onlyTo) followUp = false; // it takes what is owed now; what comes from here on needs another
     await ensureHydrated();
+    // What letters still call for goes with the next publish to everybody, whoever asked for it.
+    const owed = publishOwed && !asked.onlyTo ? owedCount : null;
+    const opts: PublishOptions = owed === null ? asked : {
+      ...asked,
+      breakKind: asked.breakKind === true || owedBreak,
+      forceFull: asked.forceFull === true || owedBreak,
+      eBumpsToPartners: new Map([...owedBumps, ...(asked.eBumpsToPartners ?? [])]),
+    };
     const contacts = (await args.getContacts()).filter((c) => c.fp !== args.myFp);
     // The cut goes to this publish's target and to every ended contact whose cut was not recorded yet.
-    const cutTargets = new Set([...(opts.cutTarget ? [opts.cutTarget] : []), ...cutOwed]);
+    const cutTargets = new Set(opts.onlyTo ? [] : [...(opts.cutTarget ? [opts.cutTarget] : []), ...cutOwed]);
     cutTargets.delete(args.myFp);
     for (const fp of cutTargets) {
       if (!contacts.some((c) => c.fp === fp)) contacts.push({ fp, knows: false, mutualTrust: false, handAdded: false, linked: false });
@@ -224,6 +270,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
     // Delivery state commits only after sendBatch succeeds; a failed send must not make the next publish skip a full set.
     const previousDraft = new Map(previousSlots);
     const firstContactDraft = new Set(firstContactDone);
+    const pendingAtStart = [...pendingResync];
     const pendingResyncDraft = new Set(pendingResync);
     const fullEpochDraft = new Map(fullEpochs);
     const wireClassIdsDraft = new Map(wireClassIds);
@@ -256,6 +303,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
 
     const outs: CarrierOutgoing[] = [];
     for (const contact of contacts) {
+      if (opts.onlyTo && contact.fp !== opts.onlyTo) continue;
       const sendFiller = !contact.knows || linkedByFp.get(contact.fp) !== true || args.settings.excluded(contact.fp) || cutPeers.has(contact.fp);
       const common = { peer: contact.fp, feature: 'line' as const, ...(opts.breakKind === true ? { breakKind: true } : {}) };
       if (cutTargets.has(contact.fp)) {
@@ -278,7 +326,7 @@ export function createLinePublisher(args: LinePublisherArgs) {
       const visibleItems = classState.items.filter((item) => item.bondPeer !== contact.fp && !hiddenPeers.has(item.bondPeer));
       const current = new Map(visibleItems.map((item) => [bytesToHex(item.slot), item]));
       const prior = previousDraft.get(contact.fp);
-      const mustFull = opts.forceFull === true || !firstContactDraft.has(contact.fp) || pendingResyncDraft.has(contact.fp) || !prior;
+      const mustFull = opts.forceFull === true || opts.onlyTo === contact.fp || !firstContactDraft.has(contact.fp) || pendingResyncDraft.has(contact.fp) || !prior;
       const epoch = (fullEpochDraft.get(contact.fp) ?? 0) + (mustFull ? 1 : 0);
       if (mustFull) fullEpochDraft.set(contact.fp, epoch);
       const currentEpoch = fullEpochDraft.get(contact.fp) ?? epoch;
@@ -337,15 +385,23 @@ export function createLinePublisher(args: LinePublisherArgs) {
     for (const [peer, slots] of previousDraft) previousSlots.set(peer, slots);
     firstContactDone.clear();
     for (const peer of firstContactDraft) firstContactDone.add(peer);
-    pendingResync.clear();
+    // An ask that came while this publish was going stays: only what was owed at its start and is delivered now goes.
+    for (const peer of pendingAtStart) if (!pendingResyncDraft.has(peer)) pendingResync.delete(peer);
     for (const peer of pendingResyncDraft) pendingResync.add(peer);
     fullEpochs.clear();
     for (const [peer, epoch] of fullEpochDraft) fullEpochs.set(peer, epoch);
-    // Only the keys this publish actually used survive the commit; every older epoch's id is pruned.
-    wireClassIds.clear();
+    // Only the keys this publish actually used survive the commit; every older epoch's id is pruned. A publish to one contact prunes nothing:
+    // the others' deltas still name their ids.
+    if (!opts.onlyTo) wireClassIds.clear();
     for (const key of usedClassKeys) {
       const id = wireClassIdsDraft.get(key);
       if (id) wireClassIds.set(key, id);
+    }
+    if (owed !== null && owed === owedCount) { // a letter that came meanwhile owes one more
+      publishOwed = false;
+      owedBreak = false;
+      owedBumps.clear();
+      await persistState().catch(() => {}); // the flag left in the store costs one full set too many after a restart, nothing else
     }
     return result;
   }
@@ -359,49 +415,70 @@ export function createLinePublisher(args: LinePublisherArgs) {
     } catch {
       return;
     }
-    let republish = false;
-    let full = false;
-    let mutated = false;
-    let bumps: Map<string, number> | undefined;
-    if (cell.cut && !cutPeers.has(msg.peer)) {
-      cutPeers.add(msg.peer);
-      mutated = true;
-      firstContactDone.delete(msg.peer);
-      previousSlots.delete(msg.peer);
-      bumps = await bumpLitBonds(msg.peer);
-      republish = true;
-      full = true;
-    }
+    // Marked, stored, then published. If the store throws, the marks are taken back, so the letter that comes again finds the work still to do;
+    // if the publish throws, it stays owed until a publish went through: the letter that comes again makes it, or any other publish does.
+    // Every wait comes first; from the first mark to the count there is none, so a publish that ends meanwhile can't take a mark for done.
     const hasEbumps = (cell.eBumps?.length ?? 0) > 0;
     const hasTrustTrustConfirm = cell.levelConfirms?.some((confirm) => confirm.level === 'trust-trust') === true;
     const controlBond = hasEbumps || hasTrustTrustConfirm
       ? (await args.bonds.listLit()).find((candidate) => candidate.peer === msg.peer)
       : undefined;
+    const bumps = cell.cut && !cutPeers.has(msg.peer) ? await bumpLitBonds(msg.peer) : null; // may run twice, an epoch only ever grows
+    const undo: Array<() => void> = [];
+    if (bumps && !cutPeers.has(msg.peer)) {
+      for (const [peer, e] of bumps) owedBumps.set(peer, e);
+      cutPeers.add(msg.peer);
+      undo.push(() => cutPeers.delete(msg.peer));
+      firstContactDone.delete(msg.peer);
+      previousSlots.delete(msg.peer);
+      owedBreak = true;
+    }
     if (hasEbumps && controlBond) {
-      for (const bump of cell.eBumps ?? []) {
-        // The pair channel already establishes which bond this control concerns.
-        const local = Math.max(adoptedE.get(msg.peer) ?? 0, controlBond.e);
-        if (bump.e > local) {
-          adoptedE.set(msg.peer, bump.e);
-          mutated = true;
-          republish = true;
-        }
+      const before = adoptedE.get(msg.peer);
+      // The pair channel already establishes which bond this control concerns.
+      const local = Math.max(before ?? 0, controlBond.e);
+      const e = Math.max(local, ...(cell.eBumps ?? []).map((bump) => bump.e));
+      if (e > local) {
+        adoptedE.set(msg.peer, e);
+        undo.push(() => { if (before === undefined) adoptedE.delete(msg.peer); else adoptedE.set(msg.peer, before); });
       }
     }
-    if (controlBond && hasTrustTrustConfirm) {
-      if (!peerConfirmedTrustTrust.has(msg.peer)) {
-        peerConfirmedTrustTrust.add(msg.peer);
-        mutated = true;
-        republish = true;
+    if (controlBond && hasTrustTrustConfirm && !peerConfirmedTrustTrust.has(msg.peer)) {
+      peerConfirmedTrustTrust.add(msg.peer);
+      undo.push(() => peerConfirmedTrustTrust.delete(msg.peer));
+    }
+    if (undo.length > 0) {
+      const was = publishOwed;
+      publishOwed = true;
+      owedCount += 1;
+      try {
+        await persistState();
+      } catch (e) {
+        publishOwed = was;
+        for (const back of undo) back();
+        throw e;
       }
     }
-    if (cell.kind === 'resync-req') {
-      pendingResync.add(msg.peer);
-      republish = true;
-      full = true;
+    if (publishOwed) await publishFromLetter();
+    if (cell.kind === 'resync-req') await answerResync(msg.peer);
+  }
+
+  /** A full set for the one who asked, at most once per window, and never a cell for anybody else: an ask must not cost more than its asker's own
+   *  letters. An ask inside the window is remembered; the next publish of any kind sends that contact its full set. Somebody blocked, removed
+   *  or not linked gets nothing; an excluded contact gets the filler every publish gives them, so an ask doesn't tell them apart. */
+  async function answerResync(peer: string): Promise<void> {
+    if (cutPeers.has(peer) || !(await args.getContacts()).some((c) => c.fp === peer) || !(await isContactLinked(peer))) return;
+    pendingResync.add(peer);
+    const now = args.nowMs();
+    const last = resyncAnsweredAt.get(peer);
+    if (last !== undefined && now >= last && now - last < RESYNC_WINDOW_MS) return;
+    resyncAnsweredAt.set(peer, now); // before the publish: asks that come while it waits its turn are the same ask
+    try {
+      await publishFromLetter({ onlyTo: peer });
+    } catch (e) {
+      resyncAnsweredAt.delete(peer);
+      throw e;
     }
-    if (mutated) await persistState();
-    if (republish) await publish({ breakKind: cell.cut === true, forceFull: full, eBumpsToPartners: bumps });
   }
 
   return {

@@ -597,7 +597,7 @@ test('L13/S5 newest-only: filler clears permission and a replayed older item set
   assert.deepStrictEqual((await f.viewer.litTrustLines(f.now)), []);
 });
 
-test('S5 sequence gap emits resync-req instead of guessing or applying an out-of-order delta', async () => {
+test('S5 a jump in the numbers alone asks nothing; a delta of a set this phone does not hold asks for it and draws nothing', async () => {
   const f = await lineFixture();
   const before = (await f.viewer.litTrustLines(f.now));
   assert.strictEqual(before.length, 1);
@@ -608,6 +608,14 @@ test('S5 sequence gap emits resync-req instead of guessing or applying an out-of
     g: 0,
     feature: 'line',
     body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1 }),
+  });
+  assert.strictEqual(f.carrierV.sent.length, 0); // another feature's letters used the numbers in between
+  await f.viewer.handleIncoming({
+    peer: A,
+    seq: gapSeq + BigInt(1),
+    g: 0,
+    feature: 'line',
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 2, chunkIndex: 0, chunkCount: 1 }),
   });
   assert.strictEqual(f.carrierV.sent.length, 1);
   assert.strictEqual(f.carrierV.sent[0].peer, A);
@@ -641,7 +649,7 @@ test('S5 a delta older than the newest full set draws nothing', async () => {
 });
 
 
-test('S9 viewer recovery: after a sequence gap the next-sequenced full replacement is accepted', async () => {
+test('S9 viewer recovery: after a delta of a set it does not hold, the full set is accepted', async () => {
   const f = await lineFixture();
   const original = payloadsFor(f.carrierA.batches[0], V)[0];
   const gapSeq = (f.seqs.get(A) ?? BigInt(0)) + BigInt(2);
@@ -650,7 +658,7 @@ test('S9 viewer recovery: after a sequence gap the next-sequenced full replaceme
     seq: gapSeq,
     g: 0,
     feature: 'line',
-    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1 }),
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 2, chunkIndex: 0, chunkCount: 1 }),
   });
   assert.strictEqual(payload(f.carrierV.sent[0].body).kind, 'resync-req');
   const ignoredDeltaSeq = gapSeq + BigInt(1);
@@ -659,7 +667,7 @@ test('S9 viewer recovery: after a sequence gap the next-sequenced full replaceme
     seq: ignoredDeltaSeq,
     g: 0,
     feature: 'line',
-    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 1, chunkIndex: 0, chunkCount: 1, removes: original.adds?.map((item) => item.slot) }),
+    body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T:x', fullEpoch: 2, chunkIndex: 0, chunkCount: 1, removes: original.adds?.map((item) => item.slot) }),
   });
   assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, 1); // the guessed delta is not applied
   const fullSeq = ignoredDeltaSeq + BigInt(1);
@@ -1022,7 +1030,7 @@ test('L10/L15 trust-break integration: once neither end is trusted, both publish
   assert.deepStrictEqual((await f.viewer.drawnLines(f.now)), [{ kind: 'know', endA: A < B ? A : B, endB: A < B ? B : A }]);
 });
 
-test('S5/S9 a gap inside a multi-cell full set clears partial chunks and requests resync instead of assembling a guess', async () => {
+test('S5/S9 an incomplete multi-cell full set is never drawn, and the next delta asks for the whole set', async () => {
   const carrier = new FakeCarrier();
   const know = new FakeKnow();
   const viewer = createLineViewer({
@@ -1041,10 +1049,12 @@ test('S5/S9 a gap inside a multi-cell full set clears partial chunks and request
   await viewer.handleIncoming({ peer: A, seq: BigInt(1), g: 0, feature: 'line', body: cells[0] });
   assert.strictEqual(carrier.sent.length, 0);
   await viewer.handleIncoming({ peer: A, seq: BigInt(3), g: 0, feature: 'line', body: cells[2] ?? cells[1] });
+  assert.strictEqual(carrier.sent.length, 0);
+  await viewer.handleIncoming({ peer: A, seq: BigInt(4), g: 0, feature: 'line', body: encodeLineCell({ v: 2, kind: 'delta', classId: 'T', fullEpoch: 7, chunkIndex: 0, chunkCount: 1 }) });
   assert.strictEqual(carrier.sent.length, 1);
   assert.strictEqual(payload(carrier.sent[0].body).kind, 'resync-req');
   for (const [index, body] of cells.entries()) {
-    await viewer.handleIncoming({ peer: A, seq: BigInt(4 + index), g: 0, feature: 'line', body });
+    await viewer.handleIncoming({ peer: A, seq: BigInt(5 + index), g: 0, feature: 'line', body });
   }
   const stateLines = (await viewer.litTrustLines(NOW));
   assert.deepStrictEqual(stateLines, []);
@@ -1123,14 +1133,28 @@ test('fail-closed consistency: a lit bond whose peer is absent from owner contac
   assert.strictEqual(payloadsFor(carrier.batches[0], V)[0].adds ?? [].length, 0);
 });
 
-test('S5/S9 a gap before a self-contained full replacement still emits resync-req but applies the replacement', async () => {
+test('S5/S9 a complete full set after a jump in the numbers is applied, and nothing is asked', async () => {
   const f = await lineFixture();
   const seq = (f.seqs.get(A) ?? BigInt(0)) + BigInt(2);
   f.seqs.set(A, seq);
   const replacement = encodeLineCell({ v: 2, kind: 'full-chunk', classId: 'T:x', fullEpoch: 8, chunkIndex: 0, chunkCount: 1, adds: [] });
   await f.viewer.handleIncoming({ peer: A, seq, g: 0, feature: 'line', body: replacement });
-  assert.strictEqual(f.carrierV.sent.some((out) => payload(out.body).kind === 'resync-req'), true);
+  assert.strictEqual(f.carrierV.sent.some((out) => payload(out.body).kind === 'resync-req'), false);
   assert.deepStrictEqual((await f.viewer.litTrustLines(f.now)), []);
+});
+
+test('S9 the parts of a set that never became complete are not joined to the next set: a line taken away in between is gone', async () => {
+  for (const kept of [true, false]) {
+    const f = await lineFixture();
+    const real = payloadsFor(f.carrierA.batches[0], V)[0].adds ?? [];
+    const junk = Array.from({ length: 90 }, () => ({ slot: randomBytes(24), litStamp: stampAt(NOW - 15 * DAY), trialOptIn: false }));
+    const set = (fullEpoch: number, adds: LineSlotItem[]) => encodeLineCells({ v: 2, kind: 'full-chunk', classId: String(fullEpoch).repeat(32), fullEpoch, chunkIndex: 0, chunkCount: 1, adds });
+    const old = set(2, [...junk, ...real]), next = set(3, [...junk, ...(kept ? real : [])]);
+    assert.ok(old.length > 2 && next.length > 1);
+    let seq = f.seqs.get(A) ?? BigInt(0);
+    for (const body of [...old.filter((_, i) => i !== 1), ...next]) { seq += BigInt(1); await f.viewer.handleIncoming({ peer: A, seq, g: 0, feature: 'line', body }); }
+    assert.strictEqual((await f.viewer.litTrustLines(f.now)).length, kept ? 1 : 0, kept ? 'control: the line is in the new set' : 'the line was taken away');
+  }
 });
 
 test('S5 mixed publish: ordinary deltas and first-contact full sets are all update cells of identical fixed length', async () => {
