@@ -550,7 +550,9 @@ test('R2 the byte reserve: a bulk body leaves only if the reserved small bodies 
   // three bulk bodies and two small ones fit; a fourth bulk body fits too if the reserve is ignored, and then only one small one would
   const room = 3 * B + 2 * S + (B - 1);
   assert.ok(4 * B <= room && 4 * B + S <= room && 4 * B + 2 * S > room, 'the window is sized so that only the reserve tells the cases apart');
-  const t = rig({ maxPerWindow: 100, maxBytesPerWindow: room, smallReserveCells: 2, smallBodyMaxBytes: S, sealForBox: sized(sizes) });
+  // storedSize answers what the relay stores, the envelope: a lower bound of the posted body, as the real size table is
+  const envLen = new TextEncoder().encode(env('1')).length;
+  const t = rig({ maxPerWindow: 100, maxBytesPerWindow: room, smallReserveCells: 2, smallBodyMaxBytes: S, sealForBox: sized(sizes), storedSize: (n) => (n > 1180 ? envLen : n) });
   const out = await t.depositBatch(['1', '2', '3', '4'].map(bulk));
   assert.deepEqual(out.map((r) => r.mailboxAck), [true, true, true, false], 'the fourth bulk body would eat the reserve: it waits');
   assert.deepEqual([out[3].deferred, out[3].holdUntil], [true, 60100]);
@@ -581,4 +583,79 @@ test('R5 a last letter counts as small: after a bulk burst that left only the re
   assert.deepEqual(out.map((r) => r.mailboxAck), [true, true, false]);
   const [r] = await t.depositPrepared([letter('c0')]);
   assert.equal(r.mailboxAck, true, 'the last letter used the reserve');
+});
+
+// ── E: room asked before a large cell is sealed (a seal costs the phone time; a cell that can't fit is put off unsealed) ─────
+const ENV_BIG = 24_000;
+const bigEnv = new TextDecoder().decode(sized({})({ peer: '' })).replace(/x+/, 'x'.repeat(ENV_BIG));
+const bigLen = new TextEncoder().encode(bigEnv).length;
+const B_BIG = bodyLen('1', bigEnv);
+const peers = (n: number) => Array.from({ length: n }, (_, i) => (i + 1).toString(16));
+// The relay stores the envelope: a true lower bound of the posted body (which adds the mailbox id and the JSON around it).
+const lowerBound = (n: number) => (n > 1180 ? bigLen : n);
+const bigRig = (over: Partial<CarrierTransportDeps> = {}) => rig({ sealForBox: (c) => bytes(c.sealed.length > 1180 ? bigEnv : envelope), storedSize: lowerBound, ...over });
+const postedBytes = (t: ReturnType<typeof rig>) => t.posts.reduce((s, p) => s + new TextEncoder().encode(String(p.options.body)).length, 0);
+
+test('E1 bytes are the tight limit: 240 large cells, every one that can not fit is put off without a seal', async () => {
+  const t = bigRig({ maxPerWindow: 96, maxBytesPerWindow: 524_288, smallReserveCells: 1 });
+  const out = await t.depositBatch(peers(240).map(bulk));
+  const posted = Math.floor((524_288 - 200) / B_BIG);
+  assert.equal(t.posts.length, posted, 'as many leave as the bytes allow with the reserve kept');
+  assert.ok(t.seals() <= t.posts.length + 1, `seals ${t.seals()} for ${t.posts.length} posts`);
+  assert.ok(out.filter((r) => !r.mailboxAck).every((r) => r.deferred === true && r.holdUntil === 60_100), 'the rest wait for the window end');
+  assert.equal(t.counters.includes('refused'), false);
+});
+
+test('E2 requests are the tight limit: seals stay with posts', async () => {
+  const t = bigRig({ maxPerWindow: 96, smallReserveCells: 5 });
+  await t.depositBatch(peers(240).map(bulk));
+  assert.equal(t.posts.length, 91, '96 requests less a reserve of five');
+  assert.ok(t.seals() <= t.posts.length + 1, `seals ${t.seals()} for ${t.posts.length} posts`);
+});
+
+test('E3 a large cell put off unsealed still keeps the same person\'s later cells waiting; another person\'s small cell leaves', async () => {
+  const t = bigRig({ maxPerWindow: 3, smallReserveCells: 1 });
+  assert.equal((await t.depositBatch([bulk('1')]))[0].mailboxAck, true);
+  const sealsBefore = t.seals();
+  const out = await t.depositBatch([bulk('2'), cell('2'), cell('3')]);
+  assert.deepEqual(out.map((r) => r.mailboxAck), [false, false, true], 'the small cell for 3 leaves; 2 waits behind its own large cell');
+  assert.deepEqual([out[0].deferred, out[1].deferred], [true, true]);
+  assert.equal(t.seals() - sealsBefore, 1, 'only the cell that left was sealed');
+});
+
+test('E4 a lower bound far too low still keeps seals with posts (send() holds one, the rest are put off unsealed)', async () => {
+  const t = bigRig({ maxPerWindow: 96, maxBytesPerWindow: 524_288, storedSize: (n: number) => (n > 1180 ? 1 : n) });
+  await t.depositBatch(peers(240).map(bulk));
+  assert.ok(t.seals() <= t.posts.length + 1, `seals ${t.seals()} for ${t.posts.length} posts`);
+  assert.ok(postedBytes(t) <= 524_288, 'nothing over the byte limit');
+});
+
+test('E5 the free bytes lie between the lower bound and the real body: one cell is sealed and held, the rest are put off unsealed', async () => {
+  // after twenty large bodies the free room is exactly the lower bound plus the reserve: the early question says yes, send() says no
+  const max = 20 * B_BIG + 200 + bigLen;
+  const t = bigRig({ maxPerWindow: 96, maxBytesPerWindow: max });
+  await t.depositBatch(peers(240).map(bulk));
+  assert.equal(t.posts.length, 20);
+  assert.ok(t.seals() <= 21, `seals ${t.seals()} for 20 posts`);
+});
+
+test('E6 what was held is remembered for its own window only: after the clock goes back an hour, large cells leave again', async () => {
+  const max = 1 * B_BIG + 200 + bigLen;
+  const t = bigRig({ maxPerWindow: 96, maxBytesPerWindow: max });
+  const first = await t.depositBatch(peers(3).map(bulk));
+  assert.deepEqual(first.map((r) => r.mailboxAck), [true, false, false], 'one leaves, the second is held by send(), the third unsealed');
+  t.clock.now -= 3_600_000;
+  // the small cell goes first and opens the new window, so the large one meets the early question with the old memory still there
+  const out = await t.depositBatch([bulk('a0'), cell('b0')]);
+  assert.deepEqual(out.map((r) => r.mailboxAck), [true, true], 'a new window: the held length of the old one says nothing here');
+});
+
+test('E7 a storedSize that throws or is not a whole number gives no early answer: the cell goes on as today, and the rest of the call too', async () => {
+  for (const storedSize of [(n: number) => { if (n > 1180) throw new Error('unknown'); return n; }, (n: number) => (n > 1180 ? 2.5 : n)]) {
+    const t = bigRig({ storedSize });
+    assert.equal((await t.depositBatch([cell('1')]))[0].mailboxAck, true, 'a window is open, so the early question is asked');
+    const out = await t.depositBatch([bulk('2'), cell('3')]);
+    assert.deepEqual(out.map((r) => r.mailboxAck), [true, true]);
+    assert.equal(t.counters.includes('dependency-error'), false);
+  }
 });
