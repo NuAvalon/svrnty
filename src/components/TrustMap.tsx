@@ -1688,11 +1688,6 @@ export function TrustMap({
                   methodHistory ?? loadMethodHistory(ownerFingerprint),
                   focusEdge.peer_fingerprint
                 )}
-                peerWireVersion={
-                  typeof (focusEdge as { version?: number }).version === 'number'
-                    ? (focusEdge as { version?: number }).version
-                    : null
-                }
                 onHistoryChange={onMethodHistoryChange}
               />
             )}

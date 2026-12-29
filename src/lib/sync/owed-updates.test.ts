@@ -35,7 +35,8 @@ import { signWithEnvelope } from '../crypto/sign-envelope';
 import { contactUpdateSigningInput, DOMAIN_CONTACT_UPDATE } from '../format/envelope';
 import { makeUnlockCycle } from '../crypto/unlock-cycle';
 import { deriveMailboxId } from '../relay/mailbox-auth';
-import { mintHybridRecipient, type HybridRecipient } from './hybrid-test-fixture';
+import { mintHybridRecipient, openerFor, type HybridRecipient } from './hybrid-test-fixture';
+import { openpgpEnvelopeDecryptor, parseContactUpdateWire } from './contact-update-envelope';
 import type { ContactRecord } from '../identity/client-store';
 import type { SealedRead } from '../trust/suppression-restore';
 import { canonicalPersonId } from '../trust/person-id';
@@ -254,6 +255,31 @@ test('R2 one refusing mailbox does not stop anybody else; the refuser waits and 
   assert.equal(second.accepted, 1);
   assert.equal(h.state.row.people.length, 0);
   assert.deepEqual(h.versions, [1, 2, 3], 'the retry signs a new update at a new version');
+});
+
+test('R2b the retry carries its own date: a new number never stands beside the date of the refused attempt', async () => {
+  const [owner, a, b] = await Promise.all([mintHybridRecipient(), mintHybridRecipient(), mintHybridRecipient()]);
+  const h = makeHarness(owner, [a, b], seed(emptyOwedUpdatesRow(), [a, b]));
+  const open = openerFor(a, parseContactUpdateWire, openpgpEnvelopeDecryptor(a.privateKeyArmored, a.passphrase));
+  const toA: Array<{ version: number; updated_at: string }> = [];
+  h.ports.send = async (change, signer, recipient, admit) => sendContactUpdate(change, signer, [recipient], admit, {
+    fetchImpl: async (_url, init) => {
+      if (recipient.fingerprint !== a.fingerprint) return new Response('ok', { status: 200 });
+      const wire = await open((JSON.parse(String(init?.body)) as { blob: string }).blob);
+      assert.ok(wire, 'the recipient opens what was posted');
+      toA.push({ version: wire.envelope.version, updated_at: wire.envelope.updated_at });
+      return new Response('', { status: toA.length === 1 ? 429 : 200 });
+    },
+  });
+  await runOwedRound(owner.fingerprint, h.ports);
+  assert.equal(toA.length, 1, 'control: refused once');
+  await new Promise((r) => setTimeout(r, 20));
+  const between = new Date().toISOString();
+  h.setTime(Date.parse(h.state.row.people[0].next_try_at!) + 1);
+  await runOwedRound(owner.fingerprint, h.ports);
+  assert.equal(toA.length, 2);
+  assert.ok(toA[1].version > toA[0].version);
+  assert.ok(toA[0].updated_at < between && toA[1].updated_at >= between, 'the date is of the attempt that carries it');
 });
 
 test('R3 every refusal in a round: personal waiting does not grow, the queue waits, and three refusals stop the round', async () => {

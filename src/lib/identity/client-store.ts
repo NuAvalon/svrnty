@@ -77,6 +77,7 @@ import { newGatePass } from '../crypto/gate-token';
 // reveal predicate so sweep ≡ clamp ≡ disable ≡ reveal by construction (edgeTrusted is a pure fn —
 // no browser coupling, safe to import here).
 import { edgeTrusted } from '../trust/contact-edge';
+import { nextCardVersion } from '../trust/card-version';
 import { scrubAffirmWireMutual } from '../trust/affirm-wire-purge';
 // piece-2 device-mailbox lifecycle: the card-borne receiver keypair (generated once at genesis,
 // vault-persisted, secrets never leave the device). mailbox-keys is a leaf crypto util (like the
@@ -1067,8 +1068,9 @@ export async function storeIdentity(fingerprint: string, data: any): Promise<voi
 /**
  * Raise only card_version on the stored identity, in ONE IndexedDB readwrite transaction. The row is read and written in that transaction,
  * so an email or any other identity field saved by another writer in between is never put back. Null = no readable stored identity.
+ * The rule for the number (card-version.ts) lives here, in that one transaction, so every road that sends takes it and two tabs never get the same one.
  */
-export async function bumpIdentityCardVersion(fingerprint: string): Promise<IdentityRecord['data'] | null> {
+export async function bumpIdentityCardVersion(fingerprint: string, nowMs: number = Date.now()): Promise<IdentityRecord['data'] | null> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     let updated: IdentityRecord['data'] | null = null;
@@ -1082,7 +1084,7 @@ export async function bumpIdentityCardVersion(fingerprint: string): Promise<Iden
       read.onsuccess = () => {
         const row = read.result as IdentityRecord | undefined;
         if (!row?.data?.identity?.fingerprint) return;
-        const version = (typeof row.data.card_version === 'number' ? row.data.card_version : 0) + 1;
+        const version = nextCardVersion(row.data.card_version, nowMs);
         updated = { ...row.data, card_version: version };
         store.put({ ...row, data: updated });
       };

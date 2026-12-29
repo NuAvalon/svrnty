@@ -32,6 +32,7 @@ import {
   applyVerifiedContactUpdate,
   ContactUpdateApplyRejected,
   type StoredContact,
+  placesWritten,
 } from '@/lib/contacts/apply-contact-update';
 import { JoinerOracleUnavailableError, type PendingJoiner, type JoinerReplay } from '@/lib/trust/joiner-response';
 import type { JoinerReplayCounts } from '@/lib/identity/client-store';
@@ -527,7 +528,7 @@ type Outcome =
   | { kind: 'note'; event: NoteLiveEvent } // over-wire note persisted → ack + inbox repaint (NOT a book beat)
   | { kind: 'receipt'; event: ReceiptLiveEvent } // delivery receipt verified → note marked delivered → ack + inbox repaint
   | { kind: 'terminal'; cls: TerminalClass; replay?: { code: string; key: 'spent' | 'forged' | 'failed' } } // permanently invalid (bad sig, stale, not-for-me, not-in-book) → ack, after its record if it is a loss
-  | { kind: 'retryable'; left?: true /* for another tab: moves no counter */; unknownPass?: true; misdatedOf?: string /* outside the date window, or over its share of the replay store, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
+  | { kind: 'retryable'; future?: { fp: string; version: number; places: string[] } /* a contact update numbered ahead of this device's clock */; left?: true /* for another tab: moves no counter */; unknownPass?: true; misdatedOf?: string /* outside the date window, or over its share of the replay store, under this pass */; needsKey?: true; v2fault?: 'book' | 'dedupe' | 'opener' | 'gate' | 'clock' } // e.g. epoch-ahead-needs-lineage; v2fault = this device could not decide a v2 envelope → leave for a later poll after lineage catch-up
   | { kind: 'held'; reason?: 'missing-key' | 'ratchet-local' | 'ratchet-desync'; fp?: string; cause?: string }; // #720: a hybrid package this owner cannot open YET (no derivable kem secret): retryable AND counted, so the UI can say so
 
 /** Layer 3: tell the optional hop-trail hook. Fail-open: it can never affect consume. */
@@ -936,6 +937,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   const misdated = new Map<string, MisdatedLetter>(short ? rest!.misdated : places?.misdated);
   const undecided = kept?.undecided ?? new Set<string>();
   const leftNow = new Set<string>(); // letters of this round that are for another tab
+  const futureNow = new Map<string, { fp: string; version: number; places: string[] }>(); // contact updates of this round that wait for this device's clock, by letter id
   /** The room a letter of this pass has, or gets now; null = none is left. */
   const roomOf = (id: string, passId: string): Pick<MisdatedLetter, 'passId' | 'spare'> | null => {
     const had = misdated.get(id);
@@ -1016,6 +1018,7 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
       else backoff.forget(env.envelope_id); // opened, consumed, or no longer a desync hold: no schedule to keep
       if (outcome.kind === 'note') backoff.opened?.(outcome.event.from_fingerprint); // before the retries of this round, not only at its end
     }
+    if (outcome.kind === 'retryable' && outcome.future) futureNow.set(env.envelope_id, outcome.future);
     if (v2c) {
       if (outcome.kind !== 'retryable' && outcome.kind !== 'held') resolvedIds.add(env.envelope_id);
       else if (outcome.kind === 'retryable' && outcome.v2fault) deps.v2!.attribution.note(env.envelope_id, outcome.v2fault);
@@ -1270,6 +1273,17 @@ async function consumeOnce(deps: ConsumeDeps): Promise<ConsumeSummary> {
   // Only after a complete walk: a letter this walk did not reach is still there.
   if (complete && !deps.owner.cycle?.ended) for (const id of undecided) if (!listedById.has(id)) undecided.delete(id);
   if (complete && deps.holdBackoff && !deps.owner.cycle?.ended) deps.holdBackoff.keepOnly(new Set(listed.map((e) => e.envelope_id)));
+
+  // Updates that wait for this device's clock. An update carries only what changed, so one goes only when newer waiting ones of the same sender write
+  // everything it writes; it goes as a stale one does. That also bounds them: one sender keeps at most one per place a contact has.
+  if (futureNow.size > 1 && !deps.owner.cycle?.ended) {
+    const covered = new Map<string, Set<string>>();
+    for (const [id, f] of [...futureNow].sort(([, x], [, y]) => y.version - x.version)) {
+      const have = covered.get(f.fp) ?? new Set<string>();
+      if (f.places.every((p) => have.has(p))) await door({ id, blob: '', need: 'none' });
+      else covered.set(f.fp, new Set([...have, ...f.places]));
+    }
+  }
 
   // v2: the end of the cycle settles WHO IS BLAMED for a throw. An envelope whose open or gate threw is dropped as undecodable only after K attributed throws,
   // counted only in a cycle that showed the opener healthy; it is acked through THE ACK DOOR as a benign drop (no row), in THIS cycle's final flush.
@@ -1843,8 +1857,11 @@ async function consumeOne(blob: string, deps: ConsumeDeps, now: () => string, v2
   // verify — the one gate. epoch-ahead needs lineage catch-up first → retryable; all else terminal.
   let verified;
   try {
-    verified = await verifyIncomingContactUpdate(signed, contact.known);
+    verified = await verifyIncomingContactUpdate(signed, contact.known, { nowMs: Date.parse(now()) });
   } catch (e) {
+    // Signed by the contact, but numbered more than a day ahead of this device's clock. Which of the two clocks is wrong can't be told here, so it
+    // stays on the relay (thinned out at the end of the round) until this clock has caught up or the relay lets it go.
+    if (e instanceof ContactUpdateRejected && e.reason === 'future-version') return { kind: 'retryable', future: { fp: contact.known.fingerprint, version: signed.envelope.version, places: placesWritten(signed.envelope.delta) } };
     const retryable = e instanceof ContactUpdateRejected && e.reason === 'epoch-ahead-needs-lineage';
     return retryable ? { kind: 'retryable' } : { kind: 'terminal', cls: { reason: 'unverified-frame' } }; // same class as a stranger frame (ruling a)
   }

@@ -35,6 +35,7 @@
 // update was rejected because you're not my contact" would defeat indistinguishability (I-1) and make
 // blocking detectable (I-2). Rejection here is silent to everyone but the local device.
 
+import { isFutureCardVersion } from './card-version';
 import {
   DOMAIN_CONTACT_UPDATE,
   contactUpdateSigningInput,
@@ -214,6 +215,7 @@ export type ContactUpdateRejectReason =
   | 'undeclared-delta-field' // delta carries a key not declared in changed_fields (smuggling)
   | 'declared-field-missing' // changed_fields names a field absent from delta (dishonest manifest)
   | 'pq-required' // caller required the hybrid suite but the signature is classical-only
+  | 'future-version' // version more than a day ahead of the receiver's clock; asked only AFTER the signature verified, so nobody else can make one wait
   | 'bad-signature' // the envelope signature did not verify (tamper / attribution / domain / downgrade)
   | 'rotation-unknown-kind' // successor kind is not 'rotation' — fail-closed (open discriminant)
   | 'rotation-commitment-mismatch' // revealed K_auth does not hash to the pre-committed pin
@@ -287,11 +289,12 @@ function assertWellFormed(signed: unknown): asserts signed is SignedContactUpdat
  * @param signed the wire object (relay-opaque): { envelope, signature }
  * @param known  our last-verified identity/version state for this contact (the seam)
  * @param opts.requirePq  reject a classical-only signature (enforce the hybrid suite for this contact)
+ * @param opts.nowMs  the receiver's clock; given = a version more than a day ahead of it is refused as 'future-version'
  */
 export async function verifyIncomingContactUpdate(
   signed: SignedContactUpdate,
   known: KnownContactIdentity,
-  opts: { requirePq?: boolean } = {},
+  opts: { requirePq?: boolean; nowMs?: number } = {},
 ): Promise<VerifiedContactUpdate> {
   assertWellFormed(signed);
   const { envelope, signature } = signed;
@@ -388,6 +391,11 @@ export async function verifyIncomingContactUpdate(
     known.pqSigningPublicKey,
   );
   if (!ok) throw new ContactUpdateRejected('bad-signature');
+
+  // 8) A number far ahead of this device's clock would become the floor and stop every later update. Asked only now: anybody can seal a blob
+  //    that claims this contact, but only the contact can make one wait.
+  if (opts.nowMs !== undefined && isFutureCardVersion(envelope.version, opts.nowMs))
+    throw new ContactUpdateRejected('future-version', `v${envelope.version}`);
 
   return {
     fingerprint: envelope.fingerprint,
