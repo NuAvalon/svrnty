@@ -7399,12 +7399,13 @@ function claimsTrust(record: ContactRecord): boolean {
   return record.trust_level === 'trusted' || record.trust_level === 'verified' || (record as { trusted?: boolean }).trusted === true;
 }
 
-async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>, document?: FirstDocument, admitDocument?: AdmitDocumentSource): Promise<ContactRecord> {
-  // enc-b fail-closed (Flint seam Q4): never persist a contact unencrypted. Every add-path must be
-  // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
-  if (!_sessionKey || !_contactKeys) {
-    throw new Error('Session locked — addContact refuses to store plaintext (enc-b fail-closed)');
-  }
+type NewContact = Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>;
+
+/**
+ * The first half of what an add decides about the record ALONE, without the book: a stamp only from the owner's own restore, keys that fit the fingerprint, whose keys they are, and the record as
+ * it would be filed. Both adds ask it (addContactChecked and addPlainFromProvenRestore), so nothing can be allowed on one road and refused on the other. A refusal throws.
+ */
+async function draftOfAdd(ownerFingerprint: string, contact: NewContact, keepStamp: boolean, document?: FirstDocument) {
   // An in-app caller that hands a stamp is a programming fault, refused loudly (hostile input is dropped by its intake before it gets here).
   if (!keepStamp && carriesOwnerStamp(contact)) {
     throw new ContactRefused('owner-stamp', 'owner-stamp: refusing to store a contact that carries a verification; only the owner\'s own Verify tap writes one');
@@ -7428,16 +7429,9 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // readFirstKeys binds the signed key bytes to this same four-key digest.
   const entry = checked && !('refused' in checked) && checked.current_fp === person ? checked : undefined;
   if (entry) contact = { ...contact, fingerprint: entry.current_fp };
-  let already: ContactRecord | null = null;
-  // START RULE: a NEW contact is never saved without a know_choice. Only a record that carries none and does not come from the owner's own restore is stamped; the value is copied from the sealed
-  // global default READ INSIDE each commit attempt and compared there, so a default picked in between makes the attempt run again. A person who is here already (`already`) is never touched.
-  const stampStart = !keepStamp && readKnowChoice(contact.metadata) === 'unasked';
-  let startChoice: KnowChoice = 'private';
-  let tightened = false; // the backup's Block reached an entry that was open
-  const id = crypto.randomUUID();
-  let record: ContactRecord = {
+  const record: ContactRecord = {
     ...withoutForeignIdentityFields(contact),
-    id,
+    id: crypto.randomUUID(),
     owner_fingerprint: ownerFingerprint,
     added_at: new Date().toISOString(),
   };
@@ -7449,7 +7443,11 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // so multiple grays coexist. Normalize the logical record the same way (absent fp/pk = keyless).
   if (!record.fingerprint) delete (record as { fingerprint?: string }).fingerprint;
   if (!(record.public_key || '').trim()) delete (record as { public_key?: string }).public_key;
-  const original = record;
+  return { contact, person, entry, record };
+}
+
+/** The second half: trust, the Block it carries, and whether it may be shown. `asStored` = the record with what the add itself writes into it. `weakened` = back as known although the backup said trusted. */
+async function judgeAdd(ownerFingerprint: string, record: ContactRecord, keepStamp: boolean, asStored: (r: ContactRecord) => ContactRecord): Promise<{ record: ContactRecord; weakened: boolean }> {
   // pt5 verify-before-trust (SINK gate, CREATE path — mirrors updateContact's promotion gate): never
   // CREATE a contact already-trusted without a real owner-verification, so no path (add OR update)
   // reaches trusted-unverified. Normal adds are unverified → unaffected; a verified add (e.g. in-person
@@ -7458,6 +7456,51 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   // app's own Block means (no trust, not open to them). Trust whose mark is from before marks named a key comes back with that mark untouched; trust with no mark, or with
   // one for another key, comes back as known, and the caller is told.
   let weakened = false;
+  const carriedBlock = record as { blocked?: unknown; metadata?: { blocked?: unknown } };
+  if (keepStamp && (carriedBlock.blocked === true || carriedBlock.metadata?.blocked === true)) record = { ...record, ...blockPatch(record, true) };
+  const addTrusted = claimsTrust(record);
+  if (trustGrantRefused(false, addTrusted, record as Parameters<typeof trustGrantRefused>[2])) {
+    if (!keepStamp) {
+      throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
+    }
+    if (!oldMarkStandsInOwnBackup(record as Parameters<typeof oldMarkStandsInOwnBackup>[0])) { record = stripOwnerMadeState(record).clean; weakened = true; }
+  }
+  // Whoever comes back without trust comes back not open to them, at once: the same rule the unlock sweep applies, so there is no gap until the next unlock.
+  if (keepStamp) record = { ...record, ...clearOpenVisibilityIfUntrusted(record) };
+  // A person added straight to the book (by hand or from a card) stays private until the two phones are LINKED. A new row that would land shown is refused;
+  // the owner's own proven backup is never refused (nobody is lost to a restore): it puts the person back private instead.
+  if (readKnowOrigin(asStored(record).metadata) === 'hand' && readVisibility(asStored(record).metadata) === 'visible' && !(await isLinked(ownerFingerprint, record.fingerprint))) {
+    if (!keepStamp) throw new ContactRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
+    record = { ...record, metadata: applyVisibility(record.metadata, false) as ContactRecord['metadata'] };
+  }
+  return { record, weakened };
+}
+
+/** One entry of the owner's own backup as it goes into the book, decided from the owner's list of proven identities as it was read for THIS attempt. */
+async function restoredAs(ownerFingerprint: string, draft: Awaited<ReturnType<typeof draftOfAdd>>, identities: Awaited<ReturnType<typeof identityMap>>): Promise<{ record: ContactRecord; weakened: boolean }> {
+  const held = draft.person && identities.get(draft.person);
+  const record = draft.person && held ? { ...draft.record, did: held.did, current_fp: held.current_fp, ...carryStamp(draft.record, draft.person) } : draft.record;
+  return judgeAdd(ownerFingerprint, record, true, (r) => r);
+}
+
+async function addContactChecked(ownerFingerprint: string, contact: Omit<ContactRecord, 'id' | 'added_at' | 'owner_fingerprint'>, keepStamp: boolean, backAsKnown?: () => void, blockTightened?: () => void, extra?: (record: ContactRecord, snap: SessionSnapshot) => Promise<ContactWriteExtra>, foundHere?: () => void, askBlockList?: (person: string) => Promise<BlockStanding>, document?: FirstDocument, admitDocument?: AdmitDocumentSource): Promise<ContactRecord> {
+  // enc-b fail-closed: never persist a contact unencrypted. Every add-path must be
+  // post-unlock; if locked, refuse (do NOT fall back to plaintext — that was the Blocker-C mistake).
+  if (!_sessionKey || !_contactKeys) {
+    throw new Error('Session locked — addContact refuses to store plaintext (enc-b fail-closed)');
+  }
+  // Everything that can be said about the record alone is decided in draftOfAdd and judgeAdd, the same two the group add asks.
+  const draft = await draftOfAdd(ownerFingerprint, contact, keepStamp, document);
+  const { person, entry } = draft;
+  contact = draft.contact;
+  let already: ContactRecord | null = null;
+  // START RULE: a NEW contact is never saved without a know_choice. Only a record that carries none and does not come from the owner's own restore is stamped; the value is copied from the sealed
+  // global default READ INSIDE each commit attempt and compared there, so a default picked in between makes the attempt run again. A person who is here already (`already`) is never touched.
+  const stampStart = !keepStamp && readKnowChoice(contact.metadata) === 'unasked';
+  let startChoice: KnowChoice = 'private';
+  let tightened = false; // the backup's Block reached an entry that was open
+  let record = draft.record;
+  let weakened = false;
   // The road is written in the same commit as the contact: 'owner' for every add the app makes itself, 'file' for the file road (marked before it gets here). The owner's own restore passes what it holds through.
   const sealed = (r: ContactRecord): ContactRecord => {
     let metadata: unknown = r.metadata;
@@ -7465,26 +7508,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
     if (!keepStamp) metadata = withAddOrigin(metadata);
     return metadata === r.metadata ? r : { ...r, metadata: metadata as ContactRecord['metadata'] };
   };
-  const checkTrustAndVisibility = async () => {
-    const carriedBlock = record as { blocked?: unknown; metadata?: { blocked?: unknown } };
-    if (keepStamp && (carriedBlock.blocked === true || carriedBlock.metadata?.blocked === true)) record = { ...record, ...blockPatch(record, true) };
-    const addTrusted = claimsTrust(record);
-    if (trustGrantRefused(false, addTrusted, record as Parameters<typeof trustGrantRefused>[2])) {
-      if (!keepStamp) {
-        throw new ContactRefused('verify-before-trust', 'verify-before-trust: refusing to create a trusted contact without owner verification (in-person / other-channel). [pt5 survivor-safety gate]');
-      }
-      if (!oldMarkStandsInOwnBackup(record as Parameters<typeof oldMarkStandsInOwnBackup>[0])) { record = stripOwnerMadeState(record).clean; weakened = true; }
-    }
-    // Whoever comes back without trust comes back not open to them, at once: the same rule the unlock sweep applies, so there is no gap until the next unlock.
-    if (keepStamp) record = { ...record, ...clearOpenVisibilityIfUntrusted(record) };
-    // A person added straight to the book (by hand or from a card) stays private until the two phones are LINKED. A new row that would land shown is refused;
-    // the owner's own proven backup is never refused (nobody is lost to a restore): it puts the person back private instead.
-    if (readKnowOrigin(sealed(record).metadata) === 'hand' && readVisibility(sealed(record).metadata) === 'visible' && !(await isLinked(ownerFingerprint, record.fingerprint))) {
-      if (!keepStamp) throw new ContactRefused('hand-not-linked', 'hand-not-linked: refusing to show a contact added by hand before your phones are linked');
-      record = { ...record, metadata: applyVisibility(record.metadata, false) as ContactRecord['metadata'] };
-    }
-  };
-  if (!keepStamp) await checkTrustAndVisibility();
+  if (!keepStamp) ({ record } = await judgeAdd(ownerFingerprint, record, false, sealed));
   // enc-b B4: recompute the book manifest over the POST-insert set (existing owner contacts + this new
   // record) and write it in the SAME tx as the record. Decrypt-all + MAC happen BEFORE the tx (the
   // auto-commit footgun). A ConstraintError aborts BOTH puts → the book and manifest stay consistent.
@@ -7498,13 +7522,7 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
       const identityPins: Expect[] = [];
       if (keepStamp) {
         // Decide afresh on a retry. The commit compares the list that justified this stamp.
-        record = original;
-        weakened = false;
-        const held = person && (await identityMap(ownerFingerprint, identityPins)).get(person);
-        if (person && held) {
-          record = { ...record, did: held.did, current_fp: held.current_fp, ...carryStamp(record, person) };
-        }
-        await checkTrustAndVisibility();
+        ({ record, weakened } = await restoredAs(ownerFingerprint, draft, person ? await identityMap(ownerFingerprint, identityPins) : new Map()));
       }
       const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
       // The hand road asks the owner's block list, in every attempt, and what it read is pinned below. A Block is said before "already here"; a doubt only stops somebody who would be NEW.
@@ -7591,6 +7609,78 @@ async function addContactChecked(ownerFingerprint: string, contact: Omit<Contact
   if (already) { if (tightened) blockTightened?.(); foundHere?.(); return already; }
   if (weakened) backAsKnown?.(); // only here: the row written above is this restore's own, not one the device already held
   return sealed(record);
+}
+
+/** How many entries of a backup are looked at together, for one commit. */
+export const KEYED_GROUP = 100;
+
+/**
+ * addContactFromProvenRestore for a group of entries at once: one read of the book, one manifest, one commit. It takes only the PLAIN ones and leaves everybody else alone.
+ * The answer has one place per entry, in the same order: null = NOT taken and nothing written about them, so the caller hands them to addContactFromProvenRestore, in file order, before the next group.
+ * PLAIN = the keys fit the fingerprint (or there are none at all), nobody in the book and no earlier entry of the group is the same person, nothing here blocks them, and their place in the index is free
+ * and wanted by no earlier entry of the group. The difficult ones (somebody twice, somebody who is here, a Block to merge, a taken place) keep the road and the code they have.
+ * It never throws. Whatever goes wrong (a lock, one record that can't be sealed, a unique place taken in between), the group is not written and all of it is left: one bad entry never takes others with it, and
+ * the single add then says what is wrong with whom. So a ConstraintError here never means "somebody else added them", as it does there.
+ */
+export async function addPlainFromProvenRestore(ownerFingerprint: string, contacts: readonly unknown[]): Promise<Array<{ backAsKnown: boolean } | null>> {
+  const nobody = contacts.map(() => null);
+  let answers: Array<{ backAsKnown: boolean } | null> = nobody;
+  try {
+    assertUnlockedForContactWrite('addContact');
+    // An entry that is refused for itself writes nothing on any road: it is nobody's double and takes nobody's place.
+    const drafts = await Promise.all(contacts.map((contact) => draftOfAdd(ownerFingerprint, contact as NewContact, true).catch(() => null)));
+    const manifestKey = contactManifestSettingKey(ownerFingerprint);
+    await healBeforeWrite(ownerFingerprint);
+    await casRetry('a group of a restore', async () => {
+      const snap = sealSnapshot(); // FIRST in the attempt, as in the single add
+      const manifestBefore = await txGet<Record<string, unknown>>('settings', manifestKey);
+      const held = await txGetByIndex<Record<string, unknown>>('contacts', 'owner', ownerFingerprint);
+      if (!held.every(openedWithKey)) return true; // a row that is not used can carry a Block or a place: the single add knows what to do with it
+      const { people, closed } = await peopleOf(ownerFingerprint, held);
+      if (closed.length > 0) return true;
+      const pins: Expect[] = [];
+      const identities = drafts.some((d) => d?.person) ? await identityMap(ownerFingerprint, pins) : new Map();
+      const index = await indexKeyFor(ownerFingerprint);
+      const persons = new Set<string>(), places = new Set<string>();
+      const group: Array<{ at: number; record: ContactRecord; weakened: boolean }> = [];
+      for (const [at, draft] of drafts.entries()) {
+        if (!draft) continue;
+        const { person } = draft;
+        const spelled = (draft.record.fingerprint || '').trim();
+        const place = spelled ? await blindFingerprint(index.key, spelled) : null;
+        const second = (person !== null && persons.has(person)) || (place !== null && places.has(place));
+        if (person !== null) persons.add(person); // taken or not: whoever comes later in the file comes later
+        if (place !== null) places.add(place);
+        if (second || (person === null && draft.record.public_key)) continue;
+        if (person !== null) {
+          const here = beforeAdd(people, person, spellingOf(draft.contact.fingerprint));
+          if (here.existing || here.blocked) continue;
+        }
+        if (place !== null && (await txGetByIndex('contacts', 'fingerprint', place)).length > 0) continue;
+        group.push({ at, ...(await restoredAs(ownerFingerprint, draft, identities)) });
+      }
+      if (group.length === 0) return true;
+      const manifest = await buildContactManifestOp(ownerFingerprint, [...(await storedEntries(ownerFingerprint)), ...group.map((g) => toManifestEntry(g.record))]);
+      const stored = await Promise.all(group.map((g) => buildStoredContact(g.record, snap)));
+      // Every row brings the same two compares (the index marker, the epoch). One that differs is kept beside the first: then the commit fails and the attempt runs again.
+      const shared: Expect[] = [indexMarkerExpect(ownerFingerprint, index.marker)];
+      for (const e of stored.flatMap((x) => x.expects)) if (!shared.some((h) => h.store === e.store && h.key === e.key && sameStoredRow(h.expected, e.expected))) shared.push(e);
+      const done = await sealedCommit(
+        await openDB(),
+        [...group.map((g) => ({ store: 'contacts', key: g.record.id, expected: null }) as Expect), { store: 'settings', key: manifestKey, expected: manifestBefore }, ...pins, ...shared],
+        [...stored.map((x) => ({ store: 'contacts', value: x.row }) as TxOp), manifest],
+      );
+      if (done) {
+        answers = [...nobody];
+        for (const g of group) answers[g.at] = { backAsKnown: g.weakened };
+      }
+      return done;
+    });
+    return answers;
+  } catch (e) {
+    console.warn('[restore] a group was not written; its people are added one by one:', (e as Error)?.message);
+    return nobody;
+  }
 }
 
 /**
@@ -9233,13 +9323,13 @@ export async function importVaultContentsReport(
 
   // Contacts / trust network ride the encrypted body as a raw ContactRecord[]
   // (VaultExportDialog stashes the exportAll contacts on trustGraph.contacts). Persist
-  // each via addContact so it inherits the fail-closed binding check; the spread carries
+  // each via the restore's add (the plain ones in groups) so it inherits the fail-closed binding check; the spread carries
   // the security-relevant epoch/version/pq fields — only the local id/added_at re-mint.
   // A single unbindable/malformed contact is skipped (fail-closed) rather than aborting
   // the whole restore: the identity + keys are the launch-blocker, not one bad contact.
   const counts = await restoreIdentities(fp, contents.keys).catch(() => ({ ...noIdentities, refused: 1 }));
   const contacts = (contents.trustGraph as unknown as { contacts?: unknown } | null)?.contacts;
-  const contactsReport = await restoreVaultContacts(contacts, (contact, backAsKnown, blockTightened) => addContactFromProvenRestore(fp, contact, backAsKnown, blockTightened));
+  const contactsReport = await restoreVaultContacts(contacts, (contact, backAsKnown, blockTightened) => addContactFromProvenRestore(fp, contact, backAsKnown, blockTightened), { size: KEYED_GROUP, add: (group) => addPlainFromProvenRestore(fp, group) });
   contactsReport.provenIdentities = counts;
   await tidyIdentities(fp).catch(() => undefined);
 

@@ -36,11 +36,15 @@ const textOf = (files: Array<{ rel: string; text: string }>, rel: string): strin
 };
 const STORE = 'src/lib/identity/client-store.ts';
 
-test('W1 a contact row is written to the app\'s store in eight known places by a sealed commit, in one by a raw transaction, and nowhere else', () => {
+test('W1 a contact row is written to the app\'s store in nine known places by a sealed commit, in one by a raw transaction, and nowhere else', () => {
   const files = sources();
   // One operation of a sealed commit that stores a contact row.
-  assert.deepEqual(perFile(files, /\{\s*store:\s*['"`]contacts['"`](\s+as\s+const)?\s*,\s*value\b/g), { 'src/lib/identity/contact-cas.ts': 1, [STORE]: 7 },
+  assert.deepEqual(perFile(files, /\{\s*store:\s*['"`]contacts['"`](\s+as\s+const)?\s*,\s*value\b/g), { 'src/lib/identity/contact-cas.ts': 1, [STORE]: 8 },
     'a new place writes a contact row: show it can\'t replace a stored key (or writes the identity hold in the same commit), then add it here');
+  // The group add of the restore only ever makes NEW rows: each under an id made for it, and the commit goes through only while nothing is stored under any of them.
+  const store = textOf(files, STORE), fn = (name: string) => store.slice(store.indexOf(`async function ${name}(`)).split('\n}\n')[0];
+  assert.match(fn('draftOfAdd'), /id: crypto\.randomUUID\(\),/);
+  assert.match(fn('addPlainFromProvenRestore'), /\[\.\.\.group\.map\(\(g\) => \(\{ store: 'contacts', key: g\.record\.id, expected: null \}\) as Expect\),/);
   // The other shape: a raw transaction on the contacts object store. One place opens it by name: the index migration, which gives each
   // row a new index value and no key. One place clears every store: the owner's "delete everything".
   assert.deepEqual(perFile(files, /objectStore\(\s*['"`]contacts['"`]\s*\)/g), { [STORE]: 1 }, 'a raw transaction on the contacts store goes round every guard');

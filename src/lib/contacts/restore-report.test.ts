@@ -106,6 +106,20 @@ test('no contacts, a missing list, a null entry and a non-Error throw are all ha
   assert.deepEqual(r.skipped, [{ label: 'Unnamed contact', reason: 'could not be saved' }, { label: 'Legacy', reason: 'could not be saved' }]);
 });
 
+test('in groups: who a group took is not added again, who it left goes through the single add before the next group, and the report keeps the order of the backup', async () => {
+  const calls: string[] = [];
+  const list = vault(['a', 'b', 'c', 'd', 'e']);
+  const nameOf = (c: unknown) => (c as { name: string }).name;
+  const r = await restoreVaultContacts(list, async (c: never, backAsKnown: () => void, blockTightened: () => void) => {
+    calls.push(nameOf(c));
+    if (nameOf(c) === 'b') backAsKnown();
+    if (nameOf(c) === 'd') { blockTightened(); throw binding; }
+    if (nameOf(c) === 'e') blockTightened();
+  }, { size: 2, add: async (group) => { calls.push(`[${group.map(nameOf).join('')}]`); return group.map((c) => (['a', 'c'].includes(nameOf(c)) ? { backAsKnown: true } : null)); } });
+  assert.deepEqual(calls, ['[ab]', 'b', '[cd]', 'd', '[e]', 'e']);
+  assert.deepEqual([r.total, r.restored, r.backAsKnown, r.skipped.map((f) => f.label), r.blockTightened], [5, 4, ['a', 'b', 'c'], ['d'], 1]);
+});
+
 // ── source pins ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 const clientStore = strip(readFileSync(new URL('../identity/client-store.ts', import.meta.url), 'utf8'));
@@ -115,7 +129,7 @@ const mod = strip(readFileSync(new URL('./restore-report.ts', import.meta.url), 
 
 test('PIN: the restore loop hands addContact the vault contact itself, and importVaultContents is only a wrapper that returns the fingerprint', () => {
   const rep = clientStore.slice(clientStore.indexOf('export async function importVaultContentsReport('), clientStore.indexOf('// ── Check if identity exists'));
-  assert.match(rep, /restoreVaultContacts\(contacts, \(contact, backAsKnown, blockTightened\) => addContactFromProvenRestore\(fp, contact, backAsKnown, blockTightened\)\)/);
+  assert.match(rep, /restoreVaultContacts\(contacts, \(contact, backAsKnown, blockTightened\) => addContactFromProvenRestore\(fp, contact, backAsKnown, blockTightened\), \{ size: KEYED_GROUP, add: \(group\) => addPlainFromProvenRestore\(fp, group\) \}\)/);
   assert.doesNotMatch(rep, /=> addContact\(fp, contact\)/, 'the restore never uses the general add (it would refuse a stamp the vault carries)');
   assert.doesNotMatch(rep, /addContact\(fp, \{/);
   assert.match(clientStore, /return \(await importVaultContentsReport\(contents, fingerprint\)\)\.fingerprint;/);
