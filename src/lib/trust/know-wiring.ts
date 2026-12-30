@@ -448,16 +448,24 @@ export function createKnowWiring(d: Omit<KnowReceiverDeps, 'onAsk' | 'fieldFor' 
   carrier: Pick<UpdateCarrier, 'onDeliver' | 'onRowReset' | 'send' | 'onPhoneAcked'>;
   /** Deletes the viewer's own sender row, waiting letters included (the store's forget). */
   forgetRow(viewer: string): Promise<void>;
+  /** A started run that threw: the viewer is owed one (an answer to their ASK when `ask`). The filler marks them for its next look. */
+  onOwed?(viewer: string, ask: boolean): void;
 }): { receiver: KnowReceiver; sender: KnowSender } {
   // Nothing rests on the ack itself: a letter is cleared when the carrier has recorded it. The listener is here so that the reports
   // the carrier owes for our refs are taken and don't pile up in its row.
   d.carrier.onPhoneAcked(async () => {});
   const sender = createKnowSender(d);
-  const receiver = createKnowReceiver({ ...d, onAsk: async (peer) => { await sender.run(peer, { ask: true }); }, fieldFor: (peer) => sender.fieldFor(peer) });
+  // An ASK starts that viewer's run and returns: the run must not be awaited inside the letter's handler. That handler can be running in
+  // the very send of this viewer's run (the carrier settles its queue at the end of a send), and the run would wait for itself; a run that
+  // throws would also throw the ASK back and hold the viewer's later letters behind it. A run that fails is owed: onOwed marks the viewer,
+  // and the filler's next look runs it again with the ASK (a throw handed the letter back before; now the mark does what that did).
+  const receiver = createKnowReceiver({ ...d, onAsk: async (peer) => { void sender.run(peer, { ask: true }).catch(() => d.onOwed?.(peer, true)); }, fieldFor: (peer) => sender.fieldFor(peer) });
   // A reset row lost what this phone had sent under it: the viewer starts again with a FULL from the book as it is.
+  // The report comes from inside a send (the carrier's settle), so the run is started, not awaited, for the reason given at onAsk. The row IS
+  // forgotten before returning: that is what makes the next plan send a whole table, and the report counts as told once this returns.
   d.carrier.onRowReset(async (peer) => {
     await d.forgetRow(peer);
-    await sender.run(peer);
+    void sender.run(peer).catch(() => d.onOwed?.(peer, false));
   });
   return { receiver, sender };
 }

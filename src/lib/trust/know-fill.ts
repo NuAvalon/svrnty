@@ -307,6 +307,8 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
   const forgetRow = (viewer: string) => createKnowViewerPorts(owner).forget(viewer);
   const field = () => new Uint8Array(KNOW_LETTER_FIELD_BYTES);
 
+  // The wiring is built before the filler; a run it started that threw is handed to the filler once that exists.
+  const late: { filler?: KnowFiller } = {};
   const { receiver, sender } = createKnowWiring({
     me: owner,
     carrier: {
@@ -345,6 +347,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     onCut: opts.onCut,
     onUnreadable: opts.onUnreadable,
     forgetRow,
+    onOwed: (viewer, ask) => late.filler?.owe(viewer, ask),
   });
 
   const filler = createKnowFiller({
@@ -360,6 +363,7 @@ export function createKnowFill(owner: string, carrier: KnowFillCarrier, opts: Kn
     // The periodic check's one stored time (the 14-day digest round): without it the round never runs.
     digestClock: createKnowClockPorts(owner),
   });
+  late.filler = filler;
 
   return { filler, receiver, sender, keySets, planKeySets: plannedKeySets, book, unsettled, drop };
 }

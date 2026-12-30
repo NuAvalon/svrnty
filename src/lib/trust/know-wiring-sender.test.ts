@@ -358,6 +358,8 @@ test('both halves in one step: the ack listener is registered first, and a row r
   await w.sender.run(V);
   w.book.set(A, entry(A, { visibility: 'hidden' }));
   for (const reset of resets) await reset(V);
+  // The reset starts the run and returns (it is reported inside a send, and the run must not wait for that send): wait for the FULL.
+  for (let i = 0; i < 100 && w.sent.length < 2; i++) await new Promise<void>((r) => { setTimeout(r, 1); });
   assert.equal(w.sent.length, 2);
   assert.deepEqual([w.sent[1].kind, w.sent[1].feature], ['bulk', KNOW_FULL_FEATURE], 'a FULL from the book as it is, not a SMALL over a row the viewer may not hold');
   assert.ok(!holds(w.sent[1].body, slotFor(A)) && holds(w.sent[1].body, slotFor(B)));
